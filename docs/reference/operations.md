@@ -469,7 +469,11 @@ allowance covers the effective-config copy collected by `rbgp doctor`; other
 config RPCs retain the ordinary 4 MiB client decode limit.
 
 `rbgp config plan` and `config apply` stream the candidate in bounded frames;
-they are not limited by tonic's 4,194,304-byte unary-message ceiling. The plan
+they are not limited by tonic's 4,194,304-byte unary-message ceiling. The
+streamed ingress spools the candidate beneath `<runtime_state_dir>/stream-plan-v1`;
+a write failure names that folder and the operating-system cause. If the
+runtime-state directory is unusable at startup and repaired later, the next
+request retries preparation without restarting the daemon. The plan
 receipt includes a single-use `plan_token` bound to the candidate digest,
 length, and runtime snapshot. Supplying it with `--plan-token` skips the
 automatic plan and applies only that exact reviewed candidate. Without it,

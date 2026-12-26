@@ -1637,14 +1637,30 @@ pub struct StreamPlanStorage {
     pub display_path: std::path::PathBuf,
 }
 
+/// Per-listener access to the process-wide streamed config-plan state. A
+/// request resolves the state so failed runtime-state preparation is retried
+/// after the directory is repaired.
+#[derive(Clone)]
+pub struct StreamPlanProvider {
+    slot: StreamPlanSlot,
+    storage: Option<StreamPlanStorage>,
+}
+
+impl StreamPlanProvider {
+    pub(crate) fn state(&self) -> Option<Arc<crate::config_service::stream::StreamPlanState>> {
+        self.slot.get_or_prepare(self.storage.as_ref())
+    }
+}
+
 /// The streamed config-plan state of one daemon: its issued plan tokens and
 /// its one-at-a-time plan admission. Every clone shares one slot, prepared by
 /// the first [`serve`] run that needs it, so a gRPC server restarted in place
 /// keeps honoring tokens issued before the restart and never admits a second
-/// plan beside one still running on an older connection.
+/// plan beside one still running on an older connection. A failed preparation
+/// is retried by a later request once the runtime-state directory is repaired.
 #[derive(Clone, Default)]
 pub struct StreamPlanSlot(
-    Arc<std::sync::OnceLock<Option<Arc<crate::config_service::stream::StreamPlanState>>>>,
+    Arc<std::sync::Mutex<Option<Arc<crate::config_service::stream::StreamPlanState>>>>,
 );
 
 impl StreamPlanSlot {
@@ -1652,9 +1668,16 @@ impl StreamPlanSlot {
         &self,
         runtime_state_directory: Option<&StreamPlanStorage>,
     ) -> Option<Arc<crate::config_service::stream::StreamPlanState>> {
-        self.0
-            .get_or_init(|| prepare_stream_plan_state(runtime_state_directory))
-            .clone()
+        let mut slot = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = slot.as_ref() {
+            return Some(Arc::clone(state));
+        }
+        let state = prepare_stream_plan_state(runtime_state_directory)?;
+        *slot = Some(Arc::clone(&state));
+        Some(state)
     }
 }
 
@@ -1708,9 +1731,10 @@ pub async fn serve(
     let mut listener_tasks = JoinSet::new();
     let mut listener_startup = Vec::with_capacity(listeners.len());
     let dataplane_events = dataplane_event_broadcaster();
-    let stream_plan = config
-        .stream_plan
-        .get_or_prepare(config.stream_plan_runtime_state_directory.as_ref());
+    let stream_plan = StreamPlanProvider {
+        slot: config.stream_plan.clone(),
+        storage: config.stream_plan_runtime_state_directory.clone(),
+    };
 
     for listener in listeners {
         let (listener_startup_tx, listener_startup_rx) = oneshot::channel();
@@ -1829,7 +1853,7 @@ async fn run_listener(
     shutdown_rx: watch::Receiver<bool>,
     rpc_shutdown_tx: watch::Sender<bool>,
     config_tx: Option<mpsc::Sender<ConfigEvent>>,
-    stream_plan: Option<Arc<crate::config_service::stream::StreamPlanState>>,
+    stream_plan: StreamPlanProvider,
     startup_tx: oneshot::Sender<Result<(), String>>,
 ) -> Result<(), String> {
     let asn = config.asn;
@@ -2124,7 +2148,7 @@ async fn run_tcp_listener(
     shutdown_rx: watch::Receiver<bool>,
     rpc_shutdown_tx: watch::Sender<bool>,
     config_tx: Option<mpsc::Sender<ConfigEvent>>,
-    stream_plan: Option<Arc<crate::config_service::stream::StreamPlanState>>,
+    stream_plan: StreamPlanProvider,
     startup_tx: oneshot::Sender<Result<(), String>>,
 ) -> Result<(), String> {
     let initial_generation = credential_store.load();
@@ -2321,7 +2345,7 @@ async fn run_tcp_listener(
             config_rollback.clone(),
         )
         .with_rollback_preview(config_rollback_preview.clone())
-        .with_stream_plan(stream_plan, stream_authenticated_transport),
+        .with_stream_plan_provider(stream_plan, stream_authenticated_transport),
         interceptor.clone(),
     ));
     routes.add_service(EvpnServiceServer::with_interceptor(
@@ -2469,7 +2493,7 @@ async fn run_uds_listener(
     shutdown_rx: watch::Receiver<bool>,
     rpc_shutdown_tx: watch::Sender<bool>,
     config_tx: Option<mpsc::Sender<ConfigEvent>>,
-    stream_plan: Option<Arc<crate::config_service::stream::StreamPlanState>>,
+    stream_plan: StreamPlanProvider,
     startup_tx: oneshot::Sender<Result<(), String>>,
 ) -> Result<(), String> {
     let (uds_listener, _socket_cleanup) = match bind_uds_listener(&path, mode) {
@@ -2616,7 +2640,7 @@ async fn run_uds_listener(
             config_rollback.clone(),
         )
         .with_rollback_preview(config_rollback_preview.clone())
-        .with_stream_plan(stream_plan, stream_authenticated_transport),
+        .with_stream_plan_provider(stream_plan, stream_authenticated_transport),
         interceptor.clone(),
     ));
     routes.add_service(EvpnServiceServer::with_interceptor(
@@ -3928,6 +3952,30 @@ mod tests {
         assert_eq!(order_rx.recv().await, Some(2));
     }
 
+    #[tokio::test]
+    async fn stream_plan_slot_retries_after_runtime_state_repair() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let runtime = tempfile::tempdir().unwrap();
+        let spool = runtime.path().join("stream-plan-v1");
+        std::fs::create_dir(&spool).unwrap();
+        std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let storage = StreamPlanStorage {
+            directory: Arc::new(std::fs::File::open(runtime.path()).unwrap()),
+            display_path: runtime.path().to_path_buf(),
+        };
+        let slot = StreamPlanSlot::default();
+        assert!(slot.get_or_prepare(Some(&storage)).is_none());
+        std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let prepared = slot
+            .get_or_prepare(Some(&storage))
+            .expect("repaired runtime state must prepare stream planning");
+        let reused = slot
+            .get_or_prepare(Some(&storage))
+            .expect("prepared state must be retained");
+        assert!(Arc::ptr_eq(&prepared, &reused));
+    }
+
     /// Both listener kinds register `ConfigService` through
     /// `with_sighup_reload_status`, so a complete reload reports the RIB's
     /// convergence instead of the `applied` a missing RIB query yields.
@@ -3990,8 +4038,6 @@ mod tests {
 
     #[test]
     fn streamed_config_production_wiring_is_singleton_and_authentication_is_explicit() {
-        const PREPARE: &str =
-            ".get_or_prepare(config.stream_plan_runtime_state_directory.as_ref())";
         assert_eq!(
             (
                 tcp_stream_plan_authenticated(false, false),
@@ -4006,7 +4052,24 @@ mod tests {
         let source = include_str!("server.rs");
         let production = source.split_once("\n#[cfg(test)]\nmod tests").unwrap().0;
         let (_, listener_loop) = production.split_once("for listener in listeners").unwrap();
-        assert_eq!(production.matches(PREPARE).count(), 1);
+        assert_eq!(
+            production
+                .matches("slot: config.stream_plan.clone(),")
+                .count(),
+            1
+        );
+        assert_eq!(
+            production
+                .matches("storage: config.stream_plan_runtime_state_directory.clone(),")
+                .count(),
+            1
+        );
+        assert_eq!(
+            production
+                .matches("self.slot.get_or_prepare(self.storage.as_ref())")
+                .count(),
+            1
+        );
         for absent in [
             "prepare_stream_plan_state(",
             "StreamPlanState::prepare(",
@@ -4014,13 +4077,14 @@ mod tests {
         ] {
             assert!(!listener_loop.contains(absent));
         }
-        // One state per process, not per run of a restarted server.
+        // One state per process, retried only while preparation has failed.
         assert_eq!(
             production
-                .matches(".get_or_init(|| prepare_stream_plan_state(runtime_state_directory))")
+                .matches("let state = prepare_stream_plan_state(runtime_state_directory)?;")
                 .count(),
             1
         );
+        assert!(production.contains("if let Some(state) = slot.as_ref()"));
         assert_eq!(production.matches("prepare_stream_plan_state(").count(), 2);
         assert_eq!(production.matches("StreamPlanState::prepare(").count(), 1);
         assert!(listener_loop.contains("let stream_plan = stream_plan.clone();"));

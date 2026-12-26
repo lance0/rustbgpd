@@ -73,6 +73,7 @@ pub struct ConfigService {
     rollback: Option<ConfigRollbackFn>,
     rollback_preview: Option<ConfigRollbackPreviewFn>,
     stream_plan: Option<std::sync::Arc<stream::StreamPlanState>>,
+    stream_plan_provider: Option<crate::server::StreamPlanProvider>,
     stream_plan_authenticated_transport: bool,
 }
 
@@ -92,6 +93,7 @@ impl ConfigService {
             rollback: None,
             rollback_preview: None,
             stream_plan: None,
+            stream_plan_provider: None,
             stream_plan_authenticated_transport: false,
         }
     }
@@ -169,6 +171,7 @@ impl ConfigService {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn with_stream_plan(
         mut self,
         stream_plan: Option<std::sync::Arc<stream::StreamPlanState>>,
@@ -177,6 +180,24 @@ impl ConfigService {
         self.stream_plan = stream_plan;
         self.stream_plan_authenticated_transport = authenticated_transport;
         self
+    }
+
+    pub(crate) fn with_stream_plan_provider(
+        mut self,
+        provider: crate::server::StreamPlanProvider,
+        authenticated_transport: bool,
+    ) -> Self {
+        self.stream_plan_provider = Some(provider);
+        self.stream_plan_authenticated_transport = authenticated_transport;
+        self
+    }
+
+    fn resolved_stream_plan(&self) -> Option<std::sync::Arc<stream::StreamPlanState>> {
+        self.stream_plan.clone().or_else(|| {
+            self.stream_plan_provider
+                .as_ref()
+                .and_then(crate::server::StreamPlanProvider::state)
+        })
     }
 }
 
@@ -360,8 +381,9 @@ impl proto::config_service_server::ConfigService for ConfigService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let stream_plan = self.resolved_stream_plan();
         stream::stream_plan_config_transaction(
-            self.stream_plan.as_ref(),
+            stream_plan.as_ref(),
             self.stream_plan_authenticated_transport,
             self.peer_mgr_tx.clone(),
             request,
@@ -376,8 +398,9 @@ impl proto::config_service_server::ConfigService for ConfigService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let stream_plan = self.resolved_stream_plan();
         stream::apply::stream_apply_config_transaction(
-            self.stream_plan.as_ref(),
+            stream_plan.as_ref(),
             self.stream_plan_authenticated_transport,
             self.transaction_apply.clone(),
             request,
