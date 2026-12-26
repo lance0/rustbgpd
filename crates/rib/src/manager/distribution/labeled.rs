@@ -88,7 +88,7 @@ impl RibManager {
         let checkpoint = std::cell::RefCell::new(checkpoint);
         let &crate::manager::VpnLabeledStagingContext {
             loc_rib,
-            ribs,
+            ref ribs,
             rib_out,
             peer_is_rr_client,
             target_is_ebgp,
@@ -169,7 +169,9 @@ impl RibManager {
                 // that survives split horizon and RFC 4456 reflection),
                 // rank it, and stage the top N with path IDs 1..=N.
                 let mut candidates: Vec<&LabeledRibRoute> = ribs
-                    .values()
+                    .with_labeled()
+                    .iter()
+                    .copied()
                     .flat_map(|rib| {
                         checkpoint.borrow_mut()();
                         rib.iter_labeled_for_prefix(key)
@@ -252,12 +254,8 @@ impl RibManager {
                     } else {
                         String::new()
                     };
-                    let aspath_len = candidate.as_path().map_or(0, rustbgpd_wire::AsPath::len);
-                    let origin_asn = candidate
-                        .as_path()
-                        .and_then(rustbgpd_wire::AsPath::origin_asn);
                     let (peer_address, peer_asn, peer_group) = target.ctx_peer();
-                    let ctx = RouteContext {
+                    let ctx = || RouteContext {
                         prefix: Some(candidate.nlri.prefix),
                         next_hop: Some(candidate.next_hop),
                         extended_communities: candidate.extended_communities(),
@@ -265,8 +263,10 @@ impl RibManager {
                         large_communities: candidate.large_communities(),
                         as_path_str: &aspath_str,
                         as_path: candidate.as_path(),
-                        as_path_len: aspath_len,
-                        origin_asn,
+                        as_path_len: candidate.as_path().map_or(0, rustbgpd_wire::AsPath::len),
+                        origin_asn: candidate
+                            .as_path()
+                            .and_then(rustbgpd_wire::AsPath::origin_asn),
                         validation_state: rustbgpd_wire::RpkiValidation::NotFound,
                         aspa_state: rustbgpd_wire::AspaValidation::Unknown,
                         peer_address,
@@ -279,7 +279,7 @@ impl RibManager {
                         med: candidate.med_attr(),
                     };
                     checkpoint.borrow_mut()();
-                    let (result, evaluation) = target.evaluate_export_chain(export_pol, &ctx);
+                    let (result, evaluation) = target.evaluate_export_chain(export_pol, ctx);
                     checkpoint.borrow_mut()();
                     target.record_eval(&evaluation, candidate.peer);
                     if result.action != rustbgpd_policy::PolicyAction::Permit {
@@ -343,7 +343,9 @@ impl RibManager {
             // plain peer keeps the Loc-RIB best, unchanged.
             let best = if let Some((orr_topology, orr_spf)) = orr_ctx {
                 let winner = ribs
-                    .values()
+                    .with_labeled()
+                    .iter()
+                    .copied()
                     .flat_map(|rib| {
                         checkpoint.borrow_mut()();
                         rib.iter_labeled_for_prefix(key)
@@ -557,10 +559,8 @@ impl RibManager {
             } else {
                 String::new()
             };
-            let aspath_len = best.as_path().map_or(0, rustbgpd_wire::AsPath::len);
-            let origin_asn = best.as_path().and_then(rustbgpd_wire::AsPath::origin_asn);
             let (peer_address, peer_asn, peer_group) = target.ctx_peer();
-            let ctx = RouteContext {
+            let ctx = || RouteContext {
                 prefix: Some(best.nlri.prefix),
                 next_hop: Some(best.next_hop),
                 extended_communities: best.extended_communities(),
@@ -568,8 +568,8 @@ impl RibManager {
                 large_communities: best.large_communities(),
                 as_path_str: &aspath_str,
                 as_path: best.as_path(),
-                as_path_len: aspath_len,
-                origin_asn,
+                as_path_len: best.as_path().map_or(0, rustbgpd_wire::AsPath::len),
+                origin_asn: best.as_path().and_then(rustbgpd_wire::AsPath::origin_asn),
                 validation_state: rustbgpd_wire::RpkiValidation::NotFound,
                 aspa_state: rustbgpd_wire::AspaValidation::Unknown,
                 peer_address,
@@ -582,7 +582,7 @@ impl RibManager {
                 med: best.med_attr(),
             };
             checkpoint.borrow_mut()();
-            let (result, evaluation) = target.evaluate_export_chain(export_pol, &ctx);
+            let (result, evaluation) = target.evaluate_export_chain(export_pol, ctx);
             checkpoint.borrow_mut()();
             target.record_eval(&evaluation, best.peer);
             if let Some(trace) = target.trace() {
@@ -1015,7 +1015,7 @@ impl RibManager {
 
             let context = crate::manager::VpnLabeledStagingContext {
                 loc_rib: &self.loc_rib,
-                ribs: &self.ribs,
+                ribs: crate::manager::StagingRibs::new(&self.ribs),
                 rib_out,
                 peer_is_rr_client: &self.peer_is_rr_client,
                 target_is_ebgp,

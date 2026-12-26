@@ -56,8 +56,12 @@
 //! Router-MAC FDB-NHG row to mean two different member sets in the
 //! future all-active case. Either silently misforwards one prefix's
 //! traffic. The diff detects this as
-//! [`L3Drop::RouterMacConflict`] and drops *every* conflicting
-//! prefix (operator misconfig — fail loud).
+//! [`L3Drop::RouterMacConflict`] in one pass exactly like before; what it
+//! admits stays admitted. A refused overlay-index prefix then tries its
+//! retained fallback routes in order and takes the first one that
+//! conflicts with no admitted route (FDB key value or neighbor MAC).
+//! Refused ordinary routes and prefixes with no fitting fallback drop
+//! (operator misconfig — fail loud).
 //!
 //! ## Overlay-index routes
 //!
@@ -66,9 +70,10 @@
 //! own neighbor row, and an FDB row that carries the VNI of the
 //! gateway's Type 2 route. It can need the FDB or neighbor row of an
 //! ordinary (interface-less) route with another value. The ordinary route
-//! then stays and the overlay-index route is dropped as
-//! [`L3Drop::RouterMacConflict`]. The projection refuses received ESI
-//! routes, so none reaches this diff.
+//! stays and the overlay-index route is refused as
+//! [`L3Drop::RouterMacConflict`]; its prefix tries the routes the
+//! projection kept through the first ordinary route. The projection
+//! refuses received ESI routes, so none reaches this diff.
 //!
 //! ## Apply / withdraw order
 //!
@@ -343,13 +348,16 @@ pub enum L3Drop {
     /// normalized target sets. The current scalar kernel FDB can only
     /// store one destination per `(idx, mac)` key, and the future
     /// FDB-NHG row can only name one member set, so installing both
-    /// would silently misforward one prefix. Drop all conflicting
-    /// prefixes — operator must reconfigure.
+    /// would silently misforward one prefix. Each refused route is
+    /// counted once; a prefix with no surviving fallback is dropped —
+    /// operator must reconfigure.
     RouterMacConflict {
         vrf_id: IpVrfId,
         prefix: EvpnIpPrefixValue,
         router_mac: MacAddress,
         conflicting_next_hop: IpAddr,
+        /// Another route for this prefix was installed after this refusal.
+        fallback_installed: bool,
     },
     /// The desired route carried an all-active target set, but the
     /// current L3 writer can only program a scalar route + scalar
@@ -378,16 +386,34 @@ impl L3Drop {
         }
     }
 
-    /// The prefix, unless it only waits for its IP-VRF.
+    /// The prefix, if it runs on a later route than the refused one.
+    pub(crate) fn prefix_on_fallback(&self) -> Option<(IpVrfId, EvpnIpPrefixValue)> {
+        match self {
+            Self::RouterMacConflict {
+                vrf_id,
+                prefix,
+                fallback_installed: true,
+                ..
+            } => Some((*vrf_id, *prefix)),
+            _ => None,
+        }
+    }
+
+    /// The prefix, unless it only waits for its IP-VRF or has another route.
     #[must_use]
     pub(crate) fn refused_prefix(&self) -> Option<(IpVrfId, EvpnIpPrefixValue)> {
         match self {
             Self::NotReady { .. } => None,
             Self::FamilyMismatch { vrf_id, prefix, .. }
-            | Self::RouterMacConflict { vrf_id, prefix, .. }
             | Self::UnsupportedAllActiveTargetSet { vrf_id, prefix, .. } => {
                 Some((*vrf_id, *prefix))
             }
+            Self::RouterMacConflict {
+                vrf_id,
+                prefix,
+                fallback_installed,
+                ..
+            } => (!*fallback_installed).then_some((*vrf_id, *prefix)),
         }
     }
 
@@ -894,7 +920,14 @@ pub fn compute_l3_diff(
     plan
 }
 
+type PrefixKey = (IpVrfId, EvpnIpPrefixValue);
+type FdbRow = (Vec<IpAddr>, Option<u32>);
+
 /// Build the validated `want` set and record drops.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the main conflict check stays in one pass and the fallback pass follows it"
+)]
 fn build_want(
     intent: &RemoteIpPrefixTable,
     ip_vrfs: &IpVrfTable,
@@ -956,6 +989,8 @@ fn build_want(
                 .or_insert(target.router_mac);
         }
     }
+    let mut refused_overlay: Vec<&Candidate> = Vec::new();
+    let mut refused_conflicts: Vec<(PrefixKey, MacAddress, IpAddr)> = Vec::new();
     for candidate in overlay {
         let conflict = conflicting.contains(&candidate.fdb_key())
             || candidate.targets.next_hops().iter().any(|next_hop| {
@@ -963,9 +998,101 @@ fn build_want(
                     .get(&(candidate.l3vxlan_ifindex, *next_hop))
                     .is_some_and(|mac| *mac != candidate.router_mac)
             });
-        admit_candidate(candidate, conflict, plan, &mut want);
+        if conflict {
+            refused_overlay.push(candidate);
+            refused_conflicts.push((
+                (candidate.vrf_id, candidate.prefix),
+                candidate.router_mac,
+                candidate.representative_next_hop(),
+            ));
+        } else {
+            admit_candidate(candidate, false, plan, &mut want);
+        }
     }
 
+    // A refused overlay-index prefix may take a kept fallback route that
+    // conflicts with nothing admitted so far. Admitted rows never change.
+    if refused_overlay.iter().any(|candidate| {
+        intent
+            .candidates_for(candidate.vrf_id, candidate.prefix)
+            .nth(1)
+            .is_some()
+    }) {
+        let mut fdb: BTreeMap<(u32, MacAddress), FdbRow> = BTreeMap::new();
+        let mut neighbor_macs: BTreeMap<(u32, IpAddr), MacAddress> = BTreeMap::new();
+        for target in want.values() {
+            let row = match target.gateway_dst {
+                Some(dst) => (vec![dst.vtep], dst.vni),
+                None => (target.targets.next_hops().to_vec(), None),
+            };
+            fdb.entry((target.l3vxlan_ifindex, target.router_mac))
+                .or_insert(row);
+            for next_hop in target.next_hops() {
+                neighbor_macs
+                    .entry((target.l3vxlan_ifindex, *next_hop))
+                    .or_insert(target.router_mac);
+            }
+        }
+        for candidate in refused_overlay {
+            let key = (candidate.vrf_id, candidate.prefix);
+            let vrf = ip_vrfs
+                .iter()
+                .find(|v| v.id == candidate.vrf_id)
+                .expect("refused overlay came from a known VRF");
+            for entry in intent
+                .candidates_for(candidate.vrf_id, candidate.prefix)
+                .skip(1)
+            {
+                let Some(fallback) = build_candidate(
+                    candidate.vrf_id,
+                    candidate.prefix,
+                    entry,
+                    vrf,
+                    candidate.l3vxlan_ifindex,
+                    plan,
+                ) else {
+                    continue;
+                };
+                let (next_hops, vni) = fallback.fdb_value();
+                let row = (next_hops.to_vec(), vni);
+                let conflict = fdb
+                    .get(&fallback.fdb_key())
+                    .is_some_and(|seen| *seen != row)
+                    || fallback.targets.next_hops().iter().any(|next_hop| {
+                        neighbor_macs
+                            .get(&(fallback.l3vxlan_ifindex, *next_hop))
+                            .is_some_and(|mac| *mac != fallback.router_mac)
+                    });
+                if conflict {
+                    refused_conflicts.push((
+                        key,
+                        fallback.router_mac,
+                        fallback.representative_next_hop(),
+                    ));
+                    continue;
+                }
+                admit_candidate(&fallback, false, plan, &mut want);
+                if want.contains_key(&key) {
+                    fdb.entry(fallback.fdb_key()).or_insert(row);
+                    for next_hop in fallback.targets.next_hops() {
+                        neighbor_macs
+                            .entry((fallback.l3vxlan_ifindex, *next_hop))
+                            .or_insert(fallback.router_mac);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    for (key, router_mac, conflicting_next_hop) in refused_conflicts {
+        plan.drops.push(L3Drop::RouterMacConflict {
+            vrf_id: key.0,
+            prefix: key.1,
+            router_mac,
+            conflicting_next_hop,
+            fallback_installed: want.contains_key(&key),
+        });
+    }
     want
 }
 
@@ -1051,10 +1178,10 @@ fn admit_candidate(
             prefix: candidate.prefix,
             router_mac: candidate.router_mac,
             conflicting_next_hop: candidate.representative_next_hop(),
+            fallback_installed: false,
         });
         return;
     }
-
     if let L3RouteTargetSet::AllActive { next_hops } = &candidate.targets
         && next_hops.len() < 2
     {
@@ -1286,8 +1413,21 @@ fn family_matches(prefix: EvpnIpPrefixValue, addr: IpAddr) -> bool {
 )]
 mod tests {
     use super::*;
+
+    type FdbKey = (u32, MacAddress);
+    type FdbValue = (Vec<IpAddr>, Option<u32>);
+    type NeighborKey = (u32, IpAddr);
+
+    fn candidate_neighbor_keys(candidate: &Candidate) -> impl Iterator<Item = (u32, IpAddr)> + '_ {
+        candidate
+            .targets
+            .next_hops()
+            .iter()
+            .map(|next_hop| (candidate.l3vxlan_ifindex, *next_hop))
+    }
     use rustbgpd_evpn::ip_vrf::{
-        IpVrf, ProjectedIpPrefixRoute, RemoteIpPrefixEntry, project_ip_prefix_routes,
+        IpVrf, ProjectedIpPrefixRoute, ProjectedOverlayIndexRoute, RemoteIpPrefixEntry,
+        project_ip_prefix_routes, project_ip_prefix_routes_with_overlay_index,
     };
     use rustbgpd_evpn::{EthernetSegmentIdentifier, Ipv4Prefix};
     use std::net::{IpAddr, Ipv4Addr};
@@ -2627,5 +2767,1155 @@ mod tests {
             "empty intent with non-empty owned must drain in canonical phase order \
              (Phase A route remove → Phase D neighbor remove → Phase D FDB remove)",
         );
+    }
+
+    #[test]
+    fn refused_gateway_route_installs_next_ordinary_route_for_same_prefix() {
+        let prefix = v4([10, 50, 0, 0], 24);
+        let other = v4([172, 16, 20, 0], 24);
+        let (vtep2, vtep3, vtep4) = (ip4(10, 0, 0, 2), ip4(10, 0, 0, 3), ip4(10, 0, 0, 4));
+        let gateway = ip4(172, 16, 10, 50);
+        let conflicting_mac = mac(0xaa);
+        let fallback_mac = mac(0xbb);
+        let vrf_id = IpVrfId::new(101).unwrap();
+        let ready = BTreeMap::from([(vrf_id, 42_u32)]);
+        let mut ip_vrfs = one_vrf_table(101, 201, ip4(10, 0, 0, 1));
+        ip_vrfs.mark_referenced_by_l2vni(
+            "vrf101".to_string(),
+            rustbgpd_evpn::EvpnInstanceId::new(100).unwrap(),
+        );
+        let host = rustbgpd_evpn::ip_vrf::ProjectedOverlayIndexRoute {
+            vni: rustbgpd_evpn::EvpnInstanceId::new(100).unwrap(),
+            host_ip: gateway,
+            mac: conflicting_mac,
+            next_hop: vtep3,
+            mobility_sequence: None,
+            sticky: false,
+        };
+        let gateway_route = ProjectedIpPrefixRoute {
+            gateway,
+            router_mac: None,
+            ..t5(prefix, vtep2, 101, conflicting_mac)
+        };
+        let fallback_route = t5(prefix, vtep4, 101, fallback_mac);
+        let ordinary_conflict = t5(other, vtep2, 101, conflicting_mac);
+        let intent = rustbgpd_evpn::ip_vrf::project_ip_prefix_routes_with_overlay_index(
+            &ip_vrfs,
+            vec![gateway_route, fallback_route, ordinary_conflict],
+            vec![host],
+        );
+        let plan = compute_l3_diff(
+            &intent,
+            &L3OwnedState::default(),
+            &L3FdbNhgOwnedMap::new(),
+            &ready,
+            &ip_vrfs,
+        );
+        let installed: Vec<_> = plan
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DataplaneOp::AddRemoteIpRoute {
+                    prefix,
+                    next_hop,
+                    router_mac,
+                    ..
+                } => Some((*prefix, *next_hop, *router_mac)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            installed.contains(&(prefix, vtep4, fallback_mac)),
+            "the refused gateway route must yield to the ordinary route for the same prefix: {installed:?} drops={:?}",
+            plan.drops
+        );
+        assert!(installed.contains(&(other, vtep2, conflicting_mac)));
+        assert!(
+            plan.drops
+                .iter()
+                .all(|drop| drop.refused_prefix() != Some((vrf_id, prefix))),
+            "a prefix with an installed fallback must not be reported refused: {:?}",
+            plan.drops
+        );
+    }
+
+    fn host_route(
+        gateway: IpAddr,
+        mac: MacAddress,
+        next_hop: IpAddr,
+        vni: u32,
+    ) -> ProjectedOverlayIndexRoute {
+        ProjectedOverlayIndexRoute {
+            vni: rustbgpd_evpn::EvpnInstanceId::new(vni).unwrap(),
+            host_ip: gateway,
+            mac,
+            next_hop,
+            mobility_sequence: None,
+            sticky: false,
+        }
+    }
+
+    fn gateway_intent(
+        ip_vrfs: &IpVrfTable,
+        routes: Vec<ProjectedIpPrefixRoute>,
+        hosts: Vec<ProjectedOverlayIndexRoute>,
+    ) -> RemoteIpPrefixTable {
+        project_ip_prefix_routes_with_overlay_index(ip_vrfs, routes, hosts)
+    }
+
+    #[test]
+    fn refused_gateway_route_counts_the_refusal_once_and_installs_fallback() {
+        let prefix = v4([10, 50, 0, 0], 24);
+        let other = v4([172, 16, 20, 0], 24);
+        let (vtep2, vtep3, vtep4) = (ip4(10, 0, 0, 2), ip4(10, 0, 0, 3), ip4(10, 0, 0, 4));
+        let gateway = ip4(172, 16, 10, 50);
+        let (conflict_mac, fallback_mac) = (mac(0xaa), mac(0xbb));
+        let vrf_id = IpVrfId::new(101).unwrap();
+        let ready = BTreeMap::from([(vrf_id, 42_u32)]);
+        let mut ip_vrfs = one_vrf_table(101, 201, ip4(10, 0, 0, 1));
+        ip_vrfs.mark_referenced_by_l2vni(
+            "vrf101".to_string(),
+            rustbgpd_evpn::EvpnInstanceId::new(100).unwrap(),
+        );
+        let routes = vec![
+            ProjectedIpPrefixRoute {
+                gateway,
+                router_mac: None,
+                ..t5(prefix, vtep2, 101, conflict_mac)
+            },
+            t5(prefix, vtep4, 101, fallback_mac),
+            t5(other, vtep2, 101, conflict_mac),
+        ];
+        let intent = gateway_intent(
+            &ip_vrfs,
+            routes,
+            vec![host_route(gateway, conflict_mac, vtep3, 100)],
+        );
+        let plan = compute_l3_diff(
+            &intent,
+            &L3OwnedState::default(),
+            &L3FdbNhgOwnedMap::new(),
+            &ready,
+            &ip_vrfs,
+        );
+        let conflicts: Vec<_> = plan
+            .drops
+            .iter()
+            .filter_map(|drop| match drop {
+                L3Drop::RouterMacConflict {
+                    prefix,
+                    fallback_installed,
+                    ..
+                } => Some((*prefix, *fallback_installed)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(conflicts, vec![(prefix, true)]);
+        assert_eq!(
+            drop_counts_by_vrf_reason(&plan.drops, &ip_vrfs)
+                .get(&("vrf101".to_string(), "router_mac_conflict".to_string())),
+            Some(&1),
+        );
+    }
+
+    #[test]
+    fn conflicting_ordinary_routes_drop_both_prefixes_although_one_has_a_later_route() {
+        let first = v4([10, 50, 0, 0], 24);
+        let second = v4([172, 16, 20, 0], 24);
+        let (vtep2, vtep3, vtep4) = (ip4(10, 0, 0, 2), ip4(10, 0, 0, 3), ip4(10, 0, 0, 4));
+        let (m1, m2) = (mac(0xaa), mac(0xbb));
+        let vrf_id = IpVrfId::new(101).unwrap();
+        let ready = BTreeMap::from([(vrf_id, 42_u32)]);
+        let ip_vrfs = one_vrf_table(101, 201, ip4(10, 0, 0, 1));
+        let intent = intent_with(
+            &ip_vrfs,
+            vec![
+                t5(first, vtep2, 101, m1),
+                t5(first, vtep4, 101, m2),
+                t5(second, vtep3, 101, m1),
+            ],
+        );
+        assert_eq!(intent.candidates_for(vrf_id, first).count(), 1);
+        let plan = compute_l3_diff(
+            &intent,
+            &L3OwnedState::default(),
+            &L3FdbNhgOwnedMap::new(),
+            &ready,
+            &ip_vrfs,
+        );
+        let mut conflicts: Vec<_> = plan
+            .drops
+            .iter()
+            .filter_map(|drop| match drop {
+                L3Drop::RouterMacConflict {
+                    prefix,
+                    fallback_installed,
+                    ..
+                } => Some((*prefix, *fallback_installed)),
+                _ => None,
+            })
+            .collect();
+        conflicts.sort();
+        assert_eq!(conflicts, vec![(first, false), (second, false)]);
+        assert!(
+            plan.ops.iter().all(|op| !matches!(
+                op,
+                DataplaneOp::AddRemoteIpRoute { prefix, .. }
+                    if *prefix == first || *prefix == second
+            )),
+            "neither ordinary route may install: {:?}",
+            plan.ops
+        );
+    }
+
+    #[test]
+    fn ordinary_best_prefix_keeps_no_later_routes() {
+        let prefix = v4([10, 50, 0, 0], 24);
+        let (vtep2, vtep4) = (ip4(10, 0, 0, 2), ip4(10, 0, 0, 4));
+        let (m1, m2) = (mac(0xaa), mac(0xbb));
+        let vrf_id = IpVrfId::new(101).unwrap();
+        let ready = BTreeMap::from([(vrf_id, 42_u32)]);
+        let ip_vrfs = one_vrf_table(101, 201, ip4(10, 0, 0, 1));
+        let intent = intent_with(
+            &ip_vrfs,
+            vec![t5(prefix, vtep2, 101, m1), t5(prefix, vtep4, 101, m2)],
+        );
+        assert_eq!(intent.candidates_for(vrf_id, prefix).count(), 1);
+        let plan = compute_l3_diff(
+            &intent,
+            &L3OwnedState::default(),
+            &L3FdbNhgOwnedMap::new(),
+            &ready,
+            &ip_vrfs,
+        );
+        let installed: Vec<_> = plan
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DataplaneOp::AddRemoteIpRoute {
+                    prefix: added,
+                    next_hop,
+                    router_mac,
+                    ..
+                } if *added == prefix => Some((*next_hop, *router_mac)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(installed, vec![(vtep2, m1)]);
+    }
+
+    #[test]
+    fn refused_gateway_fallback_does_not_remove_an_ordinary_prefix() {
+        let prefix = v4([10, 50, 0, 0], 24);
+        let other = v4([172, 16, 20, 0], 24);
+        let (vtep1, vtep2, vtep3) = (ip4(10, 0, 0, 2), ip4(10, 0, 0, 3), ip4(10, 0, 0, 4));
+        let gateway = ip4(172, 16, 10, 50);
+        let m = mac(0xaa);
+        let vrf_id = IpVrfId::new(101).unwrap();
+        let ready = BTreeMap::from([(vrf_id, 42_u32)]);
+        let mut ip_vrfs = one_vrf_table(101, 201, ip4(10, 0, 0, 1));
+        ip_vrfs.mark_referenced_by_l2vni(
+            "vrf101".to_string(),
+            rustbgpd_evpn::EvpnInstanceId::new(100).unwrap(),
+        );
+        let intent = gateway_intent(
+            &ip_vrfs,
+            vec![
+                ProjectedIpPrefixRoute {
+                    gateway,
+                    router_mac: None,
+                    ..t5(prefix, vtep2, 101, m)
+                },
+                t5(prefix, vtep2, 101, m),
+                t5(other, vtep1, 101, m),
+            ],
+            vec![host_route(gateway, m, vtep3, 100)],
+        );
+        let plan = compute_l3_diff(
+            &intent,
+            &L3OwnedState::default(),
+            &L3FdbNhgOwnedMap::new(),
+            &ready,
+            &ip_vrfs,
+        );
+        let installed: BTreeMap<_, _> = plan
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DataplaneOp::AddRemoteIpRoute {
+                    prefix,
+                    next_hop,
+                    router_mac,
+                    ..
+                } => Some((*prefix, (*next_hop, *router_mac))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(installed.get(&other), Some(&(vtep1, m)));
+        assert_eq!(installed.get(&prefix), None);
+        let prefix_refusals = plan
+            .drops
+            .iter()
+            .filter(|drop| drop.refused_prefix() == Some((vrf_id, prefix)))
+            .count();
+        assert!(
+            prefix_refusals > 0,
+            "prefix must stay refused: {:?}",
+            plan.drops
+        );
+    }
+
+    #[test]
+    fn refused_gateway_fallback_does_not_remove_an_installed_gateway_prefix() {
+        let prefix = v4([10, 50, 0, 0], 24);
+        let other = v4([172, 16, 20, 0], 24);
+        let gateway_prefix = v4([192, 168, 0, 0], 24);
+        let (vtep1, vtep2, vtep3, vtep4) = (
+            ip4(10, 0, 0, 2),
+            ip4(10, 0, 0, 3),
+            ip4(10, 0, 0, 4),
+            ip4(10, 0, 0, 5),
+        );
+        let (gateway_p, gateway_q) = (ip4(172, 16, 10, 50), ip4(172, 16, 10, 51));
+        let (m_o, m_q) = (mac(0xaa), mac(0xbb));
+        let vrf_id = IpVrfId::new(101).unwrap();
+        let ready = BTreeMap::from([(vrf_id, 42_u32)]);
+        let mut ip_vrfs = one_vrf_table(101, 201, ip4(10, 0, 0, 1));
+        ip_vrfs.mark_referenced_by_l2vni(
+            "vrf101".to_string(),
+            rustbgpd_evpn::EvpnInstanceId::new(100).unwrap(),
+        );
+        let intent = gateway_intent(
+            &ip_vrfs,
+            vec![
+                ProjectedIpPrefixRoute {
+                    gateway: gateway_p,
+                    router_mac: None,
+                    ..t5(prefix, vtep2, 101, m_o)
+                },
+                t5(prefix, vtep4, 101, m_q),
+                t5(other, vtep1, 101, m_o),
+                ProjectedIpPrefixRoute {
+                    gateway: gateway_q,
+                    router_mac: None,
+                    ..t5(gateway_prefix, vtep2, 101, m_q)
+                },
+            ],
+            vec![
+                host_route(gateway_p, m_o, vtep3, 100),
+                host_route(gateway_q, m_q, vtep4, 100),
+            ],
+        );
+        let plan = compute_l3_diff(
+            &intent,
+            &L3OwnedState::default(),
+            &L3FdbNhgOwnedMap::new(),
+            &ready,
+            &ip_vrfs,
+        );
+        let installed: BTreeMap<_, _> = plan
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DataplaneOp::AddRemoteIpRoute {
+                    prefix,
+                    next_hop,
+                    router_mac,
+                    ..
+                } => Some((*prefix, (*next_hop, *router_mac))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(installed.get(&other), Some(&(vtep1, m_o)));
+        assert_eq!(installed.get(&gateway_prefix), Some(&(gateway_q, m_q)));
+        assert_eq!(installed.get(&prefix), None);
+        assert!(
+            plan.drops
+                .iter()
+                .all(|drop| drop.refused_prefix() != Some((vrf_id, gateway_prefix))),
+            "the installed gateway prefix must not be reported refused: {:?}",
+            plan.drops
+        );
+    }
+
+    #[test]
+    fn installed_gateway_does_not_build_a_wrong_family_fallback() {
+        let prefix = v4([10, 50, 0, 0], 24);
+        let (gateway, gateway_bad) = (ip4(172, 16, 10, 50), ip4(172, 16, 10, 51));
+        let (vtep2, vtep3) = (ip4(10, 0, 0, 2), ip4(10, 0, 0, 3));
+        let (m1, m2) = (mac(0xaa), mac(0xbb));
+        let bad_next_hop = IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 4));
+        let vrf_id = IpVrfId::new(101).unwrap();
+        let ready = BTreeMap::from([(vrf_id, 42_u32)]);
+        let mut ip_vrfs = one_vrf_table(101, 201, ip4(10, 0, 0, 1));
+        ip_vrfs.mark_referenced_by_l2vni(
+            "vrf101".to_string(),
+            rustbgpd_evpn::EvpnInstanceId::new(100).unwrap(),
+        );
+        let intent = gateway_intent(
+            &ip_vrfs,
+            vec![
+                ProjectedIpPrefixRoute {
+                    gateway,
+                    router_mac: None,
+                    ..t5(prefix, vtep2, 101, m1)
+                },
+                ProjectedIpPrefixRoute {
+                    gateway: gateway_bad,
+                    router_mac: None,
+                    ..t5(prefix, vtep2, 101, m2)
+                },
+            ],
+            vec![
+                host_route(gateway, m1, vtep3, 100),
+                host_route(gateway_bad, m2, bad_next_hop, 100),
+            ],
+        );
+        assert_eq!(intent.candidates_for(vrf_id, prefix).count(), 1);
+        let plan = compute_l3_diff(
+            &intent,
+            &L3OwnedState::default(),
+            &L3FdbNhgOwnedMap::new(),
+            &ready,
+            &ip_vrfs,
+        );
+        assert!(plan.ops.iter().any(|op| matches!(
+            op,
+            DataplaneOp::AddRemoteIpRoute { prefix: added, router_mac, .. }
+                if *added == prefix && *router_mac == m1
+        )));
+        assert!(
+            plan.drops
+                .iter()
+                .all(|drop| drop.refused_prefix() != Some((vrf_id, prefix))),
+            "an installed prefix must not report its unused fallback: {:?}",
+            plan.drops
+        );
+    }
+
+    #[test]
+    fn wrong_family_ordinary_fallback_before_a_fitting_route_is_not_reported_refused() {
+        let prefix = v4([10, 50, 0, 0], 24);
+        let other = v4([172, 16, 20, 0], 24);
+        let gateway = ip4(172, 16, 10, 50);
+        let (vtep2, vtep3, vtep5) = (ip4(10, 0, 0, 2), ip4(10, 0, 0, 3), ip4(10, 0, 0, 5));
+        let (m1, m2, m3) = (mac(0xaa), mac(0xbb), mac(0xcc));
+        let bad_next_hop = IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 4));
+        let vrf_id = IpVrfId::new(101).unwrap();
+        let ready = BTreeMap::from([(vrf_id, 42_u32)]);
+        let mut ip_vrfs = one_vrf_table(101, 201, ip4(10, 0, 0, 1));
+        ip_vrfs.mark_referenced_by_l2vni(
+            "vrf101".to_string(),
+            rustbgpd_evpn::EvpnInstanceId::new(100).unwrap(),
+        );
+        let intent = gateway_intent(
+            &ip_vrfs,
+            vec![
+                ProjectedIpPrefixRoute {
+                    gateway,
+                    router_mac: None,
+                    ..t5(prefix, vtep2, 101, m1)
+                },
+                t5(prefix, bad_next_hop, 101, m2),
+                t5(prefix, vtep5, 101, m3),
+                t5(other, vtep2, 101, m1),
+            ],
+            vec![host_route(gateway, m1, vtep3, 100)],
+        );
+        assert_eq!(intent.candidates_for(vrf_id, prefix).count(), 2);
+        let plan = compute_l3_diff(
+            &intent,
+            &L3OwnedState::default(),
+            &L3FdbNhgOwnedMap::new(),
+            &ready,
+            &ip_vrfs,
+        );
+        let installed: Vec<_> = plan
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DataplaneOp::AddRemoteIpRoute {
+                    prefix: added,
+                    next_hop,
+                    router_mac,
+                    ..
+                } if *added == prefix => Some((*next_hop, *router_mac)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(installed, vec![(vtep5, m3)]);
+        assert!(
+            plan.drops
+                .iter()
+                .all(|drop| drop.refused_prefix() != Some((vrf_id, prefix))),
+            "the prefix installed through a later route must not be refused: {:?}",
+            plan.drops
+        );
+    }
+
+    #[test]
+    fn wrong_family_fallback_before_a_fitting_route_is_not_reported_refused() {
+        let prefix = v4([10, 50, 0, 0], 24);
+        let other = v4([172, 16, 20, 0], 24);
+        let (gateway, gateway_bad) = (ip4(172, 16, 10, 50), ip4(172, 16, 10, 51));
+        let (vtep2, vtep3, vtep5) = (ip4(10, 0, 0, 2), ip4(10, 0, 0, 3), ip4(10, 0, 0, 5));
+        let (m1, m2, m3) = (mac(0xaa), mac(0xbb), mac(0xcc));
+        let bad_next_hop = IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 4));
+        let vrf_id = IpVrfId::new(101).unwrap();
+        let ready = BTreeMap::from([(vrf_id, 42_u32)]);
+        let mut ip_vrfs = one_vrf_table(101, 201, ip4(10, 0, 0, 1));
+        ip_vrfs.mark_referenced_by_l2vni(
+            "vrf101".to_string(),
+            rustbgpd_evpn::EvpnInstanceId::new(100).unwrap(),
+        );
+        let intent = gateway_intent(
+            &ip_vrfs,
+            vec![
+                ProjectedIpPrefixRoute {
+                    gateway,
+                    router_mac: None,
+                    ..t5(prefix, vtep2, 101, m1)
+                },
+                ProjectedIpPrefixRoute {
+                    gateway: gateway_bad,
+                    router_mac: None,
+                    ..t5(prefix, vtep2, 101, m2)
+                },
+                t5(prefix, vtep5, 101, m3),
+                t5(other, vtep2, 101, m1),
+            ],
+            vec![
+                host_route(gateway, m1, vtep3, 100),
+                host_route(gateway_bad, m2, bad_next_hop, 100),
+            ],
+        );
+        let plan = compute_l3_diff(
+            &intent,
+            &L3OwnedState::default(),
+            &L3FdbNhgOwnedMap::new(),
+            &ready,
+            &ip_vrfs,
+        );
+        let installed: Vec<_> = plan
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DataplaneOp::AddRemoteIpRoute {
+                    prefix: added,
+                    next_hop,
+                    router_mac,
+                    ..
+                } if *added == prefix => Some((*next_hop, *router_mac)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(installed, vec![(vtep5, m3)]);
+        assert!(
+            plan.drops
+                .iter()
+                .all(|drop| drop.refused_prefix() != Some((vrf_id, prefix))),
+            "the prefix installed through a later route must not be refused: {:?}",
+            plan.drops
+        );
+    }
+
+    #[test]
+    fn fallback_chain_tries_each_refused_route_and_installs_the_third() {
+        let prefix = v4([10, 50, 0, 0], 24);
+        let other = v4([172, 16, 20, 0], 24);
+        let third = v4([172, 16, 21, 0], 24);
+        let (vtep2, vtep3, vtep4, vtep5, vtep6) = (
+            ip4(10, 0, 0, 2),
+            ip4(10, 0, 0, 3),
+            ip4(10, 0, 0, 4),
+            ip4(10, 0, 0, 5),
+            ip4(10, 0, 0, 6),
+        );
+        let (gateway, gateway2) = (ip4(172, 16, 10, 50), ip4(172, 16, 10, 51));
+        let (m1, m2, m3) = (mac(0xaa), mac(0xbb), mac(0xcc));
+        let vrf_id = IpVrfId::new(101).unwrap();
+        let ready = BTreeMap::from([(vrf_id, 42_u32)]);
+        let mut ip_vrfs = one_vrf_table(101, 201, ip4(10, 0, 0, 1));
+        ip_vrfs.mark_referenced_by_l2vni(
+            "vrf101".to_string(),
+            rustbgpd_evpn::EvpnInstanceId::new(100).unwrap(),
+        );
+        let routes = vec![
+            ProjectedIpPrefixRoute {
+                gateway,
+                router_mac: None,
+                ..t5(prefix, vtep2, 101, m1)
+            },
+            ProjectedIpPrefixRoute {
+                gateway: gateway2,
+                router_mac: None,
+                ..t5(prefix, vtep4, 101, m2)
+            },
+            t5(prefix, vtep6, 101, m3),
+            t5(other, vtep2, 101, m1),
+            t5(third, vtep5, 101, m2),
+        ];
+        let intent = gateway_intent(
+            &ip_vrfs,
+            routes,
+            vec![
+                host_route(gateway, m1, vtep3, 100),
+                host_route(gateway2, m2, vtep5, 100),
+            ],
+        );
+        let plan = compute_l3_diff(
+            &intent,
+            &L3OwnedState::default(),
+            &L3FdbNhgOwnedMap::new(),
+            &ready,
+            &ip_vrfs,
+        );
+        let installed: BTreeMap<_, _> = plan
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DataplaneOp::AddRemoteIpRoute {
+                    prefix,
+                    next_hop,
+                    router_mac,
+                    ..
+                } => Some((*prefix, (*next_hop, *router_mac))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(installed.get(&prefix), Some(&(vtep6, m3)));
+        assert_eq!(installed.get(&other), Some(&(vtep2, m1)));
+        assert_eq!(installed.get(&third), Some(&(vtep5, m2)));
+        let prefix_conflicts = plan
+            .drops
+            .iter()
+            .filter(|drop| {
+                matches!(
+                    drop,
+                    L3Drop::RouterMacConflict { prefix: refused_prefix, fallback_installed: true, .. }
+                    if *refused_prefix == prefix
+                )
+            })
+            .count();
+        assert_eq!(
+            prefix_conflicts, 2,
+            "both overlay routes were refused before the ordinary third route"
+        );
+        assert!(
+            plan.drops
+                .iter()
+                .all(|drop| drop.refused_prefix() != Some((vrf_id, prefix))),
+            "prefix installed via third route must not be reported refused"
+        );
+        assert!(
+            plan.drops
+                .iter()
+                .all(|drop| drop.refused_prefix() != Some((vrf_id, other))
+                    && drop.refused_prefix() != Some((vrf_id, third))),
+            "ordinary routes that beat overlay routes stay admitted: {:?}",
+            plan.drops
+        );
+    }
+
+    #[test]
+    fn fallback_replaces_old_gateway_rows_with_the_ordinary_route() {
+        let prefix = v4([10, 50, 0, 0], 24);
+        let other = v4([172, 16, 20, 0], 24);
+        let (vtep2, vtep3, vtep4) = (ip4(10, 0, 0, 2), ip4(10, 0, 0, 3), ip4(10, 0, 0, 4));
+        let gateway = ip4(172, 16, 10, 50);
+        let (m1, m2) = (mac(0xaa), mac(0xbb));
+        let vrf_id = IpVrfId::new(101).unwrap();
+        let ready = BTreeMap::from([(vrf_id, 42_u32)]);
+        let mut ip_vrfs = one_vrf_table(101, 201, ip4(10, 0, 0, 1));
+        ip_vrfs.mark_referenced_by_l2vni(
+            "vrf101".to_string(),
+            rustbgpd_evpn::EvpnInstanceId::new(100).unwrap(),
+        );
+        let hosts = vec![host_route(gateway, m1, vtep3, 100)];
+        let old_route = ProjectedIpPrefixRoute {
+            gateway,
+            router_mac: None,
+            ..t5(prefix, vtep2, 101, m1)
+        };
+        let old_intent = gateway_intent(&ip_vrfs, vec![old_route.clone()], hosts.clone());
+        let mut owned = L3OwnedState::default();
+        let mut kernel = Rows::default();
+        let old_plan = compute_l3_diff(
+            &old_intent,
+            &owned,
+            &L3FdbNhgOwnedMap::new(),
+            &ready,
+            &ip_vrfs,
+        );
+        for op in &old_plan.ops {
+            kernel.apply(op);
+            record_l3_success(&mut owned, op);
+        }
+        assert_eq!(kernel.sent_to(prefix), Some((m1, vtep3, Some(100))));
+
+        let new_intent = gateway_intent(
+            &ip_vrfs,
+            vec![
+                old_route,
+                t5(prefix, vtep4, 101, m2),
+                t5(other, vtep2, 101, m1),
+            ],
+            hosts,
+        );
+        let plan = compute_l3_diff(
+            &new_intent,
+            &owned,
+            &L3FdbNhgOwnedMap::new(),
+            &ready,
+            &ip_vrfs,
+        );
+        for op in &plan.ops {
+            kernel.apply(op);
+        }
+        assert_eq!(kernel.sent_to(prefix), Some((m2, vtep4, None)));
+        assert_eq!(kernel.sent_to(other), Some((m1, vtep2, None)));
+        assert!(
+            !kernel.neighbors.contains_key(&gateway),
+            "the gateways's old neighbor row must go away: {:?}",
+            kernel.neighbors
+        );
+        assert!(
+            !kernel.routes.values().any(|next_hop| *next_hop == gateway),
+            "no route may still use the refused gateway next hop: {:?}",
+            kernel.routes
+        );
+    }
+
+    #[test]
+    fn same_routes_shuffled_across_prefixes_give_the_same_plan() {
+        let prefixes = [
+            v4([10, 50, 0, 0], 24),
+            v4([172, 16, 20, 0], 24),
+            v4([192, 168, 0, 0], 24),
+        ];
+        let (vtep2, vtep3, vtep4) = (ip4(10, 0, 0, 2), ip4(10, 0, 0, 3), ip4(10, 0, 0, 4));
+        let gateway = ip4(172, 16, 10, 50);
+        let (m1, m2, m3) = (mac(0xaa), mac(0xbb), mac(0xcc));
+        let vrf_id = IpVrfId::new(101).unwrap();
+        let ready = BTreeMap::from([(vrf_id, 42_u32)]);
+        let mut ip_vrfs = one_vrf_table(101, 201, ip4(10, 0, 0, 1));
+        ip_vrfs.mark_referenced_by_l2vni(
+            "vrf101".to_string(),
+            rustbgpd_evpn::EvpnInstanceId::new(100).unwrap(),
+        );
+        let per_prefix = vec![
+            vec![
+                ProjectedIpPrefixRoute {
+                    gateway,
+                    router_mac: None,
+                    ..t5(prefixes[0], vtep2, 101, m1)
+                },
+                t5(prefixes[0], vtep4, 101, m2),
+            ],
+            vec![t5(prefixes[1], vtep2, 101, m1)],
+            vec![
+                t5(prefixes[2], vtep2, 101, m1),
+                t5(prefixes[2], vtep4, 101, m3),
+            ],
+        ];
+        let hosts = vec![host_route(gateway, m1, vtep3, 100)];
+        let grouped: Vec<_> = per_prefix.iter().flatten().cloned().collect();
+        let mut interleaved = Vec::new();
+        for index in 0..3 {
+            for routes in &per_prefix {
+                if let Some(route) = routes.get(index) {
+                    interleaved.push(route.clone());
+                }
+            }
+        }
+        let first = gateway_intent(&ip_vrfs, grouped, hosts.clone());
+        let second = gateway_intent(&ip_vrfs, interleaved, hosts);
+        assert_eq!(first, second, "route order across prefixes must not matter");
+        let plan_a = compute_l3_diff(
+            &first,
+            &L3OwnedState::default(),
+            &L3FdbNhgOwnedMap::new(),
+            &ready,
+            &ip_vrfs,
+        );
+        let plan_b = compute_l3_diff(
+            &second,
+            &L3OwnedState::default(),
+            &L3FdbNhgOwnedMap::new(),
+            &ready,
+            &ip_vrfs,
+        );
+        assert_eq!(plan_a.ops, plan_b.ops);
+        assert_eq!(plan_a.drops, plan_b.drops);
+    }
+
+    type MainRoutes = BTreeMap<PrefixKey, (IpAddr, MacAddress, u32)>;
+
+    fn candidate_value(candidate: &Candidate) -> FdbValue {
+        let (next_hops, vni) = candidate.fdb_value();
+        (next_hops.to_vec(), vni)
+    }
+
+    fn candidate_conflicts(
+        candidate: &Candidate,
+        fdb: &BTreeMap<FdbKey, FdbValue>,
+        neighbors: &BTreeMap<NeighborKey, MacAddress>,
+    ) -> bool {
+        fdb.get(&candidate.fdb_key())
+            .is_some_and(|seen| *seen != candidate_value(candidate))
+            || candidate_neighbor_keys(candidate).any(|key| {
+                neighbors
+                    .get(&key)
+                    .is_some_and(|mac| *mac != candidate.router_mac)
+            })
+    }
+
+    fn admitted_maps<'a>(
+        candidates: impl IntoIterator<Item = &'a Candidate>,
+    ) -> (
+        BTreeMap<FdbKey, FdbValue>,
+        BTreeMap<NeighborKey, MacAddress>,
+    ) {
+        let mut fdb = BTreeMap::new();
+        let mut neighbors = BTreeMap::new();
+        for candidate in candidates {
+            fdb.entry(candidate.fdb_key())
+                .or_insert_with(|| candidate_value(candidate));
+            for key in candidate_neighbor_keys(candidate) {
+                neighbors.entry(key).or_insert(candidate.router_mac);
+            }
+        }
+        (fdb, neighbors)
+    }
+
+    /// Copy of origin/main's conflict check, used as the main-route oracle.
+    fn main_conflicting_fdb_keys(candidates: &[&Candidate]) -> BTreeSet<FdbKey> {
+        let mut by_mac: BTreeMap<FdbKey, BTreeSet<FdbValue>> = BTreeMap::new();
+        for candidate in candidates {
+            by_mac
+                .entry(candidate.fdb_key())
+                .or_default()
+                .insert(candidate_value(candidate));
+        }
+        by_mac
+            .iter()
+            .filter(|(_, values)| values.len() > 1)
+            .map(|(key, _)| *key)
+            .collect()
+    }
+
+    fn main_route_value(candidate: &Candidate) -> (IpAddr, MacAddress, u32) {
+        (
+            candidate.representative_next_hop(),
+            candidate.router_mac,
+            candidate.l3vxlan_ifindex,
+        )
+    }
+
+    fn main_admitted_routes(
+        intent: &RemoteIpPrefixTable,
+        ip_vrfs: &IpVrfTable,
+        ready: &BTreeMap<IpVrfId, u32>,
+    ) -> MainRoutes {
+        let mut candidates = Vec::new();
+        for ((vrf_id, prefix), entry) in intent.iter() {
+            let Some(vrf) = ip_vrfs.iter().find(|vrf| vrf.id == *vrf_id) else {
+                continue;
+            };
+            let Some(ifindex) = ready.get(vrf_id).copied() else {
+                continue;
+            };
+            let mut scratch = L3Plan::default();
+            if let Some(candidate) =
+                build_candidate(*vrf_id, *prefix, entry, vrf, ifindex, &mut scratch)
+                && !matches!(
+                    &candidate.targets,
+                    L3RouteTargetSet::AllActive { next_hops } if next_hops.len() < 2
+                )
+            {
+                candidates.push(candidate);
+            }
+        }
+        let (ordinary, overlay): (Vec<_>, Vec<_>) = candidates.iter().partition(|c| c.ordinary);
+        let conflicting = main_conflicting_fdb_keys(&ordinary);
+        let mut admitted: BTreeMap<PrefixKey, &Candidate> = BTreeMap::new();
+        for candidate in ordinary {
+            if !conflicting.contains(&candidate.fdb_key()) {
+                admitted.insert((candidate.vrf_id, candidate.prefix), candidate);
+            }
+        }
+        if !overlay.is_empty() {
+            let conflicting = main_conflicting_fdb_keys(&candidates.iter().collect::<Vec<_>>());
+            let mut neighbors: BTreeMap<NeighborKey, MacAddress> = BTreeMap::new();
+            for candidate in admitted.values() {
+                for next_hop in candidate.targets.next_hops() {
+                    neighbors
+                        .entry((candidate.l3vxlan_ifindex, *next_hop))
+                        .or_insert(candidate.router_mac);
+                }
+            }
+            for candidate in overlay {
+                let conflict = conflicting.contains(&candidate.fdb_key())
+                    || candidate.targets.next_hops().iter().any(|next_hop| {
+                        neighbors
+                            .get(&(candidate.l3vxlan_ifindex, *next_hop))
+                            .is_some_and(|mac| *mac != candidate.router_mac)
+                    });
+                if !conflict {
+                    admitted.insert((candidate.vrf_id, candidate.prefix), candidate);
+                }
+            }
+        }
+        admitted
+            .into_iter()
+            .map(|(key, candidate)| (key, main_route_value(candidate)))
+            .collect()
+    }
+
+    fn installed_route_map(plan: &L3Plan) -> MainRoutes {
+        plan.ops
+            .iter()
+            .filter_map(|op| match op {
+                DataplaneOp::AddRemoteIpRoute {
+                    vrf_id,
+                    prefix,
+                    next_hop,
+                    router_mac,
+                    l3vxlan_ifindex,
+                    ..
+                } => Some((
+                    (*vrf_id, *prefix),
+                    (*next_hop, *router_mac, *l3vxlan_ifindex),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn installed_candidates(
+        intent: &RemoteIpPrefixTable,
+        ip_vrfs: &IpVrfTable,
+        plan: &L3Plan,
+    ) -> BTreeMap<PrefixKey, Candidate> {
+        let routes = installed_route_map(plan);
+        let fdb_rows: BTreeMap<FdbKey, FdbValue> = plan
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DataplaneOp::AddL3VxlanFdb {
+                    l3vxlan_ifindex,
+                    router_mac,
+                    dst,
+                    ..
+                } => Some(((*l3vxlan_ifindex, *router_mac), (vec![dst.vtep], dst.vni))),
+                _ => None,
+            })
+            .collect();
+        let mut installed = BTreeMap::new();
+        for (key, (next_hop, router_mac, ifindex)) in routes {
+            let vrf = ip_vrfs
+                .iter()
+                .find(|vrf| vrf.id == key.0)
+                .expect("installed route has a VRF");
+            let mut scratch = L3Plan::default();
+            let chosen = intent.candidates_for(key.0, key.1).find_map(|entry| {
+                let candidate = build_candidate(key.0, key.1, entry, vrf, ifindex, &mut scratch)?;
+                if candidate.representative_next_hop() != next_hop
+                    || candidate.router_mac != router_mac
+                    || candidate.l3vxlan_ifindex != ifindex
+                {
+                    return None;
+                }
+                let value = candidate_value(&candidate);
+                (fdb_rows
+                    .get(&candidate.fdb_key())
+                    .is_some_and(|row| *row == value))
+                .then_some(candidate)
+            });
+            installed.insert(
+                key,
+                chosen.unwrap_or_else(|| {
+                    panic!("installed route {key:?} has no kept candidate matching its FDB row")
+                }),
+            );
+        }
+        installed
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the random generator and its four comparison properties stay in one case loop"
+    )]
+    fn random_type5_candidates_keep_main_routes_and_never_conflict() {
+        let prefixes = [
+            v4([10, 50, 0, 0], 24),
+            v4([172, 16, 20, 0], 24),
+            v4([192, 168, 0, 0], 24),
+            v4([203, 0, 113, 0], 24),
+        ];
+        let vteps = [ip4(10, 0, 0, 2), ip4(10, 0, 0, 3), ip4(10, 0, 0, 4)];
+        let gateways = [ip4(172, 16, 10, 50), ip4(172, 16, 10, 51)];
+        let macs = [mac(0xaa), mac(0xbb), mac(0xcc)];
+        let vni_values = [100, 200];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..64usize {
+            let vrf_id = IpVrfId::new(101).unwrap();
+            let ready = BTreeMap::from([(vrf_id, 42_u32)]);
+            let mut ip_vrfs = one_vrf_table(101, 201, ip4(10, 0, 0, 1));
+            for vni in vni_values {
+                ip_vrfs.mark_referenced_by_l2vni(
+                    "vrf101".to_string(),
+                    rustbgpd_evpn::EvpnInstanceId::new(vni).unwrap(),
+                );
+            }
+            let hosts: Vec<_> = gateways
+                .iter()
+                .map(|&gateway| {
+                    host_route(
+                        gateway,
+                        macs[usize::try_from(next()).unwrap() % macs.len()],
+                        vteps[usize::try_from(next()).unwrap() % vteps.len()],
+                        vni_values[usize::try_from(next()).unwrap() % vni_values.len()],
+                    )
+                })
+                .collect();
+            let vtep_macs = [mac(0xaa), mac(0xbb), mac(0xaa)];
+            let mut per_prefix: Vec<Vec<ProjectedIpPrefixRoute>> = Vec::new();
+            for &prefix in &prefixes {
+                let count = 1 + usize::try_from(next()).unwrap() % 4;
+                let mut routes = Vec::with_capacity(count);
+                for index in 0..count {
+                    let nh_index = usize::try_from(next()).unwrap() % vteps.len();
+                    let nh = vteps[nh_index];
+                    let rmac = if index == 0 {
+                        vtep_macs[nh_index]
+                    } else {
+                        macs[usize::try_from(next()).unwrap() % macs.len()]
+                    };
+                    if next() % 3 == 0 {
+                        let gateway = gateways[usize::try_from(next()).unwrap() % gateways.len()];
+                        routes.push(ProjectedIpPrefixRoute {
+                            gateway,
+                            router_mac: None,
+                            ..t5(prefix, nh, 101, rmac)
+                        });
+                    } else {
+                        routes.push(t5(prefix, nh, 101, rmac));
+                    }
+                }
+                per_prefix.push(routes);
+            }
+            let grouped: Vec<_> = per_prefix.iter().flatten().cloned().collect();
+            let mut shuffled = Vec::new();
+            let max = per_prefix.iter().map(Vec::len).max().unwrap_or(0);
+            for index in 0..max {
+                for routes in &per_prefix {
+                    if let Some(route) = routes.get(index) {
+                        shuffled.push(route.clone());
+                    }
+                }
+            }
+            let intent = gateway_intent(&ip_vrfs, grouped, hosts.clone());
+            let shuffled_intent = gateway_intent(&ip_vrfs, shuffled, hosts);
+            assert_eq!(intent, shuffled_intent, "seed={case} shuffled intent");
+            let plan = compute_l3_diff(
+                &intent,
+                &L3OwnedState::default(),
+                &L3FdbNhgOwnedMap::new(),
+                &ready,
+                &ip_vrfs,
+            );
+            let shuffled_plan = compute_l3_diff(
+                &shuffled_intent,
+                &L3OwnedState::default(),
+                &L3FdbNhgOwnedMap::new(),
+                &ready,
+                &ip_vrfs,
+            );
+            assert_eq!(plan.ops, shuffled_plan.ops, "seed={case} shuffled ops");
+            assert_eq!(
+                plan.drops, shuffled_plan.drops,
+                "seed={case} shuffled drops"
+            );
+
+            let actual = installed_route_map(&plan);
+            let main_routes = main_admitted_routes(&intent, &ip_vrfs, &ready);
+            for (key, expected) in &main_routes {
+                assert_eq!(
+                    actual.get(key),
+                    Some(expected),
+                    "seed={case} main route changed for {key:?}: actual={actual:?}"
+                );
+            }
+            let installed = installed_candidates(&intent, &ip_vrfs, &plan);
+            let entries: Vec<_> = installed.iter().collect();
+            for (index, (key_a, candidate_a)) in entries.iter().enumerate() {
+                for (key_b, candidate_b) in entries.iter().skip(index + 1) {
+                    let conflict_fdb = candidate_a.fdb_key() == candidate_b.fdb_key()
+                        && candidate_value(candidate_a) != candidate_value(candidate_b);
+                    let conflict_neighbor = candidate_a.router_mac != candidate_b.router_mac
+                        && candidate_neighbor_keys(candidate_a).any(|key| {
+                            candidate_neighbor_keys(candidate_b).any(|other| key == other)
+                        });
+                    assert!(
+                        !conflict_fdb && !conflict_neighbor,
+                        "seed={case} installed routes conflict: {key_a:?} {candidate_a:?} and {key_b:?} {candidate_b:?}"
+                    );
+                }
+            }
+            let (admitted_fdb, admitted_neighbors) = admitted_maps(installed.values());
+            let refused_gateway_prefixes: BTreeSet<PrefixKey> = plan
+                .drops
+                .iter()
+                .filter_map(|drop| match drop {
+                    L3Drop::RouterMacConflict {
+                        vrf_id,
+                        prefix,
+                        fallback_installed: false,
+                        ..
+                    } => Some((*vrf_id, *prefix)),
+                    _ => None,
+                })
+                .collect();
+            for key in refused_gateway_prefixes {
+                let Some((_, primary)) = intent.iter().find(|(entry_key, _)| **entry_key == key)
+                else {
+                    continue;
+                };
+                if !matches!(primary.kind, RemoteIpPrefixKind::Gateway { .. }) {
+                    continue;
+                }
+                let vrf = ip_vrfs
+                    .iter()
+                    .find(|vrf| vrf.id == key.0)
+                    .expect("refused gateway has a VRF");
+                let ifindex = ready[&key.0];
+                let mut scratch = L3Plan::default();
+                for entry in intent.candidates_for(key.0, key.1).skip(1) {
+                    let Some(candidate) =
+                        build_candidate(key.0, key.1, entry, vrf, ifindex, &mut scratch)
+                    else {
+                        continue;
+                    };
+                    if matches!(
+                        &candidate.targets,
+                        L3RouteTargetSet::AllActive { next_hops } if next_hops.len() < 2
+                    ) {
+                        continue;
+                    }
+                    assert!(
+                        candidate_conflicts(&candidate, &admitted_fdb, &admitted_neighbors),
+                        "seed={case} refused gateway prefix {key:?} still has a fitting fallback: {candidate:?}"
+                    );
+                }
+            }
+        }
     }
 }

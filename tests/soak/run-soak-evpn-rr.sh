@@ -340,7 +340,7 @@ sample_row() {
     # Keep each command substitution in its own command (see the flagship
     # runners: Bash 5.2 signal-trap parsing).
     local timestamp rss_mb intern_size established flaps messages_sent max_prefix
-    local registration_wait
+    local registration_wait allocated_mb
     timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ) || :
     rss_mb=$(tree_rss_mb) || :
     intern_size=$(prom_get bgp_rib_attr_intern_global_size) || :
@@ -349,10 +349,12 @@ sample_row() {
     messages_sent=$(prom_sum bgp_messages_sent_total) || :
     max_prefix=$(prom_sum bgp_max_prefix_exceeded_total) || :
     registration_wait=$(prom_get bgp_rib_outbound_registration_pending_oldest_seconds) || :
-    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+    # 0.0 when the build exports no jemalloc metrics; the analyzer refuses it.
+    allocated_mb=$(prom_get jemalloc_allocated_bytes | awk '{ printf "%.1f", $1 / 1048576 }') || :
+    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
         "$timestamp" "$elapsed" "$rss_mb" "$intern_size" "$established" \
         "$flaps" "$messages_sent" "$max_prefix" "$code" "$ms" \
-        "$registration_wait" >>"$SAMPLES_CSV"
+        "$registration_wait" "$allocated_mb" >>"$SAMPLES_CSV"
     if ((SAMPLE_ROWS % METRICS_SNAPSHOT_EVERY == 0)); then
         prom_snapshot "$timestamp" "$elapsed" || cycle_log "metrics snapshot append failed"
     fi
@@ -563,7 +565,7 @@ main() {
     write_run_json
     log "sampling starts (interval=${SAMPLE_INTERVAL}s warmup=${WARMUP_SEC}s)"
 
-    echo "timestamp,elapsed_sec,rss_mb,intern_size,established,flaps_total,msgs_sent_total,max_prefix_exceeded_total,readyz_code,readyz_ms,registration_pending_oldest_sec" >"$SAMPLES_CSV"
+    echo "timestamp,elapsed_sec,rss_mb,intern_size,established,flaps_total,msgs_sent_total,max_prefix_exceeded_total,readyz_code,readyz_ms,registration_pending_oldest_sec,allocated_mb" >"$SAMPLES_CSV"
     local start_epoch now next_sample overall_deadline
     start_epoch=$(date +%s)
     SAMPLE_START_EPOCH=$start_epoch

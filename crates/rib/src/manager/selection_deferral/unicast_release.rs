@@ -82,6 +82,25 @@ struct Walk {
     covered: HashSet<Prefix>,
 }
 
+impl UnicastReleases {
+    /// Start an unfinished selection again if its prefix `changed`.
+    fn discard_selection(&mut self, changed: impl Fn(&Prefix) -> bool) {
+        for job in &mut self.jobs {
+            if let Phase::Walk(walk) = &mut job.phase
+                && walk.selection.is_some()
+                && walk.keys.front().is_some_and(&changed)
+            {
+                // Revisit a changing prefix after other queued and newly discovered work.
+                walk.discards += 1;
+                #[cfg(test)]
+                tests::note_discard();
+                walk.selection = None;
+                walk.retry = walk.keys.pop_front();
+            }
+        }
+    }
+}
+
 impl RibManager {
     pub(in crate::manager) fn initialize_release_peers(&mut self) {
         let needed = self.selection_deferral.as_ref().is_some_and(|gate| {
@@ -468,7 +487,12 @@ impl RibManager {
     // Only finish inline when the entire walk and its member fanout fit here;
     // a parked group delta may never survive the rest of that caller's work.
     pub(super) fn finish_small_unicast_release(&mut self) {
-        if self.validation_walk.is_none() && self.small_unicast_release() {
+        // The release waits for the pages that mark a source's routes stale. A
+        // source can have the slots of a large table and few routes.
+        if self.validation_walk.is_none()
+            && !self.paging_retention()
+            && self.small_unicast_release()
+        {
             while !self.unicast_release.jobs.is_empty() && !self.marker_waits_for_distribution() {
                 self.advance_unicast_release();
             }
@@ -528,18 +552,16 @@ impl RibManager {
     }
 
     pub(super) fn invalidate_release_selection(&mut self, affected: &HashSet<Prefix>) {
-        for job in &mut self.unicast_release.jobs {
-            if let Phase::Walk(walk) = &mut job.phase
-                && walk.selection.is_some()
-                && walk.keys.front().is_some_and(|key| affected.contains(key))
-            {
-                // Revisit a changing prefix after other queued and newly discovered work.
-                walk.discards += 1;
-                #[cfg(test)]
-                tests::note_discard();
-                walk.selection = None;
-                walk.retry = walk.keys.pop_front();
-            }
+        self.unicast_release
+            .discard_selection(|key| affected.contains(key));
+    }
+
+    /// The routes of `source` turn stale, which is not recorded as a change. A
+    /// selection spread over several turns can hold a copy of one from before.
+    pub(in crate::manager) fn restart_release_selection(&mut self, source: PeerId) {
+        if let Some(rib) = self.ribs.get(&source) {
+            self.unicast_release
+                .discard_selection(|key| rib.iter_prefix(key).next().is_some());
         }
     }
 
@@ -721,9 +743,10 @@ impl RibManager {
         });
     }
 
-    /// Clients with an empty record note what the release sends them as one
-    /// bit each in a common key list. Any other record, and one there is no
-    /// room for, lists its own keys.
+    /// Clients with an empty record, one with only the common list of the
+    /// other family, or one with up to a page of own keys, note what the
+    /// release sends them as one bit each in a common key list. Any other
+    /// record, and one there is no room for, lists its own keys.
     fn join_release_key_list(&mut self, peers: &[PeerId], afi: Afi) {
         let index = usize::from(afi == Afi::Ipv6);
         let rows = self.indexed_prefixes(afi);
@@ -740,7 +763,7 @@ impl RibManager {
                 && self.add_path_send_max_for_family(peer, (afi, Safi::Unicast)) == 0
             {
                 let joined = self.with_summary_recovery_ledger(None, |ledger, _, ready, live| {
-                    ledger.join_key_list(peer, rows, list, &mut |force| {
+                    ledger.join_key_list(peer, Some(afi), rows, list, &mut |force| {
                         crate::manager::checkpoint_with_summary_reader(ready, None, force, live);
                     })
                 });

@@ -4,7 +4,9 @@
 use super::super::update_groups::batch_replacements;
 use super::early_clients::{Table, early_client};
 use super::*;
-use crate::manager::update_groups::admitted_recovery::{AdmittedRecovery, SnapshotHandle};
+use crate::manager::update_groups::admitted_recovery::{
+    AdmittedKeyView, AdmittedRecovery, SnapshotHandle,
+};
 
 const ROWS: u32 = 4_096;
 const MARKER_CLIENT: u8 = 200;
@@ -135,6 +137,38 @@ impl Rig {
         rig
     }
 
+    /// The IPv6 release is over and the IPv4 one has sent some of its pages.
+    /// Both lists are in use.
+    fn mid_second_release(rows: u32, count: u8) -> Self {
+        let mut rig = Self::held(rows, count, &[V4, V6]);
+        rig.release_v6(3_000);
+        rig.settle();
+        rig.m.handle_update(end_of_rib(SOURCE, V4));
+        rig.advance_past(3_000);
+        assert!(rig.clients[0].table.len() < 3_000 + rows as usize);
+        assert_eq!(rig.links(), [2, 1]);
+        rig
+    }
+
+    /// The IPv6 routes come and their hold ends.
+    fn release_v6(&mut self, rows: u16) {
+        self.m.handle_update(update(V6_WAITER, v6_rows(rows)));
+        drain_route_chunks(&mut self.m);
+        self.m.handle_update(end_of_rib(V6_WAITER, V6));
+    }
+
+    /// Live lists, and those with a link.
+    fn links(&self) -> [usize; 2] {
+        let records = &self.m.pending_group_admitted;
+        [records.replay_universes(), records.linked_lists()]
+    }
+
+    /// The keys that client `at` has in the lists and noted itself.
+    fn noted(&self, at: usize) -> Option<[usize; 2]> {
+        let record = self.m.pending_group_admitted.get(&self.clients[at].id());
+        record.map(AdmittedKeyView::shape)
+    }
+
     /// Release at least one whole page more than `sent` rows.
     fn advance_past(&mut self, sent: usize) {
         while self.m.release_delivery_pending() || {
@@ -168,6 +202,7 @@ impl Rig {
             }
         }
         assert_eq!(records.keys_noted_twice(), 0);
+        records.check_accounting();
         crate::manager::tests::unicast_prefix_peers::check_counts(&self.m);
     }
 
@@ -395,7 +430,15 @@ impl Rig {
     /// The key list that the record of client `at` is on.
     fn list_of(&self, at: usize) -> Option<SnapshotHandle> {
         let records = &self.m.pending_group_admitted;
-        records.record_pool(self.clients[at].id())
+        records
+            .record_pool(self.clients[at].id())
+            .map(|(list, _)| list)
+    }
+
+    /// The words of the bits that the record of client `at` has.
+    fn list_words(&self, at: usize) -> usize {
+        let records = &self.m.pending_group_admitted;
+        records.record_pool(self.clients[at].id()).unwrap().1
     }
 
     /// The clients `at` miss what `step` sends, behind full writers.
@@ -541,7 +584,9 @@ fn events_in_the_middle_of_a_shared_release_end_in_the_fresh_table() {
         for event in EVENTS {
             let mut rig = Rig::mid_release(ROWS, 3, families);
             apply(&mut rig, event, families);
-            assert!(rig.lists() <= 1, "{event:?}: more than one list");
+            let second = event == Event::SecondFamily && families.len() == 2;
+            let most = 1 + usize::from(second);
+            assert!(rig.lists() <= most, "{event:?}: too many lists");
             rig.check(&format!("{event:?} {families:?}"), families);
             let repeats = rig.repeats();
             if matches!(event, Event::Resend | Event::Refresh) {
@@ -552,6 +597,26 @@ fn events_in_the_middle_of_a_shared_release_end_in_the_fresh_table() {
             } else if event != Event::SourceFlaps {
                 assert!(repeats.iter().all(|n| *n == 0), "{event:?}: {repeats:?}");
             }
+        }
+    }
+}
+
+/// The same in the middle of the second release, when each client has the lists
+/// of both families.
+#[test]
+fn events_in_the_middle_of_a_second_release_end_in_the_fresh_table() {
+    for event in EVENTS {
+        let mut rig = Rig::mid_second_release(ROWS, 3);
+        if event != Event::SecondFamily {
+            apply(&mut rig, event, &[V4, V6]);
+            rig.read();
+        }
+        rig.check(&format!("{event:?} in the second release"), &[V4, V6]);
+        let repeats = rig.repeats();
+        if matches!(event, Event::Resend | Event::Refresh | Event::FullWriter) {
+            assert_eq!([repeats[0], repeats[2]], [0, 0], "{event:?}");
+        } else if event != Event::SourceFlaps {
+            assert!(repeats.iter().all(|n| *n == 0), "{event:?}: {repeats:?}");
         }
     }
 }
@@ -717,6 +782,469 @@ fn release_cost(clients: u8) -> (usize, usize) {
     (keys, bytes)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Order {
+    V4First,
+    V6First,
+    /// The two releases take turns.
+    Together,
+    /// The second one starts in the middle of the first.
+    Overlap,
+}
+
+const ORDERS: [Order; 4] = [
+    Order::V4First,
+    Order::V6First,
+    Order::Together,
+    Order::Overlap,
+];
+
+/// Release `ROWS` IPv4 and 3,000 IPv6 routes. The most keys noted over all
+/// clients, those that a client noted itself, and the most bytes.
+fn two_family_cost(clients: u8, order: Order) -> [usize; 3] {
+    let mut rig = Rig::held(ROWS, clients, &[V4, V6]);
+    rig.m.handle_update(update(V6_WAITER, v6_rows(3_000)));
+    drain_route_chunks(&mut rig.m);
+    let mut ends = vec![end_of_rib(SOURCE, V4), end_of_rib(V6_WAITER, V6)];
+    if order == Order::V6First {
+        ends.reverse();
+    }
+    let (mut keys, mut own) = (0, 0);
+    while let Some(end) = (!ends.is_empty()).then(|| ends.remove(0)) {
+        rig.m.handle_update(end);
+        if order == Order::Together && !ends.is_empty() {
+            continue;
+        }
+        while rig.m.unicast_release_runnable() {
+            rig.m.advance_unicast_release();
+            rig.read();
+            keys = keys.max(rig.m.pending_group_admitted.stored_keys());
+            let noted = (0..clients.into()).filter_map(|at| rig.noted(at));
+            own = own.max(noted.map(|[_, own]| own).max().unwrap_or(0));
+            if order == Order::Overlap && !ends.is_empty() && keys > 0 {
+                break;
+            }
+        }
+        if order != Order::Overlap {
+            rig.settle();
+        }
+    }
+    let bytes = rig.m.pending_group_admitted.peak_bytes();
+    rig.check(&format!("{order:?}"), &[V4, V6]);
+    assert_eq!(rig.repeats(), vec![0; clients.into()], "{order:?}");
+    [keys, own, bytes]
+}
+
+/// The keys of both families are noted once however many clients they go to,
+/// in whatever order the families are released.
+#[test]
+fn two_releases_note_each_key_once_for_8_or_32_clients() {
+    let rows = ROWS as usize + 3_000;
+    for order in ORDERS {
+        let [few, many] = [8, 32].map(|clients| two_family_cost(clients, order));
+        for cost in [few, many] {
+            assert_eq!(cost[..2], [rows, 0], "{order:?}");
+        }
+        let each = (many[2] - few[2]) / 24;
+        assert!(each < rows / 8 + 512, "{order:?}: {each} bytes a client");
+    }
+}
+
+/// A page looks up its own prefixes in the lists. It does not step through the
+/// keys of the pages before it, so the last page costs what the first one does.
+#[test]
+fn each_page_of_two_releases_steps_through_its_own_keys_only() {
+    let stepped = || {
+        crate::manager::slice_timing::group_work()
+            .get("prefix_walk_keys")
+            .copied()
+            .unwrap_or(0)
+    };
+    for v6_first in [false, true] {
+        let mut rig = Rig::held(ROWS, 3, &[V4, V6]);
+        rig.m.handle_update(update(V6_WAITER, v6_rows(4_000)));
+        drain_route_chunks(&mut rig.m);
+        let mut ends = [end_of_rib(SOURCE, V4), end_of_rib(V6_WAITER, V6)];
+        ends.rotate_left(usize::from(v6_first));
+        for end in ends {
+            rig.m.handle_update(end);
+            let mut pages = vec![];
+            while rig.m.unicast_release_runnable() {
+                let before = stepped();
+                rig.m.advance_unicast_release();
+                pages.push(stepped() - before);
+                rig.read();
+            }
+            rig.settle();
+            pages.retain(|steps| *steps > 0);
+            assert_eq!(pages.len(), 4, "{v6_first}: {pages:?}");
+            // Three clients, up to two walks for each of 1,024 prefixes, and in
+            // each walk the prefix's key and the one behind it.
+            let most = 3 * 2 * 1_024 * 2;
+            assert!(pages.iter().all(|steps| *steps <= most), "{pages:?}");
+        }
+        rig.check("steps", &[V4, V6]);
+    }
+}
+
+/// Clients with one family or both use the same lists. The second list goes
+/// with its last client, or with the first list if that is later: the first
+/// one's link to it counts as a user.
+#[test]
+fn each_list_goes_with_its_last_client() {
+    let shapes: [&[(Afi, Safi)]; 4] = [&[V4, V6], &[V4], &[V6], &[V4, V6]];
+    for v6_first in [false, true] {
+        let first_only = if v6_first { 2 } else { 1 };
+        for order in 0..24 {
+            let mut rig = Rig::held_after(vec![], ROWS, &shapes);
+            rig.m.handle_update(update(V6_WAITER, v6_rows(3_000)));
+            drain_route_chunks(&mut rig.m);
+            let mut ends = [end_of_rib(SOURCE, V4), end_of_rib(V6_WAITER, V6)];
+            ends.rotate_left(usize::from(v6_first));
+            for end in ends {
+                rig.m.handle_update(end);
+                for _ in 0..4 {
+                    rig.m.advance_unicast_release();
+                    rig.read();
+                }
+            }
+            // Each order in which the four leave in the middle of both releases.
+            let (mut left, mut pick) = (vec![0, 1, 2, 3], order);
+            loop {
+                let first = left.iter().any(|n| [0, first_only, 3].contains(n));
+                let lists = match (first, left.is_empty()) {
+                    (true, _) => [2, 1],
+                    (false, false) => [1, 0],
+                    (false, true) => [0, 0],
+                };
+                assert_eq!(rig.links(), lists, "{v6_first} {order} {left:?}");
+                if left.is_empty() {
+                    break;
+                }
+                let choices = left.len();
+                let who = left.remove(pick % choices);
+                pick /= choices;
+                let at = rig.clients.iter().position(|client| client.n == who);
+                drop(rig.down(at.unwrap()));
+                rig.read();
+            }
+            let empty = AdmittedRecovery::new().bytes();
+            assert_eq!(rig.m.pending_group_admitted.bytes(), empty);
+            if order == 0 {
+                rig.clients.push(Client::up(&mut rig.m, 9, 1, &[V4, V6]));
+                rig.check("all clients left", &[V4, V6]);
+            }
+        }
+    }
+}
+
+/// The hold ends by its timer when only some of the second family has come.
+/// The list has room for those, and each client notes the later ones itself.
+#[test]
+fn routes_after_the_second_list_was_made_are_noted_by_each_client() {
+    for (early, late) in [(1_500, 1_500), (3_000, 40), (1, 2_999)] {
+        let mut rig = Rig::held(ROWS, 3, &[V4, V6]);
+        rig.m.handle_update(end_of_rib(SOURCE, V4));
+        rig.settle();
+        let mut rows = v6_rows(early + late);
+        // Some sort before the last key of the walk, some behind it.
+        rows.sort_by_key(|row| crate::fast_hash::FastState::default().hash_one(row.prefix));
+        let rest = rows.split_off(early.into());
+        rig.m.handle_update(update(V6_WAITER, rows));
+        rig.settle();
+        rig.m.handle_update(end_of_rib(V6_WAITER, V6));
+        rig.m.advance_unicast_release();
+        rig.m.advance_unicast_release();
+        rig.read();
+        assert_eq!(rig.links(), [2, 1]);
+        let words = rig.list_words(0);
+        let mut most = 0;
+        for rows in rest.chunks(500) {
+            rig.m.handle_update(update(V6_WAITER, rows.to_vec()));
+            drain_route_chunks(&mut rig.m);
+            rig.m.advance_unicast_release();
+            rig.read();
+            if let Some([listed, own]) = rig.noted(0) {
+                assert!(listed <= ROWS as usize + usize::from(early));
+                assert_eq!(rig.list_words(0), words);
+                most = most.max(own);
+            }
+        }
+        rig.settle();
+        assert!(early != 1_500 || most > 0, "{early} {late}: {most}");
+        let gone = v6_rows(100);
+        let mut change = update(V6_WAITER, vec![]);
+        let RibUpdate::RoutesReceived { withdrawn, .. } = &mut change else {
+            unreachable!()
+        };
+        withdrawn.extend(gone.iter().map(|row| (row.prefix, 0)));
+        rig.m.handle_update(change);
+        rig.check("a short list", &[V4, V6]);
+        assert_eq!(rig.repeats(), [0; 3]);
+    }
+}
+
+/// Clients keep the first list and their bits when the second one has no room.
+#[test]
+fn a_second_list_without_room_leaves_the_first_one_in_use() {
+    let release = |limit: Option<usize>| {
+        let mut rig = Rig::held(ROWS, 3, &[V4, V6]);
+        rig.m.handle_update(end_of_rib(SOURCE, V4));
+        rig.settle();
+        let first = rig.m.pending_group_admitted.bytes();
+        rig.m.handle_update(update(V6_WAITER, v6_rows(3_000)));
+        drain_route_chunks(&mut rig.m);
+        if let Some(more) = limit {
+            let records = &mut rig.m.pending_group_admitted;
+            records.set_test_daemon_limit(first + more);
+        }
+        rig.m.handle_update(end_of_rib(V6_WAITER, V6));
+        rig.m.advance_unicast_release();
+        rig.read();
+        (rig, first)
+    };
+    let (mut rig, first) = release(None);
+    let second = rig.m.pending_group_admitted.bytes() - first;
+    rig.check("room", &[V4, V6]);
+    assert_eq!(rig.repeats(), [0; 3]);
+    // None for the list, for the first client's bits, for the last one's.
+    for (more, links) in [
+        (1_000, [1, 0]),
+        (second - 1_200, [1, 0]),
+        (second - 100, [2, 1]),
+    ] {
+        let (mut rig, _) = release(Some(more));
+        assert_eq!(rig.links(), links, "{more}");
+        for at in 0..3 {
+            if let Some([listed, _]) = rig.noted(at) {
+                assert!(listed >= ROWS as usize, "{more}: {listed}");
+            }
+        }
+        rig.check(&format!("{more} bytes for the second"), &[V4, V6]);
+    }
+}
+
+/// A route of the waiting family that goes out in the hold does not keep the
+/// clients from the family's list. Each of them has that key itself.
+#[test]
+fn an_injected_route_leaves_the_second_list_in_use() {
+    let mut rig = Rig::held(ROWS, 3, &[V4, V6]);
+    rig.m.handle_update(end_of_rib(SOURCE, V4));
+    rig.settle();
+    let mut injected = v6_blackhole();
+    injected.prefix = v6_rows(3_000)[1_000].prefix;
+    rig.inject(injected);
+    rig.settle();
+    assert_eq!(rig.noted(0), Some([ROWS as usize, 1]));
+    rig.release_v6(3_000);
+    while rig.m.unicast_release_runnable() {
+        rig.m.advance_unicast_release();
+        rig.read();
+        for at in 0..3 {
+            assert!(rig.noted(at).is_none_or(|[_, own]| own == 1), "{at}");
+        }
+    }
+    rig.check("injected", &[V4, V6]);
+    assert_eq!(rig.repeats(), [0; 3]);
+}
+
+/// A client whose bits had no room notes the keys of the second list itself.
+/// When that release starts over and there is room, it still does: the list
+/// has the same keys.
+#[test]
+fn a_client_with_own_keys_does_not_join_a_list_that_has_them() {
+    // The IPv4 release has just given the clients their bits.
+    let enrolled = |limit: usize| {
+        let mut rig = Rig::held(0, 3, &[V4, V6]);
+        rig.feed(v4_rows(ROWS));
+        rig.release_v6(3_000);
+        rig.settle();
+        rig.m.pending_group_admitted.set_test_daemon_limit(limit);
+        rig.falls_back(2);
+        while rig.links() != [2, 1] {
+            rig.m.advance_unicast_release();
+        }
+        rig
+    };
+    let room = 64 << 20;
+    let full = enrolled(room).m.pending_group_admitted.bytes();
+    let mut rig = enrolled(full - 1);
+    rig.m.pending_group_admitted.set_test_daemon_limit(room);
+    for session in [3, 4] {
+        let sent = rig.clients[0].table.len();
+        rig.advance_past(sent);
+        let own = [0, 1, 2].map(|at| rig.noted(at).unwrap()[1]);
+        assert_eq!(own.map(|own| own > 0), [false, false, true], "{own:?}");
+        rig.falls_back(session);
+    }
+    rig.refreshed();
+    rig.check("own keys", &[V4, V6]);
+}
+
+/// What clients have before the first release.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Before {
+    LearnedV4,
+    LearnedV6(u16),
+    Injected,
+    /// Injected after the policy change, not before.
+    InjectedLast,
+}
+
+/// Clients had some routes before the hold, or got a blackhole in it, and
+/// still share the list. After a policy change in the hold they need their
+/// records. There is room for the list, but not for each to note IPv4 itself:
+/// without it, they would miss IPv4 until IPv6 is released.
+#[test]
+fn clients_with_a_few_routes_before_a_release_share_its_list() {
+    const NEW: u32 = 100;
+    let families = [V4, V6];
+    let host = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 1), 32));
+    for before in [
+        Before::LearnedV4,
+        Before::LearnedV6(1),
+        Before::LearnedV6(1_024),
+        Before::Injected,
+        Before::InjectedLast,
+    ] {
+        for moved in [true, false] {
+            let what = format!("{before:?}, moved {moved}");
+            let early = match before {
+                Before::LearnedV4 => v4_rows(1),
+                Before::LearnedV6(count) => v6_rows(count),
+                Before::Injected | Before::InjectedLast => vec![],
+            };
+            let ipv6 = |row: &&Route| matches!(row.prefix, Prefix::V6(_));
+            let early_v6 = early.iter().filter(ipv6).count();
+            let mut rig = Rig::held_after(early, ROWS, &[&families[..]; 10]);
+            // Ten lists of their own need 32 bytes for each route and client.
+            let few = early_v6 + NEW as usize;
+            let room = ROWS as usize * 48 + 10 * few * 2 * 32;
+            assert!(room < 10 * ROWS as usize * 32);
+            rig.m.pending_group_admitted.set_test_daemon_limit(room);
+            if before == Before::Injected {
+                rig.inject(v4_blackhole(host));
+            }
+            if moved {
+                rig.deny(&[make_indexed_route(2 * ROWS, FEED).prefix]);
+                rig.settle();
+            }
+            if before == Before::InjectedLast {
+                rig.inject(v4_blackhole(host));
+            }
+            rig.settle();
+            rig.m.handle_update(end_of_rib(SOURCE, V4));
+            rig.settle();
+            let blackhole = matches!(before, Before::Injected | Before::InjectedLast);
+            let all = ROWS as usize + early_v6 + usize::from(blackhole);
+            for (at, client) in rig.clients.iter().enumerate() {
+                assert_eq!(client.table.len(), all, "{what}: client {at}");
+                let [listed, _] = rig.noted(at).expect("a record");
+                assert!(listed >= ROWS as usize - 1, "{what}: {listed} listed");
+            }
+            assert_eq!(rig.lists(), 1, "{what}");
+            rig.change(v4_rows(ROWS + NEW).split_off(ROWS as usize), vec![]);
+            rig.settle();
+            assert!(rig.m.selection_deferred(V6));
+            let all = all + NEW as usize;
+            assert!(rig.clients.iter().all(|c| c.table.len() == all));
+            rig.check(&what, &families);
+            // After a policy change, each family goes out whole.
+            assert!(moved || rig.repeats() == [0; 10], "{what}");
+        }
+    }
+}
+
+/// Clients that connect between the two releases, and get their first table then,
+/// share the second list too.
+#[test]
+fn a_client_that_joins_between_two_releases_shares_the_second_list() {
+    let mut rig = Rig::held(ROWS, 3, &[V4, V6]);
+    rig.m.handle_update(end_of_rib(SOURCE, V4));
+    rig.settle();
+    for n in [50, 51] {
+        let new = Client::up(&mut rig.m, n, 1, &[V4, V6]);
+        rig.clients.push(new);
+    }
+    rig.settle();
+    assert_eq!(rig.clients[4].table.len(), ROWS as usize);
+    rig.release_v6(3_000);
+    while rig.m.unicast_release_runnable() {
+        rig.m.advance_unicast_release();
+        rig.read();
+        for at in 0..5 {
+            assert!(rig.noted(at).is_none_or(|[_, own]| own == 0), "{at}");
+        }
+    }
+    rig.check("between", &[V4, V6]);
+    assert_eq!(rig.repeats(), [0; 5]);
+}
+
+/// A client connects beside the IPv6 hold. The list of its first table has the
+/// IPv6 keys from before the hold too, and a route injected for one of them
+/// goes out at once. The client gets no second list when IPv6 is released, or
+/// it would miss that the route it was sent leaves.
+#[test]
+fn a_list_with_both_families_gets_no_second_one() {
+    let mut rows = v6_rows(4_000);
+    let early = rows.split_off(3_960);
+    let known = early[20].prefix;
+    let mut rig = Rig::held_after(early, ROWS, &[&[V4, V6]]);
+    rig.m.initial_member_replays.min_routes = Some(1);
+    rig.m.handle_update(update(V6_WAITER, rows));
+    drain_route_chunks(&mut rig.m);
+    rig.m.handle_update(end_of_rib(SOURCE, V4));
+    drain_unicast_release(&mut rig.m);
+    let client = Client::up(&mut rig.m, 1, 1, &[V4, V6]);
+    rig.clients.push(client);
+    while rig.m.is_initial_member_replay(rig.clients[1].id()) {
+        assert!(rig.m.service_initial_member_replay());
+        rig.read();
+    }
+    let mut injected = v6_blackhole();
+    injected.prefix = known;
+    rig.inject(injected);
+    // Every key is on the list, the injected one too.
+    assert_eq!(rig.noted(1), Some([ROWS as usize + 1, 0]));
+    let words = rig.list_words(1);
+    rig.m.handle_update(end_of_rib(V6_WAITER, V6));
+    rig.advance_past(rig.clients[0].table.len());
+    let after = rig.list_words(1);
+    rig.delete(known);
+    let mut gone = update(FEED, vec![]);
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut gone else {
+        unreachable!()
+    };
+    withdrawn.push((known, 0));
+    rig.m.handle_update(gone);
+    drain_route_chunks(&mut rig.m);
+    rig.check("both families", &[V4, V6]);
+    assert_eq!(after, words, "the client got a second list");
+}
+
+/// The IPv4 release stops and starts over while the IPv6 list is in use too.
+/// Clients go on with both lists.
+#[test]
+fn a_canceled_second_release_goes_on_with_its_list() {
+    let mut rig = Rig::held(0, 3, &[V4, V6]);
+    rig.feed(v4_rows(ROWS));
+    rig.release_v6(3_000);
+    rig.settle();
+    rig.falls_back(2);
+    rig.advance_past(3_000);
+    let sent = rig.clients[0].table.len();
+    assert_eq!(rig.links(), [2, 1]);
+    rig.falls_back(3);
+    rig.advance_past(sent);
+    assert_eq!(rig.links(), [2, 1]);
+    for at in 0..3 {
+        assert_eq!(rig.noted(at), Some([rig.clients[at].table.len(), 0]));
+    }
+    rig.refreshed();
+    rig.check("canceled", &[V4, V6]);
+    assert_eq!(rig.repeats(), [0; 3]);
+}
+
 /// The table of best paths has room for the first family before its first
 /// page. The second one does not move the table in use at the start.
 #[test]
@@ -739,7 +1267,8 @@ fn a_release_moves_no_best_path_of_an_empty_table() {
             rig.read();
         }
         assert_eq!(moved(), before, "{v4} {v6}");
-        // No more room than a table that these rows grew has.
+        // No more room than a table that these rows grew has. For a number of
+        // rows just above a doubling it can be up to a third more.
         let mut grown = crate::loc_rib::LocRib::new();
         for route in rig.m.loc_rib.iter() {
             grown.recompute(route.prefix, std::iter::once(route));

@@ -643,3 +643,147 @@ fn a_raised_limit_waits_for_the_withdrawals_a_resync_owes() {
         assert!(!m.peer_has_outbound_limit_recovery(peer));
     }
 }
+
+fn drain_view(rx: &mut mpsc::Receiver<OutboundRouteUpdate>, view: &mut HashSet<Prefix>) {
+    while let Ok(update) = rx.try_recv().map(delivered) {
+        for route in update.announce.iter() {
+            view.insert(route.prefix);
+        }
+        for (prefix, _) in update.unicast_withdrawals() {
+            view.remove(prefix);
+        }
+    }
+}
+
+/// A full writer keeps its recovery entry and place without holding back a
+/// healthy client on the first resync tick. The stuck client recovers when
+/// its writer has room, and no client is ever sent more than its limit.
+#[tokio::test(start_paused = true)]
+async fn limited_recovery_skips_full_writers_without_exceeding_the_limit() {
+    for blocked in [1u32, 8, 32] {
+        let blocked_index = usize::try_from(blocked).expect("test blocked count fits usize");
+        let (tx, rx) = mpsc::channel(8);
+        let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        m.test_force_ungrouped = true;
+        let ip = Ipv4Addr::new(192, 0, 2, 113);
+        let source = peer_v4(ip);
+        let peers: Vec<PeerId> = (0..=blocked)
+            .map(|index| {
+                peer_v4(Ipv4Addr::new(
+                    10,
+                    113,
+                    0,
+                    u8::try_from(index + 1).expect("test peer octet fits"),
+                ))
+            })
+            .collect();
+        let mut outs: Vec<_> = peers
+            .iter()
+            .map(|&peer| register_peer(&mut m, peer))
+            .collect();
+        let cap_one: Vec<_> = peers.iter().map(|&peer| (peer, Some(1), None)).collect();
+        install(&mut m, 1, limit_config(&cap_one, &[]));
+        announce(&mut m, source, source_routes(ip, &[41, 42]));
+        let mut views: Vec<HashSet<Prefix>> = outs
+            .iter_mut()
+            .map(|out| {
+                let seen = wire_prefixes(out);
+                assert_eq!(seen.len(), 1);
+                seen
+            })
+            .collect();
+        for &peer in &peers[..blocked_index] {
+            let sender = m.outbound_peers[&peer].clone();
+            while sender.try_send(OutboundRouteUpdate::default()).is_ok() {}
+            assert!(m.outbound_channel_full(peer), "blocked peer is full");
+        }
+        let cap_two: Vec<_> = peers.iter().map(|&peer| (peer, Some(2), None)).collect();
+        install(&mut m, 2, limit_config(&cap_two, &[]));
+        assert!(m.outbound_limit_recovery_pending());
+        let actor = tokio::spawn(m.run());
+        let started = tokio::time::Instant::now();
+        let ready_index = blocked_index;
+        let mut healthy_done = None;
+        for _ in 0..1000 {
+            drain_view(&mut outs[ready_index], &mut views[ready_index]);
+            assert!(
+                views.iter().all(|view| view.len() <= 2),
+                "limit exceeded for blocked={blocked}"
+            );
+            if views[ready_index].len() == 2 {
+                healthy_done = Some(started.elapsed());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let healthy_elapsed = healthy_done.expect("healthy client recovers");
+        assert!(
+            healthy_elapsed >= Duration::from_secs(1)
+                && healthy_elapsed < Duration::from_millis(1100),
+            "healthy client waited {healthy_elapsed:?} behind {blocked} full writers"
+        );
+
+        let stuck_index = 0;
+        drain_view(&mut outs[stuck_index], &mut views[stuck_index]);
+        assert_eq!(views[stuck_index].len(), 1);
+        let mut stuck_done = None;
+        for _ in 0..500 {
+            drain_view(&mut outs[stuck_index], &mut views[stuck_index]);
+            assert!(
+                views.iter().all(|view| view.len() <= 2),
+                "limit exceeded for blocked={blocked}"
+            );
+            if views[stuck_index].len() == 2 {
+                stuck_done = Some(started.elapsed());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        actor.abort();
+        let stuck_elapsed = stuck_done.expect("stuck client recovers once its writer has room");
+        assert!(
+            stuck_elapsed >= healthy_elapsed && stuck_elapsed < Duration::from_secs(3),
+            "stuck client recovered at {stuck_elapsed:?} after healthy at {healthy_elapsed:?}"
+        );
+        drop(tx);
+    }
+}
+
+/// A family above its new limit ends its recovery without a send, even while
+/// its writer is full; the blocking episode and the sent table stay unchanged.
+#[test]
+fn above_limit_recovery_ends_without_a_send_even_with_a_full_writer() {
+    for full in [false, true] {
+        let (_tx, rx) = mpsc::channel(8);
+        let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        m.test_force_ungrouped = true;
+        let ip = Ipv4Addr::new(192, 0, 2, 113);
+        let source = peer_v4(ip);
+        let peer = peer_v4(Ipv4Addr::new(10, 113, 0, 1));
+        let mut out = register_peer(&mut m, peer);
+        install(&mut m, 1, limit_config(&[(peer, Some(3), None)], &[]));
+        announce(&mut m, source, source_routes(ip, &[41, 42, 43]));
+        assert_eq!(wire_prefixes(&mut out).len(), 3);
+        let family = m
+            .outbound_prefix_limits
+            .get_mut(&peer)
+            .expect("limited peer")
+            .family_mut(Afi::Ipv4)
+            .expect("IPv4 family");
+        family.limit = NonZeroU32::new(1);
+        family.blocking = true;
+        if full {
+            let sender = m.outbound_peers[&peer].clone();
+            while sender.try_send(OutboundRouteUpdate::default()).is_ok() {}
+            assert!(m.outbound_channel_full(peer));
+        }
+        install(&mut m, 2, limit_config(&[(peer, Some(2), None)], &[]));
+        assert!(m.peer_has_outbound_limit_recovery(peer));
+        assert!(m.drain_outbound_limit_recovery());
+        assert!(!m.peer_has_outbound_limit_recovery(peer));
+        assert_eq!(m.outbound_channel_full(peer), full);
+        assert!(wire_prefixes(&mut out).is_empty(), "no replay was sent");
+        let row = ipv4_row(&m, peer);
+        assert_eq!((row.usage, row.limit, row.blocking), (3, Some(2), true));
+    }
+}

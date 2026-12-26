@@ -1659,11 +1659,14 @@ impl Harness {
         let template = chain.policies[0].policy.entries[0].clone();
         let mut private = template.clone();
         private.prefix = None;
-        private.match_neighbor_set = Some(rustbgpd_policy::NeighborSetMatch {
-            addresses: vec![],
-            remote_asns: vec![u32::MAX],
-            peer_groups: vec![],
-        });
+        private.match_neighbor_set = Some(
+            rustbgpd_policy::NeighborSetMatch {
+                addresses: vec![],
+                remote_asns: vec![u32::MAX],
+                peer_groups: vec![],
+            }
+            .into(),
+        );
         let mut entries = vec![private];
         for &(index, local_pref) in &self.tags {
             let mut tag = template.clone();
@@ -6271,4 +6274,40 @@ fn hold_limit_private_policy_tag_at_cap() {
     harness.release().unwrap();
     check_limit_wire(&mut harness, Some(2), None).unwrap();
     assert_eq!(held_prefixes(&harness).len(), 2);
+}
+
+/// A receiver that connects in the hold joins its group clean, without
+/// counts. If its record is refused later, the counts are taken then. So a
+/// new host reaches it in the hold, also when it missed the withdrawal of
+/// another host, which the hold keeps back.
+#[test]
+fn a_late_receiver_without_a_record_gets_a_new_host_in_the_hold() {
+    let refuse = |cause| Op::RefuseProof {
+        required: false,
+        cause,
+    };
+    let refused = [
+        Op::Lag(true),
+        injected(2, true),
+        // Fills the unread channel, so the next refusal leaves it dirty.
+        refuse(RefusalCause::Allocation),
+        refuse(RefusalCause::PeerLimit),
+        injected(0, false),
+    ];
+    let missed_withdrawal = [injected(1, false), Op::Delete { prefix: 1, path: 0 }];
+    for (late, missed) in [(true, true), (true, false), (false, true)] {
+        let config = Config {
+            late,
+            ..refusal_config(false, false)
+        };
+        let mut hold = refused.to_vec();
+        if missed {
+            hold.extend(missed_withdrawal.clone());
+        }
+        hold.push(Op::Drain);
+        let require = Require::exempt_row(0).with_cause(RefusalCause::PeerLimit);
+        if let Some(reason) = failure_required(config, &[], &hold, require) {
+            panic!("late {late}, missed withdrawal {missed}: {reason}");
+        }
+    }
 }

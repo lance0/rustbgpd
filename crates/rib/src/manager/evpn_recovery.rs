@@ -429,14 +429,14 @@ impl RibManager {
             .binary_search_by_key(key, |delta| delta.key)
             .ok()
             .and_then(|index| stage.deltas[index].old.as_ref());
-        let filter = self.member_rt_filter(peer);
+        let filter = self.rtc_export_filter_ref(peer, self.peer_sendable_families.get(&peer));
         Some(prior.is_some_and(|prior| {
             prior.input.eligible(
                 &prior.route,
                 peer,
                 group,
                 self.cluster_id,
-                filter.as_ref(),
+                filter,
                 self.peer_unexportable.get(&peer),
             )
         }))

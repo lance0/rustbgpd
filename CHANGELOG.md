@@ -11,6 +11,215 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.90.2] — 2026-12-26
+
+### Highlights
+
+- **No missing routes after a policy change during a planned restart.** While the
+  daemon still waited for some neighbors, a policy change could leave clients
+  without part of a released table until the wait ended. One route that a client
+  already had, such as an injected blackhole, was enough when many clients and
+  very large tables shared the daemon. Known issues lists the cases that are left.
+- **A neighbor that drops during the release rarely stops the RIB now.** With
+  Graceful Restart, its routes are marked stale in short pages. In a test with
+  400,000 routes and 10 update groups, the longest step fell from 9.8 seconds to
+  less than 1 millisecond. Known issues lists the cases that still take one step.
+- **EVPN Type 5 traffic goes to the right VTEP.** Routes stay in the kernel while a
+  Router MAC changes, a MAC that moves no longer takes old routes with it, and a
+  prefix uses its next route when the best one is refused. Routes with an ESI are
+  now refused; read the upgrade notes first.
+- **L3VPN and EVPN reflectors use less time and memory.** In a lab with 1,000 route
+  targets per client, sending L3VPN routes took 0.6 to 0.7 seconds instead of 13
+  to 26. In a release of 100,000 VPNv4 routes to 16 clients with separate
+  policies, peak memory fell from 1,617 MB to 872 MB.
+
+### Changed
+
+- Add-Path and ORR export for VPN and labeled-unicast routes now examines only
+  neighbors that hold routes of that family, instead of checking every
+  neighbor's table for every route and client.
+- A received EVPN Type 5 route with a non-zero ESI is no longer installed in
+  the kernel. It stays in the BGP table and is reflected as before. rustbgpd
+  installed such a prefix with the L3VNI and the MAC in the route, and a Linux
+  VTEP dropped the traffic, except in one setup (see the upgrade notes).
+  Another route for the prefix, without an ESI, is installed.
+- `evpn_ip_vrf_remote_prefix_drops` counts such a route with the reason
+  `unsupported_esi_overlay_index`, unless `self_originated`,
+  `no_matching_ip_vrf`, `l3vni_mismatch` or `non_zero_ethernet_tag` applies
+  first. The reasons
+  `dual_overlay_indexes`, `esi_overlay_no_linked_l2vni`,
+  `missing_esi_overlay_router_mac`, `unresolved_esi_overlay_index`,
+  `unsupported_all_active_esi_overlay_index` and `ambiguous_esi_overlay_index`
+  are gone.
+- A configuration with `overlay_index_mode = "esi"` still loads, but now logs a
+  warning: no receiver that we tested or found documented forwards traffic to
+  such prefixes.
+- Sending EVPN and L3VPN routes to reflection clients repeats less work for
+  every client and route. The daemon no longer looks up whether a route's
+  source is a client when the receiver is one itself, and no longer reads a
+  route's attributes for an export policy that is not set; the second also
+  holds for labeled unicast. L3VPN clients in one update group that encode
+  messages the same way now share one check that each route fits in a
+  message, and the daemon lists the routes a client held before only when
+  that check refuses one. The routes sent, the policy counters and the
+  explain output are unchanged.
+- **Policies with large neighbor sets decide each route faster.** A TOML policy
+  statement with `match_neighbor_set` compared the neighbor with every address,
+  AS number and peer group in the set, for every route. A set with more than
+  four entries of one kind is now looked up directly, so the cost no longer
+  grows with the set. The decisions are the same.
+- A policy reload that denies many routes blocks the RIB for a shorter time
+  when many clients share the policy. To find out which clients had a withdrawn
+  route, the RIB searched its table once for every client. Now it searches once
+  for all of them. Clients with route-server control communities still search
+  for each route with a community that can suppress it.
+- The daemon works out once, when it loads a policy chain, whether the chain
+  matches on the AS path as text, on RPKI or ASPA state, or on the neighbor.
+  Before, it read all statements of the chain again for each route it sent.
+- RT-Constrain (RFC 4684) route-target filtering now uses an indexed lookup
+  instead of searching (and in EVPN, copying) the peer's whole membership list
+  for every route. Export staging and route changes for peers with large
+  Route-Target lists no longer slow down linearly with the list size.
+- After a planned restart, clients with both IPv4 and IPv6 unicast now share
+  the record of sent routes for the second family that is released too, not
+  only for the first. Before, each client noted the second family's routes
+  itself, 32 bytes each. With a million routes per family, that passed the
+  64 MiB limit for one client. The daemon then built the whole table for each
+  client again in one step of about 5 seconds and sent it routes that it
+  already had. Of the two shared lists, the limit for a client counts only the
+  larger, and the 512 MiB limit for the daemon counts each once.
+- Best-path selection for L3VPN, EVPN, labeled unicast, and FlowSpec now
+  skips neighbors whose received table holds no routes of that family instead
+  of checking every connected neighbor on every key. On multi-family route
+  reflectors where most clients advertise only unicast prefixes, this cuts
+  selection work during route bursts and post-restart release without
+  changing selected routes or memory use.
+- L3VPN update-group distribution now stages, sends, and frees one update
+  group at a time, reuses one export attribute memo across the keys of each
+  group pass, and avoids allocating unicast probe caches for non-unicast
+  batches. In a post-restart release of 100,000 VPNv4 routes across 16
+  clients with separate export policies, peak resident memory fell from
+  1,617 MB to 872 MB (-46%) and release duration fell from 3.08 s to 2.84 s
+  without changing advertised routes.
+
+### Fixed
+
+- After a planned restart, a deleted RTBH route now leaves a client whose
+  export policy changed while the daemon still waited for End-of-RIB. In two
+  cases, the client could keep the RTBH route, and so drop the traffic, until
+  the wait had ended and the routes of the old policy were withdrawn: when the
+  RIB had no space to record what it had sent to the client, and when a learned
+  route for the same prefix took the RTBH route's place after the wait for that
+  family, before those withdrawals.
+- A Type 5 route that is no longer announced does not send packets to the wrong
+  EVPN VTEP when another program keeps its neighbor row and the Router MAC in that
+  row goes to another single destination. The MAC stays at the old VTEP until the
+  route is gone, or until the other program removes or changes its row. After a
+  restart this can last as long as the takeover time (500 s by default). The
+  routes of the new VTEP wait for that.
+- After a restart, an ordinary EVPN Type 5 route can replace the kernel entry of
+  an old route over several VTEPs with the same Router MAC. The unused nexthop
+  objects of the old entry are now deleted. Before, they stayed in the kernel
+  until the next restart.
+- When EVPN Type 5 routes change only their Router MAC, the kernel routes now
+  stay. rustbgpd removed them all and added the same routes again, so traffic
+  to these prefixes was lost for a moment that grew with their number. The FDB
+  row of the new MAC is now written before the neighbor row. If one of the two
+  writes fails, the old MAC stays in use until a retry works. A log line names
+  both MACs, and `rbgp evpn vrfs` and `evpn_ip_vrf_remote_prefix_drops` count
+  the routes with the new reason `router_mac_not_updated`.
+- `rbgp evpn vrfs` and the `remote_prefix_drop_counts` field of the API now also
+  show EVPN Type 5 routes that are dropped at kernel install, such as
+  `router_mac_conflict`. Before, only the metric did.
+- The log line `routes wait for a missing or failed L3 nexthop` is now a warning
+  once for each next hop and Router MAC. Repeats are logged at `debug`.
+- When a Router MAC goes from one EVPN VTEP to another, Type 5 routes of the old
+  VTEP no longer send packets to the new one. This could happen after a daemon
+  restart, or when the kernel did not remove an old route. The next hops of the
+  old VTEP now leave the MAC first. Their routes drop packets until they have a
+  new MAC or are gone, and a failed write for the old VTEP does not hold back the
+  new one, unless an old route still uses the MAC. `rbgp evpn vrfs` and
+  `evpn_ip_vrf_remote_prefix_drops` count the dropping routes as
+  `router_mac_not_updated`, and the warning about old Router MACs names them.
+- After a planned restart, clients that had a few routes before the first
+  address family was released, such as one route from a neighbor that the
+  daemon does not wait for or one injected blackhole, now share the record of
+  sent routes too. Before, one such route was enough for each client to note
+  all released routes itself, 32 bytes each. With 100 clients and a million
+  routes, that passed the 512 MiB limit for the daemon. The daemon then built
+  whole tables for clients again. If a shared export policy had also changed
+  before the release, clients missed most IPv4 routes until IPv6 was released
+  too, or the other way around. This still holds for clients with more than
+  1,024 routes before the release.
+- After a planned restart, when one unicast address family is already released
+  while the other still waits for End-of-RIB, forced outbound resends (such as
+  `rbgp gshut`) for settled grouped clients without a kept sent-route record
+  now run in pages of 1,024 routes instead of rebuilding and sending the whole
+  table in one RIB turn per client. Clients with a kept sent-route record still
+  take one step, and so can a resend during which the wait ends (see
+  [known issues](docs/reference/known-issues.md)).
+- A client that connects while the daemon holds routes back after a restart
+  no longer waits for the release to get a new blackhole host route in one
+  case: it had fallen behind, the RIB had no room for its sent-route record,
+  and it had missed the withdrawal of another injected route. The RIB now
+  counts the client's routes when it refuses the record, as it already does
+  for clients that connected before the hold. The route was late, not lost.
+- A client whose outbound prefix limit recovery was waiting behind a slow
+  client with a full outbound channel now recovers on the next resync tick
+  instead of waiting one second per slow client. A full client keeps its
+  recovery queued and runs it when its channel has room; a client above a new
+  limit still ends its recovery without a replay.
+- After a planned restart, while one address family still waits for
+  End-of-RIB, a client in a shared update group whose sent-route record found
+  no space now gets only the change when a VPN route changes, when an IPv4 or
+  IPv6 route changes beside a VPN family that waits, or when a local blackhole
+  route of the waiting family changes that is not a host route. In v0.90.1 it
+  got all routes of its released families again each time. See
+  [known issues](docs/reference/known-issues.md#resolved).
+- A route source that keeps its routes through Graceful Restart no longer stops
+  the RIB when it drops while route selection waits or resumes after a planned
+  restart. All of its routes were checked against every group's export policy in
+  one step, which took seconds for large tables. They are now marked stale in
+  pages, as at any other time, and the release continues after the last page.
+  Some cases still take one step; see
+  [known issues](docs/reference/known-issues.md#open-issues).
+  **Operator-visible:** such an entry no longer adds to
+  `bgp_rib_paced_fallback_total{job="source_departure",cause="selection_release"}`,
+  and routes of an absent source are shown as stale during the hold too, not
+  only after the release.
+- After a planned restart, a graceful-restart client that reconnected while
+  route selection was on hold could lose a learned route until the hold ended.
+  This happened if an injected blackhole for the same prefix had been sent to
+  other clients with the same export policy but not to this one, because it
+  connected later or a route-server control community hid the blackhole from
+  it. The RIB now uses the record of what it sent to that client.
+- During a planned restart, a client that had missed an update gets the answer
+  to a route refresh for a released family at once, although another family
+  still waits for its neighbors. The routes that a raised or removed outbound
+  prefix limit allows also go out at once. Before, if the export policy had
+  changed during the wait, both waited until the last family was released. See
+  [known issues](docs/reference/known-issues.md).
+- When an EVPN Type 5 prefix's best route is refused for a Router MAC
+  conflict, the next installable route for that prefix is now used instead
+  of leaving the prefix uninstalled.
+
+### Upgrade notes
+
+- `rustbgpd --check --strict` now fails for a configuration with
+  `overlay_index_mode = "esi"`, because of the new warning. The daemon still
+  starts with it. **Action:** set `"interface_less"`, or `"gateway_ip"` if the
+  receivers support it, or run the check without `--strict`.
+- An upgraded VTEP no longer forwards to EVPN Type 5 prefixes with an ESI. This
+  worked in one setup: the MAC in the route is the Router MAC of the remote VTEP.
+  **Action:** set `overlay_index_mode = "interface_less"` on the sender before
+  you upgrade the receivers. On a normal stop, the old version removes its
+  kernel routes, so traffic ends there. If it was killed or crashed, the new
+  version counts the refused route in `evpn_ip_vrf_remote_prefix_drops` at once,
+  but the old kernel routes keep forwarding until the cleanup of old rows. That
+  runs at the first check after 500 seconds;
+  `RUSTBGPD_EVPN_ADOPTION_REAP_DEFERRAL_SECS` in the environment of the daemon
+  changes the delay.
+
 ## [0.90.1] — 2026-12-25
 
 ### Highlights

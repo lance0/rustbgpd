@@ -12,7 +12,8 @@ resolved.
 ## Open issues
 
 - **A policy reload soon after one that changed very many routes can wait.**
-  This affects v0.90.1, and mostly an undo of a reload that denied most routes.
+  This affects v0.90.1 and v0.90.2, and mostly an undo of a reload that denied most
+  routes. The times below were measured with v0.90.1.
   After an export policy reload denies routes to clients of an update group, or
   allows them again, the RIB updates a record for every such route and client in
   the background. The next reload that gives these clients another policy
@@ -445,17 +446,61 @@ resolved.
   `bgp_rib_paced_fallback_total{job="initial_replay",cause="ineligible_shape"}`
   rises. It ends by itself, so do not restart the daemon.
 
-- **A route source that drops while route selection resumes after a planned
-  restart can hold the RIB for a long time.** For a source that keeps its
-  routes through Graceful Restart, from more than 1,024 routes, all of its
-  prefixes are then checked against export policy again in one step. The step
-  grows with the source's routes, the policy statements and the number of
-  update groups: about 7 s for 100,000 routes, 10,500 statements and one group
-  on a busy machine. Sessions stay up and `/readyz` stays 200, but updates from
-  other neighbors wait for the step and for part of the remaining release. Look
-  for `slow RIB actor turn` with `kind` `peer_lifecycle` in the log and
+- **A route source that drops while route selection waits or resumes after a
+  planned restart can hold the RIB for a long time.** In v0.90.1 and earlier
+  versions this affects every source with more than 1,024 unicast routes that
+  keeps them through Graceful Restart: all of its prefixes are then checked
+  against export policy again in one step. The step grows with the source's
+  routes, the policy statements and the number of update groups: about 8 s for
+  100,000 routes, 10,500 statements and one group on a busy machine. Sessions
+  stay up and `/readyz` stays 200, but updates from other neighbors wait for
+  the step and for part of the remaining release. Look for `slow RIB actor
+  turn` with `kind` `peer_lifecycle` in the log and
   `bgp_rib_paced_fallback_total{job="source_departure",cause="selection_release"}`.
   It ends by itself, so do not restart the daemon.
+
+  In later versions such a source only has its routes marked stale, in pages.
+  While a family still waits or is being released, one step remains when:
+
+  - BMP Loc-RIB monitoring is on;
+  - the source's routes become long-lived stale, at once (restart time zero) or
+    when its restart timer ends;
+  - its restart timer or long-lived stale time ends and deletes routes;
+  - the source drops again before its End-of-RIB, and the routes it had not
+    sent again are deleted: Notification Graceful Restart (RFC 8538) was not
+    negotiated on the session that ends, and the family has no long-lived stale
+    time;
+  - the source has routes in a unicast family that its Graceful Restart does
+    not keep;
+  - the source is back and its End-of-RIB removes the routes it did not send
+    again;
+  - the source drops without Graceful Restart while the family of its routes
+    waits or is being released. Only the choice of new best paths is one step
+    then, about 2 s for 1,000,000 routes; the changes go out in pages. The log
+    line has `kind` `peer_down`.
+
+  These steps are counted as above, with two exceptions that count
+  `ineligible_shape`: a restart timer that deletes routes, and a long-lived
+  stale time that ends while the source is away. Except in the last case, a
+  step also grows with the number of update groups. With 400,000 routes, 100
+  policy statements and 10 groups, the longest one took about 12 s while the
+  family was being released, and about 21 s when only the other family still
+  waited. Both were restart timers that deleted routes for which another source
+  had a path. With one group they took 2 to 3 s.
+
+  A source with routes of other families, conditional advertisements, or RFC
+  9117 FlowSpec validation takes one step with or without a planned restart,
+  counted as `ineligible_shape`.
+
+- **Some forced outbound resends beside a waiting family still take one step.**
+  After a planned restart, while one unicast family still waits for End-of-RIB,
+  a forced resend (for example `rbgp gshut`) runs in one step for clients that
+  keep a record of sent routes until the wait ends. The other clients get it in
+  pages. If the wait ends in the middle of these pages and the client has got
+  more than 1,024 new routes since they began, the resend starts again in one
+  step, and the client can get some routes twice.
+  `bgp_rib_paced_fallback_total{job="grouped_resync",cause="group_changed"}`
+  counts this.
 
 - **Many clients that join together can wait long for their first table while
   many routes keep changing.** The RIB then sends the changes and the tables in
@@ -495,6 +540,26 @@ resolved.
   without an ESI is installed. On the sender, use
   `overlay_index_mode = "interface_less"`. `"gateway_ip"` works too if the
   receiver runs v0.90.1 or later.
+
+- **After a planned restart and a policy change, clients could miss most routes
+  of one address family (affected: v0.90.1).** This needs about 100 clients with
+  IPv4 and IPv6 in one update group and a million routes. Each client had at
+  least one route before the first family was released, such as an injected
+  blackhole or a route from a neighbor that nobody waits for, and the group's
+  export policy changed during the wait. The clients then missed most routes of
+  the released family until the other family was released too. The daemon ran
+  out of space to record what it sent to them. From v0.90.2, clients that had
+  at most 1,024 routes by then share this record; for the others, the limit
+  above still applies.
+
+- **A client without a sent-route record could get the same routes many times
+  while an address family waited after a restart (affected: v0.90.1).** The
+  daemon had no space left to record what it sent to the client, and one family
+  was already released. The client then got all routes of its released families
+  again after each change of a VPN route while IPv4 or IPv6 unicast waited, of
+  an IPv4 or IPv6 route while a VPN family waited, or of a local blackhole
+  route of the waiting family that is not a host route. The routes were right,
+  but this cost CPU time and bandwidth until the last family was released.
 
 - **Clients that joined during a planned restart could hold the RIB for a long
   time (affected: v0.90.0 and v0.89.1).** In v0.90.0 this affects clients with
@@ -675,6 +740,15 @@ resolved.
   its injection was withdrawn at once. FlowSpec rules were not affected. In the
   opposite case, where reloads replaced a denied blackhole by a learned route,
   the withdrawal of that route could go out before the wait ended.
+
+- **A client that had fallen behind could wait for a route refresh until the end
+  of a planned restart (affected: v0.88.0 to v0.90.1).** If the export policy
+  changed while one address family
+  [waited for its neighbors](configuration.md#planned-restart-wait-for-returning-neighbors),
+  and the client's full queue then refused an update, a route refresh got no
+  answer and a raised or removed outbound prefix limit sent no more routes
+  until the last family was released. New changes still went out, and the
+  client's routes were right after the wait.
 
 - **A dynamic neighbor's old route could stay in use after a reconnect although
   rustbgpd refused the new version (fixed in v0.90.1).** In v0.90.0 and
@@ -1140,28 +1214,34 @@ resolved.
   for such a peer, without that note, after the RIB sends it a change the RIB
   cannot count.
 
-  A withdrawal can also wait if you change export policy during the hold
+  Other changes can also wait if you change export policy during the hold
   and the client's sent-route record cannot grow. The RIB keeps the record
-  to withdraw routes the new policy denies. A new RTBH host route or a
-  withdrawal batched with an announcement that needs more space can wait
-  through the remaining selection window and the sweep of old routes.
-  A standalone withdrawal needs no extra space. See
+  to withdraw routes the new policy denies. A new RTBH host route, or the
+  withdrawal of another route together with an announcement that needs more
+  space, can wait through the remaining selection window and the sweep of old
+  routes. A deleted RTBH route does not wait for that: its withdrawal goes out
+  as soon as the client can take it, or once a release of the other address
+  family that is still running has ended. Until the hold ends and the old
+  routes are swept, such a client can still keep an RTBH route that a second
+  policy change denies while its outbound queue is full, and an injected host
+  route that only loses its `BLACKHOLE` community can keep that community
+  there. If the policy changes before the first family is released, the client
+  can miss most routes of that family, or keep their old attributes, until the
+  other family is released too. Clients without Add-Path that are up
+  and have at most 1,024 routes when that release starts share one list of its
+  routes, with room for about 1.7 million. Other clients each note its routes
+  themselves, with room for about 1 million for one client and 16 million for all
+  of them together.
+  If the record names more than 1,024 routes to withdraw, a route refresh for a
+  released family can get no answer, and new changes then also wait, until the
+  last family is released. See
   [update-group recovery fallback](operations.md#update-group-recovery-fallback).
 
-- **A client without a sent-route record can get the same routes many times
-  while an address family waits after a restart.** The daemon had no space left
-  for the record, as above, and one family is already released. Then the client
-  gets all routes of its released families again after each change of a VPN
-  route while IPv4 or IPv6 unicast waits, of an IPv4 or IPv6 route while a VPN
-  family waits, or of a local blackhole route of the waiting family that is not
-  a host route. Changes that come together cost one such pass. The routes are
-  right, but this costs CPU time and bandwidth until the last family is
-  released.
-
-  The advertised route count of such a client can be wrong during the wait. The
-  routes that it gets do not depend on this count, but a new or lower
-  `max_prefixes_out_ipv4_unicast` or `max_prefixes_out_ipv6_unicast` is checked
-  against it.
+- **The advertised route count of a client without a sent-route record can be
+  wrong while an address family waits after a restart.** The daemon had no
+  space left for the record, as above. The routes that the client gets do not
+  depend on this count, but a new or lower `max_prefixes_out_ipv4_unicast` or
+  `max_prefixes_out_ipv6_unicast` is checked against it.
 
 - **Required-family enforcement is local.** `required_families` lets rustbgpd
   require selected AFI/SAFIs from a peer's OPEN, but BGP has no symmetric
