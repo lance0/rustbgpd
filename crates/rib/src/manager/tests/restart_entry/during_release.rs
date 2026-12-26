@@ -740,3 +740,43 @@ async fn a_source_deleted_when_the_hold_time_is_over_is_never_sent() {
         assert!(ends[0] == ends[1], "away={away} timer_ran={timer_ran}");
     }
 }
+
+/// IPv6 waits, and a source with both families drops. Between its pages, an
+/// UPDATE of another source runs if it shares no prefix with the source, and
+/// waits for the last page if it shares one of the family that waits.
+#[tokio::test(start_paused = true)]
+async fn an_update_that_shares_a_waiting_ipv6_prefix_runs_after_the_last_page() {
+    const ROWS: u32 = 64;
+    for (row, shares) in [(0, true), (ROWS - 1, true), (ROWS, false)] {
+        let (tx, mut manager) = manager_with_two_waiters();
+        let _out = join_groups(&mut manager, 2);
+        announce(&mut manager, SOURCE, with_ipv6(rows(SOURCE, ROWS, 100)));
+        register_test_peer(&mut manager, peer_v4(OTHER), 1);
+        end_the_wait(&mut manager);
+        drain_unicast_release(&mut manager);
+        manager.retention_page_rows = 4;
+        manager.handle_update(RibUpdate::PeerDown {
+            peer: peer_v4(SOURCE),
+            session_id: 1,
+        });
+        let route = ipv6_route(&make_route(prefix(row), OTHER));
+        tx.try_send(received(OTHER, 1, vec![route])).unwrap();
+        let arrived = |manager: &RibManager| {
+            (manager.ribs.get(&peer_v4(OTHER))).is_some_and(|rib| rib.unicast_lens() == [0, 1])
+        };
+        let mut between = false;
+        while manager.paging_source_input() {
+            assert!(!(shares && arrived(&manager)), "row {row}");
+            manager.poll_source_departure_turn();
+            between |= manager.paging_source_input() && arrived(&manager);
+        }
+        assert_eq!(between, !shares, "row {row}");
+        drain_source_departure(&mut manager);
+        if let Some(update) = manager.try_recv_primary() {
+            manager.handle_update(update);
+        }
+        drain_route_chunks(&mut manager);
+        assert!(arrived(&manager) && manager.selection_deferred(IPV6));
+        assert!(manager.loc_rib.is_empty());
+    }
+}

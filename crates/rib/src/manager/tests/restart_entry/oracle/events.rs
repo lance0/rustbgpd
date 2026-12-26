@@ -651,7 +651,7 @@ async fn check(
                     got.0.fib_woken &= want.0.fib_woken;
                 }
                 assert_eq!(
-                    got, &*want,
+                    *got, *want,
                     "{job:?} {event:?} long_lived={long_lived} {ranks:?} turns={turns} \
                      point={index}"
                 );
