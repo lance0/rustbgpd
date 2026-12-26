@@ -3,10 +3,13 @@
 //! One real actor builds and sends every table in small pages. Between its
 //! turns, routes of every rank come and go, sources and clients flap, a
 //! client asks for its table again, its policy changes alone or with the
-//! others, and a data set that a policy reads changes. Once all is quiet, the
-//! table of each client's group, with its winners, runners-up, fallback lists
-//! and denied paths, and the routes the client holds must equal those of a
-//! RIB that gets the final routes and builds each table in one step.
+//! others, a data set that a policy reads changes, a policy fails for some
+//! routes, and a selection hold ends. A client never gets a route that its
+//! first policy denies, nor End-of-RIB before a route that did not change.
+//! Once all is quiet, the table of each client's group, with its winners,
+//! runners-up, fallback lists and denied paths, and the routes the client
+//! holds must equal those of a RIB that gets the final routes and builds each
+//! table in one step.
 //!
 //! `PCB_POLICY_SEEDS=FIRST..END` selects the histories.
 use std::future::{Future, poll_fn};
@@ -15,11 +18,14 @@ use std::task::Poll;
 
 use rustbgpd_policy::datasets::DatasetHandle;
 use rustbgpd_policy::{NextHopAction, Policy, PolicyAction, PolicyChain};
+use rustbgpd_wire::BgpRole;
 
 use super::*;
-use crate::manager::tests::cursor_presize::prefix_dataset;
+use crate::manager::helpers::prefix_family;
+use crate::manager::tests::cursor_presize::{prefix_dataset, rpol_chain};
 use crate::manager::tests::lifecycle::test_session_routes_received;
 use crate::manager::tests::local_route_export::allowed_dataset_chain;
+use crate::manager::tests::retained_policy_rejection_keys;
 use crate::manager::tests::update_groups::deny_statement;
 use crate::update::PeerExportPolicyReplacement;
 
@@ -37,6 +43,8 @@ const RS_ASN: u32 = 65_000;
 const KEYS: u16 = 20;
 /// Paths of the one crowded prefix: more than a build ranks in a turn.
 const CROWD: u32 = 150;
+/// The peer that a selection hold waits for.
+const WAITER: PeerId = PeerId::from_ipv4(Ipv4Addr::new(198, 51, 100, 9));
 const TICK: Duration = Duration::from_millis(1010);
 
 type Wire = BTreeMap<Prefix, String>;
@@ -69,10 +77,11 @@ fn client_asn(client: usize) -> u32 {
 
 /// The policies, and the data set that one of them reads.
 struct Policies {
-    chains: [Option<PolicyChain>; 5],
+    chains: [Option<PolicyChain>; POLICIES],
     listed: Arc<DatasetHandle>,
 }
 
+const POLICIES: usize = 6;
 const READS_LISTED: usize = 2;
 
 impl Policies {
@@ -112,6 +121,11 @@ impl Policies {
                 Some(reads_listed),
                 chain(vec![any(&|e| e.match_local_pref_le = Some(150)), next_hop]),
                 chain(vec![]),
+                // Fails for a route whose path has no origin AS.
+                Some(rpol_chain(
+                    "policy p { term t { if route.local-pref >= 350 { reject } } term u { set med route.origin-as; accept } }",
+                    &rustbgpd_policy::datasets::DatasetBindings::new(),
+                )),
             ],
             listed,
         }
@@ -125,6 +139,7 @@ impl Policies {
 #[derive(Clone, Copy)]
 struct Client {
     policy: usize,
+    role: Option<BgpRole>,
     session: u64,
     control: bool,
     up: bool,
@@ -136,6 +151,10 @@ struct Receiver {
     rx: mpsc::Receiver<OutboundRouteUpdate>,
     wire: Wire,
     ends: HashMap<(Afi, Safi), usize>,
+    /// What the client held at the first End-of-RIB of each family.
+    first_table: HashMap<(Afi, Safi), BTreeSet<Prefix>>,
+    /// The policy it came up with, until an event can change that.
+    denied: Option<fn(u32) -> bool>,
 }
 
 impl Receiver {
@@ -145,6 +164,8 @@ impl Receiver {
             rx,
             wire: Wire::new(),
             ends: HashMap::new(),
+            first_table: HashMap::new(),
+            denied: None,
         };
         (tx, receiver)
     }
@@ -156,6 +177,8 @@ impl Receiver {
             }
             for (i, row) in update.announce.iter().enumerate() {
                 if update.announces(i) && update.announce_source_exclusion != Some(row.peer) {
+                    let denied = self.denied.is_some_and(|denied| denied(row.local_pref()));
+                    assert!(!denied, "the policy denies {row:?}");
                     let next_hop = update.next_hop_override.get(i).cloned().flatten();
                     let row_text = format!(
                         "{:?}",
@@ -172,6 +195,11 @@ impl Receiver {
             }
             for family in update.end_of_rib {
                 *self.ends.entry(family).or_default() += 1;
+                let held = self.wire.keys().copied();
+                let held = held.filter(|prefix| prefix_family(prefix) == family);
+                self.first_table
+                    .entry(family)
+                    .or_insert_with(|| held.collect());
             }
         }
     }
@@ -182,7 +210,7 @@ fn session_messages(
     client: Client,
     policies: &Policies,
     out: mpsc::Sender<OutboundRouteUpdate>,
-) -> [RibUpdate; 2] {
+) -> [RibUpdate; 3] {
     let peer = peer_v4(SOURCES[FIRST_CLIENT + index]);
     let mut up = test_peer_up(peer, client.session, out);
     let RibUpdate::PeerUp {
@@ -204,7 +232,12 @@ fn session_messages(
         session_id: client.session,
         rs_control_asn: client.control.then_some(RS_ASN),
     };
-    [control, up]
+    let role = RibUpdate::SetPeerExportContext {
+        peer,
+        session_id: client.session,
+        local_role: client.role,
+    };
+    [control, role, up]
 }
 
 fn withdrawal(peer: PeerId, session: u64, keys: Vec<(Prefix, u32)>) -> RibUpdate {
@@ -233,19 +266,48 @@ struct Run {
     moving: Option<Reply>,
     settling: Vec<oneshot::Receiver<Result<(), crate::update::RibCommandError>>>,
     log: Vec<String>,
+    /// One route in so many has no origin AS, none if zero.
+    no_origin: usize,
+    /// The families of a selection hold that goes on.
+    held: Vec<(Afi, Safi)>,
+    /// The prefixes with input since each client came up, or none after an
+    /// event that can change its whole table.
+    changed: [Option<BTreeSet<Prefix>>; 2],
 }
 
 impl Run {
     fn new(seed: u64) -> Self {
         let mut rng = Rng(seed);
+        let held = match rng.below(6) {
+            0 => vec![DUAL[0]],
+            1 => vec![DUAL[1]],
+            2 => DUAL.to_vec(),
+            _ => vec![],
+        };
         let (mut manager, tx, _) = fixture(0);
+        if !held.is_empty() {
+            manager = manager.with_selection_deferral(SelectionDeferralConfig {
+                timeout: Duration::from_hours(1),
+                waiters: vec![SelectionDeferralWaiterConfig {
+                    peer: WAITER.into(),
+                    families: held.clone(),
+                }],
+            });
+            for message in super::super::receive_only_waiter(WAITER, 7, &held) {
+                manager.handle_update(message);
+            }
+        }
         manager.initial_member_replays.min_routes = Some(1);
         register_test_peer(&mut manager, peer_v4(THIRD), 0);
         let mut run = Self {
             seed,
+            no_origin: [0, 12, 60][rng.below(3)],
+            held,
+            changed: [const { Some(BTreeSet::new()) }; 2],
             policies: Policies::new(),
             clients: std::array::from_fn(|_| Client {
-                policy: rng.below(5),
+                policy: rng.below(POLICIES),
+                role: [None, None, Some(BgpRole::RouteServer), Some(BgpRole::Peer)][rng.below(4)],
                 session: 0,
                 control: rng.one_in(2),
                 up: false,
@@ -298,6 +360,10 @@ impl Run {
             pref + u32::try_from(source).unwrap(),
         );
         row.path_id = path_id;
+        if self.no_origin != 0 && self.rng.one_in(self.no_origin) {
+            let plain = super::policy_fallback::route_without_origin_as(prefix, row.local_pref());
+            row.attributes = plain.attributes;
+        }
         let mut tags = Vec::new();
         for client in 0..2 {
             // `0:ASN` hides the path from that client if it uses control tags.
@@ -359,7 +425,35 @@ impl Run {
         }
     }
 
+    fn note_change(&mut self, message: &RibUpdate) {
+        for index in 0..2 {
+            let own = peer_v4(SOURCES[FIRST_CLIENT + index]);
+            match message {
+                RibUpdate::RoutesReceived {
+                    announced,
+                    withdrawn,
+                    ..
+                } => {
+                    if let Some(changed) = &mut self.changed[index] {
+                        changed.extend(announced.iter().map(|route| route.prefix));
+                        changed.extend(withdrawn.iter().map(|(prefix, _)| *prefix));
+                    }
+                }
+                RibUpdate::SetPeerRsControl { .. }
+                | RibUpdate::SetPeerExportContext { .. }
+                | RibUpdate::PeerUp { .. }
+                | RibUpdate::RefreshPeerOutbound { .. } => {}
+                RibUpdate::ReplacePeerExportPolicy { peer, .. } if *peer != own => {}
+                _ => {
+                    self.changed[index] = None;
+                    self.receivers[index].denied = None;
+                }
+            }
+        }
+    }
+
     async fn send(&mut self, message: RibUpdate) {
+        self.note_change(&message);
         let mut message = Some(message);
         for _ in 0..100_000 {
             let tx = self.tx.as_ref().expect("input open");
@@ -398,6 +492,13 @@ impl Run {
         let capacity = [2, 8, 64][self.rng.below(3)];
         let (out, receiver) = Receiver::new(capacity);
         self.receivers[index] = receiver;
+        self.receivers[index].denied = match self.clients[index].policy {
+            1 => Some(|pref| pref >= 250),
+            3 => Some(|pref| pref <= 150),
+            5 => Some(|pref| pref >= 350),
+            _ => None,
+        };
+        self.changed[index] = Some(BTreeSet::new());
         self.clients[index].session += 1;
         self.clients[index].up = true;
         for message in session_messages(index, self.clients[index], &self.policies, out) {
@@ -425,8 +526,25 @@ impl Run {
         }
     }
 
+    async fn end_hold(&mut self) {
+        self.log.push("end of hold".into());
+        for (afi, safi) in std::mem::take(&mut self.held) {
+            self.send(RibUpdate::EndOfRib {
+                peer: WAITER,
+                session_id: 7,
+                afi,
+                safi,
+            })
+            .await;
+        }
+    }
+
     #[expect(clippy::too_many_lines, reason = "one arm per kind of event")]
     async fn event(&mut self) {
+        if !self.held.is_empty() && self.rng.one_in(10) {
+            self.end_hold().await;
+            return;
+        }
         let roll = self.rng.below(100);
         self.log.push(format!("{roll}"));
         match roll {
@@ -532,11 +650,11 @@ impl Run {
             _ if self.moving.is_some() || !self.settling.is_empty() => {}
             81..=87 => {
                 let index = self.rng.below(2);
-                self.clients[index].policy = self.rng.below(5);
+                self.clients[index].policy = self.rng.below(POLICIES);
                 self.change_policy_of(index).await;
             }
             88..=93 => {
-                let policy = self.rng.below(5);
+                let policy = self.rng.below(POLICIES);
                 let mut replacements = Vec::new();
                 for index in 0..2 {
                     self.clients[index].policy = policy;
@@ -599,8 +717,9 @@ impl Run {
                 self.client_up(index).await;
             }
         }
+        self.end_hold().await;
         for _ in 0..12 {
-            for _ in 0..80 {
+            for _ in 0..200 {
                 self.poll().await;
                 for receiver in &mut self.receivers {
                     receiver.read();
@@ -650,6 +769,7 @@ impl Run {
             drain_route_chunks(&mut fresh);
         }
         drain_resync_ticks(&mut fresh);
+        while fresh.advance_denial_scans() {}
         for (index, want) in wanted.iter_mut().enumerate() {
             let peer = peer_v4(SOURCES[FIRST_CLIENT + index]);
             let name = format!("seed {seed} client {index} {:?}", self.log);
@@ -671,6 +791,12 @@ impl Run {
                 one_step.advertised_count_for(peer),
                 "{name}"
             );
+            assert!(!manager.owes_denials(peer), "{name}");
+            assert_eq!(
+                retained_policy_rejection_keys(&manager, peer),
+                retained_policy_rejection_keys(&fresh, peer),
+                "{name}: denied paths that were reported"
+            );
             want.read();
             self.receivers[index].read();
             let wire = &self.receivers[index].wire;
@@ -679,6 +805,13 @@ impl Run {
             }
             let ends: HashMap<_, _> = DUAL.into_iter().map(|family| (family, 1)).collect();
             assert_eq!(self.receivers[index].ends, ends, "{name}: End-of-RIB");
+            if let Some(changed) = &self.changed[index] {
+                let first = &self.receivers[index].first_table;
+                for prefix in wire.keys().filter(|prefix| !changed.contains(prefix)) {
+                    let sent = first[&prefix_family(prefix)].contains(prefix);
+                    assert!(sent, "{name}: End-of-RIB before {prefix}");
+                }
+            }
         }
         manager.pending_initial_registrations.clear();
     }
@@ -730,6 +863,7 @@ fn a_build_with_a_policy_continues_or_names_why_it_stops() {
         let (out, mut receiver) = Receiver::new(4096);
         let client = Client {
             policy: READS_LISTED,
+            role: None,
             session: 1,
             control: false,
             up: true,
@@ -789,6 +923,39 @@ fn a_build_with_a_policy_continues_or_names_why_it_stops() {
         let group = manager.grouped_member_of(peer).unwrap();
         manager.group_ribs[&group].assert_denial_counts();
     }
+}
+
+// A data set that changes before every turn costs one build, then the client
+// gets its table in one step.
+#[test]
+fn a_data_set_that_never_rests_costs_one_fallback() {
+    let (mut manager, _tx, _) = fixture(300);
+    let policies = Policies::new();
+    let (out, mut receiver) = Receiver::new(4096);
+    let client = Client {
+        policy: READS_LISTED,
+        role: None,
+        session: 1,
+        control: false,
+        up: true,
+    };
+    for message in session_messages(0, client, &policies, out) {
+        manager.handle_update(message);
+    }
+    let peer = peer_v4(SOURCES[FIRST_CLIENT]);
+    let mut turns = 0;
+    while manager.grouped_member_of(peer).is_none() {
+        turns += 1;
+        assert!(turns < 200, "the client is never served");
+        let listed = prefixes(turns % 300)[0];
+        policies.listed.refresh(prefix_dataset([listed]));
+        manager.advance_pending_initial_registration();
+    }
+    finish(&mut manager);
+    receiver.read();
+    assert_eq!(receiver.wire.len(), 599);
+    let job = "per_client_best_build";
+    assert_paced_fallbacks(&manager.metrics, &[(job, "policy_evaluation", 1.0)]);
 }
 
 #[test]
