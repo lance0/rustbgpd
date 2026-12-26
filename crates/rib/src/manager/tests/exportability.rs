@@ -5346,3 +5346,42 @@ async fn a_refusal_of_an_unusable_private_vpn_route_ends_after_a_resync() {
         );
     }
 }
+
+/// One source can have many paths of a prefix that no client can be offered.
+/// The check for a route that is left has a checkpoint for each of them.
+#[test]
+fn the_check_for_a_live_route_has_a_checkpoint_for_each_path() {
+    let source = Ipv4Addr::new(198, 51, 100, 1);
+    let peer = peer_v4(source);
+    let checkpoints = |paths: u32| {
+        let prefix = Ipv4Prefix::new(Ipv4Addr::new(10, 0, 1, 0), 24);
+        let mut rib = AdjRibIn::new(peer);
+        let mut unicast = make_route(prefix, source);
+        let mut vpn = make_vpn_rib_route(source, 1, 100, 100);
+        for attributes in [&mut unicast.attributes, &mut vpn.attributes] {
+            AttrSet::edit(attributes, |attributes| {
+                attributes.push(crate::srv6::tests::unusable_service());
+            });
+        }
+        for path_id in 1..=paths {
+            unicast.path_id = path_id;
+            vpn.path_id = path_id;
+            rib.insert(unicast.clone());
+            rib.insert_vpn(vpn.clone());
+        }
+        let mut manager = test_manager();
+        manager.ribs.insert(peer, rib);
+        manager.register_unicast_announcer(peer, Prefix::V4(prefix));
+        let keys = [
+            ExactExportKey::Unicast(Prefix::V4(prefix), 0),
+            ExactExportKey::Vpn(vpn.key()),
+        ];
+        keys.map(|key| {
+            let mut passed = 0;
+            assert!(!manager.exact_export_nlri_is_live(&key, &mut || passed += 1));
+            passed
+        })
+    };
+    assert_eq!(checkpoints(8), [9, 9]);
+    assert_eq!(checkpoints(32), [33, 33]);
+}

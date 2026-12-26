@@ -8496,15 +8496,14 @@ impl RibManager {
             // source. Outside a hold a Loc-RIB row implies a live source.
             ExactExportKey::Unicast(prefix, _) => {
                 self.loc_rib.get(prefix).is_some()
-                    || self
-                        .unicast_prefix_peers
-                        .peers(prefix)
-                        .inspect(|_| checkpoint())
-                        .any(|peer| {
-                            self.ribs.get(&peer).is_some_and(|rib| {
-                                rib.iter_prefix(prefix).any(crate::srv6::unicast_eligible)
-                            })
+                    || self.unicast_prefix_peers.peers(prefix).any(|peer| {
+                        checkpoint();
+                        self.ribs.get(&peer).is_some_and(|rib| {
+                            rib.iter_prefix(prefix)
+                                .inspect(|_| checkpoint())
+                                .any(crate::srv6::unicast_eligible)
                         })
+                    })
             }
             // FlowSpec, BGP-LS and RT-Constrain have no per-NLRI index. No
             // session negotiates Add-Path for them, so a live identity is
@@ -8552,8 +8551,10 @@ impl RibManager {
             }
             ExactExportKey::Vpn(key) => {
                 self.loc_rib.get_vpn(&key.nlri_key).is_some()
-                    || self.ribs.values().inspect(|_| checkpoint()).any(|rib| {
+                    || self.ribs.values().any(|rib| {
+                        checkpoint();
                         rib.iter_vpn_for_nlri(&key.nlri_key)
+                            .inspect(|_| checkpoint())
                             .any(crate::srv6::vpn_eligible)
                     })
             }
