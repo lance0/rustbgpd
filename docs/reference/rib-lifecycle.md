@@ -1299,7 +1299,10 @@ A ROUTE-REFRESH answer, an ORF change and a route-target membership change
 each resend part of a table to one receiver. Each that sends anything is
 one whole-family or whole-table operation in one turn (its own turn, or a
 later one when it is deferred), and compatible queued refreshes of one
-plain group share a replay.
+plain group share a replay. A ROUTE-REFRESH answer goes out in one step for
+every kind of client, including route-server members, per-client-best
+clients, Add-Path send clients and EVPN peers, and is not counted in
+`bgp_rib_paced_fallback_total`.
 
 **ROUTE-REFRESH.** A request for one family (RFC 2918, or RFC 7313
 enhanced refresh) is answered in the turn that takes it unless one of
@@ -2264,7 +2267,7 @@ or a request to resend a client's table behind an export-policy change:
 
 ### What paced source departure and reload builds hold
 
-A large source departure or an accepted export-policy reload build splits its work into pages, but neither has a limit in seconds. Page limits bound one poll, not the job's length.
+A large source departure or an accepted export-policy reload build splits its work into pages, but neither has a limit in seconds. Page limits bound one poll, not the job's length. While a source departs, summary reads can wait until the departure ends; gaps of about 10 seconds were measured in a large lab.
 
 | Source departure | While the job is live |
 | --- | --- |
