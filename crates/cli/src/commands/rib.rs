@@ -435,8 +435,8 @@ struct JsonLinesEnd {
     next_page_token: String,
 }
 
-/// `rbgp-rib` stream version: 1.1 added the end record's `next_page_token`.
-const JSON_LINES_FORMAT_VERSION: &str = "1.1";
+/// `rbgp-rib` stream version: 1.2 covers the optional route lease.
+const JSON_LINES_FORMAT_VERSION: &str = "1.2";
 
 async fn write_route_json_lines(
     writer: &mut impl Write,
@@ -3583,10 +3583,10 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|entry| entry["id"] == "rbgp-rib/1.1")
+            .find(|entry| entry["id"] == "rbgp-rib/1.2")
             .unwrap();
         assert_eq!(
-            JSON_LINES_FORMAT_VERSION, "1.1",
+            JSON_LINES_FORMAT_VERSION, "1.2",
             "a format bump renames the rbgp-rib inventory contract"
         );
         let shapes = &contract["record_json_contracts"];
@@ -3607,6 +3607,12 @@ mod tests {
             router_id: "192.0.2.9".into(),
         });
         route.atomic_aggregate = true;
+        route.injection_owner = "rtbh-pop1".into();
+        route.lease_generation = Some(crate::proto::LeaseGeneration {
+            incarnation: u64::MAX,
+            sequence: 7,
+        });
+        route.lease_remaining_ms = Some(9_500);
         let record = serde_json::to_value(JsonLinesRoute {
             r#type: "route",
             route: JsonRouteRef(&route),
@@ -3617,6 +3623,12 @@ mod tests {
         assert_json_lines_inventory_shape(
             &record["route"]["aggregator"],
             &contract["nested_json_contracts"][1],
+        );
+        let lease = &record["route"]["lease"];
+        assert_json_lines_inventory_shape(lease, &contract["nested_json_contracts"][2]);
+        assert_json_lines_inventory_shape(
+            &lease["generation"],
+            &contract["nested_json_contracts"][3],
         );
         let end = serde_json::to_value(JsonLinesEnd {
             r#type: "end",
@@ -3650,6 +3662,7 @@ mod tests {
                     peer_address: "fe80::1".into(),
                     peer_interface: "eth0".into(),
                     path_id: 7,
+                    injection_owner: "rtbh-pop1".into(),
                     ..Default::default()
                 };
                 *server.state.list_route_pages.lock().await = vec![
@@ -3687,7 +3700,8 @@ mod tests {
                     .unwrap();
                 let records = json_lines_records(&bytes);
                 assert_eq!(records[0]["format"], "rbgp-rib");
-                assert_eq!(records[0]["format_version"], "1.1");
+                assert_eq!(records[0]["format_version"], "1.2");
+                assert_eq!(records[1]["route"]["lease"]["owner"], "rtbh-pop1");
                 assert_eq!(
                     records[0]["view"],
                     match rpc {

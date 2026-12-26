@@ -350,6 +350,11 @@ behavior.
 | CLI | Command paths `rbgp evpn received PEER` and `rbgp evpn advertised PEER` used with `--route-type` 1–5, and the `evpn-peer-page-v1` key/type floor of their `--json` page: `view`, `neighbor`, `routes`, `next_page_token`, `total_count`, `page_version` (`epoch`, `generation`), and each row's 17 route keys. | Other flags, human-readable output, unfiltered or Type 6 output, the conditional `prefix_sid`, `smet`, `stale`, and `llgr_stale` row keys (omitted when absent/false and outside the `evpn-peer-page-v1` key/type floor), base `rbgp evpn`, `rbgp evpn explain`, and injection, runtime, instance, segment and dataplane commands. |
 | Metrics | Names, types and label sets of the nine series in the inventory's `metrics.scoped_rr_only_series`, including `family="l2vpn_evpn"` on `bgp_rib_prefixes`, `bgp_rib_loc_prefixes`, `bgp_rib_adj_out_prefixes` and `bgp_route_refresh_stale_entries`. | The EVPN table gauges count the whole table, including any Type 6 routes. `bgp_gr_stale_routes` sums the routes a peer currently holds GR- or LLGR-stale across all families; it falls as routes are re-advertised, withdrawn or swept, while per-route GR and LLGR stale state is reported on `EvpnRouteEntry.stale` and `EvpnRouteEntry.llgr_stale`. VTEP `evpn_*` series stay alpha. |
 
+As a one-time pre-freeze exception, `page_version.epoch` changed in place
+from a number to a decimal string in both plain `-j` and `--json-version 1`
+for these peer views. Like the extended-communities correction, this keeps
+all 64 bits exact in readers that use floating-point numbers.
+
 `RibService.ListBestEvpnRoutes` supplies the bounded selected Loc-RIB view.
 Base `rbgp evpn` prints the whole best table by walking every
 `ListBestEvpnRoutes` page and remains outside v1.
@@ -468,15 +473,19 @@ separate inventory entry explicitly pins them. The exit-code entry pins the exit
 `config diff`, `config plan`, `config apply`, `config confirm`, `config abort`,
 `diff advertised` and `doctor`, and reserves 64 for parser and usage errors on
 every command, so a usage error never reads as "changes present" or "red
-checks". `config diff` and `diff advertised` follow `diff`(1): 0 no
-differences, 1 differences, 2 an error. The versioned machine formats
+checks". `config diff CANDIDATE` and `diff advertised` follow `diff`(1):
+0 no differences, 1 differences, 2 an error. `config diff --history N`
+returns 0 for no change, 1 for a committable rollback, 2 for an error and
+3 for a rejected plan. Its `PreviewConfigRollback` RPC is outside v1.
+The versioned machine formats
 currently include `rbgp-json/2.0` (`-j --json-version 2` for `neighbor`, including
 `summary` and neighbor actions, and for `flowspec` listings), `rbgp-json/1.8`
-(`-j --json-version 1` elsewhere), `rbgp-rib/1.1` (explicit `--json-lines`
+(`-j --json-version 1` elsewhere), `rbgp-rib/1.2` (explicit `--json-lines`
 accepted-unicast listings), `rbgp-ribdiff/1`, and `rbgp-ribsnap/2`. Neighbor
 JSON reports `rib_status` and allows a null `prefixes_sent` in lists and
 detail; FlowSpec version 2 omits the legacy `components` field. The RIB JSON-lines header
-declares `format: "rbgp-rib"` and `format_version: "1.1"`; additive optional
+declares `format: "rbgp-rib"` and `format_version: "1.2"`. Version 1.2 covers
+the optional `route.lease` object, also present in some 1.1 streams. Additive optional
 fields increment the minor version, while incompatible types, meaning, or
 removal require a major version. Its header, route, and terminal count records
 have executable key/type floors. Ordinary `--json` arrays and bounded
