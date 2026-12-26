@@ -968,7 +968,7 @@ pub struct RibManager {
     /// Global cross-peer attribute intern table (LAN-336). Owned by this
     /// task like everything else — lock-free by construction. Every route
     /// insertion seam interns `route.attributes` here BEFORE storing the
-    /// route. Unicast UPDATE chunks amortize collection by displaced count
+    /// route. UPDATE chunks amortize collection by displaced count
     /// and deadline; explicit teardown sweeps remain immediate.
     attr_intern: crate::attr_intern::AttrInternTable,
     /// Weak unicast, VPN, labeled, RTC and BGP-LS results, separate from the swept ingest and
@@ -3058,8 +3058,7 @@ const ORR_REBUILD_COALESCE_MAX: u32 = 32;
 /// design: the backlog is work the actor already owes, so the next slice
 /// should run as soon as queued updates and queries have had a turn.
 const DIRTY_RESYNC_BACKLOG_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
-// Bound deferred unicast garbage by displaced routes and elapsed time. Small
-// intern tables retain immediate collection; retain scans capacity, not length.
+// Bound deferred attribute cleanup by displaced routes and elapsed time.
 const ATTR_INTERN_GC_DISPLACED_LIMIT: usize = 4096;
 const ATTR_INTERN_GC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 const ROUTE_EVENT_HISTORY_CAPACITY: usize = 4096;
@@ -3731,10 +3730,13 @@ impl RibManager {
         self.attr_intern_gc_displaced = self.attr_intern_gc_displaced.saturating_add(displaced);
         let now = tokio::time::Instant::now();
         let deadline = self.arm_attr_gc();
-        if self.attr_intern.capacity() <= ATTR_INTERN_GC_DISPLACED_LIMIT
-            || self.attr_intern_gc_displaced >= ATTR_INTERN_GC_DISPLACED_LIMIT
-            || now >= deadline
-        {
+        // Retain scans capacity, not length. A tombstone can lower the
+        // current capacity, so the count can cross the limit without tying it.
+        let limit = self
+            .attr_intern
+            .capacity()
+            .min(ATTR_INTERN_GC_DISPLACED_LIMIT);
+        if self.attr_intern_gc_displaced >= limit || now >= deadline {
             if self.attr_intern.gc_split() {
                 self.attr_intern_gc_deadline = Some(now);
             } else {

@@ -3,6 +3,15 @@ use crate::test_support::peer_v4;
 
 pub(super) mod paged;
 
+/// Direct handler tests have no actor loop. Service only a timer the
+/// operation actually armed, after checking the immediate route state.
+pub(super) fn collect_scheduled_attributes(manager: &mut RibManager) {
+    if let Some(deadline) = manager.attr_intern_gc_deadline {
+        assert!(deadline <= tokio::time::Instant::now() + ATTR_INTERN_GC_INTERVAL);
+        manager.gc_attr_intern_on_timer();
+    }
+}
+
 #[test]
 fn evpn_withdraw_gcs_attr_intern_under_mac_mobility() {
     // Regression: RFC 7432 §7.7 MAC Mobility re-advertises the SAME EVPN route
@@ -187,6 +196,7 @@ fn unicast_inject_replace_reclaims_attr_intern_after_loc_rib_recompute() {
         manager.loc_rib.get(&Prefix::V4(prefix)).map(|r| r.peer),
         Some(peer_v4(Ipv4Addr::new(10, 0, 0, 1)))
     );
+    collect_scheduled_attributes(&mut manager);
     assert_eq!(
         manager.attr_intern.len(),
         1,
@@ -432,17 +442,16 @@ fn unicast_announce_replace_reclaims_attr_intern() {
         manager.process_announce_chunk(peer, vec![route], None);
     }
 
-    let intern = manager.attr_intern.len();
-    assert_eq!(
-        intern, 1,
-        "unicast re-advertise (replace, no withdraw) churn leaked the intern table: \
-         {intern} interned sets after {moves} replaces (must collapse to the single \
-         live route's set)"
-    );
     assert_eq!(
         manager.ribs[&peer].len(),
         1,
         "the same prefix collapses to one live route"
+    );
+    collect_scheduled_attributes(&mut manager);
+    assert_eq!(
+        manager.attr_intern.len(),
+        1,
+        "only the live route's set should remain after {moves} replaces"
     );
 }
 
@@ -477,6 +486,7 @@ fn bgpls_withdraw_reclaims_attr_intern_after_loc_rib_recompute() {
         0,
         "every churned BGP-LS route was removed from the Loc-RIB"
     );
+    collect_scheduled_attributes(&mut manager);
     assert_eq!(
         manager.attr_intern.len(),
         0,
@@ -766,7 +776,7 @@ fn cross_peer_identical_attrs_share_one_global_intern_entry() {
 fn cross_peer_churn_keeps_global_intern_table_flat_and_teardown_reclaims() {
     // Reclaim proof for the global table (same discipline as the slab
     // slot-reuse test): steady-state replace churn across two peers must
-    // hold the table at exactly one entry per live attribute set — a table
+    // leave one entry per live attribute set after collection — a table
     // that only grows is a soak-killer. Afterwards, tearing down one peer
     // keeps the shared entries alive (the other peer still references
     // them); tearing down the last peer drops the table to zero.
@@ -799,6 +809,7 @@ fn cross_peer_churn_keeps_global_intern_table_flat_and_teardown_reclaims() {
                 .collect();
             manager.process_announce_chunk(peer, routes, None);
         }
+        collect_scheduled_attributes(&mut manager);
         assert_eq!(
             manager.attr_intern.len(),
             usize::from(n),
@@ -864,6 +875,70 @@ fn diverse_injected_fixture(metrics: BgpMetrics) -> (RibManager, mpsc::Sender<Ri
         response.try_recv().unwrap().unwrap();
     }
     (manager, tx)
+}
+
+/// Keep the inventory fixed while one route alternates between two live sets.
+#[tokio::test(start_paused = true)]
+async fn small_attr_gc_bounds_visits_per_displaced_route() {
+    use crate::attr_intern::GC_VISITS;
+
+    let mut work = Vec::new();
+    for sets in [64, 256, 1024, 3000, 4096] {
+        let (_tx, rx) = mpsc::channel(8);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+        manager.ribs.insert(peer, AdjRibIn::new(peer));
+        let held = paged::populate(&mut manager, sets);
+        manager.process_announce_chunk(peer, vec![diverse_unicast_route(0, 0)], None);
+
+        let limit = manager
+            .attr_intern
+            .capacity()
+            .min(ATTR_INTERN_GC_DISPLACED_LIMIT);
+        let visits = GC_VISITS.get();
+        for i in 1..=limit {
+            let route = diverse_unicast_route(0, u32::from(i % 2 != 0));
+            manager.process_announce_chunk(peer, vec![route], None);
+        }
+        assert_eq!(manager.attr_intern.len(), held.len());
+        assert_eq!(manager.attr_intern_gc_displaced, 0);
+        work.push((held.len(), limit, GC_VISITS.get() - visits));
+    }
+    assert!(
+        work.iter()
+            .all(|&(sets, displaced, visits)| visits == sets && visits <= displaced),
+        "(sets, displacements, occupied slots scanned): {work:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn small_attr_gc_reclaims_by_first_deadline_while_idle() {
+    let (tx, rx) = mpsc::channel(8);
+    let metrics = BgpMetrics::new();
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, metrics.clone());
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+    manager.ribs.insert(peer, AdjRibIn::new(peer));
+    for med in [0, 1] {
+        manager.process_announce_chunk(peer, vec![diverse_unicast_route(0, med)], None);
+    }
+    tokio::time::advance(Duration::from_millis(500)).await;
+    let current = diverse_unicast_route(0, 2);
+    let prefix = current.prefix;
+    manager.process_announce_chunk(peer, vec![current], None);
+    let gauge = || gauge_metric_value(&metrics, "bgp_rib_attr_intern_global_size", &[]);
+    assert!((gauge() - 3.0).abs() < f64::EPSILON);
+    let actor = tokio::spawn(manager.run_actor());
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(499)).await;
+    tokio::task::yield_now().await;
+    assert!((gauge() - 3.0).abs() < f64::EPSILON);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    assert!((gauge() - 1.0).abs() < f64::EPSILON);
+    drop(tx);
+    let manager = actor.await.unwrap();
+    assert!(manager.attr_intern_gc_deadline.is_none());
+    assert_eq!(manager.loc_rib.get(&prefix).unwrap().med_attr(), Some(2));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1263,7 +1338,7 @@ async fn unicast_attr_gc_amortizes_sparse_large_capacity_tables() {
 }
 
 /// Batches that each displace one row of a typed family, against a table
-/// large enough to defer: the whole-table sweeps are bounded by the displaced
+/// larger than the displaced limit: sweeps are bounded by that
 /// limit and the deadline, not by the batch count. `exact` also pins the table
 /// size, for families whose displaced sets nothing else retains.
 async fn assert_typed_family_sweeps_are_deferred(
@@ -2048,6 +2123,7 @@ fn evpn_export_policy_replacements_keep_the_intern_table_steady() {
                 .unwrap();
         }
         assert!(fixture.exported(0, 0).communities().contains(&community));
+        collect_scheduled_attributes(&mut fixture.manager);
         assert!(
             previous.iter().all(|weak| weak.upgrade().is_none()),
             "generation {generation}: replaced export sets must be reclaimed"
@@ -2067,8 +2143,8 @@ fn evpn_export_policy_replacements_keep_the_intern_table_steady() {
 
 #[test]
 fn evpn_export_sets_reclaimed_when_a_paced_withdrawal_completes() {
-    // The withdraw chunk sweeps once its fanout parks after the first
-    // receiver; the later receivers still hold their rows then.
+    // When fanout parks after the first receiver, the later receivers
+    // still hold their rows. Their commits must also count toward GC.
     let mut fixture = evpn_export_fixture();
     let exported = fixture.exported_sets(0);
     fixture.drain_outbound();

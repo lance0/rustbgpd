@@ -5200,8 +5200,8 @@ fn evpn_local_ownership_svi_and_originator_all_orders_and_api() {
     }
 }
 
-/// Dropping a saved route frees its attributes in the same step, whether its
-/// role replaces it or withdraws it.
+/// Replacing or withdrawing a saved route releases its attributes by the
+/// next scheduled sweep without delaying the visible ownership change.
 #[test]
 fn evpn_displaced_route_attributes_leave_the_intern_table() {
     use crate::update::LocalEvpnOrigin;
@@ -5222,6 +5222,8 @@ fn evpn_displaced_route_attributes_leave_the_intern_table() {
         // The event history also holds recent best routes; leave it out.
         shared.manager.evpn_route_event_history.clear();
         assert_eq!(shared.inject(30, first), Ok(()));
+        shared.assert_daemon_route(30, true, "saved route replaced");
+        super::attr_intern::collect_scheduled_attributes(&mut shared.manager);
         assert_eq!(
             interned(&shared),
             [false, true, true],
@@ -5230,6 +5232,8 @@ fn evpn_displaced_route_attributes_leave_the_intern_table() {
 
         shared.manager.evpn_route_event_history.clear();
         assert_eq!(shared.withdraw(second), Ok(()));
+        shared.assert_daemon_route(30, false, "saved route withdrawn");
+        super::attr_intern::collect_scheduled_attributes(&mut shared.manager);
         assert_eq!(
             interned(&shared),
             [false, false, true],
