@@ -1081,6 +1081,80 @@ fn a_client_with_own_keys_does_not_join_a_list_that_has_them() {
     rig.check("own keys", &[V4, V6]);
 }
 
+/// What clients have before the first release.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Before {
+    LearnedV4,
+    LearnedV6(u16),
+    Injected,
+    /// Injected after the policy change, not before.
+    InjectedLast,
+}
+
+/// Clients had some routes before the hold, or got a blackhole in it, and
+/// still share the list. After a policy change in the hold they need their
+/// records. There is room for the list, but not for each to note IPv4 itself:
+/// without it, they would miss IPv4 until IPv6 is released.
+#[test]
+fn clients_with_a_few_routes_before_a_release_share_its_list() {
+    const NEW: u32 = 100;
+    let families = [V4, V6];
+    let host = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 1), 32));
+    for before in [
+        Before::LearnedV4,
+        Before::LearnedV6(1),
+        Before::LearnedV6(1_024),
+        Before::Injected,
+        Before::InjectedLast,
+    ] {
+        for moved in [true, false] {
+            let what = format!("{before:?}, moved {moved}");
+            let early = match before {
+                Before::LearnedV4 => v4_rows(1),
+                Before::LearnedV6(count) => v6_rows(count),
+                Before::Injected | Before::InjectedLast => vec![],
+            };
+            let ipv6 = |row: &&Route| matches!(row.prefix, Prefix::V6(_));
+            let early_v6 = early.iter().filter(ipv6).count();
+            let mut rig = Rig::held_after(early, ROWS, &[&families[..]; 10]);
+            // Ten lists of their own need 32 bytes for each route and client.
+            let few = early_v6 + NEW as usize;
+            let room = ROWS as usize * 48 + 10 * few * 2 * 32;
+            assert!(room < 10 * ROWS as usize * 32);
+            rig.m.pending_group_admitted.set_test_daemon_limit(room);
+            if before == Before::Injected {
+                rig.inject(v4_blackhole(host));
+            }
+            if moved {
+                rig.deny(&[make_indexed_route(2 * ROWS, FEED).prefix]);
+                rig.settle();
+            }
+            if before == Before::InjectedLast {
+                rig.inject(v4_blackhole(host));
+            }
+            rig.settle();
+            rig.m.handle_update(end_of_rib(SOURCE, V4));
+            rig.settle();
+            let blackhole = matches!(before, Before::Injected | Before::InjectedLast);
+            let all = ROWS as usize + early_v6 + usize::from(blackhole);
+            for (at, client) in rig.clients.iter().enumerate() {
+                assert_eq!(client.table.len(), all, "{what}: client {at}");
+                let [listed, _] = rig.noted(at).expect("a record");
+                assert!(listed >= ROWS as usize - 1, "{what}: {listed} listed");
+            }
+            assert_eq!(rig.lists(), 1, "{what}");
+            rig.change(v4_rows(ROWS + NEW).split_off(ROWS as usize), vec![]);
+            rig.settle();
+            assert!(rig.m.selection_deferred(V6));
+            let all = all + NEW as usize;
+            assert!(rig.clients.iter().all(|c| c.table.len() == all));
+            rig.check(&what, &families);
+            // After a policy change, each family goes out whole.
+            assert!(moved || rig.repeats() == [0; 10], "{what}");
+        }
+    }
+}
+
 /// Clients that connect between the two releases, and get their first table then,
 /// share the second list too.
 #[test]
