@@ -182,7 +182,8 @@ async fn few_routes_without_pages_leave_in_the_first_turn() {
                 0,
                 "VPN rows in the first turn"
             );
-            assert_eq!(wire.len(), left.len() + VPN_ROWS as usize - 10);
+            // The rule's withdrawal leaves with the first page.
+            assert_eq!(wire.len(), left.len() + 1 + VPN_ROWS as usize - 10);
         }
         drain_source_departure(&mut manager);
         read(&mut receiver, &mut wire);
@@ -190,6 +191,109 @@ async fn few_routes_without_pages_leave_in_the_first_turn() {
         let fallback = [("source_departure", "ineligible_shape", 1.0)];
         assert_paced_fallbacks(&manager.metrics, if over { &fallback } else { &[] });
     }
+}
+
+/// 1,024 `FlowSpec` rules can have many clients. They get the withdrawals in
+/// the first pages, ahead of those of the VPN routes.
+#[tokio::test(start_paused = true)]
+async fn flowspec_withdrawals_leave_in_the_first_pages() {
+    let (_tx, mut manager, mut receiver) = setup(false);
+    manager.handle_update(vpn_rows(SOURCE, 0..1_024));
+    manager.handle_update(vpn_rows(SOURCE, 1_024..VPN_ROWS));
+    let mut rules = rule(SOURCE);
+    let RibUpdate::RoutesReceived {
+        flowspec_announced, ..
+    } = &mut rules
+    else {
+        unreachable!()
+    };
+    *flowspec_announced = (0..1_024_u16)
+        .map(|row| {
+            let [a, b] = row.to_be_bytes();
+            let prefix = Ipv4Prefix::new(Ipv4Addr::new(10, a, b, 0), 24);
+            let mut route = make_flowspec_route(SOURCE);
+            route.rule.components = vec![rustbgpd_wire::FlowSpecComponent::DestinationPrefix(
+                rustbgpd_wire::FlowSpecPrefix::V4(prefix),
+            )];
+            route
+        })
+        .collect();
+    manager.handle_update(rules);
+    drain_route_chunks(&mut manager);
+    let gone = |receiver: &mut mpsc::Receiver<OutboundRouteUpdate>| {
+        let mut rows = [0; 2];
+        while let Ok(update) = receiver.try_recv().map(delivered) {
+            rows[0] += update.flowspec_withdraw.len();
+            rows[1] += update.vpn_withdraw.len();
+        }
+        rows
+    };
+    gone(&mut receiver);
+    manager.handle_update(down(SOURCE));
+    assert_eq!(manager.loc_rib.flowspec_len(), 0);
+    let mut total = [0; 2];
+    loop {
+        let rows = gone(&mut receiver);
+        assert!(
+            rows[0] <= WIDE_KEYS_PER_PAGE,
+            "{} rules in one turn",
+            rows[0]
+        );
+        assert!(rows[1] == 0 || total[0] == 1_024, "VPN routes went first");
+        total = [total[0] + rows[0], total[1] + rows[1]];
+        if manager.source_departure.is_none() {
+            break;
+        }
+        manager.advance_source_departure();
+    }
+    assert_eq!(total, [1_024, VPN_ROWS as usize]);
+    assert_paced_fallbacks(&manager.metrics, &[]);
+}
+
+/// A client that is owed End-of-RIB while the source leaves gets each marker
+/// once, behind the last withdrawal of that family.
+#[tokio::test(start_paused = true)]
+async fn owed_markers_follow_the_last_withdrawal_of_their_family() {
+    let (_tx, mut manager, mut receiver) = setup(false);
+    let client = peer_v4(Ipv4Addr::new(10, 1, 0, 1));
+    manager.handle_update(vpn_rows(SOURCE, 0..1_024));
+    manager.handle_update(vpn_rows(SOURCE, 1_024..VPN_ROWS));
+    manager.handle_update(targets(SOURCE, 0, 200..210));
+    manager.handle_update(rule(SOURCE));
+    drain_route_chunks(&mut manager);
+    // The VPN marker also waits for the client's RT-Constrain End-of-RIB.
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: client,
+        session_id: 1,
+        afi: RTC.0,
+        safi: RTC.1,
+    });
+    while receiver.try_recv().map(delivered).is_ok() {}
+    manager.handle_update(down(SOURCE));
+    let families = [V4, (Afi::Ipv4, Safi::FlowSpec)];
+    for family in families {
+        manager.owe_eor(client, family);
+    }
+    let (mut ends, mut gone) = (Vec::new(), [0; 2]);
+    loop {
+        // The retry tick can come between two pages.
+        manager.retry_eor_markers(client, true);
+        while let Ok(update) = receiver.try_recv().map(delivered) {
+            let rows = [update.vpn_withdraw.len(), update.flowspec_withdraw.len()];
+            for (index, family) in families.iter().enumerate() {
+                gone[index] += rows[index];
+                assert!(rows[index] == 0 || !ends.contains(family), "{family:?}");
+            }
+            ends.extend(update.end_of_rib.iter().copied());
+        }
+        if manager.source_departure.is_none() {
+            break;
+        }
+        manager.advance_source_departure();
+    }
+    assert_eq!(gone, [VPN_ROWS as usize, 1]);
+    assert_eq!(ends.len(), 2);
+    assert!(families.iter().all(|family| ends.contains(family)));
 }
 
 /// Without a table that needs pages, few routes of these families are a

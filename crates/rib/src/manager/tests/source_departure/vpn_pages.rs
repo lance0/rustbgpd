@@ -41,6 +41,8 @@ fn feed(manager: &mut RibManager, source: Ipv4Addr, rows: u32, local_pref: u32) 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
     Grouped,
+    /// A group of one, because no other client has its export policy.
+    OwnPolicy,
     AddPath,
     Vantage,
 }
@@ -56,6 +58,7 @@ fn vpn_join(
         sendable_families,
         add_path_send_families,
         orr_vantage,
+        export_policy,
         route_reflector_client,
         is_ebgp,
         peer_asn,
@@ -67,6 +70,19 @@ fn vpn_join(
     *sendable_families = vpn_sendable();
     match kind {
         Kind::Grouped => {}
+        Kind::OwnPolicy => {
+            let prefix = Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0);
+            let mut entry = super::super::update_groups::deny_statement(prefix);
+            entry.prefix = None;
+            entry.action = rustbgpd_policy::PolicyAction::Permit;
+            entry.modifications.set_med = Some(index.into());
+            *export_policy = Some(rustbgpd_policy::PolicyChain::new(vec![
+                rustbgpd_policy::Policy {
+                    entries: vec![entry],
+                    default_action: rustbgpd_policy::PolicyAction::Permit,
+                },
+            ]));
+        }
         Kind::AddPath => *add_path_send_families = vec![(V4, 2)],
         Kind::Vantage => {
             *orr_vantage = Some(IpAddr::V4(Ipv4Addr::new(10, 0, B, X)));
@@ -164,7 +180,11 @@ fn peaks(kind: Kind, clients: usize, rows: u32) -> [usize; 2] {
 
 #[tokio::test(start_paused = true)]
 async fn vpn_departure_work_per_poll_does_not_grow_with_the_table() {
-    for (kind, bound) in [(Kind::Grouped, QUIET_PAGE), (Kind::AddPath, QUIET_PAGE / 8)] {
+    for (kind, bound) in [
+        (Kind::Grouped, QUIET_PAGE),
+        (Kind::OwnPolicy, QUIET_PAGE / 8),
+        (Kind::AddPath, QUIET_PAGE / 8),
+    ] {
         for clients in [8, 32] {
             let small = peaks(kind, clients, 8_192);
             let large = peaks(kind, clients, 16_384);
