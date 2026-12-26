@@ -1748,7 +1748,9 @@ impl World {
 
     async fn limit(&mut self, limits: BTreeMap<u8, [Option<u32>; 2]>) {
         let activate = self.prepare_limits(&limits).await;
-        self.apply_limits(limits, activate).await;
+        let response = self.send_limits(&limits, activate).await;
+        let accepted = self.answer(response).await.is_ok() && activate;
+        self.end_limits(limits, accepted);
     }
 
     async fn prepare_limits(&mut self, limits: &BTreeMap<u8, [Option<u32>; 2]>) -> bool {
@@ -1771,7 +1773,11 @@ impl World {
         prepared.is_ok()
     }
 
-    async fn apply_limits(&mut self, limits: BTreeMap<u8, [Option<u32>; 2]>, activate: bool) {
+    async fn send_limits(
+        &mut self,
+        limits: &BTreeMap<u8, [Option<u32>; 2]>,
+        activate: bool,
+    ) -> oneshot::Receiver<Result<(), String>> {
         for client in &mut self.clients {
             client.changed |= limits.contains_key(&client.n) || self.limits.contains_key(&client.n);
         }
@@ -1783,7 +1789,11 @@ impl World {
             reply,
         })
         .await;
-        let accepted = self.answer(response).await.is_ok() && activate;
+        response
+    }
+
+    /// The answer to a change of the limits was read.
+    fn end_limits(&mut self, limits: BTreeMap<u8, [Option<u32>; 2]>, accepted: bool) {
         self.next_limits = None;
         let past = self.past_old_limit.take();
         assert!(accepted || past.is_none(), "refused, but {past:?}");
@@ -2360,6 +2370,27 @@ impl World {
         }
     }
 
+    /// Turns until no client was sent anything for two seconds, which is longer
+    /// than any timer that a client can wait for here.
+    async fn settle(&mut self) {
+        let messages = |world: &Self| -> usize {
+            let clients = world.clients.iter();
+            clients.map(|client| client.messages).sum()
+        };
+        let mut quiet = 0;
+        for _ in 0..10_000 {
+            let before = messages(self);
+            let idle = self.poll().await;
+            self.advance(Duration::from_millis(20)).await;
+            let nothing = idle && before == messages(self);
+            quiet = if nothing { quiet + 1 } else { 0 };
+            if quiet == 100 {
+                return;
+            }
+        }
+        panic!("{}: the clients are still sent routes", self.context);
+    }
+
     /// `n` connects as a client that reads everything.
     async fn connect(&mut self, n: u8, families: &[Family], policy: Option<PolicyChain>) {
         self.clock += 1;
@@ -2429,9 +2460,8 @@ async fn a_policy_move_in_a_hold_sends_no_held_route() {
 }
 
 // A client with a maximum gets the rest of the table as soon as the maximum is
-// removed, also before the answer to the removal is read: the resend timer runs
-// already for another client, which stopped reading, and is due when the removal
-// arrives. A refused change sends nothing.
+// removed. Here it reads those routes before the answer to the removal is read,
+// which the manager had given by then. A refused change sends nothing.
 #[tokio::test(start_paused = true)]
 async fn a_removed_limit_can_send_before_its_answer_is_read() {
     let mut world = World::new(4, None, false);
@@ -2444,7 +2474,7 @@ async fn a_removed_limit_can_send_before_its_answer_is_read() {
     for n in [5, 6] {
         world.announce(n, 60).await;
     }
-    world.pass(200).await;
+    world.settle().await;
     let sent = |world: &World| [0, 1].map(|at| world.clients[at].prefixes()[0]);
     let [limited, all] = sent(&world);
     assert_eq!(limited, 5);
@@ -2452,25 +2482,24 @@ async fn a_removed_limit_can_send_before_its_answer_is_read() {
 
     // Client 6 has more than its new maximum, so client 5 keeps its own.
     world.limit(BTreeMap::from([(6, [Some(5), None])])).await;
-    world.pass(200).await;
+    world.settle().await;
     assert_eq!(sent(&world), [5, all]);
 
-    world.clients[1].parked = true;
-    for _ in 0..80 {
-        world.announce(5, 1).await;
-        world.pass(1).await;
-    }
-    assert_eq!(
-        world.clients[1].rx.capacity(),
-        0,
-        "client 6 can be sent more"
-    );
     let none = BTreeMap::new();
     assert!(world.prepare_limits(&none).await);
-    world.advance(Duration::from_secs(1)).await;
-    world.apply_limits(none, true).await;
+    let mut response = world.send_limits(&none, true).await;
+    for _ in 0..1_000 {
+        if sent(&world)[0] > 5 {
+            break;
+        }
+        world.poll().await;
+        world.advance(Duration::from_millis(20)).await;
+    }
+    assert!(sent(&world)[0] > 5, "client 5 gets no more routes");
+    let answer = response.try_recv();
+    let answer = answer.expect("the routes came before the answer was given");
+    world.end_limits(none, answer.is_ok());
     assert_eq!(world.seen.past_old_limit, 1);
-    assert!(sent(&world)[0] > 5);
     assert_eq!(world.limits_accepted, [true, false, true]);
 }
 
