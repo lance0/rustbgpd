@@ -498,8 +498,10 @@ def check(root: Path) -> list[str]:
             errors.append(f"{command} must run {where}")
 
     core_tests = jobs.get("core_tests", "")
+    # Whole commands: an exclusion or filter added at the end would drop tests from both parts.
+    core_test_lines = Counter(re.sub(r"^(?:- )?run: ", "", line) for line in _logical_lines(core_tests))
     for command in CORE_TESTS_COMMANDS:
-        if text.count(command) != 1 or command not in core_tests:
+        if text.count(command) != 1 or core_test_lines[command] != 1:
             errors.append(f"{command} must exist exactly once in core_tests")
     if "        part: [rib, rest]\n" not in core_tests or "      fail-fast: false\n" not in core_tests:
         errors.append("core_tests must run both parts on separate matrix runners without canceling either")
