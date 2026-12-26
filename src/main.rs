@@ -15272,6 +15272,9 @@ peer_group = "slow"
     /// while strict `resolved_neighbors()` continues to reject it.
     #[test]
     fn resolved_neighbors_for_startup_defers_missing_link_local_interface() {
+        use crate::config::DIAL_PORT;
+        use std::net::SocketAddr;
+
         let config: Config = toml::from_str(
             r#"
 [global]
@@ -15298,7 +15301,7 @@ link_local_next_hop = true
         assert_eq!(startup.len(), 2);
         assert_eq!(
             startup[0].transport_config.remote_addr,
-            "127.0.0.2:179".parse().unwrap()
+            SocketAddr::new("127.0.0.2".parse().unwrap(), DIAL_PORT)
         );
         assert_eq!(
             startup[1].transport_config.peer_interface.as_deref(),
@@ -15307,7 +15310,7 @@ link_local_next_hop = true
         assert_eq!(startup[1].transport_config.peer_scope_id, None);
         assert_eq!(
             startup[1].transport_config.remote_addr,
-            "[fe80::1]:179".parse().unwrap()
+            SocketAddr::new("fe80::1".parse().unwrap(), DIAL_PORT)
         );
         assert!(startup[1].transport_config.peer.link_local_next_hop);
     }

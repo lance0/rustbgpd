@@ -998,6 +998,11 @@ fn evpn_core_isolation_bounds_timers_and_requires_a_bound_segment() {
         ),
         ("uplinks = [\"eth1\", \"eth1\"]", "duplicate uplink"),
         ("uplinks = [\"\"]", "not a Linux interface name"),
+        // The final é takes two bytes: 15 characters exceed IFNAMSIZ - 1.
+        (
+            "uplinks = [\"eth12345678901é\"]",
+            "not a Linux interface name",
+        ),
     ] {
         let toml = core_isolation_toml(
             "bond1",
@@ -1008,7 +1013,8 @@ fn evpn_core_isolation_bounds_timers_and_requires_a_bound_segment() {
     }
     parse(&core_isolation_toml(
         "bond1",
-        "[evpn_core_isolation]\nenabled = true\nbackstop_seconds = 10\nhold_after_sync_seconds = 10\n",
+        "[evpn_core_isolation]\nenabled = true\nbackstop_seconds = 10\nhold_after_sync_seconds = 10\n\
+         uplinks = [\"eth1234567890é\"]\n",
     ))
     .unwrap();
 

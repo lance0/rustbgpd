@@ -76,6 +76,62 @@ fn grpc_tls_expiry_warning_window_defaults_off_and_accepts_u32() {
 }
 
 #[test]
+fn grpc_tcp_disabled_without_explicit_uds_keeps_the_implicit_listener() {
+    let toml_str = format!(
+        "{}\n[global.telemetry.grpc_tcp]\nenabled = false\n",
+        valid_toml_no_grpc_security()
+    );
+    let config = parse_strict(&toml_str).expect("implicit UDS keeps one listener enabled");
+    assert_eq!(
+        config.grpc_listeners(),
+        vec![implicit_uds_listener(&config)]
+    );
+
+    let explicit_opt_out = format!(
+        "{}\n[global.telemetry.grpc_uds]\nenabled = false\n",
+        valid_toml_no_grpc_security()
+    );
+    let error = parse_strict(&explicit_opt_out).unwrap_err().to_string();
+    assert!(
+        error.contains("at least one gRPC listener must be enabled"),
+        "{error}"
+    );
+}
+
+#[test]
+fn grpc_uds_mode_limit_depends_on_listener_enablement() {
+    let token = NamedTempFile::new().unwrap();
+    fs::write(token.path(), "secret").unwrap();
+    let base = format!(
+        "{}\n[security.grpc.roles]\nops = 'operator'\n\
+         [global.telemetry.grpc_tcp]\naddress = '127.0.0.1:50051'\n\
+         token_file = {:?}\nprincipal = 'ops'\n\
+         [global.telemetry.grpc_uds]\nprincipal = 'ops'\n",
+        valid_toml_no_grpc_security(),
+        token.path()
+    );
+    let disabled = parse_strict(&format!("{base}enabled = false\nmode = 512")).unwrap();
+    assert!(matches!(
+        disabled.grpc_listeners().as_slice(),
+        [GrpcListener::Tcp { .. }]
+    ));
+    let schema: serde_json::Value = serde_json::from_str(&config_json_schema()).unwrap();
+    let mode = &schema["$defs"]["GrpcUdsListenerConfig"]["properties"]["mode"];
+    assert!(mode.as_object().unwrap().get("maximum").is_none(), "{mode}");
+    parse_strict(&format!("{base}mode = 511")).unwrap();
+    let error = parse_strict(&format!("{base}mode = 512")).unwrap_err();
+    assert!(error.to_string().contains("grpc_uds.mode"));
+
+    let both_off = format!(
+        "{}\n[global.telemetry.grpc_tcp]\nenabled = false\n\
+         [global.telemetry.grpc_uds]\nenabled = false\n",
+        valid_toml_no_grpc_security()
+    );
+    let error = parse_strict(&both_off).unwrap_err();
+    assert!(error.to_string().contains("at least one gRPC listener"));
+}
+
+#[test]
 fn grpc_explicit_uds_opt_out_disables_the_implicit_listener() {
     let toml_str = format!(
         "{}\n[global.telemetry.grpc_tcp]\naddress = \"127.0.0.1:50051\"\n\n[global.telemetry.grpc_uds]\nenabled = false\n",

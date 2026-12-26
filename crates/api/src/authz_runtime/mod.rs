@@ -17,4 +17,7 @@ mod tests;
 pub(crate) use context::BearerAuthSecret;
 pub use context::{GrpcAuthAuditContext, GrpcAuthnKind};
 pub use decision::{GrpcAuthAuditDecision, audit_decision_for_path};
+#[cfg(test)]
+pub(crate) use layer::ERROR_MESSAGE_CUT;
+pub(crate) use layer::cut_error_message;
 pub use layer::{GrpcAuthzLayer, GrpcAuthzService, GrpcResponseBody};

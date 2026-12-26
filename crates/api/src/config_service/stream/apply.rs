@@ -12,7 +12,7 @@ use super::{AdmissionAudit, FRAME_VERSION, StreamPlanState, principal_role};
 use crate::audit::{GrpcAuditHandle, stream_apply_config_transaction_summary};
 use crate::proto;
 use crate::server::{
-    ConfigTransactionApplyContext, ConfigTransactionApplyFn,
+    ConfigErrorReason, ConfigTransactionApplyContext, ConfigTransactionApplyFn,
     validate_config_transaction_apply_metadata,
 };
 
@@ -148,11 +148,11 @@ pub(crate) async fn stream_apply_config_transaction(
     let response = timeout_at(deadline, response_rx)
         .await
         .map_err(|_| {
-            Status::deadline_exceeded(
+            ConfigErrorReason::OutcomeUnknown.status(Status::deadline_exceeded(
                 "streamed config apply response exceeded total deadline; apply continues to settlement",
-            )
+            ))
         })?
-        .map_err(|_| Status::internal("streamed config apply task did not complete"))?;
+        .map_err(|_| ConfigErrorReason::OutcomeUnknown.status(Status::internal("streamed config apply task did not complete")))?;
     drop(attachment);
     response.map(Response::new)
 }
@@ -280,14 +280,14 @@ async fn receive_chunk(
         ));
     }
     if chunk.len() > state.limits.max_chunk_bytes {
-        return Err(Status::resource_exhausted("candidate chunk exceeds limit"));
+        return Err(super::candidate_limit("candidate chunk exceeds limit"));
     }
     let chunk_len = u64::try_from(chunk.len())
-        .map_err(|_| Status::resource_exhausted("candidate exceeds limit"))?;
+        .map_err(|_| super::candidate_limit("candidate exceeds limit"))?;
     *length = length
         .checked_add(chunk_len)
         .filter(|value| *value <= state.limits.max_candidate_bytes)
-        .ok_or_else(|| Status::resource_exhausted("candidate exceeds limit"))?;
+        .ok_or_else(|| super::candidate_limit("candidate exceeds limit"))?;
     timeout_at(deadline, spool.file.write_all(&chunk))
         .await
         .map_err(|_| Status::deadline_exceeded("streamed config apply exceeded total deadline"))?
@@ -326,7 +326,7 @@ async fn read_candidate(
     deadline: Instant,
 ) -> Result<String, Status> {
     let capacity = usize::try_from(length)
-        .map_err(|_| Status::resource_exhausted("candidate exceeds platform capacity"))?;
+        .map_err(|_| super::candidate_limit("candidate exceeds platform capacity"))?;
     let mut candidate = Vec::new();
     candidate
         .try_reserve_exact(capacity.saturating_add(1))

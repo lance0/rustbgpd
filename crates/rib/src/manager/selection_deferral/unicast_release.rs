@@ -608,6 +608,23 @@ impl RibManager {
             self.unicast_release
                 .jobs
                 .retain(|job| job.afi != family.0 || job.terminal.is_some());
+            self.wake_forced_resyncs(family);
+        }
+    }
+
+    /// A forced resync that began after its peer's enrollment waited for this
+    /// Stage, and so did the peer's selected routes. No resync tick runs for a
+    /// peer that is not dirty, and the next release can be as far away as the
+    /// end of the hold.
+    fn wake_forced_resyncs(&mut self, family: (Afi, Safi)) {
+        let waiting: Vec<_> = self
+            .force_outbound_peers
+            .iter()
+            .copied()
+            .filter(|&peer| !self.selection_partial_caught_up(peer))
+            .collect();
+        for peer in waiting {
+            self.wake_unicast_release_resync(peer, family);
         }
     }
 
@@ -921,6 +938,7 @@ impl RibManager {
                 self.stamp_release_edge(job.afi);
             }
             if job.terminal.is_none() {
+                self.wake_forced_resyncs(family);
                 return;
             }
         }

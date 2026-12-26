@@ -689,18 +689,23 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   alongside unicast if the Loc-RIB holds at most 1,024 FlowSpec rules in both
   scopes together. It gets the rules in one update when its pages start, and
   its End-of-RIB for FlowSpec goes out with the one for unicast, as in a
-  one-turn table. If its writer has no room for the rules, they follow later
-  and that End-of-RIB waits for them. A receiver that validates rules against its unicast routes
-  (RFC 8955, section 6, and RFC 9117) holds the rules before those routes and
-  checks them again as the routes arrive. A rule that changes later, also
-  between two pages, uses normal FlowSpec delivery. The same applies to a
-  resync, which also withdraws the rules that are gone. With more rules, the
-  table or the resync goes out in one turn, counted `ineligible_shape`. If
-  the number passes 1,024 during the pages, they go on, but a paged group
-  build ends and counts `first_group_build/source_changed`. The table then
-  goes out in one turn if there are still too many rules. Otherwise the build
-  starts again, with the same limit of three restarts. Tests:
-  [`flowspec_client.rs`](../../crates/rib/src/manager/tests/first_group_build/flowspec_client.rs).
+  one-turn table. If its writer has no room for the rules, or for a rule that
+  changes later, that End-of-RIB waits for them. They go out before the next
+  page, at most 1,024 at a time, and pages and such rules then take turns, so
+  neither can hold the other back however long the routes go on changing. A
+  receiver that validates rules against its unicast routes (RFC 8955, section
+  6, and RFC 9117) holds the rules before those routes and checks them again as
+  the routes arrive. A rule that changes later, also between two pages, uses
+  normal FlowSpec delivery. The same applies to a resync, which also withdraws
+  the rules that are gone. With more rules, in the Loc-RIB or already sent to
+  the client, the table or the resync goes out in one turn, counted
+  `ineligible_shape`. If the number passes 1,024 during the
+  pages, they go on, unless something asks for the whole table again. A paged
+  group build ends then and counts `first_group_build/source_changed`. The
+  table then goes out in one turn if there are still too many rules. Otherwise
+  the build starts again, with the same limit of three restarts. Tests:
+  [`flowspec_client.rs`](../../crates/rib/src/manager/tests/first_group_build/flowspec_client.rs)
+  and [`owed_rules.rs`](../../crates/rib/src/manager/tests/first_group_build/owed_rules.rs).
   End-of-RIB follows the pass over the table and the changes that were
   queued when the pass ended. Changes behind those belong to later updates
   (RFC 4724, section 2), so a client whose writer is slower than the input
@@ -863,7 +868,8 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   Clients that join together are served in join order: the oldest one that
   can take rows gets the next page. One that stops reading is passed over
   until it reads again. Clients that owe other routes keep their turns.
-  A client that waits for its first page cannot fall behind the change log.
+  A client that waits for its first page cannot fall behind the change log,
+  unless a route change was already denied for it or blocked by its role.
   Raising or removing an outbound prefix limit during the join keeps the
   table paged. If the limit withheld routes, the scan starts over and skips
   unchanged paths the client already has. After a raise, the limit still
@@ -1352,7 +1358,7 @@ change can still send its own delta to a waiting ORR client whose writer has
 room. Explicit recovery retries the receivers affected by the
 operation. A policy replacement retries its affected peers before replying.
 A refresh retries the requester. An RT-Constrain change retries the
-receiver whose membership changed. An ORR change retries nobody at once: it
+receiver whose membership changed, if it was behind. An ORR change retries nobody at once: it
 marks the clients of each changed vantage dirty for the tick, which fires
 every 10 ms while such a client's writer has room. An unrelated dirty member
 waits for the tick, normally about one second after it went dirty. A full
@@ -1495,12 +1501,23 @@ membership does nothing. A changed one is applied in the same turn:
   filter, with no policy evaluation
   (`apply_rtc_membership_delta_to_grouped_member` in
   [`update_groups.rs`](../../crates/rib/src/manager/update_groups.rs)).
-  Its EVPN rows, which stay private, are restaged in the same turn. A
+  Its EVPN rows, which stay private, are compared in the same turn. A
   member that still owes a selection-release resync is also marked dirty,
-  since the delta cannot settle the families the release skipped.
-- Any other receiver is marked dirty and resynced as a whole peer
-  (`an_rt_constrain_change_mid_walk_resyncs_the_private_receiver` in
+  since the delta cannot settle the families the release skipped. The keys
+  that the member was sent are copied only when the send is refused.
+- Any other receiver has its VPN and EVPN rows, and no others, compared
+  with what it was sent. The difference goes out as ordinary updates
+  within the free credit, and the rest is owed by key
+  (`a_target_change_reads_and_sends_no_unicast_row` in
+  [`tests/rtc_change.rs`](../../crates/rib/src/manager/tests/rtc_change.rs)).
+- It is marked dirty and resynced as a whole peer instead while it is
+  behind, while a selection hold or its release is open, or while it gets
+  a table in pages (`settled_for_membership_change` in
+  [`outbound_owing.rs`](../../crates/rib/src/manager/outbound_owing.rs),
+  `an_rt_constrain_change_mid_walk_resyncs_the_private_receiver` in
   [`tests/owed_vpn_cursor.rs`](../../crates/rib/src/manager/tests/owed_vpn_cursor.rs)).
+- The first interest of a receiver with no VPN or EVPN rows yet starts
+  those tables in pages, from the size at which other first tables do.
 
 Not measured: a refresh, ORF or membership change at one million routes,
 for any shape.
@@ -1740,7 +1757,9 @@ paths: it always re-evaluates and distributes in one turn
   its own record of the denied paths in that turn, and a group that it joins
   later skips the paths in it
   ([`tests/pcb_reload/denials.rs`](../../crates/rib/src/manager/tests/pcb_reload/denials.rs)).
-  An occupied destination already has its table, and an authoritative batch
+  An occupied destination already has its table. A later batch of the same
+  clients shares it, unless a dataset that either policy reads has changed
+  since the tables were last evaluated. An authoritative batch
   adopts a prepared table handed over from a classified single-group clean
   fallback instead of rebuilding it, retiring an emptied source table in pages
   when the whole cohort moves together; the paced per-member walk also adopts

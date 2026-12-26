@@ -308,3 +308,83 @@ fn a_reload_of_mixed_clients_waits_for_another_first_table() {
         assert_eq!((routes, rules), (expected.len(), 1));
     }
 }
+
+/// A `FlowSpec` rule that was refused is stopped and then permitted again. The
+/// refusal ends in between, whatever makes the RIB look at the rule, so the
+/// next one is counted.
+#[test]
+fn a_stopped_flowspec_rule_is_no_longer_refused() {
+    use crate::manager::tests::exportability::message_too_long_rejections;
+
+    for way in ["reload", "update", "resync", "refresh"] {
+        let (mut manager, _tx, _) = fixture(4);
+        let peer = receiver(1);
+        let encoder = MockExactExportEncoder::accepting(1);
+        manager.handle_update(RibUpdate::SetPeerExportEncoder {
+            peer,
+            session_id: 1,
+            encoder: encoder.clone(),
+        });
+        let mut rx = client(&mut manager);
+        let rule = |communities| {
+            let mut rule = make_flowspec_route(SOURCE);
+            rule.attributes = route(prefixes(0)[0], SOURCE, 170).attributes;
+            crate::attr_set::AttrSet::edit(&mut rule.attributes, |attributes| {
+                attributes.push(PathAttribute::Communities(communities));
+            });
+            rule
+        };
+        let key = ExactExportKey::FlowSpec(rule(vec![]).selection_key());
+        encoder.set_profile(2, [key.clone()]);
+        receive(&mut manager, vec![rule(vec![1])]);
+        let mut read = |manager: &RibManager| {
+            while let Ok(update) = rx.try_recv().map(delivered) {
+                assert!(update.flowspec_announce.is_empty(), "{way}");
+                assert!(update.flowspec_withdraw.is_empty(), "{way}");
+            }
+            let refused = manager.peer_unexportable.get(&peer);
+            let refused = refused.is_some_and(|keys| keys.contains(&key));
+            let counted = message_too_long_rejections(manager, peer, "ipv4_flowspec");
+            (refused, counted.to_string())
+        };
+        assert_eq!(read(&manager), (true, "1".to_owned()), "{way}");
+        for (tag, expected) in [(NEW, (false, "1")), (OLD, (true, "2"))] {
+            match way {
+                "reload" => {
+                    let (op, reply) = command(&policy(tag), false, 1);
+                    manager.handle_update(op);
+                    finish(&mut manager, reply);
+                    while manager.optional_destination_retirement_active() {
+                        manager.advance_optional_destination_retirement();
+                    }
+                }
+                "update" => {
+                    let stop = if tag == NEW { 0xffff_ff02 } else { 2 };
+                    receive(&mut manager, vec![rule(vec![stop])]);
+                }
+                _ => {
+                    // The policy changes before the RIB looks at the rule.
+                    manager.export_chains.insert(peer, Some(policy(tag)));
+                    if way == "resync" {
+                        manager.mark_outbound_dirty(peer);
+                        drain_resync_ticks(&mut manager);
+                    } else {
+                        manager.handle_update(RibUpdate::RouteRefreshRequest {
+                            peer,
+                            session_id: 1,
+                            afi: FLOW.0,
+                            queued: Arc::default(),
+                            safi: FLOW.1,
+                        });
+                    }
+                }
+            }
+            let (refused, counted) = expected;
+            assert_eq!(
+                read(&manager),
+                (refused, counted.to_owned()),
+                "{way}, {tag:#x}"
+            );
+        }
+    }
+}

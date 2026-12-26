@@ -206,7 +206,7 @@ fn flowspec_departure_with_an_outstanding_recovery_operation_uses_ordinary_stagi
 }
 
 #[test]
-fn flowspec_departure_preserves_an_exact_rejection_and_withdraws_its_admitted_neighbor() {
+fn flowspec_departure_ends_an_exact_rejection_and_withdraws_its_admitted_neighbor() {
     let (mut manager, peer, mut output) = target();
     let good = rule(1);
     let denied = rule(2);
@@ -242,12 +242,66 @@ fn flowspec_departure_preserves_an_exact_rejection_and_withdraws_its_admitted_ne
         std::slice::from_ref(&admitted)
     );
     assert!(output.try_recv().is_err());
-    assert!(manager.peer_unexportable[&peer].contains(&overlay));
+    // The refused rule is gone too, so it is no longer refused.
+    assert!(!manager.peer_unexportable.contains_key(&peer));
     assert!(
         manager.adj_ribs_out[&peer]
             .get_flowspec(&admitted)
             .is_none()
     );
+}
+
+/// The refusal of a stopped rule can end before the writer takes the page. The
+/// client was never sent that rule, so the retry withdraws only the other one.
+#[test]
+fn a_refused_page_withdraws_only_the_sent_rule_after_a_refusal_ended() {
+    for refusal in [Refusal::Writer, Refusal::Credit, Refusal::Encoder] {
+        let (mut manager, peer, mut output) = target();
+        let [sent, refused] = [rule(1), rule(2)];
+        let keys = [sent.selection_key(), refused.selection_key()];
+        let encoder = MockExactExportEncoder::accepting(1);
+        encoder.set_profile(2, [ExactExportKey::FlowSpec(keys[1].clone())]);
+        manager.peer_export_encoders.insert(peer, encoder);
+        announce(&mut manager, peer, vec![sent, refused]);
+        let first = delivered(output.try_recv().unwrap());
+        assert_eq!(first.flowspec_announce.len(), 1);
+        assert!(manager.peer_unexportable.contains_key(&peer));
+
+        let credit = manager.outbound_credit_handle(peer);
+        let fill = FillChannelOnSnapshot::install(&mut manager, peer);
+        let mut charge = None;
+        let mut encoder = None;
+        match refusal {
+            Refusal::Writer => fill.arm(),
+            Refusal::Credit => charge = Some(OutboundCharge::new(&credit, CREDIT)),
+            Refusal::Encoder => encoder = manager.peer_export_encoders.remove(&peer),
+        }
+        manager.distribute_flowspec_departure_page(&HashSet::from(keys.clone()), &[peer], true);
+        // Staging ends the refusal, unless spent credit keeps it from running.
+        assert_eq!(
+            manager.peer_unexportable.contains_key(&peer),
+            matches!(refusal, Refusal::Credit),
+            "{refusal:?}"
+        );
+        assert!(manager.adj_ribs_out[&peer].get_flowspec(&keys[0]).is_some());
+        assert!(output.try_recv().is_err());
+
+        if matches!(refusal, Refusal::Writer) {
+            fill.release();
+        }
+        if let Some(encoder) = encoder {
+            manager.peer_export_encoders.insert(peer, encoder);
+        }
+        drop(charge);
+        manager.resync_dirty_peers_bounded();
+        let withdrawn: Vec<_> = std::iter::from_fn(|| output.try_recv().ok())
+            .flat_map(|update| update.flowspec_withdraw)
+            .collect();
+        assert_eq!(withdrawn.as_slice(), &keys[..1], "{refusal:?}");
+        assert!(!manager.peer_unexportable.contains_key(&peer));
+        assert!(!manager.dirty_peers.contains(&peer));
+        assert!(manager.adj_ribs_out[&peer].get_flowspec(&keys[0]).is_none());
+    }
 }
 
 #[test]

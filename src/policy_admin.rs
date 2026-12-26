@@ -1376,6 +1376,56 @@ remote_asn = 65002
         assert_eq!(config.neighbors.len(), addressed);
     }
 
+    #[test]
+    fn runtime_events_use_the_same_slow_peer_isolation_check() {
+        let mut config = minimal_config();
+        config.peer_groups.insert(
+            "slow".to_string(),
+            toml::from_str("slow_peer_duration = 0\nslow_peer_isolation = true\n").unwrap(),
+        );
+        let error = apply_config_event(
+            &mut config,
+            &ConfigEvent::SetNeighborPeerGroup {
+                address: "10.0.0.2".parse().unwrap(),
+                interface: None,
+                peer_group: "slow".to_string(),
+                ack: None,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("10.0.0.2")
+                && error.contains("slow_peer_isolation")
+                && error.contains("slow_peer_duration"),
+            "{error}"
+        );
+
+        let mut config = minimal_config();
+        config.peer_groups.insert(
+            "slow".to_string(),
+            toml::from_str("slow_peer_duration = 0\nslow_peer_isolation = true\n").unwrap(),
+        );
+        let error = apply_config_event(
+            &mut config,
+            &ConfigEvent::DynamicNeighborAdded {
+                prefix: "192.0.2.0/24".to_string(),
+                peer_group: "slow".to_string(),
+                remote_asn: 65002,
+                description: None,
+                ack: None,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("192.0.2.0/24")
+                && error.contains("slow_peer_isolation")
+                && error.contains("slow_peer_duration"),
+            "{error}"
+        );
+    }
+
     /// ADR-0142: a membership event naming the unspecified address with an
     /// interface edits that interface's interface-only stanza.
     #[test]
