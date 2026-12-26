@@ -3273,8 +3273,6 @@ impl RibManager {
         let mut inventory =
             || super::replacement_readiness_checkpoint_at(&readiness, "eorr_inventory", false);
         let sweep = || super::replacement_readiness_checkpoint_at(&readiness, "eorr_sweep", false);
-        let mut cleanup =
-            || super::replacement_readiness_checkpoint_at(&readiness, "eorr_intern_cleanup", false);
 
         let mut stale_route_keys = take_refresh_stale(
             &mut self.refresh_stale_routes,
@@ -3454,7 +3452,7 @@ impl RibManager {
             // After every recompute: a withdrawn route's attribute set stays
             // alive in the Loc-RIB clone until its family is reselected, and
             // the collector only frees a set the intern table alone holds.
-            self.gc_attr_intern_with_checkpoint(&mut cleanup);
+            self.begin_peer_attribute_gc_round();
         }
         if !rtc_affected.is_empty() {
             // The sweep just mutated this peer's RTC Adj-RIB-In — its RT

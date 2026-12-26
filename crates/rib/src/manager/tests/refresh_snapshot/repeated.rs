@@ -227,3 +227,35 @@ fn random_histories_sweep_what_a_full_snapshot_sweeps() {
         assert!(cheaper > 20, "{family:?}: {cheaper}");
     }
 }
+
+/// An `EoRR` leaves the attribute sets of the routes that it removes to the
+/// paged collection.
+#[test]
+fn an_eorr_does_not_read_every_attribute_set() {
+    let work = [20_000, 60_000].map(|sets| {
+        let mut manager = manager(8, |_| false);
+        let family = FAMILIES[0];
+        let held: Vec<_> = (0..sets)
+            .map(|med| {
+                let mut attributes = AttrSet::new(vec![PathAttribute::Med(med)]);
+                manager.attr_intern.intern(&mut attributes);
+                attributes
+            })
+            .collect();
+        let mut sent = update(family, &[1], &[]);
+        if let RibUpdate::RoutesReceived { announced, .. } = &mut sent {
+            announced[0].attributes = AttrSet::new(vec![PathAttribute::Med(sets)]);
+        }
+        deliver(&mut manager, sent);
+        manager.handle_update(marker(family, true));
+        let work = work(&mut manager, marker(family, false));
+        assert_eq!(manager.ribs[&peer_v4(ADDRESS)].len(), 0);
+        while manager.attr_intern_gc_deadline.is_some() {
+            super::attr_intern::collect_scheduled_attributes(&mut manager);
+        }
+        assert_eq!(manager.attr_intern.len(), held.len());
+        work
+    });
+    assert_eq!(work[0], work[1]);
+    assert!(work[1] < 200, "{work:?}");
+}
