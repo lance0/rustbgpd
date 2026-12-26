@@ -3985,7 +3985,9 @@ impl PeerManager {
     ///
     /// `ticket` is the one the round trip's command carries, if it carries one:
     /// `TimedOut` then proves the session never acts on the command. If the
-    /// session claimed it first, its answer follows in that same turn.
+    /// session claimed it first, its answer follows in that same turn, however
+    /// long the turn is, and the manager serves readiness and link changes
+    /// until then. A deadline here would leave the installed policy unknown.
     async fn hot_apply_session_policy(
         &mut self,
         round_trip: impl Future<Output = Result<(), rustbgpd_transport::PeerCommandError>>,
@@ -4004,7 +4006,9 @@ impl PeerManager {
             .await
         {
             Some(result) => result,
-            None if ticket.is_some_and(|ticket| !ticket.claim()) => round_trip.await,
+            None if ticket.is_some_and(|ticket| !ticket.claim()) => {
+                self.await_session_sweep(round_trip).await
+            }
             None => Err(rustbgpd_transport::PeerCommandError::TimedOut {
                 operation,
                 deadline: PEER_POLICY_UPDATE_TIMEOUT,
