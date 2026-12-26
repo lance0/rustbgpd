@@ -566,6 +566,14 @@ impl RibManager {
             .is_some_and(|work| work.retention.is_some())
     }
 
+    /// Whether the live job still has routes of its source to mark or remove.
+    /// One that only delivers does not.
+    #[cfg(test)]
+    pub(super) fn paging_source_input(&self) -> bool {
+        self.paging_retention()
+            || (self.source_departure.as_ref()).is_some_and(|work| work.input_pending())
+    }
+
     fn departure_unicast_keys(
         &mut self,
         affected: &HashSet<Prefix>,
@@ -769,6 +777,7 @@ impl RibManager {
         }
         let multi_path = self.has_unicast_multi_path();
         let candidate_budget = crate::loc_rib::page_candidate_budget();
+        let rows = self.retention_page_rows();
         let ribs = &self.ribs;
         let prefix_peers = &self.unicast_prefix_peers;
         let work = self
@@ -780,7 +789,7 @@ impl RibManager {
         #[cfg(feature = "bench-internals")]
         let retirement = super::bench_support::retirement_begin(|| (rib.len(), 0));
         let done = rib.retire_unicast_departure_page(
-            super::ROUTES_RECEIVED_CHUNK_SIZE,
+            rows,
             candidate_budget,
             &mut affected,
             &mut work.retired_prefixes,

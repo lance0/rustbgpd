@@ -2051,10 +2051,13 @@ impl PeerSession {
                 }
                 PeerCommand::UpdateRuntimeConfig {
                     refusable: true,
+                    ticket,
                     reply,
                     ..
                 } if !fleet_paced => {
-                    let _ = reply.send(Err(PeerCommandError::PendingRibAdmission));
+                    if ticket.claim() {
+                        let _ = reply.send(Err(PeerCommandError::PendingRibAdmission));
+                    }
                     return ControlFlow::Continue(());
                 }
                 PeerCommand::ShutdownUnlessEstablished { reply, ticket }
@@ -2351,11 +2354,19 @@ impl PeerSession {
                 self.start_outbound_replay(reply).await;
                 ControlFlow::Continue(())
             }
+            PeerCommand::SendRouteRefresh { ticket, .. } if !ticket.claim() => {
+                info!(
+                    peer = %self.peer_label,
+                    "route-refresh command withdrawn by its caller; ignoring it"
+                );
+                ControlFlow::Continue(())
+            }
             PeerCommand::SendRouteRefresh {
                 afi,
                 safi,
                 replay_retained,
                 reply,
+                ..
             } => {
                 let _ = reply.send(self.answer_route_refresh(afi, safi, replay_retained));
                 ControlFlow::Continue(())
@@ -2516,6 +2527,13 @@ impl PeerSession {
                         "RIB channel closed while updating export policy".to_string(),
                     )
                 }));
+                ControlFlow::Continue(())
+            }
+            PeerCommand::UpdateRuntimeConfig { ticket, .. } if !ticket.claim() => {
+                info!(
+                    peer = %self.peer_label,
+                    "runtime config update withdrawn by its caller; ignoring it"
+                );
                 ControlFlow::Continue(())
             }
             PeerCommand::UpdateRuntimeConfig { config, reply, .. } => {

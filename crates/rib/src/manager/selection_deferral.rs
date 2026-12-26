@@ -668,14 +668,26 @@ impl SelectionDeferral {
             .is_some_and(|gate| gate.armed && !gate.selection_staged)
     }
 
-    /// Called after removing a departing session, before settling the roster.
-    /// A last waiter leaving can stage or release a table in this same turn.
-    pub(super) fn sole_waiting_family(&self) -> Option<(Afi, Safi)> {
-        if self.active.len() != 1 {
-            return None;
-        }
-        let (&family, gate) = self.active.iter().next()?;
-        (!gate.finishing && Self::selection_blocking_waiters(gate) != 0).then_some(family)
+    /// The families whose release has not started. One that is being released
+    /// is selected like any other, only its first delivery is still under way.
+    /// One that is selected but waits for a refresh after a session collision
+    /// counts as unreleased: until its hold ends, no prefix limit recovers.
+    pub(super) fn unreleased_families(&self) -> impl Iterator<Item = (Afi, Safi)> + '_ {
+        self.active
+            .iter()
+            .filter(|(_, gate)| !(gate.finishing && gate.selection_staged))
+            .map(|(&family, _)| family)
+    }
+
+    /// Whether selection of `family` is held for a neighbor whose End-of-RIB
+    /// is still to come.
+    pub(super) fn waits_for_neighbor(&self, family: (Afi, Safi)) -> bool {
+        self.active.get(&family).is_some_and(|gate| {
+            gate.armed
+                && !gate.selection_staged
+                && !gate.finishing
+                && Self::selection_blocking_waiters(gate) != 0
+        })
     }
 
     pub(super) fn has_deferred_selection(&self) -> bool {
