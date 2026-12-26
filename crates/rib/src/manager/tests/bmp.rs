@@ -12,7 +12,7 @@ use super::*;
 
 /// Decode a synthesized Loc-RIB PDU with the fabricated-OPEN session
 /// parameters (4-octet ASN, no Add-Path).
-fn decode_pdu(pdu: &bytes::Bytes) -> rustbgpd_wire::ParsedUpdate {
+pub(super) fn decode_pdu(pdu: &bytes::Bytes) -> rustbgpd_wire::ParsedUpdate {
     let mut buf = pdu.clone();
     let header =
         rustbgpd_wire::BgpHeader::decode(&mut buf, rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN)
@@ -22,6 +22,54 @@ fn decode_pdu(pdu: &bytes::Bytes) -> rustbgpd_wire::ParsedUpdate {
         .unwrap()
         .parse(true, false, &[])
         .unwrap()
+}
+
+/// Fold what is queued on `rx` into what BMP was told last about each prefix.
+/// `reasons` keeps why a path won. BMP is not told again when only that changes,
+/// so it depends on the order of the changes.
+pub(super) fn read_monitored(
+    rx: &mut mpsc::Receiver<BmpEvent>,
+    told: &mut BTreeMap<Prefix, String>,
+    reasons: bool,
+) {
+    while let Ok(event) = rx.try_recv() {
+        let BmpEvent::LocRibRouteMonitoring {
+            update_pdu,
+            mut path_status,
+            ..
+        } = event
+        else {
+            panic!("{event:?}");
+        };
+        if let Some(status) = path_status.as_mut().filter(|_| !reasons) {
+            status.reason = None;
+        }
+        let update = decode_pdu(&update_pdu);
+        let mut announced: Vec<_> = (update.announced.iter())
+            .map(|row| Prefix::V4(row.prefix))
+            .collect();
+        let mut withdrawn: Vec<_> = (update.withdrawn.iter())
+            .map(|row| Prefix::V4(row.prefix))
+            .collect();
+        for attribute in &update.attributes {
+            match attribute {
+                PathAttribute::MpReachNlri(reach) => {
+                    announced.extend(reach.announced.iter().map(|row| row.prefix));
+                }
+                PathAttribute::MpUnreachNlri(gone) => {
+                    withdrawn.extend(gone.withdrawn.iter().map(|row| row.prefix));
+                }
+                _ => {}
+            }
+        }
+        for prefix in withdrawn {
+            told.remove(&prefix);
+        }
+        for prefix in announced {
+            let state = format!("{:?} {path_status:?}", update.attributes);
+            told.insert(prefix, state);
+        }
+    }
 }
 
 async fn recv_loc_rib_rm(

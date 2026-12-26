@@ -405,7 +405,7 @@ resolved.
   `gr_eor_grace_time` (`--check` warns above 240 seconds; the schema
   maximum is 4095). Tracking is
   limited to 65,536 carried keys per helper peer, and 65,536
-  withdrawn or replaced keys per peer or update group; keys past that limit are
+  withdrawn or replaced keys per peer; keys past that limit are
   not recorded, so a deleted RTBH among them stays at the helper until
   its family's End-of-RIB. IPv4 and IPv6 share the per-helper allowance.
   A large recheck or cleanup takes several turns. All helpers share a
@@ -422,9 +422,11 @@ resolved.
   While that replacement remains selected and may go to the helper, rustbgpd
   leaves the stale rule in place until it can send the replacement or
   End-of-RIB. Otherwise rustbgpd withdraws the stale rule during the hold.
-  When a group stages local routes during the paged build for its first
-  receiver, it visits its current exempt IPv4 keys before its IPv6 keys
-  when collecting the carry. IPv4 can fill the remaining allowance.
+  Keys still carried from an earlier session keep their place in the
+  allowance. The room left goes first to the routes that rustbgpd still
+  advertised when the session ended (unicast before FlowSpec), then to the
+  withdrawn or replaced ones. At the limit, even a route that was still
+  advertised can be left out.
   Mitigations: keep `gr_eor_grace_time` short; an RTBH controller that
   replaces a blackhole with an ordinary route at the same prefix should
   expect the old RTBH to stay at a flapped helper until that replacement is
@@ -459,34 +461,29 @@ resolved.
   `bgp_rib_paced_fallback_total{job="source_departure",cause="selection_release"}`.
   It ends by itself, so do not restart the daemon.
 
-  In later versions such a source only has its routes marked stale, in pages.
-  While a family still waits or is being released, one step remains when:
+  In v0.90.2 the RIB works through the source's table in pages in this state
+  too, but only to mark its routes stale. In later versions it also does so when
+  the routes leave or change rank: when the source drops without Graceful
+  Restart or drops again, when a restart timer or a long-lived stale time ends,
+  at the End-of-RIB of the source that is back, and with BMP Loc-RIB monitoring.
+  One step remains when:
 
-  - BMP Loc-RIB monitoring is on;
-  - the source's routes become long-lived stale, at once (restart time zero) or
-    when its restart timer ends;
-  - its restart timer or long-lived stale time ends and deletes routes;
-  - the source drops again before its End-of-RIB, and the routes it had not
-    sent again are deleted: Notification Graceful Restart (RFC 8538) was not
-    negotiated on the session that ends, and the family has no long-lived stale
-    time;
+  - the source has routes of a unicast family that still waits for a neighbor.
+    While a family waits, no paths are selected and nothing is sent for it, so
+    the step doesn't depend on the policy or on the groups. In a test with
+    400,000 routes it took 0.3 to 0.6 s with 1 group and with 10. A source
+    with IPv4 and IPv6 routes on one session also has the changes of the
+    released family in this step, and those do;
+  - no neighbor that a family waits for has connected yet;
+  - two sessions of a neighbor that the family waits for collided, and the
+    family now waits for that neighbor's route refresh;
+  - a family other than IPv4 and IPv6 unicast still waits, for example FlowSpec
+    or EVPN;
   - the source has routes in a unicast family that its Graceful Restart does
-    not keep;
-  - the source is back and its End-of-RIB removes the routes it did not send
-    again;
-  - the source drops without Graceful Restart while the family of its routes
-    waits or is being released. Only the choice of new best paths is one step
-    then, about 2 s for 1,000,000 routes; the changes go out in pages. The log
-    line has `kind` `peer_down`.
+    not keep.
 
-  These steps are counted as above, with two exceptions that count
-  `ineligible_shape`: a restart timer that deletes routes, and a long-lived
-  stale time that ends while the source is away. Except in the last case, a
-  step also grows with the number of update groups. With 400,000 routes, 100
-  policy statements and 10 groups, the longest one took about 12 s while the
-  family was being released, and about 21 s when only the other family still
-  waited. Both were restart timers that deleted routes for which another source
-  had a path. With one group they took 2 to 3 s.
+  These steps are counted as above. The last case counts `ineligible_shape` if
+  none of the others applies.
 
   A source with routes of other families, conditional advertisements, or RFC
   9117 FlowSpec validation takes one step with or without a planned restart,
@@ -1229,9 +1226,11 @@ resolved.
   can miss most routes of that family, or keep their old attributes, until the
   other family is released too. Clients without Add-Path that are up
   and have at most 1,024 routes when that release starts share one list of its
-  routes, with room for about 1.7 million. Other clients each note its routes
-  themselves, with room for about 1 million for one client and 16 million for all
-  of them together.
+  routes, with room for about 1.7 million. A grouped unicast client without
+  Add-Path that connects or reconnects during the release can join the list
+  while another client still uses it. Clients without a list each note the
+  routes themselves, with room for about 1 million for one client and 16
+  million for all of them together.
   If the record names more than 1,024 routes to withdraw, a route refresh for a
   released family can get no answer, and new changes then also wait, until the
   last family is released. See

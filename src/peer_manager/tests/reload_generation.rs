@@ -45,6 +45,8 @@ struct GenerationSessionCounters {
     /// Refuse this many runtime-config updates before any change, as a
     /// session does that holds a message for a full RIB mailbox.
     refuse_runtime_updates: AtomicU32,
+    /// Report every runtime-config update as timed out and withdrawn.
+    time_out_runtime_updates: AtomicBool,
     runtime_config_updates: AtomicU32,
     runtime_knobs: Mutex<Vec<rustbgpd_transport::PeerRuntimeConfigUpdate>>,
     drop_runtime_reply: AtomicBool,
@@ -148,6 +150,13 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                         let _ = reply.send(Err(
                             rustbgpd_transport::PeerCommandError::PendingRibAdmission,
                         ));
+                        continue;
+                    }
+                    if in_task.time_out_runtime_updates.load(Ordering::SeqCst) {
+                        let _ = reply.send(Err(rustbgpd_transport::PeerCommandError::TimedOut {
+                            operation: "update_runtime_config",
+                            deadline: Duration::from_millis(500),
+                        }));
                         continue;
                     }
                     *in_task.runtime_remove_private_as.lock().unwrap() =
@@ -2903,6 +2912,36 @@ async fn hot_update_failure_fences_after_policy_effects() {
     // and let the owner fence, rather than claiming the prior is restored.
     assert_eq!(harness.mgr.current_config, candidate);
     assert_eq!(harness.export_med("10.0.0.2"), Some(20));
+    harness.shutdown().await;
+}
+
+/// A session takes the generation's policy, then its limit change times out
+/// and is withdrawn. The unwind takes that same session's policy back.
+#[tokio::test]
+async fn a_timed_out_limit_after_the_policy_step_restores_the_policy() {
+    let fixture = RsFixture::new();
+    let prior = fixture.load();
+    let mut harness = GenerationHarness::new(&prior);
+    let limited: IpAddr = "10.0.0.2".parse().unwrap();
+    std::fs::write(fixture.dir.path().join("members.rpol"), RS_RPOL_MED_20).unwrap();
+    fixture.write_toml(
+        &fixture
+            .base_toml()
+            .replace("max_prefixes = 1000", "max_prefixes = 2000"),
+    );
+    let candidate = fixture.load();
+    let med = harness.export_med("10.0.0.2");
+    harness.counters[&limited]
+        .time_out_runtime_updates
+        .store(true, Ordering::SeqCst);
+    let outcome = harness.apply(&candidate).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::FullyCompensated(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(harness.export_installs("10.0.0.2"), 2, "there and back");
+    assert_eq!(harness.export_med("10.0.0.2"), med);
+    assert_eq!(harness.mgr.current_config, prior);
     harness.shutdown().await;
 }
 
