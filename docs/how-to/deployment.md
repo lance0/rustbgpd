@@ -64,7 +64,7 @@ with an explicit stable tag (`vMAJOR.MINOR.PATCH`):
 
 ```sh
 less packaging/install.sh
-sh packaging/install.sh --tag v0.90.1
+sh packaging/install.sh --tag v0.90.2
 ```
 
 Without a source checkout, fetch the published asset:
@@ -80,10 +80,10 @@ systemd units. `--download-only` writes the verified selected artifact and its
 manifest without installing either.
 
 ```sh
-sh packaging/install.sh --tag v0.90.1 --prefix /opt/rustbgpd-0.90.1
-/opt/rustbgpd-0.90.1/rbgp doctor
+sh packaging/install.sh --tag v0.90.2 --prefix /opt/rustbgpd-0.90.2
+/opt/rustbgpd-0.90.2/rbgp doctor
 
-sh packaging/install.sh --tag v0.90.1 --download-only ./rustbgpd-v0.90.1
+sh packaging/install.sh --tag v0.90.2 --download-only ./rustbgpd-v0.90.2
 ```
 
 ### Pre-built binary tarball
@@ -176,7 +176,7 @@ subcommand name but not its flags. All three shells offer `--json-lines`,
 `--pager`, and `--json-version` only on command paths where those flags apply.
 
 To pin to a specific tag for reproducibility, swap `latest` for the
-version, e.g. `releases/download/v0.90.1/${TARBALL}`. SHA-256
+version, e.g. `releases/download/v0.90.2/${TARBALL}`. SHA-256
 checksums are published alongside each tarball as
 `checksums-${SUFFIX}.txt`.
 
@@ -904,8 +904,8 @@ docker compose down
 For your own deployment:
 
 - **Image name and command**: published GHCR version tags have **no leading
-  `v`**: use `ghcr.io/lance0/rustbgpd:0.90.1`, not
-  `ghcr.io/lance0/rustbgpd:v0.90.1`. The older `:0.68.0` image is
+  `v`**: use `ghcr.io/lance0/rustbgpd:0.90.2`, not
+  `ghcr.io/lance0/rustbgpd:v0.90.2`. The older `:0.68.0` image is
   amd64-only; it is not backfilled when a later release publishes multiple
   platforms. The production image runs as uid/gid 999 — pinned in the
   `Dockerfile` runtime stage (`useradd --uid 999 --gid 999` and
@@ -1015,7 +1015,7 @@ Use exactly one of these deployment paths:
      --entrypoint=/usr/bin/setpriv \
      --mount=type=bind,source=/etc/rustbgpd,target=/etc/rustbgpd,readonly \
      --mount=type=bind,source=/var/lib/rustbgpd,target=/var/lib/rustbgpd \
-     ghcr.io/lance0/rustbgpd:0.90.1 \
+     ghcr.io/lance0/rustbgpd:0.90.2 \
      --reuid=999 --regid=999 --clear-groups \
      --inh-caps=-all,+net_bind_service \
      --ambient-caps=-all,+net_bind_service \
@@ -1273,7 +1273,7 @@ sudo install -m 0644 examples/systemd/rustbgpd-container.service \
   /etc/systemd/system/rustbgpd-container.service
 sudo install -d -m 0755 /etc/default
 sudo tee /etc/default/rustbgpd-container >/dev/null <<'EOF'
-RUSTBGPD_IMAGE=ghcr.io/lance0/rustbgpd:0.90.1
+RUSTBGPD_IMAGE=ghcr.io/lance0/rustbgpd:0.90.2
 EOF
 sudo chown root:root /etc/default/rustbgpd-container
 sudo chmod 0644 /etc/default/rustbgpd-container
@@ -1318,7 +1318,7 @@ docker run --rm \
   --cap-add=NET_RAW \
   --entrypoint=/usr/bin/setpriv \
   --mount=type=bind,source=/etc/rustbgpd,target=/etc/rustbgpd,readonly \
-  ghcr.io/lance0/rustbgpd:0.90.1 \
+  ghcr.io/lance0/rustbgpd:0.90.2 \
   --reuid=999 --regid=999 --clear-groups \
   --inh-caps=-all,+net_bind_service,+net_raw \
   --ambient-caps=-all,+net_bind_service,+net_raw \

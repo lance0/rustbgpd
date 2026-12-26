@@ -271,8 +271,9 @@ impl<K: std::hash::Hash, V, const SPLIT: usize, const N: usize, const PRESIZE: u
             }
         };
         // hashbrown's entry reserves one slot before looking up the key.
-        // When growth room runs out it may compact tombstones in place, so
-        // comparing bucket counts across an insert would miss a relocation.
+        // When growth room runs out it may compact tombstones in place,
+        // rebuild at the same bucket count, or grow, so comparing bucket
+        // counts across an insert would miss a relocation.
         shard.len() == shard.capacity()
     }
 
@@ -344,10 +345,9 @@ impl<K: Eq + std::hash::Hash, V, const SPLIT: usize, const N: usize, const PRESI
     pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V> {
         self.split_if_full();
         let hash = hash_of(&key);
-        match self
-            .shard_mut(hash)
-            .entry(hash, |(stored, _)| *stored == key, rehash_entry)
-        {
+        let shard = self.shard_mut(hash);
+        compact_if_tombstone_full(shard);
+        match shard.entry(hash, |(stored, _)| *stored == key, rehash_entry) {
             hashbrown::hash_table::Entry::Occupied(mut entry) => {
                 Some(std::mem::replace(&mut entry.get_mut().1, value))
             }
@@ -370,8 +370,9 @@ impl<K: Eq + std::hash::Hash, V, const SPLIT: usize, const N: usize, const PRESI
     pub(crate) fn get_or_insert_with(&mut self, key: K, value: impl FnOnce() -> V) -> &mut V {
         self.split_if_full();
         let hash = hash_of(&key);
-        let entry = self
-            .shard_mut(hash)
+        let shard = self.shard_mut(hash);
+        compact_if_tombstone_full(shard);
+        let entry = shard
             .entry(hash, |(stored, _)| *stored == key, rehash_entry)
             .or_insert_with(|| (key, value()));
         &mut entry.into_mut().1
@@ -466,6 +467,41 @@ impl<K: std::hash::Hash, V, const SPLIT: usize, const N: usize, const PRESIZE: u
             }
         }
     }
+}
+
+/// If `shard` has no growth room left only because of deletion tombstones,
+/// rebuild it at the same bucket count instead of letting hashbrown double it.
+#[inline]
+pub(super) fn compact_if_tombstone_full<K: std::hash::Hash, V>(shard: &mut Shard<K, V>) {
+    if shard.len() == shard.capacity() {
+        compact_tombstone_full_shard(shard);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn compact_tombstone_full_shard<K: std::hash::Hash, V>(shard: &mut Shard<K, V>) {
+    let buckets = shard.num_buckets();
+    if buckets < 16 {
+        return;
+    }
+    let full = (buckets / 8) * 7;
+    let next = shard.len().saturating_add(1);
+    // hashbrown's `reserve_rehash` already rehashes in place when
+    // `new_items <= full / 2`, and doubles above that. Rebuild at the same
+    // bucket count when at least 1/8 of full capacity is free so steady churn
+    // at 50%..87.5% of full capacity reclaims tombstones instead of doubling.
+    if next <= full / 2 || next > full - full / 8 {
+        return;
+    }
+    #[cfg(test)]
+    crate::test_support::SAME_SIZE_REBUILDS.with(|count| count.set(count.get() + 1));
+    let mut replacement = Shard::with_capacity(full);
+    for entry in std::mem::take(shard) {
+        let hash = rehash_entry(&entry);
+        replacement.insert_unique(hash, entry, rehash_entry);
+    }
+    *shard = replacement;
 }
 
 /// Rebuild `shard` with room for `additional` more entries, moving entries
@@ -1047,5 +1083,110 @@ mod tests {
                 "/{len}: {KEYS} keys, median ns/lookup derived {derived_ns:.1}, manual {manual_ns:.1}"
             );
         }
+    }
+
+    #[test]
+    fn steady_churn_above_half_full_keeps_shard_capacity_and_bounds_rebuilds() {
+        // 37,250 standing routes (~2,328/shard) shifted in 3,750-route
+        // announce-then-withdraw epochs (2,562 peak/shard, 71.5% of 3,584 full
+        // capacity): matches the EVPN reflector soak's churn pattern.
+        const STANDING: u32 = 37_250;
+        const SHIFT: u32 = 3_750;
+        const ROUNDS: u32 = 120;
+        let mut map = ShardedMap::<u32, u32>::default();
+        for key in 0..STANDING {
+            map.insert(key, key);
+        }
+        let initial_allocated = map.allocated_capacity();
+        assert_eq!(map.shards().len(), SHARDS);
+        assert_eq!(initial_allocated, SHARDS * 3_584);
+
+        let before_rebuilds = crate::test_support::SAME_SIZE_REBUILDS.get();
+        let before_rehashed = crate::test_support::REHASHED_KEYS.get();
+        let mut head = 0_u32;
+        let mut tail = STANDING;
+        for _ in 0..ROUNDS {
+            for _ in 0..SHIFT {
+                assert_eq!(map.insert(tail, tail), None);
+                tail += 1;
+            }
+            for _ in 0..SHIFT {
+                assert_eq!(map.remove(&head), Some(head));
+                head += 1;
+            }
+        }
+        let rebuilds = crate::test_support::SAME_SIZE_REBUILDS.get() - before_rebuilds;
+        let rehashed = crate::test_support::REHASHED_KEYS.get() - before_rehashed;
+
+        assert_eq!(map.len(), STANDING as usize);
+        assert_eq!(
+            map.allocated_capacity(),
+            initial_allocated,
+            "steady churn at constant size doubled one or more shards"
+        );
+        // Each rebuild frees at least 1/8 of full capacity (448 slots at
+        // 4,096 buckets; >1,000 slots at 2,562 peak rows), bounding rebuilds
+        // tightly relative to churned inserts (450,000 here).
+        let churned = usize::try_from(SHIFT * ROUNDS).unwrap();
+        assert!(
+            rebuilds > 0 && rebuilds <= churned / 1_000,
+            "unexpected rebuild count {rebuilds} ({rehashed} rehashed keys) over {churned} churned inserts"
+        );
+    }
+
+    #[test]
+    fn tombstone_rebuild_boundary_preserves_cursor_guard_and_still_doubles_when_near_full() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct Colliding(u32);
+        impl std::hash::Hash for Colliding {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                state.write_u32(0);
+            }
+        }
+
+        // 64 buckets => full capacity 56, half 28, rebuild limit 49 (7/8 of 56).
+        let mut map = ShardedMap::<Colliding, u32>::with_capacity(56);
+        let buckets = map.shards()[0].num_buckets();
+        assert_eq!(buckets, 64);
+        for key in 0..56_u32 {
+            map.insert(Colliding(key), key);
+        }
+        // Remove 16 interior entries from the contiguous probe cluster so all 16
+        // leave DELETED tombstones: len=40, capacity=40 (growth_left=0).
+        for key in 0..16_u32 {
+            assert_eq!(map.remove(&Colliding(key)), Some(key));
+        }
+        assert_eq!(map.len(), 40);
+        assert_eq!(map.capacity(), 40, "tombstones consume all growth room");
+
+        // Next insert sits at 41 of 56 (> half=28, <= 7/8=49): must flag cursor
+        // rewind and rebuild at the same 64-bucket allocation instead of doubling.
+        let fresh = Colliding(100);
+        assert!(map.insert_may_move_buckets(&fresh, 0));
+        assert_eq!(map.insert(fresh, 100), None);
+        assert_eq!(
+            map.shards()[0].num_buckets(),
+            buckets,
+            "shard doubled at len=40 of 56"
+        );
+        assert_eq!(map.capacity(), 56);
+        assert!(!map.insert_may_move_buckets(&Colliding(101), 0));
+
+        // Growing past 7/8 of full capacity (49 -> 50) must still double once
+        // growth room runs out rather than thrashing in place.
+        let mut next = 101_u32;
+        while map.len() < 56 {
+            map.insert(Colliding(next), next);
+            next += 1;
+        }
+        assert_eq!(map.shards()[0].num_buckets(), buckets);
+        // Remove 3 interior entries (len=53, next=54 > 49) -> growth_left=0,
+        // above 7/8 limit, so the next insert doubles to 128 buckets.
+        for key in 16..19_u32 {
+            assert_eq!(map.remove(&Colliding(key)), Some(key));
+        }
+        assert_eq!(map.capacity(), map.len());
+        map.insert(Colliding(next), next);
+        assert_eq!(map.shards()[0].num_buckets(), buckets * 2);
     }
 }
