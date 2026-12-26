@@ -3910,6 +3910,7 @@ mod join_wait;
 mod large_events;
 mod larger_policy_reloads;
 mod member_replay_work;
+mod owed_rules;
 mod pcb_work;
 mod per_client_best_oracle;
 mod per_client_best_policy;
