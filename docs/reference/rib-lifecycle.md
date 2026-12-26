@@ -1351,7 +1351,7 @@ change can still send its own delta to a waiting ORR client whose writer has
 room. Explicit recovery retries the receivers affected by the
 operation. A policy replacement retries its affected peers before replying.
 A refresh retries the requester. An RT-Constrain change retries the
-receiver whose membership changed. An ORR change retries nobody at once: it
+receiver whose membership changed, if it was behind. An ORR change retries nobody at once: it
 marks the clients of each changed vantage dirty for the tick, which fires
 every 10 ms while such a client's writer has room. An unrelated dirty member
 waits for the tick, normally about one second after it went dirty. A full
@@ -1494,12 +1494,23 @@ membership does nothing. A changed one is applied in the same turn:
   filter, with no policy evaluation
   (`apply_rtc_membership_delta_to_grouped_member` in
   [`update_groups.rs`](../../crates/rib/src/manager/update_groups.rs)).
-  Its EVPN rows, which stay private, are restaged in the same turn. A
+  Its EVPN rows, which stay private, are compared in the same turn. A
   member that still owes a selection-release resync is also marked dirty,
-  since the delta cannot settle the families the release skipped.
-- Any other receiver is marked dirty and resynced as a whole peer
-  (`an_rt_constrain_change_mid_walk_resyncs_the_private_receiver` in
+  since the delta cannot settle the families the release skipped. The keys
+  that the member was sent are copied only when the send is refused.
+- Any other receiver has its VPN and EVPN rows, and no others, compared
+  with what it was sent. The difference goes out as ordinary updates
+  within the free credit, and the rest is owed by key
+  (`a_target_change_reads_and_sends_no_unicast_row` in
+  [`tests/rtc_change.rs`](../../crates/rib/src/manager/tests/rtc_change.rs)).
+- It is marked dirty and resynced as a whole peer instead while it is
+  behind, while a selection hold or its release is open, or while it gets
+  a table in pages (`settled_for_membership_change` in
+  [`outbound_owing.rs`](../../crates/rib/src/manager/outbound_owing.rs),
+  `an_rt_constrain_change_mid_walk_resyncs_the_private_receiver` in
   [`tests/owed_vpn_cursor.rs`](../../crates/rib/src/manager/tests/owed_vpn_cursor.rs)).
+- The first interest of a receiver with no VPN or EVPN rows yet starts
+  those tables in pages, from the size at which other first tables do.
 
 Not measured: a refresh, ORF or membership change at one million routes,
 for any shape.

@@ -9330,9 +9330,6 @@ impl RibManager {
             membership.is_some() || !self.outbound_peers.contains_key(&peer),
             "RT membership may be cleared only before outbound registration or after deregistration"
         );
-        // Capture BEFORE the write (design §2.3): under the invariant
-        // adv(m) = Φ-filtered group table, `old` is the true prior
-        // advertised state.
         // Compare with checkpoints; publication only shares the membership
         // handle, so the prior value is never deep-copied.
         if self.same_rtc_membership(self.peer_rt_membership.get(&peer), membership.as_ref()) {
@@ -9349,8 +9346,6 @@ impl RibManager {
             // A membership delta cannot settle the other families release skipped.
             self.mark_outbound_dirty(peer);
         }
-        let captured_prior =
-            self.vpn_grouped_member_of(peer).is_some() && self.capture_group_admitted_keys(peer);
         let published = new.clone();
         let old = self.peer_rt_membership.insert(peer, published);
         if !self.outbound_peers.contains_key(&peer) {
@@ -9362,61 +9357,59 @@ impl RibManager {
         {
             return;
         }
+        // RT-Constrain filters VPN and EVPN only, so only their rows are
+        // compared and sent (RFC 4684 §3.2).
+        let readiness = self.replacement_readiness.clone();
+        let mut checkpoint = || {
+            replacement_readiness_checkpoint_at(&readiness, "selection_evpn", false);
+        };
+        let families = self.peer_sendable_families.get(&peer);
+        let sends = |safi| families.is_some_and(|families| families.iter().any(|f| f.1 == safi));
+        let (restages_vpn, sends_evpn) = (sends(Safi::MplsVpn), sends(Safi::Evpn));
         if let Some(gid) = self.vpn_grouped_member_of(peer) {
             // Absent prior membership on a live RTC registration
             // resolves to strict empty — the `rtc_export_filter` rule.
             let old = old.unwrap_or_default();
             self.apply_rtc_membership_delta_to_grouped_member(peer, gid, &old, &new);
-            // Negotiated RTC excludes EVPN group ownership even when UC/VPN
-            // remain grouped, so this VPN delta walk does not cover EVPN:
-            // restage its private view under the new Φ. Future grouped RTC
-            // needs OLD Φ capture before publication and separate qualification.
-            // A dirty peer's pending resync already does. A dormant startup
-            // can have advertised rows before the first waiter arms; release
-            // restages that frozen private inventory under the current Φ.
-            let evpn_deferred = self.selection_deferred((Afi::L2Vpn, Safi::Evpn));
-            if !self.dirty_peers.contains(&peer) && !evpn_deferred {
-                let readiness = self.replacement_readiness.clone();
-                let mut checkpoint = || {
-                    replacement_readiness_checkpoint_at(&readiness, "selection_evpn", false);
-                };
-                // The restage is a no-op for a peer that cannot be sent
-                // EVPN: collect no keys for it.
-                let evpn_sendable = self
-                    .peer_sendable_families
-                    .get(&peer)
-                    .is_some_and(|families| families.contains(&(Afi::L2Vpn, Safi::Evpn)));
-                let mut keys: HashSet<rustbgpd_wire::EvpnRouteKey> = HashSet::new();
-                if evpn_sendable {
-                    keys.extend(
-                        self.loc_rib
-                            .iter_evpn()
-                            .inspect(|_| checkpoint())
-                            .map(crate::route::EvpnRibRoute::key),
-                    );
-                    if let Some(rib_out) = self.adj_ribs_out.get(&peer) {
-                        keys.extend(
-                            rib_out
-                                .iter_evpn()
-                                .inspect(|_| checkpoint())
-                                .map(crate::route::EvpnRibRoute::key),
-                        );
-                    }
-                }
-                // No winner changed, so no pass logged these keys: under
-                // a cursor they join this receiver's own owed set.
-                self.distribute_evpn_keys_to_peer(peer, &keys, &mut checkpoint);
-                retire_hash_set(&mut keys, &mut checkpoint);
-            }
-        } else {
+        } else if !self.settled_for_membership_change(peer) {
             self.mark_outbound_dirty(peer);
             self.distribute_scoped_resync([peer], HashMap::new(), false);
+            return;
+        } else if restages_vpn {
+            let mut keys: HashSet<rustbgpd_wire::VpnRouteKey> = HashSet::new();
+            let sent = self.adj_ribs_out.get(&peer);
+            keys.extend(
+                (self.loc_rib.iter_vpn())
+                    .chain(sent.into_iter().flat_map(AdjRibOut::iter_vpn))
+                    .inspect(|_| checkpoint())
+                    .map(|route| route.nlri.key()),
+            );
+            self.distribute_vpn_changes(&keys, &keys, Some(&HashSet::from([peer])));
+            retire_hash_set(&mut keys, &mut checkpoint);
         }
-        if captured_prior
+        // Negotiated RTC excludes EVPN group ownership even when UC/VPN
+        // remain grouped, so the VPN delta walk does not cover EVPN:
+        // restage its private view under the new Φ. Future grouped RTC
+        // needs OLD Φ capture before publication and separate qualification.
+        // A dirty peer's pending resync already does. A dormant startup
+        // can have advertised rows before the first waiter arms; release
+        // restages that frozen private inventory under the current Φ.
+        if sends_evpn
             && !self.dirty_peers.contains(&peer)
-            && !self.pending_regroup_baseline.contains_key(&peer)
+            && !self.selection_deferred((Afi::L2Vpn, Safi::Evpn))
         {
-            self.release_group_admitted_keys(peer);
+            let mut keys: HashSet<rustbgpd_wire::EvpnRouteKey> = HashSet::new();
+            let sent = self.adj_ribs_out.get(&peer);
+            keys.extend(
+                (self.loc_rib.iter_evpn())
+                    .chain(sent.into_iter().flat_map(AdjRibOut::iter_evpn))
+                    .inspect(|_| checkpoint())
+                    .map(crate::route::EvpnRibRoute::key),
+            );
+            // No winner changed, so no pass logged these keys: under
+            // a cursor they join this receiver's own owed set.
+            self.distribute_evpn_keys_to_peer(peer, &keys, &mut checkpoint);
+            retire_hash_set(&mut keys, &mut checkpoint);
         }
     }
 
