@@ -2,7 +2,7 @@
 //! the middle of the release of IPv4, after it while IPv6 waits, and while both
 //! wait. The source has IPv4 routes, or both families on its session.
 
-use super::super::super::super::bmp::decode_pdu;
+use super::super::super::super::bmp::read_monitored;
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -117,40 +117,8 @@ impl Side {
 
     /// What BMP was told last about each prefix.
     pub(super) fn monitored(&mut self) -> BTreeMap<Prefix, String> {
-        while let Some(Ok(event)) = self.bmp.as_mut().map(mpsc::Receiver::try_recv) {
-            let rustbgpd_bmp::BmpEvent::LocRibRouteMonitoring {
-                update_pdu,
-                path_status,
-                ..
-            } = event
-            else {
-                panic!("{event:?}");
-            };
-            let update = decode_pdu(&update_pdu);
-            let state = format!("{:?} {path_status:?}", update.attributes);
-            let mut gone: Vec<_> = (update.withdrawn.iter())
-                .map(|row| Prefix::V4(row.prefix))
-                .collect();
-            let mut told: Vec<_> = (update.announced.iter())
-                .map(|row| Prefix::V4(row.prefix))
-                .collect();
-            for attribute in &update.attributes {
-                match attribute {
-                    PathAttribute::MpReachNlri(reach) => {
-                        told.extend(reach.announced.iter().map(|row| row.prefix));
-                    }
-                    PathAttribute::MpUnreachNlri(unreach) => {
-                        gone.extend(unreach.withdrawn.iter().map(|row| row.prefix));
-                    }
-                    _ => {}
-                }
-            }
-            for prefix in gone {
-                self.monitored.remove(&prefix);
-            }
-            for prefix in told {
-                self.monitored.insert(prefix, state.clone());
-            }
+        if let Some(rx) = &mut self.bmp {
+            read_monitored(rx, &mut self.monitored, true);
         }
         self.monitored.clone()
     }

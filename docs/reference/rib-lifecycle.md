@@ -1926,6 +1926,8 @@ In particular:
   between two pages can take a client's last free slot before the page that
   has a backup route for it, as it can when a session ends without a restart.
   The client never exceeds its limit, and gets the backup when a slot frees.
+  While the family is being released, a client at its limit gets no withheld
+  route, so it can hold fewer routes until the release ends.
 
 A larger table still runs in one turn, and is counted once in
 `bgp_rib_paced_fallback_total{job="source_departure"}`, when another job
@@ -1935,7 +1937,8 @@ cases: the source has routes that are not unicast (or, for EVPN, VPN and labeled
 unicast, has had any), or in a unicast family that is not retained; conditional
 advertisement or FlowSpec validation is configured; a new session registers
 before the old one has ended; or the restart timer ends after the source has
-returned.
+returned. Without long-lived graceful restart, that last case counts
+`selection_release` if a selection hold also keeps the table from the pages.
 
 **During a selection hold or release.** The pages run beside the release of a
 family. They also run beside a unicast family that waits for a neighbor, if the

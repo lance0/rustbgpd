@@ -4,7 +4,8 @@
 //!
 //! Each runs twice, with restarts and lost tables taken in small pages and by a
 //! manager that never pages one and selects every route again. Both end like a new
-//! manager that is given only the final routes, and like each other if they
+//! manager that is given only the final routes, also in what BMP was told, and no
+//! client is sent more routes than its limit. Both end like each other if they
 //! accepted the same limits and the same restart times ended.
 
 use super::*;
@@ -242,6 +243,7 @@ async fn random_restarts_in_a_release_match_a_manager_that_never_pages() {
     FLAGS.set(true);
     let mut causes = BTreeMap::new();
     let mut other_timing = 0;
+    let (mut limited_reads, mut monitored) = (0, 0);
     for seed in first..first + count {
         let limit = [None, None, None, Some(6_000)][usize::try_from(seed % 4).unwrap()];
         let mut ends = Vec::new();
@@ -260,6 +262,8 @@ async fn random_restarts_in_a_release_match_a_manager_that_never_pages() {
             world.restarts_in_a_release().await;
             world.finish().await;
             world.compare();
+            limited_reads += world.seen.limited_reads;
+            monitored += world.seen.monitored;
             if paged {
                 world.fallbacks(&mut causes);
             }
@@ -280,7 +284,8 @@ async fn random_restarts_in_a_release_match_a_manager_that_never_pages() {
     }
     let [held, released] = PAGES.get();
     eprintln!(
-        "{count} seeds; turns with pages left [in a hold, in a release] {:?}; stale best routes \
+        "{count} seeds; reads at a limit {limited_reads}; BMP rows {monitored}; turns with pages \
+         left [in a hold, in a release] {:?}; stale best routes \
          compared {}; histories with other timing {other_timing}; fallbacks {causes:?}",
         [held, released],
         COMPARED.get()
@@ -290,6 +295,7 @@ async fn random_restarts_in_a_release_match_a_manager_that_never_pages() {
         "{released}"
     );
     assert!(held > 0 && COMPARED.get() > 0);
+    assert!(limited_reads > 0 && monitored > 0);
     assert!(
         10 * other_timing <= count,
         "{other_timing} are not compared"
