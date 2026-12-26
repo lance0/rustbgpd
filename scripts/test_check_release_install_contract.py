@@ -1450,6 +1450,17 @@ class VerifiedInstallerTest(unittest.TestCase):
                 self.assertEqual(self.curl_log.read_text(), "")
                 self.assertEqual(self.package_log.read_text(), "")
 
+    def test_tag_without_the_leading_v_selects_the_same_release(self) -> None:
+        for version in ("0.90.3", "1.0.0-rc.1"):
+            with self.subTest(version=version):
+                self.create_assets(version)
+                result = self.run_installer("--tag", version)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(
+                    f"/releases/download/v{version}/rustbgpd_{version}_amd64.deb\n",
+                    self.curl_log.read_text(),
+                )
+
     def test_candidate_installs_only_by_explicit_tag(self) -> None:
         self.create_assets("0.70.0-rc.1")
         for distribution, version, package in (
@@ -1476,7 +1487,7 @@ class VerifiedInstallerTest(unittest.TestCase):
         self.assertNotIn("releases/download/", self.curl_log.read_text())
 
     def test_non_stable_or_untrusted_tag_stops_before_artifact_download(self) -> None:
-        for unsafe in ("v0.70", "v0.70.0-", "v0.70.0-rc..1", "v0.70.0-rc/1", "0.70.0-rc.1", "v0.70-rc.1"):
+        for unsafe in ("v0.70", "v0.70.0-", "v0.70.0-rc..1", "v0.70.0-rc/1", "v0.70-rc.1", "0.90"):
             with self.subTest(unsafe=unsafe):
                 result = self.run_installer("--tag", unsafe)
                 self.assertNotEqual(result.returncode, 0)

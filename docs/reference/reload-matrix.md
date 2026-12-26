@@ -189,8 +189,10 @@ rules, which depend on runtime state. An edit that resolves to the values a sess
 already runs is not counted. A group edit counts only the static members
 whose sessions the reload replaces, plus each dynamic range whose members a
 `discard_path_attributes` change resets. In a config transaction plan the count
-covers every changed static neighbor, whatever the field, and every
-`session_reshape` entry, because a transaction rebuilds or resets all of them.
+covers every `session_reshape` entry and every changed static neighbor, because
+a transaction rebuilds or resets them, also for a field marked `hot_applied`.
+The exception is a neighbor that changes only
+[fields that keep the session](#neighbor-fields-that-keep-the-session).
 
 ---
 
@@ -236,6 +238,35 @@ Dynamic-range
 peer-group reassignments and mixed policy/session effective-impact candidates
 remain rejected even though SIGHUP can hot-reconcile some of those shapes
 best-effort.
+
+### Neighbor fields that keep the session
+
+A transaction that changes only these fields of a static `[[neighbors]]` entry
+applies them in place, as SIGHUP does, and the session stays up:
+
+- `description`, `admin_down_reason`, `log_level`, `gr_eor_grace_time`
+- `gr_peer_restart_time_max`, `gr_stale_routes_time`
+- `local_ipv6_nexthop`, `remove_private_as`
+
+`log_level` is the exception: a transaction saves it, and it takes effect at the
+next SIGHUP or restart.
+
+The same holds when the transaction is aborted, times out or fails. An edit of
+the last four can be refused, with no effect, while the RIB has no room for the
+routes that the neighbor sent or when its session does not answer in time. Its
+undo is not refused: it then rebuilds the neighbor, which resets the session.
+
+For any other field a transaction rebuilds the neighbor and so resets its
+session, although SIGHUP applies many of them in place, such as the prefix
+limits and `admin_down`. The plan then lists `effective neighbor session
+reshape` among its supported sections, as it does for a peer-group edit that
+resets members, and `rbgp config plan` prints the number of
+sessions. To change such a field without a reset, edit the config file and send
+SIGHUP.
+
+A transaction refuses a direct edit of a neighbor's import or export policy or
+chain (`mixed transaction families`). Edit the policy definition instead, or use
+SIGHUP.
 
 ### Which dynamic members are reset
 
@@ -489,7 +520,7 @@ Confirming the change keeps the trial limit and does not restart the neighbor.
 | `address` | restart-required (identity) | Part of the diff key. Edit = delete + add. To change the peer address in place, delete the old neighbor (gRPC or remove from config + reload), then add the new one. |
 | `interface` | restart-required (identity) | Part of the diff key. Same as `address`. Used by IPv6 link-local + BGP unnumbered peering. |
 | `remote_asn` | live (session reset, identity) | Not part of the diff key: on SIGHUP the reconciler rebuilds the session immediately with the new ASN. Equivalent to delete + add of the neighbor — no daemon restart needed. Annotated "session reset: peer re-established with new ASN" by `rustbgpd --diff`. |
-| `description` | live | Metadata only; hot-applied in place — session task untouched. |
+| `description` | live | Metadata only; hot-applied in place — session task untouched, also by a config transaction. |
 | `admin_down` | live | Hot-applied in place through the operator disable/enable path; see [Administrative state](#administrative-state). Setting it sends Cease/Administrative Shutdown with `admin_down_reason`; clearing it starts the session unless a max-prefix latch, a session-crash latch or a dampening capacity block holds the peer, which stays down until an explicit enable. Mixed with a session-reset edit, the peer is rebuilt once and comes back in the new state; a rebuild that takes the peer down also sends `admin_down_reason`. A reload that fails and is compensated restores each peer's prior administrative state, including a runtime toggle. |
 | `admin_down_reason` | live | RFC 9003 shutdown communication, at most 128 bytes. A change is recorded in place and sent with the next `admin_down` shutdown. |
 | `peer_group` | live (session reset) | A reassignment changes the peer's effective inherited config, so SIGHUP reconcile (and the transaction session-reshape executor) rebuild the session. Group *field* edits on an unchanged membership hot-apply per the `[peer_groups.<name>]` table below. |
@@ -682,7 +713,8 @@ configuration:
 |---|---|
 | Neighbor added | Discovery starts on the interface. Adding the first interface-only neighbor also starts the discovery actor. A peer is created once an address is learned, as at startup. |
 | Neighbor deleted | Its session ends, its Adj-RIB-In (including retained Graceful Restart and LLGR routes) is purged, and its RIB identity is released. This also releases the learned address it held or reserved, so another neighbor may take that address. Discovery stops on the interface, after a final Router Advertisement with lifetime 0 when it was advertising, and its `peer="interface:<name>"` metric series, including `bgp_unnumbered_*`, are removed, bound or not. Deleting the last interface-only neighbor stops the discovery actor and closes its raw sockets. |
-| Session settings edited, directly or through the peer group (`remote_asn`, including `"external"`/`"internal"`, `peer_group` membership, timers, families, `admin_down`, max-prefix settings, `description`, and so on) | A bound peer is rebound at once to the same learned address under the new settings, including an address learned from an inbound connection. This resets the session and keeps the neighbor's RIB identity and a max-prefix shutdown. A changed `admin_down` takes effect; otherwise an operator's enable or disable is kept, as for a static neighbor. An unbound neighbor uses the new settings when it next binds. `rustbgpd --diff` counts the neighbor as a session reset. |
+| Session settings edited, directly or through the peer group (`remote_asn`, including `"external"`/`"internal"`, `peer_group` membership, timers, families, `admin_down`, max-prefix settings, and so on) | A bound peer is rebound at once to the same learned address under the new settings, including an address learned from an inbound connection. This resets the session and keeps the neighbor's RIB identity and a max-prefix shutdown. A changed `admin_down` takes effect; otherwise an operator's enable or disable is kept, as for a static neighbor. An unbound neighbor uses the new settings when it next binds. `rustbgpd --diff` counts the neighbor as a session reset. |
+| `description` | Live; the session is kept, also in a config transaction. |
 | `ttl_security`, directly or through the peer group | A session-settings edit, rebound as above. When the change gives an interface-only neighbor GTSM, the IPv6 listener's outbound Hop Limit is raised to 255 before the neighbor can bind, so an RA-silent GTSM peer that dials in is learned. It is never lowered. A deleted or rebound neighbor's listener selector is removed after its peer. |
 | Policy-only edit (`import_policy*`, `export_policy*`, policy definitions) | Live, as for a static neighbor; the session is kept. A config transaction applies it to the bound peer through the live-policy executor, which restores the prior chains if persistence fails. |
 | `tcp_mss`, directly or through the peer group | restart-required. SIGHUP keeps the running neighbor for this reload, with its running peer group if the reload removes that group, and logs an `ERROR`. A new neighbor that would take a clamp, its own or a new group's, is held until restart. `rustbgpd --diff` reports it with the other `tcp_mss` changes and routes the rest of the reload as SIGHUP applies it; a config transaction rejects it. |
@@ -895,7 +927,7 @@ own `ERROR` and `blackhole_fib_discard_changed`), and `ebgp_requires_policy`
 
 | Field | Class | Notes |
 |---|---|---|
-| root `config_epoch` | restart-required | ADR-0119 semantic epoch. Omission means epoch 1. A SIGHUP reports and pins raw/effective/source drift with the RFC 8212 boolean tuple. Epoch 2 with an omitted boolean resolves to the activated secure default: effective `true`, source `epoch_2_default`. Exception: a SIGHUP of a file carrying exactly the canonical form of the running tuple (the explicit effective epoch and boolean the daemon writes after a runtime mutation) keeps the running tuple without logging an `ERROR`, because the effective posture did not change; `--diff` shows it as information only and a config plan of it is `noop`. A partial edit or a changed effective value is still pinned and logged. |
+| root `config_epoch` | restart-required | ADR-0119 semantic epoch. Omission means epoch 1. A SIGHUP reports a changed effective value and pins the complete tuple with the RFC 8212 boolean. Epoch 2 with an omitted boolean resolves to the activated secure default: effective `true`, source `epoch_2_default`. Only the effective values count: a file that writes the same values differently (the explicit form the daemon writes after a runtime mutation, or your own copy that leaves one or both out) keeps the running tuple without an `ERROR`; `--diff` shows the difference as information only and a config plan of it is `noop`. |
 | `asn` | restart-required | Identity. |
 | `router_id` | restart-required | Identity. Advertised in every OPEN. |
 | `listen_port` | restart-required | The listen socket is created at startup. |
@@ -903,7 +935,7 @@ own `ERROR` and `blackhole_fib_discard_changed`), and `ebgp_requires_policy`
 | `cluster_id` | restart-required | RFC 4456 cluster identity; affects every iBGP advertisement. With no explicit value, the effective id is derived from `router_id` while any static or dynamic iBGP client is configured; adding the first such client through SIGHUP keeps the running RR mode and reports `cluster_id (derived)` on every reload, and a runtime edit that would derive it returns `FAILED_PRECONDITION`. |
 | `honor_graceful_shutdown` | live | Hot-applied by `reload.rs`. Re-evaluates the GShut LOCAL_PREF de-preference against existing Adj-RIB-In on toggle. Best-effort fan-out; see [Honor-knob partial apply](#honor-knob-partial-apply). |
 | `honor_blackhole` | live (with FIB-discard caveat) | Hot-applied when `[global] install_blackhole_discard` is false. When the FIB-discard reconciler is configured (`install_blackhole_discard = true` and the FIB table is set up), `honor_blackhole` is **restart-required** — toggling it would change the discard-spawn-gate decision made at startup. Logged as `ERROR` during reload in that case. Best-effort fan-out; see [Honor-knob partial apply](#honor-knob-partial-apply). |
-| `ebgp_requires_policy` | restart-required | ADR-0112/0119 RFC 8212 enforcement mode and raw-presence verdict. Pinned with `config_epoch` as one startup tuple: a SIGHUP reports value or representation drift in `--diff` and the v1 transaction rejection, logs an `ERROR`, and keeps the running import/export treatment and source verdict at startup. Exception: a SIGHUP of a file carrying exactly the canonical form of the running tuple (the explicit effective epoch and boolean the daemon writes after a runtime mutation) keeps the running tuple without logging an `ERROR`, because the effective posture did not change; `--diff` shows it as information only and a config plan of it is `noop`. A partial edit or a changed effective value is still pinned and logged. |
+| `ebgp_requires_policy` | restart-required | ADR-0112/0119 RFC 8212 enforcement mode and raw-presence verdict. Pinned with `config_epoch` as one startup tuple: a changed effective value is reported in `--diff`, rejected by the v1 transaction and logged as an `ERROR` on SIGHUP, which pins the tuple and keeps the running import/export treatment and source verdict at startup. Only the effective values count: a file that writes the same values differently (the explicit form the daemon writes after a runtime mutation, or your own copy that leaves one or both out) keeps the running tuple without an `ERROR`; `--diff` shows the difference as information only and a config plan of it is `noop`. |
 | `install_blackhole_discard` | restart-required | The RFC 7999 kernel-discard reconciler spawns once at startup. |
 | `allow_blackhole_broad_prefixes` | restart-required | Same — feeds the discard-spawn gate. |
 | `blackhole_discard_max_active` | restart-required | The reconciler captures the active-discard cap at startup; SIGHUP pins the running value. |
@@ -1063,10 +1095,10 @@ chains all add/change/remove cleanly via reload.
 | `rpol_max_graph_bytes` | live | Read from the incoming config on every load (`load_rpol_files` consumes it before compiling each unit), so the value in the reloaded file governs that same SIGHUP's recompile — no restart, no second reload. A candidate/reloaded config whose units exceed its own budget is rejected whole; the running generation is untouched. |
 | `require_passing_tests` | live | Read from the incoming config on every load, like `rpol_max_graph_bytes`: with it on, a SIGHUP whose `.rpol` units have a failing in-language test is rejected before any runtime effect (the error names the file, the test, and the expected and actual outcome), and the running generation is untouched. Turning it on while the loaded units fail their tests rejects that same reload. Config transactions reject a change to it as unsupported, like the other `.rpol` load settings. |
 | `[policy.datasets]` | live | SIGHUP stages content for generation settlement. Changed contents normally go in place, through the live handles the running policies already read, and referencing peers are refreshed; this includes reloads that add, remove or replace neighbors. rustbgpd instead installs the referencing import and export chains again, bound to the new contents, when a neighbor that reads the changed dataset keeps its session and also changes its own policy chain, conditional advertisements, `local_ipv6_nexthop` or `remove_private_as`, or when a neighbor that is being removed, replaced or rebound has a conditional advertisement that reads it. A conditional advertisement reads a dataset through its `advertise_policy` or its `condition_policy`; in these reloads every dataset that changed gets new contents this way, not only the ones that neighbor reads, so any condition that reads one of them, including an unrelated neighbor's, is evaluated at once, like an edited definition, and a `settle_time` already running for it ends. To keep the delay, change the datasets and the policy in two separate reloads. No import or export chain then runs with the other configuration's contents, a reinstalled chain with unchanged rules keeps its counters, and a rollback puts the prior chains back without republishing contents. This costs a rebuild of each affected update group's table. For an in-place change, export re-evaluation reaches every member of the referencing peers' update groups and takes one of three paths. A per-peer full resync is used when any of them has no live outbound registration or sends a family other than IPv4/IPv6 unicast and VPNv4/VPNv6, when a VPN best-path selection is held by graceful-restart deferral, or while any conditional advertisement is installed. Otherwise only the routes whose prefix (a VPN route's inner prefix) or origin AS the old and new contents answer differently are re-evaluated, provided every export chain probes the swapped dataset only with `route.prefix in` or `route.origin-as in`, no chain reads a different dataset handle of the same name, and no other publication of that dataset intervened. If any of those three conditions fails, the full re-evaluation runs once per update group and sends members only the routes whose export changed (see [refresh and observability](rpol-language.md#refresh-failure-and-observability)). Content-equal re-reads are no-ops; malformed input rejects before publication. Adding, removing, or re-mapping an entry (a member's datasets, say) rides in the same generation: a new dataset must load cleanly or the candidate is rejected at load, a removed one must no longer be declared, and a re-mapped one is a content change through its existing handle. Compensation of an in-place change restores prior contents at a new generation, after the neighbors it added, removed or replaced are back as they were, and the prior binding set with the prior config. If one of those neighbors cannot be put back, the rollback stops before contents and policies, and the daemon exits with status 70; see [dataset settlement](operations.md#configuration-reload-sighup). |
-| `[policy.explain] enabled` (ADR-0073) | restart-required (per peer) | Reload logs a warning and leaves established sessions unchanged. Each peer takes the new setting when BGP next reaches Established, after a reconnect or `rbgp neighbor <addr> reset`. No daemon restart is needed. This affects diagnostics only, not route acceptance. |
-| `[policy.explain] cache_size` (ADR-0073) | restart-required (per peer) | The new cache capacity applies at the next establishment, not in place. |
-| `[policy.reject_retention] enabled` | restart-required (per peer) | Like import explain, rejected-route retention changes at the next establishment after a reconnect or neighbor reset. It does not affect route acceptance. |
-| `[policy.reject_retention] capacity` | restart-required (per peer) | The new store capacity applies at the next establishment, not in place. |
+| `[policy.explain] enabled` (ADR-0073) | live (next session) | A reload or `rbgp config apply` logs a warning and leaves established sessions unchanged. Each peer takes the new setting when BGP next reaches Established, after a reconnect or `rbgp neighbor <addr> reset`. No daemon restart is needed. This affects diagnostics only, not route acceptance. |
+| `[policy.explain] cache_size` (ADR-0073) | live (next session) | The new cache capacity applies at the next establishment, not in place. |
+| `[policy.reject_retention] enabled` | live (next session) | Like import explain, rejected-route retention changes at the next establishment after a reconnect or neighbor reset. It does not affect route acceptance. |
+| `[policy.reject_retention] capacity` | live (next session) | The new store capacity applies at the next establishment, not in place. |
 
 ## `[rpki]`, `[bmp]`, `[mrt]`
 

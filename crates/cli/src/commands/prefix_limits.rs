@@ -638,7 +638,7 @@ clients:
     fn an_older_daemon_does_not_read_as_no_limit() {
         let mut no_rows = neighbor("192.0.2.1", &[]);
         assert_eq!(neighbor_rows(&no_rows)[0].status, Status::NoLimit);
-        no_rows.config.as_mut().unwrap().max_prefixes = 50_000;
+        no_rows.config.as_mut().unwrap().max_prefixes = Some(50_000);
         no_rows.reconnect_in_seconds = None;
         let unlabeled = neighbor("192.0.2.1", &[("", "", 400, 50_000)]);
         for state in [no_rows, unlabeled] {

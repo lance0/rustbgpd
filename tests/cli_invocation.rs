@@ -353,3 +353,27 @@ fn runtime_state_dir_flag_must_match_the_config() {
         "{output:?}"
     );
 }
+
+/// The first start in a container often has no config and no config directory.
+#[test]
+fn a_missing_config_names_the_file_and_what_to_do() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    for path in ["config.toml", "absent/config.toml"] {
+        let path = temp.path().join(path);
+        let path = path.to_str().expect("UTF-8 path");
+        for args in [vec![path], vec!["--check", path]] {
+            let output = run(&args, None);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(&format!("error: failed to read {path}: No such file")),
+                "{args:?}: {stderr}"
+            );
+            assert!(
+                stderr.contains("hint: ") && stderr.contains("rustbgpd --init-config lab"),
+                "{args:?}: {stderr}"
+            );
+            assert!(!stderr.contains("commit-confirm"), "{args:?}: {stderr}");
+        }
+    }
+}

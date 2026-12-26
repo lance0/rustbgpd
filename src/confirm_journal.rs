@@ -382,7 +382,27 @@ fn stage_atomic_inner(path: &Path, bytes: &[u8]) -> io::Result<StagedWrite> {
         }
         Err(error) => return Err(error),
     };
+    #[cfg(target_os = "linux")]
+    refuse_mount_point(&target)?;
     stage_target(target, bytes, true)
+}
+
+/// `rename(2)` cannot replace a file that is itself a mount point, which is
+/// what a container gets when only the config file is mounted into it. Say so
+/// at staging, before the caller has changed anything. A kernel before 5.8
+/// does not report the mount point, and the rename still fails there.
+#[cfg(target_os = "linux")]
+fn refuse_mount_point(target: &Path) -> io::Result<()> {
+    use rustix::fs::{AtFlags, CWD, StatxAttributes, StatxFlags, statx};
+    let status = statx(CWD, target, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::empty());
+    if status.is_ok_and(|status| status.stx_attributes.contains(StatxAttributes::MOUNT_ROOT)) {
+        return Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "it is a mount point, so it cannot be replaced; mount its directory instead of the \
+             file",
+        ));
+    }
+    Ok(())
 }
 
 /// Write `bytes` to a locked, identity-checked stage beside `target`, and
@@ -550,6 +570,21 @@ mod tests {
 
         assert!(refuse_retired_journal(&dir.path().join("missing")).is_ok());
         assert!(refuse_retired_journal(Path::new(OsStr::from_bytes(b"bad\0path"))).is_err());
+    }
+
+    /// `/proc` stands in for a file that is mounted by itself: a test cannot
+    /// mount one, and the kernel reports both the same way.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mount_point_is_refused_at_staging() {
+        let error = stage_atomic(Path::new("/proc"), b"candidate").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ResourceBusy);
+        assert_eq!(
+            error.to_string(),
+            "failed to write /proc: it is a mount point, so it cannot be replaced; mount its \
+             directory instead of the file"
+        );
+        assert!(!Path::new("/proc.tmp").exists());
     }
 
     #[test]

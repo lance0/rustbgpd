@@ -160,9 +160,11 @@ boolean: epoch-less omission becomes `config_epoch = 1` plus
 operator file does not rewrite its bytes.
 
 A supported config transaction with a real non-posture mutation atomically materializes the exact unchanged
-effective posture (legacy omission becomes epoch 1 plus explicit false; epoch-2 omission becomes epoch 2 plus explicit true). Effective-value and partial materialization changes are rejected.
-A file whose only difference from the running config is that materialized pair,
-such as the file rustbgpd itself saved, plans as `noop`.
+effective posture (legacy omission becomes epoch 1 plus explicit false; epoch-2 omission becomes epoch 2 plus explicit true). A candidate may leave out either value, or write out only one, as long as its
+effective values are the running ones; so you can keep applying your own copy of
+the file after rustbgpd has written both values into its own. A changed
+effective value is rejected. A file whose only difference from the running
+config is how the pair is written plans as `noop`.
 Boot, SIGHUP, and general diff candidates remain source-preserving; targeted CRUD is unchanged.
 
 Linux operators can make the representation change explicitly, offline and in
@@ -708,21 +710,22 @@ actor-fenced export replacement as any other export edit, so removing the last
 explicit export policy withdraws what was advertised before the edit reports
 success.
 
-The complete `config_epoch` / raw boolean tuple is deliberately
+The effective `config_epoch` and boolean are deliberately
 restart-required rather than hot-applied. Enabling it
 flips both directions on every eBGP session at once, and recovering a peer's
 Adj-RIB-In afterwards depends on negotiated Route Refresh, so a fleet-wide
 transition must not hide inside a SIGHUP. A reload that changes the field logs
 an `ERROR`, keeps the running value at the startup value, and reports the
 candidate as restart-required; `rustbgpd --diff` and the v1 runtime
-configuration transaction name partial epoch/presence changes as
-well as `[global].ebgp_requires_policy`, rather than only the `[global]`
+configuration transaction name `config_epoch` or
+`[global].ebgp_requires_policy`, rather than only the `[global]`
 section. The v1 transaction rejects such a candidate outright instead of
 persisting or partly adopting it. A runtime mutation rewrites the file with the
-explicit effective epoch and boolean. The effective posture did not change, so
-reloading that unedited file keeps the running tuple and logs nothing,
-`rbgp config plan` reports no changes, and `rustbgpd --diff` and
-`rbgp config diff` print the tuple transition as information only.
+explicit effective epoch and boolean. That does not change the effective
+posture, and neither does a file that leaves them out again: reloading either
+one keeps the running tuple and logs nothing, `rbgp config plan` reports no
+changes, and `rustbgpd --diff` and `rbgp config diff` print the tuple
+transition as information only.
 
 ---
 
@@ -1145,7 +1148,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 
 | Field                  | Type     | Required | Default | Description                                      |
 |------------------------|----------|----------|---------|--------------------------------------------------|
-| `address`              | string   | yes, unless interface-only | -- | Peer IP address (IPv4 or IPv6). Omit it only together with `interface` for an [interface-only neighbor](#interface-only-neighbors) |
+| `address`              | string   | yes, unless interface-only | -- | Peer IP address (IPv4 or IPv6). `0.0.0.0` is reserved for local injection. Omit it only together with `interface` for an [interface-only neighbor](#interface-only-neighbors) |
 | `interface`            | string   | IPv6 link-local only | -- | Interface name for `fe80::/10` / unnumbered peers |
 | `remote_asn`           | u32 or string | yes | --      | Peer's autonomous system number, or `"external"` (any ASN except `global.asn`) or `"internal"` (`global.asn`). Both string forms are checked against the ASN in the peer's OPEN |
 | `description`          | string   | no       | --      | Human-readable label (used in logs; defaults to address if absent) |
@@ -1210,8 +1213,8 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `route_reflector_client` | bool   | no       | false   | Mark this iBGP peer as a route reflector client (RFC 4456) |
 | `orr_vantage`          | string   | no       | --      | RFC 9107 Optimal Route Reflection IGP location: either an IP identifying a node in the BGP-LS-sourced topology, or the literal `"peer_address"` (alias `"peer-address"`) meaning this peer's own peering address — on a `[[dynamic_neighbors]]` peer group that gives every accepted peer its own vantage. This client's best paths use the interior-cost tiebreak from that node's SPF. Requires `route_reflector_client = true` + iBGP; inherits from the peer-group; an unresolved vantage falls back silently to the standard best (see `rbgp orr`). ADR-0095 |
 | `local_ipv6_nexthop`   | string   | no       | --      | Override IPv6 next-hop for eBGP exports (must be valid non-link-local IPv6); also the import `next-hop self` address for IPv6 routes on a session over IPv4 transport |
-| `import_policy_chain`  | [string] | no       | --      | Named policy chain for import (mutually exclusive with inline import_policy) |
-| `export_policy_chain`  | [string] | no       | --      | Named policy chain for export (mutually exclusive with inline export_policy) |
+| `import_policy_chain`  | [string] | no       | --      | Named policy chain for import (mutually exclusive with inline import_policy). Used instead of the peer group and global chains, not in addition; see [Policy resolution order](#policy-resolution-order) |
+| `export_policy_chain`  | [string] | no       | --      | Named policy chain for export (mutually exclusive with inline export_policy). Used instead of the peer group and global chains, not in addition; see [Policy resolution order](#policy-resolution-order) |
 | `import_policy`        | [table]  | no       | --      | Inline import policy statements (`[[neighbors.import_policy]]`, see [Policy entries](#policy-entries)); mutually exclusive with `import_policy_chain` |
 | `export_policy`        | [table]  | no       | --      | Inline export policy statements (`[[neighbors.export_policy]]`, see [Policy entries](#policy-entries)); mutually exclusive with `export_policy_chain` |
 | `conditional_advertisements` | [string] | no | `[]` | Names of [conditional advertisement](#conditional-advertisements) definitions attached to this static neighbor. A non-empty list replaces the peer group's list; an empty one inherits it |
@@ -2421,6 +2424,7 @@ and unnumbered peering are unaffected.
 
 Peer groups are reusable neighbor templates defined at the top level under
 `[peer_groups.<name>]`. A neighbor can reference one with `peer_group = "..."`.
+The group name must contain a non-whitespace character.
 Explicit neighbor settings win over peer-group settings. Peer-group definitions
 can also be managed at runtime through the gRPC `PeerGroupService`; successful
 mutations persist back to TOML.
@@ -4794,6 +4798,7 @@ under `[policy.neighbor_sets.<name>]` and can match by exact neighbor address,
 remote ASN, and/or peer-group name. A policy statement references one with
 `match_neighbor_set = "..."`. Neighbor sets are also manageable at runtime via
 the gRPC `PolicyService`.
+The set name must contain a non-whitespace character.
 
 `addresses` cannot contain IPv6 link-local addresses. Two peers can both use
 `fe80::1` on different interfaces, and an address match cannot tell them apart.
@@ -5338,7 +5343,7 @@ leaves the store when the peer withdraws the route, when import policy later
 accepts it (even if max-prefix `block` then withholds it), or when an RFC 7313
 enhanced route refresh ends (End-of-RIB-Refresh or the window timeout) without the peer
 re-announcing it. The store resets on peer session reset. Both
-fields are **restart-required per-peer** on reload; see
+fields apply at each neighbor's next session; see
 [`reload-matrix.md`](reload-matrix.md) and the "Answer a member's 'why
 is my route filtered?'" runbook in [`OPERATIONS.md`](operations.md).
 

@@ -139,6 +139,9 @@ export_chain = ["rs-transparent-export"]
 enabled = false
 
 # --- IXP member peers ---
+#
+# An FRR member must set `no neighbor <this route server> enforce-first-as`,
+# or it silently drops every route: this server does not add its own AS.
 
 # Add-Path-capable member: sees up to the eight best export-permitted
 # candidates, subject to configured and negotiated Paths-Limit (preferred

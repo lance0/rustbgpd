@@ -2906,6 +2906,8 @@ impl PeerSession {
                 &NotificationCode::Cease.as_u8().to_string(),
                 &cease_subcode::CONNECTION_COLLISION_RESOLUTION.to_string(),
             );
+            self.metrics
+                .record_message_sent(&self.peer_label, "notification");
         }
         // Clean up RIB if Established
         if self.fsm.state() == SessionState::Established {

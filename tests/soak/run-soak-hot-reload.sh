@@ -174,10 +174,13 @@ wait_established() {
 write_candidate_toml() {
     local cycle=${1:?}
     cat >"$CANDIDATE_TOML" <<EOF
+config_epoch = 1
+
 [global]
 asn = 65001
 router_id = "10.0.0.1"
 listen_port = 179
+ebgp_requires_policy = false
 
 [global.telemetry]
 prometheus_addr = "0.0.0.0:9179"
@@ -199,7 +202,10 @@ plan_and_extract_token() {
         /tmp/candidate.toml -j)
     status=$?
     set -e
-    case "$status" in 0|2) ;; *) return "$status";; esac
+    case "$status" in
+        0|2) ;;
+        *) log "ERROR: plan exited $status: $output" >&2; return "$status" ;;
+    esac
     printf '%s' "$output" | python3 -c 'import json,sys
 d=json.load(sys.stdin)
 t=d.get("runtime_snapshot_token")
@@ -213,21 +219,23 @@ run_analyzer() {
 
 run_apply_cycle() {
     local cycle=${1:?}
-    write_candidate_toml "$cycle"
+    # The caller tests the result, which turns off `set -e` in here.
+    write_candidate_toml "$cycle" || return
     cycle_log "cycle $cycle: writing candidate TOML"
     # Copy candidate into the container (rbgp reads the candidate locally).
-    docker cp "$CANDIDATE_TOML" "$RUSTBGPD:/tmp/candidate.toml" >/dev/null
-    local token
-    token=$(plan_and_extract_token)
+    docker cp "$CANDIDATE_TOML" "$RUSTBGPD:/tmp/candidate.toml" >/dev/null || return
+    local token output
+    token=$(plan_and_extract_token) || return
     if [ -z "$token" ]; then
         cycle_log "cycle $cycle: WARN plan returned no token, skipping apply"
         return 1
     fi
     cycle_log "cycle $cycle: token=$token, applying"
-    docker exec "$RUSTBGPD" rbgp -s "$GRPC_ADDR" config apply \
+    output=$(docker exec "$RUSTBGPD" rbgp -s "$GRPC_ADDR" config apply \
         /tmp/candidate.toml \
-        --expected-runtime-snapshot-token "$token" -j >/dev/null 2>&1 || {
-        cycle_log "cycle $cycle: apply failed"
+        --expected-runtime-snapshot-token "$token" -j 2>&1) || {
+        cycle_log "cycle $cycle: apply failed: $output"
+        log "ERROR: cycle $cycle: apply failed: $output"
         return 1
     }
     cycle_log "cycle $cycle: apply OK"
@@ -352,7 +360,12 @@ main() {
         now=$(date +%s)
         if [ "$now" -ge "$next_apply" ]; then
             cycles=$((cycles + 1))
-            run_apply_cycle "$cycles"
+            if ! run_apply_cycle "$cycles"; then
+                # The gate allows no failure, so the verdict is decided.
+                apply_fail=$((apply_fail + 1))
+                log "ERROR: cycle $cycles failed; ending the soak"
+                break
+            fi
             apply_ok=$((apply_ok + 1))
             next_apply=$((now + APPLY_INTERVAL_SEC))
         fi

@@ -758,7 +758,7 @@ prefix = "10.0.0.0/24"
 peer_group = "nonexistent"
 "#;
     let err = parse(toml).unwrap_err();
-    assert!(err.to_string().contains("not defined"));
+    assert!(matches!(err, ConfigError::UndefinedPeerGroup { name } if name == "nonexistent"));
 }
 
 #[test]

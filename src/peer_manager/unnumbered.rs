@@ -1853,6 +1853,7 @@ impl PeerManager {
                 self.rebind_reconfigured_port(name, settings.as_ref()).await;
             }
             self.restore_trial_deleted_port(name);
+            self.sync_bound_description(name);
             if let Some(settings) = settings {
                 self.sync_interface_restart_policy(name, settings.1.is_some(), settings.2);
             }
@@ -1919,6 +1920,23 @@ impl PeerManager {
         let port = self.port_mut(name);
         port.held = deleted.held;
         port.graceful_shutdown = deleted.graceful_shutdown;
+    }
+
+    /// A label needs no rebind.
+    fn sync_bound_description(&mut self, name: &str) {
+        let Some(key) = self.port_mut(name).bound.clone() else {
+            return;
+        };
+        let Some(record) = self.current_config.neighbor_record(&key) else {
+            return;
+        };
+        let description = (record.description.clone()).unwrap_or_else(|| key.address.to_string());
+        if let Some(peer) = self.peers.get_mut(&key)
+            && peer.description != description
+        {
+            peer.description = description;
+            self.publish_peer_info_metric(&key);
+        }
     }
 
     /// Duration and `admin_down` edits take effect when configuration is
