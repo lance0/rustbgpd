@@ -3986,7 +3986,8 @@ impl ConfigDiff {
     /// inheritance-driven impacts that end the session, plus
     /// rebound interface-only neighbors. Counts config entries, not live TCP
     /// sessions (a dynamic range counts once however many sessions it
-    /// currently holds; an unbound interface-only neighbor counts too).
+    /// currently holds). The daemon leaves out an interface-only neighbor that
+    /// has no peer; `rustbgpd --diff` cannot know and counts it.
     pub fn session_reset_entries(&self) -> usize {
         let mut entries: std::collections::BTreeSet<(&str, Option<&str>)> = self
             .neighbors

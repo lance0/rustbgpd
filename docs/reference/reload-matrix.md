@@ -185,7 +185,9 @@ this in-place application path; it is not a promise that BGP stays Established.
 `impact: "session_reset"` and the `summary.sessions_will_reset` count describe
 session replacements required to apply the configuration. The count does not
 predict additional stops caused by enforcement of the new limits or admission
-rules, which depend on runtime state. An edit that resolves to the values a session
+rules, which depend on runtime state. The daemon leaves out an interface-only
+neighbor that has no peer yet; `rustbgpd --diff` does not know that and counts
+it. An edit that resolves to the values a session
 already runs is not counted. A group edit counts only the static members
 whose sessions the reload replaces, plus each dynamic range whose members a
 `discard_path_attributes` change resets. A transaction plan also counts
