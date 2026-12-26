@@ -286,7 +286,7 @@ const EXIT_CODES_HELP: &str = "Exit codes:\n  \
     diff advertised      0 no differences / 1 differences / 2 non-comparable input or error\n  \
     diff snapshots       0 no differences / 1 differences / 2 non-comparable input or error\n  \
     diff snapshot ...    0 snapshot emitted / 2 refused or malformed input\n  \
-    config diff          0 no changes / 1 changes present / 2 error / 3 rejected\n  \
+    config diff          0 no changes / 1 changes present / 2 error / 3 --history rollback plan rejected\n  \
     config plan          0 no changes / 1 error / 2 changes present / 3 rejected\n  \
     config apply         0 committed or noop / 1 error / 3 rejected\n  \
     config confirm       0 confirmed / 1 error\n  \

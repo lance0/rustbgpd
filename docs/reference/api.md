@@ -1150,11 +1150,10 @@ runtime mutation. Ordinary unconfirmed Apply remains available.
 (Each value is prefixed `CONFIG_TRANSACTION_CONFIRMATION_STATUS_` in the proto.)
 Confirmed lifecycle transitions are also exposed through the bounded Prometheus
 counter `bgp_config_transaction_lifecycle_total{operation, outcome}`:
-`operation` is `confirm`, `abort`, `auto_revert`, or `boot_revert` (an
-unconfirmed transaction reverted at daemon startup, counted only as `success`);
-`outcome` is `success` or `failure`. The metric deliberately does not include
-`confirm_id`, candidate
-TOML, peer labels, or error strings.
+`confirm` and `boot_revert` (reversion at startup) count only `success`.
+`abort` and `auto_revert` count `success` and rollback `failure`. This is
+not a count of failed RPCs. Labels exclude `confirm_id`, candidate TOML,
+peers and error strings.
 
 Apply a pure full-set `[[fib_tables]]` transaction:
 
@@ -1533,12 +1532,14 @@ older response without rows cannot distinguish the two.
 
 The create override mask has a closed top-level path set:
 `families`, `required_families`, `route_server_client`, `per_client_best`,
-`strict_role`, `add_path_receive`, `add_path_send`, `add_path_send_max`, and
-`paths_limit_receive_max`. Wildcards, nested, duplicate, unknown, or partial
+`strict_role`, `add_path_receive`, `add_path_send`, `add_path_send_max`,
+`paths_limit_receive_max`, and `discard_path_attributes`. Wildcards,
+nested, duplicate, unknown, or partial
 Add-Path paths are rejected. The four Add-Path paths are one atomic block.
 Masked booleans preserve explicit `false`; masked family lists replace
 inherited lists and must be non-empty. Values outside the mask must retain
-their protobuf defaults.
+their protobuf defaults. Omit `discard_path_attributes` to inherit; mask it
+to replace the list or clear it with an empty list.
 
 CLI positive/negative pairs are mutually exclusive:
 `--[no-]route-server-client`, `--[no-]per-client-best`, and
@@ -1554,7 +1555,7 @@ neighbors resolve to IPv4 unicast while IPv6 neighbors resolve to IPv4 and
 IPv6 unicast.
 
 `NeighborConfig.required_families` must be a subset of `families`; otherwise
-`AddNeighbor` returns `INVALID_ARGUMENT`. Empty inherits a non-empty peer-group
+`AddNeighbor` returns `INVALID_ARGUMENT`. Only an unmasked empty list inherits a peer-group
 list; when both are empty, partial negotiation is preserved.
 `NeighborState.config.required_families` reports the effective inherited list.
 Both fields accept the same canonical labels as the configuration file:

@@ -473,8 +473,11 @@ separate inventory entry explicitly pins them. The exit-code entry pins the exit
 `config diff`, `config plan`, `config apply`, `config confirm`, `config abort`,
 `diff advertised` and `doctor`, and reserves 64 for parser and usage errors on
 every command, so a usage error never reads as "changes present" or "red
-checks". `config diff` and `diff advertised` follow `diff`(1): 0 no
-differences, 1 differences, 2 an error. The versioned machine formats
+checks". `config diff CANDIDATE` and `diff advertised` follow `diff`(1):
+0 no differences, 1 differences, 2 an error. `config diff --history N`
+returns 0 for no change, 1 for a committable rollback, 2 for an error and
+3 for a rejected plan. Its `PreviewConfigRollback` RPC is outside v1.
+The versioned machine formats
 currently include `rbgp-json/2.0` (`-j --json-version 2` for `neighbor`, including
 `summary` and neighbor actions, and for `flowspec` listings), `rbgp-json/1.8`
 (`-j --json-version 1` elsewhere), `rbgp-rib/1.2` (explicit `--json-lines`
