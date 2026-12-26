@@ -9849,9 +9849,9 @@ impl RibManager {
                 }
                 // While nothing admissible waits, run consecutive departure
                 // units for a short budget. The first queued message, a lost
-                // notice lane, a unit that read refusals or one that would not
-                // fit ends the turn: the next unit may cost as much as the
-                // longest one so far.
+                // notice lane or a unit that would not fit ends the turn: the
+                // next unit may cost as much as the longest one so far. A unit
+                // can lower the budget.
                 let started = source_departure::quiet_clock();
                 let budget = source_departure::QUIET_LOOP_BUDGET.min(self.remaining_poll_budget());
                 let mut first = true;
@@ -9865,7 +9865,7 @@ impl RibManager {
                         self.departure_units_this_turn += 1;
                         source_departure::charge_quiet_unit(departed);
                     }
-                    let read_refusals = self.take_departure_refusal_read();
+                    let limit = self.take_quiet_run_limit().unwrap_or(budget);
                     let now = source_departure::quiet_clock();
                     // A primary dispatch ends the turn and says nothing about
                     // the cost of a departure unit.
@@ -9874,7 +9874,6 @@ impl RibManager {
                     }
                     if !departed
                         || retirement_page
-                        || read_refusals
                         || self
                             .source_departure
                             .as_ref()
@@ -9882,7 +9881,7 @@ impl RibManager {
                         || self.source_departure.is_none()
                         || self.dampening_history.notice_failed()
                         || !self.source_departure_quiet()
-                        || now - started + longest_departure_unit >= budget
+                        || now - started + longest_departure_unit >= budget.min(limit)
                     {
                         break;
                     }

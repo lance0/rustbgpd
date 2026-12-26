@@ -15154,6 +15154,8 @@ impl RibManager {
         debug_assert!(!release_departure || self.source_departure.is_some());
         let mut denial_receipt = release.as_mut().and_then(|page| page.denial_receipt.take());
         let stage_rs_verdicts = release.as_mut().and_then(|page| page.rs_verdicts.take());
+        let mut served = release.as_mut().and_then(|page| page.served.take());
+        let unit_started = super::source_departure::quiet_clock();
         let mut drain = if DRAINING { drain } else { None };
         // Clean incremental fanout owns no readiness episode: its work is
         // bounded by the pass. Owned shared preparation and cleanup take one
@@ -15357,9 +15359,9 @@ impl RibManager {
                     || self.clean_member_rejection_work(peer, member_of, all_affected)
             });
         // A departure page is bounded and defers every dirty or forced resync.
-        // It keeps its worker, and the actor yields after it instead.
+        // It keeps its worker and shortens the quiet run instead.
         if release_departure && std::mem::take(&mut fanout_handoff) {
-            self.note_departure_refusal_read();
+            self.limit_quiet_run();
         }
         // Shared preparation cannot donate its age to later independent
         // member transactions. A genuine outer owner remains unchanged.
@@ -15376,7 +15378,14 @@ impl RibManager {
             let mut carried_afis = release
                 .as_ref()
                 .map(|page| [page.afi == Afi::Ipv4, page.afi == Afi::Ipv6]);
-            for peer in peers {
+            for (index, peer) in peers.into_iter().enumerate() {
+                if index > 0
+                    && let Some(served) = served.as_deref_mut()
+                    && super::source_departure::delivery_unit_spent(unit_started)
+                {
+                    *served = index;
+                    break;
+                }
                 let paced_member_started = self
                     .paced_member_costs
                     .as_ref()

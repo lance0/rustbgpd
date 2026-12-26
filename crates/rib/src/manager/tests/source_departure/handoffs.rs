@@ -5,7 +5,9 @@ use super::private_retirement_work::{
     down_member, fill_private, member, member_addr, recorded_pages,
 };
 use super::*;
-use crate::manager::source_departure::QUIET_UNIT_RECEIVER_KEYS;
+use crate::manager::source_departure::{
+    DELIVERY_UNIT_BUDGET, QUIET_UNIT_RECEIVER_KEYS, set_quiet_row_cost,
+};
 
 /// Member 0 leaves. It sent `input` routes to two survivors and was sent
 /// `private` routes. Returns the turns and the executor handoffs.
@@ -134,16 +136,19 @@ async fn one_worker_answers_readiness_after_every_departure_page() {
     assert!(answers >= pages, "{answers} answers in {pages} pages");
 }
 
-/// Delivery to receivers with their own export policy takes the readiness
-/// lane. It keeps its worker, so the actor yields after every such unit, even
-/// when many of them fit the quiet budget.
-#[tokio::test(start_paused = true)]
-async fn the_actor_yields_after_each_delivery_to_private_receivers() {
-    const MEMBERS: u16 = 64;
-    let (tx, manager, mut receivers, _no_exports) = fixture(Shape::Private, MEMBERS, ROWS);
+/// Withdrawals in one actor poll, at most, while one departure delivers to
+/// `members`. Every unit and every receiver-row costs fake time.
+async fn most_withdrawals_in_a_poll(
+    shape: Shape,
+    members: u16,
+    unit: Duration,
+    row: Duration,
+) -> usize {
+    let (tx, manager, mut receivers, _no_exports) = fixture(shape, members, ROWS);
     tx.try_send(down(SOURCE)).unwrap();
     drop(tx);
-    set_quiet_unit_costs(Some([Duration::from_micros(1); 2]));
+    set_quiet_unit_costs(Some([unit; 2]));
+    set_quiet_row_cost(row);
     let mut actor = Box::pin(manager.run_actor());
     let (mut most, mut withdrawn) = (0, 0);
     let end = poll_fn(|cx| {
@@ -151,7 +156,7 @@ async fn the_actor_yields_after_each_delivery_to_private_receivers() {
         let before = withdrawn;
         for receiver in &mut receivers {
             while let Ok(update) = receiver.try_recv().map(delivered) {
-                withdrawn += update.unicast_withdrawals().count();
+                withdrawn += update.unicast_withdrawals().count() + update.flowspec_withdraw.len();
             }
         }
         most = most.max(withdrawn - before);
@@ -159,10 +164,42 @@ async fn the_actor_yields_after_each_delivery_to_private_receivers() {
     })
     .await;
     set_quiet_unit_costs(None);
+    set_quiet_row_cost(Duration::ZERO);
     assert!(end.source_departure.is_none());
-    assert_eq!(withdrawn, usize::from(MEMBERS) * ROWS as usize);
-    assert_eq!(
-        most, QUIET_UNIT_RECEIVER_KEYS,
-        "withdrawals in one actor poll"
-    );
+    assert_eq!(withdrawn, usize::from(members) * ROWS as usize);
+    most
+}
+
+/// Delivery to receivers with their own export policy takes the readiness
+/// lane and keeps its worker. The actor yields before a second such unit would
+/// pass their budget, although many of them fit the quiet budget.
+#[tokio::test(start_paused = true)]
+async fn the_actor_yields_after_each_delivery_to_private_receivers() {
+    let unit = DELIVERY_UNIT_BUDGET / 2;
+    let most = most_withdrawals_in_a_poll(Shape::Private, 64, unit, Duration::ZERO).await;
+    assert_eq!(most, QUIET_UNIT_RECEIVER_KEYS);
+}
+
+/// `FlowSpec` delivery takes the readiness lane too.
+#[tokio::test(start_paused = true)]
+async fn the_actor_yields_after_each_flowspec_delivery() {
+    let unit = DELIVERY_UNIT_BUDGET / 2;
+    let most = most_withdrawals_in_a_poll(Shape::FlowSpec, 64, unit, Duration::ZERO).await;
+    assert_eq!(most, QUIET_UNIT_RECEIVER_KEYS);
+}
+
+/// A receiver-key can cost a whole export policy evaluation. The unit stops
+/// before the first member past its time budget, whatever its row budget.
+#[tokio::test(start_paused = true)]
+async fn a_wide_export_policy_does_not_hold_the_only_worker() {
+    let row = Duration::from_micros(4);
+    let budget = usize::try_from(DELIVERY_UNIT_BUDGET.as_nanos() / row.as_nanos()).unwrap();
+    assert!(budget + WIDE_KEYS_PER_PAGE < QUIET_UNIT_RECEIVER_KEYS);
+    for shape in [Shape::Private, Shape::FlowSpec] {
+        let most = most_withdrawals_in_a_poll(shape, 64, Duration::ZERO, row).await;
+        assert!(
+            (WIDE_KEYS_PER_PAGE..budget + WIDE_KEYS_PER_PAGE).contains(&most),
+            "{shape:?}: {most} withdrawals in one actor poll"
+        );
+    }
 }

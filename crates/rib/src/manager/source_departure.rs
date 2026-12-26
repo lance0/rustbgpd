@@ -57,6 +57,18 @@ pub(super) const QUIET_UNIT_RECEIVER_KEYS: usize = 8_192;
 /// well below the waiting-UPDATE delay bar. A unit starts only if one as long
 /// as the departure's longest so far still ends within it.
 pub(super) const QUIET_LOOP_BUDGET: std::time::Duration = std::time::Duration::from_millis(10);
+/// The same budget for delivery units that take the readiness lane and keep
+/// their worker from every other task. One unit also stops before the first
+/// member past it: a receiver-key can cost a whole export policy evaluation,
+/// which the receiver-key budgets do not see.
+pub(super) const DELIVERY_UNIT_BUDGET: std::time::Duration =
+    std::time::Duration::from_micros(2_500);
+
+/// Whether the delivery unit that began at `started`, a [`quiet_clock`]
+/// reading, leaves its remaining members to the next unit.
+pub(super) fn delivery_unit_spent(started: std::time::Instant) -> bool {
+    quiet_clock() - started >= DELIVERY_UNIT_BUDGET
+}
 
 /// The quiet loop's clock. Tests give each unit a fixed cost instead.
 pub(super) fn quiet_clock() -> std::time::Instant {
@@ -71,6 +83,14 @@ pub(super) fn quiet_clock() -> std::time::Instant {
 thread_local! {
     static QUIET_CLOCK: std::cell::Cell<Option<(std::time::Instant, [std::time::Duration; 2])>> =
         const { std::cell::Cell::new(None) };
+    static ROW_COST: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+/// Let every receiver-row also advance the fake clock.
+#[cfg(test)]
+pub(super) fn set_quiet_row_cost(cost: std::time::Duration) {
+    ROW_COST.set(cost);
 }
 
 /// Run the quiet loop on a fake clock that advances `[departure, primary]`
@@ -182,6 +202,8 @@ pub(super) struct SourceDeparture {
     primary: PrimaryTurn,
     /// Receiver-keys of the open key page: its keys toward the whole roster.
     page_rows: usize,
+    /// What the unit that just ran leaves of [`QUIET_LOOP_BUDGET`].
+    quiet_run_limit: Option<std::time::Duration>,
     /// Input slots, retired conflict keys, and delivered receiver-keys since the departure began or
     /// last let a parked UPDATE pass. One may pass per
     /// [`RECEIVER_ROWS_PER_POLL`] of them, so the UPDATEs admitted during a
@@ -205,8 +227,6 @@ pub(super) struct RefusalCleanup {
     /// The other clients. After the last page a turn prunes whole sets, up to
     /// about [`super::ROUTES_RECEIVED_CHUNK_SIZE`] entries.
     others: Option<Vec<PeerId>>,
-    /// The unit that just ran read refusals.
-    read: bool,
 }
 
 impl RefusalCleanup {
@@ -244,6 +264,7 @@ impl SourceDeparture {
                 offset: 0,
             },
             page_rows: 0,
+            quiet_run_limit: None,
             progress: 0,
         }
     }
@@ -677,6 +698,7 @@ impl RibManager {
             refusals: self.departure_refusals(absent, fs_affected),
             primary,
             page_rows: 0,
+            quiet_run_limit: None,
             progress: 0,
         });
         // A queued head that cannot commute, such as the next PeerDown, waits
@@ -845,20 +867,18 @@ impl RibManager {
         })
     }
 
-    /// Let this unit end a quiet run, as [`Self::take_departure_refusal_read`]
-    /// describes.
-    pub(super) fn note_departure_refusal_read(&mut self) {
+    /// This delivery unit takes the readiness lane without a handoff.
+    pub(super) fn limit_quiet_run(&mut self) {
         if let Some(work) = self.source_departure.as_mut() {
-            work.refusals.read = true;
+            work.quiet_run_limit = Some(DELIVERY_UNIT_BUDGET);
         }
     }
 
-    /// Whether the last unit read refusals, for a page or a batch of clients.
-    /// Such a unit ends a quiet run, however fast it was.
-    pub(super) fn take_departure_refusal_read(&mut self) -> bool {
+    /// The limit that the last unit sets for the quiet run.
+    pub(super) fn take_quiet_run_limit(&mut self) -> Option<std::time::Duration> {
         self.source_departure
             .as_mut()
-            .is_some_and(|work| std::mem::take(&mut work.refusals.read))
+            .and_then(|work| work.quiet_run_limit.take())
     }
 
     pub(super) fn advance_source_departure(&mut self) {
@@ -949,10 +969,11 @@ impl RibManager {
                 };
                 let end = (*next + members).min(work.peers.len());
                 let peers = work.peers[*next..end].to_vec();
-                let done = end == work.peers.len();
-                *next = end;
-                self.distribute_flowspec_departure_page(keys, &peers, done);
-                done
+                let last = end == work.peers.len();
+                work.quiet_run_limit = Some(DELIVERY_UNIT_BUDGET);
+                let visited = self.distribute_flowspec_departure_page(keys, &peers, last);
+                *next += visited;
+                last && visited == peers.len()
             }
         };
         let work = self
@@ -999,7 +1020,6 @@ impl RibManager {
             uncounted: lost,
             path_id_max,
             others: None,
-            read: false,
         }
     }
 
@@ -1016,7 +1036,8 @@ impl RibManager {
         if work.refusals.looked_up.is_empty() || work.kept_every_route() {
             return;
         }
-        work.refusals.read = true;
+        // However fast this unit is, it ends the quiet run.
+        work.quiet_run_limit = Some(std::time::Duration::ZERO);
         let path_id_max = work.refusals.path_id_max;
         let clients = std::mem::take(&mut work.refusals.looked_up);
         self.with_replacement_readiness(|manager| {
@@ -1069,7 +1090,8 @@ impl RibManager {
             );
         }
         let work = self.source_departure.as_mut().expect("active departure");
-        work.refusals.read = true;
+        // However fast this unit is, it ends the quiet run.
+        work.quiet_run_limit = Some(std::time::Duration::ZERO);
         let RefusalCleanup {
             looked_up, others, ..
         } = &mut work.refusals;
@@ -1279,6 +1301,9 @@ pub(super) fn take_flowspec_withdrawal_work() -> (usize, usize, usize) {
 #[cfg(test)]
 pub(super) fn inspect_receiver_row() {
     RECEIVER_ROWS.set(RECEIVER_ROWS.get() + 1);
+    if let Some((now, costs)) = QUIET_CLOCK.get() {
+        QUIET_CLOCK.set(Some((now + ROW_COST.get(), costs)));
+    }
 }
 
 #[cfg(test)]

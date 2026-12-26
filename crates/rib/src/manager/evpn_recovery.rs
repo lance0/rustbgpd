@@ -1722,9 +1722,12 @@ impl RibManager {
         // The walk is table-sized. Ordinary ingest holds no readiness owner,
         // which would leave every checkpoint below inert, so the walk takes
         // the lane itself: it serves at its start and end and at its stride.
-        // Inside an owner (a refresh, a resync) this installs nothing.
-        self.with_ingest_readiness(|manager| {
-            manager.walk_evpn_capture(peer, private, old_deltas, gid, handle)
+        // Inside an owner (a refresh, a resync) this installs nothing. A
+        // departure page is an owner that keeps its worker, so hand off here.
+        super::with_executor_handoff(|| {
+            self.with_ingest_readiness(|manager| {
+                manager.walk_evpn_capture(peer, private, old_deltas, gid, handle)
+            })
         })
     }
 
