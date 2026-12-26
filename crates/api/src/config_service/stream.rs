@@ -942,7 +942,7 @@ mod tests {
         );
         assert_eq!(
             listed_reason(&confirm, Code::FailedPrecondition),
-            "NO_PENDING_CONFIG_TRANSACTION"
+            "CONFIG_NO_PENDING_TRANSACTION"
         );
         let rollback = client
             .rollback_config_transaction(proto::RollbackConfigTransactionRequest::default())

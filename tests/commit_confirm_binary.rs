@@ -1290,7 +1290,7 @@ fn a_client_reads_the_reasons_of_a_confirm_window() {
         runtime.block_on(async move { config.abort_config_transaction(request).await.map(drop) })
     };
 
-    refused(confirm(WINDOW), "NO_PENDING_CONFIG_TRANSACTION");
+    refused(confirm(WINDOW), "CONFIG_NO_PENDING_TRANSACTION");
     refused(confirm(""), "CONFIG_INVALID_REQUEST");
     refused(apply(WINDOW), "CONFIG_REPLAN_REQUIRED");
     // A TOML error quotes its line. With a long line, the detail beside the
@@ -1343,7 +1343,7 @@ fn a_client_reads_the_reasons_of_a_confirm_window() {
     }
 
     abort(WINDOW).expect("the owner's abort must succeed");
-    refused(abort(WINDOW), "NO_PENDING_CONFIG_TRANSACTION");
+    refused(abort(WINDOW), "CONFIG_NO_PENDING_TRANSACTION");
 }
 
 #[test]

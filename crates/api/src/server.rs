@@ -415,7 +415,7 @@ impl ConfigErrorReason {
             Self::Replan => "CONFIG_REPLAN_REQUIRED",
             Self::InvalidRequest => "CONFIG_INVALID_REQUEST",
             Self::Pending => "CONFIG_TRANSACTION_PENDING",
-            Self::NoPending => "NO_PENDING_CONFIG_TRANSACTION",
+            Self::NoPending => "CONFIG_NO_PENDING_TRANSACTION",
             Self::RetryLater => "CONFIG_RETRY_LATER",
             Self::OperatorRequired => "CONFIG_OPERATOR_REQUIRED",
             Self::OutcomeUnknown => "CONFIG_OUTCOME_UNKNOWN",
