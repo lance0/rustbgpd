@@ -995,6 +995,29 @@ fn effective_roundtrip_keeps_overrides_on_the_sequential_route() {
     assert_eq!(diff.session_reset_entries(), 2);
 }
 
+/// The group edit and the member that keeps the old value are in one file.
+#[test]
+fn a_member_pinned_against_a_group_edit_in_the_same_file_counts_its_resets() {
+    let prior = rs(RS_TOML);
+    let mut next = prior.clone();
+    next.peer_groups.get_mut("members").unwrap().hold_time = Some(60);
+    next.neighbors[0].hold_time = Some(90);
+    let mut diff = diff_config(&prior, &next);
+    assert!(matches!(diff.sighup_route, SighupReloadRoute::Generation));
+    assert_eq!(diff.session_reset_entries(), 1);
+    diff.expect_transaction_resets();
+    assert_eq!(diff.session_reset_entries(), 1);
+
+    next.neighbors[2].ttl_security = Some(true);
+    let diff = diff_config(&prior, &next);
+    assert!(matches!(
+        diff.sighup_route,
+        SighupReloadRoute::Sequential { .. }
+    ));
+    // The group step moves the pinned member to 60, its own edit back to 90.
+    assert_eq!(diff.session_reset_entries(), 3);
+}
+
 #[test]
 fn effective_roundtrip_includes_a_bound_port_without_mixing_executors() {
     let prior = rs(&format!(

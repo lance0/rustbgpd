@@ -6569,8 +6569,19 @@ pub fn diff_config_with(
     diff
 }
 
-/// The sequential route rebuilds affected members of a non-hot group edit.
+/// The sequential route rebuilds affected members of a non-hot group edit,
+/// before it reaches their own edits.
 fn expect_sequential_group_resets(diff: &mut ConfigDiff, old: &Config, new: &Config) {
+    let mut comparison = NeighborComparison::default();
+    let old_by_key: HashMap<_, _> = old.neighbors.iter().map(|n| (neighbor_key(n), n)).collect();
+    for change in &mut diff.neighbors.changed {
+        let member = old_by_key[&(change.address.as_str(), change.interface.as_deref())];
+        change.resets_session |= member.peer_group.as_ref().is_some_and(|name| {
+            diff.peer_groups.changed.binary_search(name).is_ok()
+                && !peer_group_change_hot_applicable(&old.peer_groups[name], &new.peer_groups[name])
+                && !comparison.unchanged(old, member, new, member)
+        });
+    }
     let groups: HashMap<_, _> = (old.neighbors.iter())
         .map(|neighbor| (neighbor_key(neighbor), neighbor.peer_group.as_ref()))
         .collect();
