@@ -338,7 +338,7 @@ fn random_joins_and_changes_end_with_the_table_of_a_one_turn_join() {
         TEST_PAGE_ROWS.set(REGISTRATION_PAGE_SIZE);
         for _ in 0..world.clients.len() {
             let n = world.clients[0].n;
-            let denied = denials(&world.manager, n);
+            let denied = denials(&mut world.manager, n);
             let paced = world.leave(0);
             world.join(n, paced.policy);
             settle(&mut world.manager);
@@ -355,7 +355,7 @@ fn random_joins_and_changes_end_with_the_table_of_a_one_turn_join() {
             );
             assert_eq!(
                 denied,
-                denials(&world.manager, n),
+                denials(&mut world.manager, n),
                 "{context}: the denials of client {n}"
             );
             compared += 1;

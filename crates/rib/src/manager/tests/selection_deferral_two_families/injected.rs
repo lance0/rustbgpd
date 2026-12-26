@@ -661,7 +661,7 @@ async fn a_denied_route_from_before_the_hold_is_not_counted_at_the_join() {
     let counted = manager.export_policy_counters[&peer].snapshot();
     assert_eq!(counted.export_policy_routes_permitted, u64::from(ROWS) + 1);
     assert_eq!(counted.export_policy_routes_denied, 0);
-    assert!(!manager.policy_filtered_routes.contains_key(&peer));
+    assert!(manager.recorded_denials(peer).is_empty());
 }
 
 /// The answers of the clients' policy can be different for every route.

@@ -374,7 +374,7 @@ impl Rig {
     }
 
     fn set_policy(&mut self, clients: &[PeerId]) {
-        while self.m.advance_denial_records() {}
+        while self.m.advance_denial_scans() {}
         while self.m.optional_destination_retirement_active() {
             self.m.advance_optional_destination_retirement();
         }
@@ -1327,6 +1327,38 @@ fn a_release_moves_no_best_path_of_an_empty_table() {
         assert_eq!(moved(), before, "the second family: {v4} {v6}");
         rig.check("room", &[V4, V6]);
         assert_eq!(rig.m.loc_rib.len(), v4 as usize + usize::from(v6));
+    }
+}
+
+/// Two families whose releases are both queued get their room together, before
+/// the first turn of a release or the first page of a source that leaves.
+#[test]
+fn two_queued_releases_get_room_for_both_families() {
+    let moved = || crate::test_support::REHASHED_KEYS.get();
+    for leaves in [false, true] {
+        let mut rig = Rig::held(300, 1, &[V4, V6]);
+        rig.m.handle_update(update(V6_WAITER, v6_rows(20_000)));
+        rig.m.handle_update(update(FEED, v6_rows(20_000)));
+        rig.settle();
+        rig.m.handle_update(end_of_rib(SOURCE, V4));
+        rig.m.handle_update(end_of_rib(V6_WAITER, V6));
+        assert!(rig.m.loc_rib.is_empty());
+        let before = moved();
+        if leaves {
+            rig.m.handle_update(RibUpdate::PeerDown {
+                peer: peer_v4(FEED),
+                session_id: 1,
+            });
+            drain_source_departure(&mut rig.m);
+            assert!(!rig.m.loc_rib.is_empty(), "the pages come first");
+        }
+        while rig.m.unicast_release_runnable() {
+            rig.m.advance_unicast_release();
+            rig.read();
+        }
+        assert_eq!(moved(), before, "a source leaves: {leaves}");
+        rig.check("room", &[V4, V6]);
+        assert_eq!(rig.m.loc_rib.len(), 20_300);
     }
 }
 

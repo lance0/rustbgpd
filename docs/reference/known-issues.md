@@ -23,6 +23,16 @@ resolved.
   first neighbor supports graceful restart, enable it for that neighbor
   before the planned restart.
 
+- **Route reads can time out while rustbgpd waits after a planned restart.**
+  This is rare. Once every awaited neighbor has sent End-of-RIB, rustbgpd
+  selects its routes in steps. If another neighbor joins the wait before the
+  last step, for example after a session collision, `rbgp rib` and other route
+  reads time out until that neighbor is done or the
+  [restart window](configuration.md#planned-restart-window) expires. The kernel
+  route sync reads in the same way, so installed routes stay as they are for
+  that time, even if a next hop is gone. BGP sessions and received updates are
+  not affected.
+
 - **A policy reload soon after one that changed very many routes can wait.**
   This affects v0.90.1 and v0.90.2, and mostly an undo of a reload that denied most
   routes. The times below were measured with v0.90.1.
@@ -478,28 +488,22 @@ resolved.
   the routes leave or change rank: when the source drops without Graceful
   Restart or drops again, when a restart timer or a long-lived stale time ends,
   at the End-of-RIB of the source that is back, and with BMP Loc-RIB monitoring.
-  One step remains when:
+  That includes the last source that a family waits for: its pages come first,
+  and then the family is released. Unless a restart only marks routes stale, one
+  step remains while:
 
-  - the source has routes of a unicast family that still waits for a neighbor.
-    While a family waits, no paths are selected and nothing is sent for it, so
-    the step doesn't depend on the policy or on the groups. In a test with
-    400,000 routes it took 0.3 to 0.6 s with 1 group and with 10. A source
-    with IPv4 and IPv6 routes on one session also has the changes of the
-    released family in this step, and those do;
   - no neighbor that a family waits for has connected yet;
-  - two sessions of a neighbor that the family waits for collided, and the
-    family now waits for that neighbor's route refresh;
-  - a family other than IPv4 and IPv6 unicast still waits, for example FlowSpec
-    or EVPN;
-  - the source has routes in a unicast family that its Graceful Restart does
-    not keep.
+  - the RIB has already selected a route of a unicast family that waits, for
+    example a blackhole route that was injected through the API;
+  - a unicast family waits only for a neighbor's route refresh, because two
+    sessions of that neighbor collided;
+  - a family other than IPv4 and IPv6 unicast waits, for example FlowSpec or
+    EVPN.
 
-  These steps are counted as above. The last case counts `ineligible_shape` if
-  none of the others applies.
-
-  A source with routes of other families, conditional advertisements, or RFC
-  9117 FlowSpec validation takes one step with or without a planned restart,
-  counted as `ineligible_shape`.
+  These steps are counted as above. A source with routes of other families,
+  conditional advertisements or RFC 9117 FlowSpec validation takes one step with
+  or without a planned restart, counted as `ineligible_shape` in any other state.
+  [Session ends](rib-lifecycle.md#session-ends) lists all such cases.
 
 - **Some forced outbound resends beside a waiting family still take one step.**
   After a planned restart, while one unicast family still waits for End-of-RIB,
@@ -1250,9 +1254,17 @@ resolved.
 
 - **The advertised route count of a client without a sent-route record can be
   wrong while an address family waits after a restart.** The daemon had no
-  space left for the record, as above. The routes that the client gets do not
-  depend on this count, but a new or lower `max_prefixes_out_ipv4_unicast` or
-  `max_prefixes_out_ipv6_unicast` is checked against it.
+  space left for the record, as above. The count, also in metrics and in the
+  CLI, can then be the one of the whole update group, with routes of the
+  waiting family that the client was not sent. This can happen to a client that
+  was up before the first family was released, or that has missed updates, for
+  example because its outbound queue was full. It lasts until the last family
+  is released and the client has been sent its routes; just before that send,
+  other clients without the record can show such a count too. The routes that
+  the client gets do not depend on this count. But a new or lower
+  `max_prefixes_out_ipv4_unicast` or `max_prefixes_out_ipv6_unicast` is
+  checked against it, so rustbgpd can refuse a limit that the client does not
+  exceed.
 
 - **Required-family enforcement is local.** `required_families` lets rustbgpd
   require selected AFI/SAFIs from a peer's OPEN, but BGP has no symmetric

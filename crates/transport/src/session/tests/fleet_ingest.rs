@@ -420,6 +420,7 @@ async fn policy_changes_apply_to_a_session_held_for_the_fleet_bound() {
             limits: None,
             policy: None,
             install: crate::ImportPolicyInstall::Change,
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -434,6 +435,7 @@ async fn policy_changes_apply_to_a_session_held_for_the_fleet_bound() {
     let flow = sessions[0]
         .handle_command(PeerCommand::UpdateExportPolicy {
             policy: None,
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -480,11 +482,13 @@ async fn import_changes_are_refused_when_the_channel_is_also_full() {
         limits: None,
         policy: policy.clone().map(Box::new),
         install: crate::ImportPolicyInstall::Change,
+        ticket: crate::CommandTicket::default(),
         reply,
     };
     let (reply, mut export_reply) = oneshot::channel();
     let export = PeerCommand::UpdateExportPolicy {
         policy: policy.clone().map(Box::new),
+        ticket: crate::CommandTicket::default(),
         reply,
     };
     for command in [import, export] {

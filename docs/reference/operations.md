@@ -2811,19 +2811,25 @@ reader can delay recovery. While the family is being released after a planned
 restart, recovery waits for the end of that release.
 `slot_busy` means another departure owns the cursor.
 `selection_release` means that route selection still waits after a planned
-restart, and that a family of the source is among those that wait (also for a
-route refresh after a session collision), a family other than IPv4 and IPv6
-unicast waits, or no awaited neighbor has connected.
+restart, in a state in which the pages cannot run: no neighbor that a family
+waits for has connected, the RIB has already selected a route of a unicast
+family that waits (such as an injected one), a unicast family waits only for a
+route refresh after a session collision, or a family other than IPv4 and IPv6
+unicast waits. It is counted instead of `ineligible_shape` if both apply.
 `ineligible_shape` covers other route families (including retained EVPN, VPN
 or labeled storage), configured conditional advertisements, and enabled RFC
 9117 FlowSpec validation. The last two read several prefixes together, and a
 page-by-page view can show them a state that never existed as a whole. These
 causes count synchronous input selection. Receiver delivery can still run in
 pages. If the detached input was refused, its subsequent receiver delivery adds
-no second departure count. Deletion, failover, session replacement, GR entry and stale-route expiry count
-`ineligible_shape` when they synchronously remove routes, with the exceptions
-below. Cleanup of an empty
-peer adds zero.
+no second departure count. Deletion, failover, session replacement and GR entry
+count `ineligible_shape` when they synchronously remove routes, with the
+exceptions below. Cleanup of an empty peer adds zero.
+
+When the restart timer or the last long-lived stale time ends and the neighbor
+is still away, a table of more than 1,024 slots leaves in the same pages. An
+expiry that removes routes in one turn counts `selection_release` in the states
+above, and `ineligible_shape` otherwise.
 
 A departure that is not otherwise counted adds one `ineligible_shape` if its
 pages cannot look up the refused routes of clients with more than 1,024
@@ -2841,9 +2847,7 @@ counts once, even if it keeps
 every route: `slot_busy` and `selection_release` as above, and
 `ineligible_shape` also when a unicast family with routes is not retained,
 when a new session replaces the old one before it ended, and when the restart
-timer ends after the peer has returned. Without long-lived graceful restart,
-that last case counts `selection_release` if a selection hold also keeps the
-table from the pages. A smaller table that keeps every route
+timer ends after the peer has returned. A smaller table that keeps every route
 adds zero. An outbound prefix limit does not refuse these pages either, with
 the same effect on a client at its limit. An IPv4 or IPv6 unicast End-of-RIB
 after a restart removes the routes that did not come back in the same pages,
@@ -2852,9 +2856,10 @@ cannot use them. The same holds when a long-lived stale time ends while the
 neighbor replays such a table.
 
 All of these pages also run while a selection release is under way, which waits
-for them, and while the other unicast family still waits for a neighbor. A GR
-entry that only marks routes stale uses them during any selection hold. A table
-that cannot use its pages in that state takes one turn and counts
+for them, and while IPv4 or IPv6 unicast still waits for a neighbor, also if the
+source has routes of the family that waits or is the last neighbor that it waits
+for. A GR entry that only marks routes stale uses them during any selection
+hold. A table that cannot use its pages in that state takes one turn and counts
 `selection_release`. If it has changes to send, that turn grows with the
 source's routes, the export policy statements and the number of update groups.
 While it runs, sessions stay up and `/readyz` stays 200, but updates from other
@@ -2920,7 +2925,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `clean_transition` | A clean policy transition occupied or took over the requested slot |
 | `owed_row_cap` | The receiver fell behind the owed-row list cap during the job and was evicted to a whole-table resync; `bgp_rib_outbound_owing_fallback_total` counts the same eviction |
 | `inventory_missing`, `inventory_incomplete` | A dense scan started because a prepared inventory was absent, unfinished or no longer covered the cohort. For `reload_build`, the comparison made with the build pages did not cover both tables, so the last turn compared them again |
-| `inventory_rejected` | The comparison of the old and new tables, during preparation or at commit, failed a check on group state, route identity, a next-hop-only change, the groups' export denials or a member's denial history. The smaller denial table must fit in 16,384 hash buckets (up to 14,336 unchanged unicast denials) or 16,384 ordered entries. Each scanned prefix must have exactly one denied path. Two oversized hash tables can force authoritative apply even after most denials are removed. Empty tables always pass the size check. |
+| `inventory_rejected` | The comparison of the old and new tables, during preparation or at commit, failed a check on group state, route identity, a next-hop-only change, or the groups' export denials. The smaller denial table can hold at most 16,384 prefixes. Each scanned prefix must have exactly one denied path. |
 | `rs_control_changed` | A changed route's RFC 7947 control communities differ between the current and destination groups' copies of its source route, so a member's suppression or prepend could change. Both groups normally hold the same source route, so this cause marks a defensive check. Routes whose control communities are unchanged go through the clean transition under shared rules |
 | `rs_control_member` | `authoritative_cohort` only: a route-server member held by selection deferral, holding an exact-export refusal, or named by more control-tagged routes than the shared turn may still look up could not take the shared move and took a whole-table resync alone. It counts once per member, not once per batch |
 | `dirty_proof_retired` | Dirty-row reconciliation discarded a completed export proof. More than 1,024 rows needed probing or the changed-row probe failed. Withdrawals alone require no new encoded lengths. |
@@ -4396,7 +4401,7 @@ counters, using a 15-minute increase window:
 | `bgp_gr_stale_routes` | Routes currently held stale (GR-stale or LLGR-stale); falls as the peer re-advertises or withdraws them before End-of-RIB |
 | `bgp_gr_timer_expired_total` | GR timers that expired (routes swept) |
 | `bgp_gr_eor_grace_released_total{peer,reason}` | Planned-restart End-of-RIB grace windows that ended and released any held End-of-RIB toward the peer (an End-of-RIB that another hold still keeps, or whose table is still owed to the peer, stays pending until that hold ends or the resync ticks send the table; the release log names it in `pending_families`); `reason` is `deadline` (the window's deadline passed) or `replay_complete` (every controller listed in [`gr_eor_replay_owners`](configuration.md#planned-restart-end-of-rib-grace-window) signaled replay complete first); see [`gr_eor_grace_time`](configuration.md#planned-restart-end-of-rib-grace-window) |
-| `bgp_selection_deferral_active{family}` | Planned-restart family convergence/release gate (1 = active); it remains active while collision failback waits for EoRR even after route selection is staged |
+| `bgp_selection_deferral_active{family}` | Planned-restart family convergence/release gate (1 = active); it remains active while collision failback waits for EoRR even after route selection is staged, and with no waiter left until the pages of the last source are done |
 | `bgp_selection_deferral_waiters{family}` | Frozen-roster peers still blocking family convergence/release, including an `awaiting_refresh` survivor after route selection is staged |
 | `bgp_selection_deferral_releases_total{family,reason}` | Family gates released after `all_eor`, `collision_refresh`, `all_excluded`, or `timer` |
 | `bgp_selection_deferral_timeouts_total{family}` | Family gates released by the selection-deferral timer |
@@ -5881,7 +5886,7 @@ Use the narrowest surface for the question you are asking:
 |----------|---------------|-------|
 | "What is changing right now?" | `rbgp events watch` / `EventService.WatchEvents` | Default live route + session stream. Policy, EVPN, dataplane, and BFD streams are opt-in with `--category` or matching `--type`. No replay after reconnect. |
 | "What just changed for this prefix?" | `rbgp events --prefix 203.0.113.0/24` / `ListRouteEvents` | Exact-prefix route history from the bounded in-memory RIB ring. |
-| "Why did this prefix not reach a peer?" | `rbgp events watch --neighbor 10.0.0.2 --type policy_filtered --prefix 203.0.113.0/24` / `ListRouteEvents` | Export-policy denials where the peer is the denied outbound target. |
+| "Why did this prefix not reach a peer?" | `rbgp events watch --neighbor 10.0.0.2 --type policy_filtered --prefix 203.0.113.0/24` / `ListRouteEvents` | Export-policy denials where the peer is the denied outbound target. A denial that ended within seconds may be missing, so no event does not mean that the route was permitted. `rbgp rib --prefix P advertised PEER --explain` shows the decision now. |
 | "Did FIB apply fail for this prefix?" | `rbgp events watch --category dataplane --type dataplane_route_failed --prefix 203.0.113.0/24` / `EventService.WatchEvents` | Live ADR-0061 route apply outcome. No replay after reconnect; use `rbgp rib fib` for current ownership. |
 | "What policy changed recently?" | `rbgp events policy` / `ListPolicyEvents` | Recent policy / neighbor-set / peer-group / chain mutation summaries from the bounded peer-manager ring. |
 | "What EVPN route changed recently?" | `rbgp events evpn --route-type 2 --rd 65000:100` / `ListEvpnEvents` | Recent EVPN route add / withdraw / best-change history from the bounded RIB ring. |

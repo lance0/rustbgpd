@@ -1047,7 +1047,7 @@ fn deny_local_pref_from(local_pref: u32) -> rustbgpd_policy::PolicyChain {
     clippy::too_many_lines,
     reason = "one release transcript checks admission, refusal and corrective replay of per-client-best denials"
 )]
-fn refused_pcb_release_keeps_member_denials_for_corrective_admission() {
+fn a_pcb_release_tells_a_refused_client_of_its_denials() {
     let (_tx, rx) = mpsc::channel(8);
     let mut manager = gated_source(rx);
     manager.test_force_ungrouped = false;
@@ -1112,7 +1112,8 @@ fn refused_pcb_release_keeps_member_denials_for_corrective_admission() {
         afi: FAMILY.0,
         safi: FAMILY.1,
     });
-    let mut fast_denials = HashSet::new();
+    // The policy decides, not the writer: the slow client is told too.
+    let mut told = HashSet::new();
     while manager.unicast_release_runnable() {
         let prior = totals(&manager);
         manager.advance_unicast_release();
@@ -1120,16 +1121,20 @@ fn refused_pcb_release_keeps_member_denials_for_corrective_admission() {
         for i in 0..2 {
             assert!(current[i] - prior[i] <= 128, "unpaced policy counters");
         }
-        let before = fast_denials.len();
+        let before = told.len();
         while let Ok(event) = events.try_recv() {
             if event.event_type == RouteEventType::PolicyFiltered {
-                assert_eq!(event.target_peer, Some(fast.addr()));
-                assert!(fast_denials.insert(event.path_id), "duplicate denial");
+                let target = event.target_peer.unwrap();
+                assert!(told.insert((target, event.path_id)), "duplicate denial");
             }
         }
-        assert!(fast_denials.len() - before <= 128, "unpaced denial events");
+        assert!(
+            told.len() - before <= crate::loc_rib::registration_page_rows(),
+            "unpaced denial events"
+        );
     }
-    assert_eq!(fast_denials, (1..=denied).collect());
+    let expected = [fast, slow].map(|peer| (1..=denied).map(move |id| (peer.addr(), id)));
+    assert_eq!(told, expected.into_iter().flatten().collect());
     assert_eq!(
         totals(&manager),
         before_release.map(|n| n + u64::from(denied)),
@@ -1140,7 +1145,7 @@ fn refused_pcb_release_keeps_member_denials_for_corrective_admission() {
         captures
     );
     assert!(manager.dirty_peers.contains(&slow));
-    assert!(!manager.policy_filtered_routes.contains_key(&slow));
+    assert_eq!(denials(&manager, slow).len(), denied as usize);
     let mut rows = 0;
     let mut markers = 0;
     while let Ok(update) = fast_rx.try_recv() {
@@ -1155,14 +1160,9 @@ fn refused_pcb_release_keeps_member_denials_for_corrective_admission() {
         assert!(update.announce.is_empty() && update.end_of_rib.is_empty());
     }
     manager.resync_dirty_peers_bounded();
-    let mut recovered = HashSet::new();
     while let Ok(event) = events.try_recv() {
-        if event.event_type == RouteEventType::PolicyFiltered {
-            assert_eq!(event.target_peer, Some(slow.addr()));
-            assert!(recovered.insert(event.path_id));
-        }
+        assert_ne!(event.event_type, RouteEventType::PolicyFiltered, "repeated");
     }
-    assert_eq!(recovered, fast_denials);
     assert!(!manager.dirty_peers.contains(&slow));
     let mut rows = 0;
     let mut markers = 0;
@@ -1840,10 +1840,8 @@ impl ClientTable {
 
 fn denials(manager: &RibManager, peer: PeerId) -> BTreeSet<(Prefix, PeerId, u32)> {
     manager
-        .policy_filtered_routes
-        .get(&peer)
-        .into_iter()
-        .flat_map(|routes| routes.values())
+        .recorded_denials(peer)
+        .values()
         .flat_map(crate::manager::PolicyFilteredBucket::iter)
         .map(|key| {
             assert_eq!(key.target_peer, peer);
@@ -2035,6 +2033,7 @@ fn per_client_best_release_matches_the_ranking_for_every_client() {
     tables[SLOW].receive(&mut receivers[SLOW]);
     assert_eq!(tables[SLOW].rows, expected(SLOW), "refused client");
     assert_eq!(tables[SLOW].markers, 1, "refused client End-of-RIB");
+    while manager.advance_denial_scans() {}
 
     // A client that sources the best path takes the next one.
     let taken_over = prefix_of(2);
@@ -2124,6 +2123,7 @@ fn a_denial_heavy_per_client_best_batch_is_staged_in_bounded_parts() {
         denied(&manager) - before_release,
         u64::from(PREFIXES * DENIED)
     );
+    while manager.advance_denial_scans() {}
     for (n, receiver) in receivers.iter_mut().enumerate() {
         let mut table = ClientTable::default();
         table.receive(receiver);

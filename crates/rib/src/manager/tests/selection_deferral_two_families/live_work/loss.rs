@@ -14,14 +14,24 @@ fn input_visits() -> usize {
 #[tokio::test(start_paused = true)]
 async fn a_lost_source_reselects_a_page_at_a_time() {
     let mut peaks = Vec::new();
-    for clients in [8, 32] {
-        for rows in [2_048, 4_096] {
-            let (m, tx, mut outputs) = setup(clients, rows);
+    // `both`: the source has as many routes of the family that waits.
+    for both in [false, true] {
+        for (clients, rows) in [(8, 2_048), (8, 4_096), (32, 2_048), (32, 4_096)] {
+            let (mut m, tx, mut outputs) = setup(clients, rows);
+            if both {
+                let mut held = v6_rows(rows.try_into().unwrap());
+                for route in &mut held {
+                    set_peer(route, peer_v4(SOURCE));
+                }
+                m.handle_update(update(SOURCE, held));
+                drain_route_chunks(&mut m);
+            }
             let mut tables = initial(&mut outputs);
             tx.try_send(down(SOURCE)).unwrap();
             let mut actor = std::pin::pin!(m.run_actor());
             let mut peak = 0;
             let start = input_visits();
+            let input = rows as usize * (usize::from(both) + 1);
             for _ in 0..10_000 {
                 let before = input_visits();
                 step(actor.as_mut());
@@ -29,36 +39,37 @@ async fn a_lost_source_reselects_a_page_at_a_time() {
                 for (t, rx) in tables.iter_mut().zip(&mut outputs) {
                     t.read(rx, true);
                 }
-                if tables.iter().all(|t| t.rows.is_empty()) {
+                if tables.iter().all(|t| t.rows.is_empty()) && input_visits() - start >= input {
                     break;
                 }
                 tokio::task::yield_now().await;
             }
             assert!(tables.iter().all(|t| t.rows.is_empty()));
-            assert!(input_visits() - start >= rows as usize);
-            peaks.push((clients, rows, peak));
+            assert!(input_visits() - start >= input);
+            peaks.push((clients, rows, both, peak));
         }
     }
     eprintln!("source input visits per poll: {peaks:?}");
     assert!(
         peaks
             .iter()
-            .all(|&(_, _, n)| n <= crate::manager::ROUTES_RECEIVED_CHUNK_SIZE)
+            .all(|&(.., n)| n <= crate::manager::ROUTES_RECEIVED_CHUNK_SIZE)
     );
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_last_waiters_own_table_is_still_removed_before_release() {
+async fn the_last_waiters_own_table_leaves_in_pages_before_the_release() {
     let (mut m, _tx, mut outputs) = setup(CLIENTS, ROWS);
     let mut tables = initial(&mut outputs);
     m.handle_update(update(V6_WAITER, v6_rows(2_048)));
     drain_route_chunks(&mut m);
     m.handle_update(down(V6_WAITER));
-    assert_paced_fallbacks_where(
-        &m.metrics,
-        |job| job == "source_departure",
-        &[("source_departure", "selection_release", 1.0)],
-    );
+    while m.source_departure.is_some() {
+        assert!(m.selection_deferred(V6));
+        m.advance_source_departure();
+    }
+    assert!(!m.selection_deferred(V6));
+    assert_paced_fallbacks_where(&m.metrics, |job| job == "source_departure", &[]);
     drain_unicast_release(&mut m);
     let want = fresh(ROWS, None, false);
     for (t, rx) in tables.iter_mut().zip(&mut outputs) {
@@ -68,9 +79,9 @@ async fn the_last_waiters_own_table_is_still_removed_before_release() {
     }
 }
 
-/// Its loss ends the hold in the same turn, even if it only had live routes.
+/// Its pages end the hold, even if it only had live routes.
 #[tokio::test(start_paused = true)]
-async fn the_last_waiter_with_live_routes_is_removed_before_release() {
+async fn the_last_waiter_with_live_routes_leaves_in_pages_before_the_release() {
     let (mut m, tx, mut outputs) = setup(CLIENTS, ROWS);
     let mut tables = initial(&mut outputs);
     let rows = (ROWS..2 * ROWS).map(|n| make_indexed_route(n, V6_WAITER));
@@ -100,11 +111,7 @@ async fn the_last_waiter_with_live_routes_is_removed_before_release() {
         None,
     )
     .await;
-    assert_paced_fallbacks_where(
-        &metrics,
-        |job| job == "source_departure",
-        &[("source_departure", "selection_release", 1.0)],
-    );
+    assert_paced_fallbacks_where(&metrics, |job| job == "source_departure", &[]);
 }
 
 #[tokio::test(start_paused = true)]

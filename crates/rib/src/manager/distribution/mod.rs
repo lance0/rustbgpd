@@ -1412,6 +1412,60 @@ fn orf_warn_due(
     (count.is_power_of_two(), *count)
 }
 
+/// A client's refused keys, with the highest refused VPN or labeled path ID.
+type RefusedKeys<'a> = (&'a HashSet<ExactExportKey>, u32);
+
+/// The refused keys of the routes that a staging pass handled without
+/// offering them. A refused row is not in Adj-RIB-Out, so each pass offers it
+/// again for as long as the client may have it. The work is one lookup for
+/// each path ID of a handled route or one for each of the client's refused
+/// keys, whichever is less: the highest path ID may be another client's.
+fn stale_refusals<K: Fn(u32) -> ExactExportKey>(
+    refused: Option<RefusedKeys<'_>>,
+    send_limits: Option<&HashMap<(Afi, Safi), u32>>,
+    handled: impl Iterator<Item = ((Afi, Safi), K)> + Clone,
+    was_handled: impl Fn(&ExactExportKey) -> bool,
+    offered: impl Iterator<Item = ExactExportKey>,
+    checkpoint: &mut impl FnMut(),
+) -> Vec<ExactExportKey> {
+    let mut stale = Vec::new();
+    let Some((refused, path_id_max)) = refused else {
+        return stale;
+    };
+    let highest = |family| {
+        let send_max = send_limits.and_then(|limits| limits.get(&family).copied());
+        path_id_max.min(send_max.unwrap_or(0))
+    };
+    let mut lookups = 0;
+    let fewer_refused = handled.clone().any(|(family, _)| {
+        checkpoint();
+        lookups += highest(family) as usize + 1;
+        lookups > refused.len()
+    });
+    if fewer_refused {
+        let handled_keys = refused.iter().inspect(|_| checkpoint());
+        stale.extend(handled_keys.filter(|key| was_handled(key)).cloned());
+    } else {
+        for (family, key_at) in handled {
+            for path_id in 0..=highest(family) {
+                checkpoint();
+                stale.extend(Some(key_at(path_id)).filter(|key| refused.contains(key)));
+            }
+        }
+    }
+    if !stale.is_empty() {
+        let offered: HashSet<_> = offered
+            .inspect(|_| checkpoint())
+            .filter(|key| refused.contains(key))
+            .collect();
+        stale.retain(|key| {
+            checkpoint();
+            !offered.contains(key)
+        });
+    }
+    stale
+}
+
 impl RibManager {
     /// Whether the member's resolved prior slot — RFC 7947 fallback
     /// included — was admitted to its wire.
@@ -5105,15 +5159,6 @@ impl RibManager {
                         {
                             fall_back!(PacedFallbackCause::IneligibleShape);
                         }
-                        if manager.denial_record_pending(peer)
-                            || !manager.clean_denial_history_matches(peer, source)
-                            || (!inventory.withdraw.is_empty()
-                                && !manager.group_ribs[&source].has_policy_filtered_routes()
-                                && manager.policy_filtered_routes.contains_key(&peer))
-                        {
-                            manager.debug_refused_clean_inventory(source, destination, Some(peer));
-                            fall_back!(PacedFallbackCause::InventoryRejected);
-                        }
                         let Some(session_id) = manager.outbound_session_ids.get(&peer).copied() else {
                             fall_back!(PacedFallbackCause::SourceChanged);
                         };
@@ -6945,7 +6990,7 @@ impl RibManager {
             defer_grouped_refresh_prior,
             force_unicast_replay: _,
             clean_sibling_delta: _,
-            complete: _,
+            complete,
             on_proof_refusal,
             held_policy_release_page,
             staged_departure_group,
@@ -8422,18 +8467,44 @@ impl RibManager {
                 // No proof names this writer's keys, so the planner below
                 // cannot move the receipt. Move it from local provenance; a
                 // send that cannot be counted clears it at commit.
-                (vpn_announce.is_empty() && vpn_withdraw.is_empty())
+                let vpn = !(vpn_announce.is_empty() && vpn_withdraw.is_empty());
+                // A full group resync without a baseline sends every open
+                // VPN family, unlike a delta or a single-family replay.
+                // Count the final rows even though the writer is still dirty.
+                let full_vpn = vpn
+                    && complete == Some([true; 2])
+                    && without_record.is_some()
+                    && self.vpn_grouped_member_of(peer).is_some()
+                    && !self.pending_regroup_baseline.contains_key(&peer);
+                (!vpn || full_vpn)
                     .then(|| {
-                        self.proofless_admitted_counts(
+                        let mut counts = self.proofless_admitted_counts(
                             peer,
                             receipt,
                             without_record.unwrap_or_default(),
                             &announce,
                             &withdraw,
                             announce_source_exclusion,
-                        )
+                        )?;
+                        if full_vpn {
+                            let mut sent = [0; 2];
+                            for route in vpn_announce.iter() {
+                                self.replacement_checkpoint(false);
+                                sent[usize::from(route.afi_safi().0 == Afi::Ipv6)] += 1;
+                            }
+                            for (slot, afi) in [Afi::Ipv4, Afi::Ipv6].into_iter().enumerate() {
+                                if !self.selection_deferred((afi, Safi::MplsVpn)) {
+                                    counts[2 + slot] = sent[slot];
+                                }
+                            }
+                        }
+                        Some(counts)
                     })
                     .flatten()
+                    .or_else(|| {
+                        let vpn = vpn.then_some(&vpn_announce[..]);
+                        self.level_admitted_counts(peer, receipt, &announce, &withdraw, vpn)
+                    })
             } else {
                 self.planned_initial_group_admitted_counts(
                     peer,
@@ -10572,8 +10643,8 @@ impl RibManager {
                 residual.extend(members);
             }
         }
-        // Small records need no further turn.
-        self.advance_denial_records();
+        // A few new denials need no further turn.
+        self.advance_denial_scans();
         // A later cohort may adopt the same table, or need the slot for
         // an unrelated destination. Only now do we know which tables lost.
         if !unused.is_empty() {
@@ -10587,7 +10658,7 @@ impl RibManager {
             while self.optional_destination_retirement_active() {
                 self.advance_optional_destination_retirement();
             }
-            while self.advance_denial_records() {}
+            while self.advance_denial_scans() {}
         }
         let n_residual_members = residual.len();
         // A paced command stops at a caller-order boundary: what it applies
@@ -10873,6 +10944,45 @@ impl RibManager {
                 self.set_exact_export_rejection_with_view(peer, key, false, Some((gid, false)));
             }
         });
+    }
+
+    /// Collect refused VPN keys that a grouped VPN resync (which already
+    /// walks the whole group table) no longer retains for `peer`.
+    pub(super) fn stale_grouped_vpn_rejections(
+        &self,
+        group: &super::update_groups::GroupRibOut,
+        peer: PeerId,
+        filter: Option<&super::RtcMembership>,
+        retired: &mut Vec<ExactExportKey>,
+    ) {
+        let Some(rejected) = self.peer_unexportable.get(&peer) else {
+            return;
+        };
+        for key in rejected {
+            self.replacement_checkpoint(false);
+            if let ExactExportKey::Vpn(vpn_key) = key
+                && !self.selection_deferred(vpn_key.afi_safi())
+                && !group.table.get_vpn(vpn_key).is_some_and(|route| {
+                    route.peer != peer
+                        && super::update_groups::rt_passes(filter, group.vpn_rt_ecs(route))
+                })
+            {
+                retired.push(key.clone());
+            }
+        }
+    }
+
+    pub(super) fn clear_exact_export_rejections(
+        &mut self,
+        peer: PeerId,
+        keys: Vec<ExactExportKey>,
+    ) {
+        for key in keys {
+            self.replacement_checkpoint(false);
+            if !self.peer_owes_proofless_grouped_withdrawal(peer, &key) {
+                self.set_exact_export_rejection(peer, key, false);
+            }
+        }
     }
 
     /// The refused exports of a member that just moved to `gid`, whose policy
@@ -11246,6 +11356,9 @@ impl RibManager {
                 }
             }
         };
+        if let Some(new_denials) = inventory.new_denials {
+            self.denials_compared(source, destination, new_denials);
+        }
         if paged_build {
             let group = self.group_ribs.get_mut(&destination);
             group
@@ -11731,10 +11844,6 @@ impl RibManager {
             .member_emit_state_us
             .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
         let phase = std::time::Instant::now();
-        let denied = std::mem::take(&mut inventory.denied);
-        let moved = members.iter().copied();
-        let moved = moved.filter(|peer| !lagging.contains(peer));
-        self.queue_denial_records(destination, moved, denied);
         self.finish_clean_policy_transition_commit();
         if let Some(batch_id) = source_batch {
             self.record_policy_source_disposition(batch_id, source, destination, members.len());
@@ -14000,7 +14109,7 @@ impl RibManager {
     /// is settled: each withdrawal carries this writer's local provenance,
     /// and the receipt's own witness places each announced key on the wire or
     /// off it. An unsettled key makes it `None`, so the witness fails closed
-    /// until the release. The caller does the same for a VPN change. Markers,
+    /// until the release. The caller counts VPN rows separately. Markers,
     /// or withdrawals from an exact zero, keep it.
     ///
     /// Of a `complete` family the send names every row that the peer should
@@ -14065,6 +14174,64 @@ impl RibManager {
         for slot in (0..2).filter(|&slot| complete[slot]) {
             let [all, hosts] = rows[slot];
             (counts[slot], counts[4 + slot], counts[6 + slot]) = (all, all, hosts);
+        }
+        Some(counts)
+    }
+
+    /// The receipt after a send whose keys [`Self::proofless_admitted_counts`]
+    /// cannot settle one by one. A writer that owes nothing is level with its
+    /// group after the send, in each family that nothing holds and no release
+    /// still walks. The group table already has the change, so its counts of
+    /// the families that the send names are the writer's, up to the writer's
+    /// own maximum. The other counts stay. The table has no count of host
+    /// routes, so a changed one makes that count unknown.
+    ///
+    /// `vpn` has the VPN routes of a send that changes any. Before its own turn
+    /// in the release of a VPN family, a writer lacks what the group had before
+    /// the wait. Until then its count grows by the routes it is sent. One that
+    /// is sent twice counts twice, but never above the count of the group.
+    pub(in crate::manager) fn level_admitted_counts(
+        &self,
+        peer: PeerId,
+        mut counts: [usize; 8],
+        announce: &[crate::route::Route],
+        withdraw: &[(Prefix, u32)],
+        vpn: Option<&[crate::route::VpnRibRoute]>,
+    ) -> Option<[usize; 8]> {
+        if self.dirty_peers.contains(&peer) {
+            return None;
+        }
+        let lens = self.grouped_exportable_unicast_lens(peer)?;
+        let mut named = [false; 2];
+        let rows = announce.iter().map(|route| &route.prefix);
+        for prefix in rows.chain(withdraw.iter().map(|(prefix, _)| prefix)) {
+            self.replacement_checkpoint(false);
+            let slot = usize::from(matches!(prefix, Prefix::V6(_)));
+            named[slot] = true;
+            if is_unicast_host(prefix) {
+                counts[6 + slot] = usize::MAX;
+            }
+        }
+        let held = self.held_unicast();
+        for (slot, afi) in [Afi::Ipv4, Afi::Ipv6].into_iter().enumerate() {
+            if named[slot] {
+                if held[slot] || self.unicast_release_in_progress(afi) {
+                    return None;
+                }
+                let len = self.limited_grouped_len(peer, afi, lens[slot])?;
+                counts[slot] = len;
+                counts[4 + slot] = len;
+            }
+            if let Some(vpn) = vpn {
+                let family = (afi, Safi::MplsVpn);
+                let mut len = self.grouped_exportable_vpn_lens(peer)?[slot];
+                if self.selection_peer_convergence_held(peer, family) {
+                    let rows = vpn.iter().inspect(|_| self.replacement_checkpoint(false));
+                    let sent = rows.filter(|route| route.afi_safi() == family).count();
+                    len = len.min(counts[2 + slot] + sent);
+                }
+                counts[2 + slot] = len;
+            }
         }
         Some(counts)
     }
@@ -16831,6 +16998,7 @@ impl RibManager {
                     let mut vpn_withdraw = Vec::new();
                     let mut labeled_announce = Vec::new();
                     let mut labeled_withdraw = Vec::new();
+                    let mut stale_refusals = Vec::new();
                     let mut rtc_announce = Vec::new();
                     let mut rtc_withdraw = Vec::new();
                     let mut group_otc_blocked = Vec::new();
@@ -16932,6 +17100,12 @@ impl RibManager {
                                         &mut |force| {
                                             self.replacement_checkpoint(force);
                                         },
+                                    );
+                                    self.stale_grouped_vpn_rejections(
+                                        group,
+                                        peer,
+                                        member_filter.as_ref(),
+                                        &mut stale_refusals,
                                     );
                                 }
                             } else if let Some(stage) = group_stage.get(&gid) {
@@ -17039,7 +17213,10 @@ impl RibManager {
                                     }
                                 }
                             }
-                            if denial_receipt.is_none() {
+                            // Only its refused exports need them here.
+                            if denial_receipt.is_none()
+                                && self.peer_unexportable.contains_key(&peer)
+                            {
                                 let mut filtered = group
                                     .policy_filtered_for_member_with_checkpoint(
                                         peer,
@@ -17625,6 +17802,8 @@ impl RibManager {
                         force: is_force,
                     };
 
+                    let refused = (self.peer_unexportable.get(&peer))
+                        .map(|keys| (keys, self.refused_labeled_path_id_max));
                     // A VPN-staging group member's VPN resync was assembled from
                     // the group table above — no per-peer staging, no policy
                     // re-evaluation.
@@ -17642,16 +17821,18 @@ impl RibManager {
                                     policy_stats: &mut *policy_stats,
                                     peer_label: target_peer_label,
                                 };
-                                Self::stage_vpn_routes_with_checkpoint(
+                                let stale = Self::stage_vpn_routes_with_checkpoint(
                                     &vpn_labeled_context,
                                     keys,
                                     &mut target,
                                     rtc_filter.as_ref(),
                                     &mut vpn_announce,
                                     &mut vpn_withdraw,
+                                    refused,
                                     Some(export_memo.partition()),
                                     &mut || checkpoint(),
                                 );
+                                stale_refusals.extend(stale);
                                 vpn_announce.len() + vpn_withdraw.len() - before
                             },
                         );
@@ -17676,15 +17857,17 @@ impl RibManager {
                                     policy_stats: &mut *policy_stats,
                                     peer_label: target_peer_label,
                                 };
-                                Self::stage_labeled_routes_with_checkpoint(
+                                let stale = Self::stage_labeled_routes_with_checkpoint(
                                     &vpn_labeled_context,
                                     keys,
                                     &mut target,
                                     &mut labeled_announce,
                                     &mut labeled_withdraw,
+                                    refused,
                                     Some(export_memo.partition()),
                                     &mut || checkpoint(),
                                 );
+                                stale_refusals.extend(stale);
                                 labeled_announce.len() + labeled_withdraw.len() - before
                             },
                         );
@@ -18182,15 +18365,11 @@ impl RibManager {
                                 None,
                             );
                         if commit.is_ok() {
-                            if let Some(receipt) = denial_receipt.as_deref_mut() {
-                                receipt.denials = true;
-                            } else {
-                                self.update_policy_filtered_routes_for_prefixes(
-                                    peer,
-                                    &effective_prefixes,
-                                    &current_policy_filtered_routes,
-                                );
-                            }
+                            self.update_policy_filtered_routes_for_prefixes(
+                                peer,
+                                &effective_prefixes,
+                                &current_policy_filtered_routes,
+                            );
                             if let Some(drain) = drain.as_deref_mut() {
                                 drain.outcome = Some(Ok(()));
                             }
@@ -18354,15 +18533,11 @@ impl RibManager {
                         self.replacement_checkpoint(true);
                         drop((announce, nh_override_flags));
                         self.replacement_checkpoint(true);
-                        if let Some(receipt) = denial_receipt.as_deref_mut() {
-                            receipt.denials = true;
-                        } else {
-                            self.update_policy_filtered_routes_for_prefixes(
-                                peer,
-                                &effective_prefixes,
-                                &current_policy_filtered_routes,
-                            );
-                        }
+                        self.update_policy_filtered_routes_for_prefixes(
+                            peer,
+                            &effective_prefixes,
+                            &current_policy_filtered_routes,
+                        );
                         if let Some(drain) = drain.as_deref_mut() {
                             drain.outcome = Some(Ok(()));
                         }
@@ -18409,6 +18584,9 @@ impl RibManager {
                         &mut current_policy_filtered_routes,
                         is_dirty && !commit_refused && !self.dirty_peers.contains(&peer),
                     );
+                    if !commit_refused {
+                        self.clear_exact_export_rejections(peer, stale_refusals);
+                    }
                     super::retire_hash_set(&mut effective_flowspec_rules, &mut || {
                         self.replacement_checkpoint(false);
                     });

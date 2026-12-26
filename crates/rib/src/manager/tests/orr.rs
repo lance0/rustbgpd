@@ -4564,13 +4564,24 @@ async fn orr_paced_resync_skips_full_client_without_spinning_and_recovers() {
         "only a full ORR client remains dirty: must not spin at the 10 ms backlog cadence"
     );
 
-    // Free c_full's channel; the ordinary 1 s retry tick delivers NH-Y.
+    // A status query can be answered before a due retry if attribute
+    // cleanup yields first. Wait for the retry itself on the one-slot writer.
     let _ = drain_final_unicast(&mut out_full);
-    tokio::time::advance(DIRTY_RESYNC_INTERVAL).await;
-    let _ = query_orr_status(&tx).await;
+    let retry = tokio::time::timeout(DIRTY_RESYNC_INTERVAL, out_full.recv())
+        .await
+        .expect("the ordinary retry tick must deliver within 1 s")
+        .expect("full client channel must remain open");
+    let key = orr_prefix_key();
+    assert!(
+        !retry
+            .unicast_withdrawals()
+            .any(|withdrawn| *withdrawn == key)
+    );
     assert_eq!(
-        drain_final_unicast(&mut out_full)
-            .get(&orr_prefix_key())
+        retry
+            .announce
+            .iter()
+            .rfind(|route| (route.prefix, route.path_id) == key)
             .map(|route| route.next_hop),
         Some(orr_nh_y()),
         "full ORR client recovers once its channel has room"
