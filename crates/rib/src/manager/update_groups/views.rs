@@ -652,6 +652,23 @@ impl RibManager {
         group
             .denial_counts
             .extend_counter_rows(peer, held, &mut rows);
+        // The hold lets some injected routes pass, so the policy denied those.
+        if held != [false; 2]
+            && let Some(local) = self.ribs.get(&PeerId::LOCAL)
+        {
+            for route in local.iter() {
+                self.replacement_checkpoint(false);
+                if held[usize::from(matches!(route.prefix, Prefix::V6(_)))]
+                    && crate::manager::helpers::unicast_deferral_exempt(route)
+                    && let Some(denial) = group
+                        .policy_filtered
+                        .get(&route.prefix)
+                        .and_then(|denials| denials.get(&(PeerId::LOCAL, route.path_id)))
+                {
+                    bump_counter_row(&mut rows, denial.label.as_ref(), PolicyAction::Deny);
+                }
+            }
+        }
         self.bump_export_counters(peer, &rows);
     }
 

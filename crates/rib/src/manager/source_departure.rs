@@ -623,7 +623,8 @@ impl RibManager {
         );
     }
 
-    /// The few routes of the families without pages leave in this turn. The
+    /// The few routes of the families without input pages leave in this turn,
+    /// but the clients get the `FlowSpec` withdrawals in the first pages. The
     /// other clients' RT-Constrain filters come from their own routes, so the
     /// source's do not change what VPN and EVPN routes they get.
     pub(super) fn start_detached_source_departure(&mut self, source: PeerId, mut rib: AdjRibIn) {
@@ -632,9 +633,6 @@ impl RibManager {
         let vpn_lookups = usize::from(rib.vpn_slot_count() != 0)
             * (self.refused_labeled_path_id_max as usize + 1);
         self.with_peer_teardown_readiness(|manager| {
-            if !flowspec.is_empty() {
-                manager.recompute_and_distribute_flowspec(&flowspec);
-            }
             if !labeled.is_empty() {
                 manager.recompute_labeled_keys(&labeled);
             }
@@ -646,14 +644,14 @@ impl RibManager {
             source,
             HashSet::new(),
             HashSet::new(),
-            &HashSet::new(),
+            &flowspec,
             Some(SourceInput::Detached(Box::new(rib))),
         );
         // No page looks up the refusals of the routes that left above, and
         // the VPN lookups have the same limit as the unicast ones.
         if let Some(work) = &mut self.source_departure
             && !work.refusals.looked_up.is_empty()
-            && (flowspec.len() + labeled.len() + rtc.len() != 0
+            && (labeled.len() + rtc.len() != 0
                 || work.refusals.looked_up.len() * vpn_lookups
                     > QUIET_PAGE_RECEIVER_KEYS / KEYS_PER_PAGE)
         {
@@ -855,6 +853,7 @@ impl RibManager {
         self.source_departure.as_ref().is_some_and(|work| {
             (work.input_pending() || self.pending_evpn_fanout.is_some())
                 && work.page.is_none()
+                && work.flowspec.len() == 0
                 && work.unicast.iter().all(Vec::is_empty)
         })
     }
@@ -868,17 +867,21 @@ impl RibManager {
     }
 
     /// VPN routes in one page of a departure. An update group evaluates a key
-    /// once for all of its members.
+    /// once for all of its members, and each group evaluates every key.
     pub(super) fn vpn_departure_page_rows(&self) -> usize {
+        let mut groups = HashSet::new();
         let grouped = (self.outbound_peers.keys()).all(|&peer| {
-            self.vpn_grouped_member_of(peer).is_some()
-                || (self.peer_sendable_families.get(&peer))
-                    .is_none_or(|families| families.iter().all(|&(_, safi)| safi != Safi::MplsVpn))
+            (self.vpn_grouped_member_of(peer)).is_some_and(|gid| {
+                groups.insert(gid);
+                true
+            }) || (self.peer_sendable_families.get(&peer))
+                .is_none_or(|families| families.iter().all(|&(_, safi)| safi != Safi::MplsVpn))
         });
         if !grouped {
             return self.evpn_departure_page_rows();
         }
         (QUIET_PAGE_RECEIVER_KEYS / self.outbound_peers.len().max(1))
+            .min(QUIET_UNIT_RECEIVER_KEYS / groups.len().max(1))
             .clamp(KEYS_PER_PAGE, super::ROUTES_RECEIVED_CHUNK_SIZE)
             .min(self.retention_page_rows())
     }
