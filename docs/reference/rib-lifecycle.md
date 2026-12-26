@@ -68,6 +68,11 @@ How to read the rows:
   RT-Constrain is not a shared family: its rows stay private to each
   session, grouped or not (`owing_family_in_scope` in
   [`outbound_owing.rs`](../../crates/rib/src/manager/outbound_owing.rs)).
+  When an RT-Constrain client connects with no Route Targets, the RIB
+  skips the VPN and EVPN inventories. A new VPN group waits for its first
+  interested member to build the full table. That first membership change
+  can still take one turn. A returning client with retained interest
+  receives matching routes immediately.
 - **Kept private** sessions hold their own unicast Adj-RIB-Out although
   their families could be shared. The classifier
   ([`classify_update_group`](../../crates/rib/src/update.rs)) keeps a

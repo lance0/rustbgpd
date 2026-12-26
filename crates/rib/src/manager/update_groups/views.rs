@@ -725,7 +725,7 @@ impl RibManager {
         // must count only Φ-passing permits and denials (design §2.4).
         let vpn_filter = self.rtc_export_filter(peer, self.peer_sendable_families.get(&peer));
         let mut rows: Vec<(Option<String>, PolicyAction, u64)> = Vec::new();
-        {
+        'replay: {
             let Some(group) = self.group_ribs.get(&gid) else {
                 return;
             };
@@ -781,7 +781,10 @@ impl RibManager {
                     bump(&denial.label, PolicyAction::Deny);
                 }
             }
-            // VPN dimension (only staged for non-RTC groups): permits
+            if vpn_filter.as_ref().is_some_and(RtcMembership::is_empty) {
+                break 'replay;
+            }
+            // VPN dimension: permits
             // from the staged labels, denies from the denial residue —
             // own-sourced excluded on both sides (the per-peer path's
             // split horizon returns before the policy evaluation).

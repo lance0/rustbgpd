@@ -4372,6 +4372,9 @@ impl RibManager {
         });
         let llgr = self.peer_advertised_llgr_families.get(&peer).cloned();
         let rtc_filter = self.rtc_export_filter(peer, negotiated_sendable.as_ref());
+        let no_interest = rtc_filter
+            .as_ref()
+            .is_some_and(super::RtcMembership::is_empty);
         // RFC 5291 §6 initial-advertisement gate: suppress route advertisement
         // for families still awaiting the peer's first ROUTE-REFRESH. For a
         // non-GR peer the EoR is still emitted (an honest "empty table so
@@ -4579,7 +4582,7 @@ impl RibManager {
             // would have applied; strict-empty membership replays
             // nothing). Export tail already paid when the table was
             // staged.
-            if group.stages_vpn() {
+            if group.stages_vpn() && !no_interest {
                 vpn_group_replayed = true;
                 for route in group.table.iter_vpn() {
                     checkpoint_at("initial_group_replay");
@@ -4863,14 +4866,14 @@ impl RibManager {
         // fabric has converged see an EoR with zero EVPN routes and
         // operate with no EVPN reachability until unrelated RIB churn
         // forces redistribution. Mirrors the FlowSpec staging block.
-        let mut all_evpn_keys: HashSet<rustbgpd_wire::EvpnRouteKey> =
-            sends(|safi| safi == Safi::Evpn)
-                .then(|| self.loc_rib.iter_evpn())
-                .into_iter()
-                .flatten()
-                .inspect(|_| checkpoint_at("initial_inventory"))
-                .map(crate::route::EvpnRibRoute::key)
-                .collect();
+        let mut all_evpn_keys: HashSet<rustbgpd_wire::EvpnRouteKey> = (!no_interest
+            && sends(|safi| safi == Safi::Evpn))
+        .then(|| self.loc_rib.iter_evpn())
+        .into_iter()
+        .flatten()
+        .inspect(|_| checkpoint_at("initial_inventory"))
+        .map(crate::route::EvpnRibRoute::key)
+        .collect();
         if let Some(handle) = private_evpn_recovery
             && let Ok(Some(proof)) = self.evpn_recovery.proof(handle)
         {
@@ -4968,7 +4971,7 @@ impl RibManager {
         // staging block. For an Add-Path-send peer the staged top-N draws
         // from every Adj-RIB-In identity, not just the Loc-RIB bests.
         let mut all_l3vpn_keys: HashSet<rustbgpd_wire::VpnRouteKey> =
-            sends(|safi| safi == Safi::MplsVpn)
+            (!no_interest && !vpn_group_replayed && sends(|safi| safi == Safi::MplsVpn))
                 .then(|| self.loc_rib.iter_vpn())
                 .into_iter()
                 .flatten()
@@ -4981,7 +4984,7 @@ impl RibManager {
             self.add_path_send_max_for_family(peer, (Afi::Ipv6, Safi::MplsVpn)) > 0;
         #[cfg(test)]
         let mut vpn_inventory_keys = 0usize;
-        if vpn_v4_add_path || vpn_v6_add_path {
+        if !no_interest && (vpn_v4_add_path || vpn_v6_add_path) {
             for rib in self.ribs.values() {
                 all_l3vpn_keys.extend(
                     rib.iter_vpn_slots()
@@ -5183,25 +5186,26 @@ impl RibManager {
                         )
                 })
             });
-        let omitted_vpn = self
-            .vpn_grouped_member_of(peer)
-            .and_then(|gid| self.group_ribs.get(&gid))
-            .is_some_and(|group| {
-                let filter = self.member_rt_filter(peer);
-                group
-                    .table
-                    .iter_vpn()
-                    .inspect(|_| checkpoint())
-                    .any(|route| {
-                        self.selection_deferred(route.afi_safi())
-                            && route.peer != peer
-                            && (!group.rtc_negotiated()
-                                || super::update_groups::rt_passes(
-                                    filter.as_ref(),
-                                    group.vpn_rt_ecs(route),
-                                ))
-                    })
-            });
+        let omitted_vpn = !no_interest
+            && self
+                .vpn_grouped_member_of(peer)
+                .and_then(|gid| self.group_ribs.get(&gid))
+                .is_some_and(|group| {
+                    let filter = self.member_rt_filter(peer);
+                    group
+                        .table
+                        .iter_vpn()
+                        .inspect(|_| checkpoint())
+                        .any(|route| {
+                            self.selection_deferred(route.afi_safi())
+                                && route.peer != peer
+                                && (!group.rtc_negotiated()
+                                    || super::update_groups::rt_passes(
+                                        filter.as_ref(),
+                                        group.vpn_rt_ecs(route),
+                                    ))
+                        })
+                });
         let selection_initial_pending = late_release_join || omitted_unicast || omitted_vpn;
         // Only the actual held/refused grouped registration keeps the
         // fresh channel's exact zero; any other start is unknown until the

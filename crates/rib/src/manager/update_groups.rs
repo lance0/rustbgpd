@@ -836,6 +836,9 @@ pub(in crate::manager) struct GroupRibOut {
     /// denials its Φ would have RT-gated before the eval (the per-peer
     /// path's RT gate precedes the policy evaluation).
     vpn_policy_denied: ShardedMap<VpnRouteKey, VpnDenialRecord>,
+    /// All members have strict-empty interest. Live changes still stage;
+    /// the first interested member needs the rest of the inventory too.
+    vpn_inventory_pending: bool,
     /// Persistent RFC 9234 denial residue for join/resync diagnostics.
     otc_blocked: OtcBlocked,
     /// Per-member advertised VPN counts `[vpnv4, vpnv6]`, maintained
@@ -1190,6 +1193,7 @@ impl GroupRibOut {
             counts_denials: !per_client_best,
             permit_policy_label,
             vpn_policy_denied: ShardedMap::default(),
+            vpn_inventory_pending: false,
             otc_blocked: OtcBlocked::Ordinary(FastMap::default()),
             vpn_member_counts: AddrMap::default(),
             runner_up: PolicyRows::default(),
@@ -2686,6 +2690,9 @@ impl GroupRibOut {
         checkpoint: &mut impl FnMut(),
     ) -> [i64; 2] {
         let mut counts = [0i64; 2];
+        if filter.is_some_and(RtcMembership::is_empty) {
+            return counts;
+        }
         for route in self.table.iter_vpn() {
             checkpoint();
             if route.peer != member && rt_passes(filter, self.vpn_rt_ecs(route)) {

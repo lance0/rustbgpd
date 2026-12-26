@@ -756,7 +756,6 @@ impl RtcMembership {
         }))
     }
 
-    #[cfg(test)]
     fn is_empty(&self) -> bool {
         !self.0.has_default && self.0.exact.is_empty() && self.0.short.is_empty()
     }
@@ -9328,6 +9327,13 @@ impl RibManager {
         }
         let captured_prior =
             self.vpn_grouped_member_of(peer).is_some() && self.capture_group_admitted_keys(peer);
+        // Capture the empty projection first. No member could see VPN
+        // routes while the group's initial inventory was deferred.
+        if !new.is_empty()
+            && let Some(gid) = self.vpn_grouped_member_of(peer)
+        {
+            self.finish_vpn_inventory(gid);
+        }
         let published = new.clone();
         let old = self.peer_rt_membership.insert(peer, published);
         if !self.outbound_peers.contains_key(&peer) {
