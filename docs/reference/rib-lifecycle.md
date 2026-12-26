@@ -200,10 +200,10 @@ best routes in the Loc-RIB and no restart hold.
    the client's own routes and any routes its controls suppress. It sends
    End-of-RIB for each family. A per-client-best session also gets its
    table this way, with or without an export policy. A client whose policy
-   reads its own address, ASN or neighbor set shares no group table and
-   receives its table in one turn. For a per-client-best client with 400,000
-   IPv4 routes, that turn took about 1.4 seconds on a busy shared machine,
-   and other peers' updates wait for it. See
+   reads its own address, ASN, peer group or neighbor set shares no group
+   table. Its own table also goes out in pages from 10,000 routes, unless it
+   has an outbound prefix limit or waits for its ORF: then it goes out in one
+   turn, and other peers' updates wait for it. See
    [Session comes up](#session-comes-up) for other fallback cases.
 4. **From then on it is a group member.** A changed prefix is evaluated
    once for the group, not once per client.
@@ -636,7 +636,10 @@ it commits the result in one turn:
 its own turn after a paced build, the registration turn otherwise. It is
 a whole-table operation: one per peer at a time, not charged against the
 receiver's row credit ([`outbound_credit.rs`](../../crates/rib/src/outbound_credit.rs)).
-That turn reads only the tables of families the session is sent.
+That turn reads the tables of the families the session is sent. For a
+private receiver without a paged unicast table it also lists the unicast
+prefixes of the Loc-RIB and of every Adj-RIB-In, even if the session did not
+negotiate unicast, for example a VPN-only session.
 End-of-RIB for each family follows its routes, in the same turn unless a
 hold delays it (ORF below; selection, RT-Constrain and grace holds under
 [Restart](#restart)).
@@ -734,18 +737,17 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   without a new best path, for example when an export policy hides a
   changed control community. Every such change during the join repairs that
   key from the member's current slot. Each page also counts the fallback
-  rows a per-client-best route-server client's slot searched, and a
-  reconcile counts the denied paths it reads for the member, so a page of
+  rows a per-client-best route-server client's slot searched, so a page of
   crowded prefixes spreads across turns. When the replay loses track of the
   member's changes (more than about 4,096 changed keys during the join, a
   change outside its scan, a selection release, or a forced outbound
   refresh without an ORF filter), it rewinds into a paced reconcile instead
   of a one-turn resync: it starts its own pass through the group table in
   prefix order, so neighboring routes with equal attributes can share an
-  UPDATE. The same page limit and rules for denied routes and table growth
-  apply as on the shared scan below, with one difference: when the denied
-  routes fit in one page, they follow the table as a list and the pass
-  skips the Loc-RIB. It checks each current row against
+  UPDATE. The same page limit and rules for refused routes and table growth
+  apply as on the shared scan below, with one difference: when the routes
+  that the member's encoder refused fit in one page, they follow the table
+  as a list and the pass skips the Loc-RIB. It checks each current row against
   what the member was sent, then sweeps the member's
   admitted keys in pages to withdraw those the table no longer holds.
   If one unicast family leaves the startup hold
@@ -785,10 +787,10 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   a set also share one scan and one log of its pages and of the keys
   changed behind it, so the table is scanned once however many of them
   join. The scan reads the group table in prefix order, so neighboring
-  prefixes with equal attributes share UPDATEs. While a joiner has denied
-  routes to record or to clear, each pass then reads the Loc-RIB for the
-  keys that have no row in the group table. If input adds rows ahead of the
-  scan until a pass has read a quarter more than the table held at its
+  prefixes with equal attributes share UPDATEs. While a joiner that reconciles
+  has recorded routes that its encoder refused, each pass then reads the
+  Loc-RIB for the keys that have no row in the group table. If input adds
+  rows ahead of the scan until a pass has read a quarter more than the table held at its
   start, the pass leaves the table there and reads the rest from the
   Loc-RIB. A page none of whose keys a joiner holds, or that has a changed
   key it is owed, goes to it as rows resolved once for all of them. Rows of
@@ -1680,7 +1682,9 @@ paths: it always re-evaluates and distributes in one turn
   keeps the length of the longest message. The last turn compares only that
   length with the limit of every client that encodes in the same way. If it
   does not fit one of them, or a route could not be encoded, the last turn
-  encodes the whole table once more and counts `reload_build/proof_state`.
+  encodes the whole table once more and counts `reload_build/proof_state`. If
+  the table fits the first client but not a later one, the later one costs a
+  second pass, which is not counted again.
   The message can be of a route that has changed since, so only a client for
   which a route is too long at that time stays behind. The clients after it try
   that route first, so one that is too long for many clients does not cost each

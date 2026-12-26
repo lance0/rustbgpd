@@ -55,14 +55,14 @@ use tracing::{error, info, warn};
 
 use crate::config::{
     AcceptedConfigSnapshot, Config, EffectiveNeighborImpactKind, Neighbor,
-    TRANSACTION_DYNAMIC_SECTION, TRANSACTION_FIB_SECTION, TRANSACTION_INTERFACE_ONLY_SECTION,
-    TRANSACTION_NEIGHBOR_ADD_SECTION, TRANSACTION_NEIGHBOR_DELETE_SECTION,
-    TRANSACTION_NEIGHBOR_MODIFY_SECTION, TRANSACTION_NEXT_SESSION_SECTIONS,
-    TRANSACTION_PEER_GROUP_CATALOG_SECTION, TRANSACTION_POLICY_DEFINITIONS_SECTION,
-    TRANSACTION_POLICY_GLOBAL_CHAINS_SECTION, TRANSACTION_POLICY_LIVE_IMPACT_SECTION,
-    TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION, TRANSACTION_SESSION_RESHAPE_SECTION,
-    describe_neighbor_changes, diff_config_with, diff_neighbors,
-    normalized_discard_path_attributes, transaction_keeps_session,
+    TRANSACTION_CONFIG_FILE_SECTION, TRANSACTION_DYNAMIC_SECTION, TRANSACTION_FIB_SECTION,
+    TRANSACTION_INTERFACE_ONLY_SECTION, TRANSACTION_NEIGHBOR_ADD_SECTION,
+    TRANSACTION_NEIGHBOR_DELETE_SECTION, TRANSACTION_NEIGHBOR_MODIFY_SECTION,
+    TRANSACTION_NEXT_SESSION_SECTIONS, TRANSACTION_PEER_GROUP_CATALOG_SECTION,
+    TRANSACTION_POLICY_DEFINITIONS_SECTION, TRANSACTION_POLICY_GLOBAL_CHAINS_SECTION,
+    TRANSACTION_POLICY_LIVE_IMPACT_SECTION, TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION,
+    TRANSACTION_SESSION_RESHAPE_SECTION, describe_neighbor_changes, diff_config_with,
+    diff_neighbors, normalized_discard_path_attributes, transaction_keeps_session,
 };
 use crate::fib_table_control::{
     FibTableControlDeps, FibTransactionReplaceOutcome, read_current_tables,
@@ -98,6 +98,11 @@ pub struct ConfigTransactionController {
     v3_residue_cleanup_active: Arc<AtomicBool>,
     /// Admits one check by [`Self::revertible_document`] at a time.
     document_check: Arc<Semaphore>,
+    /// A transaction took the edits out of the config file that the last
+    /// reload found waiting for a restart. The planner refuses a document
+    /// that has one, except a first route-reflector client whose cluster ID is
+    /// derived: the reader of the last reload keeps that entry.
+    pub(crate) waiting_edits_removed: Arc<AtomicBool>,
     settlement: Option<(RuntimeConfigSettlementWatchdog, DaemonGate)>,
     #[cfg(test)]
     v3_residue_cleanup_spawn_fail: Arc<AtomicBool>,
@@ -202,13 +207,8 @@ fn check_revertible(accepted: &Config, running: &Config) -> RevertCheck {
     let changes = crate::config::classify_config_transaction_v1(&crate::config::diff_config(
         running, accepted,
     ));
-    let edits = [
-        changes.restart_required_sections,
-        changes.supported_sections,
-        changes.unsupported_sections,
-    ];
     RevertCheck {
-        dropped: accepted_error.map(|error| (error, edits.concat().join(", "))),
+        dropped: accepted_error.map(|error| (error, changes.into_sections().join(", "))),
         invalid: running_error,
     }
 }
@@ -489,6 +489,7 @@ impl ConfigTransactionController {
             state_directory: None,
             v3_residue_cleanup_active: Arc::new(AtomicBool::new(false)),
             document_check: Arc::new(Semaphore::new(1)),
+            waiting_edits_removed: Arc::default(),
             settlement: None,
             v3_residue_cleanup_spawn_fail: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -512,6 +513,7 @@ impl ConfigTransactionController {
             state_directory: None,
             v3_residue_cleanup_active: Arc::new(AtomicBool::new(false)),
             document_check: Arc::new(Semaphore::new(1)),
+            waiting_edits_removed: Arc::default(),
             settlement: None,
             #[cfg(test)]
             v3_residue_cleanup_spawn_fail: Arc::new(AtomicBool::new(false)),
@@ -935,6 +937,11 @@ impl ConfigTransactionController {
             let result = self
                 .apply_locked(request, None, confirmed, &progress, true)
                 .await;
+            if let Ok(response) = &result
+                && response.status == i32::from(proto::ConfigTransactionPlanStatus::Committable)
+            {
+                self.waiting_edits_removed.store(true, Ordering::Release);
+            }
             if let Err(ConfigTransactionApplyError::RecoveryRequired { reason, .. }) = &result {
                 let _ = operation.fence_recovery(*reason);
                 std::future::pending::<()>().await;
@@ -2030,6 +2037,7 @@ impl ConfigTransactionController {
                 // a noop ("already running that config") or rejected plan keeps
                 // the executor's own receipt text.
                 if response.status == proto::ConfigTransactionPlanStatus::Committable as i32 {
+                    self_.waiting_edits_removed.store(true, Ordering::Release);
                     let _ = writeln!(
                         response.human_text,
                         "Rolled back to applied config {index} (recorded {}, sha256 {}).",
@@ -2486,7 +2494,12 @@ impl ConfigTransactionController {
             Ok(
                 proto::ConfigTransactionPlanStatus::Noop
                 | proto::ConfigTransactionPlanStatus::Committable,
-            ) => Ok((response, sessions)),
+            ) => {
+                // The edits that waited before the transaction wait again.
+                let removed = document.normalized_toml() == prior.normalized_toml();
+                self.waiting_edits_removed.store(removed, Ordering::Release);
+                Ok((response, sessions))
+            }
             Ok(proto::ConfigTransactionPlanStatus::Rejected) => {
                 Err(ConfigTransactionApplyError::FailedPrecondition(format!(
                     "confirmed-transaction rollback was rejected; the unconfirmed candidate is still running: {}",
@@ -3468,20 +3481,21 @@ async fn commit_apply_family_inner(
                 progress,
             )
             .await?;
+            let file_only = crate::config::config_file_note(&supported_sections);
             Ok(committable_response(
                 post_commit_runtime_snapshot_token,
                 supported_sections,
-                format!(
+                file_only.unwrap_or_else(|| format!(
                     "Committed catalog-only runtime config transaction.\n{} policy definition(s), {} neighbor set(s), {} peer group(s) active.\n",
                     candidate.policy.definitions.len(),
                     candidate.policy.neighbor_sets.len(),
                     candidate.peer_groups.len(),
-                ),
+                )),
                 Some(update_group_impact),
             ))
         }
         ApplyFamily::LivePolicyImpact => {
-            let (refreshed, reset, left) = commit_live_policy_impact_locked(
+            let (refreshed, reconfigured, reset, left) = commit_live_policy_impact_locked(
                 &deps.peer_mgr_tx,
                 peer_mgr_internal_tx,
                 config_tx,
@@ -3493,12 +3507,16 @@ async fn commit_apply_family_inner(
             .await?;
             sessions.reset_sessions = reset;
             sessions.dynamic_bounce = left;
+            let mut message = format!(
+                "Committed live policy-impact runtime config transaction.\n{refreshed} live session(s) re-evaluated under the new resolved policy.\n"
+            );
+            if reconfigured > 0 {
+                let _ = writeln!(message, "{reconfigured} neighbor(s) reconfigured.");
+            }
             Ok(committable_response(
                 post_commit_runtime_snapshot_token,
                 supported_sections,
-                format!(
-                    "Committed live policy-impact runtime config transaction.\n{refreshed} live session(s) re-evaluated under the new resolved policy.\n"
-                ),
+                message,
                 Some(update_group_impact),
             ))
         }
@@ -3523,7 +3541,7 @@ async fn commit_apply_family_inner(
             ))
         }
         ApplyFamily::StaticNeighbors => {
-            commit_static_neighbors_locked(
+            sessions.rebuilt = commit_static_neighbors_locked(
                 &deps.peer_mgr_tx,
                 peer_mgr_internal_tx,
                 config_tx,
@@ -3783,9 +3801,12 @@ enum ApplyFamily {
 }
 
 fn apply_family(sections: &[String]) -> Option<ApplyFamily> {
-    // Every full-snapshot executor also adopts the next-session settings.
-    let (next_session, others): (Vec<_>, Vec<_>) = (sections.iter().cloned())
-        .partition(|s| TRANSACTION_NEXT_SESSION_SECTIONS.contains(&s.as_str()));
+    // Every full-snapshot executor also adopts the next-session settings, and
+    // writes the config file.
+    let (next_session, others): (Vec<_>, Vec<_>) = (sections.iter().cloned()).partition(|s| {
+        TRANSACTION_NEXT_SESSION_SECTIONS.contains(&s.as_str())
+            || s.starts_with(TRANSACTION_CONFIG_FILE_SECTION)
+    });
     match others.as_slice() {
         [] if !next_session.is_empty() => Some(ApplyFamily::CatalogSnapshot),
         [section] if section == TRANSACTION_FIB_SECTION => Some(ApplyFamily::FibTables),
@@ -4010,7 +4031,7 @@ async fn commit_static_neighbors_locked(
     committed_sections: &[String],
     scope: TransactionConfigScope,
     progress: &RuntimeConfigMutationProgress,
-) -> Result<(), ApplyFailure> {
+) -> Result<Vec<PeerKey>, ApplyFailure> {
     let permit = reserve_persist_permit(config_tx, progress).await?;
     progress.begin_mutation();
     let staged = stage_candidate_config(permit, candidate_toml, progress).await?;
@@ -4070,14 +4091,20 @@ async fn commit_static_neighbors_locked(
     };
     // First: a session can refuse an edit in place, and undoing it resets nothing.
     let undo = scope == TransactionConfigScope::FullRestore;
+    let mut rebuilt_peers = Vec::new();
     for [config, prior] in in_place {
         let new_routes = config.local_ipv6_nexthop != prior.local_ipv6_nexthop
             || config.remove_private_as != prior.remove_private_as;
         match hot_update_static_peer(peer_mgr_tx, config, undo).await {
-            Ok(rebuilt) => applied.push(AppliedStaticOp::HotUpdated {
-                prior: Box::new(prior),
-                peer_sees: new_routes || rebuilt,
-            }),
+            Ok(rebuilt) => {
+                if rebuilt {
+                    rebuilt_peers.push(PeerKey::new(prior.address, prior.interface.clone()));
+                }
+                applied.push(AppliedStaticOp::HotUpdated {
+                    prior: Box::new(prior),
+                    peer_sees: new_routes || rebuilt,
+                });
+            }
             Err(error) => {
                 progress.begin_settling();
                 return Err(rollback_static_and_snapshot(
@@ -4120,7 +4147,7 @@ async fn commit_static_neighbors_locked(
         )));
     }
     for config in changed {
-        match reconfigure_static_peer(peer_mgr_tx, config).await {
+        match reconfigure_static_peer(peer_mgr_tx, config, false).await {
             Ok(previous) => applied.push(AppliedStaticOp::Modified(Box::new(previous))),
             Err(error) => {
                 progress.begin_settling();
@@ -4168,7 +4195,7 @@ async fn commit_static_neighbors_locked(
     }
     // LAN-277 window (a): candidate durable on disk from here on.
     commit_config_snapshot_stage(peer_mgr_tx).await?;
-    Ok(())
+    Ok(rebuilt_peers)
 }
 
 /// What a committed transaction did to live sessions beyond applying the
@@ -4177,6 +4204,8 @@ async fn commit_static_neighbors_locked(
 struct SessionReport {
     /// Forward publication kept until confirm or a successful revert.
     limit_trial: Option<ConfiguredOwnerPublicationReceipt>,
+    /// Reset because the session refused the in-place undo.
+    rebuilt: Vec<PeerKey>,
     /// Reset because the peer did not negotiate Route Refresh.
     reset_sessions: Vec<PeerKey>,
     dynamic_bounce: DynamicPeerBounceOutcome,
@@ -4184,19 +4213,20 @@ struct SessionReport {
 
 /// Outcome of a committed peer-group/session reshape transaction.
 struct PeerSessionReshapeCommit {
-    /// Static members reconfigured in place with captured priors.
+    /// Static members reconfigured in place with captured priors, and
+    /// interface-only neighbors that the peer manager rebinds.
     reconfigured: usize,
     /// Live dynamic sessions gracefully reset after persist (plus any
     /// per-peer signaling failures, reported rather than swallowed).
     dynamic_bounce: DynamicPeerBounceOutcome,
 }
 
-/// Human text for a committed peer-group/session reshape: static reconfigure
-/// count and dynamic reset count. [`not_reset`] adds the sessions that keep
+/// Human text for a committed peer-group/session reshape: reconfigured
+/// neighbors, with a session or without, and dynamic reset count. [`not_reset`] adds the sessions that keep
 /// their running config, for every family.
 fn peer_session_reshape_commit_message(commit: &PeerSessionReshapeCommit) -> String {
     let mut message = format!(
-        "Committed peer-group/session reshape runtime config transaction.\n{} live session(s) reconfigured.\n",
+        "Committed peer-group/session reshape runtime config transaction.\n{} neighbor(s) reconfigured.\n",
         commit.reconfigured
     );
     if commit.dynamic_bounce.signaled > 0 {
@@ -4294,7 +4324,8 @@ async fn commit_peer_session_reshape_locked(
             rollback_snapshot_after_error(peer_mgr_internal_tx, rollback, error.into()).await,
         );
     }
-    let reconfigured = targets.static_targets.len();
+    let reconfigured = targets.static_targets.len()
+        + crate::config::interface_only_rebinds(rollback.previous(), candidate).len();
     let groups = changed_dynamic_groups(rollback.previous(), candidate);
 
     let priors = match send_apply_peer_reshape_snapshot(peer_mgr_tx, targets.static_targets).await {
@@ -4406,6 +4437,7 @@ pub(crate) async fn send_bounce_dynamic_range_peers(
 /// Resolved commit set for a peer-group/session reshape transaction: static
 /// members reconfigured in place (rollback-capable) plus the dynamic ranges
 /// whose live sessions are gracefully reset after persist.
+#[derive(Default)]
 struct PeerSessionReshapeTargets {
     static_targets: Vec<PeerManagerNeighborConfig>,
     dynamic_bounce_ranges: Vec<DynamicRangeTarget>,
@@ -4439,22 +4471,23 @@ fn resolve_peer_session_reshape_targets(
         ));
     }
 
+    let config_only: std::collections::HashSet<_> = (diff.neighbors.changed.iter())
+        .filter(|change| change.config_only())
+        .map(|change| (change.address.as_str(), change.interface.as_deref()))
+        .collect();
     if neighbor_diff.changed.iter().any(|neighbor| {
-        !diff
-            .effective_neighbor_impact
-            .iter()
-            .any(|impact| impact.names(neighbor))
+        !config_only.contains(&crate::config::neighbor_key(neighbor))
+            && !diff
+                .effective_neighbor_impact
+                .iter()
+                .any(|impact| impact.names(neighbor))
     }) {
         return Err(ConfigTransactionApplyError::Internal(
             "peer-session reshape executor received non-reshape neighbor changes".to_string(),
         ));
     }
 
-    let mut targets = PeerSessionReshapeTargets {
-        static_targets: Vec::new(),
-        dynamic_bounce_ranges: Vec::new(),
-        dynamic_purge_ranges: Vec::new(),
-    };
+    let mut targets = PeerSessionReshapeTargets::default();
     for impact in &diff.effective_neighbor_impact {
         if impact.kind != EffectiveNeighborImpactKind::SessionReshape {
             return Err(ConfigTransactionApplyError::Internal(format!(
@@ -4701,15 +4734,24 @@ fn split_in_place_edits(
             .map_err(|error| ConfigTransactionApplyError::InvalidArgument(error.to_string()))
     };
     let (mut in_place, mut rebuilt) = (Vec::new(), Vec::new());
+    if changed.is_empty() {
+        return Ok((in_place, rebuilt));
+    }
+    let mut comparison = crate::config::NeighborComparison::default();
+    let by_key: std::collections::HashMap<_, _> = previous
+        .neighbors
+        .iter()
+        .map(|n| (crate::config::neighbor_key(n), n))
+        .collect();
     for next in changed {
-        let prior = previous
-            .neighbors
-            .iter()
-            .find(|prior| prior.address == next.address && prior.interface == next.interface)
-            .filter(|prior| transaction_keeps_session(&describe_neighbor_changes(prior, &next)));
-        match prior {
-            Some(prior) => in_place.push([resolve(candidate, &next)?, resolve(previous, prior)?]),
-            None => rebuilt.push(next),
+        let prior = by_key[&crate::config::neighbor_key(&next)];
+        if comparison.unchanged(previous, prior, candidate, &next) {
+            continue;
+        }
+        if transaction_keeps_session(&describe_neighbor_changes(prior, &next)) {
+            in_place.push([resolve(candidate, &next)?, resolve(previous, prior)?]);
+        } else {
+            rebuilt.push(next);
         }
     }
     Ok((in_place, rebuilt))
@@ -4958,11 +5000,13 @@ async fn delete_static_peer(
 async fn reconfigure_static_peer(
     peer_mgr_tx: &mpsc::Sender<PeerManagerCommand>,
     config: PeerManagerNeighborConfig,
+    undo: bool,
 ) -> Result<PeerManagerNeighborConfig, ConfigTransactionApplyError> {
     let (reply_tx, reply_rx) = oneshot::channel();
     peer_mgr_tx
         .send(PeerManagerCommand::ReconfigurePeer {
             config,
+            undo,
             reply: reply_tx,
         })
         .await
@@ -5008,7 +5052,7 @@ async fn hot_update_static_peer(
         OwnedHotUpdatePeerOutcome::Success { .. } => Ok(false),
         OwnedHotUpdatePeerOutcome::RejectedNoEffect(error) if undo => {
             warn!(%error, "in-place undo refused; rebuilding the neighbor");
-            return reconfigure_static_peer(peer_mgr_tx, config)
+            return reconfigure_static_peer(peer_mgr_tx, config, true)
                 .await
                 .map(|_| true);
         }
@@ -5077,7 +5121,7 @@ async fn rollback_static_ops(
                     })?;
             }
             AppliedStaticOp::Modified(config) => {
-                reconfigure_static_peer(peer_mgr_tx, *config)
+                reconfigure_static_peer(peer_mgr_tx, *config, false)
                     .await
                     .map_err(|error| {
                         ConfigTransactionApplyError::Internal(format!(
@@ -5303,6 +5347,18 @@ fn rollback_outcome(summary: &str, sessions: &SessionReport) -> String {
             reset_sessions_without_route_refresh(&sessions.reset_sessions)
         )
     };
+    if !sessions.rebuilt.is_empty() {
+        let peers = sessions
+            .rebuilt
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = write!(
+            outcome,
+            " Reset sessions after a refused in-place undo: {peers}."
+        );
+    }
     for sentence in not_reset(&sessions.dynamic_bounce) {
         let _ = write!(outcome, " {sentence}");
     }

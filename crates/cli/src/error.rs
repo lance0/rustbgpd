@@ -36,7 +36,7 @@ impl fmt::Display for CliError {
                 write!(
                     f,
                     "cannot reach rustbgpd at {addr} ({detail})\n  \
-                     hint: this user may not open the daemon's socket; run rbgp with sudo"
+                     hint: the socket belongs to the daemon's user; run rbgp with sudo or as that user"
                 )
             }
             CliError::Connect { addr, detail } => write!(
@@ -190,11 +190,19 @@ mod tests {
         };
         let text = connect("unix:///var/lib/rustbgpd/grpc.sock");
         assert!(text.contains("(permission denied)\n  hint: "), "{text}");
-        assert!(text.contains("run rbgp with sudo"), "{text}");
+        assert!(
+            text.contains("the socket belongs to the daemon's user"),
+            "{text}"
+        );
+        assert!(
+            text.contains("run rbgp with sudo or as that user"),
+            "{text}"
+        );
         assert!(!text.contains("is the daemon running"), "{text}");
         // sudo does not help a TCP endpoint.
         let text = connect("http://192.0.2.1:50051");
         assert!(!text.contains("sudo"), "{text}");
+        assert!(text.contains("is the daemon running"), "{text}");
     }
 
     #[test]

@@ -65,7 +65,7 @@
       "id": 2,
       "type": "stat",
       "title": "EVPN Loc-RIB (all route types)",
-      "description": "All selected EVPN Loc-RIB routes. This gauge combines route Types 1 through 5; it cannot isolate Type 3.",
+      "description": "All selected EVPN Loc-RIB routes. This gauge combines all selected EVPN route types (Types 1 through 5 plus alpha Type 6 SMET); it cannot isolate individual types.",
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "gridPos": {"h": 7, "w": 6, "x": 0, "y": 1},
       "fieldConfig": {"defaults": {"unit": "short", "min": 0, "decimals": 0}, "overrides": []},
@@ -185,7 +185,7 @@
       "targets": [
         {
           "datasource": {"type": "prometheus", "uid": "${datasource}"},
-          "expr": "sum by (instance, vni) (evpn_df_role{instance=~\"$instance\",role=\"df\"} == 1)",
+          "expr": "sum by (instance, vni) (evpn_df_role{instance=~\"$instance\",role=\"df\"})",
           "legendFormat": "{{instance}} VNI {{vni}} DF assignments",
           "refId": "A"
         }
@@ -202,7 +202,7 @@
       "targets": [
         {
           "datasource": {"type": "prometheus", "uid": "${datasource}"},
-          "expr": "sum by (instance, state) (evpn_es_ac_gate{instance=~\"$instance\"} == 1)",
+          "expr": "sum by (instance, state) (evpn_es_ac_gate{instance=~\"$instance\"})",
           "legendFormat": "{{instance}} {{state}} segments",
           "refId": "A"
         }
@@ -219,7 +219,7 @@
       "targets": [
         {
           "datasource": {"type": "prometheus", "uid": "${datasource}"},
-          "expr": "sum by (instance, reason) (evpn_es_drained{instance=~\"$instance\"} == 1)",
+          "expr": "sum by (instance, reason) (evpn_es_drained{instance=~\"$instance\"})",
           "legendFormat": "{{instance}} {{reason}} drains",
           "refId": "A"
         }
@@ -261,7 +261,7 @@
       "targets": [
         {
           "datasource": {"type": "prometheus", "uid": "${datasource}"},
-          "expr": "sum by (instance) (evpn_duplicate_mac_quarantine_active{instance=~\"$instance\"} == 1)",
+          "expr": "sum by (instance) (evpn_duplicate_mac_quarantine_active{instance=~\"$instance\"})",
           "legendFormat": "{{instance}} quarantined keys",
           "refId": "A"
         }
@@ -327,7 +327,7 @@
       "targets": [
         {
           "datasource": {"type": "prometheus", "uid": "${datasource}"},
-          "expr": "sum by (instance, class, state) (evpn_managed_netdev_state{instance=~\"$instance\"} == 1)",
+          "expr": "sum by (instance, class, state) (evpn_managed_netdev_state{instance=~\"$instance\"})",
           "legendFormat": "{{instance}} {{class}} {{state}}",
           "refId": "A"
         }
@@ -455,7 +455,7 @@
       "targets": [
         {
           "datasource": {"type": "prometheus", "uid": "${datasource}"},
-          "expr": "sum by (instance, state) (evpn_es_core_isolation_state{instance=~\"$instance\"} == 1)",
+          "expr": "sum by (instance, state) (evpn_es_core_isolation_state{instance=~\"$instance\"})",
           "legendFormat": "{{instance}} {{state}} segments",
           "refId": "A"
         }

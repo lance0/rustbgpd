@@ -2623,6 +2623,10 @@ impl BgpMetrics {
             &["poll_kind"],
         )
         .expect("valid metric definition");
+        for poll_kind in ["bounded", "prefix_snapshot", "finalize", "commit"] {
+            let _ =
+                rib_policy_transition_actor_poll_duration_seconds.with_label_values(&[poll_kind]);
+        }
         let rib_policy_transition_outcomes = IntCounterVec::new(
             Opts::new(
                 "bgp_rib_policy_transition_total",
@@ -2944,6 +2948,16 @@ impl BgpMetrics {
             &["reason"],
         )
         .expect("valid metric definition");
+        for reason in [
+            "active_limit_exceeded",
+            "install_rate_limited",
+            "not_ebgp",
+            "broad_prefix",
+        ] {
+            blackhole_discard_rejected
+                .with_label_values(&[reason])
+                .inc_by(0);
+        }
 
         let blackhole_discard_kernel_failures = IntCounterVec::new(
             Opts::new(
@@ -3418,6 +3432,24 @@ impl BgpMetrics {
             &["direction", "kind"],
         )
         .expect("valid metric definition");
+        for direction in ["import", "export", "condition"] {
+            for kind in [
+                "divide-by-zero",
+                "remainder-by-zero",
+                "absent-operand",
+                "absent-prepend-operand",
+                "unbound-local",
+                "fuel-exhausted",
+                "loop-limit-exceeded",
+                "stray-loop-control",
+                "prepend-limit-exceeded",
+                "dataset-unpinned",
+            ] {
+                policy_eval_errors
+                    .with_label_values(&[direction, kind])
+                    .inc_by(0);
+            }
+        }
 
         let policy_generation_loaded_timestamp = IntGauge::new(
             "bgp_policy_generation_loaded_timestamp_seconds",
@@ -3942,11 +3974,18 @@ impl BgpMetrics {
         let bmp_loc_rib_source_drops = IntCounterVec::new(
             Opts::new(
                 "bmp_loc_rib_source_drops_total",
-                "RFC 9069 Loc-RIB events dropped at the RIB/PeerManager→BmpManager channel, by event (route_monitoring, stats) and bounded reason (channel_full, channel_closed)",
+                "RFC 9069 Loc-RIB events dropped at the internal channel to the BMP manager, by event (route_monitoring, stats) and bounded reason (channel_full, channel_closed)",
             ),
             &["event", "reason"],
         )
         .expect("valid metric definition");
+        for event in ["route_monitoring", "stats"] {
+            for reason in ["channel_full", "channel_closed"] {
+                bmp_loc_rib_source_drops
+                    .with_label_values(&[event, reason])
+                    .inc_by(0);
+            }
+        }
 
         let bmp_collector_drops = IntCounterVec::new(
             Opts::new(
@@ -5753,6 +5792,21 @@ impl BgpMetrics {
     pub fn seed_per_peer_alert_counters(&self, peer: &str) {
         let _ = self.0.send_hold_expirations.with_label_values(&[peer]);
         let _ = self.0.max_prefix_exceeded.with_label_values(&[peer]);
+        let _ = self.0.session_flaps.with_label_values(&[peer]);
+        let _ = self.0.session_established.with_label_values(&[peer]);
+    }
+
+    /// Seed the per-peer BMP source-drop counters at 0 when a neighbor starts
+    /// on a daemon with BMP configured, so `BmpSourceDrops` sees the first drop.
+    pub fn seed_bmp_peer_source_drops(&self, peer: &str) {
+        for reason in [
+            "channel_full",
+            "channel_closed",
+            "state_query_timeout",
+            "no_stats_available",
+        ] {
+            let _ = self.0.bmp_source_drops.with_label_values(&[peer, reason]);
+        }
     }
 
     /// Seed the per-peer outbound-drop counter (RIB writer; see
@@ -6383,8 +6437,19 @@ impl BgpMetrics {
             .inc();
     }
 
-    /// Increment the current live event-stream subscriber gauge.
+    /// Seed the event-stream lag counter at 0 for a live watcher or shared
+    /// bridge so Prometheus `increase()` sees the first loss.
+    pub fn seed_event_stream_lagged(&self, service: &str, source: &str) {
+        let _ = self
+            .0
+            .event_stream_lagged
+            .with_label_values(&[service, source]);
+    }
+
+    /// Increment the current live event-stream subscriber gauge and seed the
+    /// matching lag counter at 0.
     pub fn inc_event_stream_subscriber(&self, service: &str, source: &str) {
+        self.seed_event_stream_lagged(service, source);
         self.0
             .event_stream_subscribers
             .with_label_values(&[service, source])
@@ -8966,6 +9031,44 @@ impl BgpMetrics {
             .remove_label_values(labels);
     }
 
+    /// Seed per-collector BMP drop counters at 0 when a collector starts so
+    /// Prometheus `increase()` alerts see the collector's first drop.
+    pub fn seed_bmp_collector_alert_counters(&self, collector: &str) {
+        for (phase, reason) in [
+            ("fan_out", "channel_full"),
+            ("fan_out", "channel_closed"),
+            ("loc_rib_dump", "live_buffer_full"),
+            ("loc_rib_dump", "request_timeout"),
+            ("loc_rib_dump", "request_closed"),
+            ("loc_rib_dump", "reply_timeout"),
+            ("loc_rib_dump", "reply_closed"),
+            ("loc_rib_dump", "channel_timeout"),
+            ("loc_rib_dump", "channel_closed"),
+            ("loc_rib_dump", "flush_timeout"),
+            ("loc_rib_dump", "flush_closed"),
+        ] {
+            let _ = self
+                .0
+                .bmp_collector_drops
+                .with_label_values(&[collector, phase, reason]);
+        }
+        for (kind, reason) in [
+            ("collector_connected", "channel_full"),
+            ("collector_connected", "channel_closed"),
+            ("collector_connected", "channel_timeout"),
+            ("collector_bootstrap_complete", "channel_full"),
+            ("collector_bootstrap_complete", "channel_closed"),
+            ("collector_bootstrap_complete", "channel_timeout"),
+            ("collector_disconnected", "channel_full"),
+            ("collector_disconnected", "channel_closed"),
+        ] {
+            let _ = self
+                .0
+                .bmp_control_event_drops
+                .with_label_values(&[collector, kind, reason]);
+        }
+    }
+
     /// Remove every collector-labeled BMP counter series for `collector`.
     ///
     /// Counterpart of [`Self::reap_bmp_loc_rib_dump_live_buffer`] for the
@@ -10357,6 +10460,84 @@ mod tests {
     }
 
     #[test]
+    fn zero_baseline_alert_counters_appear_before_and_increment_on_first_loss() {
+        let m = BgpMetrics::new();
+        let peer = "198.51.100.1";
+        let collector = "198.51.100.9:11019";
+
+        // Global bounded counters and histograms appear at 0 immediately.
+        let before = gather_text(&m);
+        for line in [
+            r#"bmp_loc_rib_source_drops_total{event="route_monitoring",reason="channel_full"} 0"#,
+            r#"bgp_policy_eval_errors_total{direction="export",kind="absent-operand"} 0"#,
+            r#"bgp_blackhole_discard_rejected_total{reason="active_limit_exceeded"} 0"#,
+            r#"bgp_blackhole_discard_rejected_total{reason="install_rate_limited"} 0"#,
+            r#"bgp_rib_policy_transition_actor_poll_duration_seconds_count{poll_kind="finalize"} 0"#,
+        ] {
+            assert!(before.contains(line), "missing baseline {line}");
+        }
+
+        // Dynamic scopes seed at 0 when their neighbor, collector, or watcher starts.
+        m.seed_per_peer_alert_counters(peer);
+        assert!(
+            !gather_text(&m).contains("bmp_source_drops_total"),
+            "non-BMP peer seeding must not create bmp_source_drops_total"
+        );
+        m.seed_bmp_peer_source_drops(peer);
+        m.seed_bmp_collector_alert_counters(collector);
+        let _guard = m.event_stream_subscriber_guard("watch_events", "route");
+        let seeded = gather_text(&m);
+        for line in [
+            r#"bgp_event_stream_lagged_total{service="watch_events",source="route"} 0"#,
+            r#"bmp_source_drops_total{peer="198.51.100.1",reason="channel_full"} 0"#,
+            r#"bgp_session_flaps_total{peer="198.51.100.1"} 0"#,
+            r#"bmp_collector_drops_total{collector="198.51.100.9:11019",phase="fan_out",reason="channel_full"} 0"#,
+            r#"bmp_control_event_drops_total{collector="198.51.100.9:11019",kind="collector_connected",reason="channel_timeout"} 0"#,
+        ] {
+            assert!(seeded.contains(line), "missing seeded baseline {line}");
+        }
+
+        // First loss/error moves each series from 0 to nonzero.
+        m.record_event_stream_lagged("watch_events", "route", 100);
+        m.record_bmp_source_drop(peer, "channel_full");
+        m.record_bmp_loc_rib_source_drop("route_monitoring", "channel_full");
+        m.record_bmp_collector_drop(collector, "fan_out", "channel_full", 1);
+        m.record_bmp_control_event_drop(collector, "collector_connected", "channel_timeout");
+        m.record_policy_eval_error("export", "absent-operand");
+        m.record_blackhole_discard_rejected("active_limit_exceeded");
+        m.record_state_transition(peer, "established", "idle");
+        m.observe_rib_policy_transition_actor_poll(
+            "finalize",
+            std::time::Duration::from_millis(300),
+        );
+
+        let after = gather_text(&m);
+        for line in [
+            r#"bgp_event_stream_lagged_total{service="watch_events",source="route"} 100"#,
+            r#"bmp_source_drops_total{peer="198.51.100.1",reason="channel_full"} 1"#,
+            r#"bmp_loc_rib_source_drops_total{event="route_monitoring",reason="channel_full"} 1"#,
+            r#"bmp_collector_drops_total{collector="198.51.100.9:11019",phase="fan_out",reason="channel_full"} 1"#,
+            r#"bmp_control_event_drops_total{collector="198.51.100.9:11019",kind="collector_connected",reason="channel_timeout"} 1"#,
+            r#"bgp_policy_eval_errors_total{direction="export",kind="absent-operand"} 1"#,
+            r#"bgp_blackhole_discard_rejected_total{reason="active_limit_exceeded"} 1"#,
+            r#"bgp_session_flaps_total{peer="198.51.100.1"} 1"#,
+            r#"bgp_rib_policy_transition_actor_poll_duration_seconds_count{poll_kind="finalize"} 1"#,
+        ] {
+            assert!(after.contains(line), "missing post-loss sample {line}");
+        }
+
+        // Reaping removes per-peer and per-collector series cleanly.
+        m.reap_peer_series(peer);
+        m.reap_bmp_collector_series(collector);
+        let reaped = gather_text(&m);
+        assert!(!reaped.contains(peer), "peer series leaked after reap");
+        assert!(
+            !reaped.contains(collector),
+            "collector series leaked after reap"
+        );
+    }
+
+    #[test]
     fn event_stream_lagged_counter_accumulates_missed_events() {
         let m = BgpMetrics::new();
 
@@ -11133,7 +11314,7 @@ mod tests {
     #[test]
     fn policy_transition_poll_histogram_has_bounded_labels_and_custom_buckets() {
         let m = BgpMetrics::new();
-        for poll_kind in ["bounded", "prefix_snapshot", "finalize"] {
+        for poll_kind in ["bounded", "prefix_snapshot", "finalize", "commit"] {
             m.observe_rib_policy_transition_actor_poll(
                 poll_kind,
                 std::time::Duration::from_millis(12),
@@ -11170,7 +11351,7 @@ mod tests {
 
         assert_eq!(
             observed.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["bounded", "finalize", "prefix_snapshot"]
+            ["bounded", "commit", "finalize", "prefix_snapshot"]
         );
         for (poll_kind, (sample_count, buckets)) in observed {
             assert_eq!(sample_count, 1, "one sample for {poll_kind}");

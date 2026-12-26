@@ -73,6 +73,7 @@ pub struct ConfigService {
     rollback: Option<ConfigRollbackFn>,
     rollback_preview: Option<ConfigRollbackPreviewFn>,
     stream_plan: Option<std::sync::Arc<stream::StreamPlanState>>,
+    stream_plan_provider: Option<crate::server::StreamPlanProvider>,
     stream_plan_authenticated_transport: bool,
 }
 
@@ -92,6 +93,7 @@ impl ConfigService {
             rollback: None,
             rollback_preview: None,
             stream_plan: None,
+            stream_plan_provider: None,
             stream_plan_authenticated_transport: false,
         }
     }
@@ -169,6 +171,7 @@ impl ConfigService {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn with_stream_plan(
         mut self,
         stream_plan: Option<std::sync::Arc<stream::StreamPlanState>>,
@@ -177,6 +180,27 @@ impl ConfigService {
         self.stream_plan = stream_plan;
         self.stream_plan_authenticated_transport = authenticated_transport;
         self
+    }
+
+    pub(crate) fn with_stream_plan_provider(
+        mut self,
+        provider: crate::server::StreamPlanProvider,
+        authenticated_transport: bool,
+    ) -> Self {
+        self.stream_plan_provider = Some(provider);
+        self.stream_plan_authenticated_transport = authenticated_transport;
+        self
+    }
+
+    /// The streamed-plan state, or why its storage cannot be used.
+    fn resolved_stream_plan(&self) -> Result<std::sync::Arc<stream::StreamPlanState>, String> {
+        if let Some(state) = &self.stream_plan {
+            return Ok(std::sync::Arc::clone(state));
+        }
+        self.stream_plan_provider
+            .as_ref()
+            .ok_or_else(|| "not configured for this listener".to_string())?
+            .state()
     }
 }
 
@@ -361,7 +385,7 @@ impl proto::config_service_server::ConfigService for ConfigService {
             return Err(status);
         }
         stream::stream_plan_config_transaction(
-            self.stream_plan.as_ref(),
+            self.resolved_stream_plan(),
             self.stream_plan_authenticated_transport,
             self.peer_mgr_tx.clone(),
             request,
@@ -377,7 +401,7 @@ impl proto::config_service_server::ConfigService for ConfigService {
             return Err(status);
         }
         stream::apply::stream_apply_config_transaction(
-            self.stream_plan.as_ref(),
+            self.resolved_stream_plan(),
             self.stream_plan_authenticated_transport,
             self.transaction_apply.clone(),
             request,
@@ -1185,6 +1209,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::FailedPrecondition);
         assert!(err.message().contains("runtime config snapshot changed"));
+        assert!(err.message().ends_with("; plan again"));
     }
 
     #[tokio::test]

@@ -520,8 +520,11 @@ ip neigh show dev br100
 
 # 3. Is the daemon receiving the IpAdded event?
 RUST_LOG=rustbgpd::evpn_originator=debug rustbgpd ...
-#    Expect: the FRR-style replace-flow Inject/Withdraw pair in the
-#    originator log when the binding lands.
+#    Expect `originated Type 2` in the originator log once the MAC is
+#    learned and the RIB acknowledges it (an IP arriving before FDB learn
+#    is parked until learn, and an additional IP on a MAC+IP route does
+#    not withdraw; `withdrew Type 2` followed by `originated Type 2`
+#    appears only when upgrading an already-advertised MAC-only route).
 ```
 
 Common gotchas:
@@ -925,11 +928,14 @@ or installs remote prefixes.
    routes stay installed and their packets still carry the old Router MAC.
    `rbgp evpn vrfs` shows `router_mac_not_updated` with the number of routes,
    `evpn_ip_vrf_remote_prefix_drops{vrf,reason="router_mac_not_updated"}`
-   counts them, and the log line `routes still use the old Router MAC` names
-   both MACs. The line is a warning once for each next hop and MAC; repeats are
-   logged at `debug`. The same goes for an FDB or neighbor row of another
-   program at the new MAC or next hop: remove it, and the next check writes
-   ours.
+   counts them, and the log line `routes still use the old Router MAC` gives
+   aggregate `routes`/`dropping` counts plus one sample `prefix`, `next_hop`,
+   and available `router_mac`/`old_router_mac` fields (not a separate line for
+   every affected next hop; dropping or adopted routes may omit one or both
+   MAC fields). It logs at `warn` whenever a newly affected next hop/MAC
+   appears and at `debug` on unchanged repeats. The same goes for an FDB or
+   neighbor row of another program at the new MAC or next hop: remove it, and
+   the next check writes ours.
    If another VTEP has the old Router MAC now, the routes cannot keep it:
    their packets would go to that VTEP. They drop packets until their new
    rows are written, or until the kernel removes them. The same warning and

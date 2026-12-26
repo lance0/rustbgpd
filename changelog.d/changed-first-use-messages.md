@@ -9,4 +9,6 @@
   says that the gRPC socket directory was not checked, not that it is unsafe.
   **Operator-visible:** a plan that can be applied ends with a `next:` line
   that holds the complete `rbgp config apply` command, with the connection
-  options of the plan. Exit codes and JSON output are unchanged.
+  options of the plan and its plan token, so it applies the file only as it was
+  planned. The separate `plan_token:` line is gone. Exit codes and JSON output
+  are unchanged.

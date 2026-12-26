@@ -72,7 +72,7 @@ impl Drop for ApplyAudit {
 }
 
 pub(crate) async fn stream_apply_config_transaction(
-    state: Option<&Arc<StreamPlanState>>,
+    state: Result<Arc<StreamPlanState>, String>,
     authenticated_transport: bool,
     transaction_apply: Option<ConfigTransactionApplyFn>,
     request: Request<tonic::Streaming<proto::StreamApplyConfigTransactionRequest>>,
@@ -86,12 +86,12 @@ pub(crate) async fn stream_apply_config_transaction(
             "streamed config apply requires an authenticated listener",
         ));
     }
-    let Some(state) = state.cloned() else {
+    let state = state.map_err(|cause| {
         audit.outcome = "storage_unavailable";
-        return Err(Status::failed_precondition(
-            "streamed config apply storage is unavailable",
-        ));
-    };
+        Status::failed_precondition(format!(
+            "streamed config apply storage is unavailable: {cause}"
+        ))
+    })?;
     let Some(transaction_apply) = transaction_apply else {
         audit.outcome = "executor_unavailable";
         return Err(Status::failed_precondition(
@@ -249,7 +249,14 @@ async fn receive_candidate(
         ));
     }
     let sha256 = verify_end(end, length, digest)?;
-    let candidate_toml = read_candidate(&mut spool, length, &sha256, deadline).await?;
+    state
+        .finish_spool_write(
+            &mut spool,
+            deadline,
+            "streamed config apply exceeded total deadline",
+        )
+        .await?;
+    let candidate_toml = read_candidate(state, &mut spool, length, &sha256, deadline).await?;
     drop(spool);
     Ok(ReceivedCandidate {
         candidate_toml,
@@ -284,7 +291,7 @@ async fn receive_chunk(
     timeout_at(deadline, spool.file.write_all(&chunk))
         .await
         .map_err(|_| Status::deadline_exceeded("streamed config apply exceeded total deadline"))?
-        .map_err(|_| Status::internal("failed to spool streamed config"))?;
+        .map_err(|error| state.storage_error("failed to spool streamed config", error))?;
     digest.update(&chunk);
     audit.chunk_count = audit.chunk_count.saturating_add(1);
     audit.candidate_bytes = *length;
@@ -312,6 +319,7 @@ fn verify_end(
 }
 
 async fn read_candidate(
+    state: &StreamPlanState,
     spool: &mut super::Spool,
     length: u64,
     sha256: &[u8; 32],
@@ -330,8 +338,13 @@ async fn read_candidate(
     })
     .await
     .map_err(|_| Status::deadline_exceeded("streamed config apply exceeded total deadline"))?
-    .map_err(|_| Status::internal("failed to read streamed config"))?;
-    if candidate.len() != capacity || Sha256::digest(&candidate).as_slice() != sha256 {
+    .map_err(|error| state.storage_error("failed to read streamed config", error))?;
+    if candidate.len() != capacity {
+        return Err(Status::internal(
+            "streamed config length changed during validation",
+        ));
+    }
+    if Sha256::digest(&candidate).as_slice() != sha256 {
         return Err(Status::internal(
             "streamed config changed after framing validation",
         ));

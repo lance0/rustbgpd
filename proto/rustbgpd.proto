@@ -338,8 +338,8 @@ enum ConfigTransactionPlanStatus {
 message ConfigTransactionPlanResponse {
   ConfigTransactionPlanStatus status = 1;
   // Opaque process-local optimistic-concurrency token for the live runtime
-  // config and negotiated update-group snapshot observed while producing this
-  // plan. Apply performs the same observation before mutation; the token does
+  // config, any edit that is only in the accepted config file, and the
+  // negotiated update-group snapshot observed while producing this plan. Apply performs the same observation before mutation; the token does
   // not freeze sessions after that apply-time re-plan. It is not a cryptographic
   // commitment or authorization credential; clients must re-plan after daemon
   // restart.
@@ -507,7 +507,9 @@ message SighupReloadRecord {
   uint64 started_monotonic_micros = 14;
   // Names of restart-required differences this reload observed between the
   // running config and the candidate. A failed attempt can stop before it
-  // compares them. An empty list means no differences were reported.
+  // compares them. An empty list means no differences were reported. A reload
+  // refused because a transaction waits for its confirmation keeps the names
+  // that the reload before it found.
   repeated string pending_restart_required_fields = 15;
 }
 

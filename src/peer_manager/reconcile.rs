@@ -262,13 +262,16 @@ impl PeerManager {
         ))
     }
 
-    /// A config diff with the reload's TCP-AO live-rotation eligibility.
-    fn live_rotation_diff(&self, candidate: &Config) -> crate::config::ConfigDiff {
-        crate::config::diff_config_with(
+    /// A config diff with the reload's TCP-AO live-rotation eligibility. An
+    /// interface-only neighbor without a peer has no session to reset.
+    pub(super) fn live_rotation_diff(&self, candidate: &Config) -> crate::config::ConfigDiff {
+        let mut diff = crate::config::diff_config_with(
             &self.current_config,
             candidate,
             crate::reload::tcp_ao_live_rotation_candidate,
-        )
+        );
+        (diff.interface_only_rebinds).retain(|label| self.interface_only_is_bound(label));
+        diff
     }
 
     /// Diff a candidate loaded off the actor by [`load_runtime_candidate`].
@@ -311,6 +314,7 @@ impl PeerManager {
             .config_transaction_plan_context(expected_runtime_snapshot_token)
             .await?;
         let candidate = candidate.as_mut().map_err(|error| error.clone())?;
+        let writes_file = candidate.policy.external_sources_digest.0.is_some();
         let external_inputs = self.verified_external_inputs(candidate);
         let materialization = crate::config::materialize_rfc8212_transaction_candidate(
             &self.current_config,
@@ -327,6 +331,7 @@ impl PeerManager {
             live_snapshot_identity,
             runtime_snapshot_token,
             false,
+            writes_file,
         )
     }
 
@@ -339,6 +344,7 @@ impl PeerManager {
         let (live_snapshot, live_snapshot_identity, runtime_snapshot_token) = self
             .config_transaction_plan_context(expected_runtime_snapshot_token)
             .await?;
+        let writes_file = candidate.policy.external_sources_digest.0.is_some();
         let external_inputs = self.verified_external_inputs(candidate);
         // A retained snapshot is trusted rollback authority. Preserve every
         // non-tuple field, but carry forward an unchanged live tuple.
@@ -365,7 +371,32 @@ impl PeerManager {
             live_snapshot_identity,
             runtime_snapshot_token,
             restore,
+            writes_file,
         )
+    }
+
+    /// What a candidate equal to the running config does to the config file:
+    /// it drops each edit there that does not run, for example one that waits
+    /// for a restart. An undo always puts the file back.
+    fn file_only_sections(&self, restore: bool) -> Vec<String> {
+        let section = crate::config::TRANSACTION_CONFIG_FILE_SECTION;
+        if restore {
+            return vec![format!("{section}restore")];
+        }
+        let Some(accepted_rx) = &self.accepted_rx else {
+            return Vec::new();
+        };
+        let accepted = accepted_rx.borrow().clone();
+        let verified = crate::config::ExternalInputsIdentity::VerifiedUnchanged;
+        let (edits, _) =
+            self.normalized_transaction_diffs(accepted.config_ref(), verified, None, false);
+        let edits = crate::config::classify_config_transaction_v1(&edits).into_sections();
+        // `[global]` beside `[global].worker_threads` would read as if the
+        // whole section went.
+        (edits.iter())
+            .filter(|edit| !edits.iter().any(|e| e.starts_with(&format!("{edit}."))))
+            .map(|edit| format!("{section}drop {edit}"))
+            .collect()
     }
 
     /// Compare the candidate's captured external-source digest against the
@@ -418,9 +449,22 @@ impl PeerManager {
             .await
             .map_err(RuntimeConfigTransactionPlanError::Internal)?;
         let live_snapshot_identity = self.snapshot_key.digest_context(&live_snapshot);
+        let running = crate::config::persisted_config_document_bounded(&mut self.current_config)
+            .map_err(|error| RuntimeConfigTransactionPlanError::Internal(error.to_string()))?;
+        // An apply also decides about the edits that are only in the config
+        // file, so the token covers them. The documents are normalized: a
+        // comment or another spelling is no edit. Without one, the token is
+        // that of the running config, like the post-commit token.
+        let file = (self.accepted_rx.as_ref())
+            .map(|accepted| accepted.borrow().clone())
+            .filter(|accepted| accepted.normalized_toml() != running)
+            .map(|accepted| {
+                self.snapshot_key
+                    .digest_context(&(live_snapshot_identity, accepted.normalized_toml()))
+            });
         let runtime_snapshot_token = self
             .snapshot_key
-            .token_with_context_bounded(&mut self.current_config, &live_snapshot_identity)
+            .token_with_normalized_document(&running, &file.unwrap_or(live_snapshot_identity))
             .map_err(RuntimeConfigTransactionPlanError::Internal)?;
         if let Some(expected) = expected_runtime_snapshot_token.filter(|token| !token.is_empty())
             && expected != runtime_snapshot_token
@@ -528,6 +572,9 @@ impl PeerManager {
         live_snapshot_identity: [u8; 8],
         runtime_snapshot_token: String,
         restore: bool,
+        // The candidate is what goes to the file. A gNMI `Set`, which does not
+        // capture external sources, writes another document.
+        writes_file: bool,
     ) -> Result<RuntimeConfigTransactionPlan, RuntimeConfigTransactionPlanError> {
         let (committed_diff, materialization) =
             self.normalized_transaction_diffs(candidate, external_inputs, materialization, restore);
@@ -581,12 +628,19 @@ impl PeerManager {
                     RuntimeConfigTransactionPlanError::Internal(message)
                 }
             })?;
-        let classification = if restore {
+        let mut classification = if restore {
             // A rollback restores a prior snapshot; it never enables a mode.
             self.classify_config_transaction(operational_diff, candidate)
         } else {
             self.classify_forward_transaction(operational_diff, candidate)
         };
+        if writes_file && classification.is_noop() {
+            classification.supported_sections = self.file_only_sections(restore);
+            crate::config::fence_external_policy_inputs(
+                &mut classification,
+                &operational_diff.policy,
+            );
+        }
         let status = if classification.is_noop() {
             RuntimeConfigTransactionStatus::Noop
         } else if classification.is_committable() {
@@ -749,6 +803,7 @@ fn format_transaction_plan_text(
             let _ = writeln!(out, "  - {section}");
         }
         out.push_str(&crate::config::next_session_note(supported_sections));
+        out.extend(crate::config::config_file_note(supported_sections));
     }
     if !unsupported_sections.is_empty() {
         out.push_str("Unsupported sections:\n");

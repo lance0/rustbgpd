@@ -3132,10 +3132,20 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         .collect();
     let mut hot_changed = Vec::new();
     let mut rebuild_changed = Vec::new();
+    let mut comparison = config::NeighborComparison::default();
+    let mut config_only = std::collections::HashMap::new();
     for neighbor in &diff.changed {
-        let hot = old_map
-            .get(&(neighbor.address.as_str(), neighbor.interface.as_deref()))
-            .is_some_and(|old| config::neighbor_change_hot_applicable(old, neighbor));
+        let key = config::neighbor_key(neighbor);
+        let old = old_map[&key];
+        // A sequential reload has already applied the groups by the time it
+        // reaches the member edits. The generation route has its own plan.
+        if matches!(route, config::SighupReloadRoute::Sequential { .. })
+            && comparison.unchanged(&new_config, old, &new_config, neighbor)
+        {
+            config_only.insert(key, neighbor);
+            continue;
+        }
+        let hot = config::neighbor_change_hot_applicable(old, neighbor);
         if hot {
             hot_changed.push(neighbor);
         } else {
@@ -3143,8 +3153,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         }
     }
     // Validate the exact executor's fresh socket identities before listener,
-    // RIB, or peer effects. Sequential reloads use raw field-impact partitions;
-    // they may rebuild even when an explicit value equals an inherited value.
+    // RIB, or peer effects.
     let actions = match &route {
         config::SighupReloadRoute::Rejected { .. } => Vec::new(),
         config::SighupReloadRoute::Generation => {
@@ -3176,6 +3185,9 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                     .iter()
                     .filter(|neighbor| neighbor.peer_group.as_ref() == Some(name))
                 {
+                    if comparison.unchanged(current, neighbor, &new_config, neighbor) {
+                        continue;
+                    }
                     if let Err(error) = Config::validate_neighbor_interface(neighbor) {
                         return clean_reload_failure("neighbors.preflight", error);
                     }
@@ -4445,7 +4457,18 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     //    session-reset or unknown-impact field keeps the neighbor on the
     //    existing `ReconcilePeers` rebuild path.
     if !neighbors_unchanged {
+        if !config_only.is_empty() {
+            for member in &mut working_config.neighbors {
+                if let Some(next) = config_only.get(&config::neighbor_key(member)) {
+                    member.clone_from(next);
+                }
+            }
+        }
         for n in &diff.changed {
+            if config_only.contains_key(&config::neighbor_key(n)) {
+                info!(peer = %n.address, "neighbor changed (configuration only)");
+                continue;
+            }
             let old_n = old_map
                 .get(&(n.address.as_str(), n.interface.as_deref()))
                 .copied();
@@ -10106,13 +10129,19 @@ hold_time = 90
                             ..Default::default()
                         });
                     }
-                    PeerManagerCommand::OwnedCatalogMutation { reply, .. } => {
+                    PeerManagerCommand::OwnedCatalogMutation { reply, .. }
+                    | PeerManagerCommand::SequentialSetPeerGroup { reply, .. } => {
                         let _ = reply.send(OwnedCatalogMutationOutcome::Success);
                     }
                     PeerManagerCommand::SyncExplainConfig { reply, .. } => {
                         let _ = reply.send(());
                     }
-                    _ => panic!("unexpected scoped reload command"),
+                    PeerManagerCommand::BounceDynamicRangePeers { ranges, reply, .. } => {
+                        assert!(ranges.is_empty(), "a reload resets no member");
+                        let _ = reply
+                            .send(rustbgpd_api::peer_types::DynamicPeerBounceOutcome::default());
+                    }
+                    other => panic!("unexpected scoped reload command: {}", cmd_tag(&other)),
                 }
             }
             tags
@@ -10652,7 +10681,7 @@ hold_time = 90
         }
     }
 
-    async fn assert_raw_equal_rebuild_scope_preflight(group_edit: bool) {
+    async fn assert_same_settings_retain_missing_interface(group_edit: bool) {
         let initial = accepted_missing_interface_toml()
             .replace(
                 "[[bfd_profiles]]",
@@ -10671,7 +10700,7 @@ hold_time = 90
                 },
             );
         // Only the first (IPv4) member changes authentication. The missing
-        // member's effective hold time stays 90, but its raw classifier rebuilds.
+        // member's effective hold time stays 90, so it needs no fresh scope.
         let desired = initial.replacen(
             "hold_time = 90",
             "hold_time = 90\nmd5_password = \"new-secret\"",
@@ -10700,33 +10729,30 @@ hold_time = 90
         for with_listener in [true, false] {
             let (outcome, tags, calls) =
                 drive_scoped_reload(&initial, &desired, with_listener).await;
+            let accepted = outcome.expect("the missing interface is not rebuilt");
+            let member = accepted
+                .neighbors
+                .iter()
+                .find(|n| n.address == "fe80::5")
+                .unwrap();
+            assert_eq!(member.hold_time, Some(90));
+            assert_eq!(accepted.peer_groups["edge"].hold_time, Some(90));
             assert!(
-                matches!(&outcome, SighupReloadOutcome::CleanNoEffect(_)),
-                "raw sequential rebuild must reject before any effects; outcome={outcome:?}, tags={tags:?}, generation_calls={}",
-                calls.len()
-            );
-            let SighupReloadOutcome::CleanNoEffect(SighupReloadError::Failed(failure)) = outcome
-            else {
-                unreachable!()
-            };
-            assert_eq!(failure.bucket, "neighbors.preflight");
-            assert!(failure.error.to_string().contains("rbgp-missing"));
-            assert!(
-                tags.is_empty(),
-                "no earlier auth/member/group effects: {tags:?}"
+                tags.iter().any(|tag| tag == "ReconcilePeers(+0,-0,~1)"),
+                "{tags:?}"
             );
             assert!(calls.is_empty());
         }
     }
 
     #[tokio::test]
-    async fn reload_sequential_raw_member_rebuild_preflights_missing_interface() {
-        assert_raw_equal_rebuild_scope_preflight(false).await;
+    async fn reload_sequential_explicit_member_default_retains_missing_interface() {
+        assert_same_settings_retain_missing_interface(false).await;
     }
 
     #[tokio::test]
-    async fn reload_sequential_raw_group_rebuild_preflights_missing_interface() {
-        assert_raw_equal_rebuild_scope_preflight(true).await;
+    async fn reload_sequential_overridden_group_edit_retains_missing_interface() {
+        assert_same_settings_retain_missing_interface(true).await;
     }
 
     #[tokio::test]

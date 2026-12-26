@@ -464,6 +464,20 @@ pub fn interface_only_neighbors_changed(old: &Config, new: &Config) -> bool {
     by_interface(old) != by_interface(new) || !interface_only_session_changes(old, new).is_empty()
 }
 
+/// How many interface-only neighbors `new` adds, changes and removes, by their
+/// own records.
+pub(super) fn interface_only_counts(old: &Config, new: &Config) -> [usize; 3] {
+    let (before, after) = (&old.neighbors, &new.neighbors);
+    let prior = |neighbor: &Neighbor| before.interface_only_on(neighbor.interface.as_deref()?);
+    let kept = (after.interface_only().iter()).filter_map(|next| Some((prior(next)?, next)));
+    let count = kept.clone().count();
+    [
+        after.interface_only().len() - count,
+        kept.filter(|(prior, next)| prior != next).count(),
+        before.interface_only().len() - count,
+    ]
+}
+
 /// `[global.unnumbered]` differs. The discovery actor takes its RA template
 /// and timing when it starts, so this stays restart-required.
 #[must_use]

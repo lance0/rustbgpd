@@ -185,13 +185,13 @@ this in-place application path; it is not a promise that BGP stays Established.
 `impact: "session_reset"` and the `summary.sessions_will_reset` count describe
 session replacements required to apply the configuration. The count does not
 predict additional stops caused by enforcement of the new limits or admission
-rules, which depend on runtime state. An edit that resolves to the values a session
+rules, which depend on runtime state. The daemon leaves out an interface-only
+neighbor that has no peer yet; `rustbgpd --diff` does not know that and counts
+it. An edit that resolves to the values a session
 already runs is not counted. A group edit counts only the static members
 whose sessions the reload replaces, plus each dynamic range whose members a
-`discard_path_attributes` change resets. In a config transaction plan the count
-covers every `session_reshape` entry and every changed static neighbor, because
-a transaction rebuilds or resets them, also for a field marked `hot_applied`.
-The exception is a neighbor that changes only
+`discard_path_attributes` change resets. A transaction plan also counts
+changes that SIGHUP applies in place, except for
 [fields that keep the session](#neighbor-fields-that-keep-the-session).
 
 ---
@@ -223,7 +223,7 @@ see
 and SIGHUP partition a group edit's changed fields by impact class: an all-`live`
 change set applies inherited runtime knobs in place to static and accepted
 dynamic members without replacing sessions. A set mixing in a session-reset, restart-required, or
-unclassified field reshapes static members; accepted dynamic sessions keep
+unclassified field reshapes affected static members; accepted dynamic sessions keep
 their running session settings until reconnect, except for the explicit
 `discard_path_attributes` purge. The peer-group section below describes the
 separate policy, prefix-limit and restart-scheduling updates.
@@ -241,6 +241,20 @@ best-effort.
 
 ### Neighbor fields that keep the session
 
+If the resolved settings of a static neighbor stay the same, neither a
+transaction nor SIGHUP replaces its session. Both diff commands show the
+changed fields as `configuration only` (`config_only` in JSON). For example,
+writing `hold_time = 90` when the neighbor already inherits 90 saves an
+override. Later group edits no longer change that timer. Removing the override
+or undoing the transaction restores inheritance.
+
+This also applies when you send back the output of `rbgp config effective`.
+It spells out many defaults and inherited values. Replace every `<redacted>`
+placeholder with the real secret before submitting the file. A peer-group edit
+that leaves the settings of these neighbors alone can go into the same
+transaction. An edit that also changes their policies cannot (`mixed
+transaction families`): send it first, or use SIGHUP.
+
 A transaction that changes only these fields of a static `[[neighbors]]` entry
 applies them in place, as SIGHUP does, and the session stays up:
 
@@ -251,12 +265,21 @@ applies them in place, as SIGHUP does, and the session stays up:
 `log_level` is the exception: a transaction saves it, and it takes effect at the
 next SIGHUP or restart.
 
+An eBGP session without an IPv6 next hop holds back IPv6 unicast. Setting
+`local_ipv6_nexthop` on it sends those routes at once. Removing the value again,
+by an edit, a SIGHUP or an undo, withdraws them. Until the session restarts,
+`--explain` then reports each route as denied instead of an unsupported family,
+and each refusal counts in `bgp_exact_export_rejections_total`
+(`missing_ipv6_next_hop`).
+
 The same holds when the transaction is aborted, times out or fails. An edit of
 the last four can be refused, with no effect, while the RIB has no room for the
 routes that the neighbor sent or when its session does not answer in time. Its
 undo is not refused: it then rebuilds the neighbor, which resets the session.
+The abort reply or the automatic rollback status names each neighbor whose
+session reset for that reason.
 
-For any other field a transaction rebuilds the neighbor and so resets its
+For other changes to resolved settings a transaction resets the neighbor's
 session, although SIGHUP applies many of them in place, such as the prefix
 limits and `admin_down`. The plan then lists `effective neighbor session
 reshape` among its supported sections, as it does for a peer-group edit that
@@ -266,7 +289,9 @@ SIGHUP.
 
 A transaction refuses a direct edit of a neighbor's import or export policy or
 chain (`mixed transaction families`). Edit the policy definition instead, or use
-SIGHUP.
+SIGHUP. If the same edit also changes a setting that rebuilds the neighbor, such
+as `hold_time`, the transaction accepts both and the rebuilt neighbor takes the
+new chain.
 
 ### Which dynamic members are reset
 
