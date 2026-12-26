@@ -8422,7 +8422,8 @@ impl RibManager {
                 // No proof names this writer's keys, so the planner below
                 // cannot move the receipt. Move it from local provenance; a
                 // send that cannot be counted clears it at commit.
-                (vpn_announce.is_empty() && vpn_withdraw.is_empty())
+                let vpn = !(vpn_announce.is_empty() && vpn_withdraw.is_empty());
+                (!vpn)
                     .then(|| {
                         self.proofless_admitted_counts(
                             peer,
@@ -8434,6 +8435,9 @@ impl RibManager {
                         )
                     })
                     .flatten()
+                    .or_else(|| {
+                        self.level_admitted_counts(peer, receipt, &announce, &withdraw, vpn)
+                    })
             } else {
                 self.planned_initial_group_admitted_counts(
                     peer,
@@ -14065,6 +14069,57 @@ impl RibManager {
         for slot in (0..2).filter(|&slot| complete[slot]) {
             let [all, hosts] = rows[slot];
             (counts[slot], counts[4 + slot], counts[6 + slot]) = (all, all, hosts);
+        }
+        Some(counts)
+    }
+
+    /// The receipt after a send whose keys [`Self::proofless_admitted_counts`]
+    /// cannot settle one by one. A writer that owes nothing is level with its
+    /// group after the send, in each family that nothing holds and no release
+    /// still walks. The group table already has the change, so its counts of
+    /// the families that the send names are the writer's. The other counts
+    /// stay. The table has no count of host routes, so a changed one makes
+    /// that count unknown.
+    pub(in crate::manager) fn level_admitted_counts(
+        &self,
+        peer: PeerId,
+        mut counts: [usize; 8],
+        announce: &[crate::route::Route],
+        withdraw: &[(Prefix, u32)],
+        vpn: bool,
+    ) -> Option<[usize; 8]> {
+        if self.dirty_peers.contains(&peer)
+            || self.is_initial_member_replay(peer)
+            || self.force_outbound_peers.contains(&peer)
+            || self.pending_regroup_baseline.contains_key(&peer)
+            || self.pending_extra_withdraws.contains_key(&peer)
+            || self.outbound_prefix_limits.contains_key(&peer)
+        {
+            return None;
+        }
+        let lens = self.grouped_exportable_unicast_lens(peer)?;
+        let mut named = [false; 2];
+        let rows = announce.iter().map(|route| &route.prefix);
+        for prefix in rows.chain(withdraw.iter().map(|(prefix, _)| prefix)) {
+            self.replacement_checkpoint(false);
+            let slot = usize::from(matches!(prefix, Prefix::V6(_)));
+            named[slot] = true;
+            if is_unicast_host(prefix) {
+                counts[6 + slot] = usize::MAX;
+            }
+        }
+        let held = self.held_unicast();
+        for (slot, afi) in [Afi::Ipv4, Afi::Ipv6].into_iter().enumerate() {
+            if named[slot] {
+                if held[slot] || self.unicast_release_in_progress(afi) {
+                    return None;
+                }
+                counts[slot] = lens[slot];
+                counts[4 + slot] = lens[slot];
+            }
+        }
+        if vpn {
+            [counts[2], counts[3]] = self.grouped_exportable_vpn_lens(peer)?;
         }
         Some(counts)
     }
