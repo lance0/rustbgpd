@@ -1,9 +1,9 @@
 //! Keep published numeric schema bounds in sync with daemon validation.
 //!
-//! The walk below visits every numeric schema property with a non-zero minimum
-//! or any maximum. Fields whose schema bounds are only the Rust integer type's
-//! inherent range are listed in `TYPE_ONLY`; every other field must have a
-//! builder here, so adding a `#[schemars(range(...))]` without a test row fails.
+//! Check explicit ranges on direct `$defs` properties with a minimum.
+//! This is a consistency check, not an inventory: bounds missing from
+//! the schema, nested item and union bounds, and the integer types
+//! listed in `TYPE_ONLY` are outside this walk.
 
 use super::*;
 
@@ -147,11 +147,9 @@ fn config_for(definition: &str, field: &str, value: i64) -> Option<String> {
             "blackhole_discard_install_rate_per_minute = 1\n{line}"
         )),
         ("Neighbor", "min_hold_time") => {
-            valid_toml().replacen("hold_time = 90", &format!("hold_time = {value}\n{line}"), 1)
+            valid_toml().replacen("hold_time = 90", &format!("hold_time = 65535\n{line}"), 1)
         }
-        ("PeerGroupConfig", "min_hold_time") => {
-            group_lines(&format!("hold_time = {value}\n{line}"))
-        }
+        ("PeerGroupConfig", "min_hold_time") => group_lines(&format!("hold_time = 65535\n{line}")),
         ("Neighbor" | "PeerGroupConfig", "gr_restart_time") => {
             neighbor_or_group(definition, &format!("graceful_restart = false\n{line}"))
         }
@@ -336,10 +334,11 @@ fn config_for(definition: &str, field: &str, value: i64) -> Option<String> {
         ("ManagedVlanUpperNetdevConfig", "vlan") => format!(
             "{}\n[[evpn_instances]]\nvni = 100\nrd = \"65000:100\"\n\
              route_targets = [\"65000:100\"]\nlocal_vtep_ip = \"10.0.0.100\"\n\
-             bridge = \"br100\"\nbridge_vlan = {value}\n\n[managed_netdevs]\n\
+             bridge = \"br100\"\nbridge_vlan = {}\n\n[managed_netdevs]\n\
              owner_token = \"leaf\"\n[[managed_netdevs.vlan_uppers]]\n\
              name = \"br100.1\"\nbridge = \"br100\"\n{line}\n",
-            evpn_toml_with("")
+            evpn_toml_with(""),
+            value.clamp(1, 4094)
         ),
         ("FibTableConfig", "table_id") => format!(
             "{}\n[[fib_tables]]\nname = \"main\"\ntable_id = {value}\n\
@@ -410,6 +409,18 @@ fn accepts(definition: &str, field: &str, config: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+fn assert_outside_range(definition: &str, field: &str, config: &str) {
+    let Err(error) = accepts(definition, field, config) else {
+        panic!("{definition}.{field} out-of-range value must be rejected: {config}");
+    };
+    if (definition, field) == ("ManagedVlanUpperNetdevConfig", "vlan") {
+        assert!(
+            error.contains("managed VLAN upper") && error.contains("must be in 1..=4094"),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn schema_numeric_ranges_match_daemon_validation() {
     let schema: serde_json::Value = serde_json::from_str(&config_json_schema()).unwrap();
@@ -442,10 +453,7 @@ fn schema_numeric_ranges_match_daemon_validation() {
                     "schema range field {definition}.{field} has no config builder in schema_ranges.rs"
                 )
             });
-            assert!(
-                accepts(definition, field, &below).is_err(),
-                "{definition}.{field} one below minimum {minimum} must be rejected\n{below}"
-            );
+            assert_outside_range(definition, field, &below);
             if let Some(maximum) = maximum {
                 let at_max = config_for(definition, field, maximum).unwrap_or_else(|| {
                     panic!(
@@ -460,10 +468,7 @@ fn schema_numeric_ranges_match_daemon_validation() {
                         "schema range field {definition}.{field} has no config builder in schema_ranges.rs"
                     )
                 });
-                assert!(
-                    accepts(definition, field, &above).is_err(),
-                    "{definition}.{field} one above maximum {maximum} must be rejected\n{above}"
-                );
+                assert_outside_range(definition, field, &above);
             }
             checked += 1;
         }
