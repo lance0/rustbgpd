@@ -11,6 +11,18 @@ resolved.
 
 ## Open issues
 
+- **A withdrawn route can stay best after a planned restart.** A neighbor
+  with `graceful_restart = false` can supply the best route before rustbgpd
+  starts waiting for another neighbor's End-of-RIB. If the first neighbor
+  withdraws the route or disconnects during the wait, `rbgp rib` still shows
+  it as best, even if another path is available. Clients that received the
+  route keep it. If you install routes in the kernel, traffic can still go
+  to the old next hop. The wait ends when the remaining neighbors finish
+  sending routes or the [restart window](configuration.md#planned-restart-window)
+  expires (by default, 120 seconds after shutdown). **What to do:** if the
+  first neighbor supports graceful restart, enable it for that neighbor
+  before the planned restart.
+
 - **A policy reload soon after one that changed very many routes can wait.**
   This affects v0.90.1 and v0.90.2, and mostly an undo of a reload that denied most
   routes. The times below were measured with v0.90.1.
