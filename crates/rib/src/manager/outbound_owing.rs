@@ -1567,9 +1567,16 @@ impl RibManager {
         self.refresh_eor_retry(peer);
     }
 
+    fn stop_vpn_tables(&mut self, peer: PeerId) {
+        for afi in [Afi::Ipv4, Afi::Ipv6, Afi::L2Vpn] {
+            self.loc_rib.set_vpn_scan(peer, afi, None);
+        }
+    }
+
     /// Drop everything `peer` owes (a session ended or registered, a
     /// regroup, an escalation). Returns whether it owed anything.
     pub(super) fn drop_peer_owing(&mut self, peer: PeerId) -> bool {
+        self.stop_vpn_tables(peer);
         self.owing_peers.remove(&peer);
         self.loc_rib.stop_first_table_scan(peer);
         if self.owed_row_evicted.remove(&peer) {
@@ -1854,6 +1861,58 @@ impl RibManager {
         #[cfg(test)]
         super::slice_timing::record_work("paged_first_tables", 1);
         true
+    }
+
+    /// A fresh session or its first interest has no earlier private rows to
+    /// withdraw. Subscribe before reading buckets: changes behind the scan
+    /// and withdrawals then follow the inventory in the ordinary owed log.
+    pub(super) fn start_private_vpn_tables(&mut self, peer: PeerId) -> bool {
+        let Some(sendable) = self.peer_sendable_families.get(&peer) else {
+            return false;
+        };
+        let vpn = sendable.iter().any(|f| f.1 == Safi::MplsVpn);
+        let evpn = sendable.contains(&(Afi::L2Vpn, Safi::Evpn));
+        let min = self.initial_member_replay_min_routes();
+        if !(vpn && self.loc_rib.vpn_len() >= min || evpn && self.loc_rib.evpn_len() >= min) {
+            return false;
+        }
+        if !self.owing_peer_in_scope(peer)
+            || self.owing(peer).is_some()
+            || self.outbound_prefix_limits.contains_key(&peer)
+            || (vpn
+                && (self.vpn_grouped_member_of(peer).is_some()
+                    || self.peer_vpn_add_path_send(peer)))
+            || (evpn
+                && (!self.owing_family_in_scope(peer, OwedFamily::EVPN)
+                    || self.evpn_recovery_reset_pending(peer)))
+            || self
+                .adj_ribs_out
+                .get(&peer)
+                .is_some_and(|out| out.vpn_len() != 0 || out.evpn_len() != 0)
+        {
+            self.note_paced_fallback(
+                PacedJob::InitialReplay,
+                PacedFallbackCause::IneligibleShape,
+                peer,
+            );
+            return false;
+        }
+        for family in [OwedFamily::VPNV4, OwedFamily::VPNV6, OwedFamily::EVPN] {
+            let pair = family.afi_safis()[0];
+            if self.peer_sendable_families[&peer].contains(&pair) && !self.selection_deferred(pair)
+            {
+                self.loc_rib.set_vpn_scan(peer, pair.0, Some((0, 0)));
+                self.owe_whole_family(peer, family);
+            }
+        }
+        true
+    }
+
+    fn vpn_discovery(&self, peer: PeerId, pair: (Afi, Safi)) -> Option<u16> {
+        match pair.1 {
+            Safi::MplsVpn | Safi::Evpn => self.loc_rib.vpn_scan_rewinds(peer, pair.0),
+            _ => None,
+        }
     }
 
     /// Keep the private cursors enrolled until the family inventory is complete.
@@ -2393,7 +2452,9 @@ impl RibManager {
                 // The caller's pass logs the keys next: a release's
                 // inventory, from one hash set. Only sampled tables
                 // need a starting position for the presize estimate.
-                if self.walk_table_lens(peer, family).is_some() {
+                if self.walk_table_lens(peer, family).is_some()
+                    && self.vpn_discovery(peer, family.afi_safis()[0]).is_none()
+                {
                     owing.walk_starting[list as usize] = true;
                     self.owed_rows_starting(list).push((peer, head));
                 }
@@ -2443,6 +2504,15 @@ impl RibManager {
                     self.selection_deferred(afi_safi) || self.owed_release_open(afi_safi)
                 })
             {
+                let pair = family.afi_safis()[0];
+                if self.vpn_discovery(peer, pair).is_some() {
+                    self.note_paced_fallback(
+                        PacedJob::InitialReplay,
+                        PacedFallbackCause::AlreadyDirty,
+                        peer,
+                    );
+                    self.loc_rib.set_vpn_scan(peer, pair.0, None);
+                }
                 owing.clear_family(family);
             } else if let Some(index) = family.cursor_index() {
                 // The resync restaged the table under what the receiver
@@ -3118,6 +3188,26 @@ impl RibManager {
         }
     }
 
+    /// A private first table reads buckets before the ordinary delta log.
+    fn append_vpn_inventory(&self, drain: &mut OwingDrain) -> Option<(usize, usize)> {
+        let family = drain.family;
+        let count = self.owing_step_keys(drain.peer, family, drain.budget);
+        self.loc_rib.vpn_scan_page(
+            drain.peer,
+            family.afi_safis()[0].0,
+            |key| {
+                if OwedFamily::vpn_of(&key) == family {
+                    drain.vpn.insert(key);
+                }
+                drain.vpn.len() < count
+            },
+            |key| {
+                drain.evpn.insert(key);
+                drain.evpn.len() < count
+            },
+        )
+    }
+
     /// One step of a cursor: the next live keys after it in the
     /// shared list, staged by diff as an ordinary envelope charged against
     /// the peer's credit, with no operation latch. The cursor moves past
@@ -3132,30 +3222,34 @@ impl RibManager {
         scope: DrainScope,
         budget: usize,
     ) -> bool {
-        let Some(list) = family.row_cursor() else {
-            return false;
-        };
+        let list = family.row_cursor().expect("draining a cursor family");
         let index = list as usize;
         let held = scope == DrainScope::Exempt;
-        let Some(owing) = self.owing(peer) else {
-            return false;
-        };
+        let owing = self.owing(peer).expect("the peer still owes keys");
         let from = owing.cursor_from(index, held);
         let mut drain = OwingDrain::new(peer, family, budget);
         drain.resend = owing.resends(family);
         let pair = family.afi_safis()[0];
         let waiting = !held && self.eor_waits_only_on_cursor(peer, pair);
         let log_end = self.owed_rows_head(list);
-        let mut next_range = None;
-        let (read, position) =
-            if waiting && let MarkerWalk::Sweep { epoch, after } = &owing.marker[index] {
-                let (read, resume) = self.append_sweep(&mut drain, list, from, after.as_deref());
-                next_range = resume;
-                (read, if next_range.is_some() { from } else { *epoch })
-            } else {
-                self.append_cursor(&mut drain, list, from, scope)
-            };
-        let mut unstaged = Vec::new();
+        let (mut next_range, mut next) = (None, None);
+        let discovery = self.vpn_discovery(peer, pair);
+        let (read, position) = if let Some(rewinds) = discovery {
+            if rewinds >= super::first_group_build::BEHIND_TURNS_BEFORE_SEAL {
+                self.note_paced_fallback(PacedJob::InitialReplay, PacedFallbackCause::Lag, peer);
+                self.loc_rib.set_vpn_scan(peer, pair.0, None);
+                self.mark_outbound_dirty(peer);
+                return false;
+            }
+            next = self.append_vpn_inventory(&mut drain);
+            (drain.vpn.len() + drain.evpn.len(), from)
+        } else if waiting && let MarkerWalk::Sweep { epoch, after } = &owing.marker[index] {
+            let (read, resume) = self.append_sweep(&mut drain, list, from, after.as_deref());
+            next_range = resume;
+            (read, if next_range.is_some() { from } else { *epoch })
+        } else {
+            self.append_cursor(&mut drain, list, from, scope)
+        };
         let afi_rows = |manager: &Self| {
             manager
                 .walk_table_lens(peer, family)
@@ -3166,7 +3260,7 @@ impl RibManager {
             drain.budget = Self::owing_step_budget(family, read, budget);
             self.distribute_owing_drain(&mut drain);
             match drain.outcome {
-                Some(Ok(())) => unstaged = drain.unstaged,
+                Some(Ok(())) => {}
                 Some(Err(failure)) if !retryable(failure) => {
                     self.owing_fallback(peer, failure);
                     return false;
@@ -3174,6 +3268,12 @@ impl RibManager {
                 // Refused for capacity or credit: the cursor stays.
                 _ => return false,
             }
+        }
+        if discovery.is_some() {
+            self.loc_rib.set_vpn_scan(peer, pair.0, next);
+            self.reinsert_owed(peer, drain.unstaged);
+            self.owing_family_settled(peer, family);
+            return true;
         }
         // The rows this step's own commit added to its AFI's table: nothing
         // else stages toward the peer between the two reads.
@@ -3223,7 +3323,7 @@ impl RibManager {
             self.presize_walk_table(peer, family, from, [read, passed], committed);
         }
         // A key the envelope left out stays owed in the peer's own set.
-        self.reinsert_owed(peer, unstaged);
+        self.reinsert_owed(peer, drain.unstaged);
         self.owing_family_settled(peer, family);
         true
     }
@@ -3901,6 +4001,7 @@ impl RibManager {
         if self.outbound_channel_gone(peer) {
             self.owing_peers.remove(&peer);
             drop(self.take_owing(peer));
+            self.stop_vpn_tables(peer);
             self.loc_rib.stop_first_table_scan(peer);
             self.drop_gone_dirty_peer(peer);
             return;
@@ -3919,6 +4020,7 @@ impl RibManager {
             self.pass_on_resend(peer);
             self.owing_peers.remove(&peer);
             drop(self.take_owing(peer));
+            self.stop_vpn_tables(peer);
             self.loc_rib.stop_first_table_scan(peer);
             if !self.mark_outbound_dirty(peer) {
                 return;
@@ -4089,6 +4191,7 @@ impl RibManager {
                 let index = list as usize;
                 (!family.is_unicast()
                     || !(self.owed_rows[index].release_open || self.loc_rib.first_table_open(peer)))
+                    && self.vpn_discovery(peer, family.afi_safis()[0]).is_none()
                     && owing.keyed_len(family) == 0
                     && self
                         .live_cursor(peer, &owing, index)
@@ -4282,6 +4385,7 @@ impl RibManager {
         }
         // An answer behind a first table waits for all of it.
         if self.owes_held_rebuild(peer, family)
+            || self.vpn_discovery(peer, family.afi_safis()[0]).is_some()
             || (family.is_unicast() && self.loc_rib.first_table_open(peer))
         {
             return Err(super::outbound_credit::CREDIT_REFUSAL);

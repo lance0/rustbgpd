@@ -15,7 +15,7 @@ use rustbgpd_wire::{Origin, PathAttribute};
 
 use crate::PeerId;
 use crate::best_path::{best_path_cmp, best_path_cmp_ranked, compare_bgp_identifier, stale_rank};
-use crate::fast_hash::evpn::RouteIndex;
+use crate::fast_hash::evpn::{Fingerprint, RouteIndex};
 use crate::fast_hash::{FastMap as HashMap, FastSet, ShardedMap};
 use crate::prefix_map::FamilyPrefixMap;
 use crate::route::{
@@ -97,6 +97,9 @@ struct RegistrationScans {
     cohorts: BTreeMap<u32, RegistrationScan>,
     // The first tables of private clients.
     first_tables: BTreeMap<PeerId, FirstTable>,
+    // Private VPNv4, VPNv6 and EVPN use distinct AFIs. The shared owed
+    // logs carry changes while each family reads its initial buckets.
+    vpn_tables: BTreeMap<(PeerId, u16), RegistrationScan>,
 }
 
 /// The first table of a private client. The owed-row log records the changes
@@ -223,14 +226,14 @@ impl RegistrationScan {
         (self.shard, self.bucket, self.rewinds) == (0, 0, 0)
     }
 
-    fn rewind_before_insert(
+    fn rewind_before_insert<K: Copy + std::hash::Hash, V>(
         &mut self,
-        routes: &ShardedMap<Prefix, (Route, SystemTime)>,
-        prefix: Prefix,
+        routes: &ShardedMap<K, V>,
+        key: K,
     ) {
         if !self.discovery_finished
             && self.bucket != 0
-            && routes.insert_may_move_buckets(&prefix, self.shard)
+            && routes.insert_may_move_buckets(&key, self.shard)
         {
             // A split of the original single table rewinds its only cursor, shard 0.
             // Full pages, also if the candidate limit ended them early: how
@@ -241,6 +244,33 @@ impl RegistrationScan {
             self.bucket = 0;
             self.rewinds = self.rewinds.saturating_add(1);
         }
+    }
+
+    /// Read without advancing: a refused envelope retries the same page.
+    fn buckets(
+        &self,
+        routes: &RouteIndex,
+        mut take: impl FnMut(u32) -> bool,
+    ) -> Option<(usize, usize)> {
+        let (mut shard, mut bucket) = (self.shard, self.bucket);
+        let shards = routes.shards();
+        for _ in 0..registration_page_rows() {
+            let table = shards.get(shard)?;
+            let entry = table.get_bucket(bucket);
+            #[cfg(test)]
+            REGISTRATION_VISITS.with(|v| v.update(|(n, r)| (n + 1, r)));
+            bucket += 1;
+            if bucket >= table.num_buckets() {
+                shard += 1;
+                bucket = 0;
+            }
+            if let Some(&(_, slot)) = entry
+                && !take(slot)
+            {
+                break;
+            }
+        }
+        (shard < shards.len()).then_some((shard, bucket))
     }
 
     pub(crate) fn record(&mut self, key: Prefix, previous: Option<&Route>) {
@@ -1339,8 +1369,54 @@ impl LocRib {
                 && scans.members.is_empty()
                 && scans.cohorts.is_empty()
                 && scans.first_tables.is_empty()
+                && scans.vpn_tables.is_empty()
         }) {
             self.registration_scans = None;
+        }
+    }
+
+    pub(crate) fn vpn_scan_rewinds(&self, peer: PeerId, afi: Afi) -> Option<u16> {
+        let scans = self.registration_scans.as_ref()?;
+        Some(scans.vpn_tables.get(&(peer, afi as u16))?.rewinds)
+    }
+
+    pub(crate) fn set_vpn_scan(&mut self, peer: PeerId, afi: Afi, next: Option<(usize, usize)>) {
+        let key = (peer, afi as u16);
+        if let Some(position) = next {
+            let scans = self.registration_scans.get_or_insert_with(Box::default);
+            let scan = scans.vpn_tables.entry(key).or_default();
+            (scan.shard, scan.bucket) = position;
+        } else if let Some(scans) = &mut self.registration_scans {
+            scans.vpn_tables.remove(&key);
+            self.release_idle_registration_scans();
+        }
+    }
+
+    pub(crate) fn vpn_scan_page(
+        &self,
+        peer: PeerId,
+        afi: Afi,
+        mut take_l3: impl FnMut(rustbgpd_wire::VpnRouteKey) -> bool,
+        mut take_evpn: impl FnMut(EvpnRouteKey) -> bool,
+    ) -> Option<(usize, usize)> {
+        let scan = &self.registration_scans.as_ref()?.vpn_tables[&(peer, afi as u16)];
+        if afi == Afi::L2Vpn {
+            scan.buckets(&self.evpn_routes, |slot| {
+                take_evpn(
+                    self.evpn_bodies
+                        .get(slot)
+                        .expect("route index names a live slot")
+                        .key(),
+                )
+            })
+        } else {
+            scan.buckets(&self.vpn_routes, |slot| {
+                let (route, _) = self
+                    .vpn_bodies
+                    .get(slot)
+                    .expect("route index names a live slot");
+                take_l3(route.nlri.key())
+            })
         }
     }
 
@@ -1861,6 +1937,20 @@ impl LocRib {
                     if matches!(key, EvpnRouteKey::Es { .. }) {
                         self.evpn_es_keys.insert(key);
                     }
+                    // Asked once: an insert that moves nothing costs the same
+                    // however many tables are being read.
+                    if let Some(scans) = &mut self.registration_scans
+                        && !scans.vpn_tables.is_empty()
+                        && self
+                            .evpn_routes
+                            .insert_may_move_own_shard(&Fingerprint::of(&key))
+                    {
+                        for (&(_, afi), scan) in &mut scans.vpn_tables {
+                            if afi == Afi::L2Vpn as u16 {
+                                scan.rewind_before_insert(&self.evpn_routes, Fingerprint::of(&key));
+                            }
+                        }
+                    }
                     self.evpn_routes
                         .insert_route(&mut self.evpn_bodies, &key, new_best, |_| ());
                 }
@@ -2053,6 +2143,21 @@ impl LocRib {
 
     /// The one VPN insert path, keeping the VPN-IPv6 count in step.
     fn store_vpn(&mut self, key: rustbgpd_wire::VpnRouteKey, route: VpnRibRoute) {
+        // Asked once: an insert that moves nothing costs the same however many
+        // tables are being read.
+        if let Some(scans) = &mut self.registration_scans
+            && !scans.vpn_tables.is_empty()
+            && self
+                .vpn_routes
+                .insert_may_move_own_shard(&Fingerprint::of(&key))
+        {
+            // Both AFIs share the map, so either can move the other's keys.
+            for (&(_, afi), scan) in &mut scans.vpn_tables {
+                if afi != Afi::L2Vpn as u16 {
+                    scan.rewind_before_insert(&self.vpn_routes, Fingerprint::of(&key));
+                }
+            }
+        }
         let v6 = matches!(key.prefix, rustbgpd_wire::VpnPrefix::V6 { .. });
         let added = self
             .vpn_routes

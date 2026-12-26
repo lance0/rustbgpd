@@ -756,7 +756,6 @@ impl RtcMembership {
         }))
     }
 
-    #[cfg(test)]
     fn is_empty(&self) -> bool {
         !self.0.has_default && self.0.exact.is_empty() && self.0.short.is_empty()
     }
@@ -9337,6 +9336,12 @@ impl RibManager {
         let published = new.clone();
         let old = self.peer_rt_membership.insert(peer, published);
         if !self.outbound_peers.contains_key(&peer) {
+            return;
+        }
+        if old.as_ref().is_none_or(RtcMembership::is_empty)
+            && !new.is_empty()
+            && self.start_private_vpn_tables(peer)
+        {
             return;
         }
         if let Some(gid) = self.vpn_grouped_member_of(peer) {
