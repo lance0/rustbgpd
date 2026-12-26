@@ -1,5 +1,6 @@
-//! Review: next hops, families and local routes that change the length of a
-//! message, policies that make rows longer, and writers without room.
+//! The check in pages and the one of the whole table agree: next hops, families
+//! and local routes that change the length of a message, policies that make rows
+//! longer, and writers without room.
 use super::*;
 
 const LOCAL_KEYS: u16 = 6;
@@ -128,7 +129,7 @@ fn fill(manager: &RibManager, n: u8, room: usize) -> Permits {
         .collect()
 }
 
-fn history(case: u32) -> (Outcome, Vec<bool>, usize) {
+fn history(case: u32) -> (Outcome, usize) {
     const ROWS: u16 = 64;
     let profile = Profile {
         control: case % 3 == 0,
@@ -148,14 +149,8 @@ fn history(case: u32) -> (Outcome, Vec<bool>, usize) {
     });
     model.read();
     TEST_PAGE_ROWS.set(8);
-    let proof_state = |manager: &RibManager| {
-        let mut counts = paced_fallbacks(&manager.metrics);
-        counts.retain(|(job, cause, _)| job == "reload_build" && cause == "proof_state");
-        counts.first().map_or(0.0, |count| count.2)
-    };
-    let (mut pending, mut checked, mut moves, mut short) = (vec![], vec![], vec![], 0);
+    let (mut pending, mut moves, mut short) = (vec![], vec![], 0);
     for (round, tag) in (0..).zip([NEW, THIRD, OLD]) {
-        let before = proof_state(&manager);
         model.policy = rich(tag, hash([case, round, 2]), ROWS);
         let (command, mut response) = reload_command(&model.peers(), &model.policy);
         manager.handle_update(command);
@@ -198,7 +193,6 @@ fn history(case: u32) -> (Outcome, Vec<bool>, usize) {
         moves.push(std::mem::take(&mut model.encoders.as_mut().unwrap().sent));
         drop(permits);
         let back = response.try_recv().unwrap().unwrap();
-        checked.push(proof_state(&manager) > before);
         full_pages(|| {
             let events = [
                 Event::ClientJoins,
@@ -231,17 +225,17 @@ fn history(case: u32) -> (Outcome, Vec<bool>, usize) {
         refused,
         fallbacks,
     };
-    (outcome, checked, short)
+    (outcome, short)
 }
 
 #[test]
-fn review_paged_check_matches_the_old_check() {
+fn paged_and_full_checks_agree() {
     let get = |name: &str, or| std::env::var(name).map_or(or, |n| n.parse().unwrap());
-    let (first, cases) = (get("REVIEW_FIRST", 0), get("REVIEW_CASES", 100));
+    let (first, cases) = (get("RELOAD_CHECK_SEED", 0), get("RELOAD_CHECK_CASES", 100));
     RICH.set(true);
-    let (mut met, mut short) = ([[0; 2]; 2], 0);
+    let mut short = 0;
     for case in first..first + cases {
-        let [(paged, checked, n), (at_commit, _, _)] = [false, true].map(|at_commit| {
+        let [(paged, n), (at_commit, _)] = [false, true].map(|at_commit| {
             ENCODE_AT_COMMIT.set(at_commit);
             history(case)
         });
@@ -252,19 +246,15 @@ fn review_paged_check_matches_the_old_check() {
         assert_eq!(paged.moves, at_commit.moves, "case {case}");
         assert_eq!(paged.refused, at_commit.refused, "case {case}");
         assert!(paged == at_commit, "case {case}: tables differ");
-        for (pending, checked) in paged.pending.iter().zip(checked) {
-            met[usize::from(checked)][usize::from(!pending.is_empty())] += 1;
-        }
     }
     RICH.set(false);
-    eprintln!(
-        "[pages, whole table] by [all moved, some handed back]: {met:?}; {short} without room"
-    );
+    assert!(short > 0, "no client was without room");
 }
 
-/// Control communities keep the two best paths from client 1. Its third path
-/// is long only under the new policy, and no other client is sent it. The last turn adds that row to the move,
-/// so no page encoded it, and the client's limit has to be checked there.
+/// Control communities keep the two best paths from client 1. Its third path is
+/// long only under the new policy, and no other client is sent it. The last turn
+/// adds that row to the move, so no page encoded it, and the client's limit has
+/// to be checked there.
 #[test]
 fn a_row_that_the_last_turn_adds_is_checked_there() {
     const ROWS: u16 = 512;
@@ -324,10 +314,10 @@ fn a_row_that_the_last_turn_adds_is_checked_there() {
     }
 }
 
-/// One route is too long for every client. How many rows does the last turn
-/// encode, by the number of clients, with and without the pages?
+/// One route is too long for every client. The last turn encodes the table once,
+/// however many clients there are, with and without the pages.
 #[test]
-fn a_route_too_long_for_all_clients_is_counted() {
+fn a_route_too_long_for_all_clients_costs_one_pass() {
     const ROWS: u16 = 1024;
     for at_commit in [true, false] {
         let mut work = Vec::new();
@@ -374,7 +364,6 @@ fn a_route_too_long_for_all_clients_is_counted() {
             assert_eq!(response.try_recv().unwrap().unwrap(), exchange.members);
             work.push(encoded() - before);
         }
-        eprintln!("whole table at commit {at_commit}: rows for 8 and 32 clients {work:?}");
         // Each other client tries the refused row, not the table.
         assert!(work[1] <= work[0] + 48, "{work:?}");
     }

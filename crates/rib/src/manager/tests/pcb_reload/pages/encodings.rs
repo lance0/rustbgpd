@@ -3,7 +3,7 @@
 //! encodes all of them in its last turn.
 use std::sync::atomic::AtomicUsize;
 
-mod review;
+mod both_checks;
 
 use super::*;
 use crate::manager::update_groups::ENCODE_AT_COMMIT;
@@ -97,7 +97,7 @@ impl ExactExportSnapshot for LengthSnapshot {
             PathAttribute::Med(med) => Some(*med as usize),
             _ => None,
         });
-        let extra = review::extra(route, next_hop_override);
+        let extra = both_checks::extra(route, next_hop_override);
         self.result(med.unwrap_or(60) + extra + if self.longer { LONGER } else { 0 })
     }
 

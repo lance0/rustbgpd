@@ -1,4 +1,4 @@
-//! Review: a client's real session changes how it encodes while the pages of
+//! A client's real session changes how it encodes while the pages of
 //! a reload encode the table for it. It ends with the routes and the wire
 //! limits of a client that had changed before the reload.
 use std::future::Future;
@@ -311,7 +311,7 @@ async fn reload(
 }
 
 #[tokio::test]
-async fn review_a_session_that_changes_during_the_build_is_checked_as_it_is_now() {
+async fn a_session_that_changes_during_the_build_is_checked_as_it_is_now() {
     let rows = usize::from(ROWS);
     for (change, all, keeps) in [
         (Change::None, false, true),
