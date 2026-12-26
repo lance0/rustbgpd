@@ -2883,9 +2883,9 @@ pub struct PolicyConfig {
     #[serde(skip)]
     pub rpol: rustbgpd_policy::rpol::RpolPolicySet,
     /// External dataset file bindings: `[policy.datasets.<name>]`
-    /// maps each `dataset` declared in a loaded `.rpol` file that defines
-    /// at least one policy to the snapshot file its content loads from.
-    /// A policy-less `.rpol` file's dataset declarations are ignored.
+    /// maps each collected `dataset` to its snapshot file. Each `rpol_files`
+    /// entry and its imports form one unit. If it defines any policy, all
+    /// its declarations count, including those in dataset-only imports.
     /// Every collected declaration needs an entry and every entry needs
     /// a declaration — both directions are load errors. Relative paths
     /// resolve against the config file's directory and are rewritten

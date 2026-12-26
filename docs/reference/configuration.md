@@ -5183,14 +5183,14 @@ path = "/var/lib/rustbgpd/datasets/customers.list"
 
 - The dataset's **kind** lives in the `.rpol` declaration
   (`dataset asn-set customers`), not here — the config only maps
-  names to files. Declarations are collected from loaded `.rpol` files
-  that define at least one policy. A loaded `rpol_files` entry with no
-  policy definitions is compiled, but its `dataset` declarations are
-  ignored: they need no entry here, are not loaded, and do not satisfy
-  a binding. For the collected declarations, every declared dataset
+  names to files. Each `rpol_files` entry and its imports compile as one
+  unit. If the unit defines a policy, all its `dataset` declarations
+  count, even those in an imported file that defines no policy itself.
+  A unit with no policies contributes no declarations and needs no
+  bindings. For the collected declarations, every declared dataset
   needs an entry and every entry needs a declaration; a declaration
   without an entry, an entry without a declaration, and one name
-  declared with two kinds across those files are load errors.
+  declared with two kinds across those units are load errors.
 - Files are read at config load and re-read on every SIGHUP reload
   (the refresh trigger — there is no file watcher or dedicated RPC).
   Changed content swaps atomically (generation bump) and refreshes
