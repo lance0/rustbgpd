@@ -14531,12 +14531,24 @@ impl RibManager {
             retire_arc_vec(old, &mut || self.replacement_checkpoint(false));
             partial = true;
         }
+        let grouped = self.vpn_grouped_member_of(peer).is_some();
+        let mut owed = Vec::new();
         batch.vpn_withdraw.retain(|key| {
             super::gate_row_checkpoint(self);
             let held = self.selection_deferred(key.afi_safi());
             partial |= held;
+            if held && grouped {
+                owed.push(key.nlri_key);
+            }
             !held
         });
+        if !owed.is_empty() {
+            // The row can still be in the group's table, for other members. A
+            // record names it too, but can be given up during the hold.
+            let extras = self.pending_extra_withdraws.entry(peer).or_default();
+            extras.vpn.extend(owed);
+            self.refresh_group_residue_gauge();
+        }
         if partial {
             self.mark_selection_partial_recovery(peer);
         }
