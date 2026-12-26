@@ -5169,8 +5169,8 @@ blocks locally) or against the daemon's live RIB read-only
 
 ### External policy datasets (`[policy.datasets]`)
 
-Each `dataset` declared in a loaded `.rpol` file binds to a snapshot
-file here:
+A `[policy.datasets.<name>]` entry binds a dataset to a snapshot file
+here:
 
 ```toml
 [policy.datasets.customers]
@@ -5183,8 +5183,14 @@ path = "/var/lib/rustbgpd/datasets/customers.list"
 
 - The dataset's **kind** lives in the `.rpol` declaration
   (`dataset asn-set customers`), not here — the config only maps
-  names to files. Every declared dataset needs an entry and every
-  entry needs a declaration; both directions are load errors.
+  names to files. Declarations are collected from loaded `.rpol` files
+  that define at least one policy. A loaded `rpol_files` entry with no
+  policy definitions is compiled, but its `dataset` declarations are
+  ignored: they need no entry here, are not loaded, and do not satisfy
+  a binding. For the collected declarations, every declared dataset
+  needs an entry and every entry needs a declaration; a declaration
+  without an entry, an entry without a declaration, and one name
+  declared with two kinds across those files are load errors.
 - Files are read at config load and re-read on every SIGHUP reload
   (the refresh trigger — there is no file watcher or dedicated RPC).
   Changed content swaps atomically (generation bump) and refreshes
@@ -7141,7 +7147,7 @@ backstop_seconds = 180         # default 180, 1..=3600
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `enabled` | bool | `false` | Let rustbgpd own the admin state of every bound segment's CE-facing members |
-| `uplinks` | string[] | `[]` | Underlay links. When set and every one lacks carrier (`IFF_LOWER_UP`; a missing link counts as down), the PE is core-isolated even with EVPN sessions up |
+| `uplinks` | string[] | `[]` | Underlay links, each a Linux interface name of 1..=15 bytes. When set and every one lacks carrier (`IFF_LOWER_UP`; a missing link counts as down), the PE is core-isolated even with EVPN sessions up |
 | `hold_after_sync_seconds` | u64 | `10` | How long EVPN must stay synced before a hold releases (`0..=3600`) |
 | `backstop_seconds` | u64 | `180` | When a hold releases even without EVPN sync, with a warning (`1..=3600`, at least `hold_after_sync_seconds`) |
 

@@ -413,7 +413,10 @@ operator-maintained file instead of source text — the shape of
 "data the daemon doesn't have": bogon feeds, IX participant lists,
 customer origin sets, tag feeds produced by external automation. The
 declaration carries only the name and kind; the daemon config binds
-the name to a snapshot file:
+the name to a snapshot file. Declarations are collected only from
+loaded files that define at least one policy; a file with no policy
+definitions is compiled, but its dataset declarations are ignored
+(not bound or loaded, and needing no `[policy.datasets]` entry):
 
 ```toml
 [policy]
