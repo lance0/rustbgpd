@@ -2,6 +2,7 @@
 
 mod client_teardown_pages;
 mod eligibility;
+mod handoffs;
 mod hold_work;
 mod last_group;
 mod limited_pages;
@@ -3356,7 +3357,10 @@ fn gr_retention_page_bounds_candidates_without_losing_or_repeating_prefixes() {
     const ROWS: u32 = 1_536;
     const PATHS: u32 = 64;
     let (_tx, rx) = mpsc::channel(16);
-    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    // Loc-RIB monitoring makes the mark re-select each prefix.
+    let (bmp, _monitor) = mpsc::channel(65_536);
+    let mut manager =
+        RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new()).with_bmp_tx(bmp);
     super::distribution_window::untimed_window(&mut manager);
     manager.outbound_row_credit_override = None;
 
@@ -3377,7 +3381,7 @@ fn gr_retention_page_bounds_candidates_without_losing_or_repeating_prefixes() {
     let backup = peer_v4(Ipv4Addr::new(198, 51, 100, 2));
     let _receiver = join(&mut manager, 1, Shape::Grouped);
 
-    // Enter GR (non-metadata-only default -> marks stale and re-selects).
+    // Enter GR: marks stale and re-selects.
     manager.handle_update(RibUpdate::PeerGracefulRestart {
         session_id: 1,
         peer: restarting,
@@ -3507,7 +3511,10 @@ fn departure_and_retention_single_prefix_exceeding_budget_still_makes_progress()
     }
     let _reset = Reset(crate::loc_rib::TEST_PAGE_CANDIDATES.replace(16));
     let (_tx, rx) = mpsc::channel(16);
-    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    // Loc-RIB monitoring makes the GR mark re-select each prefix.
+    let (bmp, _monitor) = mpsc::channel(1024);
+    let mut manager =
+        RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new()).with_bmp_tx(bmp);
     super::distribution_window::untimed_window(&mut manager);
     manager.outbound_row_credit_override = None;
     manager.retention_page_rows = 4;

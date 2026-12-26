@@ -84,7 +84,14 @@ not perpetual replacement, closed writers or starvation by other actor lanes.
   that one meets only open batches and the other only boundaries. Whenever
   `b` ends, a new client takes its place. The changed keys fit the log, so
   no restart can end a replay. `a` still ends, because a boundary serves
-  the first replay in the queue that is owed a catch-up.
+  the first replay in the queue that is owed a catch-up. The model gives
+  each client its own scan. It does not model the shared proof walk or the
+  log between a shared scan and its readers. In Rust, a scan can offer a
+  reader its whole pass before its first send turn. The reader can then
+  take a catch-up. Log pages that were unread when the turn started do not
+  count toward the unfinished-page limit, but each turn counts at least one. The
+  [steady-change tests](../../crates/rib/src/manager/tests/first_group_build/rs_cohort_work/shared_scan/steady_changes.rs)
+  cover that case.
 * **Per-client best:** after discovery, two crowded keys need repeated
   ranking. A losing-path change can invalidate a partial rank or queue a
   completed key again. The lone founder borrows up to four turns after
