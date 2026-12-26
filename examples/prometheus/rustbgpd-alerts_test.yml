@@ -116,10 +116,42 @@ tests:
               summary: "Runtime-config settlement still running after ten minutes"
               description: >-
                 The apply runtime-config operation on edge1:9179 has held
-                ownership in mutating with its response attached for at least
-                ten minutes. Inspect the owning actor now; the daemon exits
-                independently when the fixed 30-minute budget plus five-second
-                grace expires.
+                ownership for at least ten minutes (currently in mutating,
+                response attached). Inspect the owning actor now; the daemon
+                exits independently when the fixed 30-minute budget plus
+                five-second grace expires.
+
+  # Phase/attachment changes just before 10m still report total ownership age
+  # alongside the current phase and response state (not 10m in the new phase).
+  - interval: 1s
+    input_series:
+      - series: 'bgp_runtime_config_settlement_active{instance="edge4:9179",kind="apply",phase="owned_preflight",response_attached="attached",fence_reason="none"}'
+        values: "1x598 0x3"
+      - series: 'bgp_runtime_config_settlement_elapsed_seconds{instance="edge4:9179",kind="apply",phase="owned_preflight",response_attached="attached",fence_reason="none"}'
+        values: "0+1x598 0x3"
+      - series: 'bgp_runtime_config_settlement_active{instance="edge4:9179",kind="apply",phase="mutating",response_attached="detached",fence_reason="none"}'
+        values: "0x598 1x3"
+      - series: 'bgp_runtime_config_settlement_elapsed_seconds{instance="edge4:9179",kind="apply",phase="mutating",response_attached="detached",fence_reason="none"}'
+        values: "0x598 599+1x3"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BgpRuntimeConfigSettlementSlow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: edge4:9179
+              kind: apply
+              phase: mutating
+              response_attached: detached
+              fence_reason: none
+            exp_annotations:
+              summary: "Runtime-config settlement still running after ten minutes"
+              description: >-
+                The apply runtime-config operation on edge4:9179 has held
+                ownership for at least ten minutes (currently in mutating,
+                response detached). Inspect the owning actor now; the daemon
+                exits independently when the fixed 30-minute budget plus
+                five-second grace expires.
 
   # ── BgpRuntimeConfigSettlementHalfBudget ──────────────────────
   - interval: 1s
@@ -368,7 +400,7 @@ tests:
               summary: "BGP session to 192.0.2.3 is flapping"
               description: >-
                 The BGP session to peer 192.0.2.3 on edge1:9179 left
-                Established 15 times in the last 15 minutes.
+                Established an estimated 15 times in the last 15 minutes.
       # Not yet firing (for: 10m).
       - eval_time: 5m
         alertname: BgpPeerAdjRibInEmpty
@@ -1516,11 +1548,11 @@ tests:
             exp_annotations:
               summary: "Update-group withdrawal residue growing on edge1:9179"
               description: >-
-                bgp_update_group_residue_entries on edge1:9179 has grown
-                continuously for over an hour. A slow or stuck
-                update-group member is not catching up. Check the
-                per-peer bgp_peer_slow and bgp_peer_outbound_writer_bytes
-                series to find it.
+                bgp_update_group_residue_entries on edge1:9179 has shown
+                positive rolling 1-hour net growth for over an hour, which may
+                indicate a slow or stuck update-group member not catching up.
+                Check the per-peer bgp_peer_slow and
+                bgp_peer_outbound_writer_bytes series to find it.
 
   # ── BgpUpdateGroupRecoveryLimited ─────────────────────────────
   # Each limit cause fires; missing_proof never does. The 1m increment
@@ -1645,13 +1677,15 @@ tests:
                 bgp_rib_outbound_dirty_oldest_seconds on edge2:9179 is
                 900 seconds: at least one peer has been dirty, without its current
                 advertised view, for 15 minutes or more. Churn across peers that
-                keep resyncing does not raise this, and RFC 4724
-                selection-deferral holds, bounded by gr_restart_time (default
-                120 seconds), end well before it. rbgp doctor warns at 60
-                seconds as an early point-in-time signal. Find the peer with
-                rbgp doctor (peer.<addr>.outbound_resync) or rbgp neighbor, and
-                check bgp_peer_slow, bgp_peer_outbound_queue_depth and
-                bgp_outbound_commit_refusals_total for the cause.
+                keep resyncing does not raise this. Default RFC 4724
+                selection-deferral holds (gr_restart_time default 120 seconds) end
+                well before 900 seconds, but a larger configured gr_restart_time
+                can keep a peer held longer; check bgp_selection_deferral_active
+                and configured gr_restart_time before diagnosing a stall. rbgp
+                doctor warns at 60 seconds as an early point-in-time signal. Find
+                the peer with rbgp doctor (peer.<addr>.outbound_resync) or rbgp
+                neighbor, and check bgp_peer_slow, bgp_peer_outbound_queue_depth
+                and bgp_outbound_commit_refusals_total for the cause.
       - eval_time: 17m
         alertname: BgpOutboundResyncStalled
         exp_alerts:
@@ -1665,13 +1699,15 @@ tests:
                 bgp_rib_outbound_dirty_oldest_seconds on edge2:9179 is
                 960 seconds: at least one peer has been dirty, without its current
                 advertised view, for 15 minutes or more. Churn across peers that
-                keep resyncing does not raise this, and RFC 4724
-                selection-deferral holds, bounded by gr_restart_time (default
-                120 seconds), end well before it. rbgp doctor warns at 60
-                seconds as an early point-in-time signal. Find the peer with
-                rbgp doctor (peer.<addr>.outbound_resync) or rbgp neighbor, and
-                check bgp_peer_slow, bgp_peer_outbound_queue_depth and
-                bgp_outbound_commit_refusals_total for the cause.
+                keep resyncing does not raise this. Default RFC 4724
+                selection-deferral holds (gr_restart_time default 120 seconds) end
+                well before 900 seconds, but a larger configured gr_restart_time
+                can keep a peer held longer; check bgp_selection_deferral_active
+                and configured gr_restart_time before diagnosing a stall. rbgp
+                doctor warns at 60 seconds as an early point-in-time signal. Find
+                the peer with rbgp doctor (peer.<addr>.outbound_resync) or rbgp
+                neighbor, and check bgp_peer_slow, bgp_peer_outbound_queue_depth
+                and bgp_outbound_commit_refusals_total for the cause.
       - eval_time: 18m
         alertname: BgpOutboundResyncStalled
         exp_alerts: []
@@ -1748,11 +1784,93 @@ tests:
               summary: >-
                 RIB actor poll exceeded readiness budget (prefix_snapshot)
               description: >-
-                The prefix_snapshot export-policy transition path on
-                edge1:9179 exceeded the 200ms actor-poll budget in the last
-                15 minutes. A long single-threaded poll could delay a
-                concurrent readiness probe and other RIB work; inspect the
+                Estimated prefix_snapshot export-policy transition actor polls
+                above the 200ms bucket boundary on edge1:9179 reached 15.0 in
+                the last 15 minutes (derived by subtracting le="0.2" from
+                _count). A long single-threaded poll could delay a concurrent
+                readiness probe and other RIB work; confirm against the
                 dashboard p99 and transition state before retrying a reload.
+
+  # Mixed history for BgpPolicyTransitionActorPollExceededReadinessBudget:
+  # - edge4: seeded at 0, single 300ms slow poll at 2m fires at 5m and clears
+  #   after 15m (at 18m).
+  # - edge5: historical slow poll aged out before the 15m window; one 100ms
+  #   fast poll inside the window (count 1->2, le="0.2" 0->1) produces a
+  #   small extrapolation residual (1/14) that stays below 0.5 and silent.
+  - interval: 1m
+    input_series:
+      - series: 'bgp_rib_policy_transition_actor_poll_duration_seconds_count{instance="edge4:9179", job="rustbgpd", poll_kind="finalize"}'
+        values: "0 0 1x20"
+      - series: 'bgp_rib_policy_transition_actor_poll_duration_seconds_bucket{instance="edge4:9179", job="rustbgpd", poll_kind="finalize", le="0.2"}'
+        values: "0x22"
+      - series: 'bgp_rib_policy_transition_actor_poll_duration_seconds_count{instance="edge5:9179", job="rustbgpd", poll_kind="finalize"}'
+        values: "1x10 2x12"
+      - series: 'bgp_rib_policy_transition_actor_poll_duration_seconds_bucket{instance="edge5:9179", job="rustbgpd", poll_kind="finalize", le="0.2"}'
+        values: "0x10 1x12"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: BgpPolicyTransitionActorPollExceededReadinessBudget
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: edge4:9179
+              job: rustbgpd
+              poll_kind: finalize
+            exp_annotations:
+              summary: >-
+                RIB actor poll exceeded readiness budget (finalize)
+              description: >-
+                Estimated finalize export-policy transition actor polls above
+                the 200ms bucket boundary on edge4:9179 reached 1.0 in the
+                last 15 minutes (derived by subtracting le="0.2" from _count).
+                A long single-threaded poll could delay a concurrent readiness
+                probe and other RIB work; confirm against the dashboard p99
+                and transition state before retrying a reload.
+      - eval_time: 15m
+        alertname: BgpPolicyTransitionActorPollExceededReadinessBudget
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: edge4:9179
+              job: rustbgpd
+              poll_kind: finalize
+            exp_annotations:
+              summary: >-
+                RIB actor poll exceeded readiness budget (finalize)
+              description: >-
+                Estimated finalize export-policy transition actor polls above
+                the 200ms bucket boundary on edge4:9179 reached 1.0 in the
+                last 15 minutes (derived by subtracting le="0.2" from _count).
+                A long single-threaded poll could delay a concurrent readiness
+                probe and other RIB work; confirm against the dashboard p99
+                and transition state before retrying a reload.
+      - eval_time: 18m
+        alertname: BgpPolicyTransitionActorPollExceededReadinessBudget
+        exp_alerts: []
+
+  # BgpSessionFlapping 15s-scrape boundary:
+  # - peer1 starts from a positive baseline and adds exactly 5 flaps in 15m:
+  #   round(5 * 60/59) == 5, stays silent.
+  # - peer2 starts from its seeded 0 baseline and jumps by 6 flaps: fires.
+  - interval: 15s
+    input_series:
+      - series: 'bgp_session_flaps_total{peer="192.0.2.50", instance="edge1:9179"}'
+        values: "10x10 11x10 12x10 13x10 14x10 15x15"
+      - series: 'bgp_session_flaps_total{peer="192.0.2.51", instance="edge1:9179"}'
+        values: "0 0 6x63"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: BgpSessionFlapping
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              peer: 192.0.2.51
+              instance: edge1:9179
+            exp_annotations:
+              summary: "BGP session to 192.0.2.51 is flapping"
+              description: >-
+                The BGP session to peer 192.0.2.51 on edge1:9179 left
+                Established an estimated 6 times in the last 15 minutes.
 
   # ── BgpPolicyEvalErrors ───────────────────────────────────────
   - interval: 1m

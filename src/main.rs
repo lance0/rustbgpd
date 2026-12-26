@@ -879,6 +879,7 @@ fn spawn_fib_dataplane_event_bridge(
     bgp_events: broadcast::Sender<rustbgpd_api::proto::BgpEvent>,
     metrics: BgpMetrics,
 ) -> JoinHandle<()> {
+    metrics.seed_event_stream_lagged("watch_events", "dataplane_route");
     tokio::spawn(async move {
         loop {
             match fib_events.recv().await {
@@ -967,6 +968,7 @@ fn spawn_bfd_event_bridge(
     bgp_events: broadcast::Sender<rustbgpd_api::proto::BgpEvent>,
     metrics: BgpMetrics,
 ) -> JoinHandle<()> {
+    metrics.seed_event_stream_lagged("watch_events", "bfd");
     tokio::spawn(async move {
         loop {
             match bfd_events.recv().await {
@@ -8140,7 +8142,16 @@ async fn run<T>(
                 );
             }
             match outcome {
-                Ok(Ok(authority)) => config = authority.runtime,
+                Ok(Ok(authority)) => {
+                    match &authority.completion {
+                        reload::SighupCompletion::Complete => {}
+                        reload::SighupCompletion::KnownPartial { failures } => warn!(
+                            failures = failures.len(),
+                            "SIGHUP settled with an authoritative partial runtime receipt"
+                        ),
+                    }
+                    config = authority.runtime;
+                }
                 Ok(Err(error)) => warn!(error = %error, "SIGHUP rejected during shutdown drain"),
                 Err(error) => error!(error = %error, "SIGHUP task failed during shutdown drain"),
             }

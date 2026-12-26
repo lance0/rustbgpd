@@ -2,12 +2,19 @@
   "uid": "rustbgpd-evpn-alpha",
   "title": "rustbgpd EVPN Operations (Alpha)",
   "description": "Alpha EVPN/VTEP operations dashboard. It exposes only metrics registered by rustbgpd. Type 2 has local-origination and duplicate-MAC signals; Type 5 has per-IP-VRF state. Type 3 has no dedicated metric and is visible only inside the aggregate EVPN Loc-RIB count. There is no VTEP-reachability or generic installed-FDB/NHG-total series in this Alpha contract.",
-  "tags": ["rustbgpd", "evpn", "alpha"],
+  "tags": [
+    "rustbgpd",
+    "evpn",
+    "alpha"
+  ],
   "schemaVersion": 39,
   "version": 1,
   "editable": true,
   "graphTooltip": 1,
-  "time": {"from": "now-6h", "to": "now"},
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
   "refresh": "30s",
   "timezone": "",
   "templating": {
@@ -25,7 +32,10 @@
         "name": "instance",
         "label": "Instance",
         "type": "query",
-        "datasource": {"type": "prometheus", "uid": "${datasource}"},
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
         "query": "label_values(bgp_rib_outbound_registered_peers, instance)",
         "current": {},
         "includeAll": true,
@@ -38,7 +48,10 @@
         "name": "vrf",
         "label": "IP-VRF",
         "type": "query",
-        "datasource": {"type": "prometheus", "uid": "${datasource}"},
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
         "query": "label_values(evpn_ip_vrf_observed_routes{instance=~\"$instance\"}, vrf)",
         "current": {},
         "includeAll": true,
@@ -49,7 +62,9 @@
       }
     ]
   },
-  "annotations": {"list": []},
+  "annotations": {
+    "list": []
+  },
   "links": [],
   "panels": [
     {
@@ -58,21 +73,54 @@
       "title": "Type-2 / Type-3 / Type-5 and IP-VRF state",
       "description": "Type 3 has no dedicated metric; the EVPN Loc-RIB panel is the only Prometheus view that includes it.",
       "collapsed": false,
-      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 0},
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
       "panels": []
     },
     {
       "id": 2,
       "type": "stat",
       "title": "EVPN Loc-RIB (all route types)",
-      "description": "All selected EVPN Loc-RIB routes. This gauge combines route Types 1 through 5; it cannot isolate Type 3.",
-      "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 7, "w": 6, "x": 0, "y": 1},
-      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "decimals": 0}, "overrides": []},
-      "options": {"colorMode": "value", "graphMode": "area", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}},
+      "description": "All selected EVPN Loc-RIB routes. This gauge combines all selected EVPN route types (Types 1 through 5 plus alpha Type 6 SMET); it cannot isolate individual types.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 6,
+        "x": 0,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
       "targets": [
         {
-          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "expr": "sum by (instance) (bgp_rib_loc_prefixes{instance=~\"$instance\",family=\"l2vpn_evpn\"})",
           "legendFormat": "{{instance}} all EVPN types",
           "refId": "A"
@@ -84,24 +132,47 @@
       "type": "timeseries",
       "title": "Type-2 local origination actions, errors, and drops",
       "description": "Rates of successful Type-2 inject/withdraw actions, failed actions, and kernel local-MAC observations dropped before the originator. Counters are rated before aggregation.",
-      "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 7, "w": 9, "x": 6, "y": 1},
-      "fieldConfig": {"defaults": {"unit": "ops", "min": 0}, "overrides": []},
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 9,
+        "x": 6,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
       "targets": [
         {
-          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "expr": "sum by (instance, action) (rate(evpn_local_originations_total{instance=~\"$instance\"}[$__rate_interval]))",
           "legendFormat": "{{instance}} success {{action}}/s",
           "refId": "A"
         },
         {
-          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "expr": "sum by (instance, action) (rate(evpn_local_origination_errors_total{instance=~\"$instance\"}[$__rate_interval]))",
           "legendFormat": "{{instance}} error {{action}}/s",
           "refId": "B"
         },
         {
-          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "expr": "sum by (instance, reason) (rate(evpn_local_observations_dropped_total{instance=~\"$instance\"}[$__rate_interval]))",
           "legendFormat": "{{instance}} observation drop {{reason}}/s",
           "refId": "C"
@@ -113,24 +184,51 @@
       "type": "timeseries",
       "title": "Type-5 IP-VRF route state",
       "description": "Current eligible observed kernel routes, locally originated Type-5 routes, and remotely installed Type-5 routes per configured IP-VRF.",
-      "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 7, "w": 9, "x": 15, "y": 1},
-      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "decimals": 0, "custom": {"lineInterpolation": "stepAfter"}}, "overrides": []},
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 9,
+        "x": 15,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "decimals": 0,
+          "custom": {
+            "lineInterpolation": "stepAfter"
+          }
+        },
+        "overrides": []
+      },
       "targets": [
         {
-          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "expr": "sum by (instance, vrf) (evpn_ip_vrf_observed_routes{instance=~\"$instance\",vrf=~\"$vrf\"})",
           "legendFormat": "{{instance}} {{vrf}} observed",
           "refId": "A"
         },
         {
-          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "expr": "sum by (instance, vrf) (evpn_ip_vrf_originated_routes{instance=~\"$instance\",vrf=~\"$vrf\"})",
           "legendFormat": "{{instance}} {{vrf}} originated",
           "refId": "B"
         },
         {
-          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "expr": "sum by (instance, vrf) (evpn_ip_vrf_installed_routes{instance=~\"$instance\",vrf=~\"$vrf\"})",
           "legendFormat": "{{instance}} {{vrf}} installed",
           "refId": "C"
@@ -142,24 +240,47 @@
       "type": "timeseries",
       "title": "Type-5 filtering, suppression, and projection drops",
       "description": "Classifier and readiness suppressions are event rates. Remote projection drops are current gauges, including _unscoped rows that could not be tied to a configured IP-VRF.",
-      "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 8},
-      "fieldConfig": {"defaults": {"unit": "short", "min": 0}, "overrides": []},
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
       "targets": [
         {
-          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "expr": "sum by (instance, vrf, reason) (rate(evpn_ip_vrf_observed_routes_filtered_total{instance=~\"$instance\",vrf=~\"$vrf\"}[$__rate_interval]))",
           "legendFormat": "{{instance}} {{vrf}} filtered {{reason}}/s",
           "refId": "A"
         },
         {
-          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "expr": "sum by (instance, vrf, reason) (rate(evpn_ip_vrf_origination_suppressed_total{instance=~\"$instance\",vrf=~\"$vrf\"}[$__rate_interval]))",
           "legendFormat": "{{instance}} {{vrf}} suppressed {{reason}}/s",
           "refId": "B"
         },
         {
-          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "expr": "sum by (instance, vrf, reason) (evpn_ip_vrf_remote_prefix_drops{instance=~\"$instance\",vrf=~\"$vrf\"})",
           "legendFormat": "{{instance}} {{vrf}} current drop {{reason}}",
           "refId": "C"
@@ -171,7 +292,12 @@
       "type": "row",
       "title": "DF, attachment circuits, and drain",
       "collapsed": false,
-      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 16},
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 16
+      },
       "panels": []
     },
     {
@@ -179,13 +305,34 @@
       "type": "timeseries",
       "title": "Active DF assignments",
       "description": "Count of active local DF assignments by VNI. The one-hot role=df series is selected; ESI is aggregated away.",
-      "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 7, "w": 6, "x": 0, "y": 17},
-      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "decimals": 0, "custom": {"lineInterpolation": "stepAfter"}}, "overrides": []},
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 6,
+        "x": 0,
+        "y": 17
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "decimals": 0,
+          "custom": {
+            "lineInterpolation": "stepAfter"
+          }
+        },
+        "overrides": []
+      },
       "targets": [
         {
-          "datasource": {"type": "prometheus", "uid": "${datasource}"},
-          "expr": "sum by (instance, vni) (evpn_df_role{instance=~\"$instance\",role=\"df\"} == 1)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance, vni) (evpn_df_role{instance=~\"$instance\",role=\"df\"})",
           "legendFormat": "{{instance}} VNI {{vni}} DF assignments",
           "refId": "A"
         }
@@ -196,13 +343,34 @@
       "type": "timeseries",
       "title": "Attachment-circuit gate state",
       "description": "Single-active AC gate states, aggregated over ESI. blocked, forwarding, and mixed-roles are one-hot per bound segment.",
-      "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 7, "w": 6, "x": 6, "y": 17},
-      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "decimals": 0, "custom": {"lineInterpolation": "stepAfter"}}, "overrides": []},
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 6,
+        "x": 6,
+        "y": 17
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "decimals": 0,
+          "custom": {
+            "lineInterpolation": "stepAfter"
+          }
+        },
+        "overrides": []
+      },
       "targets": [
         {
-          "datasource": {"type": "prometheus", "uid": "${datasource}"},
-          "expr": "sum by (instance, state) (evpn_es_ac_gate{instance=~\"$instance\"} == 1)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance, state) (evpn_es_ac_gate{instance=~\"$instance\"})",
           "legendFormat": "{{instance}} {{state}} segments",
           "refId": "A"
         }
@@ -213,13 +381,34 @@
       "type": "timeseries",
       "title": "Ethernet-segment drain reasons",
       "description": "Active operator and link drain reasons, aggregated over ESI. A segment is drained while any reason is one.",
-      "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 7, "w": 6, "x": 12, "y": 17},
-      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "decimals": 0, "custom": {"lineInterpolation": "stepAfter"}}, "overrides": []},
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 6,
+        "x": 12,
+        "y": 17
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "decimals": 0,
+          "custom": {
+            "lineInterpolation": "stepAfter"
+          }
+        },
+        "overrides": []
+      },
       "targets": [
         {
-          "datasource": {"type": "prometheus", "uid": "${datasource}"},
-          "expr": "sum by (instance, reason) (evpn_es_drained{instance=~\"$instance\"} == 1)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance, reason) (evpn_es_drained{instance=~\"$instance\"})",
           "legendFormat": "{{instance}} {{reason}} drains",
           "refId": "A"
         }
@@ -230,12 +419,29 @@
       "type": "timeseries",
       "title": "DF role changes",
       "description": "DF/NonDF transition rate by VNI, aggregated over ESI.",
-      "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 7, "w": 6, "x": 18, "y": 17},
-      "fieldConfig": {"defaults": {"unit": "ops", "min": 0}, "overrides": []},
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 6,
+        "x": 18,
+        "y": 17
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
       "targets": [
         {
-          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "expr": "sum by (instance, vni) (rate(evpn_df_role_changes_total{instance=~\"$instance\"}[$__rate_interval]))",
           "legendFormat": "{{instance}} VNI {{vni}} changes/s",
           "refId": "A"
@@ -247,7 +453,12 @@
       "type": "row",
       "title": "Duplicate-MAC quarantine",
       "collapsed": false,
-      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 24},
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 24
+      },
       "panels": []
     },
     {
@@ -255,13 +466,34 @@
       "type": "timeseries",
       "title": "Quarantined local Type-2 keys",
       "description": "Current local Type-2 origination suppressions. The rendered result aggregates VNI and MAC away, but the daemon-lifetime per-MAC source series remain in Prometheus and the query scan can grow.",
-      "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 7, "w": 8, "x": 0, "y": 25},
-      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "decimals": 0, "custom": {"lineInterpolation": "stepAfter"}}, "overrides": []},
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 25
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "decimals": 0,
+          "custom": {
+            "lineInterpolation": "stepAfter"
+          }
+        },
+        "overrides": []
+      },
       "targets": [
         {
-          "datasource": {"type": "prometheus", "uid": "${datasource}"},
-          "expr": "sum by (instance) (evpn_duplicate_mac_quarantine_active{instance=~\"$instance\"} == 1)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (evpn_duplicate_mac_quarantine_active{instance=~\"$instance\"})",
           "legendFormat": "{{instance}} quarantined keys",
           "refId": "A"
         }
@@ -272,18 +504,38 @@
       "type": "timeseries",
       "title": "Duplicate-MAC contention activity",
       "description": "MAC-mobility contention and configured threshold-crossing rates. VNI/MAC are intentionally aggregated away.",
-      "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 7, "w": 8, "x": 8, "y": 25},
-      "fieldConfig": {"defaults": {"unit": "ops", "min": 0}, "overrides": []},
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 25
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
       "targets": [
         {
-          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "expr": "sum by (instance) (rate(evpn_duplicate_mac_moves_total{instance=~\"$instance\"}[$__rate_interval]))",
           "legendFormat": "{{instance}} moves/s",
           "refId": "A"
         },
         {
-          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "expr": "sum by (instance, action) (rate(evpn_duplicate_mac_threshold_exceeded_total{instance=~\"$instance\"}[$__rate_interval]))",
           "legendFormat": "{{instance}} threshold {{action}}/s",
           "refId": "B"
@@ -295,13 +547,40 @@
       "type": "stat",
       "title": "Time since first recorded move for active quarantines",
       "description": "Time since the process-lifetime first recorded move among keys that are currently quarantined. Clearing and re-quarantining a key does not reset or reap its first-move timestamp. MAC and VNI are used for the exact active-state join and removed only from rendered output; the underlying per-MAC series and query scan can grow for the daemon lifetime.",
-      "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 7, "w": 8, "x": 16, "y": 25},
-      "fieldConfig": {"defaults": {"unit": "s", "min": 0}, "overrides": []},
-      "options": {"colorMode": "value", "graphMode": "area", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}},
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 25
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
       "targets": [
         {
-          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "expr": "max by (instance) (clamp_min(time() - evpn_duplicate_mac_first_move_timestamp_seconds{instance=~\"$instance\"}, 0) and on (instance, vni, mac) (evpn_duplicate_mac_quarantine_active{instance=~\"$instance\"} == 1))",
           "legendFormat": "{{instance}} since first recorded move",
           "refId": "A"
@@ -313,7 +592,12 @@
       "type": "row",
       "title": "Dataplane repair, adoption, and single-active state",
       "collapsed": false,
-      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 32},
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 32
+      },
       "panels": []
     },
     {
@@ -321,13 +605,34 @@
       "type": "timeseries",
       "title": "Managed netdev state",
       "description": "Current managed EVPN netdev state counts by class and state. Device name and desired tuple are aggregated away; detailed reasons remain in ListManagedNetdevs/rbgp.",
-      "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 33},
-      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "decimals": 0, "custom": {"lineInterpolation": "stepAfter"}}, "overrides": []},
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 33
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "decimals": 0,
+          "custom": {
+            "lineInterpolation": "stepAfter"
+          }
+        },
+        "overrides": []
+      },
       "targets": [
         {
-          "datasource": {"type": "prometheus", "uid": "${datasource}"},
-          "expr": "sum by (instance, class, state) (evpn_managed_netdev_state{instance=~\"$instance\"} == 1)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance, class, state) (evpn_managed_netdev_state{instance=~\"$instance\"})",
           "legendFormat": "{{instance}} {{class}} {{state}}",
           "refId": "A"
         }
@@ -338,16 +643,78 @@
       "type": "timeseries",
       "title": "FDB-NHG repair and cleanup",
       "description": "Rates of repaired members, replaced groups, cleaned orphan nexthops, permanent dump failures, and failed or timed-out nexthop reference checks. No generic installed-NHG total is exported.",
-      "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 33},
-      "fieldConfig": {"defaults": {"unit": "ops", "min": 0}, "overrides": []},
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 33
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
       "targets": [
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_nhg_drift_members_repaired_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} members repaired/s", "refId": "A"},
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_nhg_drift_groups_replaced_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} groups replaced/s", "refId": "B"},
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_nhg_orphans_cleaned_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} orphans cleaned/s", "refId": "C"},
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_nhg_drift_disabled_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} drift disabled/s", "refId": "D"},
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_nhg_census_deferred_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} reference checks deferred/s", "refId": "E"},
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_nhg_drift_l3_fdb_repaired_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} L3 FDB rows repaired/s", "refId": "F"}
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (rate(evpn_fdb_nhg_drift_members_repaired_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} members repaired/s",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (rate(evpn_fdb_nhg_drift_groups_replaced_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} groups replaced/s",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (rate(evpn_fdb_nhg_orphans_cleaned_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} orphans cleaned/s",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (rate(evpn_fdb_nhg_drift_disabled_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} drift disabled/s",
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (rate(evpn_fdb_nhg_census_deferred_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} reference checks deferred/s",
+          "refId": "E"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (rate(evpn_fdb_nhg_drift_l3_fdb_repaired_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} L3 FDB rows repaired/s",
+          "refId": "F"
+        }
       ]
     },
     {
@@ -355,11 +722,37 @@
       "type": "timeseries",
       "title": "FDB-NHG pending deletes",
       "description": "Current retired rustbgpd-tagged FDB nexthop IDs waiting for cleanup, split by layer (l2 or l3) and reason (held_by_reference, delete_failed, pending).",
-      "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 33},
-      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "decimals": 0, "custom": {"lineInterpolation": "stepAfter"}}, "overrides": []},
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 33
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "decimals": 0,
+          "custom": {
+            "lineInterpolation": "stepAfter"
+          }
+        },
+        "overrides": []
+      },
       "targets": [
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance, layer, reason) (evpn_fdb_nhg_pending_deletes{instance=~\"$instance\"})", "legendFormat": "{{instance}} {{layer}} {{reason}} pending deletes", "refId": "A"}
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance, layer, reason) (evpn_fdb_nhg_pending_deletes{instance=~\"$instance\"})",
+          "legendFormat": "{{instance}} {{layer}} {{reason}} pending deletes",
+          "refId": "A"
+        }
       ]
     },
     {
@@ -367,18 +760,96 @@
       "type": "timeseries",
       "title": "Startup adoption and deferred reap",
       "description": "Startup adoption and post-deferral reap rates for single-dst FDB rows, IP-VRF routes, L3 neighbors, and L3VXLAN FDB rows.",
-      "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 41},
-      "fieldConfig": {"defaults": {"unit": "ops", "min": 0}, "overrides": []},
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 41
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
       "targets": [
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_single_dst_adopted_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} FDB adopted/s", "refId": "A"},
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_fdb_single_dst_reaped_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} FDB reaped/s", "refId": "B"},
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_l3_route_adopted_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} routes adopted/s", "refId": "C"},
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_l3_route_reaped_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} routes reaped/s", "refId": "D"},
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_l3_neighbor_adopted_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} neighbors adopted/s", "refId": "E"},
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_l3_neighbor_reaped_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} neighbors reaped/s", "refId": "F"},
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_l3vxlan_fdb_adopted_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} L3VXLAN FDB adopted/s", "refId": "G"},
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_l3vxlan_fdb_reaped_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} L3VXLAN FDB reaped/s", "refId": "H"}
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (rate(evpn_fdb_single_dst_adopted_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} FDB adopted/s",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (rate(evpn_fdb_single_dst_reaped_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} FDB reaped/s",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (rate(evpn_l3_route_adopted_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} routes adopted/s",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (rate(evpn_l3_route_reaped_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} routes reaped/s",
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (rate(evpn_l3_neighbor_adopted_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} neighbors adopted/s",
+          "refId": "E"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (rate(evpn_l3_neighbor_reaped_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} neighbors reaped/s",
+          "refId": "F"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (rate(evpn_l3vxlan_fdb_adopted_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} L3VXLAN FDB adopted/s",
+          "refId": "G"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (rate(evpn_l3vxlan_fdb_reaped_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} L3VXLAN FDB reaped/s",
+          "refId": "H"
+        }
       ]
     },
     {
@@ -386,13 +857,51 @@
       "type": "timeseries",
       "title": "Single-active failover state",
       "description": "Current backup-retargeted groups plus backup-swap and ordered-teardown event rates.",
-      "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 41},
-      "fieldConfig": {"defaults": {"unit": "short", "min": 0}, "overrides": []},
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 41
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
       "targets": [
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (evpn_single_active_backup_active{instance=~\"$instance\"})", "legendFormat": "{{instance}} backup active", "refId": "A"},
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_single_active_backup_swaps_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} swaps/s", "refId": "B"},
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_single_active_teardowns_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} teardowns/s", "refId": "C"}
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (evpn_single_active_backup_active{instance=~\"$instance\"})",
+          "legendFormat": "{{instance}} backup active",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (rate(evpn_single_active_backup_swaps_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} swaps/s",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (rate(evpn_single_active_teardowns_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} teardowns/s",
+          "refId": "C"
+        }
       ]
     },
     {
@@ -400,7 +909,12 @@
       "type": "row",
       "title": "Ownership conflicts and fail-stops",
       "collapsed": false,
-      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 49},
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 49
+      },
       "panels": []
     },
     {
@@ -408,14 +922,60 @@
       "type": "timeseries",
       "title": "Foreign ownership conflicts",
       "description": "Rates of fail-closed replace blocks, spared deletes, relinquished keys, and foreign objects in the reserved NHID range.",
-      "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 8, "w": 16, "x": 0, "y": 50},
-      "fieldConfig": {"defaults": {"unit": "ops", "min": 0}, "overrides": []},
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 16,
+        "x": 0,
+        "y": 50
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
       "targets": [
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_foreign_replaces_blocked_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} replace blocked/s", "refId": "A"},
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_foreign_deletes_skipped_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} delete skipped/s", "refId": "B"},
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_foreign_owned_relinquished_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} ownership relinquished/s", "refId": "C"},
-        {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_foreign_nhid_range_conflicts_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} NHID conflicts/s", "refId": "D"}
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (rate(evpn_foreign_replaces_blocked_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} replace blocked/s",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (rate(evpn_foreign_deletes_skipped_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} delete skipped/s",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (rate(evpn_foreign_owned_relinquished_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} ownership relinquished/s",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (rate(evpn_foreign_nhid_range_conflicts_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} NHID conflicts/s",
+          "refId": "D"
+        }
       ]
     },
     {
@@ -423,13 +983,41 @@
       "type": "stat",
       "title": "Runtime decomposed fail-stops",
       "description": "Mid-sequence decomposed runtime applies that pinned the coordinator in Failed during the last 15 minutes. This is the only source-backed EVPN fail-stop metric.",
-      "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 50},
-      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "decimals": 0}, "overrides": []},
-      "options": {"colorMode": "value", "graphMode": "area", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}},
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 50
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
       "targets": [
         {
-          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "expr": "sum by (instance) (increase(evpn_runtime_decomposed_fail_stops_total{instance=~\"$instance\"}[15m]))",
           "legendFormat": "{{instance}} fail-stops/15m",
           "refId": "A"
@@ -441,7 +1029,12 @@
       "type": "row",
       "title": "Core isolation",
       "collapsed": false,
-      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 58},
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 58
+      },
       "panels": []
     },
     {
@@ -449,13 +1042,34 @@
       "type": "timeseries",
       "title": "Core-isolation segment states",
       "description": "Bound Ethernet Segments by ADR-0140 core-isolation state, aggregated over interface. isolated, backstop_released, suppressed_no_peer and overridden warn; action_failed, ownership_ambiguous and uplink_overlap fail (rbgp doctor evpn.es.<interface>.core_isolation names the interface).",
-      "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 7, "w": 12, "x": 0, "y": 59},
-      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "decimals": 0, "custom": {"lineInterpolation": "stepAfter"}}, "overrides": []},
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 59
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "decimals": 0,
+          "custom": {
+            "lineInterpolation": "stepAfter"
+          }
+        },
+        "overrides": []
+      },
       "targets": [
         {
-          "datasource": {"type": "prometheus", "uid": "${datasource}"},
-          "expr": "sum by (instance, state) (evpn_es_core_isolation_state{instance=~\"$instance\"} == 1)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance, state) (evpn_es_core_isolation_state{instance=~\"$instance\"})",
           "legendFormat": "{{instance}} {{state}} segments",
           "refId": "A"
         }
@@ -466,12 +1080,34 @@
       "type": "timeseries",
       "title": "Core-isolation signals",
       "description": "ADR-0140 core-isolation signals, 1 while held: sessions (no Established or GR/LLGR-stale L2VPN/EVPN session) and uplinks (every configured uplink without carrier). The PE is core-isolated while either is 1.",
-      "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 7, "w": 12, "x": 12, "y": 59},
-      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "max": 1, "decimals": 0, "custom": {"lineInterpolation": "stepAfter"}}, "overrides": []},
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 59
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "max": 1,
+          "decimals": 0,
+          "custom": {
+            "lineInterpolation": "stepAfter"
+          }
+        },
+        "overrides": []
+      },
       "targets": [
         {
-          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "expr": "max by (instance, signal) (evpn_core_isolated{instance=~\"$instance\"})",
           "legendFormat": "{{instance}} {{signal}} isolated",
           "refId": "A"

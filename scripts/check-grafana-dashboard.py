@@ -209,15 +209,15 @@ EVPN_TARGETS: dict[tuple[str, str], tuple[str, str]] = {
         "{{instance}} {{vrf}} current drop {{reason}}",
     ),
     ("Active DF assignments", "A"): (
-        'sum by (instance, vni) (evpn_df_role{instance=~"$instance",role="df"} == 1)',
+        'sum by (instance, vni) (evpn_df_role{instance=~"$instance",role="df"})',
         "{{instance}} VNI {{vni}} DF assignments",
     ),
     ("Attachment-circuit gate state", "A"): (
-        'sum by (instance, state) (evpn_es_ac_gate{instance=~"$instance"} == 1)',
+        'sum by (instance, state) (evpn_es_ac_gate{instance=~"$instance"})',
         "{{instance}} {{state}} segments",
     ),
     ("Ethernet-segment drain reasons", "A"): (
-        'sum by (instance, reason) (evpn_es_drained{instance=~"$instance"} == 1)',
+        'sum by (instance, reason) (evpn_es_drained{instance=~"$instance"})',
         "{{instance}} {{reason}} drains",
     ),
     ("DF role changes", "A"): (
@@ -225,7 +225,7 @@ EVPN_TARGETS: dict[tuple[str, str], tuple[str, str]] = {
         "{{instance}} VNI {{vni}} changes/s",
     ),
     ("Quarantined local Type-2 keys", "A"): (
-        'sum by (instance) (evpn_duplicate_mac_quarantine_active{instance=~"$instance"} == 1)',
+        'sum by (instance) (evpn_duplicate_mac_quarantine_active{instance=~"$instance"})',
         "{{instance}} quarantined keys",
     ),
     ("Duplicate-MAC contention activity", "A"): (
@@ -241,7 +241,7 @@ EVPN_TARGETS: dict[tuple[str, str], tuple[str, str]] = {
         "{{instance}} since first recorded move",
     ),
     ("Managed netdev state", "A"): (
-        'sum by (instance, class, state) (evpn_managed_netdev_state{instance=~"$instance"} == 1)',
+        'sum by (instance, class, state) (evpn_managed_netdev_state{instance=~"$instance"})',
         "{{instance}} {{class}} {{state}}",
     ),
     ("FDB-NHG repair and cleanup", "A"): (
@@ -337,7 +337,7 @@ EVPN_TARGETS: dict[tuple[str, str], tuple[str, str]] = {
         "{{instance}} fail-stops/15m",
     ),
     ("Core-isolation segment states", "A"): (
-        'sum by (instance, state) (evpn_es_core_isolation_state{instance=~"$instance"} == 1)',
+        'sum by (instance, state) (evpn_es_core_isolation_state{instance=~"$instance"})',
         "{{instance}} {{state}} segments",
     ),
     ("Core-isolation signals", "A"): (
@@ -563,8 +563,8 @@ TARGETS = {
 }
 
 REQUIRED_LEGENDS = {
-    ("Peer administrative / session truth", "A"): "admin {{peer}} {{interface}}",
-    ("Peer administrative / session truth", "B"): "session {{peer}} {{interface}}",
+    ("Peer administrative / session truth", "A"): "{{instance}} admin {{peer}} {{interface}}",
+    ("Peer administrative / session truth", "B"): "{{instance}} session {{peer}} {{interface}}",
     ("Export rejections / malformed UPDATEs / inbound attribute discards", "A"): (
         "exact {{instance}} {{peer}} {{family}} {{reason}}"
     ),
@@ -608,7 +608,7 @@ REQUIRED_LEGENDS = {
     ("BLACKHOLE discard activity", "B"): "{{instance}} withdrawn/s",
     ("BLACKHOLE active rows", "A"): "{{instance}} active",
     ("Session truth by member identity", "A"): (
-        "{{description}} AS{{remote_asn}} {{peer}} {{interface}}"
+        "{{instance}} {{description}} AS{{remote_asn}} {{peer}} {{interface}}"
     ),
 }
 
