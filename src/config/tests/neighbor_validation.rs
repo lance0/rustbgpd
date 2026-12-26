@@ -591,6 +591,31 @@ fn slow_peer_threshold_over_100_rejected() {
     ));
 }
 
+fn check_group_threshold(base: &str) {
+    let group = format!("{base}\n[peer_groups.slow]\nslow_peer_threshold_pct = ");
+    parse(&format!("{group}100")).unwrap();
+    assert!(matches!(
+        parse(&format!("{group}101")),
+        Err(ConfigError::InvalidSlowPeerThreshold { value: 101 })
+    ));
+}
+
+#[test]
+fn group_threshold_is_checked_when_all_members_override_it() {
+    check_group_threshold(&valid_toml().replace(
+        "remote_asn = 65002",
+        "remote_asn = 65002\npeer_group = 'slow'\nslow_peer_threshold_pct = 50",
+    ));
+}
+
+#[test]
+fn group_threshold_is_checked_for_dynamic_only_groups() {
+    check_group_threshold(&format!(
+        "{}\n[[dynamic_neighbors]]\nprefix = '192.0.2.0/24'\npeer_group = 'slow'",
+        valid_toml()
+    ));
+}
+
 #[test]
 fn slow_peer_isolation_requires_positive_effective_duration() {
     let direct = valid_toml().replace(

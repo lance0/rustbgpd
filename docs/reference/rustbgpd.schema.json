@@ -1679,7 +1679,6 @@
           "type": "integer",
           "format": "uint32",
           "default": 384,
-          "maximum": 511,
           "minimum": 0
         },
         "path": {
@@ -3383,7 +3382,7 @@
           }
         },
         "datasets": {
-          "description": "External dataset file bindings: `[policy.datasets.<name>]`\nmaps each `dataset` declared in a loaded `.rpol` file that defines\nat least one policy to the snapshot file its content loads from.\nA policy-less `.rpol` file's dataset declarations are ignored.\nEvery collected declaration needs an entry and every entry needs\na declaration — both directions are load errors. Relative paths\nresolve against the config file's directory and are rewritten\nabsolute at load, like `rpol_files`.",
+          "description": "External dataset file bindings: `[policy.datasets.<name>]`\nmaps each collected `dataset` to its snapshot file. Each `rpol_files`\nentry and its imports form one unit. If it defines any policy, all\nits declarations count, including those in dataset-only imports.\nEvery collected declaration needs an entry and every entry needs\na declaration — both directions are load errors. Relative paths\nresolve against the config file's directory and are rewritten\nabsolute at load, like `rpol_files`.",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/DatasetFileConfig"
