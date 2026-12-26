@@ -1,7 +1,7 @@
 //! A different policy destination competes with a private or prepared table.
 
 use super::*;
-use crate::manager::tests::lifecycle::test_routes_received;
+use crate::manager::tests::lifecycle::{test_peer_up, test_routes_received};
 
 #[derive(Clone, Copy)]
 enum Command {
@@ -1173,4 +1173,135 @@ async fn non_unicast_route_input_holds_behind_an_accepted_reload_build() {
             "{kind:?}: non-unicast route input passed the reload build"
         );
     }
+}
+
+/// Send one command and wait for its answer.
+async fn ask<T: std::fmt::Debug, E: std::fmt::Debug>(
+    primary: &mpsc::Sender<RibUpdate>,
+    command: impl FnOnce(oneshot::Sender<Result<T, E>>) -> RibUpdate,
+) -> T {
+    let (reply, answer) = oneshot::channel();
+    primary.send(command(reply)).await.unwrap();
+    answer.await.unwrap().unwrap()
+}
+
+/// The commands of the peer manager for two clients that lose their export
+/// policy. Only one of them is registered, so no shared move can use the
+/// table that the removal waited for, and its founder has left. That client
+/// does not take the table either: it leaves, or the removal runs out of time
+/// and is `undone`. The table must not keep the build slot from the next cold
+/// client.
+async fn cold_client_joins_after_an_unused_policy_table(undone: bool) {
+    use crate::update::{
+        ExportPolicyCohortOutcome as Cohort, ExportPolicyRestoreOutcome as Restore,
+        PeerExportPolicyReplacement, PeerExportPolicyRestoreReceipt as Receipt,
+    };
+
+    let (mut manager, members, mut receivers) = direct_clean_transition_manager(2, 0, None);
+    let prior = manager.export_policy_for(members[0]).cloned();
+    let (primary, rx) = mpsc::channel(16);
+    manager.rx = rx;
+    manager.outbound_row_credit_override = None;
+    distribute_direct_routes(&mut manager, OVERLAP_SOURCE, (0..2050).map(overlap_prefix));
+    for receiver in &mut receivers {
+        while receiver.try_recv().map(delivered).is_ok() {}
+    }
+    let down = |peer, session_id| RibUpdate::PeerDown { peer, session_id };
+    let to = |policy: &Option<PolicyChain>| -> Vec<_> {
+        let replacement = |&peer| PeerExportPolicyReplacement {
+            original_registration: None,
+            peer,
+            export_policy: policy.clone(),
+        };
+        members.iter().map(replacement).collect()
+    };
+    manager.handle_update(down(members[1], 0));
+    manager.first_group_build_min_routes = 1;
+    let _founder = join_overlap_founder(&mut manager, 1);
+
+    // A reload whose Prepare was refused, or a rollback, which sends none.
+    let (replace, replaced) = oneshot::channel();
+    let (restore, restored) = oneshot::channel();
+    let removal = if undone {
+        RibUpdate::ReplacePeerExportPolicies {
+            preparation: None,
+            replacements: to(&None),
+            reply: replace,
+        }
+    } else {
+        RibUpdate::RestorePeerExportPolicies {
+            replacements: to(&None),
+            reply: restore,
+        }
+    };
+    primary.try_send(removal).unwrap();
+    assert!(manager.drain_ready_updates().await);
+    assert!(manager.first_group_pending_writer().is_some());
+    let founder = down(peer_v4(Ipv4Addr::new(10, 43, 0, 1)), 17);
+    primary.try_send(founder).unwrap();
+    if !undone {
+        primary.try_send(down(members[0], 0)).unwrap();
+    }
+    let actor = tokio::spawn(manager.run());
+
+    if undone {
+        assert_eq!(
+            replaced.await.unwrap(),
+            Ok(Cohort::RequiresAuthoritativePerPeerApply {
+                prepared_batch: None
+            })
+        );
+        // The caller's time ran out before the RIB took its next command.
+        let (reply, expired) = oneshot::channel();
+        drop(expired);
+        let batch = RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements: to(&None),
+            reply,
+        };
+        primary.send(batch).await.unwrap();
+        let restored = ask(&primary, |reply| RibUpdate::RestorePeerExportPolicies {
+            replacements: to(&prior),
+            reply,
+        });
+        assert_eq!(restored.await, Restore::RequiresAuthoritativeRestore);
+    } else {
+        assert_eq!(
+            restored.await.unwrap(),
+            Ok(Restore::RequiresAuthoritativeRestore)
+        );
+    }
+    let policy = if undone { &prior } else { &None };
+    let receipts = ask(&primary, |reply| {
+        RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+            replacements: to(policy),
+            reply,
+        }
+    });
+    let receipts = receipts.await;
+    assert!(matches!(receipts[0], Receipt::NotFound { .. }));
+    let restored = matches!(receipts[1], Receipt::Restored { .. });
+    assert_eq!(restored, undone, "{receipts:?}");
+
+    let (tx, mut table) = mpsc::channel(16);
+    let mut up = test_peer_up(peer_v4(Ipv4Addr::new(10, 44, 0, 1)), 18, tx);
+    if let RibUpdate::PeerUp { export_policy, .. } = &mut up {
+        *export_policy = Some(community_chain(0xfde8_2416));
+    }
+    primary.send(up).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while delivered(table.recv().await.unwrap()).end_of_rib != ipv4_sendable() {}
+    })
+    .await
+    .expect("the unused table keeps the build slot");
+    actor.abort();
+}
+
+#[tokio::test]
+async fn cold_client_joins_after_a_rollback_whose_clients_left() {
+    cold_client_joins_after_an_unused_policy_table(false).await;
+}
+
+#[tokio::test]
+async fn cold_client_joins_after_an_undone_reload() {
+    cold_client_joins_after_an_unused_policy_table(true).await;
 }
