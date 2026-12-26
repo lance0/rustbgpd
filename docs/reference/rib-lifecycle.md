@@ -1531,6 +1531,12 @@ changed sessions to the RIB, which moves them by one of three paths.
   evaluates the current rules under the new policy for each client and
   queues them after the unicast changes in the same turn. If the writer
   cannot take both, the client keeps its old policy until its own turn.
+  The commit turn evaluates every rule for every client, so its time grows
+  with clients times rules. As an indication, 64 clients with 1,024 rules
+  each (about 64,000 evaluations) took 100 ms with a policy of 100 community
+  statements on a busy machine. A second reload or a restore that arrives
+  before a client's session has taken the rules of the first one from its
+  queue moves that client on its own.
   A hold on FlowSpec alone still keeps back learned rules. A possible
   unicast selection hold rules out this build unless
   one unicast family is already waiting with no selected routes and the

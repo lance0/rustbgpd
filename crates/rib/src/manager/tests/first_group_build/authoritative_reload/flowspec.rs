@@ -243,3 +243,66 @@ fn a_rule_only_hold_delays_learned_rules_until_release() {
     }
     assert_eq!(sent, 1);
 }
+
+#[test]
+fn a_reload_of_mixed_clients_waits_for_another_first_table() {
+    let (mut manager, _tx, expected) = fixture(1500);
+    receive(&mut manager, vec![make_flowspec_route(SOURCE)]);
+    let mut feeds: Vec<_> = MOVERS
+        .map(|n| {
+            let rx = join(&mut manager, receiver(n), 1, &[DUAL[0], DUAL[1], FLOW]);
+            super::super::finish(&mut manager);
+            rx
+        })
+        .into();
+    // A client with its own policy starts another table.
+    let (out, _founder) = mpsc::channel(64);
+    let mut up = test_peer_up(receiver(100), 1, out);
+    let RibUpdate::PeerUp {
+        is_ebgp,
+        route_reflector_client,
+        sendable_families,
+        export_policy,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *is_ebgp = false;
+    *route_reflector_client = true;
+    *sendable_families = DUAL.to_vec();
+    *export_policy = Some(community_chain(THIRD));
+    manager.handle_update(up);
+    staged_keys(&mut manager, &expected);
+    assert!(manager.first_group_build.is_some() && !manager.accepted_reload_build());
+    for rx in &mut feeds {
+        while rx.try_recv().is_ok() {}
+    }
+
+    let (op, mut reply) = command(&community_chain(NEW), false, 2);
+    manager.handle_update(op);
+    assert!(!reply.received(), "the reload did not wait");
+    assert_eq!(manager.first_group_deferred_intents.len(), 1);
+    super::super::finish(&mut manager);
+    let waiting = manager.take_first_group_deferred_intent();
+    manager.handle_update(waiting.expect("the waiting reload"));
+    assert!(manager.accepted_reload_build());
+    finish(&mut manager, reply);
+    assert_paced_fallbacks(&manager.metrics, &[]);
+    for rx in &mut feeds {
+        let (mut routes, mut rules) = (0, 0);
+        while let Ok(update) = rx.try_recv() {
+            assert!(
+                update
+                    .announce
+                    .iter()
+                    .all(|r| r.communities().contains(&NEW))
+            );
+            let sent = &update.flowspec_announce;
+            assert!(sent.iter().all(|r| r.communities().contains(&NEW)));
+            routes += update.announce.len();
+            rules += sent.len();
+        }
+        assert_eq!((routes, rules), (expected.len(), 1));
+    }
+}
