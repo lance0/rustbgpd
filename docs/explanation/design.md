@@ -916,7 +916,7 @@ dataplane smokes run in the hosted
 
 gRPC proto definitions are treated with semver discipline:
 - **Pre-1.0:** Breaking changes allowed with a changelog entry and migration notes.
-- **Post-1.0:** No breaking changes to existing RPCs or message fields. New fields are additive. New RPCs are additive. Deprecation requires a full minor version cycle before removal.
+- **Post-1.0:** No breaking changes to the RPCs and message fields in the [v1 contract](../reference/v1-stable-contract.md) before 2.0. New fields are additive. New RPCs are additive. A deprecated RPC or field outside the contract keeps working for at least two minor releases and 90 days ([deprecation floors](../reference/v1-stable-contract.md#deprecation-floors)).
 
 ### Release Process
 

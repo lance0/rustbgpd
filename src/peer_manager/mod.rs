@@ -3348,6 +3348,7 @@ impl PeerManager {
                 );
             }
             PeerManagerCommand::CommitConfigSnapshotStage { reply } => {
+                self.publish_diagnostics();
                 self.local_forwarding_state
                     .publish_fib(&self.current_config.fib_tables);
                 if let Some(prior) = self.staged_policy_routes_prior.take() {
@@ -3940,6 +3941,10 @@ impl PeerManager {
         let prior = self.staged_conditional_prior.take();
         self.finish_snapshot_stage();
         self.replace_current_config(Arc::unwrap_or_clone(rollback.previous));
+        // A session rebuilt since the stage took the refused candidate's
+        // settings, so publish the old ones again although they are the same.
+        self.diagnostics
+            .send_replace(Self::diagnostic_settings(&self.current_config));
         self.dynamic_ranges = Self::parse_dynamic_ranges(&self.current_config);
         self.retention.admission_dirty = true;
         self.dynamic_neighbor_limit = self.current_config.effective_dynamic_neighbor_limit();

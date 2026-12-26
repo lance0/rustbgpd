@@ -137,6 +137,13 @@ impl LaunchIdentity {
     }
 
     fn boot_revert_check_io(&self) -> io::Result<Option<BootRevert>> {
+        // Without its directory there is no locator either. The config load
+        // that follows then names the missing file.
+        if let Some(directory) = self.lexical_config.parent()
+            && !directory.try_exists()?
+        {
+            return Ok(None);
+        }
         self.boot_revert_check_io_with(|_| Ok(()))
     }
 

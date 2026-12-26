@@ -883,7 +883,7 @@ retain tonic's 4 MiB decode default.
 | `ConfirmConfigTransaction` | Confirm a pending confirmed transaction before its timer expires |
 | `AbortConfigTransaction` | Abort a pending confirmed transaction and roll back immediately |
 | `GetConfigTransactionStatus` | Return redacted confirmed-transaction lifecycle state |
-| `GetLastSighupReload` | Outside-v1, read-only latest process-local SIGHUP outcome, bounded typed effect receipt and names of fields observed to require a restart (`record.pending_restart_required_fields`); the adopted per-session `[policy.explain]` and `[policy.reject_retention]` values appear only on the reload that changes them (`rbgp config last-reload`); empty before the first settled reload; `started_monotonic_micros` stamps the reload's start on the daemon host's `CLOCK_MONOTONIC`, which `rbgp reload` uses to recognize the reload that followed its signal. A `complete` outcome also carries live RIB-side outbound `convergence` (`applied`, `converging` with pending peers and oldest age, or `converged` when no RIB outbound resync is pending; not confirmation that peers received the view) |
+| `GetLastSighupReload` | Outside-v1, read-only latest process-local SIGHUP outcome, bounded typed effect receipt and names of fields observed to require a restart (`record.pending_restart_required_fields`); changed `[policy.explain]` and `[policy.reject_retention]` values need no restart and appear as applied `policy.explain.sync` operations (`rbgp config last-reload`); empty before the first settled reload; `started_monotonic_micros` stamps the reload's start on the daemon host's `CLOCK_MONOTONIC`, which `rbgp reload` uses to recognize the reload that followed its signal. A `complete` outcome also carries live RIB-side outbound `convergence` (`applied`, `converging` with pending peers and oldest age, or `converged` when no RIB outbound resync is pending; not confirmation that peers received the view) |
 | `GetEffectiveConfig` | Return the effective running config as normalized TOML — defaults resolved, selected default-empty policy lists omitted, secrets redacted (`rbgp config effective`) |
 | `ListConfigHistory` | `sensitive_read`. List up to twenty config history rows, newest at index 0, with the timestamp, principal when recorded, normalized-TOML SHA-256, config-source SHA-256 over that digest and the accepted rpol/dataset roster, provenance status and one-line summary. Never returns config documents (`rbgp config history`). Payloads are `RECORDED`; snapshots above 10 MiB are `METADATA_ONLY` with `normalized_toml_bytes` and `metadata_only_reason`. Corrupt or duplicate-sequence rows are `UNREADABLE` with neither digests nor principal. Retired TOML files are ignored and retained. |
 | `PreviewConfigRollback` | Outside-v1 read-only rollback plan for a retained payload (`rbgp config diff --history N`). Requires index 1 or higher and the same source-provenance checks as rollback. Returns the unchanged redacted `ConfigTransactionPlanResponse`; missing, metadata-only, unreadable, and source-mismatched rows fail without mutation. Available at `sensitive_read` tier. |
@@ -920,7 +920,7 @@ omitted bytes or authorize use of commit-confirm cleanup residue.
 For a supported transaction with an independent mutation, the plan carries one canonical committed candidate
 through token, runtime stage, persistence, and accepted history. It may materialize omitted RFC 8212 presence
 (epoch-1 omission as epoch 1 plus explicit `false`; epoch-2 omission as epoch 2 plus explicit `true`)
-without changing effective policy. A candidate that differs only by that materialization is `NOOP`; partial or
+without changing effective policy. A candidate that differs only in how it writes the same effective values is `NOOP`;
 posture-changing candidates are rejected before mutation. FIB transactions stage the full tables-plus-posture snapshot;
 determinate failures attempt to restore both. Lost persistence acknowledgement remains ambiguous after attempted restore; rollback or post-durable finalization failure is also ambiguous.
 
@@ -985,7 +985,9 @@ state-changing apply future or restores the token.
   catalog-only `[policy]` / `[peer_groups]` changes with no effective impact on
   static neighbors or dynamic ranges, pure live policy-chain impact for
   static neighbors or accepted dynamic peers, and peer-group/session
-  reshape impact — static members and live dynamic sessions).
+  reshape impact — static members and live dynamic sessions, and
+  `[policy.explain]` / `[policy.reject_retention]`, which apply at each
+  neighbor's next session and combine with every family but `[[fib_tables]]`).
 - `unsupported_sections`: hot-reloadable sections v1 refuses until an atomic
   executor exists. Mixed policy/session effective impact and dynamic-range
   peer-group reassignments continue to report
@@ -1150,11 +1152,10 @@ runtime mutation. Ordinary unconfirmed Apply remains available.
 (Each value is prefixed `CONFIG_TRANSACTION_CONFIRMATION_STATUS_` in the proto.)
 Confirmed lifecycle transitions are also exposed through the bounded Prometheus
 counter `bgp_config_transaction_lifecycle_total{operation, outcome}`:
-`operation` is `confirm`, `abort`, `auto_revert`, or `boot_revert` (an
-unconfirmed transaction reverted at daemon startup, counted only as `success`);
-`outcome` is `success` or `failure`. The metric deliberately does not include
-`confirm_id`, candidate
-TOML, peer labels, or error strings.
+`confirm` and `boot_revert` (reversion at startup) count only `success`.
+`abort` and `auto_revert` count `success` and rollback `failure`. This is
+not a count of failed RPCs. Labels exclude `confirm_id`, candidate TOML,
+peers and error strings.
 
 Apply a pure full-set `[[fib_tables]]` transaction:
 
@@ -1244,8 +1245,11 @@ a daemon that started without any tables requires a restart.
 
 Dynamic-neighbor transactions replace the complete `[[dynamic_neighbors]]` set
 from the candidate TOML. Static-neighbor transactions support add/delete/modify:
-modifies use the same delete/re-add session-reconfigure semantics as SIGHUP,
-then roll back on apply or persistence failure.
+a modify applies
+[some fields in place](reload-matrix.md#neighbor-fields-that-keep-the-session)
+and rebuilds the session for any other, then rolls back on apply or persistence
+failure. A plan that rebuilds a session lists `effective neighbor session
+reshape` in `supported_sections`.
 
 Catalog-only transactions can stage named policy definitions, policy
 `neighbor_sets`, peer groups, and global named policy-chain assignments before a
@@ -1266,8 +1270,8 @@ import chain requires Route Refresh, so every impacted Established peer must
 have negotiated the Route Refresh capability; otherwise the apply is rejected
 and rolled back without committing the candidate.
 
-Peer-group/session reshape transactions commit peer-group field edits or
-static-neighbor peer-group reassignments that rebuild existing sessions. The
+Peer-group/session reshape transactions commit peer-group field edits that
+rebuild existing sessions. The
 executor stages the candidate on disk and the snapshot, reconfigures affected
 static peers with the same delete/re-add semantics as SIGHUP, captures prior
 peer configs for rollback, publishes the staged candidate with an
@@ -1524,14 +1528,23 @@ mask naming each selected supported override (empty only when none are selected)
 The bundled `rbgp neighbor add` command always sends `intent` with a present
 mask, even when no overrides are selected. It does not retry another payload.
 
+On create, an absent or zero `NeighborConfig.max_prefixes` inherits the
+peer-group limit. On read, check field presence: absent means unlimited,
+and zero allows no accepted prefixes before `max_prefix_action` applies.
+Older daemons omit both zero and unlimited. On those daemons, check for an
+`aggregate` row in `inbound_prefix_limits` on a fresh session; a stale or
+older response without rows cannot distinguish the two.
+
 The create override mask has a closed top-level path set:
 `families`, `required_families`, `route_server_client`, `per_client_best`,
-`strict_role`, `add_path_receive`, `add_path_send`, `add_path_send_max`, and
-`paths_limit_receive_max`. Wildcards, nested, duplicate, unknown, or partial
+`strict_role`, `add_path_receive`, `add_path_send`, `add_path_send_max`,
+`paths_limit_receive_max`, and `discard_path_attributes`. Wildcards,
+nested, duplicate, unknown, or partial
 Add-Path paths are rejected. The four Add-Path paths are one atomic block.
 Masked booleans preserve explicit `false`; masked family lists replace
 inherited lists and must be non-empty. Values outside the mask must retain
-their protobuf defaults.
+their protobuf defaults. Omit `discard_path_attributes` to inherit; mask it
+to replace the list or clear it with an empty list.
 
 CLI positive/negative pairs are mutually exclusive:
 `--[no-]route-server-client`, `--[no-]per-client-best`, and
@@ -1547,7 +1560,7 @@ neighbors resolve to IPv4 unicast while IPv6 neighbors resolve to IPv4 and
 IPv6 unicast.
 
 `NeighborConfig.required_families` must be a subset of `families`; otherwise
-`AddNeighbor` returns `INVALID_ARGUMENT`. Empty inherits a non-empty peer-group
+`AddNeighbor` returns `INVALID_ARGUMENT`. Only an unmasked empty list inherits a peer-group
 list; when both are empty, partial negotiation is preserved.
 `NeighborState.config.required_families` reports the effective inherited list.
 Both fields accept the same canonical labels as the configuration file:
@@ -2738,7 +2751,7 @@ The same contract backs `rbgp rib --limit N`,
 exact `total_count` plus whether the returned page is complete; it never
 follows a continuation into a potentially changing table on its own. When more
 routes match, human output prints `Next page token: <token>`, `--json` adds
-`next_page_token` to its envelope, and the `rbgp-rib/1.1` JSON-lines `end`
+`next_page_token` to its envelope, and the `rbgp-rib/1.2` JSON-lines `end`
 record carries the same field. Pass it back with `--page-token` and the same
 view, `--limit`, filters, and output mode for the next page. Human output walks
 the live table: a table change does not return `ABORTED`. A matching row present

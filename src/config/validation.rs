@@ -1141,6 +1141,15 @@ impl Config {
                         reason: e.to_string(),
                     }
                 })?;
+                if addr == IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
+                    return Err(ConfigError::InvalidNeighborConfig {
+                        address: neighbor.label(),
+                        field: "address".to_string(),
+                        reason:
+                            "0.0.0.0 is reserved for local injection; use the peer's actual address"
+                                .to_string(),
+                    });
+                }
                 // A mapped address can only ever work actively: its passive
                 // SYNs arrive as IPv4 and are dropped as unknown. Write the
                 // IPv4 form instead.
@@ -1824,11 +1833,8 @@ impl Config {
 
             // Peer group must exist
             let Some(group) = self.peer_groups.get(&dn.peer_group) else {
-                return Err(ConfigError::InvalidDynamicNeighbor {
-                    reason: format!(
-                        "dynamic_neighbors[{i}]: peer_group {:?} not defined",
-                        dn.peer_group
-                    ),
+                return Err(ConfigError::UndefinedPeerGroup {
+                    name: dn.peer_group.clone(),
                 });
             };
 
@@ -3959,6 +3965,13 @@ fn validate_peer_group(
     local_asn: u32,
     store: &mut rustbgpd_policy::sets::SetStore,
 ) -> Result<(), ConfigError> {
+    if name.trim().is_empty() {
+        return Err(ConfigError::InvalidNeighborConfig {
+            address: format!("peer_group.{name}"),
+            field: "name".to_string(),
+            reason: "give the peer group a name containing a non-whitespace character".to_string(),
+        });
+    }
     if name.len() > rustbgpd_api::MAX_PEER_GROUP_NAME_BYTES {
         return Err(ConfigError::InvalidNeighborConfig {
             address: format!("peer_group.{name}"),
