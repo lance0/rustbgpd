@@ -1160,11 +1160,21 @@ impl RibManager {
         &self,
         peer: PeerId,
     ) -> Option<[usize; 2]> {
-        let gid = self.vpn_grouped_member_of(peer)?;
-        let group = self.group_ribs.get(&gid)?;
-        if let Some(counts) = self.initial_group_admitted_counts(peer) {
+        if self.vpn_grouped_member_of(peer).is_some()
+            && let Some(counts) = self.initial_group_admitted_counts(peer)
+        {
             return Some([counts[2], counts[3]]);
         }
+        self.grouped_exportable_vpn_lens(peer)
+    }
+
+    /// `[VPN-IPv4, VPN-IPv6]` routes that the group has for a member, without
+    /// the ones that its own export refuses.
+    pub(in crate::manager) fn grouped_exportable_vpn_lens(
+        &self,
+        peer: PeerId,
+    ) -> Option<[usize; 2]> {
+        let group = self.group_ribs.get(&self.vpn_grouped_member_of(peer)?)?;
         let mut lens = [0_usize; 2];
         for ((afi, safi), count) in group.family_counts_for(peer) {
             if safi == Safi::MplsVpn {
