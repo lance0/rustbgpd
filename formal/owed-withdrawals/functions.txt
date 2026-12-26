@@ -1,7 +1,7 @@
-reviewed: 3978c64aa456ba45
+reviewed: 38c9ecda404fb1ee
 crates/rib/src/manager/outbound_owing.rs RibManager::owing_gate 242bfb27afd92f6a
 crates/rib/src/manager/outbound_owing.rs RibManager::mark_owed_inner 92a3609480381f2d
-crates/rib/src/manager/outbound_owing.rs RibManager::owing_resync_covered 3ac7af7beb063612
+crates/rib/src/manager/outbound_owing.rs RibManager::owing_resync_covered bddf2fba1d36b208
 crates/rib/src/manager/outbound_owing.rs RibManager::owed_key_kept 39a19144f40dabf4
 crates/rib/src/manager/outbound_owing.rs RibManager::owing_keyed_step b69edf655beddbf6
 crates/rib/src/manager/outbound_owing.rs RibManager::owing_keyed_pass 4471a31588f51aa1

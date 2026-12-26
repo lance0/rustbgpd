@@ -9339,6 +9339,12 @@ impl RibManager {
         if !self.outbound_peers.contains_key(&peer) {
             return;
         }
+        if old.as_ref().is_none_or(RtcMembership::is_empty)
+            && !new.is_empty()
+            && self.start_private_vpn_tables(peer)
+        {
+            return;
+        }
         if let Some(gid) = self.vpn_grouped_member_of(peer) {
             // Absent prior membership on a live RTC registration
             // resolves to strict empty — the `rtc_export_filter` rule.

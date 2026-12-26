@@ -2148,6 +2148,7 @@ mod peer_metric_series;
 mod per_client_best;
 mod policy;
 mod policy_filtered_inventory;
+mod private_vpn_histories;
 mod ready_drain;
 mod refresh;
 mod refresh_snapshot;

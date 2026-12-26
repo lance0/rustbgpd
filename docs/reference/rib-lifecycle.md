@@ -52,9 +52,9 @@ finishes the unit it is in, and one unit can be a whole table.
 | Kept private: ORF, ORR, conditional advertisement, peer-context policy, slow-peer isolation | Initial table **one turn** per receiver; not measured | Window; work grows with receivers | **paced** row cursor; fallback resync one turn | One turn per request | Members **paced** by command, a whole-table resync each; not measured | **paced** row cursor | Large fanout **paced**. Private single-best measured |
 | Add-Path send | Initial unicast table **paced** from 10,000 routes; with an outbound prefix limit, as kept private. Not measured | As kept private | As kept private; not measured with several paths | One turn per request | As kept private | As kept private; not measured with several paths | Large fanout uses narrow key pages. Not measured |
 | Dual-stack (IPv4 and IPv6 unicast) | As its row above; one table holds both families | As its row above | As above, per family | Per family | As its row above | Each family released separately | Selection as its row above; separate unicast pages per AFI |
-| Unicast plus EVPN or VPN | Table build and initial table together in **one turn**; not measured | EVPN fanout in **bounded turns**; later input waits for it | EVPN and private VPN **paced** cursor; grouped VPN: member resync one turn | One turn; RT change walks the group VPN table | Members **paced** by command; not measured | Unicast as plain; VPN and EVPN selection one turn, private rows by cursor | Large unicast fanout **paced**. EVPN and VPN selection in teardown turn. Last member's group output **paced**, including VPN and per-client best paths, unless the group owns EVPN routes |
+| Unicast plus EVPN or VPN | Large private EVPN and single-best VPN **paced**; grouped VPN and the mixed unicast table **one turn**. Empty RT interest skips both VPN inventories | EVPN fanout in **bounded turns**; later input waits for it | EVPN and private VPN **paced** cursor; grouped VPN: member resync one turn | One turn; RT change walks the group VPN table | Members **paced** by command; not measured | Unicast as plain; VPN and EVPN selection one turn, private rows by cursor | Large unicast fanout **paced**. EVPN and VPN selection in teardown turn. Last member's group output **paced**, including VPN and per-client best paths, unless the group owns EVPN routes |
 | Labeled unicast | Initial table one turn; not measured | One message at a time; not measured | **paced** cursor per AFI; fallback resync one turn | One turn; not measured | Members **paced** by command; not measured | Selection one turn; rows by cursor; not timed | Labeled routes in teardown turn. Not measured |
-| Group member holding a private family | Private family built in the initial-table turn | Private family staged per receiver | EVPN, labeled or FlowSpec cursor; far behind: a capture of the group table | As the family's row | Members **paced** by command; not measured | Private family follows from the resync ticks | By family. Large unicast and FlowSpec fanout **paced** |
+| Group member holding a private family | Large private EVPN as above; otherwise in the initial-table turn | Private family staged per receiver | EVPN, labeled or FlowSpec cursor; far behind: a capture of the group table | As the family's row | Members **paced** by command; not measured | Private family follows from the resync ticks | By family. Large unicast and FlowSpec fanout **paced** |
 
 How to read the rows:
 
@@ -598,17 +598,26 @@ if needed. Any other session keeps its own Adj-RIB-Out.
   build and the replay together. Not measured for those shapes.
 
 **Initial table.** `send_initial_table` replays the group table (or, for a
-private receiver, walks the Loc-RIB). Unless the paged replay or the paged
-Add-Path table below applies, it commits the result in one turn:
+private receiver, walks the Loc-RIB). Except for the paged tables below,
+it commits the result in one turn:
 its own turn after a paced build, the registration turn otherwise. It is
 a whole-table operation: one per peer at a time, not charged against the
 receiver's row credit ([`outbound_credit.rs`](../../crates/rib/src/outbound_credit.rs)).
-Private families (EVPN, labeled unicast and the rest) are built in the same
-turn, which reads only the tables of families the session is sent.
+That turn reads only the tables of families the session is sent.
 End-of-RIB for each family follows its routes, in the same turn unless a
 hold delays it (ORF below; selection, RT-Constrain and grace holds under
 [Restart](#restart)).
 
+- *Private EVPN and single-best VPN.* From 10,000 routes in either
+  negotiated table, a fresh receiver reads at most 1,024 Loc-RIB buckets
+  per step. This also applies when the first Route Target arrives after
+  an empty RT-Constrain join. The receiver spends row credit and retries
+  a refused page. Each family catches up on changes and withdrawals
+  before its End-of-RIB. A refresh waits for the table; a new session
+  discards the old position. A regroup or a change that requires a full
+  resync uses the rows already admitted to the writer. Grouped VPN,
+  VPN Add-Path, outbound prefix limits and recovery with prior state
+  keep the one-turn path. A mixed unicast table still runs in one turn.
 - Queued joiners of one plain group share a replay: up to 64 registrations
   complete in one turn from one payload (`take_join_cohort`). Per-client
   best groups and sessions with Add-Path, ORF, ORR or conditional
