@@ -8,5 +8,5 @@
   `rbgp rib received PEER --rejected`. `rustbgpd --check` run by another user
   says that the gRPC socket directory was not checked, not that it is unsafe.
   **Operator-visible:** a plan that can be applied ends with a `next:` line
-  that holds the complete `rbgp config apply` command. Exit codes and JSON
-  output are unchanged.
+  that holds the complete `rbgp config apply` command, with the connection
+  options of the plan. Exit codes and JSON output are unchanged.
