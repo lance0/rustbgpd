@@ -390,6 +390,47 @@ async fn accept_tls(
     }
 }
 
+/// Client action for a config transaction, independent of the diagnostic text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConfigErrorReason {
+    Replan,
+    InvalidRequest,
+    Pending,
+    NoPending,
+    RetryLater,
+    OperatorRequired,
+    OutcomeUnknown,
+    AccessDenied,
+}
+
+impl ConfigErrorReason {
+    /// Refuse a transaction precondition without changing its public status code.
+    #[must_use]
+    pub fn refusal(self, message: String) -> ConfigTransactionApplyError {
+        ConfigTransactionApplyError::Refused(self, message)
+    }
+
+    pub(crate) fn status(self, mut status: Status) -> Status {
+        let reason = match self {
+            Self::Replan => "CONFIG_REPLAN_REQUIRED",
+            Self::InvalidRequest => "CONFIG_INVALID_REQUEST",
+            Self::Pending => "CONFIG_TRANSACTION_PENDING",
+            Self::NoPending => "NO_PENDING_CONFIG_TRANSACTION",
+            Self::RetryLater => "CONFIG_RETRY_LATER",
+            Self::OperatorRequired => "CONFIG_OPERATOR_REQUIRED",
+            Self::OutcomeUnknown => "CONFIG_OUTCOME_UNKNOWN",
+            Self::AccessDenied => "CONFIG_ACCESS_DENIED",
+        };
+        let mut detailed = crate::injection_service::status_with_reason(
+            status.code(),
+            reason,
+            status.message().to_owned(),
+        );
+        std::mem::swap(detailed.metadata_mut(), status.metadata_mut());
+        detailed
+    }
+}
+
 /// Error returned by the daemon-owned config transaction apply hook.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ConfigTransactionApplyError {
@@ -397,9 +438,10 @@ pub enum ConfigTransactionApplyError {
     InvalidArgument(String),
     /// The targeted resource no longer exists.
     NotFound(String),
-    /// The request targets a stale runtime snapshot or an unavailable runtime
-    /// precondition such as missing persisted config.
+    /// A runtime precondition that requires operator attention.
     FailedPrecondition(String),
+    /// A precondition for which a client has a more specific response.
+    Refused(ConfigErrorReason, String),
     /// Required runtime actor or persistence channel is unavailable.
     Unavailable(String),
     /// The request could not acquire the runtime config coordinator in time.
@@ -434,15 +476,29 @@ impl ConfigTransactionApplyError {
     /// The gRPC status `ConfigService` returns for this error.
     #[must_use]
     pub fn into_status(self) -> Status {
+        // Encode the final diagnostic, including the compensation prefix and trailer.
+        let cause = match &self {
+            Self::FullyCompensated(inner) => inner.as_ref(),
+            cause => cause,
+        };
+        if let Self::Refused(reason, _) = cause {
+            return (*reason).status(self.plain_status());
+        }
+        crate::config_service::transaction_status(self.plain_status())
+    }
+
+    pub(crate) fn plain_status(self) -> Status {
         match self {
             Self::InvalidArgument(message) => Status::invalid_argument(message),
             Self::NotFound(message) => Status::not_found(message),
-            Self::FailedPrecondition(message) => Status::failed_precondition(message),
+            Self::Refused(_, message) | Self::FailedPrecondition(message) => {
+                Status::failed_precondition(message)
+            }
             Self::Unavailable(message) => Status::unavailable(message),
             Self::DeadlineExceeded(message) => Status::deadline_exceeded(message),
             Self::Internal(message) => Status::internal(message),
             Self::RecoveryRequired { message, .. } => Status::aborted(message),
-            Self::FullyCompensated(error) => fully_compensated_status(&error.into_status()),
+            Self::FullyCompensated(error) => fully_compensated_status(&error.plain_status()),
         }
     }
 }
@@ -452,6 +508,7 @@ impl std::fmt::Display for ConfigTransactionApplyError {
         match self {
             Self::InvalidArgument(message)
             | Self::NotFound(message)
+            | Self::Refused(_, message)
             | Self::FailedPrecondition(message)
             | Self::Unavailable(message)
             | Self::DeadlineExceeded(message)

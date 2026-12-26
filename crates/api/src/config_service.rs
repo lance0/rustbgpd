@@ -22,9 +22,10 @@ use crate::peer_types::{
 use crate::proto;
 use crate::runtime_config_settlement::OwnedRuntimeConfigRequestContext;
 use crate::server::{
-    ConfigHistoryListFn, ConfigRollbackFn, ConfigRollbackPreviewFn, ConfigTransactionAbortFn,
-    ConfigTransactionApplyContext, ConfigTransactionApplyError, ConfigTransactionApplyFn,
-    ConfigTransactionConfirmFn, ConfigTransactionStatusFn, LastSighupReloadFn, read_only_rejection,
+    ConfigErrorReason, ConfigHistoryListFn, ConfigRollbackFn, ConfigRollbackPreviewFn,
+    ConfigTransactionAbortFn, ConfigTransactionApplyContext, ConfigTransactionApplyError,
+    ConfigTransactionApplyFn, ConfigTransactionConfirmFn, ConfigTransactionStatusFn,
+    LastSighupReloadFn, read_only_rejection,
 };
 
 pub(super) const CONFIG_OPERATION_TIMEOUT: Duration = Duration::from_mins(30);
@@ -289,10 +290,28 @@ pub fn update_group_impact_to_proto(
 /// (`FAILED_PRECONDITION`) — consistent with the apply path — not a malformed
 /// request. Candidate validation errors map to `INVALID_ARGUMENT`; internal
 /// plan failures map to `INTERNAL`.
+pub(crate) fn transaction_status(status: Status) -> Status {
+    use tonic::Code;
+    if !status.details().is_empty() {
+        return status;
+    }
+    match status.code() {
+        Code::InvalidArgument | Code::NotFound => ConfigErrorReason::InvalidRequest,
+        Code::Unavailable | Code::DeadlineExceeded | Code::ResourceExhausted => {
+            ConfigErrorReason::RetryLater
+        }
+        Code::FailedPrecondition | Code::Internal => ConfigErrorReason::OperatorRequired,
+        Code::Aborted => ConfigErrorReason::OutcomeUnknown,
+        Code::PermissionDenied | Code::Unauthenticated => ConfigErrorReason::AccessDenied,
+        _ => return status,
+    }
+    .status(status)
+}
+
 fn plan_error_to_status(error: RuntimeConfigTransactionPlanError) -> Status {
     match error {
         RuntimeConfigTransactionPlanError::StaleSnapshot { .. } => {
-            Status::failed_precondition(error.message())
+            ConfigErrorReason::Replan.status(Status::failed_precondition(error.message()))
         }
         RuntimeConfigTransactionPlanError::InvalidCandidate(message) => {
             Status::invalid_argument(message)
@@ -346,7 +365,7 @@ impl proto::config_service_server::ConfigService for ConfigService {
         request: Request<proto::PlanConfigTransactionRequest>,
     ) -> Result<Response<proto::ConfigTransactionPlanResponse>, Status> {
         if let Some(status) = read_only_rejection(self.max_tier) {
-            return Err(status);
+            return Err(transaction_status(status));
         }
         set_request_summary(
             &request,
@@ -370,10 +389,11 @@ impl proto::config_service_server::ConfigService for ConfigService {
             },
             "peer manager dropped config transaction plan reply",
         )
-        .await?
+        .await
+        .map_err(transaction_status)?
         {
             Ok(plan) => Ok(Response::new(transaction_plan_to_proto(plan))),
-            Err(error) => Err(plan_error_to_status(error)),
+            Err(error) => Err(transaction_status(plan_error_to_status(error))),
         }
     }
 
@@ -382,7 +402,7 @@ impl proto::config_service_server::ConfigService for ConfigService {
         request: Request<tonic::Streaming<proto::StreamPlanConfigTransactionRequest>>,
     ) -> Result<Response<proto::StreamPlanConfigTransactionResponse>, Status> {
         if let Some(status) = read_only_rejection(self.max_tier) {
-            return Err(status);
+            return Err(transaction_status(status));
         }
         stream::stream_plan_config_transaction(
             self.resolved_stream_plan(),
@@ -391,6 +411,7 @@ impl proto::config_service_server::ConfigService for ConfigService {
             request,
         )
         .await
+        .map_err(transaction_status)
     }
 
     async fn stream_apply_config_transaction(
@@ -398,7 +419,7 @@ impl proto::config_service_server::ConfigService for ConfigService {
         request: Request<tonic::Streaming<proto::StreamApplyConfigTransactionRequest>>,
     ) -> Result<Response<proto::ConfigTransactionApplyResponse>, Status> {
         if let Some(status) = read_only_rejection(self.max_tier) {
-            return Err(status);
+            return Err(transaction_status(status));
         }
         stream::apply::stream_apply_config_transaction(
             self.resolved_stream_plan(),
@@ -407,6 +428,7 @@ impl proto::config_service_server::ConfigService for ConfigService {
             request,
         )
         .await
+        .map_err(transaction_status)
     }
 
     async fn apply_config_transaction(
@@ -414,7 +436,7 @@ impl proto::config_service_server::ConfigService for ConfigService {
         request: Request<proto::ApplyConfigTransactionRequest>,
     ) -> Result<Response<proto::ConfigTransactionApplyResponse>, Status> {
         if let Some(status) = read_only_rejection(self.max_tier) {
-            return Err(status);
+            return Err(transaction_status(status));
         }
         set_request_summary(
             &request,
@@ -430,9 +452,9 @@ impl proto::config_service_server::ConfigService for ConfigService {
         let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let request = request.into_inner();
         let Some(transaction_apply) = &self.transaction_apply else {
-            return Err(Status::failed_precondition(
+            return Err(transaction_status(Status::failed_precondition(
                 "ConfigService.ApplyConfigTransaction executor is unavailable",
-            ));
+            )));
         };
         let (context, _attachment) = ConfigTransactionApplyContext::unary_with_principal(principal);
         transaction_apply(request, context)
@@ -446,7 +468,7 @@ impl proto::config_service_server::ConfigService for ConfigService {
         request: Request<proto::ConfirmConfigTransactionRequest>,
     ) -> Result<Response<proto::ConfirmConfigTransactionResponse>, Status> {
         if let Some(status) = read_only_rejection(self.max_tier) {
-            return Err(status);
+            return Err(transaction_status(status));
         }
         set_request_summary(
             &request,
@@ -454,9 +476,9 @@ impl proto::config_service_server::ConfigService for ConfigService {
         );
         let request = request.into_inner();
         let Some(transaction_confirm) = &self.transaction_confirm else {
-            return Err(Status::failed_precondition(
+            return Err(transaction_status(Status::failed_precondition(
                 "ConfigService.ConfirmConfigTransaction executor is unavailable",
-            ));
+            )));
         };
         let (context, _attachment) = OwnedRuntimeConfigRequestContext::unary();
         transaction_confirm(request, context)
@@ -470,7 +492,7 @@ impl proto::config_service_server::ConfigService for ConfigService {
         request: Request<proto::AbortConfigTransactionRequest>,
     ) -> Result<Response<proto::AbortConfigTransactionResponse>, Status> {
         if let Some(status) = read_only_rejection(self.max_tier) {
-            return Err(status);
+            return Err(transaction_status(status));
         }
         set_request_summary(
             &request,
@@ -479,9 +501,9 @@ impl proto::config_service_server::ConfigService for ConfigService {
         let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let request = request.into_inner();
         let Some(transaction_abort) = &self.transaction_abort else {
-            return Err(Status::failed_precondition(
+            return Err(transaction_status(Status::failed_precondition(
                 "ConfigService.AbortConfigTransaction executor is unavailable",
-            ));
+            )));
         };
         let (context, _attachment) =
             OwnedRuntimeConfigRequestContext::unary_with_principal(principal);
@@ -505,7 +527,7 @@ impl proto::config_service_server::ConfigService for ConfigService {
         transaction_status(request)
             .await
             .map(Response::new)
-            .map_err(ConfigTransactionApplyError::into_status)
+            .map_err(ConfigTransactionApplyError::plain_status)
     }
 
     async fn get_last_sighup_reload(
@@ -543,7 +565,7 @@ impl proto::config_service_server::ConfigService for ConfigService {
         history_list(request)
             .await
             .map(Response::new)
-            .map_err(ConfigTransactionApplyError::into_status)
+            .map_err(ConfigTransactionApplyError::plain_status)
     }
 
     async fn preview_config_rollback(
@@ -556,20 +578,25 @@ impl proto::config_service_server::ConfigService for ConfigService {
         );
         let request = request.into_inner();
         if request.index == 0 {
-            return Err(Status::invalid_argument(
+            return Err(transaction_status(Status::invalid_argument(
                 "rollback preview index must be >= 1",
-            ));
+            )));
         }
-        let preview = self.rollback_preview.as_ref().ok_or_else(|| {
-            Status::failed_precondition(
-                "ConfigService.PreviewConfigRollback executor is unavailable",
-            )
-        })?;
+        let preview = self
+            .rollback_preview
+            .as_ref()
+            .ok_or_else(|| {
+                Status::failed_precondition(
+                    "ConfigService.PreviewConfigRollback executor is unavailable",
+                )
+            })
+            .map_err(transaction_status)?;
         // Request-scoped read: timeout/cancellation abandons only diagnostic
         // work. It never enters the owned mutation or confirmation executor.
         tokio::time::timeout(CONFIG_OPERATION_TIMEOUT, preview(request))
             .await
-            .map_err(|_| Status::deadline_exceeded("config rollback preview exceeded deadline"))?
+            .map_err(|_| Status::deadline_exceeded("config rollback preview exceeded deadline"))
+            .map_err(transaction_status)?
             .map(transaction_plan_to_proto)
             .map(Response::new)
             .map_err(ConfigTransactionApplyError::into_status)
@@ -580,7 +607,7 @@ impl proto::config_service_server::ConfigService for ConfigService {
         request: Request<proto::RollbackConfigTransactionRequest>,
     ) -> Result<Response<proto::ConfigTransactionApplyResponse>, Status> {
         if let Some(status) = read_only_rejection(self.max_tier) {
-            return Err(status);
+            return Err(transaction_status(status));
         }
         set_request_summary(
             &request,
@@ -596,9 +623,9 @@ impl proto::config_service_server::ConfigService for ConfigService {
         let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let request = request.into_inner();
         let Some(rollback) = &self.rollback else {
-            return Err(Status::failed_precondition(
+            return Err(transaction_status(Status::failed_precondition(
                 "ConfigService.RollbackConfigTransaction executor is unavailable",
-            ));
+            )));
         };
         let (context, _attachment) =
             OwnedRuntimeConfigRequestContext::unary_with_principal(principal);

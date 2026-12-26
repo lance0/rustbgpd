@@ -27,6 +27,15 @@ use crate::audit::{GrpcAuditHandle, stream_plan_config_transaction_summary};
 use crate::authz::PrincipalRole;
 use crate::peer_types::{PeerManagerCommand, RuntimeConfigTransactionStatus};
 use crate::proto;
+use crate::server::ConfigErrorReason;
+
+fn candidate_limit(message: &str) -> Status {
+    ConfigErrorReason::InvalidRequest.status(Status::resource_exhausted(message))
+}
+
+fn replan_required(message: &str) -> Status {
+    ConfigErrorReason::Replan.status(Status::failed_precondition(message))
+}
 
 const SPOOL_DIRECTORY: &str = "stream-plan-v1";
 const SPOOL_PREFIX: &str = ".candidate-";
@@ -294,13 +303,13 @@ impl StreamPlanState {
             .lock()
             .map_err(|_| Status::internal("streamed config plan-token state is unavailable"))?;
         let Some(index) = tokens.iter().position(|binding| binding.token == token) else {
-            return Err(Status::failed_precondition(
+            return Err(replan_required(
                 "plan_token is unknown, expired, or evicted; plan again",
             ));
         };
         if tokens[index].expires_at <= now {
             tokens.remove(index);
-            return Err(Status::failed_precondition(
+            return Err(replan_required(
                 "plan_token is unknown, expired, or evicted; plan again",
             ));
         }
@@ -309,7 +318,7 @@ impl StreamPlanState {
             || &binding.candidate_sha256 != candidate_sha256
             || binding.candidate_length != candidate_length
         {
-            return Err(Status::failed_precondition(
+            return Err(replan_required(
                 "plan_token does not match the runtime snapshot or candidate bytes; plan again",
             ));
         }
@@ -537,14 +546,14 @@ pub(super) async fn stream_plan_config_transaction(
                     ));
                 }
                 if chunk.len() > state.limits.max_chunk_bytes {
-                    return Err(Status::resource_exhausted("candidate chunk exceeds limit"));
+                    return Err(candidate_limit("candidate chunk exceeds limit"));
                 }
                 let chunk_len = u64::try_from(chunk.len())
-                    .map_err(|_| Status::resource_exhausted("candidate exceeds limit"))?;
+                    .map_err(|_| candidate_limit("candidate exceeds limit"))?;
                 length = length
                     .checked_add(chunk_len)
                     .filter(|length| *length <= state.limits.max_candidate_bytes)
-                    .ok_or_else(|| Status::resource_exhausted("candidate exceeds limit"))?;
+                    .ok_or_else(|| candidate_limit("candidate exceeds limit"))?;
                 timeout_at(deadline, spool.file.write_all(&chunk))
                     .await
                     .map_err(|_| {
@@ -610,10 +619,10 @@ pub(super) async fn stream_plan_config_transaction(
         .map_err(|_| Status::internal("failed to inject streamed config test corruption"))?;
     }
     let capacity = usize::try_from(length)
-        .map_err(|_| Status::resource_exhausted("candidate exceeds platform capacity"))?;
+        .map_err(|_| candidate_limit("candidate exceeds platform capacity"))?;
     let read_capacity = capacity
         .checked_add(1)
-        .ok_or_else(|| Status::resource_exhausted("candidate exceeds platform capacity"))?;
+        .ok_or_else(|| candidate_limit("candidate exceeds platform capacity"))?;
     let mut candidate = Vec::new();
     candidate
         .try_reserve_exact(read_capacity)
@@ -791,6 +800,7 @@ mod tests {
     use crate::authz::{AuthTier, PrincipalRole};
     use crate::authz_runtime::{GrpcAuthAuditContext, GrpcAuthnKind, GrpcAuthzLayer};
     use crate::config_service::ConfigService;
+    use crate::injection_service::error_info_reason;
     use crate::proto::config_service_client::ConfigServiceClient;
     use crate::proto::config_service_server::ConfigServiceServer;
     use crate::server::{AuthInterceptor, ConfigTransactionApplyFn};
@@ -848,6 +858,143 @@ mod tests {
 
     fn consume_error_code(result: Result<(), Status>) -> tonic::Code {
         result.unwrap_err().code()
+    }
+
+    fn listed_reason(status: &Status, code: tonic::Code) -> String {
+        let reason = error_info_reason(status, code);
+        let api = include_str!("../../../../docs/reference/api.md");
+        let rows = api
+            .split_once("| Reason | Client action |\n")
+            .unwrap()
+            .1
+            .split("\n\n")
+            .next()
+            .unwrap();
+        let key = format!("| `{reason}` |");
+        assert!(
+            rows.lines().any(|row| row.starts_with(&key)),
+            "unlisted ErrorInfo reason: {reason}"
+        );
+        reason
+    }
+
+    fn refusing_service(peers: mpsc::Sender<PeerManagerCommand>) -> ConfigService {
+        // Identical diagnostics must not collapse different client actions.
+        ConfigService::new(AuthTier::OperatorOnly, peers).with_transaction_hooks(
+            Some(Arc::new(|_, _| {
+                Box::pin(async { Err(ConfigErrorReason::Pending.refusal("refused".into())) })
+            })),
+            Some(Arc::new(|_, _| {
+                Box::pin(async { Err(ConfigErrorReason::NoPending.refusal("refused".into())) })
+            })),
+            None,
+            None,
+            None,
+            Some(Arc::new(|_, _| {
+                Box::pin(async {
+                    Err(ConfigErrorReason::InvalidRequest
+                        .refusal("refused".into())
+                        .fully_compensated())
+                })
+            })),
+        )
+    }
+
+    #[tokio::test]
+    async fn transaction_and_walk_reasons_cross_grpc_with_original_trailers() {
+        use crate::proto::rib_service_client::RibServiceClient;
+        use crate::proto::rib_service_server::RibServiceServer;
+        use crate::rib_service::RibService;
+        use rustbgpd_rib::{RibUpdate, RoutePageError};
+        use tonic::Code;
+
+        let (peers, mut requests) = mpsc::channel(1);
+        let (rib, mut pages) = mpsc::channel(1);
+        let config = refusing_service(peers);
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let server = tokio::spawn(
+            Server::builder()
+                .add_service(ConfigServiceServer::new(config))
+                .add_service(RibServiceServer::new(RibService::new(rib)))
+                .serve_with_incoming(TcpListenerStream::new(socket)),
+        );
+        let channel = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = ConfigServiceClient::new(channel.clone());
+        let mut routes = RibServiceClient::new(channel);
+        let apply = client
+            .apply_config_transaction(proto::ApplyConfigTransactionRequest::default())
+            .await
+            .unwrap_err();
+        let confirm = client
+            .confirm_config_transaction(proto::ConfirmConfigTransactionRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(apply.message(), "refused");
+        assert_eq!(confirm.message(), apply.message());
+        assert_eq!(
+            listed_reason(&apply, Code::FailedPrecondition),
+            "CONFIG_TRANSACTION_PENDING"
+        );
+        assert_eq!(
+            listed_reason(&confirm, Code::FailedPrecondition),
+            "NO_PENDING_CONFIG_TRANSACTION"
+        );
+        let rollback = client
+            .rollback_config_transaction(proto::RollbackConfigTransactionRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            listed_reason(&rollback, Code::FailedPrecondition),
+            "CONFIG_INVALID_REQUEST"
+        );
+        assert_eq!(
+            rollback
+                .metadata()
+                .get("rustbgpd-runtime-config-outcome")
+                .unwrap(),
+            "fully-compensated"
+        );
+        assert_eq!(
+            rollback.message(),
+            "runtime effects were fully compensated; retry may repeat transient runtime changes: refused"
+        );
+        let plan = client.plan_config_transaction(proto::PlanConfigTransactionRequest::default());
+        tokio::spawn(async move {
+            let Some(PeerManagerCommand::PlanConfigTransaction { reply, .. }) =
+                requests.recv().await
+            else {
+                panic!("expected plan")
+            };
+            reply
+                .send(Err(
+                    crate::peer_types::RuntimeConfigTransactionPlanError::StaleSnapshot {
+                        expected: "old".into(),
+                        current: "new".into(),
+                    },
+                ))
+                .unwrap();
+        });
+        assert_eq!(
+            listed_reason(&plan.await.unwrap_err(), Code::FailedPrecondition),
+            "CONFIG_REPLAN_REQUIRED"
+        );
+        let page = routes.list_best_routes(proto::ListRoutesRequest::default());
+        tokio::spawn(async move {
+            let Some(RibUpdate::QueryRoutesPage { reply, .. }) = pages.recv().await else {
+                panic!("expected page")
+            };
+            reply.send(Err(RoutePageError::Invalidated)).unwrap();
+        });
+        assert_eq!(
+            listed_reason(&page.await.unwrap_err(), Code::Aborted),
+            "WALK_INVALIDATED"
+        );
+        server.abort();
     }
 
     async fn spawn_listener(
@@ -1685,6 +1832,7 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.code(), code);
             assert_eq!(error.message(), message);
+            assert_eq!(listed_reason(&error, code), "CONFIG_INVALID_REQUEST");
             assert!(has_token(&state, token));
             assert_eq!(calls.load(Ordering::SeqCst), 0);
         }
@@ -1756,6 +1904,10 @@ mod tests {
         assert_eq!(
             error.message(),
             "ConfigService.StreamApplyConfigTransaction executor is unavailable"
+        );
+        assert_eq!(
+            listed_reason(&error, tonic::Code::FailedPrecondition),
+            "CONFIG_OPERATOR_REQUIRED"
         );
         assert!(has_token(&state, token));
         let observer = &missing_executor.audit_observer;
@@ -1858,6 +2010,10 @@ mod tests {
                 tonic::Code::PermissionDenied,
                 "listener is read-only; mutating RPCs are not permitted"
             )
+        );
+        assert_eq!(
+            listed_reason(&error, tonic::Code::PermissionDenied),
+            "CONFIG_ACCESS_DENIED"
         );
         assert!(has_token(&state, token));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -2005,6 +2161,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(mismatch.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            listed_reason(&mismatch, tonic::Code::FailedPrecondition),
+            "CONFIG_REPLAN_REQUIRED"
+        );
         assert!(has_token(&state, token));
         assert!(hook_rx.try_recv().is_err());
 
@@ -2122,11 +2282,19 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(blocked_plan.code(), tonic::Code::DeadlineExceeded);
+        assert_eq!(
+            listed_reason(&blocked_plan, tonic::Code::DeadlineExceeded),
+            "CONFIG_RETRY_LATER"
+        );
         assert!(peer_rx.try_recv().is_err());
         tokio::time::advance(Duration::from_secs(31)).await;
         let deadline = apply.await.unwrap().unwrap_err();
         assert_eq!(deadline.code(), tonic::Code::DeadlineExceeded);
         assert!(deadline.message().contains("apply continues to settlement"));
+        assert_eq!(
+            listed_reason(&deadline, tonic::Code::DeadlineExceeded),
+            "CONFIG_OUTCOME_UNKNOWN"
+        );
         assert_eq!(
             state.try_admit().unwrap_err().code(),
             tonic::Code::ResourceExhausted

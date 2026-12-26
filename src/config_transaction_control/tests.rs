@@ -1586,8 +1586,8 @@ fn transaction_plan_errors_map_without_string_matching() {
         current: "new".to_string(),
     });
     assert!(matches!(
-        stale,
-        ConfigTransactionApplyError::FailedPrecondition(ref message)
+        &stale,
+        ConfigTransactionApplyError::Refused(ConfigErrorReason::Replan, message)
             if message.contains("expected old, current new")
     ));
 
@@ -4129,8 +4129,8 @@ async fn oversized_v3_prior_is_a_precondition_failure_before_publication_or_muta
         .await
         .unwrap_err();
     assert!(matches!(
-        error,
-        ConfigTransactionApplyError::FailedPrecondition(ref message)
+        &error,
+        ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)
             if message.contains(&format!("{prior_bytes} bytes"))
                 && message.contains(&format!("limit of {limit} bytes"))
                 && message.contains("without confirmation")
@@ -5334,7 +5334,7 @@ async fn assert_ambiguous_apply_failure_wedges(
         .await
         .expect_err("a second confirmed apply must be rejected while wedged");
     assert!(
-        matches!(overlap_err, ConfigTransactionApplyError::FailedPrecondition(ref message)
+        matches!(&overlap_err, ConfigTransactionApplyError::Refused(ConfigErrorReason::OutcomeUnknown, message)
             if message.contains("ambiguous")),
         "{overlap_err:?}"
     );
@@ -5715,7 +5715,7 @@ remote_asn = 65010
         .expect_err("pending confirmed transaction must block mutations");
     assert!(matches!(
         gate_err,
-        ConfigTransactionApplyError::FailedPrecondition(_)
+        ConfigTransactionApplyError::Refused(ConfigErrorReason::Pending, _)
     ));
 
     let confirmed = controller
@@ -5750,7 +5750,16 @@ remote_asn = 65010
         .reject_if_pending("test mutation")
         .await
         .expect("confirmed transaction should release mutation gate");
-    drop(controller);
+    let repeated = controller
+        .confirm(proto::ConfirmConfigTransactionRequest {
+            confirm_id: "deploy-1".to_string(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        repeated,
+        ConfigTransactionApplyError::Refused(ConfigErrorReason::NoPending, _)
+    ));
     ack_task.abort();
 }
 
@@ -5909,7 +5918,7 @@ remote_asn = 65010
         .await
         .expect_err("wrong confirm_id must fail");
     assert!(
-        matches!(err, ConfigTransactionApplyError::FailedPrecondition(ref message)
+        matches!(&err, ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)
             if message.contains("confirmed config transaction id mismatch")),
         "{err:?}"
     );
@@ -5932,7 +5941,7 @@ remote_asn = 65010
         .expect_err("pending transaction must still gate mutations");
     assert!(matches!(
         gate_err,
-        ConfigTransactionApplyError::FailedPrecondition(_)
+        ConfigTransactionApplyError::Refused(ConfigErrorReason::Pending, _)
     ));
     ack_task.abort();
 }
@@ -5959,7 +5968,7 @@ remote_asn = 65010
         .await
         .expect_err("second confirmed apply must fail while pending");
     assert!(
-        matches!(err, ConfigTransactionApplyError::FailedPrecondition(ref message)
+        matches!(&err, ConfigTransactionApplyError::Refused(ConfigErrorReason::Pending, message)
             if message.contains("already awaiting confirmation")),
         "{err:?}"
     );
@@ -6108,7 +6117,7 @@ remote_asn = 65010
         .await
         .expect_err("a second confirmed apply must be rejected after a failed abort");
     assert!(
-        matches!(overlap_err, ConfigTransactionApplyError::FailedPrecondition(ref message)
+        matches!(&overlap_err, ConfigTransactionApplyError::Refused(ConfigErrorReason::Pending, message)
             if message.contains("awaiting confirmation")),
         "{overlap_err:?}"
     );
@@ -6767,7 +6776,7 @@ async fn real_token_confirm_window_after_session_drop(
     .await
     .expect_err("a caller's token from before the session drop must be stale");
     assert!(
-        matches!(&stale, ConfigTransactionApplyError::FailedPrecondition(message)
+        matches!(&stale, ConfigTransactionApplyError::Refused(ConfigErrorReason::Replan, message)
             if message.contains("runtime config snapshot changed")),
         "unexpected stale-token error: {stale:?}"
     );
@@ -12953,7 +12962,7 @@ async fn rollback_preview_rejects_invalid_missing_and_corrupt_rows() {
         Err(ConfigTransactionApplyError::InvalidArgument(_))
     ));
     assert!(matches!(controller.preview_rollback(9).await,
-        Err(ConfigTransactionApplyError::FailedPrecondition(message)) if message.contains("out of range")));
+        Err(ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)) if message.contains("out of range")));
     let previous = std::fs::read_dir(dir.path())
         .unwrap()
         .map(Result::unwrap)
@@ -12968,12 +12977,12 @@ async fn rollback_preview_rejects_invalid_missing_and_corrupt_rows() {
     std::fs::write(&previous, "corrupt private payload").unwrap();
     let error = controller.preview_rollback(1).await.unwrap_err();
     assert!(
-        matches!(error, ConfigTransactionApplyError::FailedPrecondition(ref message)
+        matches!(&error, ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)
         if message == "cannot roll back an unreadable config history entry")
     );
     std::fs::remove_file(previous).unwrap();
     assert!(matches!(controller.preview_rollback(1).await,
-        Err(ConfigTransactionApplyError::FailedPrecondition(message)) if message.contains("out of range")));
+        Err(ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)) if message.contains("out of range")));
     assert_snapshot_matches_config(&runtime.lock().await, &current);
     ack_task.abort();
 }
@@ -13178,7 +13187,7 @@ async fn rollback_beyond_history_errors_cleanly_without_mutation() {
         .await
         .expect_err("out-of-range rollback must fail");
     assert!(
-        matches!(err, ConfigTransactionApplyError::FailedPrecondition(ref message)
+        matches!(&err, ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)
             if message.contains("index 5 is out of range") && message.contains("1 retained entry")),
         "{err:?}"
     );
@@ -13398,8 +13407,8 @@ async fn history_redacts_unreadable_entry_metadata() {
         .await
         .expect_err("unreadable rollback must stop before the apply path");
     assert!(matches!(
-        error,
-        ConfigTransactionApplyError::FailedPrecondition(ref message)
+        &error,
+        ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)
             if message.contains("unreadable config history entry")
     ));
     assert_snapshot_matches_config(&snapshot_toml.lock().await, &current_toml);
@@ -13567,7 +13576,7 @@ async fn metadata_history_rollback_refuses_before_payload_planning_or_confirm_au
     let initial_roster = roster();
     let error = controller.preview_rollback(1).await.unwrap_err();
     assert!(
-        matches!(error, ConfigTransactionApplyError::FailedPrecondition(message)
+        matches!(error, ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)
         if message.contains("metadata-only"))
     );
     let list = controller.history().unwrap();
@@ -13602,7 +13611,7 @@ async fn metadata_history_rollback_refuses_before_payload_planning_or_confirm_au
             ));
         } else {
             assert!(
-                matches!(err, ConfigTransactionApplyError::FailedPrecondition(ref message)
+                matches!(&err, ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)
                 if message == "cannot roll back: selected config-history row is metadata-only because its normalized TOML exceeded the history payload limit"),
                 "{err:?}"
             );
