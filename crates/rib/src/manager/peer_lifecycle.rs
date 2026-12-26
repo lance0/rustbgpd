@@ -4387,6 +4387,10 @@ impl RibManager {
         });
         let llgr = self.peer_advertised_llgr_families.get(&peer).cloned();
         let rtc_filter = self.rtc_export_filter(peer, negotiated_sendable.as_ref());
+        let no_interest = rtc_filter
+            .as_ref()
+            .is_some_and(super::RtcMembership::is_empty);
+        let skip_private = no_interest || self.start_private_vpn_tables(peer);
         // RFC 5291 §6 initial-advertisement gate: suppress route advertisement
         // for families still awaiting the peer's first ROUTE-REFRESH. For a
         // non-GR peer the EoR is still emitted (an honest "empty table so
@@ -4878,14 +4882,14 @@ impl RibManager {
         // fabric has converged see an EoR with zero EVPN routes and
         // operate with no EVPN reachability until unrelated RIB churn
         // forces redistribution. Mirrors the FlowSpec staging block.
-        let mut all_evpn_keys: HashSet<rustbgpd_wire::EvpnRouteKey> =
-            sends(|safi| safi == Safi::Evpn)
-                .then(|| self.loc_rib.iter_evpn())
-                .into_iter()
-                .flatten()
-                .inspect(|_| checkpoint_at("initial_inventory"))
-                .map(crate::route::EvpnRibRoute::key)
-                .collect();
+        let mut all_evpn_keys: HashSet<rustbgpd_wire::EvpnRouteKey> = (!skip_private
+            && sends(|safi| safi == Safi::Evpn))
+        .then(|| self.loc_rib.iter_evpn())
+        .into_iter()
+        .flatten()
+        .inspect(|_| checkpoint_at("initial_inventory"))
+        .map(crate::route::EvpnRibRoute::key)
+        .collect();
         if let Some(handle) = private_evpn_recovery
             && let Ok(Some(proof)) = self.evpn_recovery.proof(handle)
         {
@@ -4983,7 +4987,7 @@ impl RibManager {
         // staging block. For an Add-Path-send peer the staged top-N draws
         // from every Adj-RIB-In identity, not just the Loc-RIB bests.
         let mut all_l3vpn_keys: HashSet<rustbgpd_wire::VpnRouteKey> =
-            sends(|safi| safi == Safi::MplsVpn)
+            (!skip_private && !vpn_group_replayed && sends(|safi| safi == Safi::MplsVpn))
                 .then(|| self.loc_rib.iter_vpn())
                 .into_iter()
                 .flatten()
@@ -4996,7 +5000,7 @@ impl RibManager {
             self.add_path_send_max_for_family(peer, (Afi::Ipv6, Safi::MplsVpn)) > 0;
         #[cfg(test)]
         let mut vpn_inventory_keys = 0usize;
-        if vpn_v4_add_path || vpn_v6_add_path {
+        if !no_interest && (vpn_v4_add_path || vpn_v6_add_path) {
             for rib in self.ribs.values() {
                 all_l3vpn_keys.extend(
                     rib.iter_vpn_slots()
