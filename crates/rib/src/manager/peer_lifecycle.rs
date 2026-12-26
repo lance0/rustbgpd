@@ -891,9 +891,11 @@ impl RibManager {
     /// than the first one did, and a release goes on from the finished table.
     ///
     /// Pages can therefore run beside a family that is being released. They
-    /// can also run beside a unicast family that waits for a neighbor, if
-    /// neither the source nor the Loc-RIB has a route of it. Without a
-    /// neighbor to wait for, this same turn may stage or release it.
+    /// can also run beside a unicast family that waits for a neighbor, if the
+    /// Loc-RIB has no route of it. The source's own routes of that family go
+    /// through the same pages, which select and send nothing for them. Without
+    /// a neighbor to wait for, this same turn may stage or release the family.
+    /// A source whose session ends no longer counts as one.
     pub(super) fn detached_input_refusal(&self, rib: &AdjRibIn) -> Option<PacedFallbackCause> {
         let refusal = self.input_pages_refusal(rib);
         if refusal != Some(PacedFallbackCause::SlotBusy)
@@ -904,9 +906,7 @@ impl RibManager {
                     (Afi::Ipv6, Safi::Unicast) => 1,
                     _ => return false,
                 };
-                state.waits_for_neighbor(family)
-                    && rib.unicast_lens()[index] == 0
-                    && self.loc_rib.family_lens().unicast[index] == 0
+                state.waits_for_neighbor(family) && self.loc_rib.family_lens().unicast[index] == 0
             })
         {
             return Some(PacedFallbackCause::SelectionRelease);
@@ -4595,27 +4595,6 @@ impl RibManager {
                     vpn_announce.push(route.clone());
                 }
             }
-            let mut group_denials = group.policy_filtered_for_member_with_checkpoint(
-                peer,
-                &all_prefixes,
-                &mut checkpoint,
-            );
-            if held_unicast != [false; 2] {
-                group_denials.retain(|key| {
-                    checkpoint();
-                    self.initial_unicast_denial_evaluated(
-                        held_unicast,
-                        key.prefix,
-                        key.source_peer,
-                        key.path_id,
-                    )
-                });
-            }
-            super::extend_policy_filtered_routes_with_readiness(
-                &mut current_policy_filtered_routes,
-                group_denials.into_iter(),
-                &readiness,
-            );
             grouped_otc_blocked = group.otc_blocked_for_member_with_checkpoint(
                 peer,
                 self.rs_control_context(peer),
@@ -5063,6 +5042,7 @@ impl RibManager {
                 rtc_filter.as_ref(),
                 &mut vpn_announce,
                 &mut vpn_withdraw,
+                None,
                 Some(&mut self.export_intern),
                 &mut checkpoint,
             );
@@ -5129,6 +5109,7 @@ impl RibManager {
                 &mut target,
                 &mut labeled_announce,
                 &mut labeled_withdraw,
+                None,
                 Some(&mut self.export_intern),
                 &mut checkpoint,
             );
