@@ -2551,6 +2551,25 @@ impl RibManager {
         self.replacement_checkpoint(true);
         if member_of.is_some() {
             self.reconcile_peer_otc_blocked(peer, &all_prefixes, grouped_otc_blocked);
+        } else if unicast_family {
+            // The answer covers the whole family: a refused route that it does
+            // not offer is no longer refused.
+            stale_refusals = super::distribution::stale_refusals(
+                (self.peer_unexportable.get(&peer)).map(|keys| (keys, self.refused_path_id_max)),
+                self.peer_add_path_send_limits.get(&peer),
+                (all_prefixes.iter()).map(|&prefix| {
+                    let key_at =
+                        move |path_id| crate::update::ExactExportKey::Unicast(prefix, path_id);
+                    (family, key_at)
+                }),
+                |key| {
+                    matches!(key, crate::update::ExactExportKey::Unicast(prefix, _)
+                        if prefix_family(prefix) == family)
+                },
+                (unicast.announce.iter())
+                    .map(|row| crate::update::ExactExportKey::Unicast(row.prefix, row.path_id)),
+                &mut || self.replacement_checkpoint(false),
+            );
         }
 
         if !self.outbound_peers.contains_key(&peer) {

@@ -672,12 +672,10 @@ impl RibManager {
         self.bump_export_counters(peer, &rows);
     }
 
-    /// Whether `peer`'s replay has to look at denied keys: they have no row,
-    /// but an earlier refusal of such a key ends with the denial.
-    pub(in crate::manager) fn replay_reconciles_denials(&self, peer: PeerId, gid: usize) -> bool {
-        self.group_ribs[&gid].has_policy_filtered_routes()
-            && self.is_member_reconcile(peer)
-            && self.peer_unexportable.contains_key(&peer)
+    /// Whether `peer`'s replay has to look at keys without a row: an earlier
+    /// refusal of such a key ends, whatever took its row.
+    pub(in crate::manager) fn replay_reconciles_refusals(&self, peer: PeerId) -> bool {
+        self.is_member_reconcile(peer) && self.peer_unexportable.contains_key(&peer)
     }
 
     /// Reconstruct a joining member's export counters from the group's

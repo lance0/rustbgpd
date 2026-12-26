@@ -930,9 +930,9 @@ impl LocRib {
     }
 
     /// `peer`'s next page from its own scan: queued repairs, or the next part
-    /// of its one pass. `listed` gives every key with a denial to publish or
-    /// to clear, if they fit one page. They then follow the table in one
-    /// page, and the pass skips the Loc-RIB buckets.
+    /// of its one pass. `listed` gives every key that the member was refused,
+    /// if they fit one page. They then follow the table in one page, and the
+    /// pass skips the Loc-RIB buckets.
     pub(crate) fn take_member_replay_page(
         &mut self,
         peer: PeerId,

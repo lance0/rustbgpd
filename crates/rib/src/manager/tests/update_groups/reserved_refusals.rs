@@ -479,43 +479,64 @@ async fn a_refusal_ends_while_the_other_family_is_held() {
     }
 }
 
-/// A control tag hides a refused route from a client that is behind. No
-/// policy denies the route, and the refusal ends all the same.
+/// A community stops a refused route while the client is behind. No policy
+/// denies the route, and the refusal ends all the same, whether the client
+/// catches up in one step or in pages.
 #[test]
-fn a_refusal_ends_when_a_control_tag_hides_the_route() {
-    let (_tx, rx) = mpsc::channel(1);
-    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
-    let peer = peer_v4(Ipv4Addr::new(10, 91, 0, 1));
-    manager.handle_update(RibUpdate::SetPeerRsControl {
-        peer,
-        session_id: 0,
-        rs_control_asn: Some(64_512),
-    });
-    let mut feed = refusal_client(&mut manager, peer, 100, false, None, 4);
-    let source = Ipv4Addr::new(192, 0, 2, 42);
-    let (refused, sent) = (fixture_prefix(1), fixture_prefix(2));
-    refusal_announce(&mut manager, source, refused, 100, true);
-    refusal_announce(&mut manager, source, sent, 100, false);
-    assert_eq!(refusal_events(&mut feed), [('a', Prefix::V4(sent))]);
-    assert!(manager.peer_unexportable.contains_key(&peer));
+fn a_refusal_ends_when_a_community_stops_the_route() {
+    // `0:65100`, which stops it for this client, and NO_ADVERTISE.
+    for (community, paged) in [65_100, 0xFFFF_FF02]
+        .into_iter()
+        .flat_map(|community| [(community, false), (community, true)])
+    {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let peer = peer_v4(Ipv4Addr::new(10, 91, 0, 1));
+        manager.handle_update(RibUpdate::SetPeerRsControl {
+            peer,
+            session_id: 0,
+            rs_control_asn: Some(64_512),
+        });
+        let mut feed = refusal_client(&mut manager, peer, 100, false, None, 4);
+        let source = Ipv4Addr::new(192, 0, 2, 42);
+        let (refused, sent) = (fixture_prefix(1), fixture_prefix(2));
+        refusal_announce(&mut manager, source, refused, 100, true);
+        refusal_announce(&mut manager, source, sent, 100, false);
+        assert_eq!(refusal_events(&mut feed), [('a', Prefix::V4(sent))]);
+        assert!(manager.peer_unexportable.contains_key(&peer));
 
-    let sender = manager.outbound_peers[&peer].clone();
-    let permits: Vec<_> = (0..sender.capacity())
-        .map(|_| sender.clone().try_reserve_owned().unwrap())
-        .collect();
-    refusal_announce(&mut manager, source, sent, 120, false);
-    assert!(manager.dirty_peers.contains(&peer));
-    // `0:65100`: not to this client.
-    let mut hidden = crate::test_support::make_route_with_lp(refused, source, 100);
-    AttrSet::edit(&mut hidden.attributes, |attributes| {
-        attributes.push(PathAttribute::Communities(vec![65_100]));
-    });
-    churn_fixture_source(&mut manager, vec![hidden], vec![]);
-    drop(permits);
-    drain_resync_ticks(&mut manager);
-    assert_eq!(refusal_events(&mut feed), [('a', Prefix::V4(sent))]);
-    assert_eq!(advertised_count(&mut manager, peer), 1);
-    assert!(!manager.peer_unexportable.contains_key(&peer));
+        let sender = manager.outbound_peers[&peer].clone();
+        let permits: Vec<_> = (0..sender.capacity())
+            .map(|_| sender.clone().try_reserve_owned().unwrap())
+            .collect();
+        refusal_announce(&mut manager, source, sent, 120, false);
+        assert!(manager.dirty_peers.contains(&peer));
+        let mut hidden = crate::test_support::make_route_with_lp(refused, source, 100);
+        AttrSet::edit(&mut hidden.attributes, |attributes| {
+            attributes.push(PathAttribute::Communities(vec![community]));
+        });
+        churn_fixture_source(&mut manager, vec![hidden], vec![]);
+        drop(permits);
+        let mut events = Vec::new();
+        if paged {
+            manager.initial_member_replays.min_routes = Some(1);
+            crate::loc_rib::TEST_PAGE_ROWS.set(1);
+            manager.resync_dirty_peers_bounded();
+            assert!(manager.is_member_reconcile(peer));
+            for _ in 0..64 {
+                manager.wake_initial_member_replay();
+                manager.advance_pending_initial_registration();
+                events.extend(refusal_events(&mut feed));
+            }
+            assert!(!manager.is_initial_member_replay(peer));
+        }
+        drain_resync_ticks(&mut manager);
+        events.extend(refusal_events(&mut feed));
+        assert_eq!(events, [('a', Prefix::V4(sent))]);
+        assert_eq!(advertised_count(&mut manager, peer), 1);
+        let left = manager.peer_unexportable.get(&peer);
+        assert_eq!(left, None, "community {community:#x}, paged {paged}");
+    }
 }
 
 #[test]

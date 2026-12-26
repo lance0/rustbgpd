@@ -4537,6 +4537,92 @@ async fn refused_private_unicast_routes_retire_when_policy_denies() {
     }
 }
 
+/// A refused route of a private client is forgotten once the client's own
+/// prefix filter excludes it, or the client's role stops it, and is counted
+/// again when it is offered again.
+#[tokio::test]
+async fn refused_private_unicast_routes_retire_when_a_filter_or_role_stops_them() {
+    let family = (Afi::Ipv4, Safi::Unicast);
+    let source = Ipv4Addr::new(192, 0, 2, 10);
+    let peer_ip = Ipv4Addr::new(10, 0, 1, 1);
+    let peer = peer_v4(peer_ip);
+    let route = make_indexed_route(1, source);
+    let mut to_customers = route.clone();
+    AttrSet::edit(&mut to_customers.attributes, |attrs| {
+        attrs.push(PathAttribute::OnlyToCustomer(65_002));
+    });
+    let filter = |match_| {
+        let (reply, _done) = oneshot::channel();
+        RibUpdate::PeerOrfUpdate {
+            peer,
+            session_id: 1,
+            afi: family.0,
+            safi: family.1,
+            when: rustbgpd_wire::WhenToRefresh::Immediate,
+            groups: vec![vec![rustbgpd_wire::AddressPrefixOrf {
+                action: rustbgpd_wire::OrfAction::Add,
+                match_,
+                sequence: 1,
+                min_len: 0,
+                max_len: 32,
+                prefix: Some(Prefix::V4(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0))),
+            }]],
+            reply,
+        }
+    };
+    let received = |route: &Route| {
+        let routes = vec![route.clone()];
+        lifecycle::test_session_routes_received(peer_v4(source), 0, routes)
+    };
+    for add_path in [vec![], vec![(family, 2)]] {
+        let path_id = u32::from(!add_path.is_empty());
+        let key = ExactExportKey::Unicast(route.prefix, path_id);
+        for (stop, offer) in [
+            (
+                filter(rustbgpd_wire::OrfMatch::Deny),
+                filter(rustbgpd_wire::OrfMatch::Permit),
+            ),
+            (received(&to_customers), received(&route)),
+        ] {
+            let (mut manager, _dummy, mut out_rx) = setup_refusal_manager(
+                source,
+                peer_ip,
+                vec![family],
+                [key.clone()],
+                true,
+                16,
+                add_path.clone(),
+            );
+            manager
+                .peer_local_roles
+                .insert(peer, Some(rustbgpd_wire::BgpRole::Customer));
+            for (step, (update, refused, counted)) in [
+                (received(&route), true, 1.0),
+                (stop, false, 1.0),
+                (offer, true, 2.0),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                manager.handle_update(update);
+                drain_route_chunks(&mut manager);
+                assert_eq!(
+                    (
+                        (manager.peer_unexportable.get(&peer))
+                            .is_some_and(|refusals| refusals.contains(&key)),
+                        message_too_long_rejections(&manager, peer, "ipv4_unicast"),
+                    ),
+                    (refused, counted),
+                    "path ID {path_id}, step {step}"
+                );
+                while let Ok(update) = out_rx.try_recv().map(delivered) {
+                    assert!(update.announce.is_empty() && update.withdraw.is_empty());
+                }
+            }
+        }
+    }
+}
+
 /// One changed route of a private client costs the same with 100 and with
 /// 10,000 refused routes beside it.
 #[tokio::test]

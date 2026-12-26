@@ -1455,7 +1455,7 @@ type RefusedKeys<'a> = (&'a HashSet<ExactExportKey>, u32);
 /// again for as long as the client may have it. The work is one lookup for
 /// each path ID of a handled route or one for each of the client's refused
 /// keys, whichever is less: the highest path ID may be another client's.
-fn stale_refusals<K: Fn(u32) -> ExactExportKey>(
+pub(super) fn stale_refusals<K: Fn(u32) -> ExactExportKey>(
     refused: Option<RefusedKeys<'_>>,
     send_limits: Option<&HashMap<(Afi, Safi), u32>>,
     handled: impl Iterator<Item = ((Afi, Safi), K)> + Clone,
@@ -7168,7 +7168,11 @@ impl RibManager {
                     // exhausted common-family recovery uses the conservative
                     // legacy duty until that receiver settles.
                     let key = crate::update::ExactExportKey::Unicast(route.prefix, route.path_id);
+                    // The check below drops the withdrawal of a refused route,
+                    // which is then no longer refused.
                     if (self.admitted_outside_private_table(peer, &key, &group_prior)
+                        || (self.peer_unexportable.get(&peer))
+                            .is_some_and(|refused| refused.contains(&key))
                         || self
                             .adj_ribs_out
                             .get(&peer)
