@@ -246,6 +246,7 @@ async fn max_prefix_capacity_metrics_follow_updates_and_runtime_limits() {
                     remove_private_as: session.config.remove_private_as,
                     retain_pre_policy: session.config.retain_pre_policy,
                 }),
+                ticket: crate::CommandTicket::default(),
                 reply,
             })
             .await,
@@ -869,6 +870,7 @@ async fn runtime_lowering_per_family_limit_enforces_immediately() {
                     remove_private_as: RemovePrivateAs::Disabled,
                     retain_pre_policy: false,
                 }),
+                ticket: crate::CommandTicket::default(),
                 reply,
             })
             .await,
@@ -926,6 +928,7 @@ async fn runtime_lowering_aggregate_limit_keeps_next_update_semantics() {
                     remove_private_as: RemovePrivateAs::Disabled,
                     retain_pre_policy: false,
                 }),
+                ticket: crate::CommandTicket::default(),
                 reply,
             })
             .await,
@@ -1535,6 +1538,7 @@ async fn runtime_received_bound_enable_requests_refresh_and_disable_drops_tracki
             .handle_command(PeerCommand::UpdateRuntimeConfig {
                 refusable: true,
                 config: Box::new(received_runtime_update(&session, Some(5))),
+                ticket: crate::CommandTicket::default(),
                 reply,
             })
             .await,
@@ -1578,6 +1582,7 @@ async fn runtime_received_bound_enable_requests_refresh_and_disable_drops_tracki
             .handle_command(PeerCommand::UpdateRuntimeConfig {
                 refusable: true,
                 config: Box::new(received_runtime_update(&session, None)),
+                ticket: crate::CommandTicket::default(),
                 reply,
             })
             .await,
@@ -1625,6 +1630,7 @@ async fn runtime_lowering_received_limit_enforces_immediately() {
             .handle_command(PeerCommand::UpdateRuntimeConfig {
                 refusable: true,
                 config: Box::new(received_runtime_update(&session, Some(2))),
+                ticket: crate::CommandTicket::default(),
                 reply,
             })
             .await,
@@ -1873,6 +1879,7 @@ async fn import_replay_allows_unrelated_limit_edits_but_not_a_new_ipv4_limit() {
             .handle_command(PeerCommand::UpdateRuntimeConfig {
                 refusable: true,
                 config: Box::new(config),
+                ticket: crate::CommandTicket::default(),
                 reply,
             })
             .await;
@@ -2498,6 +2505,7 @@ async fn switching_to_shutdown_enforces_the_path_limit_at_once() {
         .handle_command(PeerCommand::UpdateRuntimeConfig {
             refusable: true,
             config: Box::new(update),
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -3419,6 +3427,7 @@ async fn block_never_latches_and_switching_to_shutdown_enforces_immediately() {
                 Some(1),
                 crate::config::MaxPrefixAction::Block,
             )),
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -3469,6 +3478,7 @@ async fn block_never_latches_and_switching_to_shutdown_enforces_immediately() {
                 Some(1),
                 crate::config::MaxPrefixAction::Shutdown,
             )),
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -3520,6 +3530,7 @@ async fn leaving_block_clears_all_family_episodes_with_one_refresh() {
                 Some(1),
                 crate::config::MaxPrefixAction::Warning,
             )),
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -3568,6 +3579,7 @@ async fn removing_blocked_bound_clears_episode_and_gauge() {
                 None,
                 crate::config::MaxPrefixAction::Block,
             )),
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -3613,6 +3625,7 @@ async fn disabling_warning_threshold_rearms_it_for_reenable() {
         .handle_command(PeerCommand::UpdateRuntimeConfig {
             refusable: true,
             config: Box::new(disabled),
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -3628,6 +3641,7 @@ async fn disabling_warning_threshold_rearms_it_for_reenable() {
         .handle_command(PeerCommand::UpdateRuntimeConfig {
             refusable: true,
             config: Box::new(reenabled),
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;

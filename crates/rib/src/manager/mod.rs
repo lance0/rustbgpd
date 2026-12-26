@@ -103,6 +103,11 @@ use crate::route::FlowSpecKey;
 
 /// Let independent response tasks run while a synchronous actor retains
 /// exclusive state ownership. Current-thread embedders remain synchronous.
+///
+/// Each call moves the runtime worker to another thread, and starts one when
+/// none is idle. Use it for work that can be table-sized. A job that runs in
+/// bounded pages keeps its worker instead: the worker's other tasks run when
+/// the job yields.
 fn with_executor_handoff<T>(work: impl FnOnce() -> T) -> T {
     #[cfg(test)]
     EXECUTOR_HANDOFFS.with(|handoffs| {
@@ -1556,7 +1561,7 @@ pub struct RibManager {
     /// the reference for an entry that skips unchanged ones.
     #[cfg(test)]
     full_restart_entry: bool,
-    /// Rows a table must exceed to page its retention, and rows per page.
+    /// Rows a source's table must exceed to be taken in pages, and rows per page.
     #[cfg(test)]
     retention_page_rows: usize,
     #[cfg(test)]
@@ -4277,16 +4282,20 @@ impl RibManager {
 
     /// End changing-count teardown before detached-table and attribute cleanup.
     fn with_peer_teardown_readiness<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
+        with_executor_handoff(|| self.with_peer_teardown_page_readiness(work))
+    }
+
+    /// [`Self::with_peer_teardown_readiness`] for one bounded page, which
+    /// keeps its worker.
+    fn with_peer_teardown_page_readiness<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
         let age = self.pending_clean_policy_transition.as_ref().map_or(
             std::time::Duration::ZERO,
             distribution::PendingCleanPolicyTransition::elapsed,
         );
-        with_executor_handoff(|| {
-            let installed = self.begin_readiness_owner_kind(age, ReadinessOwnerKind::PeerTeardown);
-            let result = work(self);
-            self.finish_readiness_owner(installed);
-            result
-        })
+        let installed = self.begin_readiness_owner_kind(age, ReadinessOwnerKind::PeerTeardown);
+        let result = work(self);
+        self.finish_readiness_owner(installed);
+        result
     }
 
     /// Table-sized work inside ordinary ingest, which holds no owner and so
@@ -9989,11 +9998,12 @@ impl RibManager {
                 }
                 // While nothing admissible waits, run consecutive departure
                 // units for a short budget. The first queued message, a lost
-                // notice lane, a unit that read refusals or one that would not
-                // fit ends the turn: the next unit may cost as much as the
-                // longest one so far.
+                // notice lane or a unit that would not fit ends the turn: the
+                // next unit may cost as much as the longest one so far. A unit
+                // can lower the budget for the rest of the turn.
                 let started = source_departure::quiet_clock();
-                let budget = source_departure::QUIET_LOOP_BUDGET.min(self.remaining_poll_budget());
+                let mut budget =
+                    source_departure::QUIET_LOOP_BUDGET.min(self.remaining_poll_budget());
                 let mut first = true;
                 loop {
                     let unit = source_departure::quiet_clock();
@@ -10005,7 +10015,9 @@ impl RibManager {
                         self.departure_units_this_turn += 1;
                         source_departure::charge_quiet_unit(departed);
                     }
-                    let read_refusals = self.take_departure_refusal_read();
+                    if let Some(limit) = self.take_quiet_run_limit() {
+                        budget = budget.min(limit);
+                    }
                     let now = source_departure::quiet_clock();
                     // A primary dispatch ends the turn and says nothing about
                     // the cost of a departure unit.
@@ -10014,7 +10026,6 @@ impl RibManager {
                     }
                     if !departed
                         || retirement_page
-                        || read_refusals
                         || self
                             .source_departure
                             .as_ref()
