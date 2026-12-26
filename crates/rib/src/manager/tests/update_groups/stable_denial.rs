@@ -4,7 +4,6 @@ mod new_permits;
 
 use super::commit_source_retirement::{RS_ASN, drain_retirement, one_prefix_chain};
 use super::*;
-use crate::manager::PolicyFilteredBucket::{Many, One};
 use crate::manager::PolicyFilteredRouteKey;
 use crate::manager::initial_member_replay::PacedFallbackCause;
 use crate::manager::slice_timing::group_work;
@@ -77,6 +76,12 @@ fn prepare_table(manager: &mut RibManager, peer: PeerId, policy: &PolicyChain) {
 }
 
 fn authoritative(manager: &mut RibManager, peers: &[PeerId], policy: &PolicyChain) {
+    authoritative_commit(manager, peers, policy);
+    while manager.advance_denial_scans() {}
+}
+
+/// The clients are not told of all denied paths yet.
+fn authoritative_commit(manager: &mut RibManager, peers: &[PeerId], policy: &PolicyChain) {
     let (reply, mut result) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
         replacements: batch_replacements(peers, policy),
@@ -136,14 +141,7 @@ fn tagged_row(manager: &mut RibManager, index: u32, communities: Vec<u32>) {
 }
 
 fn rejected_identities(manager: &RibManager, peer: PeerId) -> HashSet<PolicyFilteredRouteKey> {
-    manager
-        .policy_filtered_routes
-        .get(&peer)
-        .into_iter()
-        .flat_map(|history| history.values())
-        .flat_map(crate::manager::PolicyFilteredBucket::iter)
-        .copied()
-        .collect()
+    retained_policy_rejection_keys(manager, peer)
 }
 
 /// Rows after split horizon, withdrawals and End-of-RIB markers of one envelope.
@@ -182,9 +180,9 @@ fn discard(writers: &mut [mpsc::Receiver<OutboundRouteUpdate>]) {
 
 /// The fixture parks after each stride. Count the busiest poll, not an
 /// average which could hide a whole-table fallback behind cheap pages.
-async fn peak_work(manager: RibManager) -> [usize; 5] {
+async fn peak_work(manager: RibManager) -> [usize; 4] {
     let mut actor = Box::pin(manager.run_actor());
-    let mut peak = [0; 5];
+    let mut peak = [0; 4];
     let mut previous = group_work();
     std::future::poll_fn(|cx| {
         let result = actor.as_mut().poll(cx);
@@ -193,7 +191,6 @@ async fn peak_work(manager: RibManager) -> [usize; 5] {
             "group_staged_key",
             "prepared_inventory_slots",
             "clean_denial_identity_probes",
-            "clean_target_denial_probes",
             "shared_transition_member_commits",
         ]) {
             let visits = current.get(stage).copied().unwrap_or(0)
@@ -220,7 +217,7 @@ async fn counted_replacement(
     mut manager: RibManager,
     peers: &[PeerId],
     new: &PolicyChain,
-) -> (bool, [usize; 5]) {
+) -> (bool, [usize; 4]) {
     let (tx, rx) = mpsc::channel(8);
     manager.rx = rx;
     let actor = tokio::spawn(peak_work(manager));
@@ -336,27 +333,23 @@ async fn check_denial_work(
         let reverse = crate::manager::distinct_reload_visits();
         let handoffs = policy_transition_outcome_total(&metrics, "fallback_handoff");
         let shared = work("clean_denial_identity_probes");
-        let targets = work("clean_target_denial_probes");
         let paged = work("first_group_retired_slots");
         let in_turn = work("group_table_retired_rows");
         let staged = work("group_staged_key");
         println!(
             "members={members} rows={rows} staged={staged} peak={peak:?} committed={committed} handoffs={handoffs} \
              reverse={reverse} identity_checks={shared} \
-             history_checks={targets} old_rows_retired_paged={paged} in_turn={in_turn}"
+             old_rows_retired_paged={paged} in_turn={in_turn}"
         );
         for writer in &mut writers {
             check_filter_envelopes(&envelopes(writer), rename, additions, withdrawals);
         }
-        // Two shared comparisons and one history lookup per old denial per member.
-        let observed = (
-            committed, reverse, shared, targets, paged, in_turn, staged, peak,
-        );
+        // Two shared comparisons, and none for a member.
+        let observed = (committed, reverse, shared, paged, in_turn, staged, peak);
         let expected = (
             true,
             0,
             2 * new_denials,
-            members * old_denials,
             rows as usize - old_denials,
             0,
             rows as usize,
@@ -364,7 +357,6 @@ async fn check_denial_work(
                 1,
                 1,
                 new_denials,
-                old_denials,
                 if additions + withdrawals == 0 { 8 } else { 1 },
             ],
         );
@@ -722,42 +714,6 @@ fn stable_denial_commit_matches_authoritative_wire_history_counters_and_duties()
     }
 }
 
-/// With and without a prepared inventory, no difference reaches a writer.
-fn assert_refused_before_emission(
-    (old, new): (&PolicyChain, &PolicyChain),
-    name: &str,
-    change: impl Fn(&mut RibManager, &[PeerId]),
-) {
-    for prepared in [true, false] {
-        let (mut manager, peers, mut writers) =
-            direct_clean_transition_fixture(old, 4, 12, None, Some(RS_ASN));
-        let source = manager.grouped_member_of(peers[0]).unwrap();
-        if prepared {
-            prepare_table(&mut manager, peers[0], new);
-        }
-        change(&mut manager, &peers);
-        discard(&mut writers);
-        assert_eq!(
-            transition(&mut manager, &peers, new),
-            Err(PacedFallbackCause::InventoryRejected),
-            "{name}, prepared {prepared}"
-        );
-        for (peer, writer) in peers.iter().zip(&mut writers) {
-            assert_eq!(manager.grouped_member_of(*peer), Some(source));
-            assert_eq!(envelopes(writer), []);
-        }
-    }
-}
-
-#[test]
-fn stable_denial_refuses_a_different_target_history_even_after_a_rename() {
-    let old = policy(OLD, 3, "old");
-    let new = policy(NEW, 3, "new");
-    assert_refused_before_emission((&old, &new), "history", |manager, peers| {
-        manager.policy_filtered_routes.remove(&peers[2]);
-    });
-}
-
 /// A denied row has no advertised slot to log. The live destination must
 /// supply the label even if it only changed after preparation.
 #[test]
@@ -908,97 +864,13 @@ fn stable_denial_over_the_limit_hands_off_before_any_writer_changes() {
         assert_eq!(envelopes(writer), []);
     }
     authoritative(&mut manager, &peers, &new);
-    while manager.advance_denial_records() {}
+    while manager.advance_denial_scans() {}
     for (&peer, writer) in peers.iter().zip(&mut writers) {
         assert_eq!(rejected_identities(&manager, peer).len(), 16_385);
         let sent = envelopes(writer);
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0[&(Prefix::V4(fixture_prefix(0)), 0)].3, [NEW]);
     }
-}
-
-/// Every term of the per-member history check must hold. Only the exact
-/// history can come from live distribution, so write the others directly.
-#[test]
-fn stable_denial_history_must_match_the_group_for_this_target() {
-    let policy = policy(OLD, 3, "export");
-    let (mut manager, peers, _writers) =
-        direct_clean_transition_fixture(&policy, 4, 12, None, Some(RS_ASN));
-    // The group denies row 3 from the member under test and row 4 from another peer.
-    changed_source(&mut manager, peers[0], 3);
-    tagged_row(&mut manager, 4, vec![DENY]);
-    let group = manager.grouped_member_of(peers[0]).unwrap();
-    let (own, other) = (Prefix::V4(row(3)), Prefix::V4(row(4)));
-    let exact = PolicyFilteredRouteKey {
-        prefix: other,
-        path_id: 0,
-        source_peer: peer_v4(OVERLAP_SOURCE),
-        target_peer: peers[0],
-    };
-    let of = |edit: fn(&mut PolicyFilteredRouteKey, &[PeerId])| {
-        let mut key = exact;
-        edit(&mut key, &peers);
-        key
-    };
-    assert_eq!(
-        rejected_identities(&manager, peers[0]),
-        HashSet::from([exact])
-    );
-    assert!(manager.clean_denial_history_matches(peers[0], group));
-    for (case, rows) in [
-        ("missing", vec![]),
-        ("extra", vec![(other, One(exact)), (own, One(exact))]),
-        ("set of one", vec![(other, Many(HashSet::from([exact])))]),
-        (
-            "target",
-            vec![(other, One(of(|key, peers| key.target_peer = peers[1])))],
-        ),
-        (
-            "source",
-            vec![(other, One(of(|key, peers| key.source_peer = peers[1])))],
-        ),
-        ("path ID", vec![(other, One(of(|key, _| key.path_id = 7)))]),
-        ("row filed under another prefix", {
-            let mut key = exact;
-            key.prefix = own;
-            vec![(other, One(key))]
-        }),
-        ("the member's own row instead", {
-            let mut key = exact;
-            (key.prefix, key.source_peer) = (own, peers[0]);
-            vec![(own, One(key))]
-        }),
-    ] {
-        manager
-            .policy_filtered_routes
-            .insert(peers[0], rows.into_iter().collect());
-        assert!(
-            !manager.clean_denial_history_matches(peers[0], group),
-            "{case}"
-        );
-    }
-}
-
-/// With no denial in either group, a clean commit still clears a history that
-/// live distribution left behind.
-#[test]
-fn stable_denial_check_still_clears_stale_history_when_no_denial_remains() {
-    let (old, new) = (policy(OLD, 200, "export"), policy(NEW, 200, "export"));
-    let (mut manager, peers, _writers) =
-        direct_clean_transition_fixture(&old, 4, 12, None, Some(RS_ASN));
-    complete_prestage(&mut manager, peers[0], &new);
-    let prefix = Prefix::V4(row(100));
-    let stale = One(PolicyFilteredRouteKey {
-        prefix,
-        path_id: 0,
-        source_peer: peer_v4(OVERLAP_SOURCE),
-        target_peer: peers[2],
-    });
-    manager
-        .policy_filtered_routes
-        .insert(peers[2], [(prefix, stale)].into());
-    assert_eq!(transition(&mut manager, &peers, &new), Ok(()));
-    assert!(manager.policy_filtered_routes.is_empty());
 }
 
 /// Per-client-best groups never reach the stable-denial proof.
@@ -1051,13 +923,15 @@ fn per_client_best_cohort_with_a_stable_denial_still_hands_off() {
 async fn stable_denial_refusal_pages_past_a_closed_writer() {
     use crate::manager::first_group_build::authoritative_reload_build_pages;
 
-    let old = deny_chain(fixture_prefix(3));
-    let new = deny_chain(fixture_prefix(4));
+    // The new policy permits more routes than a clean transition may add.
+    let bound = u32::try_from(crate::manager::POLICY_TRANSITION_PRODUCTION_ROUTE_SLICE).unwrap();
+    let (old, new) = (policy(OLD, 3, "export"), one_prefix_chain(OLD));
     for close_writer in [false, true] {
         let (mut manager, peers, mut writers) =
             direct_clean_transition_fixture(&old, 4, 12, None, Some(RS_ASN));
-        // Incomplete OLD history still forces an authoritative restamp.
-        manager.policy_filtered_routes.remove(&peers[1]);
+        let denied = (12..=12 + bound).map(|index| tagged_route(index, vec![DENY]));
+        churn_fixture_source(&mut manager, denied.collect(), vec![]);
+        discard(&mut writers);
         prepare_table(&mut manager, peers[0], &new);
         manager.first_group_build_min_routes = 1;
         let metrics = manager.metrics.clone();
@@ -1269,12 +1143,11 @@ fn a_denied_row_that_returns_after_a_restart_is_reported_again() {
     assert_eq!(denied, expected.collect::<Vec<_>>());
 }
 
-/// A clean transition copies the source's denials from the clients' records.
-/// While the records of the previous reload are still written in pages, it is
-/// refused, and the authoritative reload that replaces it ends with the
-/// routes and records of a clean transition that came later.
+/// A clean transition while the clients are not told yet of all that the
+/// previous reload denied ends with the same routes and denials as one after
+/// that, and tells each denial once.
 #[test]
-fn a_clean_transition_waits_for_the_denial_records() {
+fn a_clean_transition_keeps_the_owed_denials() {
     const ROWS: u32 = 64;
     let (old, denying, next) = (
         one_prefix_chain(OLD),
@@ -1299,18 +1172,13 @@ fn a_clean_transition_waits_for_the_denial_records() {
             }
         };
         read(&mut writers);
-        authoritative(&mut manager, &peers, &denying);
-        assert!(manager.denial_record_pending(peers[2]));
-        while !early && manager.advance_denial_records() {}
+        authoritative_commit(&mut manager, &peers, &denying);
+        assert!(manager.denial_scans_runnable());
+        while !early && manager.advance_denial_scans() {}
         prepare_table(&mut manager, peers[0], &next);
         let outcome = transition(&mut manager, &peers, &next);
-        if early {
-            assert_eq!(outcome, Err(PacedFallbackCause::InventoryRejected));
-            authoritative(&mut manager, &peers, &next);
-        } else {
-            assert_eq!(outcome, Ok(()));
-        }
-        while manager.advance_denial_records() {}
+        assert_eq!(outcome, Ok(()));
+        while manager.advance_denial_scans() {}
         read(&mut writers);
         let records: Vec<_> = peers
             .iter()
@@ -1323,6 +1191,14 @@ fn a_clean_transition_waits_for_the_denial_records() {
         );
         assert!(wires.iter().all(|wire| wire.len() == ROWS as usize / 2));
         assert_eq!(wires[0][&(Prefix::V4(row(0)), 0)].3, [NEW]);
+        let mut told = HashMap::new();
+        for event in &manager.route_event_history {
+            if event.event_type == RouteEventType::PolicyFiltered {
+                *told.entry((event.target_peer, event.prefix)).or_insert(0) += 1;
+            }
+        }
+        assert_eq!(told.len(), peers.len() * ROWS as usize / 2);
+        assert!(told.values().all(|&times| times == 1), "early={early}");
         (records, wires)
     };
     assert_eq!(run(true), run(false));

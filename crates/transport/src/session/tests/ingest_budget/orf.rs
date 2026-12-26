@@ -176,6 +176,7 @@ async fn unlock_ipv6(
     let command = PeerCommand::UpdateRuntimeConfig {
         refusable,
         config: Box::new(config),
+        ticket: crate::CommandTicket::default(),
         reply,
     };
     assert!(session.handle_command(command).await.is_continue());

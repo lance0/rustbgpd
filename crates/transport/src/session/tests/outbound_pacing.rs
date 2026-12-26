@@ -1072,13 +1072,18 @@ async fn outbound_pacing_stalled_writer_keeps_policy_apply_restore_fifo() {
                 entries: vec![],
                 default_action: PolicyAction::Deny,
             }]))),
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await
         .unwrap();
     tokio::time::timeout(
         Duration::from_millis(500),
-        crate::PeerHandle::update_export_policy_via(commands.clone(), None),
+        crate::PeerHandle::update_export_policy_via(
+            commands.clone(),
+            None,
+            crate::CommandTicket::default(),
+        ),
     )
     .await
     .expect("restore must not wait for pending writer capacity")

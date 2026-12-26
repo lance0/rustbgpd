@@ -2,6 +2,7 @@
 
 mod client_teardown_pages;
 mod eligibility;
+mod handoffs;
 mod hold_work;
 mod last_group;
 mod limited_pages;

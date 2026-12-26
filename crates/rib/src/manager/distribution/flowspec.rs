@@ -836,21 +836,26 @@ impl RibManager {
 
     /// Deliver only this departure page, using current best and admitted
     /// routes and the same per-receiver credit and recovery as live changes.
+    /// Returns how many of `peers` it served within its time budget.
     pub(in crate::manager) fn distribute_flowspec_departure_page(
         &mut self,
         changed_keys: &HashSet<FlowSpecKey>,
         peers: &[PeerId],
         last_members: bool,
-    ) {
-        self.with_selection_readiness(|manager| {
+    ) -> usize {
+        // A bounded page: it takes the readiness lane but keeps its worker.
+        self.limit_quiet_run();
+        self.with_readiness_owner(std::time::Duration::ZERO, true, |manager| {
             let withdrawals_only = manager.loc_rib.flowspec_len() == 0;
-            manager.distribute_flowspec_to_peers(changed_keys, peers, withdrawals_only, true);
+            let visited =
+                manager.distribute_flowspec_to_peers(changed_keys, peers, withdrawals_only, true);
             // The departure owns the actor until every member page has
             // run. Publish the keys once, after the last possible refusal.
-            if last_members {
+            if last_members && visited == peers.len() {
                 manager.log_owed_flowspec_rows(changed_keys);
             }
-        });
+            visited
+        })
     }
 
     #[expect(
@@ -858,14 +863,16 @@ impl RibManager {
         reason = "FlowSpec family gating, checkpointed staging, and commit share the same receiver pass"
     )]
     /// `departure` marks a paced source-departure page, which counts a
-    /// member it hands to the dirty resync.
+    /// member it hands to the dirty resync and may stop before the last peer.
+    /// Returns the number of peers served.
     fn distribute_flowspec_to_peers(
         &mut self,
         changed_keys: &HashSet<FlowSpecKey>,
         peers: &[PeerId],
         withdrawals_only: bool,
         departure: bool,
-    ) {
+    ) -> usize {
+        let started = super::super::source_departure::quiet_clock();
         let readiness = self.replacement_readiness.clone();
         let mut checkpoint = || {
             super::super::replacement_readiness_checkpoint_at(
@@ -892,7 +899,15 @@ impl RibManager {
         // Shares each modified attribute set across the rules and peers
         // of this pass, as unicast and EVPN export do.
         let mut export_memo = super::ExportMemo::default();
+        let mut visited = 0;
         for &peer in peers {
+            if departure
+                && visited > 0
+                && super::super::source_departure::delivery_unit_spent(started)
+            {
+                break;
+            }
+            visited += 1;
             checkpoint();
             if self.outbound_channel_gone(peer) {
                 self.drop_gone_dirty_peer(peer);
@@ -1045,6 +1060,7 @@ impl RibManager {
             }
         }
         export_memo.retire_with(&mut checkpoint);
+        visited
     }
 }
 

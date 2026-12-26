@@ -7,9 +7,10 @@
 //! Internally the table is a **family-split, prefix-length-bucketed index**: one
 //! bucket per possible prefix length (33 for IPv4, 129 for IPv6), each a list of
 //! `(network, auths)` groups sorted by masked network address. Validation walks
-//! the route's ancestor lengths `0..=route_len`, binary-searching one bucket per
-//! length — at most 33 (v4) / 129 (v6) searches, versus an O(n) scan of the
-//! whole table. Origin validation needs *every* covering ancestor (a
+//! only the non-empty ancestor lengths and searches each populated bucket
+//! through a small top-bit start index, narrowing long buckets to a short range
+//! — at most 33 (v4) / 129 (v6) lists, versus an O(n) scan of the whole table.
+//! Origin validation needs *every* covering ancestor (a
 //! less-specific Valid VRP must win even when a more-specific covering VRP fails
 //! ASN or maxLength), so an all-ancestors walk is required — a longest-prefix
 //! match alone would misclassify.
@@ -33,6 +34,81 @@ struct VrpAuth {
 struct VrpGroup<N> {
     network: N,
     auths: SmallVec<[VrpAuth; 1]>,
+}
+
+/// Start offsets for the top `bits` of the network address in one bucket.
+/// Empty when the bucket is too small to benefit from an index.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct BucketIndex {
+    bits: u8,
+    starts: Vec<usize>,
+}
+
+const INDEX_MAX_BITS: u8 = 16;
+const INDEX_MIN_PER_SLOT: usize = 8;
+
+trait IndexedNetwork: Copy + Ord {
+    fn index_slot(self, bits: u8) -> usize;
+}
+
+impl IndexedNetwork for u32 {
+    #[inline]
+    fn index_slot(self, bits: u8) -> usize {
+        (self >> (32 - u32::from(bits))) as usize
+    }
+}
+
+impl IndexedNetwork for u128 {
+    #[inline]
+    fn index_slot(self, bits: u8) -> usize {
+        (self >> (128 - u32::from(bits))) as usize
+    }
+}
+
+impl BucketIndex {
+    fn build<N: IndexedNetwork>(groups: &[VrpGroup<N>], prefix_len: u8) -> Self {
+        let target = groups.len() / INDEX_MIN_PER_SLOT;
+        if target < 2 {
+            return Self::default();
+        }
+        let bits = u8::try_from(usize::BITS - 1 - target.leading_zeros())
+            .unwrap_or(u8::MAX)
+            .min(INDEX_MAX_BITS)
+            .min(prefix_len);
+        if bits == 0 {
+            return Self::default();
+        }
+        let slots = 1usize << bits;
+        let mut starts = vec![0usize; slots + 1];
+        for group in groups {
+            starts[group.network.index_slot(bits) + 1] += 1;
+        }
+        for slot in 0..slots {
+            starts[slot + 1] += starts[slot];
+        }
+        Self { bits, starts }
+    }
+
+    #[inline]
+    fn lookup<N: IndexedNetwork>(&self, bucket: &[VrpGroup<N>], network: N) -> Option<usize> {
+        if bucket.len() == 1 {
+            return (bucket[0].network == network).then_some(0);
+        }
+        if self.starts.is_empty() {
+            return bucket
+                .binary_search_by_key(&network, |group| group.network)
+                .ok();
+        }
+        let slot = network.index_slot(self.bits);
+        let (lo, hi) = (self.starts[slot], self.starts[slot + 1]);
+        if lo == hi {
+            return None;
+        }
+        bucket[lo..hi]
+            .binary_search_by_key(&network, |group| group.network)
+            .ok()
+            .map(|index| lo + index)
+    }
 }
 
 /// One effective VRP that covers a route prefix.
@@ -161,6 +237,10 @@ pub struct VrpTable {
     v6_count: usize,
     v4: Vec<Vec<VrpGroup<u32>>>,
     v6: Vec<Vec<VrpGroup<u128>>>,
+    v4_index: Vec<BucketIndex>,
+    v6_index: Vec<BucketIndex>,
+    v4_lengths: Vec<u8>,
+    v6_lengths: Vec<u8>,
 }
 
 #[cfg(test)]
@@ -179,6 +259,11 @@ thread_local! {
 /// matching group finds the origin and only its max-length needs
 /// checking. Reads one auth per matching group, not one per entry.
 fn group_authorizes(group: &VrpGroup<impl Copy>, origin_asn: u32, route_len: u8) -> bool {
+    if let [auth] = group.auths.as_slice() {
+        #[cfg(test)]
+        AUTH_SCAN_VISITS.with(|visits| visits.set(visits.get() + 1));
+        return auth.origin_asn == origin_asn && route_len <= auth.max_len;
+    }
     group
         .auths
         .binary_search_by_key(&origin_asn, |auth| {
@@ -238,6 +323,28 @@ where
     buckets
 }
 
+fn build_indices<N: IndexedNetwork>(buckets: &[Vec<VrpGroup<N>>]) -> Vec<BucketIndex> {
+    buckets
+        .iter()
+        .enumerate()
+        .map(|(len, bucket)| {
+            BucketIndex::build(
+                bucket,
+                u8::try_from(len).expect("VRP bucket count fits in u8"),
+            )
+        })
+        .collect()
+}
+
+fn build_lengths<N>(buckets: &[Vec<VrpGroup<N>>]) -> Vec<u8> {
+    buckets
+        .iter()
+        .enumerate()
+        .filter(|(_, bucket)| !bucket.is_empty())
+        .map(|(len, _)| u8::try_from(len).expect("VRP bucket count fits in u8"))
+        .collect()
+}
+
 impl VrpTable {
     /// Build a new VRP table from a set of entries.
     ///
@@ -274,11 +381,23 @@ impl VrpTable {
             }
         }
 
+        let v4_count = v4_items.len();
+        let v6_count = v6_items.len();
+        let v4 = build_buckets(33, v4_items);
+        let v4_index = build_indices(&v4);
+        let v6 = build_buckets(129, v6_items);
+        let v6_index = build_indices(&v6);
+        let v4_lengths = build_lengths(&v4);
+        let v6_lengths = build_lengths(&v6);
         Self {
-            v4_count: v4_items.len(),
-            v6_count: v6_items.len(),
-            v4: build_buckets(33, v4_items),
-            v6: build_buckets(129, v6_items),
+            v4_count,
+            v6_count,
+            v4,
+            v6,
+            v4_index,
+            v6_index,
+            v4_lengths,
+            v6_lengths,
         }
     }
 
@@ -319,10 +438,13 @@ impl VrpTable {
             Prefix::V4(v4) => {
                 let addr = v4.addr;
                 let route_len = v4.len.min(32);
-                for len in 0..=route_len {
+                for &len in &self.v4_lengths {
+                    if len > route_len {
+                        break;
+                    }
                     let network = mask_v4(addr, len);
                     let bucket = &self.v4[len as usize];
-                    if let Ok(idx) = bucket.binary_search_by_key(&network, |g| g.network) {
+                    if let Some(idx) = self.v4_index[len as usize].lookup(bucket, network) {
                         has_covering = true;
                         let Some(asn) = authorizing_asn else {
                             return RpkiValidation::Invalid;
@@ -336,10 +458,13 @@ impl VrpTable {
             Prefix::V6(v6) => {
                 let addr = v6.addr;
                 let route_len = v6.len.min(128);
-                for len in 0..=route_len {
+                for &len in &self.v6_lengths {
+                    if len > route_len {
+                        break;
+                    }
                     let network = mask_v6(addr, len);
                     let bucket = &self.v6[len as usize];
-                    if let Ok(idx) = bucket.binary_search_by_key(&network, |g| g.network) {
+                    if let Some(idx) = self.v6_index[len as usize].lookup(bucket, network) {
                         has_covering = true;
                         let Some(asn) = authorizing_asn else {
                             return RpkiValidation::Invalid;
@@ -374,7 +499,7 @@ impl VrpTable {
         let mut total = 0_u64;
 
         macro_rules! visit_family {
-            ($route:expr, $buckets:expr, $mask:ident, $addr:ident) => {{
+            ($route:expr, $buckets:expr, $indices:expr, $lengths:expr, $mask:ident, $addr:ident) => {{
                 let route_len = $route.len;
                 let family_max =
                     u8::try_from($buckets.len() - 1).expect("VRP family bucket count fits in u8");
@@ -383,11 +508,10 @@ impl VrpTable {
                 // There is at most one effective matching-origin row per
                 // ancestor prefix. Retain every authorizer before considering
                 // non-authorizers; IPv6 therefore has at most 129 of them.
-                for len in (0..=search_len).rev() {
+                for &len in $lengths.iter().rev().filter(|&&len| len <= search_len) {
                     let network = $mask($route.addr, len);
                     let bucket = &$buckets[len as usize];
-                    if let Ok(index) = bucket.binary_search_by_key(&network, |group| group.network)
-                    {
+                    if let Some(index) = $indices[len as usize].lookup(bucket, network) {
                         let group = &bucket[index];
                         if origin_asn != 0
                             && let Ok(auth_index) = group
@@ -414,11 +538,10 @@ impl VrpTable {
                 // their greatest maxLength. Walking prefix lengths downward
                 // supplies the remaining deterministic ordering without a
                 // collect-all/sort-all path.
-                for len in (0..=search_len).rev() {
+                for &len in $lengths.iter().rev().filter(|&&len| len <= search_len) {
                     let network = $mask($route.addr, len);
                     let bucket = &$buckets[len as usize];
-                    if let Ok(index) = bucket.binary_search_by_key(&network, |group| group.network)
-                    {
+                    if let Some(index) = $indices[len as usize].lookup(bucket, network) {
                         let group = &bucket[index];
                         // One entry per origin (compression), and the first
                         // pass already counted the group's authorizer when it
@@ -466,8 +589,12 @@ impl VrpTable {
         }
 
         match prefix {
-            Prefix::V4(route) => visit_family!(route, self.v4, mask_v4, V4),
-            Prefix::V6(route) => visit_family!(route, self.v6, mask_v6, V6),
+            Prefix::V4(route) => {
+                visit_family!(route, self.v4, self.v4_index, self.v4_lengths, mask_v4, V4);
+            }
+            Prefix::V6(route) => {
+                visit_family!(route, self.v6, self.v6_index, self.v6_lengths, mask_v6, V6);
+            }
         }
 
         CoveringVrps {
@@ -1493,6 +1620,214 @@ mod tests {
                 origin_asn: 64_496,
             };
             assert_eq!(malformed.clone().canonical(), malformed);
+        }
+    }
+
+    fn unindexed_reference(table: &VrpTable) -> VrpTable {
+        VrpTable {
+            v4_count: table.v4_count,
+            v6_count: table.v6_count,
+            v4: table.v4.clone(),
+            v6: table.v6.clone(),
+            v4_index: vec![BucketIndex::default(); table.v4.len()],
+            v6_index: vec![BucketIndex::default(); table.v6.len()],
+            v4_lengths: (0..=u8::try_from(table.v4.len() - 1).expect("bucket count fits in u8"))
+                .collect(),
+            v6_lengths: (0..=u8::try_from(table.v6.len() - 1).expect("bucket count fits in u8"))
+                .collect(),
+        }
+    }
+
+    fn indexed_fixture() -> (VrpTable, VrpTable) {
+        let mut state = 0x5EED_C0DE_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 32) as u32
+        };
+        let mut entries = Vec::new();
+        for i in 0..4_096u32 {
+            let len = 8 + u8::try_from(next() % 17).expect("bounded");
+            let max_len = len + u8::try_from(next() % u32::from(33 - len)).expect("bounded");
+            let asn = if i % 11 == 0 { 0 } else { 64_500 + next() % 50 };
+            entries.push(v4_vrp(Ipv4Addr::from(next()), len, max_len, asn));
+            if i % 5 == 0 {
+                entries.push(v4_vrp(Ipv4Addr::new(10, 1, 2, 3), len, max_len, asn));
+            }
+        }
+        entries.push(v4_vrp(Ipv4Addr::new(10, 0, 0, 0), 0, 32, 65001));
+        entries.push(v4_vrp(Ipv4Addr::new(10, 1, 2, 3), 32, 32, 65002));
+        for i in 0..4_096u32 {
+            let len = 32 + u8::try_from(next() % 33).expect("bounded");
+            let max_len = len + u8::try_from(next() % u32::from(129 - len)).expect("bounded");
+            let asn = if i % 13 == 0 { 0 } else { 64_500 + next() % 50 };
+            let addr = Ipv6Addr::from(
+                (u128::from(next()) << 96)
+                    | (u128::from(next()) << 64)
+                    | (u128::from(next()) << 32)
+                    | u128::from(next()),
+            );
+            entries.push(v6_vrp(addr, len, max_len, asn));
+            if i % 7 == 0 {
+                entries.push(v6_vrp("2001:db8:1::".parse().unwrap(), len, max_len, asn));
+            }
+        }
+        entries.push(v6_vrp(Ipv6Addr::UNSPECIFIED, 0, 128, 65001));
+        entries.push(v6_vrp("2001:db8::1".parse().unwrap(), 128, 128, 65002));
+        let table = VrpTable::new(entries);
+        // Several occupied slots, so lookups also start inside a bucket.
+        let split =
+            |index: &BucketIndex| index.starts.windows(2).filter(|w| w[0] < w[1]).count() > 2;
+        assert!(table.v4_index.iter().any(split));
+        assert!(table.v6_index.iter().any(split));
+        let reference = unindexed_reference(&table);
+        (table, reference)
+    }
+
+    #[test]
+    fn indexed_lookup_matches_the_full_bucket_reference() {
+        let (table, reference) = indexed_fixture();
+        let mut state = 0x1234_5678_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 32) as u32
+        };
+        let origins = [Some(0), None, Some(1), Some(64_500), Some(65_001)];
+        for round in 0..400u32 {
+            let len = u8::try_from(next() % 33).expect("bounded");
+            let route = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(next()), len));
+            let origin = origins[round as usize % origins.len()];
+            assert_eq!(
+                table.validate_origin(&route, origin),
+                reference.validate_origin(&route, origin),
+                "v4 round {round}"
+            );
+            if let Some(asn) = origin {
+                assert_eq!(table.validate(&route, asn), reference.validate(&route, asn));
+            }
+            for limit in [0, 4, 256] {
+                let got = table.covering_vrps(&route, origin.unwrap_or(1), limit);
+                let want = reference.covering_vrps(&route, origin.unwrap_or(1), limit);
+                assert_eq!(
+                    got.rows, want.rows,
+                    "v4 covering round {round} limit {limit}"
+                );
+                assert_eq!(got.omitted, want.omitted);
+            }
+
+            let len = 16 + u8::try_from(next() % 113).expect("bounded");
+            let addr = Ipv6Addr::from(
+                (u128::from(next()) << 96) | (u128::from(next()) << 64) | u128::from(next()),
+            );
+            let route = Prefix::V6(Ipv6Prefix::new(addr, len));
+            assert_eq!(
+                table.validate_origin(&route, origin),
+                reference.validate_origin(&route, origin),
+                "v6 round {round}"
+            );
+            if let Some(asn) = origin {
+                assert_eq!(table.validate(&route, asn), reference.validate(&route, asn));
+            }
+            for limit in [4, 256] {
+                let got = table.covering_vrps(&route, origin.unwrap_or(1), limit);
+                let want = reference.covering_vrps(&route, origin.unwrap_or(1), limit);
+                assert_eq!(
+                    got.rows, want.rows,
+                    "v6 covering round {round} limit {limit}"
+                );
+                assert_eq!(got.omitted, want.omitted);
+            }
+        }
+    }
+
+    /// Every stored network is found, also at the edges of its slot, and its
+    /// neighbors give the same answer as a search of the whole bucket.
+    #[test]
+    fn indexed_lookup_finds_every_stored_network() {
+        let (table, reference) = indexed_fixture();
+        let check = |route: Prefix, origin| {
+            assert_eq!(
+                table.validate(&route, origin),
+                reference.validate(&route, origin),
+                "{route:?}"
+            );
+            let got = table.covering_vrps(&route, origin, 256);
+            assert_eq!(got, reference.covering_vrps(&route, origin, 256));
+            got.rows.len()
+        };
+        for &len in &table.v4_lengths {
+            for group in &table.v4[usize::from(len)] {
+                let origin = group.auths[0].origin_asn;
+                let size = 1_u32.checked_shl(32 - u32::from(len)).unwrap_or(0);
+                assert!(check(v4_prefix(group.network.into(), len), origin) > 0);
+                for near in [size, size.wrapping_neg()] {
+                    check(
+                        v4_prefix(group.network.wrapping_add(near).into(), len),
+                        origin,
+                    );
+                }
+            }
+        }
+        for &len in &table.v6_lengths {
+            for group in &table.v6[usize::from(len)] {
+                let origin = group.auths[0].origin_asn;
+                let size = 1_u128.checked_shl(128 - u32::from(len)).unwrap_or(0);
+                assert!(check(v6_prefix(group.network.into(), len), origin) > 0);
+                for near in [size, size.wrapping_neg()] {
+                    check(
+                        v6_prefix(group.network.wrapping_add(near).into(), len),
+                        origin,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_lookup_edge_cases_match_the_full_bucket_reference() {
+        let (table, reference) = indexed_fixture();
+        for route in [
+            v4_prefix(Ipv4Addr::UNSPECIFIED, 0),
+            v4_prefix(Ipv4Addr::new(10, 1, 2, 3), 32),
+            v4_prefix(Ipv4Addr::new(10, 1, 2, 0), 24),
+            v6_prefix(Ipv6Addr::UNSPECIFIED, 0),
+            v6_prefix("2001:db8::1".parse().unwrap(), 128),
+            v6_prefix("2001:db8:1::".parse().unwrap(), 48),
+        ] {
+            for origin in [None, Some(0), Some(65001), Some(999)] {
+                assert_eq!(
+                    table.validate_origin(&route, origin),
+                    reference.validate_origin(&route, origin)
+                );
+                let origin = origin.unwrap_or(1);
+                assert_eq!(
+                    table.covering_vrps(&route, origin, 8),
+                    reference.covering_vrps(&route, origin, 8)
+                );
+            }
+        }
+
+        let empty = VrpTable::new(vec![]);
+        let empty_reference = unindexed_reference(&empty);
+        for route in [
+            v4_prefix(Ipv4Addr::new(10, 0, 0, 0), 24),
+            v6_prefix("2001:db8::".parse().unwrap(), 48),
+        ] {
+            assert_eq!(
+                empty.validate_origin(&route, None),
+                empty_reference.validate_origin(&route, None)
+            );
+            assert_eq!(
+                empty.validate(&route, 65001),
+                empty_reference.validate(&route, 65001)
+            );
+            assert_eq!(
+                empty.covering_vrps(&route, 65001, 4),
+                empty_reference.covering_vrps(&route, 65001, 4)
+            );
         }
     }
 }

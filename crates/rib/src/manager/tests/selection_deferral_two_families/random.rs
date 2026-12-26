@@ -8,6 +8,7 @@
 //! given only the final state.
 
 mod late_clients;
+mod late_flaps;
 mod live_family;
 mod record_in_use;
 mod restarting_source;
@@ -536,6 +537,10 @@ struct World {
     /// Whether each change of `limits` was accepted.
     limits_accepted: Vec<bool>,
     limits: BTreeMap<u8, [Option<u32>; 2]>,
+    /// The limits of a change that was sent and whose answer is not read yet.
+    next_limits: Option<BTreeMap<u8, [Option<u32>; 2]>>,
+    /// The first client that such a change let past its old limit.
+    past_old_limit: Option<String>,
     /// Rows of group tables that resyncs read.
     resync_rows: usize,
     started: tokio::time::Instant,
@@ -575,6 +580,8 @@ struct Seen {
     expired: usize,
     reloads: usize,
     limits: usize,
+    /// Changes whose routes arrived before the answer was read.
+    past_old_limit: usize,
     /// Reads of a client with a limit, per family.
     limited_reads: usize,
     /// The prefixes that BMP knows at the end.
@@ -895,6 +902,8 @@ impl World {
             sessions: 0,
             txn: 0,
             limits: BTreeMap::new(),
+            next_limits: None,
+            past_old_limit: None,
             limits_accepted: Vec::new(),
             resync_rows: 0,
             started: tokio::time::Instant::now(),
@@ -1709,7 +1718,8 @@ impl World {
     }
 
     /// Client `at` was sent no more prefixes than its limit, or than it had
-    /// when that limit came.
+    /// when that limit came. Routes that a looser limit lets through can arrive
+    /// before its answer is read here, so until then that limit counts too.
     fn check_limits(&mut self, at: usize) {
         let client = &mut self.clients[at];
         let Some(limits) = self.limits.get(&client.n) else {
@@ -1718,20 +1728,32 @@ impl World {
         let sent = client.prefixes();
         for (slot, limit) in limits.iter().enumerate() {
             let Some(limit) = *limit else { continue };
-            assert!(
-                sent[slot] <= client.most[slot].max(limit as usize),
-                "{}: client {} was sent {} of {:?} with a limit of {limit}",
-                self.context,
-                client.n,
-                sent[slot],
-                BOTH[slot]
-            );
             self.seen.limited_reads += 1;
+            if sent[slot] <= client.most[slot].max(limit as usize) {
+                continue;
+            }
+            let excess = format!(
+                "{}: client {} was sent {} of {:?} with a limit of {limit}",
+                self.context, client.n, sent[slot], BOTH[slot]
+            );
+            let looser = self.next_limits.as_ref().is_some_and(|next| {
+                let next = next.get(&client.n).and_then(|next| next[slot]);
+                next.is_none_or(|next| sent[slot] <= next as usize)
+            });
+            assert!(looser, "{excess}");
+            self.past_old_limit.get_or_insert(excess);
         }
         client.most = sent;
     }
 
     async fn limit(&mut self, limits: BTreeMap<u8, [Option<u32>; 2]>) {
+        let activate = self.prepare_limits(&limits).await;
+        let response = self.send_limits(&limits, activate).await;
+        let accepted = self.answer(response).await.is_ok() && activate;
+        self.end_limits(limits, accepted);
+    }
+
+    async fn prepare_limits(&mut self, limits: &BTreeMap<u8, [Option<u32>; 2]>) -> bool {
         self.clock += 1;
         self.txn += 1;
         let rows: Vec<_> = limits
@@ -1748,10 +1770,18 @@ impl World {
         .await;
         let prepared = self.answer(response).await;
         self.log(|| format!("   refused: {:?}", prepared.as_ref().err()));
-        let activate = prepared.is_ok();
+        prepared.is_ok()
+    }
+
+    async fn send_limits(
+        &mut self,
+        limits: &BTreeMap<u8, [Option<u32>; 2]>,
+        activate: bool,
+    ) -> oneshot::Receiver<Result<(), String>> {
         for client in &mut self.clients {
             client.changed |= limits.contains_key(&client.n) || self.limits.contains_key(&client.n);
         }
+        self.next_limits = activate.then(|| limits.clone());
         let (reply, response) = oneshot::channel();
         self.send(RibUpdate::ApplyOutboundPrefixLimits {
             txn: self.txn,
@@ -1759,7 +1789,15 @@ impl World {
             reply,
         })
         .await;
-        let accepted = self.answer(response).await.is_ok() && activate;
+        response
+    }
+
+    /// The answer to a change of the limits was read.
+    fn end_limits(&mut self, limits: BTreeMap<u8, [Option<u32>; 2]>, accepted: bool) {
+        self.next_limits = None;
+        let past = self.past_old_limit.take();
+        assert!(accepted || past.is_none(), "refused, but {past:?}");
+        self.seen.past_old_limit += usize::from(past.is_some());
         self.limits_accepted.push(accepted);
         if accepted {
             self.seen.limits += 1;
@@ -2159,8 +2197,8 @@ async fn random_holds_with_little_record_room() {
 /// page compared it.
 const DENIED_BETWEEN_PAGES: [u64; 3] = [288, 795, 3836];
 
-/// The same with policies that deny routes. A client can still owe records of
-/// denied paths when a hold starts or ends, and when it moves again.
+/// The same with policies that deny routes. A client can still be owed denied
+/// paths when a hold starts or ends, and when it moves again.
 #[tokio::test(start_paused = true)]
 async fn random_holds_and_denials_match_a_new_manager() {
     let first = setting("HOLD_FIRST", 0);
@@ -2202,7 +2240,7 @@ async fn run(
         "paged_initial_replays",
         "initial_replay_reconciles",
         "release_fanout",
-        "denial_record_entries",
+        "denial_event_entries",
     ];
     let before = names.map(work);
     let mut causes = BTreeMap::new();
@@ -2332,6 +2370,27 @@ impl World {
         }
     }
 
+    /// Turns until no client was sent anything for two seconds, which is longer
+    /// than any timer that a client can wait for here.
+    async fn settle(&mut self) {
+        let messages = |world: &Self| -> usize {
+            let clients = world.clients.iter();
+            clients.map(|client| client.messages).sum()
+        };
+        let mut quiet = 0;
+        for _ in 0..10_000 {
+            let before = messages(self);
+            let idle = self.poll().await;
+            self.advance(Duration::from_millis(20)).await;
+            let nothing = idle && before == messages(self);
+            quiet = if nothing { quiet + 1 } else { 0 };
+            if quiet == 100 {
+                return;
+            }
+        }
+        panic!("{}: the clients are still sent routes", self.context);
+    }
+
     /// `n` connects as a client that reads everything.
     async fn connect(&mut self, n: u8, families: &[Family], policy: Option<PolicyChain>) {
         self.clock += 1;
@@ -2398,6 +2457,50 @@ async fn a_policy_move_in_a_hold_sends_no_held_route() {
             assert!(world.seen.rows > 0, "{}", world.context);
         }
     }
+}
+
+// A client with a maximum gets the rest of the table as soon as the maximum is
+// removed. Here it reads those routes before the answer to the removal is read,
+// which the manager had given by then. A refused change sends nothing.
+#[tokio::test(start_paused = true)]
+async fn a_removed_limit_can_send_before_its_answer_is_read() {
+    let mut world = World::new(4, None, false);
+    world.shape.kinds = [Kind::Plain; 3];
+    let limits = |limit| BTreeMap::from([(5, [Some(5), None]), (6, [Some(limit), None])]);
+    world.limit(limits(200)).await;
+    for n in [5, 6] {
+        world.connect(n, &BOTH, None).await;
+    }
+    for n in [5, 6] {
+        world.announce(n, 60).await;
+    }
+    world.settle().await;
+    let sent = |world: &World| [0, 1].map(|at| world.clients[at].prefixes()[0]);
+    let [limited, all] = sent(&world);
+    assert_eq!(limited, 5);
+    assert!(all > 5);
+
+    // Client 6 has more than its new maximum, so client 5 keeps its own.
+    world.limit(BTreeMap::from([(6, [Some(5), None])])).await;
+    world.settle().await;
+    assert_eq!(sent(&world), [5, all]);
+
+    let none = BTreeMap::new();
+    assert!(world.prepare_limits(&none).await);
+    let mut response = world.send_limits(&none, true).await;
+    for _ in 0..1_000 {
+        if sent(&world)[0] > 5 {
+            break;
+        }
+        world.poll().await;
+        world.advance(Duration::from_millis(20)).await;
+    }
+    assert!(sent(&world)[0] > 5, "client 5 gets no more routes");
+    let answer = response.try_recv();
+    let answer = answer.expect("the routes came before the answer was given");
+    world.end_limits(none, answer.is_ok());
+    assert_eq!(world.seen.past_old_limit, 1);
+    assert_eq!(world.limits_accepted, [true, false, true]);
 }
 
 // A second connection that takes over starts the hold again. The routes of the
@@ -3014,6 +3117,44 @@ async fn events_beside_a_shared_list_match_a_new_manager() {
                 world.compare();
             }
         }
+    }
+}
+
+/// The replacement session starts between pages of the second family.
+#[tokio::test(start_paused = true)]
+async fn random_reconnects_in_the_second_release_match_a_new_manager() {
+    let first = setting("HOLD_FIRST", 0);
+    for seed in first..first + setting("HOLD_SEEDS", 16) {
+        let mut world = World::shaped(seed, None, |shape, _| {
+            shape.kinds = [Kind::Plain; 3];
+            shape.reflector = false;
+            shape.threshold = 1;
+            shape.build = 1;
+            shape.page = 2;
+        });
+        world.waiting_clients(&[(5, &BOTH), (6, &BOTH)], 6).await;
+        let [one, two] = if seed.is_multiple_of(2) {
+            [V4, V6]
+        } else {
+            [V6, V4]
+        };
+        for n in [7, 8] {
+            world.end_of_rib(n, one).await;
+        }
+        for _ in 0..400 {
+            world.poll().await;
+        }
+        world.halfway(two).await;
+        world.leave(6, false).await;
+        world.join(6).await;
+        for _ in 0..3 {
+            let [a, b] = [[7, 8], [8, 7]][world.next(2)];
+            world.announce(a, 12).await;
+            world.withdraw(b, 8).await;
+            world.reload(Some(6)).await;
+        }
+        world.finish().await;
+        world.compare();
     }
 }
 

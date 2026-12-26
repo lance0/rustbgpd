@@ -77,7 +77,7 @@ jobs:
           archive="$RUNNER_TEMP/cargo-nextest.tar.gz"
           scripts/install-nextest.sh --prepare-archive "$archive"
           scripts/install-nextest.sh --install-archive "$archive" "$HOME/.cargo/bin"
-      # The steps below are ci.yml's core tests without its rustdoc builds:
+      # The steps below run the tests of ci.yml's core tests, all unoptimized:
       # building every test target at once needs more memory than the 16 GB
       # runner has, and nested Cargo runs must find their binaries built.
       - name: Build every workspace test target

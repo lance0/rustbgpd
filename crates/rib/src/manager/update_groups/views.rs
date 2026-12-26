@@ -140,8 +140,16 @@ impl RibManager {
             }
             self.adjust_group_rejection(peer, &key, true, staged_unicast);
             self.unicast_release.rejections.record(peer, &key, true);
-            if let ExactExportKey::Unicast(_, path_id) = key {
-                self.refused_path_id_max = self.refused_path_id_max.max(path_id);
+            match key {
+                ExactExportKey::Unicast(_, path_id) => {
+                    self.refused_path_id_max = self.refused_path_id_max.max(path_id);
+                }
+                ExactExportKey::Vpn(VpnRibRouteKey { path_id, .. })
+                | ExactExportKey::Labeled(crate::route::LabeledRibRouteKey { path_id, .. }) => {
+                    self.refused_labeled_path_id_max =
+                        self.refused_labeled_path_id_max.max(path_id);
+                }
+                _ => {}
             }
             self.peer_unexportable.entry(peer).or_default().insert(key);
         } else if let Some(keys) = self.peer_unexportable.get_mut(&peer)
@@ -647,14 +655,16 @@ impl RibManager {
         self.bump_export_counters(peer, &rows);
     }
 
-    /// Whether `peer`'s replay has denied keys to publish or to clear.
+    /// Whether `peer`'s replay has to look at denied keys: they have no row,
+    /// but an earlier refusal of such a key ends with the denial.
     pub(in crate::manager) fn replay_reconciles_denials(&self, peer: PeerId, gid: usize) -> bool {
         self.group_ribs[&gid].has_policy_filtered_routes()
-            || self.policy_filtered_routes.contains_key(&peer)
+            && self.is_member_reconcile(peer)
+            && self.peer_unexportable.contains_key(&peer)
     }
 
-    /// The same reconciliation as a one-turn join, scoped to this replay
-    /// page or intervening change. Repeated keys only publish new denials.
+    /// A reconcile has settled `prefixes`, whether from a replay page or an
+    /// intervening live change. Retire the refused exports of denied paths.
     pub(in crate::manager) fn apply_initial_replay_page_policy(
         &mut self,
         peer: PeerId,
@@ -680,12 +690,7 @@ impl RibManager {
                 )
             })
             .collect();
-        self.update_policy_filtered_routes_for_prefixes(peer, prefixes, &current);
-        if self.is_member_reconcile(peer) && self.peer_unexportable.contains_key(&peer) {
-            // Reconcile has settled these prefixes, whether from a replay
-            // page, an intervening live change or the departed-key sweep.
-            self.retire_member_denials(peer, &mut current, true);
-        }
+        self.retire_member_denials(peer, &mut current, true);
     }
 
     /// Reconstruct a joining member's export counters from the group's
@@ -756,12 +761,12 @@ impl RibManager {
             let mut bump = |policy: &Option<PolicyLabel>, action: PolicyAction| {
                 bump_counter_row(&mut rows, policy.as_ref(), action);
             };
-            for (prefix, denials) in group.policy_filtered.iter() {
+            for (prefix, denials) in &group.policy_filtered {
                 self.replacement_checkpoint(false);
                 if !in_family(prefix) {
                     continue;
                 }
-                for (&(source_peer, path_id), label) in denials.iter() {
+                for (&(source_peer, path_id), denial) in denials.iter() {
                     self.replacement_checkpoint(false);
                     if source_peer == peer
                         || !self.initial_unicast_denial_evaluated(
@@ -773,7 +778,7 @@ impl RibManager {
                     {
                         continue;
                     }
-                    bump(label, PolicyAction::Deny);
+                    bump(&denial.label, PolicyAction::Deny);
                 }
             }
             // VPN dimension (only staged for non-RTC groups): permits
@@ -1160,11 +1165,21 @@ impl RibManager {
         &self,
         peer: PeerId,
     ) -> Option<[usize; 2]> {
-        let gid = self.vpn_grouped_member_of(peer)?;
-        let group = self.group_ribs.get(&gid)?;
-        if let Some(counts) = self.initial_group_admitted_counts(peer) {
+        if self.vpn_grouped_member_of(peer).is_some()
+            && let Some(counts) = self.initial_group_admitted_counts(peer)
+        {
             return Some([counts[2], counts[3]]);
         }
+        self.grouped_exportable_vpn_lens(peer)
+    }
+
+    /// `[VPN-IPv4, VPN-IPv6]` routes that the group has for a member, without
+    /// the ones that its own export refuses.
+    pub(in crate::manager) fn grouped_exportable_vpn_lens(
+        &self,
+        peer: PeerId,
+    ) -> Option<[usize; 2]> {
+        let group = self.group_ribs.get(&self.vpn_grouped_member_of(peer)?)?;
         let mut lens = [0_usize; 2];
         for ((afi, safi), count) in group.family_counts_for(peer) {
             if safi == Safi::MplsVpn {

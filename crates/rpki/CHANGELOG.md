@@ -3,6 +3,13 @@
 This changelog covers the independently versioned `rustbgpd-rpki` crate.
 Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
+## Unreleased
+
+- `VrpTable` validation and covering-VRP diagnostics skip empty prefix-length
+  buckets and narrow each populated bucket with a top-bit start index. Verdicts,
+  covering rows, and public signatures are unchanged; table memory at one
+  million VRPs rises by about 1.6%.
+
 ## 0.12.2 - 2026-12-24
 
 - `VrpManager::with_record_observer` reports each cache's retained counts

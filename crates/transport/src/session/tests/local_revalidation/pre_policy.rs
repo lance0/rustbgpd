@@ -676,6 +676,7 @@ async fn set_limits(session: &mut PeerSession, change: impl FnOnce(&mut Transpor
                 remove_private_as: config.remove_private_as,
                 retain_pre_policy: config.retain_pre_policy,
             }),
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;

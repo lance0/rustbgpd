@@ -758,6 +758,7 @@ async fn export_profile_generation_changes_once_per_wire_runtime_mutation() {
                         remove_private_as,
                         retain_pre_policy: false,
                     }),
+                    ticket: crate::CommandTicket::default(),
                     reply,
                 })
                 .await,
@@ -825,5 +826,153 @@ async fn export_profile_generation_changes_once_per_wire_runtime_mutation() {
     assert_eq!(
         session.export_encoder.snapshot().generation(),
         generation + 3
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn timed_out_runtime_config_update_does_not_apply_later() {
+    let mut peer_config = PeerConfig::new(65_001, 65_002, Ipv4Addr::new(10, 0, 0, 1));
+    peer_config.families = vec![(Afi::Ipv4, Safi::Unicast)];
+    let mut config = TransportConfig::new(peer_config, "10.0.0.2:179".parse().unwrap());
+    config.max_prefixes = Some(100);
+    config.remove_private_as = RemovePrivateAs::Disabled;
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+    let (rib_tx, _rib_rx) = mpsc::channel(64);
+    let mut session = PeerSession::new(
+        config,
+        BgpMetrics::new(),
+        cmd_rx,
+        rib_tx,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    );
+    install_test_negotiated_session(&mut session, negotiated_session(65_002, false));
+    let initial_generation = session.publish_export_profile().generation();
+
+    // Session is busy and does not poll `command_rx` before the deadline.
+    let deadline = Duration::from_millis(50);
+    let update = crate::handle::PeerRuntimeConfigUpdate {
+        max_prefixes: Some(7),
+        max_prefixes_ipv4: None,
+        max_prefixes_ipv6: None,
+        max_prefixes_received_ipv4: None,
+        max_prefixes_received_ipv6: None,
+        max_prefixes_family: session.config.max_prefixes_family,
+        max_prefix_action: session.config.max_prefix_action,
+        max_prefix_warning_percent: session.config.max_prefix_warning_percent,
+        gr_stale_routes_time: session.config.gr_stale_routes_time,
+        gr_peer_restart_time_max: session.config.gr_peer_restart_time_max,
+        local_ipv6_nexthop: session.config.local_ipv6_nexthop,
+        remove_private_as: RemovePrivateAs::All,
+        retain_pre_policy: session.config.retain_pre_policy,
+    };
+    let call = tokio::spawn(crate::PeerHandle::update_runtime_config_with(
+        cmd_tx, update, true, deadline,
+    ));
+    tokio::time::advance(deadline + Duration::from_millis(1)).await;
+    let outcome = call.await.unwrap();
+    assert!(
+        matches!(
+            outcome,
+            Err(PeerCommandError::TimedOut {
+                operation: "update_runtime_config",
+                ..
+            })
+        ),
+        "expected timeout while session is busy, got {outcome:?}"
+    );
+
+    // The session resumes and dequeues the stale queued command: neither
+    // `remove_private_as` nor `max_prefixes` may change.
+    let queued = session
+        .commands
+        .try_recv()
+        .expect("timed-out command was queued before the deadline");
+    assert_eq!(
+        session.handle_command(queued).await,
+        ControlFlow::Continue(())
+    );
+    assert_eq!(
+        session.config.remove_private_as,
+        RemovePrivateAs::Disabled,
+        "timed-out remove_private_as must not take effect later"
+    );
+    assert_eq!(
+        session.config.max_prefixes,
+        Some(100),
+        "timed-out max_prefixes must not take effect later"
+    );
+    assert_eq!(
+        session.export_encoder.snapshot().generation(),
+        initial_generation,
+        "timed-out runtime update must not republish the export profile"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn timed_out_send_route_refresh_does_not_apply_later() {
+    let mut peer_config = PeerConfig::new(65_001, 65_002, Ipv4Addr::new(10, 0, 0, 1));
+    peer_config.families = vec![(Afi::Ipv4, Safi::Unicast)];
+    let config = TransportConfig::new(peer_config, "10.0.0.2:179".parse().unwrap());
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+    let (rib_tx, _rib_rx) = mpsc::channel(64);
+    let mut session = PeerSession::new(
+        config,
+        BgpMetrics::new(),
+        cmd_rx,
+        rib_tx,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    );
+    let mut negotiated = negotiated_session(65_002, false);
+    negotiated.peer_route_refresh = true;
+    install_test_negotiated_session(&mut session, negotiated);
+    enter_test_fsm_established(&mut session);
+    let (bulk, _frames) = mpsc::channel(4);
+    session.writer_bulk_tx = Some(bulk);
+    let (priority_tx, mut priority_rx) = mpsc::unbounded_channel();
+    session.writer_priority_tx = Some(priority_tx);
+    session.writer_refresh_pending = Some(super::writer::RefreshPending::default());
+
+    let deadline = Duration::from_millis(50);
+    let call = tokio::spawn(crate::PeerHandle::send_route_refresh_with(
+        cmd_tx,
+        Afi::Ipv4,
+        Safi::Unicast,
+        false,
+        deadline,
+    ));
+    tokio::time::advance(deadline + Duration::from_millis(1)).await;
+    let outcome = call.await.unwrap();
+    assert!(
+        matches!(
+            outcome,
+            Err(PeerCommandError::TimedOut {
+                operation: "send_route_refresh",
+                ..
+            })
+        ),
+        "expected timeout while session is busy, got {outcome:?}"
+    );
+
+    let queued = session
+        .commands
+        .try_recv()
+        .expect("timed-out route refresh was queued before the deadline");
+    assert_eq!(
+        session.handle_command(queued).await,
+        ControlFlow::Continue(())
+    );
+    assert!(
+        priority_rx.try_recv().is_err(),
+        "withdrawn SendRouteRefresh must not send a frame later"
     );
 }

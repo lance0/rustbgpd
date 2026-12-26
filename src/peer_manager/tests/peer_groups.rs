@@ -1344,12 +1344,80 @@ async fn peer_group_hot_apply_failed_restore_stays_ambiguous() {
     };
     assert!(message.contains("rollback failed for 1 of 1"), "{message}");
     assert!(message.contains("10.0.0.2"), "{message}");
-    assert!(
-        mgr.current_config.peer_groups["edge"]
-            .max_prefixes
-            .is_none(),
+    assert_eq!(
+        mgr.current_config.peer_groups["edge"].max_prefixes, None,
         "an ambiguous hot apply must leave the group definition unchanged"
     );
+}
+
+/// A timed-out knob-only update withdraws its `CommandTicket`, so the session
+/// never applies the change: a first-member timeout rejects without effect,
+/// and a later-member timeout after restoring earlier peers is fully
+/// compensated (not ambiguous).
+#[tokio::test(start_paused = true)]
+async fn peer_group_hot_apply_knob_timeout_withdraws_and_compensates_cleanly() {
+    use rustbgpd_transport::PeerCommand;
+
+    for fail_index in [0usize, 1usize] {
+        let mut mgr = edge_group_manager_with_members().await;
+        let addrs = [
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 4)),
+        ];
+        // Replace the failing member's session with a silent stub whose inbox
+        // we inspect after the timeout to prove the ticket was withdrawn.
+        let (tx, mut rx) = mpsc::channel::<PeerCommand>(8);
+        let task = tokio::spawn(std::future::pending());
+        let target_key = key(addrs[fail_index]);
+        let (_old_handle, session_id, state) =
+            mgr.peers.remove(&target_key).expect("member").into_parts();
+        mgr.peers.insert(
+            target_key,
+            ManagedPeer::new(
+                rustbgpd_transport::PeerHandle::from_parts(tx, task),
+                session_id,
+                state,
+            ),
+        );
+        let sessions = edge_member_sessions(&mgr, addrs);
+
+        let outcome = mgr
+            .apply_peer_group_change_owned(edge_group_max_prefixes_event(90, 5_000), keys(addrs))
+            .await;
+        let queued = rx
+            .try_recv()
+            .expect("timed-out UpdateRuntimeConfig reached the stub channel");
+        let PeerCommand::UpdateRuntimeConfig { ticket, .. } = queued else {
+            panic!("expected UpdateRuntimeConfig, got {queued:?}");
+        };
+        assert!(
+            !ticket.claim(),
+            "caller must withdraw the CommandTicket on timeout"
+        );
+        if fail_index == 0 {
+            assert!(
+                matches!(
+                    outcome,
+                    OwnedCatalogMutationOutcome::RejectedNoEffect(
+                        CatalogMutationError::FailedPrecondition(_)
+                    )
+                ),
+                "first-member knob timeout must be RejectedNoEffect: {outcome:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    outcome,
+                    OwnedCatalogMutationOutcome::FullyCompensated(
+                        CatalogMutationError::FailedPrecondition(_)
+                    )
+                ),
+                "later-member knob timeout must be FullyCompensated: {outcome:?}"
+            );
+        }
+        assert_edge_members_unchanged(&mgr, &sessions);
+    }
 }
 
 /// A restore puts back an earlier member's max-prefix countdown exactly.
