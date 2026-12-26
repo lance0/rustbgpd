@@ -36,6 +36,11 @@ actual=$("$buf" --version)
 "$buf" lint
 echo "buf lint passed"
 
+if ! grep -Eq '^[[:space:]]*option[[:space:]]+go_package[[:space:]]*=[[:space:]]*"[^"]+";' proto/rustbgpd.proto; then
+    echo "proto/rustbgpd.proto must declare option go_package" >&2
+    exit 1
+fi
+
 if [[ "$base" == --lint-only ]]; then
     echo "buf breaking skipped: no base ref"
     exit 0

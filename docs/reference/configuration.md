@@ -6584,8 +6584,9 @@ transaction; the boot banner names the suffix).
 Confirm and successful rollback become terminal after locator removal and its
 parent-directory `fsync`; later metadata/raw removal and pending-directory
 `fsync` are warning-only. All pending and staging files are daemon-owned regular
-files with mode `0600`, and a writer or present pending object requires
-daemon-owned real parents that are not group- or world-writable. Locator
+files with mode `0600`. The state directory and the directory of the config file
+(and of its target, if the path is a symbolic link) must belong to the daemon's
+user and not be group- or world-writable. Locator
 absence carries no authority and does not impose this storage policy on an
 ordinary launch path.
 

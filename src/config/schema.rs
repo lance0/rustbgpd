@@ -4124,8 +4124,14 @@ pub enum ConfigError {
     InvalidRpkiConfig { reason: String },
     #[error("undefined policy {name:?} referenced in chain")]
     UndefinedPolicy { name: String },
-    #[error("undefined peer_group {name:?}")]
-    UndefinedPeerGroup { name: String },
+    #[error("{}", match context {
+        Some(context) => format!("{context}: undefined peer_group {name:?}"),
+        None => format!("undefined peer_group {name:?}"),
+    })]
+    UndefinedPeerGroup {
+        name: String,
+        context: Option<String>,
+    },
     #[error("invalid neighbor set: {reason}")]
     InvalidNeighborSet { reason: String },
     #[error("invalid BMP collector config: {reason}")]

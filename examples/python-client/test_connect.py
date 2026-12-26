@@ -74,6 +74,30 @@ class ConnectTests(unittest.TestCase):
                     )
                     grpc_calls["composite_channel_credentials"].assert_called_once()
 
+    def test_describe_decodes_rustbgpd_error_info(self):
+        from google.protobuf import any_pb2
+        from google.rpc import error_details_pb2, status_pb2
+        import grpc
+
+        detail = any_pb2.Any()
+        detail.Pack(error_details_pb2.ErrorInfo(reason="GENERATION_NOT_LIVE", domain="rustbgpd"))
+        rich = status_pb2.Status(code=9, message="lease expired", details=[detail])
+
+        class FakeRpcError(grpc.RpcError):
+            def code(self):
+                return grpc.StatusCode.FAILED_PRECONDITION
+
+            def details(self):
+                return "lease expired"
+
+            def trailing_metadata(self):
+                return (("grpc-status-details-bin", rich.SerializeToString()),)
+
+        self.assertEqual(
+            explain.describe(FakeRpcError()),
+            "FAILED_PRECONDITION: lease expired [GENERATION_NOT_LIVE]",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
