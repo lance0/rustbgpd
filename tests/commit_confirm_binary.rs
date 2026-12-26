@@ -2603,6 +2603,44 @@ fn effective_roundtrip_reload_and_both_diffs_keep_the_session() {
     }
 }
 
+/// A GTSM edit of another neighbor makes a reload take its steps one by one.
+#[test]
+fn a_stepwise_reload_saves_an_override_that_later_group_edits_leave_alone() {
+    let policy = PolicyLab::new(46);
+    let lab = &policy.lab;
+    let base = std::fs::read_to_string(&lab.config_path).unwrap();
+    let text = |group: u32, own: &str, hops: u32| {
+        let member = format!(
+            "[peer_groups.edge]\nhold_time = {group}\n[[neighbors]]\npeer_group = \"edge\"\n{own}"
+        );
+        let other = format!(
+            "\n[[neighbors]]\naddress = \"192.0.2.99\"\nremote_asn = 64999\nttl_security = true\nttl_security_hops = {hops}\n"
+        );
+        base.replace("[[neighbors]]\n", &member) + &other
+    };
+    std::fs::write(&lab.config_path, text(48, "", 1)).unwrap();
+    let daemon = policy.start();
+    let peer = policy.peer.to_string();
+    // The other neighbor counts as one reset each time.
+    let reload = |text: &str, hold_time: u32, resets: &str| {
+        std::fs::write(&lab.candidate_path, text).unwrap();
+        let path = lab.candidate_path.to_str().unwrap();
+        let diff = rbgp(&lab.grpc_addr, &["config", "diff", path]);
+        let diff = String::from_utf8(diff.stdout).unwrap();
+        assert!(diff.contains(resets), "{diff}");
+        let running = std::fs::read_to_string(&lab.config_path).unwrap();
+        lab.edit_and_reload(&daemon, &running, text, "complete");
+        assert_eq!(lab.effective()["neighbors"][0]["hold_time"], hold_time);
+        rbgp_json(&lab.grpc_addr, &["--json", "neighbor", &peer])["flap_count"].clone()
+    };
+    let own = "hold_time = 48\n";
+    assert_eq!(reload(&text(48, own, 2), 48, "1 session will reset"), 0);
+    assert_eq!(reload(&text(60, own, 3), 48, "1 session will reset"), 0);
+    policy.wait_for_route(true, "the original peer announced only once");
+    assert_ne!(reload(&text(60, "", 4), 60, "2 sessions will reset"), 0);
+    assert!(daemon.stderr().contains("sequential without generation"));
+}
+
 /// An edit that a transaction can make in place keeps the session on every
 /// path of the transaction. The plan says so, and names the reset of any other.
 #[test]
