@@ -1126,17 +1126,16 @@ fn vpn_routes_and_end_of_rib_go_out_beside_the_hold() {
         let in_hold: BTreeSet<_> = v4.iter().copied().chain(sent).collect();
         assert_eq!(got, in_hold, "{context}: in the hold");
         assert_eq!(vpn, 1, "{context}: the VPN route in the hold");
-        // A pass that also carries VPN routes is not counted. Zero VPN routes
-        // beside the whole IPv4 table would be wrong.
         if !add_path && room == 0 {
-            let counts = m.initial_group_admitted_counts(peer);
-            assert_eq!(counts, None, "{context}: the count in the hold");
+            let sent = m.grouped_vpn_advertised_lens(peer);
+            assert_eq!(sent, Some([vpn, 0]), "{context}");
+            // An early client's count includes its frozen IPv6 rows.
+            if early {
+                let shown = m.neighbor_rib_snapshot(peer).advertised_count;
+                assert_eq!(shown, got.len(), "{context}");
+            }
         }
-        let ends = if early {
-            &[V4, VPN, V6][..]
-        } else {
-            &[V4, VPN]
-        };
+        let ends = &[V4, VPN, V6][..if early { 3 } else { 2 }];
         assert_eq!(markers, ends, "{context}: End-of-RIB in the hold");
 
         m.handle_update(end_of_rib(V6_WAITER, V6));
