@@ -793,6 +793,20 @@ async fn connect_uds(
 
 #[cfg(test)]
 mod tests {
+    impl Connection {
+        pub(crate) fn set_local_process_for_test(&self, process: Option<LocalProcess>) {
+            if let Ok(mut slot) = self.local_process.lock() {
+                *slot = process;
+            }
+        }
+    }
+
+    impl LocalProcess {
+        pub(crate) fn capture_for_test(pid: u32) -> Option<Self> {
+            Self::capture(pid)
+        }
+    }
+
     use std::fs;
 
     use tonic::metadata::MetadataValue;

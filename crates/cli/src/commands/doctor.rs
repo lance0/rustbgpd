@@ -115,9 +115,9 @@ const PROBE_TIMEOUT_SECS: u64 = 2;
 /// that transient from an actor that stays unresponsive.
 const HEALTH_RETRY_DELAY: Duration = Duration::from_secs(1);
 
-/// Free-space thresholds for `runtime_state_dir`: below WARN the check is
-/// yellow, below FAIL it is red (journal and crash-report writes
-/// are about to start failing).
+/// Free-space thresholds for `runtime_state_dir` and the config folder:
+/// below WARN the check is yellow, below FAIL it is red (journal,
+/// crash-report or config writes are about to start failing).
 const STATE_DIR_DISK_WARN_BYTES: u64 = 1024 * 1024 * 1024;
 const STATE_DIR_DISK_FAIL_BYTES: u64 = 100 * 1024 * 1024;
 
@@ -3757,39 +3757,68 @@ fn state_dir_checks(dir: &Path, daemon_uid: Option<u32>) -> Vec<Check> {
     if !judged.is_dir() {
         return checks;
     }
-    checks.push(match disk_free_bytes(dir) {
+    checks.push(disk_space_check(
+        "state_dir.disk",
+        dir,
+        "critically low — state writes are about to fail; free space or move runtime_state_dir",
+        "low — the journal and crash reports write here",
+    ));
+    checks
+}
+
+fn disk_space_check(name: &str, dir: &Path, fail: &str, warn: &str) -> Check {
+    match disk_free_bytes(dir) {
         None => Check {
-            name: "state_dir.disk".to_string(),
+            name: name.to_string(),
             status: CheckStatus::Warn,
             detail: format!("could not stat free space on {}", dir.display()),
         },
-        Some(free) => {
-            let (status, verdict) = if free < STATE_DIR_DISK_FAIL_BYTES {
-                (
-                    CheckStatus::Fail,
-                    "critically low — state writes are about to fail; free space or move \
-                     runtime_state_dir",
-                )
-            } else if free < STATE_DIR_DISK_WARN_BYTES {
-                (
-                    CheckStatus::Warn,
-                    "low — the journal and crash reports write here",
-                )
-            } else {
-                (CheckStatus::Ok, "ok")
-            };
-            Check {
-                name: "state_dir.disk".to_string(),
-                status,
-                detail: format!(
-                    "free space on {}: {} — {verdict}",
-                    dir.display(),
-                    human_bytes(free)
-                ),
-            }
-        }
-    });
-    checks
+        Some(free) => disk_space_check_for_free(name, dir, free, fail, warn),
+    }
+}
+
+fn disk_space_check_for_free(name: &str, dir: &Path, free: u64, fail: &str, warn: &str) -> Check {
+    let (status, verdict) = if free < STATE_DIR_DISK_FAIL_BYTES {
+        (CheckStatus::Fail, fail)
+    } else if free < STATE_DIR_DISK_WARN_BYTES {
+        (CheckStatus::Warn, warn)
+    } else {
+        (CheckStatus::Ok, "ok")
+    };
+    Check {
+        name: name.to_string(),
+        status,
+        detail: format!(
+            "free space on {}: {} — {verdict}",
+            dir.display(),
+            human_bytes(free)
+        ),
+    }
+}
+
+fn filesystem_id(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt as _;
+    fs::metadata(path).ok().map(|metadata| metadata.dev())
+}
+
+/// Free space in the config file's folder, unless `state_dir.disk` already
+/// reports that same filesystem (one line for one filesystem).
+fn config_dir_disk_checks(config_file: &Path, state_disk_dir: Option<&Path>) -> Vec<Check> {
+    let Some(dir) = config_file.parent() else {
+        return Vec::new();
+    };
+    if let (Some(config_fs), Some(state_fs)) =
+        (filesystem_id(dir), state_disk_dir.and_then(filesystem_id))
+        && config_fs == state_fs
+    {
+        return Vec::new();
+    }
+    vec![disk_space_check(
+        "config_dir.disk",
+        dir,
+        "critically low — config writes are about to fail; free space or move the config file",
+        "low — config planning and persistence write here",
+    )]
 }
 
 /// A verified local daemon's runtime state dir as this process can read it.
@@ -5946,11 +5975,29 @@ async fn run_with_deadlines(
                 }
                 // A daemon this host cannot read is reported with the crash
                 // checks below.
+                let mut state_disk_dir: Option<PathBuf> = None;
                 if daemon_local
                     && let (daemon_uid, Ok(dir)) =
                         local_state_dir(local_connection.as_ref(), state_dir.as_deref())
                 {
                     for check in state_dir_checks(&dir, daemon_uid) {
+                        if check.name == "state_dir.disk" {
+                            state_disk_dir = Some(dir.clone());
+                        }
+                        reporter.record(check.name, check.status, check.detail)?;
+                    }
+                }
+                let config_file_for_disk = local_connection
+                    .as_ref()
+                    .and_then(Connection::local_process)
+                    .and_then(proc_cmdline_config_path)
+                    .or_else(|| {
+                        local_config_source
+                            .as_ref()
+                            .map(|(_, source)| PathBuf::from(source))
+                    });
+                if let Some(config_file) = config_file_for_disk {
+                    for check in config_dir_disk_checks(&config_file, state_disk_dir.as_deref()) {
                         reporter.record(check.name, check.status, check.detail)?;
                     }
                 }
@@ -10472,6 +10519,63 @@ paths = ["x"]
         }
     }
 
+    #[test]
+    fn disk_space_check_uses_shared_thresholds_for_config_and_state() {
+        let dir = Path::new("/var/lib/rustbgpd");
+        let fail = STATE_DIR_DISK_FAIL_BYTES - 1;
+        let warn = STATE_DIR_DISK_WARN_BYTES - 1;
+        let cases = [
+            ("state_dir.disk", fail, CheckStatus::Fail),
+            (
+                "state_dir.disk",
+                STATE_DIR_DISK_FAIL_BYTES,
+                CheckStatus::Warn,
+            ),
+            ("state_dir.disk", warn, CheckStatus::Warn),
+            ("state_dir.disk", STATE_DIR_DISK_WARN_BYTES, CheckStatus::Ok),
+            ("config_dir.disk", fail, CheckStatus::Fail),
+            (
+                "config_dir.disk",
+                STATE_DIR_DISK_FAIL_BYTES,
+                CheckStatus::Warn,
+            ),
+            ("config_dir.disk", warn, CheckStatus::Warn),
+            (
+                "config_dir.disk",
+                STATE_DIR_DISK_WARN_BYTES,
+                CheckStatus::Ok,
+            ),
+        ];
+        for (name, free, expected) in cases {
+            let check = disk_space_check_for_free(name, dir, free, "fail advice", "warn advice");
+            assert_eq!(
+                (check.name.as_str(), check.status),
+                (name, expected),
+                "{check:?}"
+            );
+            assert!(check.detail.contains(dir.to_str().unwrap()), "{check:?}");
+        }
+    }
+
+    #[test]
+    fn config_dir_disk_check_is_omitted_when_it_shares_state_filesystem() {
+        let root = private_tempdir();
+        let config = root.path().join("router.toml");
+        fs::write(&config, "").unwrap();
+        let same = config_dir_disk_checks(&config, Some(root.path()));
+        assert!(same.is_empty(), "{same:?}");
+        let alone = config_dir_disk_checks(&config, None);
+        assert_eq!(alone.len(), 1);
+        assert_eq!(alone[0].name, "config_dir.disk");
+        assert!(alone[0].detail.contains("free space on"), "{:?}", alone[0]);
+        if filesystem_id(Path::new("/proc")) != filesystem_id(root.path()) {
+            let separate =
+                config_dir_disk_checks(Path::new("/proc/config.toml"), Some(root.path()));
+            assert_eq!(separate.len(), 1);
+            assert_eq!(separate[0].name, "config_dir.disk");
+        }
+    }
+
     /// `state_dir.writable` applies the daemon's owner and mode rule for the
     /// daemon's user rather than asking whether the invoking user can write:
     /// a group-writable directory the daemon refuses is red even though its
@@ -13026,6 +13130,83 @@ paths = ["x"]
                 "{address}: {crashes}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn doctor_config_dir_disk_check_emits_for_a_separate_config_folder() {
+        let server = spawn_mock_server(None).await;
+        let root = private_tempdir();
+        let config = root.path().join("router.toml");
+        fs::write(&config, "").unwrap();
+        let mut child = std::process::Command::new("tail")
+            .arg("-f")
+            .arg(&config)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn tail");
+        let process = crate::connection::LocalProcess::capture_for_test(child.id())
+            .expect("capture child process identity");
+        async fn doctor_names(
+            server: &crate::test_support::MockServerHandle,
+            process: crate::connection::LocalProcess,
+            bundle: &Path,
+            state: &Path,
+        ) -> Vec<String> {
+            *server.state.config_effective_toml.lock().await = Some(format!(
+                "[global]\nasn = 65000\nruntime_state_dir = \"{}\"\n",
+                state.display()
+            ));
+            let connection = connect(&server.addr, None).await.unwrap();
+            connection.set_local_process_for_test(Some(process));
+            run(
+                Ok(connection),
+                &DoctorOptions {
+                    output: Some(bundle),
+                    log_file: None,
+                    daemon_address: "unix:///run/rustbgpd/grpc.sock",
+                    token_file_configured: false,
+                    json: true,
+                    pre_upgrade: None,
+                },
+            )
+            .await
+            .unwrap();
+            let files = extract_bundle(bundle);
+            let manifest: serde_json::Value =
+                serde_json::from_str(find(&files, "manifest.json")).unwrap();
+            manifest["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|check| check["name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+        let missing_bundle = root.path().join("missing.tar.gz");
+        let missing_names = doctor_names(
+            &server,
+            process,
+            &missing_bundle,
+            &root.path().join("missing-state"),
+        )
+        .await;
+        let same_bundle = root.path().join("same.tar.gz");
+        let same_names = doctor_names(&server, process, &same_bundle, root.path()).await;
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            missing_names.iter().any(|name| name == "config_dir.disk"),
+            "separate config folder check missing: {missing_names:?}"
+        );
+        assert!(!missing_names.iter().any(|name| name == "state_dir.disk"));
+        assert!(
+            same_names.iter().any(|name| name == "state_dir.disk"),
+            "state dir check missing: {same_names:?}"
+        );
+        assert!(
+            !same_names.iter().any(|name| name == "config_dir.disk"),
+            "same filesystem must produce one line: {same_names:?}"
+        );
     }
 
     /// A remote-daemon run proves dependency connects describe the rbgp
