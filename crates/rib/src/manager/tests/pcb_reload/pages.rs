@@ -244,7 +244,7 @@ impl Model {
     /// Compare every client with one that joins the same state fresh.
     fn check(&mut self, manager: &RibManager, context: &str) {
         self.read();
-        assert!(manager.denial_records.is_empty());
+        assert!(!manager.denial_scans_runnable());
         let mut refreshes = self.refreshes.iter();
         assert!(refreshes.all(|queued| !queued.load(Ordering::Acquire)));
         let clients: Vec<_> = self.clients.keys().copied().collect();
@@ -253,6 +253,7 @@ impl Model {
             *session = 0;
         }
         self.announce_all(&mut peers.manager);
+        while peers.manager.advance_denial_scans() {}
         peers.read();
         for (n, fresh) in clients.iter().zip(&peers.wire) {
             let wire = &self.clients[n].1;
@@ -329,6 +330,7 @@ fn installed_clients(
         }
     }
     model.announce_all(&mut manager);
+    while manager.advance_denial_scans() {}
     model.read();
     manager.first_group_build_min_routes = 1;
     (manager, primary, model)
@@ -348,7 +350,7 @@ fn walk_pending(manager: &mut RibManager, model: &mut Model, mut pending: Vec<Pe
         manager.advance_optional_destination_retirement();
     }
     finish_paced_replacements(manager, pending, &model.policy);
-    while manager.advance_denial_records() {}
+    while manager.advance_denial_scans() {}
     model.read();
     assert!(manager.dirty_peers.is_empty());
 }
@@ -408,20 +410,19 @@ fn full_pages<T>(step: impl FnOnce() -> T) -> T {
     result
 }
 
-/// Whatever happens while the records of denied paths are written in small
-/// pages, every client ends with the routes and the record of a fresh one.
+/// Whatever happens while the denied paths are told in small pages, every
+/// client ends with the routes and the denials of a fresh one.
 #[test]
-fn input_between_record_pages_matches_fresh_clients() {
+fn input_between_denial_pages_matches_fresh_clients() {
     let policies =
         [200, 250].map(|pref| denying(NEW, |entry| entry.match_local_pref_le = Some(pref)));
     let mut pending_at: BTreeMap<Event, usize> = BTreeMap::new();
-    let mut waited = 0;
     for case in 0..21_u32 {
         let held = HELD[case as usize % HELD.len()];
         let old = match case / 7 % 3 {
             0 => community_chain(OLD),
             // Both policies deny some paths.
-            _ => denying(OLD, |entry| entry.match_local_pref_le = Some(300)),
+            _ => denying(OLD, |entry| entry.match_local_pref_le = Some(150)),
         };
         let (mut manager, _primary, mut model) =
             full_pages(|| installed_with(case, ROWS, PER_CLIENT_BEST, old));
@@ -447,7 +448,7 @@ fn input_between_record_pages_matches_fresh_clients() {
                     pending.splice(0..0, outcome.unwrap().pending);
                 }
             }
-            if manager.denial_records_runnable() {
+            if manager.denial_scans_runnable() {
                 *pending_at.entry(event).or_default() += 1;
             }
             for message in model.send(event, case * 31 + 7 * n) {
@@ -459,14 +460,13 @@ fn input_between_record_pages_matches_fresh_clients() {
                         drain_route_chunks(&mut manager);
                     });
                 }
-                manager.advance_denial_records();
+                manager.advance_denial_scans();
                 // Departures, retired tables, first tables and the next build
-                // take turns with the records.
+                // take turns with the pages.
                 for turn in 0.. {
                     assert!(turn < 100_000, "case {case} {event:?}");
                     let mut busy = false;
-                    // A second reload that waits for records comes back when
-                    // the last page is written. Input passes it until then.
+                    // A second reload that was put back.
                     if let Some(command) = manager.take_first_group_deferred_intent() {
                         manager.handle_update(command);
                         busy = true;
@@ -490,45 +490,36 @@ fn input_between_record_pages_matches_fresh_clients() {
                     if !busy {
                         break;
                     }
-                    manager.advance_denial_records();
+                    manager.advance_denial_scans();
                 }
             }
-            if manager.held_for_denial_records().is_some() {
-                waited += 1;
-            } else if let Some(mut reply) = model.replies.pop() {
+            if let Some(mut reply) = model.replies.pop() {
                 pending = reply.try_recv().unwrap().unwrap();
             }
             model.read();
-        }
-        if manager.held_for_denial_records().is_some() {
-            run_held_reload(&mut manager);
-            build(&mut manager);
-            let mut reply = model.replies.pop().unwrap();
-            pending = reply.try_recv().unwrap().unwrap();
         }
         full_pages(|| {
             walk_pending(&mut manager, &mut model, pending);
             model.check(&manager, &format!("case {case} {held:?}"));
         });
     }
-    eprintln!("events before the last record page: {pending_at:?}, {waited} during a wait");
-    assert!(waited > 3, "{waited}");
+    eprintln!("events before the last page: {pending_at:?}");
     assert_eq!(pending_at.len(), INPUT.len() + HELD.len());
     assert!(pending_at.values().all(|&n| n >= 3), "{pending_at:?}");
 }
 
-/// A reload that waits for the records of the last one gets its turn through
-/// the actor, whatever else arrives, with more route input before every turn.
-/// What must not pass it stops the input until the records are written.
+/// A reload before the clients were told of all that the last one denied gets
+/// its turn through the actor, whatever else arrives, with more route input
+/// before every turn.
 #[tokio::test]
-async fn a_waiting_reload_gets_its_turn() {
+async fn a_reload_during_the_pages_of_the_last_one_gets_its_turn() {
     let moves = [true, false].map(|paged| HELD.map(|held| (paged, held)));
     for (case, (paged, held)) in (0..).zip(moves.into_iter().flatten()) {
-        let old = denying(OLD, |entry| entry.match_local_pref_le = Some(300));
+        let old = community_chain(OLD);
         let (mut manager, primary, mut model) =
             full_pages(|| installed_with(case, ROWS / 4, PER_CLIENT_BEST, old));
         TEST_PAGE_ROWS.set(64);
-        model.policy = community_chain(NEW);
+        model.policy = denying(NEW, |entry| entry.match_local_pref_le = Some(300));
         let (command, mut answer) = reload_command(&model.peers(), &model.policy);
         manager.handle_update(command);
         build(&mut manager);
@@ -539,10 +530,9 @@ async fn a_waiting_reload_gets_its_turn() {
             }
             finish_paced_replacements(&mut manager, pending, &model.policy);
         });
-        assert!(manager.denial_records_runnable(), "case {case}");
+        assert!(manager.denial_scans_runnable(), "case {case}");
         model.policy = denying(THIRD, |entry| entry.match_local_pref_le = Some(200));
         let (second, response) = reload_command(&model.peers(), &model.policy);
-        assert!(!manager.clients_lacking_denials(&second).is_empty());
         if !paged {
             manager.first_group_build_min_routes = usize::MAX;
         }
@@ -586,10 +576,10 @@ async fn a_waiting_reload_gets_its_turn() {
     }
 }
 
-/// The sessions of all clients end while their second reload waits. It still
-/// answers, and nothing of the wait stays behind.
+/// The sessions of all clients end behind a second reload, before they were
+/// told of all that the first one denied. Nothing of that stays behind.
 #[tokio::test]
-async fn a_waiting_reload_outlives_its_clients() {
+async fn owed_denials_end_with_the_clients() {
     for paged in [true, false] {
         let (mut manager, primary, mut model) = full_pages(|| installed(1, ROWS / 4));
         TEST_PAGE_ROWS.set(64);
@@ -598,7 +588,6 @@ async fn a_waiting_reload_outlives_its_clients() {
         manager.handle_update(first);
         build(&mut manager);
         let (second, mut response) = reload_command(&model.peers(), &deny(THIRD));
-        assert!(!manager.clients_lacking_denials(&second).is_empty());
         if !paged {
             manager.first_group_build_min_routes = usize::MAX;
         }
@@ -629,80 +618,12 @@ async fn a_waiting_reload_outlives_its_clients() {
         })
         .await;
         assert!(response.try_recv().unwrap().is_ok());
-        assert!(manager.denial_records.is_empty());
+        assert!(!manager.denial_scans_runnable());
         let mut clients = model.clients.keys();
         assert!(clients.all(|&n| !manager.outbound_peers.contains_key(&client(n))));
         assert!(manager.policy_filtered_routes.is_empty());
         assert!(manager.first_group_deferred_intents.is_empty());
     }
-}
-
-/// An UPDATE costs far more than a small page. Were the two to alternate one
-/// by one, a full queue would take most of the time that the reload has. A
-/// client that joins meanwhile takes turns with that queue, and not between
-/// the pages either.
-#[tokio::test]
-async fn a_waiting_reload_gets_half_of_the_time() {
-    for joining in [false, true] {
-        half_of_the_time(joining).await;
-    }
-}
-
-async fn half_of_the_time(joining: bool) {
-    let (mut manager, primary, mut model) = full_pages(|| installed(1, ROWS));
-    TEST_PAGE_ROWS.set(16);
-    let deny = |tag| denying(tag, |entry| entry.match_local_pref_le = Some(300));
-    let (first, _moved) = reload_command(&model.peers(), &deny(NEW));
-    manager.handle_update(first);
-    build(&mut manager);
-    let (second, mut response) = reload_command(&model.peers(), &deny(THIRD));
-    if joining {
-        for message in model.join(6, 1) {
-            manager.handle_update(message);
-        }
-        assert!(manager.registration_runnable());
-    }
-    assert!(!manager.clients_lacking_denials(&second).is_empty());
-    manager.first_group_build_min_routes = usize::MAX;
-    // With one page in a turn, the pages need many turns to catch up.
-    manager.flush_poll_budget = std::time::Duration::ZERO;
-    primary.try_send(second).unwrap();
-    let entries = || work("denial_record_entries");
-    let (before, mut sent) = (entries(), 0);
-    let mut primary = Some(primary);
-    let mut actor = Box::pin(manager.run_actor());
-    poll_fn(|cx| {
-        cx.waker().wake_by_ref();
-        let polled = actor.as_mut().poll(cx);
-        model.read();
-        if response.try_recv().is_ok() {
-            primary.take();
-        }
-        // Every path of one source again, each time with another preference.
-        while let Some(primary) = &primary
-            && primary.max_capacity() - primary.capacity() < 2
-        {
-            sent += 1;
-            assert!(sent < 200, "the queue goes first");
-            let paths = (0..ROWS).map(|i| {
-                let mut route = make_route_with_lp(prefix(i), source_address(3), 200 + sent % 2);
-                AttrSet::edit(&mut route.attributes, |attrs| {
-                    attrs.push(PathAttribute::Med(sent));
-                });
-                route
-            });
-            let update = test_routes_received(peer_v4(source_address(3)), paths.collect());
-            primary.try_send(update).unwrap();
-        }
-        polled
-    })
-    .await;
-    let pages = (entries() - before) / 16;
-    assert!(pages > 100);
-    assert!(
-        pages > 10 * usize::try_from(sent).unwrap(),
-        "{joining} {pages} {sent}"
-    );
 }
 
 fn work(stage: &str) -> usize {
@@ -1410,16 +1331,16 @@ fn told(manager: &mut RibManager, told: &mut Told) {
     }
 }
 
-/// Three reloads with input between and during the record pages. Written in
-/// small pages or all at once, the records, routes and counters are equal.
-/// Without input on a prefix its events are equal too, and input can only
-/// take some away.
+/// Three reloads with input between and during the pages of denied paths. Told
+/// in small pages or all at once, the denials, routes and counters are equal.
+/// A denial that a later policy ends before its page is not told. Without input
+/// on a prefix, each client hears of the last denial.
 #[expect(
     clippy::too_many_lines,
     reason = "three reloads with input run the same way in both modes"
 )]
 #[test]
-fn record_pages_match_records_written_at_once() {
+fn denial_pages_match_denials_told_at_once() {
     const FEW: u16 = 120;
     let at_most = |tag, pref| denying(tag, |entry| entry.match_local_pref_le = Some(pref));
     let at_least = |tag, pref| denying(tag, |entry| entry.match_local_pref_ge = Some(pref));
@@ -1450,33 +1371,22 @@ fn record_pages_match_records_written_at_once() {
                 let (command, mut answer) = reload_command(&model.peers(), policy);
                 TEST_PAGE_ROWS.set(if paged { 16 } else { 1024 });
                 manager.handle_update(command);
-                while manager.held_for_denial_records().is_some() {
-                    counts[1] += 1;
-                    // The events are also read in between.
-                    if counts[1].is_multiple_of(5) && paged {
-                        manager.advance_denial_records();
-                        told(&mut manager, &mut events);
-                    }
-                    manager.advance_denial_records();
-                }
-                if let Some(command) = manager.take_first_group_deferred_intent() {
-                    manager.handle_update(command);
-                }
                 build(&mut manager);
                 let mut pending = answer.try_recv().unwrap().unwrap();
                 while manager.optional_destination_retirement_active() {
                     manager.advance_optional_destination_retirement();
                 }
+                counts[1] += usize::from(manager.denial_scans_runnable());
                 full_pages(|| {
                     finish_paced_replacements(&mut manager, pending.split_off(0), policy);
                 });
                 if !paged {
-                    while manager.advance_denial_records() {}
+                    while manager.advance_denial_scans() {}
                 }
                 told(&mut manager, &mut events);
                 for n in 0..5 {
                     let event = INPUT[(seed + round + n) as usize % 3];
-                    counts[0] += usize::from(manager.denial_records_runnable());
+                    counts[0] += usize::from(manager.denial_scans_runnable());
                     let before = model.paths.clone();
                     let salt = seed * 131 + round * 17 + n * 5;
                     for message in model.send(event, salt) {
@@ -1496,12 +1406,12 @@ fn record_pages_match_records_written_at_once() {
                         }
                     }
                     told(&mut manager, &mut events);
-                    manager.advance_denial_records();
+                    manager.advance_denial_scans();
                     told(&mut manager, &mut events);
                     model.read();
                 }
             }
-            while manager.advance_denial_records() {
+            while manager.advance_denial_scans() {
                 told(&mut manager, &mut events);
             }
             told(&mut manager, &mut events);
@@ -1545,8 +1455,15 @@ fn record_pages_match_records_written_at_once() {
             let [in_pages, once] =
                 [&paged.3, &whole.3].map(|told| told.get(key).copied().unwrap_or(0));
             assert!(in_pages <= once, "seed {seed} {key:?}: {in_pages} > {once}");
-            if !paged.4.contains(&key.2) {
-                assert_eq!(in_pages, once, "seed {seed} {key:?}");
+            let denied = whole.1.iter().flatten().any(|path| {
+                (
+                    path.target_peer.addr(),
+                    Some(path.source_peer.addr()),
+                    path.prefix,
+                ) == *key
+            });
+            if denied && !paged.4.contains(&key.2) {
+                assert!(in_pages > 0, "seed {seed} {key:?}");
                 same += 1;
             }
         }

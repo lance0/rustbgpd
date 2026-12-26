@@ -1,11 +1,10 @@
-//! Group-wide PCB denials and the events for one admitted member.
-//! The group release transaction owns the old and new single-prefix views.
+//! Group-wide PCB denials of one released prefix, over several turns.
+//! The table keeps the old view until the new one is complete.
 
-use super::super::PolicyFilteredBucket;
 use super::super::update_groups::{
-    GroupDenials, GroupEvalAccumulator, GroupRibOut, PolicyLabel, RetiringDenials,
+    Denial, GroupDenials, GroupEvalAccumulator, GroupRibOut, PolicyLabel, RetiringDenials,
 };
-use super::{HashSet, PeerId, PolicyFilteredRouteKey, Prefix, RibManager};
+use super::{PeerId, PolicyFilteredRouteKey, Prefix, RibManager};
 use std::collections::VecDeque;
 
 pub(super) const DENIALS_PER_POLL: usize = 128;
@@ -15,38 +14,31 @@ type LabelledKey = (PolicyFilteredRouteKey, Option<PolicyLabel>);
 #[derive(Default, Clone, Copy)]
 pub(super) struct MemberVerdicts {
     pub(super) counters: bool,
-    pub(super) denials: bool,
 }
 
 pub(in crate::manager) struct ReleaseDenials {
     prefix: Prefix,
-    /// Each denied path, and whether the table did not deny it before.
-    rows: Vec<(PolicyFilteredRouteKey, bool)>,
     labelled: std::vec::IntoIter<LabelledKey>,
-    old_group: GroupDenials,
-    retiring: RetiringDenials,
+    /// The number for the paths that the table did not deny before.
+    number: u64,
+    /// Those paths.
+    new: Vec<PolicyFilteredRouteKey>,
     new_group: GroupDenials,
-    at: usize,
-    member_keys: Option<PolicyFilteredBucket>,
+    /// The old view, once the new one replaced it.
+    retiring: Option<RetiringDenials>,
     evals: VecDeque<GroupEvalAccumulator>,
     next_eval: usize,
 }
 
 impl ReleaseDenials {
-    pub(in crate::manager) fn new(
-        group: &mut GroupRibOut,
-        prefix: Prefix,
-        rows: Vec<LabelledKey>,
-    ) -> Self {
+    pub(in crate::manager) fn new(prefix: Prefix, rows: Vec<LabelledKey>, number: u64) -> Self {
         Self {
             prefix,
-            rows: Vec::with_capacity(rows.len()),
             labelled: rows.into_iter(),
-            old_group: group.take_release_denials(prefix),
-            retiring: GroupDenials::default().into_iter(),
+            number,
+            new: Vec::new(),
             new_group: GroupDenials::default(),
-            at: 0,
-            member_keys: None,
+            retiring: None,
             evals: VecDeque::new(),
             next_eval: 0,
         }
@@ -76,92 +68,45 @@ impl ReleaseDenials {
                 return false;
             }
         }
-        let done = !receipt.denials || self.poll_member(manager, peer);
-        if done {
-            self.next_eval = 0;
-        }
-        done
+        self.next_eval = 0;
+        true
+    }
+
+    pub(super) fn number(&self) -> u64 {
+        self.number
+    }
+
+    /// The paths that the table denies from now on, after the last
+    /// [`Self::poll_group`].
+    pub(in crate::manager) fn take_new(&mut self) -> Vec<PolicyFilteredRouteKey> {
+        std::mem::take(&mut self.new)
     }
 
     pub(in crate::manager) fn poll_group(&mut self, group: &mut GroupRibOut) -> bool {
         let mut budget = DENIALS_PER_POLL;
-        for (key, label) in self.labelled.by_ref().take(DENIALS_PER_POLL) {
-            let path = (key.source_peer, key.path_id);
-            self.rows.push((key, self.old_group.get(&path).is_none()));
-            self.new_group.insert(path, label);
-            budget -= 1;
-        }
-        if self.labelled.len() != 0 {
-            return false;
-        }
-        if self.old_group.len() != 0 {
-            self.retiring = std::mem::take(&mut self.old_group).into_iter();
-        }
-        self.retiring.by_ref().take(budget).for_each(drop);
-        if self.retiring.len() != 0 {
-            return false;
-        }
-        group.set_release_denials(self.prefix, std::mem::take(&mut self.new_group));
-        self.at = 0;
-        true
-    }
-
-    pub(in crate::manager) fn poll_member(
-        &mut self,
-        manager: &mut RibManager,
-        peer: PeerId,
-    ) -> bool {
-        let end = (self.at + DENIALS_PER_POLL).min(self.rows.len());
-        let scope = manager.session_peer_scope(peer);
-        // A record from before a policy reload can still have a path that the
-        // new policy accepted until now.
-        let outdated = manager.denial_record_pending(peer);
-        for (mut key, renewed) in self.rows[self.at..end].iter().copied() {
-            if key.source_peer == peer {
-                continue;
-            }
-            key.target_peer = peer;
-            let was_denied = !(renewed && outdated)
-                && manager
-                    .policy_filtered_routes
-                    .get(&peer)
-                    .and_then(|routes| routes.get(&self.prefix))
-                    .is_some_and(|bucket| match bucket {
-                        PolicyFilteredBucket::One(old) => old == &key,
-                        PolicyFilteredBucket::Many(old) => old.contains(&key),
-                    });
-            match &mut self.member_keys {
-                None => self.member_keys = Some(PolicyFilteredBucket::One(key)),
-                Some(PolicyFilteredBucket::One(prior)) => {
-                    self.member_keys =
-                        Some(PolicyFilteredBucket::Many(HashSet::from([*prior, key])));
+        if self.retiring.is_none() {
+            for (key, label) in self.labelled.by_ref().take(DENIALS_PER_POLL) {
+                let path = (key.source_peer, key.path_id);
+                let kept = group.kept_denial_number(&self.prefix, &path);
+                if kept.is_none() && self.new_group.get(&path).is_none() {
+                    self.new.push(key);
                 }
-                Some(PolicyFilteredBucket::Many(keys)) => {
-                    keys.insert(key);
-                }
+                let number = kept.unwrap_or(self.number);
+                self.new_group.insert(path, Denial { label, number });
+                budget -= 1;
             }
-            if !was_denied {
-                manager.publish_policy_filtered_key(key, scope);
-            }
-        }
-        self.at = end;
-        if end != self.rows.len() {
-            return false;
-        }
-        // These keys are Copy: retiring the old bucket only frees its allocation.
-        if let Some(bucket) = self.member_keys.take() {
-            manager
-                .policy_filtered_routes
-                .entry(peer)
-                .or_default()
-                .insert(self.prefix, bucket);
-        } else if let Some(routes) = manager.policy_filtered_routes.get_mut(&peer) {
-            routes.remove(&self.prefix);
-            if routes.is_empty() {
-                manager.policy_filtered_routes.remove(&peer);
+            if self.labelled.len() != 0 {
+                return false;
             }
         }
-        self.at = 0;
-        true
+        let retiring = self.retiring.get_or_insert_with(|| {
+            let newest = (!self.new.is_empty()).then_some(self.number);
+            let new_group = std::mem::take(&mut self.new_group);
+            group
+                .set_release_denials(self.prefix, new_group, newest)
+                .into_iter()
+        });
+        retiring.by_ref().take(budget).for_each(drop);
+        retiring.len() == 0
     }
 }

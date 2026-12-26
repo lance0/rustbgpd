@@ -16475,11 +16475,8 @@ pub(super) fn batch_replacements(
         .collect()
 }
 
-/// Write the denied-path records that a reload waits for, then run it.
+/// Run a reload that was put back.
 pub(super) fn run_held_reload(manager: &mut RibManager) {
-    while manager.held_for_denial_records().is_some() {
-        manager.advance_denial_records();
-    }
     if let Some(command) = manager.take_first_group_deferred_intent() {
         manager.handle_update(command);
     }
@@ -17682,6 +17679,7 @@ fn churn_fixture_source(manager: &mut RibManager, announced: Vec<Route>, withdra
         validated_with: None,
     });
     while manager.process_next_route_chunk() {}
+    while manager.advance_denial_scans() {}
 }
 
 fn fixture_prefix(index: u8) -> Ipv4Prefix {
@@ -21066,9 +21064,8 @@ fn envelope_summary(update: &OutboundRouteUpdate) -> String {
 
 /// Refresh two peers — `grouped` shares a deny-`denied` policy with another
 /// member, `distinct` has no export policy — while a churn batch is queued
-/// behind the refresh. `grouped`'s residue is corrupted first: its group
-/// denial dropped, a stale denial at a permitted prefix, one at a prefix no
-/// RIB holds, and an OTC block at another prefix no RIB holds. The refresh
+/// behind the refresh. `grouped`'s residue is corrupted first: an OTC block at
+/// a prefix no RIB holds. The refresh
 /// re-derives the residue its inventory covers; the forced-ungrouped run
 /// walks the full inventory per prefix and is the oracle.
 fn refresh_residue_during_churn(force_ungrouped: bool) -> Vec<RefreshObservation> {
@@ -21077,7 +21074,6 @@ fn refresh_residue_during_churn(force_ungrouped: bool) -> Vec<RefreshObservation
     manager.test_force_ungrouped = force_ungrouped;
     let denied = Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 8);
     let permitted = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
-    let absent = Ipv4Prefix::new(Ipv4Addr::new(198, 18, 0, 0), 15);
     let absent_otc = Ipv4Prefix::new(Ipv4Addr::new(100, 64, 0, 0), 10);
     let churned = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
     let grouped = peer_v4(Ipv4Addr::new(10, 26, 0, 1));
@@ -21101,18 +21097,6 @@ fn refresh_residue_during_churn(force_ungrouped: bool) -> Vec<RefreshObservation
         assert_ne!(manager.grouped_member_of(distinct), Some(group));
     }
 
-    let key = |prefix: Ipv4Prefix| PolicyFilteredRouteKey {
-        target_peer: grouped,
-        source_peer: peer_v4(source),
-        prefix: Prefix::V4(prefix),
-        path_id: 0,
-    };
-    let residue = manager.policy_filtered_routes.entry(grouped).or_default();
-    let recorded = residue.remove(&Prefix::V4(denied));
-    assert!(matches!(recorded, Some(PolicyFilteredBucket::One(k)) if k == key(denied)));
-    for prefix in [permitted, absent] {
-        residue.insert(Prefix::V4(prefix), PolicyFilteredBucket::One(key(prefix)));
-    }
     manager
         .peer_otc_blocked
         .entry(grouped)
@@ -21142,14 +21126,9 @@ fn refresh_residue_during_churn(force_ungrouped: bool) -> Vec<RefreshObservation
             refresh.push(envelope_summary(&update));
         }
         let policy_filtered = manager
-            .policy_filtered_routes
-            .get(&peer)
-            .into_iter()
-            .flat_map(|prefixes| {
-                prefixes
-                    .values()
-                    .flat_map(super::super::PolicyFilteredBucket::iter)
-            })
+            .recorded_denials(peer)
+            .values()
+            .flat_map(super::super::PolicyFilteredBucket::iter)
             .map(|key| format!("{key:?}"))
             .collect();
         let otc_blocked = manager
@@ -21201,10 +21180,8 @@ fn grouped_refresh_repairs_residue_like_ungrouped_oracle_during_churn() {
             r#"announce=["10.0.0.0/8#0", "203.0.113.0/24#0"] withdraw=[] {bracket}"#
         )]
     );
-    // The group denial is restored and the stale denial at a held prefix
-    // is gone. A denial at a prefix no RIB holds is outside every refresh
-    // inventory, so both paths leave it; the peer's OTC keys are always in
-    // the inventory, so the stale block is cleared.
+    // The denial stays. The peer's OTC keys are always in the refresh
+    // inventory, so the stale block is cleared.
     let key = |addr: Ipv4Addr, len| {
         format!(
             "{:?}",
@@ -21218,10 +21195,7 @@ fn grouped_refresh_repairs_residue_like_ungrouped_oracle_during_churn() {
     };
     assert_eq!(
         member.policy_filtered,
-        BTreeSet::from([
-            key(Ipv4Addr::new(10, 0, 0, 0), 8),
-            key(Ipv4Addr::new(198, 18, 0, 0), 15),
-        ])
+        BTreeSet::from([key(Ipv4Addr::new(10, 0, 0, 0), 8)])
     );
     assert!(member.otc_blocked.is_empty(), "{:?}", member.otc_blocked);
     assert!(distinct.policy_filtered.is_empty());
@@ -22334,7 +22308,7 @@ fn overlap_prefix(index: u32) -> Ipv4Prefix {
 }
 
 #[test]
-fn grouped_force_restores_denials_and_otc_when_the_export_table_is_empty() {
+fn grouped_force_restores_otc_when_the_export_table_is_empty() {
     let (_tx, rx) = mpsc::channel(1);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 45));
@@ -22358,14 +22332,17 @@ fn grouped_force_restores_denials_and_otc_when_the_export_table_is_empty() {
     let group = manager.grouped_member_of(peer).unwrap();
     assert!(manager.group_ribs[&group].table.is_empty());
     while output.try_recv().map(delivered).is_ok() {}
-    manager.policy_filtered_routes.remove(&peer);
     manager.peer_otc_blocked.remove(&peer);
     manager.pending_otc_blocked.remove(&peer);
 
     let (reply, mut result) = oneshot::channel();
     manager.handle_refresh_peer_outbound(peer, reply, None);
     result.try_recv().unwrap().unwrap();
-    assert!(manager.policy_filtered_routes[&peer].contains_key(&Prefix::V4(denied)));
+    assert!(
+        manager
+            .recorded_denials(peer)
+            .contains_key(&Prefix::V4(denied))
+    );
     assert_eq!(
         manager.peer_otc_blocked[&peer][&Prefix::V4(blocked)],
         HashSet::from([0])
@@ -22401,7 +22378,7 @@ fn grouped_force_streams_ordered_denials_when_the_scope_ties() {
         vec![],
     );
     while output.try_recv().map(delivered).is_ok() {}
-    assert_eq!(manager.policy_filtered_routes[&peer].len(), 32);
+    assert_eq!(manager.recorded_denials(peer).len(), 32);
     let (reply, mut result) = oneshot::channel();
     let ((), work) = super::grouped_move_work::measured(|| {
         manager.handle_refresh_peer_outbound(peer, reply, None);
@@ -22410,7 +22387,7 @@ fn grouped_force_streams_ordered_denials_when_the_scope_ties() {
     let sent = output.try_recv().map(delivered).unwrap();
     assert_eq!(sent.announce.len(), 1);
     assert_eq!(sent.announce[0].prefix, Prefix::V4(permitted));
-    assert_eq!(manager.policy_filtered_routes[&peer].len(), 32);
+    assert_eq!(manager.recorded_denials(peer).len(), 32);
     assert_eq!(work.total("denial probes"), 0);
     assert_eq!(work.total("history probes"), 0);
 }

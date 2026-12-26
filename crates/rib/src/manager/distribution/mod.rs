@@ -5105,15 +5105,6 @@ impl RibManager {
                         {
                             fall_back!(PacedFallbackCause::IneligibleShape);
                         }
-                        if manager.denial_record_pending(peer)
-                            || !manager.clean_denial_history_matches(peer, source)
-                            || (!inventory.withdraw.is_empty()
-                                && !manager.group_ribs[&source].has_policy_filtered_routes()
-                                && manager.policy_filtered_routes.contains_key(&peer))
-                        {
-                            manager.debug_refused_clean_inventory(source, destination, Some(peer));
-                            fall_back!(PacedFallbackCause::InventoryRejected);
-                        }
                         let Some(session_id) = manager.outbound_session_ids.get(&peer).copied() else {
                             fall_back!(PacedFallbackCause::SourceChanged);
                         };
@@ -10572,8 +10563,8 @@ impl RibManager {
                 residual.extend(members);
             }
         }
-        // Small records need no further turn.
-        self.advance_denial_records();
+        // A few new denials need no further turn.
+        self.advance_denial_scans();
         // A later cohort may adopt the same table, or need the slot for
         // an unrelated destination. Only now do we know which tables lost.
         if !unused.is_empty() {
@@ -10587,7 +10578,7 @@ impl RibManager {
             while self.optional_destination_retirement_active() {
                 self.advance_optional_destination_retirement();
             }
-            while self.advance_denial_records() {}
+            while self.advance_denial_scans() {}
         }
         let n_residual_members = residual.len();
         // A paced command stops at a caller-order boundary: what it applies
@@ -11246,6 +11237,9 @@ impl RibManager {
                 }
             }
         };
+        if let Some(new_denials) = inventory.new_denials {
+            self.denials_compared(source, destination, new_denials);
+        }
         if paged_build {
             let group = self.group_ribs.get_mut(&destination);
             group
@@ -11731,10 +11725,6 @@ impl RibManager {
             .member_emit_state_us
             .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
         let phase = std::time::Instant::now();
-        let denied = std::mem::take(&mut inventory.denied);
-        let moved = members.iter().copied();
-        let moved = moved.filter(|peer| !lagging.contains(peer));
-        self.queue_denial_records(destination, moved, denied);
         self.finish_clean_policy_transition_commit();
         if let Some(batch_id) = source_batch {
             self.record_policy_source_disposition(batch_id, source, destination, members.len());
@@ -17025,7 +17015,10 @@ impl RibManager {
                                     }
                                 }
                             }
-                            if denial_receipt.is_none() {
+                            // Only its refused exports need them here.
+                            if denial_receipt.is_none()
+                                && self.peer_unexportable.contains_key(&peer)
+                            {
                                 let mut filtered = group
                                     .policy_filtered_for_member_with_checkpoint(
                                         peer,
@@ -18168,15 +18161,11 @@ impl RibManager {
                                 None,
                             );
                         if commit.is_ok() {
-                            if let Some(receipt) = denial_receipt.as_deref_mut() {
-                                receipt.denials = true;
-                            } else {
-                                self.update_policy_filtered_routes_for_prefixes(
-                                    peer,
-                                    &effective_prefixes,
-                                    &current_policy_filtered_routes,
-                                );
-                            }
+                            self.update_policy_filtered_routes_for_prefixes(
+                                peer,
+                                &effective_prefixes,
+                                &current_policy_filtered_routes,
+                            );
                             if let Some(drain) = drain.as_deref_mut() {
                                 drain.outcome = Some(Ok(()));
                             }
@@ -18340,15 +18329,11 @@ impl RibManager {
                         self.replacement_checkpoint(true);
                         drop((announce, nh_override_flags));
                         self.replacement_checkpoint(true);
-                        if let Some(receipt) = denial_receipt.as_deref_mut() {
-                            receipt.denials = true;
-                        } else {
-                            self.update_policy_filtered_routes_for_prefixes(
-                                peer,
-                                &effective_prefixes,
-                                &current_policy_filtered_routes,
-                            );
-                        }
+                        self.update_policy_filtered_routes_for_prefixes(
+                            peer,
+                            &effective_prefixes,
+                            &current_policy_filtered_routes,
+                        );
                         if let Some(drain) = drain.as_deref_mut() {
                             drain.outcome = Some(Ok(()));
                         }

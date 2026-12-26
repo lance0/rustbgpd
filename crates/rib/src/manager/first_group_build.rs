@@ -5,7 +5,7 @@ mod pcb;
 pub(super) use pcb::RANK_DISCARDS_BEFORE_FORCED;
 
 use super::intake::operation;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
 use rustbgpd_policy::{PolicyChain, PolicyHitCounters};
 use smallvec::{SmallVec, smallvec};
@@ -612,47 +612,8 @@ impl RibManager {
                 job.writer.as_deref()
             }
             Some(job) if job.other_destination_waits => self.first_group_deferred_intents.front(),
-            _ => self.held_for_denial_records(),
+            _ => None,
         }
-    }
-
-    /// The first retained command, if the build slot does not keep it and it
-    /// waits for records of denied paths. Route input and reads pass it, and
-    /// what must follow it is retained too.
-    pub(super) fn held_for_denial_records(&self) -> Option<&RibUpdate> {
-        let slot = self.first_group_build.as_ref();
-        if self.awaited_denials.is_empty()
-            || slot.is_some_and(|job| job.writer.is_some() || job.other_destination_waits)
-        {
-            return None;
-        }
-        self.first_group_deferred_intents.front()
-    }
-
-    /// The clients that `update` gives another policy while they lack part of
-    /// their records. A rollback names clients that never moved, too.
-    pub(super) fn clients_lacking_denials(&self, update: &RibUpdate) -> HashSet<PeerId> {
-        let replacements = match operation(update) {
-            RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
-                replacements,
-                reply,
-            } if !reply.is_closed() => replacements,
-            RibUpdate::RestorePeerExportPoliciesAuthoritatively { replacements, .. } => {
-                replacements
-            }
-            _ => return HashSet::new(),
-        };
-        if !self.denial_records_runnable() {
-            return HashSet::new();
-        }
-        let pending = self.pending_denial_clients();
-        let moving = replacements.iter().filter(|replacement| {
-            #[cfg(test)]
-            super::slice_timing::record_work("awaited_client_checks", 1);
-            pending.contains(&replacement.peer)
-                && self.export_chains.get(&replacement.peer) != Some(&replacement.export_policy)
-        });
-        moving.map(|replacement| replacement.peer).collect()
     }
 
     fn writer_needs_group(&mut self, update: &RibUpdate, gid: usize) -> bool {
@@ -1578,7 +1539,7 @@ impl RibManager {
                 self.stage_first_group_page(job.gid, job.table, &prefixes, memo)
             };
             if let Some(comparison) = &mut job.comparison {
-                self.compare_reload_rows(comparison, &job.table, &prefixes);
+                self.compare_reload_rows(comparison, &mut job.table, &prefixes);
             }
         }
         // Errors are never subtracted, so a second one already decides the
@@ -1632,7 +1593,7 @@ impl RibManager {
         }
         let discovered = self.loc_rib.registration_discovery_finished();
         if let Some(comparison) = &mut job.comparison {
-            self.advance_reload_comparison(comparison, &job.table);
+            self.advance_reload_comparison(comparison, &mut job.table);
         }
         let walked = job.comparison.as_ref().is_none_or(|c| c.walked());
         // Once discovery ends and the old table is read, drain a finite

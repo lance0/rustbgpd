@@ -2017,8 +2017,8 @@ async fn random_holds_with_little_record_room() {
 /// page compared it.
 const DENIED_BETWEEN_PAGES: [u64; 3] = [288, 795, 3836];
 
-/// The same with policies that deny routes. A client can still owe records of
-/// denied paths when a hold starts or ends, and when it moves again.
+/// The same with policies that deny routes. A client can still be owed denied
+/// paths when a hold starts or ends, and when it moves again.
 #[tokio::test(start_paused = true)]
 async fn random_holds_and_denials_match_a_new_manager() {
     let first = setting("HOLD_FIRST", 0);
@@ -2060,7 +2060,7 @@ async fn run(
         "paged_initial_replays",
         "initial_replay_reconciles",
         "release_fanout",
-        "denial_record_entries",
+        "denial_event_entries",
     ];
     let before = names.map(work);
     let mut causes = BTreeMap::new();

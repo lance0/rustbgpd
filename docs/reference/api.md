@@ -3806,10 +3806,14 @@ category, type, peer, family, and prefix filters after compatibility validation.
 
 Route events are sourced from the structured RIB broadcast,
 including export-policy denial events (`route_policy_filtered`) for unicast
-routes present in Loc-RIB but filtered from an outbound peer (reported once
-per session with that peer while the route stays denied; after a policy reload
-shared by a group these follow in pages, and a path that is withdrawn before
-its page gets none);
+routes present in Loc-RIB but filtered from an outbound peer, reported once
+per session with that peer while the route stays denied. Many denials at once
+follow in pages, and a path that is withdrawn before its page gets none. An
+event reports the policy decision, whether or not the peer can take updates at
+the time. An event can repeat for a path that stays denied when a peer's policy
+changes again before the events of the last change are out, when the update
+group that the peer left permits the path before that, or when a selection hold
+ends. A consumer must therefore accept repeated denial events;
 session events are sourced from the peer manager's session broadcast and cover
 both lifecycle transitions and metadata-only BGP NOTIFICATION sent/received
 events; policy events are sourced from the peer manager after a runtime policy

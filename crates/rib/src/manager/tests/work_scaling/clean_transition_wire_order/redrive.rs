@@ -545,6 +545,13 @@ fn denial_accounting(m: &RibManager) -> impl FnMut(&[usize], [(u64, u64); 4]) + 
     }
 }
 
+/// The clients are told in a page after the turn that moves them.
+async fn settle_denials() {
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+}
+
 /// Lose an unsent member immediately after the first withdrawal. The
 /// suffix must release its reservations and take a new inventory before
 /// commit. Roll back, then deny the route again on the surviving sessions.
@@ -609,6 +616,7 @@ async fn new_denial_across_departure_restore_and_second_reload() {
                 assert_eq!(rx.capacity(), rx.max_capacity());
             }
             assert!(wires[1..].iter().all(|w| w.sequence.is_empty()));
+            settle_denials().await;
             check(&[0], [(3, 1), (2, 0), (2, 0), (2, 0)]);
             continue;
         }
@@ -620,6 +628,7 @@ async fn new_denial_across_departure_restore_and_second_reload() {
             w.sequence.clear();
         }
         if round == 2 {
+            settle_denials().await;
             check(&[1, 2], [(3, 1), (3, 1), (3, 1), (2, 0)]);
             restore(&tx, 3).await;
             check(&[], [(5, 1), (5, 1), (5, 1), (2, 0)]);
@@ -630,6 +639,7 @@ async fn new_denial_across_departure_restore_and_second_reload() {
                 w.sequence.clear();
             }
         } else {
+            settle_denials().await;
             check(&[0, 1, 2], [(6, 2), (6, 2), (6, 2), (2, 0)]);
         }
     }
@@ -641,7 +651,7 @@ async fn new_denial_across_departure_restore_and_second_reload() {
             m.grouped_member_of(member(i)),
             m.grouped_member_of(member(0))
         );
-        assert_eq!(m.policy_filtered_routes[&member(i)].len(), 1);
+        assert_eq!(m.recorded_denials(member(i)).len(), 1);
     }
 }
 

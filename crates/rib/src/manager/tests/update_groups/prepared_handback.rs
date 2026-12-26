@@ -1307,10 +1307,6 @@ async fn large_table_handover_pages_source_retirement_at_12288_routes() {
         let (no_ho_max, _, no_ho_staged, _, _, _) = Box::pin(run_case(&old, &new, false)).await;
         let (ho_max, ho_auth_ret, ho_staged, ho_sync, ho_build_pages, ho_ret_pages) =
             Box::pin(run_case(&old, &new, true)).await;
-        assert!(
-            checkpoints().contains_key("policy_filtered_sort"),
-            "{label}: the denial sort must stay under its own stage"
-        );
         assert_eq!(
             no_ho_staged,
             2 * ROWS as usize,

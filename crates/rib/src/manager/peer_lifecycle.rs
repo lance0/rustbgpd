@@ -4575,27 +4575,6 @@ impl RibManager {
                     vpn_announce.push(route.clone());
                 }
             }
-            let mut group_denials = group.policy_filtered_for_member_with_checkpoint(
-                peer,
-                &all_prefixes,
-                &mut checkpoint,
-            );
-            if held_unicast != [false; 2] {
-                group_denials.retain(|key| {
-                    checkpoint();
-                    self.initial_unicast_denial_evaluated(
-                        held_unicast,
-                        key.prefix,
-                        key.source_peer,
-                        key.path_id,
-                    )
-                });
-            }
-            super::extend_policy_filtered_routes_with_readiness(
-                &mut current_policy_filtered_routes,
-                group_denials.into_iter(),
-                &readiness,
-            );
             grouped_otc_blocked = group.otc_blocked_for_member_with_checkpoint(
                 peer,
                 self.rs_control_context(peer),

@@ -1,4 +1,4 @@
-reviewed: 8835f82f8815c2df
+reviewed: 868158c366af8a80
 crates/rib/src/manager/first_group_order.rs RibManager::intake_for addae8aa4b8ba163
 crates/rib/src/manager/first_group_order.rs RibManager::reload_route_intake a3536b31686a9f77
 crates/rib/src/manager/first_group_order.rs RibManager::retain_first_group_intent 2ca911e42a7c19ee
@@ -19,7 +19,7 @@ crates/rib/src/manager/route_refresh.rs RibManager::refresh_waits_for_registrati
 crates/rib/src/loc_rib.rs RegistrationScan::record 523acd405bc0fb2d
 crates/rib/src/loc_rib.rs RegistrationScan::repair_turn a4e825a648d72bd3
 crates/rib/src/loc_rib.rs LocRib::take_scan_page 76ac542425f0d973
-crates/rib/src/manager/initial_member_replay.rs RibManager::recover_initial_member_replay eae09726022727eb
+crates/rib/src/manager/initial_member_replay.rs RibManager::recover_initial_member_replay 84f778b4901ebc44
 crates/rib/src/manager/initial_member_replay.rs Replay::coalesce_rewind e08c02c41a68ef72
 crates/rib/src/manager/initial_member_replay.rs RibManager::move_blocked_policy_member 734d83ef5e472a34
 crates/rib/src/manager/initial_member_replay.rs RibManager::replay_writer_current c3d94b1d853433c8
@@ -34,5 +34,4 @@ crates/rib/src/manager/source_departure.rs SourceDeparture::classify 625ac453380
 crates/rib/src/manager/source_departure.rs RibManager::poll_source_departure_unit 89667d2bc577a619
 crates/rib/src/manager/update_groups/reload_comparison.rs ReloadComparison::walked 618603b0403aeb26
 crates/rib/src/manager/update_groups/reload_comparison.rs RibManager::reload_comparison_settled 2838f48dd290dbad
-crates/rib/src/manager/denial_records.rs RibManager::queue_denial_records 4e731ebb4dabc734
-crates/rib/src/manager/denial_records.rs RibManager::next_denied_prefixes 0a1a355ff2be31fe
+crates/rib/src/manager/denials_told.rs RibManager::write_denial_page b254ec8d66615f3e

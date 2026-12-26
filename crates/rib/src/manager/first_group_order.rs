@@ -397,14 +397,6 @@ impl RibManager {
     /// ordinary transition and delivery fences. Their admission was charged
     /// when received, including for an intent coexisting with a commit cutoff.
     pub(super) fn take_first_group_deferred_intent(&mut self) -> Option<RibUpdate> {
-        // A reload whose caller gave up does nothing any more, and so waits for
-        // nothing. The caller can go at any time. Look only here, once a turn:
-        // an admission asks more than once what holds the queue.
-        if self.held_for_denial_records().is_some_and(|held| {
-            matches!(operation(held), RibUpdate::ReplacePeerExportPoliciesAuthoritatively { reply, .. } if reply.is_closed())
-        }) {
-            self.awaited_denials.clear();
-        }
         if !self.first_group_replay_due() || !self.pending_route_batches.is_empty() {
             return None;
         }
@@ -431,7 +423,6 @@ impl RibManager {
         // What a replayed command waited for is done. A cutoff set for that
         // wait has no owner left that would clear it.
         self.clear_first_group_commit_frontier();
-        self.awaited_denials.clear();
         self.first_group_deferred_intents
             .pop_front()
             .or_else(|| self.first_group_held_head.take_general())

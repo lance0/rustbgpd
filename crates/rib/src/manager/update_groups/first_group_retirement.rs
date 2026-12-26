@@ -9,7 +9,7 @@ impl GroupRibOut {
     ) -> bool {
         #[cfg(test)]
         crate::manager::slice_timing::record_work("first_group_evaluated_lookups", 1);
-        self.table.get(prefix, 0).is_some() || self.policy_filtered.get(prefix).is_some()
+        self.table.get(prefix, 0).is_some() || self.policy_filtered.contains_key(prefix)
     }
 
     /// Select bounded-growth sidecars before any staged route can enter them.
@@ -17,7 +17,6 @@ impl GroupRibOut {
         debug_assert!(self.table.is_empty());
         self.table
             .prepare_first_group_next_hops(self.export_chain.as_ref().expect("policy first group"));
-        self.policy_filtered = PolicyRows::Ordered(BTreeMap::new());
         if !self.source_control_passthrough {
             self.source_attrs = PolicyRows::Ordered(BTreeMap::new());
         }
@@ -79,15 +78,10 @@ impl GroupRibOut {
         debug_assert!(
             self.rs_tagged.is_empty() && self.rs_named.is_empty() && self.rs_all.is_empty()
         );
-        let retired = match &mut self.policy_filtered {
-            PolicyRows::Ordered(map) => PolicyRows::retire_ordered(map, &mut budget, |denials| {
+        let retired =
+            PolicyRows::retire_ordered(&mut self.policy_filtered, &mut budget, |denials| {
                 denials.release(&mut || {});
-            }),
-            PolicyRows::Sharded(map) => {
-                debug_assert!(map.is_empty());
-                true
-            }
-        };
+            });
         if retired {
             self.denial_counts.labels.clear();
         }

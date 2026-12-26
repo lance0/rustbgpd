@@ -850,7 +850,6 @@ fn clean_inventory_pair(
     loc: &crate::loc_rib::LocRib,
     mut record: impl FnMut(u32, PolicyFilteredRouteKey),
 ) -> Result<(), &'static str> {
-    // Count ordered entries or physical hash buckets, including empty ones.
     const SCAN_LIMIT: usize = 16_384;
     const PATH_CAPACITY_LIMIT: usize = 64;
     if !eligible_inventory_pair(old_group, new_group) {
@@ -865,23 +864,15 @@ fn clean_inventory_pair(
     if new.is_empty() {
         return Ok(());
     }
-    let slots = |rows: &super::PolicyRows<_, _>| match rows {
-        super::PolicyRows::Ordered(rows) => rows.len(),
-        super::PolicyRows::Sharded(rows) => rows
-            .shards()
-            .iter()
-            .map(hashbrown::HashTable::num_buckets)
-            .sum(),
-    };
     // A sparse destination can still prove an unchanged set by walking
     // the source. A changed set needs the actual NEW identities instead.
-    let reverse = slots(new) > SCAN_LIMIT && old.len() == new.len();
+    let reverse = new.len() > SCAN_LIMIT && old.len() == new.len();
     let (scan, lookup) = if reverse { (old, new) } else { (new, old) };
-    if slots(scan) > SCAN_LIMIT {
+    if scan.len() > SCAN_LIMIT {
         return Err("denial proof exceeds scan limit");
     }
     let mut denied = 0;
-    for (prefix, paths) in scan.iter() {
+    for (prefix, paths) in scan {
         // Single-best staging replaces each prefix's complete bucket with
         // one fresh identity. PCB, which retains multiple paths, is excluded.
         if paths.len() != 1 {
@@ -1754,45 +1745,6 @@ impl RibManager {
         );
     }
 
-    /// The source denials already have a target-stamped event history. A differing
-    /// history must take the authoritative restamp before any writer receives
-    /// a clean envelope. Only visit the bounded denial set, in the member
-    /// prepare phase. A non-singleton bucket cannot be a single-best verdict.
-    pub(in crate::manager) fn clean_denial_history_matches(
-        &self,
-        peer: PeerId,
-        source: usize,
-    ) -> bool {
-        let group = &self.group_ribs[&source];
-        if group.policy_filtered.is_empty() {
-            return true;
-        }
-        let own: u64 = group
-            .denial_counts
-            .labels
-            .values()
-            .filter_map(|(_, sources)| sources.get(&peer))
-            .sum();
-        let history = self.policy_filtered_routes.get(&peer);
-        history.map_or(0, std::collections::BTreeMap::len) as u64 + own
-            == group.policy_filtered.len() as u64
-            && history.into_iter().flatten().all(|(prefix, bucket)| {
-                #[cfg(test)]
-                super::super::slice_timing::record_work("clean_target_denial_probes", 1);
-                let super::super::PolicyFilteredBucket::One(key) = bucket else {
-                    return false;
-                };
-                key.target_peer == peer
-                    && key.source_peer != peer
-                    && key.prefix == *prefix
-                    && group
-                        .policy_filtered
-                        .get(prefix)
-                        .is_some_and(|paths| paths.get(&(key.source_peer, key.path_id)).is_some())
-            })
-    }
-
-    /// Remove released denials and publish just the new identities.
     /// Replay destination totals, excluding the member's own sources.
     pub(in crate::manager) fn commit_clean_policy_transition_verdicts(
         &mut self,
@@ -1814,34 +1766,9 @@ impl RibManager {
                 (count > 0).then_some((label.clone(), PolicyAction::Permit, count))
             })
             .collect::<Vec<_>>();
-        let group = &self.group_ribs[&destination];
-        if group.policy_filtered.is_empty() {
-            self.clear_policy_filtered_routes_for_peer(peer);
-        } else {
-            group
-                .denial_counts
-                .extend_counter_rows(peer, [false; 2], &mut rows);
-            if !inventory.newly_permitted.is_empty() || !inventory.newly_denied.is_empty() {
-                // The verified OLD history contains no newly denied key.
-                // Remove only releases; insertions use the usual event publisher.
-                let current = inventory
-                    .newly_denied
-                    .iter()
-                    .filter_map(|&(_, key)| {
-                        self.replacement_checkpoint(false);
-                        (key.source_peer != peer).then_some(PolicyFilteredRouteKey {
-                            target_peer: peer,
-                            ..key
-                        })
-                    })
-                    .collect();
-                self.update_policy_filtered_routes_for_prefixes(
-                    peer,
-                    &inventory.newly_permitted,
-                    &current,
-                );
-            }
-        }
+        self.group_ribs[&destination]
+            .denial_counts
+            .extend_counter_rows(peer, [false; 2], &mut rows);
         self.bump_export_counters(peer, &rows);
     }
 
@@ -2182,6 +2109,7 @@ impl RibManager {
         );
         self.replacement_checkpoint(true);
         group.evpn_table_stamp = self.next_evpn_table_stamp().unwrap_or(0);
+        self.denials_told.new_table(gid);
         self.group_ribs.insert(gid, group);
         self.loc_rib.start_policy_discovery(gid);
         PolicyTransitionGroupStart::Created
@@ -2312,6 +2240,7 @@ impl RibManager {
         page_source_retirement: bool,
         source_batch: Option<u64>,
     ) {
+        let told = self.carry_denials_told(peer, source, destination);
         // Every mover can leave the source control index for the retiring table.
         if self.leave_group_keeping_table(source, peer, page_source_retirement) {
             let paged = page_source_retirement
@@ -2333,7 +2262,7 @@ impl RibManager {
         self.update_groups
             .members
             .insert(peer, GroupMembership::Grouped(destination));
-        self.install_group_member(destination, peer);
+        self.install_moved_member(destination, peer, told);
         self.metrics.record_update_group_regroup();
     }
 
@@ -2564,19 +2493,11 @@ impl RibManager {
             checkpoint(false);
             counters.record_lane(entry.winner_source, entry.policy_label.clone());
         }
-        let mut denied = Vec::with_capacity(destination.policy_filtered.len());
-        for prefix in source.policy_filtered.keys() {
+        for denials in destination.policy_filtered.values() {
             checkpoint(false);
-            if !destination.policy_filtered.contains_key(prefix) {
-                denied.push(*prefix);
-            }
-        }
-        for (prefix, denials) in destination.policy_filtered.iter() {
-            checkpoint(false);
-            denied.push(*prefix);
-            for (&(source_peer, _), label) in denials.iter() {
+            for (&(source_peer, _), denial) in denials.iter() {
                 checkpoint(false);
-                counters.record_deny(source_peer, label.clone());
+                counters.record_deny(source_peer, denial.label.clone());
             }
         }
         checkpoint(true);
@@ -2595,7 +2516,7 @@ impl RibManager {
             fallback_changed,
             withdraw,
             supplements,
-            denied,
+            new_denials: None,
             counters,
         })
     }

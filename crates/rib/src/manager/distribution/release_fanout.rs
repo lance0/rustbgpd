@@ -39,7 +39,7 @@ enum Phase {
     GroupDenials(usize),
     PrepareFallback(usize, Prefix),
     RetireFallback(usize, Prefix),
-    MemberDenials(PeerId, MemberVerdicts),
+    MemberCounters(PeerId, MemberVerdicts),
     RetireVerdicts(usize, Prefix),
     AdjustRejections {
         gid: usize,
@@ -412,7 +412,8 @@ impl RibManager {
                     pass.pcb_scope.insert(prefix);
                     pass.next_member = 0;
                     let rows = std::mem::take(&mut prepared.rows.policy_filtered);
-                    pass.denials = Some(Box::new(ReleaseDenials::new(group, prefix, rows)));
+                    let number = self.denials_told.take_number();
+                    pass.denials = Some(Box::new(ReleaseDenials::new(prefix, rows, number)));
                     if self.release_fallback_needs_pages(gid, prefix, &prepared.stage) {
                         pass.fallback = Some(Box::default());
                         pass.phase = Phase::PrepareFallback(gid, prefix);
@@ -454,7 +455,10 @@ impl RibManager {
             }
             Phase::GroupDenials(gid) => {
                 let denials = pass.denials.as_deref_mut().expect("ranked PCB denials");
-                if denials.poll_group(self.group_ribs.get_mut(&gid).expect("group being staged")) {
+                let group = self.group_ribs.get_mut(&gid).expect("group being staged");
+                let before = group.newest_denial();
+                if denials.poll_group(group) {
+                    self.tell_new_denials(gid, &denials.take_new(), denials.number(), before);
                     pass.phase = self.next_release_group_phase(gid);
                 }
             }
@@ -473,7 +477,7 @@ impl RibManager {
                     }
                 }
             }
-            Phase::MemberDenials(peer, receipt) => {
+            Phase::MemberCounters(peer, receipt) => {
                 let denials = pass
                     .denials
                     .as_deref_mut()
@@ -642,8 +646,8 @@ impl RibManager {
                     let target = peers[0];
                     pass.next_member = end;
                     pass.phase = Phase::Deliver;
-                    if receipt.counters || receipt.denials {
-                        pass.phase = Phase::MemberDenials(target, receipt);
+                    if receipt.counters {
+                        pass.phase = Phase::MemberCounters(target, receipt);
                         return false;
                     }
                 }
