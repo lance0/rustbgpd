@@ -79,11 +79,90 @@ fn sweep_owed_withdrawals<K: Clone + Eq + std::hash::Hash>(
     super::retire_hash_set(&mut answered, &mut || checkpoint(false));
 }
 
+/// How many routes a refresh window notes as sent again. After more, a
+/// repeated `BoRR` reads the table, which those routes have paid for.
+pub(super) const RESENT_LIMIT: usize = 1024;
+
+/// One peer's routes that its open refresh windows have not replaced yet.
+pub(super) struct RefreshStale<K> {
+    keys: ShardedMap<K, ()>,
+    /// Per window, the routes sent since its last `BoRR`. There is no entry
+    /// after more than [`RESENT_LIMIT`].
+    pub(super) resent: HashMap<(Afi, Safi), Vec<K>>,
+}
+
+impl<K> Default for RefreshStale<K> {
+    fn default() -> Self {
+        Self {
+            keys: ShardedMap::default(),
+            resent: HashMap::new(),
+        }
+    }
+}
+
+impl<K> std::ops::Deref for RefreshStale<K> {
+    type Target = ShardedMap<K, ()>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.keys
+    }
+}
+
+impl<K: Clone + Eq + std::hash::Hash> RefreshStale<K> {
+    /// The peer withdrew `key`. Returns whether it was still to be replaced.
+    pub(super) fn remove(&mut self, key: &K) -> bool {
+        self.keys.remove(key).is_some()
+    }
+
+    /// The peer sent `key`. Returns whether it was still to be replaced.
+    pub(super) fn resent(&mut self, family: (Afi, Safi), key: &K) -> bool {
+        if let Some(resent) = self.resent.get_mut(&family) {
+            if resent.len() < RESENT_LIMIT {
+                resent.push(key.clone());
+            } else {
+                self.resent.remove(&family);
+            }
+        }
+        self.remove(key)
+    }
+
+    /// A `BoRR` for `family`: its routes (`held`) are all to be replaced. If
+    /// its window is open with `before` routes to be replaced, only those sent
+    /// since the last `BoRR` are added, as far as they are still `live`.
+    /// Returns how many routes of the family are to be replaced.
+    fn begin(
+        &mut self,
+        family: (Afi, Safi),
+        before: Option<usize>,
+        held: impl Iterator<Item = K>,
+        live: impl Fn(&K) -> bool,
+        of_family: impl Fn(&K) -> bool,
+        retire: impl Fn(),
+    ) -> usize {
+        let resent = self.resent.insert(family, Vec::new());
+        if let Some((resent, before)) = resent.zip(before) {
+            let resent = resent.into_iter().inspect(|_| retire());
+            return before + self.add(resent.filter(live));
+        }
+        self.keys.retain(|key, ()| {
+            retire();
+            !of_family(key)
+        });
+        self.add(held)
+    }
+
+    /// Returns how many of `keys` are new.
+    fn add(&mut self, keys: impl Iterator<Item = K>) -> usize {
+        keys.map(|key| usize::from(self.keys.insert(key, ()).is_none()))
+            .sum()
+    }
+}
+
 /// Take the keys `matches` accepts out of `peer`'s refresh-stale inventory,
 /// dropping the peer's entry once it is empty. Checkpoints per visited key;
 /// the result is reserved from the inventory's size.
 fn take_refresh_stale<K: Clone + Eq + std::hash::Hash>(
-    inventory: &mut HashMap<PeerId, ShardedMap<K, ()>>,
+    inventory: &mut HashMap<PeerId, RefreshStale<K>>,
     peer: PeerId,
     matches: impl Fn(&K) -> bool,
     checkpoint: &mut impl FnMut(),
@@ -93,7 +172,7 @@ fn take_refresh_stale<K: Clone + Eq + std::hash::Hash>(
     };
     let mut keys = Vec::with_capacity(stale.len());
     checkpoint();
-    stale.retain(|key, ()| {
+    stale.keys.retain(|key, ()| {
         checkpoint();
         let taken = matches(key);
         if taken {
@@ -850,10 +929,10 @@ impl RibManager {
     )]
     fn begin_route_refresh_with_readiness(&mut self, peer: PeerId, afi: Afi, safi: Safi) {
         info!(%peer, ?afi, ?safi, "beginning enhanced route refresh");
-        self.refresh_in_progress
-            .entry(peer)
-            .or_default()
-            .insert((afi, safi));
+        let family = (afi, safi);
+        let opened = (self.refresh_in_progress.entry(peer).or_default()).insert(family);
+        let before = self.refresh_stale_counts.get(&(peer, afi, safi));
+        let before = (!opened).then(|| before.copied().unwrap_or(0));
         self.refresh_deadlines.insert(
             (peer, afi, safi),
             tokio::time::Instant::now() + ERR_REFRESH_TIMEOUT,
@@ -880,113 +959,118 @@ impl RibManager {
             || super::replacement_readiness_checkpoint_at(&readiness, "borr_snapshot", false);
         let retire =
             || super::replacement_readiness_checkpoint_at(&readiness, "borr_retirement", false);
-        let mut stale_count = 0usize;
+        let mut stale_count = 0;
         if let Some(rib) = self.ribs.get(&peer) {
-            if matches!(safi, Safi::FlowSpec | Safi::FlowSpecVpn) {
-                let stale = self.refresh_stale_flowspec.entry(peer).or_default();
-                stale.retain(|key, ()| {
-                    retire();
-                    key.family() != (afi, safi)
-                });
-                for route in rib.iter_flowspec().inspect(|_| visit()) {
-                    if route.family() == (afi, safi)
-                        && !route.is_stale
-                        && !route.is_llgr_stale
-                        && stale.insert(route.key(), ()).is_none()
-                    {
-                        stale_count += 1;
-                    }
-                }
+            stale_count = if matches!(safi, Safi::FlowSpec | Safi::FlowSpecVpn) {
+                let live = |route: &&crate::route::FlowSpecRoute| {
+                    route.family() == family && !route.is_stale && !route.is_llgr_stale
+                };
+                self.refresh_stale_flowspec.entry(peer).or_default().begin(
+                    family,
+                    before,
+                    rib.iter_flowspec()
+                        .inspect(|_| visit())
+                        .filter(live)
+                        .map(crate::route::FlowSpecRoute::key),
+                    |key| rib.get_flowspec(key).as_ref().is_some_and(live),
+                    |key| key.family() == family,
+                    retire,
+                )
             } else if let Some(bgpls_family) = BgpLsFamily::from_afi_safi(afi, safi) {
-                let stale = self.refresh_stale_bgpls.entry(peer).or_default();
-                stale.retain(|key, ()| {
-                    retire();
-                    key.family != bgpls_family
-                });
-                for route in rib.iter_bgpls().inspect(|_| visit()) {
-                    if route.family == bgpls_family
-                        && !route.is_stale
-                        && !route.is_llgr_stale
-                        && stale.insert(route.key(), ()).is_none()
-                    {
-                        stale_count += 1;
-                    }
-                }
+                let live = |route: &&crate::route::BgpLsRibRoute| {
+                    route.family == bgpls_family && !route.is_stale && !route.is_llgr_stale
+                };
+                self.refresh_stale_bgpls.entry(peer).or_default().begin(
+                    family,
+                    before,
+                    rib.iter_bgpls()
+                        .inspect(|_| visit())
+                        .filter(live)
+                        .map(crate::route::BgpLsRibRoute::key),
+                    |key| rib.get_bgpls(key).as_ref().is_some_and(live),
+                    |key| key.family == bgpls_family,
+                    retire,
+                )
             } else if safi == Safi::MplsVpn {
-                let stale = self.refresh_stale_vpn.entry(peer).or_default();
-                stale.retain(|key, ()| {
-                    retire();
-                    key.afi_safi() != (afi, safi)
-                });
-                for route in rib.iter_vpn_slots().inspect(|_| visit()).flatten() {
-                    if route.afi_safi() == (afi, safi)
-                        && !route.is_stale
-                        && !route.is_llgr_stale
-                        && stale.insert(route.key(), ()).is_none()
-                    {
-                        stale_count += 1;
-                    }
-                }
+                let live = |route: &&crate::route::VpnRibRoute| {
+                    route.afi_safi() == family && !route.is_stale && !route.is_llgr_stale
+                };
+                self.refresh_stale_vpn.entry(peer).or_default().begin(
+                    family,
+                    before,
+                    rib.iter_vpn_slots()
+                        .inspect(|_| visit())
+                        .flatten()
+                        .filter(live)
+                        .map(crate::route::VpnRibRoute::key),
+                    |key| rib.get_vpn(key).as_ref().is_some_and(live),
+                    |key| key.afi_safi() == family,
+                    retire,
+                )
             } else if safi == Safi::LabeledUnicast {
-                let stale = self.refresh_stale_labeled.entry(peer).or_default();
-                stale.retain(|key, ()| {
-                    retire();
-                    key.afi_safi() != (afi, safi)
-                });
-                for route in rib.iter_labeled_slots().inspect(|_| visit()).flatten() {
-                    if route.afi_safi() == (afi, safi)
-                        && !route.is_stale
-                        && !route.is_llgr_stale
-                        && stale.insert(route.key(), ()).is_none()
-                    {
-                        stale_count += 1;
-                    }
-                }
-            } else if (afi, safi) == (Afi::L2Vpn, Safi::Evpn) {
-                let stale = self.refresh_stale_evpn.entry(peer).or_default();
-                stale.retain(|_, ()| {
-                    retire();
-                    false
-                });
-                for route in rib.iter_evpn().inspect(|_| visit()) {
-                    if !route.is_stale
-                        && !route.is_llgr_stale
-                        && stale.insert(route.key(), ()).is_none()
-                    {
-                        stale_count += 1;
-                    }
-                }
+                let live = |route: &&crate::route::LabeledRibRoute| {
+                    route.afi_safi() == family && !route.is_stale && !route.is_llgr_stale
+                };
+                self.refresh_stale_labeled.entry(peer).or_default().begin(
+                    family,
+                    before,
+                    rib.iter_labeled_slots()
+                        .inspect(|_| visit())
+                        .flatten()
+                        .filter(live)
+                        .map(crate::route::LabeledRibRoute::key),
+                    |key| rib.get_labeled(key).as_ref().is_some_and(live),
+                    |key| key.afi_safi() == family,
+                    retire,
+                )
+            } else if family == (Afi::L2Vpn, Safi::Evpn) {
+                let live =
+                    |route: &&crate::route::EvpnRibRoute| !route.is_stale && !route.is_llgr_stale;
+                self.refresh_stale_evpn.entry(peer).or_default().begin(
+                    family,
+                    before,
+                    rib.iter_evpn()
+                        .inspect(|_| visit())
+                        .filter(live)
+                        .map(crate::route::EvpnRibRoute::key),
+                    |key| rib.get_evpn(key).as_ref().is_some_and(live),
+                    |_| true,
+                    retire,
+                )
             } else if safi == Safi::RtConstrain {
                 // RTC has only AFI 1, so no other family shares this inventory.
-                let stale = self.refresh_stale_rtc.entry(peer).or_default();
-                stale.retain(|_, ()| {
-                    retire();
-                    false
-                });
-                for route in rib.iter_rtc().inspect(|_| visit()) {
-                    if !route.is_stale
-                        && !route.is_llgr_stale
-                        && stale.insert(route.key(), ()).is_none()
-                    {
-                        stale_count += 1;
-                    }
-                }
+                let live =
+                    |route: &&crate::route::RtcRibRoute| !route.is_stale && !route.is_llgr_stale;
+                self.refresh_stale_rtc.entry(peer).or_default().begin(
+                    family,
+                    before,
+                    rib.iter_rtc()
+                        .inspect(|_| visit())
+                        .filter(live)
+                        .map(crate::route::RtcRibRoute::key),
+                    |key| rib.get_rtc(key).as_ref().is_some_and(live),
+                    |_| true,
+                    retire,
+                )
             } else {
-                let stale = self.refresh_stale_routes.entry(peer).or_default();
-                stale.retain(|(prefix, _), ()| {
-                    retire();
-                    prefix_family(prefix) != (afi, safi)
-                });
-                for route in rib.iter_slots().inspect(|_| visit()).flatten() {
-                    if prefix_family(&route.prefix) == (afi, safi)
+                let live = |route: &&crate::route::Route| {
+                    prefix_family(&route.prefix) == family
                         && !route.is_stale
                         && !route.is_llgr_stale
-                        && stale.insert((route.prefix, route.path_id), ()).is_none()
-                    {
-                        stale_count += 1;
-                    }
-                }
-            }
+                };
+                self.refresh_stale_routes.entry(peer).or_default().begin(
+                    family,
+                    before,
+                    rib.iter_slots()
+                        .inspect(|_| visit())
+                        .flatten()
+                        .filter(live)
+                        .map(|route| (route.prefix, route.path_id)),
+                    |key| rib.get(&key.0, key.1).as_ref().is_some_and(live),
+                    |(prefix, _)| prefix_family(prefix) == family,
+                    retire,
+                )
+            };
         }
         self.set_refresh_stale_count(peer, afi, safi, stale_count);
         self.update_refresh_metrics(peer, afi, safi);
