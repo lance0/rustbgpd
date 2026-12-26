@@ -384,11 +384,22 @@ impl<K: Eq + std::hash::Hash, V, const SPLIT: usize, const N: usize, const PRESI
         K: std::borrow::Borrow<Q>,
         Q: std::hash::Hash + Eq + ?Sized,
     {
+        self.remove_if(key, |_| true)
+    }
+
+    /// Update a value and optionally remove it without probing the shard again.
+    #[inline]
+    pub(crate) fn remove_if<Q>(&mut self, key: &Q, remove: impl FnOnce(&mut V) -> bool) -> Option<V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
         let hash = hash_of(key);
-        self.shard_mut(hash)
+        let mut entry = self
+            .shard_mut(hash)
             .find_entry(hash, |(stored, _)| stored.borrow() == key)
-            .ok()
-            .map(|entry| entry.remove().0.1)
+            .ok()?;
+        remove(&mut entry.get_mut().1).then(|| entry.remove().0.1)
     }
 
     /// Pre-grow for a batch inserting `keys`, so committing it never

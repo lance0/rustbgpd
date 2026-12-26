@@ -102,28 +102,28 @@ impl RouteIndex {
         bodies.get_mut(slot)
     }
 
-    /// Walk the routes in memory order while there is at most one vacant slot
-    /// for every eight routes: following the handles instead lands each step
-    /// on another page. A sparser table follows only its live handles, so a
-    /// walk never scans a long run of vacant slots.
-    /// Neither order is stable across writes; cursors must use route keys.
+    /// Walk in slot order for locality while there is at most one hole per
+    /// eight live rows. All the holes can fall between two row checkpoints.
+    /// At ~1 ns per hole even that gap costs only ~0.11 ms per million slots.
+    /// Sparser tables follow live handles. Neither order is stable across
+    /// writes; cursors must use route keys.
     pub(crate) fn rows<'a, R: IndexedRoute>(
         &'a self,
         bodies: &'a RouteSlab<R>,
     ) -> impl Iterator<Item = &'a R> {
         let live = bodies.len();
-        let (slots, handles) = if bodies.slot_count() - live <= live / 8 {
-            (bodies.slot_count(), 0)
-        } else {
-            (0, live)
-        };
-        (0..slots)
-            .filter_map(|i| bodies.get(u32::try_from(i).expect("route slab uses u32 handles")))
-            .chain(
-                self.values()
-                    .take(handles)
-                    .map(|&slot| bodies.get(slot).expect("index names a live slot")),
-            )
+        debug_assert_eq!(self.len(), live);
+        let mut handles = (bodies.slot_count() - live > live / 8).then(|| self.values());
+        let mut slots = bodies.iter();
+        // Drive both walks by the live count so collectors can reserve once
+        // even though the slab iterator filters out vacant slots.
+        (0..live).map(move |_| {
+            match &mut handles {
+                Some(index) => index.next().and_then(|&slot| bodies.get(slot)),
+                None => slots.next(),
+            }
+            .expect("index and slab cover the same live routes")
+        })
     }
 
     /// Unlink before freeing the slot for reuse by another key.

@@ -1828,7 +1828,8 @@ impl LocRib {
                 // flag flip, label/VNI change, Router MAC, ESI Label, or
                 // any other attribute change must trigger redistribution —
                 // `peer` alone would miss all of these cases.
-                let changed = self.get_evpn(&key).is_none_or(|old| {
+                let existing = self.evpn_routes.lookup_mut(&mut self.evpn_bodies, &key);
+                let changed = existing.as_deref().is_none_or(|old| {
                     old.peer != new_best.peer
                         || old.is_stale != new_best.is_stale
                         || old.is_llgr_stale != new_best.is_llgr_stale
@@ -1838,6 +1839,10 @@ impl LocRib {
                         || old.attributes != new_best.attributes
                 });
                 if changed {
+                    if let Some(old) = existing {
+                        *old = new_best;
+                        return true;
+                    }
                     if matches!(key, EvpnRouteKey::Es { .. }) {
                         self.evpn_es_keys.insert(key);
                     }

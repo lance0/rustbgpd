@@ -2414,12 +2414,14 @@ impl AdjRibOut {
             true,
         );
         self.vpn_keys_changed(Some((key.clone(), false)));
-        if let Some(ids) = self.vpn_key_path_ids.get_mut(&key.nlri_key) {
-            ids.retain(|id| *id != key.path_id);
-            if ids.is_empty() {
-                self.vpn_key_path_ids.remove(&key.nlri_key);
+        self.vpn_key_path_ids.remove_if(&key.nlri_key, |ids| {
+            if ids.len() == 1 {
+                debug_assert_eq!(ids[0], key.path_id);
+                return true;
             }
-        }
+            ids.retain(|id| *id != key.path_id);
+            false
+        });
         true
     }
 

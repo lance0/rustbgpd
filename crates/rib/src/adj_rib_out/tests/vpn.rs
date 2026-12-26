@@ -38,6 +38,55 @@ fn walk_stays_in_memory_order_with_a_few_vacant_slots() {
     assert_eq!(rib.iter_vpn().count(), 10);
 }
 
+#[test]
+fn walk_counts_live_rows_across_clustered_holes() {
+    let mut rib = AdjRibOut::new(PeerId::LOCAL);
+    for id in 0..27 {
+        rib.insert_vpn(row(0, id, 0));
+    }
+    for id in 7..10 {
+        assert!(rib.remove_vpn(&row(0, id, 0).key()));
+    }
+    let mut ids = rib.iter_vpn().map(|route| route.path_id);
+    assert_eq!(ids.size_hint(), (24, Some(24)));
+    assert!(ids.by_ref().take(7).eq(0..7));
+    assert_eq!(ids.size_hint(), (17, Some(17)));
+    assert_eq!(ids.next(), Some(10));
+    assert_eq!(ids.size_hint(), (16, Some(16)));
+    assert!(ids.eq(11..27));
+}
+
+#[test]
+fn walk_switches_at_one_hole_per_eight_live_rows_and_back() {
+    fn check(rib: &AdjRibOut, expected: std::ops::Range<u32>, slot_visits: usize) {
+        use crate::test_support::VISITED_SLAB_SLOTS;
+
+        let before = VISITED_SLAB_SLOTS.get();
+        let mut rows = rib.iter_vpn();
+        let mut ids = Vec::with_capacity(expected.len());
+        for remaining in (1..=expected.len()).rev() {
+            assert_eq!(rows.size_hint(), (remaining, Some(remaining)));
+            ids.push(rows.next().unwrap().path_id);
+        }
+        assert_eq!(rows.size_hint(), (0, Some(0)));
+        assert!(rows.next().is_none());
+        assert_eq!(VISITED_SLAB_SLOTS.get() - before, slot_visits);
+        ids.sort_unstable();
+        assert!(ids.into_iter().eq(expected));
+    }
+
+    let mut rib = AdjRibOut::new(PeerId::LOCAL);
+    for id in 0..9 {
+        rib.insert_vpn(row(0, id, 0));
+    }
+    assert!(rib.remove_vpn(&row(0, 0, 0).key()));
+    check(&rib, 1..9, 9);
+    assert!(rib.remove_vpn(&row(0, 1, 0).key()));
+    check(&rib, 2..9, 0);
+    rib.insert_vpn(row(0, 1, 1));
+    check(&rib, 1..9, 9);
+}
+
 #[derive(Default)]
 struct OldTable {
     routes: ShardedMap<VpnRibRouteKey, VpnRibRoute>,
