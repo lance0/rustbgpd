@@ -13,6 +13,8 @@ use super::selection_deferral_denied_blackhole::reload_together;
 use super::*;
 use crate::update::DatasetSwap;
 
+mod random;
+
 const SOURCE: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
 const WAITER: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 9);
 /// Never returns after the planned restart.
@@ -20,6 +22,8 @@ const MISSING: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 77);
 const FRESH: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 99);
 /// Origin AS and route target of each of the source's two rows.
 const ROWS: [(u32, u16); 2] = [(65_101, 101), (65_102, 102)];
+/// A route target that no row has.
+const UNUSED: u16 = 199;
 /// More keys than any case touches.
 const LEDGER: usize = 100;
 const RTC: (Afi, Safi) = (Afi::Ipv4, Safi::RtConstrain);
@@ -45,6 +49,8 @@ enum Change {
     PolicyTogether,
     /// Each client swaps its interest from the first row to the second.
     RouteTargets,
+    /// Each client gives up its interest in the first row, and has no other.
+    FewerRouteTargets,
 }
 
 /// A client and the table its updates have left it with.
@@ -54,6 +60,23 @@ struct Client {
     table: BTreeMap<String, String>,
     /// The table at each End-of-RIB, by family.
     ended: Vec<((Afi, Safi), BTreeMap<String, String>)>,
+}
+
+/// What the RIB can name of the rows that a client had before the hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Record {
+    Kept,
+    /// There was no space for a record, and the client waits for a resync.
+    Refused,
+    /// The same, but the client is up to date. It is if one unicast family is
+    /// held and the other is not.
+    RefusedUpToDate,
+}
+
+impl Change {
+    fn of_interest(self) -> bool {
+        matches!(self, Change::RouteTargets | Change::FewerRouteTargets)
+    }
 }
 
 impl Client {
@@ -244,6 +267,7 @@ fn policy(denied: &Arc<DatasetHandle>) -> PolicyChain {
 struct Case {
     manager: RibManager,
     family: (Afi, Safi),
+    held: Vec<(Afi, Safi)>,
     sendable: Vec<(Afi, Safi)>,
     clients: Vec<Client>,
     /// The source and waiter sessions, kept up.
@@ -267,7 +291,7 @@ impl Case {
                 peer_restart_state: false,
                 peer_gr_helper: true,
                 peer_restart_time: 120,
-                peer_gr_families: vec![self.family],
+                peer_gr_families: self.held.clone(),
                 peer_enhanced_refresh: false,
                 peer_llgr_families: vec![],
                 local_llgr_stale_time: 0,
@@ -376,13 +400,17 @@ impl Case {
             .set_deferred_selection_limits_for_test(ledger, usize::MAX);
         let waiter = self.up(WAITER, 1, false, None);
         self.others.push(waiter);
-        assert!(self.manager.selection_deferred(self.family));
+        for family in &self.held {
+            assert!(self.manager.selection_deferred(*family));
+        }
     }
 
     fn release(&mut self) {
-        self.end_of_rib(peer_v4(WAITER), self.family);
-        self.settle();
-        assert!(!self.manager.selection_deferred(self.family));
+        for family in self.held.clone() {
+            self.end_of_rib(peer_v4(WAITER), family);
+            self.settle();
+            assert!(!self.manager.selection_deferred(family));
+        }
     }
 
     /// Deny the first row by a refresh of the dataset every client's policy
@@ -433,6 +461,11 @@ impl Case {
                     self.interest(peer, ROWS[1].1, Some(ROWS[0].1));
                 }
             }
+            Change::FewerRouteTargets => {
+                for peer in peers {
+                    self.interest(peer, UNUSED, Some(ROWS[0].1));
+                }
+            }
         }
     }
 }
@@ -458,8 +491,8 @@ fn end_wait(case: &mut Case) {
     case.settle();
 }
 
-/// `clients` clients that already have the source's rows of `family`. `open`
-/// adds IPv6 unicast, which is never held.
+/// `clients` clients that already have the source's rows of `family`. Without
+/// space for a record they also use IPv6 unicast, which is never held.
 fn case(
     family: (Afi, Safi),
     change: Change,
@@ -467,8 +500,13 @@ fn case(
     clients: u8,
     before: &PolicyChain,
     awaited: bool,
-    open: bool,
+    record: Record,
 ) -> Case {
+    let ipv4 = (Afi::Ipv4, Safi::Unicast);
+    let mut held = vec![family];
+    if record == Record::RefusedUpToDate && family != ipv4 {
+        held.push(ipv4);
+    }
     let (_tx, rx) = mpsc::channel(1);
     let mut manager = RibManager::new(
         rx,
@@ -481,7 +519,7 @@ fn case(
         timeout: Duration::from_hours(1),
         waiters: vec![crate::SelectionDeferralWaiterConfig {
             peer: peer_v4(WAITER).into(),
-            families: vec![family],
+            families: held.clone(),
         }],
     });
     if awaited {
@@ -493,16 +531,17 @@ fn case(
         manager = manager.with_eor_source_wait([missing], start, start + Duration::from_hours(1));
     }
     manager.test_force_ungrouped = !grouped;
-    let mut sendable = vec![family];
-    if change == Change::RouteTargets {
+    let mut sendable = held.clone();
+    if change.of_interest() {
         sendable.push(RTC);
     }
-    if open {
+    if record != Record::Kept {
         sendable.push((Afi::Ipv6, Safi::Unicast));
     }
     let mut case = Case {
         manager,
         family,
+        held,
         sendable,
         clients: vec![],
         others: vec![],
@@ -513,7 +552,7 @@ fn case(
     for last in 0..clients {
         let addr = Ipv4Addr::new(10, 0, 1, last);
         let client = case.up(addr, 1, false, Some(before.clone()));
-        if change == Change::RouteTargets {
+        if change.of_interest() {
             case.interest(client.peer, ROWS[0].1, None);
             case.end_of_rib(client.peer, RTC);
         }
@@ -529,7 +568,7 @@ fn case(
     }
     let rows = match change {
         Change::ClientRole { to: true } => 0,
-        Change::Policy { deny: false } | Change::RouteTargets => 1,
+        Change::Policy { deny: false } | Change::RouteTargets | Change::FewerRouteTargets => 1,
         _ => 2,
     };
     let tables = case.tables();
@@ -542,18 +581,16 @@ fn case(
 
 /// What is wrong with the clients' tables after `change`, if anything. `hold`
 /// is the ledger limit of the hold it happens in; a limit of 0 overflows.
-/// If `no_record`, there is no space to record what the clients were sent.
 fn check(
     family: (Afi, Safi),
     change: Change,
     grouped: bool,
     hold: Option<usize>,
     awaited: Option<Awaited>,
-    no_record: bool,
+    record: Record,
 ) -> Result<(), String> {
-    let label = format!(
-        "{family:?} {change:?} grouped={grouped} hold={hold:?} {awaited:?} no_record={no_record}"
-    );
+    let label =
+        format!("{family:?} {change:?} grouped={grouped} hold={hold:?} {awaited:?} {record:?}");
     let handle = dataset("denied", &[]);
     let (open, denying) = (policy(&handle), policy(&dataset("blocked", &[ROWS[0].0])));
     let (before, after) = match change {
@@ -568,28 +605,27 @@ fn check(
         2,
         before,
         awaited.is_some(),
-        no_record,
+        record,
     );
     if matches!(change, Change::ClientRole { .. }) {
         // Enter retention before the hold so the new session can change role.
         case.retain_source();
         case.settle();
     }
-    if no_record {
+    if record != Record::Kept {
         let records = &mut case.manager.pending_group_admitted;
         records.set_test_peer_limit(0);
     }
     if let Some(ledger) = hold {
         case.hold(ledger);
     }
-    if no_record {
-        // The resync of the open family brings the clients up to date while
-        // unicast is held. With another family held they stay behind.
+    if record != Record::Kept {
         case.settle();
         for Client { peer, .. } in &case.clients {
             assert!(!case.manager.pending_group_admitted.contains_key(peer));
             let behind = case.manager.dirty_peers.contains(peer);
-            assert!(!behind || family.1 != Safi::Unicast, "{label}");
+            let up_to_date = record == Record::RefusedUpToDate || family.1 == Safi::Unicast;
+            assert!(!behind || !up_to_date, "{label}");
         }
     }
     let initial = case.tables();
@@ -613,14 +649,18 @@ fn check(
     let fresh = case.up(FRESH, 1, false, Some(after.clone()));
     let peer = fresh.peer;
     case.clients.push(fresh);
-    if change == Change::RouteTargets {
-        case.interest(peer, ROWS[1].1, None);
+    if change.of_interest() {
+        let target = match change {
+            Change::RouteTargets => ROWS[1].1,
+            _ => UNUSED,
+        };
+        case.interest(peer, target, None);
         case.end_of_rib(peer, RTC);
     }
     assert_eq!(case.manager.grouped_member_of(peer), None, "{label}");
     case.settle();
     let rows = match change {
-        Change::ClientRole { to: false } => 0,
+        Change::ClientRole { to: false } | Change::FewerRouteTargets => 0,
         Change::ClientRole { to: true } | Change::Policy { deny: false } => 2,
         _ => 1,
     };
@@ -656,11 +696,12 @@ fn an_export_change_during_a_hold_reaches_every_client_at_the_release() {
         Change::Policy { deny: true },
         Change::Policy { deny: false },
         Change::RouteTargets,
+        Change::FewerRouteTargets,
     ];
     let mut wrong = Vec::new();
     for family in FAMILIES {
         for change in changes {
-            if change == Change::RouteTargets && !matches!(family.1, Safi::MplsVpn | Safi::Evpn) {
+            if change.of_interest() && !matches!(family.1, Safi::MplsVpn | Safi::Evpn) {
                 continue;
             }
             for grouped in [true, false] {
@@ -670,7 +711,9 @@ fn an_export_change_during_a_hold_reaches_every_client_at_the_release() {
                         Some(Awaited::BeforeRelease),
                         Some(Awaited::AfterRelease),
                     ] {
-                        wrong.extend(check(family, change, grouped, hold, awaited, false).err());
+                        wrong.extend(
+                            check(family, change, grouped, hold, awaited, Record::Kept).err(),
+                        );
                     }
                 }
             }
@@ -692,10 +735,17 @@ fn an_export_change_during_a_hold_reaches_clients_without_a_record() {
         Change::Policy { deny: true },
         Change::Policy { deny: false },
         Change::PolicyTogether,
+        Change::RouteTargets,
+        Change::FewerRouteTargets,
     ] {
         for family in FAMILIES {
-            for ledger in [LEDGER, 0] {
-                wrong.extend(check(family, change, true, Some(ledger), None, true).err());
+            if change.of_interest() && !matches!(family.1, Safi::MplsVpn | Safi::Evpn) {
+                continue;
+            }
+            for record in [Record::Refused, Record::RefusedUpToDate] {
+                for ledger in [LEDGER, 0] {
+                    wrong.extend(check(family, change, true, Some(ledger), None, record).err());
+                }
             }
         }
     }
@@ -724,7 +774,7 @@ fn a_vpn_release_evaluates_each_touched_key_once_for_a_group() {
                 clients,
                 &policy(&handle),
                 false,
-                false,
+                Record::Kept,
             );
             case.hold(LEDGER);
             if refreshed {
