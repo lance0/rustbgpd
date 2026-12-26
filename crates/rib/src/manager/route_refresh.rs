@@ -2162,16 +2162,6 @@ impl RibManager {
                             }),
                     );
                 }
-                let filtered = group
-                    .policy_filtered_for_member_with_checkpoint(peer, &all_prefixes, &mut || {
-                        super::replacement_readiness_checkpoint(&self.replacement_readiness, false);
-                    })
-                    .into_iter();
-                super::extend_policy_filtered_routes_with_readiness(
-                    &mut current_policy_filtered_routes,
-                    filtered,
-                    &self.replacement_readiness,
-                );
                 grouped_otc_blocked = group.otc_blocked_for_member_with_checkpoint(
                     peer,
                     rs_control_asn.zip(target_peer_asn),
