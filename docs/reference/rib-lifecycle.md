@@ -2096,24 +2096,27 @@ routes once its table of one of them has more slots than one page. A page is
 8,192 divided by the number of outbound peers, at least 16 and at most 256
 routes. If every client that gets VPN routes is grouped, a VPN page is 65,536
 divided by that number, at least 16 and at most 1,024 routes, because a group
-evaluates a route once for all members. It is smaller if clients have many
-encoding refusals to look up. All paths of a VPN prefix leave in one page. Each
-page is selected and sent as if the source had withdrawn its routes.
+evaluates a route once for all members. Each group evaluates every route, so the
+page is also at most 8,192 divided by the number of groups. It is smaller if
+clients have many encoding refusals to look up. All paths of a VPN prefix leave
+in one page. Each page is selected and sent as if the source had withdrawn its
+routes.
 
 An EVPN turn ends between two clients once it has used 2.5 ms, and the next turn
 goes on with the next client. A single client is never split, so a client whose
 export policy takes longer than that for one page gets a turn of its own. A VPN
 page has no such limit in time. With clients outside a group it evaluates up to
 8,192 routes (16 per client with more than 512 clients) in one turn, which takes
-long only if their export policies are very long. If all clients are grouped, the
-page is wide even if each group has a single client, so 64 such groups can mean
-about 65,000 policy evaluations in one turn.
+long only if their export policies are very long. The same limit holds for
+groups, also if each has a single client.
 
-- *Other families.* FlowSpec, labeled and RT-Constrain routes have no pages. Up to
-  1,024 of them together leave in the turn that starts the job. A usual PE has
-  a few RT-Constrain routes beside its VPN routes. Removing them changes no
-  other client's VPN routes: a client's filter comes from the RT-Constrain
-  routes that this client sent.
+- *Other families.* FlowSpec, labeled and RT-Constrain routes have no pages of
+  their own. Up to 1,024 of them together leave the RIB in the turn that starts
+  the job. Labeled and RT-Constrain withdrawals are sent in that turn, FlowSpec
+  withdrawals in pages before those of all other routes. A usual PE has a few
+  RT-Constrain routes beside its VPN routes. Removing them changes no other
+  client's VPN routes: a client's filter comes from the RT-Constrain routes that
+  this client sent.
 - *Order.* Ethernet A-D, inclusive multicast and Ethernet segment routes (Types
   1, 3 and 4) are withdrawn first, because remote routers fail over a whole
   segment or service on them. The job looks for them in turns of at most 8,192
