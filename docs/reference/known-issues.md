@@ -23,6 +23,16 @@ resolved.
   first neighbor supports graceful restart, enable it for that neighbor
   before the planned restart.
 
+- **Route reads can time out while rustbgpd waits after a planned restart.**
+  This is rare. Once every awaited neighbor has sent End-of-RIB, rustbgpd
+  selects its routes in steps. If another neighbor joins the wait before the
+  last step, for example after a session collision, `rbgp rib` and other route
+  reads time out until that neighbor is done or the
+  [restart window](configuration.md#planned-restart-window) expires. The kernel
+  route sync reads in the same way, so installed routes stay as they are for
+  that time, even if a next hop is gone. BGP sessions and received updates are
+  not affected.
+
 - **A policy reload soon after one that changed very many routes can wait.**
   This affects v0.90.1 and v0.90.2, and mostly an undo of a reload that denied most
   routes. The times below were measured with v0.90.1.
@@ -478,34 +488,22 @@ resolved.
   the routes leave or change rank: when the source drops without Graceful
   Restart or drops again, when a restart timer or a long-lived stale time ends,
   at the End-of-RIB of the source that is back, and with BMP Loc-RIB monitoring.
-  One step remains when:
+  That includes the last source that a family waits for: its pages come first,
+  and then the family is released. Unless a restart only marks routes stale, one
+  step remains while:
 
-  - the source is the last neighbor that a unicast family waits for, and its
-    session ends without Graceful Restart or with BMP Loc-RIB monitoring. Two
-    route reflectors with one upstream are like this. In a test with 300,000
-    IPv4 and 100,000 IPv6 routes on one session and 40 clients, a source that
-    dropped took 0.4 to 0.8 s with 1 group and with 10. With BMP Loc-RIB
-    monitoring it took up to 2 s with 1 group and up to 9 s with 10, unless
-    both families still waited (0.6 s). A source that restarted and came back
-    during the wait also takes one step if its own End-of-RIB ends the wait.
-    That step only removes the routes that it did not send again, and selects
-    nothing;
-  - the RIB has already selected a route of a family that still waits, for
-    example a blackhole route that was injected through the API;
   - no neighbor that a family waits for has connected yet;
-  - two sessions of a neighbor that the family waits for collided, and the
-    family now waits for that neighbor's route refresh;
-  - a family other than IPv4 and IPv6 unicast still waits, for example FlowSpec
-    or EVPN;
-  - the source has routes in a unicast family that its Graceful Restart does
-    not keep.
+  - the RIB has already selected a route of a unicast family that waits, for
+    example a blackhole route that was injected through the API;
+  - a unicast family waits only for a neighbor's route refresh, because two
+    sessions of that neighbor collided;
+  - a family other than IPv4 and IPv6 unicast waits, for example FlowSpec or
+    EVPN.
 
-  These steps are counted as above. The last case counts `ineligible_shape` if
-  none of the others applies.
-
-  A source with routes of other families, conditional advertisements, or RFC
-  9117 FlowSpec validation takes one step with or without a planned restart,
-  counted as `ineligible_shape`.
+  These steps are counted as above. A source with routes of other families,
+  conditional advertisements or RFC 9117 FlowSpec validation takes one step with
+  or without a planned restart, counted as `ineligible_shape` in any other state.
+  [Session ends](rib-lifecycle.md#session-ends) lists all such cases.
 
 - **Some forced outbound resends beside a waiting family still take one step.**
   After a planned restart, while one unicast family still waits for End-of-RIB,

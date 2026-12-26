@@ -5,6 +5,8 @@ use super::selection_deferral_dirty_rtbh::{WAITER, manager_with_dormant_waiter};
 use super::*;
 use crate::manager::ROUTES_RECEIVED_CHUNK_SIZE as PAGE;
 
+mod last_source;
+
 /// Rows of another source, so that no release here is small enough to finish
 /// in the turn that starts it.
 const OTHERS: u32 = 64;
@@ -150,19 +152,29 @@ enum Waits {
     Both,
 }
 
+fn manager_waiting_for(
+    waiters: &[(Ipv4Addr, &[(Afi, Safi)])],
+) -> (mpsc::Sender<RibUpdate>, RibManager) {
+    let (tx, rx) = mpsc::channel(16);
+    let waiters = waiters
+        .iter()
+        .map(|&(address, families)| SelectionDeferralWaiterConfig {
+            peer: peer_v4(address).into(),
+            families: families.to_vec(),
+        })
+        .collect();
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_selection_deferral(SelectionDeferralConfig {
+            timeout: Duration::from_mins(20),
+            waiters,
+        });
+    (tx, manager)
+}
+
 /// A manager that waits for a neighbor for each family. Only that of IPv6 is
 /// connected.
 fn manager_with_two_waiters() -> (mpsc::Sender<RibUpdate>, RibManager) {
-    let (tx, rx) = mpsc::channel(16);
-    let waiter = |address, family| SelectionDeferralWaiterConfig {
-        peer: peer_v4(address).into(),
-        families: vec![family],
-    };
-    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
-        .with_selection_deferral(SelectionDeferralConfig {
-            timeout: Duration::from_mins(20),
-            waiters: vec![waiter(WAITER, FAMILY), waiter(IPV6_WAITER, IPV6)],
-        });
+    let (tx, mut manager) = manager_waiting_for(&[(WAITER, &[FAMILY]), (IPV6_WAITER, &[IPV6])]);
     for message in receive_only_waiter(peer_v4(IPV6_WAITER), 1, &[IPV6]) {
         manager.handle_update(message);
     }
@@ -322,6 +334,35 @@ async fn routes_that_leave_in_a_hold_take_turns_of_one_size() {
             );
         }
     }
+}
+
+/// A source leaves before the first turn of the release, so its pages select the
+/// first rows. The Loc-RIB has its full size from the first page on, as when the
+/// release comes first, and no page copies a part of it to a larger one.
+#[test]
+fn pages_before_the_first_turn_of_a_release_find_room_in_the_loc_rib() {
+    const ROWS: u32 = 4096;
+    let mut manager = manager_with_dormant_waiter();
+    let _out = join_groups(&mut manager, 2);
+    announce(&mut manager, SOURCE, rows(SOURCE, ROWS, 200));
+    announce(&mut manager, OTHER, rows(OTHER, ROWS, 100));
+    manager.retention_page_rows = 64;
+    end_the_wait(&mut manager);
+    assert!(manager.unicast_release_in_progress(FAMILY.0) && manager.loc_rib.is_empty());
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(SOURCE),
+        session_id: 1,
+    });
+    assert!(manager.paging_source_input());
+    let room = manager.loc_rib.physical_buckets();
+    assert!(room >= ROWS as usize, "{room}");
+    while manager.source_departure.is_some() {
+        manager.advance_source_departure();
+        assert_eq!(manager.loc_rib.physical_buckets(), room);
+    }
+    drain_unicast_release(&mut manager);
+    assert_eq!(manager.loc_rib.len(), ROWS as usize);
+    assert_eq!(manager.loc_rib.physical_buckets(), room);
 }
 
 /// The source is the last neighbor that the family waits for. The release
@@ -498,7 +539,8 @@ async fn one_step_retirements_in_a_hold_are_counted() {
 #[tokio::test]
 async fn a_source_lost_while_a_hold_waits_for_a_refresh_takes_one_step() {
     let waiter = peer_v4(WAITER);
-    for selected in [false, true] {
+    // Before the first turn of the release, within it, and after it.
+    for (least, selected) in [(0, false), (4, false), (4, true)] {
         let mut manager = manager_with_dormant_waiter();
         let _out = join_groups(&mut manager, 2);
         announce(&mut manager, SOURCE, rows(SOURCE, 2048, 100));
@@ -510,12 +552,13 @@ async fn a_source_lost_while_a_hold_waits_for_a_refresh_takes_one_step() {
             peer: waiter,
             session_id: 2,
         });
-        while manager.loc_rib.len() < 4 || manager.release_delivery_pending() {
+        while manager.loc_rib.len() < least || manager.release_delivery_pending() {
             manager.advance_unicast_release();
         }
         if selected {
             drain_unicast_release(&mut manager);
         }
+        assert_eq!(manager.loc_rib.is_empty(), least == 0);
         assert_eq!(manager.unicast_release_in_progress(FAMILY.0), !selected);
         assert!(manager.selection_convergence_held(FAMILY) && !manager.selection_deferred(FAMILY));
 
@@ -523,11 +566,11 @@ async fn a_source_lost_while_a_hold_waits_for_a_refresh_takes_one_step() {
             peer: peer_v4(SOURCE),
             session_id: 1,
         });
-        assert!(!manager.paging_source_input(), "selected={selected}");
+        assert!(!manager.paging_source_input(), "{least} {selected}");
         let labels = [("job", "source_departure"), ("cause", "selection_release")];
         let counted =
             counter_metric_value(&manager.metrics, "bgp_rib_paced_fallback_total", &labels);
-        assert!((counted - 1.0).abs() < f64::EPSILON, "selected={selected}");
+        assert!((counted - 1.0).abs() < f64::EPSILON, "{least} {selected}");
     }
 }
 

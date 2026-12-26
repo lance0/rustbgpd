@@ -679,17 +679,6 @@ impl SelectionDeferral {
             .map(|(&family, _)| family)
     }
 
-    /// Whether selection of `family` is held for a neighbor whose End-of-RIB
-    /// is still to come.
-    pub(super) fn waits_for_neighbor(&self, family: (Afi, Safi)) -> bool {
-        self.active.get(&family).is_some_and(|gate| {
-            gate.armed
-                && !gate.selection_staged
-                && !gate.finishing
-                && Self::selection_blocking_waiters(gate) != 0
-        })
-    }
-
     pub(super) fn has_deferred_selection(&self) -> bool {
         self.active
             .values()
@@ -1685,6 +1674,11 @@ impl RibManager {
         if families.is_empty() {
             return;
         }
+        // The FIB now gets only the frozen best path of a held prefix. Tell it
+        // while the other paths still exist: their loss in the hold is silent.
+        if families.iter().any(|family| family.1 == Safi::Unicast) {
+            self.wake_fib_candidates();
+        }
         if families
             .iter()
             .any(|family| matches!(family.1, Safi::BgpLs | Safi::BgpLsVpn))
@@ -1736,7 +1730,14 @@ impl RibManager {
         });
     }
 
+    /// End each hold that no session keeps any longer. Pages of the source
+    /// whose session ended still count as one: they run under the hold that
+    /// they started in, and the end of their job calls this again. The
+    /// deadline ends the same hold, so one that passes meanwhile is not lost.
     pub(super) fn settle_selection_sessions(&mut self) {
+        if self.paging_source_input() {
+            return;
+        }
         let transitions = self
             .selection_deferral
             .as_mut()
