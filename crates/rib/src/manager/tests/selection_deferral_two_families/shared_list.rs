@@ -640,6 +640,46 @@ fn two_events_in_a_shared_release_end_in_the_fresh_table() {
     }
 }
 
+/// Half of IPv4 has gone out when the client reconnects. Its new session
+/// must get those pages too, without a whole-table resend at the next tick.
+#[test]
+fn a_reconnect_during_the_second_release_gets_each_route_once() {
+    const PER_FAMILY: u16 = 12_288;
+    let rows = usize::from(PER_FAMILY);
+    let mut rig = Rig::held(u32::from(PER_FAMILY), 2, &[V4, V6]);
+    // Scale the production 64 MiB at one million routes per family.
+    let limit = (64_u64 << 20) * u64::from(PER_FAMILY) / 1_000_000;
+    rig.m
+        .pending_group_admitted
+        .set_test_peer_limit(usize::try_from(limit).unwrap());
+    rig.release_v6(PER_FAMILY);
+    rig.settle();
+    rig.m.handle_update(end_of_rib(SOURCE, V4));
+    rig.advance_past(rows + rows / 2 - 1);
+    let old = rig.down(1);
+    let new = Client::up(&mut rig.m, old.n, 2, &[V4, V6]);
+    let peer = new.id();
+    rig.clients.push(new);
+    rig.read();
+    assert_eq!(rig.clients[1].table.len(), rows);
+    drain_unicast_release(&mut rig.m);
+    assert_eq!(
+        counter_metric_value(
+            &rig.m.metrics,
+            "bgp_update_group_recovery_fallback_total",
+            &[("cause", "peer_limit")],
+        ),
+        0.0
+    );
+    rig.read();
+    assert!(rig.clients[1].table.len() > rows);
+    rig.m.resync_dirty_peers_bounded();
+    assert!(rig.m.is_initial_member_replay(peer));
+    rig.check("reconnect during the second release", &[V4, V6]);
+    assert_eq!(rig.clients[1].table.len(), 2 * rows);
+    assert_eq!(rig.clients[1].repeats, 0);
+}
+
 /// The list is charged once. It goes with the last client that uses it.
 #[test]
 fn the_shared_list_is_charged_once_and_goes_with_its_last_client() {

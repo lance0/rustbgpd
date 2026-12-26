@@ -1712,8 +1712,12 @@ one bit per key of that list. A client that was sent more than 1,024 routes
 before the first release records the keys itself. So do an Add-Path client, and
 any client for a key outside the lists, such as a route injected while its
 family was held.
-A client that connects, or comes back, while a family is being released does
-not join that family's list. It records the keys that it is still sent.
+
+A grouped client with only unicast families and no Add-Path that connects
+or reconnects during the release can join both lists while they still exist.
+Its bits start clear, even for pages that went out before it connected.
+Only routes sent to the new session set bits. If a list is gone or the
+client has no room for its bits, it records those keys itself.
 The limit for one client (64 MiB) counts the larger of its two lists, not
 both, besides what the client records itself. The limit for the daemon
 (512 MiB) counts each list once, however many clients share it. A list is
