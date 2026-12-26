@@ -3968,6 +3968,13 @@ fn validate_peer_group(
     local_asn: u32,
     store: &mut rustbgpd_policy::sets::SetStore,
 ) -> Result<(), ConfigError> {
+    if name.trim().is_empty() {
+        return Err(ConfigError::InvalidNeighborConfig {
+            address: format!("peer_group.{name}"),
+            field: "name".to_string(),
+            reason: "give the peer group a name containing a non-whitespace character".to_string(),
+        });
+    }
     if name.len() > rustbgpd_api::MAX_PEER_GROUP_NAME_BYTES {
         return Err(ConfigError::InvalidNeighborConfig {
             address: format!("peer_group.{name}"),

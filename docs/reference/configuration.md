@@ -2421,6 +2421,7 @@ and unnumbered peering are unaffected.
 
 Peer groups are reusable neighbor templates defined at the top level under
 `[peer_groups.<name>]`. A neighbor can reference one with `peer_group = "..."`.
+The group name must contain a non-whitespace character.
 Explicit neighbor settings win over peer-group settings. Peer-group definitions
 can also be managed at runtime through the gRPC `PeerGroupService`; successful
 mutations persist back to TOML.
@@ -4794,6 +4795,7 @@ under `[policy.neighbor_sets.<name>]` and can match by exact neighbor address,
 remote ASN, and/or peer-group name. A policy statement references one with
 `match_neighbor_set = "..."`. Neighbor sets are also manageable at runtime via
 the gRPC `PolicyService`.
+The set name must contain a non-whitespace character.
 
 `addresses` cannot contain IPv6 link-local addresses. Two peers can both use
 `fe80::1` on different interfaces, and an address match cannot tell them apart.
