@@ -36,6 +36,88 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
 
 ---
 
+## Operational differences
+
+### Import and export policy
+
+- **Community removal (RFC 1997, RFC 9494 §§4.2–4.3).** rustbgpd checks
+  the communities left after import. If you strip `NO_ADVERTISE`, `NO_EXPORT`
+  or `NO_EXPORT_SUBCONFED`, even a peer configured to honor the restriction
+  can receive the route. Removing `NO_LLGR` can let the route survive into
+  long-lived restart. Without `LLGR_STALE`, a stale path can compete and
+  travel as fresh, without `NO_EXPORT` and zero `LOCAL_PREF` on the way to
+  an internal peer that lacks LLGR. Preserve these tags on import. On route
+  servers, also keep type 8 out of `discard_path_attributes`, including
+  inherited lists.
+- **Direct eBGP next hops (RFC 4271 §6.3).** rustbgpd does not require a
+  unicast next hop to be the sender or on a shared subnet. To exclude
+  unreachable off-link hops, allow the peer and approved on-link addresses
+  in import policy and reject the rest. Match the primary address with
+  `route.next-hop in NAME` in [rpol](rpol-language.md), allowing host
+  lengths in the prefix set. For route-server clients, `next_hop_ownership =
+  "strict_peer"` also rejects legitimate third-party hops.
+- **Internal announcements (RFC 4271 §§5.1.2, 9.1.1; RFC 4456 §5).**
+  An iBGP export policy can prepend to a learned `AS_PATH` or replace the
+  selected `LOCAL_PREF`, including on reflection. Other routers may choose
+  a different path or reject it as a loop. Limit prepends to eBGP export
+  and set preference on import from external peers, before path selection.
+- **Origin validation (RFC 6811 §3, RFC 9324 §4, RFC 8893 §§1, 4).**
+  Policy can match the validation state but cannot assign it. Put exceptions
+  in the decision rules and run origin checks before unrelated rules that
+  can end evaluation. Export matches the stored verdict, even if later edits
+  change the origin AS. To filter on the advertised origin, preserve the
+  origin or validate the final prefix and origin at the receiving edge.
+  There is no per-peer list of routes withheld by origin validation. Check
+  each candidate with `rbgp rib --prefix <prefix> advertised <peer> --explain`;
+  `received --rejected` shows import decisions instead.
+
+### Advertisements
+
+- **Message size (RFC 4271 §9.2, RFC 8654 §4).** If one route exceeds a
+  peer's message limit, rustbgpd withholds it without retrying with fewer
+  attributes. Check `bgp_exact_export_rejections_total{reason="message_too_long"}`.
+  Negotiate Extended Messages on each hop or trim unnecessary attributes
+  at the source.
+- **Repeated UPDATEs (RFC 4271 §9.2).** A `LOCAL_PREF` change alone can
+  trigger another announcement even though rustbgpd omits that attribute
+  on eBGP. Compare the advertised paths before counting route changes.
+- **FlowSpec (RFC 8955 §4.2).** rustbgpd can propagate a rule that combines
+  a port with an ICMP type. No packet can match both, but the rule can use
+  downstream filter space. Check combinations at the source and use
+  separate rules for distinct protocols.
+- **BGP-LS (RFC 9552 §§8.1.2, 8.2.3, 8.2.5).** There is no per-neighbor
+  rate limit on announcements or withdrawals, including the recommended
+  200 per second. Table limits do not prevent bursts. Pace changes at the
+  source. Generic UPDATE counters mix families, and discarded objects do
+  not count messages. For sent, received and erroneous BGP-LS UPDATE totals,
+  record traffic per session and sum across peers.
+- **EVPN MAC mobility (RFC 7432 §15).** For competing Type 2 paths with
+  the same key and equal stale and sticky priority, the higher sequence
+  wins even across wrap. Withdraw the old location before relying on a
+  new sequence of zero. See [remote Type 2 selection](../how-to/evpn-vtep-troubleshooting.md#remote-type-2-visible-but-fdb-is-not-programmed)
+  and [local MAC+IP origination](../how-to/evpn-vtep-setup.md#macip-origination-arpnd-suppression).
+
+### Session troubleshooting
+
+- **OPEN capabilities (RFC 5492 §§3–4).** rustbgpd accepts an empty type 2
+  parameter as offering no capabilities. Omit that parameter if you have
+  none to send. After an Unsupported Optional Parameter error (2/4),
+  rustbgpd retries with the same capabilities. It can also retry after
+  refusing a peer that lacks a required family (2/7). Disable the neighbor
+  while you align capability support and required families on both ends.
+- **Retry count (RFC 4271 §8.2.2).** A manual stop or an Unsupported
+  Version NOTIFICATION can increment the session retry counter. A new
+  start clears it. Use session logs to distinguish stops from connection
+  failures and to check reconnect delays.
+- **UPDATE errors (RFC 4271 §§6, 6.3).** rustbgpd parses IPv4 withdrawals
+  before path attributes, so a bad withdrawal can mask a fatal attribute
+  error. On reset, NOTIFICATION Data can include extra bytes for Invalid
+  Network Field (3/10) or Malformed AS_PATH (3/11), or just the address
+  for Invalid NEXT_HOP (3/8). Treat-as-withdraw sends no NOTIFICATION.
+  Inspect the original UPDATE for all errors and the full attribute header.
+
+---
+
 ## RFC 1997 — well-known community export coverage
 
 - IPv4/IPv6 unicast, VPNv4/VPNv6, labeled-unicast, RTC, BGP-LS SAFI 71/72,
@@ -46,7 +128,7 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   conservatively suppresses a modified route when export policy adds it.
 - `NO_EXPORT` (0xFFFFFF01) and `NO_EXPORT_SUBCONFED` (0xFFFFFF03) are enforced
   at eBGP egress for IPv4/IPv6 unicast, VPNv4/VPNv6, labeled-unicast, RTC,
-  BGP-LS, EVPN, and FlowSpec: a route received with either community is
+  BGP-LS, EVPN, and FlowSpec: a route retaining either community after import is
   suppressed at staging toward every eBGP peer whose
   `interpret_rfc1997` knob is on (the default for plain eBGP and iBGP peers;
   route-server clients default to transparent pass-through, matching common
@@ -60,11 +142,11 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   the community toward a peer that should honor it is the standard
   route-server/export-policy idiom, and rustbgpd's own RFC 9494 §4.6 LLGR form
   attaches `NO_EXPORT` (with `LOCAL_PREF` 0) post-staging in transport. A
-  policy that REMOVES `NO_EXPORT` cannot bypass the restriction: the
+  policy that removes `NO_EXPORT` on export cannot bypass the restriction: the
   source-route check runs before export policy. The explain ladder reports the
   suppression on its own stable `no_export` gate rung (beside `no_advertise`).
 - The `NO_EXPORT` gate deliberately outranks RFC 9494 LLGR export eligibility:
-  a route RECEIVED already carrying `NO_EXPORT` (the upstream §4.6 stale form
+  a route stored with `NO_EXPORT` (the upstream §4.6 stale form
   is `LLGR_STALE` + `NO_EXPORT`) is suppressed toward eBGP peers in honor mode
   even where the peer advertised the LLGR capability. RFC 1997
   is a MUST; LLGR eligibility only makes a stale route *deliverable*, it does
