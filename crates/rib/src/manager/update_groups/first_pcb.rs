@@ -1,10 +1,12 @@
-//! Install one ranked prefix into a private, policy-free PCB group. The
+//! Install one ranked prefix into a private PCB group. The
 //! founder's RS count is maintained alongside the staged rows so publishing
 //! the finished table does not seed it in a second pass.
 use std::collections::BTreeMap;
 
+use super::policy_rows::RetiringDenials;
 use super::release_fallback::Preparation;
 use super::{GroupDelta, GroupRibOut, PeerId, PolicyRows, Prefix, RsFallback, RsIndexProof};
+use crate::manager::distribution::release_denials::ReleaseDenials;
 use crate::manager::distribution::release_pcb::PreparedPcb;
 
 #[derive(Default)]
@@ -12,11 +14,45 @@ pub(in crate::manager) struct FirstPcbCommit {
     old: Preparation,
     new: Preparation,
     pub(super) displaced: Option<RsFallback>,
+    /// The denied paths of the prefix. Once started they reach the table
+    /// even if input discards the rank: its repair replaces them.
+    denials: Option<ReleaseDenials>,
+    /// The denied paths of a prefix that leaves a retiring table.
+    retiring: Option<RetiringDenials>,
 }
 
 impl FirstPcbCommit {
-    /// Prepare the two founder projections used to subtract the previous
-    /// count and add its replacement. Either list can span many actor turns.
+    /// Take over the denied paths of a finished rank.
+    pub(in crate::manager) fn start(
+        &mut self,
+        group: &GroupRibOut,
+        prefix: Prefix,
+        prepared: &mut PreparedPcb,
+    ) {
+        debug_assert!(self.denials.is_none());
+        let denied = std::mem::take(&mut prepared.rows.policy_filtered);
+        if !denied.is_empty() || group.denied_paths(&prefix) != 0 {
+            self.denials = Some(ReleaseDenials::new(prefix, denied, 0));
+        }
+    }
+
+    pub(in crate::manager) fn write_denials(
+        &mut self,
+        group: &mut GroupRibOut,
+        budget: &mut usize,
+    ) -> bool {
+        if let Some(denials) = &mut self.denials {
+            if !denials.poll_group(group, budget) {
+                return false;
+            }
+            self.denials = None;
+        }
+        true
+    }
+
+    /// Write the denied paths, then prepare the two founder projections used
+    /// to subtract the previous count and add its replacement. Each list can
+    /// span many actor turns.
     pub(in crate::manager) fn prepare(
         &mut self,
         group: &mut GroupRibOut,
@@ -24,6 +60,9 @@ impl FirstPcbCommit {
         prepared: &mut PreparedPcb,
         budget: &mut usize,
     ) -> bool {
+        if !self.write_denials(group, budget) {
+            return false;
+        }
         // The commit can inspect a singleton inline. Longer lists share the
         // producer's candidate budget even when a poll commits many prefixes.
         if let Some((&peer, &rs)) = group.rs_members.iter().next()
@@ -59,7 +98,7 @@ impl FirstPcbCommit {
         #[cfg(test)]
         crate::manager::slice_timing::record_work("pcb_committed_prefixes", 1);
         debug_assert!(prepared.evals.is_empty() && prepared.otc_blocked.is_empty());
-        debug_assert!(prepared.rows.policy_filtered.is_empty() && group.source_control_passthrough);
+        debug_assert!(prepared.rows.policy_filtered.is_empty() && self.denials.is_none());
         let key = (prefix, 0);
         let founder_index = group.rs_index_proof == Some(RsIndexProof::Founder);
         group.rs_adjust_before_commit(&[key], &mut || {});
@@ -71,6 +110,8 @@ impl FirstPcbCommit {
                 .expect("winner next-hop slot");
             (route, nh)
         });
+        let tagged =
+            prepared.stage.winner_source_attrs.is_some() || prepared.stage.rs_fallback.is_some();
         if new.is_some() || !prepared.rows.withdraw.is_empty() {
             let local_source = prepared.rows.local_sources.remove(&key);
             if new.is_some() && group.table.get(&prefix, 0).is_none() {
@@ -88,15 +129,13 @@ impl FirstPcbCommit {
                 old_source: None,
                 prior_source_attrs: None,
                 prior: None,
-                policy_label: None,
-                source_attrs: None,
+                policy_label: prepared.stage.winner_label,
+                source_attrs: prepared.stage.winner_source_attrs,
             });
         }
         group.apply_lane(prefix, prepared.stage.runner_up);
         debug_assert!(self.displaced.is_none());
         self.displaced = group.rs_fallback.remove(&prefix);
-        let tagged =
-            prepared.stage.winner_source_attrs.is_some() || prepared.stage.rs_fallback.is_some();
         group.apply_rs_fallback(prefix, prepared.stage.rs_fallback);
         if group.has_rs_members() {
             group.rs_adjust_after_commit(&[key], &mut || {});
@@ -205,7 +244,7 @@ impl GroupRibOut {
                 debug_assert!(
                     self.rs_tagged.is_empty() && self.rs_named.is_empty() && self.rs_all.is_empty()
                 );
-                return true;
+                return self.retire_denied_paths(&mut pending.retiring, budget);
             }
             if *budget == 0 {
                 return false;
@@ -225,6 +264,31 @@ impl GroupRibOut {
                 self.set_rs_targets((prefix, 0), None);
                 pending.displaced = self.rs_fallback.remove(&prefix);
             }
+        }
+    }
+
+    /// Unlike a single-best denial, one denied prefix can have many paths.
+    /// Charge those against the same page as winners.
+    fn retire_denied_paths(
+        &mut self,
+        paths: &mut Option<RetiringDenials>,
+        budget: &mut usize,
+    ) -> bool {
+        debug_assert!(self.source_counts.is_empty() && self.source_attrs.is_empty());
+        loop {
+            if !crate::adj_rib_out::retire_owned_iter(paths, budget, &mut || {}) {
+                return false;
+            }
+            if self.policy_filtered.is_empty() {
+                self.denial_counts.labels.clear();
+                return true;
+            }
+            if *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+            let (_, denied) = self.policy_filtered.pop_first().expect("denied prefix");
+            *paths = Some(denied.into_iter());
         }
     }
 }
@@ -294,5 +358,53 @@ mod tests {
         }
         assert!(group.source_counts.is_empty() && group.lane_counts.is_empty());
         assert!(group.runner_up.is_empty() && group.rs_fallback.is_empty());
+    }
+
+    // One prefix can have more denied paths than a turn may handle, both
+    // while they are stored and when the client leaves before the end.
+    #[test]
+    fn denied_paths_of_one_prefix_share_the_budget_of_a_turn() {
+        use crate::manager::PolicyFilteredRouteKey;
+
+        let prefix = Prefix::V4(Ipv4Prefix::new([203, 0, 113, 0].into(), 24));
+        let source_peer = make_route_with_path_id(prefix, 0).peer;
+        let mut group = GroupRibOut::new(None, true, false, false, None, vec![], vec![], true, 0);
+        group.prepare_first_founder(source_peer, None, false);
+        let mut pending = FirstPcbCommit::default();
+        let mut prepared = PreparedPcb {
+            stage: PerClientBestPrefixStage::default(),
+            rows: crate::manager::distribution::UnicastDistributionResult::default(),
+            otc_blocked: Vec::new(),
+            evals: std::collections::VecDeque::default(),
+        };
+        prepared.rows.policy_filtered = (0..300)
+            .map(|path_id| {
+                let key = PolicyFilteredRouteKey {
+                    target_peer: source_peer,
+                    source_peer,
+                    prefix,
+                    path_id,
+                };
+                (key, None)
+            })
+            .collect();
+        pending.start(&group, prefix, &mut prepared);
+        for (used, finished) in [(128, false), (128, false), (44, true)] {
+            let mut budget = 128;
+            assert_eq!(pending.write_denials(&mut group, &mut budget), finished);
+            assert_eq!(128 - budget, used);
+        }
+        assert_eq!(group.denied_paths(&prefix), 300);
+        group.assert_denial_counts();
+        // The prefix and the empty route table cost one unit each.
+        for (used, finished) in [(128, false), (128, false), (46, true)] {
+            let mut budget = 128;
+            assert_eq!(
+                group.retire_first_pcb_page(&mut pending, &mut budget, None),
+                finished
+            );
+            assert_eq!(128 - budget, used);
+        }
+        assert!(group.denial_counts.labels.is_empty());
     }
 }
