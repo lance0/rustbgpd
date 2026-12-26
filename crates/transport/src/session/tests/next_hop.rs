@@ -2796,6 +2796,7 @@ async fn hot_apply_local_ipv6_nexthop(session: &mut PeerSession, value: Option<I
             .handle_command(PeerCommand::UpdateRuntimeConfig {
                 refusable: true,
                 config: Box::new(update),
+                ticket: crate::CommandTicket::default(),
                 reply,
             })
             .await,
@@ -2825,6 +2826,7 @@ async fn ipv6_unlock_answers_at_once_and_holds_family_sendable_until_room() {
             std::pin::pin!(session.handle_command(PeerCommand::UpdateRuntimeConfig {
                 refusable: true,
                 config: Box::new(update),
+                ticket: crate::CommandTicket::default(),
                 reply,
             }));
         std::future::poll_fn(|cx| {
@@ -2898,6 +2900,7 @@ async fn ipv6_unlock_fails_and_restores_state_when_rib_channel_is_closed() {
             .handle_command(PeerCommand::UpdateRuntimeConfig {
                 refusable: true,
                 config: Box::new(update),
+                ticket: crate::CommandTicket::default(),
                 reply,
             })
             .await,

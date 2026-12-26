@@ -268,6 +268,88 @@ fn every_client_ends_while_changes_go_on() {
     }
 }
 
+// The first riders can stay at the log tail after their own pass ends.
+// Later riders must still get the whole table and the changes owed at
+// End-of-RIB, without leaving the shared scan for a private one.
+fn late_clients(clients: u8, room: usize, per: usize) -> usize {
+    let mut feed = Feed::new(4_096, per);
+    let mut joined = joined(4_096, clients, room);
+    let rows = || work("initial_member_replay_visits") + work("initial_member_replay_units");
+    let before = rows();
+    let passes = joined.passes(2_560, |manager| feed.pass(manager));
+    let per_client = (rows() - before) / usize::from(clients);
+    eprintln!(
+        "{clients} clients, {room} slots, {per} changes: {passes} passes, {per_client} rows/client"
+    );
+    assert_paced_fallbacks_where(
+        &joined.published.manager.metrics,
+        |job| job == "initial_replay",
+        &[],
+    );
+    per_client
+}
+
+#[test]
+fn late_clients_finish_the_shared_pass_during_steady_changes() {
+    late_clients(64, 1, 64);
+    late_clients(32, 1, 2_048);
+    late_clients(64, 4, 2_048);
+}
+
+// End-of-RIB does not end a replay: the client keeps its slot until nothing is
+// left to repair. With writers that are never full it must get there while
+// changes go on, whatever pages the other clients took for it. Every third
+// turn runs out of time after its first page.
+#[test]
+fn every_replay_ends_behind_its_marker_while_changes_go_on() {
+    const CLIENTS: usize = 64;
+    let mut feed = Feed::new(4_096, 2_048);
+    let mut joined = joined(4_096, 0, 64);
+    let mut marker = 0;
+    for pass in 0..8_000 {
+        let manager = &mut joined.published.manager;
+        if joined.clients.len() < CLIENTS {
+            let n = u8::try_from(joined.clients.len() + 1).unwrap();
+            let rx = client(manager, n, 64, None, &V4);
+            joined.clients.push(Joiner::new(n, rx));
+        }
+        manager.flush_poll_budget = if pass % 3 == 0 {
+            std::time::Duration::ZERO
+        } else {
+            std::time::Duration::MAX
+        };
+        feed.pass(manager);
+        while joined.published.founder.try_recv().is_ok() {}
+        for client in &mut joined.clients {
+            let ended = client.ended;
+            client.read();
+            if client.ended && !ended {
+                marker = pass;
+            }
+        }
+        let live = |client: &&Joiner| manager.is_initial_member_replay(receiver(client.n));
+        let live = joined.clients.iter().filter(live).count();
+        if joined.clients.len() == CLIENTS && live == 0 && joined.ended() == CLIENTS {
+            assert_eq!(joined.fallbacks("lag"), 0.0);
+            return;
+        }
+        assert!(
+            joined.ended() < CLIENTS || pass < marker + 500,
+            "{live} replays go on 500 passes behind the last marker at {marker}"
+        );
+    }
+    panic!("{} of {CLIENTS} clients ended", joined.ended());
+}
+
+#[test]
+fn shared_pass_work_per_client_stays_flat_during_steady_changes() {
+    // Keep the input per round of clients fixed. At a fixed message size
+    // four times as many clients would have four times as much to repair.
+    let small = late_clients(8, 1, 2_048 / 8);
+    let large = late_clients(32, 1, 2_048 / 32);
+    assert!(large <= small + small / 4, "{small} vs {large}");
+}
+
 // Changed rows are worked out once per page of repairs, whatever the clients.
 // Every round gives each client one turn and then changes a page of the first
 // 4,096 prefixes: all of them in turn, or a mixed choice, so that a prefix

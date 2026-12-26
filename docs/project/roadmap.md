@@ -368,6 +368,14 @@ keep their routes. Routes kept by graceful restart have their normal rank again.
 Read the [upgrade notes](../../CHANGELOG.md) before upgrading. No 24-hour soak
 receipt covers this version; it ships on its regression tests and CI.
 
+v0.90.2 (2026-12-26) is a patch release for planned restarts and EVPN Type 5 routes:
+a policy change during the wait no longer leaves clients without released routes
+in the common cases, a neighbor that drops during the release rarely stops the RIB
+now, and Type 5 traffic goes to the right VTEP when a Router MAC changes or moves.
+Type 5 routes with an ESI are now refused. Read the
+[upgrade notes](../../CHANGELOG.md) before upgrading. No 24-hour soak receipt covers
+this version; it ships on its regression tests and CI.
+
 Under the [release checklist](release-checklist.md#flagship-operating-proof), a
 qualifying 24-hour management-load soak on the selected candidate is what a
 flagship operating claim requires; a release may ship without one when this
