@@ -989,6 +989,40 @@ impl Lab {
         rbgp(&self.grpc_addr, &args.concat())
     }
 
+    /// SIGHUP the daemon and return the record of that reload.
+    fn reload(&self, daemon: &Daemon) -> serde_json::Value {
+        let record = || {
+            let last = rbgp_json(&self.grpc_addr, &["--json", "config", "last-reload"]);
+            last["record"].clone()
+        };
+        let before = record();
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(daemon.child.id().cast_signed()),
+            nix::sys::signal::Signal::SIGHUP,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let now = record();
+            if now["started_unix_millis"] != before["started_unix_millis"] {
+                return now;
+            }
+            assert!(Instant::now() < deadline, "no record of the reload: {now}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Reload a file with a comment and a default that it did not name.
+    fn reload_in_other_words(&self, daemon: &Daemon) {
+        let text = std::fs::read_to_string(&self.config_path).unwrap();
+        std::fs::write(
+            &self.config_path,
+            format!("# note\nconfig_epoch = 1\n{text}"),
+        )
+        .unwrap();
+        assert_eq!(self.reload(daemon)["outcome"], "complete");
+    }
+
     /// The edits that `config last-reload` lists as waiting for a restart.
     fn waiting_fields(&self) -> Vec<String> {
         let answer = rbgp_json(&self.grpc_addr, &["--json", "config", "last-reload"]);
@@ -3057,4 +3091,100 @@ fn a_waiting_derived_cluster_id_stays_in_last_reload() {
 
     apply(&plain, &[]);
     assert!(lab.waiting_fields().is_empty(), "without the client");
+}
+
+/// The token of a plan stands for the accepted config file too: after a SIGHUP
+/// that accepts an edit, the apply must not remove what the plan did not name.
+#[test]
+fn an_edit_accepted_after_the_plan_needs_a_new_plan() {
+    let temp = tempfile::tempdir().unwrap();
+    let lab = lab(temp.path());
+    let plain = std::fs::read_to_string(&lab.config_path).unwrap();
+    let candidate = lab.candidate_path.to_str().unwrap();
+    let daemon = lab.spawn("daemon.stderr.log");
+    let plan = || {
+        let answer = rbgp_json(&lab.grpc_addr, &["--json", "config", "plan", candidate]);
+        let text = |field: &str| answer[field].as_str().unwrap_or_default().to_string();
+        (
+            text("status"),
+            text("runtime_snapshot_token"),
+            text("plan_token"),
+        )
+    };
+    let refused = |token: &str, extra: &[&str]| {
+        let apply = ["config", "apply", candidate];
+        let token = ["--expected-runtime-snapshot-token", token];
+        let output = rbgp(&lab.grpc_addr, &[&apply[..], &token, extra].concat());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            error.contains("runtime config snapshot changed"),
+            "{output:?}"
+        );
+        lab.assert_edit_waits("after the refused apply");
+    };
+
+    std::fs::write(&lab.candidate_path, &plain).unwrap();
+    let (status, noop, _) = plan();
+    assert_eq!(status, "noop");
+    let group = "[peer_groups.ix-members]";
+    let other = plain.replace(group, &format!("[peer_groups.other]\n\n{group}"));
+    std::fs::write(&lab.candidate_path, &other).unwrap();
+    let (status, token, plan_token) = plan();
+    assert_eq!((status.as_str(), &token), ("committable", &noop));
+
+    // The same settings in other words change no token.
+    lab.reload_in_other_words(&daemon);
+    assert_eq!(plan().1, token);
+
+    lab.accept_edit_that_waits_for_a_restart(&daemon);
+    refused(&token, &[]);
+    refused(&token, &["--plan-token", &plan_token]);
+    refused(
+        &token,
+        &["--confirm-id", "late", "--confirm-timeout", "600"],
+    );
+    std::fs::write(&lab.candidate_path, &plain).unwrap();
+    refused(&noop, &[]);
+
+    let edit = plan().1;
+    let file = std::fs::read_to_string(&lab.config_path).unwrap();
+    std::fs::write(&lab.config_path, file.replace("threads = 3", "threads = 4")).unwrap();
+    assert_eq!(lab.reload(&daemon)["outcome"], "complete");
+    assert_ne!(plan().1, edit, "another edit waits");
+
+    // The new plan names the edit, and its token is good. The answer has the
+    // token of the next plan.
+    assert_eq!(plan().0, "committable");
+    let output = lab.apply_with(candidate, &["--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer["runtime_snapshot_token"], plan().1);
+    assert_eq!(plan().1, noop, "file and running config are the same again");
+}
+
+/// A SIGHUP that is refused because a transaction waits for its confirmation
+/// compared nothing: what the reload before it found is still true.
+#[test]
+fn a_reload_refused_in_the_confirm_window_keeps_the_waiting_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let lab = lab(temp.path());
+    std::fs::copy(&lab.config_path, &lab.candidate_path).unwrap();
+    let daemon = lab.spawn("daemon.stderr.log");
+    lab.accept_edit_that_waits_for_a_restart(&daemon);
+    let confirm = ["--confirm-id", "window", "--confirm-timeout", "600"];
+    let applied = lab.apply_with(lab.candidate_path.to_str().unwrap(), &confirm);
+    assert!(applied.status.success(), "{applied:?}");
+    assert_eq!(lab.reload(&daemon)["reason_code"], "transaction_pending");
+    assert_eq!(lab.waiting_fields(), [""; 0], "the edit is out of the file");
+    let aborted = rbgp_json(&lab.grpc_addr, &["--json", "config", "abort", "window"]);
+    lab.assert_edit_waits("after the abort");
+    assert_eq!(lab.waiting_fields(), ["[global].worker_threads"]);
+    // The token of the undo does not cover the edit, so it is not accepted.
+    let token = aborted["runtime_snapshot_token"].as_str().unwrap();
+    let apply = ["config", "apply", lab.candidate_path.to_str().unwrap()];
+    let token = ["--expected-runtime-snapshot-token", token];
+    let output = rbgp(&lab.grpc_addr, &[apply.as_slice(), &token].concat());
+    assert!(!output.status.success(), "{output:?}");
+    lab.assert_edit_waits("after the refused apply");
 }

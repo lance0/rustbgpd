@@ -596,10 +596,7 @@ async fn transaction_plan_of_the_running_config_drops_an_edit_from_the_file() {
     assert_eq!(plan.status, Status::Committable, "{}", plan.human_text);
     assert_eq!(
         plan.supported_sections,
-        [
-            "config file only: drop [global]",
-            "config file only: drop [global].worker_threads"
-        ]
+        ["config file only: drop [global].worker_threads"]
     );
     let plan = mgr.plan_config_transaction(&running, None, false).await;
     assert_eq!(plan.unwrap().status, Status::Noop);

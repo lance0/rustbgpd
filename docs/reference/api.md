@@ -998,9 +998,10 @@ state-changing apply future or restores the token.
 `ConfigTransactionPlanResponse` wraps the same redacted diff with:
 
 - `runtime_snapshot_token`: an optimistic-concurrency token for the live runtime
-  snapshot used during planning. It is an opaque, process-local change detector,
-  not a cryptographic commitment or authorization credential; re-plan after a
-  daemon restart.
+  snapshot used during planning, and for the accepted config file if that has an
+  edit that does not run, for example one that waits for a restart. It is an
+  opaque, process-local change detector, not a cryptographic commitment or
+  authorization credential; re-plan after a daemon restart.
 - `supported_sections`: sections the v1 transaction model can commit
   (`[[fib_tables]]`, `[[dynamic_neighbors]]`, static neighbor add/delete/modify,
   catalog-only `[policy]` / `[peer_groups]` changes with no effective impact on
@@ -1141,7 +1142,12 @@ Abort and timer rollback do not depend on the runtime snapshot token. The
 token is a Plan→Apply change detector for callers: it covers the runtime config
 and the live update-group membership, so a session going up or down changes
 it, and a caller's Plan, Apply, or `RollbackConfigTransaction` holding the older
-token still fails with `FAILED_PRECONDITION` and must re-plan. The rollback of a
+token still fails with `FAILED_PRECONDITION` and must re-plan. A SIGHUP that
+accepts an edit into the file changes it too, even if the edit waits for a
+restart, because the apply would remove an edit that the plan did not name. A
+comment or another spelling of the same settings does not. If an abort or timer
+rollback puts such an edit back into the file, plan again: the token that it
+returns does not cover the edit and is refused. The rollback of a
 pending confirmed transaction instead restores the prior snapshot the
 transaction recorded, under the runtime-config coordinator and behind the
 mutation fence, whatever sessions did during the window. It depends on what

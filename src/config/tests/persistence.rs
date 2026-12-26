@@ -646,7 +646,7 @@ fn production_persisted_document_roster_uses_only_the_bounded_writer() {
         (
             "peer_manager_reconcile",
             include_str!("../../peer_manager/reconcile.rs"),
-            1,
+            2,
         ),
     ] {
         assert_eq!(
@@ -670,7 +670,7 @@ fn production_raw_and_token_roster_uses_only_bounded_rendering() {
     let reconciliation = include_str!("../../peer_manager/reconcile.rs");
     assert_eq!(
         reconciliation.matches("token_with_context_bounded").count(),
-        2
+        1
     );
     assert!(!reconciliation.contains(".token_with_context("));
 

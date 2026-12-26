@@ -4771,11 +4771,18 @@ fn sighup_unix_millis(time: SystemTime) -> u64 {
 
 fn publish_last_sighup(
     state: &LastSighupReloadState,
-    record: rustbgpd_api::proto::SighupReloadRecord,
+    mut record: rustbgpd_api::proto::SighupReloadRecord,
 ) {
     let mut state = state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Refused before it read the file: what the reload before it found stands.
+    if record.failure_bucket == "transaction.preflight"
+        && let Some(previous) = state.as_mut()
+    {
+        record.pending_restart_required_fields =
+            std::mem::take(&mut previous.pending_restart_required_fields);
+    }
     *state = Some(record);
 }
 

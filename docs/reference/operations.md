@@ -1448,8 +1448,10 @@ in this list. A reload that changes them records `policy.explain.sync` with the
 section name as an applied operation, and the CLI adds that the setting applies
 at each neighbor's next session.
 An attempt that fails before it can compare the configuration has an empty
-list. Use the outcome and failing bucket to distinguish an early failure
-from a completed reload with no pending fields. The record's
+list, except one that is refused because a transaction waits for its
+confirmation: it keeps the list of the reload before it. Use the outcome and
+failing bucket to distinguish an early failure from a completed reload with no
+pending fields. The record's
 `started_monotonic_micros` is the daemon host's `CLOCK_MONOTONIC` when that
 reload started, which `rbgp reload` compares with its own reading taken
 before it signals. `rbgp doctor` warns when the latest outcome is `rejected_no_effect`,

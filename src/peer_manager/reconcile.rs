@@ -387,8 +387,11 @@ impl PeerManager {
         let verified = crate::config::ExternalInputsIdentity::VerifiedUnchanged;
         let (edits, _) =
             self.normalized_transaction_diffs(accepted.config_ref(), verified, None, false);
-        (crate::config::classify_config_transaction_v1(&edits).into_sections())
-            .iter()
+        let edits = crate::config::classify_config_transaction_v1(&edits).into_sections();
+        // `[global]` beside `[global].worker_threads` would read as if the
+        // whole section went.
+        (edits.iter())
+            .filter(|edit| !edits.iter().any(|e| e.starts_with(&format!("{edit}."))))
             .map(|edit| format!("{section}drop {edit}"))
             .collect()
     }
@@ -443,9 +446,22 @@ impl PeerManager {
             .await
             .map_err(RuntimeConfigTransactionPlanError::Internal)?;
         let live_snapshot_identity = self.snapshot_key.digest_context(&live_snapshot);
+        let running = crate::config::persisted_config_document_bounded(&mut self.current_config)
+            .map_err(|error| RuntimeConfigTransactionPlanError::Internal(error.to_string()))?;
+        // An apply also decides about the edits that are only in the config
+        // file, so the token covers them. The documents are normalized: a
+        // comment or another spelling is no edit. Without one, the token is
+        // that of the running config, like the post-commit token.
+        let file = (self.accepted_rx.as_ref())
+            .map(|accepted| accepted.borrow().clone())
+            .filter(|accepted| accepted.normalized_toml() != running)
+            .map(|accepted| {
+                self.snapshot_key
+                    .digest_context(&(live_snapshot_identity, accepted.normalized_toml()))
+            });
         let runtime_snapshot_token = self
             .snapshot_key
-            .token_with_context_bounded(&mut self.current_config, &live_snapshot_identity)
+            .token_with_normalized_document(&running, &file.unwrap_or(live_snapshot_identity))
             .map_err(RuntimeConfigTransactionPlanError::Internal)?;
         if let Some(expected) = expected_runtime_snapshot_token.filter(|token| !token.is_empty())
             && expected != runtime_snapshot_token
