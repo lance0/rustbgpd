@@ -376,6 +376,14 @@ Type 5 routes with an ESI are now refused. Read the
 [upgrade notes](../../CHANGELOG.md) before upgrading. No 24-hour soak receipt covers
 this version; it ships on its regression tests and CI.
 
+v0.90.3 (2026-12-26) is a patch release. A new client no longer waits forever for its
+first table after a policy reload that ended early, a busy session no longer stops
+the daemon when its policy changes, and route sources that drop after a planned
+restart no longer stop the RIB for many seconds in most cases. Read the
+[upgrade notes](../../CHANGELOG.md) before upgrading. No 24-hour soak receipt covers
+this version; it ships on its regression tests and CI. The release needs
+`rustbgpd-rpki` 0.12.3.
+
 Under the [release checklist](release-checklist.md#flagship-operating-proof), a
 qualifying 24-hour management-load soak on the selected candidate is what a
 flagship operating claim requires; a release may ship without one when this
