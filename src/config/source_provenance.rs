@@ -292,8 +292,8 @@ pub(crate) struct AcceptedConfigSnapshot {
     sha256: [u8; 32],
     source_sha256: [u8; 32],
     /// Full-resolution mtime (since the Unix epoch) of the config file as it
-    /// was read, for snapshots loaded from the file. `None` for snapshots
-    /// derived in memory.
+    /// was read or written by the daemon, for snapshots tied to the file.
+    /// `None` for snapshots derived in memory.
     read_mtime: Option<std::time::Duration>,
     /// SHA-256 of the config file bytes this snapshot was read from (boot,
     /// SIGHUP); `None` for snapshots not read from the config file.
@@ -329,6 +329,7 @@ impl AcceptedConfigSnapshot {
             || {},
             super::SourceRules::OnDisk,
         )
+        .map(Arc::new)
     }
 
     /// [`Self::load_retained_with_target`] for an API answer: its errors quote
@@ -345,6 +346,7 @@ impl AcceptedConfigSnapshot {
             || {},
             super::SourceRules::Api(None),
         )
+        .map(Arc::new)
     }
 
     /// Load a retained document that the caller writes to the
@@ -356,11 +358,15 @@ impl AcceptedConfigSnapshot {
         content: &str,
         config_path: &Path,
         target: rustbgpd_policy::datasets::SourceFileTarget,
-    ) -> Result<Arc<Self>, String> {
-        let mut snapshot = Self::load_retained_with_target(content, config_path, Some(target))?;
-        if let Some(fresh) = Arc::get_mut(&mut snapshot) {
-            fresh.read_sha256 = Some(Sha256::digest(content.as_bytes()).into());
-        }
+    ) -> Result<Self, String> {
+        let mut snapshot = Self::load_retained_with_authority(
+            content,
+            config_path,
+            |_| Ok(Some(target)),
+            || {},
+            super::SourceRules::OnDisk,
+        )?;
+        snapshot.read_sha256 = Some(Sha256::digest(content.as_bytes()).into());
         Ok(snapshot)
     }
 
@@ -381,6 +387,7 @@ impl AcceptedConfigSnapshot {
             after_capture,
             super::SourceRules::OnDisk,
         )
+        .map(Arc::new)
     }
 
     fn load_retained_with_authority(
@@ -392,7 +399,7 @@ impl AcceptedConfigSnapshot {
             -> Result<Option<rustbgpd_policy::datasets::SourceFileTarget>, String>,
         after_capture: impl FnOnce(),
         sources: super::SourceRules<'_>,
-    ) -> Result<Arc<Self>, String> {
+    ) -> Result<Self, String> {
         let config_path = absolute_config_path(config_path)?;
         let mut capture = SourceCapture::default();
         let mut config = Config::load_from_toml_source_with_capture(
@@ -417,7 +424,7 @@ impl AcceptedConfigSnapshot {
         let sha256 = Sha256::digest(normalized_toml.as_bytes()).into();
         let manifest = capture.finish(sha256);
         let source_sha256 = manifest.source_sha256();
-        Ok(Arc::new(Self {
+        Ok(Self {
             source_limits: config.candidate_source_limits(),
             config: Arc::new(config),
             normalized_toml,
@@ -426,7 +433,7 @@ impl AcceptedConfigSnapshot {
             source_sha256,
             read_mtime: None,
             read_sha256: None,
-        }))
+        })
     }
 
     pub(crate) fn declares_external_sources(&self) -> bool {
@@ -557,6 +564,15 @@ impl AcceptedConfigSnapshot {
         if let Some(target) = &self.config.source_file_target {
             target.record_published_file(file);
         }
+    }
+
+    /// Record the restored file's mtime and share the snapshot with the caller.
+    pub(crate) fn with_restored_write_mtime(
+        mut self,
+        mtime: Option<std::time::Duration>,
+    ) -> Arc<Self> {
+        self.read_mtime = mtime;
+        Arc::new(self)
     }
 
     pub(crate) fn derive_config(&self, mut config: Config) -> Result<Arc<Self>, String> {

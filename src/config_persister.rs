@@ -537,12 +537,7 @@ impl ConfigPersister {
     // sync returns, an editor may have replaced or modified the file.
     fn staged_mtime(&self, file: &std::fs::File) -> Option<std::time::Duration> {
         self.state_dir.as_ref()?;
-        file.metadata()
-            .ok()?
-            .modified()
-            .ok()?
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
+        crate::confirm_journal::file_mtime(file)
     }
 
     /// Best-effort recording of an applied config: the rollback history entry
@@ -2334,5 +2329,149 @@ log_format = "json"
                 .verify_target()
                 .is_ok()
         );
+    }
+
+    fn boot_revert_base() -> (
+        tempfile::TempDir,
+        PathBuf,
+        PathBuf,
+        crate::confirm_journal::v3::LaunchIdentity,
+        Arc<AcceptedConfigSnapshot>,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = root.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = root.path().join("rustbgpd.toml");
+        let content = crate::test_support::tier_authorized_uds_test_config(&format!(
+            r#"
+[global]
+asn = 65001
+router_id = "192.0.2.1"
+listen_port = 0
+runtime_state_dir = {state:?}
+[global.telemetry]
+log_format = "json"
+"#,
+            state = state.display().to_string(),
+        ));
+        let parsed = Config::load_toml_with_diagnostics(&content, "prior").unwrap();
+        let prior = AcceptedConfigSnapshot::from_config_for_test(parsed);
+        std::fs::write(&config, prior.normalized_toml()).unwrap();
+        let launch = crate::confirm_journal::v3::LaunchIdentity::resolve(&config).unwrap();
+        (root, config, state, launch, prior)
+    }
+
+    fn boot_revert_fixture() -> (
+        tempfile::TempDir,
+        PathBuf,
+        PathBuf,
+        crate::confirm_journal::v3::LaunchIdentity,
+        Arc<AcceptedConfigSnapshot>,
+    ) {
+        let (root, config, state, launch, prior) = boot_revert_base();
+        launch.publish(&state, "revert-marker", 9, &prior).unwrap();
+        std::fs::write(&config, b"unconfirmed candidate").unwrap();
+        (root, config, state, launch, prior)
+    }
+
+    #[test]
+    fn boot_revert_marker_records_the_restored_file_mtime() {
+        let (_root, config, state, launch, prior) = boot_revert_fixture();
+        let reverted = launch
+            .boot_revert_check()
+            .unwrap()
+            .expect("pending transaction must boot-revert");
+        assert_eq!(reverted.accepted.normalized_toml(), prior.normalized_toml());
+        let restored_mtime = std::fs::metadata(&config)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let (_tx, rx) = mpsc::channel(1);
+        let _persister = ConfigPersister::new_accepted(
+            rx,
+            config.clone(),
+            Arc::clone(&reverted.accepted),
+            Some(state.clone()),
+        );
+        assert_eq!(read_marker(&state), restored_mtime);
+    }
+
+    #[test]
+    fn boot_revert_marker_records_an_undo_already_in_place() {
+        let (_root, config, state, launch, prior) = boot_revert_base();
+        launch
+            .publish(&state, "undo-marker", 9, &prior)
+            .unwrap()
+            .record_undo_document(prior.normalized_toml())
+            .unwrap();
+        let reverted = launch
+            .boot_revert_check()
+            .unwrap()
+            .expect("pending undo already in place must boot-revert");
+        assert!(reverted.notice.backup_suffix.is_none());
+        assert_eq!(reverted.accepted.normalized_toml(), prior.normalized_toml());
+        let restored_mtime = std::fs::metadata(&config)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let (_tx, rx) = mpsc::channel(1);
+        let _persister = ConfigPersister::new_accepted(
+            rx,
+            config.clone(),
+            Arc::clone(&reverted.accepted),
+            Some(state.clone()),
+        );
+        assert_eq!(read_marker(&state), restored_mtime);
+    }
+
+    #[test]
+    fn boot_revert_marker_reports_an_edit_after_the_revert() {
+        let (_root, config, state, launch, _prior) = boot_revert_fixture();
+        let reverted = launch
+            .boot_revert_check()
+            .unwrap()
+            .expect("pending transaction must boot-revert");
+        let (_tx, rx) = mpsc::channel(1);
+        let _persister = ConfigPersister::new_accepted(
+            rx,
+            config.clone(),
+            reverted.accepted,
+            Some(state.clone()),
+        );
+        let written = read_marker(&state);
+        std::fs::write(&config, b"# operator edit after revert\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&config)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + written + std::time::Duration::from_secs(60))
+            .unwrap();
+        let current = std::fs::metadata(&config)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(read_marker(&state), written);
+        assert!(current > written, "doctor must report the pending edit");
+    }
+
+    #[test]
+    fn failed_boot_revert_records_nothing_new() {
+        let (_root, config, state, launch, _prior) = boot_revert_fixture();
+        let marker = state.join(LAST_PERSIST_FILE);
+        std::fs::write(&marker, b"42.000000000\n").unwrap();
+        std::fs::remove_file(state.join("commit-confirm-v3-prior.toml")).unwrap();
+        let candidate = std::fs::read(&config).unwrap();
+        assert!(launch.boot_revert_check().is_err());
+        assert_eq!(std::fs::read(&marker).unwrap(), b"42.000000000\n");
+        assert_eq!(std::fs::read(&config).unwrap(), candidate);
+        assert!(!state.join("commit-confirm-v3-prior.toml").exists());
     }
 }
