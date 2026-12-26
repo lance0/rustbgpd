@@ -1179,7 +1179,8 @@ fn a_large_evpn_withdrawal_or_source_loss_evicts_no_reading_receiver() {
                 peer: peer_v4(SOURCE),
                 session_id: 0,
             });
-            drain_route_chunks(&mut manager);
+            assert!(manager.source_departure.is_some());
+            drain_source_departure(&mut manager);
             vec![]
         } else {
             let gone: Vec<u32> = (0..10_000).collect();

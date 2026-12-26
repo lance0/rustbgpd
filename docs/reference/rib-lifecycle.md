@@ -52,7 +52,7 @@ finishes the unit it is in, and one unit can be a whole table.
 | Kept private: ORF, ORR, conditional advertisement, peer-context policy, slow-peer isolation | Initial table **one turn** per receiver; not measured | Window; work grows with receivers | **paced** row cursor; fallback resync one turn | One turn per request | Members **paced** by command, a whole-table resync each; not measured | **paced** row cursor | Large fanout **paced**. Private single-best measured |
 | Add-Path send | Initial unicast table **paced** from 10,000 routes; with an outbound prefix limit, as kept private. Not measured | As kept private | As kept private; not measured with several paths | One turn per request | As kept private | As kept private; not measured with several paths | Large fanout uses narrow key pages. Not measured |
 | Dual-stack (IPv4 and IPv6 unicast) | As its row above; one table holds both families | As its row above | As above, per family | Per family | As its row above | Each family released separately | Selection as its row above; separate unicast pages per AFI |
-| Unicast plus EVPN or VPN | Table build and initial table together in **one turn**; not measured | EVPN fanout in **bounded turns**; later input waits for it | EVPN and private VPN **paced** cursor; grouped VPN: member resync one turn | One turn; RT change walks the group VPN table | Members **paced** by command; not measured | Unicast as plain; VPN and EVPN selection one turn, private rows by cursor | Large unicast fanout **paced**. EVPN and VPN selection in teardown turn. Last member's group output **paced**, including VPN and per-client best paths, unless the group owns EVPN routes |
+| Unicast plus EVPN or VPN | Table build and initial table together in **one turn**; not measured | EVPN fanout in **bounded turns**; later input waits for it | EVPN and private VPN **paced** cursor; grouped VPN: member resync one turn | One turn; RT change walks the group VPN table | Members **paced** by command; not measured | Unicast as plain; VPN and EVPN selection one turn, private rows by cursor | Large unicast fanout **paced**. EVPN selection and fanout **paced**; VPN selection in teardown turn. Last member's group output **paced**, including VPN and per-client best paths, unless the group owns EVPN routes |
 | Labeled unicast | Initial table one turn; not measured | One message at a time; not measured | **paced** cursor per AFI; fallback resync one turn | One turn; not measured | Members **paced** by command; not measured | Selection one turn; rows by cursor; not timed | Labeled routes in teardown turn. Not measured |
 | Group member holding a private family | Private family built in the initial-table turn | Private family staged per receiver | EVPN, labeled or FlowSpec cursor; far behind: a capture of the group table | As the family's row | Members **paced** by command; not measured | Private family follows from the resync ticks | By family. Large unicast and FlowSpec fanout **paced** |
 
@@ -331,6 +331,7 @@ table, and hands updates to each session over a bounded channel.
   its batches) and a policy pre-stage each take alternate turns with the
   primary queue. During a [large source departure](#session-ends), only an
   independent unicast UPDATE at the head of that queue can pass between pages.
+  Once the source's unicast routes are gone, an EVPN or VPN UPDATE can as well.
 
 The loop is `run_actor` in
 [`manager/mod.rs`](../../crates/rib/src/manager/mod.rs). The
@@ -2034,6 +2035,34 @@ conflicting UPDATEs until delivery completes, then retires in pages as well.
 Ordinary route reads, session changes, and End-of-RIB stay ordered behind
 the departure.
 
+**EVPN routes of the source.** They follow the last unicast page in the same
+job. The job also starts for a source without unicast routes once its EVPN
+table has more slots than one EVPN page. That page is 8,192 divided by the
+number of outbound peers, at least 16 and at most 256 routes. Each page is
+selected and sent as if the source had withdrawn its routes. A turn ends
+between two clients once it has used 2.5 ms, and the next turn goes on with the
+next client. A single client is never split, so a client whose export policy
+takes longer than that for one page gets a turn of its own.
+
+- *Order.* Ethernet A-D, inclusive multicast and Ethernet segment routes (Types
+  1, 3 and 4) are withdrawn first, because remote routers fail over a whole
+  segment or service on them. The job looks for them in turns of at most 8,192
+  slots. MAC/IP and prefix routes (Types 2 and 5) follow in the order of the
+  source's hash index. The clients' indexes hash alike, so one page reads
+  neighboring entries in each of them.
+- *Input between pages.* EVPN and VPN UPDATEs of other peers can pass, one per
+  page, also if they change a route the source had. Such a route is selected
+  from all remaining sources at once, and its own page then changes nothing. An
+  UPDATE that carries FlowSpec routes, or EVPN routes together with unicast
+  routes, waits.
+- *Reads.* EVPN reads wait for the last page. On a router with its own EVPN
+  instances the first EVPN route change makes the local EVPN tasks read the
+  table, so that read and everything queued behind it wait for the rest of the
+  job, as they waited for the single turn before.
+- *Restart timers.* When every route of the source is stale and expires
+  together, the same pages remove them. If only a part expires, the sweep takes
+  one turn.
+
 Both ordinary teardown and entry into graceful restart detach the receiver's
 private advertised routes, pending regroup baseline, OTC records and exact
 export rejections. When the last member disconnects, the same job frees
@@ -2069,6 +2098,7 @@ delivers routes, frees private tables or does both.
 |------|-----------------------|
 | Readiness queries | Answered between polls and at checkpoints |
 | Unicast-only UPDATE from another peer | Can pass between pages if it shares no prefix with the job. A job that owes no unicast prefix checks no rows |
+| EVPN or VPN UPDATE from another peer, without unicast or FlowSpec routes | Waits until the source's unicast routes are gone. Then it can pass between pages while the job has EVPN routes left |
 | Installed export-chain reads | Can be served between pages |
 | Best-path lookups and explanations that name no receiver | Can be served between pages unless the job holds the prefix's family. A job that only frees private tables holds no family |
 | Other operator reads and summaries | Wait |
@@ -2101,9 +2131,9 @@ their own session writers.
 In a selection hold after a planned restart, a teardown runs in pages under the
 conditions named under *During a selection hold or release* above. Losing the
 last neighbor that a family waits for still needs synchronous selection if the
-source has routes of that family. So do mixed-family sources (including retained
-VPN, labeled or EVPN storage), conditional advertisement and FlowSpec
-validation.
+source has routes of that family. So do sources with FlowSpec, BGP-LS,
+RT-Constrain, VPN or labeled routes (including retained VPN or labeled storage),
+conditional advertisement and FlowSpec validation.
 During cleanup of 1,230,000 keys on a hosted VM,
 unicast readiness checkpoints were under 2 ms apart and in-process replies
 arrived within 50 ms. The corresponding VPN figures were under 10 ms and
@@ -2124,16 +2154,18 @@ one for each large client and each path ID up to the highest one refused
 since the daemon started. Then each
 turn after the last page reads all records of one large client, and the
 departure counts one `ineligible_shape` unless it already counted a fallback.
-Records of EVPN, BGP-LS, VPN, labeled unicast and RT-Constrain routes end in
-the teardown turn, which reads every client's records if the source had such
-routes.
+Records of EVPN routes that leave in pages end with their page or after the last
+one, by the same rule. Records of BGP-LS, VPN, labeled unicast and RT-Constrain
+routes, and of EVPN routes that leave in one turn, end in the teardown turn, which
+reads every client's records if the source had such routes.
 
 **Delivery after source loss.** Paged source input also pages delivery. For other sources the actor adds the counts of affected
 unicast prefixes and FlowSpec keys and multiplies by the outbound peer count
 at teardown. When the product exceeds 256 and no other departure is active,
 it distributes those families in pages. Smaller fanouts and a teardown
-during an active departure use synchronous distribution. EVPN, BGP-LS, VPN, labeled
-unicast and RT-Constrain keep their existing teardown paths. This
+during an active departure use synchronous distribution. EVPN routes have the pages
+described above. BGP-LS, VPN, labeled unicast and RT-Constrain keep their existing
+teardown paths. This
 threshold applies to ordinary loss outside graceful restart.
 [Admission and page sizing](../../crates/rib/src/manager/source_departure.rs).
 
@@ -2259,7 +2291,7 @@ A large source departure or an accepted export-policy reload build splits its wo
 
 | Source departure | While the job is live |
 | --- | --- |
-| Still answered | Readiness between polls. Between pages, eligible installed-chain reads can pass; best-path lookups and receiver-free explanations can pass for families the job does not hold, subject to pending teardown and expiry ordering. One unrelated unicast UPDATE can pass between pages. |
+| Still answered | Readiness between polls. Between pages, eligible installed-chain reads can pass; best-path lookups and receiver-free explanations can pass for families the job does not hold, subject to pending teardown and expiry ordering. One unrelated unicast UPDATE can pass between pages, or an EVPN or VPN UPDATE once only EVPN routes of the source are left. |
 | Waits | Session changes, commands, other reads and summaries, resyncs, replays, first-group registration and publication, End-of-RIB markers, and timers that would send anything. Graceful-restart, LLGR, refresh-window and selection timers keep their original deadlines. An active single-best first-group build still gets one private discovery or repair page after each retirement page and after each admitted route chunk; per-client-best builds wait for the departure and can be restarted by a large one. |
 
 | Accepted reload build | While the job is live |

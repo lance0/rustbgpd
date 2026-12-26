@@ -192,6 +192,7 @@ fn check_mixed_source(
     update: RibUpdate,
     expected: ExactExportKey,
     winner: impl Fn(&RibManager) -> Option<PeerId>,
+    fallbacks: &[(&str, &str, f64)],
 ) {
     let mut manager = large_source();
     let (sender, mut receiver) = mpsc::channel(16);
@@ -216,10 +217,7 @@ fn check_mixed_source(
         manager.poll_source_departure_turn();
     }
     assert_eq!(winner(&manager), None, "stale winner for {expected:?}");
-    assert_paced_fallbacks(
-        &manager.metrics,
-        &[("source_departure", "ineligible_shape", 1.0)],
-    );
+    assert_paced_fallbacks(&manager.metrics, fallbacks);
     assert_eq!(non_unicast_wire(&mut receiver), (vec![], vec![expected]));
 }
 
@@ -240,6 +238,7 @@ async fn source_departure_with_flowspec_removes_the_selected_rule() {
         update,
         ExactExportKey::FlowSpec(key.clone()),
         |m| m.loc_rib.get_flowspec(&key).map(|r| r.peer),
+        &[("source_departure", "ineligible_shape", 1.0)],
     );
 }
 
@@ -252,9 +251,13 @@ async fn source_departure_with_evpn_removes_the_selected_imet() {
         unreachable!()
     };
     evpn_announced.push(route);
-    check_mixed_source(evpn_sendable(), update, ExactExportKey::Evpn(key), |m| {
-        m.loc_rib.get_evpn(&key).map(|r| r.peer)
-    });
+    check_mixed_source(
+        evpn_sendable(),
+        update,
+        ExactExportKey::Evpn(key),
+        |m| m.loc_rib.get_evpn(&key).map(|r| r.peer),
+        &[],
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -268,9 +271,13 @@ async fn source_departure_with_vpn_removes_the_selected_vpn_nlri() {
         announced: vec![route],
         withdrawn: vec![],
     };
-    check_mixed_source(vpn_sendable(), update, expected, |m| {
-        m.loc_rib.get_vpn(&key).map(|r| r.peer)
-    });
+    check_mixed_source(
+        vpn_sendable(),
+        update,
+        expected,
+        |m| m.loc_rib.get_vpn(&key).map(|r| r.peer),
+        &[("source_departure", "ineligible_shape", 1.0)],
+    );
 }
 
 #[derive(Clone, Copy, Debug)]

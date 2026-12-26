@@ -301,7 +301,7 @@ impl RibManager {
             };
             if may_page && safi == Safi::Unicast && self.needs_paged_retention(peer) {
                 let refusal =
-                    (self.ribs.get(&peer)).and_then(|rib| self.detached_input_refusal(rib));
+                    (self.ribs.get(&peer)).and_then(|rib| self.retained_input_refusal(rib));
                 let Some(cause) = refusal else {
                     // `EndOfRib` advanced the table version first.
                     self.stamp_received_write(peer);

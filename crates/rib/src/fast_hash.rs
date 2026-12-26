@@ -201,6 +201,36 @@ impl<K, V, const SPLIT: usize, const N: usize, const PRESIZE: usize>
     }
 
     /// Remove every entry, keeping the shard tables' allocations.
+    /// Take the entries of up to `buckets` buckets out, from `*next` (shard,
+    /// bucket) on, and hand each bucket's entry to `take` until it returns
+    /// false. Returns false when no bucket is left. The map must not change
+    /// in any other way between two calls.
+    pub(crate) fn take_buckets(
+        &mut self,
+        next: &mut (usize, usize),
+        buckets: usize,
+        mut take: impl FnMut(Option<(K, V)>) -> bool,
+    ) -> bool {
+        if next.0 >= self.shards().len() {
+            return false;
+        }
+        for _ in 0..buckets {
+            let Some(shard) = self.shards_mut().get_mut(next.0) else {
+                break;
+            };
+            let entry = shard.get_bucket_entry(next.1).ok();
+            let entry = entry.map(|entry| entry.remove().0);
+            next.1 += 1;
+            if next.1 >= shard.num_buckets() {
+                *next = (next.0 + 1, 0);
+            }
+            if !take(entry) {
+                break;
+            }
+        }
+        true
+    }
+
     pub(crate) fn clear(&mut self) {
         self.shards_mut().iter_mut().for_each(Shard::clear);
     }
@@ -930,6 +960,36 @@ mod tests {
 
     /// Sharded iteration reports its exact remaining length, so collectors
     /// reserve once, and `nth` skips shards without changing the order.
+    #[test]
+    fn bucket_pages_take_every_entry_once() {
+        for rows in [0, 1, 300, 40_000_u32] {
+            let mut map: ShardedMap<u32, u32> = ShardedMap::default();
+            for row in 0..rows {
+                map.insert(row, row);
+            }
+            for row in (0..rows).step_by(3) {
+                map.remove(&row);
+            }
+            let (mut next, mut taken) = ((0, 0), Vec::new());
+            loop {
+                let (mut visited, before) = (0, taken.len());
+                let more = map.take_buckets(&mut next, 64, |entry| {
+                    visited += 1;
+                    taken.extend(entry.map(|(key, _)| key));
+                    taken.len() < before + 16
+                });
+                assert!(visited <= 64 && taken.len() <= before + 16);
+                if !more {
+                    break;
+                }
+            }
+            taken.sort_unstable();
+            let left: Vec<_> = (0..rows).filter(|row| row % 3 != 0).collect();
+            assert_eq!(taken, left);
+            assert!(map.is_empty());
+        }
+    }
+
     #[test]
     fn sharded_map_iterators_report_exact_size_and_skip_shards() {
         let total = SHARD_SPLIT_AT * 4 + 3;

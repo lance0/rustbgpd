@@ -969,13 +969,89 @@ impl AdjRibIn {
         self.routes.slot_count() > page
     }
 
-    pub(crate) fn only_unicast_retirement(&self) -> bool {
+    /// Whether a departure has pages for every family of this table.
+    pub(crate) fn only_paged_families(&self) -> bool {
         self.flowspec_len() == 0
-            && self.evpn_routes.routes.retirement_finished()
             && self.bgpls_len() == 0
             && self.vpn_routes.routes.retirement_finished()
             && self.labeled_routes.routes.retirement_finished()
             && self.rtc_len() == 0
+    }
+
+    pub(crate) fn only_unicast_retirement(&self) -> bool {
+        self.only_paged_families() && self.evpn_routes.routes.retirement_finished()
+    }
+
+    /// EVPN slots, including holes left by previous withdrawals.
+    pub(crate) fn evpn_slot_count(&self) -> usize {
+        self.evpn_routes.routes.slot_count()
+    }
+
+    /// Whether a departure has retired every unicast slot and prefix.
+    pub(crate) fn unicast_departed(&self) -> bool {
+        self.routes.slot_count() == 0 && self.unicast_prefix_count() == 0
+    }
+
+    /// From slot `*next`, the keys of up to `limit` routes that remote
+    /// routers act on for a whole segment or service: Ethernet A-D, inclusive
+    /// multicast and Ethernet segment. Reads at most `slots` slots.
+    pub(crate) fn evpn_segment_keys(
+        &self,
+        next: &mut usize,
+        slots: usize,
+        limit: usize,
+        mut visit: impl FnMut(),
+    ) -> std::collections::HashSet<EvpnRouteKey> {
+        let mut keys = std::collections::HashSet::new();
+        let end = next.saturating_add(slots).min(self.evpn_slot_count());
+        while *next < end && keys.len() < limit {
+            visit();
+            let slot = u32::try_from(*next).expect("slab handles are u32");
+            if let Some(route) = self.evpn_routes.routes.get(slot)
+                && matches!(route.route_type(), 1 | 3 | 4)
+            {
+                keys.insert(route.key());
+            }
+            *next += 1;
+        }
+        keys
+    }
+
+    /// Take the routes in the next `buckets` index buckets from `*next` on
+    /// out of a detached table, stopping after `limit`, and return their
+    /// keys. `None` after the last bucket.
+    ///
+    /// Every EVPN table hashes a key alike, so the keys of one page are close
+    /// together in each client's index too. In slot order, each key costs a
+    /// cache miss in the index of every client.
+    pub(crate) fn take_evpn_departure_page(
+        &mut self,
+        next: &mut (usize, usize),
+        buckets: usize,
+        limit: usize,
+        mut visit: impl FnMut(),
+    ) -> Option<std::collections::HashSet<EvpnRouteKey>> {
+        let EvpnSlab { index, routes, .. } = &mut self.evpn_routes;
+        let mut keys = std::collections::HashSet::with_capacity(limit);
+        let taken = index.take_buckets(next, buckets, |entry| {
+            visit();
+            keys.extend(entry.and_then(|(_, slot)| Some(routes.remove(slot)?.key())));
+            keys.len() < limit
+        });
+        taken.then_some(keys)
+    }
+
+    /// Free the next `budget` EVPN slots of a detached table whose routes are
+    /// all taken.
+    pub(crate) fn free_evpn_departure_slots(&mut self, budget: usize, mut visit: impl FnMut()) {
+        for _ in 0..budget {
+            if self.evpn_slot_count() == 0 {
+                break;
+            }
+            visit();
+            let route = self.evpn_routes.routes.pop_retiring_slot();
+            debug_assert!(route.is_none(), "every route left with its bucket");
+        }
     }
 
     #[cfg(feature = "bench-internals")]
@@ -4958,17 +5034,18 @@ mod tests {
         let key = insert_evpn_imet(&mut rib, addr, 1, vec![]);
         assert!(rib.withdraw_evpn(&key));
         assert!(!rib.only_unicast_retirement());
+        assert!(rib.only_paged_families(), "a departure has EVPN pages");
         let (_, vpn, labeled) = crowded_path_routes(0);
         let mut rib = AdjRibIn::new(PeerId::from_ipv4(addr));
         let key = vpn.key();
         rib.insert_vpn(vpn);
         assert!(rib.withdraw_vpn(&key));
-        assert!(!rib.only_unicast_retirement());
+        assert!(!rib.only_paged_families());
         let mut rib = AdjRibIn::new(PeerId::from_ipv4(addr));
         let key = labeled.key();
         rib.insert_labeled(labeled);
         assert!(rib.withdraw_labeled(&key));
-        assert!(!rib.only_unicast_retirement());
+        assert!(!rib.only_paged_families());
     }
 
     #[test]

@@ -2,10 +2,15 @@
 //! physical slot pages. The actor distributes changes over key/member pages. A shared stage
 //! owns the actor until its last member has consumed the previous group state.
 //!
+//! The source's EVPN routes follow the last unicast page. Each of their pages
+//! is selected and sent as if a source had withdrawn its keys, so nothing but
+//! the detached table and the scan position lives between two pages.
+//!
 //! A source whose routes stay, stale, runs the same job. Its table stays in
 //! place, and each page re-selects the next prefixes of it.
 
 use rustbgpd_telemetry::metrics::RibActorWorkUnit;
+use rustbgpd_wire::EvpnRouteKey;
 
 use super::distribution::ReleaseDistribution;
 use super::graceful_restart::{EndOfRibSweep, RetentionMark, RetentionPages};
@@ -17,8 +22,10 @@ use super::private_departure::PrivateTables;
 use super::{Afi, HashMap, HashSet, Overtake, PeerId, Prefix, RibManager, RibUpdate, Safi};
 use crate::adj_rib_in::AdjRibIn;
 use crate::route::{FlowSpecKey, Route};
-use crate::update::ExactExportKey;
+use crate::update::{ExactExportKey, WireRoutesReceived};
 use std::collections::hash_set;
+
+const EVPN: (Afi, Safi) = (Afi::L2Vpn, Safi::Evpn);
 
 pub(super) const KEYS_PER_PAGE: usize = 16;
 /// Keys in a pressured shared group page and in the widest quiet private or
@@ -186,6 +193,7 @@ pub(super) struct SourceDeparture {
     detached: Option<Box<AdjRibIn>>,
     // The source's table stays in the manager. Exclusive with `detached`.
     retention: Option<Box<RetentionPages>>,
+    later: LaterPages,
     // Sorted keys removed from the trie. A parked UPDATE needs the exact
     // original source footprint through the final admission seam.
     retired_prefixes: Vec<Prefix>,
@@ -238,6 +246,17 @@ impl RefusalCleanup {
     }
 }
 
+/// Position in the source's routes that follow its unicast routes.
+#[derive(Default)]
+struct LaterPages {
+    /// Next slot in the search for the EVPN routes to withdraw first.
+    scan: usize,
+    /// Next index bucket (shard, bucket) of the source's EVPN table.
+    bucket: (usize, usize),
+    /// EVPN keys whose delivery is not complete.
+    page: HashSet<EvpnRouteKey>,
+}
+
 impl SourceDeparture {
     fn private_only(source: PeerId, private: PrivateTables, had_input: bool) -> Self {
         Self {
@@ -250,6 +269,7 @@ impl SourceDeparture {
             affected: HashSet::new(),
             detached: None,
             retention: None,
+            later: LaterPages::default(),
             retired_prefixes: Vec::new(),
             best: HashSet::new(),
             held: HashSet::new(),
@@ -279,6 +299,14 @@ impl SourceDeparture {
     /// Whether some of the source's prefixes have not been selected yet.
     fn input_pending(&self) -> bool {
         self.detached.is_some() || self.retention.as_ref().is_some_and(|work| !work.done)
+    }
+
+    fn hold_later_families(&mut self) {
+        if let Some(rib) = &self.detached
+            && rib.evpn_len() != 0
+        {
+            self.family_keys.insert(EVPN, rib.evpn_len());
+        }
     }
 
     pub(super) fn holds_family(&self, family: (Afi, Safi)) -> bool {
@@ -372,7 +400,7 @@ impl SourceDeparture {
         // or delivers `FlowSpec` rules owns no unicast key.
         let input = match &self.retention {
             Some(_) => input,
-            None => self.detached.as_deref(),
+            None => (self.detached.as_deref()).filter(|rib| !rib.unicast_departed()),
         };
         if self.affected.is_empty() && self.retired_prefixes.is_empty() && input.is_none() {
             return PrimaryHead::Independent(rows);
@@ -428,9 +456,44 @@ impl SourceDeparture {
         offset: usize,
     ) -> PrimaryHead {
         let Some((peer, announced, withdrawn)) = shape.unicast_rows(op) else {
-            return PrimaryHead::Fenced;
+            return if self.passes_evpn_pages(op, shape) {
+                PrimaryHead::Independent(0)
+            } else {
+                PrimaryHead::Fenced
+            };
         };
         self.independent_routes(input, offset, peer, announced, withdrawn)
+    }
+
+    /// EVPN and VPN routes of another source pass once the unicast routes are
+    /// gone. No page is half done then, and no selection reads the detached
+    /// table: a key they share with it is settled early, and its own page
+    /// changes nothing.
+    fn passes_evpn_pages(&self, op: &RibUpdate, shape: RouteInput) -> bool {
+        let peer = match (shape, op) {
+            (RouteInput::Vpn, RibUpdate::VpnRoutesReceived { peer, .. }) => peer,
+            (
+                RouteInput::Batch {
+                    flowspec: false, ..
+                },
+                RibUpdate::RoutesReceived {
+                    peer,
+                    announced,
+                    withdrawn,
+                    ..
+                }
+                | RibUpdate::WireRoutesReceived(WireRoutesReceived {
+                    peer,
+                    announced,
+                    withdrawn,
+                    ..
+                }),
+            ) if announced.is_empty() && withdrawn.is_empty() => peer,
+            _ => return false,
+        };
+        *peer != self.source
+            && self.holds_family(EVPN)
+            && (self.detached.as_ref()).is_none_or(|rib| rib.unicast_departed())
     }
 }
 
@@ -695,6 +758,7 @@ impl RibManager {
             private_only: false,
             had_input: retention.is_none(),
             retention,
+            later: LaterPages::default(),
             retired_prefixes: Vec::new(),
             best,
             held,
@@ -709,6 +773,7 @@ impl RibManager {
             quiet_run_limit: None,
             progress: 0,
         });
+        work.hold_later_families();
         // A queued head that cannot commute, such as the next PeerDown, waits
         // for the whole departure. Fence it now so the first page runs quiet.
         self.parked.peek(&mut self.rx);
@@ -749,11 +814,99 @@ impl RibManager {
 
     pub(super) fn departure_input_page_due(&self) -> bool {
         self.source_departure.as_ref().is_some_and(|work| {
-            work.input_pending() && work.page.is_none() && work.unicast.iter().all(Vec::is_empty)
+            (work.input_pending() || self.pending_evpn_fanout.is_some())
+                && work.page.is_none()
+                && work.unicast.iter().all(Vec::is_empty)
         })
     }
 
+    /// EVPN routes in one page of a departure. The keys go to every client in
+    /// turn, and each can cost a whole export policy evaluation.
+    pub(super) fn evpn_departure_page_rows(&self) -> usize {
+        (QUIET_UNIT_RECEIVER_KEYS / self.outbound_peers.len().max(1))
+            .clamp(KEYS_PER_PAGE, WIDE_KEYS_PER_PAGE)
+            .min(self.retention_page_rows())
+    }
+
+    /// Select the next page of the source's EVPN routes and send it, or go on
+    /// sending the last one. The unit ends between two clients once it has
+    /// used [`DELIVERY_UNIT_BUDGET`].
+    fn advance_departure_evpn_page(&mut self) {
+        if self.pending_evpn_fanout.is_some() {
+            self.advance_evpn_fanout();
+        } else {
+            let width = self.evpn_departure_page_rows();
+            let readiness = self.replacement_readiness.clone();
+            #[cfg(test)]
+            let observer = self.replacement_readiness_test_hook.clone();
+            let work = self
+                .source_departure
+                .as_mut()
+                .expect("departure owns the actor");
+            let rib = work.detached.as_mut().expect("detached source");
+            let mut visited = 0;
+            let mut visit = || {
+                visited += 1;
+                super::replacement_readiness_checkpoint_at(
+                    &readiness,
+                    "peer_adj_in_retirement",
+                    false,
+                );
+                #[cfg(test)]
+                if let Some(observer) = &observer {
+                    observer("peer_down_collect_evpn");
+                }
+            };
+            // Remote routers fail over a whole segment or service on a few
+            // routes, so these leave first. They stay in the table, and their
+            // own page changes nothing.
+            let keys = if work.later.scan < rib.evpn_slot_count() {
+                rib.evpn_segment_keys(&mut work.later.scan, QUIET_UNIT_RECEIVER_KEYS, width, visit)
+            } else if let Some(keys) = rib.take_evpn_departure_page(
+                &mut work.later.bucket,
+                QUIET_UNIT_RECEIVER_KEYS,
+                width,
+                &mut visit,
+            ) {
+                keys
+            } else {
+                rib.free_evpn_departure_slots(QUIET_UNIT_RECEIVER_KEYS, visit);
+                HashSet::new()
+            };
+            work.progress += visited + keys.len() * work.peers.len();
+            self.recompute_and_distribute_evpn_paced(&keys);
+            self.source_departure
+                .as_mut()
+                .expect("departure owns the actor")
+                .later
+                .page = keys;
+        }
+        if self.pending_evpn_fanout.is_some() {
+            return;
+        }
+        let work = self
+            .source_departure
+            .as_mut()
+            .expect("departure owns the actor");
+        let delivered = std::mem::take(&mut work.later.page);
+        if (work.detached.as_ref()).is_some_and(|rib| rib.evpn_slot_count() == 0) {
+            work.detached = None;
+        }
+        if let PrimaryTurn::AfterBatch { head, offset } = work.primary {
+            work.primary = PrimaryTurn::CheckFrom { head, offset };
+        }
+        self.forget_delivered_refusals(delivered.into_iter().map(ExactExportKey::Evpn));
+    }
+
     fn select_departure_input_page(&mut self) {
+        if self.pending_evpn_fanout.is_some()
+            || (self.source_departure.as_ref())
+                .and_then(|work| work.detached.as_ref())
+                .is_some_and(|rib| rib.unicast_departed() && rib.evpn_slot_count() != 0)
+        {
+            self.advance_departure_evpn_page();
+            return;
+        }
         let work = self
             .source_departure
             .as_mut()
@@ -811,8 +964,14 @@ impl RibManager {
         super::bench_support::retirement_page_end(1, retirement, rib.len(), done);
         #[cfg(feature = "bench-internals")]
         let selected_last_slot = rib.unicast_slots_retired();
-        if done {
+        if done && rib.evpn_slot_count() == 0 {
             work.detached = None;
+        } else if done && matches!(work.primary, PrimaryTurn::Fenced) {
+            // An EVPN or VPN UPDATE that waited for the unicast routes can go.
+            work.primary = PrimaryTurn::AfterBatch {
+                head: None,
+                offset: 0,
+            };
         }
         self.select_departure_page(affected);
         #[cfg(feature = "bench-internals")]
@@ -1031,15 +1190,20 @@ impl RibManager {
         }
     }
 
-    /// Forget what clients with many refusals were refused of a delivered
-    /// page's prefixes that have no route left. Until its delivery a refusal
-    /// is what suppresses a withdrawal the client must not get.
     fn forget_page_refusals(&mut self, page: &Page) {
         #[cfg(test)]
         PAGE_IN_PROGRESS.set(false);
-        let Page::Unicast(delivered) = page else {
-            return;
-        };
+        if let Page::Unicast(delivered) = page {
+            self.forget_delivered_refusals(
+                (delivered.prefixes.iter()).map(|&prefix| ExactExportKey::Unicast(prefix, 0)),
+            );
+        }
+    }
+
+    /// Forget what clients with many refusals were refused of a delivered
+    /// page's `keys` that have no route left. Until its delivery a refusal
+    /// is what suppresses a withdrawal the client must not get.
+    fn forget_delivered_refusals(&mut self, keys: impl Iterator<Item = ExactExportKey>) {
         let work = self.source_departure.as_mut().expect("active departure");
         if work.refusals.looked_up.is_empty() || work.kept_every_route() {
             return;
@@ -1057,23 +1221,28 @@ impl RibManager {
                     false,
                 );
             };
-            let mut gone: Vec<_> = delivered.prefixes.iter().copied().collect();
-            gone.retain(|&prefix| {
+            let mut gone: Vec<_> = keys.collect();
+            gone.retain(|key| {
                 checkpoint();
-                let route = ExactExportKey::Unicast(prefix, 0);
-                !manager.exact_export_nlri_is_live(&route, &mut checkpoint)
+                !manager.exact_export_nlri_is_live(key, &mut checkpoint)
             });
             for &peer in &clients {
-                for &prefix in &gone {
-                    for path_id in 0..=path_id_max {
-                        checkpoint();
-                        let key = ExactExportKey::Unicast(prefix, path_id);
-                        if (manager.peer_unexportable.get(&peer))
-                            .is_some_and(|refusals| refusals.contains(&key))
-                            && !manager.peer_owes_proofless_grouped_withdrawal(peer, &key)
-                        {
-                            manager.set_exact_export_rejection(peer, key, false);
+                let mut forget = |key| {
+                    checkpoint();
+                    if (manager.peer_unexportable.get(&peer))
+                        .is_some_and(|refusals| refusals.contains(&key))
+                        && !manager.peer_owes_proofless_grouped_withdrawal(peer, &key)
+                    {
+                        manager.set_exact_export_rejection(peer, key, false);
+                    }
+                };
+                for key in &gone {
+                    if let ExactExportKey::Unicast(prefix, _) = *key {
+                        for path_id in 0..=path_id_max {
+                            forget(ExactExportKey::Unicast(prefix, path_id));
                         }
+                    } else {
+                        forget(key.clone());
                     }
                 }
             }
@@ -1165,6 +1334,11 @@ impl RibManager {
                 self.advance_departure_retirement_page();
                 return true;
             }
+        }
+        // The clients that this EVPN page has not reached come before input.
+        if self.pending_evpn_fanout.is_some() {
+            self.advance_departure_retirement_page();
+            return true;
         }
         let work = self
             .source_departure

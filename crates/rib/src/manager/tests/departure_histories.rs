@@ -1,0 +1,911 @@
+//! Random histories in which sources with EVPN, VPN and unicast routes leave
+//! while other input goes on. Each one must end as a new RIB that only ever
+//! saw what is left of the input.
+
+use super::evpn::make_evpn_macip;
+use super::exportability::ReusableExactExportEncoder;
+use super::*;
+use crate::orr::fixtures::{A, B, X, Y};
+use rustbgpd_policy::{Policy, PolicyAction, PolicyChain};
+use std::cell::Cell;
+
+const EVPN: (Afi, Safi) = (Afi::L2Vpn, Safi::Evpn);
+const V4: (Afi, Safi) = (Afi::Ipv4, Safi::MplsVpn);
+const V6: (Afi, Safi) = (Afi::Ipv6, Safi::MplsVpn);
+const UNICAST: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
+const FAMILIES: [(Afi, Safi); 4] = [EVPN, V4, V6, UNICAST];
+const FEED: Ipv4Addr = Ipv4Addr::new(10, 9, 9, 9);
+const SOURCES: [Ipv4Addr; 3] = [
+    Ipv4Addr::new(192, 0, 2, 10),
+    Ipv4Addr::new(192, 0, 2, 11),
+    Ipv4Addr::new(192, 0, 2, 12),
+];
+
+fn setting(name: &str, default: u64) -> u64 {
+    std::env::var(name).map_or(default, |text| text.parse().unwrap())
+}
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from((self.0 >> 8) % n as u64).unwrap()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Plain,
+    Policy,
+    Rtc,
+    AddPath,
+    Vantage,
+}
+
+const KINDS: [Kind; 9] = [
+    Kind::Plain,
+    Kind::Plain,
+    Kind::Policy,
+    Kind::Policy,
+    Kind::Rtc,
+    Kind::Rtc,
+    Kind::AddPath,
+    Kind::Vantage,
+    // The third source.
+    Kind::Plain,
+];
+const SOURCE_CLIENT: usize = 8;
+
+fn chain(kind: Kind, version: u32) -> Option<PolicyChain> {
+    if (kind == Kind::Plain && version == 0) || kind == Kind::Vantage {
+        return None;
+    }
+    let mut edit = super::update_groups::deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
+    edit.prefix = None;
+    let mut deny = edit.clone();
+    edit.action = PolicyAction::Permit;
+    edit.modifications.set_med = Some(50 + version);
+    let mut entries = vec![edit];
+    if kind == Kind::Policy {
+        let pattern = ["_65201_", "_65203_"][version as usize % 2];
+        deny.match_as_path = Some(rustbgpd_policy::AsPathRegex::new(pattern).unwrap());
+        entries.insert(0, deny);
+    }
+    Some(PolicyChain::new(vec![Policy {
+        entries,
+        default_action: PolicyAction::Permit,
+    }]))
+}
+
+#[derive(Clone)]
+enum Row {
+    Evpn(EvpnRibRoute),
+    Vpn(VpnRibRoute),
+    Unicast(Route),
+}
+
+impl Row {
+    fn key(&self) -> String {
+        match self {
+            Self::Evpn(route) => format!("{:?}", route.key()),
+            Self::Vpn(route) => format!("{:?}", route.key()),
+            Self::Unicast(route) => format!("{:?} {}", route.prefix, route.path_id),
+        }
+    }
+
+    fn family(&self) -> (Afi, Safi) {
+        match self {
+            Self::Evpn(_) => EVPN,
+            Self::Vpn(route) => route.key().afi_safi(),
+            Self::Unicast(_) => UNICAST,
+        }
+    }
+}
+
+/// One UPDATE of EVPN and unicast rows.
+#[derive(Default)]
+struct Batch {
+    evpn: Vec<EvpnRibRoute>,
+    evpn_gone: Vec<rustbgpd_wire::EvpnRouteKey>,
+    unicast: Vec<Route>,
+    unicast_gone: Vec<(Prefix, u32)>,
+}
+
+type Wire = BTreeMap<String, String>;
+
+struct Client {
+    ip: Ipv4Addr,
+    kind: Kind,
+    room: usize,
+    rx: Option<mpsc::Receiver<OutboundRouteUpdate>>,
+    wire: Wire,
+    shut: bool,
+    session: u64,
+    ends: usize,
+    policy: u32,
+    interest: BTreeSet<u16>,
+}
+
+impl Client {
+    fn read(&mut self) {
+        let Some(rx) = self.rx.as_mut() else { return };
+        if self.shut {
+            return;
+        }
+        while let Ok(update) = rx.try_recv().map(delivered) {
+            for key in &update.evpn_withdraw {
+                self.wire.remove(&format!("{key:?}"));
+            }
+            for route in update.evpn_announce.iter() {
+                let row = format!(
+                    "{:?} {} {:?}",
+                    route.route, route.next_hop, route.attributes
+                );
+                self.wire.insert(format!("{:?}", route.key()), row);
+            }
+            for key in &update.vpn_withdraw {
+                self.wire.remove(&format!("{key:?}"));
+            }
+            for route in update.vpn_announce.iter() {
+                let row = format!("{:?} {} {:?}", route.nlri, route.next_hop, route.attributes);
+                self.wire.insert(format!("{:?}", route.key()), row);
+            }
+            for (prefix, id) in update.unicast_withdrawals() {
+                self.wire.remove(&format!("{prefix:?} {id}"));
+            }
+            for route in update.announce.iter() {
+                let row = format!("{} {:?}", route.next_hop, route.attributes);
+                let key = format!("{:?} {}", route.prefix, route.path_id);
+                self.wire.insert(key, row);
+            }
+            self.ends += update.end_of_rib.len();
+        }
+    }
+}
+
+thread_local! {
+    /// EVPN and VPN rows of the sources, and whether a departure was live.
+    static LAST: Cell<(usize, bool)> = const { Cell::new((0, false)) };
+    /// Turns inside a departure that changed those rows.
+    static MIDWAY: Cell<usize> = const { Cell::new(0) };
+}
+
+fn count_midway(manager: &RibManager) {
+    let live = manager.source_departure.is_some();
+    let rows = SOURCES
+        .iter()
+        .filter_map(|&ip| manager.ribs.get(&peer_v4(ip)))
+        .map(|rib| rib.evpn_len() * 1_000 + rib.vpn_len())
+        .sum();
+    let (last, was_live) = LAST.replace((rows, live));
+    if was_live && live && rows != last {
+        MIDWAY.set(MIDWAY.get() + 1);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum State {
+    Down,
+    Up,
+    /// Restarting: its routes stay for a while.
+    Away,
+}
+
+struct Source {
+    state: State,
+    session: u64,
+    live: BTreeMap<String, Row>,
+}
+
+struct Side {
+    tx: mpsc::Sender<RibUpdate>,
+    actor: tokio::task::JoinHandle<RibManager>,
+    clients: Vec<Client>,
+}
+
+impl Side {
+    async fn new(page: usize, rooms: [usize; 9]) -> Self {
+        let (tx, rx) = mpsc::channel(64);
+        let id = Some(Ipv4Addr::new(10, 255, 0, 1));
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, id, BgpMetrics::new());
+        manager.retention_page_rows = page;
+        manager.actor_turn_check = Some(count_midway);
+        let clients = KINDS
+            .into_iter()
+            .zip(rooms)
+            .enumerate()
+            .map(|(at, (kind, room))| Client {
+                ip: if at == SOURCE_CLIENT {
+                    SOURCES[2]
+                } else {
+                    Ipv4Addr::new(10, 0, 1, u8::try_from(at + 1).unwrap())
+                },
+                kind,
+                room,
+                rx: None,
+                wire: Wire::new(),
+                shut: false,
+                session: 0,
+                ends: 0,
+                policy: 0,
+                interest: BTreeSet::new(),
+            })
+            .collect();
+        let side = Self {
+            tx,
+            actor: tokio::spawn(manager.run_actor()),
+            clients,
+        };
+        side.send(registering_peer_up(peer_v4(FEED), 0)).await;
+        side.send(RibUpdate::BgpLsRoutesReceived {
+            session_id: 0,
+            peer: peer_v4(FEED),
+            announced: crate::orr::fixtures::square_topology(FEED),
+            withdrawn: vec![],
+        })
+        .await;
+        side
+    }
+
+    async fn send(&self, message: RibUpdate) {
+        self.tx.send(message).await.unwrap();
+    }
+
+    async fn client_up(&mut self, at: usize) {
+        let client = &mut self.clients[at];
+        let (out, rx) = mpsc::channel(client.room);
+        client.rx = Some(rx);
+        client.wire.clear();
+        client.ends = 0;
+        client.session += 1;
+        let (session_id, kind, ip) = (client.session, client.kind, client.ip);
+        let (peer, policy) = (peer_v4(ip), client.policy);
+        let mut sendable_families = FAMILIES.to_vec();
+        if kind == Kind::Rtc {
+            sendable_families.push((Afi::Ipv4, Safi::RtConstrain));
+        }
+        self.send(RibUpdate::SetPeerExportEncoder {
+            peer,
+            session_id,
+            encoder: ReusableExactExportEncoder::new(1 + at as u64, 1),
+        })
+        .await;
+        let vantage = kind == Kind::Vantage;
+        self.send(RibUpdate::PeerUp {
+            supersedes: None,
+            peer,
+            session_id,
+            peer_asn: if vantage { 65000 } else { 65001 },
+            peer_router_id: ip,
+            outbound_tx: out,
+            export_policy: chain(kind, policy),
+            sendable_families,
+            is_ebgp: !vantage,
+            route_reflector_client: vantage,
+            orr_vantage: vantage.then(|| IpAddr::V4(Ipv4Addr::new(10, 0, B, X))),
+            per_client_best: false,
+            interpret_rfc1997: true,
+            add_path_send_families: if kind == Kind::AddPath {
+                vec![(V4, 2), (V6, 2)]
+            } else {
+                vec![]
+            },
+            negotiated_orf_recv: Vec::new(),
+            negotiated_llgr_families: Vec::new(),
+        })
+        .await;
+    }
+
+    async fn interest(&mut self, at: usize, target: u16, add: bool) {
+        let client = &mut self.clients[at];
+        if client.rx.is_none() {
+            return;
+        }
+        if add {
+            client.interest.insert(target);
+        } else {
+            client.interest.remove(&target);
+        }
+        let route = make_rtc_rib_route(client.ip, target, 100);
+        let key = route.key();
+        let (peer, session_id) = (peer_v4(client.ip), client.session);
+        self.send(RibUpdate::RtcRoutesReceived {
+            peer,
+            session_id,
+            announced: if add { vec![route] } else { vec![] },
+            withdrawn: if add { vec![] } else { vec![key] },
+        })
+        .await;
+    }
+
+    async fn reload(&mut self, at: usize) {
+        let client = &mut self.clients[at];
+        client.policy += 1;
+        if client.rx.is_none() {
+            return;
+        }
+        let (peer, export_policy) = (peer_v4(client.ip), chain(client.kind, client.policy));
+        self.send(RibUpdate::ReplacePeerExportPolicy {
+            peer,
+            expected_registration: None,
+            export_policy,
+            reply: oneshot::channel().0,
+        })
+        .await;
+    }
+
+    /// Send `rows` and the withdrawal of `gone`: VPN rows in their own
+    /// UPDATE, the others in one or, unless `mixed`, two.
+    async fn routes(
+        &self,
+        source: usize,
+        session_id: u64,
+        rows: Vec<Row>,
+        gone: &[Row],
+        mixed: bool,
+    ) {
+        let peer = peer_v4(SOURCES[source]);
+        let (mut vpn, mut vpn_gone) = (Vec::new(), Vec::new());
+        let mut batches = [Batch::default(), Batch::default()];
+        let unicast_at = usize::from(!mixed);
+        for row in rows {
+            match row {
+                Row::Evpn(route) => batches[0].evpn.push(route),
+                Row::Vpn(route) => vpn.push(route),
+                Row::Unicast(route) => batches[unicast_at].unicast.push(route),
+            }
+        }
+        for row in gone {
+            match row {
+                Row::Evpn(route) => batches[0].evpn_gone.push(route.key()),
+                Row::Vpn(route) => vpn_gone.push(route.key()),
+                Row::Unicast(route) => {
+                    let key = (route.prefix, route.path_id);
+                    batches[unicast_at].unicast_gone.push(key);
+                }
+            }
+        }
+        if !vpn.is_empty() || !vpn_gone.is_empty() {
+            self.send(RibUpdate::VpnRoutesReceived {
+                peer,
+                session_id,
+                announced: vpn,
+                withdrawn: vpn_gone,
+            })
+            .await;
+        }
+        for batch in batches {
+            let rows = batch.evpn.len() + batch.unicast.len();
+            if rows + batch.evpn_gone.len() + batch.unicast_gone.len() == 0 {
+                continue;
+            }
+            self.send(RibUpdate::RoutesReceived {
+                session_id,
+                peer,
+                announced: batch.unicast,
+                withdrawn: batch.unicast_gone,
+                flowspec_announced: vec![],
+                flowspec_withdrawn: vec![],
+                evpn_announced: batch.evpn,
+                evpn_withdrawn: batch.evpn_gone,
+                validated_with: None,
+            })
+            .await;
+        }
+    }
+
+    async fn pass(&mut self, turns: usize) {
+        for _ in 0..turns {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            self.clients.iter_mut().for_each(Client::read);
+        }
+    }
+
+    async fn barrier(&self) {
+        let (reply, answer) = oneshot::channel();
+        self.send(RibUpdate::QueryLocRibCount { reply }).await;
+        answer.await.unwrap();
+    }
+
+    /// Every client connects and reads.
+    async fn finish(mut self, context: &str) -> End {
+        for at in 0..KINDS.len() {
+            self.clients[at].shut = false;
+            if self.clients[at].rx.is_none() {
+                self.client_up(at).await;
+                for target in std::mem::take(&mut self.clients[at].interest) {
+                    self.interest(at, target, true).await;
+                }
+            }
+        }
+        self.pass(1_000).await;
+        self.barrier().await;
+        self.clients.iter_mut().for_each(Client::read);
+        let Self { tx, actor, clients } = self;
+        drop(tx);
+        let manager = actor.await.unwrap();
+        assert!(manager.source_departure.is_none(), "{context}");
+        assert!(manager.pending_evpn_fanout.is_none(), "{context}");
+        assert!(manager.peer_unexportable.is_empty(), "{context}");
+        for client in &clients {
+            let kind = client.kind;
+            let dirty = manager.dirty_peers.contains(&peer_v4(client.ip));
+            assert!(!dirty, "{context} {kind:?} dirty");
+            assert!(client.ends > 0, "{context} {kind:?} has no End-of-RIB");
+        }
+        End {
+            best: best_routes(&manager),
+            gauges: prefix_gauges(&manager),
+            wires: clients.into_iter().map(|client| client.wire).collect(),
+        }
+    }
+}
+
+fn best_routes(manager: &RibManager) -> Vec<String> {
+    let best = &manager.loc_rib;
+    let evpn = (best.iter_evpn())
+        .map(|route| format!("{:?} {} {:?}", route.route, route.peer, route.attributes));
+    let vpn = (best.iter_vpn())
+        .map(|route| format!("{:?} {} {:?}", route.nlri, route.peer, route.attributes));
+    let unicast = (best.iter())
+        .map(|route| format!("{:?} {} {:?}", route.prefix, route.peer, route.attributes));
+    let mut rows: Vec<_> = evpn.chain(vpn).chain(unicast).collect();
+    rows.sort_unstable();
+    rows
+}
+
+fn prefix_gauges(manager: &RibManager) -> Vec<String> {
+    let mut rows = Vec::new();
+    for family in manager.metrics.registry().gather() {
+        if !family.name().ends_with("_prefixes") {
+            continue;
+        }
+        for metric in family.get_metric() {
+            let value = metric.get_gauge().get_value();
+            if value.abs() > 0.5 {
+                let labels: Vec<_> = (metric.get_label().iter())
+                    .map(|label| label.value().to_owned())
+                    .collect();
+                rows.push(format!("{} {labels:?} {value}", family.name()));
+            }
+        }
+    }
+    rows.sort_unstable();
+    rows
+}
+
+/// What each client has, the best routes and the prefix gauges at the end.
+struct End {
+    wires: Vec<Wire>,
+    best: Vec<String>,
+    gauges: Vec<String>,
+}
+
+fn attribute_pool() -> Vec<Vec<PathAttribute>> {
+    let mut pool = Vec::new();
+    for asn in 65200..65204 {
+        for (pref, target) in [(100, 100), (150, 200), (200, 100)] {
+            pool.push(vec![
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::AsPath(AsPath {
+                    segments: vec![AsPathSegment::AsSequence(vec![65100, asn])],
+                }),
+                PathAttribute::LocalPref(pref),
+                PathAttribute::ExtendedCommunities(vec![rt(target)]),
+            ]);
+        }
+    }
+    pool
+}
+
+struct History {
+    side: Side,
+    rng: Rng,
+    sources: [Source; 3],
+    /// Sources that also send VPN routes.
+    vpn: [bool; 3],
+    /// Whether new rows can be unicast. An UPDATE with one often waits.
+    unicast: bool,
+    pool: Vec<Vec<PathAttribute>>,
+}
+
+impl History {
+    fn row(&mut self, source: usize) -> Row {
+        let at = self.rng.next(self.pool.len());
+        let mut attrs = self.pool[at].clone();
+        let octet = u8::try_from(self.rng.next(20)).unwrap();
+        let kind = match self.rng.next(6) {
+            3 | 4 if !self.vpn[source] => 1,
+            5 if !self.unicast => 0,
+            kind => kind,
+        };
+        match kind {
+            0 => self.segment_row(source, octet, attrs),
+            1 | 2 => {
+                if self.rng.next(2) == 0 {
+                    // The MAC moves: the highest sequence wins, whatever else.
+                    let sequence = u32::try_from(self.rng.next(4)).unwrap();
+                    let Some(PathAttribute::ExtendedCommunities(communities)) = attrs.last_mut()
+                    else {
+                        unreachable!()
+                    };
+                    communities.push(ExtendedCommunity::mac_mobility(false, sequence));
+                }
+                let mac = [2, 0, 0, 0, 0, octet];
+                let mut route = make_evpn_macip(SOURCES[source], mac, None, false);
+                route.attributes = AttrSet::new(attrs);
+                Row::Evpn(route)
+            }
+            3 | 4 => {
+                let label = 100 + u32::try_from(self.rng.next(4)).unwrap();
+                let mut route = make_vpn_rib_route(SOURCES[source], octet, label, 100);
+                if octet.is_multiple_of(2) {
+                    let bits = [0x2001, 0xdb8, 0, octet.into(), 0, 0, 0, 0];
+                    route.nlri.prefix = VpnPrefix::v6(Ipv6Addr::from(bits), 64).unwrap();
+                }
+                let hop = [(A, X), (B, X), (B, Y)][source];
+                route.next_hop = IpAddr::V4(Ipv4Addr::new(10, 0, hop.0, hop.1));
+                route.origin_type = crate::route::RouteOrigin::Ebgp;
+                route.attributes = AttrSet::new(attrs);
+                Row::Vpn(route)
+            }
+            _ => {
+                let prefix = Ipv4Prefix::new(Ipv4Addr::new(10, 2, octet, 0), 24);
+                let mut route = make_route(prefix, SOURCES[source]);
+                route.attributes = AttrSet::new(attrs);
+                Row::Unicast(route)
+            }
+        }
+    }
+
+    /// A route on which others act for a whole segment or service.
+    fn segment_row(&mut self, source: usize, octet: u8, attrs: Vec<PathAttribute>) -> Row {
+        let mut route = make_evpn_imet(SOURCES[source], octet.into());
+        let EvpnRoute::Imet(service) = &mut route.route else {
+            unreachable!()
+        };
+        // Two sources can send the same key.
+        service.originator_ip = IpAddr::V4(SOURCES[self.rng.next(3)]);
+        let service = *service;
+        let esi = EthernetSegmentIdentifier([3, 2, 0, 0, 0, 0, 0x44, 0, 0, octet % 4]);
+        match self.rng.next(3) {
+            0 => {}
+            1 => {
+                route.route = EvpnRoute::Es(rustbgpd_wire::EvpnEs {
+                    rd: service.rd,
+                    esi,
+                    originator_ip: service.originator_ip,
+                });
+            }
+            _ => {
+                route.route = EvpnRoute::EadPerEvi(rustbgpd_wire::EvpnEadPerEvi {
+                    rd: service.rd,
+                    esi,
+                    ethernet_tag: service.ethernet_tag,
+                    label: MplsLabel::new(100),
+                });
+            }
+        }
+        route.attributes = AttrSet::new(attrs);
+        Row::Evpn(route)
+    }
+
+    async fn announce(&mut self, source: usize, count: usize) {
+        if self.sources[source].state != State::Up {
+            return;
+        }
+        let mut rows = BTreeMap::new();
+        for _ in 0..count {
+            let row = self.row(source);
+            rows.insert(row.key(), row);
+        }
+        let live = &mut self.sources[source].live;
+        let mut gone = Vec::new();
+        if self.rng.next(3) == 0
+            && let Some(key) = live.keys().find(|&key| !rows.contains_key(key)).cloned()
+        {
+            gone.extend(live.remove(&key));
+        }
+        live.extend(rows.clone());
+        let mixed = self.rng.next(2) == 0;
+        let session = self.sources[source].session;
+        let rows = rows.into_values().collect();
+        self.side.routes(source, session, rows, &gone, mixed).await;
+    }
+
+    async fn withdraw(&mut self, source: usize) {
+        let mut count = self.sources[source].live.len();
+        if self.sources[source].state != State::Up || count == 0 {
+            return;
+        }
+        if self.rng.next(5) != 0 {
+            count = count.min(1 + self.rng.next(4));
+        }
+        let mut gone = Vec::new();
+        for _ in 0..count {
+            let live = &mut self.sources[source].live;
+            let at = self.rng.next(live.len());
+            let key = live.keys().nth(at).unwrap().clone();
+            gone.extend(live.remove(&key));
+        }
+        let session = self.sources[source].session;
+        self.side
+            .routes(source, session, vec![], &gone, false)
+            .await;
+    }
+
+    async fn change(&mut self, source: usize) {
+        if self.rng.next(3) == 0 {
+            self.withdraw(source).await;
+        } else {
+            let count = 1 + self.rng.next(12);
+            self.announce(source, count).await;
+        }
+    }
+
+    async fn source_up(&mut self, source: usize) {
+        if source == 2 {
+            self.side.client_up(SOURCE_CLIENT).await;
+            self.sources[2].session = self.side.clients[SOURCE_CLIENT].session;
+        } else {
+            self.sources[source].session += 1;
+            let up = registering_peer_up(peer_v4(SOURCES[source]), self.sources[source].session);
+            self.side.send(up).await;
+        }
+        self.sources[source].state = State::Up;
+    }
+
+    async fn source_down(&mut self, source: usize) {
+        if source == 2 {
+            let client = &mut self.side.clients[SOURCE_CLIENT];
+            client.rx = None;
+            client.wire.clear();
+        }
+        self.sources[source].state = State::Down;
+        self.sources[source].live.clear();
+        self.side
+            .send(RibUpdate::PeerDown {
+                peer: peer_v4(SOURCES[source]),
+                session_id: self.sources[source].session,
+            })
+            .await;
+    }
+
+    /// A source leaves, and with luck it is back, and gone again, before the
+    /// last page of its departure.
+    async fn leave(&mut self, source: usize) {
+        self.source_down(source).await;
+        self.unicast = self.rng.next(4) == 0;
+        for _ in 0..self.rng.next(8) {
+            let other = (source + 1 + self.rng.next(2)) % 3;
+            self.change(other).await;
+        }
+        self.unicast = true;
+        if self.rng.next(2) == 0 {
+            self.source_up(source).await;
+            let count = 1 + self.rng.next(12);
+            self.announce(source, count).await;
+            if self.rng.next(2) == 0 {
+                self.source_down(source).await;
+            }
+        }
+    }
+
+    async fn restart(&mut self, source: usize) {
+        let mut families = FAMILIES.to_vec();
+        if self.rng.next(3) == 0 {
+            families.remove(self.rng.next(4));
+        }
+        let long_lived = self.rng.next(3) == 0;
+        self.sources[source].state = State::Away;
+        let live = &mut self.sources[source].live;
+        live.retain(|_, row| families.contains(&row.family()));
+        let long_lived_families = (families.iter())
+            .filter(|_| long_lived)
+            .map(|&(afi, safi)| rustbgpd_wire::LlgrFamily {
+                afi,
+                safi,
+                forwarding_preserved: false,
+                stale_time: 20,
+            })
+            .collect();
+        self.side
+            .send(RibUpdate::PeerGracefulRestart {
+                peer: peer_v4(SOURCES[source]),
+                session_id: self.sources[source].session,
+                restart_time: 30,
+                stale_routes_time: 60,
+                gr_families: families,
+                peer_notification_gr: false,
+                peer_llgr_capable: long_lived,
+                peer_llgr_families: long_lived_families,
+                llgr_stale_time: if long_lived { 20 } else { 0 },
+            })
+            .await;
+    }
+
+    /// All timers end, or the source is back with some of its routes.
+    async fn end_restart(&mut self, source: usize) {
+        if self.rng.next(2) == 0 {
+            tokio::time::sleep(Duration::from_secs(120)).await;
+            for source in &mut self.sources {
+                if source.state == State::Away {
+                    source.state = State::Down;
+                    source.live.clear();
+                }
+            }
+            return;
+        }
+        self.source_up(source).await;
+        let mut live = std::mem::take(&mut self.sources[source].live);
+        if self.rng.next(2) == 0 {
+            live.retain(|_, _| self.rng.next(2) == 0);
+        }
+        self.sources[source].live = live.clone();
+        let session_id = self.sources[source].session;
+        let rows = live.into_values().collect();
+        self.side.routes(source, session_id, rows, &[], false).await;
+        if self.rng.next(4) == 0 {
+            self.source_down(source).await;
+            return;
+        }
+        for (afi, safi) in FAMILIES {
+            self.side
+                .send(RibUpdate::EndOfRib {
+                    peer: peer_v4(SOURCES[source]),
+                    session_id,
+                    afi,
+                    safi,
+                })
+                .await;
+        }
+    }
+
+    async fn client_session(&mut self, at: usize) {
+        if self.side.clients[at].rx.is_none() {
+            self.side.client_up(at).await;
+            return;
+        }
+        let client = &mut self.side.clients[at];
+        client.rx = None;
+        client.wire.clear();
+        client.interest.clear();
+        let (peer, session_id) = (peer_v4(client.ip), client.session);
+        self.side
+            .send(RibUpdate::PeerDown { peer, session_id })
+            .await;
+    }
+
+    async fn step(&mut self) {
+        let source = self.rng.next(3);
+        if self.sources[source].state == State::Away && self.rng.next(3) == 0 {
+            self.end_restart(source).await;
+            return;
+        }
+        match self.rng.next(20) {
+            0..=8 => self.change(source).await,
+            9..=11 => match self.sources[source].state {
+                State::Up => self.leave(source).await,
+                State::Down => self.source_up(source).await,
+                State::Away => {}
+            },
+            12 if source != 2 && self.sources[source].state == State::Up => {
+                self.restart(source).await;
+            }
+            12 | 13 => {
+                let at = [4, 5][self.rng.next(2)];
+                let target = [100, 200, 300][self.rng.next(3)];
+                let add = self.rng.next(3) != 0;
+                self.side.interest(at, target, add).await;
+            }
+            14 | 15 => {
+                let at = self.rng.next(KINDS.len());
+                self.side.clients[at].shut ^= true;
+            }
+            16 => {
+                let at = self.rng.next(SOURCE_CLIENT);
+                self.client_session(at).await;
+            }
+            17 => {
+                let at = self.rng.next(SOURCE_CLIENT);
+                self.side.reload(at).await;
+            }
+            _ => self.side.pass(20).await,
+        }
+    }
+}
+
+/// A new RIB with the input that `history` left.
+async fn replay(history: &History) -> Side {
+    let mut side = Side::new(1_024, [64; 9]).await;
+    for (at, old) in history.side.clients.iter().enumerate() {
+        side.clients[at].policy = old.policy;
+        side.clients[at].interest = old.interest.clone();
+    }
+    for (at, source) in history.sources.iter().enumerate() {
+        if at == 2 {
+            side.client_up(SOURCE_CLIENT).await;
+        } else {
+            let up = registering_peer_up(peer_v4(SOURCES[at]), 1);
+            side.send(up).await;
+        }
+        let rows = source.live.values().cloned().collect();
+        side.routes(at, 1, rows, &[], false).await;
+    }
+    side
+}
+
+async fn check(seed: u64) {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let page = 1 + rng.next(4);
+    let rooms = std::array::from_fn(|_| [1, 3, 64][rng.next(3)]);
+    let vpn = std::array::from_fn(|_| rng.next(3) == 0);
+    let mut history = History {
+        side: Side::new(page, rooms).await,
+        rng,
+        sources: std::array::from_fn(|_| Source {
+            state: State::Down,
+            session: 0,
+            live: BTreeMap::new(),
+        }),
+        vpn,
+        unicast: true,
+        pool: attribute_pool(),
+    };
+    for at in 0..SOURCE_CLIENT {
+        history.side.client_up(at).await;
+    }
+    for source in 0..3 {
+        history.source_up(source).await;
+        history.announce(source, 30).await;
+    }
+    for _ in 0..80 {
+        history.step().await;
+        match history.rng.next(4) {
+            0 => {
+                history.side.barrier().await;
+                history.side.clients.iter_mut().for_each(Client::read);
+            }
+            1 => {
+                for _ in 0..history.rng.next(8) {
+                    tokio::task::yield_now().await;
+                }
+            }
+            _ => {}
+        }
+    }
+    for source in 0..3 {
+        if history.sources[source].state == State::Away {
+            history.end_restart(source).await;
+        }
+    }
+    if history.side.clients[SOURCE_CLIENT].rx.is_none() {
+        history.source_up(2).await;
+    }
+    let expected = replay(&history).await;
+    let context = format!("seed {seed}");
+    let ended = history.side.finish(&context).await;
+    let expected = expected.finish(&context).await;
+    assert_eq!(ended.best, expected.best, "{context} best routes");
+    for (at, (left, right)) in ended.wires.iter().zip(&expected.wires).enumerate() {
+        assert_eq!(left, right, "{context} client {at} {:?}", KINDS[at]);
+    }
+    assert_eq!(ended.gauges, expected.gauges, "{context} gauges");
+}
+
+/// A long run chooses the histories itself: `DEPARTURE_FIRST=1000
+/// DEPARTURE_SEEDS=300`.
+#[tokio::test(start_paused = true)]
+async fn departures_amid_other_input_end_as_a_new_rib() {
+    let first = setting("DEPARTURE_FIRST", 0);
+    let seeds = setting("DEPARTURE_SEEDS", 6);
+    MIDWAY.set(0);
+    for seed in first..first + seeds {
+        check(seed).await;
+    }
+    let midway = MIDWAY.get();
+    println!("{midway} turns inside a departure changed EVPN or VPN input");
+    assert!(midway > 0, "no input came between two pages");
+}
