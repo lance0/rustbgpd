@@ -1913,6 +1913,46 @@ async fn validation_cache_refresh_stays_queued_for_a_busy_session() {
     }
 }
 
+/// The caller may be polled only long after its wait ended. That must not
+/// withdraw the requests either.
+#[tokio::test(start_paused = true)]
+async fn a_late_poll_leaves_the_validation_refresh_queued() {
+    let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 17));
+    let mut mgr = test_peer_manager();
+    let (commands, mut requests) = mpsc::channel(8);
+    let session = tokio::spawn(std::future::pending());
+    insert_test_managed_peer(
+        &mut mgr,
+        addr,
+        PeerHandle::from_parts(commands, session),
+        false,
+    );
+    let families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+    let peer = key(addr);
+    let target = mgr.soft_reset_target(&peer).ok().unwrap();
+    let mut refresh = std::pin::pin!(super::super::policy::refresh_validation_dependent(
+        &peer,
+        target,
+        families.clone(),
+        ImportValidationDependency::Rpki,
+    ));
+    assert!(futures::poll!(refresh.as_mut()).is_pending());
+    tokio::time::advance(PEER_POLICY_UPDATE_TIMEOUT * 10).await;
+    let std::task::Poll::Ready(Err(error)) = futures::poll!(refresh.as_mut()) else {
+        panic!("the wait is over");
+    };
+    assert!(error.contains("timed out"), "{error}");
+    let mut queued = Vec::new();
+    while let Ok(PeerCommand::SendRouteRefresh {
+        afi, safi, ticket, ..
+    }) = requests.try_recv()
+    {
+        assert!(ticket.claim(), "the session must still send the refresh");
+        queued.push((afi, safi));
+    }
+    assert_eq!(queued, families);
+}
+
 #[tokio::test(start_paused = true)]
 async fn validation_cache_state_timeout_fails_and_arms_pending_refresh() {
     let mut mgr = test_peer_manager();
