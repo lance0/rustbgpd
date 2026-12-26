@@ -1,6 +1,6 @@
 ### Changed
 
-- `rustbgpd-rpki` origin validation now skips empty prefix-length buckets and
-  searches each populated bucket through a small top-bit start index. Verdicts,
-  covering-VRP rows, and public API signatures are unchanged; table memory at
-  one million VRPs rises by about 1.6%.
+- RPKI origin validation in `rustbgpd-rpki` is faster on large tables. With
+  800,000 IPv4 VRPs, looking up a random route takes about 50 ns instead of
+  138 ns. Results and public API signatures are unchanged. A table of one
+  million VRPs takes about 1.6% more memory.
