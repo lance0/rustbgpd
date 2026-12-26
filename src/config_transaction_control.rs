@@ -55,14 +55,14 @@ use tracing::{error, info, warn};
 
 use crate::config::{
     AcceptedConfigSnapshot, Config, EffectiveNeighborImpactKind, Neighbor,
-    TRANSACTION_DYNAMIC_SECTION, TRANSACTION_FIB_SECTION, TRANSACTION_INTERFACE_ONLY_SECTION,
-    TRANSACTION_NEIGHBOR_ADD_SECTION, TRANSACTION_NEIGHBOR_DELETE_SECTION,
-    TRANSACTION_NEIGHBOR_MODIFY_SECTION, TRANSACTION_NEXT_SESSION_SECTIONS,
-    TRANSACTION_PEER_GROUP_CATALOG_SECTION, TRANSACTION_POLICY_DEFINITIONS_SECTION,
-    TRANSACTION_POLICY_GLOBAL_CHAINS_SECTION, TRANSACTION_POLICY_LIVE_IMPACT_SECTION,
-    TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION, TRANSACTION_SESSION_RESHAPE_SECTION,
-    describe_neighbor_changes, diff_config_with, diff_neighbors,
-    normalized_discard_path_attributes, transaction_keeps_session,
+    TRANSACTION_CONFIG_FILE_SECTION, TRANSACTION_DYNAMIC_SECTION, TRANSACTION_FIB_SECTION,
+    TRANSACTION_INTERFACE_ONLY_SECTION, TRANSACTION_NEIGHBOR_ADD_SECTION,
+    TRANSACTION_NEIGHBOR_DELETE_SECTION, TRANSACTION_NEIGHBOR_MODIFY_SECTION,
+    TRANSACTION_NEXT_SESSION_SECTIONS, TRANSACTION_PEER_GROUP_CATALOG_SECTION,
+    TRANSACTION_POLICY_DEFINITIONS_SECTION, TRANSACTION_POLICY_GLOBAL_CHAINS_SECTION,
+    TRANSACTION_POLICY_LIVE_IMPACT_SECTION, TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION,
+    TRANSACTION_SESSION_RESHAPE_SECTION, describe_neighbor_changes, diff_config_with,
+    diff_neighbors, normalized_discard_path_attributes, transaction_keeps_session,
 };
 use crate::fib_table_control::{
     FibTableControlDeps, FibTransactionReplaceOutcome, read_current_tables,
@@ -98,6 +98,11 @@ pub struct ConfigTransactionController {
     v3_residue_cleanup_active: Arc<AtomicBool>,
     /// Admits one check by [`Self::revertible_document`] at a time.
     document_check: Arc<Semaphore>,
+    /// A transaction took the edits out of the config file that the last
+    /// reload found waiting for a restart. The planner refuses a document
+    /// that has one, except a first route-reflector client whose cluster ID is
+    /// derived: the reader of the last reload keeps that entry.
+    pub(crate) waiting_edits_removed: Arc<AtomicBool>,
     settlement: Option<(RuntimeConfigSettlementWatchdog, DaemonGate)>,
     #[cfg(test)]
     v3_residue_cleanup_spawn_fail: Arc<AtomicBool>,
@@ -202,13 +207,8 @@ fn check_revertible(accepted: &Config, running: &Config) -> RevertCheck {
     let changes = crate::config::classify_config_transaction_v1(&crate::config::diff_config(
         running, accepted,
     ));
-    let edits = [
-        changes.restart_required_sections,
-        changes.supported_sections,
-        changes.unsupported_sections,
-    ];
     RevertCheck {
-        dropped: accepted_error.map(|error| (error, edits.concat().join(", "))),
+        dropped: accepted_error.map(|error| (error, changes.into_sections().join(", "))),
         invalid: running_error,
     }
 }
@@ -489,6 +489,7 @@ impl ConfigTransactionController {
             state_directory: None,
             v3_residue_cleanup_active: Arc::new(AtomicBool::new(false)),
             document_check: Arc::new(Semaphore::new(1)),
+            waiting_edits_removed: Arc::default(),
             settlement: None,
             v3_residue_cleanup_spawn_fail: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -512,6 +513,7 @@ impl ConfigTransactionController {
             state_directory: None,
             v3_residue_cleanup_active: Arc::new(AtomicBool::new(false)),
             document_check: Arc::new(Semaphore::new(1)),
+            waiting_edits_removed: Arc::default(),
             settlement: None,
             #[cfg(test)]
             v3_residue_cleanup_spawn_fail: Arc::new(AtomicBool::new(false)),
@@ -935,6 +937,11 @@ impl ConfigTransactionController {
             let result = self
                 .apply_locked(request, None, confirmed, &progress, true)
                 .await;
+            if let Ok(response) = &result
+                && response.status == i32::from(proto::ConfigTransactionPlanStatus::Committable)
+            {
+                self.waiting_edits_removed.store(true, Ordering::Release);
+            }
             if let Err(ConfigTransactionApplyError::RecoveryRequired { reason, .. }) = &result {
                 let _ = operation.fence_recovery(*reason);
                 std::future::pending::<()>().await;
@@ -2030,6 +2037,7 @@ impl ConfigTransactionController {
                 // a noop ("already running that config") or rejected plan keeps
                 // the executor's own receipt text.
                 if response.status == proto::ConfigTransactionPlanStatus::Committable as i32 {
+                    self_.waiting_edits_removed.store(true, Ordering::Release);
                     let _ = writeln!(
                         response.human_text,
                         "Rolled back to applied config {index} (recorded {}, sha256 {}).",
@@ -2486,7 +2494,12 @@ impl ConfigTransactionController {
             Ok(
                 proto::ConfigTransactionPlanStatus::Noop
                 | proto::ConfigTransactionPlanStatus::Committable,
-            ) => Ok((response, sessions)),
+            ) => {
+                // The edits that waited before the transaction wait again.
+                let removed = document.normalized_toml() == prior.normalized_toml();
+                self.waiting_edits_removed.store(removed, Ordering::Release);
+                Ok((response, sessions))
+            }
             Ok(proto::ConfigTransactionPlanStatus::Rejected) => {
                 Err(ConfigTransactionApplyError::FailedPrecondition(format!(
                     "confirmed-transaction rollback was rejected; the unconfirmed candidate is still running: {}",
@@ -3468,15 +3481,16 @@ async fn commit_apply_family_inner(
                 progress,
             )
             .await?;
+            let file_only = crate::config::config_file_note(&supported_sections);
             Ok(committable_response(
                 post_commit_runtime_snapshot_token,
                 supported_sections,
-                format!(
+                file_only.unwrap_or_else(|| format!(
                     "Committed catalog-only runtime config transaction.\n{} policy definition(s), {} neighbor set(s), {} peer group(s) active.\n",
                     candidate.policy.definitions.len(),
                     candidate.policy.neighbor_sets.len(),
                     candidate.peer_groups.len(),
-                ),
+                )),
                 Some(update_group_impact),
             ))
         }
@@ -3783,9 +3797,12 @@ enum ApplyFamily {
 }
 
 fn apply_family(sections: &[String]) -> Option<ApplyFamily> {
-    // Every full-snapshot executor also adopts the next-session settings.
-    let (next_session, others): (Vec<_>, Vec<_>) = (sections.iter().cloned())
-        .partition(|s| TRANSACTION_NEXT_SESSION_SECTIONS.contains(&s.as_str()));
+    // Every full-snapshot executor also adopts the next-session settings, and
+    // writes the config file.
+    let (next_session, others): (Vec<_>, Vec<_>) = (sections.iter().cloned()).partition(|s| {
+        TRANSACTION_NEXT_SESSION_SECTIONS.contains(&s.as_str())
+            || s.starts_with(TRANSACTION_CONFIG_FILE_SECTION)
+    });
     match others.as_slice() {
         [] if !next_session.is_empty() => Some(ApplyFamily::CatalogSnapshot),
         [section] if section == TRANSACTION_FIB_SECTION => Some(ApplyFamily::FibTables),

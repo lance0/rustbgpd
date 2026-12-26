@@ -1442,10 +1442,11 @@ which list entries changed. If the EVPN coordinator rejects a change to an
 existing IP-VRF's VNI, VRF device, L3VXLAN device or table ID, the receipt
 names the changed identity fields. A reload of the same edited file reports
 the drift again. Reverting the file and reloading clears the corresponding
-entries. `[policy.explain]` and `[policy.reject_retention]` need no restart and
-are never in this list. A reload that changes them records
-`policy.explain.sync` with the section name as an applied operation, and the
-CLI adds that the setting applies at each neighbor's next session.
+entries, and so does an apply or rollback that takes the edits out of the file.
+`[policy.explain]` and `[policy.reject_retention]` need no restart and are never
+in this list. A reload that changes them records `policy.explain.sync` with the
+section name as an applied operation, and the CLI adds that the setting applies
+at each neighbor's next session.
 An attempt that fails before it can compare the configuration has an empty
 list. Use the outcome and failing bucket to distinguish an early failure
 from a completed reload with no pending fields. The record's
@@ -1712,7 +1713,16 @@ goes ahead after at most ten seconds and drops the waiting edit.
 `rbgp config apply` and `rbgp config rollback` are different: they write the
 document that you supply or select. A document that contains the waiting edit is
 rejected as restart-required, and one without it removes the edit from the
-file. Restart the daemon first, so that the edit takes effect, and then apply.
+file. This is also the way to take the edit back: if the document is the
+running config, only the config file changes. The plan is then committable, and
+its supported sections name each edit that goes, for example
+`config file only: drop [global].worker_threads`. With `--confirm-id`, the edit
+is out of the file from the apply on; abort, timeout and a restart in the
+confirm window put it back, and that restart then runs with it. After a `Set` or
+an undo that keeps the edit instead, `rbgp config last-reload` still lists it.
+
+To keep the edit, restart the daemon first, so that it takes effect, and then
+apply.
 For example, after a gNMI `Set` that kept a waiting edit, `rbgp config rollback 1`
 is refused as restart-required until the restart.
 

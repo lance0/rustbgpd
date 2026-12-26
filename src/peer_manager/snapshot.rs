@@ -733,10 +733,11 @@ impl PeerManager {
     /// has installed.
     ///
     /// Call this wherever a peer's import/export chain is installed or
-    /// replaced: peer creation, dynamic accept, and the end of a runtime
-    /// policy update. It shares [`rfc8212_statuses`] with the neighbor-detail
-    /// surface, so the gauge and the reported verdict cannot disagree — both
-    /// are one read of `ManagedPeer`'s installed chains.
+    /// replaced: peer creation, dynamic accept, the end of a runtime policy
+    /// update of one peer, and each member of an export cohort. It shares
+    /// [`rfc8212_statuses`] with the neighbor-detail surface, so the gauge and
+    /// the reported verdict cannot disagree — both are one read of
+    /// `ManagedPeer`'s installed chains.
     ///
     /// A peer that has gone away is skipped; its series are dropped by
     /// `reap_peer_series` on removal.

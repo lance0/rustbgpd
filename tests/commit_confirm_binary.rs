@@ -24,7 +24,7 @@ mod support;
 
 use std::fs::File;
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -980,6 +980,32 @@ impl Lab {
         }
     }
 
+    /// Plan `candidate` and apply it.
+    fn apply_with(&self, candidate: &str, extra: &[&str]) -> Output {
+        let plan = rbgp_json(&self.grpc_addr, &["--json", "config", "plan", candidate]);
+        let token = plan["runtime_snapshot_token"].as_str().unwrap();
+        let token = ["--expected-runtime-snapshot-token", token];
+        let args = [&["config", "apply", candidate][..], &token, extra];
+        rbgp(&self.grpc_addr, &args.concat())
+    }
+
+    /// The edits that `config last-reload` lists as waiting for a restart.
+    fn waiting_fields(&self) -> Vec<String> {
+        let answer = rbgp_json(&self.grpc_addr, &["--json", "config", "last-reload"]);
+        let fields = &answer["record"]["pending_restart_required_fields"];
+        serde_json::from_value(fields.clone()).unwrap_or_else(|e| panic!("{e}: {answer}"))
+    }
+
+    /// The file is the running config again, which is still `running`.
+    fn assert_no_edit_waits(&self, running: &serde_json::Value, context: &str) {
+        let text = std::fs::read_to_string(&self.config_path).unwrap();
+        assert!(!text.contains("worker_threads"), "{context}:\n{text}");
+        assert_eq!(&self.effective(), running, "{context}");
+        assert_eq!(self.waiting_fields(), [""; 0], "{context}");
+        let diff = self.config_answer("diff");
+        assert_eq!(diff["global_changes"], serde_json::json!([]), "{context}");
+    }
+
     /// `config diff` or `config plan` for the config file. Both exit nonzero
     /// when the file differs from the running config.
     fn config_answer(&self, command: &str) -> serde_json::Value {
@@ -1183,6 +1209,110 @@ fn timeout_auto_revert_keeps_a_file_edit_that_waits_for_a_restart() {
     lab.wait_for_auto_revert();
     lab.assert_edit_waits("after the auto-revert");
     assert_eq!(lab.effective(), before);
+}
+
+/// The operator takes back an edit that waits for a restart: apply and rollback
+/// write the document without it, although the running config stays as it is.
+#[test]
+fn a_document_without_the_waiting_edit_takes_it_out_of_the_file() {
+    for rollback in [false, true] {
+        let temp = tempfile::tempdir().expect("failed to create temp dir");
+        let lab = lab(temp.path());
+        std::fs::copy(&lab.config_path, &lab.candidate_path).unwrap();
+        let candidate = lab.candidate_path.to_str().unwrap();
+        let daemon = lab.spawn("daemon.stderr.log");
+        let before = lab.effective();
+        lab.accept_edit_that_waits_for_a_restart(&daemon);
+        let take_back = || {
+            let output = if rollback {
+                rbgp(&lab.grpc_addr, &["config", "rollback", "1"])
+            } else {
+                lab.apply_with(candidate, &[])
+            };
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            (output, text)
+        };
+
+        // The daemon has not read this second edit, so it writes nothing.
+        let accepted = std::fs::read(&lab.config_path).unwrap();
+        let unread = [&accepted[..], b"# by hand\n"].concat();
+        std::fs::write(&lab.config_path, &unread).unwrap();
+        let (refused, _) = take_back();
+        assert!(!refused.status.success(), "{refused:?}");
+        let error = String::from_utf8_lossy(&refused.stderr);
+        assert!(error.contains("changed on disk"), "{error}");
+        assert_eq!(std::fs::read(&lab.config_path).unwrap(), unread);
+        std::fs::write(&lab.config_path, accepted).unwrap();
+        lab.assert_edit_waits("after the refusal");
+
+        let plan = rbgp(&lab.grpc_addr, &["config", "plan", candidate]);
+        assert_eq!(plan.status.code(), Some(2), "{plan:?}");
+        let plan = String::from_utf8_lossy(&plan.stdout).into_owned();
+        let (applied, answer) = take_back();
+        assert!(applied.status.success(), "{applied:?}");
+        for text in [plan, answer] {
+            assert!(text.contains("[global].worker_threads"), "{text}");
+        }
+        lab.assert_no_edit_waits(&before, "after the write");
+
+        // Now the file, the running config and the document are the same.
+        let written = std::fs::metadata(&lab.config_path).unwrap();
+        let unchanged = lab.apply_with(candidate, &[]);
+        assert!(unchanged.status.success(), "{unchanged:?}");
+        let answer = String::from_utf8_lossy(&unchanged.stdout);
+        assert!(answer.contains("No changes."), "{answer}");
+        let after = std::fs::metadata(&lab.config_path).unwrap();
+        assert_eq!(after.ino(), written.ino(), "nothing may be written");
+
+        daemon.sigterm();
+        let _restarted = lab.spawn("restarted.stderr.log");
+        assert_eq!(lab.effective(), before);
+    }
+}
+
+/// With a confirmation, the edit is out of the file from the apply on. Confirm
+/// keeps it out. Abort, timeout and a start in the window put the file back as
+/// it was, so the edit waits again, or takes effect with that start.
+#[test]
+fn a_confirmed_apply_takes_the_waiting_edit_out_until_it_is_undone() {
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+    std::fs::copy(&lab.config_path, &lab.candidate_path).unwrap();
+    let candidate = lab.candidate_path.to_str().unwrap();
+    let daemon = lab.spawn("daemon.stderr.log");
+    let before = lab.effective();
+    lab.accept_edit_that_waits_for_a_restart(&daemon);
+    let apply = |seconds: &str| {
+        let confirm = ["--confirm-id", "take-back", "--confirm-timeout", seconds];
+        let applied = lab.apply_with(candidate, &confirm);
+        assert!(applied.status.success(), "{applied:?}");
+        let answer = String::from_utf8_lossy(&applied.stdout);
+        assert!(answer.contains("[global].worker_threads"), "{answer}");
+        lab.assert_no_edit_waits(&before, "in the confirm window");
+    };
+    let end = |command: &str| {
+        rbgp_json(&lab.grpc_addr, &["--json", "config", command, "take-back"]);
+    };
+    for abort in [true, false] {
+        if abort {
+            apply("600");
+            end("abort");
+        } else {
+            apply("2");
+            lab.wait_for_auto_revert();
+        }
+        lab.assert_edit_waits(&format!("undone, abort {abort}"));
+        assert_eq!(lab.waiting_fields(), ["[global].worker_threads"]);
+        lab.assert_no_v3_authority("undone");
+    }
+    apply("600");
+    end("confirm");
+    lab.assert_no_edit_waits(&before, "confirmed");
+
+    lab.accept_edit_that_waits_for_a_restart(&daemon);
+    assert_eq!(lab.waiting_fields(), ["[global].worker_threads"]);
+    apply("600");
+    lab.restart_takes_only_the_edit(daemon);
 }
 
 /// A waiting edit can name a file that disappears. That must not keep the
@@ -2886,4 +3016,45 @@ fn a_start_after_an_interrupted_undo_needs_the_accepted_policy_files() {
     assert_eq!(lab.effective(), before);
     assert_eq!(std::fs::read(&lab.config_path).unwrap(), written[0]);
     lab.assert_no_v3_authority("the start must finish the undo");
+}
+
+/// A first route-reflector client is in the running config after the reload,
+/// but reflection starts at a restart: no document that keeps the client takes
+/// the entry out of `last-reload`.
+#[test]
+fn a_waiting_derived_cluster_id_stays_in_last_reload() {
+    const WAITS: &str = "[global].cluster_id (derived)";
+    let temp = tempfile::tempdir().unwrap();
+    let lab = lab(temp.path());
+    let plain = format!(
+        "{}\n[[neighbors]]\naddress = \"192.0.2.9\"\nremote_asn = 65001\ndescription = \"one\"\n",
+        std::fs::read_to_string(&lab.config_path).unwrap()
+    );
+    std::fs::write(&lab.config_path, &plain).unwrap();
+    let daemon = lab.spawn("daemon.stderr.log");
+    lab.edit_and_reload(
+        &daemon,
+        "description = \"one\"",
+        "description = \"one\"\nroute_reflector_client = true",
+        WAITS,
+    );
+    let client = std::fs::read_to_string(&lab.config_path).unwrap();
+    let candidate = lab.candidate_path.to_str().unwrap();
+    let apply = |document: &str, extra: &[&str]| {
+        std::fs::write(&lab.candidate_path, document).unwrap();
+        let output = lab.apply_with(candidate, extra);
+        assert!(output.status.success(), "{output:?}");
+    };
+
+    apply(&client.replace("\"one\"", "\"two\""), &[]);
+    assert_eq!(lab.waiting_fields(), [WAITS], "after an apply");
+
+    let confirm = ["--confirm-id", "third", "--confirm-timeout", "600"];
+    apply(&client.replace("\"one\"", "\"three\""), &confirm);
+    assert_eq!(lab.waiting_fields(), [WAITS], "in the confirm window");
+    rbgp_json(&lab.grpc_addr, &["--json", "config", "abort", "third"]);
+    assert_eq!(lab.waiting_fields(), [WAITS], "after the abort");
+
+    apply(&plain, &[]);
+    assert!(lab.waiting_fields().is_empty(), "without the client");
 }

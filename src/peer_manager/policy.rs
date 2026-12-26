@@ -4594,6 +4594,9 @@ impl PeerManager {
                 .expect("cohort peer existed after export hot-apply")
                 .export_policy
                 .clone_from(&target.export_policy);
+            // A move of the import gauge never comes here
+            // ([`Self::local_export_only_policy_pair`]).
+            self.refresh_rfc8212_policy_metrics(peer_key);
             captured.push(prior);
             if remainder {
                 context.forward.progressed();

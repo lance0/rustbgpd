@@ -6968,6 +6968,8 @@ async fn run<T>(
     };
     let last_sighup_reload: LastSighupReloadState = Arc::new(Mutex::new(None));
     let last_sighup_reload_read = Arc::clone(&last_sighup_reload);
+    let waiting_edits_removed = Arc::clone(&config_transaction_controller.waiting_edits_removed);
+    let accepted_for_last_reload = accepted_rx.clone();
     let mut serve_config = ServeConfig {
         asn: config.global.asn,
         router_id: config.global.router_id.clone(),
@@ -7135,11 +7137,27 @@ async fn run<T>(
         config_transaction_abort: Some(config_transaction_controller.abort_fn()),
         config_transaction_status: Some(config_transaction_controller.status_fn()),
         last_sighup_reload: Some(Arc::new(move || {
-            let state = last_sighup_reload_read
+            let mut record = last_sighup_reload_read
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(record) = &mut record
+                && waiting_edits_removed.load(Ordering::Acquire)
+            {
+                // Reflection with a derived cluster ID waits for the restart
+                // as long as the file has the client.
+                let derived = accepted_for_last_reload.as_ref().is_some_and(|accepted| {
+                    let accepted = accepted.borrow().clone();
+                    let file = accepted.config_ref();
+                    file.global.cluster_id.is_none() && file.cluster_id().is_some()
+                });
+                let entry = format!("[global].{}", config::DERIVED_CLUSTER_ID_FIELD);
+                record
+                    .pending_restart_required_fields
+                    .retain(|field| derived && *field == entry);
+            }
             rustbgpd_api::proto::GetLastSighupReloadResponse {
-                record: state.clone(),
+                record,
                 convergence: None,
             }
         })),
@@ -7904,6 +7922,10 @@ async fn run<T>(
                             SighupReloadError::preflight("transaction.preflight", error.to_string()),
                         ));
                     }
+                    // The record of this reload lists what waits in the file.
+                    config_transaction_controller
+                        .waiting_edits_removed
+                        .store(false, Ordering::Release);
                     let Some(accepted_rx) = accepted_rx else {
                         return OwnedRuntimeConfigOutcome::CleanNoEffect(Err(
                             SighupReloadError::preflight("authority.preflight", "accepted-config authority unavailable"),

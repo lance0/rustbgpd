@@ -2581,6 +2581,9 @@ pub(crate) const TRANSACTION_INTERFACE_ONLY_SECTION: &str = "[[neighbors]] inter
 /// the full candidate snapshot, so they combine with every family but FIB.
 pub(crate) const TRANSACTION_NEXT_SESSION_SECTIONS: [&str; 2] =
     ["[policy.explain]", "[policy.reject_retention]"];
+/// The running config stays as it is, and the config file does not. What
+/// happens to the file follows this prefix.
+pub(crate) const TRANSACTION_CONFIG_FILE_SECTION: &str = "config file only: ";
 const TRANSACTION_EXTERNAL_POLICY_INPUTS_SECTION: &str =
     "[policy] external inputs (rpol_files / datasets; deploy files and apply via SIGHUP reload)";
 
@@ -4072,6 +4075,16 @@ impl ConfigTransactionSectionClassification {
             && self.unsupported_sections.is_empty()
             && self.restart_required_sections.is_empty()
     }
+
+    /// Every section that differs.
+    pub(crate) fn into_sections(self) -> Vec<String> {
+        [
+            self.restart_required_sections,
+            self.supported_sections,
+            self.unsupported_sections,
+        ]
+        .concat()
+    }
 }
 
 /// Per-process key for the optimistic config-transaction snapshot token.
@@ -5287,27 +5300,7 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
     if diff.policy.datasets_changed {
         push_transaction_external_policy_inputs_reason(&mut class);
     }
-    if diff.policy.external_inputs_present
-        && diff.policy.external_inputs_identity == ExternalInputsIdentity::Unverified
-        && transaction_stages_full_candidate_snapshot(&class.supported_sections)
-    {
-        // Every v1 executor except the targeted FIB path adopts the full
-        // candidate snapshot. External policy bytes are neither staged nor
-        // covered by the optimistic token, so accepting that snapshot could
-        // make an unrelated neighbor/catalog mutation silently adopt policy
-        // content that was never part of the transaction. A true no-op has no
-        // supported family and remains a no-op; pure FIB substitutes only the
-        // table set and is therefore safe with unchanged external inputs.
-        //
-        // ADR-0130 narrows the fence to identity: when the config-transaction
-        // plan path has captured the candidate's external sources and proven
-        // them byte-identical to the accepted snapshot's manifest
-        // (`VerifiedUnchanged`), the content the executor would adopt IS the
-        // accepted content and the silent-adoption hazard cannot arise. Every
-        // caller that does not verify — the gNMI Set bridge included — stays
-        // `Unverified` and keeps the presence fence (#1370).
-        push_transaction_external_policy_inputs_reason(&mut class);
-    }
+    fence_external_policy_inputs(&mut class, &diff.policy);
     if diff.honor_graceful_shutdown_changed {
         class
             .unsupported_sections
@@ -5490,6 +5483,19 @@ pub(crate) fn next_session_note(sections: &[String]) -> String {
     )
 }
 
+/// Says that a transaction changes only the config file, and how.
+pub(crate) fn config_file_note(sections: &[String]) -> Option<String> {
+    let edits: Vec<&str> = (sections.iter())
+        .filter_map(|section| section.strip_prefix(TRANSACTION_CONFIG_FILE_SECTION))
+        .collect();
+    (!edits.is_empty()).then(|| {
+        format!(
+            "The running config does not change. The config file does: {}.\n",
+            edits.join(", ")
+        )
+    })
+}
+
 /// Materialize the RFC 8212 tuple for a real v1 transaction mutation.
 ///
 /// A caller may write the tuple in any form that has the live effective
@@ -5637,6 +5643,35 @@ fn transaction_stages_full_candidate_snapshot(sections: &[String]) -> bool {
     sections
         .iter()
         .any(|section| section != TRANSACTION_FIB_SECTION)
+}
+
+/// Refuse a full candidate with unverified external policy inputs.
+///
+/// Every v1 executor except the targeted FIB path adopts the full
+/// candidate snapshot. External policy bytes are neither staged nor
+/// covered by the optimistic token, so accepting that snapshot could
+/// make an unrelated neighbor/catalog mutation silently adopt policy
+/// content that was never part of the transaction. A true no-op has no
+/// supported family and remains a no-op; pure FIB substitutes only the
+/// table set and is therefore safe with unchanged external inputs.
+///
+/// ADR-0130 narrows the fence to identity: when the config-transaction
+/// plan path has captured the candidate's external sources and proven
+/// them byte-identical to the accepted snapshot's manifest
+/// (`VerifiedUnchanged`), the content the executor would adopt IS the
+/// accepted content and the silent-adoption hazard cannot arise. Every
+/// caller that does not verify — the gNMI Set bridge included — stays
+/// `Unverified` and keeps the presence fence (#1370).
+pub(crate) fn fence_external_policy_inputs(
+    class: &mut ConfigTransactionSectionClassification,
+    policy: &PolicyDiff,
+) {
+    if policy.external_inputs_present
+        && policy.external_inputs_identity == ExternalInputsIdentity::Unverified
+        && transaction_stages_full_candidate_snapshot(&class.supported_sections)
+    {
+        push_transaction_external_policy_inputs_reason(class);
+    }
 }
 
 fn push_transaction_external_policy_inputs_reason(

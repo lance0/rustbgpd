@@ -576,6 +576,48 @@ async fn transaction_plan_supports_full_snapshot_family_with_unchanged_external_
     responder.await.unwrap();
 }
 
+/// The accepted file has an edit that does not run. The running config as a
+/// candidate drops it from the file, but only with the accepted policy files.
+/// A candidate that is not the document for the file, as from gNMI, is a no-op.
+#[tokio::test]
+async fn transaction_plan_of_the_running_config_drops_an_edit_from_the_file() {
+    use rustbgpd_api::peer_types::RuntimeConfigTransactionStatus as Status;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (config_path, _rpol_path, dataset_path) = external_inputs_fixture(dir.path());
+    let (mut mgr, _accepted, rib_rx, _keepalive) = accepted_identity_manager(&config_path);
+    let responder = answer_snapshot_queries(rib_rx, 4);
+    let same = toml::to_string_pretty(&mgr.current_config).unwrap();
+    mgr.current_config.global.worker_threads = Some(3);
+    let running = toml::to_string_pretty(&mgr.current_config).unwrap();
+
+    let plan = mgr.plan_config_transaction(&running, None, true).await;
+    let plan = plan.unwrap();
+    assert_eq!(plan.status, Status::Committable, "{}", plan.human_text);
+    assert_eq!(
+        plan.supported_sections,
+        [
+            "config file only: drop [global]",
+            "config file only: drop [global].worker_threads"
+        ]
+    );
+    let plan = mgr.plan_config_transaction(&running, None, false).await;
+    assert_eq!(plan.unwrap().status, Status::Noop);
+    let plan = mgr.plan_config_transaction(&same, None, true).await;
+    assert_eq!(
+        plan.unwrap().status,
+        Status::Rejected,
+        "it waits for a restart"
+    );
+
+    std::fs::write(&dataset_path, "64500\n64999\n").unwrap();
+    let plan = mgr.plan_config_transaction(&running, None, true).await;
+    let plan = plan.unwrap();
+    assert_eq!(plan.status, Status::Rejected);
+    assert!(plan.unsupported_sections[0].contains("external inputs"));
+    responder.await.unwrap();
+}
+
 #[tokio::test]
 async fn transaction_plan_rejects_dataset_byte_drift_against_accepted_identity() {
     let dir = tempfile::tempdir().unwrap();

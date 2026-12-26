@@ -1009,6 +1009,10 @@ state-changing apply future or restores the token.
   reshape impact — static members and live dynamic sessions, and
   `[policy.explain]` / `[policy.reject_retention]`, which apply at each
   neighbor's next session and combine with every family but `[[fib_tables]]`).
+  If the candidate equals the running config but the config file does not, for
+  example because an edit there waits for a restart, each difference is listed
+  as `config file only: drop <section>`; the commit writes the file and changes
+  nothing else.
 - `unsupported_sections`: hot-reloadable sections v1 refuses until an atomic
   executor exists. Mixed policy/session effective impact and dynamic-range
   peer-group reassignments continue to report
