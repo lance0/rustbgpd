@@ -974,7 +974,7 @@ fn parse_presence_aware_create(
         hold_time,
         min_hold_time,
         send_hold_time: config.send_hold_time,
-        max_prefixes: (config.max_prefixes > 0).then_some(config.max_prefixes),
+        max_prefixes: config.max_prefixes.filter(|&limit| limit != 0),
         max_prefix_restart_seconds: config.max_prefix_restart_seconds,
         remove_private_as,
         discard_path_attributes,
@@ -1084,7 +1084,7 @@ fn peer_info_to_proto(info: &PeerInfo) -> proto::NeighborState {
         // Effective value (configured or the RFC 9687 §6 derived
         // default); 0 = disabled.
         send_hold_time: Some(info.send_hold_time),
-        max_prefixes: info.max_prefixes.unwrap_or(0),
+        max_prefixes: info.max_prefixes,
         max_prefix_restart_seconds: info.max_prefix_restart_seconds,
         families,
         required_families: info
@@ -3845,6 +3845,33 @@ mod tests {
             .intent
             .unwrap();
         assert!(parse_presence_aware_create(intent).is_err());
+    }
+
+    #[test]
+    fn aggregate_zero_survives_wire_read_but_inherits_on_create() {
+        use prost::Message as _;
+
+        let mut info = peer_info("10.0.0.2".parse().unwrap());
+        info.max_prefixes = None;
+        let unlimited = peer_info_to_proto(&info).config.unwrap();
+        info.max_prefixes = Some(0);
+        let zero = peer_info_to_proto(&info).config.unwrap();
+        assert_ne!(zero.encode_to_vec(), unlimited.encode_to_vec());
+        assert_eq!(unlimited.max_prefixes, None);
+        assert_eq!(zero.max_prefixes, Some(0));
+        for (limit, expected) in [(None, None), (Some(0), None), (Some(5), Some(5))] {
+            let config = proto::NeighborConfig {
+                address: "10.0.0.2".into(),
+                remote_asn: 65002,
+                max_prefixes: limit,
+                ..Default::default()
+            };
+            let intent = intent_request(Some(config), Some(Vec::new()))
+                .intent
+                .unwrap();
+            let create = parse_presence_aware_create(intent).unwrap();
+            assert_eq!(create.max_prefixes, expected);
+        }
     }
 
     #[test]
@@ -6914,7 +6941,7 @@ mod tests {
                 remote_asn: 65002,
                 description: String::new(),
                 hold_time: 90,
-                max_prefixes: 0,
+                max_prefixes: None,
                 families: Vec::new(),
                 peer_group: String::new(),
                 remove_private_as: String::new(),

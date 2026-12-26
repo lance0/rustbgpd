@@ -1524,6 +1524,13 @@ mask naming each selected supported override (empty only when none are selected)
 The bundled `rbgp neighbor add` command always sends `intent` with a present
 mask, even when no overrides are selected. It does not retry another payload.
 
+On create, an absent or zero `NeighborConfig.max_prefixes` inherits the
+peer-group limit. On read, check field presence: absent means unlimited,
+and zero allows no accepted prefixes before `max_prefix_action` applies.
+Older daemons omit both zero and unlimited. On those daemons, check for an
+`aggregate` row in `inbound_prefix_limits` on a fresh session; a stale or
+older response without rows cannot distinguish the two.
+
 The create override mask has a closed top-level path set:
 `families`, `required_families`, `route_server_client`, `per_client_best`,
 `strict_role`, `add_path_receive`, `add_path_send`, `add_path_send_max`, and

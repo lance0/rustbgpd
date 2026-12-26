@@ -864,7 +864,7 @@ async fn loopback_neighbor(channel: tonic::transport::Channel) -> proto::Neighbo
 
 async fn loopback_neighbor_limit(channel: tonic::transport::Channel) -> u32 {
     let state = loopback_neighbor(channel).await;
-    state.config.unwrap().max_prefixes
+    state.config.unwrap().max_prefixes.unwrap()
 }
 
 fn edge_limit_request() -> Request<proto::SetPeerGroupRequest> {
@@ -1025,7 +1025,7 @@ async fn changes_before_registration_are_refused_and_save_nothing() {
     assert_eq!(std::fs::read_to_string(&config_path).unwrap(), before);
     let state = loopback_neighbor(channel.clone()).await;
     assert_eq!(state.admin_state(), proto::NeighborAdminState::Enabled);
-    assert_eq!(state.config.unwrap().max_prefixes, 100);
+    assert_eq!(state.config.unwrap().max_prefixes, Some(100));
     // The refused transaction left no pending confirmation behind, and the
     // plan is still valid.
     let applied = config
