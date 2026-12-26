@@ -663,36 +663,6 @@ impl RibManager {
             && self.peer_unexportable.contains_key(&peer)
     }
 
-    /// A reconcile has settled `prefixes`, whether from a replay page or an
-    /// intervening live change. Retire the refused exports of denied paths.
-    pub(in crate::manager) fn apply_initial_replay_page_policy(
-        &mut self,
-        peer: PeerId,
-        gid: usize,
-        prefixes: &HashSet<Prefix>,
-    ) {
-        if !self.replay_reconciles_denials(peer, gid) {
-            return;
-        }
-        let group = &self.group_ribs[&gid];
-        let held = self.held_unicast();
-        let mut current = group
-            .policy_filtered_for_member_with_checkpoint(peer, prefixes, &mut || {
-                self.replacement_checkpoint(false);
-            })
-            .into_iter()
-            .filter(|key| {
-                self.initial_unicast_denial_evaluated(
-                    held,
-                    key.prefix,
-                    key.source_peer,
-                    key.path_id,
-                )
-            })
-            .collect();
-        self.retire_member_denials(peer, &mut current, true);
-    }
-
     /// Reconstruct a joining member's export counters from the group's
     /// staged residue: one permit per `adv(m)` slot (labelled by its
     /// retained decision attribution — the lane entry's where the member

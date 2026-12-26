@@ -2217,7 +2217,7 @@ impl RibManager {
             .expect("live replay")
             .changes
             .settle_coalesced(&reconciled);
-        self.apply_initial_replay_page_policy(peer, gid, &keys);
+        self.retire_unoffered_refusals(peer, gid, Some(&keys));
         free_unused_slot(held);
         if self.outbound_channel_full(peer) || !self.complete_initial_member_replay(peer) {
             self.initial_member_replays.ready.push_back(peer);
@@ -3032,7 +3032,7 @@ impl RibManager {
             }
         }
         self.trim_cohort_log(index);
-        self.apply_initial_replay_page_policy(peer, gid, &prefixes);
+        self.retire_unoffered_refusals(peer, gid, Some(&prefixes));
         let replay = self
             .initial_member_replays
             .members

@@ -8108,12 +8108,6 @@ fn initial_replay_snapshots_source_and_label_counts_before_page_diagnostics() {
         assert!(matches!(label.as_deref(), Some("a" | "b")));
         assert_eq!((*total, sources.get(&MEMBER)), (1, Some(&1)));
     }
-
-    for _ in 0..2 {
-        manager.apply_initial_replay_page_policy(MEMBER, PCB_GID, &scope);
-        manager.apply_initial_replay_page_policy(OTHER1, PCB_GID, &scope);
-    }
-    assert_eq!(manager.export_policy_counters[&MEMBER].snapshot(), tally);
 }
 
 #[test]

@@ -10903,47 +10903,50 @@ impl RibManager {
                 })
     }
 
-    /// A refused key suppressed its withdrawal. Only after this member's
-    /// handoff can we forget it, and only if no replacement occupies its
-    /// slot. A denied candidate alone says nothing about a runner-up.
-    pub(in crate::manager) fn retire_member_denials(
+    /// Forget the refused exports of grouped `peer` that its table no longer
+    /// offers it: denied, hidden by a control tag, or gone. `scope` names the
+    /// prefixes to look up, else every refused export is. A refusal suppresses
+    /// a withdrawal, so call this only once the client is up to date. A family
+    /// whose policy is held keeps its refusals until then.
+    pub(in crate::manager) fn retire_unoffered_refusals(
         &mut self,
         peer: PeerId,
-        current: &mut HashSet<PolicyFilteredRouteKey>,
-        settled: bool,
+        gid: usize,
+        scope: Option<&HashSet<Prefix>>,
     ) {
-        let group = if settled
-            && !current.is_empty()
-            && self.peer_unexportable.contains_key(&peer)
-            && self.held_policy_mask(peer) == 0
-        {
-            self.grouped_member_of(peer)
-        } else {
-            None
+        let Some(refused) = self.peer_unexportable.get(&peer) else {
+            return;
         };
-        super::retire_policy_filtered_routes_with_checkpoint(current, |prefix| {
-            self.replacement_checkpoint_at("policy_filtered_retirement", prefix.is_none());
-            let (Some(gid), Some(prefix)) = (group, prefix) else {
-                return;
+        let group = &self.group_ribs[&gid];
+        let held = self.held_policy_mask(peer);
+        let rs_control = self.rs_control_context(peer);
+        // Grouped output is single-best.
+        let unoffered = |key: &&ExactExportKey| {
+            let ExactExportKey::Unicast(prefix, 0) = key else {
+                return false;
             };
-            // The denial names an input path; grouped output is single-best.
-            let key = ExactExportKey::Unicast(*prefix, 0);
             #[cfg(test)]
-            super::slice_timing::record_work("denied_refusal_probe", 1);
-            if self
-                .peer_unexportable
-                .get(&peer)
-                .is_some_and(|keys| keys.contains(&key))
-                && !self.group_ribs[&gid].member_retains(
-                    peer,
-                    prefix,
-                    0,
-                    self.rs_control_context(peer),
-                )
-            {
-                self.set_exact_export_rejection_with_view(peer, key, false, Some((gid, false)));
-            }
-        });
+            super::slice_timing::record_work("unoffered_refusal_probe", 1);
+            held >> usize::from(matches!(prefix, Prefix::V6(_))) & 1 == 0
+                && !group.member_retains(peer, prefix, 0, rs_control)
+        };
+        let checkpoint = || self.replacement_checkpoint(false);
+        let stale: Vec<_> = if let Some(scope) = scope {
+            (scope.iter().inspect(|_| checkpoint()))
+                .filter_map(|prefix| refused.get(&ExactExportKey::Unicast(*prefix, 0)))
+                .filter(unoffered)
+                .cloned()
+                .collect()
+        } else {
+            (refused.iter().inspect(|_| checkpoint()))
+                .filter(unoffered)
+                .cloned()
+                .collect()
+        };
+        for key in stale {
+            self.replacement_checkpoint(false);
+            self.set_exact_export_rejection_with_view(peer, key, false, Some((gid, false)));
+        }
     }
 
     /// Collect refused VPN keys that a grouped VPN resync (which already
@@ -10982,37 +10985,6 @@ impl RibManager {
             if !self.peer_owes_proofless_grouped_withdrawal(peer, &key) {
                 self.set_exact_export_rejection(peer, key, false);
             }
-        }
-    }
-
-    /// The refused exports of a member that just moved to `gid`, whose policy
-    /// denies them: nothing is left to refuse.
-    fn clear_denied_refusals(&mut self, peer: PeerId, gid: usize) {
-        let (Some(refused), group) = (self.peer_unexportable.get(&peer), &self.group_ribs[&gid])
-        else {
-            return;
-        };
-        if !group.has_policy_filtered_routes() || self.held_policy_mask(peer) != 0 {
-            return;
-        }
-        let rs_control = self.rs_control_context(peer);
-        let denied: Vec<_> = refused
-            .iter()
-            .filter(|key| {
-                self.replacement_checkpoint(false);
-                #[cfg(test)]
-                super::slice_timing::record_work("denied_refusal_probe", 1);
-                let ExactExportKey::Unicast(prefix, 0) = key else {
-                    return false;
-                };
-                group.denies_member(peer, prefix)
-                    && !group.member_retains(peer, prefix, 0, rs_control)
-            })
-            .cloned()
-            .collect();
-        for key in denied {
-            self.replacement_checkpoint(false);
-            self.set_exact_export_rejection_with_view(peer, key, false, Some((gid, false)));
         }
     }
 
@@ -11827,7 +11799,7 @@ impl RibManager {
             receipt.emits_succeeded += 1;
             self.apply_batched_transition_counters(peer, &inventory);
             if !held_peers.contains_key(&peer) {
-                self.clear_denied_refusals(peer, destination);
+                self.retire_unoffered_refusals(peer, destination, None);
             }
             receipt.filtered_scope_member_visits += scope_len;
             let advertised = self
@@ -15757,7 +15729,7 @@ impl RibManager {
                                 && let Some(stage) = group_stage.get(&gid)
                             {
                                 self.apply_group_policy_counters(peer, &stage.evals);
-                                self.apply_initial_replay_page_policy(peer, gid, best_changed);
+                                self.retire_unoffered_refusals(peer, gid, Some(best_changed));
                                 if let Err(cause) = self.record_initial_replay_changes(peer, stage)
                                 {
                                     self.recover_initial_member_replay(peer, cause);
@@ -17213,23 +17185,6 @@ impl RibManager {
                                     }
                                 }
                             }
-                            // Only its refused exports need them here.
-                            if denial_receipt.is_none()
-                                && self.peer_unexportable.contains_key(&peer)
-                            {
-                                let mut filtered = group
-                                    .policy_filtered_for_member_with_checkpoint(
-                                        peer,
-                                        &effective_prefixes,
-                                        &mut || checkpoint(),
-                                    );
-                                super::extend_policy_filtered_routes_from_scratch(
-                                    &mut current_policy_filtered_routes,
-                                    &mut filtered,
-                                    self,
-                                );
-                                super::retire_vec(&mut filtered, &mut || checkpoint());
-                            }
                             group_otc_blocked = if resync {
                                 group.otc_blocked_for_member_with_checkpoint(
                                     peer,
@@ -18058,6 +18013,28 @@ impl RibManager {
                             prefixes.remove(prefix);
                         }
                     }
+                    if private_unicast {
+                        // A held family's routes were not staged.
+                        let handled =
+                            |prefix: &&Prefix| !self.selection_deferred(prefix_family(prefix));
+                        stale_refusals.extend(self::stale_refusals(
+                            (self.peer_unexportable.get(&peer))
+                                .map(|keys| (keys, self.refused_path_id_max)),
+                            peer_add_path_send_limits,
+                            effective_prefixes.iter().filter(handled).map(|&prefix| {
+                                let key_at =
+                                    move |path_id| ExactExportKey::Unicast(prefix, path_id);
+                                (prefix_family(&prefix), key_at)
+                            }),
+                            |key| {
+                                matches!(key, ExactExportKey::Unicast(prefix, _)
+                                    if effective_prefixes.contains(prefix) && handled(&prefix))
+                            },
+                            (unicast.announce.iter())
+                                .map(|row| ExactExportKey::Unicast(row.prefix, row.path_id)),
+                            &mut || self.replacement_checkpoint(false),
+                        ));
+                    }
                     if let Some(drain) = drain.as_deref_mut() {
                         drain.unstaged.extend(
                             unstaged_prefixes
@@ -18579,11 +18556,17 @@ impl RibManager {
                         current_policy_filtered_routes.len(),
                         current_policy_filtered_routes.capacity(),
                     );
-                    self.retire_member_denials(
-                        peer,
+                    super::retire_policy_filtered_routes_with_readiness(
                         &mut current_policy_filtered_routes,
-                        is_dirty && !commit_refused && !self.dirty_peers.contains(&peer),
+                        &self.replacement_readiness,
                     );
+                    if resync
+                        && !commit_refused
+                        && !self.dirty_peers.contains(&peer)
+                        && let Some(gid) = member_of
+                    {
+                        self.retire_unoffered_refusals(peer, gid, None);
+                    }
                     if !commit_refused {
                         self.clear_exact_export_rejections(peer, stale_refusals);
                     }

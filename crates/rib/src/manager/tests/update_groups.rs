@@ -19742,8 +19742,12 @@ fn batched_authoritative_apply_announces_only_changed_slots() {
     // Represent earlier refusals through the ordinary ledger writer. The
     // shared winner's source receives this key only in its lane supplement.
     let changed = ExactExportKey::Unicast(Prefix::V4(shared_prefix), 0);
-    let untouched =
-        ExactExportKey::Unicast(Prefix::V4(Ipv4Prefix::new(Ipv4Addr::LOCALHOST, 32)), 0);
+    let kept = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 55), 32);
+    distribute_direct_route(&mut fleet.manager, Ipv4Addr::new(192, 0, 2, 9), kept);
+    for receiver in &mut fleet.receivers {
+        while receiver.try_recv().is_ok() {}
+    }
+    let untouched = ExactExportKey::Unicast(Prefix::V4(kept), 0);
     for &peer in &fleet.members {
         for key in [&changed, &untouched] {
             fleet
@@ -22388,7 +22392,6 @@ fn grouped_force_streams_ordered_denials_when_the_scope_ties() {
     assert_eq!(sent.announce.len(), 1);
     assert_eq!(sent.announce[0].prefix, Prefix::V4(permitted));
     assert_eq!(manager.recorded_denials(peer).len(), 32);
-    assert_eq!(work.total("denial probes"), 0);
     assert_eq!(work.total("history probes"), 0);
 }
 

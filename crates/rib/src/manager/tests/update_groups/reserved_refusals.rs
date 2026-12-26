@@ -367,57 +367,155 @@ fn denied_alternate_keeps_the_refused_winner() {
     assert_eq!(refusal_events(&mut feeds[1]), [('w', key)]);
 }
 
-fn check_denial_hold(settled: bool, selection: bool) {
-    let (mut manager, [peer, _], _feeds) = refusal_duo(false, 8);
+#[tokio::test]
+async fn a_refusal_waits_only_for_the_release_of_its_own_family() {
+    let (manager, [peer, _], _feeds) = refusal_duo(false, 8);
     let waiter = Ipv4Addr::new(192, 0, 2, 83);
-    let family = (Afi::Ipv4, Safi::Unicast);
-    let _waiter = if selection {
-        manager = manager.with_selection_deferral(crate::SelectionDeferralConfig {
-            timeout: Duration::from_secs(60),
-            waiters: vec![crate::SelectionDeferralWaiterConfig {
-                peer: peer_v4(waiter).into(),
-                families: vec![family],
-            }],
-        });
-        Some(super::super::selection_deferral_dirty_rtbh::connect(
+    let mut manager = manager.with_selection_deferral(crate::SelectionDeferralConfig {
+        timeout: Duration::from_secs(60),
+        waiters: vec![crate::SelectionDeferralWaiterConfig {
+            peer: peer_v4(waiter).into(),
+            families: vec![(Afi::Ipv4, Safi::Unicast)],
+        }],
+    });
+    let _waiter =
+        super::super::selection_deferral_dirty_rtbh::connect(&mut manager, waiter, 64, true, false);
+    let held = ExactExportKey::Unicast(Prefix::V4(fixture_prefix(1)), 0);
+    let free = Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
+        "2001:db8::1".parse().unwrap(),
+        128,
+    ));
+    manager.set_exact_export_rejection(peer, held.clone(), true);
+    manager.set_exact_export_rejection(peer, ExactExportKey::Unicast(free, 0), true);
+    let group = manager.grouped_member_of(peer).unwrap();
+    manager.retire_unoffered_refusals(peer, group, None);
+    assert_eq!(manager.peer_unexportable[&peer], HashSet::from([held]));
+}
+
+/// One family waits for its release while a policy change denies a refused
+/// route of the other. The refusal ends, and a later one is counted again.
+#[tokio::test]
+async fn a_refusal_ends_while_the_other_family_is_held() {
+    for mode in ["restore", "paced", "batch", "single"] {
+        let waiter = Ipv4Addr::new(192, 0, 2, 83);
+        let (_tx, rx) = mpsc::channel(1);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+            .with_selection_deferral(crate::SelectionDeferralConfig {
+                timeout: Duration::from_secs(60),
+                waiters: vec![crate::SelectionDeferralWaiterConfig {
+                    peer: peer_v4(waiter).into(),
+                    families: vec![(Afi::Ipv4, Safi::Unicast)],
+                }],
+            });
+        let _waiter = super::super::selection_deferral_dirty_rtbh::connect(
             &mut manager,
             waiter,
             64,
             true,
             false,
-        ))
-    } else {
-        None
-    };
-    assert_eq!(manager.selection_deferred(family), selection);
-    let prefix = Prefix::V4(fixture_prefix(1));
-    let key = ExactExportKey::Unicast(prefix, 0);
-    manager.set_exact_export_rejection(peer, key.clone(), true);
-    let denial = PolicyFilteredRouteKey {
-        target_peer: peer,
-        source_peer: peer_v4(Ipv4Addr::new(192, 0, 2, 42)),
-        prefix,
-        path_id: 0,
-    };
-    manager.retire_member_denials(peer, &mut HashSet::from([denial]), settled);
-    assert_eq!(
-        manager
-            .peer_unexportable
-            .get(&peer)
-            .is_some_and(|keys| keys.contains(&key)),
-        !settled || selection
-    );
+        );
+        let v6 = Ipv6Prefix::new("2001:db8::1".parse().unwrap(), 128);
+        let refused = ExactExportKey::Unicast(Prefix::V6(v6), 0);
+        let peers = [1, 2].map(|n| peer_v4(Ipv4Addr::new(10, 91, 0, n)));
+        let mut feeds = peers.map(|peer| {
+            let encoder = super::super::exportability::MockExactExportEncoder::accepting(1);
+            encoder.set_profile(2, [refused.clone()]);
+            manager.handle_update(RibUpdate::SetPeerExportEncoder {
+                peer,
+                session_id: 0,
+                encoder,
+            });
+            register_direct_peer_with_families(&mut manager, peer, dual_stack_sendable())
+        });
+        let source = Ipv4Addr::new(192, 0, 2, 42);
+        distribute_dual_stack_routes(&mut manager, source, fixture_prefix(0), v6);
+        assert!(manager.selection_deferred((Afi::Ipv4, Safi::Unicast)));
+        let counted = |manager: &RibManager| {
+            peers.map(|peer| {
+                super::super::exportability::message_too_long_rejections(
+                    manager,
+                    peer,
+                    "ipv6_unicast",
+                )
+                .to_string()
+            })
+        };
+        assert_eq!(counted(&manager), ["1", "1"]);
+
+        let mut set_policy = |policy: &PolicyChain| {
+            let changes = batch_replacements(&peers, policy);
+            match mode {
+                "restore" => {
+                    manager
+                        .restore_export_policy_replacements_synchronously(changes)
+                        .unwrap();
+                }
+                "paced" => finish_paced_replacements(&mut manager, peers.to_vec(), policy),
+                "batch" => {
+                    manager
+                        .apply_export_policy_replacements_synchronously(changes)
+                        .unwrap();
+                }
+                _ => {
+                    for change in changes {
+                        manager
+                            .apply_export_policy_replacements_synchronously(vec![change])
+                            .unwrap();
+                    }
+                }
+            }
+            drain_resync_ticks(&mut manager);
+            let refusals = peers.map(|peer| manager.peer_unexportable.contains_key(&peer));
+            (refusals, counted(&manager))
+        };
+        let (refusals, _) = set_policy(&deny_prefixes_chain(&[Prefix::V6(v6)]));
+        assert_eq!(refusals, [false; 2], "{mode}: denied");
+        let (refusals, count) = set_policy(&deny_prefixes_chain(&[]));
+        assert_eq!(refusals, [true; 2], "{mode}: permitted again");
+        assert_eq!(count, ["2", "2"], "{mode}");
+        for feed in &mut feeds {
+            assert_eq!(refusal_events(feed), [], "{mode}: never sent");
+        }
+    }
 }
 
+/// A control tag hides a refused route from a client that is behind. No
+/// policy denies the route, and the refusal ends all the same.
 #[test]
-fn denied_refusal_waits_for_member_settlement() {
-    check_denial_hold(false, false);
-    check_denial_hold(true, false);
-}
+fn a_refusal_ends_when_a_control_tag_hides_the_route() {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let peer = peer_v4(Ipv4Addr::new(10, 91, 0, 1));
+    manager.handle_update(RibUpdate::SetPeerRsControl {
+        peer,
+        session_id: 0,
+        rs_control_asn: Some(64_512),
+    });
+    let mut feed = refusal_client(&mut manager, peer, 100, false, None, 4);
+    let source = Ipv4Addr::new(192, 0, 2, 42);
+    let (refused, sent) = (fixture_prefix(1), fixture_prefix(2));
+    refusal_announce(&mut manager, source, refused, 100, true);
+    refusal_announce(&mut manager, source, sent, 100, false);
+    assert_eq!(refusal_events(&mut feed), [('a', Prefix::V4(sent))]);
+    assert!(manager.peer_unexportable.contains_key(&peer));
 
-#[tokio::test]
-async fn denied_refusal_waits_for_selection_release() {
-    check_denial_hold(true, true);
+    let sender = manager.outbound_peers[&peer].clone();
+    let permits: Vec<_> = (0..sender.capacity())
+        .map(|_| sender.clone().try_reserve_owned().unwrap())
+        .collect();
+    refusal_announce(&mut manager, source, sent, 120, false);
+    assert!(manager.dirty_peers.contains(&peer));
+    // `0:65100`: not to this client.
+    let mut hidden = crate::test_support::make_route_with_lp(refused, source, 100);
+    AttrSet::edit(&mut hidden.attributes, |attributes| {
+        attributes.push(PathAttribute::Communities(vec![65_100]));
+    });
+    churn_fixture_source(&mut manager, vec![hidden], vec![]);
+    drop(permits);
+    drain_resync_ticks(&mut manager);
+    assert_eq!(refusal_events(&mut feed), [('a', Prefix::V4(sent))]);
+    assert_eq!(advertised_count(&mut manager, peer), 1);
+    assert!(!manager.peer_unexportable.contains_key(&peer));
 }
 
 #[test]
@@ -494,7 +592,7 @@ fn denied_ipv6_refusal_work_follows_refusals_not_table_size() {
             }
             let count = || {
                 crate::manager::slice_timing::group_work()
-                    .get("denied_refusal_probe")
+                    .get("unoffered_refusal_probe")
                     .copied()
                     .unwrap_or(0)
             };
