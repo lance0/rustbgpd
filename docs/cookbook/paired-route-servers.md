@@ -182,7 +182,11 @@ semantics and verification in
 3. **Wait for the shift** (operator-defined; verify on a member:
    the RS1-learned paths show demoted preference, best paths point at
    RS2-learned copies).
-4. **Do the maintenance.** Members stay converged via RS2.
+4. **Do the maintenance.** Members stay converged via RS2. For a brief daemon
+   restart or upgrade, run `sudo rbgp prepare-restart` before
+   `sudo systemctl stop rustbgpd` (or `restart`) so plain-GR members that did
+   not honor `GRACEFUL_SHUTDOWN` also keep RS1's routes across the stop; see
+   [Planned restart](../reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors).
 5. **Restore RS1**, wait for sessions and full table
    (`rbgp summary`, `rbgp rib sent <member> --count` plausible).
 6. **Clear the drain:** `rbgp gshut --all --clear` (the toggle does not
@@ -196,3 +200,19 @@ The honest caveat: the drain only moves members that honor
 Members that ignore it still reconverge onto RS2 when the sessions
 close — the drain turns that reconvergence from break-before-make into
 make-before-break for everyone who participates.
+
+### Taking a member router offline when Graceful Restart is enabled
+
+Stopping a GR-capable member router without draining it first causes
+route-server GR helpers to hold its routes stale and blackhole traffic to the
+stopped router until its routes expire: after the Restart Time that the member
+advertised, capped by `gr_peer_restart_time_max`, or later if both sides
+negotiated long-lived graceful restart. Two ways out:
+
+1. **Member-initiated (preferred):** enable `honor_graceful_shutdown = true` on
+   both route servers, have the member tag `GRACEFUL_SHUTDOWN` (`65535:0`), and
+   wait for traffic to move to its backup path before stopping the member.
+2. **Route-server-initiated:** drain and disable the member on both route
+   servers before taking it offline; `disable` sends Cease / Hard Reset so
+   stale routes are purged instead of held. See
+   [Enable / disable a peer](../reference/operations.md#enable--disable-a-peer).
