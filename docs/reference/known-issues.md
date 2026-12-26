@@ -12,7 +12,8 @@ resolved.
 ## Open issues
 
 - **A policy reload soon after one that changed very many routes can wait.**
-  This affects v0.90.1, and mostly an undo of a reload that denied most routes.
+  This affects v0.90.1 and v0.90.2, and mostly an undo of a reload that denied most
+  routes. The times below were measured with v0.90.1.
   After an export policy reload denies routes to clients of an update group, or
   allows them again, the RIB updates a record for every such route and client in
   the background. The next reload that gives these clients another policy
@@ -539,6 +540,17 @@ resolved.
   without an ESI is installed. On the sender, use
   `overlay_index_mode = "interface_less"`. `"gateway_ip"` works too if the
   receiver runs v0.90.1 or later.
+
+- **After a planned restart and a policy change, clients could miss most routes
+  of one address family (affected: v0.90.1).** This needs about 100 clients with
+  IPv4 and IPv6 in one update group and a million routes. Each client had at
+  least one route before the first family was released, such as an injected
+  blackhole or a route from a neighbor that nobody waits for, and the group's
+  export policy changed during the wait. The clients then missed most routes of
+  the released family until the other family was released too. The daemon ran
+  out of space to record what it sent to them. From v0.90.2, clients that had
+  at most 1,024 routes by then share this record; for the others, the limit
+  above still applies.
 
 - **A client without a sent-route record could get the same routes many times
   while an address family waited after a restart (affected: v0.90.1).** The
@@ -1217,8 +1229,9 @@ resolved.
   can miss most routes of that family, or keep their old attributes, until the
   other family is released too. Clients without Add-Path that are up
   and have at most 1,024 routes when that release starts share one list of its
-  routes, with room for about 1.7 million. Other clients each note its routes themselves, with room
-  for about 1 million for one client and 16 million for all of them together.
+  routes, with room for about 1.7 million. Other clients each note its routes
+  themselves, with room for about 1 million for one client and 16 million for all
+  of them together.
   If the record names more than 1,024 routes to withdraw, a route refresh for a
   released family can get no answer, and new changes then also wait, until the
   last family is released. See
