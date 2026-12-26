@@ -18,16 +18,16 @@ use rustbgpd_policy::sets::PrefixSet;
 use rustbgpd_policy::{NeighborSetMatch, Policy, PolicyAction, PolicyChain, sets::PrefixSetEntry};
 use rustbgpd_wire::BgpRole;
 
-const SRC_A: Ipv4Addr = Ipv4Addr::new(10, 254, 1, 1);
-const SRC_B: Ipv4Addr = Ipv4Addr::new(10, 254, 1, 2);
+pub(super) const SRC_A: Ipv4Addr = Ipv4Addr::new(10, 254, 1, 1);
+pub(super) const SRC_B: Ipv4Addr = Ipv4Addr::new(10, 254, 1, 2);
 const ORIGIN: u32 = 64_510;
 const V6_SRC: Ipv4Addr = Ipv4Addr::new(10, 254, 2, 1);
 
-fn pfx(n: u8) -> Ipv4Prefix {
+pub(super) fn pfx(n: u8) -> Ipv4Prefix {
     Ipv4Prefix::new(Ipv4Addr::new(10, 16, 0, n), 32)
 }
 
-fn peer_ctx(
+pub(super) fn peer_ctx(
     denied: Ipv4Prefix,
     addr: Option<IpAddr>,
     asn: Option<u32>,
@@ -53,7 +53,7 @@ fn peer_ctx(
     chain
 }
 
-fn cond_set(peer: PeerId) -> ConditionalAdvertisementSet {
+pub(super) fn cond_set(peer: PeerId) -> ConditionalAdvertisementSet {
     let name: Arc<str> = Arc::from("cond-v4");
     let adv = PolicyChain::new(vec![Policy {
         entries: [1, 6, 11, 16]
@@ -90,7 +90,7 @@ fn send(m: &mut RibManager, src: Ipv4Addr, ann: Vec<Route>, wd: Vec<(Prefix, u32
 }
 
 /// `route` with an origin AS, which a VRP can match.
-fn with_origin(mut route: Route) -> Route {
+pub(super) fn with_origin(mut route: Route) -> Route {
     let mut attributes: Vec<_> = route.attributes.iter().cloned().collect();
     attributes.push(PathAttribute::AsPath(AsPath {
         segments: vec![AsPathSegment::AsSequence(vec![ORIGIN])],
@@ -116,7 +116,7 @@ fn seed_v4(m: &mut RibManager, src: Ipv4Addr, count: usize, lp: u32) {
     }
 }
 
-fn own_up(
+pub(super) fn own_up(
     addr: Ipv4Addr,
     sid: u64,
     tx: mpsc::Sender<OutboundRouteUpdate>,
@@ -345,6 +345,48 @@ enum Event {
     Conditions(ConditionalAdvertisementSet),
 }
 
+/// One step of every job that the actor would run.
+pub(super) fn run_jobs(m: &mut RibManager, peer: PeerId) {
+    if m.first_group_build.is_some() {
+        m.advance_first_group_build();
+    }
+    if m.slow_handoff_runnable() {
+        m.advance_slow_handoff();
+    }
+    if m.initial_member_replays.runnable() {
+        let _ = m.service_initial_member_replay();
+    }
+    if m.validation_walk_runnable() {
+        m.advance_validation_walk();
+    }
+    if m.source_departure.is_some() {
+        m.advance_source_departure();
+    }
+    if m.unicast_release_runnable() {
+        m.advance_unicast_release();
+    }
+    if m.resync_tick_pending() || m.eor_retry_pending(peer) {
+        let _ = m.resync_dirty_peers(true);
+    }
+}
+
+/// Whether nothing is left to do for `peer`.
+pub(super) fn is_idle(m: &RibManager, peer: PeerId) -> bool {
+    !m.loc_rib.first_table_open(peer)
+        && !m.dirty_peers.contains(&peer)
+        && !m.force_outbound_peers.contains(&peer)
+        && m.owing(peer).is_none()
+        && m.first_group_build.is_none()
+        && m.slow_handoff.is_none()
+        && m.waiting_slow.is_empty()
+        && !m.is_initial_member_replay(peer)
+        && m.source_departure.is_none()
+        && !m.validation_walk_runnable()
+        && !m.unicast_release_runnable()
+        && !m.resync_tick_pending()
+        && !m.eor_retry_pending(peer)
+}
+
 impl Arm {
     fn new(mode: usize, paged: bool, client: PeerId) -> Self {
         let (_tx, rx) = mpsc::channel(64);
@@ -452,27 +494,7 @@ impl Arm {
 
     fn step(&mut self, peer: PeerId) {
         self.drain(peer);
-        if self.m.first_group_build.is_some() {
-            self.m.advance_first_group_build();
-        }
-        if self.m.slow_handoff_runnable() {
-            self.m.advance_slow_handoff();
-        }
-        if self.m.initial_member_replays.runnable() {
-            let _ = self.m.service_initial_member_replay();
-        }
-        if self.m.validation_walk_runnable() {
-            self.m.advance_validation_walk();
-        }
-        if self.m.source_departure.is_some() {
-            self.m.advance_source_departure();
-        }
-        if self.m.unicast_release_runnable() {
-            self.m.advance_unicast_release();
-        }
-        if self.m.resync_tick_pending() || self.m.eor_retry_pending(peer) {
-            let _ = self.m.resync_dirty_peers(true);
-        }
+        run_jobs(&mut self.m, peer);
         self.drain(peer);
     }
 
@@ -481,20 +503,7 @@ impl Arm {
         for _ in 0..10_000 {
             self.step(peer);
             drain_route_chunks(&mut self.m);
-            let idle = !self.m.loc_rib.first_table_open(peer)
-                && !self.m.dirty_peers.contains(&peer)
-                && !self.m.force_outbound_peers.contains(&peer)
-                && self.m.owing(peer).is_none()
-                && self.m.first_group_build.is_none()
-                && self.m.slow_handoff.is_none()
-                && self.m.waiting_slow.is_empty()
-                && !self.m.is_initial_member_replay(peer)
-                && self.m.source_departure.is_none()
-                && !self.m.validation_walk_runnable()
-                && !self.m.unicast_release_runnable()
-                && !self.m.resync_tick_pending()
-                && !self.m.eor_retry_pending(peer);
-            if idle {
+            if is_idle(&self.m, peer) {
                 break;
             }
         }

@@ -772,7 +772,11 @@ async fn gr_flowspec_replay_preserves_the_winner_without_updates() {
 
 /// A legal `FlowSpec` route with no destination-prefix component
 /// (IP-protocol match only), for the given address family.
-fn make_destless_flowspec_route(afi: Afi, peer: Ipv4Addr, protocol: u8) -> FlowSpecRoute {
+pub(super) fn make_destless_flowspec_route(
+    afi: Afi,
+    peer: Ipv4Addr,
+    protocol: u8,
+) -> FlowSpecRoute {
     let mut route = make_flowspec_route(peer);
     route.afi = afi;
     route.rule.components = vec![rustbgpd_wire::FlowSpecComponent::IpProtocol(vec![

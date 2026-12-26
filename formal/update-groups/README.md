@@ -154,7 +154,7 @@ A reload that builds its table in pages also compares the two tables in pages. I
 - More noted withdrawals of a held family than fit in a page. The code then keeps the record, and the client's other updates wait for the release.
 - A second hold that starts while a client's first table still goes out in pages. In the model the pages stop first. If a route that the client has changes before that hold, the code stops the pages too, and the RIB test `a_change_before_a_second_hold_reaches_the_client_at_the_release` covers it.
 - How a hold starts and ends: which peers it waits for, and the timer. The [End-of-RIB wait model](../eor-wait/README.md) covers that.
-- The first table of a client that keeps its own table, and a move from one reason for that to another, which leaves its pages as they are. `start_first_table` in [outbound_owing.rs](../../crates/rib/src/manager/outbound_owing.rs) sends it in pages by a cursor.
+- The first table of a client that keeps its own table, and a move from one reason for that to another, which leaves its pages and what it is owed as they are. `start_first_table` in [outbound_owing.rs](../../crates/rib/src/manager/outbound_owing.rs) sends it in pages by a cursor.
 - VPN, EVPN, FlowSpec and other families besides IPv4 and IPv6 unicast, which keep records of their own.
 - A client that connects while a release runs. The code gives it the rest of its table in pages behind the release, and treats the routes that it was already sent as current. The RIB tests in [late_clients.rs](../../crates/rib/src/manager/tests/selection_deferral_two_families/random/late_clients.rs) cover it.
 - A policy that changes while a client is down, and failures between the RIB and the client's socket.

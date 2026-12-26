@@ -90,32 +90,33 @@ impl RibManager {
             // content-identical chains from shattering anything.
             return None;
         }
+        let private = |membership: &GroupMembership| membership.group_id().is_none();
+        if private(&membership) && previous.as_ref().is_some_and(private) {
+            // Only the reason to have an own table changed. The table stays,
+            // with its pages and the keys that the client is owed. A caller
+            // whose change can affect the routes marks the client dirty.
+            self.update_groups.members.insert(peer, membership);
+            self.metrics.record_update_group_regroup();
+            self.refresh_update_group_gauges();
+            return None;
+        }
         // Owed keys were recorded against the old ownership. Capture admitted
         // OLD before marking dirty so regroup recovery retains its withdrawals.
         let replaying =
             self.fall_back_initial_member_replay(peer, PacedFallbackCause::GroupChanged);
-        // A client that only gets another reason to stay outside every group
-        // keeps the pages of its first table, and the keys it owes.
-        let private =
-            |membership: &GroupMembership| !matches!(membership, GroupMembership::Grouped(_));
-        let pages = self.loc_rib.first_table_open(peer)
-            && private(&membership)
-            && previous.as_ref().is_some_and(private);
-        if !pages {
-            self.end_first_table(peer, PacedFallbackCause::GroupChanged);
-            if [super::Afi::Ipv4, super::Afi::Ipv6, super::Afi::L2Vpn]
-                .into_iter()
-                .any(|afi| self.loc_rib.vpn_scan_rewinds(peer, afi).is_some())
-            {
-                self.note_paced_fallback(
-                    PacedJob::InitialReplay,
-                    PacedFallbackCause::GroupChanged,
-                    peer,
-                );
-            }
-            self.pass_on_resend(peer);
+        self.end_first_table(peer, PacedFallbackCause::GroupChanged);
+        if [super::Afi::Ipv4, super::Afi::Ipv6, super::Afi::L2Vpn]
+            .into_iter()
+            .any(|afi| self.loc_rib.vpn_scan_rewinds(peer, afi).is_some())
+        {
+            self.note_paced_fallback(
+                PacedJob::InitialReplay,
+                PacedFallbackCause::GroupChanged,
+                peer,
+            );
         }
-        if (!pages && self.drop_peer_owing(peer)) || replaying {
+        self.pass_on_resend(peer);
+        if self.drop_peer_owing(peer) || replaying {
             let marked = self.mark_outbound_dirty(peer);
             if marked && replaying {
                 self.restore_resync_episode(peer);
