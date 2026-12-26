@@ -36,7 +36,7 @@ impl fmt::Display for CliError {
                 write!(
                     f,
                     "cannot reach rustbgpd at {addr} ({detail})\n  \
-                     hint: only the daemon's user and root can open this socket; run rbgp with sudo"
+                     hint: this user may not open the daemon's socket; run rbgp with sudo"
                 )
             }
             CliError::Connect { addr, detail } => write!(
