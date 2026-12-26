@@ -873,6 +873,12 @@ fn pending_and_registered_first_table_answers_agree_for_orr_and_dual_stack_hold(
     }
 }
 
+/// A long run chooses the histories itself: `HOLD_FIRST=1000 HOLD_SEEDS=3000
+/// cargo test --release -p rustbgpd-rib --lib one_turn_join`.
+pub(super) fn setting(name: &str, default: u64) -> u64 {
+    std::env::var(name).map_or(default, |text| text.parse().unwrap())
+}
+
 pub(super) struct Rng(u64);
 
 impl Rng {
@@ -1644,8 +1650,17 @@ fn history(seed: u64) {
             .collect();
         // A family that is selected but waits for a refresh sends its routes.
         // Rows that a limit withheld follow only after that refresh.
+        // A limit removed in the hold recovers after it, so the client can
+        // still lack an injected route that the limit withheld.
         if s.manager.selection_deferred(held) {
-            assert_eq!(sent, injected, "seed {seed}: injected routes in the hold");
+            let withheld: Vec<_> = injected.difference(&sent).collect();
+            assert!(
+                sent.is_subset(&injected)
+                    && (withheld.is_empty()
+                        || s.manager.peer_has_outbound_limit_recovery(client())),
+                "seed {seed}: injected routes in the hold: {sent:?}, not {injected:?}; {}",
+                s.state()
+            );
             compare(&mut s, &[live], "in the hold");
         } else if txn == 0 {
             compare(&mut s, &sendable.clone(), "before the refresh");
@@ -1684,9 +1699,13 @@ fn history(seed: u64) {
 /// early, twice or never.
 #[test]
 fn random_histories_match_a_one_turn_join() {
+    // A limit withholds an injected route until the hold ends.
+    const WITHHELD: [u64; 4] = [8986, 12463, 31385, 33277];
     let _guard = PageSizeGuard::set(4, 16);
-    for seed in 0..200 {
-        history(seed);
+    let first = setting("HOLD_FIRST", 0);
+    match setting("HOLD_SEEDS", 0) {
+        0 => (0..200).chain(WITHHELD).for_each(history),
+        count => (first..first + count).for_each(history),
     }
 }
 
