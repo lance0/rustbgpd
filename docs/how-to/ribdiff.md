@@ -215,6 +215,9 @@ duplicates; multiplicity is compared):
   compared against the AS its session negotiated, and is incomparable while
   that session is down. An interface-only neighbor is matched at its learned
   link-local address (`fe80::2%swp1`) and is incomparable until it has one.
+  When more than one peer uses the same address, select one interface with
+  `--neighbor fe80::2%swp1`. A bare address or an omitted selector gives
+  exit 2 and lists the matching peers. Compare each interface separately.
 - `prefix`: `addr/len`; the family is inferred from the address.
 - `origin`: 0 = IGP, 1 = EGP, 2 = INCOMPLETE. Omit when absent.
 - `as_path`: flat ASN list (compared as one `AS_SEQUENCE`). Omit or `[]`

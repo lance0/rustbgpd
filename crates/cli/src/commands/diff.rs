@@ -273,8 +273,10 @@ where
         .map_err(CliError::from)
 }
 
-/// The daemon's neighbors by address: the AS the peer must have, negotiated
-/// families and the RPC selector (scoped for an IPv6 link-local neighbor).
+type LiveNeighbor<'a> = (Option<u32>, &'a [String], String);
+
+/// Index by address and interface so an explicit selector chooses the same
+/// peer for the ASN, negotiated families and route query.
 ///
 /// A neighbor with `remote_asn = "external"` or `"internal"` (read as 0 with
 /// its mode) has the AS its session negotiated, `None` while it is not
@@ -284,7 +286,7 @@ where
 /// session or configured families.
 fn live_neighbor_map(
     neighbors: &[crate::proto::NeighborState],
-) -> BTreeMap<IpAddr, (Option<u32>, &[String], String)> {
+) -> BTreeMap<(IpAddr, &str), LiveNeighbor<'_>> {
     let mut map = BTreeMap::new();
     for state in neighbors {
         let Some(config) = state
@@ -302,11 +304,12 @@ fn live_neighbor_map(
         let Ok(addr) = bare_ip_rpc_address(address).parse::<IpAddr>() else {
             continue;
         };
-        let selector = if config.interface.is_empty() {
-            address.to_string()
+        let interface = if config.interface.is_empty() {
+            address.split_once('%').map_or("", |(_, zone)| zone)
         } else {
-            format!("{addr}%{}", config.interface)
+            config.interface.as_str()
         };
+        let selector = crate::commands::neighbor::scoped_address(address, interface);
         let remote_asn = match crate::proto::RemoteAsnMode::try_from(config.remote_asn_mode) {
             Ok(crate::proto::RemoteAsnMode::External | crate::proto::RemoteAsnMode::Internal) => {
                 state
@@ -321,7 +324,7 @@ fn live_neighbor_map(
             .negotiated_session
             .as_ref()
             .map_or(&[][..], |session| session.families.as_slice());
-        map.insert(addr, (remote_asn, negotiated, selector));
+        map.insert((addr, interface), (remote_asn, negotiated, selector));
     }
     map
 }
@@ -435,7 +438,30 @@ async fn run(connection: Connection, opts: &AdvertisedDiffOpts) -> Result<(Strin
             .get(peer_addr)
             .map_or_else(|| peer_addr.to_string(), Clone::clone);
         let snapshot_bucket = snapshot.peers.remove(peer_addr);
-        let Some((remote_asn, negotiated_families, selector)) = neighbor_map.get(peer_addr) else {
+        let neighbor = if let Some((_, zone)) = peer_display.split_once('%') {
+            neighbor_map.get(&(*peer_addr, zone))
+        } else {
+            let mut matches = neighbor_map
+                .range((*peer_addr, "")..)
+                .take_while(|((addr, _), _)| addr == peer_addr)
+                .map(|(_, peer)| peer)
+                .peekable();
+            let first = matches.next();
+            if matches.peek().is_some() {
+                let choices = first
+                    .into_iter()
+                    .chain(matches)
+                    .map(|(_, _, selector)| selector.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                report.incomparable_reasons.push(format!(
+                    "peer {peer_display}: ambiguous address; select one with --neighbor: {choices}"
+                ));
+                continue;
+            }
+            first
+        };
+        let Some((remote_asn, negotiated_families, selector)) = neighbor else {
             report.incomparable_reasons.push(format!(
                 "peer {peer_display}: not configured on the daemon; equality refused"
             ));
@@ -500,8 +526,7 @@ async fn run(connection: Connection, opts: &AdvertisedDiffOpts) -> Result<(Strin
             },
             limits,
         );
-        // An explicit scoped --neighbor goes out as given, so the daemon refuses
-        // a scope that does not match; otherwise the configured scope.
+        // Preserve an explicit selector's spelling after matching its parsed IP and zone.
         let selector = peer_filter.scoped_labels.get(peer_addr).unwrap_or(selector);
         fetch_advertised_into(
             &mut rib_client,
@@ -1477,13 +1502,14 @@ mod tests {
             retained,
         ];
         let map = live_neighbor_map(&rows);
-        let entry = |addr: &str| {
-            map.get(&addr.parse::<IpAddr>().unwrap())
+        let entry = |addr: &'static str| {
+            let (ip, zone) = addr.split_once('%').unwrap_or((addr, ""));
+            map.get(&(ip.parse::<IpAddr>().unwrap(), zone))
                 .map(|(asn, _, selector)| (*asn, selector.as_str()))
         };
         // Mutation-red: keying by `config.address` loses the bound row, and
         // comparing `config.remote_asn` reads 0.
-        assert_eq!(entry("fe80::2"), Some((Some(65009), "fe80::2%swp1")));
+        assert_eq!(entry("fe80::2%swp1"), Some((Some(65009), "fe80::2%swp1")));
         assert_eq!(entry("192.0.2.3"), Some((None, "192.0.2.3")));
         assert_eq!(entry("192.0.2.4"), Some((Some(65001), "192.0.2.4")));
         assert_eq!(entry("192.0.2.5"), Some((Some(65005), "192.0.2.5")));
@@ -3127,11 +3153,15 @@ mod tests {
         // The daemon reports the bare address and the interface separately.
         let mut configured = neighbor("fe80::2", PEER_ASN);
         configured.config.as_mut().unwrap().interface = "eth0".to_string();
-        *server.state.list_neighbors_response.lock().await = vec![configured];
+        let mut sibling = neighbor("fe80::2", PEER_TWO_ASN);
+        sibling.config.as_mut().unwrap().interface = "eth1".into();
+        sibling.negotiated_session = None;
+        *server.state.list_neighbors_response.lock().await = vec![configured, sibling];
         *server.state.list_route_pages.lock().await =
             vec![page(vec![live_route("10.0.0.0", 0)], "", 1)];
         let mut filtered = opts(file.path());
         filtered.peers = vec!["fe80:0:0:0:0:0:0:2%eth0".to_string()];
+        filtered.families = vec!["ipv4_unicast".into()];
 
         let (rendered, code) = run_against(&server, &filtered).await.unwrap();
         assert_eq!(code, EXIT_IN_SYNC, "output was:\n{rendered}");
@@ -3151,16 +3181,33 @@ mod tests {
             "fe80:0:0:0:0:0:0:2%eth0"
         );
 
-        // An explicit scoped --neighbor goes out exactly as given, so the
-        // daemon judges its scope; the daemon refuses a bare link-local one.
+        // The requested spelling also reaches the route query.
         let requests = server.state.list_route_requests.lock().await;
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].neighbor_address, "fe80:0:0:0:0:0:0:2%eth0");
         assert_eq!(requests[1].neighbor_address, "fe80:0:0:0:0:0:0:2%eth0");
         drop(requests);
 
-        // Without --neighbor, the configured scope selects the neighbor.
         server.state.list_route_requests.lock().await.clear();
+        filtered.json = false;
+        for peers in [vec![], vec!["fe80::2".into()]] {
+            filtered.peers = peers;
+            let (reason, code) = run_against(&server, &filtered).await.unwrap();
+            assert_eq!(code, EXIT_INCOMPARABLE);
+            assert!(reason.contains("fe80::2%eth0") && reason.contains("fe80::2%eth1"));
+        }
+        filtered.peers = vec!["fe80::2%eth1".into()];
+        let (reason, code) = run_against(&server, &filtered).await.unwrap();
+        assert_eq!(code, EXIT_INCOMPARABLE);
+        assert!(reason.contains("ASN mismatch"));
+        filtered.peers = vec!["fe80::2%missing".into()];
+        let (reason, code) = run_against(&server, &filtered).await.unwrap();
+        assert_eq!(code, EXIT_INCOMPARABLE);
+        assert!(reason.contains("not configured"));
+        assert!(server.state.list_route_requests.lock().await.is_empty());
+
+        // Without --neighbor, a unique configured scope selects the neighbor.
+        server.state.list_neighbors_response.lock().await.pop();
         *server.state.list_route_pages.lock().await =
             vec![page(vec![live_route("10.0.0.0", 0)], "", 1)];
         filtered.peers.clear();
