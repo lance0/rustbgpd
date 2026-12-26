@@ -3021,14 +3021,16 @@ impl PeerManager {
                 ))
                 .await
                 .map_err(|error| {
-                    let refused = matches!(
+                    let no_effect = matches!(
                         error,
                         rustbgpd_transport::PeerCommandError::PendingRibAdmission
+                            | rustbgpd_transport::PeerCommandError::TimedOut { .. }
                     );
                     let message = format!("failed to hot-apply runtime knobs to {peer}: {error}");
-                    // With no policy step before it, a refused knob change is
-                    // the update's first step, and it had no effect.
-                    if refused && !policies_changed {
+                    // With no policy step before it, a refused or withdrawn
+                    // (timed-out) knob change is the update's first step, and
+                    // it had no effect.
+                    if no_effect && !policies_changed {
                         PeerLifecycleError::Precondition(message)
                     } else {
                         PeerLifecycleError::Internal(message)

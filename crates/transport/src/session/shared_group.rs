@@ -836,9 +836,12 @@ impl PeerSession {
                 afi,
                 safi,
                 replay_retained,
+                ticket,
                 reply,
             } => {
-                let _ = reply.send(self.answer_route_refresh(afi, safi, replay_retained));
+                if ticket.claim() {
+                    let _ = reply.send(self.answer_route_refresh(afi, safi, replay_retained));
+                }
                 None
             }
             crate::PeerCommand::ExplainImportPolicy {
