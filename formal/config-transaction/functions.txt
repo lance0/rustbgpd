@@ -1,4 +1,4 @@
-reviewed: bd4f2bba63c4da5e
+reviewed: ba403438fad7db7c
 src/config_transaction_control.rs check_revertible 5858380a0337e32d
 src/config_transaction_control.rs ConfigTransactionController::revertible_document 0393527e4ea80adc
 src/config_transaction_control.rs ConfigTransactionController::refuse_changed_sources 66a27ca405296ec6
@@ -20,7 +20,7 @@ src/config_persister.rs ConfigPersister::persist 9813f565ecd1c419
 src/config_persister.rs ConfigPersister::verify_on_disk 4d9964db9c2fe1b5
 src/confirm_journal.rs StagedWrite::commit_if acf0ed43de571cee
 src/confirm_journal.rs StagedWrite::publish_with 1d7a3b0cc47530f2
-src/confirm_journal/v3.rs LaunchIdentity::boot_revert_check_io_with 8859be2e18ac46ba
+src/confirm_journal/v3.rs LaunchIdentity::boot_revert_check_io_with 3030826091e1d2bf
 src/confirm_journal/v3.rs LaunchIdentity::publish_with 4f229372a0c1fb81
 src/confirm_journal/v3.rs PendingFiles::remove_locator_authority 6c1d1ab3cf98485a
 src/confirm_journal/v3.rs Entry::publish_with 0a1b137c28d32b1a

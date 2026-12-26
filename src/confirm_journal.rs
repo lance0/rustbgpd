@@ -9,6 +9,17 @@ use std::io::{self, Write as _};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
+/// Modification time of an open config file. Read from the open file and not
+/// from its path, which an editor may have replaced since.
+pub(crate) fn file_mtime(file: &File) -> Option<std::time::Duration> {
+    file.metadata()
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+}
+
 /// Exact publication boundary for an atomic write.
 ///
 /// The variants are selected by control flow around `rename(2)`, never by

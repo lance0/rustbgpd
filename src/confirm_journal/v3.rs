@@ -237,6 +237,7 @@ impl LaunchIdentity {
             let (_, file) = target.replace_retaining_file(raw_toml.as_bytes())?;
             (file, Some(backup_suffix))
         };
+        let accepted = accepted.with_restored_write_mtime(super::file_mtime(&restored_file));
         accepted.record_published_file(restored_file);
 
         step(BootStep::LocatorUnlink)?;
