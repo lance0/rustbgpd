@@ -313,13 +313,23 @@ impl Rows {
         }
     }
 
-    /// Our rows send no prefix to a VTEP that is not one of its next hop.
-    fn check(&self, vteps: &BTreeMap<(u32, IpAddr), BTreeSet<IpAddr>>, context: &str) {
+    /// Our routes and FDB rows send no prefix to a VTEP that is not one of its
+    /// next hop, whoever has the neighbor. A foreign neighbor of a next hop in
+    /// `broken` can be wrong.
+    fn check(
+        &self,
+        vteps: &BTreeMap<(u32, IpAddr), BTreeSet<IpAddr>>,
+        broken: &BTreeSet<(u32, IpAddr)>,
+        context: &str,
+    ) {
         for (&(table_id, prefix), &(next_hop, ours)) in &self.routes {
             let vrf = VRFS.iter().find(|vrf| vrf.1 == table_id).unwrap();
-            let Some(&(router_mac, true)) = self.neighbors.get(&(vrf.2, next_hop)) else {
+            let Some(&(router_mac, marked)) = self.neighbors.get(&(vrf.2, next_hop)) else {
                 continue;
             };
+            if !marked && broken.contains(&(vrf.2, next_hop)) {
+                continue;
+            }
             let Some(&(dst, true)) = self.fdb.get(&(vrf.2, router_mac)) else {
                 continue;
             };
@@ -335,7 +345,7 @@ impl Rows {
 #[derive(Default)]
 struct Foreign {
     fdb: Vec<(u32, MacAddress)>,
-    neighbors: Vec<(u32, IpAddr)>,
+    neighbors: BTreeMap<(u32, IpAddr), MacAddress>,
 }
 
 impl Foreign {
@@ -346,9 +356,12 @@ impl Foreign {
             h.pre_load_l3_vxlan_fdb(ifindex, router_mac, ipa("10.9.9.9"), false);
             self.fdb.push((ifindex, router_mac));
         } else {
-            let next_hop = vtep(r.below(VTEPS));
-            h.pre_load_l3_neighbor(ifindex, next_hop, mac(9), false);
-            self.neighbors.push((ifindex, next_hop));
+            let row = (ifindex, vtep(r.below(VTEPS)));
+            // Half of them keep the Router MAC that is there.
+            let there = h.l3_neighbors().get(&row).map(|row| row.router_mac);
+            let router_mac = there.filter(|_| r.one_in(2)).unwrap_or(mac(9));
+            h.pre_load_l3_neighbor(ifindex, row.1, router_mac, false);
+            self.neighbors.insert(row, router_mac);
         }
     }
 
@@ -357,8 +370,9 @@ impl Foreign {
             let expected = (ipa("10.9.9.9").into(), false);
             assert_eq!(rows.fdb.get(key), Some(&expected), "{context}");
         }
-        for key in &self.neighbors {
-            assert_eq!(rows.neighbors.get(key), Some(&(mac(9), false)), "{context}");
+        for (key, router_mac) in &self.neighbors {
+            let expected = (*router_mac, false);
+            assert_eq!(rows.neighbors.get(key), Some(&expected), "{context}");
         }
     }
 
@@ -366,7 +380,7 @@ impl Foreign {
         for (ifindex, router_mac) in self.fdb.drain(..) {
             let _ = h.force_remove_l3_vxlan_fdb(ifindex, router_mac);
         }
-        for (ifindex, next_hop) in self.neighbors.drain(..) {
+        for (ifindex, next_hop) in std::mem::take(&mut self.neighbors).into_keys() {
             h.force_remove_l3_neighbor(ifindex, next_hop);
         }
     }
@@ -385,6 +399,9 @@ async fn random_changes_end_like_a_fresh_start() {
         let mut want = Want::new();
         // Of each next hop: the VTEP itself, or all that a gateway was behind.
         let mut vteps: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+        // Next hops of a foreign neighbor that the table wanted meanwhile.
+        let mut broken = BTreeSet::new();
+        let mut settled = true;
         for step in 1..=7 {
             let context = format!("seed {seed} step {step}");
             world.change(&mut r);
@@ -407,11 +424,17 @@ async fn random_changes_end_like_a_fresh_start() {
             if r.one_in(6) {
                 foreign.add(&mut r, &h.handle);
             }
+            broken.retain(|row| foreign.neighbors.contains_key(row));
+            let running = old.iter().filter(|_| !settled);
+            let hops = want.iter().chain(running);
+            let hops = hops.map(|(&(vrf, _), hop)| (VRFS[vrf].2, hop.next_hop));
+            broken.extend(hops.filter(|row| foreign.neighbors.contains_key(row)));
             let mut rows = Rows::of(&h.handle);
             let written = h.handle.l3_op_log().len();
             h.intent_tx.send(intent(step, &want)).unwrap();
             // Sometimes the next change comes before this one is done.
-            if !r.one_in(4) {
+            settled = !r.one_in(4);
+            if settled {
                 wait_for_generation(&mut h, step).await;
                 for _ in 0..r.below(3) {
                     next_periodic_report(&mut h).await;
@@ -419,7 +442,7 @@ async fn random_changes_end_like_a_fresh_start() {
             }
             for op in &h.handle.l3_op_log()[written..] {
                 rows.apply(op);
-                rows.check(&vteps, &format!("{context} after {op:?}"));
+                rows.check(&vteps, &broken, &format!("{context} after {op:?}"));
             }
             assert_eq!(rows, Rows::of(&h.handle), "{context}");
             foreign.check(&rows, &context);

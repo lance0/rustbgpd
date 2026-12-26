@@ -743,10 +743,10 @@ impl RibManager {
         });
     }
 
-    /// Clients with an empty record, or one with only the common list of the
-    /// other family, note what the release sends them as one bit each in a
-    /// common key list. Any other record, and one there is no room for,
-    /// lists its own keys.
+    /// Clients with an empty record, one with only the common list of the
+    /// other family, or one with up to a page of own keys, note what the
+    /// release sends them as one bit each in a common key list. Any other
+    /// record, and one there is no room for, lists its own keys.
     fn join_release_key_list(&mut self, peers: &[PeerId], afi: Afi) {
         let index = usize::from(afi == Afi::Ipv6);
         let rows = self.indexed_prefixes(afi);

@@ -225,6 +225,8 @@ impl Lab {
 }
 
 /// `spare` is the room for more records after the client has fallen behind.
+/// With `own_keys`, the client notes the released routes itself, not on the
+/// shared list.
 /// Whether a record was then refused for lack of room.
 #[expect(
     clippy::too_many_lines,
@@ -237,10 +239,12 @@ fn a_client_behind_asks(
     ask: Ask,
     then: Then,
     spare: usize,
+    own_keys: bool,
 ) -> bool {
     let released = if waiting == V4 { V6 } else { V4 };
-    let context =
-        format!("{families:?}, {waiting:?} waits, {moves:?}, {ask:?}, {then:?}, spare {spare}");
+    let context = format!(
+        "{families:?}, {waiting:?} waits, {moves:?}, {ask:?}, {then:?}, {spare}, {own_keys}"
+    );
     let (_tx, rx) = mpsc::channel(64);
     let waiters = [(WAITERS[0], released), (WAITERS[1], waiting)];
     let waiter = |(address, family)| SelectionDeferralWaiterConfig {
@@ -293,6 +297,9 @@ fn a_client_behind_asks(
     let limited = matches!(ask, Ask::RaiseLimit | Ask::RemoveLimit);
     if limited {
         lab.limit(Some(LIMIT));
+    }
+    if own_keys {
+        lab.m.pending_group_admitted.fail_next_allocation_for_test();
     }
     lab.m.handle_update(end_of_rib(WAITERS[0], released));
     lab.settle();
@@ -373,7 +380,7 @@ fn a_client_behind_asks(
 
 const ASKS: [Ask; 4] = [Ask::RaiseLimit, Ask::RemoveLimit, Ask::Refresh, Ask::Resend];
 
-fn every_case(thens: &[Then], spare: usize) -> usize {
+fn every_case(thens: &[Then], spare: usize, own_keys: bool) -> usize {
     let mut refused = 0;
     for (families, waiting) in [
         (&[V4, V6][..], V6),
@@ -387,7 +394,7 @@ fn every_case(thens: &[Then], spare: usize) -> usize {
             for ask in ASKS {
                 for &then in thens {
                     let refused_now =
-                        a_client_behind_asks(families, waiting, moves, ask, then, spare);
+                        a_client_behind_asks(families, waiting, moves, ask, then, spare, own_keys);
                     refused += usize::from(refused_now);
                 }
             }
@@ -400,13 +407,16 @@ fn every_case(thens: &[Then], spare: usize) -> usize {
 /// released.
 #[test]
 fn a_client_that_fell_behind_beside_a_hold_gets_what_it_asks_for() {
-    assert_eq!(every_case(&[Then::Nothing], usize::MAX), 0);
+    for own_keys in [false, true] {
+        assert_eq!(every_case(&[Then::Nothing], usize::MAX, own_keys), 0);
+    }
 }
 
 /// The same with no room for more records of sent routes. The routes of the
-/// waiting family that the new policy denies still leave at the release.
+/// waiting family that the new policy denies still leave at the release. A
+/// client on the shared list would need no more room.
 #[test]
 fn a_client_behind_without_record_room_still_loses_denied_routes() {
     let thens = [Then::Nothing, Then::Slow, Then::Policy, Then::OwnPolicy];
-    assert!(every_case(&thens, 200) > 0);
+    assert!(every_case(&thens, 200, true) > 0);
 }

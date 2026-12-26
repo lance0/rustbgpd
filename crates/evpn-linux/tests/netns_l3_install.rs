@@ -3180,6 +3180,93 @@ async fn check_gateway_traffic(lab: &GatewayLab) {
     actor_join.await.unwrap();
 }
 
+/// While another VTEP has the MAC of a gateway host as its Router MAC, packets
+/// go to the VTEP of the later, ordinary route of the prefix.
+#[tokio::test]
+async fn linux_reconcile_actor_uses_the_later_route_while_a_gateway_is_refused() {
+    use rustbgpd_evpn::{EthernetSegmentIdentifier, EthernetTagId, EvpnInstanceId, ip_vrf};
+    const TEST: &str = "linux_reconcile_actor_uses_the_later_route_while_a_gateway_is_refused";
+    let [via, other, later] = ["10.0.0.2", "10.0.0.3", "10.0.0.4"];
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run the later route test");
+        return;
+    }
+    let mac = |last| MacAddress::new([0x02, 0, 0, 0, 0, last]);
+    if !is_inner() {
+        let ns = NetnsFixture::create("later-route");
+        setup_topology(&ns, TABLE_ID, L3VNI, LOCAL_VTEP, mac(1));
+        let script = format!(
+            "ip link add uplink type dummy; ip link set uplink up
+             ip addr add 172.16.1.1 dev vrf-test
+             for vtep in {via} {other} {later}; do
+                ip route add $vtep dev uplink
+                ip neigh add $vtep lladdr 02:00:00:00:01:01 dev uplink
+             done"
+        );
+        ns.exec("sh", &["-ec", &script]);
+        run_inner(&ns, TEST);
+        return;
+    }
+
+    let vni = EvpnInstanceId::new(200).unwrap();
+    let mut ip_vrfs = actor_ip_vrfs(mac(1));
+    ip_vrfs.mark_referenced_by_l2vni("vrf-test".to_string(), vni);
+    let ordinary = |prefix, vtep: &str, last| ip_vrf::ProjectedIpPrefixRoute {
+        rd: "65000:100".parse().unwrap(),
+        prefix: v4_prefix([10, prefix, 0, 0], 16),
+        next_hop: vtep.parse().unwrap(),
+        gateway: std::net::Ipv4Addr::UNSPECIFIED.into(),
+        esi: EthernetSegmentIdentifier::ZERO,
+        ethernet_tag: EthernetTagId(0),
+        l3vni: L3VNI,
+        route_targets: vec!["65000:100".parse().unwrap()],
+        router_mac: Some(mac(last)),
+    };
+    let mut via_gateway = ordinary(50, via, 0x50);
+    via_gateway.router_mac = None;
+    via_gateway.gateway = "172.16.10.50".parse().unwrap();
+    let hosts = [ip_vrf::ProjectedOverlayIndexRoute {
+        vni,
+        host_ip: via_gateway.gateway,
+        mac: mac(0x50),
+        next_hop: via_gateway.next_hop,
+        mobility_sequence: None,
+        sticky: false,
+    }];
+    let mut actor = spawn_reconcile_actor(ReconcileActorConfig::for_tests()).await;
+    for (generation, refused) in [(1, true), (2, false), (3, true)] {
+        let mut routes = vec![via_gateway.clone(), ordinary(50, later, 4)];
+        let mut expected = vec![format!("10.50.0.1={}", if refused { later } else { via })];
+        if refused {
+            routes.push(ordinary(60, other, 0x50));
+            expected.push(format!("10.60.0.1={other}"));
+        }
+        let table =
+            ip_vrf::project_ip_prefix_routes_with_overlay_index(&ip_vrfs, routes, hosts.clone());
+        let intent = actor_intent(generation, ip_vrfs.clone(), table);
+        actor.0.send(intent).unwrap();
+        wait_for_report_generation(&mut actor.1, generation).await;
+        // It sends until its input ends.
+        let script = include_str!("scripts/router-mac-traffic.py");
+        let traffic = Command::new("sh")
+            .args(["-c", "sleep 0.5 | python3 -c \"$@\"", "sh", script])
+            .args(["4", "172.16.1.1"])
+            .args(&expected)
+            .output()
+            .unwrap();
+        let output = String::from_utf8(traffic.stdout).unwrap();
+        println!("refused {refused}: host, right VTEP, wrong VTEP, gap: {output}");
+        assert_eq!(output.lines().count(), 1 + expected.len());
+        for line in output.lines().skip(1) {
+            let fields: Vec<_> = line.split(' ').collect();
+            assert!(fields[1].parse::<u32>().unwrap() > 100, "{line}");
+            assert_eq!(fields[2], "0", "{line}");
+        }
+    }
+    actor.2.cancel();
+    actor.3.await.unwrap();
+}
+
 /// A prefix with an ESI and an ordinary one share a VTEP, and the kernel holds
 /// the rows that v0.90.0 wrote for both. The new version refuses the ESI
 /// prefix, so its route and its FDB row must go, and the ordinary rows stay.
@@ -3297,7 +3384,8 @@ async fn router_mac_moves(test: &str, v6: bool) {
     /// (prefix, VTEP, Router MAC) of each route.
     type Routes = &'static [(u8, u8, u8)];
     // The last part of a case is what follows 300 ms later.
-    const CASES: [(&str, Routes, Routes, Option<Routes>); 4] = [
+    const TAKEN: &str = "another program has taken the neighbor of the old VTEP";
+    const CASES: [(&str, Routes, Routes, Option<Routes>); 5] = [
         (
             "the old VTEP gets a new MAC",
             &[(0, 0, 0), (1, 1, 1)],
@@ -3321,6 +3409,12 @@ async fn router_mac_moves(test: &str, v6: bool) {
             &[(0, 0, 0), (1, 1, 1)],
             &[(1, 1, 0)],
             Some(&[(0, 0, 2), (1, 1, 0)]),
+        ),
+        (
+            TAKEN,
+            &[(0, 0, 0), (1, 1, 1)],
+            &[(1, 1, 1)],
+            Some(&[(1, 1, 0)]),
         ),
     ];
 
@@ -3405,6 +3499,11 @@ async fn router_mac_moves(test: &str, v6: bool) {
                 let Some(routes) = routes else { continue };
                 if generation == 3 {
                     tokio::time::sleep(Duration::from_millis(300)).await;
+                    if name == TAKEN {
+                        let (old, mac) = (vtep(0), "02:00:00:00:00:50");
+                        let args = ["neigh", "replace", &old, "lladdr", mac];
+                        run("ip", &[&args[..], &["dev", "l3vxlan-test"]].concat());
+                    }
                 }
                 actor.0.send(intent(generation, routes)).unwrap();
                 wait_for_report_generation(&mut actor.1, generation).await;
@@ -3421,6 +3520,9 @@ async fn router_mac_moves(test: &str, v6: bool) {
             assert!(traffic.wait().unwrap().success());
             actor.2.cancel();
             actor.3.await.unwrap();
+            if name == TAKEN {
+                run("ip", &["neigh", "del", &vtep(0), "dev", "l3vxlan-test"]);
+            }
         }
     }
 }
