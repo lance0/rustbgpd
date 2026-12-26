@@ -10000,9 +10000,10 @@ impl RibManager {
                 // units for a short budget. The first queued message, a lost
                 // notice lane or a unit that would not fit ends the turn: the
                 // next unit may cost as much as the longest one so far. A unit
-                // can lower the budget.
+                // can lower the budget for the rest of the turn.
                 let started = source_departure::quiet_clock();
-                let budget = source_departure::QUIET_LOOP_BUDGET.min(self.remaining_poll_budget());
+                let mut budget =
+                    source_departure::QUIET_LOOP_BUDGET.min(self.remaining_poll_budget());
                 let mut first = true;
                 loop {
                     let unit = source_departure::quiet_clock();
@@ -10014,7 +10015,9 @@ impl RibManager {
                         self.departure_units_this_turn += 1;
                         source_departure::charge_quiet_unit(departed);
                     }
-                    let limit = self.take_quiet_run_limit().unwrap_or(budget);
+                    if let Some(limit) = self.take_quiet_run_limit() {
+                        budget = budget.min(limit);
+                    }
                     let now = source_departure::quiet_clock();
                     // A primary dispatch ends the turn and says nothing about
                     // the cost of a departure unit.
@@ -10030,7 +10033,7 @@ impl RibManager {
                         || self.source_departure.is_none()
                         || self.dampening_history.notice_failed()
                         || !self.source_departure_quiet()
-                        || now - started + longest_departure_unit >= budget.min(limit)
+                        || now - started + longest_departure_unit >= budget
                     {
                         break;
                     }
