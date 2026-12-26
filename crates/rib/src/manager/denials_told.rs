@@ -491,10 +491,15 @@ impl RibManager {
         }
     }
 
+    /// Pages wait for the end of an open distribution window. Route input
+    /// denies nothing before that, and a page after each of its messages would
+    /// read the same rows again and again. The bounds of the window let the
+    /// pages go on while the input never stops.
     pub(super) fn denial_scans_runnable(&self) -> bool {
-        !self.denials_told.scanning.is_empty()
-            || !self.denials_told.unused.is_empty()
-            || self.denials_released()
+        !self.distribution_window_open()
+            && (!self.denials_told.scanning.is_empty()
+                || !self.denials_told.unused.is_empty()
+                || self.denials_released())
     }
 
     pub(super) fn advance_denial_scans(&mut self) -> bool {

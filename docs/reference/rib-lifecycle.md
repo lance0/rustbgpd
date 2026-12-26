@@ -1567,21 +1567,24 @@ changed sessions to the RIB, which moves them by one of three paths.
   together. A page holds 1,024 rows and events, or all denied paths of one
   route for one client if those are more. A pass tells denials up to the newest
   one at its start, so steady input cannot hold it back, and later ones follow
-  live or in the next pass. A path that is permitted or withdrawn before its
-  page gets no event. No reload waits for these pages. If the pages of a reload
-  compared the two tables, a path that both deny keeps its number, and a moving
-  client keeps its number and its place. Otherwise, as when it joins a group
-  with other clients, it reads the new table from the beginning and skips each
-  path that it was told of before the move and that both tables have denied
-  since. For that it remembers the last two tables that it left. The denied
-  paths of a table whose last client has left stay in memory until no pass
-  needs them, and are then freed in pages. An event can repeat after a third
-  move before the pass ends, for a path that the old group permits before the
-  pass reaches it, and after a selection hold, which keeps events back until it
-  ends. A new session starts with nothing told. A full writer or a due resync
-  has no effect on these events. A client that leaves its group for a table of
-  its own writes its own record of the denied paths in that turn, and a group
-  that it joins later skips the paths in it
+  live or in the next pass. A page waits until the input that is being
+  distributed together has gone out: normally at most 256 messages, 1,024
+  prefixes or 5 ms, and up to 16,384 routes for the parts of a large UPDATE. A
+  path that is permitted or withdrawn before its page gets no event. No reload
+  waits for these pages. If the pages of a reload compared the two tables, a
+  path that both deny keeps its number, and a moving client keeps its number
+  and its place. Otherwise, as when it joins a group with other clients, it
+  reads the new table from the beginning and skips each path that it was told
+  of before the move and that both tables have denied since. For that it
+  remembers the last two tables that it left. The denied paths of a table whose
+  last client has left stay in memory until no pass needs them, and are then
+  freed in pages. An event can repeat after a third move before the pass ends,
+  for a path that the old group permits before the pass reaches it, and after a
+  selection hold, which keeps events back until it ends. A new session starts
+  with nothing told. A full writer or a due resync has no effect on these
+  events. A client that leaves its group for a table of its own writes its own
+  record of the denied paths in that turn, and a group that it joins later
+  skips the paths in it
   ([`tests/pcb_reload/denials.rs`](../../crates/rib/src/manager/tests/pcb_reload/denials.rs)).
   An occupied destination already has its table, and an authoritative batch
   adopts a prepared table handed over from a classified single-group clean

@@ -223,8 +223,58 @@ fn move_in_pages(exchange: &mut Exchange, policy: &PolicyChain) -> usize {
     commit
 }
 
+/// How many denied prefixes the pages have read on this thread.
+fn rows_read() -> usize {
+    let work = crate::manager::slice_timing::group_work();
+    work.get("denial_scan_rows").copied().unwrap_or(0)
+}
+
+/// The first table of a source comes in many small messages and the policy
+/// denies all of it. The pages read a few rows for each message, not a page,
+/// however large the table gets.
+#[tokio::test(start_paused = true)]
+async fn a_load_in_small_messages_reads_each_denied_row_a_few_times() {
+    const CLIENTS: u8 = 3;
+    const ROUTES_PER_MESSAGE: u16 = 10;
+    for messages in [400, 1600] {
+        let policy = denying(OLD, |entry| entry.match_local_pref_ge = Some(DENIED));
+        let mut exchange = installed(TRANSPARENT, CLIENTS, 1, 1, |_, _| true, &policy);
+        super::super::distribution_window::untimed_window(&mut exchange.manager);
+        exchange.manager.flush_poll_budget = std::time::Duration::ZERO;
+        let mut events = exchange.manager.route_events_tx.subscribe();
+        let primary = exchange.primary;
+        let actor = tokio::spawn(exchange.manager.run_actor());
+        let start = rows_read();
+        let (mut sent, mut denied) = (0, 0);
+        let all = usize::from(messages * ROUTES_PER_MESSAGE) * usize::from(CLIENTS);
+        while denied < all {
+            while sent < messages {
+                let first = 1 + sent * ROUTES_PER_MESSAGE;
+                let update = paths(first..first + ROUTES_PER_MESSAGE, DENIED);
+                if primary.try_send(update).is_err() {
+                    break;
+                }
+                sent += 1;
+            }
+            tokio::task::yield_now().await;
+            while !events.is_empty() {
+                let event = events.try_recv().expect("events were lost");
+                denied += usize::from(event.event_type == RouteEventType::PolicyFiltered);
+            }
+        }
+        assert_eq!(denied, all);
+        let rows = rows_read() - start;
+        assert!(rows > 0, "no page was needed");
+        let most = 4 * usize::from(messages * ROUTES_PER_MESSAGE);
+        assert!(rows <= most, "{messages} messages: {rows} of {most} rows");
+        drop(primary);
+        actor.await.unwrap();
+    }
+}
+
 /// While the queue is never empty, the running manager goes on with both the
-/// updates and the pages.
+/// updates and the pages. A page waits for one distribution window at most, so
+/// the last denial is out after as many windows as there are pages.
 #[tokio::test(start_paused = true)]
 async fn a_busy_queue_and_the_pages_take_turns() {
     const ROUTES: u16 = 1024;
@@ -239,6 +289,8 @@ async fn a_busy_queue_and_the_pages_take_turns() {
     let all = usize::from(ROUTES) * usize::from(CLIENTS);
     let pages = (all - denied) / 64;
     exchange.manager.flush_poll_budget = std::time::Duration::ZERO;
+    super::super::distribution_window::untimed_window(&mut exchange.manager);
+    let most = (pages + 2) * exchange.manager.distribution_window_limits.messages;
     let mut events = exchange.manager.route_events_tx.subscribe();
     let (primary, mut feeds) = (exchange.primary, exchange.feeds);
     let actor = tokio::spawn(exchange.manager.run_actor());
@@ -252,7 +304,7 @@ async fn a_busy_queue_and_the_pages_take_turns() {
         }
         tokio::task::yield_now().await;
         turns += 1;
-        assert!(turns <= 8 * pages, "{denied} of {all} after {turns} turns");
+        assert!(turns <= most, "{denied} of {all} after {turns} turns");
         while let Ok(event) = events.try_recv() {
             if event.event_type == RouteEventType::PolicyFiltered {
                 denied += 1;
@@ -268,6 +320,10 @@ async fn a_busy_queue_and_the_pages_take_turns() {
     assert!(
         applied > pages / 4,
         "{applied} updates beside {pages} pages"
+    );
+    assert!(
+        applied <= most,
+        "{applied} of {most} updates before the end"
     );
     drop(primary);
     actor.await.unwrap();

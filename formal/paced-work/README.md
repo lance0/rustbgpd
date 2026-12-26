@@ -105,8 +105,9 @@ not perpetual replacement, closed writers or starvation by other actor lanes.
 * **Events of denied paths** go out in pages of their own. They are not
   modeled either. A pass reads the group's denied paths in prefix order and
   tells those up to a number that is fixed when it starts, so input adds
-  nothing to it, and every page passes at least one prefix. No reload waits
-  for them.
+  nothing to it, and every page passes at least one prefix. A page waits for
+  the end of an open distribution window, which has a bound of its own. No
+  reload waits for the pages.
 * **Departure:** four detached pages. Independent input cannot grow that
   inventory and conflicting input waits. All pages finish.
 
