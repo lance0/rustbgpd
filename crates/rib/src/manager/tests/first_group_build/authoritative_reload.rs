@@ -1,4 +1,7 @@
 //! Cold authoritative replacement: physical actor polls and the synchronous export oracle.
+mod flowspec;
+mod flowspec_histories;
+mod flowspec_work;
 mod grouped_limit_work;
 mod hold_work;
 mod memo_capacity;

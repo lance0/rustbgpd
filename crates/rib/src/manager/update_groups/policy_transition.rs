@@ -1866,15 +1866,17 @@ impl RibManager {
             })
     }
 
-    /// Whether a member may take a shared policy transition (the clean
-    /// transition or the batched authoritative cohort). Both re-export
-    /// IPv4/IPv6 unicast only, so every family the member can send must be
-    /// unicast and its Adj-RIB-Out must hold no other family's rows.
-    /// A unicast-only group key does not prove this: EVPN (private feed),
-    /// labeled unicast, `FlowSpec`, BGP-LS and multicast stay out of the
-    /// key, so a mixed member shares a unicast group and must take the
-    /// per-member path to have its other families re-exported.
+    /// The group key alone does not exclude private families. Only the
+    /// paged authoritative commit also re-exports private `FlowSpec` rules.
     pub(in crate::manager) fn shared_policy_transition_member_ready(&self, peer: PeerId) -> bool {
+        self.policy_transition_member_ready(peer, false)
+    }
+
+    pub(in crate::manager) fn policy_transition_member_ready(
+        &self,
+        peer: PeerId,
+        paged_reload: bool,
+    ) -> bool {
         // The shared old-to-new delta assumes the member received the whole
         // source table. Regroup a partial replay against its admitted rows.
         if self.is_initial_member_replay(peer) {
@@ -1887,35 +1889,51 @@ impl RibManager {
         if self.held_policy_mask(peer) == 0 && self.initial_group_admitted(peer).is_some() {
             return false;
         }
-        self.shared_policy_transition_ready_but_replay(peer)
+        self.shared_policy_transition_ready_but_replay(peer, paged_reload)
     }
 
     /// [`Self::shared_policy_transition_member_ready`] apart from a live replay.
     pub(in crate::manager) fn shared_policy_transition_ready_but_replay(
         &self,
         peer: PeerId,
+        paged_reload: bool,
     ) -> bool {
         // Both shared paths reserve directly, outside the commit ladder.
         if self.export_reload_held(peer) {
             return false;
         }
-        let only_unicast = self
-            .peer_sendable_families
-            .get(&peer)
-            .is_some_and(|families| {
-                !families.is_empty()
-                    && families.iter().all(|&family| {
-                        family.1 == rustbgpd_wire::Safi::Unicast
-                            // A shared old→new delta cannot represent an
-                            // unpublished group table or a partial initial dump.
-                            && !self.owed_release_open(family)
-                            && (!self.late_release_join_pending(peer, family)
-                                || self.held_policy_page(peer,usize::from(family.0==rustbgpd_wire::Afi::Ipv6)).is_some())
-                    })
-            });
-        only_unicast
+        let Some(families) = self.peer_sendable_families.get(&peer) else {
+            return false;
+        };
+        let mut flowspec = false;
+        for &family in families {
+            if paged_reload && crate::manager::EXEMPT_FLOWSPEC.contains(&family) {
+                flowspec = true;
+                continue;
+            }
+            // A shared delta cannot represent an unpublished group table
+            // or a partial initial dump.
+            if family.1 != Safi::Unicast
+                || self.owed_release_open(family)
+                || (self.late_release_join_pending(peer, family)
+                    && self
+                        .held_policy_page(peer, usize::from(family.0 == Afi::Ipv6))
+                        .is_none())
+            {
+                return false;
+            }
+        }
+        // Pairing runs again at the end of the scan. Only selected rules
+        // need policy evaluation; old-only keys can only withdraw.
+        !families.is_empty()
+            && (!flowspec
+                || (self.loc_rib.flowspec_len() <= POLICY_TRANSITION_PRODUCTION_ROUTE_SLICE
+                    && self.owing(peer).is_none()
+                    && !self.force_outbound_peers.contains(&peer)
+                    && !self.helper_stale_exempt.contains_key(&peer)))
             && self.adj_ribs_out.get(&peer).is_none_or(|rib| {
-                rib.flowspec_len() == 0
+                (rib.flowspec_len() == 0
+                    || (flowspec && rib.flowspec_len() <= POLICY_TRANSITION_PRODUCTION_ROUTE_SLICE))
                     && rib.evpn_len() == 0
                     && rib.bgpls_len() == 0
                     && rib.vpn_len() == 0

@@ -1182,17 +1182,17 @@ impl RibManager {
             }
             let families = self.peer_sendable_families.get(&peer)?;
             if self.grouped_member_of(peer) != Some(source)
-                || !self.shared_policy_transition_ready_but_replay(peer)
-                || families.is_empty()
+                || !self.shared_policy_transition_ready_but_replay(peer, true)
                 || !families.iter().all(|&family| {
-                    matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast))
-                        && (!self
-                            .selection_deferral
-                            .as_ref()
-                            .is_some_and(|state| state.may_hold_family(family))
-                            || self
-                                .live_family_beside_empty_hold(family)
-                                .is_some_and(|other| families.contains(&other)))
+                    family.1 != Safi::Unicast
+                        || (matches!(family.0, Afi::Ipv4 | Afi::Ipv6)
+                            && (!self
+                                .selection_deferral
+                                .as_ref()
+                                .is_some_and(|state| state.may_hold_family(family))
+                                || self
+                                    .live_family_beside_empty_hold(family)
+                                    .is_some_and(|other| families.contains(&other))))
                 })
                 || replacement.export_policy.as_ref() != policy
             {

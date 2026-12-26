@@ -540,6 +540,13 @@ impl RibManager {
             .is_some_and(|reload| reload.destination.is_some())
     }
 
+    pub(super) fn reload_destination_matches(&self, gid: usize) -> bool {
+        self.authoritative_reload
+            .as_ref()
+            .and_then(|reload| reload.destination.as_ref())
+            .is_some_and(|job| job.gid == gid)
+    }
+
     /// A last original mover can still fail the exact-export or writer
     /// reservation after re-pairing. Drop the joins' unsent permits before
     /// membership changes; the usual handback then keeps OLD authoritative.
