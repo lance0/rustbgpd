@@ -172,11 +172,11 @@ fn waiting_destination(failed: usize) -> (RibManager, Vec<Feed>, Table, Feed, us
     let target = &table.policies[1];
     let (messages, waiting) = session(joiner(9), 0, target, None);
     // Keep the registration queued without starting a private build.
-    m.paced_policy_destination = Some(usize::MAX);
+    m.optional_destination_retirement = Some(Box::default());
     for message in messages {
         m.handle_update(message);
     }
-    m.paced_policy_destination = None;
+    m.optional_destination_retirement = None;
     assert!(m.pending_initial_registrations.contains(&waiting.peer));
     let peers: Vec<_> = feeds.iter().map(|f| f.peer).collect();
     let mut reply = submit(&mut m, &peers, target, false);

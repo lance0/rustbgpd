@@ -672,14 +672,12 @@ impl RibManager {
         } else if self.prestaging_destination(held) {
             // The walk reads the table this command displaces.
             self.discard_prepared_export_destination();
-        } else if self.prepared_destination != Some(held) && self.keep_for_waiting_founder(held) {
+        } else {
             // Another cohort finished replay between reservation and publication.
             // As for other_destination_waits, leave the table with its founder
             // and replay the original command first. With the slot released and
             // no new build before replay, it cannot wait on this table again.
-            self.paced_policy_destination = None;
-        } else if !self.retire_prepared_first_group(held) {
-            return false;
+            return self.release_unused_policy_destination(held);
         }
         true
     }
@@ -763,19 +761,27 @@ impl RibManager {
     /// An acknowledged Prepare is an optimization with no caller lifetime
     /// attached. A concrete cold waiter can reclaim its slot. A later policy
     /// transaction will use its ordinary authoritative preparation.
+    /// The same holds for a table that a policy command left for its paced
+    /// clients: none of them has to come, and the command does not say so.
     pub(super) fn claim_registration_slot(&mut self, gid: Option<usize>) -> bool {
         if self.first_group_slot_available() {
             return true;
         }
-        if let Some(prepared) = self.completed_memberless_optional()
-            && Some(prepared) != gid
-            && !self.destination_prestage_holds_build_slot()
+        if !self.destination_prestage_holds_build_slot()
             && self.first_group_build.is_none()
             && !self.optional_destination_retirement_active()
         {
-            self.retire_memberless_destination(prepared, None);
+            if let Some(prepared) = self.completed_memberless_optional() {
+                if Some(prepared) != gid {
+                    self.retire_memberless_destination(prepared, None);
+                }
+            } else if let Some(paced) = self.paced_policy_destination
+                && self.pending_clean_policy_transition.is_none()
+            {
+                self.release_unused_policy_destination(paced);
+            }
         }
-        false
+        self.first_group_slot_available()
     }
 
     pub(super) fn optional_destination_retirement_active(&self) -> bool {
@@ -998,6 +1004,16 @@ impl RibManager {
         }
         self.retire_memberless_destination(gid, None);
         true
+    }
+
+    /// Free the slot of a policy command's table that has no member: a queued
+    /// registration that would join it keeps the table, or else it retires.
+    fn release_unused_policy_destination(&mut self, gid: usize) -> bool {
+        if self.prepared_destination != Some(gid) && self.keep_for_waiting_founder(gid) {
+            self.paced_policy_destination = None;
+            return true;
+        }
+        self.retire_prepared_first_group(gid)
     }
 
     #[cfg(test)]
@@ -1807,11 +1823,7 @@ impl RibManager {
                 && !self.prestaging_destination(gid)
                 && self.prepared_destination != Some(gid)
             {
-                if self.keep_for_waiting_founder(gid) {
-                    self.paced_policy_destination = None;
-                } else {
-                    self.retire_prepared_first_group(gid);
-                }
+                self.release_unused_policy_destination(gid);
             }
         } else {
             if job.other_destination_waits {
