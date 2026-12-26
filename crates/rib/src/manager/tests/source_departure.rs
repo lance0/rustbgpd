@@ -3510,7 +3510,10 @@ fn departure_and_retention_single_prefix_exceeding_budget_still_makes_progress()
     }
     let _reset = Reset(crate::loc_rib::TEST_PAGE_CANDIDATES.replace(16));
     let (_tx, rx) = mpsc::channel(16);
-    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    // Loc-RIB monitoring makes the GR mark re-select each prefix.
+    let (bmp, _monitor) = mpsc::channel(1024);
+    let mut manager =
+        RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new()).with_bmp_tx(bmp);
     super::distribution_window::untimed_window(&mut manager);
     manager.outbound_row_credit_override = None;
     manager.retention_page_rows = 4;
