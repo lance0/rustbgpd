@@ -247,3 +247,31 @@ fn a_resync_is_paged_only_if_the_rules_the_client_holds_fit() {
         }
     }
 }
+
+// Rules that keep crossing the limit end a build each time. A waiting client
+// still gets its table after a few of them.
+#[test]
+fn rules_that_keep_crossing_the_limit_do_not_keep_a_client_waiting() {
+    let rows = 16 * u16::try_from(REGISTRATION_PAGE_SIZE).unwrap();
+    let fits = few(REGISTRATION_PAGE_SIZE, 100);
+    let grown = few(REGISTRATION_PAGE_SIZE + 1, 100);
+    let turn = |manager: &mut RibManager| {
+        manager.wake_initial_member_replay();
+        manager.advance_pending_initial_registration();
+    };
+    for period in [1, 2, 3, 5] {
+        let (mut manager, _tx) = reflector(&halves(rows), true);
+        change(&mut manager, &Rules::new(), &fits);
+        let (mut client, mut rx) = joins(&mut manager, 1, 4096);
+        for _ in 0..8 {
+            (0..period).for_each(|_| turn(&mut manager));
+            change(&mut manager, &fits, &grown);
+            turn(&mut manager);
+            change(&mut manager, &grown, &fits);
+        }
+        client.read(&mut rx);
+        assert_eq!(client.ends, FAMILIES, "every {period} turns");
+        assert_eq!(client.table.len(), usize::from(rows));
+        assert_eq!(client.rules, keyed(&fits));
+    }
+}

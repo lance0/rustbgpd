@@ -1494,9 +1494,9 @@ impl RibManager {
             if writer_wait {
                 self.seal_first_group_commit_frontier();
             }
-            if current
-                && job.writer.is_none()
-                && (cause == PacedFallbackCause::ScanRepairLimit || job.source_role_changed)
+            if job.writer.is_none()
+                && cause != PacedFallbackCause::Lag
+                && cause != PacedFallbackCause::GroupChanged
             {
                 self.count_founder_overflow(&job);
             }
@@ -1708,7 +1708,8 @@ impl RibManager {
 
     // Past the restart bound, sustained ingest or repeated changes of a
     // source's role complete the founder through the one-turn
-    // `ensure_group_table`.
+    // `ensure_group_table`. So does a founder that repeatedly stops fitting
+    // the pages, as with `FlowSpec` rules that keep crossing their limit.
     fn count_founder_overflow(&mut self, job: &FirstGroupBuild) {
         let Some(record) = self
             .live_sessions

@@ -363,3 +363,57 @@ fn a_neighbor_that_returns_with_the_other_role_gets_the_table_of_that_role() {
         }
     }
 }
+
+// A source that changes its role every few turns, for as long as it takes.
+#[test]
+fn steady_role_changes_do_not_keep_a_neighbor_waiting() {
+    // The last tick of `drive` can enroll a resync, so drive again.
+    let settle = |manager: &mut RibManager, pairs: &mut Vec<_>| {
+        for _ in 0..3 {
+            drive(manager, pairs);
+        }
+    };
+    let rows = 16 * u16::try_from(REGISTRATION_PAGE_SIZE).unwrap();
+    for during in [During::Build, During::Join, During::Resync] {
+        for period in [1, 2, 3, 5] {
+            let context = format!("{during:?}, every {period} turns");
+            let mut routes = halves(rows);
+            let (mut manager, _tx) = reflector(&routes, true);
+            let mut pairs = vec![(Pair::default(), pair_up(&mut manager, 1, 4096))];
+            if during != During::Build {
+                settle(&mut manager, &mut pairs);
+                pairs.push((Pair::default(), pair_up(&mut manager, 2, 4096)));
+            }
+            if during == During::Resync {
+                settle(&mut manager, &mut pairs);
+                manager.mark_outbound_dirty(receiver(2));
+                manager.resync_dirty_peers_bounded();
+                assert!(manager.is_member_reconcile(receiver(2)), "{context}");
+            }
+            let mut changes = 0;
+            while match during {
+                During::Resync => manager.is_member_reconcile(receiver(2)),
+                _ => pairs.last().unwrap().0.ends.is_empty(),
+            } {
+                assert!(changes < 40, "{context}");
+                for _ in 0..period {
+                    manager.wake_initial_member_replay();
+                    manager.advance_pending_initial_registration();
+                }
+                let (source, session, client, _) = &mut routes[0];
+                *session += 1;
+                *client = !*client;
+                source_up(&mut manager, *source, *session, *client);
+                changes += 1;
+                for (pair, rx) in &mut pairs {
+                    pair.read(rx);
+                }
+            }
+            settle(&mut manager, &mut pairs);
+            let want = one_step(&routes);
+            for (pair, _) in &pairs {
+                assert_eq!(pair.table, want, "{context}");
+            }
+        }
+    }
+}

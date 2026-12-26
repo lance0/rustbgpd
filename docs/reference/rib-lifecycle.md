@@ -671,7 +671,9 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   resync, which also withdraws the rules that are gone. With more rules, the
   table or the resync goes out in one turn, counted `ineligible_shape`. If
   the number passes 1,024 during the pages, they go on, but a paged group
-  build ends and counts `first_group_build/source_changed`. Tests:
+  build ends and counts `first_group_build/source_changed`. The table then
+  goes out in one turn if there are still too many rules. Otherwise the build
+  starts again, with the same limit of three restarts. Tests:
   [`flowspec_client.rs`](../../crates/rib/src/manager/tests/first_group_build/flowspec_client.rs).
   End-of-RIB follows the pass over the table and the changes that were
   queued when the pass ended. Changes behind those belong to later updates
