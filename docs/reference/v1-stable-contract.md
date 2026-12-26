@@ -737,7 +737,10 @@ validation test, and result. The latest exercise must end at the workspace
 release-line anchor (`vMAJOR.MINOR.0`); the exact workspace patch remains
 recorded separately in `baseline_release`. Exercises form one contiguous chain
 of adjacent minor release lines from the canonical `v0.50.0` history origin,
-with an explicit transition into a new major. Future stable-surface migrations
+with an explicit transition into a new major. A release candidate such as
+`X.Y.0-rc.1` is a step toward `X.Y.0`, not a release line: `baseline_release`
+names the candidate, and the latest exercise already ends at `vX.Y.0`, whose tag
+is required only once a later release follows. Future stable-surface migrations
 add a new consecutive-release fixture rather than overwriting this receipt.
 
 A deliberate release-numbering milestone jump — a target line more than one
