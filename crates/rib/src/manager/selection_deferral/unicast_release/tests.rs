@@ -288,6 +288,44 @@ fn cancelled_stage_releases_its_discard_count() {
     assert!(manager.loc_rib.get(&route.prefix).is_none());
 }
 
+/// A prefix whose selection takes two turns, and its source restarts between
+/// them. The first turn copied a path that was not stale yet.
+#[test]
+fn a_restart_starts_an_unfinished_selection_again() {
+    for page in [1, usize::MAX] {
+        let mut manager = manager();
+        manager.retention_page_rows = page;
+        let route = v4_route(1);
+        insert_paths(&mut manager, &route, 1_100);
+        enqueue_walk(&mut manager, Afi::Ipv4, &[route.prefix], 0);
+        manager.advance_unicast_release();
+        assert!(walk(&manager).selection.is_some());
+
+        let families = vec![(Afi::Ipv4, Safi::Unicast)];
+        manager.handle_update(crate::RibUpdate::PeerGracefulRestart {
+            peer: route.peer,
+            session_id: 0,
+            restart_time: 120,
+            stale_routes_time: 360,
+            gr_families: families,
+            peer_notification_gr: false,
+            peer_llgr_capable: false,
+            peer_llgr_families: vec![],
+            llgr_stale_time: 0,
+        });
+        assert_eq!(manager.paging_retention(), page == 1);
+        while manager.source_departure.is_some() {
+            manager.poll_source_departure_turn();
+        }
+        let discards = walk(&manager).discards;
+        while manager.loc_rib.get(&route.prefix).is_none() {
+            manager.advance_unicast_release();
+        }
+        assert!(manager.loc_rib.get(&route.prefix).unwrap().is_stale);
+        assert_eq!(discards, 1);
+    }
+}
+
 #[test]
 fn distinct_discarded_keys_share_one_walk_limit() {
     let mut manager = manager();

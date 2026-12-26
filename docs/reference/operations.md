@@ -2843,10 +2843,16 @@ after a restart removes the routes that did not come back in the same pages,
 and counts once for the same causes when a table of more than 1,024 slots
 cannot use them. The same holds when a long-lived stale time ends while the
 neighbor replays such a table.
-For GR entry during a selection release, that one turn grows with the source's
-routes, the export policy statements and the number of update groups. While it
-runs, sessions stay up and `/readyz` stays 200, but updates from other
-neighbors wait. A turn over 200 ms logs `slow RIB actor turn` with `kind`
+
+A GR entry that only marks routes stale uses its pages during a selection hold
+or release too. The release waits for them. It takes one turn and counts
+`selection_release` only if it also has to select paths: with BMP Loc-RIB
+monitoring, for a family that becomes long-lived stale at once, when it
+deletes routes that an earlier restart left, or when the source has routes in a
+unicast family that is not kept. That turn grows with the source's routes, the
+export policy statements and the number of update groups. While it runs,
+sessions stay up and `/readyz` stays 200, but updates from other neighbors
+wait. A turn over 200 ms logs `slow RIB actor turn` with `kind`
 `peer_lifecycle`; see [known issues](known-issues.md#open-issues).
 
 After a cache update the RIB checks unicast routes in batches. When a

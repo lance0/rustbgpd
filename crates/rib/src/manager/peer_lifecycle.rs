@@ -889,9 +889,9 @@ impl RibManager {
         rib: &AdjRibIn,
         teardown: bool,
     ) -> Option<PacedFallbackCause> {
-        if self.source_departure.is_some() {
-            Some(PacedFallbackCause::SlotBusy)
-        } else if let Some(state) = &self.selection_deferral
+        let refusal = self.input_pages_refusal(rib);
+        if refusal != Some(PacedFallbackCause::SlotBusy)
+            && let Some(state) = &self.selection_deferral
             && state.may_hold()
             && !(teardown
                 && state.sole_waiting_family().is_some_and(|family| {
@@ -899,7 +899,16 @@ impl RibManager {
                         && rib.unicast_lens()[usize::from(family.0 == Afi::Ipv6)] == 0
                 }))
         {
-            Some(PacedFallbackCause::SelectionRelease)
+            return Some(PacedFallbackCause::SelectionRelease);
+        }
+        refusal
+    }
+
+    /// Why no job can go through `rib` in pages, whether or not a selection
+    /// hold is pending or active.
+    pub(super) fn input_pages_refusal(&self, rib: &AdjRibIn) -> Option<PacedFallbackCause> {
+        if self.source_departure.is_some() {
+            Some(PacedFallbackCause::SlotBusy)
         } else if !rib.only_unicast_retirement()
             || self.conditional_advertisements.any_defined()
             || self.flowspec_validation_enabled()

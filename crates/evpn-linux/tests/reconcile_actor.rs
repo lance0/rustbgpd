@@ -15145,6 +15145,9 @@ mod gateway_rows;
 #[path = "reconcile_actor/refused_prefix.rs"]
 mod refused_prefix;
 
+#[path = "reconcile_actor/fallback_route.rs"]
+mod fallback_route;
+
 #[path = "reconcile_actor/router_mac_change.rs"]
 mod router_mac_change;
 

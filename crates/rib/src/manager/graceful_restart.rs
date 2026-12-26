@@ -485,11 +485,6 @@ impl RibManager {
         let inherit = self.record_retiring_supplier(peer, session_id);
         self.retention_owner.insert(peer, session_id);
         let retained: Vec<(Afi, Safi)> = gr_families.iter().chain(&llgr_only).copied().collect();
-        let large = self.needs_paged_retention(peer);
-        let refused = large
-            .then(|| self.paged_retention_refusal(peer, &retained))
-            .flatten();
-        let paged = large && refused.is_none();
         let llgr_config = LlgrPeerConfig {
             peer_llgr_capable,
             peer_llgr_families,
@@ -501,6 +496,14 @@ impl RibManager {
         } else {
             llgr_config.kept_across_restarts(&retained)
         };
+        let large = self.needs_paged_retention(peer);
+        let refused = large
+            .then(|| {
+                let flags_only = self.entry_only_flags(peer, &gr_families, &keep_gr_stale);
+                self.paged_retention_refusal(peer, &retained, flags_only)
+            })
+            .flatten();
+        let paged = large && refused.is_none();
 
         let original_rows = self.with_selection_readiness(|manager| {
             manager.mark_gr_retention_with_readiness(
@@ -636,6 +639,7 @@ impl RibManager {
                 None
             };
         }
+        self.restart_release_selection(peer);
         if paged {
             self.stamp_received_write(peer);
             let mark = RetentionMark {
@@ -864,10 +868,11 @@ impl RibManager {
         }
 
         let metadata_only = self.gr_metadata_only();
+        let unicast_flags = self.gr_unicast_flags_only();
         let mut skipped = false;
         if let Some(rib) = self.ribs.get(&peer) {
             for route in rib.iter_slots().inspect(|_| inventory()).flatten() {
-                if metadata_only {
+                if unicast_flags {
                     if !llgr_only.contains(&prefix_family(&route.prefix)) {
                         self.loc_rib.copy_winner_staleness(route);
                     }
@@ -1040,15 +1045,47 @@ impl RibManager {
     /// hold freezes the stored winner, and its release re-selects only the
     /// keys recorded during it.
     fn gr_metadata_only(&self) -> bool {
+        self.gr_unicast_flags_only()
+            && !self
+                .selection_deferral
+                .as_ref()
+                .is_some_and(super::selection_deferral::SelectionDeferral::may_hold)
+    }
+
+    /// [`Self::gr_metadata_only`] for the unicast routes of a restarting
+    /// source, which a selection hold doesn't change: the flag is copied to a
+    /// frozen winner too, and a release reads each path's flag when it
+    /// selects.
+    fn gr_unicast_flags_only(&self) -> bool {
         #[cfg(test)]
         if self.full_restart_entry {
             return false;
         }
         self.bmp_tx.is_none()
-            && !self
-                .selection_deferral
-                .as_ref()
-                .is_some_and(super::selection_deferral::SelectionDeferral::may_hold)
+    }
+
+    /// Whether entry into graceful restart does nothing to `peer`'s unicast
+    /// routes but set their stale flag. It then selects nothing, so its pages
+    /// may run beside a selection hold or release.
+    fn entry_only_flags(
+        &self,
+        peer: PeerId,
+        gr_families: &[(Afi, Safi)],
+        keep_gr_stale: &[(Afi, Safi)],
+    ) -> bool {
+        self.gr_unicast_flags_only()
+            && self.ribs.get(&peer).is_some_and(|rib| {
+                [Afi::Ipv4, Afi::Ipv6]
+                    .into_iter()
+                    .zip(rib.unicast_lens())
+                    .all(|(afi, rows)| {
+                        let family = (afi, Safi::Unicast);
+                        rows == 0
+                            || gr_families.contains(&family)
+                                && (keep_gr_stale.contains(&family)
+                                    || rib.gr_stale_family_len(family) == 0)
+                    })
+            })
     }
 
     pub(super) fn may_refresh_gr(&self, peer: PeerId) -> bool {
@@ -1094,15 +1131,22 @@ impl RibManager {
             .is_some_and(|rib| rib.needs_paged_unicast_retirement(self.retention_page_rows()))
     }
 
-    /// Why the pages cannot re-select `peer`'s retained `families`. The rows
-    /// of any other family leave in the turn that marks the rest.
+    /// Why the pages cannot re-select `peer`'s retained `families`, or, with
+    /// `flags_only`, mark them stale. The rows of any other family leave in
+    /// the turn that marks the rest.
     fn paged_retention_refusal(
         &self,
         peer: PeerId,
         families: &[(Afi, Safi)],
+        flags_only: bool,
     ) -> Option<PacedFallbackCause> {
         let rib = self.ribs.get(&peer)?;
-        self.detached_input_refusal(rib).or_else(|| {
+        let refusal = if flags_only {
+            self.input_pages_refusal(rib)
+        } else {
+            self.detached_input_refusal(rib)
+        };
+        refusal.or_else(|| {
             [Afi::Ipv4, Afi::Ipv6]
                 .into_iter()
                 .zip(rib.unicast_lens())
@@ -1135,7 +1179,7 @@ impl RibManager {
             }
             fits
         };
-        let metadata_only = self.gr_metadata_only();
+        let metadata_only = self.gr_unicast_flags_only();
         let mut affected = HashSet::new();
         let Some(rib) = self.ribs.get(&peer) else {
             work.done = true;
@@ -1300,7 +1344,7 @@ impl RibManager {
             let mut refused = if !large {
                 None
             } else if self.retained_source_absent(peer) {
-                self.paged_retention_refusal(peer, &promoted)
+                self.paged_retention_refusal(peer, &promoted, false)
             } else {
                 // The job's receivers leave out its source.
                 Some(PacedFallbackCause::IneligibleShape)
