@@ -870,16 +870,19 @@ the range would be treated as rustbgpd state.
 
 rustbgpd validates the shape of every in-range object it dumps at
 startup adoption and during drift recovery (FDB flag, member vs
-group structure matching the tag). An in-range object that does not
-look like anything rustbgpd writes fails closed per ID: the object is
-left untouched, excluded from adoption and from every reap/delete
-path, its ID is quarantined so the allocator can never hand it out
-(and thus never `NLM_F_REPLACE` over it), and the violation is
-logged once and counted on the
-`evpn_foreign_nhid_range_conflicts_total` Prometheus counter. A
-nonzero counter means a co-resident writer is violating this
-contract — find and remove that writer; the quarantined IDs are not
-reclaimed until a daemon restart after the foreign objects are gone.
+group structure matching the tag). For an **untracked** in-range object
+that does not look like anything rustbgpd writes, it fails closed per ID:
+the object is left untouched, excluded from adoption and from every
+reap/delete path, its ID is quarantined so the allocator can never hand it
+out (and thus never `NLM_F_REPLACE` over it), and the violation is logged
+once and counted on the `evpn_foreign_nhid_range_conflicts_total`
+Prometheus counter. A nonzero counter means a co-resident writer is
+violating this contract — find and remove that writer; the quarantined IDs
+are not reclaimed until a daemon restart after the foreign objects are
+gone. For a **tracked** ID already installed during this run, drift
+recovery treats a shape conflict as drift and attempts to re-install or
+replace it (logging `drift: re-installed ...` / `drift: re-added/replaced ...`,
+or `drift: re-add ... failed; deferring`) without quarantining the ID.
 
 Note this shape check cannot distinguish a foreign object that is
 byte-for-byte identical to what rustbgpd writes; stamping

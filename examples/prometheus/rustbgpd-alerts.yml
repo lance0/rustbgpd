@@ -71,11 +71,11 @@ groups:
           summary: "Runtime-config settlement still running after ten minutes"
           description: >-
             The {{ $labels.kind }} runtime-config operation on
-            {{ $labels.instance }} has held ownership in {{ $labels.phase }}
-            with its response {{ $labels.response_attached }} for at least
-            ten minutes. Inspect the owning actor now; the daemon exits
-            independently when the fixed 30-minute budget plus five-second
-            grace expires.
+            {{ $labels.instance }} has held ownership for at least ten minutes
+            (currently in {{ $labels.phase }}, response
+            {{ $labels.response_attached }}). Inspect the owning actor now;
+            the daemon exits independently when the fixed 30-minute budget
+            plus five-second grace expires.
 
       - alert: BgpRuntimeConfigSettlementHalfBudget
         # The owner has consumed half of the fixed 30-minute settlement
@@ -173,7 +173,7 @@ groups:
             2 minutes.
 
       - alert: BgpSessionFlapping
-        expr: increase(bgp_session_flaps_total[15m]) > 5
+        expr: round(increase(bgp_session_flaps_total[15m])) > 5
         for: 0m
         labels:
           severity: warning
@@ -181,7 +181,7 @@ groups:
           summary: "BGP session to {{ $labels.peer }} is flapping"
           description: >-
             The BGP session to peer {{ $labels.peer }} on
-            {{ $labels.instance }} left Established
+            {{ $labels.instance }} left Established an estimated
             {{ $value | printf "%.0f" }} times in the last 15 minutes.
 
       - alert: BgpPeerSlow
@@ -669,8 +669,9 @@ groups:
         # prefix adds an entry to the group's shared list, freed only when
         # every member has caught up or its session ended. A member's own
         # pending withdrawals are freed when that member catches up or its
-        # session ends. The resync timer frees neither. A climb sustained
-        # for a full hour means a slow or stuck member is not catching up.
+        # session ends. The resync timer frees neither. Positive rolling
+        # 1-hour net growth sustained for an hour points at a possible slow
+        # or stuck member across groups.
         expr: delta(bgp_update_group_residue_entries[1h]) > 0
         for: 1h
         labels:
@@ -679,9 +680,10 @@ groups:
           summary: "Update-group withdrawal residue growing on {{ $labels.instance }}"
           description: >-
             bgp_update_group_residue_entries on {{ $labels.instance }}
-            has grown continuously for over an hour. A slow or stuck
-            update-group member is not catching up. Check the per-peer
-            bgp_peer_slow and bgp_peer_outbound_writer_bytes series to find it.
+            has shown positive rolling 1-hour net growth for over an hour,
+            which may indicate a slow or stuck update-group member not
+            catching up. Check the per-peer bgp_peer_slow and
+            bgp_peer_outbound_writer_bytes series to find it.
 
       - alert: BgpUpdateGroupRecoveryLimited
         # Resource-limit causes only. missing_proof is an ordinary outcome of
@@ -711,8 +713,9 @@ groups:
         # it low, while one stuck peer raises it. rbgp doctor warns at 60s as a
         # point-in-time check; an alert there would fire on every RFC 4724
         # selection-deferral hold and graceful restart of a full-table peer.
-        # Deferral is bounded by gr_restart_time (default 120s), so 900s
-        # leaves such holds well clear.
+        # Default gr_restart_time is 120s (well below 900s), though larger
+        # configured gr_restart_time values (up to 4095s) can hold selection
+        # past 900s while an active waiter has not sent End-of-RIB.
         expr: bgp_rib_outbound_dirty_oldest_seconds >= 900
         for: 0m
         labels:
@@ -723,13 +726,15 @@ groups:
             bgp_rib_outbound_dirty_oldest_seconds on {{ $labels.instance }} is
             {{ $value | printf "%.0f" }} seconds: at least one peer has been dirty, without its current
             advertised view, for 15 minutes or more. Churn across peers that
-            keep resyncing does not raise this, and RFC 4724
-            selection-deferral holds, bounded by gr_restart_time (default
-            120 seconds), end well before it. rbgp doctor warns at 60
-            seconds as an early point-in-time signal. Find the peer with
-            rbgp doctor (peer.<addr>.outbound_resync) or rbgp neighbor, and
-            check bgp_peer_slow, bgp_peer_outbound_queue_depth and
-            bgp_outbound_commit_refusals_total for the cause.
+            keep resyncing does not raise this. Default RFC 4724
+            selection-deferral holds (gr_restart_time default 120 seconds) end
+            well before 900 seconds, but a larger configured gr_restart_time
+            can keep a peer held longer; check bgp_selection_deferral_active
+            and configured gr_restart_time before diagnosing a stall. rbgp
+            doctor warns at 60 seconds as an early point-in-time signal. Find
+            the peer with rbgp doctor (peer.<addr>.outbound_resync) or rbgp
+            neighbor, and check bgp_peer_slow, bgp_peer_outbound_queue_depth
+            and bgp_outbound_commit_refusals_total for the cause.
 
       - alert: BgpPolicyTransitionStalled
         # Healthy transitions are expected to finish well below this window.
@@ -833,15 +838,19 @@ groups:
             silent actor.
 
       - alert: BgpPolicyTransitionActorPollExceededReadinessBudget
-        # Histogram subtraction classifies observations above the exact
-        # 200ms bucket boundary. `ignoring(le)` is required to match the
-        # histogram count and bucket series while retaining bounded
-        # instance/job/poll_kind identity.
+        # The number of polls above the exact 200ms bucket boundary is the
+        # count minus the le="0.2" bucket. `ignoring(le)` matches the two
+        # series and keeps instance, job and poll_kind. Both come from one
+        # scrape, so the difference is a counter too. The subquery takes the
+        # increase of that difference: two separate increases are
+        # extrapolated differently and leave a remainder if all polls were
+        # fast.
         expr: >-
-          increase(bgp_rib_policy_transition_actor_poll_duration_seconds_count[15m])
+          increase((
+          bgp_rib_policy_transition_actor_poll_duration_seconds_count
           - ignoring(le)
-          increase(bgp_rib_policy_transition_actor_poll_duration_seconds_bucket{le="0.2"}[15m])
-          > 0
+          bgp_rib_policy_transition_actor_poll_duration_seconds_bucket{le="0.2"}
+          )[15m:1m]) > 0
         for: 0m
         labels:
           severity: warning
@@ -849,11 +858,13 @@ groups:
           summary: >-
             RIB actor poll exceeded readiness budget ({{ $labels.poll_kind }})
           description: >-
-            The {{ $labels.poll_kind }} export-policy transition path on
-            {{ $labels.instance }} exceeded the 200ms actor-poll budget in
-            the last 15 minutes. A long single-threaded poll could delay a
-            concurrent readiness probe and other RIB work; inspect the
-            dashboard p99 and transition state before retrying a reload.
+            Estimated {{ $labels.poll_kind }} export-policy transition actor
+            polls above the 200ms bucket boundary on {{ $labels.instance }}
+            reached {{ $value | printf "%.1f" }} in the last 15 minutes (derived
+            by subtracting le="0.2" from _count). A long single-threaded poll
+            could delay a concurrent readiness probe and other RIB work;
+            confirm against the dashboard p99 and transition state before
+            retrying a reload.
 
       - alert: BgpPolicyTransitionFallback
         expr: increase(bgp_rib_policy_transition_total{outcome=~"fallback_handoff|fallback_cleanup_error"}[15m]) > 0

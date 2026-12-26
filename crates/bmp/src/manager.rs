@@ -346,6 +346,9 @@ impl BmpManager {
         collectors: Vec<Collector>,
         metrics: BgpMetrics,
     ) -> Self {
+        for collector in &collectors {
+            metrics.seed_bmp_collector_alert_counters(&collector.addr_label);
+        }
         // At most one in-flight dump (and thus one pending completion)
         // per collector.
         let (dump_done_tx, dump_done_rx) = mpsc::channel(collectors.len().max(1));

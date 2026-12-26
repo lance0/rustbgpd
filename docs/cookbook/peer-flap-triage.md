@@ -20,7 +20,7 @@ shows a prefix count only when Established. An Established peer whose
 flapping. In Prometheus terms the shipped alert pack
 ([`examples/prometheus/rustbgpd-alerts.yml`](../../examples/prometheus/rustbgpd-alerts.yml))
 fires `BgpSessionFlapping` on
-`increase(bgp_session_flaps_total[15m]) > 5`; check the peer's
+`round(increase(bgp_session_flaps_total[15m])) > 5`; check the peer's
 `bgp_session_flaps_total` and `bgp_max_prefix_exceeded_total{peer}`
 series in `rbgp metrics` output for the same signal without Prometheus.
 
