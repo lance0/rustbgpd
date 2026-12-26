@@ -2052,6 +2052,11 @@ page has no such limit in time. With clients outside a group it evaluates up to
 8,192 routes (16 per client with more than 512 clients) in one turn, which takes
 long only if their export policies are very long.
 
+- *Other families.* FlowSpec, labeled and RT-Constrain routes have no pages. Up to
+  1,024 of them together leave in the turn that starts the job. A usual PE has
+  a few RT-Constrain routes beside its VPN routes. Removing them changes no
+  other client's VPN routes: a client's filter comes from the RT-Constrain
+  routes that this client sent.
 - *Order.* Ethernet A-D, inclusive multicast and Ethernet segment routes (Types
   1, 3 and 4) are withdrawn first, because remote routers fail over a whole
   segment or service on them. The job looks for them in turns of at most 8,192
@@ -2139,9 +2144,9 @@ their own session writers.
 In a selection hold after a planned restart, a teardown runs in pages under the
 conditions named under *During a selection hold or release* above. Losing the
 last neighbor that a family waits for still needs synchronous selection if the
-source has routes of that family. So do sources with FlowSpec, BGP-LS,
-RT-Constrain or labeled routes (including retained labeled storage),
-conditional advertisement and FlowSpec validation.
+source has routes of that family. So do sources with BGP-LS routes or with more
+than 1,024 FlowSpec, RT-Constrain and labeled routes together (including
+retained labeled storage), conditional advertisement and FlowSpec validation.
 During cleanup of 1,230,000 keys on a hosted VM,
 unicast readiness checkpoints were under 2 ms apart and in-process replies
 arrived within 50 ms. The corresponding VPN figures were under 10 ms and
@@ -2156,15 +2161,15 @@ route left, so a route with a backup costs no lookup. The other
 clients' records are read after the last page, up to about 1,024 per turn.
 A page or batch that read records ends its turn, however fast it was.
 The pages look up nothing while a selection hold is active, when the source
-had FlowSpec rules, since a rule without a winner is in no page, or if it
-would cost more than a page allows. The limit is 4,096 lookups per prefix:
+had FlowSpec, labeled or RT-Constrain routes, since no page covers all of
+those, or if it would cost more than a page allows. The limit is 4,096 lookups per prefix:
 one for each large client and each path ID up to the highest one refused
 since the daemon started. Then each
 turn after the last page reads all records of one large client, and the
 departure counts one `ineligible_shape` unless it already counted a fallback.
 Records of EVPN and VPN routes that leave in pages end with their page or after
-the last one, by the same rule. Records of BGP-LS, labeled unicast and RT-Constrain
-routes, and of EVPN and VPN routes that leave in one turn, end in the teardown turn, which
+the last one, by the same rule. If a source leaves in one turn, the records of
+its routes outside the unicast and FlowSpec families end in that turn, which
 reads every client's records if the source had such routes.
 
 **Delivery after source loss.** Paged source input also pages delivery. For other sources the actor adds the counts of affected
@@ -2172,8 +2177,8 @@ unicast prefixes and FlowSpec keys and multiplies by the outbound peer count
 at teardown. When the product exceeds 256 and no other departure is active,
 it distributes those families in pages. Smaller fanouts and a teardown
 during an active departure use synchronous distribution. EVPN and VPN routes have
-the pages described above. BGP-LS, labeled unicast and RT-Constrain keep their existing
-teardown paths. This
+the pages described above. BGP-LS, labeled unicast and RT-Constrain routes leave
+in one turn. This
 threshold applies to ordinary loss outside graceful restart.
 [Admission and page sizing](../../crates/rib/src/manager/source_departure.rs).
 

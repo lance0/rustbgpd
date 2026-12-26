@@ -238,7 +238,7 @@ async fn source_departure_with_flowspec_removes_the_selected_rule() {
         update,
         ExactExportKey::FlowSpec(key.clone()),
         |m| m.loc_rib.get_flowspec(&key).map(|r| r.peer),
-        &[("source_departure", "ineligible_shape", 1.0)],
+        &[],
     );
 }
 
@@ -285,7 +285,7 @@ enum Setting {
     Control,
     Limit,
     Conditional,
-    NonUnicast,
+    LinkState,
     FlowSpecValidation,
 }
 
@@ -301,7 +301,7 @@ fn alternate(manager: &mut RibManager, rows: u32) {
 
 fn apply_setting(manager: RibManager, setting: Setting) -> RibManager {
     match setting {
-        Setting::Control | Setting::NonUnicast => manager,
+        Setting::Control | Setting::LinkState => manager,
         Setting::Limit => {
             let mut manager = manager;
             let client = peer_v4(Ipv4Addr::from(0xc000_0202));
@@ -334,15 +334,13 @@ fn one_case(rows: u32, setting: Setting) -> (usize, BTreeSet<Prefix>, BTreeSet<P
     let mut client = join(&mut manager, 0, Shape::Grouped);
     seed(&mut manager, Shape::Grouped, rows);
     alternate(&mut manager, rows);
-    if matches!(setting, Setting::NonUnicast) {
-        let mut update = test_routes_received(peer_v4(SOURCE), vec![]);
-        if let RibUpdate::RoutesReceived {
-            flowspec_announced, ..
-        } = &mut update
-        {
-            flowspec_announced.push(make_flowspec_route(SOURCE));
-        }
-        manager.handle_update(update);
+    if matches!(setting, Setting::LinkState) {
+        manager.handle_update(RibUpdate::BgpLsRoutesReceived {
+            session_id: 0,
+            peer: peer_v4(SOURCE),
+            announced: crate::orr::fixtures::square_topology(SOURCE),
+            withdrawn: vec![],
+        });
         drain_route_chunks(&mut manager);
     }
     let mut manager = apply_setting(manager, setting);
@@ -391,7 +389,7 @@ async fn departure_reselection_turn_counts_one_client_limit() {
         for setting in [
             Setting::Limit,
             Setting::Conditional,
-            Setting::NonUnicast,
+            Setting::LinkState,
             Setting::FlowSpecValidation,
         ] {
             let case = one_case(rows, setting);

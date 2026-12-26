@@ -2420,25 +2420,20 @@ impl RibManager {
         self.retained_source_absent(peer)
             && self.can_detach_reset_input(peer)
             && self.ribs.get(&peer).is_some_and(|rib| {
-                let expired: usize = [
-                    (Afi::Ipv4, Safi::Unicast),
-                    (Afi::Ipv6, Safi::Unicast),
-                    (Afi::L2Vpn, Safi::Evpn),
-                    (Afi::Ipv4, Safi::MplsVpn),
-                    (Afi::Ipv6, Safi::MplsVpn),
-                ]
-                .into_iter()
-                .filter(|family| families.contains(family))
-                .map(|family| {
-                    rib.gr_stale_family_len(family)
-                        + if include_llgr {
-                            rib.retained_family_len(family, true)
-                        } else {
-                            0
-                        }
-                })
-                .sum();
-                expired == rib.len() + rib.evpn_len() + rib.vpn_len()
+                let expired: u64 = (rib.stale_route_counts())
+                    .filter(|(family, _)| families.contains(family))
+                    .map(|(_, counts)| {
+                        counts.stale + if include_llgr { counts.llgr_stale } else { 0 }
+                    })
+                    .sum();
+                let stored = rib.len()
+                    + rib.evpn_len()
+                    + rib.vpn_len()
+                    + rib.flowspec_len()
+                    + rib.labeled_len()
+                    + rib.rtc_len()
+                    + rib.bgpls_len();
+                usize::try_from(expired) == Ok(stored)
             })
     }
 

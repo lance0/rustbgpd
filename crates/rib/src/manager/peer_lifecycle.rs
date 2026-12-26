@@ -933,7 +933,7 @@ impl RibManager {
     pub(super) fn input_pages_refusal(&self, rib: &AdjRibIn) -> Option<PacedFallbackCause> {
         if self.source_departure.is_some() {
             Some(PacedFallbackCause::SlotBusy)
-        } else if !rib.only_paged_families()
+        } else if !rib.only_paged_families(super::ROUTES_RECEIVED_CHUNK_SIZE)
             || self.conditional_advertisements.any_defined()
             || self.flowspec_validation_enabled()
         {
@@ -1078,18 +1078,18 @@ impl RibManager {
             let mut counted = input_refused;
             if !input_refused {
                 // The detached input and its receiver delivery belong to this one teardown.
-                let paged = !evpn_affected.is_empty() || !vpn_affected.is_empty();
-                let cause = if (paged && !pace_departure)
+                let unpaged = labeled_affected.len() + rtc_affected.len();
+                let input = evpn_affected.len() + vpn_affected.len() + unpaged != 0;
+                let cause = if (input && !pace_departure)
                     || !bgpls_affected.is_empty()
-                    || !labeled_affected.is_empty()
-                    || !rtc_affected.is_empty()
+                    || unpaged > super::ROUTES_RECEIVED_CHUNK_SIZE
                 {
                     Some(PacedFallbackCause::IneligibleShape)
                 } else if keys != 0 {
                     fanout_refusal
                 } else {
                     // At most one page of EVPN and one of VPN routes.
-                    paged.then_some(PacedFallbackCause::SmallDeparture)
+                    input.then_some(PacedFallbackCause::SmallDeparture)
                 };
                 if let Some(cause) = cause {
                     manager.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);

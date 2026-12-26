@@ -623,7 +623,22 @@ impl RibManager {
         );
     }
 
-    pub(super) fn start_detached_source_departure(&mut self, source: PeerId, rib: AdjRibIn) {
+    /// The few routes of the families without pages leave in this turn. The
+    /// other clients' RT-Constrain filters come from their own routes, so the
+    /// source's do not change what VPN and EVPN routes they get.
+    pub(super) fn start_detached_source_departure(&mut self, source: PeerId, mut rib: AdjRibIn) {
+        let (flowspec, labeled, rtc) = rib.take_unpaged_routes();
+        self.with_peer_teardown_readiness(|manager| {
+            if !flowspec.is_empty() {
+                manager.recompute_and_distribute_flowspec(&flowspec);
+            }
+            if !labeled.is_empty() {
+                manager.recompute_labeled_keys(&labeled);
+            }
+            if !rtc.is_empty() {
+                manager.recompute_rtc_keys(&rtc);
+            }
+        });
         self.install_source_departure(
             source,
             HashSet::new(),
@@ -631,6 +646,14 @@ impl RibManager {
             &HashSet::new(),
             Some(SourceInput::Detached(Box::new(rib))),
         );
+        // No page looks up the refusals of these routes.
+        if (flowspec.len() + labeled.len() + rtc.len() != 0)
+            && let Some(work) = &mut self.source_departure
+            && !work.refusals.looked_up.is_empty()
+        {
+            work.refusals.looked_up.clear();
+            work.refusals.uncounted = true;
+        }
     }
 
     /// Whether the live job re-selects a table whose rows turned stale.

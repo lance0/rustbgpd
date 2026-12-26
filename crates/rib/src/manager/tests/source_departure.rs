@@ -11,6 +11,7 @@ mod private_retirement;
 mod private_retirement_work;
 mod restart_entry;
 mod stale_expiry;
+mod unpaged_families;
 mod vpn_pages;
 
 use std::cell::Cell;

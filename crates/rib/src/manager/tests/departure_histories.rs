@@ -1,5 +1,5 @@
-//! Random histories in which sources with EVPN, VPN and unicast routes leave
-//! while other input goes on. Each one must end as a new RIB that only ever
+//! Random histories in which sources with EVPN, VPN, unicast, `FlowSpec`,
+//! labeled and RT-Constrain routes leave while other input goes on. Each one must end as a new RIB that only ever
 //! saw what is left of the input.
 
 use super::evpn::make_evpn_macip;
@@ -13,7 +13,10 @@ const EVPN: (Afi, Safi) = (Afi::L2Vpn, Safi::Evpn);
 const V4: (Afi, Safi) = (Afi::Ipv4, Safi::MplsVpn);
 const V6: (Afi, Safi) = (Afi::Ipv6, Safi::MplsVpn);
 const UNICAST: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
-const FAMILIES: [(Afi, Safi); 4] = [EVPN, V4, V6, UNICAST];
+const LABELED: (Afi, Safi) = (Afi::Ipv4, Safi::LabeledUnicast);
+const RULE: (Afi, Safi) = (Afi::Ipv4, Safi::FlowSpec);
+const RTC: (Afi, Safi) = (Afi::Ipv4, Safi::RtConstrain);
+const FAMILIES: [(Afi, Safi); 7] = [EVPN, V4, V6, UNICAST, LABELED, RULE, RTC];
 const FEED: Ipv4Addr = Ipv4Addr::new(10, 9, 9, 9);
 const SOURCES: [Ipv4Addr; 3] = [
     Ipv4Addr::new(192, 0, 2, 10),
@@ -84,6 +87,9 @@ enum Row {
     Evpn(EvpnRibRoute),
     Vpn(VpnRibRoute),
     Unicast(Route),
+    Labeled(crate::route::LabeledRibRoute),
+    Rule(FlowSpecRoute),
+    Rtc(crate::route::RtcRibRoute),
 }
 
 impl Row {
@@ -92,6 +98,9 @@ impl Row {
             Self::Evpn(route) => format!("{:?}", route.key()),
             Self::Vpn(route) => format!("{:?}", route.key()),
             Self::Unicast(route) => format!("{:?} {}", route.prefix, route.path_id),
+            Self::Labeled(route) => format!("{:?}", route.key()),
+            Self::Rule(route) => format!("{:?}", route.selection_key()),
+            Self::Rtc(route) => format!("{:?}", route.key()),
         }
     }
 
@@ -100,17 +109,22 @@ impl Row {
             Self::Evpn(_) => EVPN,
             Self::Vpn(route) => route.key().afi_safi(),
             Self::Unicast(_) => UNICAST,
+            Self::Labeled(_) => LABELED,
+            Self::Rule(_) => RULE,
+            Self::Rtc(_) => RTC,
         }
     }
 }
 
-/// One UPDATE of EVPN and unicast rows.
+/// One UPDATE of EVPN, unicast and `FlowSpec` rows.
 #[derive(Default)]
 struct Batch {
     evpn: Vec<EvpnRibRoute>,
     evpn_gone: Vec<rustbgpd_wire::EvpnRouteKey>,
     unicast: Vec<Route>,
     unicast_gone: Vec<(Prefix, u32)>,
+    rules: Vec<FlowSpecRoute>,
+    rules_gone: Vec<crate::route::FlowSpecKey>,
 }
 
 type Wire = BTreeMap<String, String>;
@@ -155,10 +169,30 @@ impl Client {
             for (prefix, id) in update.unicast_withdrawals() {
                 self.wire.remove(&format!("{prefix:?} {id}"));
             }
-            for route in update.announce.iter() {
+            // A shared list also has the routes this client sent.
+            let own = |&(index, _): &(usize, &Route)| update.announces(index);
+            for (_, route) in update.announce.iter().enumerate().filter(own) {
                 let row = format!("{} {:?}", route.next_hop, route.attributes);
                 let key = format!("{:?} {}", route.prefix, route.path_id);
                 self.wire.insert(key, row);
+            }
+            let gone = (update.labeled_withdraw.iter().map(|key| format!("{key:?}")))
+                .chain((update.flowspec_withdraw.iter()).map(|key| format!("{key:?}")))
+                .chain(update.rtc_withdraw.iter().map(|key| format!("{key:?}")));
+            for key in gone {
+                self.wire.remove(&key);
+            }
+            for route in &update.labeled_announce {
+                let row = format!("{:?} {} {:?}", route.nlri, route.next_hop, route.attributes);
+                self.wire.insert(format!("{:?}", route.key()), row);
+            }
+            for route in &update.flowspec_announce {
+                let key = format!("{:?}", route.selection_key());
+                self.wire.insert(key, format!("{:?}", route.attributes));
+            }
+            for route in &update.rtc_announce {
+                let row = format!("{} {:?}", route.next_hop, route.attributes);
+                self.wire.insert(format!("{:?}", route.key()), row);
             }
             self.ends += update.end_of_rib.len();
         }
@@ -263,9 +297,7 @@ impl Side {
         let (session_id, kind, ip) = (client.session, client.kind, client.ip);
         let (peer, policy) = (peer_v4(ip), client.policy);
         let mut sendable_families = FAMILIES.to_vec();
-        if kind == Kind::Rtc {
-            sendable_families.push((Afi::Ipv4, Safi::RtConstrain));
-        }
+        sendable_families.retain(|&family| family != RTC || kind == Kind::Rtc);
         self.send(RibUpdate::SetPeerExportEncoder {
             peer,
             session_id,
@@ -348,6 +380,8 @@ impl Side {
     ) {
         let peer = peer_v4(SOURCES[source]);
         let (mut vpn, mut vpn_gone) = (Vec::new(), Vec::new());
+        let (mut labeled, mut labeled_gone) = (Vec::new(), Vec::new());
+        let (mut rtc, mut rtc_gone) = (Vec::new(), Vec::new());
         let mut batches = [Batch::default(), Batch::default()];
         let unicast_at = usize::from(!mixed);
         for row in rows {
@@ -355,6 +389,9 @@ impl Side {
                 Row::Evpn(route) => batches[0].evpn.push(route),
                 Row::Vpn(route) => vpn.push(route),
                 Row::Unicast(route) => batches[unicast_at].unicast.push(route),
+                Row::Labeled(route) => labeled.push(route),
+                Row::Rule(route) => batches[unicast_at].rules.push(route),
+                Row::Rtc(route) => rtc.push(route),
             }
         }
         for row in gone {
@@ -365,6 +402,9 @@ impl Side {
                     let key = (route.prefix, route.path_id);
                     batches[unicast_at].unicast_gone.push(key);
                 }
+                Row::Labeled(route) => labeled_gone.push(route.key()),
+                Row::Rule(route) => batches[unicast_at].rules_gone.push(route.selection_key()),
+                Row::Rtc(route) => rtc_gone.push(route.key()),
             }
         }
         if !vpn.is_empty() || !vpn_gone.is_empty() {
@@ -376,9 +416,28 @@ impl Side {
             })
             .await;
         }
+        if !labeled.is_empty() || !labeled_gone.is_empty() {
+            self.send(RibUpdate::LabeledRoutesReceived {
+                peer,
+                session_id,
+                announced: labeled,
+                withdrawn: labeled_gone,
+            })
+            .await;
+        }
+        if !rtc.is_empty() || !rtc_gone.is_empty() {
+            self.send(RibUpdate::RtcRoutesReceived {
+                peer,
+                session_id,
+                announced: rtc,
+                withdrawn: rtc_gone,
+            })
+            .await;
+        }
         for batch in batches {
-            let rows = batch.evpn.len() + batch.unicast.len();
-            if rows + batch.evpn_gone.len() + batch.unicast_gone.len() == 0 {
+            let rows = batch.evpn.len() + batch.unicast.len() + batch.rules.len();
+            let gone = batch.evpn_gone.len() + batch.unicast_gone.len() + batch.rules_gone.len();
+            if rows + gone == 0 {
                 continue;
             }
             self.send(RibUpdate::RoutesReceived {
@@ -386,8 +445,8 @@ impl Side {
                 peer,
                 announced: batch.unicast,
                 withdrawn: batch.unicast_gone,
-                flowspec_announced: vec![],
-                flowspec_withdrawn: vec![],
+                flowspec_announced: batch.rules,
+                flowspec_withdrawn: batch.rules_gone,
                 evpn_announced: batch.evpn,
                 evpn_withdrawn: batch.evpn_gone,
                 validated_with: None,
@@ -451,7 +510,17 @@ fn best_routes(manager: &RibManager) -> Vec<String> {
         .map(|route| format!("{:?} {} {:?}", route.nlri, route.peer, route.attributes));
     let unicast = (best.iter())
         .map(|route| format!("{:?} {} {:?}", route.prefix, route.peer, route.attributes));
-    let mut rows: Vec<_> = evpn.chain(vpn).chain(unicast).collect();
+    let labeled = (best.iter_labeled())
+        .map(|route| format!("{:?} {} {:?}", route.nlri, route.peer, route.attributes));
+    let rules = (best.iter_flowspec())
+        .map(|route| format!("{:?} {} {:?}", route.rule, route.peer, route.attributes));
+    let rtc = (best.iter_rtc())
+        .map(|route| format!("{:?} {} {:?}", route.nlri, route.peer, route.attributes));
+    let mut rows: Vec<_> = (evpn.chain(vpn).chain(unicast))
+        .chain(labeled)
+        .chain(rules)
+        .chain(rtc)
+        .collect();
     rows.sort_unstable();
     rows
 }
@@ -506,7 +575,8 @@ struct History {
     sources: [Source; 3],
     /// Sources that also send VPN routes.
     vpn: [bool; 3],
-    /// Whether new rows can be unicast. An UPDATE with one often waits.
+    /// Whether new rows can be of any family but EVPN and VPN. An UPDATE
+    /// with one often waits.
     unicast: bool,
     pool: Vec<Vec<PathAttribute>>,
 }
@@ -516,9 +586,9 @@ impl History {
         let at = self.rng.next(self.pool.len());
         let mut attrs = self.pool[at].clone();
         let octet = u8::try_from(self.rng.next(20)).unwrap();
-        let kind = match self.rng.next(6) {
+        let kind = match self.rng.next(8) {
             3 | 4 if !self.vpn[source] => 1,
-            5 if !self.unicast => 0,
+            5..=7 if !self.unicast => 0,
             kind => kind,
         };
         match kind {
@@ -550,6 +620,27 @@ impl History {
                 route.origin_type = crate::route::RouteOrigin::Ebgp;
                 route.attributes = AttrSet::new(attrs);
                 Row::Vpn(route)
+            }
+            6 => {
+                let mut route = make_labeled_rib_route(SOURCES[source], octet, 100, 100);
+                route.attributes = AttrSet::new(attrs);
+                Row::Labeled(route)
+            }
+            7 if octet.is_multiple_of(2) => {
+                let mut route = make_flowspec_route(SOURCES[source]);
+                let prefix = Ipv4Prefix::new(Ipv4Addr::new(10, 3, octet, 0), 24);
+                route.rule.components = vec![rustbgpd_wire::FlowSpecComponent::DestinationPrefix(
+                    rustbgpd_wire::FlowSpecPrefix::V4(prefix),
+                )];
+                route.attributes = AttrSet::new(attrs);
+                Row::Rule(route)
+            }
+            7 => {
+                // Clients ask for some of these targets too.
+                let target = 100 * (1 + u16::from(octet) % 5);
+                let mut route = make_rtc_rib_route(SOURCES[source], target, 100);
+                route.attributes = AttrSet::new(attrs);
+                Row::Rtc(route)
             }
             _ => {
                 let prefix = Ipv4Prefix::new(Ipv4Addr::new(10, 2, octet, 0), 24);
@@ -696,7 +787,7 @@ impl History {
     async fn restart(&mut self, source: usize) {
         let mut families = FAMILIES.to_vec();
         if self.rng.next(3) == 0 {
-            families.remove(self.rng.next(4));
+            families.remove(self.rng.next(FAMILIES.len()));
         }
         let long_lived = self.rng.next(3) == 0;
         self.sources[source].state = State::Away;

@@ -555,6 +555,13 @@ impl<K, V> std::ops::Deref for StaleTracked<K, V> {
     }
 }
 
+/// `FlowSpec`, labeled and RT-Constrain keys.
+type UnpagedKeys = (
+    std::collections::HashSet<FlowSpecKey>,
+    std::collections::HashSet<LabeledRibRouteKey>,
+    std::collections::HashSet<RtcRibRouteKey>,
+);
+
 /// EVPN bodies keep their slots when the key index grows or splits, so MRT
 /// can resume a bounded walk without retaining a second copy of the table.
 #[derive(Debug, Default)]
@@ -969,18 +976,42 @@ impl AdjRibIn {
         self.routes.slot_count() > page
     }
 
-    /// Whether a departure has pages for every family of this table.
-    pub(crate) fn only_paged_families(&self) -> bool {
-        self.flowspec_len() == 0
-            && self.bgpls_len() == 0
-            && self.labeled_routes.routes.retirement_finished()
-            && self.rtc_len() == 0
+    /// Whether a departure can take this table in pages. `FlowSpec`, labeled
+    /// and RT-Constrain routes have none, so they must fit into its first turn.
+    pub(crate) fn only_paged_families(&self, first_turn: usize) -> bool {
+        self.bgpls_len() == 0 && self.unpaged_slot_count() <= first_turn
     }
 
     pub(crate) fn only_unicast_retirement(&self) -> bool {
-        self.only_paged_families()
+        self.only_paged_families(0)
             && self.evpn_routes.routes.retirement_finished()
             && self.vpn_routes.routes.retirement_finished()
+    }
+
+    /// `FlowSpec`, labeled and RT-Constrain routes, with labeled holes.
+    fn unpaged_slot_count(&self) -> usize {
+        self.flowspec_len() + self.labeled_routes.routes.slot_count() + self.rtc_len()
+    }
+
+    /// Take the `FlowSpec`, labeled and RT-Constrain routes out of a detached
+    /// table and return their keys.
+    pub(crate) fn take_unpaged_routes(&mut self) -> UnpagedKeys {
+        self.flowspec_counts = Default::default();
+        (
+            std::mem::take(&mut self.flowspec_routes)
+                .values()
+                .map(FlowSpecRoute::selection_key)
+                .collect(),
+            std::mem::take(&mut self.labeled_routes)
+                .iter_slots()
+                .flatten()
+                .map(LabeledRibRoute::key)
+                .collect(),
+            std::mem::take(&mut self.rtc_routes)
+                .values()
+                .map(RtcRibRoute::key)
+                .collect(),
+        )
     }
 
     /// VPN slots, including holes left by previous withdrawals.
@@ -5075,19 +5106,20 @@ mod tests {
         let key = insert_evpn_imet(&mut rib, addr, 1, vec![]);
         assert!(rib.withdraw_evpn(&key));
         assert!(!rib.only_unicast_retirement());
-        assert!(rib.only_paged_families(), "a departure has EVPN pages");
+        assert!(rib.only_paged_families(0), "a departure has EVPN pages");
         let (_, vpn, labeled) = crowded_path_routes(0);
         let mut rib = AdjRibIn::new(PeerId::from_ipv4(addr));
         let key = vpn.key();
         rib.insert_vpn(vpn);
         assert!(rib.withdraw_vpn(&key));
         assert!(!rib.only_unicast_retirement());
-        assert!(rib.only_paged_families(), "a departure has VPN pages");
+        assert!(rib.only_paged_families(0), "a departure has VPN pages");
         let mut rib = AdjRibIn::new(PeerId::from_ipv4(addr));
         let key = labeled.key();
         rib.insert_labeled(labeled);
         assert!(rib.withdraw_labeled(&key));
-        assert!(!rib.only_paged_families());
+        assert!(!rib.only_paged_families(0));
+        assert!(rib.only_paged_families(1), "its slot fits into one turn");
     }
 
     #[test]

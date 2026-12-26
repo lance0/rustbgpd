@@ -483,10 +483,11 @@ resolved.
   These steps are counted as above. The last case counts `ineligible_shape` if
   none of the others applies.
 
-  A source with labeled, FlowSpec, BGP-LS or RT-Constrain routes,
-  conditional advertisements, or RFC 9117 FlowSpec validation takes one step
-  with or without a planned restart,
-  counted as `ineligible_shape`.
+  A source with BGP-LS routes or with more than 1,024 labeled, FlowSpec and
+  RT-Constrain routes together, conditional advertisements, or RFC 9117 FlowSpec
+  validation takes one step with or without a planned restart, counted as
+  `ineligible_shape`. So does the start of Graceful Restart, or a unicast
+  End-of-RIB after it, for a source that also has routes that are not unicast.
 
 - **Some forced outbound resends beside a waiting family still take one step.**
   After a planned restart, while one unicast family still waits for End-of-RIB,
