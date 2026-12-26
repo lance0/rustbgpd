@@ -1833,11 +1833,8 @@ impl Config {
 
             // Peer group must exist
             let Some(group) = self.peer_groups.get(&dn.peer_group) else {
-                return Err(ConfigError::InvalidDynamicNeighbor {
-                    reason: format!(
-                        "dynamic_neighbors[{i}]: peer_group {:?} not defined",
-                        dn.peer_group
-                    ),
+                return Err(ConfigError::UndefinedPeerGroup {
+                    name: dn.peer_group.clone(),
                 });
             };
 

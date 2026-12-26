@@ -877,6 +877,28 @@ fn edge_limit_request() -> Request<proto::SetPeerGroupRequest> {
     })
 }
 
+#[tokio::test]
+async fn persisted_dynamic_add_reports_missing_group_before_publication() {
+    let temp = private_tempdir();
+    let (mut daemon, handshake, channel, path) = hold_before_registration(temp.path()).await;
+    register_neighbors(&mut daemon, handshake).await;
+    let before = std::fs::read(&path).unwrap();
+    let mut client = proto::neighbor_service_client::NeighborServiceClient::new(channel);
+    let error = client
+        .add_dynamic_neighbor(observer_request(proto::AddDynamicNeighborRequest {
+            range: Some(proto::DynamicNeighborRange {
+                prefix: "192.0.2.0/24".into(),
+                peer_group: "missing".into(),
+                remote_asn: 65002,
+                ..Default::default()
+            }),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::NotFound, "{error}");
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
 /// Registration installs settings resolved at start, so a limit accepted
 /// before it would be saved without stopping the neighbor that exceeds it.
 #[tokio::test]
