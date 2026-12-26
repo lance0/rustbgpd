@@ -9,14 +9,14 @@
 //!   session, of every path that its policy denies, since the path was last
 //!   permitted.
 //! * No client is told twice of a path that stays denied, except in these
-//!   cases, which are counted apart: after a third move before the events of
-//!   the first one are out, if the group that it left stopped denying the path
-//!   before the client's events were out, after a selection hold ends, and in a
-//!   new session.
+//!   cases, which are counted apart: after a third move before the actor was
+//!   idle, if the group that it left denied the path then and stopped before
+//!   the actor was idle, after a selection hold ends, and in a new session.
 //!
-//! One gap is counted and does not fail: a client that was behind, as its
-//! channel was full or its table was being sent, may not hear of a path that
-//! was permitted and denied again before it caught up. It never got the route.
+//! One gap is counted and does not fail: a client without a group has a record
+//! of its own, which follows its writer. If it was behind, as its channel was
+//! full or its table was being sent, it may not hear of a path that was
+//! permitted and denied again before it caught up. It never got the route.
 //!
 //! `DENIAL_SEEDS` sets how many histories run and `DENIAL_FIRST` the first one.
 //! `DENIAL_REPORT=1` prints the counts and the first case of each fault
@@ -60,6 +60,7 @@ const APPLIED_AFTER: usize = 8;
 const NEVER: &str = "never told";
 const SILENT: &str = "not told when denied again";
 const BEHIND: &str = "not told when denied again while it was behind";
+const BEHIND_ALONE: &str = "the same, by a client that had no group meanwhile";
 const TWICE: &str = "told twice";
 const TWICE_IN_HOLD: &str = "told twice in a hold";
 const PERMITTED: &str = "told of a permitted path";
@@ -67,7 +68,7 @@ const THIRD_MOVE: &str = "again after three moves without a rest";
 const OLD_GROUP: &str = "again as the group that it left stopped denying the path";
 const RELEASE: &str = "again after a hold";
 const SESSION: &str = "again in a new session";
-const FAULTS: [&str; 4] = [NEVER, SILENT, TWICE, TWICE_IN_HOLD];
+const FAULTS: [&str; 5] = [NEVER, SILENT, BEHIND, TWICE, TWICE_IN_HOLD];
 
 fn setting(name: &str, default: u64) -> u64 {
     std::env::var(name).map_or(default, |value| value.parse().unwrap())
@@ -222,6 +223,10 @@ struct Told {
     at: u64,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a separate fact about the client that the checks need"
+)]
 struct Client {
     kind: Kind,
     rule: Rule,
@@ -251,11 +256,14 @@ struct Client {
     /// The last input that did not deny a path for certain and that the actor had
     /// taken in when the path was denied, and whether the client was behind then.
     last_seen_open: BTreeMap<Path, (u64, bool)>,
-    /// When it changed its group since the last rest, at the latest.
+    /// It had no group at some time since it was last checked at rest.
+    alone: bool,
+    /// When it changed its group since the actor was last idle, at the latest.
     moves: Vec<u64>,
-    /// The rules that it left since the last rest, and when each path was last
-    /// not denied by one of them that other clients still have.
-    left: Vec<Rule>,
+    /// The rules that it left since then and when, and when each path that it
+    /// was told of before was last not denied by one of them that other clients
+    /// still have.
+    left: Vec<(Rule, u64)>,
     left_open: BTreeMap<Path, u64>,
     /// From when on a second event has a reason, by family.
     excuses: [BTreeMap<&'static str, u64>; 2],
@@ -407,6 +415,7 @@ impl Client {
             opened: BTreeMap::new(),
             since: BTreeMap::new(),
             last_seen_open: BTreeMap::new(),
+            alone: kind == Kind::AddPath,
             moves: Vec::new(),
             left: Vec::new(),
             left_open: BTreeMap::new(),
@@ -620,15 +629,21 @@ impl World {
     fn note_left_groups(&mut self, n: u8) {
         let kind = self.clients[&n].kind;
         let mut open = BTreeSet::new();
-        for &rule in &self.clients[&n].left {
+        for &(rule, at) in &self.clients[&n].left {
             let mut others = self.present().into_iter().filter(|&other| other != n);
             if !others.any(|other| self.group(other) == (kind, rule, None)) {
                 continue;
             }
             for held in [false, true] {
+                if held && self.held_input.is_none() {
+                    continue;
+                }
                 for listed in self.old_listed.iter().chain([&self.listed]) {
                     let denied = self.model(n, held, rule, listed).denied;
-                    let told = self.clients[&n].told.keys().copied();
+                    let told = self.clients[&n].told.iter();
+                    let told = told
+                        .filter(|(_, told)| told.at <= at)
+                        .map(|(path, _)| *path);
                     open.extend(told.filter(|path| !denied.contains(path)));
                 }
             }
@@ -645,7 +660,7 @@ impl World {
         let client = self.clients.get_mut(&n).unwrap();
         client.moves.push(at);
         if !client.slow {
-            client.left.push(client.rule);
+            client.left.push((client.rule, at));
         }
     }
 
@@ -705,6 +720,16 @@ impl World {
             if self.held_input.is_some() && !self.holding() {
                 self.held_input = None;
                 self.changed();
+            }
+        }
+        if idle && taken && !self.waiting && !self.holding() && self.held_input.is_none() {
+            // No pass goes on that could need an old group.
+            for client in self.clients.values_mut() {
+                if client.old_rules.is_empty() {
+                    client.moves.clear();
+                    client.left.clear();
+                    client.left_open.clear();
+                }
             }
         }
         idle
@@ -1255,6 +1280,12 @@ impl World {
             // The reload moved the client at some time until now.
             let reloads = client.old_rules.len().min(client.moves.len());
             let first = client.moves.len() - reloads;
+            if let Some(&began) = client.moves.get(first) {
+                // The old group can have told it of a path until then.
+                for (_, at) in &mut client.left {
+                    *at = if *at >= began { now } else { *at };
+                }
+            }
             client.moves[first..].fill(now);
             client.old_rules.clear();
         }
@@ -1360,7 +1391,9 @@ impl World {
         let slow = !self.clients[&n].slow;
         self.begin(format!("{n} slow {slow}"));
         self.leaves_group(n);
-        self.clients.get_mut(&n).unwrap().slow = slow;
+        let client = self.clients.get_mut(&n).unwrap();
+        client.slow = slow;
+        client.alone = true;
         let session_id = self.clients[&n].session;
         self.send(RibUpdate::PeerSlowState {
             peer: id(n),
@@ -1470,13 +1503,6 @@ impl World {
         }
         assert!(quiet > 0, "{}: the work never ended", self.name);
         self.report.rests += 1;
-        if !self.holding() {
-            for client in self.clients.values_mut() {
-                client.moves.clear();
-                client.left.clear();
-                client.left_open.clear();
-            }
-        }
         for n in self.present() {
             let client = &self.clients[&n];
             if client.full {
@@ -1515,6 +1541,7 @@ impl World {
                 }
                 let what = match open {
                     _ if !client.ever_told.contains(path) => NEVER,
+                    Some((_, true)) if client.alone => BEHIND_ALONE,
                     Some((_, true)) => BEHIND,
                     _ => SILENT,
                 };
@@ -1522,7 +1549,9 @@ impl World {
             });
             let missed: Vec<_> = missed.collect();
             // Nothing it was refused is left to send.
-            self.clients.get_mut(&n).unwrap().behind = false;
+            let client = self.clients.get_mut(&n).unwrap();
+            client.behind = false;
+            client.alone = client.slow || client.kind == Kind::AddPath;
             for (path, what) in missed {
                 self.found(what, n, path);
                 // Once for each time that it is lost.

@@ -4,6 +4,8 @@ use super::pages::reload_command;
 use super::*;
 use crate::manager::slice_timing::checkpoint_count;
 
+mod review;
+
 /// Paths of this preference are denied by one policy and not by the other.
 const DENIED: u32 = 1000;
 

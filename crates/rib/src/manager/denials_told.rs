@@ -193,7 +193,10 @@ impl DenialsTold {
     /// Whether a client that left the table `installed` still needs its denied
     /// paths.
     pub(super) fn needs_table(&self, installed: u64) -> bool {
-        let mut needed = self.before.values().flat_map(Before::tables);
+        let mut needed = self.before.values().flat_map(Before::tables).inspect(|_| {
+            #[cfg(test)]
+            super::slice_timing::record_work("left_table_checks", 1);
+        });
         needed.any(|table| table == installed)
     }
 
@@ -208,6 +211,8 @@ impl DenialsTold {
             return;
         }
         let needed: HashSet<_> = self.before.values().flat_map(Before::tables).collect();
+        #[cfg(test)]
+        super::slice_timing::record_work("left_table_checks", self.before.len() + self.left.len());
         let unused = self.left.extract_if(|table, _| !needed.contains(table));
         self.unused.extend(unused.map(|(_, table)| table));
     }
@@ -577,6 +582,8 @@ impl RibManager {
             }
             let first = rows.len();
             for (path @ &(source_peer, path_id), denial) in paths.iter() {
+                #[cfg(test)]
+                super::slice_timing::record_work("denial_paths_looked_at", 1);
                 let number = group.denial_number(denial);
                 if number > lowest
                     && !before
