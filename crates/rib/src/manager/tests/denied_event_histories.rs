@@ -13,6 +13,9 @@
 //!   idle, if the group that it left denied the path then and stopped before
 //!   the actor was idle, after a selection hold ends, and in a new session.
 //!
+//! * No client is told of a path that its policy permits. An event of the
+//!   session before can still come after a client is back, and is counted.
+//!
 //! One gap is counted and does not fail: a client without a group has a record
 //! of its own, which follows its writer. If it was behind, as its channel was
 //! full or its table was being sent, it may not hear of a path that was
@@ -64,11 +67,15 @@ const BEHIND_ALONE: &str = "the same, by a client that had no group meanwhile";
 const TWICE: &str = "told twice";
 const TWICE_IN_HOLD: &str = "told twice in a hold";
 const PERMITTED: &str = "told of a permitted path";
+/// Not a fault: the event is right, but of the session before. The actor had
+/// not read yet that it ended, or was removing it: if the client was the best
+/// source of a prefix, the next best path can be one that its policy denies.
+const SESSION_BEFORE: &str = "told of a path that the session before was denied";
 const THIRD_MOVE: &str = "again after three moves without a rest";
 const OLD_GROUP: &str = "again as the group that it left stopped denying the path";
 const RELEASE: &str = "again after a hold";
 const SESSION: &str = "again in a new session";
-const FAULTS: [&str; 5] = [NEVER, SILENT, BEHIND, TWICE, TWICE_IN_HOLD];
+const FAULTS: [&str; 6] = [NEVER, SILENT, BEHIND, TWICE, TWICE_IN_HOLD, PERMITTED];
 
 fn setting(name: &str, default: u64) -> u64 {
     std::env::var(name).map_or(default, |value| value.parse().unwrap())
@@ -245,6 +252,10 @@ struct Client {
     /// that goes on has clients with the old policy, and a hold has old routes.
     denied: BTreeSet<Path>,
     may_be_denied: BTreeSet<Path>,
+    /// What the session before can still be told of when this one begins.
+    denied_before: BTreeSet<Path>,
+    /// The version that this session began with.
+    joined: u64,
     told: BTreeMap<Path, Told>,
     ever_told: BTreeSet<Path>,
     /// Told in the last session, and denied since.
@@ -304,6 +315,7 @@ enum Tamper {
     Nothing,
     Lose,
     Repeat,
+    Permitted,
 }
 
 struct Flag(AtomicBool);
@@ -409,6 +421,8 @@ impl Client {
             wire: BTreeMap::new(),
             denied: BTreeSet::new(),
             may_be_denied: BTreeSet::new(),
+            denied_before: BTreeSet::new(),
+            joined: 0,
             told: BTreeMap::new(),
             ever_told: BTreeSet::new(),
             past: BTreeSet::new(),
@@ -771,6 +785,16 @@ impl World {
             if hit && self.tamper == Tamper::Repeat {
                 self.told(n, path);
             }
+            if hit && self.tamper == Tamper::Permitted {
+                let paths = self.input.iter();
+                let mut paths =
+                    paths.flat_map(|(prefix, from)| from.keys().map(|&source| (source, *prefix)));
+                let denied = &self.clients[&n].may_be_denied;
+                let open = paths.find(|path| path.0 != n && !denied.contains(path));
+                if let Some(path) = open {
+                    self.told(n, path);
+                }
+            }
         }
     }
 
@@ -795,7 +819,11 @@ impl World {
         client.ever_told.insert(path);
         let excuses = &client.excuses[family];
         let what = if !client.may_be_denied.contains(&path) && opened <= applied {
-            PERMITTED
+            if applied < client.joined && client.denied_before.contains(&path) {
+                SESSION_BEFORE
+            } else {
+                PERMITTED
+            }
         } else if let Some(before) = before
             && let Some(since) = since
             && (since.denied <= before.from || since.open.is_some_and(|open| open <= before.from))
@@ -859,7 +887,12 @@ impl World {
         let room = self.random.of(&[1, 2, 64]);
         self.begin(format!("{n} joins with {rule:?}, room {room}"));
         let (out, feed) = mpsc::channel(room);
+        let applied = self.applied;
         let client = self.clients.get_mut(&n).unwrap();
+        client.denied_before = client.may_be_denied.clone();
+        let opened = client.opened.iter();
+        let opened = opened.filter(|(path, at)| **at > applied[slot(&path.1)]);
+        client.denied_before.extend(opened.map(|(path, _)| *path));
         client.rule = rule;
         client.slow = false;
         client.session = session_id;
@@ -880,6 +913,7 @@ impl World {
         }
         self.changed();
         let client = self.clients.get_mut(&n).unwrap();
+        client.joined = self.version;
         client.opened.clear();
         for since in client.since.values_mut() {
             since.open = None;
@@ -1698,11 +1732,16 @@ async fn every_denied_path_is_told_once_around_a_hold() {
     histories(true).await;
 }
 
-/// The checks find an event that is left out or sent again.
+/// The checks find an event that is left out, sent again or wrong.
 #[tokio::test(start_paused = true)]
-async fn the_checks_find_a_lost_and_a_repeated_event() {
+async fn the_checks_find_lost_repeated_and_wrong_events() {
     let mut found = BTreeMap::new();
-    for tamper in [Tamper::Nothing, Tamper::Lose, Tamper::Repeat] {
+    for tamper in [
+        Tamper::Nothing,
+        Tamper::Lose,
+        Tamper::Repeat,
+        Tamper::Permitted,
+    ] {
         for seed in 0..4 {
             for (what, count) in history(seed, false, tamper).await.counts {
                 *found.entry((format!("{tamper:?}"), what)).or_insert(0) += count;
@@ -1721,4 +1760,5 @@ async fn the_checks_find_a_lost_and_a_repeated_event() {
         count(Tamper::Repeat, TWICE) > count(Tamper::Nothing, TWICE),
         "{found:?}"
     );
+    assert!(count(Tamper::Permitted, PERMITTED) > 0, "{found:?}");
 }
