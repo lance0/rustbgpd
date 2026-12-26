@@ -6,7 +6,7 @@ Rust test reads (with `include_str!`, `read_to_string`, a table of paths
 joined onto the manifest directory, ...) would otherwise merge without the
 test running. `.github/markdown-test-pins.json` records every such file and
 the Rust sources that read it; the unfiltered public-docs lane uses it to run
-the owning test targets when a change touches a listed file.
+the owning test targets when a docs-only change touches a listed file.
 
 Read sites are found by shape, not by call: every whole string literal in a
 tracked `.rs` file that names a `.md` path is resolved against the source
@@ -176,7 +176,14 @@ def target(root: Path, source: str) -> tuple[str, str]:
 
 
 def select(root: Path, changed: list[str]) -> list[str]:
-    """Return one `cargo test` argument line per package for the changed paths."""
+    """Return one `cargo test` argument line per package for the changed paths.
+
+    A change with any other file selects nothing: the main CI lane runs then,
+    and these tests are part of it. GitHub reads only the first 300 files for
+    `paths-ignore`, so a larger change may skip that lane and selects as usual.
+    """
+    if len(changed) <= 300 and not all(path.endswith(".md") for path in changed):
+        return []
     data = load_list(root)
     pinned = data.get("pinned", {})
     sources = {source for path in changed for source in pinned.get(path, [])}

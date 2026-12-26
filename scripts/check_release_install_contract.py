@@ -44,6 +44,9 @@ PACKAGED_DIRECTORIES = (
     "/usr/share/rustbgpd",
     "/usr/share/rustbgpd/proto",
     "/usr/share/rustbgpd/ribsnap",
+    "/usr/share/rustbgpd/examples",
+    "/usr/share/rustbgpd/examples/route-server",
+    "/usr/share/rustbgpd/examples/route-reflector",
     "/usr/share/doc/rustbgpd",
     "/usr/share/doc/rustbgpd/examples",
     "/usr/share/doc/rustbgpd/examples/route-server",
@@ -59,17 +62,17 @@ PACKAGED_FILES = (
     (
         "examples/route-server/config.toml",
         "share/examples/route-server/config.toml",
-        "/usr/share/doc/rustbgpd/examples/route-server/config.toml",
+        "/usr/share/rustbgpd/examples/route-server/config.toml",
     ),
     (
         "examples/route-server/hygiene.rpol",
         "share/examples/route-server/hygiene.rpol",
-        "/usr/share/doc/rustbgpd/examples/route-server/hygiene.rpol",
+        "/usr/share/rustbgpd/examples/route-server/hygiene.rpol",
     ),
     (
         "examples/route-reflector/config.toml",
         "share/examples/route-reflector/config.toml",
-        "/usr/share/doc/rustbgpd/examples/route-reflector/config.toml",
+        "/usr/share/rustbgpd/examples/route-reflector/config.toml",
     ),
 )
 SYSTEMD_UNIT = "examples/systemd/rustbgpd.service"
@@ -806,6 +809,12 @@ def check(root: Path) -> list[str]:
             "usr/share/doc/rustbgpd/examples/rustbgpd-container.service",
             *(dst.lstrip("/") for _, _, dst in MONITORING),
             *(dst.lstrip("/") for _, _, dst in PACKAGED_FILES),
+            # Links at the starter files' earlier path.
+            *(
+                f"usr/share/doc/rustbgpd/{source}"
+                for source, _, _ in PACKAGED_FILES
+                if source.startswith("examples/")
+            ),
         )
         require_patterns(
             errors,

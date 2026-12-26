@@ -2576,6 +2576,10 @@ pub(crate) const TRANSACTION_SESSION_RESHAPE_SECTION: &str = "effective neighbor
 /// Interface-only `[[neighbors]]`: staged with the full candidate snapshot and
 /// reconciled by the peer manager once the commit clears the stage.
 pub(crate) const TRANSACTION_INTERFACE_ONLY_SECTION: &str = "[[neighbors]] interface-only";
+/// Diagnostic settings that a session reads when it establishes. They ride in
+/// the full candidate snapshot, so they combine with every family but FIB.
+pub(crate) const TRANSACTION_NEXT_SESSION_SECTIONS: [&str; 2] =
+    ["[policy.explain]", "[policy.reject_retention]"];
 const TRANSACTION_EXTERNAL_POLICY_INPUTS_SECTION: &str =
     "[policy] external inputs (rpol_files / datasets; deploy files and apply via SIGHUP reload)";
 
@@ -3125,6 +3129,28 @@ pub fn neighbor_change_hot_applicable(old: &Neighbor, new: &Neighbor) -> bool {
             .all(|change| change.impact == Some(ConfigFieldImpact::HotApplied))
 }
 
+/// True when a config transaction applies the changed fields in place and can
+/// take them back exactly, so the session stays. `log_level` takes effect at
+/// the next SIGHUP, and `gr_eor_grace_time` at the next planned restart. The
+/// other hot-applied fields can stop a session, or lose routes it has
+/// retained, and their undo assumes that the transaction replaced the session.
+pub(crate) fn transaction_keeps_session(changes: &[FieldChange]) -> bool {
+    !changes.is_empty()
+        && changes.iter().all(|change| {
+            matches!(
+                change.field.as_ref(),
+                "description"
+                    | "admin_down_reason"
+                    | "gr_eor_grace_time"
+                    | "gr_peer_restart_time_max"
+                    | "gr_stale_routes_time"
+                    | "local_ipv6_nexthop"
+                    | "log_level"
+                    | "remove_private_as"
+            )
+        })
+}
+
 /// Compare two neighbor lists and return the differences.
 ///
 /// Two neighbors with the same address but different runtime-affecting
@@ -3524,15 +3550,13 @@ pub struct ConfigDiff {
     #[serde(skip)]
     pub(crate) dynamic_range_bfd_changed: bool,
     /// `[policy.explain]` (`enabled` / `cache_size`, ADR-0073) changed.
-    /// These are read at establishment, so they do not hot-apply to live
-    /// sessions — surfaced as restart-required (the new value reaches a
-    /// peer only on its next session establishment). Diagnostic
+    /// These are read at establishment: the daemon adopts them without a
+    /// restart, and each peer uses them from its next session. Diagnostic
     /// retention only; never affects which routes are accepted.
     pub policy_explain_changed: bool,
     /// `[policy.reject_retention]` (`enabled` / `capacity`, LAN-472)
-    /// changed. Same restart-required-per-peer contract as
-    /// `[policy.explain]`: read at session establishment, diagnostic
-    /// retention only.
+    /// changed. Same contract as `[policy.explain]`: read at session
+    /// establishment, diagnostic retention only.
     pub policy_reject_retention_changed: bool,
     /// Shape-aware ADR-0063 / ADR-0085 classification for EVPN runtime
     /// table changes. The raw `evpn_*_changed` booleans above still say
@@ -3843,6 +3867,8 @@ impl ConfigDiff {
             || (self.fib_tables_changed && !self.fib_tables_requires_restart)
             || self.evpn_runtime_change_class.is_reload_applied()
             || self.interface_only_neighbors_changed
+            || self.policy_explain_changed
+            || self.policy_reject_retention_changed
     }
 
     /// Drop the synthetic derived-cluster-id restart entry when the daemon
@@ -3891,8 +3917,6 @@ impl ConfigDiff {
             || self.tcp_mss_changed
             || self.unnumbered_changed
             || self.bfd_changed
-            || self.policy_explain_changed
-            || self.policy_reject_retention_changed
             || self.fib_tables_requires_restart
             || self.managed_netdevs_changed
             || self.security_grpc_changed
@@ -3936,7 +3960,13 @@ impl ConfigDiff {
             .neighbors
             .changed
             .iter()
-            .filter(|change| self.applied_by_transaction || change.resets_session)
+            .filter(|change| {
+                if self.applied_by_transaction {
+                    !transaction_keeps_session(&change.changes)
+                } else {
+                    change.resets_session
+                }
+            })
             .map(|change| (change.address.as_str(), change.interface.as_deref()))
             .collect();
         entries.extend(
@@ -3960,8 +3990,9 @@ impl ConfigDiff {
     }
 
     /// Count the resets of a config transaction instead of a SIGHUP: it
-    /// rebuilds every changed neighbor, whatever the field, and rebuilds or
-    /// resets every inherited change that is not a pure policy move.
+    /// rebuilds every changed neighbor unless [`transaction_keeps_session`],
+    /// and rebuilds or resets every inherited change that is not a pure
+    /// policy move.
     pub fn expect_transaction_resets(&mut self) {
         self.applied_by_transaction = true;
     }
@@ -3971,7 +4002,7 @@ impl ConfigDiff {
 /// add/change/remove counts, the session-reset count from
 /// [`ConfigDiff::session_reset_entries`], and whether a daemon restart is
 /// required for part of the change.
-fn plan_summary_line(diff: &ConfigDiff) -> String {
+pub(crate) fn plan_summary_line(diff: &ConfigDiff) -> String {
     use std::fmt::Write as _;
 
     let mut counts = Vec::new();
@@ -4986,7 +5017,7 @@ pub(crate) struct ReloadPeerAction {
 /// or `None` when only its policy chains (or nothing) moved.
 ///
 /// The `[policy.explain]` / `[policy.reject_retention]` knobs ride in the
-/// transport config but are restart-required per peer: sessions read them
+/// transport config but apply at the next session: sessions read them
 /// at establishment, so they are neither a reshape nor a hot update. The
 /// hot-applied set is what the peer manager updates in place: the max-prefix
 /// family, the GR stale/restart timers, `local_ipv6_nexthop`,
@@ -5010,13 +5041,12 @@ fn resolved_session_change(
     )
 }
 
-/// Classify the transport separately so accepted dynamic members can compare
-/// the candidate with the session they still run, even after several reloads.
-pub(crate) fn transport_session_change(
-    mut probe: rustbgpd_transport::TransportConfig,
+/// Take over the settings a session reads when it next starts, so that a
+/// comparison does not see a session change in them.
+pub(crate) fn take_next_session_settings(
+    probe: &mut rustbgpd_transport::TransportConfig,
     next: &rustbgpd_transport::TransportConfig,
-    applies_hot_knobs: bool,
-) -> Option<ReloadPeerActionKind> {
+) {
     // Forwarding responsibility is read when the next OPEN is emitted. Its
     // snapshot/source identity is not a reason to reconfigure a session.
     probe
@@ -5026,6 +5056,16 @@ pub(crate) fn transport_session_change(
     probe.explain_cache_size = next.explain_cache_size;
     probe.reject_retention_enabled = next.reject_retention_enabled;
     probe.reject_retention_capacity = next.reject_retention_capacity;
+}
+
+/// Classify the transport separately so accepted dynamic members can compare
+/// the candidate with the session they still run, even after several reloads.
+pub(crate) fn transport_session_change(
+    mut probe: rustbgpd_transport::TransportConfig,
+    next: &rustbgpd_transport::TransportConfig,
+    applies_hot_knobs: bool,
+) -> Option<ReloadPeerActionKind> {
+    take_next_session_settings(&mut probe, next);
     let knobs_unchanged = probe == *next;
     probe.max_prefix_warning_percent = next.max_prefix_warning_percent;
     probe.gr_stale_routes_time = next.gr_stale_routes_time;
@@ -5216,6 +5256,23 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
             class
                 .unsupported_sections
                 .push("effective neighbor inheritance impact".to_string());
+        }
+    }
+    // A direct edit that resets sessions is named like an inherited one.
+    let reshape = TRANSACTION_SESSION_RESHAPE_SECTION.to_string();
+    if !class.supported_sections.contains(&reshape)
+        && (!diff.interface_only_rebinds.is_empty()
+            || (diff.neighbors.changed.iter())
+                .any(|neighbor| !transaction_keeps_session(&neighbor.changes)))
+    {
+        class.supported_sections.push(reshape);
+    }
+    for (section, changed) in TRANSACTION_NEXT_SESSION_SECTIONS.into_iter().zip([
+        diff.policy_explain_changed,
+        diff.policy_reject_retention_changed,
+    ]) {
+        if changed {
+            class.supported_sections.push(section.to_string());
         }
     }
     if !transaction_sections_are_one_family(&class.supported_sections) {
@@ -5415,26 +5472,29 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
             .restart_required_sections
             .push("[[bfd_profiles]]".to_string());
     }
-    if diff.policy_explain_changed {
-        class
-            .restart_required_sections
-            .push("[policy.explain]".to_string());
-    }
-    if diff.policy_reject_retention_changed {
-        class
-            .restart_required_sections
-            .push("[policy.reject_retention]".to_string());
-    }
     class
+}
+
+/// Tell the operator when a planned or committed diagnostic setting is used.
+pub(crate) fn next_session_note(sections: &[String]) -> String {
+    let named: Vec<&str> = (sections.iter().map(String::as_str))
+        .filter(|section| TRANSACTION_NEXT_SESSION_SECTIONS.contains(section))
+        .collect();
+    if named.is_empty() {
+        return String::new();
+    }
+    format!(
+        "{}: applies at each neighbor's next session; reset a neighbor to use it now.\n",
+        named.join(", ")
+    )
 }
 
 /// Materialize the RFC 8212 tuple for a real v1 transaction mutation.
 ///
-/// A caller may preserve the live raw tuple or supply its exact canonical
-/// representation. Every partial representation edit, effective-value move,
-/// or regression from canonical back to omitted remains restart-required.
-/// The candidate is changed only when the non-tuple diff is independently
-/// committable, so a representation-only request never becomes a commit.
+/// A caller may write the tuple in any form that has the live effective
+/// values; a commit always stores the explicit form. A changed effective value
+/// remains restart-required. A tuple difference alone never becomes a commit:
+/// the non-tuple diff must be independently committable.
 pub(crate) fn materialize_rfc8212_transaction_candidate(
     live: &Config,
     candidate: &mut Config,
@@ -5459,10 +5519,10 @@ pub(crate) fn materialize_rfc8212_transaction_candidate(
         Some(live_posture.config_epoch_effective),
         Some(live_posture.policy_effective),
     );
-    if candidate_raw != live_raw && candidate_raw != canonical {
-        return None;
-    }
     if live_raw == canonical {
+        // Nothing to report: the running config already has the explicit form.
+        candidate.config_epoch = canonical.0;
+        candidate.global.ebgp_requires_policy = canonical.1;
         return None;
     }
 
@@ -5528,6 +5588,7 @@ fn transaction_sections_are_one_family(sections: &[String]) -> bool {
     let mut has_dynamic = false;
     let mut has_static_neighbor = false;
     let mut has_catalog = false;
+    let mut has_next_session = false;
     for section in sections {
         match section.as_str() {
             TRANSACTION_FIB_SECTION => has_fib = true,
@@ -5548,6 +5609,11 @@ fn transaction_sections_are_one_family(sections: &[String]) -> bool {
             | TRANSACTION_INTERFACE_ONLY_SECTION => {
                 has_catalog = true;
             }
+            // The FIB executor adopts only the tables; every other one adopts
+            // the full candidate, which carries these settings.
+            section if TRANSACTION_NEXT_SESSION_SECTIONS.contains(&section) => {
+                has_next_session = true;
+            }
             _ => {
                 // `TRANSACTION_SESSION_RESHAPE_SECTION` is a family-neutral
                 // modifier: it can stem from catalog inheritance (peer-group
@@ -5558,11 +5624,12 @@ fn transaction_sections_are_one_family(sections: &[String]) -> bool {
             }
         }
     }
-    u8::from(has_fib)
-        + u8::from(has_dynamic)
-        + u8::from(has_static_neighbor)
-        + u8::from(has_catalog)
-        <= 1
+    !(has_fib && has_next_session)
+        && u8::from(has_fib)
+            + u8::from(has_dynamic)
+            + u8::from(has_static_neighbor)
+            + u8::from(has_catalog)
+            <= 1
 }
 
 fn transaction_stages_full_candidate_snapshot(sections: &[String]) -> bool {
@@ -5629,6 +5696,8 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
             "dynamic_neighbors_bfd_changed": diff.dynamic_range_bfd_changed,
             "dynamic_neighbor_limit_changed": diff.dynamic_neighbor_limit_changed,
             "gnmi_dialout_changed": diff.gnmi_dialout_changed,
+            "policy_explain_changed": diff.policy_explain_changed,
+            "policy_reject_retention_changed": diff.policy_reject_retention_changed,
             "fib_tables_changed": diff.fib_tables_changed && !diff.fib_tables_requires_restart,
             "evpn_runtime_changed": diff.evpn_runtime_change_class.is_reload_applied(),
             "evpn_instances_changed": diff.evpn_runtime_change_class.is_reload_applied() && diff.evpn_instances_changed,
@@ -5678,8 +5747,6 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
             "tcp_mss_changed": diff.tcp_mss_changed,
             "unnumbered_changed": diff.unnumbered_changed,
             "bfd_changed": diff.bfd_changed,
-            "policy_explain_changed": diff.policy_explain_changed,
-            "policy_reject_retention_changed": diff.policy_reject_retention_changed,
         },
         "sighup_reload": serde_json::to_value(&diff.sighup_route)
             .unwrap_or(serde_json::Value::Null),
@@ -5948,6 +6015,18 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
                 style.change_marker
             );
         }
+        for (section, changed) in TRANSACTION_NEXT_SESSION_SECTIONS.into_iter().zip([
+            diff.policy_explain_changed,
+            diff.policy_reject_retention_changed,
+        ]) {
+            if changed {
+                let _ = writeln!(
+                    out,
+                    "  {} {section} applies at each neighbor's next session",
+                    style.change_marker
+                );
+            }
+        }
         if let Some(steps) = diff.evpn_runtime_change_class.decomposed_steps() {
             let _ = writeln!(
                 out,
@@ -6032,12 +6111,6 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
     if diff.bfd_changed {
         restart_sections.push("[[bfd_profiles]]");
     }
-    if diff.policy_explain_changed {
-        restart_sections.push("[policy.explain] (per-peer; applies on next session)");
-    }
-    if diff.policy_reject_retention_changed {
-        restart_sections.push("[policy.reject_retention] (per-peer; applies on next session)");
-    }
     if !restart_sections.is_empty() {
         let _ = writeln!(out, "{}", style.restart_header);
         if diff.config_epoch_changed || diff.ebgp_requires_policy_changed {
@@ -6073,7 +6146,7 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
 
     let tuple_spelled_out = diff.config_epoch.is_some() || diff.ebgp_requires_policy.is_some();
     if tuple_spelled_out && !diff.config_epoch_changed && !diff.ebgp_requires_policy_changed {
-        out.push_str("Informational (effective values made explicit, nothing to apply):\n");
+        out.push_str("Informational (effective values unchanged, nothing to apply):\n");
         write_rfc8212_tuple_changes(&mut out, diff);
         out.push('\n');
     }
@@ -6214,7 +6287,6 @@ pub fn diff_config_with(
         before: old_policy,
         after: new_policy,
     });
-    let rfc8212_requires_restart = rfc8212_posture_requires_restart(new, old);
     let neighbor_tcp_ao_changed = neighbor_tcp_ao_restart_required_changed(old, new);
     let dynamic_neighbor_tcp_ao_changed =
         dynamic_neighbor_tcp_ao_restart_required_changed(old, new);
@@ -6396,9 +6468,9 @@ pub fn diff_config_with(
         neighbor_tcp_ao_held,
         dynamic_tcp_ao_pinned,
         reload_validation_error,
-        config_epoch_changed: rfc8212_requires_restart && config_epoch.is_some(),
+        config_epoch_changed: old_epoch.effective != new_epoch.effective,
         config_epoch,
-        ebgp_requires_policy_changed: rfc8212_requires_restart && ebgp_requires_policy.is_some(),
+        ebgp_requires_policy_changed: old_policy.effective != new_policy.effective,
         ebgp_requires_policy,
         rpki_changed: !rpki_changes.is_empty(),
         rpki_changes,
@@ -6958,13 +7030,10 @@ pub(crate) fn pin_bfd_startup_only_runtime(new_config: &mut Config, current: &Co
 /// startup tuple until restart.
 ///
 /// Returns whether the candidate carries a restart-required posture change to
-/// report. A candidate holding exactly the canonical form of the live tuple
-/// (explicit effective epoch and boolean) is what the ADR-0119 canonical
-/// renderer writes on any durable runtime mutation, not an operator posture
-/// edit: epoch 1 with the boolean omitted becomes explicit `false` (the named
-/// legacy-omission materialization), and epoch 2 with the boolean omitted
-/// becomes explicit `true`. The running tuple is still retained, but nothing
-/// is reported.
+/// report: a different effective epoch or boolean. A candidate that writes the
+/// same effective values differently is no change. The daemon itself writes
+/// both explicitly on any durable mutation, while an operator's own copy may
+/// still omit them. The running tuple is retained either way.
 pub(crate) fn pin_rfc8212_posture_startup_only(new_config: &mut Config, current: &Config) -> bool {
     let report = rfc8212_posture_requires_restart(new_config, current);
     new_config.config_epoch = current.config_epoch;
@@ -6972,13 +7041,14 @@ pub(crate) fn pin_rfc8212_posture_startup_only(new_config: &mut Config, current:
     report
 }
 
-/// Compare the declared tuple before other startup pins can restore its fields.
+/// Compare the effective tuple before other startup pins can restore its
+/// fields. An omitted value counts with the meaning this version gives it, so
+/// a file cannot change the running values by leaving one out.
 pub(crate) fn rfc8212_posture_requires_restart(desired: &Config, current: &Config) -> bool {
     let live = current.rfc8212_posture();
     let candidate = desired.rfc8212_posture();
-    candidate != live
-        && (candidate.config_epoch_raw != Some(live.config_epoch_effective)
-            || candidate.policy_raw != Some(live.policy_effective))
+    candidate.config_epoch_effective != live.config_epoch_effective
+        || candidate.policy_effective != live.policy_effective
 }
 
 fn neighbor_tcp_ao_restart_required_changed(old: &Config, new: &Config) -> bool {
@@ -7731,9 +7801,7 @@ fn compute_effective_neighbor_impact(
         // policy-chain move the live-impact executor can re-apply in place; it
         // must route through a session reconfigure instead.
         let mut prior_transport = old_resolved.transport_config.clone();
-        prior_transport
-            .local_forwarding_state
-            .clone_from(&new_resolved.transport_config.local_forwarding_state);
+        take_next_session_settings(&mut prior_transport, &new_resolved.transport_config);
         let transport_changed = prior_transport != new_resolved.transport_config;
         let peer_group_reassigned = old_resolved.peer_group != new_resolved.peer_group;
 
@@ -8014,9 +8082,7 @@ fn dynamic_range_effective_impact(
         // classifier so a combined transport + policy edit is not mistaken for a
         // pure policy-chain move and silently committed without the reconfigure.
         let mut prior_transport = old_resolved.transport_config.clone();
-        prior_transport
-            .local_forwarding_state
-            .clone_from(&new_resolved.transport_config.local_forwarding_state);
+        take_next_session_settings(&mut prior_transport, &new_resolved.transport_config);
         let transport_changed =
             old_vantage != new_vantage || prior_transport != new_resolved.transport_config;
 

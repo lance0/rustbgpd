@@ -286,7 +286,7 @@ const EXIT_CODES_HELP: &str = "Exit codes:\n  \
     diff advertised      0 no differences / 1 differences / 2 non-comparable input or error\n  \
     diff snapshots       0 no differences / 1 differences / 2 non-comparable input or error\n  \
     diff snapshot ...    0 snapshot emitted / 2 refused or malformed input\n  \
-    config diff          0 no changes / 1 changes present / 2 error / 3 rejected\n  \
+    config diff          0 no changes / 1 changes present / 2 error / 3 --history rollback plan rejected\n  \
     config plan          0 no changes / 1 error / 2 changes present / 3 rejected\n  \
     config apply         0 committed or noop / 1 error / 3 rejected\n  \
     config confirm       0 confirmed / 1 error\n  \
@@ -331,6 +331,8 @@ const RIB_EXAMPLES: &str = "Examples:
   rbgp rib --prefix 203.0.113.0/24 --explain
   rbgp rib --prefix 203.0.113.0/24 advertised 192.0.2.1 --explain";
 
+const DEFAULT_ADDR: &str = "unix:///var/lib/rustbgpd/grpc.sock";
+
 #[derive(Parser)]
 #[command(
     name = "rbgp",
@@ -345,7 +347,7 @@ struct Cli {
     #[arg(
         long,
         short = 's',
-        default_value = "unix:///var/lib/rustbgpd/grpc.sock",
+        default_value = DEFAULT_ADDR,
         env = "RUSTBGPD_ADDR",
         global = true
     )]
@@ -5085,8 +5087,15 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
                 candidate,
                 expected_runtime_snapshot_token,
             } => {
+                // An explicit default can stand against `RUSTBGPD_ADDR`.
+                let addr = (cli.addr != DEFAULT_ADDR
+                    || std::env::var_os("RUSTBGPD_ADDR").is_some())
+                .then_some(cli.addr.as_str());
+                let connection_options =
+                    commands::config::connection_options(addr, cli.token_file.as_deref(), &cli.tls);
                 let result = commands::config::plan(
                     connection,
+                    &connection_options,
                     &candidate,
                     expected_runtime_snapshot_token.as_deref(),
                     json,

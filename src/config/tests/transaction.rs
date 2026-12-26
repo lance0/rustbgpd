@@ -1195,7 +1195,10 @@ prefix_orf_receive = {orf}
 
     assert!(!class.is_noop(), "ORF toggle must not classify as a no-op");
     assert!(class.is_committable());
-    assert_eq!(class.supported_sections, vec!["[[neighbors]] modify"]);
+    assert_eq!(
+        class.supported_sections,
+        ["[[neighbors]] modify", "effective neighbor session reshape"]
+    );
     assert_eq!(class.unsupported_sections.len(), 0);
     assert_eq!(class.restart_required_sections.len(), 0);
 }
@@ -1487,5 +1490,88 @@ fn transaction_v1_rejects_dynamic_neighbor_limit_only_edit() {
     assert_eq!(
         class.unsupported_sections,
         vec!["[global].dynamic_neighbor_limit (apply via SIGHUP reload)".to_string()]
+    );
+}
+
+/// The diagnostic settings need no daemon restart, so a transaction commits
+/// them, alone or with any edit whose executor adopts the full candidate.
+#[test]
+fn transaction_v1_commits_next_session_settings() {
+    let old = parse(valid_toml()).unwrap();
+    let mut new = old.clone();
+    new.policy.explain.enabled = !old.policy.explain.enabled;
+    new.policy.reject_retention.capacity += 1;
+    let class = classify_config_transaction_v1(&diff_config(&old, &new));
+    assert_eq!(
+        class.supported_sections,
+        ["[policy.explain]", "[policy.reject_retention]"]
+    );
+    assert!(class.is_committable(), "{class:?}");
+    assert_eq!(
+        next_session_note(&class.supported_sections),
+        "[policy.explain], [policy.reject_retention]: applies at each neighbor's next session; \
+         reset a neighbor to use it now.\n"
+    );
+    assert_eq!(next_session_note(&["[policy] definitions".to_string()]), "");
+
+    new.neighbors.push(test_neighbor("10.0.0.77", 65077));
+    let class = classify_config_transaction_v1(&diff_config(&old, &new));
+    assert!(class.is_committable(), "{class:?}");
+
+    // The FIB executor adopts only the tables.
+    let mut old = old;
+    old.fib_tables = vec![crate::test_support::basic_fib_table("edge", 1000)];
+    let mut new = old.clone();
+    new.fib_tables[0].metric += 1;
+    assert!(classify_config_transaction_v1(&diff_config(&old, &new)).is_committable());
+    new.policy.explain.cache_size += 1;
+    let class = classify_config_transaction_v1(&diff_config(&old, &new));
+    assert_eq!(class.unsupported_sections, ["mixed transaction families"]);
+}
+
+/// The diagnostic settings are no session change: they must not turn a live
+/// policy edit into a reset, nor reset the sessions of a dynamic range.
+#[test]
+fn transaction_v1_next_session_settings_reset_no_session() {
+    let toml = format!(
+        r#"{}
+import_policy_chain = ["edge"]
+
+[policy.definitions.edge]
+[[policy.definitions.edge.statements]]
+action = "deny"
+prefix = "192.0.2.0/24"
+
+[peer_groups.clients]
+families = ["ipv4_unicast"]
+
+[[dynamic_neighbors]]
+prefix = "10.9.0.0/16"
+peer_group = "clients"
+remote_asn = 65009
+"#,
+        valid_toml()
+    );
+    let old = parse(&toml).unwrap();
+    let mut new = old.clone();
+    new.policy.explain.enabled = !old.policy.explain.enabled;
+    new.policy.reject_retention.enabled = !old.policy.reject_retention.enabled;
+    let diff = diff_config(&old, &new);
+    assert!(
+        diff.effective_neighbor_impact.is_empty(),
+        "{:?}",
+        diff.effective_neighbor_impact
+    );
+
+    let edited = toml.replace("192.0.2.0/24", "198.51.100.0/24");
+    let mut new = parse(&edited).unwrap();
+    new.policy.reject_retention.enabled = !old.policy.reject_retention.enabled;
+    assert_eq!(
+        classify_config_transaction_v1(&diff_config(&old, &new)).supported_sections,
+        [
+            "[policy] definitions",
+            "[policy] live impact",
+            "[policy.reject_retention]"
+        ]
     );
 }

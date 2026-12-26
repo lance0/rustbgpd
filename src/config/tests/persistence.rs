@@ -753,11 +753,11 @@ fn rfc8212_epoch_two_omission_canonical_sinks_equal_explicit_true() {
 }
 
 /// Load-bearing transaction matrix. Removing the supported-mutation fence,
-/// accepting a partial/source-regressing tuple, or changing the exact
+/// refusing the same effective values in another form, or changing the exact
 /// canonical target makes a named row red. The epoch-2/omitted rows pin the
 /// ADR-0119 activated cell: it materializes to explicit epoch 2 plus `true`
-/// with its effective value preserved, and every effective/source drift
-/// around it stays rejected.
+/// with its effective value preserved, and every effective drift around it
+/// stays rejected.
 #[test]
 fn rfc8212_transaction_materialization_requires_real_mutation_and_exact_posture() {
     for (label, live_epoch, live_policy, candidate_epoch, candidate_policy) in [
@@ -765,6 +765,9 @@ fn rfc8212_transaction_materialization_requires_real_mutation_and_exact_posture(
         ("caller canonical", None, None, Some("1"), Some(false)),
         ("true posture", None, Some(true), None, Some(true)),
         ("epoch-only omission", Some("1"), None, Some("1"), None),
+        ("epoch written out", None, None, Some("1"), None),
+        ("boolean written out", None, None, None, Some(false)),
+        ("epoch left out", Some("1"), None, None, None),
         ("epoch-2 omission", Some("2"), None, Some("2"), None),
         (
             "epoch-2 caller canonical",
@@ -806,16 +809,7 @@ fn rfc8212_transaction_materialization_requires_real_mutation_and_exact_posture(
     for (label, live_epoch, live_policy, candidate_epoch, candidate_policy, mutate) in [
         ("no-op", None, None, None, None, false),
         ("representation", None, None, Some("1"), Some(false), false),
-        ("partial", None, None, Some("1"), None, true),
         ("effective change", None, None, None, Some(true), true),
-        (
-            "source regression",
-            Some("1"),
-            Some(false),
-            None,
-            None,
-            true,
-        ),
         ("epoch move", None, None, Some("2"), Some(false), true),
         (
             "epoch-2 explicit-false drift",
@@ -823,14 +817,6 @@ fn rfc8212_transaction_materialization_requires_real_mutation_and_exact_posture(
             None,
             Some("2"),
             Some(false),
-            true,
-        ),
-        (
-            "epoch-2 source regression",
-            Some("2"),
-            Some(true),
-            Some("2"),
-            None,
             true,
         ),
         (
@@ -857,6 +843,34 @@ fn rfc8212_transaction_materialization_requires_real_mutation_and_exact_posture(
             "{label}"
         );
         assert_eq!(candidate.rfc8212_posture(), before, "{label}");
+    }
+}
+
+/// A running config that already has the explicit form keeps it, however the
+/// candidate writes the same values; no tuple change is left to report.
+#[test]
+fn rfc8212_explicit_running_form_is_kept_for_the_same_effective_values() {
+    for (epoch, policy, candidate_epoch, candidate_policy) in [
+        ("1", false, None, None),
+        ("1", true, None, Some(true)),
+        ("2", true, Some("2"), None),
+    ] {
+        let live = rfc8212_transaction_fixture(Some(epoch), Some(policy), false);
+        let mut candidate = rfc8212_transaction_fixture(candidate_epoch, candidate_policy, true);
+        let materialized = materialize_rfc8212_transaction_candidate(
+            &live,
+            &mut candidate,
+            crate::config::ExternalInputsIdentity::Unverified,
+            None,
+            false,
+        );
+        assert!(materialized.is_none());
+        let diff = diff_config(&live, &candidate);
+        assert!(diff.config_epoch.is_none() && diff.ebgp_requires_policy.is_none());
+        assert_eq!(
+            classify_config_transaction_v1(&diff).supported_sections,
+            vec!["[[neighbors]] add"]
+        );
     }
 }
 

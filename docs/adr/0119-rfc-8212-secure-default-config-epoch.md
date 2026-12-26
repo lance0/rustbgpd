@@ -234,6 +234,32 @@ The implementation gate must make each production mutation independently red:
 Each proof must identify the named production mutation it kills. Mock-only
 coverage cannot satisfy M95 or activation evidence.
 
+## Amendment: only effective values require a restart
+
+**2026-12-26.** "Reload, transactions, and receipts" above rejected every
+change of the tuple's form: a value that was explicit and is now left out, or
+only one of the two written out. That refused ordinary work. The first
+transaction writes both values into the daemon's file, so the operator's own
+copy, which still omits them, was rejected from the second transaction on.
+
+SIGHUP, the diff and the v1 transaction planner now compare the effective epoch
+and the effective boolean only:
+
+- The same effective values in any form are no change. The diff still prints
+  the raw/source transition, as information. A commit still writes the explicit
+  form, and a reload still keeps the complete running tuple.
+- A different effective value is still reported as restart-required, pinned by
+  SIGHUP and rejected by the planner.
+  `restart_required_sections` names `config_epoch` or
+  `[global].ebgp_requires_policy` for effective drift only.
+
+The strict rule was meant to keep a changed intent from passing unnoticed.
+Nothing relied on it for safety: route handling reads only the effective
+boolean, and an omitted value is always resolved to its effective value before
+the comparison. If an omission ever means something else than the running value,
+the file is a real change and is refused, so leaving a value out can never
+change the running policy.
+
 ## Current validation gate
 
 Load-bearing executable proof is N/A for this docs-only decision record.

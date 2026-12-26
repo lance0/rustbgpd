@@ -3221,6 +3221,28 @@ async fn admin_down_cancels_the_restart_across_a_rebind() {
     }
 }
 
+/// A label is no session setting: an edit of `description`, its undo and its
+/// removal keep the bound peer's session.
+#[tokio::test]
+async fn a_description_edit_keeps_the_bound_session() {
+    let config = |line: &str| config_with(&port_stanza("swp1", line));
+    let mut h = harness(&["swp1"], &[("swp1", 7, true)]);
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    let key = swp1_key(2);
+    let session = h.mgr.peers[&key].session_id();
+    for (line, description) in [
+        ("description = \"rack 1\"\n", "rack 1"),
+        ("description = \"rack 2\"\n", "rack 2"),
+        ("", "fe80::2"),
+    ] {
+        let rebinds = crate::config::interface_only_rebinds(&h.mgr.current_config, &config(line));
+        assert_eq!(rebinds, [""; 0]);
+        h.reload(config(line)).await;
+        assert_eq!(h.mgr.peers[&key].session_id(), session, "{line}");
+        assert_eq!(h.mgr.peers[&key].description, description);
+    }
+}
+
 /// Configuring `admin_down` on a latched neighbor cancels its restart, as on
 /// a static neighbor: the latch stays, and only an enable lifts it.
 #[tokio::test(start_paused = true)]

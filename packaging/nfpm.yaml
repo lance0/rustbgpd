@@ -99,6 +99,18 @@ contents:
     type: dir
     file_info:
       mode: 0755
+  - dst: /usr/share/rustbgpd/examples
+    type: dir
+    file_info:
+      mode: 0755
+  - dst: /usr/share/rustbgpd/examples/route-server
+    type: dir
+    file_info:
+      mode: 0755
+  - dst: /usr/share/rustbgpd/examples/route-reflector
+    type: dir
+    file_info:
+      mode: 0755
   - dst: /usr/share/doc/rustbgpd
     type: dir
     file_info:
@@ -143,17 +155,28 @@ contents:
     file_info:
       mode: 0644
   - src: examples/route-server/config.toml
-    dst: /usr/share/doc/rustbgpd/examples/route-server/config.toml
+    dst: /usr/share/rustbgpd/examples/route-server/config.toml
     file_info:
       mode: 0644
   - src: examples/route-server/hygiene.rpol
-    dst: /usr/share/doc/rustbgpd/examples/route-server/hygiene.rpol
+    dst: /usr/share/rustbgpd/examples/route-server/hygiene.rpol
     file_info:
       mode: 0644
   - src: examples/route-reflector/config.toml
-    dst: /usr/share/doc/rustbgpd/examples/route-reflector/config.toml
+    dst: /usr/share/rustbgpd/examples/route-reflector/config.toml
     file_info:
       mode: 0644
+  # The starter files' earlier path. Minimal container images leave out
+  # /usr/share/doc, so the files themselves are not there.
+  - src: ../../../../rustbgpd/examples/route-server/config.toml
+    dst: /usr/share/doc/rustbgpd/examples/route-server/config.toml
+    type: symlink
+  - src: ../../../../rustbgpd/examples/route-server/hygiene.rpol
+    dst: /usr/share/doc/rustbgpd/examples/route-server/hygiene.rpol
+    type: symlink
+  - src: ../../../../rustbgpd/examples/route-reflector/config.toml
+    dst: /usr/share/doc/rustbgpd/examples/route-reflector/config.toml
+    type: symlink
 
   # Licenses, config JSON Schema and opt-in capability examples.
   # Never install the examples in an active systemd drop-in directory.

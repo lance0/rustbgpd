@@ -207,14 +207,16 @@ pub(crate) fn dynamic_group_changed(old: &Config, new: &Config, name: &str) -> b
     .into_iter()
     .any(|addr| {
         let resolve = |config: &Config, group| {
-            let (mut resolved, vantage) = config
+            config
                 .resolve_dynamic_range_for_comparison(addr, &any, group)
-                .ok()?;
-            resolved.transport_config.local_forwarding_state = None;
-            Some((resolved, vantage))
+                .ok()
         };
         match (resolve(old, old_group), resolve(new, new_group)) {
-            (Some((old, old_vantage)), Some((mut new, new_vantage))) => {
+            (Some((mut old, old_vantage)), Some((mut new, new_vantage))) => {
+                crate::config::take_next_session_settings(
+                    &mut old.transport_config,
+                    &new.transport_config,
+                );
                 retain_installed_policy(old.import_policy.as_ref(), &mut new.import_policy);
                 retain_installed_policy(old.export_policy.as_ref(), &mut new.export_policy);
                 old.import_policy != new.import_policy
