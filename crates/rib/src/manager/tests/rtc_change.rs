@@ -151,6 +151,61 @@ async fn a_target_change_reads_and_sends_no_unicast_row() {
     }
 }
 
+/// Withdraws 200 routes of target 200 in ten UPDATEs. The grouped client has
+/// a full writer and `rows` routes of target 100, and wants `target`. Returns
+/// the keys copied from its table, the work, and whether it is behind.
+fn withdraw_work(target: u16, rows: u32) -> (usize, usize, bool) {
+    let (_, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    for source in SOURCES {
+        register_test_peer(&mut manager, peer_v4(source), 0);
+    }
+    let send = |manager: &mut RibManager, source: usize, numbers: std::ops::Range<u32>| {
+        let rows = numbers.map(|n| {
+            let mut row = vpn_row(source, 0, 100 * (1 + u16::try_from(source).unwrap()), 1);
+            row.nlri.prefix = VpnPrefix::v4(Ipv4Addr::from(0x1500_0000 + n), 32).unwrap();
+            row
+        });
+        let rows: Vec<_> = rows.collect();
+        let keys: Vec<_> = rows.iter().map(VpnRibRoute::key).collect();
+        manager.handle_vpn_routes_received(peer_v4(SOURCES[source]), rows, vec![]);
+        keys
+    };
+    send(&mut manager, 0, 0..rows);
+    let leaving = send(&mut manager, 1, rows..rows + 200);
+    let ip = Ipv4Addr::new(10, 1, 0, 1);
+    let (out, mut wire) = mpsc::channel(8);
+    manager.handle_update(client_up(KINDS[1], ip, 0, out.clone()));
+    manager.handle_update(interest(ip, 0, &[target], &[]));
+    while wire.try_recv().map(delivered).is_ok() {}
+    drain_resync_ticks(&mut manager);
+    let peer = peer_v4(ip);
+    assert!(manager.vpn_grouped_member_of(peer).is_some() && !manager.dirty_peers.contains(&peer));
+    while out.try_send(OutboundRouteUpdate::default()).is_ok() {}
+    let copied = manager.adj_rib_out_commit_stats.group_capture_projections;
+    let work = checkpoints_in(|| {
+        for page in leaving.chunks(20) {
+            manager.handle_vpn_routes_received(peer_v4(SOURCES[1]), vec![], page.to_vec());
+        }
+    });
+    (
+        manager.adj_rib_out_commit_stats.group_capture_projections - copied,
+        work["checkpoints"],
+        manager.dirty_peers.contains(&peer),
+    )
+}
+
+#[tokio::test]
+async fn a_full_client_that_wants_none_of_the_withdrawn_routes_costs_no_copy() {
+    let small = withdraw_work(100, 1_000);
+    eprintln!("unaffected {small:?}, {:?}", withdraw_work(100, 4_000));
+    assert_eq!((small.0, small.2), (0, false));
+    assert_eq!(small, withdraw_work(100, 4_000));
+    // A client that has them keeps the record of what it was sent.
+    let (copied, _, behind) = withdraw_work(200, 1_000);
+    assert!(copied >= 200 && behind, "{copied}");
+}
+
 fn setting(name: &str, default: u64) -> u64 {
     std::env::var(name).map_or(default, |text| text.parse().unwrap())
 }

@@ -1137,7 +1137,9 @@ impl RibManager {
                 if self.selection_release_resync_pending(peer) {
                     // Preserve OLD and enable tombstones before the shared table moves.
                     self.mark_outbound_dirty(peer);
-                } else if self.outbound_channel_full(peer) && self.capture_group_admitted_keys(peer)
+                } else if self.outbound_channel_full(peer)
+                    && self.vpn_change_reaches_member(peer, gid, changed_keys)
+                    && self.capture_group_admitted_keys(peer)
                 {
                     speculative_group_admitted.push(peer);
                 }
@@ -1389,6 +1391,32 @@ impl RibManager {
         // After the receiver loop, as for unicast: an evicted receiver's
         // resync is a unit of the dirty ring, never part of this pass.
         self.cap_owed_vpn_rows();
+    }
+
+    /// Whether a change of `keys` can give or take a route of `peer`, a
+    /// member of `gid`: it has the old row or wants the new one. Read before
+    /// the group's table takes the change.
+    fn vpn_change_reaches_member(
+        &self,
+        peer: PeerId,
+        gid: usize,
+        keys: &HashSet<VpnRouteKey>,
+    ) -> bool {
+        let filter = self.member_rt_filter(peer);
+        let wants = |route: &VpnRibRoute, targets| {
+            route.peer != peer && crate::manager::update_groups::rt_passes(filter.as_ref(), targets)
+        };
+        let group = &self.group_ribs[&gid];
+        keys.iter().any(|&nlri_key| {
+            self.replacement_checkpoint_at("selection_vpn", false);
+            let key = VpnRibRouteKey {
+                nlri_key,
+                path_id: 0,
+            };
+            (group.table.get_vpn(&key)).is_some_and(|old| wants(old, group.vpn_rt_ecs(old)))
+                || (self.loc_rib.get_vpn(&nlri_key))
+                    .is_some_and(|new| wants(new, new.extended_communities()))
+        })
     }
 
     #[expect(
