@@ -970,7 +970,6 @@ impl RibManager {
                 let end = (*next + members).min(work.peers.len());
                 let peers = work.peers[*next..end].to_vec();
                 let last = end == work.peers.len();
-                work.quiet_run_limit = Some(DELIVERY_UNIT_BUDGET);
                 let visited = self.distribute_flowspec_departure_page(keys, &peers, last);
                 *next += visited;
                 last && visited == peers.len()

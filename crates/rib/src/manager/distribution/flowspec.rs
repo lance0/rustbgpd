@@ -844,6 +844,7 @@ impl RibManager {
         last_members: bool,
     ) -> usize {
         // A bounded page: it takes the readiness lane but keeps its worker.
+        self.limit_quiet_run();
         self.with_readiness_owner(std::time::Duration::ZERO, true, |manager| {
             let withdrawals_only = manager.loc_rib.flowspec_len() == 0;
             let visited =
