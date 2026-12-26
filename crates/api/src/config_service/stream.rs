@@ -998,19 +998,23 @@ mod tests {
     }
 
     /// The detail repeats the message, and HTTP/2 clients bound the header
-    /// block that holds both (16 KiB in this one). A long diagnostic must
-    /// still arrive with its own code, text and reason.
+    /// block that holds both (16 KiB in this one, 8 KiB in Python). A long
+    /// diagnostic must still arrive with its code, start, end and reason, and
+    /// with equal messages: grpcio-status raises an error when they differ.
     #[tokio::test]
-    async fn a_long_diagnostic_keeps_its_code_text_and_reason() {
-        use prost::Message as _;
+    async fn a_long_diagnostic_keeps_its_code_ends_and_reason() {
+        use crate::authz_runtime::ERROR_MESSAGE_CUT;
 
-        // A two-byte character crosses the 2,048-byte cut.
-        let long = format!(
-            "{}\u{e9}{}",
-            "n".repeat(2_047),
-            " peer 192.0.2.1 is not valid;".repeat(200)
-        );
-        for (text, copied) in [("short".to_string(), 5), (long, 2_047)] {
+        // The padding moves both cuts to each byte of the character.
+        let wide = |padding: &str| format!("at 1:5 {padding}{} cause", "\u{20ac}".repeat(9_000));
+        for (text, whole) in [
+            ("n".repeat(1_536), true),
+            ("n".repeat(1_537), false),
+            (format!("at 1:5 {} cause", " %".repeat(20_000)), false),
+            (wide(""), false),
+            (wide("."), false),
+            (wide(".."), false),
+        ] {
             let refusal = text.clone();
             let (peers, _requests) = mpsc::channel(1);
             let apply: ConfigTransactionApplyFn = Arc::new(move |_, _| {
@@ -1039,12 +1043,23 @@ mod tests {
                 .apply_config_transaction(proto::ApplyConfigTransactionRequest::default())
                 .await
                 .unwrap_err();
-            assert_eq!(status.code(), tonic::Code::FailedPrecondition);
-            assert!(status.message() == text, "the message must be complete");
-            let details = crate::injection_service::RpcStatus::decode(status.details()).unwrap();
-            assert_eq!(details.message, text[..copied]);
-            let info = crate::injection_service::ErrorInfo::decode(&*details.details[0].value);
-            assert_eq!(info.unwrap().reason, "CONFIG_INVALID_REQUEST");
+            // Every byte escaped, and the detail in base64. The other headers
+            // need less than 500 bytes.
+            let block = status.message().len() * 3 + status.details().len() * 4 / 3;
+            assert!(block < 8_192 - 500, "{block}");
+            // This also compares the two messages.
+            assert_eq!(
+                listed_reason(&status, tonic::Code::FailedPrecondition),
+                "CONFIG_INVALID_REQUEST"
+            );
+            if whole {
+                assert_eq!(status.message(), text);
+            } else {
+                let (head, tail) = status.message().split_once(ERROR_MESSAGE_CUT).unwrap();
+                assert!(text.starts_with(head) && text.ends_with(tail));
+                assert!((1_001..=1_003).contains(&head.len()), "{}", head.len());
+                assert!((509..=512).contains(&tail.len()), "{}", tail.len());
+            }
             server.abort();
         }
     }

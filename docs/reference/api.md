@@ -339,13 +339,18 @@ The API uses gRPC status codes consistently across services:
 | `UNIMPLEMENTED` | The RPC is reserved in the protobuf but runtime support has not shipped yet, the connected daemon predates the RPC, or a gNMI path or extension is outside the supported subset | Do not retry; compare the daemon version with the one the client was built for |
 | `INTERNAL` | An internal daemon actor, metrics encoder, or RIB boundary failed unexpectedly after the request passed validation | Read the daemon log. After a change, read the state back first; do not retry blindly |
 
+An error message over 1.5 KiB is shortened, because clients limit the size of
+response headers. `... [truncated] ...` marks where the middle part is missing.
+For a config error, the start gives the line and column and the end gives the
+cause; look at that line in your file.
+
 `PlanConfigTransaction`, `ApplyConfigTransaction` (including their streamed
 forms), `ConfirmConfigTransaction`, `AbortConfigTransaction`,
 `RollbackConfigTransaction` and `PreviewConfigRollback` return a
 `google.rpc.ErrorInfo` detail in `grpc-status-details-bin` for service
 errors. Match `domain = "rustbgpd"` and `reason`, not the message. The
-detail repeats the message, cut to 2 KiB; the status message is complete. A
-rejected plan in a successful response is not an RPC error.
+detail repeats the status message. A rejected plan in a successful response
+is not an RPC error.
 
 | Reason | Client action |
 |---|---|
