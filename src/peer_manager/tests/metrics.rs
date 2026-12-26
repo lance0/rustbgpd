@@ -2025,3 +2025,77 @@ async fn policy_routes_scopes_of_same_address_neighbors_stay_separate() {
         managed.into_parts().0.shutdown().await.unwrap().unwrap();
     }
 }
+
+#[tokio::test]
+async fn bmp_peer_source_drops_seeded_only_when_bmp_configured() {
+    let addr: IpAddr = "198.51.100.77".parse().unwrap();
+    let label = "198.51.100.77";
+    let reasons = [
+        "channel_full",
+        "channel_closed",
+        "state_query_timeout",
+        "no_stats_available",
+    ];
+
+    // Without BMP configured: neighbor gets non-BMP alert counters, not bmp_source_drops_total.
+    let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+    let (rib_tx, _rib_rx) = mpsc::channel(64);
+    let metrics_no_bmp = BgpMetrics::new();
+    let mut mgr_no_bmp = PeerManager::new(
+        cmd_rx,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        metrics_no_bmp.clone(),
+        rib_tx,
+        None,
+    );
+    mgr_no_bmp
+        .add_peer(make_config(addr, 65002), false)
+        .await
+        .unwrap();
+    for reason in reasons {
+        assert_eq!(
+            bmp_source_drop_metric(&metrics_no_bmp, label, reason),
+            None,
+            "without BMP, bmp_source_drops_total ({reason}) must stay absent"
+        );
+    }
+
+    // With BMP configured: neighbor gets all four bmp_source_drops_total series at 0,
+    // and deleting the neighbor reaps them.
+    let (_cmd_tx2, cmd_rx2) = mpsc::channel(16);
+    let (rib_tx2, _rib_rx2) = mpsc::channel(64);
+    let (bmp_tx, _bmp_rx) = mpsc::channel(16);
+    let metrics_bmp = BgpMetrics::new();
+    let mut mgr_bmp = PeerManager::new(
+        cmd_rx2,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        metrics_bmp.clone(),
+        rib_tx2,
+        Some(bmp_tx),
+    );
+    mgr_bmp
+        .add_peer(make_config(addr, 65002), false)
+        .await
+        .unwrap();
+    for reason in reasons {
+        assert_eq!(
+            bmp_source_drop_metric(&metrics_bmp, label, reason),
+            Some(0.0),
+            "with BMP, bmp_source_drops_total ({reason}) must seed at 0"
+        );
+    }
+    mgr_bmp.delete_peer(key(addr), false).await.unwrap();
+    for reason in reasons {
+        assert_eq!(
+            bmp_source_drop_metric(&metrics_bmp, label, reason),
+            None,
+            "deleting peer must reap bmp_source_drops_total ({reason})"
+        );
+    }
+}

@@ -695,6 +695,9 @@ impl PeerManager {
         // and outbound-drop event counters: seeded at 0 so every first
         // event pages, not just the second one.
         self.metrics.seed_per_peer_alert_counters(&peer_label);
+        if self.bmp_tx.is_some() {
+            self.metrics.seed_bmp_peer_source_drops(&peer_label);
+        }
         self.metrics
             .set_peer_session_established(&peer_label, interface, false);
         self.metrics

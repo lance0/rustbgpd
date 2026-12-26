@@ -70,7 +70,7 @@
       "id": 1,
       "type": "stat",
       "title": "Peers registered for distribution",
-      "description": "bgp_rib_outbound_registered_peers: peers currently registered with the RIB manager for outbound distribution \u2014 the closest exported gauge to 'currently Established peers'. An Established session missing here has a wedged advertisement path.",
+      "description": "bgp_rib_outbound_registered_peers: global count of peers currently registered with the RIB manager for outbound distribution (no peer label). An Established session can be temporarily absent while initial registration waits behind queued imports; check bgp_rib_outbound_registration_pending_peers and bgp_rib_outbound_registration_pending_oldest_seconds before diagnosing a wedge.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -515,7 +515,7 @@
             "uid": "${datasource}"
           },
           "expr": "bgp_peer_admin_enabled{instance=~\"$instance\",peer=~\"$peer\"}",
-          "legendFormat": "admin {{peer}} {{interface}}",
+          "legendFormat": "{{instance}} admin {{peer}} {{interface}}",
           "refId": "A"
         },
         {
@@ -524,7 +524,7 @@
             "uid": "${datasource}"
           },
           "expr": "bgp_peer_session_established{instance=~\"$instance\",peer=~\"$peer\"}",
-          "legendFormat": "session {{peer}} {{interface}}",
+          "legendFormat": "{{instance}} session {{peer}} {{interface}}",
           "refId": "B"
         }
       ]
@@ -890,8 +890,8 @@
     {
       "id": 15,
       "type": "timeseries",
-      "title": "Adj-RIB-In prefixes by family",
-      "description": "bgp_rib_prefixes summed over selected peers per AFI/SAFI.",
+      "title": "Adj-RIB-In paths by family",
+      "description": "bgp_rib_prefixes summed over selected peers per AFI/SAFI. Counts retained paths (multiple Add-Path path IDs for one prefix count separately) and covers IPv4/IPv6 unicast, EVPN, and FlowSpec (VPN, labeled unicast, BGP-LS, and RTC are not included in this gauge).",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -940,8 +940,8 @@
     {
       "id": 16,
       "type": "timeseries",
-      "title": "Adj-RIB-In prefixes per peer",
-      "description": "bgp_rib_prefixes summed over families per peer.",
+      "title": "Adj-RIB-In paths per peer",
+      "description": "bgp_rib_prefixes summed over counted families per peer. Counts retained paths (including multiple Add-Path path IDs per prefix) for IPv4/IPv6 unicast, EVPN, and FlowSpec; VPN, labeled unicast, BGP-LS, and RTC are excluded.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -990,8 +990,8 @@
     {
       "id": 17,
       "type": "timeseries",
-      "title": "Adj-RIB-Out prefixes per peer",
-      "description": "bgp_rib_adj_out_prefixes summed over families per peer.",
+      "title": "Adj-RIB-Out paths per peer",
+      "description": "bgp_rib_adj_out_prefixes summed over families per peer. Counts committed advertised paths (multiple Add-Path path IDs for one prefix count separately).",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1391,8 +1391,8 @@
     {
       "id": 37,
       "type": "timeseries",
-      "title": "Adj-RIB-Out VPN prefixes per peer",
-      "description": "bgp_rib_adj_out_prefixes{family=~\"l3vpn_ipv4_unicast|l3vpn_ipv6_unicast\"}: VPNv4/VPNv6 advertised-route counts per peer. For update-grouped members (ADR-0099) this is synthesized from the group table under the member's RFC 4684 RT filter.",
+      "title": "Adj-RIB-Out VPN paths per peer",
+      "description": "bgp_rib_adj_out_prefixes{family=~\"l3vpn_ipv4_unicast|l3vpn_ipv6_unicast\"}: VPNv4/VPNv6 committed advertised-path counts per peer (including Add-Path path IDs). For update-grouped members (ADR-0099) this is synthesized from the group table under the member's RFC 4684 RT filter.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2037,7 +2037,7 @@
       "id": 41,
       "type": "timeseries",
       "title": "Policy engine errors",
-      "description": "bgp_policy_eval_errors_total by direction/kind and bgp_policy_dataset_refresh_errors_total by dataset, as rates. Any non-zero rate means routes are taking the configured error-fallback action.",
+      "description": "bgp_policy_eval_errors_total by direction/kind and bgp_policy_dataset_refresh_errors_total by dataset, as rates. For import or export eval errors, routes hitting the failing statement are denied; condition eval errors deny nothing (another candidate can still match); dataset refresh failures leave the prior dataset snapshot serving with no runtime change.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2796,7 +2796,7 @@
       "id": 54,
       "type": "timeseries",
       "title": "Policy-transition actor polls over 200ms",
-      "description": "Fifteen-minute increase estimate for actor polls above the exact 200ms bucket boundary, preserving instance, scrape job, and poll kind.",
+      "description": "Fifteen-minute increase estimate for actor polls above the exact 200ms bucket boundary (subtracting le=\"0.2\" from _count), preserving instance, scrape job, and poll kind.",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "gridPos": { "h": 6, "w": 4, "x": 12, "y": 140 },
       "fieldConfig": { "defaults": { "unit": "short", "min": 0 }, "overrides": [] },
@@ -2804,7 +2804,7 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
-          "expr": "increase(bgp_rib_policy_transition_actor_poll_duration_seconds_count{instance=~\"$instance\"}[15m]) - ignoring(le) increase(bgp_rib_policy_transition_actor_poll_duration_seconds_bucket{instance=~\"$instance\",le=\"0.2\"}[15m])",
+          "expr": "increase((bgp_rib_policy_transition_actor_poll_duration_seconds_count{instance=~\"$instance\"} - ignoring(le) bgp_rib_policy_transition_actor_poll_duration_seconds_bucket{instance=~\"$instance\",le=\"0.2\"})[15m:1m])",
           "legendFormat": "{{instance}} {{job}} {{poll_kind}}",
           "refId": "A"
         }
@@ -2858,13 +2858,13 @@
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_max_prefix_usage{instance=~\"$instance\",peer=~\"$peer\"}",
-          "legendFormat": "{{peer}} {{family}} {{stage}} usage",
+          "legendFormat": "{{instance}} {{peer}} {{family}} {{stage}} usage",
           "refId": "A"
         },
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_max_prefix_limit{instance=~\"$instance\",peer=~\"$peer\"}",
-          "legendFormat": "{{peer}} {{family}} {{stage}} limit",
+          "legendFormat": "{{instance}} {{peer}} {{family}} {{stage}} limit",
           "refId": "B"
         }
       ]
@@ -2882,7 +2882,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_max_prefix_headroom{instance=~\"$instance\",peer=~\"$peer\"}",
-          "legendFormat": "{{peer}} {{family}} {{stage}}",
+          "legendFormat": "{{instance}} {{peer}} {{family}} {{stage}}",
           "refId": "A"
         }
       ]
@@ -3163,7 +3163,7 @@
       "id": 67,
       "type": "stat",
       "title": "Last successful MRT dump",
-      "description": "mrt_last_dump_success_timestamp_seconds rendered as an age. 'never' means no dump has been published since start; the MrtDumpStale alert fires once the age exceeds twice mrt_dump_interval_seconds. Check mrt_dump_failures_total by stage when stale.",
+      "description": "mrt_last_dump_success_timestamp_seconds rendered as an age. 'never' means no dump has been published since start; MrtDumpStale fires only when mrt_dump_interval_seconds > 0, anchors a never-successful target at process start, and holds for 5 minutes after exceeding twice mrt_dump_interval_seconds. Check mrt_dump_failures_total by stage when stale.",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "gridPos": { "h": 4, "w": 6, "x": 0, "y": 194 },
       "fieldConfig": {
@@ -3350,7 +3350,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_peer_session_established{instance=~\"$instance\",peer=~\"$peer\"} * on (instance, peer, interface) group_left(remote_asn, description) bgp_peer_info{instance=~\"$instance\",peer=~\"$peer\"}",
-          "legendFormat": "{{description}} AS{{remote_asn}} {{peer}} {{interface}}",
+          "legendFormat": "{{instance}} {{description}} AS{{remote_asn}} {{peer}} {{interface}}",
           "refId": "A"
         }
       ]
