@@ -4702,15 +4702,24 @@ fn split_in_place_edits(
             .map_err(|error| ConfigTransactionApplyError::InvalidArgument(error.to_string()))
     };
     let (mut in_place, mut rebuilt) = (Vec::new(), Vec::new());
+    if changed.is_empty() {
+        return Ok((in_place, rebuilt));
+    }
+    let mut comparison = crate::config::NeighborComparison::default();
+    let by_key: std::collections::HashMap<_, _> = previous
+        .neighbors
+        .iter()
+        .map(|n| (crate::config::neighbor_key(n), n))
+        .collect();
     for next in changed {
-        let prior = previous
-            .neighbors
-            .iter()
-            .find(|prior| prior.address == next.address && prior.interface == next.interface)
-            .filter(|prior| transaction_keeps_session(&describe_neighbor_changes(prior, &next)));
-        match prior {
-            Some(prior) => in_place.push([resolve(candidate, &next)?, resolve(previous, prior)?]),
-            None => rebuilt.push(next),
+        let prior = by_key[&crate::config::neighbor_key(&next)];
+        if comparison.unchanged(previous, prior, candidate, &next) {
+            continue;
+        }
+        if transaction_keeps_session(&describe_neighbor_changes(prior, &next)) {
+            in_place.push([resolve(candidate, &next)?, resolve(previous, prior)?]);
+        } else {
+            rebuilt.push(next);
         }
     }
     Ok((in_place, rebuilt))

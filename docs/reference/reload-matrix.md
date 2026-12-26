@@ -188,10 +188,8 @@ predict additional stops caused by enforcement of the new limits or admission
 rules, which depend on runtime state. An edit that resolves to the values a session
 already runs is not counted. A group edit counts only the static members
 whose sessions the reload replaces, plus each dynamic range whose members a
-`discard_path_attributes` change resets. In a config transaction plan the count
-covers every `session_reshape` entry and every changed static neighbor, because
-a transaction rebuilds or resets them, also for a field marked `hot_applied`.
-The exception is a neighbor that changes only
+`discard_path_attributes` change resets. A transaction plan also counts
+changes that SIGHUP applies in place, except for
 [fields that keep the session](#neighbor-fields-that-keep-the-session).
 
 ---
@@ -223,7 +221,7 @@ see
 and SIGHUP partition a group edit's changed fields by impact class: an all-`live`
 change set applies inherited runtime knobs in place to static and accepted
 dynamic members without replacing sessions. A set mixing in a session-reset, restart-required, or
-unclassified field reshapes static members; accepted dynamic sessions keep
+unclassified field reshapes affected static members; accepted dynamic sessions keep
 their running session settings until reconnect, except for the explicit
 `discard_path_attributes` purge. The peer-group section below describes the
 separate policy, prefix-limit and restart-scheduling updates.
@@ -241,6 +239,17 @@ best-effort.
 
 ### Neighbor fields that keep the session
 
+If the resolved settings of a static neighbor stay the same, neither a
+transaction nor SIGHUP replaces its session. Both diff commands show the
+changed fields as `configuration only` (`config_only` in JSON). For example,
+writing `hold_time = 90` when the neighbor already inherits 90 saves an
+override. Later group edits no longer change that timer. Removing the override
+or undoing the transaction restores inheritance.
+
+This also applies when you send back the output of `rbgp config effective`.
+It spells out many defaults and inherited values. Replace every `<redacted>`
+placeholder with the real secret before submitting the file.
+
 A transaction that changes only these fields of a static `[[neighbors]]` entry
 applies them in place, as SIGHUP does, and the session stays up:
 
@@ -256,7 +265,7 @@ the last four can be refused, with no effect, while the RIB has no room for the
 routes that the neighbor sent or when its session does not answer in time. Its
 undo is not refused: it then rebuilds the neighbor, which resets the session.
 
-For any other field a transaction rebuilds the neighbor and so resets its
+For other changes to resolved settings a transaction resets the neighbor's
 session, although SIGHUP applies many of them in place, such as the prefix
 limits and `admin_down`. The plan then lists `effective neighbor session
 reshape` among its supported sections, as it does for a peer-group edit that

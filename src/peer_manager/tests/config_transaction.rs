@@ -35,7 +35,7 @@ import_policy_chain = ["f"]
     let (rib_tx, mut rib_rx) = mpsc::channel(4);
     mgr.rib_tx = rib_tx;
     let responder = tokio::spawn(async move {
-        for _ in 0..5 {
+        for _ in 0..6 {
             let Some(RibUpdate::QueryUpdateGroupSnapshot { reply }) = rib_rx.recv().await else {
                 panic!("transaction plan snapshot query missing");
             };
@@ -73,8 +73,18 @@ import_policy_chain = ["f"]
         labeled.status,
         rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Committable
     );
+    let explicit = initial.replace("remote_asn = 65005", "remote_asn = 65005\nhold_time = 90");
+    let pinned = mgr
+        .plan_config_transaction(&explicit, None, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        pinned.status,
+        rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Committable
+    );
+    assert_eq!(pinned.supported_sections, ["[[neighbors]] modify"]);
     for candidate in [
-        initial.replace("remote_asn = 65005", "remote_asn = 65005\nhold_time = 90"),
+        initial.replace("remote_asn = 65005", "remote_asn = 65005\nhold_time = 45"),
         initial.replace(
             "[peer_groups.edge]",
             "[peer_groups.edge]\nmax_prefixes = 1000",
