@@ -439,6 +439,21 @@ docker exec rustbgpd rbgp doctor
 No `RUSTBGPD_ADDR` is needed: after the `sed`, the socket is at the CLI's
 default `unix:///var/lib/rustbgpd/grpc.sock`.
 
+The running config is `/var/lib/rustbgpd/config.toml` in the volume. Your
+`config.toml` on the host only seeds it on the first start, so a later edit of
+the host file changes nothing by itself. Write it over the running one, then
+reload:
+
+```bash
+docker exec -i rustbgpd sh -c 'cat > /var/lib/rustbgpd/config.toml' < config.toml
+docker exec rustbgpd rbgp reload
+```
+
+This keeps the file's owner and mode; after `docker cp` the daemon may not be
+able to read it. It also replaces changes made through `rbgp`. To start from
+the running file, read it first with
+`docker exec rustbgpd cat /var/lib/rustbgpd/config.toml > config.toml`.
+
 Because the state directory now *is* the mounted volume, a `docker restart`
 keeps the gRPC socket path, `config-history/`, the graceful-restart marker,
 and crash reports, not just the copied `config.toml`.

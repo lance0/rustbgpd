@@ -451,9 +451,9 @@ rbgp --json config diff /tmp/new-config.toml
 rbgp config plan /tmp/new-config.toml
 rbgp --json config plan /tmp/new-config.toml
 
-# Apply can plan the same candidate automatically, or consume the exact token
-# printed by `config plan` when a separate review/approval step is required.
-# The runtime snapshot token is opaque — capture it and pass it back verbatim:
+# Apply needs the runtime snapshot token of a plan. A committable plan ends
+# with the complete apply command (`next: ...`). In a script, capture the
+# opaque token and pass it back verbatim:
 RUNTIME_SNAPSHOT_TOKEN="$(rbgp --json config plan /tmp/new-config.toml \
   | jq -r .runtime_snapshot_token)"
 rbgp config apply /tmp/new-config.toml \
