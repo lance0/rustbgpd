@@ -428,9 +428,12 @@ struct WarmCheckpointPlan {
 
 fn stream_plan_runtime_state_authority(
     directory: Option<&PinnedRuntimeStateDirectory>,
-) -> Option<Arc<File>> {
+) -> Option<rustbgpd_api::server::StreamPlanStorage> {
     directory.and_then(|directory| match directory.file.try_clone() {
-        Ok(file) => Some(Arc::new(file)),
+        Ok(file) => Some(rustbgpd_api::server::StreamPlanStorage {
+            directory: Arc::new(file),
+            display_path: directory.display_path.clone(),
+        }),
         Err(error) => {
             warn!(%error, "streamed config-plan runtime-state authority unavailable");
             None
@@ -11069,7 +11072,7 @@ mod tests {
         std::fs::rename(&original, &moved).unwrap();
         std::fs::create_dir(&original).unwrap();
         let authority = stream_plan_runtime_state_authority(Some(&pinned)).unwrap();
-        let authority_inode = authority.metadata().unwrap().ino();
+        let authority_inode = authority.directory.metadata().unwrap().ino();
         assert_eq!(authority_inode, pinned.file.metadata().unwrap().ino());
         assert_eq!(authority_inode, moved.metadata().unwrap().ino());
         assert_ne!(authority_inode, original.metadata().unwrap().ino());
