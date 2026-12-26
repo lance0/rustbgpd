@@ -193,8 +193,11 @@ fn denied_paths_are_told_in_pages() {
                     assert_eq!(work.steps.iter().sum::<usize>(), total);
                     assert!(longest <= 1024, "{longest}");
                     // A page leaves less room unused than one route needs,
-                    // and each route of the table takes one entry.
-                    assert!(work.steps.len() <= (total + 1024) / 830 + 2);
+                    // and each route of the table takes one entry. The pages
+                    // free each path of the old table.
+                    let old = (0..1024).flat_map(|i| (1..=8).map(move |s| (i, s)));
+                    let freed = old.filter(|&(i, s)| !on && deny(i, s)).count();
+                    assert!(work.steps.len() <= (total + 1024 + freed) / 830 + 2);
                     work.commit
                 });
                 assert!(all <= eight + eight / 10, "{eight} {all}");
