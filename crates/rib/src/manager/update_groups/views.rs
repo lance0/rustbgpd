@@ -628,9 +628,8 @@ impl RibManager {
     pub(in crate::manager) fn start_initial_replay_policy(&mut self, peer: PeerId, gid: usize) {
         let group = &self.group_ribs[&gid];
         let held = self.held_unicast();
-        // Paced per-client-best groups have no export policy, so every
-        // substituted lane slot carries the group's one permit label.
-        debug_assert!(!group.per_client_best || group.export_chain.is_none());
+        // A chain has one permit label, so a substituted lane slot carries
+        // the same one as the winner.
         let permits = self.plain_replay_permits(group, peer, None, held);
         let mut rows = Vec::with_capacity(1 + group.denial_counts.labels.len());
         if permits != 0 {
@@ -648,6 +647,7 @@ impl RibManager {
                 rows, walked,
                 "replay permit synthesis diverged from the adv(m) walk"
             );
+            group.assert_denial_counts();
         }
         group
             .denial_counts

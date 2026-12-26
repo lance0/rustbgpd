@@ -118,7 +118,7 @@ fn policy_founder_rebuilds_for_a_commanded_policy() {
     assert!(std::iter::from_fn(|| rx.try_recv().ok()).all(|update| update.announce.is_empty()));
 }
 
-fn route_without_origin_as(prefix: Prefix, local_pref: u32) -> Route {
+pub(super) fn route_without_origin_as(prefix: Prefix, local_pref: u32) -> Route {
     let mut no_origin_as = route(prefix, OTHER, local_pref);
     AttrSet::edit(&mut no_origin_as.attributes, |attrs| {
         let path = attrs

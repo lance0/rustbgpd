@@ -936,7 +936,7 @@ impl RibManager {
             // reconcile that record. The other two only add an attribute, in
             // the session's encoder.
             || crate::manager::distribution::otc_role_blocks(record.local_role)
-            || (record.per_client_best && (!record.is_ebgp || record.export_policy.is_some()))
+            || (record.per_client_best && !record.is_ebgp)
             || record.sendable_families.is_empty()
             || record.sendable_families.iter().any(|&family| {
                 !(matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast))
@@ -1233,8 +1233,6 @@ impl RibManager {
         if policy.is_some() && !group.per_client_best {
             table.prepare_policy_first_group();
         }
-        // So does the commit need its denials by source and label.
-        table.counts_denials = true;
         // The clients that move will need the control index. Keep it with the
         // pages, so the turn that commits them has no table to walk.
         if group.has_rs_members() {

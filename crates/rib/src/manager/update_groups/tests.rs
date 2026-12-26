@@ -1246,7 +1246,7 @@ fn release_ranks_crowded_per_client_best_candidates_in_pages() {
 
 #[test]
 fn large_release_denials_page_old_keys_and_report_only_new_paths() {
-    use crate::manager::distribution::release_denials::ReleaseDenials;
+    use crate::manager::distribution::release_denials::{DENIALS_PER_POLL, ReleaseDenials};
     let p = prefix(1);
     let mut group = per_client_best_group(None);
     let mut number = 0;
@@ -1276,7 +1276,7 @@ fn large_release_denials_page_old_keys_and_report_only_new_paths() {
                 });
         let mut work = ReleaseDenials::new(p, rows, number);
         let mut polls = 1;
-        while !work.poll_group(&mut group) {
+        while !work.poll_group(&mut group, &mut { DENIALS_PER_POLL }) {
             polls += 1;
         }
         assert!(
