@@ -1352,3 +1352,56 @@ async fn overflowed_founder_registers_while_input_stays_queued() {
     let joined_at = joined_at.expect("no End-of-RIB");
     assert!(joined_at < CAP / 4, "joined only at poll {joined_at}");
 }
+
+// Input changes one path of every crowded prefix each turn, so many prefixes
+// come due for a rank that ends in one turn. Each of them takes its own turn.
+#[test]
+fn forced_ranks_do_not_share_a_turn() {
+    const PREFIXES: u16 = 24;
+    const PATHS: u32 = 200;
+    let (mut manager, _tx, _) = fixture(0);
+    seed(&mut manager, PREFIXES, PATHS);
+    let (out, _rx) = mpsc::channel(4_096);
+    let mut up = test_peer_up(receiver(1), 1, out);
+    let RibUpdate::PeerUp {
+        peer_asn,
+        per_client_best,
+        export_policy,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *peer_asn = CLIENT_ASN;
+    *per_client_best = true;
+    *export_policy = Some(deny_preferred());
+    manager.handle_update(up);
+    let (mut turns, mut forced) = (0, 0);
+    while manager.first_group_build.is_some() {
+        assert!(turns < 1_000, "the build did not end");
+        turns += 1;
+        if turns < 60 {
+            let rows = (0..PREFIXES)
+                .map(|n| {
+                    let mut row = route(prefixes(n)[0], SOURCE, 200 + turns % 2);
+                    row.path_id = 5;
+                    row
+                })
+                .collect();
+            manager.handle_update(test_routes_received(peer_v4(SOURCE), rows));
+            drain_route_chunks(&mut manager);
+        }
+        let before = snapshot();
+        manager.advance_pending_initial_registration();
+        let after = snapshot();
+        let work = |stage: &str| {
+            after.get(stage).copied().unwrap_or(0) - before.get(stage).copied().unwrap_or(0)
+        };
+        forced += work("pcb_forced_ranks");
+        assert!(work("pcb_forced_ranks") <= 1, "turn {turns}");
+        // One whole prefix behind what the poll had already ranked.
+        let limit = PATHS as usize + CANDIDATE_BUDGET;
+        assert!(work("first_pcb_eval_calls") <= limit, "turn {turns}");
+    }
+    assert!(forced > 0);
+}

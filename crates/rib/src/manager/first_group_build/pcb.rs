@@ -160,6 +160,7 @@ impl FirstGroupPcb {
                 continue;
             }
             // No input arrives within a poll, so a forced rank always completes.
+            // It is charged below, so that a second one waits for the next poll.
             let mut unbounded = usize::MAX;
             let spend = if self.forced {
                 &mut unbounded
@@ -197,6 +198,9 @@ impl FirstGroupPcb {
                 self.prepared.take().expect("prepared prefix"),
             );
             self.active = None;
+            if self.forced {
+                budget = budget.saturating_sub(usize::MAX - unbounded);
+            }
         }
     }
 

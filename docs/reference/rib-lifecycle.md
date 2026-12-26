@@ -507,7 +507,8 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     stays queued. A crowded prefix whose partial rank input discards twice is
     ranked whole in one turn, at the cost of that prefix's candidates. That
     forced rank checks every path of that one prefix in one step and is not
-    split across turns. On one shared machine at commit `76ec3a12b`, 700
+    split across turns. It counts against the turn's budget, so the next
+    such prefix waits for another turn. On one shared machine at commit `76ec3a12b`, 700
     clients each offering 1, 8 or 1,024 paths for the same prefix took about
     0.36, 1.19 and 152 ms. The 1,024-path case needs very many paths for one
     prefix (every donor at the default Add-Path receive cap); these are
