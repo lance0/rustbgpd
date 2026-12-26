@@ -126,7 +126,7 @@ pub(super) fn ibgp_route(
     }
 }
 
-fn local_blackhole_route(prefix: Prefix) -> Route {
+pub(super) fn local_blackhole_route(prefix: Prefix) -> Route {
     let next_hop = match prefix {
         Prefix::V4(_) => IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
         Prefix::V6(_) => IpAddr::V6("2001:db8::1".parse().unwrap()),
