@@ -5134,6 +5134,7 @@ impl RibManager {
                         // ride as forced keys for every target, not only the
                         // non-best readers.
                         if !bound.vpn.is_empty() {
+                            manager.log_owed_vpn_rows(&bound.vpn);
                             manager.distribute_vpn_changes(
                                 &bound.vpn,
                                 &bound.vpn,
@@ -5468,6 +5469,7 @@ impl RibManager {
             }
         }
         if !vpn.is_empty() {
+            self.log_owed_vpn_rows(&vpn);
             self.distribute_vpn_changes(&vpn, &vpn, Some(targets));
         }
         // The targeted groups retain their entry view between family passes.
@@ -6007,7 +6009,13 @@ impl RibManager {
             warn!(%peer, reason = failure.as_str(), "RTC membership delta not sent — deferred to resync");
             // The v1 dirty machinery takes over: the member's resync
             // announces the Φ-passing table; the narrow's withdraws
-            // ride the candidate withdrawal residue.
+            // ride the candidate withdrawal residue. The member still
+            // holds what its old membership passed, so the record of its
+            // sent keys is captured under that one.
+            let current = self.peer_rt_membership.insert(peer, old.clone());
+            self.capture_group_admitted_keys(peer);
+            self.peer_rt_membership
+                .extend(current.map(|current| (peer, current)));
             self.mark_outbound_dirty(peer);
             // An announce-only delta has no withdraw duty to carry: never
             // create an empty residue entry (readers check the key).
