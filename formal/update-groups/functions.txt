@@ -1,4 +1,4 @@
-reviewed: 0f2889dfd4d10db6
+reviewed: 6becdc33ddbb636b
 crates/rib/src/manager/update_groups.rs RibManager::group_recovery_fallback 9bcd600ed1c59c48
 crates/rib/src/manager/update_groups.rs RibManager::seed_dirty_private_join_proof c601708888ab6c0f
 crates/rib/src/manager/update_groups.rs RibManager::private_table_is_actual_old df735765bc70c266
@@ -56,7 +56,7 @@ crates/rib/src/manager/update_groups/policy_transition.rs RibManager::shared_pol
 crates/rib/src/manager/update_groups/policy_transition.rs RibManager::policy_transition_member_ready a14b7db7f1d0b5d1
 crates/rib/src/manager/update_groups/policy_transition.rs RibManager::shared_policy_transition_ready_but_replay a8eca4cedf6b0c67
 crates/rib/src/manager/distribution/mod.rs RibManager::frozen_unicast_withdraw 77e69e778c8e4313
-crates/rib/src/manager/distribution/mod.rs RibManager::filter_deferred_unicast_recovery c8ea0458878deece
+crates/rib/src/manager/distribution/mod.rs RibManager::filter_deferred_unicast_recovery c992c0808a7adb46
 crates/rib/src/manager/distribution/mod.rs RibManager::released_without_record 65babe62005ce3f2
 crates/rib/src/manager/selection_deferral.rs RibManager::finish_unicast_release_peer 8cbd65da43a0f370
 crates/rib/src/manager/update_groups/reload_comparison.rs ReloadComparison::compare b91a2fca1af6701a

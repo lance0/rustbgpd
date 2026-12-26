@@ -309,7 +309,7 @@ fn a_reload_of_mixed_clients_waits_for_another_first_table() {
     }
 }
 
-/// A FlowSpec rule that was refused is stopped and then permitted again. The
+/// A `FlowSpec` rule that was refused is stopped and then permitted again. The
 /// refusal ends in between, whatever makes the RIB look at the rule, so the
 /// next one is counted.
 #[test]

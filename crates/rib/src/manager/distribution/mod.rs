@@ -13509,6 +13509,19 @@ impl RibManager {
             ));
     }
 
+    /// A route that cannot be used is received, but as good as withdrawn for
+    /// every client: end its refusals with this chunk.
+    fn note_unusable_routes(&mut self, announced: &[crate::route::Route]) {
+        if !self.peer_unexportable.is_empty() {
+            self.pending_exact_export_withdrawals.extend(
+                announced
+                    .iter()
+                    .filter(|route| !crate::srv6::unicast_eligible(route))
+                    .map(|route| ExactExportKey::Unicast(route.prefix, route.path_id)),
+            );
+        }
+    }
+
     pub(super) fn process_next_route_chunk(&mut self) -> bool {
         if self.pending_evpn_fanout.is_some() {
             self.continue_parked_evpn_fanout();
@@ -13561,16 +13574,7 @@ impl RibManager {
                 self.process_withdraw_chunk(peer, withdrawn, history);
             }
             PendingRouteChunk::Announced(announced) => {
-                // A route that cannot be used is received, but as good as
-                // withdrawn for every client.
-                if !self.peer_unexportable.is_empty() {
-                    self.pending_exact_export_withdrawals.extend(
-                        announced
-                            .iter()
-                            .filter(|route| !crate::srv6::unicast_eligible(route))
-                            .map(|route| ExactExportKey::Unicast(route.prefix, route.path_id)),
-                    );
-                }
+                self.note_unusable_routes(&announced);
                 if !Self::dampening_source_blocked(&pending.source) {
                     if let Some(admitted) = pending.dampening_source {
                         for route in &announced {
@@ -14600,6 +14604,18 @@ impl RibManager {
         self.refresh_group_residue_gauge();
     }
 
+    /// The row can still be in the group's table, for other members. A record
+    /// names it too, but can be given up during the hold.
+    fn owe_held_vpn_withdrawals(&mut self, peer: PeerId, owed: Vec<rustbgpd_wire::VpnRouteKey>) {
+        let mut extras = (self.pending_extra_withdraws.remove(&peer)).unwrap_or_default();
+        extras.vpn.extend(
+            owed.into_iter()
+                .inspect(|_| self.replacement_checkpoint_at("held_vpn_withdrawals", false)),
+        );
+        self.pending_extra_withdraws.insert(peer, extras);
+        self.refresh_group_residue_gauge();
+    }
+
     /// Partial recovery exports local RTBH while ordinary admitted rows stay frozen.
     fn filter_deferred_unicast_recovery(
         &mut self,
@@ -14703,18 +14719,7 @@ impl RibManager {
             !held
         });
         if !owed.is_empty() {
-            // The row can still be in the group's table, for other members. A
-            // record names it too, but can be given up during the hold.
-            let mut extras = self
-                .pending_extra_withdraws
-                .remove(&peer)
-                .unwrap_or_default();
-            extras.vpn.extend(
-                owed.into_iter()
-                    .inspect(|_| self.replacement_checkpoint_at("held_vpn_withdrawals", false)),
-            );
-            self.pending_extra_withdraws.insert(peer, extras);
-            self.refresh_group_residue_gauge();
+            self.owe_held_vpn_withdrawals(peer, owed);
         }
         if partial {
             self.mark_selection_partial_recovery(peer);

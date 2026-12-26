@@ -1022,8 +1022,8 @@ fn random_changes_between_private_pages_reach_the_client() {
                 let n = names[&prefix];
                 if page.repairs == 0 {
                     // The list also names denied keys without a route.
-                    let named = state.live.contains_key(&n) || state.denied.contains(&n);
-                    assert!(named, "seed {seed}: {n} is gone");
+                    let expected = state.live.contains_key(&n) || state.denied.contains(&n);
+                    assert!(expected, "seed {seed}: {n} is gone");
                     let queued = state.loc.member_replay_change_recorded(peer, prefix);
                     assert!(!queued, "seed {seed}: {n} waits for its repair");
                 }

@@ -129,7 +129,7 @@ fn flowspec_reload_bounds_peak_unicast_work_per_step() {
     }
 }
 
-/// A client whose only refused route is a FlowSpec rule adds no index of the
+/// A client whose only refused route is a `FlowSpec` rule adds no index of the
 /// announced unicast routes to the last turn of a reload.
 #[test]
 fn a_refused_rule_indexes_no_unicast_route() {

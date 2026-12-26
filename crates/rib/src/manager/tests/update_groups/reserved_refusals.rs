@@ -392,6 +392,21 @@ async fn a_refusal_waits_only_for_the_release_of_its_own_family() {
     assert_eq!(manager.peer_unexportable[&peer], HashSet::from([held]));
 }
 
+/// Hold the unicast IPv4 routes until one more client is done.
+fn hold_ipv4(manager: RibManager) -> (RibManager, mpsc::Receiver<OutboundRouteUpdate>) {
+    let waiter = Ipv4Addr::new(192, 0, 2, 83);
+    let mut manager = manager.with_selection_deferral(crate::SelectionDeferralConfig {
+        timeout: Duration::from_secs(60),
+        waiters: vec![crate::SelectionDeferralWaiterConfig {
+            peer: peer_v4(waiter).into(),
+            families: vec![(Afi::Ipv4, Safi::Unicast)],
+        }],
+    });
+    let feed =
+        super::super::selection_deferral_dirty_rtbh::connect(&mut manager, waiter, 64, true, false);
+    (manager, feed)
+}
+
 /// One family waits for its release while a policy change denies a refused
 /// route of the other. The refusal ends, and a later one is counted again.
 #[tokio::test]
@@ -401,30 +416,12 @@ async fn a_refusal_ends_while_the_other_family_is_held() {
         .into_iter()
         .flat_map(|mode| [(mode, true), (mode, false)])
     {
-        let waiter = Ipv4Addr::new(192, 0, 2, 83);
-        let hold = |manager: RibManager| {
-            let mut manager = manager.with_selection_deferral(crate::SelectionDeferralConfig {
-                timeout: Duration::from_secs(60),
-                waiters: vec![crate::SelectionDeferralWaiterConfig {
-                    peer: peer_v4(waiter).into(),
-                    families: vec![(Afi::Ipv4, Safi::Unicast)],
-                }],
-            });
-            let feed = super::super::selection_deferral_dirty_rtbh::connect(
-                &mut manager,
-                waiter,
-                64,
-                true,
-                false,
-            );
-            (manager, feed)
-        };
         let (_tx, rx) = mpsc::channel(1);
         let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
         let mut _waiter = None;
         if joins {
-            let (held, feed) = hold(manager);
-            (manager, _waiter) = (held, Some(feed));
+            let held = hold_ipv4(manager);
+            (manager, _waiter) = (held.0, Some(held.1));
         }
         let v6 = Ipv6Prefix::new("2001:db8::1".parse().unwrap(), 128);
         let refused = ExactExportKey::Unicast(Prefix::V6(v6), 0);
@@ -445,8 +442,8 @@ async fn a_refusal_ends_while_the_other_family_is_held() {
             for feed in &mut feeds {
                 refusal_events(feed);
             }
-            let (held, feed) = hold(manager);
-            (manager, _waiter) = (held, Some(feed));
+            let held = hold_ipv4(manager);
+            (manager, _waiter) = (held.0, Some(held.1));
         }
         assert!(manager.selection_deferred((Afi::Ipv4, Safi::Unicast)));
         let counted = |manager: &RibManager| {
@@ -506,7 +503,7 @@ async fn a_refusal_ends_while_the_other_family_is_held() {
     }
 }
 
-/// A community, or an SRv6 service that cannot be used, stops a refused route
+/// A community, or an `SRv6` service that cannot be used, stops a refused route
 /// while the client is behind. No policy denies the route, and the refusal
 /// ends all the same, whether the client catches up in one step or in pages.
 #[test]
