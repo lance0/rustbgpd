@@ -2009,12 +2009,13 @@ running daemon, not the file on disk.
    Prepare the restart, stop the running daemon cleanly, and confirm it is down:
 
    ```sh
-   sudo rbgp prepare-restart
-   sudo systemctl stop rustbgpd
+   sudo rbgp prepare-restart &&
+     sudo systemctl stop rustbgpd
    systemctl is-active rustbgpd # expected: inactive
    ```
 
-   Run `rbgp prepare-restart` before the stop on every normal restart: it is
+   If `rbgp prepare-restart` fails, the daemon keeps running; fix the cause first.
+   Run it before the stop on every normal restart: it is
    harmless for neighbors that already keep routes or cannot keep them, while a
    stop without it costs seconds of traffic with a neighbor that has plain
    graceful restart. Leave out `rbgp prepare-restart` when the host is staying

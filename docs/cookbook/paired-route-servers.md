@@ -205,7 +205,9 @@ make-before-break for everyone who participates.
 
 Stopping a GR-capable member router without draining it first causes
 route-server GR helpers to hold its routes stale and blackhole traffic to the
-stopped router for seconds (up to `gr_stale_routes_time`). Two ways out:
+stopped router until its routes expire: after the Restart Time that the member
+advertised, capped by `gr_peer_restart_time_max`, or later if both sides
+negotiated long-lived graceful restart. Two ways out:
 
 1. **Member-initiated (preferred):** enable `honor_graceful_shutdown = true` on
    both route servers, have the member tag `GRACEFUL_SHUTDOWN` (`65535:0`), and

@@ -146,8 +146,8 @@ fenced until settled. Full rules and failure states:
 ## Draining an RR for maintenance
 
 ```bash
-sudo rbgp prepare-restart
-sudo systemctl restart rustbgpd
+sudo rbgp prepare-restart &&
+  sudo systemctl restart rustbgpd
 ```
 
 In an iBGP RR pair, the healthy twin carries traffic while one RR restarts, and
