@@ -23,6 +23,16 @@ resolved.
   first neighbor supports graceful restart, enable it for that neighbor
   before the planned restart.
 
+- **Route reads can time out while rustbgpd waits after a planned restart.**
+  This is rare. Once every awaited neighbor has sent End-of-RIB, rustbgpd
+  selects its routes in steps. If another neighbor joins the wait before the
+  last step, for example after a session collision, `rbgp rib` and other route
+  reads time out until that neighbor is done or the
+  [restart window](configuration.md#planned-restart-window) expires. The kernel
+  route sync reads in the same way, so installed routes stay as they are for
+  that time, even if a next hop is gone. BGP sessions and received updates are
+  not affected.
+
 - **A policy reload soon after one that changed very many routes can wait.**
   This affects v0.90.1 and v0.90.2, and mostly an undo of a reload that denied most
   routes. The times below were measured with v0.90.1.
