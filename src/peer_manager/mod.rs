@@ -2679,12 +2679,20 @@ impl PeerManager {
         transport.max_as_path_length = self.current_config.global.max_as_path_length;
         transport.diagnostic_updates =
             rustbgpd_transport::config::DiagnosticUpdates::subscribe(&self.diagnostics);
-        transport.explain_enabled = self.current_config.policy.explain.enabled;
-        transport.explain_cache_size = self.current_config.policy.explain.cache_size;
+        // A neighbor that a failed change puts back can come up before the
+        // prior config is back, so it takes the committed settings.
+        let diagnostics =
+            if config.restore_admin_enabled.is_some() && self.undoing_trial().is_none() {
+                *self.diagnostics.borrow()
+            } else {
+                Self::diagnostic_settings(&self.current_config)
+            };
+        transport.explain_enabled = diagnostics.explain_enabled;
+        transport.explain_cache_size = diagnostics.explain_cache_size;
         // LAN-472: rejected-route retention wiring — same threading
         // hazard as the explain knobs above.
-        transport.reject_retention_enabled = self.current_config.policy.reject_retention.enabled;
-        transport.reject_retention_capacity = self.current_config.policy.reject_retention.capacity;
+        transport.reject_retention_enabled = diagnostics.reject_retention_enabled;
+        transport.reject_retention_capacity = diagnostics.reject_retention_capacity;
         // RFC 9324: `[rpki]` is restart-required, so construction-time reads hold.
         transport.local_revalidation = self.local_revalidation();
         // RFC 8671: tap outbound UPDATEs for BMP only when some collector

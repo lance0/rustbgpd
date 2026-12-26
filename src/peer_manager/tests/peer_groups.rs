@@ -2563,3 +2563,29 @@ async fn restore_uncaptured_latch_clears_countdown_for_a_disabled_restore() {
     assert!(mgr.max_prefix_latches[&peer].deadline.is_none());
     assert!(mgr.next_max_prefix_restart_deadline.is_none());
 }
+
+/// A neighbor that a failed transaction puts back can be up before the prior
+/// config is back. It must not start with the refused diagnostic settings.
+#[tokio::test]
+async fn a_neighbor_put_back_by_an_undo_has_the_committed_diagnostic_settings() {
+    let mut mgr = edge_group_manager_with_members().await;
+    let member = key(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+    let committed = mgr.current_config.policy.reject_retention.enabled;
+    let mut candidate = mgr.current_config.clone();
+    candidate.policy.reject_retention.enabled = !committed;
+    let edited = candidate.neighbors[0].clone();
+    let edited = PeerManager::peer_manager_config_from_resolved(
+        candidate.resolve_neighbor(&edited).unwrap(),
+        false,
+    );
+    let scope = crate::peer_manager::TransactionConfigScope::Full;
+    mgr.stage_transaction_config(candidate, scope)
+        .await
+        .unwrap();
+    let retains = |mgr: &PeerManager| mgr.peers[&member].transport_config.reject_retention_enabled;
+
+    let prior = mgr.reconfigure_peer_runtime(edited).await.unwrap();
+    assert_eq!(retains(&mgr), !committed);
+    mgr.reconfigure_peer_runtime(prior).await.unwrap();
+    assert_eq!(retains(&mgr), committed);
+}
