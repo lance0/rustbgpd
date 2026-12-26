@@ -1079,7 +1079,7 @@ impl RibManager {
             let mut counted = input_refused;
             if !input_refused {
                 // The detached input and its receiver delivery belong to this one teardown.
-                let unpaged = labeled_affected.len() + rtc_affected.len();
+                let unpaged = fs_affected.len() + labeled_affected.len() + rtc_affected.len();
                 let input = evpn_affected.len() + vpn_affected.len() + unpaged != 0;
                 let cause = if (input && !pace_departure)
                     || !bgpls_affected.is_empty()

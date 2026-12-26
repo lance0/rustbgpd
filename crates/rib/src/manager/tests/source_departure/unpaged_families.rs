@@ -314,6 +314,25 @@ async fn a_small_departure_with_targets_counts_as_small() {
     );
 }
 
+/// `FlowSpec` rules share the limit of 1,024 routes with the other families
+/// that have no pages.
+#[tokio::test(start_paused = true)]
+async fn a_rule_counts_toward_the_limit_of_a_small_departure() {
+    for (rows, cause) in [(1_023, "small_departure"), (1_024, "ineligible_shape")] {
+        let (_tx, mut manager, mut receiver) = setup(false);
+        manager.handle_update(targets(SOURCE, 0, 0..rows));
+        manager.handle_update(rule(SOURCE));
+        drain_route_chunks(&mut manager);
+        manager.handle_update(down(SOURCE));
+        assert!(manager.source_departure.is_none());
+        let mut wire = Wire::new();
+        read(&mut receiver, &mut wire);
+        assert_eq!(wire, Wire::new());
+        let counted = [("source_departure", cause, 1.0)];
+        assert_paced_fallbacks(&manager.metrics, &counted);
+    }
+}
+
 /// The restart timer ends a table with VPN routes and targets. The pages take
 /// it if both families were kept, so that no route stays.
 #[tokio::test(start_paused = true)]
