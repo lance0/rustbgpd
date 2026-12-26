@@ -936,7 +936,7 @@ impl RibManager {
             // reconcile that record. The other two only add an attribute, in
             // the session's encoder.
             || crate::manager::distribution::otc_role_blocks(record.local_role)
-            || (record.per_client_best && (!record.is_ebgp || record.export_policy.is_some()))
+            || (record.per_client_best && !record.is_ebgp)
             || record.sendable_families.is_empty()
             || record.sendable_families.iter().any(|&family| {
                 !(matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast))
@@ -1182,17 +1182,17 @@ impl RibManager {
             }
             let families = self.peer_sendable_families.get(&peer)?;
             if self.grouped_member_of(peer) != Some(source)
-                || !self.shared_policy_transition_ready_but_replay(peer)
-                || families.is_empty()
+                || !self.shared_policy_transition_ready_but_replay(peer, true)
                 || !families.iter().all(|&family| {
-                    matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast))
-                        && (!self
-                            .selection_deferral
-                            .as_ref()
-                            .is_some_and(|state| state.may_hold_family(family))
-                            || self
-                                .live_family_beside_empty_hold(family)
-                                .is_some_and(|other| families.contains(&other)))
+                    family.1 != Safi::Unicast
+                        || (matches!(family.0, Afi::Ipv4 | Afi::Ipv6)
+                            && (!self
+                                .selection_deferral
+                                .as_ref()
+                                .is_some_and(|state| state.may_hold_family(family))
+                                || self
+                                    .live_family_beside_empty_hold(family)
+                                    .is_some_and(|other| families.contains(&other))))
                 })
                 || replacement.export_policy.as_ref() != policy
             {
@@ -1233,8 +1233,6 @@ impl RibManager {
         if policy.is_some() && !group.per_client_best {
             table.prepare_policy_first_group();
         }
-        // So does the commit need its denials by source and label.
-        table.counts_denials = true;
         // The clients that move will need the control index. Keep it with the
         // pages, so the turn that commits them has no table to walk.
         if group.has_rs_members() {

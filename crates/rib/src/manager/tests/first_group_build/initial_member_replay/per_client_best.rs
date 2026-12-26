@@ -59,7 +59,31 @@ const RS_FOUNDER: Shape = Shape {
     founder: false,
     ..RS_POLICY
 };
+// The policy denies the preferred path, so the slots come from the second and
+// third candidates, and each prefix can keep several denied paths.
+const PCB_POLICY: Shape = Shape {
+    policy: true,
+    ..PCB
+};
+const PCB_RS_POLICY: Shape = Shape {
+    policy: true,
+    ..PCB_RS
+};
+const PCB_FOUNDER: Shape = Shape {
+    founder: false,
+    ..PCB_RS_POLICY
+};
 const SHAPES: [Shape; 5] = [PCB, PCB_RS, RS, RS_POLICY, RS_FOUNDER];
+const ALL_SHAPES: [Shape; 8] = [
+    PCB,
+    PCB_RS,
+    RS,
+    RS_POLICY,
+    RS_FOUNDER,
+    PCB_POLICY,
+    PCB_RS_POLICY,
+    PCB_FOUNDER,
+];
 
 fn strip_chain() -> PolicyChain {
     // `65001:7` names no route server, so RFC 7947 keeps it.
@@ -581,7 +605,7 @@ fn reference(shape: Shape, changes: &[Change]) -> Table {
 fn per_client_best_paced_replay_matches_the_one_turn_join_under_churn() {
     // Enough pages for the changes to land between them.
     crate::loc_rib::TEST_PAGE_ROWS.set(512);
-    for shape in SHAPES {
+    for shape in ALL_SHAPES {
         for seed in [1, 7, 42] {
             let mut paced = Run::start(true, shape);
             let changes = paced.churn(seed, 4, 160);
@@ -601,7 +625,7 @@ fn per_client_best_paced_replay_matches_the_one_turn_join_under_churn() {
 // page that drains the last one completes in its own turn.
 #[test]
 fn per_client_best_replay_completes_under_unbroken_churn() {
-    for shape in SHAPES {
+    for shape in ALL_SHAPES {
         let mut paced = Run::start(true, shape);
         let mut turns = 0;
         let changes = {
@@ -642,7 +666,7 @@ fn per_client_best_replay_completes_under_unbroken_churn() {
 // preferred path stays, but changes every lane and fallback list.
 #[test]
 fn per_client_best_replay_keeps_its_pages_through_a_runner_up_departure() {
-    for shape in SHAPES {
+    for shape in ALL_SHAPES {
         let mut paced = Run::start(true, shape);
         while paced.table.len() < 1024 {
             paced.turn();
@@ -681,7 +705,7 @@ fn per_client_best_replay_keeps_its_pages_through_a_runner_up_departure() {
 // afresh and receives its whole table and one marker.
 #[test]
 fn per_client_best_flap_mid_replay_restarts_with_the_new_session() {
-    for shape in [PCB_RS, RS] {
+    for shape in [PCB_RS, RS, PCB_RS_POLICY] {
         let mut paced = Run::start(true, shape);
         while paced.table.len() < 1024 {
             paced.turn();
@@ -721,7 +745,7 @@ fn per_client_best_regroup_mid_replay_owes_one_marker_for_the_new_group() {
         }
     }
 
-    for shape in [PCB, RS] {
+    for shape in [PCB, RS, PCB_POLICY] {
         let mut paced = Run::start(true, shape);
         while paced.table.len() < 1024 {
             paced.turn();
@@ -806,7 +830,7 @@ fn per_client_best_listing_refuses_while_a_slot_repair_is_unsent() {
 // writer, builds no whole-table resync and still sends one marker.
 #[test]
 fn per_client_best_churn_above_the_repair_limit_reconciles_in_pages() {
-    for shape in [PCB_RS, RS] {
+    for shape in [PCB_RS, RS, PCB_RS_POLICY] {
         let mut paced = Run::start(true, shape);
         while paced.table.len() < 1024 {
             paced.turn();
@@ -927,7 +951,7 @@ fn outbound_prefix_limit_applied_mid_replay_caps_the_later_pages() {
     use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
 
     const LIMIT: u32 = 2_000;
-    for shape in [PCB_RS, RS] {
+    for shape in [PCB_RS, RS, PCB_RS_POLICY] {
         let mut paced = Run::start(true, shape);
         while paced.table.len() < 1024 {
             paced.turn();
@@ -957,7 +981,7 @@ fn outbound_prefix_limit_prepared_mid_replay_does_not_reject_the_full_table() {
     use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
 
     const LIMIT: u32 = 2_000;
-    for shape in [PCB_RS, RS] {
+    for shape in [PCB_RS, RS, PCB_RS_POLICY] {
         let mut paced = Run::start(true, shape);
         while paced.table.len() < 1024 {
             paced.turn();
@@ -1010,7 +1034,7 @@ fn outbound_limit_transitions_mid_initial_replay() {
         Removed,
     }
     let peer = receiver(1);
-    for shape in [PCB_RS, RS] {
+    for shape in [PCB_RS, RS, PCB_RS_POLICY] {
         let full = reference(shape, &[]);
         for edit in [
             Edit::Refused,
@@ -1133,7 +1157,7 @@ fn change_preferred(manager: &mut RibManager, prefix: Prefix) {
 #[test]
 fn a_raise_to_the_table_size_between_pages_ends_the_episode() {
     let peer = receiver(1);
-    for shape in [PCB_RS, RS] {
+    for shape in [PCB_RS, RS, PCB_RS_POLICY] {
         let full = reference(shape, &[]);
         for starts_over in [false, true] {
             let mut paced = raised_between_pages(shape, full.len());
@@ -1338,7 +1362,7 @@ fn delayed_recovery_and_operator_replay_across_initial_replay_outcomes() {
 // answers with the member's whole current table.
 #[tokio::test(start_paused = true)]
 async fn per_client_best_route_refresh_mid_replay_follows_the_initial_marker() {
-    for shape in [PCB_RS, RS] {
+    for shape in [PCB_RS, RS, PCB_RS_POLICY] {
         refresh_mid_replay(shape).await;
     }
 }
@@ -1534,7 +1558,7 @@ fn grouped_resync_reconcile_matches_the_synchronous_resync() {
 // the client's current group, whose policy denies routes, and counts them.
 #[test]
 fn a_resync_counts_the_denials_of_the_group_the_client_is_still_in() {
-    let run = |rs: bool, reported: bool, refresh: bool| {
+    let run = |rs: bool, reported: bool, refresh: bool, one_turn: bool| {
         let mut run = Run::start(
             false,
             Shape {
@@ -1546,6 +1570,7 @@ fn a_resync_counts_the_denials_of_the_group_the_client_is_still_in() {
         settle(&mut run.manager);
         run.read();
         run.manager.initial_member_replays.min_routes = Some(1);
+        run.manager.initial_member_replays.resync_in_one_turn = one_turn;
         let peer = receiver(1);
         if reported {
             run.manager
@@ -1587,12 +1612,14 @@ fn a_resync_counts_the_denials_of_the_group_the_client_is_still_in() {
         )
     };
     for (rs, refresh) in [(false, false), (false, true), (true, false), (true, true)] {
-        let reference = run(rs, false, refresh);
+        let reference = run(rs, false, refresh, true);
         assert!(reference.2 > 0 && reference.3 > 0, "rs={rs}: {reference:?}");
-        assert!(
-            run(rs, true, refresh) == reference,
-            "rs={rs} refresh={refresh}: table, rejected routes or counters"
-        );
+        for reported in [false, true] {
+            assert!(
+                run(rs, reported, refresh, false) == reference,
+                "rs={rs} refresh={refresh} reported={reported}: table, rejected routes or counters"
+            );
+        }
     }
 }
 

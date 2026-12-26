@@ -538,10 +538,10 @@ fn first_per_client_best_build_admits_only_eligible_unicast() {
         manager.handle_update(up);
         assert_eq!(
             manager.first_group_build.is_some(),
-            matches!(case, RsOnly | WithoutControl),
+            matches!(case, RsOnly | WithPolicy | WithoutControl),
             "{case:?}"
         );
-        if case == RsOnly {
+        if matches!(case, RsOnly | WithPolicy) {
             settle(&mut manager);
         }
         if case != WithoutControl {

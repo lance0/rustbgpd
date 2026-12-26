@@ -48,11 +48,11 @@ finishes the unit it is in, and one unit can be a whole table.
 | Route-server control, single best | Table build **paced**, with the first client's control index; initial table **paced** from 10,000 routes, also for each client of a rejoining cohort | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured |
 | BGP Role `route_server` or `provider` | As the same client without a role; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain. Role shape not measured |
 | BGP Role `route_server_client`, `customer` or `peer`, which can withhold a route | Table build and initial table together in **one turn**; not measured | As plain; not measured | Resync **one turn**; not measured | As plain; not measured | As plain if nothing is OTC-blocked; not measured | As plain; not measured | As plain. Role shape not measured |
-| Route-server per-client best | Cold policy-free eBGP unicast group build, with no role or with `route_server` or `provider`, and initial table **paced**; with export policy, initial table **one turn** | Window; per-client ranking not measured | Policy-free eBGP: as plain. With export policy: resync **one turn**. Not measured | One turn per request, never shared | A cohort's table is built in pages from 10,000 routes, then committed in **one turn**; other members **paced** by command | **paced** between batches, as plain; a crowded prefix alone | Selection **paced** above 1,024 unicast slots, otherwise one turn. Quiet delivery can use larger pages when all receivers are grouped |
+| Route-server per-client best | Cold eBGP unicast group build with a shared export policy or none, and with no role or with `route_server` or `provider`, and initial table **paced**; with a policy that reads the client's address, ASN, peer group or neighbor set, private and **paced** from 10,000 routes | Window; per-client ranking not measured | eBGP, also with a shared export policy: as plain. Not measured | One turn per request, never shared | A cohort's table is built in pages from 10,000 routes, then committed in **one turn**; other members **paced** by command | **paced** between batches, as plain; a crowded prefix alone | Selection **paced** above 1,024 unicast slots, otherwise one turn. Quiet delivery can use larger pages when all receivers are grouped |
 | Kept private: ORF | Initial table waits for first ROUTE-REFRESH (**one turn**); not measured | Window; work grows with receivers | **paced** row cursor; fallback resync one turn | One turn per request | Members **paced** by command, a whole-table resync each; not measured | **paced** row cursor | Large fanout **paced**. Private single-best measured |
 | Kept private: Add-Path send, ORR vantage, peer-context policy, conditional advertisement, slow-peer isolation | Initial unicast table **paced** from 10,000 routes (including per-client best and dual-stack while one unicast family is held after a restart); with an outbound prefix limit, one turn. Peer-context policy measured at 400,000 routes | As ORF | As ORF; not measured with several paths | One turn per request | As ORF | As ORF; not measured with several paths | Large fanout uses narrow key pages for Add-Path. Not measured |
 | Dual-stack (IPv4 and IPv6 unicast) | As its row above; one table holds both families | As its row above | As above, per family | Per family | As its row above | Each family released separately | Selection as its row above; separate unicast pages per AFI |
-| Unicast plus EVPN or VPN | Table build and initial table together in **one turn**; not measured | EVPN fanout in **bounded turns**; later input waits for it | EVPN and private VPN **paced** cursor; grouped VPN: member resync one turn | One turn; RT change walks the group VPN table | Members **paced** by command; not measured | Unicast as plain; VPN and EVPN selection one turn, private rows by cursor | Large unicast fanout **paced**. EVPN and VPN selection in teardown turn. Last member's group output **paced**, including VPN and per-client best paths, unless the group owns EVPN routes |
+| Unicast plus EVPN or VPN | Table build and initial table together in **one turn**; not measured | EVPN fanout in **bounded turns**; later input waits for it | EVPN and private VPN **paced** cursor; grouped VPN: member resync one turn | One turn; RT change walks the group VPN table | Members **paced** by command; not measured | Unicast as plain; VPN and EVPN selection one turn, private rows by cursor | Large unicast fanout **paced**. EVPN and VPN selection and fanout **paced**. Last member's group output **paced**, including VPN and per-client best paths, unless the group owns EVPN routes |
 | Labeled unicast | Initial table one turn; not measured | One message at a time; not measured | **paced** cursor per AFI; fallback resync one turn | One turn; not measured | Members **paced** by command; not measured | Selection one turn; rows by cursor; not timed | Labeled routes in teardown turn. Not measured |
 | Group member holding a private family | Private family built in the initial-table turn | Private family staged per receiver | EVPN, labeled or FlowSpec cursor; far behind: a capture of the group table | As the family's row | Members **paced** by command; not measured | Private family follows from the resync ticks | By family. Large unicast and FlowSpec fanout **paced** |
 
@@ -190,8 +190,12 @@ best routes in the Loc-RIB and no restart hold.
    peers' updates can run between pages.
 3. **The client receives its initial table in pages.** The RIB skips
    the client's own routes and any routes its controls suppress. It sends
-   End-of-RIB for each family. A per-client-best session with export
-   policy still builds and receives its table in one turn. See
+   End-of-RIB for each family. A per-client-best session also gets its
+   table this way, with or without an export policy. A client whose policy
+   reads its own address, ASN or neighbor set shares no group table and
+   receives its table in one turn. For a per-client-best client with 400,000
+   IPv4 routes, that turn took about 1.4 seconds on a busy shared machine,
+   and other peers' updates wait for it. See
    [Session comes up](#session-comes-up) for other fallback cases.
 4. **From then on it is a group member.** A changed prefix is evaluated
    once for the group, not once per client.
@@ -331,6 +335,7 @@ table, and hands updates to each session over a bounded channel.
   its batches) and a policy pre-stage each take alternate turns with the
   primary queue. During a [large source departure](#session-ends), only an
   independent unicast UPDATE at the head of that queue can pass between pages.
+  Once the source's unicast routes are gone, an EVPN or VPN UPDATE can as well.
 
 The loop is `run_actor` in
 [`manager/mod.rs`](../../crates/rib/src/manager/mod.rs). The
@@ -348,7 +353,7 @@ flowchart TD
     J -->|"private"| V["Own table: Add-Path, ORR, peer-context policy, conditional or slow in pages at 10,000+ routes; others one turn"]
     E --> F["First member: build group table"]
     E -->|"later member or queued joiner"| T
-    F --> N["Eligible single-best or policy-free per-client-best unicast: paced turns. Other shapes: in the replay turn"]
+    F --> N["Eligible single-best or per-client-best unicast: paced turns. Other shapes: in the replay turn"]
     N --> T["Replay group table: eligible at 10,000+ routes or when a sparse group spans more than one page"]
     T --> X["End-of-RIB per family"]
     V --> X
@@ -358,8 +363,8 @@ A new session registers at once on a quiet or small RIB. On a large busy
 one an ordinary registration waits behind queued input: for a bounded number
 of turns if its table goes out in pages, otherwise until a turn finds no
 input queued. A session
-eligible for the paced build (single-best unicast, or policy-free eBGP
-per-client best, first member of its group)
+eligible for the paced build (single-best unicast or eBGP per-client best,
+first member of its group)
 is deferred on any large RIB, busy or quiet, and builds the group table
 in paced turns that run between queued input. A later member skips the
 build. Every session then gets its table, in pages if it takes the paged
@@ -431,8 +436,8 @@ if needed. Any other session keeps its own Adj-RIB-Out.
 - *Paced build.* `defer_first_group_registration` in
   [`membership.rs`](../../crates/rib/src/manager/update_groups/membership.rs)
   admits a session that negotiated only IPv4 or IPv6 unicast, with an
-  optional group-shareable export policy for single-best, or a policy-free
-  eBGP per-client-best profile. Both profiles allow route-server controls
+  optional group-shareable export policy. A per-client-best session must be
+  eBGP. Both profiles allow route-server controls
   and the BGP Roles `route_server` and `provider`, whose sessions only add
   the RFC 9234 attribute to what they send. The roles `route_server_client`,
   `customer` and `peer` can withhold a route that carries the attribute.
@@ -494,14 +499,25 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     turns and prepares the first member’s route-server control index as it
     goes. A change to a lower-ranked path can change a client’s export even
     when the Loc-RIB winner stays the same. Such changes queue a fresh ranking
-    before the group is published. The build ranks only about a dozen prefixes
-    per turn, so sustained input can overflow its repair log. After one
+    before the group is published. The build ranks about 128 candidate paths
+    per turn, which can be a dozen prefixes or part of one. An export policy
+    counts against the same budget: it runs once for each path that the
+    ranking reads until it has a winner and a runner-up, so a prefix whose
+    paths are all denied costs all of them. Recording and removing its denied
+    paths is spread over turns as well. When input changes a prefix that was
+    ranked, the policy runs again for its paths. Unlike the single-best build,
+    this one does not take the first run off the hit counters, so a policy
+    term can count a route more than once.
+    [Random histories](../../crates/rib/src/manager/tests/first_group_build/per_client_best_policy.rs)
+    compare these tables with a one-turn build. The build ranks few prefixes per
+    turn, so sustained input can overflow its repair log. After one
     overflow restart, a second overflow completes the member through the
     one-turn build and replay at a route-batch boundary even while input
     stays queued. A crowded prefix whose partial rank input discards twice is
     ranked whole in one turn, at the cost of that prefix's candidates. That
     forced rank checks every path of that one prefix in one step and is not
-    split across turns. On one shared machine at commit `76ec3a12b`, 700
+    split across turns. It counts against the turn's budget, so the next
+    such prefix waits for another turn. On one shared machine at commit `76ec3a12b`, 700
     clients each offering 1, 8 or 1,024 paths for the same prefix took about
     0.36, 1.19 and 152 ms. The 1,024-path case needs very many paths for one
     prefix (every donor at the default Add-Path receive cap); these are
@@ -591,8 +607,7 @@ if needed. Any other session keeps its own Adj-RIB-Out.
 - *One-turn build.* Every other grouped session takes `ensure_group_table`:
   a walk of the whole Loc-RIB that stages every family the group owns.
   That includes grouped sessions whose role can withhold routes
-  (`route_server_client`, `customer`, `peer`),
-  an export policy on a per-client-best session, and
+  (`route_server_client`, `customer`, `peer`) and
   any session that also negotiated VPN,
   EVPN or another non-unicast family. It runs inside the registration
   turn: `install_registration_state` reaches it through `join_group`, and
@@ -632,10 +647,9 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   420.284 ms (candidate) and 449.802 ms (parent) at 400,000 routes
   ([receipt](../perf/first-group-build-registration-2026-11.md),
   in-process harness). The paged replay for this shape is not timed.
-- Paged replay: a member of a single-best group, or of a per-client-best
-  group with no export policy, joining a table of at least 10,000 routes
-  receives it in pages of about 1,024 keys, with other peers' updates
-  between pages. Below that threshold, the same replay applies when an
+- Paged replay: a member of a single-best or per-client-best group joining
+  a table of at least 10,000 routes receives it in pages of about 1,024 keys,
+  with other peers' updates between pages. Below that threshold, the same replay applies when an
   existing group has vacant slots and more than 1,024 slots in total. A
   large withdrawal can leave such a group with very few live routes.
   A client joining an existing single-best group can also negotiate
@@ -679,7 +693,8 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   without a new best path, for example when an export policy hides a
   changed control community. Every such change during the join repairs that
   key from the member's current slot. Each page also counts the fallback
-  rows a per-client-best route-server client's slot searched, so a page of
+  rows a per-client-best route-server client's slot searched, and a
+  reconcile counts the denied paths it reads for the member, so a page of
   crowded prefixes spreads across turns. When the replay loses track of the
   member's changes (more than about 4,096 changed keys during the join, a
   change outside its scan, a selection release, or a forced outbound
@@ -1535,9 +1550,21 @@ changed sessions to the RIB, which moves them by one of three paths.
   moves one group to a new destination and the Loc-RIB holds at least
   10,000 winners, the RIB can build the destination across several turns.
   The movers must use one ranking, single best or per-client best, and send
-  the same families:
-  IPv4 unicast, IPv6 unicast, or both. Both families share one scan and
-  one page budget. A possible selection hold rules out this build unless
+  the same unicast families: IPv4, IPv6, or both. They share one scan and
+  one page budget. Clients can also send FlowSpec or VPN FlowSpec if the
+  Loc-RIB and each client's advertised table each have at most 1,024 rules
+  across those families. The RIB checks that limit again at commit. It
+  evaluates the current rules under the new policy for each client and
+  queues them after the unicast changes in the same turn. If the writer
+  cannot take both, the client keeps its old policy until its own turn.
+  The commit turn evaluates every rule for every client, so its time grows
+  with clients times rules. As an indication, 64 clients with 1,024 rules
+  each (about 64,000 evaluations) took 100 ms with a policy of 100 community
+  statements on a busy machine. A second reload or a restore that arrives
+  before a client's session has taken the rules of the first one from its
+  queue moves that client on its own.
+  A hold on FlowSpec alone still keeps back learned rules. A possible
+  unicast selection hold rules out this build unless
   one unicast family is already waiting with no selected routes and the
   other is live. Any groupable export policy chain qualifies regardless of
   its number of policies, terms, sets, datasets or attribute actions. If a
@@ -1588,9 +1615,24 @@ changed sessions to the RIB, which moves them by one of three paths.
   are used up, and takes the finished comparison without reading the tables
   ([`tests/pcb_reload/comparison.rs`](../../crates/rib/src/manager/tests/pcb_reload/comparison.rs)).
   If the comparison no longer fits the tables, one turn compares them again
-  and counts the cause under `reload_build`. Membership changes and outbound
-  commit still run in one shared turn, which also completes the counters of
-  permitted and denied routes. The batch replies after the turn finishes.
+  and counts the cause under `reload_build`. Each page also encodes the routes
+  it compared, for the first client in the batch that has an encoder, and
+  keeps the length of the longest message. The last turn compares only that
+  length with the limit of every client that encodes in the same way. If it
+  does not fit one of them, or a route could not be encoded, the last turn
+  encodes the whole table once more and counts `reload_build/proof_state`.
+  The message can be of a route that has changed since, so only a client for
+  which a route is too long at that time stays behind. The clients after it try
+  that route first, so one that is too long for many clients does not cost each
+  of them a pass over the table. Clients that encode in
+  another way, for example with 2-byte AS numbers, cost one more pass over the
+  table for each such encoding in the last turn, which is not counted. The
+  same is true of the routes that control communities change for some clients.
+  The routes that only one client gets are sent as the pages built them. They
+  are copied only for a client that a selection hold or a refused route sets
+  apart. Membership changes and outbound commit still run in one shared turn,
+  which also completes the counters of permitted and denied routes. The batch
+  replies after the turn finishes.
   The group's table holds each path that the policy denies once, with a number
   that rises with every new denial. Each client has one number per family: it
   had a `route_policy_filtered` event for every denied path up to that number.
@@ -1999,39 +2041,42 @@ returned. Without long-lived graceful restart, that last case counts
 `selection_release` if a selection hold also keeps the table from the pages.
 
 **During a selection hold or release.** The pages run beside the release of a
-family. They also run beside a unicast family that waits for a neighbor, if the
+family. They also run beside a unicast family whose selection is held, if the
 Loc-RIB has no route of that family. The source can have some, also on the same
 session as routes of a released family: they go through the same pages, which
-select and send nothing for them. This holds for every use of the pages: a
-restart, a restart timer or long-lived stale time that ends, the End-of-RIB
-below, and a source whose routes leave with its session. A page reads, for each
-of its prefixes, the paths of all sources and whether the family is held.
-Neither the release nor a timer runs between two pages, and what could end or
-start a hold, change a policy or a limit, or change one of the source's prefixes
-waits in queue order for the last page. So no page sees another hold than the
-first one did. A prefix that the release was still selecting is selected again.
+select and send nothing for them. If the source is the last neighbor that the
+family waits for, and its session or its own End-of-RIB ends the wait, the hold
+goes on until the last page and ends in the turn of that page. The release then
+selects each prefix once, without the routes that left. If the time of such a
+hold is over between two pages, it still ends with the last one, and no other
+work comes before. This holds for every use of the pages: a restart, a restart
+timer or long-lived stale time that ends, the End-of-RIB below, and a source
+whose routes leave with its session. A page reads, for each of its prefixes, the
+paths of all sources and whether the family is held. Neither the release nor a
+timer runs between two pages, and what could end or start a hold, change a
+policy or a limit, or change one of the source's prefixes waits in queue order
+for the last page. So no page sees another hold than the first one did. A prefix
+that the release was still selecting is selected again.
 
-A source takes one step, counted as `selection_release`, when it is the last
-neighbor that a family waits for and its session or, after a restart, its
-End-of-RIB ends the wait; when no awaited neighbor has connected yet; when the
-Loc-RIB has a route of a family that waits, such as an injected blackhole; when
-a family other than IPv4 and IPv6 unicast is held; and when the release of a
-family is over except for a neighbor's refresh after a session collision, or
-still waits for a validation walk. If the source was the last one, the same turn
-starts the release. After a collision, a client at its outbound prefix limit
-also gets no withheld route until the refresh ends, so pages that withdraw first
-would leave it with fewer routes until then.
+A source takes one step, counted as `selection_release`, in four states:
 
-A restart that only sets flags needs none of these conditions. It does so if BMP
-Loc-RIB monitoring is off, each unicast family with routes enters the restart
-phase, and no route from an earlier restart is deleted. Its pages select, stage
-and send nothing, and run beside a hold or a release of any family.
+- No neighbor that a family waits for has connected yet.
+- The Loc-RIB already has a route of a unicast family that waits, such as an
+  injected blackhole.
+- A unicast family waits only for a neighbor's route refresh after a session
+  collision, while it is released or later. A client at its outbound prefix
+  limit gets no withheld route until the refresh ends, so pages that withdraw
+  first would leave it with fewer routes until then.
+- A family other than IPv4 and IPv6 unicast waits.
+
+A restart that only sets flags runs in pages in these states too. It does so if
+BMP Loc-RIB monitoring is off, each unicast family with routes enters the
+restart phase, and no route from an earlier restart is deleted. Its pages
+select, stage and send nothing, and run beside a hold or a release of any
+family.
 
 In all cases a release finishes the page it has open and waits for the last page
-of the source. If the source's routes stay, so does a release that is small
-enough to run in a single turn. If the
-source was the last one that a family waited for, that family's release starts
-after the pages. What arrives between two pages follows *What a live departure
+of the source. What arrives between two pages follows *What a live departure
 job holds*: the source's return, another session's end, a joining or leaving
 client, a policy reload and the End-of-RIB that ends another family's hold wait
 in queue order for the last page.
@@ -2082,6 +2127,52 @@ conflicting UPDATEs until delivery completes, then retires in pages as well.
 Ordinary route reads, session changes, and End-of-RIB stay ordered behind
 the departure.
 
+**VPN and EVPN routes of the source.** They follow the last unicast page in the
+same job, first VPN, then EVPN. The job also starts for a source without unicast
+routes once its table of one of them has more slots than one page. A page is
+8,192 divided by the number of outbound peers, at least 16 and at most 256
+routes. If every client that gets VPN routes is grouped, a VPN page is 65,536
+divided by that number, at least 16 and at most 1,024 routes, because a group
+evaluates a route once for all members. Each group evaluates every route, so the
+page is also at most 8,192 divided by the number of groups. It is smaller if
+clients have many encoding refusals to look up. All paths of a VPN prefix leave
+in one page. Each page is selected and sent as if the source had withdrawn its
+routes.
+
+An EVPN turn ends between two clients once it has used 2.5 ms, and the next turn
+goes on with the next client. A single client is never split, so a client whose
+export policy takes longer than that for one page gets a turn of its own. A VPN
+page has no such limit in time. With clients outside a group it evaluates up to
+8,192 routes (16 per client with more than 512 clients) in one turn, which takes
+long only if their export policies are very long. The same limit holds for
+groups, also if each has a single client.
+
+- *Other families.* FlowSpec, labeled and RT-Constrain routes have no pages of
+  their own. Up to 1,024 of them together leave the RIB in the turn that starts
+  the job. Labeled and RT-Constrain withdrawals are sent in that turn, FlowSpec
+  withdrawals in pages before those of all other routes. A usual PE has a few
+  RT-Constrain routes beside its VPN routes. Removing them changes no other
+  client's VPN routes: a client's filter comes from the RT-Constrain routes that
+  this client sent.
+- *Order.* Ethernet A-D, inclusive multicast and Ethernet segment routes (Types
+  1, 3 and 4) are withdrawn first, because remote routers fail over a whole
+  segment or service on them. The job looks for them in turns of at most 8,192
+  slots. MAC/IP and prefix routes (Types 2 and 5) follow in the order of the
+  source's hash index. The clients' indexes hash alike, so one page reads
+  neighboring entries in each of them.
+- *Input between pages.* EVPN and VPN UPDATEs of other peers can pass, one per
+  page, also if they change a route the source had. Such a route is selected
+  from all remaining sources at once, and its own page then changes nothing. An
+  UPDATE that carries FlowSpec routes, or EVPN routes together with unicast
+  routes, waits.
+- *Reads.* EVPN and VPN reads wait for the last page. On a router with its own EVPN
+  instances the first EVPN route change makes the local EVPN tasks read the
+  table, so that read and everything queued behind it wait for the rest of the
+  job, as they waited for the single turn before.
+- *Restart timers.* When every route of the source is stale and expires
+  together, the same pages remove them. If only a part expires, the sweep takes
+  one turn.
+
 Both ordinary teardown and entry into graceful restart detach the receiver's
 private advertised routes, pending regroup baseline, OTC records and exact
 export rejections. When the last member disconnects, the same job frees
@@ -2116,6 +2207,7 @@ delivers routes, frees private tables or does both.
 |------|-----------------------|
 | Readiness queries | Answered between polls and at checkpoints |
 | Unicast-only UPDATE from another peer | Can pass between pages if it shares no prefix with the job. A job that owes no unicast prefix checks no rows |
+| EVPN or VPN UPDATE from another peer, without unicast or FlowSpec routes | Waits until the source's unicast routes are gone. Then it can pass between pages while the job has VPN or EVPN routes left |
 | Installed export-chain reads | Can be served between pages |
 | Best-path lookups and explanations that name no receiver | Can be served between pages unless the job holds the prefix's family. A job that only frees private tables holds no family |
 | Other operator reads and summaries | Wait |
@@ -2146,10 +2238,10 @@ poll. Receivers observe their final withdrawals and negotiated markers on
 their own session writers.
 
 In a selection hold after a planned restart, a teardown runs in pages under the
-conditions named under *During a selection hold or release* above. Losing the
-last neighbor that a family waits for still needs synchronous selection. So do
-mixed-family sources (including retained VPN, labeled or EVPN storage),
-conditional advertisement and FlowSpec validation.
+conditions named under *During a selection hold or release* above. Sources with
+BGP-LS routes or with more than 1,024 FlowSpec, RT-Constrain and labeled routes
+together (including retained labeled storage), conditional advertisement and
+FlowSpec validation still need synchronous selection.
 During cleanup of 1,230,000 keys on a hosted VM,
 unicast readiness checkpoints were under 2 ms apart and in-process replies
 arrived within 50 ms. The corresponding VPN figures were under 10 ms and
@@ -2164,22 +2256,25 @@ route left, so a route with a backup costs no lookup. The other
 clients' records are read after the last page, up to about 1,024 per turn.
 A page or batch that read records ends its turn, however fast it was.
 The pages look up nothing while a selection hold is active, when the source
-had FlowSpec rules, since a rule without a winner is in no page, or if it
-would cost more than a page allows. The limit is 4,096 lookups per prefix:
-one for each large client and each path ID up to the highest one refused
-since the daemon started. Then each
-turn after the last page reads all records of one large client, and the
+had FlowSpec, labeled or RT-Constrain routes, since no page covers all of
+those, or if it would cost more than a page allows. The limit is 4,096 lookups
+per prefix: one for each large client and each path ID up to the highest one
+refused since the daemon started. For VPN prefixes that is the highest one of
+VPN and labeled routes, for the others the highest one of unicast routes. Then
+each turn after the last page reads all records of one large client, and the
 departure counts one `ineligible_shape` unless it already counted a fallback.
-Records of EVPN, BGP-LS, VPN, labeled unicast and RT-Constrain routes end in
-the teardown turn, which reads every client's records if the source had such
-routes.
+Records of EVPN and VPN routes that leave in pages end with their page or after
+the last one, by the same rule. If a source leaves in one turn, the records of
+its routes outside the unicast and FlowSpec families end in that turn, which
+reads every client's records if the source had such routes.
 
 **Delivery after source loss.** Paged source input also pages delivery. For other sources the actor adds the counts of affected
 unicast prefixes and FlowSpec keys and multiplies by the outbound peer count
 at teardown. When the product exceeds 256 and no other departure is active,
 it distributes those families in pages. Smaller fanouts and a teardown
-during an active departure use synchronous distribution. EVPN, BGP-LS, VPN, labeled
-unicast and RT-Constrain keep their existing teardown paths. This
+during an active departure use synchronous distribution. EVPN and VPN routes have
+the pages described above. BGP-LS, labeled unicast and RT-Constrain routes leave
+in one turn. This
 threshold applies to ordinary loss outside graceful restart.
 [Admission and page sizing](../../crates/rib/src/manager/source_departure.rs).
 
@@ -2311,7 +2406,7 @@ A large source departure or an accepted export-policy reload build splits its wo
 
 | Source departure | While the job is live |
 | --- | --- |
-| Still answered | Readiness between polls. Between pages, eligible installed-chain reads can pass; best-path lookups and receiver-free explanations can pass for families the job does not hold, subject to pending teardown and expiry ordering. One unrelated unicast UPDATE can pass between pages. |
+| Still answered | Readiness between polls. Between pages, eligible installed-chain reads can pass; best-path lookups and receiver-free explanations can pass for families the job does not hold, subject to pending teardown and expiry ordering. One unrelated unicast UPDATE can pass between pages, or an EVPN or VPN UPDATE once only VPN and EVPN routes of the source are left. |
 | Waits | Session changes, commands, other reads and summaries, resyncs, replays, first-group registration and publication, End-of-RIB markers, and timers that would send anything. Graceful-restart, LLGR, refresh-window and selection timers keep their original deadlines. An active single-best first-group build still gets one private discovery or repair page after each retirement page and after each admitted route chunk; per-client-best builds wait for the departure and can be restarted by a large one. |
 
 | Accepted reload build | While the job is live |

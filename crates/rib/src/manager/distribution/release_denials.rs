@@ -1,4 +1,5 @@
-//! Group-wide PCB denials of one released prefix, over several turns.
+//! Group-wide PCB denials of one prefix that a release or a first build
+//! stages, over several turns.
 //! The table keeps the old view until the new one is complete.
 
 use super::super::update_groups::{
@@ -7,7 +8,7 @@ use super::super::update_groups::{
 use super::{PeerId, PolicyFilteredRouteKey, Prefix, RibManager};
 use std::collections::VecDeque;
 
-pub(super) const DENIALS_PER_POLL: usize = 128;
+pub(in crate::manager) const DENIALS_PER_POLL: usize = 128;
 
 type LabelledKey = (PolicyFilteredRouteKey, Option<PolicyLabel>);
 
@@ -19,7 +20,8 @@ pub(super) struct MemberVerdicts {
 pub(in crate::manager) struct ReleaseDenials {
     prefix: Prefix,
     labelled: std::vec::IntoIter<LabelledKey>,
-    /// The number for the paths that the table did not deny before.
+    /// The number for the paths that the table did not deny before. Zero in
+    /// a private table, which gets its numbers when the first client joins.
     number: u64,
     /// Those paths.
     new: Vec<PolicyFilteredRouteKey>,
@@ -82,18 +84,26 @@ impl ReleaseDenials {
         std::mem::take(&mut self.new)
     }
 
-    pub(in crate::manager) fn poll_group(&mut self, group: &mut GroupRibOut) -> bool {
-        let mut budget = DENIALS_PER_POLL;
+    /// Spend one unit of `budget` per path added or removed.
+    pub(in crate::manager) fn poll_group(
+        &mut self,
+        group: &mut GroupRibOut,
+        budget: &mut usize,
+    ) -> bool {
         if self.retiring.is_none() {
-            for (key, label) in self.labelled.by_ref().take(DENIALS_PER_POLL) {
+            for (key, label) in self.labelled.by_ref().take(*budget) {
                 let path = (key.source_peer, key.path_id);
                 let kept = group.kept_denial_number(&self.prefix, &path);
                 if kept.is_none() && self.new_group.get(&path).is_none() {
                     self.new.push(key);
                 }
                 let number = kept.unwrap_or(self.number);
-                self.new_group.insert(path, Denial { label, number });
-                budget -= 1;
+                group.count_denial(&self.prefix, key.source_peer, label.clone());
+                let twice = self.new_group.insert(path, Denial { label, number });
+                debug_assert!(twice.is_none(), "a walk denies each path once");
+                *budget -= 1;
+                #[cfg(test)]
+                super::super::slice_timing::record_work("group_denials_written", 1);
             }
             if self.labelled.len() != 0 {
                 return false;
@@ -106,7 +116,12 @@ impl ReleaseDenials {
                 .set_release_denials(self.prefix, new_group, newest)
                 .into_iter()
         });
-        retiring.by_ref().take(budget).for_each(drop);
+        for ((source, _), denial) in retiring.by_ref().take(*budget) {
+            group.uncount_denial(&self.prefix, source, denial.label);
+            *budget -= 1;
+            #[cfg(test)]
+            super::super::slice_timing::record_work("group_denials_removed", 1);
+        }
         retiring.len() == 0
     }
 }

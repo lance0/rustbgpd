@@ -512,12 +512,7 @@ impl RibManager {
     // Only finish inline when the entire walk and its member fanout fit here;
     // a parked group delta may never survive the rest of that caller's work.
     pub(super) fn finish_small_unicast_release(&mut self) {
-        // The release waits for the pages that mark a source's routes stale. A
-        // source can have the slots of a large table and few routes.
-        if self.validation_walk.is_none()
-            && !self.paging_retention()
-            && self.small_unicast_release()
-        {
+        if self.validation_walk.is_none() && self.small_unicast_release() {
             while !self.unicast_release.jobs.is_empty() && !self.marker_waits_for_distribution() {
                 self.advance_unicast_release();
             }
@@ -759,9 +754,16 @@ impl RibManager {
         self.indexed_prefixes(afi).min(held)
     }
 
-    /// Room for the best paths of `afi`, before the first of them.
-    fn make_room_for_release(&mut self, afi: Afi) {
-        let prefixes = self.most_held_prefixes(afi);
+    /// Room for the best paths of every family that is being released, before
+    /// the first of them. The pages of a source can select that one ahead of a
+    /// release that has not had a turn yet.
+    pub(in crate::manager) fn make_room_for_releases(&mut self) {
+        let families = [Afi::Ipv4, Afi::Ipv6].into_iter();
+        let released = families.filter(|&afi| self.unicast_release_in_progress(afi));
+        let prefixes = released.map(|afi| self.most_held_prefixes(afi)).sum();
+        if prefixes == 0 {
+            return;
+        }
         let readiness = &self.replacement_readiness;
         self.loc_rib.reserve_prefixes(prefixes, &mut || {
             super::super::replacement_readiness_checkpoint(readiness, false);
@@ -871,7 +873,7 @@ impl RibManager {
                 self.unicast_release.jobs.push_back(job);
                 return;
             }
-            self.make_room_for_release(job.afi);
+            self.make_room_for_releases();
             job.phase = Phase::Walk(Box::new(Walk {
                 inventory: self.unicast_release_inventory(job.afi),
                 exhausted: false,

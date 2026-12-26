@@ -94,7 +94,6 @@ impl AfterDeparture {
             Self::Failback => {
                 manager.register_active_session(peer, ActiveSessionRegistration::CollisionFailback);
                 manager.request_inbound_refresh(peer);
-                manager.settle_selection_sessions();
             }
         }
     }
@@ -839,9 +838,15 @@ impl RibManager {
             && !peer.is_superseded()
             && !self.outbound_peers.contains_key(&peer)
             && self.ribs.get(&peer).is_some_and(|rib| {
-                rib.needs_paged_unicast_retirement(self.retention_page_rows())
-                    && self.detached_input_refusal(rib).is_none()
+                self.needs_paged_departure(rib) && self.detached_input_refusal(rib).is_none()
             })
+    }
+
+    /// Whether a detached `rib` is more than one page of work.
+    fn needs_paged_departure(&self, rib: &AdjRibIn) -> bool {
+        rib.needs_paged_unicast_retirement(self.retention_page_rows())
+            || rib.evpn_slot_count() > self.evpn_departure_page_rows()
+            || rib.vpn_slot_count() > self.vpn_departure_page_rows()
     }
 
     fn clear_replaced_input(
@@ -891,11 +896,13 @@ impl RibManager {
     /// than the first one did, and a release goes on from the finished table.
     ///
     /// Pages can therefore run beside a family that is being released. They
-    /// can also run beside a unicast family that waits for a neighbor, if the
+    /// can also run beside a unicast family whose selection is held, if the
     /// Loc-RIB has no route of it. The source's own routes of that family go
-    /// through the same pages, which select and send nothing for them. Without
-    /// a neighbor to wait for, this same turn may stage or release the family.
-    /// A source whose session ends no longer counts as one.
+    /// through the same pages, which select and send nothing for them. That
+    /// includes the source that the family waited for last: its hold goes on
+    /// until the pages are done ([`Self::settle_selection_sessions`]). A family
+    /// that is selected but waits for a refresh is not held in this sense, and
+    /// one that waits for its first neighbor may not be held yet.
     pub(super) fn detached_input_refusal(&self, rib: &AdjRibIn) -> Option<PacedFallbackCause> {
         let refusal = self.input_pages_refusal(rib);
         if refusal != Some(PacedFallbackCause::SlotBusy)
@@ -906,7 +913,7 @@ impl RibManager {
                     (Afi::Ipv6, Safi::Unicast) => 1,
                     _ => return false,
                 };
-                state.waits_for_neighbor(family) && self.loc_rib.family_lens().unicast[index] == 0
+                state.selection_deferred(family) && self.loc_rib.family_lens().unicast[index] == 0
             })
         {
             return Some(PacedFallbackCause::SelectionRelease);
@@ -914,12 +921,20 @@ impl RibManager {
         refusal
     }
 
+    /// [`Self::detached_input_refusal`] for a table that stays in place. Its
+    /// pages cover unicast only.
+    pub(super) fn retained_input_refusal(&self, rib: &AdjRibIn) -> Option<PacedFallbackCause> {
+        self.detached_input_refusal(rib).or_else(|| {
+            (!rib.only_unicast_retirement()).then_some(PacedFallbackCause::IneligibleShape)
+        })
+    }
+
     /// Why no job can go through `rib` in pages, whether or not a selection
     /// hold is pending or active.
     pub(super) fn input_pages_refusal(&self, rib: &AdjRibIn) -> Option<PacedFallbackCause> {
         if self.source_departure.is_some() {
             Some(PacedFallbackCause::SlotBusy)
-        } else if !rib.only_unicast_retirement()
+        } else if !rib.only_paged_families(super::ROUTES_RECEIVED_CHUNK_SIZE)
             || self.conditional_advertisements.any_defined()
             || self.flowspec_validation_enabled()
         {
@@ -983,19 +998,18 @@ impl RibManager {
         // Conditional advertisement and FlowSpec validation need the atomic
         // teardown: they read several prefixes together, and a page-by-page
         // view can show them a state that never existed as a whole.
-        let input_refused =
-            if pace_departure && rib.needs_paged_unicast_retirement(self.retention_page_rows()) {
-                let cause = self.detached_input_refusal(&rib);
-                if let Some(cause) = cause {
-                    self.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);
-                    true
-                } else {
-                    self.start_detached_source_departure(peer, rib);
-                    return;
-                }
+        let input_refused = if pace_departure && self.needs_paged_departure(&rib) {
+            let cause = self.detached_input_refusal(&rib);
+            if let Some(cause) = cause {
+                self.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);
+                true
             } else {
-                false
-            };
+                self.start_detached_source_departure(peer, rib);
+                return;
+            }
+        } else {
+            false
+        };
         self.with_peer_teardown_readiness(|manager| {
             let readiness = manager.replacement_readiness.clone();
             #[cfg(test)]
@@ -1065,17 +1079,18 @@ impl RibManager {
             let mut counted = input_refused;
             if !input_refused {
                 // The detached input and its receiver delivery belong to this one teardown.
-                let cause = if !evpn_affected.is_empty()
+                let unpaged = labeled_affected.len() + rtc_affected.len();
+                let input = evpn_affected.len() + vpn_affected.len() + unpaged != 0;
+                let cause = if (input && !pace_departure)
                     || !bgpls_affected.is_empty()
-                    || !vpn_affected.is_empty()
-                    || !labeled_affected.is_empty()
-                    || !rtc_affected.is_empty()
+                    || unpaged > super::ROUTES_RECEIVED_CHUNK_SIZE
                 {
                     Some(PacedFallbackCause::IneligibleShape)
                 } else if keys != 0 {
                     fanout_refusal
                 } else {
-                    None
+                    // At most one page of EVPN and one of VPN routes.
+                    input.then_some(PacedFallbackCause::SmallDeparture)
                 };
                 if let Some(cause) = cause {
                     manager.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);

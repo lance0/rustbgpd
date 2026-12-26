@@ -1427,6 +1427,18 @@ fn assert_paced_fallbacks_where(
     include_job: impl Fn(&str) -> bool,
     expected: &[(&str, &str, f64)],
 ) {
+    let mut actual = paced_fallbacks(metrics);
+    actual.retain(|(job, _, _)| include_job(job));
+    let mut expected: Vec<_> = expected
+        .iter()
+        .map(|&(job, cause, count)| (job.to_owned(), cause.to_owned(), count))
+        .collect();
+    expected.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+    assert_eq!(actual, expected);
+}
+
+/// The nonzero counts by job and cause, in order.
+fn paced_fallbacks(metrics: &BgpMetrics) -> Vec<(String, String, f64)> {
     let families = metrics.registry().gather();
     let family = families
         .iter()
@@ -1451,15 +1463,9 @@ fn assert_paced_fallbacks_where(
                 metric.get_counter().get_value(),
             )
         })
-        .filter(|(job, _, _)| include_job(job))
         .collect();
     actual.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
-    let mut expected: Vec<_> = expected
-        .iter()
-        .map(|&(job, cause, count)| (job.to_owned(), cause.to_owned(), count))
-        .collect();
-    expected.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
-    assert_eq!(actual, expected);
+    actual
 }
 
 fn histogram_sample_counts_by_label(
@@ -2068,6 +2074,7 @@ mod dataplane_paging;
 mod dataset_lookup;
 mod deferred_session_ingress;
 mod denied_event_histories;
+mod departure_histories;
 mod distribution_window;
 mod eor_deferral_accounting;
 mod eor_grace;

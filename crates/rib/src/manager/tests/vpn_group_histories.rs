@@ -508,8 +508,8 @@ async fn grouped_vpn_clients_match_isolated_ones_over_random_histories() {
         count => (first..first + count).collect(),
     };
     for seed in seeds {
-        let grouped = history(seed, false).await;
-        let isolated = history(seed, true).await;
+        let grouped = Box::pin(history(seed, false)).await;
+        let isolated = Box::pin(history(seed, true)).await;
         for (at, (left, right)) in grouped.iter().zip(&isolated).enumerate() {
             assert_eq!(left, right, "seed {seed} client {at} {:?}", KINDS[at]);
         }

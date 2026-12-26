@@ -50,13 +50,16 @@ pub(in crate::manager) struct ReleasePcb<S = Vec<Path>> {
 pub(in crate::manager) type FirstGroupSelection = ReleasePcb<PagedPaths>;
 
 impl FirstGroupSelection {
-    /// The owner invalidated a first group without a policy or a role that
-    /// blocks routes. Its only unbounded scratch is the ranked inventory and
-    /// its partial fallback.
+    /// The owner invalidated a first group without a role that blocks routes.
+    /// Its only unbounded scratch is the ranked inventory, its partial
+    /// fallback and the paths that the policy denied.
     pub(in crate::manager) fn retire(&mut self, budget: &mut usize) -> bool {
-        debug_assert!(self.rows.policy_filtered.is_empty() && self.otc_blocked.is_empty());
-        debug_assert!(self.evals.is_empty());
-        self.ranked.retire(budget) && self.walk.retire_first_group_rows(budget)
+        debug_assert!(self.otc_blocked.is_empty() && self.evals.is_empty());
+        let denied = &mut self.rows.policy_filtered;
+        let kept = denied.len().saturating_sub(*budget);
+        *budget -= denied.len() - kept;
+        denied.truncate(kept);
+        kept == 0 && self.ranked.retire(budget) && self.walk.retire_first_group_rows(budget)
     }
 }
 
@@ -89,7 +92,7 @@ impl RibManager {
         budget: &mut usize,
     ) -> Option<PreparedPcb> {
         debug_assert!(group.per_client_best && group.is_ebgp);
-        debug_assert!(group.export_chain.is_none() && !super::otc_role_blocks(group.local_role));
+        debug_assert!(!super::otc_role_blocks(group.local_role));
         // The build's persistent memo shares modified attributes across pages.
         self.poll_pcb_prefix(group, prefix, pcb, memo, budget)
     }

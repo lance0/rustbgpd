@@ -288,6 +288,7 @@ fn a_waiting_vpn_family_does_not_give_the_count_of_its_group() {
 /// behind other clients, and IPv6 is held on.
 #[test]
 fn a_client_behind_a_vpn_release_does_not_get_the_count_of_its_group() {
+    use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
     let vpn4 = (Afi::Ipv4, Safi::MplsVpn);
     let families = [V4, V6, vpn4];
     let vpn_waiter = Ipv4Addr::new(192, 0, 2, 10);
@@ -306,6 +307,7 @@ fn a_client_behind_a_vpn_release_does_not_get_the_count_of_its_group() {
     let (up, _first) = client_up(CLIENTS[1], &families);
     m.handle_update(up);
     m.handle_update(vpn(&[1, 2, 3], 100));
+    m.handle_update(update(OTHER, early_v6()));
     drain_route_chunks(&mut m);
     m.pending_group_admitted.set_test_daemon_limit(0);
     for (waiter, family) in [(vpn_waiter, vpn4), (V6_WAITER, V6)] {
@@ -326,6 +328,7 @@ fn a_client_behind_a_vpn_release_does_not_get_the_count_of_its_group() {
     let mut keys = BTreeSet::new();
     let mut check = |m: &RibManager, sent: usize, shown: usize, when: &str| {
         while let Ok(update) = rx.try_recv() {
+            assert!(update.announce.is_empty(), "{when}");
             assert!(update.vpn_withdraw.is_empty(), "{when}");
             keys.extend(
                 update
@@ -361,4 +364,168 @@ fn a_client_behind_a_vpn_release_does_not_get_the_count_of_its_group() {
     drain_resync_ticks(&mut m);
     assert!(m.selection_deferred(V6) && !m.eor.release_pending(peer, vpn4));
     check(&m, 5, 5, "released");
+    assert_eq!(m.neighbor_rib_snapshot(peer).advertised_count, 0);
+    let limits = limit_config(&[(peer, None, Some(5))], &[]);
+    prepare(&mut m, 1, limits).unwrap();
+    apply(&mut m, 1, true).unwrap();
+}
+
+const VPN4: (Afi, Safi) = (Afi::Ipv4, Safi::MplsVpn);
+const VPN6: (Afi, Safi) = (Afi::Ipv6, Safi::MplsVpn);
+const VPN_WAITER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 10);
+
+fn waiting_client(
+    held: (Afi, Safi),
+    limited: bool,
+) -> (
+    RibManager,
+    mpsc::Receiver<OutboundRouteUpdate>,
+    mpsc::Receiver<OutboundRouteUpdate>,
+) {
+    use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
+
+    let families = [V4, V6, VPN4, VPN6];
+    let waiters = [(VPN_WAITER, VPN4), (V6_WAITER, held)];
+    let (_tx, rx) = mpsc::channel(64);
+    let mut m = manager_waiting_for(rx, &waiters);
+    let peer = peer_v4(CLIENTS[0]);
+    if limited {
+        let config = limit_config(&[(peer, Some(8), None)], &[]);
+        prepare(&mut m, 1, config).unwrap();
+        apply(&mut m, 1, true).unwrap();
+    }
+    m.handle_update(registering_peer_up(peer_v4(OTHER), 1));
+    let (up, first) = client_up(CLIENTS[1], &families);
+    m.handle_update(up);
+    m.handle_update(update(OTHER, v4_from_other(20)));
+    m.handle_update(update(OTHER, early_v6()));
+    m.handle_update(RibUpdate::VpnRoutesReceived {
+        peer: peer_v4(OTHER),
+        session_id: 1,
+        announced: vec![
+            make_vpn_rib_route(OTHER, 1, 100, 100),
+            make_vpn6_rib_route_with_rts(OTHER, 1, vec![]),
+        ],
+        withdrawn: vec![],
+    });
+    drain_route_chunks(&mut m);
+    m.pending_group_admitted.set_test_daemon_limit(0);
+    for (waiter, family) in waiters {
+        for message in receive_only_waiter(peer_v4(waiter), 1, &[family]) {
+            m.handle_update(message);
+        }
+    }
+    let (up, rx) = client_up(CLIENTS[0], &families);
+    m.handle_update(up);
+    assert!(m.admission_proof_refused(peer));
+    (m, rx, first)
+}
+
+/// A missing key record forces a resend at the client's VPN release turn.
+/// Check the view against actual admissions, including the last family's turn.
+fn release_turn(first: (Afi, Safi), last: (Afi, Safi), limited: bool, leave: bool) {
+    let other = if first == VPN4 { last } else { first };
+    let (mut m, mut rx, _first) = waiting_client(other, limited);
+    let peer = peer_v4(CLIENTS[0]);
+    let mut rows = BTreeSet::new();
+    let mut vpns = [false; 2];
+    let mut check = |m: &RibManager, when: &str| {
+        while let Ok(message) = rx.try_recv() {
+            for (prefix, _) in message.unicast_withdrawals() {
+                rows.remove(prefix);
+            }
+            rows.extend(message.announce.iter().map(|row| row.prefix));
+            assert_eq!(message.vpn_withdraw, [], "{when}");
+            for row in message.vpn_announce.iter() {
+                vpns[usize::from(row.afi_safi() == VPN6)] = true;
+            }
+        }
+        let v6 = rows.iter().filter(|p| matches!(p, Prefix::V6(_))).count();
+        let sent = [rows.len() - v6, v6];
+        assert_eq!(
+            m.neighbor_rib_snapshot(peer).advertised_count,
+            rows.len(),
+            "{when}"
+        );
+        let label = peer.label();
+        for (family, count) in ["ipv4_unicast", "ipv6_unicast"].into_iter().zip(sent) {
+            let labels = [("peer", label.as_str()), ("family", family)];
+            let gauge = gauge_metric_value(&m.metrics, "bgp_rib_adj_out_prefixes", &labels);
+            assert_eq!(
+                gauge,
+                f64::from(u32::try_from(count).unwrap()),
+                "{when}: {family}"
+            );
+        }
+        if m.grouped_member_of(peer).is_some() {
+            assert_eq!(
+                m.grouped_advertised_unicast_lens(peer),
+                Some(sent),
+                "{when}"
+            );
+            assert_eq!(
+                m.grouped_vpn_advertised_lens(peer),
+                Some(vpns.map(usize::from)),
+                "{when}"
+            );
+        }
+        (sent, vpns)
+    };
+    check(&m, "joined");
+    for family in [first, last] {
+        let waiter = if family == VPN4 {
+            VPN_WAITER
+        } else {
+            V6_WAITER
+        };
+        m.handle_update(end_of_rib(waiter, family));
+        drain_unicast_release(&mut m);
+        drain_resync_ticks(&mut m);
+        let (sent, vpn) = check(&m, &format!("released {family:?}"));
+        if family == first {
+            assert!(m.selection_deferred(last));
+            assert_eq!(vpn, [last != VPN4, last != VPN6]);
+            if leave {
+                m.handle_update(RibUpdate::PeerSlowState {
+                    peer,
+                    session_id: 1,
+                    slow: true,
+                });
+                while m.slow_handoff_runnable() {
+                    m.advance_slow_handoff();
+                }
+                drain_resync_ticks(&mut m);
+                assert!(m.grouped_member_of(peer).is_none());
+                check(&m, "left group");
+            }
+        } else {
+            assert_eq!(sent, if limited { [8, 20] } else { [20, 20] });
+            assert_eq!(vpn, [true, true]);
+        }
+    }
+}
+
+#[test]
+fn vpn_release_turn_while_ipv4_waits() {
+    release_turn(VPN4, V4, false, false);
+}
+
+#[test]
+fn unicast_release_turn_while_vpn_waits() {
+    release_turn(V6, VPN4, false, false);
+}
+
+#[test]
+fn vpn_release_turn_while_vpn6_waits() {
+    release_turn(VPN4, VPN6, false, false);
+}
+
+#[test]
+fn vpn_release_turn_with_a_maximum() {
+    release_turn(VPN4, V6, true, false);
+}
+
+#[test]
+fn vpn_release_turn_before_leaving_the_group() {
+    release_turn(VPN4, V6, false, true);
 }

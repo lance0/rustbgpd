@@ -555,6 +555,13 @@ impl<K, V> std::ops::Deref for StaleTracked<K, V> {
     }
 }
 
+/// `FlowSpec`, labeled and RT-Constrain keys.
+type UnpagedKeys = (
+    std::collections::HashSet<FlowSpecKey>,
+    std::collections::HashSet<LabeledRibRouteKey>,
+    std::collections::HashSet<RtcRibRouteKey>,
+);
+
 /// EVPN bodies keep their slots when the key index grows or splits, so MRT
 /// can resume a bounded walk without retaining a second copy of the table.
 #[derive(Debug, Default)]
@@ -969,13 +976,154 @@ impl AdjRibIn {
         self.routes.slot_count() > page
     }
 
+    /// Whether a departure can take this table in pages. `FlowSpec`, labeled
+    /// and RT-Constrain routes have none, so they must fit into its first turn.
+    pub(crate) fn only_paged_families(&self, first_turn: usize) -> bool {
+        self.bgpls_len() == 0 && self.unpaged_slot_count() <= first_turn
+    }
+
     pub(crate) fn only_unicast_retirement(&self) -> bool {
-        self.flowspec_len() == 0
+        self.only_paged_families(0)
             && self.evpn_routes.routes.retirement_finished()
-            && self.bgpls_len() == 0
             && self.vpn_routes.routes.retirement_finished()
-            && self.labeled_routes.routes.retirement_finished()
-            && self.rtc_len() == 0
+    }
+
+    /// `FlowSpec`, labeled and RT-Constrain routes, with labeled holes.
+    fn unpaged_slot_count(&self) -> usize {
+        self.flowspec_len() + self.labeled_routes.routes.slot_count() + self.rtc_len()
+    }
+
+    /// Take the `FlowSpec`, labeled and RT-Constrain routes out of a detached
+    /// table and return their keys.
+    pub(crate) fn take_unpaged_routes(&mut self) -> UnpagedKeys {
+        self.flowspec_counts = Default::default();
+        (
+            std::mem::take(&mut self.flowspec_routes)
+                .values()
+                .map(FlowSpecRoute::selection_key)
+                .collect(),
+            std::mem::take(&mut self.labeled_routes)
+                .iter_slots()
+                .flatten()
+                .map(LabeledRibRoute::key)
+                .collect(),
+            std::mem::take(&mut self.rtc_routes)
+                .values()
+                .map(RtcRibRoute::key)
+                .collect(),
+        )
+    }
+
+    /// VPN slots, including holes left by previous withdrawals.
+    pub(crate) fn vpn_slot_count(&self) -> usize {
+        self.vpn_routes.routes.slot_count()
+    }
+
+    /// EVPN slots, including holes left by previous withdrawals.
+    pub(crate) fn evpn_slot_count(&self) -> usize {
+        self.evpn_routes.routes.slot_count()
+    }
+
+    /// Whether a departure has retired every unicast slot and prefix.
+    pub(crate) fn unicast_departed(&self) -> bool {
+        self.routes.slot_count() == 0 && self.unicast_prefix_count() == 0
+    }
+
+    /// From slot `*next`, the keys of up to `limit` routes that remote
+    /// routers act on for a whole segment or service: Ethernet A-D, inclusive
+    /// multicast and Ethernet segment. Reads at most `slots` slots.
+    pub(crate) fn evpn_segment_keys(
+        &self,
+        next: &mut usize,
+        slots: usize,
+        limit: usize,
+        mut visit: impl FnMut(),
+    ) -> std::collections::HashSet<EvpnRouteKey> {
+        let mut keys = std::collections::HashSet::new();
+        let end = next.saturating_add(slots).min(self.evpn_slot_count());
+        while *next < end && keys.len() < limit {
+            visit();
+            let slot = u32::try_from(*next).expect("slab handles are u32");
+            if let Some(route) = self.evpn_routes.routes.get(slot)
+                && matches!(route.route_type(), 1 | 3 | 4)
+            {
+                keys.insert(route.key());
+            }
+            *next += 1;
+        }
+        keys
+    }
+
+    /// Take the routes in the next `buckets` index buckets from `*next` on
+    /// out of a detached table, stopping after `limit`, and return their
+    /// keys. `None` after the last bucket.
+    ///
+    /// Every EVPN table hashes a key alike, so the keys of one page are close
+    /// together in each client's index too. In slot order, each key costs a
+    /// cache miss in the index of every client.
+    pub(crate) fn take_evpn_departure_page(
+        &mut self,
+        next: &mut (usize, usize),
+        buckets: usize,
+        limit: usize,
+        mut visit: impl FnMut(),
+    ) -> Option<std::collections::HashSet<EvpnRouteKey>> {
+        let EvpnSlab { index, routes, .. } = &mut self.evpn_routes;
+        let mut keys = std::collections::HashSet::with_capacity(limit);
+        let taken = index.take_buckets(next, buckets, |entry| {
+            visit();
+            keys.extend(entry.and_then(|(_, slot)| Some(routes.remove(slot)?.key())));
+            keys.len() < limit
+        });
+        taken.then_some(keys)
+    }
+
+    /// Free the next `budget` VPN or EVPN slots of a detached table. The
+    /// routes in them are all taken.
+    pub(crate) fn free_departure_slots(
+        &mut self,
+        vpn: bool,
+        budget: usize,
+        mut visit: impl FnMut(),
+    ) {
+        for _ in 0..budget {
+            let taken = if vpn {
+                if self.vpn_slot_count() == 0 {
+                    break;
+                }
+                self.vpn_routes.routes.pop_retiring_slot().is_none()
+            } else {
+                if self.evpn_slot_count() == 0 {
+                    break;
+                }
+                self.evpn_routes.routes.pop_retiring_slot().is_none()
+            };
+            visit();
+            debug_assert!(taken, "every route left with its bucket");
+        }
+    }
+
+    /// [`Self::take_evpn_departure_page`] for VPN routes. All paths of a
+    /// prefix leave in one page, so the last ones can exceed `limit`.
+    pub(crate) fn take_vpn_departure_page(
+        &mut self,
+        next: &mut (usize, usize),
+        buckets: usize,
+        limit: usize,
+        mut visit: impl FnMut(),
+    ) -> Option<std::collections::HashSet<VpnRibRouteKey>> {
+        let PathSlab { index, routes, .. } = &mut self.vpn_routes;
+        let mut keys = std::collections::HashSet::with_capacity(limit);
+        let taken = index.take_buckets(next, buckets, |entry| {
+            visit();
+            if let Some((_, paths)) = entry {
+                for (_, slot) in paths.iter() {
+                    keys.extend(routes.remove(slot).map(|route| route.key()));
+                }
+            }
+            keys.len() < limit
+        });
+        taken.then_some(keys)
     }
 
     #[cfg(feature = "bench-internals")]
@@ -4958,17 +5106,20 @@ mod tests {
         let key = insert_evpn_imet(&mut rib, addr, 1, vec![]);
         assert!(rib.withdraw_evpn(&key));
         assert!(!rib.only_unicast_retirement());
+        assert!(rib.only_paged_families(0), "a departure has EVPN pages");
         let (_, vpn, labeled) = crowded_path_routes(0);
         let mut rib = AdjRibIn::new(PeerId::from_ipv4(addr));
         let key = vpn.key();
         rib.insert_vpn(vpn);
         assert!(rib.withdraw_vpn(&key));
         assert!(!rib.only_unicast_retirement());
+        assert!(rib.only_paged_families(0), "a departure has VPN pages");
         let mut rib = AdjRibIn::new(PeerId::from_ipv4(addr));
         let key = labeled.key();
         rib.insert_labeled(labeled);
         assert!(rib.withdraw_labeled(&key));
-        assert!(!rib.only_unicast_retirement());
+        assert!(!rib.only_paged_families(0));
+        assert!(rib.only_paged_families(1), "its slot fits into one turn");
     }
 
     #[test]

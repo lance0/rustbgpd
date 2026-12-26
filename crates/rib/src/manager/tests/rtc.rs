@@ -3857,3 +3857,442 @@ async fn rtc_export_policy_applies_explicit_next_hop_and_ignores_self() {
     drop(tx);
     handle.await.unwrap();
 }
+
+const EVPN: (Afi, Safi) = (Afi::L2Vpn, Safi::Evpn);
+const RTC: (Afi, Safi) = (Afi::Ipv4, Safi::RtConstrain);
+
+fn set_gr_context(
+    manager: &mut RibManager,
+    peer: PeerId,
+    session_id: u64,
+    restarting: bool,
+    families: &[(Afi, Safi)],
+) {
+    manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+        peer,
+        session_id,
+        peer_restart_state: restarting,
+        peer_gr_helper: true,
+        peer_restart_time: 120,
+        peer_gr_families: families.to_vec(),
+        peer_enhanced_refresh: false,
+        peer_llgr_families: vec![],
+        local_llgr_stale_time: 0,
+    });
+}
+
+fn peer_up_direct(
+    manager: &mut RibManager,
+    peer: PeerId,
+    session_id: u64,
+    supersedes: Option<u64>,
+    is_ebgp: bool,
+    route_reflector_client: bool,
+    families: Vec<(Afi, Safi)>,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
+    let (out_tx, out_rx) = mpsc::channel(64);
+    manager.handle_update(RibUpdate::PeerUp {
+        supersedes: supersedes.and_then(std::num::NonZeroU64::new),
+        per_client_best: false,
+        interpret_rfc1997: true,
+        session_id,
+        peer,
+        peer_asn: 65000,
+        peer_router_id: match peer.addr() {
+            IpAddr::V4(addr) => addr,
+            IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
+        },
+        outbound_tx: out_tx,
+        export_policy: None,
+        sendable_families: families,
+        is_ebgp,
+        route_reflector_client,
+        orr_vantage: None,
+        add_path_send_families: vec![],
+        negotiated_orf_recv: Vec::new(),
+        negotiated_llgr_families: Vec::new(),
+    });
+    out_rx
+}
+
+fn drain_updates(out_rx: &mut mpsc::Receiver<OutboundRouteUpdate>) -> Vec<OutboundRouteUpdate> {
+    let mut updates = Vec::new();
+    while let Ok(update) = out_rx.try_recv() {
+        updates.push(delivered(update));
+    }
+    updates
+}
+
+fn has_evpn_route(updates: &[OutboundRouteUpdate], key: &rustbgpd_wire::EvpnRouteKey) -> bool {
+    updates
+        .iter()
+        .flat_map(|update| update.evpn_announce.iter())
+        .any(|route| route.key() == *key)
+}
+
+fn has_evpn_withdraw(updates: &[OutboundRouteUpdate], key: &rustbgpd_wire::EvpnRouteKey) -> bool {
+    updates
+        .iter()
+        .flat_map(|update| update.evpn_withdraw.iter())
+        .any(|withdrawn| withdrawn == key)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one case covers the received-route and marker checks for a role transition"
+)]
+fn role_change_while_evpn_deferred(old: bool, new: bool) {
+    let cluster_id = Some(Ipv4Addr::new(10, 0, 0, 254));
+    let source_ip = Ipv4Addr::new(10, 0, 0, 1);
+    let target_ip = Ipv4Addr::new(10, 0, 0, 2);
+    let waiter_ip = Ipv4Addr::new(10, 0, 0, 9);
+    let source = peer_v4(source_ip);
+    let target = peer_v4(target_ip);
+    let waiter = peer_v4(waiter_ip);
+
+    let (_tx, query_rx) = mpsc::channel(16);
+    let mut manager = RibManager::new(
+        query_rx,
+        dummy_query_rx(),
+        None,
+        cluster_id,
+        BgpMetrics::new(),
+    )
+    .with_selection_deferral(crate::SelectionDeferralConfig {
+        timeout: Duration::from_hours(1),
+        waiters: vec![crate::SelectionDeferralWaiterConfig {
+            peer: waiter.into(),
+            families: vec![EVPN],
+        }],
+    });
+
+    set_gr_context(&mut manager, source, 11, false, &[EVPN]);
+    let _source_rx = peer_up_direct(&mut manager, source, 11, None, false, old, vec![EVPN]);
+    let route = with_ext_communities(make_evpn_imet(source_ip, 100), vec![rt(100)]);
+    let key = route.key();
+    manager.handle_update(RibUpdate::RoutesReceived {
+        peer: source,
+        session_id: 11,
+        announced: vec![],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![route],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+
+    set_gr_context(&mut manager, target, 21, false, &[EVPN, RTC]);
+    let mut target_rx = peer_up_direct(
+        &mut manager,
+        target,
+        21,
+        None,
+        false,
+        false,
+        vec![EVPN, RTC],
+    );
+    let _initial = drain_updates(&mut target_rx);
+    manager.handle_update(RibUpdate::RtcRoutesReceived {
+        peer: target,
+        session_id: 21,
+        announced: vec![make_rtc_rib_route(target_ip, 100, 100)],
+        withdrawn: vec![],
+    });
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: target,
+        session_id: 21,
+        afi: RTC.0,
+        safi: RTC.1,
+    });
+    drain_route_chunks(&mut manager);
+    let baseline = drain_updates(&mut target_rx);
+    assert_eq!(
+        has_evpn_route(&baseline, &key),
+        old,
+        "initial reflection follows the old source role {old}"
+    );
+    assert!(
+        !has_evpn_withdraw(&baseline, &key),
+        "the initial table must not withdraw the EVPN route"
+    );
+
+    manager.handle_update(RibUpdate::PeerGracefulRestart {
+        peer: source,
+        session_id: 11,
+        restart_time: 120,
+        stale_routes_time: 360,
+        gr_families: vec![EVPN],
+        peer_notification_gr: false,
+        peer_llgr_capable: false,
+        peer_llgr_families: vec![],
+        llgr_stale_time: 0,
+    });
+    drain_route_chunks(&mut manager);
+    let _ = drain_updates(&mut target_rx);
+
+    set_gr_context(&mut manager, waiter, 77, false, &[EVPN]);
+    let _waiter_rx = peer_up_direct(&mut manager, waiter, 77, None, false, false, vec![EVPN]);
+    assert!(
+        manager.selection_deferred(EVPN),
+        "the waiter's session arms the EVPN selection gate"
+    );
+
+    set_gr_context(&mut manager, source, 12, true, &[EVPN]);
+    let _source2_rx = peer_up_direct(&mut manager, source, 12, Some(11), false, new, vec![EVPN]);
+    drain_route_chunks(&mut manager);
+    let held = drain_updates(&mut target_rx);
+    assert!(
+        !has_evpn_route(&held, &key) && !has_evpn_withdraw(&held, &key),
+        "EVPN changes must wait for the deferred selection release"
+    );
+
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: waiter,
+        session_id: 77,
+        afi: EVPN.0,
+        safi: EVPN.1,
+    });
+    assert!(
+        !manager.selection_deferred(EVPN),
+        "the waiter releases EVPN"
+    );
+    drain_route_chunks(&mut manager);
+    for _ in 0..64 {
+        manager.resync_dirty_peers_bounded();
+    }
+    let released = drain_updates(&mut target_rx);
+    let expected_announce = !old && new;
+    let expected_withdraw = old && !new;
+    assert_eq!(
+        has_evpn_route(&released, &key),
+        expected_announce,
+        "released reflection follows the new source role {old}->{new}"
+    );
+    assert_eq!(
+        has_evpn_withdraw(&released, &key),
+        expected_withdraw,
+        "released reflection withdraws the old role's row {old}->{new}"
+    );
+    assert!(
+        released
+            .iter()
+            .flat_map(|update| update.evpn_announce.iter())
+            .all(|route| route.key() == key),
+        "no unrelated EVPN announcements after release"
+    );
+}
+
+#[test]
+fn evpn_rr_role_change_waits_for_selection_deferral_release() {
+    for (old, new) in [(true, false), (false, true), (true, true), (false, false)] {
+        role_change_while_evpn_deferred(old, new);
+    }
+}
+
+fn rtc_deferral_evpn_marker(grouped: bool) {
+    let source_ip = Ipv4Addr::new(10, 0, 0, 1);
+    let target_ip = Ipv4Addr::new(10, 0, 0, 2);
+    let source = peer_v4(source_ip);
+    let target = peer_v4(target_ip);
+    let (_tx, query_rx) = mpsc::channel(16);
+    let mut manager = RibManager::new(
+        query_rx,
+        dummy_query_rx(),
+        None,
+        Some(Ipv4Addr::new(10, 0, 0, 254)),
+        BgpMetrics::new(),
+    )
+    .with_selection_deferral(crate::SelectionDeferralConfig {
+        timeout: Duration::from_hours(1),
+        waiters: vec![crate::SelectionDeferralWaiterConfig {
+            peer: target.into(),
+            families: vec![RTC],
+        }],
+    });
+
+    set_gr_context(&mut manager, source, 1, false, &[EVPN]);
+    let _source_rx = peer_up_direct(&mut manager, source, 1, None, false, true, vec![EVPN]);
+    let route = with_ext_communities(make_evpn_imet(source_ip, 100), vec![rt(100)]);
+    let key = route.key();
+    manager.handle_update(RibUpdate::RoutesReceived {
+        peer: source,
+        session_id: 1,
+        announced: vec![],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![route],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+
+    let mut families = if grouped {
+        vpn_rtc_sendable()
+    } else {
+        vec![EVPN, RTC]
+    };
+    if grouped {
+        families.push(EVPN);
+    }
+    set_gr_context(&mut manager, target, 2, false, &families);
+    let mut target_rx = peer_up_direct(&mut manager, target, 2, None, false, false, families);
+    manager.handle_update(RibUpdate::RtcRoutesReceived {
+        peer: target,
+        session_id: 2,
+        announced: vec![make_rtc_rib_route(target_ip, 100, 100)],
+        withdrawn: vec![],
+    });
+    let before = drain_updates(&mut target_rx);
+    assert!(
+        before
+            .iter()
+            .all(|update| update.evpn_announce.is_empty() && !update.end_of_rib.contains(&EVPN)),
+        "EVPN payload and marker wait while RT-Constrain selection is deferred"
+    );
+
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: target,
+        session_id: 2,
+        afi: RTC.0,
+        safi: RTC.1,
+    });
+    drain_route_chunks(&mut manager);
+    for _ in 0..64 {
+        manager.resync_dirty_peers_bounded();
+    }
+    let after = drain_updates(&mut target_rx);
+    let announced_at = after
+        .iter()
+        .position(|update| has_evpn_route(std::slice::from_ref(update), &key));
+    let eor_at = after
+        .iter()
+        .position(|update| update.end_of_rib.contains(&EVPN));
+    assert!(
+        announced_at.is_some(),
+        "released RT membership admits the EVPN route (grouped={grouped})"
+    );
+    assert!(
+        eor_at.is_some(),
+        "the RT-Constrain EoR releases the EVPN marker (grouped={grouped})"
+    );
+    assert!(
+        announced_at < eor_at,
+        "the EVPN route (update {announced_at:?}) must precede its marker (update {eor_at:?})"
+    );
+}
+
+#[test]
+fn evpn_rtc_deferral_release_sends_evpn_before_its_marker() {
+    for grouped in [false, true] {
+        rtc_deferral_evpn_marker(grouped);
+    }
+}
+
+#[test]
+fn evpn_rtc_membership_change_during_evpn_hold_restages_prearmed_grouped_peer() {
+    let cluster_id = Some(Ipv4Addr::new(10, 0, 0, 254));
+    let source_ip = Ipv4Addr::new(10, 0, 0, 1);
+    let target_ip = Ipv4Addr::new(10, 0, 0, 2);
+    let waiter_ip = Ipv4Addr::new(10, 0, 0, 9);
+    let source = peer_v4(source_ip);
+    let target = peer_v4(target_ip);
+    let waiter = peer_v4(waiter_ip);
+    let (_tx, query_rx) = mpsc::channel(16);
+    let mut manager = RibManager::new(
+        query_rx,
+        dummy_query_rx(),
+        None,
+        cluster_id,
+        BgpMetrics::new(),
+    )
+    .with_selection_deferral(crate::SelectionDeferralConfig {
+        timeout: Duration::from_hours(1),
+        waiters: vec![crate::SelectionDeferralWaiterConfig {
+            peer: waiter.into(),
+            families: vec![EVPN],
+        }],
+    });
+
+    set_gr_context(&mut manager, source, 11, false, &[EVPN]);
+    let _source_rx = peer_up_direct(&mut manager, source, 11, None, false, true, vec![EVPN]);
+    let route_a = with_ext_communities(make_evpn_imet(source_ip, 100), vec![rt(100)]);
+    let route_b = with_ext_communities(make_evpn_imet(source_ip, 200), vec![rt(200)]);
+    let (key_a, key_b) = (route_a.key(), route_b.key());
+    manager.handle_update(RibUpdate::RoutesReceived {
+        peer: source,
+        session_id: 11,
+        announced: vec![],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![route_a, route_b],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+
+    let mut families = vpn_rtc_sendable();
+    families.push(EVPN);
+    set_gr_context(&mut manager, target, 21, false, &families);
+    let mut target_rx = peer_up_direct(&mut manager, target, 21, None, false, false, families);
+    let _initial = drain_updates(&mut target_rx);
+    manager.handle_update(RibUpdate::RtcRoutesReceived {
+        peer: target,
+        session_id: 21,
+        announced: vec![make_rtc_rib_route(target_ip, 100, 100)],
+        withdrawn: vec![],
+    });
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: target,
+        session_id: 21,
+        afi: RTC.0,
+        safi: RTC.1,
+    });
+    let before_hold = drain_updates(&mut target_rx);
+    assert!(has_evpn_route(&before_hold, &key_a));
+    assert!(!has_evpn_route(&before_hold, &key_b));
+    assert!(!manager.dirty_peers.contains(&target));
+    assert!(manager.vpn_grouped_member_of(target).is_some());
+    assert!(manager.evpn_grouped_member_of(target).is_none());
+
+    set_gr_context(&mut manager, waiter, 77, false, &[EVPN]);
+    let _waiter_rx = peer_up_direct(&mut manager, waiter, 77, None, false, false, vec![EVPN]);
+    assert!(manager.selection_deferred(EVPN));
+
+    manager.handle_update(RibUpdate::RtcRoutesReceived {
+        peer: target,
+        session_id: 21,
+        announced: vec![make_rtc_rib_route(target_ip, 200, 100)],
+        withdrawn: vec![make_rtc_rib_route(target_ip, 100, 100).key()],
+    });
+    let held = drain_updates(&mut target_rx);
+    assert!(
+        !has_evpn_route(&held, &key_a)
+            && !has_evpn_route(&held, &key_b)
+            && !has_evpn_withdraw(&held, &key_a),
+        "membership-driven EVPN changes wait for the selection hold"
+    );
+
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: waiter,
+        session_id: 77,
+        afi: EVPN.0,
+        safi: EVPN.1,
+    });
+    assert!(!manager.selection_deferred(EVPN));
+    for _ in 0..64 {
+        manager.resync_dirty_peers_bounded();
+    }
+    let after = drain_updates(&mut target_rx);
+    assert!(
+        has_evpn_withdraw(&after, &key_a),
+        "old RT100 route must be withdrawn after release"
+    );
+    assert!(
+        has_evpn_route(&after, &key_b),
+        "new RT200 route must be announced after release"
+    );
+}
