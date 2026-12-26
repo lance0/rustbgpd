@@ -1152,7 +1152,7 @@ impl RibManager {
 
     /// Send `peer` page after page, so that no input can add to its repairs
     /// before its replay ends, or before the scan moves on. A turn is
-    /// unfinished if it began with only repairs left and did not finish.
+    /// unfinished if its scan had offered the whole table and it did not finish.
     /// The member then keeps its place and the next intake slot, and the
     /// number of its pages in these turns is limited. A full writer ends the
     /// turn uncounted, unless it filled on the last page that the turn allows.
@@ -1161,10 +1161,7 @@ impl RibManager {
         super::slice_timing::record_work("initial_replay_catch_ups", 1);
         let start = std::time::Instant::now();
         let (offered, _, unread) = self.replay_scan_view(peer);
-        // Another rider may have taken a whole log of pages for this one.
-        // Reading them is still part of its pass, not a stall on repairs.
-        let last =
-            offered && unread == 0 && self.initial_member_replays.members[&peer].sweeps_done();
+        let last = offered && self.initial_member_replays.members[&peer].sweeps_done();
         let mut operation = None;
         let mut pages = 0;
         while pages < CATCH_UP_PAGES {
@@ -1191,7 +1188,10 @@ impl RibManager {
             .members
             .get_mut(&peer)
             .expect("live replay");
-        replay.unfinished += pages;
+        // Pages that other riders took for this one are part of its pass, not a
+        // stall on repairs. While it keeps its place nobody adds to them, so
+        // they count one a turn: it has read them all after a few turns.
+        replay.unfinished += pages.saturating_sub(unread).max(1);
         if replay.unfinished >= MAX_UNFINISHED_PAGES {
             self.recover_initial_member_replay(peer, PacedFallbackCause::Lag);
         } else {

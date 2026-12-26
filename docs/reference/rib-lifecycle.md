@@ -656,10 +656,11 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   first turn can be a catch-up. At the next boundary between route batches,
   the first member in the queue that is owed one sends up to eight pages
   in one turn, and ends if nothing is left. The turn starts no page after
-  25 ms. If the member started with only repairs left and still did not
-  end, it keeps its place and the next input slot. After 64 pages in such
-  turns of one scan it takes the one-turn resync (counted as `lag`).
-  A turn that starts with unread pages in the shared log or that the
+  25 ms. If the member had already been offered its whole table and still
+  did not end, it keeps its place and the next input slot. After 64 pages
+  in such turns of one scan it takes the one-turn resync (counted as
+  `lag`). Pages that other joiners put into the shared log before the turn
+  do not count, but each turn counts at least one page. A turn that the
   client's full writer cuts short does not count. A turn that fills the
   writer with the last page it may
   send does. A client whose writer fills earlier in every turn therefore keeps

@@ -1,4 +1,4 @@
-reviewed: 4bd0f0eae69d1d0d
+reviewed: 9d654e3d48ca7143
 crates/rib/src/manager/first_group_order.rs RibManager::intake_for addae8aa4b8ba163
 crates/rib/src/manager/first_group_order.rs RibManager::reload_route_intake a3536b31686a9f77
 crates/rib/src/manager/first_group_order.rs RibManager::retain_first_group_intent 2ca911e42a7c19ee
@@ -27,7 +27,7 @@ crates/rib/src/manager/initial_member_replay.rs RibManager::service_initial_memb
 crates/rib/src/manager/initial_member_replay.rs RibManager::catch_up_owed 513a9de31d39139d
 crates/rib/src/manager/initial_member_replay.rs RibManager::count_repair_page 7566cceaab0e3957
 crates/rib/src/manager/initial_member_replay.rs RibManager::catch_up_unfinished c7a76972a573fe4a
-crates/rib/src/manager/initial_member_replay.rs RibManager::catch_up_initial_member 83491f8abcc731ad
+crates/rib/src/manager/initial_member_replay.rs RibManager::catch_up_initial_member 1c31b99582019a01
 crates/rib/src/manager/initial_member_replay/changes.rs ReplayChanges::take_ordered_turn a946279cc5cf2378
 crates/rib/src/manager/initial_member_replay/changes.rs ReplayChanges::push c0c2126ee7aebe03
 crates/rib/src/manager/source_departure.rs SourceDeparture::classify 625ac45338000ce4

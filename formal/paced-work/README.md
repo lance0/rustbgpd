@@ -88,8 +88,8 @@ not perpetual replacement, closed writers or starvation by other actor lanes.
   each client its own scan. It does not model the shared proof walk or the
   log between a shared scan and its readers. In Rust, a scan can offer a
   reader its whole pass before its first send turn. The reader can then
-  take a catch-up, but turns that start with unread log pages do not count
-  toward the unfinished-page limit. The
+  take a catch-up. Log pages that were unread when the turn started do not
+  count toward the unfinished-page limit, but each turn counts at least one. The
   [steady-change tests](../../crates/rib/src/manager/tests/first_group_build/rs_cohort_work/shared_scan/steady_changes.rs)
   cover that case.
 * **Per-client best:** after discovery, two crowded keys need repeated
