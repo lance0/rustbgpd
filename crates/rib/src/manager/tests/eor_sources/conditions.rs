@@ -427,6 +427,32 @@ async fn the_status_is_answered_during_the_release_after_a_restart() {
     assert_eq!(status(&mut m), during);
 }
 
+/// A returning GR helper must not receive IPv4 End-of-RIB while the default
+/// conditional settle timer is Pending; the controlled route precedes the
+/// marker once the timer expires.
+#[tokio::test(start_paused = true)]
+async fn conditional_settle_holds_eor_for_a_returning_restart_helper() {
+    let mut m = planned(vec![source(X, &[V4])]).with_conditional_advertisements(attached(
+        ConditionalAdvertiseIf::Present,
+        5 * SEC,
+        false,
+    ));
+    let mut out = up(&mut m, HELPER, 1, open(&[V4]));
+    let _x = up(&mut m, X, 1, open(&[V4]));
+    feed(&mut m, X, 1, &[KEPT, CONDITION], &[]);
+    m.handle_update(end_of_rib(X, 1, V4));
+    drain_unicast_release(&mut m);
+    settle(&mut m);
+    let mut routed = false;
+    assert_eq!(markers(&mut out, &mut routed), [] as [bool; 0]);
+    assert!(!routed, "the controlled route waits for the settle timer");
+
+    after(&mut m, 5 * SEC).await;
+    m.fire_conditional_advertisement_timers(Instant::now());
+    settle(&mut m);
+    assert_eq!(markers(&mut out, &mut routed), [true]);
+}
+
 /// Random returns, flaps, condition changes and reloads in the running actor.
 /// Each helper session gets one End-of-RIB by the end of the window. While
 /// the window is open, it is not sent without the kept route if that route
