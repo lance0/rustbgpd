@@ -1282,16 +1282,31 @@ impl LocRib {
         scans.first_tables.get_mut(&peer).unwrap().scan.rewinds = count;
     }
 
-    /// The next page of `peer`'s first table. The call behind the last page
-    /// ends the scan, so it stays open until that page is sent.
-    pub(crate) fn take_first_table_page(&mut self, peer: PeerId) -> Option<Vec<Prefix>> {
+    /// The next page of `peer`'s first table, ending at the next prefix
+    /// boundary once `candidate_count` reaches [`page_candidate_budget`]. The
+    /// call behind the last page ends the scan, so it stays open until that
+    /// page is sent.
+    pub(crate) fn take_first_table_page(
+        &mut self,
+        peer: PeerId,
+        mut candidate_count: impl FnMut(&Prefix) -> usize,
+    ) -> Option<Vec<Prefix>> {
         let scans = self.registration_scans.as_mut()?;
         let scan = &mut scans.first_tables.get_mut(&peer)?.scan;
         if scan.discovery_finished {
             self.stop_first_table_scan(peer);
             return Some(Vec::new());
         }
-        Some(Self::take_scan_page(&self.routes, scan, false, true, None).keys)
+        Some(
+            Self::take_scan_page(
+                &self.routes,
+                scan,
+                false,
+                true,
+                Some((page_candidate_budget(), &mut candidate_count)),
+            )
+            .keys,
+        )
     }
 
     /// Whether a scan ended.

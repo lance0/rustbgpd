@@ -221,6 +221,53 @@ fn the_last_source_goes_in_pages_and_then_the_release_starts() {
     }
 }
 
+/// EVPN does not wait. The source's EVPN routes leave after its unicast ones,
+/// and IPv4 waits for the last of their pages too.
+#[test]
+fn a_last_source_with_evpn_routes_goes_in_pages_too() {
+    const ROWS: u8 = 32;
+    let ended = [true, false].map(|pages| {
+        let (_tx, mut manager, mut out) = last_source(&[FAMILY], ROWS.into(), 8, false, None);
+        let mut evpn = received(SOURCE, 1, vec![]);
+        let RibUpdate::RoutesReceived {
+            evpn_announced: macs,
+            ..
+        } = &mut evpn
+        else {
+            unreachable!()
+        };
+        macs.extend((0..ROWS).map(|index| {
+            super::super::super::evpn::make_evpn_macip(SOURCE, [2, 0, 0, 0, 0, index], None, false)
+        }));
+        manager.handle_update(evpn);
+        drain_route_chunks(&mut manager);
+        assert_eq!(manager.loc_rib.evpn_len(), usize::from(ROWS));
+        paged(&mut manager, pages);
+        let before = manager.loc_rib.evpn_len();
+        manager.handle_update(down(SOURCE, 1));
+        assert_eq!(manager.paging_source_input(), pages);
+        let mut lengths = vec![before];
+        while pages && manager.source_departure.is_some() {
+            assert!(manager.selection_deferred(FAMILY));
+            assert!(!manager.unicast_release_in_progress(Afi::Ipv4));
+            manager.advance_source_departure();
+            lengths.push(manager.loc_rib.evpn_len());
+        }
+        if pages {
+            let most = lengths.windows(2).map(|pair| pair[0] - pair[1]).max();
+            assert_eq!(most, Some(4), "EVPN routes in one page");
+            assert_paced_fallbacks_where(&manager.metrics, |job| job == "source_departure", &[]);
+        }
+        assert_eq!(manager.loc_rib.evpn_len(), 0);
+        assert!(!manager.selection_deferred(FAMILY));
+        assert!(manager.unicast_release_in_progress(Afi::Ipv4));
+        drain_source_departure(&mut manager);
+        drain_unicast_release(&mut manager);
+        ends(&manager, &mut out)
+    });
+    assert_eq!(ended[0], ended[1]);
+}
+
 /// What a turn left behind.
 #[derive(Clone, Copy, Debug)]
 #[expect(

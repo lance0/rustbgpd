@@ -2074,6 +2074,7 @@ mod dataplane_paging;
 mod dataset_lookup;
 mod deferred_session_ingress;
 mod denied_event_histories;
+mod departure_histories;
 mod distribution_window;
 mod eor_deferral_accounting;
 mod eor_grace;
@@ -2263,3 +2264,4 @@ pub(in crate::manager) fn run_shutdown(
     panic!("the actor did not finish within {MAX_TURNS} polls");
 }
 mod add_path_sources;
+mod orr_and_held_first_table;
