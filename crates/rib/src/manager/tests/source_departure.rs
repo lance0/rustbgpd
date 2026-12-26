@@ -422,6 +422,10 @@ async fn departure(shape: Shape, count: u8, rows: u32, arrival: ProbeArrival) ->
     observe_input_work(&mut manager);
     let (mut max_input, mut total_input) = ([0; 2], [0; 2]);
     pace_for_arrival(&mut manager, arrival);
+    // A unit stops early, and a quiet run ends, when its wall-clock budget is
+    // spent. On a busy host that changes the work and the number of polls by
+    // chance. Under a fixed cost per unit they depend on the page rules only.
+    set_quiet_unit_costs(Some([Duration::from_millis(1), Duration::from_millis(9)]));
     WINNER_DURING_DEPARTURE.set(false);
     manager.actor_turn_check = Some(observe_winner);
     tx.try_send(down(SOURCE)).unwrap();
@@ -457,6 +461,7 @@ async fn departure(shape: Shape, count: u8, rows: u32, arrival: ProbeArrival) ->
         result
     })
     .await;
+    set_quiet_unit_costs(None);
     if shape == Shape::Grouped && rows > ROWS {
         eprintln!(
             "source input K={count} rows={rows} max_visits_and_selection_per_poll={max_input:?} total={total_input:?}"
@@ -2289,15 +2294,6 @@ fn a_teardown_during_a_live_departure_selects_and_delivers_synchronously() {
 /// ends that turn and reaches the Loc-RIB before the departure finishes.
 #[tokio::test(start_paused = true)]
 async fn an_update_queued_inside_a_quiet_budget_loop_applies_before_the_departure_ends() {
-    struct ResetQuietClock;
-    impl Drop for ResetQuietClock {
-        fn drop(&mut self) {
-            set_quiet_unit_costs(None);
-        }
-    }
-
-    set_quiet_unit_costs(Some([Duration::from_millis(1), Duration::from_millis(9)]));
-    let _reset = ResetQuietClock;
     for shape in [Shape::Private, Shape::Grouped, Shape::FlowSpec] {
         Box::pin(departure(shape, 8, ROWS, ProbeArrival::InQuietLoop)).await;
         assert!(
