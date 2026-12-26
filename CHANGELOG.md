@@ -11,6 +11,197 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.90.3] — 2026-12-26
+
+### Highlights
+
+- **A new client no longer waits forever for its first table.** This could happen
+  after a policy reload or rollback ended without using a table that the client had
+  waited for, with 10,000 routes or more. It affects v0.84.0 to v0.90.2.
+- **A busy session no longer stops the daemon.** When a neighbor's session does not
+  take a policy or settings change in time, the change is withdrawn and reported as
+  failed, except in a few cases listed below.
+- **Much shorter steps after a planned restart.** A route source that drops, or
+  whose restart timer ends, while a family waits or is released no longer stops the
+  RIB for up to 20 seconds. Known issues lists the cases that still take one step.
+- **Denied routes take far less memory.** An update group keeps them once instead of
+  once per client, and undoing such a policy no longer waits for the clients'
+  records.
+
+### Changed
+
+- Route tables that stay the same size while their routes keep changing no
+  longer double their memory over time. Deleted entries used to fill up a part
+  of a table until that part doubled; now it is rebuilt at its current size,
+  which takes less time than doubling it. A part that is more than about 7/8
+  full of live routes still doubles, once. With 150 EVPN clients and 37,250
+  routes, memory grew by 5 MB instead of 30 MB during 300 rounds of changes. A
+  table of a million unicast routes can have a step of 11 to 13 ms when more
+  than 60,000 new prefixes have replaced old ones; doubling took 18 to 25 ms.
+- An update group now keeps the unicast paths that its export policy denies
+  once, in the group's table, instead of once per client. A policy that denies
+  much of a large table takes far less memory per client, and a reload that
+  follows it, such as undoing it, no longer waits for the clients' records.
+  **Operator-visible:** `route_policy_filtered` events now report the policy
+  decision at once, also for a client of a group whose writer is full or that
+  is due for a resync. A client without a group, such as an Add-Path client or
+  one that left its group because it is slow, is still told only when its
+  writer takes the update. A denial that ends within seconds may not be
+  reported: with 70 clients and 400,000 routes, undoing a policy after one
+  second reported about 30% of the denials. Do not count these events to count
+  denials. While routes change without a pause, the events of a very large
+  change can take minutes. The route event history holds 4,096 events, so one
+  large denial pushes out all older ones. If every client has a policy of its
+  own and policy changes follow each other before the events are out, memory can
+  rise until they are: by about 12 GB for 150 clients and 400,000 denied routes
+  each. An event can repeat for a path that stays denied when a client's
+  policy changes again before the events of the last change are out, when the
+  update group that the client left permits the path before that, or when a
+  selection hold ends.
+- The RIB batches cleanup of unused path attributes even on small tables,
+  reducing CPU work during single-route withdrawals and replacements. Route
+  changes take effect as before. On an idle daemon, unused sets can remain
+  in `bgp_rib_attr_intern_global_size` for up to one second.
+- `rustbgpd-rpki` 0.12.3: RPKI origin validation is faster on large tables. With
+  800,000 IPv4 VRPs, looking up a random route takes about 50 ns instead of
+  138 ns. Results and public API signatures are unchanged. A table of one
+  million VRPs takes about 1.6% more memory.
+
+### Fixed
+
+- After a restart, while one address family still waited, a client without a
+  sent-route record could show the advertised route count of its whole update
+  group, with routes of the waiting family that it was not sent. A new, changed
+  or withdrawn route of the released family was enough, and so was a VPN route.
+  The count in metrics, the API and the CLI now follows such changes. It can
+  still be wrong for some clients; see the
+  [known issues](docs/reference/known-issues.md).
+- A policy change for a neighbor whose session is busy for more than 500 ms no
+  longer stops the daemon. A session can be that busy while it encodes a full
+  table for its peer group, or while it runs a large UPDATE through an import
+  policy with thousands of statements. The daemon could not tell whether the
+  session had installed the policy, so it shut down.
+  **Operator-visible:** when a session does not take a policy change in time,
+  the change is withdrawn and the session keeps the policy it had. The edit or
+  reload is rejected, and neighbors that had already taken it get their old
+  policy back. The daemon log then says `the session was busy and did not take
+  the policy`; an API policy edit itself returns only
+  `policy_preflight_rejected`. Repeat the change. The daemon still stops when a
+  neighbor runs a new policy and does not take the old one back. It can also
+  still stop when a peer-group edit, or a reload that changes neighbors one by
+  one, changes both policies of a neighbor and its session takes only the
+  import policy.
+  A dataset reload now asks a busy session a second time to re-evaluate its
+  routes, within 2 seconds, before the reload fails.
+- Frequent client restarts no longer make the daemon's thread count and
+  resident memory (RSS) grow. When a neighbor leaves, the daemon frees its
+  routes in pages, and each page moved the work to another thread. In a lab
+  with 150 EVPN clients and 300 restarts, the daemon now has 17 to 19 threads
+  instead of 60 to 97, and its RSS is about 11% lower.
+- After a planned restart, a client that is a Graceful Restart helper could
+  keep a deleted blackhole or a deleted injected FlowSpec rule until
+  End-of-RIB. This happened when its previous session ended before the client
+  read the End-of-RIB that rustbgpd had queued for it. rustbgpd now remembers
+  the deleted route across that session and withdraws it when the client
+  returns while End-of-RIB is held.
+- After a planned restart, rustbgpd now tells the kernel route sync when it
+  starts to wait for End-of-RIB. Before, an equal-cost next hop could stay in
+  the kernel after its neighbor disconnected, until another route change or
+  the periodic sync, normally within 30 seconds. This needed a FIB table that
+  allows more than one path and equal-cost neighbors that the restart does not
+  wait for, such as dynamic neighbors or those with
+  `graceful_restart = false`.
+- After a planned restart, a grouped unicast client that connects or
+  reconnects while routes are being released can now share the lists of
+  sent routes. With a million IPv4 and a million IPv6 routes, a reconnect
+  halfway through the second family could exhaust the client's 64 MiB
+  record and cause the daemon to resend both tables in one step. The
+  client now gets the pages it missed without that resend, if another client
+  that shares the lists stayed connected.
+- After a planned restart, the last route source that a family waits for no
+  longer stops the RIB when it drops or restarts with BMP Loc-RIB monitoring. Two
+  route reflectors with one upstream are like this. The RIB took the source's
+  whole table in one step: up to about 9 s for 300,000 IPv4 and 100,000 IPv6
+  routes with 10 update groups. It now works through the table in pages and then
+  releases the family. The source's own End-of-RIB, if it is back and ends the
+  wait, uses the same pages. A few cases still take one step; see
+  [known issues](docs/reference/known-issues.md#open-issues).
+  **Operator-visible:** these no longer add to
+  `bgp_rib_paced_fallback_total{job="source_departure",cause="selection_release"}`.
+- After a planned restart, a route source whose routes leave no longer stops the
+  RIB while routes are released, or while the other unicast family still waits.
+  This covers a source that drops without Graceful Restart or drops again, a
+  restart timer or long-lived stale time that ends, the End-of-RIB of a source
+  that is back, and a restart with BMP Loc-RIB monitoring. Each of these took one
+  step that grew with the source's routes and, in most cases, with the update
+  groups: up to about 20 s for 400,000 routes and 10 groups. They now run in the
+  same pages as at any other time. A restart that only marks routes stale also
+  needs fewer pages if prefixes have more than 16 paths on average, so a release
+  waits less for it. Some cases still take one step; see
+  [known issues](docs/reference/known-issues.md#open-issues).
+  **Operator-visible:** these no longer add to
+  `bgp_rib_paced_fallback_total{job="source_departure"}`. A timer that still
+  removes routes in one step because of a selection hold now counts
+  `cause="selection_release"` instead of `ineligible_shape`.
+- After a planned restart, a route source with routes of a family that still
+  waits no longer stops the RIB when its routes leave or it restarts with BMP
+  Loc-RIB monitoring. The usual case is a source with IPv4 and IPv6 routes on one
+  session while one of the two families waits for another neighbor. The RIB took
+  its whole table in one step: up to about 12 s for 300,000 IPv4 and 100,000 IPv6
+  routes with 10 update groups. It now works through it in pages.
+  **Operator-visible:** these no longer add to
+  `bgp_rib_paced_fallback_total{job="source_departure",cause="selection_release"}`.
+- A live change to a neighbor's settings, such as `remove_private_as` or a
+  prefix limit, no longer takes effect after it was reported as failed. A
+  session too busy to take the change within 500 ms kept it queued and applied
+  it later, while the daemon still showed the old setting.
+  **Operator-visible:** when a session does not take such a change in time, it
+  keeps its old settings. An edit that changes only settings is then rejected,
+  or undone on the neighbors that had already taken it, instead of ending in an
+  unknown state that stops the daemon. A dataset reload is undone in the same
+  way when a session does not take its route refresh request in time. A
+  `SoftResetIn` request that times out in the queue no longer sends its
+  ROUTE-REFRESH later; repeat the request.
+- Clients that join a shared routing-table scan after it starts no longer
+  have to wait for route changes to pause to receive End-of-RIB. Previously,
+  clients that had seen the whole table could keep the scan busy with
+  changes while later clients still needed part of the table.
+- A VPN or labeled-unicast route that a client could not be sent, for example
+  because its UPDATE is too long, no longer counts as refused after export
+  policy, suppression or RT-Constrain has stopped it.
+  **Operator-visible:** if the route is permitted again and still cannot be
+  sent, `bgp_exact_export_rejections_total` counts it again. Policy reloads for
+  a client whose refused routes are all stopped no longer add
+  `bgp_rib_paced_fallback_total{cause="ineligible_shape"}`. A client that fell
+  behind can get more withdrawals of routes it never had, which BGP ignores.
+- A client that connects with an export policy no other client uses no longer
+  waits forever for its first table, with the RIB task using a full CPU core,
+  after a policy reload or rollback ended without using a table that it had
+  waited for. This could happen when the clients in that change went away or
+  the change was rolled back before they moved to the table.
+- After an RPKI or ASPA cache update, a neighbor whose session is too busy to
+  answer within 500 ms is now asked to resend its routes for every address
+  family once it catches up. Before, only the first family was requested, so
+  routes of the others kept their old validation result until the next refresh.
+- After a planned restart, resending VPN routes to a client in an update
+  group could make the advertised count include routes the client had not
+  received yet. This could also cause rustbgpd to refuse a new outbound
+  prefix limit that the client did not exceed.
+
+### Upgrade notes
+
+- `route_policy_filtered` events now report the policy decision at once, also for a
+  grouped client whose writer is full. A denial that ends within seconds may not be
+  reported. **Action:** do not count these events to count denials.
+- A policy or settings change that a busy session does not take in time is now
+  rejected or undone; before, the daemon stopped or applied it later. **Action:**
+  repeat the change. After a `SoftResetIn` request that times out, repeat the
+  request.
+- `bgp_rib_paced_fallback_total{job="source_departure"}` counts far fewer steps after
+  a planned restart. A restart timer that still removes routes in one step because
+  routes are held back now counts `cause="selection_release"` instead of
+  `ineligible_shape`. **Action:** adjust alerts that use these causes.
+
 ## [0.90.2] — 2026-12-26
 
 ### Highlights
