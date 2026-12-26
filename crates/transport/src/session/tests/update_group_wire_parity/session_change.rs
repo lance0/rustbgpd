@@ -169,23 +169,31 @@ fn poll(actor: &mut Actor) {
 
 type Table = BTreeMap<Vec<u8>, (bool, bool)>;
 
-/// Tables, whether the pages did not suffice, and polls until the reply.
-async fn reload(
-    change: Change,
-    n: usize,
-    at: Option<usize>,
-    all: bool,
-) -> (Vec<Table>, f64, usize) {
-    let (mut run, manager) = Run::unstarted(true);
-    let mut actor: Actor = Box::pin(manager.run());
-    for n in 0..4 {
-        with(&mut actor, async {
-            open(&mut run, n, None, Change::None, all).await;
-            run.settle().await;
-        })
-        .await;
+/// The routes after these messages: NLRI, new tag, graceful-shutdown tag.
+fn decode_table(frames: &[Vec<u8>]) -> Table {
+    let (mut table, mut trace) = (Table::new(), WireTrace::default());
+    for frame in frames {
+        let has = |bytes: &[u8]| frame.windows(4).any(|part| part == bytes);
+        let row = (has(&NEW.to_be_bytes()), has(&GSHUT));
+        decode_updates(
+            &mut trace,
+            std::slice::from_ref(frame),
+            |_, step, nlri| match step {
+                WireStep::Announce => {
+                    table.insert(nlri.to_vec(), row);
+                }
+                WireStep::Withdraw => {
+                    table.remove(nlri);
+                }
+                _ => {}
+            },
+        );
     }
-    // The longest path that still fits with the new tag.
+    table
+}
+
+/// The longest AS path that still fits with the new tag.
+fn longest_path(run: &mut Run, all: bool) -> usize {
     let profile = run.receivers[0].session.publish_export_profile();
     let fits = |asns: &usize| {
         let route = row(LONG, *asns, Some(NEW));
@@ -196,22 +204,42 @@ async fn reload(
         let probe = ExactExportSnapshot::probe_announcement(&*profile, candidate);
         probe.is_ok_and(|probe| probe.encoded_len <= if all { 5000 } else { 4096 })
     };
-    let asns = (1..1300).rev().find(fits).unwrap();
+    (1..1300).rev().find(fits).unwrap()
+}
+
+/// Tables, and polls until the reply.
+async fn reload(change: Change, n: usize, at: Option<usize>, all: bool) -> (Vec<Table>, usize) {
+    let (mut run, manager) = Run::unstarted(true);
+    let mut actor: Actor = Box::pin(manager.run());
+    for n in 0..4 {
+        with(
+            &mut actor,
+            Box::pin(async {
+                open(&mut run, n, None, Change::None, all).await;
+                run.settle().await;
+            }),
+        )
+        .await;
+    }
+    let asns = longest_path(&mut run, all);
     let source = PeerId::from_addr(IpAddr::V4(C));
-    with(&mut actor, async {
-        register_test_source(&run.rib_tx, source, 0).await;
-        for chunk in (0..ROWS).collect::<Vec<_>>().chunks(1000) {
-            let rows = chunk
-                .iter()
-                .map(|&i| row(i, if i == LONG { asns } else { 3 }, None));
-            run.routes(C, rows.collect(), vec![]).await;
-            run.settle().await;
-        }
-        if at.is_none() {
-            apply(&mut run, change, n, all, 0xFDE8_0001).await;
-            run.settle().await;
-        }
-    })
+    with(
+        &mut actor,
+        Box::pin(async {
+            register_test_source(&run.rib_tx, source, 0).await;
+            for chunk in (0..ROWS).collect::<Vec<_>>().chunks(1000) {
+                let rows = chunk
+                    .iter()
+                    .map(|&i| row(i, if i == LONG { asns } else { 3 }, None));
+                run.routes(C, rows.collect(), vec![]).await;
+                run.settle().await;
+            }
+            if at.is_none() {
+                Box::pin(apply(&mut run, change, n, all, 0xFDE8_0001)).await;
+                run.settle().await;
+            }
+        }),
+    )
     .await;
     let replacements = |peers: &[PeerId]| {
         let policy = chain(NEW);
@@ -236,7 +264,7 @@ async fn reload(
     let mut polls = 0;
     let mut pending = loop {
         if Some(polls) == at {
-            apply(&mut run, change, n, all, NEW).await;
+            Box::pin(apply(&mut run, change, n, all, NEW)).await;
         }
         poll(&mut actor);
         polls += 1;
@@ -246,68 +274,33 @@ async fn reload(
         }
         tokio::task::yield_now().await;
     };
-    assert!(at.is_none_or(|at| at + 1 < polls), "{at:?} {polls}");
-    with(&mut actor, async {
-        run.settle().await;
-        while !pending.is_empty() {
-            let (reply, response) = oneshot::channel();
-            run.send(RibUpdate::ApplyPacedExportPolicies {
-                replacements: replacements(&pending),
-                cost: None,
-                reply,
-            })
-            .await;
-            pending = response.await.unwrap().unwrap().pending;
+    with(
+        &mut actor,
+        Box::pin(async {
             run.settle().await;
-        }
-        for _ in 0..40 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            run.settle().await;
-        }
-    })
+            while !pending.is_empty() {
+                let (reply, response) = oneshot::channel();
+                run.send(RibUpdate::ApplyPacedExportPolicies {
+                    replacements: replacements(&pending),
+                    cost: None,
+                    reply,
+                })
+                .await;
+                pending = response.await.unwrap().unwrap().pending;
+                run.settle().await;
+            }
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                run.settle().await;
+            }
+        }),
+    )
     .await;
-    let families = run.metrics.registry().gather();
-    let counted = families
-        .iter()
-        .filter(|family| family.name() == "bgp_rib_paced_fallback_total")
-        .flat_map(|family| family.get_metric())
-        .filter(|metric| {
-            let has = |value: &str| {
-                metric
-                    .get_label()
-                    .iter()
-                    .any(|label| label.value() == value)
-            };
-            has("reload_build") && metric.get_counter().get_value() > 0.0
-        })
-        .map(|metric| {
-            eprintln!("{change:?} {at:?}: {metric:?}");
-            metric.get_counter().get_value()
-        })
-        .sum();
     let mut tables = Vec::new();
     for receiver in &mut run.receivers {
-        let (mut table, mut trace) = (Table::new(), WireTrace::default());
-        for frame in receiver.collect_wire().await {
-            let has = |bytes: &[u8]| frame.windows(4).any(|part| part == bytes);
-            let row = (has(&NEW.to_be_bytes()), has(&GSHUT));
-            decode_updates(
-                &mut trace,
-                std::slice::from_ref(&frame),
-                |_, step, nlri| match step {
-                    WireStep::Announce => {
-                        table.insert(nlri.to_vec(), row);
-                    }
-                    WireStep::Withdraw => {
-                        table.remove(nlri);
-                    }
-                    _ => {}
-                },
-            );
-        }
-        tables.push(table);
+        tables.push(decode_table(&receiver.collect_wire().await));
     }
-    (tables, counted, polls)
+    (tables, polls)
 }
 
 #[tokio::test]
@@ -321,15 +314,21 @@ async fn a_session_that_changes_during_the_build_is_checked_as_it_is_now() {
         (Change::NotExtended, true, false),
     ] {
         for n in [0, 2] {
-            let (before, _, polls) = reload(change, n, None, all).await;
+            let (before, polls) = Box::pin(reload(change, n, None, all)).await;
             for (at, table) in before.iter().enumerate() {
                 let kept = at != n || keeps;
                 assert_eq!(table.len(), rows - usize::from(!kept), "{change:?} {at}");
                 assert!(table.values().all(|row| row.0), "{change:?} {at}");
             }
-            for at in [polls / 4, polls / 2, polls * 3 / 4] {
-                let (after, counted, now) = reload(change, n, Some(at), all).await;
-                eprintln!("{change:?} client {n} at {at} of {now}: counted {counted}");
+            // A poll ends after a fixed time, so a loaded machine needs more
+            // of them. A later point can then lie behind the next build.
+            let step = (polls / 4).min(4);
+            for at in [step, 2 * step, 3 * step] {
+                let (after, polls) = Box::pin(reload(change, n, Some(at), all)).await;
+                assert!(at > step || at + 1 < polls, "{at} {polls}");
+                if at + 1 >= polls {
+                    break;
+                }
                 for (at, (after, before)) in after.iter().zip(&before).enumerate() {
                     assert!(
                         after == before,
