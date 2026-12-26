@@ -60,7 +60,7 @@ existing non-replacing configuration behavior. The installer never enables or
 starts a service; edit the configuration and choose that step yourself.
 
 For a reproducible install from this checkout, inspect and run the installer
-with an explicit stable tag (`vMAJOR.MINOR.PATCH`):
+with an explicit release tag (`vMAJOR.MINOR.PATCH`):
 
 ```sh
 less packaging/install.sh
@@ -85,6 +85,25 @@ sh packaging/install.sh --tag v0.90.3 --prefix /opt/rustbgpd-0.90.3
 
 sh packaging/install.sh --tag v0.90.3 --download-only ./rustbgpd-v0.90.3
 ```
+
+#### Release candidates
+
+A release candidate has a tag such as `vX.Y.Z-rc.N` and is meant for testing.
+Nothing selects one by itself: `releases/latest`, the `:latest` and `:X.Y`
+images, and the installer without `--tag` stay on stable releases. Name the
+candidate explicitly, and use its own installer, because installers from older
+releases refuse such a tag:
+
+```sh
+TAG=vX.Y.Z-rc.N
+curl -fsSLO "https://github.com/lance0/rustbgpd/releases/download/${TAG}/install.sh"
+sh install.sh --tag "$TAG"
+
+docker pull "ghcr.io/lance0/rustbgpd:${TAG#v}"
+```
+
+The `.deb` and `.rpm` packages carry the version as `X.Y.Z~rc.N`, so a later
+`X.Y.Z` package installs as a normal upgrade.
 
 ### Pre-built binary tarball
 
@@ -511,6 +530,9 @@ three tag flavors with `docker/metadata-action` in
 | `:X.Y.Z` | exact version and its published platform set | nothing (immutable) |
 | `:X.Y` | latest patch in the X.Y minor | each X.Y.Z release |
 | `:latest` | latest non-prerelease release, including its platform set | each minor or patch release |
+
+A [release candidate](#release-candidates) publishes only its full version,
+`:X.Y.Z-rc.N`.
 
 Major-minor is the usual operator default — auto-receives bug-fix
 releases but pins against minor-version churn. The examples in this
