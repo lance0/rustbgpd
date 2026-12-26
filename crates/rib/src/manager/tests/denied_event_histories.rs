@@ -747,7 +747,8 @@ impl World {
         if idle && taken && !self.waiting && !self.holding() && self.held_input.is_none() {
             // No pass goes on that could need an old group.
             for client in self.clients.values_mut() {
-                if client.old_rules.is_empty() {
+                // One without a group can still wait for its writer.
+                if client.old_rules.is_empty() && !(client.alone && client.behind) {
                     client.moves.clear();
                     client.left.clear();
                     client.left_open.clear();
@@ -809,7 +810,8 @@ impl World {
     fn told(&mut self, n: u8, path: Path) {
         let family = slot(&path.1);
         let (version, applied, now) = (self.version, self.applied[family], self.clock);
-        let data_ahead = applied < self.data_ahead[family];
+        let unlisted = !self.listed.contains(&path.1);
+        let data_ahead = applied < self.data_ahead[family] && unlisted;
         self.note(
             Some(path.1),
             format!("  told {n} of the one from {}", path.0),
