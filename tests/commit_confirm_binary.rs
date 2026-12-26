@@ -921,30 +921,15 @@ impl Lab {
         self.assert_edit_waits("after the reload");
     }
 
-    /// Replace `from` in the config file and reload until `config
-    /// last-reload` mentions `reported`.
+    /// Replace `from` in the config file and reload. The record of that reload
+    /// mentions `reported`.
     fn edit_and_reload(&self, daemon: &Daemon, from: &str, to: &str, reported: &str) {
         let before = std::fs::read_to_string(&self.config_path).unwrap();
         let edited = before.replace(from, to);
         assert_ne!(edited, before);
         std::fs::write(&self.config_path, edited).unwrap();
-        nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(daemon.child.id().cast_signed()),
-            nix::sys::signal::Signal::SIGHUP,
-        )
-        .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let output = rbgp(&self.grpc_addr, &["--json", "config", "last-reload"]);
-            if String::from_utf8_lossy(&output.stdout).contains(reported) {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "reload did not report the waiting edit: {output:?}"
-            );
-            thread::sleep(Duration::from_millis(50));
-        }
+        let record = self.reload(daemon).to_string();
+        assert!(record.contains(reported), "{record}");
     }
 
     /// The edit is in the file and in the accepted config that history
