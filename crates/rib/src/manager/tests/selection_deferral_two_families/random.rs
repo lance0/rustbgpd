@@ -2198,13 +2198,11 @@ async fn random_holds_with_injected_routes() {
 #[tokio::test(start_paused = true)]
 async fn random_holds_with_injected_routes_and_controls() {
     let first = setting("HOLD_FIRST", 0);
-    let seen = run(
-        first..first + setting("HOLD_SEEDS", 60),
-        None,
-        true,
-        Extra::Injected,
-    )
-    .await;
+    // In seed 6,695 routes change between the end of a client's pass and its
+    // marker, which waits for a full writer, while another client moves.
+    let chosen = [6_695].into_iter().filter(|_| first == 0);
+    let seeds = (first..first + setting("HOLD_SEEDS", 60)).chain(chosen);
+    let seen = run(seeds, None, true, Extra::Injected).await;
     assert!(seen.joins_beside_injected > 0);
 }
 
