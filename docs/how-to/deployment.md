@@ -368,8 +368,8 @@ schema lands at `/usr/share/rustbgpd/proto/rustbgpd.proto`; the BIRD, FRR and
 GoBGP snapshot adapters for `rbgp diff advertised` land under
 `/usr/share/rustbgpd/ribsnap/` and need Python 3; the route-server
 and route-reflector starter files land under
-`/usr/share/doc/rustbgpd/examples/route-server/` and
-`/usr/share/doc/rustbgpd/examples/route-reflector/`. Then:
+`/usr/share/rustbgpd/examples/route-server/` and
+`/usr/share/rustbgpd/examples/route-reflector/`. Then:
 <!-- release-install-contract:native-package:end -->
 
 ```sh
@@ -968,6 +968,14 @@ For your own deployment:
     --ulimit nofile=65536:524288 \
     ghcr.io/lance0/rustbgpd:latest
   ```
+
+  Mount the directory, not the single file. The daemon replaces its config
+  with a rename, which fails on a mounted file, and an editor that saves with
+  a rename leaves the container on the old file.
+
+  To upgrade, stop the container and repeat this `docker run` command with the
+  new image tag; the config and state stay in the two host directories. Follow
+  [Upgrade](#upgrade) for the checks before and after.
 
   Docker sets
   `net.ipv4.ip_unprivileged_port_start=0` inside its default bridge network
@@ -1755,7 +1763,9 @@ These cover the config lifecycle, from bootstrap to reload:
 | `rustbgpd --diff <candidate> [<current>]` | Compare a candidate file against the current on-disk config (`<current>` defaults to `/etc/rustbgpd/config.toml`); print per-section change list with expected reload class and the `SIGHUP reload route`. Exit 0 = no actionable changes, 1 = actionable changes, 2 = load error. This is a static file-vs-file compare: once the candidate is installed over `<current>`, it reports no changes. To compare against the running daemon's view, use `rbgp config diff`. |
 | `rustbgpd --check-mrt <recording> [--json] [<file>]` | Report which recorded BGP messages of each neighbor the config's import side accepts, and why it rejects the others. Import only: no RPKI or ASPA state, prefix limits or export. Exit 0 = ran to the end, 1 = config rejected, 2 = bad arguments, damaged file, too many routes, or no UPDATE from a configured neighbor. See [Check a config against recorded routes](offline-import-check.md). |
 | `rbgp config diff <candidate>` | Compare a candidate file against the running daemon's config snapshot, with the same reload-class annotations. Run it on the installed file after a reload to see what did not take effect, such as restart-required edits. As with `rustbgpd --diff`, exit 0 = no actionable changes, 1 = actionable changes, 2 = error. |
-| `systemctl reload rustbgpd` (or `kill -HUP $(pidof rustbgpd)`) | Apply the diff. Live fields hot-apply; restart-required fields are pinned and logged at `ERROR` (the live values are kept). |
+| `rbgp config plan <candidate>`, then `rbgp config apply <candidate> --expected-runtime-snapshot-token <token>` | Check the candidate against the running daemon, then apply it and write it to the daemon's config file. The plan prints the full apply command. The written file has no comments; keep your annotated copy elsewhere. See [Plan and apply](../reference/operations.md#config-diff-dry-run-reload). |
+| `rbgp reload` | Reload the edited config file, wait, and print the outcome; the exit status is the outcome. |
+| `systemctl reload rustbgpd` (or `kill -HUP $(pidof rustbgpd)`) | The same reload without the wait or the outcome. Live fields hot-apply; restart-required fields are pinned and logged at `ERROR` (the live values are kept). |
 
 The validation pipeline is the same in all three places: TOML parse
 → `validate()` → `ConfigDiff`. A config that passes `--check` will
