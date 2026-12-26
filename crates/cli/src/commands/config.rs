@@ -194,8 +194,28 @@ pub async fn plan(
         if let Some(line) = plan_token_human_line(plan_token.as_deref()) {
             outln!("{line}")?;
         }
+        if let Some(line) = next_apply_line(&resp, from_file) {
+            outln!("{line}")?;
+        }
     }
     transaction_exit_code(resp.status, PLAN_EXIT_CHANGES)
+}
+
+/// The command that applies this plan, ready to copy.
+fn next_apply_line(resp: &ConfigTransactionPlanResponse, from_file: &str) -> Option<String> {
+    let committable = resp.status == ConfigTransactionPlanStatus::Committable as i32;
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+,:@%=".contains(c);
+    let file = if from_file.chars().all(plain) {
+        from_file.to_string()
+    } else {
+        format!("'{}'", from_file.replace('\'', r"'\''"))
+    };
+    committable.then(|| {
+        format!(
+            "next: rbgp config apply {file} --expected-runtime-snapshot-token {}",
+            resp.runtime_snapshot_token
+        )
+    })
 }
 
 fn plan_token_human_line(plan_token: Option<&str>) -> Option<String> {
@@ -939,6 +959,13 @@ fn last_reload_human(
             "Reason: {} at {} {}",
             record.reason_code, record.failure_bucket, record.failure_target
         ));
+        // The record never carries text from the file.
+        if record.failure_bucket == "parse.preflight" {
+            lines.push(
+                "hint: run `rustbgpd --check` on the daemon's config file to see the error"
+                    .to_string(),
+            );
+        }
     }
     lines.extend([
         format!(
@@ -1782,6 +1809,56 @@ mod tests {
                 "pending_restart_required_fields": ["[bmp].collectors[].address"],
             })
         );
+    }
+
+    #[test]
+    fn a_reload_that_could_not_read_the_file_names_the_check_command() {
+        let rendered = |bucket: &str| {
+            let record = SighupReloadRecord {
+                outcome: "rejected_no_effect".to_string(),
+                reason_code: "step_rejected".to_string(),
+                failure_bucket: bucket.to_string(),
+                failure_target: "[config]".to_string(),
+                ..Default::default()
+            };
+            last_reload_human(Some(&record), None)
+        };
+        assert!(
+            rendered("parse.preflight").contains(
+                "Reason: step_rejected at parse.preflight [config]\n\
+                 hint: run `rustbgpd --check` on the daemon's config file to see the error\n"
+            ),
+            "{}",
+            rendered("parse.preflight")
+        );
+        // Another step's failure is not in what `--check` reports.
+        assert!(!rendered("neighbors.reconcile").contains("hint:"));
+    }
+
+    #[test]
+    fn a_committable_plan_ends_with_the_apply_command() {
+        let plan = |status: ConfigTransactionPlanStatus| ConfigTransactionPlanResponse {
+            status: status as i32,
+            runtime_snapshot_token: "kv2:ab:1".to_string(),
+            ..Default::default()
+        };
+        let committable = plan(ConfigTransactionPlanStatus::Committable);
+        assert_eq!(
+            next_apply_line(&committable, "/etc/rustbgpd/new.toml").unwrap(),
+            "next: rbgp config apply /etc/rustbgpd/new.toml \
+             --expected-runtime-snapshot-token kv2:ab:1"
+        );
+        assert!(
+            next_apply_line(&committable, "my file's.toml")
+                .unwrap()
+                .contains(r"apply 'my file'\''s.toml' --expected")
+        );
+        for status in [
+            ConfigTransactionPlanStatus::Noop,
+            ConfigTransactionPlanStatus::Rejected,
+        ] {
+            assert_eq!(next_apply_line(&plan(status), "new.toml"), None);
+        }
     }
 
     #[test]
