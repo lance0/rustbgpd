@@ -2791,7 +2791,11 @@ fn a_stepwise_reload_saves_an_override_that_later_group_edits_leave_alone() {
         assert!(diff.contains(resets), "{diff}");
         let running = std::fs::read_to_string(&lab.config_path).unwrap();
         lab.edit_and_reload(&daemon, &running, text, "complete");
-        assert_eq!(lab.effective()["neighbors"][0]["hold_time"], hold_time);
+        // A rebuilt neighbor goes to the end of the running config.
+        let effective = lab.effective();
+        let neighbors = effective["neighbors"].as_array().unwrap();
+        let own = neighbors.iter().find(|row| row["address"] == peer);
+        assert_eq!(own.unwrap()["hold_time"], hold_time);
         rbgp_json(&lab.grpc_addr, &["--json", "neighbor", &peer])["flap_count"].clone()
     };
     let own = "hold_time = 48\n";
