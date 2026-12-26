@@ -140,7 +140,9 @@ impl RibManager {
                         .epoch_peers
                         .get(&epoch)
                         .and_then(|peer| self.ribs.get(peer))
-                        .is_some_and(|rib| rib.iter_prefix(&prefix).next().is_some());
+                        .is_some_and(|rib| {
+                            rib.iter_prefix(&prefix).any(crate::srv6::unicast_eligible)
+                        });
                     if live {
                         retirement.prefixes.pop();
                         retirement.announcer = 0;
@@ -227,19 +229,27 @@ mod tests {
         let source = Ipv4Addr::new(198, 51, 100, 1);
         let mut rib = AdjRibIn::new(PeerId::from_ipv4(source));
         rib.insert(make_route(live_prefix, source));
+        // One that no client can be offered does not count.
+        let mut unusable = make_route(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24), source);
+        crate::attr_set::AttrSet::edit(&mut unusable.attributes, |attributes| {
+            attributes.push(crate::srv6::tests::unusable_service());
+        });
+        rib.insert(unusable);
         manager.ribs.insert(PeerId::from_ipv4(source), rib);
-        manager.register_unicast_announcer(PeerId::from_ipv4(source), live);
+        for prefix in [dead, live] {
+            manager.register_unicast_announcer(PeerId::from_ipv4(source), prefix);
+        }
 
         let mut retirement = manager
             .release_rejections_for_batch(&HashSet::from([dead, live]))
             .unwrap();
-        for turn in 1..=6 {
+        for turn in 1..=7 {
             let before = manager.unicast_release.rejections.len();
             let done = manager.retire_release_rejections(&mut retirement, 1);
             assert!(before - manager.unicast_release.rejections.len() <= 1);
             assert_eq!(
                 done,
-                turn == 6,
+                turn == 7,
                 "only covered prefixes and their actual sources/ranks cost work"
             );
         }

@@ -1,7 +1,7 @@
 //! ADR-0142 interface-only neighbors: the `[[neighbors]]` shape,
 //! `remote_asn` modes, `[global.unnumbered]` and their validation.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6};
 
 use rustbgpd_wire::notification::open_subcode;
 use rustbgpd_wire::{Capability, OpenMessage};
@@ -163,7 +163,8 @@ fn a_bound_neighbor_is_scoped_to_the_learned_endpoint_with_failover_forced() {
         )
         .unwrap();
     let transport = resolved.transport_config;
-    assert_eq!(transport.remote_addr, "[fe80::2%7]:179".parse().unwrap());
+    let dialed = SocketAddrV6::new("fe80::2".parse().unwrap(), DIAL_PORT, 0, 7);
+    assert_eq!(transport.remote_addr, dialed.into());
     assert_eq!(transport.peer_interface.as_deref(), Some("swp1"));
     assert_eq!(transport.peer_scope_id, Some(7));
     assert!(transport.fast_external_failover);

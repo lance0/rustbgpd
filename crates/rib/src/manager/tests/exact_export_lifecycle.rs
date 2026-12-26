@@ -1057,7 +1057,7 @@ async fn eorr_unrelated_sweep_performs_zero_exact_export_liveness_reads() {
 }
 
 /// Retiring the refusals of withdrawn routes costs the same however many
-/// other routes the clients were refused, and finds every path ID.
+/// other routes the clients were refused or had been, and finds every path ID.
 #[test]
 fn retirement_work_does_not_grow_with_the_refusals_of_other_routes() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1073,12 +1073,15 @@ fn retirement_work_does_not_grow_with_the_refusals_of_other_routes() {
             ExactExportKey::Labeled(labeled(3)),
         ]
     };
-    let work = |others: u32| {
+    let work = |others: u32, ended: u32| {
         let mut manager = test_manager();
         let clients = [1, 2, 3].map(|host| peer_v4(Ipv4Addr::new(192, 0, 2, host)));
         for client in clients {
-            for key in (0..=others).flat_map(refusals) {
+            for key in (0..=others + ended).flat_map(refusals) {
                 manager.set_exact_export_rejection(client, key, true);
+            }
+            for key in (others + 1..=others + ended).flat_map(refusals) {
+                manager.set_exact_export_rejection(client, key, false);
             }
         }
         let reads = Arc::new(AtomicUsize::new(0));
@@ -1100,10 +1103,12 @@ fn retirement_work_does_not_grow_with_the_refusals_of_other_routes() {
         reads.load(Ordering::Relaxed)
     };
     // A client with fewer refusals than lookups has its refusals read.
-    work(0);
-    let few = work(25);
+    work(0, 0);
+    let few = work(25, 0);
     assert!(few > 0);
-    assert_eq!(few, work(250), "reads with 25 and 250 other routes");
+    assert_eq!(few, work(250, 0), "reads with 25 and 250 other routes");
+    // Few are left, but the set still has the room of all that ended.
+    assert_eq!(few, work(1, 5_000), "reads after 5,000 other routes ended");
 }
 
 /// The End-of-RIB of a source that did not restart ends no route, so it
@@ -1121,4 +1126,27 @@ fn an_end_of_rib_without_a_restart_reads_no_refusals() {
         safi: Safi::Unicast,
     });
     assert_eq!(manager.test_exact_export_full_prune_calls, 0);
+}
+
+/// A send looks its routes up in a set of refusals that was large once, and
+/// does not read the set.
+#[test]
+fn a_send_does_not_read_the_room_of_ended_refusals() {
+    let key = |row: u32| {
+        let network = Ipv4Addr::from(0x0a00_0000 | row << 8);
+        ExactExportKey::Unicast(Prefix::V4(Ipv4Prefix::new(network, 24)), 0)
+    };
+    let mut refused: HashSet<_> = (0..20_000).map(key).collect();
+    refused.retain(|refusal| *refusal == key(7));
+    let stale = crate::manager::distribution::stale_refusals(
+        Some((&refused, 0)),
+        None,
+        [7, 8, 9]
+            .map(|row| ((Afi::Ipv4, Safi::Unicast), move |_| key(row)))
+            .into_iter(),
+        |_| panic!("the set was read"),
+        std::iter::empty(),
+        &mut || {},
+    );
+    assert_eq!(stale, [key(7)]);
 }

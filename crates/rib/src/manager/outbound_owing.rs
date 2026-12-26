@@ -2253,6 +2253,19 @@ impl RibManager {
             && !self.force_outbound_peers.contains(&peer)
     }
 
+    /// Whether a new route target membership of `peer` can go out as a pass
+    /// of the VPN and EVPN rows alone. A receiver that is behind, whose
+    /// routes wait for a restart or its release, or that still gets a table
+    /// in pages takes a resync, which settles what waited for it too.
+    pub(super) fn settled_for_membership_change(&self, peer: PeerId) -> bool {
+        self.owing_peer_in_scope(peer)
+            && !self.selection_deferred_any()
+            && self.selection_release_staging.is_none()
+            && !self.release_resync_waits(peer)
+            && !self.is_initial_member_replay(peer)
+            && self.owing(peer).is_none_or(|owing| owing.whole == 0)
+    }
+
     /// Drop owed state recorded for an earlier session of `peer`.
     fn fence_owing(&mut self, peer: PeerId) {
         let current = self.outbound_session_ids.get(&peer).copied();
@@ -2813,8 +2826,8 @@ impl RibManager {
     /// armed selection gate holds it, so that family drains whole. Credit
     /// is not part of it: the tick polls for returned credit.
     fn owing_peer_runnable(&self, peer: PeerId) -> bool {
-        // A drain passes over a client whose paged replay goes on. The rules
-        // that its writer did not take follow the last page.
+        // A paged replay sends owed rules itself, in turn with its pages. A
+        // tick could take every free slot of a slow writer from the pages.
         if self.owing_drain_blocked(peer)
             || (self.is_initial_member_replay(peer) && !self.outbound_closing)
         {
@@ -2889,9 +2902,13 @@ impl RibManager {
     }
 
     /// Whether `peer` waits for the first page of its first table and holds
-    /// nothing. The scan reads whatever the change log has for it by then.
+    /// nothing. The scan reads whatever the change log has for it by then. Not
+    /// so once a change was denied or blocked for the client: only the log has
+    /// the routes of those records that left.
     fn first_table_waits(&self, peer: PeerId) -> bool {
         self.loc_rib.first_table_unread(peer)
+            && !self.policy_filtered_routes.contains_key(&peer)
+            && !self.peer_otc_blocked.contains_key(&peer)
             && self
                 .adj_ribs_out
                 .get(&peer)
@@ -3047,7 +3064,7 @@ impl RibManager {
             let first_table = self.next_first_table();
             ring.retain(|&peer| {
                 first_table == Some(peer)
-                    || !self.loc_rib.first_table_open(peer)
+                    || !(self.loc_rib.first_table_open(peer) || self.is_initial_member_replay(peer))
                     || self.owing_peer_runnable(peer)
             });
             for peer in ring {
@@ -3849,6 +3866,26 @@ impl RibManager {
         {
             if carried != 0 {
                 self.seal_walk_starts(list);
+            }
+        }
+    }
+
+    /// A VPN pass stages and marks nothing for a receiver that owes the
+    /// family whole. Its caller has to log the keys first, or the receiver
+    /// never gets their change.
+    #[cfg(test)]
+    pub(super) fn assert_vpn_rows_logged(&self, peer: PeerId, keys: &HashSet<VpnRouteKey>) {
+        let Some(owing) = self.owing(peer) else {
+            return;
+        };
+        for key in keys {
+            let index = usize::from(OwedFamily::vpn_of(key) == OwedFamily::VPNV6);
+            if let Some(at) = self.live_cursor(peer, owing, OwedFamily::VPN_CURSOR + index) {
+                let logged = self.owed_vpn_rows[index].live.get(key);
+                assert!(
+                    logged.is_some_and(|logged| *logged > at),
+                    "{peer}: {key:?} reached a VPN pass without `log_owed_vpn_rows`"
+                );
             }
         }
     }
