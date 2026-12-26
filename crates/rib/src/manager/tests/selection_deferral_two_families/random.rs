@@ -537,6 +537,10 @@ struct World {
     /// Whether each change of `limits` was accepted.
     limits_accepted: Vec<bool>,
     limits: BTreeMap<u8, [Option<u32>; 2]>,
+    /// The limits of a change that was sent and whose answer is not read yet.
+    next_limits: Option<BTreeMap<u8, [Option<u32>; 2]>>,
+    /// The first client that such a change let past its old limit.
+    past_old_limit: Option<String>,
     /// Rows of group tables that resyncs read.
     resync_rows: usize,
     started: tokio::time::Instant,
@@ -896,6 +900,8 @@ impl World {
             sessions: 0,
             txn: 0,
             limits: BTreeMap::new(),
+            next_limits: None,
+            past_old_limit: None,
             limits_accepted: Vec::new(),
             resync_rows: 0,
             started: tokio::time::Instant::now(),
@@ -1710,7 +1716,8 @@ impl World {
     }
 
     /// Client `at` was sent no more prefixes than its limit, or than it had
-    /// when that limit came.
+    /// when that limit came. Routes that a looser limit lets through can arrive
+    /// before its answer is read here, so until then that limit counts too.
     fn check_limits(&mut self, at: usize) {
         let client = &mut self.clients[at];
         let Some(limits) = self.limits.get(&client.n) else {
@@ -1719,15 +1726,20 @@ impl World {
         let sent = client.prefixes();
         for (slot, limit) in limits.iter().enumerate() {
             let Some(limit) = *limit else { continue };
-            assert!(
-                sent[slot] <= client.most[slot].max(limit as usize),
-                "{}: client {} was sent {} of {:?} with a limit of {limit}",
-                self.context,
-                client.n,
-                sent[slot],
-                BOTH[slot]
-            );
             self.seen.limited_reads += 1;
+            if sent[slot] <= client.most[slot].max(limit as usize) {
+                continue;
+            }
+            let excess = format!(
+                "{}: client {} was sent {} of {:?} with a limit of {limit}",
+                self.context, client.n, sent[slot], BOTH[slot]
+            );
+            let looser = self.next_limits.as_ref().is_some_and(|next| {
+                let next = next.get(&client.n).and_then(|next| next[slot]);
+                next.is_none_or(|next| sent[slot] <= next as usize)
+            });
+            assert!(looser, "{excess}");
+            self.past_old_limit.get_or_insert(excess);
         }
         client.most = sent;
     }
@@ -1753,6 +1765,7 @@ impl World {
         for client in &mut self.clients {
             client.changed |= limits.contains_key(&client.n) || self.limits.contains_key(&client.n);
         }
+        self.next_limits = activate.then(|| limits.clone());
         let (reply, response) = oneshot::channel();
         self.send(RibUpdate::ApplyOutboundPrefixLimits {
             txn: self.txn,
@@ -1761,6 +1774,9 @@ impl World {
         })
         .await;
         let accepted = self.answer(response).await.is_ok() && activate;
+        self.next_limits = None;
+        let past = self.past_old_limit.take();
+        assert!(accepted || past.is_none(), "refused, but {past:?}");
         self.limits_accepted.push(accepted);
         if accepted {
             self.seen.limits += 1;
@@ -2398,6 +2414,44 @@ async fn a_policy_move_in_a_hold_sends_no_held_route() {
             world.compare();
             assert!(world.seen.rows > 0, "{}", world.context);
         }
+    }
+}
+
+// A client with a maximum gets the rest of the table as soon as the maximum is
+// removed, also before the answer to the removal is read. A refused change sends
+// it nothing. The resend waits for a timer, so the removal comes at different
+// times before that.
+#[tokio::test(start_paused = true)]
+async fn a_removed_limit_can_send_before_its_answer_is_read() {
+    for wait in 0..12 {
+        let mut world = World::new(4, None, false);
+        world.shape.kinds = [Kind::Plain; 3];
+        world.context = format!("wait {wait}");
+        let limits = |limit| BTreeMap::from([(5, [Some(5), None]), (6, [Some(limit), None])]);
+        world.limit(limits(200)).await;
+        for n in [5, 6] {
+            world.connect(n, &BOTH, None).await;
+        }
+        for n in [5, 6] {
+            world.announce(n, 60).await;
+        }
+        world.pass(200).await;
+        let sent = |world: &World| [0, 1].map(|at| world.clients[at].prefixes()[0]);
+        let [limited, all] = sent(&world);
+        assert_eq!(limited, 5, "{wait}");
+        assert!(all > 5, "{wait}");
+
+        // Client 6 has more than its new maximum, so client 5 keeps its own.
+        let mut refused = limits(5);
+        refused.remove(&5);
+        world.limit(refused).await;
+        world.pass(200).await;
+        assert_eq!(sent(&world), [5, all], "{wait}");
+        world.advance(Duration::from_millis(5 * wait)).await;
+        world.limit(BTreeMap::new()).await;
+        world.pass(200).await;
+        assert!(sent(&world)[0] > 5, "{wait}");
+        assert_eq!(world.limits_accepted, [true, false, true], "{wait}");
     }
 }
 
