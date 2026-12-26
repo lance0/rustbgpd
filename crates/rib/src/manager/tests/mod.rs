@@ -2187,6 +2187,7 @@ pub(super) mod source_departure;
 mod source_departure_alternates;
 mod source_departure_markers;
 mod stalled_receiver_oracle;
+mod stopped_evpn_refusals;
 mod timer_cutoffs;
 mod unicast;
 mod unicast_prefix_peers;
