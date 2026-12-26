@@ -362,8 +362,8 @@ A new session registers at once on a quiet or small RIB. On a large busy
 one an ordinary registration waits behind queued input: for a bounded number
 of turns if its table goes out in pages, otherwise until a turn finds no
 input queued. A session
-eligible for the paced build (single-best unicast, or policy-free eBGP
-per-client best, first member of its group)
+eligible for the paced build (single-best unicast or eBGP per-client best,
+first member of its group)
 is deferred on any large RIB, busy or quiet, and builds the group table
 in paced turns that run between queued input. A later member skips the
 build. Every session then gets its table, in pages if it takes the paged
@@ -427,8 +427,8 @@ if needed. Any other session keeps its own Adj-RIB-Out.
 - *Paced build.* `defer_first_group_registration` in
   [`membership.rs`](../../crates/rib/src/manager/update_groups/membership.rs)
   admits a session that negotiated only IPv4 or IPv6 unicast, with an
-  optional group-shareable export policy for single-best, or a policy-free
-  eBGP per-client-best profile. Both profiles allow route-server controls
+  optional group-shareable export policy. A per-client-best session must be
+  eBGP. Both profiles allow route-server controls
   and the BGP Roles `route_server` and `provider`, whose sessions only add
   the RFC 9234 attribute to what they send. The roles `route_server_client`,
   `customer` and `peer` can withhold a route that carries the attribute.
