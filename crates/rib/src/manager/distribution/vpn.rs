@@ -1221,6 +1221,8 @@ impl RibManager {
             }) {
                 continue;
             }
+            #[cfg(test)]
+            self.assert_vpn_rows_logged(peer, staged_keys);
             // The owed-key gate: an owing AFI marks its keys; a streaming
             // one stages within the peer's remaining credit and owes the
             // rest. Outside its scope, a peer without credit stages nothing

@@ -9315,10 +9315,10 @@ impl RibManager {
     ///
     /// Corrective emit for a changed Φ on a live registration: a member
     /// of a VPN-staging group takes the membership-delta table walk
-    /// (zero policy evals, table untouched — design §2.3); everyone else
-    /// keeps the per-peer dirty restage (the Adj-RIB-Out equality
-    /// machinery yields the RFC 4684 minimal update set, no session
-    /// reset). An unchanged membership is a strict no-op.
+    /// (zero policy evals, table untouched — design §2.3). For everyone
+    /// else the VPN and EVPN keys are compared with the Adj-RIB-Out, or
+    /// all of it is through the resync while the client is behind. An
+    /// unchanged membership is a strict no-op.
     fn set_rt_membership(&mut self, peer: PeerId, membership: Option<RtcMembership>) {
         // Removing Φ is valid only before outbound registration (a new
         // session that did not negotiate RTC) or after deregistration during

@@ -3870,6 +3870,26 @@ impl RibManager {
         }
     }
 
+    /// A VPN pass stages and marks nothing for a receiver that owes the
+    /// family whole. Its caller has to log the keys first, or the receiver
+    /// never gets their change.
+    #[cfg(test)]
+    pub(super) fn assert_vpn_rows_logged(&self, peer: PeerId, keys: &HashSet<VpnRouteKey>) {
+        let Some(owing) = self.owing(peer) else {
+            return;
+        };
+        for key in keys {
+            let index = usize::from(OwedFamily::vpn_of(key) == OwedFamily::VPNV6);
+            if let Some(at) = self.live_cursor(peer, owing, OwedFamily::VPN_CURSOR + index) {
+                let logged = self.owed_vpn_rows[index].live.get(key);
+                assert!(
+                    logged.is_some_and(|logged| *logged > at),
+                    "{peer}: {key:?} reached a VPN pass without `log_owed_vpn_rows`"
+                );
+            }
+        }
+    }
+
     /// Log `changed` in the two prefix lists that start at slot `first`
     /// (unicast or labeled), each prefix in its AFI's list.
     fn log_prefix_keys(
