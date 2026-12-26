@@ -5206,7 +5206,9 @@ impl RibManager {
     }
 
     /// Compatibility boundary for snapshot reads. The page opt-in covers its
-    /// own empty/terminal replies. A scalar count uses the last complete view.
+    /// own empty/terminal replies. `QueryLocRibCount` uses the last complete
+    /// view; neighbor RIB snapshots are served between delivery batches and
+    /// wait only while a delivery batch is pending.
     fn release_fences_read(&self, update: &RibUpdate) -> bool {
         if !self.unicast_release_partial() {
             return false;
