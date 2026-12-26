@@ -1044,6 +1044,7 @@ impl RibManager {
             reserved,
             &changed_keys,
         );
+        self.log_owed_vpn_rows(&affected_nlri);
         self.distribute_vpn_changes(&changed_keys, &affected_nlri, None);
         super::super::retire_hash_set(&mut changed_keys, &mut checkpoint);
         super::super::retire_hash_set(&mut affected_nlri, &mut checkpoint);
@@ -1055,6 +1056,12 @@ impl RibManager {
     /// touched. With `targets`, other peers and groups without a target
     /// member are neither evaluated nor staged — exact only when no other
     /// peer's export verdict can have changed.
+    ///
+    /// Receivers that owe a VPN family whole stage and mark nothing here:
+    /// the caller logs its keys for their cursors first
+    /// ([`Self::log_owed_vpn_rows`]). Every affected key, not only the
+    /// changed winners: a release of unchanged winners, a non-best change
+    /// and a dataset re-evaluation change what such a receiver may be sent.
     #[expect(
         clippy::too_many_lines,
         reason = "VPN distribution keeps group staging, member emission and per-peer ORR/Add-Path staging together"
@@ -1091,13 +1098,6 @@ impl RibManager {
                     .is_some_and(|vantage| self.orr.spf.contains_key(vantage))
                     || self.peer_vpn_add_path_send(*peer)
             });
-        // Receivers that owe a VPN family whole stage and mark nothing in
-        // the loop below: the pass logs its keys for their cursors once,
-        // here, before the unchanged winners are left out. Every affected
-        // key, not only the changed winners: a release of unchanged
-        // winners, a non-best change and a dataset re-evaluation change
-        // what such a receiver may be sent.
-        self.log_owed_vpn_rows(affected_nlri);
         if changed_keys.is_empty() && !any_widened_peer {
             self.cap_owed_vpn_rows();
             return;
