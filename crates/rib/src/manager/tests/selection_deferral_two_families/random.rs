@@ -474,6 +474,8 @@ struct World {
     restarting: BTreeMap<u8, Vec<Family>>,
     /// When the restart time of those that are away ends.
     restart_ends: BTreeMap<u8, tokio::time::Instant>,
+    /// The neighbors whose restart time ended before they were back.
+    restarts_ended: Vec<u8>,
     /// Prefixes whose routes left with a restart time that the actor may not
     /// have handled yet: its timers have no place in the message order.
     expiring: BTreeSet<Prefix>,
@@ -827,6 +829,7 @@ impl World {
             stale: BTreeMap::new(),
             restarting: BTreeMap::new(),
             restart_ends: BTreeMap::new(),
+            restarts_ended: Vec::new(),
             expiring: BTreeSet::new(),
             away: BTreeMap::new(),
             keys: KEYS,

@@ -5,7 +5,7 @@
 //! Each runs twice, with restarts and lost tables taken in small pages and by a
 //! manager that never pages one and selects every route again. Both end like a new
 //! manager that is given only the final routes, and like each other if they
-//! accepted the same limits.
+//! accepted the same limits and the same restart times ended.
 
 use super::*;
 use std::cell::Cell;
@@ -160,6 +160,7 @@ impl World {
         for n in ended {
             self.log(|| format!("the restart time of {n} ends"));
             self.restart_ends.remove(&n);
+            self.restarts_ended.push(n);
             let gone = self.stale.remove(&n).unwrap_or_default();
             self.expiring.extend(gone.iter().map(|key| key.0));
             self.forget(n, gone.into_iter().collect());
@@ -240,7 +241,7 @@ async fn random_restarts_in_a_release_match_a_manager_that_never_pages() {
     let count = setting("HOLD_SEEDS", 60);
     FLAGS.set(true);
     let mut causes = BTreeMap::new();
-    let mut other_limits = 0;
+    let mut other_timing = 0;
     for seed in first..first + count {
         let limit = [None, None, None, Some(6_000)][usize::try_from(seed % 4).unwrap()];
         let mut ends = Vec::new();
@@ -264,20 +265,23 @@ async fn random_restarts_in_a_release_match_a_manager_that_never_pages() {
             }
             let clients = world.clients.iter();
             let tables: Vec<_> = clients.map(|client| (client.n, client.table())).collect();
-            ends.push((world.limits_accepted.clone(), tables, world.stale.clone()));
+            let timing = (world.limits_accepted.clone(), world.restarts_ended.clone());
+            ends.push((timing, tables, world.stale.clone()));
         }
         // A limit is refused while its client holds more routes, which depends
-        // on how far the release is. The random steps after it then differ.
+        // on how far the release is. A restart time can end just before its
+        // neighbor is back, or just after, as a reload can wait for one tick
+        // more. The steps after it then differ.
         if ends[0].0 == ends[1].0 {
             assert!(ends[0] == ends[1], "seed {seed}: the two managers differ");
         } else {
-            other_limits += 1;
+            other_timing += 1;
         }
     }
     let [held, released] = PAGES.get();
     eprintln!(
         "{count} seeds; turns with pages left [in a hold, in a release] {:?}; stale best routes \
-         compared {}; histories with other limits {other_limits}; fallbacks {causes:?}",
+         compared {}; histories with other timing {other_timing}; fallbacks {causes:?}",
         [held, released],
         COMPARED.get()
     );
@@ -286,6 +290,10 @@ async fn random_restarts_in_a_release_match_a_manager_that_never_pages() {
         "{released}"
     );
     assert!(held > 0 && COMPARED.get() > 0);
+    assert!(
+        10 * other_timing <= count,
+        "{other_timing} are not compared"
+    );
     let [held, released] = LEAVING.get();
     eprintln!(
         "turns with pages of a lost table left {:?}",
