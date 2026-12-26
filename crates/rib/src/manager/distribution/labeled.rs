@@ -729,6 +729,7 @@ impl RibManager {
                     move |path_id| ExactExportKey::Labeled(LabeledRibRouteKey { prefix, path_id });
                 (labeled_afi_safi(&prefix), key_at)
             }),
+            |key| matches!(key, ExactExportKey::Labeled(key) if keys.contains(&key.prefix)),
             (labeled_announce[offered_before..].iter())
                 .map(|row| ExactExportKey::Labeled(row.key())),
             checkpoint,

@@ -4864,24 +4864,33 @@ async fn a_refusal_outlives_staging_until_the_owed_withdrawal_is_dropped() {
     assert!(!manager.peer_unexportable.contains_key(&peer));
 }
 
-/// Unicast Add-Path without a limit costs a client with one VPN path nothing,
-/// however high a path ID was refused somewhere.
+/// A high path ID that another client was refused adds no work for a client
+/// with one VPN path and unicast Add-Path without a limit, nor for a client
+/// with VPN Add-Path without a limit.
 #[tokio::test]
-async fn unicast_add_path_adds_no_vpn_refusal_lookups() {
+async fn a_high_path_id_elsewhere_adds_no_vpn_refusal_lookups() {
+    for (family, held) in [(Safi::Unicast, 1_000), (Safi::MplsVpn, 1)] {
+        let (low, high) = refusal_work_beside_a_high_path_id((Afi::Ipv4, family), held);
+        assert_eq!(high, low, "{family:?}");
+    }
+}
+
+/// The checkpoints of one changed VPN route for a client that has `held`
+/// refused routes and Add-Path without a limit for `add_path`, before and
+/// after another client is refused a path ID of 5,000.
+fn refusal_work_beside_a_high_path_id(add_path: (Afi, Safi), held: u32) -> (usize, usize) {
     let source = Ipv4Addr::new(192, 0, 2, 10);
     let peer_ip = Ipv4Addr::new(10, 0, 1, 7);
     let unicast = (Afi::Ipv4, Safi::Unicast);
     let vpn = (Afi::Ipv4, Safi::MplsVpn);
-    let refused = vpn_route_at(source, 0);
-    let key = ExactExportKey::Vpn(refused.key());
     let (mut manager, _dummy, mut out_rx) = setup_refusal_manager(
         source,
         peer_ip,
         vec![unicast, vpn],
-        [key],
+        [],
         true,
         16,
-        vec![(unicast, u32::MAX)],
+        vec![(add_path, u32::MAX)],
     );
     let mut announce = |manager: &mut RibManager, route: VpnRibRoute| {
         let before = crate::manager::slice_timing::checkpoint_count();
@@ -4894,12 +4903,86 @@ async fn unicast_add_path_adds_no_vpn_refusal_lookups() {
         while out_rx.try_recv().is_ok() {}
         crate::manager::slice_timing::checkpoint_count() - before
     };
-    announce(&mut manager, refused);
+    let refuse = |manager: &mut RibManager, client, index, path_id| {
+        let mut key = vpn_route_at(source, index).key();
+        key.path_id = path_id;
+        manager.set_exact_export_rejection(peer_v4(client), ExactExportKey::Vpn(key), true);
+    };
+    for index in 0..held {
+        refuse(&mut manager, peer_ip, 10 + index, 0);
+    }
+    announce(&mut manager, vpn_route_at(source, 0));
     let low = announce(&mut manager, vpn_route_at(source, 1));
-    let mut high = vpn_route_at(source, 9).key();
-    high.path_id = 5_000;
-    manager.set_exact_export_rejection(peer_v4(peer_ip), ExactExportKey::Vpn(high), true);
-    assert_eq!(announce(&mut manager, vpn_route_at(source, 2)), low);
+    refuse(&mut manager, Ipv4Addr::new(10, 0, 1, 99), 9, 5_000);
+    (low, announce(&mut manager, vpn_route_at(source, 2)))
+}
+
+/// A refused route of a grouped client stops while the client is behind. A
+/// route refresh of its family ends the refusal, and a new refusal counts.
+#[tokio::test]
+async fn a_grouped_vpn_refresh_ends_a_stopped_refusal() {
+    let source = Ipv4Addr::new(192, 0, 2, 10);
+    let peer_ip = Ipv4Addr::new(10, 0, 1, 9);
+    let peer = peer_v4(peer_ip);
+    let vpn = (Afi::Ipv4, Safi::MplsVpn);
+    let refused = vpn_route_at(source, 0);
+    let key = ExactExportKey::Vpn(refused.key());
+    let (mut manager, _dummy, mut out_rx) =
+        setup_refusal_manager(source, peer_ip, vec![vpn], [key.clone()], false, 1, vec![]);
+    assert!(manager.vpn_grouped_member_of(peer).is_some());
+    let mut suppressed = refused.clone();
+    AttrSet::edit(&mut suppressed.attributes, |attrs| {
+        attrs.push(PathAttribute::Communities(vec![0xFFFF_FF02]));
+    });
+    let announce = |manager: &mut RibManager, route: VpnRibRoute| {
+        manager.handle_update(RibUpdate::VpnRoutesReceived {
+            peer: peer_v4(source),
+            session_id: 0,
+            announced: vec![route],
+            withdrawn: vec![],
+        });
+    };
+    let refresh = |manager: &mut RibManager| {
+        manager.handle_update(RibUpdate::RouteRefreshRequest {
+            peer,
+            session_id: 1,
+            afi: vpn.0,
+            safi: vpn.1,
+            queued: Arc::default(),
+        });
+    };
+    while out_rx.try_recv().is_ok() {}
+    announce(&mut manager, refused.clone());
+    announce(&mut manager, vpn_route_at(source, 1));
+    announce(&mut manager, vpn_route_at(source, 2));
+    announce(&mut manager, suppressed);
+    assert!(manager.dirty_peers.contains(&peer));
+    refresh(&mut manager);
+    assert!(
+        manager.peer_unexportable[&peer].contains(&key),
+        "full writer"
+    );
+
+    let mut other_family = refused.key();
+    other_family.nlri_key.prefix = VpnPrefix::v6("2001:db8::".parse().unwrap(), 32).unwrap();
+    let other_family = ExactExportKey::Vpn(other_family);
+    manager.set_exact_export_rejection(peer, other_family.clone(), true);
+    while out_rx.try_recv().is_ok() {}
+    refresh(&mut manager);
+    assert_eq!(delivered(out_rx.try_recv().unwrap()).vpn_announce.len(), 2);
+    assert_eq!(
+        manager.peer_unexportable[&peer],
+        HashSet::from([other_family])
+    );
+
+    let before = message_too_long_rejections(&manager, peer, "l3vpn_ipv4_unicast");
+    while out_rx.try_recv().is_ok() {}
+    manager.resync_dirty_peers(true);
+    while out_rx.try_recv().is_ok() {}
+    announce(&mut manager, refused);
+    assert!(manager.peer_unexportable[&peer].contains(&key));
+    let after = message_too_long_rejections(&manager, peer, "l3vpn_ipv4_unicast");
+    assert!((after - before - 1.0).abs() < f64::EPSILON);
 }
 
 /// A refusal of a route that policy stopped stays until an update that says so

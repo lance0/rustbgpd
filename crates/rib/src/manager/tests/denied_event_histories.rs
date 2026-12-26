@@ -831,6 +831,8 @@ impl World {
         let excuses = &client.excuses[family];
         let what = if !client.may_be_denied.contains(&path) && opened <= applied {
             if applied < client.joined && client.denied_before.contains(&path) {
+                // This session was not told of it.
+                client.told.remove(&path);
                 SESSION_BEFORE
             } else if data_ahead
                 && client
@@ -853,6 +855,8 @@ impl World {
             let left_open = client.left_open.get(&path);
             if let Some((reason, _)) = excuse {
                 reason
+            } else if before.from < client.joined {
+                SESSION
             } else if moves.count() > 2 {
                 THIRD_MOVE
             } else if left_open.is_some_and(|at| *at >= before.at) {
@@ -1457,6 +1461,11 @@ impl World {
         })
         .await;
         self.taken().await;
+        // It left its group at some time until now.
+        let now = self.clock;
+        if let Some(at) = self.clients.get_mut(&n).unwrap().moves.last_mut() {
+            *at = now;
+        }
     }
 
     /// The operator or the client asks for the whole table again.

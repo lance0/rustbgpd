@@ -104,8 +104,7 @@ impl Late {
         let peer = peer_v4(CLIENTS[0]);
         let receipt = self.m.initial_group_admitted_counts(peer).unwrap();
         let rows = std::slice::from_ref(row);
-        self.m
-            .level_admitted_counts(peer, receipt, rows, &[], false)
+        self.m.level_admitted_counts(peer, receipt, rows, &[], None)
     }
 
     fn read(&mut self) {
@@ -282,4 +281,84 @@ fn a_waiting_vpn_family_does_not_give_the_count_of_its_group() {
     assert!(m.selection_deferred(vpn6) && m.admission_proof_refused(peer_v4(CLIENTS[0])));
     let counts = m.grouped_vpn_advertised_lens(peer_v4(CLIENTS[0]));
     assert_eq!(counts, Some([1, 0]));
+}
+
+/// A client that joined while VPN-IPv4 waits still lacks the group's old
+/// routes of that family when the release starts. It waits for its turn
+/// behind other clients, and IPv6 is held on.
+#[test]
+fn a_client_behind_a_vpn_release_does_not_get_the_count_of_its_group() {
+    let vpn4 = (Afi::Ipv4, Safi::MplsVpn);
+    let families = [V4, V6, vpn4];
+    let vpn_waiter = Ipv4Addr::new(192, 0, 2, 10);
+    let vpn = |ids: &[u8], preference| RibUpdate::VpnRoutesReceived {
+        peer: peer_v4(OTHER),
+        session_id: 1,
+        announced: ids
+            .iter()
+            .map(|&id| make_vpn_rib_route(OTHER, id, 100, preference))
+            .collect(),
+        withdrawn: vec![],
+    };
+    let (_tx, rx) = mpsc::channel(64);
+    let mut m = manager_waiting_for(rx, &[(vpn_waiter, vpn4), (V6_WAITER, V6)]);
+    m.handle_update(registering_peer_up(peer_v4(OTHER), 1));
+    let (up, _first) = client_up(CLIENTS[1], &families);
+    m.handle_update(up);
+    m.handle_update(vpn(&[1, 2, 3], 100));
+    drain_route_chunks(&mut m);
+    m.pending_group_admitted.set_test_daemon_limit(0);
+    for (waiter, family) in [(vpn_waiter, vpn4), (V6_WAITER, V6)] {
+        for update in receive_only_waiter(peer_v4(waiter), 1, &[family]) {
+            m.handle_update(update);
+        }
+    }
+    // The release serves eight clients at a time.
+    let mut others = Vec::new();
+    for host in 20..30 {
+        let (up, rx) = client_up(Ipv4Addr::new(192, 0, 2, host), &families);
+        m.handle_update(up);
+        others.push(rx);
+    }
+    let peer = peer_v4(CLIENTS[0]);
+    let (up, mut rx) = client_up(CLIENTS[0], &families);
+    m.handle_update(up);
+    let mut keys = BTreeSet::new();
+    let mut check = |m: &RibManager, sent: usize, shown: usize, when: &str| {
+        while let Ok(update) = rx.try_recv() {
+            assert!(update.vpn_withdraw.is_empty(), "{when}");
+            keys.extend(
+                update
+                    .vpn_announce
+                    .iter()
+                    .map(|row| format!("{:?}", row.key())),
+            );
+        }
+        assert_eq!(keys.len(), sent, "{when}");
+        let counts = m.grouped_vpn_advertised_lens(peer);
+        assert_eq!(counts, Some([shown, 0]), "{when}");
+    };
+    check(&m, 0, 0, "joined");
+    m.handle_update(vpn(&[4], 100));
+    drain_route_chunks(&mut m);
+    check(&m, 0, 0, "waits");
+    m.handle_update(end_of_rib(vpn_waiter, vpn4));
+    check(&m, 1, 1, "release started");
+    for (id, preference, sent, shown) in [
+        (5, 100, 2, 2),
+        (1, 200, 3, 3),
+        // Sent again, so counted again.
+        (5, 200, 3, 4),
+        (5, 100, 3, 5),
+        // Never above the count of the group.
+        (5, 200, 3, 5),
+    ] {
+        m.handle_update(vpn(&[id], preference));
+        drain_route_chunks(&mut m);
+        assert!(m.eor.release_pending(peer, vpn4) && !m.dirty_peers.contains(&peer));
+        check(&m, sent, shown, &format!("route {id}"));
+    }
+    drain_resync_ticks(&mut m);
+    assert!(m.selection_deferred(V6) && !m.eor.release_pending(peer, vpn4));
+    check(&m, 5, 5, "released");
 }

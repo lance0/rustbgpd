@@ -383,6 +383,9 @@ enum Answer {
 }
 use Answer::{Accept, Late, Lose, Refuse, Stall};
 
+/// When a `Late` session answers.
+const LATE_ANSWER: Duration = Duration::from_secs(3);
+
 /// The updates a scripted session received, in order, and what it did.
 type Updates = Arc<Mutex<Vec<(&'static str, Answer)>>>;
 type Reply = oneshot::Sender<Result<(), PeerCommandError>>;
@@ -412,7 +415,7 @@ fn scripted(
                 Late => {
                     assert!(ticket.claim());
                     tokio::spawn(async move {
-                        tokio::time::sleep(PEER_POLICY_UPDATE_TIMEOUT * 2).await;
+                        tokio::time::sleep(LATE_ANSWER).await;
                         let _ = reply.send(Ok(()));
                     });
                 }
@@ -460,6 +463,9 @@ fn scripted(
                 }
                 PeerCommand::SendRouteRefresh { reply, .. } => {
                     let _ = reply.send(Ok(()));
+                }
+                PeerCommand::CheckLinks => {
+                    seen.lock().unwrap().push(("link check", Accept));
                 }
                 PeerCommand::Shutdown => break,
                 _ => {}
@@ -537,6 +543,79 @@ async fn a_chain_taken_in_time_settles_with_its_late_answer() {
                 Box::pin(apply_snapshot(&mut mgr, two_members(cohort, true))).await;
             assert_eq!(class, Class::Applied, "{shape}: {reply}");
             assert_eq!(first.lock().unwrap().len(), 2, "{shape}: sent once each");
+            rib_task.abort();
+        }
+    }
+}
+
+/// While the manager waits past the deadline for a session that took the
+/// chain, it still answers readiness and passes on a link change. An operator
+/// read waits until that session has answered: until then nothing proves which
+/// chain it runs.
+#[tokio::test(start_paused = true)]
+async fn a_late_answer_does_not_hold_readiness_or_link_changes() {
+    for cohort in [true, false] {
+        for (imports, exports) in [([Late], [Accept]), ([Accept], [Late])] {
+            let shape = format!("cohort={cohort} {imports:?} {exports:?}");
+            let (mgr, _rib, rib_task) = manager_with_rib();
+            let (readiness, readiness_rx) = mpsc::channel(4);
+            let (operator, operator_rx) = mpsc::channel(4);
+            let (links, links_rx) = tokio::sync::watch::channel(Arc::default());
+            let mut mgr = mgr
+                .with_readiness_queries(readiness_rx)
+                .with_operator_queries(operator_rx)
+                .with_link_failover(links_rx);
+            let first = scripted(&mut mgr, FIRST, &imports, &exports);
+            let second = scripted(&mut mgr, SECOND, &[], &[]);
+            let managed = mgr.peers.get_mut(&key(SECOND)).unwrap();
+            managed.transport_config.fast_external_failover = true;
+
+            let started = tokio::time::Instant::now();
+            let seen = Arc::clone(&second);
+            let probe = tokio::spawn(async move {
+                // The 500 ms deadline has passed; the answer is 2 s away.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let (reply, read) = oneshot::channel();
+                let query = PeerManagerOperatorQuery::ListPeers { reply };
+                operator.send(query.into()).await.unwrap();
+                let (reply, ready) = oneshot::channel();
+                readiness
+                    .send(PeerManagerReadinessQuery::Ping { reply })
+                    .await
+                    .unwrap();
+                ready.await.unwrap();
+                let (reply, active) = oneshot::channel();
+                readiness
+                    .send(PeerManagerReadinessQuery::ActivePeers { reply })
+                    .await
+                    .unwrap();
+                active.await.unwrap();
+                let ready_at = started.elapsed();
+                links.send_replace(Arc::default());
+                while !seen.lock().unwrap().contains(&("link check", Accept)) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let checked_at = started.elapsed();
+                read.await.unwrap();
+                (ready_at, checked_at, started.elapsed())
+            });
+            let (class, reply) =
+                Box::pin(apply_snapshot(&mut mgr, two_members(cohort, true))).await;
+            assert_eq!(class, Class::Applied, "{shape}: {reply}");
+            let mut updates = first.lock().unwrap().clone();
+            updates.retain(|(leg, _)| *leg != "link check");
+            assert_eq!(updates.len(), 2, "{shape}: sent once each: {updates:?}");
+            // A read still queued after the change is served by the run loop.
+            mgr.drain_operator_queries(OperatorReadAdmission::Served)
+                .await;
+            let (ready_at, checked_at, snapshot_at) = probe.await.unwrap();
+            let soon = Duration::from_millis(1_100);
+            assert!(ready_at < soon, "{shape}: readiness at {ready_at:?}");
+            assert!(checked_at < soon, "{shape}: link check at {checked_at:?}");
+            assert!(
+                snapshot_at >= LATE_ANSWER,
+                "{shape}: read at {snapshot_at:?}"
+            );
             rib_task.abort();
         }
     }
