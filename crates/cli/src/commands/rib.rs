@@ -1237,7 +1237,7 @@ impl Serialize for JsonBgpLsRouteRef<'_> {
             &hex_lower(&route.route_distinguisher),
         )?;
         map.serialize_entry("payload", &hex_lower(&route.payload))?;
-        map.serialize_entry("descriptor", &hex_lower(&route.descriptor))?;
+        map.serialize_entry("descriptor", &hex_lower(&route.raw_descriptor))?;
         map.serialize_entry("next_hop", &route.next_hop)?;
         map.serialize_entry("peer_address", &route.peer_address)?;
         map.serialize_entry("as_path", &route.as_path)?;
@@ -5000,7 +5000,7 @@ mod tests {
             nlri_type_name: "future-type".into(),
             route_distinguisher: vec![0, 255],
             payload: vec![1, 171],
-            descriptor: vec![2, 205],
+            raw_descriptor: vec![2, 205],
             next_hop: "2001:db8::1".into(),
             peer_address: "fe80::2%eth0".into(),
             peer_interface: String::new(),

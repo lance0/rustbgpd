@@ -319,6 +319,7 @@ jobs:
           bash -n .github/scripts/install-buf.sh
           bash -n scripts/check-proto.sh
           shellcheck .github/scripts/install-buf.sh scripts/check-proto.sh
+          python3 -m unittest -v scripts/test_check_proto_names.py
           case "${GITHUB_EVENT_NAME:-}" in
             pull_request) base=HEAD^1 ;;
             push)

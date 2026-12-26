@@ -4708,7 +4708,7 @@ pub(crate) fn bgpls_route_to_proto(route: &BgpLsRibRoute) -> proto::BgpLsRouteEn
             .route_distinguisher
             .map_or_else(Vec::new, |rd| rd.to_vec()),
         payload: route.nlri.payload.to_vec(),
-        descriptor: route
+        raw_descriptor: route
             .nlri
             .descriptor_bytes()
             .map_or_else(Vec::new, ToOwned::to_owned),

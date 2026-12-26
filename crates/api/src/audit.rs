@@ -251,13 +251,13 @@ pub(crate) fn apply_evpn_runtime_summary(
 pub(crate) fn set_peer_group_summary(
     name: &str,
     md5_password_present: bool,
-    has_md5_password: Option<bool>,
+    md5_password_set: Option<bool>,
 ) -> GrpcRequestSummary {
     debug_assert!(CREDENTIAL_MASK_TABLE.contains(&"PeerGroupDefinition.md5_password"));
     let md5_state = if md5_password_present {
         "set_redacted"
     } else {
-        match has_md5_password {
+        match md5_password_set {
             Some(false) => "clear",
             Some(true) | None => "preserve",
         }

@@ -163,8 +163,8 @@ shape itself does not raise the tier.
 
 | RPC | Tier | Notes |
 |-----|------|-------|
-| `ListPeerGroups` | `sensitive_read` | Exposes group templates including inherited policy chain names; `md5_password` is redacted from read responses and represented by `has_md5_password`. |
-| `GetPeerGroup` | `sensitive_read` | Single-group; `md5_password` is redacted from read responses and represented by `has_md5_password`. |
+| `ListPeerGroups` | `sensitive_read` | Exposes group templates including inherited policy chain names; `md5_password` is redacted from read responses and represented by `md5_password_set`. |
+| `GetPeerGroup` | `sensitive_read` | Single-group; `md5_password` is redacted from read responses and represented by `md5_password_set`. |
 | `SetPeerGroup` | `operator_only` | Edits propagate to every neighbor inheriting the group — blast radius is N peers, not one. `md5_password` may be set when creating a group, but changing `md5_password`, `ttl_security`, or `ttl_security_hops` on an existing group is rejected `FAILED_PRECONDITION`: the inbound listener key/TTL inventory is updated only by startup or SIGHUP reload. |
 | `DeletePeerGroup` | `operator_only` | Same propagation; returns `NOT_FOUND` if absent and `FAILED_PRECONDITION` if still referenced by neighbors, dynamic ranges, neighbor sets, or FIB tables. |
 | `SetNeighborPeerGroup` | `mutating` | Single-neighbor reassignment. |
@@ -356,7 +356,7 @@ specific method if the model warrants it.
    Read paths never echo secret material back:
    `ListPeerGroups` and `GetPeerGroup` redact `md5_password` instead
    of returning the stored value, while preserving a non-secret
-   optional `has_md5_password` signal for safe read/modify/write
+   optional `md5_password_set` signal for safe read/modify/write
    preservation. The model does
    not need a separate "credential-write" tier yet — the existing tiers
    plus mandatory audit redaction cover the current surface.

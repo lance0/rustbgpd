@@ -255,7 +255,7 @@ impl From<JsonPeerGroupDefinition> for proto::PeerGroupDefinition {
             export_policy: j.export_policy.into_iter().map(Into::into).collect(),
             import_policy_chain: j.import_policy_chain,
             export_policy_chain: j.export_policy_chain,
-            has_md5_password,
+            md5_password_set: has_md5_password,
         }
     }
 }
@@ -363,7 +363,7 @@ mod tests {
         assert_eq!(proto.export_policy_chain, vec!["to-transit".to_string()]);
         assert_eq!(proto.route_reflector_client, Some(true));
         assert_eq!(proto.paths_limit_receive_max, Some(7));
-        assert_eq!(proto.has_md5_password, None);
+        assert_eq!(proto.md5_password_set, None);
     }
 
     #[test]
@@ -375,7 +375,7 @@ mod tests {
         let preserve: JsonPeerGroupDefinition = serde_json::from_str(preserve_json).unwrap();
         let preserve = proto::PeerGroupDefinition::from(preserve);
         assert_eq!(preserve.md5_password, None);
-        assert_eq!(preserve.has_md5_password, Some(true));
+        assert_eq!(preserve.md5_password_set, Some(true));
 
         let clear_json = r#"{
             "families": ["ipv4_unicast"],
@@ -384,6 +384,6 @@ mod tests {
         let clear: JsonPeerGroupDefinition = serde_json::from_str(clear_json).unwrap();
         let clear = proto::PeerGroupDefinition::from(clear);
         assert_eq!(clear.md5_password, None);
-        assert_eq!(clear.has_md5_password, Some(false));
+        assert_eq!(clear.md5_password_set, Some(false));
     }
 }
