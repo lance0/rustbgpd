@@ -4061,6 +4061,29 @@ async fn commit_static_neighbors_locked(
             .await);
         }
     };
+    // First: a session can refuse an edit in place, and undoing it resets nothing.
+    let undo = scope == TransactionConfigScope::FullRestore;
+    for [config, prior] in in_place {
+        let new_routes = config.local_ipv6_nexthop != prior.local_ipv6_nexthop
+            || config.remove_private_as != prior.remove_private_as;
+        match hot_update_static_peer(peer_mgr_tx, config, undo).await {
+            Ok(rebuilt) => applied.push(AppliedStaticOp::HotUpdated {
+                prior: Box::new(prior),
+                peer_sees: new_routes || rebuilt,
+            }),
+            Err(error) => {
+                progress.begin_settling();
+                return Err(rollback_static_and_snapshot(
+                    peer_mgr_tx,
+                    peer_mgr_internal_tx,
+                    applied,
+                    rollback,
+                    error.into(),
+                )
+                .await);
+            }
+        }
+    }
     for config in added {
         if let Some(error) = runtime_added_neighbor_inbound_auth_error(&config) {
             progress.begin_settling();
@@ -4104,26 +4127,6 @@ async fn commit_static_neighbors_locked(
                 .await);
             }
         }
-    }
-    let undo = scope == TransactionConfigScope::FullRestore;
-    for [config, prior] in in_place {
-        let peer_sees = config.local_ipv6_nexthop != prior.local_ipv6_nexthop
-            || config.remove_private_as != prior.remove_private_as;
-        if let Err(error) = hot_update_static_peer(peer_mgr_tx, config, undo).await {
-            progress.begin_settling();
-            return Err(rollback_static_and_snapshot(
-                peer_mgr_tx,
-                peer_mgr_internal_tx,
-                applied,
-                rollback,
-                error.into(),
-            )
-            .await);
-        }
-        applied.push(AppliedStaticOp::HotUpdated {
-            prior: Box::new(prior),
-            peer_sees,
-        });
     }
     for peer in neighbor_diff.removed {
         match delete_static_peer(peer_mgr_tx, peer.clone()).await {
@@ -4971,12 +4974,12 @@ async fn reconfigure_static_peer(
 
 /// Apply an edit in place, as SIGHUP does. A session whose routes wait for
 /// room in the RIB can refuse it. An undo must not fail for that, so it then
-/// rebuilds the neighbor.
+/// rebuilds the neighbor and returns `true`.
 async fn hot_update_static_peer(
     peer_mgr_tx: &mpsc::Sender<PeerManagerCommand>,
     config: PeerManagerNeighborConfig,
     undo: bool,
-) -> Result<(), ConfigTransactionApplyError> {
+) -> Result<bool, ConfigTransactionApplyError> {
     let (reply_tx, reply_rx) = oneshot::channel();
     peer_mgr_tx
         .send(PeerManagerCommand::HotUpdatePeer {
@@ -4995,10 +4998,12 @@ async fn hot_update_static_peer(
                 .to_string(),
         })?;
     match outcome {
-        OwnedHotUpdatePeerOutcome::Success { .. } => Ok(()),
+        OwnedHotUpdatePeerOutcome::Success { .. } => Ok(false),
         OwnedHotUpdatePeerOutcome::RejectedNoEffect(error) if undo => {
             warn!(%error, "in-place undo refused; rebuilding the neighbor");
-            return reconfigure_static_peer(peer_mgr_tx, config).await.map(drop);
+            return reconfigure_static_peer(peer_mgr_tx, config)
+                .await
+                .map(|_| true);
         }
         OwnedHotUpdatePeerOutcome::RejectedNoEffect(error) => {
             Err(PeerReconfigureError::NoEffect(error))
@@ -5014,18 +5019,28 @@ enum AppliedStaticOp {
     Added(PeerKey),
     HotUpdated {
         prior: Box<PeerManagerNeighborConfig>,
-        /// The edit changes routes that the peer has received.
+        /// The edit changed routes that the peer has received, or reset it.
         peer_sees: bool,
     },
     Deleted(Box<PeerManagerNeighborConfig>),
     Modified(Box<PeerManagerNeighborConfig>),
 }
 
+/// Returns whether a peer saw a change or its undo. An add, delete or modify
+/// started, stopped (with a Cease) or replaced a session.
 async fn rollback_static_ops(
     peer_mgr_tx: &mpsc::Sender<PeerManagerCommand>,
     applied: Vec<AppliedStaticOp>,
-) -> Result<(), ConfigTransactionApplyError> {
+) -> Result<bool, ConfigTransactionApplyError> {
+    let mut peers_touched = false;
     for op in applied.into_iter().rev() {
+        peers_touched |= !matches!(
+            op,
+            AppliedStaticOp::HotUpdated {
+                peer_sees: false,
+                ..
+            }
+        );
         match op {
             AppliedStaticOp::Added(peer) => {
                 delete_static_peer(peer_mgr_tx, peer)
@@ -5046,7 +5061,7 @@ async fn rollback_static_ops(
                     })?;
             }
             AppliedStaticOp::HotUpdated { prior, .. } => {
-                hot_update_static_peer(peer_mgr_tx, *prior, true)
+                peers_touched |= hot_update_static_peer(peer_mgr_tx, *prior, true)
                     .await
                     .map_err(|error| {
                         ConfigTransactionApplyError::Internal(format!(
@@ -5065,7 +5080,7 @@ async fn rollback_static_ops(
             }
         }
     }
-    Ok(())
+    Ok(peers_touched)
 }
 
 async fn rollback_static_and_snapshot(
@@ -5078,10 +5093,6 @@ async fn rollback_static_and_snapshot(
     if original.fence_reason.is_some() {
         return original;
     }
-    // An applied add, delete or modify started, stopped (with a Cease) or
-    // replaced a session, which its peer saw even though it was undone.
-    let unseen = |op: &_| matches!(op, AppliedStaticOp::HotUpdated { peer_sees, .. } if !peer_sees);
-    let peers_touched = !applied.iter().all(unseen);
     let static_rollback = rollback_static_ops(peer_mgr_tx, applied).await;
     let gates_moved = rollback.gates_moved();
     let snapshot_rollback = restore_preloaded_config_snapshot(
@@ -5090,7 +5101,7 @@ async fn rollback_static_and_snapshot(
     )
     .await;
     match (static_rollback, snapshot_rollback) {
-        (Ok(()), Ok(())) => original.snapshot_restored(peers_touched || gates_moved),
+        (Ok(peers_touched), Ok(())) => original.snapshot_restored(peers_touched || gates_moved),
         (static_result, snapshot_result) => combine_rollback_errors(
             &original.error,
             "static rollback",

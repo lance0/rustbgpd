@@ -248,10 +248,13 @@ applies them in place, as SIGHUP does, and the session stays up:
 - `gr_peer_restart_time_max`, `gr_stale_routes_time`
 - `local_ipv6_nexthop`, `remove_private_as`
 
+`log_level` is the exception: a transaction saves it, and it takes effect at the
+next SIGHUP or restart.
+
 The same holds when the transaction is aborted, times out or fails. An edit of
 the last four can be refused, with no effect, while the RIB has no room for the
-routes that the neighbor sent. Its undo is not refused: it then rebuilds the
-neighbor, which resets the session.
+routes that the neighbor sent or when its session does not answer in time. Its
+undo is not refused: it then rebuilds the neighbor, which resets the session.
 
 For any other field a transaction rebuilds the neighbor and so resets its
 session, although SIGHUP applies many of them in place, such as the prefix

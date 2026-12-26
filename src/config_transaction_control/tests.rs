@@ -11039,6 +11039,110 @@ async fn a_refused_undo_in_place_rebuilds_the_neighbor() {
     }
 }
 
+/// Run a modify of one or two neighbors against a manager that refuses the
+/// edits in place from number `refused_from` on. Returns the error and the
+/// number of rebuilds that the manager was asked for.
+async fn modify_with_refused_edits_in_place(
+    edits: &[(&str, &str)],
+    refused_from: usize,
+) -> (ConfigTransactionApplyError, usize) {
+    let previous_toml = base_toml("[[neighbors]]\naddress = \"10.0.0.3\"\nremote_asn = 65003\n");
+    let mut candidate_toml = previous_toml.clone();
+    for (anchor, edit) in edits {
+        candidate_toml = candidate_toml.replace(anchor, &format!("{anchor}\n{edit}"));
+    }
+    let modify = plan(
+        RuntimeConfigTransactionStatus::Committable,
+        vec!["[[neighbors]] modify".to_string()],
+    );
+    let snapshot_toml = Arc::new(Mutex::new(previous_toml.clone()));
+    let peers = Arc::new(Mutex::new(vec![
+        peer_config_from_toml(&previous_toml, "10.0.0.2"),
+        peer_config_from_toml(&previous_toml, "10.0.0.3"),
+    ]));
+    let internal_tx = spawn_typed_transaction_manager(snapshot_toml.clone(), modify.clone());
+    let (manager_tx, manager_rx) = mpsc::channel(8);
+    tokio::spawn(fake_snapshot_peer_manager(
+        manager_rx,
+        modify,
+        snapshot_toml,
+        peers,
+    ));
+    let (peer_tx, mut peer_rx) = mpsc::channel(8);
+    let rebuilds = Arc::new(AtomicUsize::new(0));
+    let counted = rebuilds.clone();
+    tokio::spawn(async move {
+        let mut in_place = 0;
+        while let Some(command) = peer_rx.recv().await {
+            match command {
+                PeerManagerCommand::HotUpdatePeer { reply, .. } if in_place >= refused_from => {
+                    let refusal = PeerLifecycleError::Precondition("routes wait".to_string());
+                    let _ = reply.send(OwnedHotUpdatePeerOutcome::RejectedNoEffect(refusal));
+                }
+                command => {
+                    in_place +=
+                        usize::from(matches!(command, PeerManagerCommand::HotUpdatePeer { .. }));
+                    if matches!(command, PeerManagerCommand::ReconfigurePeer { .. }) {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                    }
+                    manager_tx.send(command).await.unwrap();
+                }
+            }
+        }
+    });
+    let (config_tx, mut config_rx) = mpsc::channel(8);
+    tokio::spawn(async move {
+        if let Some(ConfigEvent::ConfigTransactionCommitted {
+            ack: Some(ConfigPersistAck::Staged { staged, commit }),
+            ..
+        }) = config_rx.recv().await
+        {
+            staged.send(Ok(())).unwrap();
+            if let Ok(reply) = commit.await {
+                let _ = reply.send(ConfigPersistCommitOutcome::NotPublished(
+                    "persist failed".to_string(),
+                ));
+            }
+        }
+    });
+    let error = apply_config_transaction_with_internal(
+        deps(None, peer_tx, Some(config_tx), Vec::new()),
+        proto::ApplyConfigTransactionRequest {
+            candidate_toml,
+            expected_runtime_snapshot_token: "kv1:old:1".to_string(),
+            client_request_id: String::new(),
+            comment: String::new(),
+            confirm_id: String::new(),
+            confirm_timeout_seconds: 0,
+        },
+        internal_tx,
+    )
+    .await
+    .unwrap_err();
+    (error, rebuilds.load(Ordering::SeqCst))
+}
+
+/// The peer sees the reset of an undo that had to rebuild its neighbor, so the
+/// error carries the compensation marker even if the edit itself was unseen.
+#[tokio::test]
+async fn an_undo_that_rebuilds_a_neighbor_is_reported_as_compensated() {
+    let edit = [("remote_asn = 65002", "gr_stale_routes_time = 200")];
+    let (error, rebuilds) = modify_with_refused_edits_in_place(&edit, 1).await;
+    assert_eq!(rebuilds, 1);
+    compensated(&error);
+}
+
+/// An edit in place can be refused, so it runs before any session is reset.
+#[tokio::test]
+async fn a_refused_edit_in_place_resets_no_other_neighbor() {
+    let edits = [
+        ("remote_asn = 65002", "hold_time = 30"),
+        ("remote_asn = 65003", "gr_stale_routes_time = 200"),
+    ];
+    let (error, rebuilds) = modify_with_refused_edits_in_place(&edits, 0).await;
+    assert_eq!(rebuilds, 0, "{error:?}");
+}
+
 /// The error a transaction reported under the fully-compensated marker.
 /// Panics when the error is unmarked: the failure followed a runtime change
 /// a peer or the kernel saw, which a bare code would hide from the caller.
