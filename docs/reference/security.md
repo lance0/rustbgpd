@@ -214,9 +214,9 @@ Preferred posture:
   are covered by the same `candidate_toml=<redacted>` summary; transaction
   apply comments are recorded only as present/absent.
 - Peer-group read RPCs redact `md5_password` rather than echoing stored
-  secret material; they expose only the non-secret `has_md5_password`
+  secret material; they expose only the non-secret `md5_password_set`
   presence flag. The write path preserves an omitted redacted MD5 value by
-  default. `has_md5_password=false` creates a new group without a password;
+  default. `md5_password_set=false` creates a new group without a password;
   on an existing group, any change to `md5_password`, `ttl_security`, or
   `ttl_security_hops` returns `FAILED_PRECONDITION`, even when the group has
   no password yet. Edit the configuration file and send SIGHUP (or restart)

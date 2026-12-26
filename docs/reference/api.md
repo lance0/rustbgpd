@@ -2189,9 +2189,9 @@ fields the definition does not carry, such as `role`, `strict_role`,
 configured values. When an inherited setting changes, the
 daemon recomputes effective per-neighbor config and reconciles only the peers
 that reference that group. Read responses redact `md5_password` and expose
-only the non-secret `has_md5_password` presence flag. `SetPeerGroup` preserves
+only the non-secret `md5_password_set` presence flag. `SetPeerGroup` preserves
 the existing stored MD5 password when the field is omitted or set to `true`
-without a new `md5_password`. Setting `has_md5_password = false` with no
+without a new `md5_password`. Setting `md5_password_set = false` with no
 `md5_password` creates a new group without a password; it can't remove the
 password of an existing group. On an existing group, any change to
 `md5_password`, `ttl_security`, or `ttl_security_hops` returns
