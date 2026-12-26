@@ -618,6 +618,7 @@ impl Config {
                     .get(name)
                     .ok_or_else(|| ConfigError::UndefinedPeerGroup {
                         name: name.to_string(),
+                        context: None,
                     })
             })
             .transpose()

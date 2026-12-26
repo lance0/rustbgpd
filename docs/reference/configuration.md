@@ -722,8 +722,9 @@ configuration transaction name `config_epoch` or
 section. The v1 transaction rejects such a candidate outright instead of
 persisting or partly adopting it. A runtime mutation rewrites the file with the
 explicit effective epoch and boolean. That does not change the effective
-posture, and neither does a file that leaves them out again: reloading either
-one keeps the running tuple and logs nothing, `rbgp config plan` reports no
+posture. Neither does a file that leaves them out, if their defaults have the
+same effective epoch and boolean: reloading either one keeps the running tuple
+and logs nothing, `rbgp config plan` reports no
 changes, and `rustbgpd --diff` and `rbgp config diff` print the tuple
 transition as information only.
 
@@ -6583,8 +6584,9 @@ transaction; the boot banner names the suffix).
 Confirm and successful rollback become terminal after locator removal and its
 parent-directory `fsync`; later metadata/raw removal and pending-directory
 `fsync` are warning-only. All pending and staging files are daemon-owned regular
-files with mode `0600`, and a writer or present pending object requires
-daemon-owned real parents that are not group- or world-writable. Locator
+files with mode `0600`. The state directory and the directory of the config file
+(and of its target, if the path is a symbolic link) must belong to the daemon's
+user and not be group- or world-writable. Locator
 absence carries no authority and does not impose this storage policy on an
 ordinary launch path.
 

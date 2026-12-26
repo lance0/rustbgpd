@@ -758,7 +758,20 @@ prefix = "10.0.0.0/24"
 peer_group = "nonexistent"
 "#;
     let err = parse(toml).unwrap_err();
-    assert!(matches!(err, ConfigError::UndefinedPeerGroup { name } if name == "nonexistent"));
+    let rendered = err.to_string();
+    assert!(
+        rendered.contains("dynamic_neighbors[0]")
+            && rendered.contains("10.0.0.0/24")
+            && rendered.contains("nonexistent"),
+        "startup/--check error must name index, prefix and group: {rendered}"
+    );
+    assert!(matches!(
+        &err,
+        ConfigError::UndefinedPeerGroup { name, context: Some(context) }
+            if name == "nonexistent"
+                && context.contains("dynamic_neighbors[0]")
+                && context.contains("10.0.0.0/24")
+    ));
 }
 
 #[test]

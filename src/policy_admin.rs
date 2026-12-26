@@ -503,7 +503,7 @@ pub(crate) fn catalog_config_error(error: ConfigError) -> CatalogMutationError {
         ConfigError::UndefinedPolicy { name } => {
             CatalogMutationError::not_found(format!("policy {name} not found"))
         }
-        ConfigError::UndefinedPeerGroup { name } => {
+        ConfigError::UndefinedPeerGroup { name, .. } => {
             CatalogMutationError::not_found(format!("peer group {name} not found"))
         }
         other => CatalogMutationError::invalid(other.to_string()),
@@ -1253,6 +1253,18 @@ mod tests {
     use crate::test_support::{
         assert_tier_authorized_test_config, tier_authorized_uds_test_config,
     };
+
+    #[test]
+    fn dynamic_range_with_an_unknown_peer_group_is_not_found() {
+        let error = ConfigError::UndefinedPeerGroup {
+            name: "gone".to_string(),
+            context: Some("dynamic_neighbors[0] (10.0.0.0/24)".to_string()),
+        };
+        assert!(matches!(
+            catalog_config_error(error),
+            CatalogMutationError::NotFound(_)
+        ));
+    }
 
     fn minimal_config() -> Config {
         let toml = r#"

@@ -4435,6 +4435,50 @@ async fn v3_publication_failure_without_authority_is_failed_precondition() {
     std::fs::set_permissions(&pending_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+#[tokio::test]
+async fn v3_group_writable_directory_refusal_names_the_directory_and_the_fix() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let harness = v3_external_fence_harness(RuntimeConfigTransactionStatus::Rejected);
+    let uid = nix::unistd::geteuid().as_raw();
+    let config_dir = std::fs::canonicalize(harness.locator.parent().unwrap()).unwrap();
+    let state_dir = std::fs::canonicalize(harness.journal.parent().unwrap()).unwrap();
+
+    for (label, dir) in [("config", &config_dir), ("state", &state_dir)] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let Err(error) = harness
+            .controller
+            .clone()
+            .apply(confirmed_dynamic_request(
+                harness.current_toml.clone(),
+                &format!("confirm-0775-{label}"),
+                60,
+            ))
+            .await
+        else {
+            panic!("0775 {label} directory must refuse confirmed apply");
+        };
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let ConfigTransactionApplyError::FailedPrecondition(message) = error else {
+            panic!("expected FailedPrecondition for 0775 {label} dir, got: {error:?}");
+        };
+        let dir = dir.display();
+        assert_eq!(
+            message,
+            format!(
+                "refusing confirmed apply: v3 pending authority publication failed: directory \
+                 {dir} has mode 0775 and owner uid {uid}, but it must belong to the daemon \
+                 (uid {uid}) and not be group- or world-writable; run `chmod go-w '{dir}'`; the \
+                 candidate and runtime remain untouched"
+            ),
+            "{label}"
+        );
+        assert!(!harness.locator.exists());
+        assert!(!harness.journal.exists());
+    }
+}
+
 /// The file check comes before the publication, so a stop during the refusal
 /// cannot leave a journal that the changed files make a start refuse.
 #[tokio::test]

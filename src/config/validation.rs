@@ -1835,6 +1835,7 @@ impl Config {
             let Some(group) = self.peer_groups.get(&dn.peer_group) else {
                 return Err(ConfigError::UndefinedPeerGroup {
                     name: dn.peer_group.clone(),
+                    context: Some(format!("dynamic_neighbors[{i}] ({})", dn.prefix)),
                 });
             };
 

@@ -140,8 +140,12 @@ class RepositoryTests(unittest.TestCase):
                 "rpc AddPath(AddPathRequest)", "rpc AddPathRenamed(AddPathRequest)", 1
             ),
             "field renamed": proto.replace(
-                "message AddPathRequest {\n  string prefix = 1;",
-                "message AddPathRequest {\n  string prefix_renamed = 1;",
+                "message AddPathRequest {\n"
+                "  // Host bits are masked: 198.51.100.1 with length 24 is 198.51.100.0/24.\n"
+                "  string prefix = 1;",
+                "message AddPathRequest {\n"
+                "  // Host bits are masked: 198.51.100.1 with length 24 is 198.51.100.0/24.\n"
+                "  string prefix_renamed = 1;",
                 1,
             ),
             "nested field renamed": proto.replace(

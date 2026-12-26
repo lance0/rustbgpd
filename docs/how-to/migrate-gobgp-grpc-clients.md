@@ -12,6 +12,8 @@ This guide maps [GoBGP v3.37.0](https://github.com/osrg/gobgp/blob/v3.37.0/api/g
 The examples use global IPv4 routes. Run them from the repository root
 with `SOCKET` set to the absolute path of your lab daemon's
 [Unix socket](../reference/api.md).
+`grpcurl` 1.9.2 and 1.9.3 ignore `-unix` when dialing; on those versions,
+replace `-unix "$SOCKET"` with `"unix://$SOCKET"`, or upgrade to 1.9.4.
 The writes can advertise a route or drop traffic.
 
 ## Add and withdraw unicast paths

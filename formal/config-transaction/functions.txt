@@ -1,4 +1,4 @@
-reviewed: fa1e744152bb6c49
+reviewed: c5ea3e1e392f1e35
 src/config_transaction_control.rs check_revertible 5858380a0337e32d
 src/config_transaction_control.rs ConfigTransactionController::revertible_document 0393527e4ea80adc
 src/config_transaction_control.rs ConfigTransactionController::refuse_changed_sources 66a27ca405296ec6
@@ -20,7 +20,7 @@ src/config_persister.rs ConfigPersister::persist 9813f565ecd1c419
 src/config_persister.rs ConfigPersister::verify_on_disk 4d9964db9c2fe1b5
 src/confirm_journal.rs StagedWrite::commit_if acf0ed43de571cee
 src/confirm_journal.rs StagedWrite::publish_with 1d7a3b0cc47530f2
-src/confirm_journal/v3.rs LaunchIdentity::boot_revert_check_io_with 8859be2e18ac46ba
+src/confirm_journal/v3.rs LaunchIdentity::boot_revert_check_io_with 3030826091e1d2bf
 src/confirm_journal/v3.rs LaunchIdentity::publish_with 4f229372a0c1fb81
 src/confirm_journal/v3.rs PendingFiles::remove_locator_authority 6c1d1ab3cf98485a
 src/confirm_journal/v3.rs Entry::publish_with 0a1b137c28d32b1a
@@ -29,7 +29,7 @@ src/gnmi_set_bridge.rs apply_transaction_to_config daf659f8b0d03981
 src/config/mod.rs ConfigDiff::normalize_running_fib 7bb3a18a7fbf3166
 src/peer_manager/reconcile.rs PeerManager::verified_external_inputs b844e801dd673261
 src/peer_manager/reconcile.rs PeerManager::finish_config_transaction_plan 66e7733ce20e1fe6
-src/config_transaction_control.rs ConfigTransactionController::apply_confirmed_locked 0969ec7f5da12506
+src/config_transaction_control.rs ConfigTransactionController::apply_confirmed_locked 50cba0115e8aa17b
 src/config/mod.rs classify_config_transaction_v1 a331a956306ef1ee
 src/config_transaction_control.rs resolve_static_neighbors 369012f1cec92103
 src/config_transaction_control.rs resolve_peer_session_reshape_targets 23f21cad05ba3915

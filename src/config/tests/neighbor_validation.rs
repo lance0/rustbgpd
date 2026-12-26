@@ -136,6 +136,26 @@ fn link_local_neighbors_may_share_an_address_across_interfaces() {
 }
 
 #[test]
+fn neighbor_set_rejects_empty_and_whitespace_names_with_quoted_table_key() {
+    for bad_name in ["", "  "] {
+        let toml = format!(
+            "{header}\n[policy.neighbor_sets.{bad_name:?}]\nremote_asns = [65001]\n",
+            header = valid_toml(),
+        );
+        let Err(ConfigError::InvalidNeighborSet { reason }) = parse(&toml) else {
+            panic!("neighbor_set {bad_name:?} must be rejected");
+        };
+        assert_eq!(
+            reason,
+            format!(
+                "[policy.neighbor_sets.{bad_name:?}]: give the neighbor set a name \
+                 containing a non-whitespace character"
+            )
+        );
+    }
+}
+
+#[test]
 fn neighbor_set_rejects_bare_shared_link_local_address() {
     let result = parse(&same_address_pair(
         "",

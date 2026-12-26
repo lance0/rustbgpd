@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package rustbgpd.v1;
 
+option go_package = "github.com/lance0/rustbgpd/proto/rustbgpd/v1;rustbgpdv1";
 option java_multiple_files = true;
 option java_package = "com.rustbgpd.v1";
 
@@ -56,40 +57,6 @@ enum BfdSessionState {
   BFD_SESSION_STATE_DOWN = 2;
   BFD_SESSION_STATE_INIT = 3;
   BFD_SESSION_STATE_UP = 4;
-}
-
-message ErrorDetail {
-  oneof kind {
-    BgpProtocolError bgp = 1;
-    ResourceLimitError resource = 2;
-    ConfigError config = 3;
-  }
-}
-
-message BgpProtocolError {
-  uint32 error_code = 1;
-  uint32 error_subcode = 2;
-  string description = 3;
-  string peer_address = 4;
-  // Interface of a scoped (IPv6 link-local) neighbor named by peer_address;
-  // empty for a numbered one.
-  string peer_interface = 5;
-}
-
-message ResourceLimitError {
-  string limit_name = 1;
-  uint64 current_value = 2;
-  uint64 max_value = 3;
-  string peer_address = 4;
-  // Interface of a scoped (IPv6 link-local) neighbor named by peer_address;
-  // empty for a numbered one.
-  string peer_interface = 5;
-}
-
-message ConfigError {
-  string field_path = 1;
-  string message = 2;
-  string provided_value = 3;
 }
 
 // ---------------------------------------------------------------------------
@@ -622,8 +589,10 @@ message NeighborConfig {
   // l3vpn_ipv4_unicast, l3vpn_ipv6_unicast, ipv4_labeled_unicast,
   // ipv6_labeled_unicast, or rtc.
   // On create, unmasked empty inherits; masked empty is invalid. Without
-  // a group, IPv4 peers default to IPv4 unicast, IPv6 peers to both unicast
-  // families. Reads report the effective list.
+  // a group, or when the group sets no families, IPv4 peers default to
+  // IPv4 unicast and IPv6 peers to both unicast families. Reads report
+  // the configured list, not what was sent in the OPEN: ipv4_unicast stays in
+  // it even if disable_ipv4_unicast keeps it out of the OPEN.
   repeated string families = 6;
   // Private AS removal mode: "", "remove", "all", or "replace".
   // Empty inherits on create and means disabled on read.
@@ -3058,6 +3027,7 @@ enum ExplainDecision {
 }
 
 message ExplainAdvertisedRouteRequest {
+  // A neighbor whose session is down returns NOT_FOUND, like an unknown one.
   string peer_address = 1;
   string prefix = 2;
   uint32 prefix_length = 3;
@@ -4430,6 +4400,7 @@ service InjectionService {
 }
 
 message AddPathRequest {
+  // Host bits are masked: 198.51.100.1 with length 24 is 198.51.100.0/24.
   string prefix = 1;
   uint32 prefix_length = 2;
   // Next hop of the injected route. An unspecified address ("0.0.0.0" or
@@ -4491,6 +4462,7 @@ enum PathInjectOutcome {
 }
 
 message DeletePathRequest {
+  // Host bits are masked, as in AddPathRequest.
   string prefix = 1;
   uint32 prefix_length = 2;
   reserved 3;
@@ -4713,7 +4685,8 @@ message FlowSpecComponent {
   // For type 1/2: IP prefix string (e.g. "10.0.0.0/24" or "2001:db8::/32").
   string prefix = 2;
   // For numeric/bitmask types: human-readable operator expression
-  // (e.g. "=80", ">=1024 & <=65535").
+  // (e.g. "==80", ">=1024 & <=65535", "0x0002/match"). Requests also accept
+  // other spellings, such as "=80" or "2"; reads return this canonical form.
   string value = 3;
   // For type 1/2 with IPv6: prefix bit offset (RFC 8956 §3.1). Default 0.
   uint32 offset = 4;

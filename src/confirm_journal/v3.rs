@@ -237,6 +237,7 @@ impl LaunchIdentity {
             let (_, file) = target.replace_retaining_file(raw_toml.as_bytes())?;
             (file, Some(backup_suffix))
         };
+        let accepted = accepted.with_restored_write_mtime(super::file_mtime(&restored_file));
         accepted.record_published_file(restored_file);
 
         step(BootStep::LocatorUnlink)?;
@@ -471,12 +472,19 @@ impl PublishError {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn kind(&self) -> io::ErrorKind {
         self.error.kind()
     }
 
     pub(crate) fn authority_retained(&self) -> bool {
         self.authority_retained
+    }
+}
+
+impl std::fmt::Display for PublishError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.error, formatter)
     }
 }
 
@@ -967,14 +975,42 @@ impl Directory {
         use nix::unistd::geteuid;
 
         let metadata = self.file.metadata()?;
-        if !metadata.is_dir()
-            || metadata.uid() != geteuid().as_raw()
-            || metadata.mode() & 0o022 != 0
-        {
-            return Err(invalid("unsafe pending parent owner, type, or mode"));
+        if !metadata.is_dir() {
+            return Err(invalid(format!(
+                "{} is not a directory",
+                self.real_path.display()
+            )));
         }
-        Ok(())
+        match unsafe_directory(
+            &self.real_path,
+            metadata.mode() & 0o7777,
+            metadata.uid(),
+            geteuid().as_raw(),
+        ) {
+            Some(reason) => Err(invalid(reason)),
+            None => Ok(()),
+        }
     }
+}
+
+/// Why the directory cannot hold a pending transaction, and what to do.
+fn unsafe_directory(path: &Path, mode: u32, owner: u32, daemon: u32) -> Option<String> {
+    if owner == daemon && mode & 0o022 == 0 {
+        return None;
+    }
+    let path = path.display();
+    // No command for a directory of another user or with the sticky bit: it
+    // can be a shared one, such as /tmp.
+    let fix = if owner == daemon && mode & 0o1000 == 0 {
+        let quoted = path.to_string().replace('\'', r"'\''");
+        format!("run `chmod go-w '{quoted}'`")
+    } else {
+        format!("use a directory that uid {daemon} owns and no other user writes to")
+    };
+    Some(format!(
+        "directory {path} has mode {mode:04o} and owner uid {owner}, but it must belong to \
+         the daemon (uid {daemon}) and not be group- or world-writable; {fix}"
+    ))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1712,6 +1748,27 @@ mod tests {
 
     use super::*;
     use crate::test_support::tier_authorized_uds_test_config;
+
+    #[test]
+    fn unsafe_directory_suggests_only_a_command_that_is_safe_to_run() {
+        let reason = |path: &str, mode, owner| unsafe_directory(Path::new(path), mode, owner, 1000);
+
+        assert_eq!(reason("/etc/rustbgpd", 0o755, 1000), None);
+        assert_eq!(
+            reason("/srv/it's here", 0o775, 1000).unwrap(),
+            "directory /srv/it's here has mode 0775 and owner uid 1000, but it must belong to \
+             the daemon (uid 1000) and not be group- or world-writable; \
+             run `chmod go-w '/srv/it'\\''s here'`"
+        );
+        for (mode, owner) in [(0o755, 0), (0o1777, 0), (0o1777, 1000)] {
+            let shared = reason("/tmp", mode, owner).unwrap();
+            assert!(
+                shared
+                    .ends_with("; use a directory that uid 1000 owns and no other user writes to"),
+                "{shared}"
+            );
+        }
+    }
 
     #[test]
     fn v3_confirm_id_bound_matches_the_live_request_bound() {
