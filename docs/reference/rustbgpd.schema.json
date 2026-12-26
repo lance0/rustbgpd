@@ -253,14 +253,14 @@
           "description": "ASN to prepend.",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0
+          "minimum": 1
         },
         "count": {
           "description": "Number of times to prepend it.",
           "type": "integer",
           "format": "uint8",
-          "maximum": 255,
-          "minimum": 0
+          "maximum": 10,
+          "minimum": 1
         }
       },
       "additionalProperties": false,
@@ -307,21 +307,24 @@
           "type": "integer",
           "format": "uint32",
           "default": 300,
-          "minimum": 0
+          "maximum": 4294967,
+          "minimum": 100
         },
         "min_tx_interval": {
           "description": "Desired minimum transmit interval (ms). Default 300; validated ≥ 100.",
           "type": "integer",
           "format": "uint32",
           "default": 300,
-          "minimum": 0
+          "maximum": 4294967,
+          "minimum": 100
         },
         "multiplier": {
           "description": "Detection multiplier — detection time is `multiplier × negotiated\ninterval`. Default 3; validated ≥ 2.",
           "type": "integer",
           "format": "uint32",
           "default": 3,
-          "minimum": 0
+          "maximum": 255,
+          "minimum": 2
         },
         "name": {
           "description": "Unique profile name (referenced by `bfd.profile`).",
@@ -373,15 +376,15 @@
           "type": "integer",
           "format": "uint64",
           "default": 30,
-          "minimum": 0
+          "minimum": 1
         },
         "version": {
           "description": "BMP wire version framed for this collector: 3 (RFC 7854,\ndefault) or 4 (TLV framing per draft-ietf-grow-bmp-tlv-21 —\npre-IANA; Path Marking awaits a non-colliding assignment).",
           "type": "integer",
           "format": "uint8",
           "default": 3,
-          "maximum": 255,
-          "minimum": 0
+          "maximum": 4,
+          "minimum": 3
         }
       },
       "additionalProperties": false,
@@ -460,7 +463,7 @@
           "type": "integer",
           "format": "uint64",
           "default": 7200,
-          "minimum": 0
+          "minimum": 1
         },
         "max_expire_interval": {
           "description": "Operator ceiling on the effective expire interval in seconds. The\ncache-advertised End of Data expire (and `expire_interval`) is clamped\ndown to it, so this cache's VRPs are discarded once older than this\nregardless of what the cache advertises. Must be <= 172800 (the\nRFC 8210 two-day maximum) and > both `refresh_interval` and\n`retry_interval`. Unset: only the two-day maximum applies.",
@@ -469,7 +472,8 @@
             "null"
           ],
           "format": "uint64",
-          "minimum": 0
+          "maximum": 172800,
+          "minimum": 2
         },
         "md5_password": {
           "description": "TCP MD5 password (RFC 2385) installed on the RTR socket before\nconnect; the cache must hold the same key. Mutually exclusive with\n`tcp_ao`. Restart-required like the rest of `[rpki]`.",
@@ -483,14 +487,14 @@
           "type": "integer",
           "format": "uint64",
           "default": 3600,
-          "minimum": 0
+          "minimum": 1
         },
         "retry_interval": {
           "description": "RTR retry interval in seconds. Default 600.",
           "type": "integer",
           "format": "uint64",
           "default": 600,
-          "minimum": 0
+          "minimum": 1
         },
         "tcp_ao": {
           "description": "TCP-AO keyring (RFC 5925) installed on the RTR socket before connect,\nin the neighbor `tcp_ao` shape. Mutually exclusive with\n`md5_password`. Restart-required like the rest of `[rpki]`.",
@@ -724,6 +728,7 @@
           "type": "integer",
           "format": "uint32",
           "default": 32767,
+          "maximum": 65535,
           "minimum": 0
         },
         "esi": {
@@ -917,7 +922,8 @@
           ],
           "format": "uint32",
           "default": null,
-          "minimum": 0
+          "maximum": 4094,
+          "minimum": 1
         },
         "duplicate_ip_detection": {
           "description": "Optional duplicate-IP diagnostics; never suppresses routes. Disabled by default.",
@@ -945,7 +951,8 @@
             "null"
           ],
           "format": "uint32",
-          "minimum": 0
+          "maximum": 16777215,
+          "minimum": 1
         },
         "ip_vrf": {
           "description": "Optional name of an `[[evpn_ip_vrfs]]` entry that binds this\nL2VNI into Gate 9 symmetric Interface-less IRB. When set, the\ndaemon validates the referenced IP-VRF, originates local Type 5\nroutes from that VRF's kernel table, and imports remote Type 5\nroutes into the corresponding L3 FIB. Empty / unset means this\nL2VNI remains bridging-only. See ADR-0058.",
@@ -987,7 +994,8 @@
           "description": "Local VNI for this instance (`1..=16_777_215`).",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0
+          "maximum": 16777215,
+          "minimum": 1
         }
       },
       "additionalProperties": false,
@@ -1034,7 +1042,8 @@
           ],
           "format": "uint32",
           "default": null,
-          "minimum": 0
+          "maximum": 16777215,
+          "minimum": 1
         },
         "overlay_index_mac": {
           "description": "Router's MAC extended community used when\n`overlay_index_mode = \"esi\"`. This names the virtual appliance /\ntransit-switch MAC, not the PE/NVE router MAC.",
@@ -1069,13 +1078,14 @@
           "description": "VRF route table id, cross-checked against `vrf_device`'s\n`IFLA_VRF_TABLE`.",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0
+          "minimum": 1
         },
         "vni": {
           "description": "L3VNI (`1..=16_777_215`).",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0
+          "maximum": 16777215,
+          "minimum": 1
         },
         "vrf_device": {
           "description": "Linux VRF device name (operator-managed, observe-only).",
@@ -1147,7 +1157,7 @@
             "null"
           ],
           "format": "uint32",
-          "minimum": 0
+          "minimum": 1
         },
         "maximum_paths": {
           "description": "Optional maximum number of equal-cost next-hops to install per prefix\n(unicast multipath / ECMP, ADR-0066). Unset or `1` programs a single\nnext-hop — exactly today's behavior. Higher values install up to this\nmany equal-cost paths as a kernel `RTA_MULTIPATH` route. Applies to any\nhomogeneous eBGP or iBGP equal-cost group that does not have a per-class\noverride below. Distinct from `max_routes`, which caps the number of\nprefixes (rows), not the next-hops per row. Validated `>= 1`, capped at\n256.",
@@ -1157,7 +1167,8 @@
           ],
           "format": "uint32",
           "default": null,
-          "minimum": 0
+          "maximum": 256,
+          "minimum": 1
         },
         "maximum_paths_ebgp": {
           "description": "Per-class ECMP cap for **eBGP** equal-cost groups (FRR's\n`maximum-paths`). Overrides `maximum_paths` for eBGP best routes; when\nunset, eBGP groups fall back to `maximum_paths` (then `1`). Validated\n`>= 1`, capped at 256.",
@@ -1167,7 +1178,8 @@
           ],
           "format": "uint32",
           "default": null,
-          "minimum": 0
+          "maximum": 256,
+          "minimum": 1
         },
         "maximum_paths_ibgp": {
           "description": "Per-class ECMP cap for **iBGP** equal-cost groups (FRR's\n`maximum-paths ibgp`). Overrides `maximum_paths` for iBGP best routes;\nwhen unset, iBGP groups fall back to `maximum_paths` (then `1`).\nValidated `>= 1`, capped at 256.",
@@ -1177,7 +1189,8 @@
           ],
           "format": "uint32",
           "default": null,
-          "minimum": 0
+          "maximum": 256,
+          "minimum": 1
         },
         "metric": {
           "description": "Kernel route metric for daemon-owned rows. Linux treats zero as unset.",
@@ -1193,7 +1206,7 @@
           "description": "Linux route table id. Reserved tables are rejected at config\nvalidation time; use an explicit non-reserved table for the\nfirst general-FIB tranche.",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0
+          "minimum": 1
         }
       },
       "additionalProperties": false,
@@ -1242,7 +1255,7 @@
           "description": "Local autonomous system number.",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0
+          "minimum": 1
         },
         "blackhole_discard_install_burst": {
           "description": "Maximum BLACKHOLE install-attempt token-bucket burst. Must be configured\ntogether with `blackhole_discard_install_rate_per_minute`.",
@@ -1289,7 +1302,7 @@
           ],
           "format": "uint32",
           "default": null,
-          "minimum": 0
+          "minimum": 1
         },
         "ebgp_requires_policy": {
           "description": "Require explicit operator import/export policy on EBGP sessions\n(RFC 8212). Raw omission is retained alongside `config_epoch`; an\nexplicit value always keeps its stated meaning. Epoch-less and\nepoch-1 omission remain effective false forever, preserving the\nhistorical treatment of an EBGP session with no resolved policy\nchain as permit-all. Under `config_epoch = 2`, omission resolves to\nthe ADR-0119 activated secure default: effective true\n(source `epoch_2_default`), so unpoliced EBGP directions fail\nclosed as RFC 8212 requires.\n\n**Restart-required.** The enforcement mode is read once at startup and\npinned across SIGHUP: a reload reports a changed value as\nrestart-required and keeps the running daemon on its startup value, so a\nfleet-wide, two-direction import/export transition cannot hide inside a\nhot reload.\n\nWhen on, an EBGP session with no explicit operator policy in a\ndirection runs a reserved internal deny-all chain there: a missing\nimport policy makes received routes ineligible, a missing export policy\nkeeps routes out of that peer's Adj-RIB-Out. The session stays\nEstablished. The verdict is directional and independent, is decided\nbefore the implicit RFC 8326 / RFC 7999 import tails (which never count\nas operator policy), and covers every negotiated family because\nrustbgpd's policy model is neighbor-wide.\n\nThe directional policy-presence status is observable per peer.\nNeighbor detail prints an `RFC 8212 Policy:` block with separate\nimport and export verdicts (`not_required`, `present`, `missing` or\n`unknown`), and `--json` carries the same pair as\n`rfc8212_import_policy` / `rfc8212_export_policy`. The\n`bgp_rfc8212_missing_import_policy` and\n`bgp_rfc8212_missing_export_policy` gauges report where a reserved\ndeny-all chain is installed. Export explain attributes a route held\nout of a peer's Adj-RIB-Out to the `export_policy` gate with the\ndistinct code `rfc8212_missing_export_policy`, and import explain\nannotates the deciding statement rather than reporting a plain\noperator deny. `rbgp doctor` raises `peer.<address>.rfc8212_policy`,\nnaming the direction that is missing a policy.",
@@ -1451,14 +1464,14 @@
           "type": "integer",
           "format": "uint64",
           "default": 1,
-          "minimum": 0
+          "minimum": 1
         },
         "backoff_max": {
           "description": "Reconnect delay cap in seconds. Default 30.",
           "type": "integer",
           "format": "uint64",
           "default": 30,
-          "minimum": 0
+          "minimum": 1
         },
         "mode": {
           "description": "Delivery mode: `\"sample\"` (periodic resample, default) or\n`\"on_change\"` (event-driven; v1 supports the `session-state` leaf).",
@@ -1481,7 +1494,7 @@
           "type": "integer",
           "format": "uint64",
           "default": 10,
-          "minimum": 0
+          "minimum": 1
         },
         "tls_ca_file": {
           "description": "CA certificate(s) (PEM file path) used to verify the collector's\nserver certificate. Setting this enables TLS for the target.",
@@ -1666,6 +1679,7 @@
           "type": "integer",
           "format": "uint32",
           "default": 384,
+          "maximum": 511,
           "minimum": 0
         },
         "path": {
@@ -1727,16 +1741,16 @@
           "type": "integer",
           "format": "uint8",
           "default": 32,
-          "maximum": 255,
-          "minimum": 0
+          "maximum": 32,
+          "minimum": 8
         },
         "v6_aggregation_len": {
           "description": "IPv6 source aggregation prefix length (16–128). Default 64:\nper-/128 accounting is trivially evadable within one on-link\nallocation, so accounting aggregates at the /64 boundary.",
           "type": "integer",
           "format": "uint8",
           "default": 64,
-          "maximum": 255,
-          "minimum": 0
+          "maximum": 128,
+          "minimum": 16
         }
       },
       "additionalProperties": false
@@ -1777,7 +1791,7 @@
           "format": "uint16",
           "default": 4789,
           "maximum": 65535,
-          "minimum": 0
+          "minimum": 1
         },
         "learning": {
           "description": "Linux VXLAN learning mode. ADR-0091 L3VXLAN lifecycle requires\n`false` (`nolearning`); the field exists so typos or intentional\ndeviations fail validation explicitly instead of silently using the\ndefault.",
@@ -1801,7 +1815,8 @@
           "description": "Fixed VXLAN VNI (`1..=16_777_215`).",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0
+          "maximum": 16777215,
+          "minimum": 1
         },
         "vrf": {
           "description": "VRF device this L3 VXLAN must be enslaved to.",
@@ -1891,7 +1906,7 @@
           "format": "uint16",
           "default": 4789,
           "maximum": 65535,
-          "minimum": 0
+          "minimum": 1
         },
         "learning": {
           "description": "Linux VXLAN learning mode. ADR-0091 SVD lifecycle requires `false`\n(`nolearning`); the field exists so typos or intentional deviations fail\nvalidation explicitly instead of silently using the default.",
@@ -1934,8 +1949,8 @@
           "description": "Linux VLAN id (`1..=4094`).",
           "type": "integer",
           "format": "uint16",
-          "maximum": 65535,
-          "minimum": 0
+          "maximum": 4094,
+          "minimum": 1
         }
       },
       "additionalProperties": false,
@@ -1957,7 +1972,7 @@
           "description": "Desired VRF table id (`IFLA_VRF_TABLE`).",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0
+          "minimum": 1
         }
       },
       "additionalProperties": false,
@@ -1980,7 +1995,7 @@
           "format": "uint16",
           "default": 4789,
           "maximum": 65535,
-          "minimum": 0
+          "minimum": 1
         },
         "learning": {
           "description": "Linux VXLAN learning mode. ADR-0091 fixed-VNI lifecycle requires\n`false` (`nolearning`); the field exists so typos or intentional\ndeviations fail validation explicitly instead of silently using the\ndefault.",
@@ -2000,7 +2015,8 @@
           "description": "Fixed VXLAN VNI (`1..=16_777_215`).",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0
+          "maximum": 16777215,
+          "minimum": 1
         }
       },
       "additionalProperties": false,
@@ -2024,7 +2040,7 @@
           "type": "integer",
           "format": "uint64",
           "default": 7200,
-          "minimum": 0
+          "minimum": 1
         },
         "file_prefix": {
           "description": "Dump filename prefix. Default `\"rib\"`.",
@@ -2152,8 +2168,7 @@
             "format": "uint8",
             "maximum": 255,
             "minimum": 0
-          },
-          "uniqueItems": true
+          }
         },
         "export_policy": {
           "description": "Inline export policy statements for this neighbor.",
@@ -2203,8 +2218,8 @@
             "null"
           ],
           "format": "uint16",
-          "maximum": 65535,
-          "minimum": 0
+          "maximum": 4095,
+          "minimum": 1
         },
         "gr_restart_time": {
           "description": "Restart time advertised in GR capability (seconds, max 4095). Default: 120.",
@@ -2213,7 +2228,7 @@
             "null"
           ],
           "format": "uint16",
-          "maximum": 65535,
+          "maximum": 4095,
           "minimum": 0
         },
         "gr_stale_routes_time": {
@@ -2223,7 +2238,8 @@
             "null"
           ],
           "format": "uint64",
-          "minimum": 0
+          "maximum": 3600,
+          "minimum": 1
         },
         "graceful_restart": {
           "description": "Enable Graceful Restart (RFC 4724). Default: true.",
@@ -2286,6 +2302,7 @@
             "null"
           ],
           "format": "uint32",
+          "maximum": 16777215,
           "minimum": 0
         },
         "local_ipv6_nexthop": {
@@ -2655,8 +2672,8 @@
             "null"
           ],
           "format": "uint8",
-          "maximum": 255,
-          "minimum": 0
+          "maximum": 100,
+          "minimum": 1
         },
         "strict_role": {
           "description": "Require the peer to advertise a compatible BGP Role capability.",
@@ -2842,8 +2859,7 @@
             "format": "uint8",
             "maximum": 255,
             "minimum": 0
-          },
-          "uniqueItems": true
+          }
         },
         "export_policy": {
           "description": "Inline export policy statements for peers in this group.",
@@ -2893,8 +2909,8 @@
             "null"
           ],
           "format": "uint16",
-          "maximum": 65535,
-          "minimum": 0
+          "maximum": 4095,
+          "minimum": 1
         },
         "gr_restart_time": {
           "description": "GR restart time (seconds). See the neighbor-level `gr_restart_time`.",
@@ -2903,7 +2919,7 @@
             "null"
           ],
           "format": "uint16",
-          "maximum": 65535,
+          "maximum": 4095,
           "minimum": 0
         },
         "gr_stale_routes_time": {
@@ -2913,7 +2929,8 @@
             "null"
           ],
           "format": "uint64",
-          "minimum": 0
+          "maximum": 3600,
+          "minimum": 1
         },
         "graceful_restart": {
           "description": "Enable Graceful Restart (RFC 4724). See the neighbor-level\n`graceful_restart`.",
@@ -2969,6 +2986,7 @@
             "null"
           ],
           "format": "uint32",
+          "maximum": 16777215,
           "minimum": 0
         },
         "local_ipv6_nexthop": {
@@ -3314,8 +3332,8 @@
             "null"
           ],
           "format": "uint8",
-          "maximum": 255,
-          "minimum": 0
+          "maximum": 100,
+          "minimum": 1
         },
         "strict_role": {
           "description": "Require a compatible BGP Role capability from peers in this group.",
@@ -3365,7 +3383,7 @@
           }
         },
         "datasets": {
-          "description": "External dataset file bindings: `[policy.datasets.<name>]`\nmaps each `dataset` declared in an `.rpol` file to the snapshot\nfile its content loads from. Every declared dataset needs an\nentry and every entry needs a declaration — both directions are\nload errors. Relative paths resolve against the config file's\ndirectory and are rewritten absolute at load, like `rpol_files`.",
+          "description": "External dataset file bindings: `[policy.datasets.<name>]`\nmaps each `dataset` declared in a loaded `.rpol` file that defines\nat least one policy to the snapshot file its content loads from.\nA policy-less `.rpol` file's dataset declarations are ignored.\nEvery collected declaration needs an entry and every entry needs\na declaration — both directions are load errors. Relative paths\nresolve against the config file's directory and are rewritten\nabsolute at load, like `rpol_files`.",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/DatasetFileConfig"
@@ -3449,7 +3467,8 @@
           "type": "integer",
           "format": "uint",
           "default": 268435456,
-          "minimum": 0
+          "maximum": 4294967296,
+          "minimum": 1048576
         },
         "rpol_roots": {
           "description": "Additional policy roots for `.rpol` `import` resolution.\nImports resolve against the importing file's\ndirectory first, then these directories in order, and the\nresolved file must stay inside the main file's directory or one\nof these roots. Relative entries resolve against the config\nfile's directory and are rewritten absolute at load, like\n`rpol_files`.",
@@ -3576,8 +3595,8 @@
             "null"
           ],
           "format": "uint8",
-          "maximum": 255,
-          "minimum": 0
+          "maximum": 6,
+          "minimum": 1
         },
         "match_local_pref_ge": {
           "description": "Minimum `LOCAL_PREF` (inclusive) to match.",
@@ -3779,7 +3798,7 @@
             "null"
           ],
           "format": "uint64",
-          "minimum": 0
+          "minimum": 1
         },
         "max_records_total": {
           "description": "Most RPKI records held across all caches, counted as for\n`max_records_per_cache`. A full resynchronization counts the cache's\nold and new data together until it completes. Unset: 10000000. Must\nbe >= 1. Restart-required like the rest of `[rpki]`.",
@@ -3788,7 +3807,7 @@
             "null"
           ],
           "format": "uint64",
-          "minimum": 0
+          "minimum": 1
         }
       },
       "additionalProperties": false
@@ -3927,8 +3946,8 @@
             "null"
           ],
           "format": "uint16",
-          "maximum": 65535,
-          "minimum": 0
+          "maximum": 1800,
+          "minimum": 4
         },
         "router_advertisements": {
           "description": "Send Router Advertisements and the link-up Router Solicitation on\ninterface-only neighbors' interfaces. `false` disables sending only;\nreception stays on, so `CAP_NET_RAW` is still required. Default: true.",

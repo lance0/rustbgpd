@@ -76,6 +76,29 @@ fn grpc_tls_expiry_warning_window_defaults_off_and_accepts_u32() {
 }
 
 #[test]
+fn grpc_tcp_disabled_without_explicit_uds_keeps_the_implicit_listener() {
+    let toml_str = format!(
+        "{}\n[global.telemetry.grpc_tcp]\nenabled = false\n",
+        valid_toml_no_grpc_security()
+    );
+    let config = parse_strict(&toml_str).expect("implicit UDS keeps one listener enabled");
+    assert_eq!(
+        config.grpc_listeners(),
+        vec![implicit_uds_listener(&config)]
+    );
+
+    let explicit_opt_out = format!(
+        "{}\n[global.telemetry.grpc_uds]\nenabled = false\n",
+        valid_toml_no_grpc_security()
+    );
+    let error = parse_strict(&explicit_opt_out).unwrap_err().to_string();
+    assert!(
+        error.contains("at least one gRPC listener must be enabled"),
+        "{error}"
+    );
+}
+
+#[test]
 fn grpc_explicit_uds_opt_out_disables_the_implicit_listener() {
     let toml_str = format!(
         "{}\n[global.telemetry.grpc_tcp]\naddress = \"127.0.0.1:50051\"\n\n[global.telemetry.grpc_uds]\nenabled = false\n",
