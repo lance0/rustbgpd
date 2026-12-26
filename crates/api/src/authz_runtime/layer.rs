@@ -21,6 +21,42 @@ use super::decision::{
     needs_configured_neighbors, record_audit_decision, records_config_principal,
 };
 
+const MAX_ERROR_MESSAGE_BYTES: usize = 1_536;
+pub(crate) const ERROR_MESSAGE_CUT: &str = " ... [truncated] ... ";
+
+/// Shorten a message over 1.5 KiB, for every error the API returns. The message
+/// travels in the response headers, percent-escaped and often a second time in
+/// the base64 detail: up to 4.3 bytes for each of its own. Clients that find
+/// the headers too large report a broken connection without the code and the
+/// text. Many accept 16 KiB, but gRPC for C++ and Python refuses some replies
+/// from 8 KiB on. The middle goes: a config diagnostic starts with the line and
+/// column, quotes the line, and ends with the cause.
+pub(crate) fn cut_error_message(message: String) -> String {
+    const TAIL: usize = 512;
+    const HEAD: usize = MAX_ERROR_MESSAGE_BYTES - TAIL - ERROR_MESSAGE_CUT.len();
+    if message.len() <= MAX_ERROR_MESSAGE_BYTES {
+        return message;
+    }
+    let head = message.floor_char_boundary(HEAD);
+    let tail = message.ceil_char_boundary(message.len() - TAIL);
+    [&message[..head], ERROR_MESSAGE_CUT, &message[tail..]].concat()
+}
+
+/// Apply [`cut_error_message`] to the status in these headers or trailers.
+/// Never log the full text: it can quote a config line that holds a password.
+fn cut_error_header(headers: &mut http::HeaderMap) {
+    // Escaping only adds bytes.
+    let long = |value: &http::HeaderValue| value.len() > MAX_ERROR_MESSAGE_BYTES;
+    if !headers.get(Status::GRPC_MESSAGE).is_some_and(long) {
+        return;
+    }
+    if let Some(status) = Status::from_header_map(headers) {
+        // Without details and metadata this writes only the code and message.
+        let message = cut_error_message(status.message().to_owned());
+        let _ = Status::new(status.code(), message).add_header(headers);
+    }
+}
+
 /// Tower layer that records ADR-0064 runtime decisions and enforces
 /// the listener's method-tier ceiling. With a startup gate it also refuses
 /// changes that need the configured neighbors until those are registered.
@@ -166,7 +202,12 @@ impl HttpBody for GrpcResponseBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        let frame = ready!(Pin::new(&mut self.inner).poll_frame(cx));
+        let mut frame = ready!(Pin::new(&mut self.inner).poll_frame(cx));
+        if let Some(Ok(frame)) = &mut frame
+            && let Some(trailers) = frame.trailers_mut()
+        {
+            cut_error_header(trailers);
+        }
         // Trailers, EOF and errors end the body even if the caller retains
         // it. Otherwise normal drop covers disconnects and cancellation.
         if !matches!(&frame, Some(Ok(frame)) if frame.is_data()) || self.inner.is_end_stream() {
@@ -295,7 +336,9 @@ where
                 Err(_) => "handler_service_error",
             };
             drop(audit);
-            Ok(response?.map(|inner| GrpcResponseBody {
+            let mut response = response?;
+            cut_error_header(response.headers_mut());
+            Ok(response.map(|inner| GrpcResponseBody {
                 in_flight: (!inner.is_end_stream()).then_some(in_flight),
                 inner,
             }))

@@ -339,13 +339,18 @@ The API uses gRPC status codes consistently across services:
 | `UNIMPLEMENTED` | The RPC is reserved in the protobuf but runtime support has not shipped yet, the connected daemon predates the RPC, or a gNMI path or extension is outside the supported subset | Do not retry; compare the daemon version with the one the client was built for |
 | `INTERNAL` | An internal daemon actor, metrics encoder, or RIB boundary failed unexpectedly after the request passed validation | Read the daemon log. After a change, read the state back first; do not retry blindly |
 
+An error message over 1.5 KiB is shortened, because clients limit the size of
+response headers. `... [truncated] ...` marks where the middle part is missing.
+For a config error, the start gives the line and column and the end gives the
+cause; look at that line in your file.
+
 `PlanConfigTransaction`, `ApplyConfigTransaction` (including their streamed
 forms), `ConfirmConfigTransaction`, `AbortConfigTransaction`,
 `RollbackConfigTransaction` and `PreviewConfigRollback` return a
 `google.rpc.ErrorInfo` detail in `grpc-status-details-bin` for service
 errors. Match `domain = "rustbgpd"` and `reason`, not the message. The
-detail repeats the message, cut to 2 KiB; the status message is complete. A
-rejected plan in a successful response is not an RPC error.
+detail repeats the status message. A rejected plan in a successful response
+is not an RPC error.
 
 | Reason | Client action |
 |---|---|
@@ -359,10 +364,13 @@ rejected plan in a successful response is not an RPC error.
 | `CONFIG_ACCESS_DENIED` | Use an authenticated listener that is not read-only and a principal authorized for the operation. |
 | `WALK_INVALIDATED` | On `ABORTED` from a paged listing or policy dry run, discard partial results and restart at the first page. |
 
-Older daemons, authentication or transport failures, and lost replies may
-provide no reason. That includes a unary request over the 4 MiB message
-limit, which gets `OUT_OF_RANGE`. A missing reply does not establish whether
-a write took effect.
+Older daemons, transport failures and lost replies may provide no reason.
+Neither does a request that the daemon refuses before `ConfigService` sees it:
+failed authentication, a role or listener tier that is too low
+(`PERMISSION_DENIED`), a daemon that is still registering its neighbors
+(`UNAVAILABLE`), or a unary request over the 4 MiB message limit
+(`OUT_OF_RANGE`). A missing reply does not establish whether a write took
+effect.
 Later releases can add reasons. When the reason is absent or unknown to the
 client, check status before resubmitting.
 

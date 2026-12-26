@@ -1223,11 +1223,16 @@ fn streamed_config_calls_name_an_unusable_plan_folder() {
     let candidate = lab.candidate_path.to_str().unwrap();
     let plan = ["--json", "config", "plan", candidate];
     let snapshot = "--expected-runtime-snapshot-token";
+    // Without a plan token, `config apply` would ask for a plan first.
     let apply = ["config", "apply", candidate, snapshot, "any"];
-    for args in [&plan[..], &apply[..]] {
+    let apply = [&apply[..], &["--plan-token", "any"]].concat();
+    for (args, call) in [(&plan[..], "planning"), (&apply[..], "apply")] {
         let output = rbgp(&lab.grpc_addr, args);
         assert!(!output.status.success(), "{output:?}");
-        named(&String::from_utf8_lossy(&output.stderr), args[1]);
+        let error = String::from_utf8_lossy(&output.stderr);
+        named(&error, call);
+        let refusal = format!("streamed config {call} storage is unavailable");
+        assert!(error.contains(&refusal), "{error}");
     }
     std::fs::remove_file(&folder).unwrap();
     rbgp_json(&lab.grpc_addr, &plan);
@@ -1258,9 +1263,12 @@ fn a_client_reads_the_reasons_of_a_confirm_window() {
     });
     let config = proto::config_service_client::ConfigServiceClient::new(channel.clone());
     // One refused call. The reason is plain text inside the encoded detail.
+    // Its copy of the message must be equal: grpcio-status raises an error
+    // when the two differ.
     let refused = |status: Result<(), tonic::Status>, reason: &str| {
         let status = status.expect_err("the daemon must refuse this call");
         let details = String::from_utf8_lossy(status.details()).into_owned();
+        assert!(details.contains(status.message()), "{status:?}");
         assert!(details.contains(reason), "{status:?}");
         assert!(details.contains("google.rpc.ErrorInfo"), "{status:?}");
     };
@@ -1293,9 +1301,21 @@ fn a_client_reads_the_reasons_of_a_confirm_window() {
     refused(confirm(WINDOW), "CONFIG_NO_PENDING_TRANSACTION");
     refused(confirm(""), "CONFIG_INVALID_REQUEST");
     refused(apply(WINDOW), "CONFIG_REPLAN_REQUIRED");
-    // A TOML error quotes its line. With a long line, the detail beside the
-    // message must not push the reply over the client's header limit.
-    let long_line = format!("x = oops # {}", "192.0.2.0/24,".repeat(600));
+    // A TOML error quotes its line and then names the cause. With a long line,
+    // both must reach a client that limits the size of the headers. The line
+    // can hold a password, so it must not reach the daemon's log.
+    let long_line = format!(
+        "x = [{} oops, \"middle-of-the-line\", {}]",
+        "\"192.0.2.0/24\", ".repeat(1_000),
+        "\"192.0.2.0/24\", ".repeat(1_000)
+    );
+    std::fs::write(&lab.candidate_path, &long_line).unwrap();
+    let output = rbgp(
+        &lab.grpc_addr,
+        &["config", "plan", lab.candidate_path.to_str().unwrap()],
+    );
+    std::fs::write(&lab.candidate_path, &candidate_toml).unwrap();
+    let printed = String::from_utf8_lossy(&output.stderr).into_owned();
     let mut planner = config.clone();
     let plan = runtime.block_on(async move {
         planner
@@ -1308,7 +1328,17 @@ fn a_client_reads_the_reasons_of_a_confirm_window() {
     });
     let status = plan.as_ref().unwrap_err();
     assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
-    assert!(status.message().len() > 6_000, "{}", status.message());
+    for text in [&printed, status.message()] {
+        for part in [
+            "candidate runtime config:1:",
+            " ... [truncated] ... ",
+            "string values must be quoted",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        assert!(text.len() < 1_700 && !text.contains("middle-of-the-line"));
+    }
+    assert!(!daemon.stderr().contains("middle-of-the-line"));
     refused(plan, "CONFIG_INVALID_REQUEST");
 
     lab.apply_confirmed(&daemon, WINDOW, "600");
