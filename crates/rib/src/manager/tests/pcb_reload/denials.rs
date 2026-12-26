@@ -4,7 +4,7 @@ use super::pages::reload_command;
 use super::*;
 use crate::manager::slice_timing::checkpoint_count;
 
-mod review;
+mod bounds;
 
 /// Paths of this preference are denied by one policy and not by the other.
 const DENIED: u32 = 1000;
@@ -663,6 +663,8 @@ fn a_third_move_before_the_pages_end_can_repeat_events() {
             let moved = manager.replace_peer_export_policy_synchronously(peer, new);
             assert!(moved.is_ok());
             assert!(!manager.group_ribs.contains_key(&old));
+            // The next page frees the third table.
+            assert!(n <= 2 || manager.advance_denial_scans());
             let needed = manager.needed_left_denials();
             assert_eq!(needed, rows * usize::try_from(n.min(2)).unwrap());
         }

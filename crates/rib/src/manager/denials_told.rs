@@ -11,7 +11,7 @@
 //!
 //! A client without a group has its own record, `policy_filtered_routes`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
 use std::ops::Bound;
 
 use rustbgpd_wire::{Ipv6Prefix, Prefix};
@@ -19,7 +19,7 @@ use rustbgpd_wire::{Ipv6Prefix, Prefix};
 use super::update_groups::{GroupDenials, GroupRibOut, NumberedDenials};
 use super::{PolicyFilteredBucket, PolicyFilteredRouteKey, RibManager};
 use crate::PeerId;
-use crate::loc_rib::registration_page_rows;
+use crate::loc_rib::{page_candidate_budget, registration_page_rows};
 
 fn family_index(prefix: &Prefix) -> usize {
     usize::from(matches!(prefix, Prefix::V6(_)))
@@ -129,14 +129,33 @@ pub(super) struct DenialsTold {
     left: HashMap<u64, LeftTable>,
     /// Tables that no client needs any more, to be freed in pages.
     unused: Vec<LeftTable>,
-    /// Clients with an open scan.
-    scanning: BTreeSet<PeerId>,
+    /// Clients with an open scan, each with the number of its pass.
+    scanning: BTreeMap<PeerId, u64>,
+    /// The number of the last pass.
+    passes: u64,
     /// The group whose scans had the last page.
     turn: usize,
+    /// Whether the groups' pages go to the oldest pass this time round, and
+    /// not to the scans at the lowest prefix.
+    oldest: bool,
     /// The last table that took its numbers from another one.
     inherited: Option<Inherited>,
     /// Whether a selection hold kept back what a client is owed, by family.
     held: [bool; 2],
+}
+
+/// Clients that read a page of their group's table together.
+struct Readers {
+    gid: usize,
+    /// The family.
+    index: usize,
+    after: Option<Prefix>,
+    /// The next prefix where other clients of the group stand.
+    meet: Option<Prefix>,
+    /// Where all of them came from.
+    before: Option<Before>,
+    /// In the order of their passes.
+    cohort: Vec<PeerId>,
 }
 
 /// `new` has its numbers from `old`. A client of `old` that moves to `new`
@@ -206,26 +225,41 @@ impl DenialsTold {
         }
     }
 
+    /// A client needs two tables at most. Every page looks for tables that
+    /// none needs any more, and this asks for one when no client needs a page.
+    fn keeps_too_many_tables(&self) -> bool {
+        self.left.len() > 2 * self.before.len()
+    }
+
     fn release_left_tables(&mut self) {
         if self.left.is_empty() {
             return;
         }
-        let needed: HashSet<_> = self.before.values().flat_map(Before::tables).collect();
         #[cfg(test)]
         super::slice_timing::record_work("left_table_checks", self.before.len() + self.left.len());
+        let needed: HashSet<_> = self.before.values().flat_map(Before::tables).collect();
         let unused = self.left.extract_if(|table, _| !needed.contains(table));
         self.unused.extend(unused.map(|(_, table)| table));
     }
 
+    /// `peer` has an open scan.
+    fn start_pass(&mut self, peer: PeerId) {
+        if let btree_map::Entry::Vacant(entry) = self.scanning.entry(peer) {
+            self.passes += 1;
+            entry.insert(self.passes);
+        }
+    }
+
     /// Forget where those clients came from that have read their new table.
+    /// The next page looks for the tables that this leaves without a client,
+    /// once for all of them.
     fn end_passes(&mut self, peers: impl IntoIterator<Item = PeerId>) {
         let held = self.held != [false; 2];
         for peer in peers {
-            if !held && !self.scanning.contains(&peer) {
+            if !held && !self.scanning.contains_key(&peer) {
                 self.before.remove(&peer);
             }
         }
-        self.release_left_tables();
     }
 }
 
@@ -303,7 +337,7 @@ impl RibManager {
             told.clients.insert(peer, carried.before.told);
             told.scanning.remove(&peer);
             if carried.before.told.iter().any(|told| told.scan.is_some()) {
-                told.scanning.insert(peer);
+                told.start_pass(peer);
             }
             let earlier = carried.before.earlier;
             told.before.extend(earlier.map(|before| (peer, *before)));
@@ -383,8 +417,10 @@ impl RibManager {
         self.denials_told.inherited = Some(Inherited { old, new, ended });
     }
 
-    /// Open a scan for each family that `peer` is owed denials of. A family
-    /// that a selection hold keeps back waits for its release.
+    /// Start a pass over each family that `peer` is owed denials of, unless
+    /// one goes on: what is new waits for its end, so that no family holds back
+    /// the other. A family that a selection hold keeps back waits for its
+    /// release.
     fn scan_owed_denials(&mut self, peer: PeerId, gid: usize) {
         let held = self.held_unicast();
         let Some(newest) = self.group_ribs.get(&gid).map(GroupRibOut::newest_denial) else {
@@ -393,9 +429,13 @@ impl RibManager {
         let Some(told) = self.denials_told.clients.get_mut(&peer) else {
             return;
         };
+        if told.iter().any(|told| told.scan.is_some()) {
+            return;
+        }
+        let mut owed = false;
         for index in 0..2 {
             let told = &mut told[index];
-            if told.scan.is_some() || told.number >= newest[index] {
+            if told.number >= newest[index] {
                 continue;
             }
             if held[index] {
@@ -406,8 +446,11 @@ impl RibManager {
                     live: newest[index],
                     after: None,
                 });
-                self.denials_told.scanning.insert(peer);
+                owed = true;
             }
+        }
+        if owed {
+            self.denials_told.start_pass(peer);
         }
     }
 
@@ -504,6 +547,7 @@ impl RibManager {
         !self.distribution_window_open()
             && (!self.denials_told.scanning.is_empty()
                 || !self.denials_told.unused.is_empty()
+                || self.denials_told.keeps_too_many_tables()
                 || self.denials_released())
     }
 
@@ -511,26 +555,40 @@ impl RibManager {
         self.denial_scans_runnable() && self.with_ingest_readiness(Self::write_denial_page)
     }
 
-    /// One page for all clients of a group whose scans stand at the lowest
-    /// prefix. It charges each row, and each owed path for each of those
-    /// clients. Only one client's paths of one prefix can take more than a
-    /// page.
+    /// One page for clients that read together. It charges each row, and each
+    /// owed path for each of those clients, and it has the usual bound of paths
+    /// to look at. Only the paths of one prefix, for one client, can take more
+    /// than a page.
     fn write_denial_page(&mut self) -> bool {
         if self.denials_released() {
             self.scan_released_denials();
         }
+        self.denials_told.release_left_tables();
         if let Some(table) = self.denials_told.unused.last_mut() {
             if table.release_page() {
                 self.denials_told.unused.pop();
             }
             return true;
         }
+        let Some(readers) = self.next_readers() else {
+            self.denials_told.scanning.clear();
+            return false;
+        };
+        self.tell_readers(readers);
+        true
+    }
+
+    /// The clients of the next page: those of a group whose scans stand at the
+    /// same prefix. That is in turn the lowest one, where the most clients come
+    /// to read together, and the one of the oldest pass, which new passes at
+    /// the start of the table must not hold back.
+    fn next_readers(&mut self) -> Option<Readers> {
         let position = |told: &[Told; 2]| {
             let index = usize::from(told[0].scan.is_none());
             told[index].scan.map(|scan| (index, scan.after))
         };
         let mut groups: BTreeMap<usize, Vec<PeerId>> = BTreeMap::new();
-        for &peer in &self.denials_told.scanning {
+        for &peer in self.denials_told.scanning.keys() {
             if let Some(gid) = self.grouped_member_of(peer) {
                 groups.entry(gid).or_default().push(peer);
             }
@@ -540,11 +598,11 @@ impl RibManager {
             .range(turn + 1..)
             .next()
             .or_else(|| groups.iter().next());
-        let Some((&gid, peers)) = next else {
-            self.denials_told.scanning.clear();
-            return false;
-        };
+        let (&gid, peers) = next?;
+        self.denials_told.oldest ^= gid <= turn;
         self.denials_told.turn = gid;
+        let oldest = self.denials_told.oldest;
+        let passes = &self.denials_told.scanning;
         let clients = &self.denials_told.clients;
         let positions = || {
             let told = peers
@@ -552,9 +610,8 @@ impl RibManager {
                 .filter_map(|peer| Some((*peer, clients.get(peer)?)));
             told.filter_map(|(peer, told)| Some((peer, position(told)?)))
         };
-        let Some((index, after)) = positions().map(|(_, at)| at).min() else {
-            return false;
-        };
+        let first = positions().min_by_key(|(peer, at)| ((!oldest).then_some(*at), passes[peer]));
+        let (_, (index, after)) = first?;
         // Where the page meets other clients, they read on together.
         let meet = positions()
             .filter_map(|(_, at)| (at.0 == index).then_some(at.1?))
@@ -563,15 +620,36 @@ impl RibManager {
         let mut cohort: Vec<_> = positions()
             .filter_map(|(peer, at)| (at == (index, after)).then_some(peer))
             .collect();
+        cohort.sort_by_key(|peer| passes[peer]);
         // Clients that moved here from other groups read on their own.
         let before = self.denials_told.before.get(&cohort[0]).cloned();
         cohort.retain(|peer| self.denials_told.before.get(peer) == before.as_ref());
+        Some(Readers {
+            gid,
+            index,
+            after,
+            meet,
+            before,
+            cohort,
+        })
+    }
+
+    fn tell_readers(&mut self, readers: Readers) {
+        let Readers {
+            gid,
+            index,
+            after,
+            meet,
+            before,
+            mut cohort,
+        } = readers;
+        let clients = &self.denials_told.clients;
         let lowest = cohort.iter().map(|peer| clients[peer][index].number).min();
         let lowest = lowest.expect("clients of the page");
 
         let group = &self.group_ribs[&gid];
         let page = registration_page_rows();
-        let mut spent = 0;
+        let (mut spent, mut looked_at) = (0, 0);
         let mut rows = Vec::new();
         let (mut last, mut finished) = (after, true);
         for (&prefix, paths) in group.denials_after(index, after) {
@@ -580,10 +658,15 @@ impl RibManager {
                 (last, finished) = (meet, false);
                 break;
             }
+            looked_at += paths.len();
+            if spent != 0 && looked_at > page_candidate_budget() {
+                finished = false;
+                break;
+            }
+            #[cfg(test)]
+            super::slice_timing::record_work("denial_paths_looked_at", paths.len());
             let first = rows.len();
             for (path @ &(source_peer, path_id), denial) in paths.iter() {
-                #[cfg(test)]
-                super::slice_timing::record_work("denial_paths_looked_at", 1);
                 let number = group.denial_number(denial);
                 if number > lowest
                     && !before
@@ -620,7 +703,6 @@ impl RibManager {
         if finished {
             self.denials_told.end_passes(cohort);
         }
-        true
     }
 
     /// Send the events of a page to its clients, and move their scans of
@@ -721,7 +803,7 @@ impl RibManager {
     /// Whether a page still has to tell `peer` of denied paths.
     #[cfg(test)]
     pub(super) fn owes_denials(&self, peer: PeerId) -> bool {
-        self.denials_told.scanning.contains(&peer)
+        self.denials_told.scanning.contains_key(&peer)
     }
 
     /// How many denied prefixes of tables that are gone are still there.

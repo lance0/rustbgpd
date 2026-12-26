@@ -6103,7 +6103,10 @@ impl RibManager {
             group.members.is_empty()
         });
         let group = self.group_ribs.get_mut(&gid).expect("checked above");
-        if empty && self.denials_told.needs_table(group.installed_denials()) {
+        if empty
+            && !group.policy_filtered.is_empty()
+            && self.denials_told.needs_table(group.installed_denials())
+        {
             self.denials_told.keep_table(group.take_numbered_denials());
         }
         empty

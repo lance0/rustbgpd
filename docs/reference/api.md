@@ -3814,10 +3814,12 @@ follow in pages, and a path that is permitted or withdrawn before its page gets
 none. A denial that ends within seconds may therefore not be reported, for
 example when a policy change is undone quickly, and counting these events does
 not count denials. An event reports the policy decision, whether or not the
-peer can take updates at the time. An event can repeat for a path that stays
-denied when a peer's policy changes again before the events of the last change
-are out, when the update group that the peer left permits the path before that,
-or when a selection hold ends. A consumer must therefore accept repeated denial
+peer can take updates at the time. A peer without an update group, such as an
+Add-Path peer or one that left its group because it is slow, is told only when
+its writer takes the update. An event can repeat for a path that stays denied
+when a peer's policy changes again before the events of the last change are
+out, when the update group that the peer left permits the path before that, or
+when a selection hold ends. A consumer must therefore accept repeated denial
 events;
 session events are sourced from the peer manager's session broadcast and cover
 both lifecycle transitions and metadata-only BGP NOTIFICATION sent/received

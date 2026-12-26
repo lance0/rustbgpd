@@ -1,4 +1,4 @@
-//! Work and progress bounds of the pages that tell clients of denied paths.
+//! Bounds of the work and of the waits of the pages.
 use super::*;
 use crate::manager::slice_timing::group_work;
 
@@ -10,140 +10,195 @@ fn deny(tag: u32) -> PolicyChain {
     denying(tag, |entry| entry.match_local_pref_ge = Some(DENIED))
 }
 
-/// `clients` clients, each in a group of its own, that were told of every
-/// denied path of their tables.
-fn singles(clients: u8, rows: u16) -> Exchange {
-    let mut exchange = installed(TRANSPARENT, clients, rows, 1, |_, _| true, &deny(OLD));
-    for (n, &peer) in exchange.members.iter().enumerate() {
-        let own = Some(deny(OLD + 100 + u32::try_from(n).unwrap()));
-        let moved = exchange
-            .manager
-            .replace_peer_export_policy_synchronously(peer, own);
-        assert!(moved.is_ok());
-        while exchange.manager.advance_denial_scans() {}
-    }
-    exchange.manager.route_event_history.clear();
-    exchange
-}
-
-/// The turn that moves many one-client groups looks at the tables that the
-/// clients left in proportion to the clients.
+/// The turn that moves many clients out of groups of their own looks once at
+/// the tables that they leave, for all of them, and so does each page.
 #[test]
-fn moving_many_groups_at_once_checks_each_left_table_a_few_times() {
-    let counts = [16_u8, 32, 64].map(|clients| {
-        let mut exchange = singles(clients, 64);
+fn moving_many_groups_at_once_checks_their_tables_once() {
+    for clients in [16_u8, 64] {
+        let mut exchange = installed(TRANSPARENT, clients, 64, 1, |_, _| true, &deny(OLD));
         let members = exchange.members.clone();
         let manager = &mut exchange.manager;
+        for (&peer, tag) in members.iter().zip(OLD + 100..) {
+            let moved = manager.replace_peer_export_policy_synchronously(peer, Some(deny(tag)));
+            assert!(moved.is_ok());
+            while manager.advance_denial_scans() {}
+        }
+        assert_eq!(manager.left_denials(), 0);
+        manager.route_event_history.clear();
         let before = work("left_table_checks");
         let (command, mut answer) = reload_command(&members, &deny(NEW));
         manager.handle_update(command);
-        let first = work("left_table_checks") - before;
-        let pending = answer.try_recv().unwrap().unwrap();
-        let mut worst = first;
-        let mut left = pending;
-        let mut turns = 1;
-        while !left.is_empty() {
-            let before = work("left_table_checks");
-            let outcome = manager
-                .apply_paced_export_policies(batch_replacements(&left, &deny(NEW)), None, false)
-                .unwrap();
-            worst = worst.max(work("left_table_checks") - before);
-            left = outcome.pending;
-            turns += 1;
-        }
-        let kept = manager.needed_left_denials();
-        let (mut pages, start) = (0, work("left_table_checks"));
-        let mut page_worst = 0;
+        assert_eq!(answer.try_recv().unwrap().unwrap(), []);
+        let checks = work("left_table_checks") - before;
+        assert!(checks <= 2 * usize::from(clients), "{checks} in the turn");
+        assert_eq!(manager.needed_left_denials(), 64 * usize::from(clients));
         loop {
             let before = work("left_table_checks");
-            if !manager.advance_denial_scans() {
+            let more = manager.advance_denial_scans();
+            let checks = work("left_table_checks") - before;
+            assert!(checks <= 2 * usize::from(clients), "{checks} in a page");
+            if !more {
                 break;
             }
-            page_worst = page_worst.max(work("left_table_checks") - before);
-            pages += 1;
         }
-        eprintln!(
-            "clients={clients} turns={turns} first={first} worst turn={worst} kept={kept} \
-             pages={pages} in pages={} worst page={page_worst}",
-            work("left_table_checks") - start
-        );
         assert_eq!(told(manager), []);
         assert_eq!(manager.left_denials(), 0);
-        worst
-    });
-    assert!(counts[2] <= 6 * counts[0], "{counts:?}");
+    }
 }
 
-/// A page looks at no more denied paths than other candidate-bounded pages,
-/// also if the client knows them all already.
+/// A page looks at no more denied paths than other pages at candidate paths,
+/// also if the client was told of all of them.
 #[test]
 fn a_page_bounds_the_denied_paths_that_it_looks_at() {
-    let limit = crate::loc_rib::page_candidate_budget();
-    let mut exchange = installed(TRANSPARENT, 1, 1024, 48, |_, _| true, &deny(OLD));
+    const ROWS: u16 = 1024;
+    const SOURCES: u8 = 48;
+    let budget = crate::loc_rib::page_candidate_budget();
+    let mut exchange = installed(TRANSPARENT, 1, ROWS, SOURCES, |_, _| true, &deny(OLD));
     let peer = exchange.members[0];
     let manager = &mut exchange.manager;
     manager.route_event_history.clear();
     let moved = manager.replace_peer_export_policy_synchronously(peer, Some(deny(NEW)));
     assert!(moved.is_ok());
-    let mut worst = (0, std::time::Duration::ZERO);
+    let start = work("denial_paths_looked_at");
     loop {
         let before = work("denial_paths_looked_at");
-        let start = std::time::Instant::now();
         if !manager.advance_denial_scans() {
             break;
         }
-        worst = worst.max((work("denial_paths_looked_at") - before, start.elapsed()));
+        let looked_at = work("denial_paths_looked_at") - before;
+        assert!(looked_at <= budget, "{looked_at} of {budget}");
     }
-    eprintln!("worst page: {worst:?}, limit {limit}");
+    let all = usize::from(ROWS) * usize::from(SOURCES);
+    assert_eq!(work("denial_paths_looked_at") - start, all);
     assert_eq!(told(manager), []);
-    assert!(worst.0 <= limit + 48, "{worst:?}");
+}
+
+/// The session of client `n` ends and comes back.
+fn reconnect(exchange: &mut Exchange, n: u8, session: u64) {
+    let peer = exchange.members[usize::from(n) - 1];
+    let manager = &mut exchange.manager;
+    let gid = manager.grouped_member_of(peer);
+    manager.handle_update(RibUpdate::PeerDown {
+        peer,
+        session_id: manager.current_session_id(peer).unwrap(),
+    });
+    let ([control, up], feed) = client_up(n, session, &deny(NEW), TRANSPARENT);
+    manager.handle_update(control);
+    manager.handle_update(up);
+    exchange.feeds[usize::from(n) - 1] = feed;
+    assert_eq!(manager.grouped_member_of(peer), gid);
+    assert!(manager.owes_denials(peer));
 }
 
 /// A client in the middle of its pass goes on, although new sessions of
-/// another client start over again and again.
+/// another client start at the beginning again and again.
 #[test]
 fn new_sessions_do_not_hold_back_the_pass_of_another_client() {
     const ROWS: u16 = 1024;
-    let old = community_chain(OLD);
-    let mut exchange = installed(TRANSPARENT, 3, ROWS, 1, |_, _| true, &old);
+    let mut exchange = installed(TRANSPARENT, 3, ROWS, 1, |_, _| true, &community_chain(OLD));
     crate::loc_rib::TEST_PAGE_ROWS.set(64);
     let waiting = exchange.members[0];
-    let flapping = exchange.members[2];
     let (command, mut answer) = reload_command(&exchange.members, &deny(NEW));
     exchange.manager.handle_update(command);
     assert_eq!(answer.try_recv().unwrap().unwrap(), []);
-    // One pass takes about 1,024 * 4 / 64 pages. Six passes must do.
+    // Three clients read together at first: a row and three events each.
+    let pass = usize::from(ROWS) * 4 / 64;
     let mut pages = 0;
-    let mut told_all = false;
-    let mut session = 100;
-    let gid = exchange.manager.grouped_member_of(waiting).unwrap();
-    while pages < 6 * 64 {
-        for _ in 0..12 {
-            exchange.manager.advance_denial_scans();
-            pages += 1;
+    while exchange.manager.owes_denials(waiting) {
+        if pages % 12 == 11 {
+            reconnect(&mut exchange, 3, 100 + pages as u64);
         }
-        if !exchange.manager.owes_denials(waiting) {
-            told_all = true;
+        exchange.manager.advance_denial_scans();
+        pages += 1;
+        assert!(pages <= 2 * pass + 2, "{pages} pages, {pass} for a pass");
+    }
+    assert_eq!(records(&exchange.manager, waiting).len(), usize::from(ROWS));
+    crate::loc_rib::TEST_PAGE_ROWS.set(1024);
+}
+
+/// Many clients reconnect one after another, faster than the pages can tell
+/// each of them on its own. The first one does not wait for the last.
+#[test]
+fn clients_that_reconnect_one_after_another_are_all_told() {
+    const ROWS: u16 = 512;
+    const CLIENTS: u8 = 24;
+    let mut exchange = installed(TRANSPARENT, CLIENTS, ROWS, 1, |_, _| true, &deny(NEW));
+    crate::loc_rib::TEST_PAGE_ROWS.set(64);
+    // A row and an event each.
+    let pass = usize::from(ROWS) * 2 / 64 + 1;
+    let mut waiting = Vec::new();
+    let mut done = Vec::new();
+    let mut next = 1;
+    for page in 0.. {
+        if next <= CLIENTS && page % 6 == 0 {
+            reconnect(&mut exchange, next, 100);
+            waiting.push(exchange.members[usize::from(next) - 1]);
+            next += 1;
+        }
+        if waiting.is_empty() && next > CLIENTS {
             break;
         }
-        // The session of the other client ends and comes back.
-        session += 1;
-        let manager = &mut exchange.manager;
-        manager.handle_update(RibUpdate::PeerDown {
-            peer: flapping,
-            session_id: manager.current_session_id(flapping).unwrap(),
+        exchange.manager.advance_denial_scans();
+        waiting.retain(|&peer| {
+            let waits = exchange.manager.owes_denials(peer);
+            if !waits {
+                done.push((peer, page));
+            }
+            waits
         });
-        let ([control, up], feed) = client_up(3, session, &deny(NEW), TRANSPARENT);
-        manager.handle_update(control);
-        manager.handle_update(up);
-        exchange.feeds[2] = feed;
-        assert_eq!(exchange.manager.grouped_member_of(flapping), Some(gid));
-        assert!(exchange.manager.owes_denials(flapping));
     }
-    let denied = records(&exchange.manager, waiting).len();
-    eprintln!("told all={told_all} after {pages} pages, {denied} of {ROWS}, {session}");
+    let first = done[0];
+    assert_eq!(first.0, exchange.members[0]);
+    assert!(first.1 <= 2 * pass, "{first:?}, {pass} pages for a pass");
+    // No page is wasted on the way.
+    let last = done.last().unwrap();
+    assert!(last.1 <= usize::from(CLIENTS) * pass, "{last:?}");
+    for &member in &exchange.members {
+        assert_eq!(records(&exchange.manager, member).len(), usize::from(ROWS));
+    }
     crate::loc_rib::TEST_PAGE_ROWS.set(1024);
-    assert!(told_all, "{denied} of {ROWS} after {pages} pages");
+}
+
+/// Input that goes on denying more IPv4 paths than a page can tell does not
+/// keep the denied paths of IPv6 back.
+#[test]
+fn one_family_does_not_hold_back_the_other() {
+    const CLIENTS: u8 = 3;
+    const ROWS: u16 = 128;
+    let mut exchange = installed(TRANSPARENT, CLIENTS, 1, 1, |_, _| true, &deny(OLD));
+    crate::loc_rib::TEST_PAGE_ROWS.set(64);
+    exchange.manager.route_event_history.clear();
+    let send = |exchange: &mut Exchange, update| {
+        exchange.manager.handle_update(update);
+        drain_route_chunks(&mut exchange.manager);
+        exchange.read();
+    };
+    send(&mut exchange, paths(1..1 + ROWS, DENIED));
+    let routes = (0..ROWS).map(|i| {
+        let mut route = make_route_with_lp(prefix(i), Ipv4Addr::new(203, 0, 113, 1), DENIED);
+        route.prefix = path_key(2 * i + 1);
+        route
+    });
+    send(
+        &mut exchange,
+        test_routes_received(source(1), routes.collect()),
+    );
+    let all = usize::from(ROWS) * usize::from(CLIENTS);
+    // The pass that goes on, and the next one over both families, each with a
+    // row and three events for each path.
+    let most = 3 * usize::from(ROWS) * 4 / 64 * 2;
+    let (mut events, mut turns) = (0, 0);
+    while events < all {
+        assert!(turns <= most, "{events} of {all} after {turns} turns");
+        // Every turn denies 128 paths again that the turn before permitted.
+        send(&mut exchange, paths(1..1 + ROWS, 100));
+        send(&mut exchange, paths(1..1 + ROWS, DENIED));
+        exchange.manager.advance_denial_scans();
+        let new = told(&mut exchange.manager);
+        events += new.iter().filter(|e| matches!(e.2, Prefix::V6(_))).count();
+        turns += 1;
+    }
+    crate::loc_rib::TEST_PAGE_ROWS.set(1024);
 }
 
 /// Input that denies more than a page in every turn does not keep a denial
@@ -186,7 +241,6 @@ fn sustained_input_does_not_hold_back_a_lasting_denial() {
             let new = told(&mut exchange.manager);
             events += new.iter().filter(|event| event.2 == key).count();
         }
-        eprintln!("lasting {lasting}, {clients} clients: told after {turns} turns");
         // Two passes over all rows, and the events of the denials under way.
         let room = 64 / usize::from(clients);
         let most = 2 * (usize::from(ROWS) / 64 + 256_usize.div_ceil(room) + 4);
@@ -285,7 +339,6 @@ async fn each_window_of_endless_input_lets_a_page_go() {
                 while feed.try_recv().is_ok() {}
             }
         }
-        eprintln!("{case}: {turns} turns, {sent} messages, {pages} pages, most {most}");
         assert_eq!(denied, all, "{case}");
         assert!(case != "second reload" || reloaded.is_some(), "too early");
         drop((primary, feeds));
@@ -294,10 +347,10 @@ async fn each_window_of_endless_input_lets_a_page_go() {
     }
 }
 
-/// A client that cannot take updates hears of a denial that comes and ends in
-/// that time, with a group and without one.
+/// A client of a group hears of a denial that comes and ends while its writer
+/// is full. The record of a client without a group follows its writer.
 #[test]
-fn a_full_client_hears_of_a_denial_with_and_without_a_group() {
+fn a_full_client_hears_of_a_short_denial_only_in_a_group() {
     let mut heard = Vec::new();
     for alone in [false, true] {
         let mut exchange = installed(TRANSPARENT, 3, 8, 1, |_, _| false, &deny(OLD));
@@ -319,5 +372,5 @@ fn a_full_client_hears_of_a_denial_with_and_without_a_group() {
             of_peer.count()
         }));
     }
-    assert_eq!(heard, [[1, 1]; 2]);
+    assert_eq!(heard, [[1, 1], [1, 0]]);
 }
