@@ -283,6 +283,7 @@ impl Lab {
     /// and a synchronous ranking of every prefix finds nothing to change.
     fn check(&mut self, what: &str, strict_wire: bool) -> Vec<String> {
         let mut wrong = Vec::new();
+        while self.manager.advance_denial_scans() {}
         for n in 0..self.receivers.len() {
             if self.receivers[n].is_none() {
                 continue;

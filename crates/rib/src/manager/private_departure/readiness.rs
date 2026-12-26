@@ -4,13 +4,15 @@ use std::sync::Arc;
 
 use super::super::{
     ReadinessOwnerKind, ReplacementReadinessContext, RibManager,
-    distribution::PendingCleanPolicyTransition, with_executor_handoff,
+    distribution::PendingCleanPolicyTransition,
 };
 
 #[derive(Default)]
 pub(in crate::manager) struct PageReadiness(Option<Arc<ReplacementReadinessContext>>);
 
 impl PageReadiness {
+    /// Run one page under this table's readiness owner. The page is bounded
+    /// and the actor yields after it, so it keeps its worker.
     pub(super) fn run(
         &mut self,
         manager: &mut RibManager,
@@ -20,60 +22,55 @@ impl PageReadiness {
             // A synchronous caller's existing scope owns all of its nested checkpoints.
             return page(manager);
         }
-        with_executor_handoff(|| {
-            let age = manager
-                .pending_clean_policy_transition
-                .as_ref()
-                .map(PendingCleanPolicyTransition::elapsed);
-            if let Some(context) = self.0.take() {
-                let now = tokio::time::Instant::now();
-                {
-                    let mut state = context
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state.rx = manager.readiness_rx.take();
-                    state.count = manager.completed_loc_rib_count();
-                    state.started = manager
-                        .authoritative_reload
-                        .as_ref()
-                        .map_or_else(|| now - age.unwrap_or_default(), |reload| reload.started);
-                    state.transition_age = manager.authoritative_reload.is_some() || age.is_some();
-                    #[cfg(any(test, feature = "bench-internals"))]
-                    {
-                        state.last_opportunity = now;
-                    }
-                    #[cfg(feature = "bench-internals")]
-                    state.retirement.resume(now);
-                }
-                manager.replacement_readiness = Some(context);
-                // Re-arm the receiver's waker after its ordinary actor owner used it.
-                manager.replacement_checkpoint(true);
-            } else {
-                manager.begin_readiness_owner_kind(
-                    age.unwrap_or_default(),
-                    ReadinessOwnerKind::Ingest,
-                );
-            }
-
-            let done = page(manager);
-            if done {
-                manager.finish_readiness_owner(true);
-            } else {
-                let context = manager
-                    .replacement_readiness
-                    .take()
-                    .expect("private page owns readiness");
-                manager.readiness_rx = context
+        let age = manager
+            .pending_clean_policy_transition
+            .as_ref()
+            .map(PendingCleanPolicyTransition::elapsed);
+        if let Some(context) = self.0.take() {
+            let now = tokio::time::Instant::now();
+            {
+                let mut state = context
                     .state
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .rx
-                    .take();
-                self.0 = Some(context);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.rx = manager.readiness_rx.take();
+                state.count = manager.completed_loc_rib_count();
+                state.started = manager
+                    .authoritative_reload
+                    .as_ref()
+                    .map_or_else(|| now - age.unwrap_or_default(), |reload| reload.started);
+                state.transition_age = manager.authoritative_reload.is_some() || age.is_some();
+                #[cfg(any(test, feature = "bench-internals"))]
+                {
+                    state.last_opportunity = now;
+                }
+                #[cfg(feature = "bench-internals")]
+                state.retirement.resume(now);
             }
-            done
-        })
+            manager.replacement_readiness = Some(context);
+            // Re-arm the receiver's waker after its ordinary actor owner used it.
+            manager.replacement_checkpoint(true);
+        } else {
+            manager.begin_readiness_owner_kind(age.unwrap_or_default(), ReadinessOwnerKind::Ingest);
+        }
+
+        let done = page(manager);
+        if done {
+            manager.finish_readiness_owner(true);
+        } else {
+            let context = manager
+                .replacement_readiness
+                .take()
+                .expect("private page owns readiness");
+            manager.readiness_rx = context
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .rx
+                .take();
+            self.0 = Some(context);
+        }
+        done
     }
 
     /// Keep one parked owner for merged tables and return the other one.

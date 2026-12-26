@@ -393,16 +393,17 @@ impl OptionalGroupRetirement {
             );
             // Unlike a single-best denial, one denied prefix can have
             // many paths. Charge those against the same page as winners.
-            let PolicyRows::Sharded(map) = &mut self.group.policy_filtered else {
-                unreachable!("per-client-best uses ordinary denial storage");
-            };
             loop {
                 if !crate::adj_rib_out::retire_owned_iter(&mut pcb.paths, budget, &mut || {}) {
                     return false;
                 }
-                let Some((_, paths)) = self.denials.next(map, budget) else {
-                    return map.is_empty();
+                if *budget == 0 {
+                    return false;
+                }
+                let Some((_, paths)) = self.group.policy_filtered.pop_first() else {
+                    return true;
                 };
+                *budget -= 1;
                 pcb.paths = Some(paths.into_iter());
             }
         }
@@ -436,10 +437,8 @@ impl OptionalGroupRetirement {
         // The single-best stager replaces each prefix's entire denial map
         // with at most one (source, path ID) and its Arc<str> policy label.
         let retire = |denials: super::policy_rows::GroupDenials| denials.release(checkpoint);
-        let denials_retired = match &mut self.group.policy_filtered {
-            PolicyRows::Sharded(map) => self.denials.drain(map, budget, retire),
-            PolicyRows::Ordered(map) => PolicyRows::retire_ordered(map, budget, retire),
-        };
+        let denials_retired =
+            PolicyRows::retire_ordered(&mut self.group.policy_filtered, budget, retire);
         if !denials_retired {
             return false;
         }

@@ -650,16 +650,19 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   arrive between any two turns do not hold it open.
   A member's scan takes a page of its pass after at most four pages of
   repairs, but changes that never pause could still fill every page after the
-  pass. A member
-  is owed a catch-up turn when its scan holds more than half of the longest
-  repair log, or when only repairs were left for four of its pages. At the next
-  boundary between route batches, the first member in the queue that is owed
-  one sends up to eight pages in one turn, and ends if nothing is
-  left. The turn starts no page after 25 ms. If the member had only repairs
-  left and still did not end, it keeps its place
-  and the next input slot. After 64 pages in such turns of one scan it takes the
-  one-turn resync (counted as `lag`). A turn that the client's full writer
-  cuts short does not count. A turn that fills it with the last page it may
+  pass. A member is owed a catch-up turn when its scan holds more than half
+  of the longest repair log, or when only repairs were left for four of its
+  pages. Once a shared scan has offered a member its whole table, even its
+  first turn can be a catch-up. At the next boundary between route batches,
+  the first member in the queue that is owed one sends up to eight pages
+  in one turn, and ends if nothing is left. The turn starts no page after
+  25 ms. If the member had already been offered its whole table and still
+  did not end, it keeps its place and the next input slot. After 64 pages
+  in such turns of one scan it takes the one-turn resync (counted as
+  `lag`). Pages that other joiners put into the shared log before the turn
+  do not count, but each turn counts at least one page. A turn that the
+  client's full writer cuts short does not count. A turn that fills the
+  writer with the last page it may
   send does. A client whose writer fills earlier in every turn therefore keeps
   its replay, one of 64, until the changes slow down.
   A per-client-best member's slot also follows its runner-up, and
@@ -681,8 +684,7 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   skips the Loc-RIB. It checks each current row against
   what the member was sent, then sweeps the member's
   admitted keys in pages to withdraw those the table no longer holds.
-  It also pages through the member's export-policy denials for routes that
-  left the table meanwhile. If one unicast family leaves the startup hold
+  If one unicast family leaves the startup hold
   while the other is still going out in pages, the release sends the missing
   routes first. The rescan then skips every row that the client already has
   in its current form, in both families. While the client's queue has room,
@@ -733,7 +735,9 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   change prefixes all over the table can therefore still cost every turn a
   page of work. A
   late joiner starts at the scan's position and completes when the scan
-  comes back around to it. Each joiner works through the log at its own
+  comes back around to it. The scan keeps going until it has made a full
+  pass for every joiner, even if the client taking new pages now needs
+  only repairs. Each joiner works through the log at its own
   writer's pace; one that falls 64 pages behind the newest, or whose scan
   overflows its 4,096 changed keys, leaves the shared scan and rescans on
   its own in pages (the reconcile above), so a stalled peer does not hold
@@ -1447,10 +1451,8 @@ changed sessions to the RIB, which moves them by one of three paths.
   refusal no longer blocks that client's next reload.
   The RIB checks the new denial table against the old group. If the
   new table exceeds the scan limit, the old table can still prove an
-  unchanged set. The scan covers at most 16,384 hash buckets (14,336
-  routes) or 16,384 ordered entries. Each client's old history check
-  covers at most 16,384 denials. A check above these bounds or a
-  withdrawal without a matching denial sends the cohort to one of the
+  unchanged set. The scan covers at most 16,384 routes. A check above
+  this bound or a withdrawal without a matching denial sends the cohort to one of the
   paths below. A poll works in strides of 1,024 routes or eight
   members and keeps taking strides until a nominal 25 ms budget is spent,
   so several strides can run in one poll
@@ -1561,32 +1563,48 @@ changed sessions to the RIB, which moves them by one of three paths.
   and counts the cause under `reload_build`. Membership changes and outbound
   commit still run in one shared turn, which also completes the counters of
   permitted and denied routes. The batch replies after the turn finishes.
-  Each client also has its own record of the paths that its policy denied,
-  which `route_policy_filtered` events follow. That turn writes one page of
-  these records and every ordinary turn after it writes another, in turn with
-  route input, until all are complete. A page holds 1,024 old and new denied
-  paths, whatever the number of clients; a route with more is written whole.
-  The build pages list the routes that either table denies a path of, and the
-  record pages read that list once for each client. A route that input denies
-  after the move goes into every record in the same turn, so it adds no entry
-  to the list, and steady input cannot hold the pages back. If the new policy
-  accepted a path that input then has denied, that is a new event, also for a
-  client whose record still had the old denial.
-  A record must be complete before its client moves again. An authoritative
-  reload, or its rollback, that names a client whose record is not waits for
-  the pages, and the wait counts against its deadline. A reload whose caller
-  gave up, or a rollback to the policy that the clients already have, does not
-  wait. Meanwhile route input and reads go on, the pages get as much time as
-  the input, and later policy commands stay in order behind the reload. Input
-  that must not pass the reload, such as the new session of a client in it,
-  stops the queue until the pages are written. Due resyncs and End-of-RIB
-  retries, and clients that are joining already, do not wait for that. A
-  clean transition of such a client is refused (`clean_transition/inventory_rejected`), so the
-  authoritative reload takes over. A client that leaves the group alone first
-  gets the rest of its record. If its session ends, the unfinished record goes
-  with it, and the next session starts a new one. A path withdrawn before its
-  page gets no event. A client that moves alone still writes its whole record
-  in its own turn
+  The group's table holds each path that the policy denies once, with a number
+  that rises with every new denial. Each client has one number per family: it
+  had a `route_policy_filtered` event for every denied path up to that number.
+  If the events of a change fit one page for all clients, they go out in the
+  same turn. Otherwise the clients read what they are owed from the table, one
+  page per turn, in turn with route input, and clients at the same place read
+  together. Pages go in turn to the clients nearest the start of the table and
+  to the oldest pass, so new sessions do not hold back a client that waits. A
+  page holds 1,024 rows and events and reads at most 16,384 denied paths, or
+  all denied paths of one route for one client if those are more. A pass tells
+  denials up to the newest one at its start, so steady input cannot hold it
+  back, and later ones follow live or in the next pass. A pass covers IPv4 and
+  IPv6. A page waits until the input that is being distributed together has
+  gone out: normally at most 256 messages, 1,024 prefixes or 5 ms, and up to
+  16,384 routes for the parts of a large UPDATE. While input never stops, there
+  is thus one page for each such batch, and the events of a very large change
+  can take minutes: 70 clients that are denied 400,000 routes each need about
+  27,000 pages. They come out faster when the input pauses. A path that is
+  permitted or withdrawn before its page gets no event. No reload waits for
+  these pages. If the pages of a reload compared the two tables, a path that
+  both deny keeps its number, and a moving client keeps its number and its
+  place. Otherwise, as when it joins a group with other clients, it reads the
+  new table from the beginning and skips each path that it was told of before
+  the move and that both tables have denied since. For that it remembers the
+  last two tables that it left. The denied paths of a table whose last client
+  has left stay in memory until no client needs them, and are then freed in
+  pages, beside the events. Each takes about 100 bytes per denied route. Clients
+  that move together share these tables. This matters if every client has a
+  policy of its own and two policy changes follow each other before the pages
+  are through: with 150 such clients and 400,000 denied routes each, 300 old
+  tables take about 12 GB beside the 6 GB of the tables in use. During a
+  restart, a denied local route of a family that is still held back keeps the
+  old tables of its clients until the routes of that family go out. An event can
+  repeat after a third move before the pass ends, for a path that the old group
+  permits before the pass reaches it, and after a selection hold, which keeps
+  events back until it ends. A new session starts with nothing told. A full
+  writer or a due resync has no effect on these events for a client in a group.
+  A client without one, such as an Add-Path client or one that left its group
+  because it is slow, has a record of its own and is told only when its writer
+  takes the update. A client that leaves its group for a table of its own writes
+  its own record of the denied paths in that turn, and a group that it joins
+  later skips the paths in it
   ([`tests/pcb_reload/denials.rs`](../../crates/rib/src/manager/tests/pcb_reload/denials.rs)).
   An occupied destination already has its table, and an authoritative batch
   adopts a prepared table handed over from a classified single-group clean
@@ -1712,8 +1730,15 @@ one bit per key of that list. A client that was sent more than 1,024 routes
 before the first release records the keys itself. So do an Add-Path client, and
 any client for a key outside the lists, such as a route injected while its
 family was held.
-A client that connects, or comes back, while a family is being released does
-not join that family's list. It records the keys that it is still sent.
+
+A grouped client with only unicast families and no Add-Path that connects
+or reconnects during the release can join both lists while they still exist.
+Its bits start clear, even for pages that went out before it connected.
+Only routes sent to the new session set bits. A list exists only as long as
+some client uses it. If a list is gone or the client has no room for its
+bits, the client records those keys itself. If a released family has more than
+1,024 routes and no list any more, the client joins no list at first: clients
+that connect together then share one record of their first table.
 The limit for one client (64 MiB) counts the larger of its two lists, not
 both, besides what the client records itself. The limit for the daemon
 (512 MiB) counts each list once, however many clients share it. A list is
@@ -1733,8 +1758,12 @@ table goes out in one turn. So does the table of a client that a paged
 resync refuses: for example one with an outbound prefix limit, with a role
 that withholds routes per client (OTC), with address families besides IPv4
 and IPv6 unicast on the session, or with both of these while the other one is
-still held or going out. For a large table that is counted in
-`bgp_rib_paced_fallback_total` with `job="initial_replay"`.
+also going out or none of the neighbors it waits for has connected yet. The
+same applies while a family of the session has gone out but still waits for a
+neighbor's route refresh after a session collision. If the other family is
+only held for a connected neighbor, the pages go out beside it. A large table
+that goes out in one turn is counted in `bgp_rib_paced_fallback_total` with
+`job="initial_replay"`.
 
 The ticks follow each other every 10 ms while another waiting client has
 room in its writer and does not wait for a slot, so 100 clients take about
@@ -1926,28 +1955,55 @@ In particular:
   between two pages can take a client's last free slot before the page that
   has a backup route for it, as it can when a session ends without a restart.
   The client never exceeds its limit, and gets the backup when a slot frees.
+  While the family is being released, a client at its limit gets no withheld
+  route, so it can hold fewer routes until the release ends.
 
 A larger table still runs in one turn, and is counted once in
 `bgp_rib_paced_fallback_total{job="source_departure"}`, when another job
-holds the slot (`slot_busy`), when a selection hold is pending or active for
-any family and the entry does more than set flags (`selection_release`), and as
-`ineligible_shape` in these cases:
-the source has routes that are not unicast (or, for EVPN, VPN and labeled
+holds the slot (`slot_busy`), when a selection hold keeps it from selecting in
+pages (`selection_release`, see below), and as `ineligible_shape` in these
+cases: the source has routes that are not unicast (or, for EVPN, VPN and labeled
 unicast, has had any), or in a unicast family that is not retained; conditional
 advertisement or FlowSpec validation is configured; a new session registers
 before the old one has ended; or the restart timer ends after the source has
-returned.
+returned. Without long-lived graceful restart, that last case counts
+`selection_release` if a selection hold also keeps the table from the pages.
 
-**Entry during a selection hold or release.** An entry only sets flags if BMP
+**During a selection hold or release.** The pages run beside the release of a
+family. They also run beside a unicast family that waits for a neighbor, if
+neither the source nor the Loc-RIB has a route of that family. This holds for
+every use of the pages: a restart, a restart timer or long-lived stale time
+that ends, the End-of-RIB below, and a source whose routes leave with its
+session. A page reads, for each of its prefixes, the paths of all sources and
+whether the family is held. Neither the release nor a timer runs between two
+pages, and what could end or start a hold, change a policy or a limit, or change
+one of the source's prefixes waits in queue order for the last page. So no page
+sees another hold than the first one did. A prefix that the release was still
+selecting is selected again.
+
+A source takes one step, counted as `selection_release`, when it has routes of a
+family that still waits, also if they came on one session with routes of a
+released family; when no awaited neighbor has connected yet; when a family other
+than IPv4 and IPv6 unicast is held; and when the release of a family is over
+except for a neighbor's refresh after a session collision, or still waits for a
+validation walk. In these states the same turn can release the family, or a
+page would only add prefixes to the hold's record. After a collision, a client
+at its outbound prefix limit also gets no withheld route until the refresh ends,
+so pages that withdraw first would leave it with fewer routes until then.
+
+A restart that only sets flags needs none of these conditions. It does so if BMP
 Loc-RIB monitoring is off, each unicast family with routes enters the restart
-phase, and no route from an earlier restart is deleted. Its pages then run
-beside a hold or a release of any family. They select, stage and send nothing.
-A release finishes the page it has open and waits for the last page of the
-entry. If the source was the last one that a family waited for, that family's
-release starts after the pages. What arrives between two pages follows *What a
-live departure job holds*: the source's return, another session's end, a
-joining or leaving client, a policy reload and the End-of-RIB that ends another
-family's hold wait in queue order for the last page.
+phase, and no route from an earlier restart is deleted. Its pages select, stage
+and send nothing, and run beside a hold or a release of any family.
+
+In all cases a release finishes the page it has open and waits for the last page
+of the source. If the source's routes stay, so does a release that is small
+enough to run in a single turn. If the
+source was the last one that a family waited for, that family's release starts
+after the pages. What arrives between two pages follows *What a live departure
+job holds*: the source's return, another session's end, a joining or leaving
+client, a policy reload and the End-of-RIB that ends another family's hold wait
+in queue order for the last page.
 
 **End-of-RIB after a restart.** The source is back and has announced its
 table again. For a source with more than 1,024 physical unicast slots, its
@@ -1969,8 +2025,8 @@ holds is the same as for the restart, with these differences:
   source waits in queue order.
 
 The End-of-RIB of a larger table still takes one turn, and is counted, for the
-same causes: `slot_busy`, `selection_release` (whenever a hold is pending or
-active for any family), and `ineligible_shape` when the source has routes of a family other than IPv4 and IPv6 unicast (or, for EVPN,
+same causes: `slot_busy`, `selection_release`, and `ineligible_shape` when the
+source has routes of a family other than IPv4 and IPv6 unicast (or, for EVPN,
 VPN and labeled unicast, has had any) or when conditional advertisement or
 FlowSpec validation is configured. The End-of-RIB of any other address family
 always takes one turn, and so does a family that a new session no longer lists.
@@ -2001,8 +2057,7 @@ export rejections. When the last member disconnects, the same job frees
 the group's unicast and VPN tables, including per-client best paths,
 fallback paths and OTC records. If the last member was behind, the RIB
 first clears the group's shared lists of pending unicast and VPN withdrawals
-in one pass, outside the page budget. The separate record of withdrawals
-during a selection hold is freed in pages. Reflectors keep EVPN output
+in one pass, outside the page budget. Reflectors keep EVPN output
 private. Output replaced during collision or failover still retires in
 one turn.
 
@@ -2059,12 +2114,12 @@ is zero and `multiple` reports whether several sources completed in that
 poll. Receivers observe their final withdrawals and negotiated markers on
 their own session writers.
 
-During startup selection deferral, a teardown can still run in pages if
-the lost source had routes only in the released unicast family, the other
-unicast family has no selected routes and still has a waiter, and no
-other family can enter a hold. Losing the last waiter still needs
-synchronous selection. So do mixed-family sources (including retained VPN,
-labeled or EVPN storage), conditional advertisement and FlowSpec validation.
+In a selection hold after a planned restart, a teardown runs in pages under the
+conditions named under *During a selection hold or release* above. Losing the
+last neighbor that a family waits for still needs synchronous selection if the
+source has routes of that family. So do mixed-family sources (including retained
+VPN, labeled or EVPN storage), conditional advertisement and FlowSpec
+validation.
 During cleanup of 1,230,000 keys on a hosted VM,
 unicast readiness checkpoints were under 2 ms apart and in-process replies
 arrived within 50 ms. The corresponding VPN figures were under 10 ms and
@@ -2104,7 +2159,13 @@ threshold applies to ordinary loss outside graceful restart.
   the primary queue can run once the staged page finishes its receiver
   pass. A conflicting head stays in place and holds later messages.
 - On an empty queue, or behind a head already known to conflict, the
-  actor can run consecutive delivery units for a nominal 10 ms. A quiet
+  actor can run consecutive delivery units for a nominal 10 ms. The limit
+  is 2.5 ms once a unit delivers FlowSpec rules, or unicast prefixes to a
+  client outside an update group that has an export policy, or to one for
+  which policy denied one of these prefixes. A private unicast or FlowSpec
+  unit that has run for 2.5 ms also stops before its next client. If the pages
+  belong to a restart, the end of a stale timer, an End-of-RIB, or a deleted
+  or replaced session, the actor runs one unit per turn. A quiet
   private unicast or FlowSpec page is 65,536 divided by the receiver count,
   with a minimum of one key and a maximum of 256. A quiet page for a plain
   grouped unicast roster is up to 1,024 keys, whatever the roster size.

@@ -139,7 +139,7 @@ A reload that builds its table in pages also compares the two tables in pages. I
 
 ## Left out
 
-- Each client's record of the paths that its policy denied. After a shared move it is written in pages, and a later reload of the client waits for them. It decides which denials are new events, not what a client is sent.
+- The numbers of the denied paths in a group's table and what each client was told of them. They decide which denials are new events, not what a client is sent, and no reload waits for those events.
 - The order of jobs, page sizes, budgets and timers. The [paced RIB model](../paced-work/README.md) covers part of that. Here a page is one prefix, and it sends the row as it is now. The ordered log of changes during a first table is not modeled.
 - The paged preparation that `slow_handoff.rs` makes before a slow client moves. Here that client moves at once.
 - Groups with per-client best paths, route server control communities, OTC, ORF, conditional advertisement and routes that do not fit into a message. Outbound prefix limits have a [model of their own](../outbound-limits/README.md).

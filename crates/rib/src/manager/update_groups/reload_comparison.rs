@@ -71,10 +71,9 @@ pub(in crate::manager) struct ReloadComparison {
     most_rows: usize,
     supplements: AddrMap<PeerId, BatchedMemberSupplement>,
     withdraw: ShardedMap<Prefix, ()>,
-    /// Prefixes that either table denied a path of when they were compared,
-    /// and the same as a set, because input has some compared again.
-    denied: Vec<Prefix>,
-    listed: ShardedMap<Prefix, ()>,
+    /// Whether the new table denied a path that the old one does not, by
+    /// family. Never reset: a stale `true` only costs a scan.
+    new_denials: [bool; 2],
     /// Rows that both tables have.
     matched: usize,
     /// Never reset: a stale `true` only makes clients look for corrections.
@@ -164,20 +163,22 @@ impl ReloadComparison {
     }
 
     /// Compare `prefix` in both tables, replacing what it contributed.
-    fn compare(&mut self, old: &GroupRibOut, new: &GroupRibOut, prefix: &Prefix) {
+    /// A path that both deny gets its number from the old one.
+    fn compare(&mut self, old: &GroupRibOut, new: &mut GroupRibOut, prefix: &Prefix) {
         self.forget(new, prefix);
         if !self.is_current() {
             return;
         }
         #[cfg(test)]
         crate::manager::slice_timing::record_work("reload_compared_rows", 1);
-        if [old, new]
-            .iter()
-            .any(|table| table.denied_paths(prefix) != 0)
-            && self.listed.insert(*prefix, ()).is_none()
-        {
-            self.denied.push(*prefix);
+        if let Some(denials) = new.policy_filtered.get_mut(prefix) {
+            for (path, denial) in denials.iter_mut() {
+                let number = old.path_number(prefix, path);
+                self.new_denials[usize::from(matches!(prefix, Prefix::V6(_)))] |= number.is_none();
+                denial.number = number.unwrap_or(0);
+            }
         }
+        let new = &*new;
         let Some(slot) = new.table.handle(prefix, 0) else {
             if old.table.get(prefix, 0).is_some() {
                 self.withdraw.insert(*prefix, ());
@@ -290,6 +291,7 @@ impl RibManager {
             return None;
         }
         old.inventory_log = Some(ShardedMap::default());
+        old.logs_denials = true;
         Some(Box::new(ReloadComparison {
             source,
             clients,
@@ -301,8 +303,7 @@ impl RibManager {
             most_rows: self.loc_rib.len() + registration_page_rows(),
             supplements: AddrMap::default(),
             withdraw: ShardedMap::default(),
-            denied: Vec::new(),
-            listed: ShardedMap::default(),
+            new_denials: [false; 2],
             matched: 0,
             fallback_changed: false,
             slots: Vec::new(),
@@ -332,7 +333,7 @@ impl RibManager {
     pub(in crate::manager) fn compare_reload_rows<'a>(
         &self,
         comparison: &mut ReloadComparison,
-        new: &GroupRibOut,
+        new: &mut GroupRibOut,
         prefixes: impl IntoIterator<Item = &'a Prefix>,
     ) {
         let Some(old) = self.group_ribs.get(&comparison.source) else {
@@ -350,7 +351,7 @@ impl RibManager {
     pub(in crate::manager) fn advance_reload_comparison(
         &mut self,
         comparison: &mut ReloadComparison,
-        new: &GroupRibOut,
+        new: &mut GroupRibOut,
     ) {
         if !comparison.is_current() {
             // Nothing reads the log any more.
@@ -398,33 +399,6 @@ impl RibManager {
         comparison.old_finished = end == slots;
     }
 
-    /// The table of `gid` is about to deny a path of every one of `prefixes`.
-    /// That can leave the row as it is, and then nothing else tells an open
-    /// comparison. It knows a prefix that is denied already, from its list or
-    /// from the log.
-    pub(in crate::manager) fn log_new_denials(
-        &mut self,
-        gid: usize,
-        prefixes: impl Iterator<Item = Prefix>,
-    ) {
-        let job = self.first_group_build.as_ref();
-        let open = job.and_then(|job| job.comparison.as_ref());
-        if !open.is_some_and(|open| open.source == gid && open.is_current()) {
-            return;
-        }
-        let readiness = &self.replacement_readiness;
-        if let Some(group) = self.group_ribs.get_mut(&gid)
-            && let Some(log) = &mut group.inventory_log
-        {
-            for prefix in prefixes {
-                crate::manager::replacement_readiness_checkpoint(readiness, false);
-                if group.policy_filtered.get(&prefix).is_none() {
-                    log.get_or_insert_with((prefix, 0), || group.table.handle(&prefix, 0));
-                }
-            }
-        }
-    }
-
     /// Whether the comparison describes both tables as they are now.
     pub(in crate::manager) fn reload_comparison_settled(
         &self,
@@ -443,7 +417,10 @@ impl RibManager {
     /// it would grow for as long as the group lives.
     pub(in crate::manager) fn stop_reload_comparison(&mut self, comparison: &mut ReloadComparison) {
         let old = self.group_ribs.get_mut(&comparison.source);
-        let log = old.and_then(|old| old.inventory_log.take());
+        let log = old.and_then(|old| {
+            old.logs_denials = false;
+            old.inventory_log.take()
+        });
         if comparison.is_current() && log.is_none_or(|log| !log.is_empty()) {
             comparison.validity = Validity::Unusable(PacedFallbackCause::GroupChanged);
         }
@@ -519,7 +496,6 @@ impl RibManager {
     ) -> BatchedTransitionInventory {
         // Neither is needed any more, and the commit is the peak.
         done.classes.finish();
-        done.listed = ShardedMap::default();
         if done.classes.is_empty() {
             done.rules = Vec::new();
         }
@@ -539,7 +515,7 @@ impl RibManager {
             fallback_changed: done.fallback_changed,
             withdraw,
             supplements: done.supplements,
-            denied: done.denied,
+            new_denials: Some(done.new_denials),
             counters: new.batched_transition_counters(),
         }
     }
@@ -554,7 +530,7 @@ impl RibManager {
         rs_asns: &[u32],
         paged: &BatchedTransitionInventory,
     ) {
-        use std::collections::{BTreeMap, HashMap, HashSet};
+        use std::collections::{BTreeMap, HashMap};
         type Row = (PeerId, std::sync::Arc<crate::attr_set::AttrSet>);
         let visits = crate::manager::WITHDRAW_SCAN_VISITS.get();
         let walked = Self::batched_transition_inventory(
@@ -590,9 +566,15 @@ impl RibManager {
             keys
         };
         assert_eq!(withdrawn(paged), withdrawn(&walked), "withdrawals");
-        let listed: HashSet<_> = paged.denied.iter().collect();
-        assert_eq!(listed.len(), paged.denied.len(), "a prefix is listed twice");
-        assert!(walked.denied.iter().all(|prefix| listed.contains(prefix)));
+        let new_denials = paged.new_denials.expect("compared");
+        for (prefix, denials) in &new.policy_filtered {
+            for (path, denial) in denials.iter() {
+                let number = old.path_number(prefix, path);
+                assert_eq!(denial.number, number.unwrap_or(0), "number of {prefix}");
+                let family = usize::from(matches!(prefix, Prefix::V6(_)));
+                assert!(number.is_some() || new_denials[family]);
+            }
+        }
         let private = |inventory: &BatchedTransitionInventory| -> BTreeMap<PeerId, _> {
             let rows = inventory.supplements.iter();
             let rows = rows.filter(|(peer, _)| members.contains(peer));

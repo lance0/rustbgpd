@@ -386,7 +386,7 @@ async fn private_departure_charges_each_path_in_one_large_denial_bucket() {
     fill_denials(&mut manager, target, rows);
     take_retired_work();
     manager.handle_update(down_member(0, 1));
-    assert!(!manager.policy_filtered_routes.contains_key(&target));
+    assert!(manager.recorded_denials(target).is_empty());
     let mut charged = take_retired_work();
     assert!(charged <= REGISTRATION_PAGE_SIZE);
     let mut pages = 0;
@@ -609,7 +609,7 @@ async fn private_departure_shares_one_physical_page_across_owners_and_departures
     assert_eq!(bodies(), 0);
     for peer in [member(0), member(1)] {
         assert!(end.current_session_id(peer).is_none());
-        assert!(!end.policy_filtered_routes.contains_key(&peer));
+        assert!(end.recorded_denials(peer).is_empty());
         assert!(!end.adj_ribs_out.contains_key(&peer));
         assert!(!end.pending_regroup_baseline.contains_key(&peer));
     }
@@ -962,13 +962,13 @@ fn departure_removes_denials_recorded_by_its_own_reselection() {
             .count()
     };
     assert_eq!((best(&manager), denials(&manager)), (peer, 0));
-    assert!(!manager.policy_filtered_routes.contains_key(&peer));
+    assert!(manager.recorded_denials(peer).is_empty());
 
     manager.handle_update(down_member(0, 1));
     assert_eq!(best(&manager), peer_v4(OTHER));
     assert_eq!(denials(&manager), 1, "reselection must record the denial");
     assert!(
-        !manager.policy_filtered_routes.contains_key(&peer),
+        manager.recorded_denials(peer).is_empty(),
         "the ended session left its last denial behind"
     );
 

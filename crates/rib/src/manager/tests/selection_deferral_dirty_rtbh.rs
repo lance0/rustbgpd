@@ -4029,8 +4029,11 @@ fn held_join_counts_only_eligible_policy_evaluations_and_denials() {
             ),
             (1, 1),
         );
-        let denials = &manager.policy_filtered_routes[&peer];
-        assert!(denials.contains_key(&Prefix::V4(prefixes[3])));
+        // The hold keeps back what a client of a group is told.
+        assert!(!manager.denial_scans_runnable());
+        let denials = manager.recorded_denials(peer);
+        let told = denials.contains_key(&Prefix::V4(prefixes[3]));
+        assert_eq!(told, private);
         assert!(!denials.contains_key(&Prefix::V4(prefixes[1])));
     }
 }

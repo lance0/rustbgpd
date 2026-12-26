@@ -490,16 +490,26 @@ jobs:
         if: matrix.shard == 2
         run: cargo test --locked -p rustbgpd-wire --features codec-allocation-diagnostics --bench codec
 
-  # Both runners build the same workspace. Run binaries sequentially: CLI
-  # doctor tests discover live daemons and some tests own process-global signals.
+  # Every workspace test runs in one of the two parts. Run binaries
+  # sequentially: CLI doctor tests discover live daemons and some tests own
+  # process-global signals.
   core_tests:
-    name: core tests / rustdoc (shard ${{ matrix.shard }})
+    name: core tests / rustdoc (${{ matrix.part }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        # The RIB's tests took three quarters of all test time, nearly all of
+        # it in unoptimized RIB code. Optimized a little, they need a fifth of
+        # that, but build more slowly. So one runner builds and runs only them,
+        # and the other never builds them. Together with the daemon's tests,
+        # that build also needs more memory than a runner has.
+        part: [rib, rest]
+    env:
+      # For the RIB's tests and all they link. Debug assertions and overflow
+      # checks stay on. The variable is part of the cache key.
+      CARGO_PROFILE_TEST_OPT_LEVEL: ${{ matrix.part == 'rib' && '1' || '0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -508,10 +518,11 @@ jobs:
         with:
           toolchain: stable
       - uses: ./.github/actions/install-protobuf
-      # Both shards share one key; shard 1 also builds rustdoc, so it saves.
+      # Each part builds its own dependencies and keeps its own cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
+          key: ${{ matrix.part }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Resolve pinned cargo-nextest checksum
         id: nextest-pin
         shell: bash
@@ -550,54 +561,54 @@ jobs:
             --install-archive \
             "$RUNNER_TEMP/nextest-cache/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz" \
             "$HOME/.cargo/bin"
-      # Started together, the daemon's and the RIB's test builds need more
-      # memory than the 16 GB runner has, and it dies with exit code 143.
-      # Build the daemon's tests first, with the other binaries' tests, and
-      # then run at most two of the remaining large compilations at a time.
-      - name: Build every workspace test target
-        run: |
-          cargo nextest run --locked --workspace --bins --no-run
-          cargo nextest run --locked --workspace --no-run --build-jobs 2
+      - name: Build every other workspace test target
+        if: matrix.part == 'rest'
+        run: cargo nextest run --locked --workspace --exclude rustbgpd-rib --no-run
       # Root tests start these binaries through a nested Cargo `run -p <package>`.
       # One package resolves smaller feature sets than the workspace test build
       # (tokio without test-util, rustbgpd-wire without tokio-codec), so the
       # step above leaves about 170 of their units unbuilt. Built inside the
-      # partition, the first nested run compiles them within a test's timeout
+      # test run, the first nested one compiles them within a test's timeout
       # while every other nested run waits on the build-directory lock. One
       # command per package keeps each package's own feature resolution, so the
       # nested runs find fresh fingerprints.
       - name: Build the binaries root tests start through nested Cargo
+        if: matrix.part == 'rest'
         run: |
           cargo build --locked -p rustbgpctl --bin rbgp
           cargo build --locked -p birdwatcher-adapter --bin birdwatcher-adapter
           cargo build --locked -p rs-config-render --bin rs-config-render
-      # A test's name picks its shard, so a new test does not move the others
-      # and the two shards stay about equally long.
-      - name: Run this shard's test partition
-        run: cargo nextest run --locked --workspace --profile ci --partition hash:${{ matrix.shard }}/2
+      - name: Run every other test
+        if: matrix.part == 'rest'
+        run: cargo nextest run --locked --workspace --exclude rustbgpd-rib --profile ci
+      # Without its features, the RIB's tests that other packages switch on in a
+      # workspace build would be missing.
+      - name: Build and run the RIB's tests
+        if: matrix.part == 'rib'
+        run: |
+          cargo nextest run --locked -p rustbgpd-rib --all-features --no-run
+          cargo nextest run --locked -p rustbgpd-rib --all-features --profile ci
       # The harness=false allocation binary cannot be listed by nextest; the
       # ci profile's default filter excludes it and it runs under cargo test.
-      # The rustdoc builds cost the most and go to the shard that finishes
-      # its partition earlier.
       - run: cargo test --locked -p rustbgpd-transport --bin rejected-route-store-allocation
-        if: matrix.shard == 1
+        if: matrix.part == 'rest'
       - run: cargo doc --locked --workspace --lib --bin rustbgpd --bin rbgp --no-deps --document-private-items
-        if: matrix.shard == 1
+        if: matrix.part == 'rest'
         env:
           RUSTDOCFLAGS: "-D warnings"
       - run: cargo doc --locked -p rustbgpd-wire --lib --no-deps --features tokio-codec
-        if: matrix.shard == 1
+        if: matrix.part == 'rest'
         env:
           RUSTDOCFLAGS: "-D warnings"
       - run: cargo test --locked --workspace --doc
-        if: matrix.shard == 2
+        if: matrix.part == 'rest'
       - run: cargo test --locked -p rustbgpd-wire --features tokio-codec
-        if: matrix.shard == 2
+        if: matrix.part == 'rest'
       - name: Upload JUnit XML
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: nextest-junit-shard-${{ matrix.shard }}
+          name: nextest-junit-${{ matrix.part }}
           path: target/nextest/ci/junit.xml
           if-no-files-found: error
           retention-days: 7

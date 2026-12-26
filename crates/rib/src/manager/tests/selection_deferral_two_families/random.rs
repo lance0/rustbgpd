@@ -8,6 +8,7 @@
 //! given only the final state.
 
 mod late_clients;
+mod late_flaps;
 mod live_family;
 mod record_in_use;
 mod restarting_source;
@@ -19,11 +20,13 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 
+use super::super::bmp::read_monitored;
 use super::super::outbound_prefix_limits::limit_config;
 use super::super::update_groups::{community_chain, deny_statement};
 use super::*;
 use crate::loc_rib::TEST_PAGE_ROWS;
 use crate::update::{ExportPolicyCohortOutcome, PeerExportPolicyReplacement};
+use rustbgpd_bmp::BmpEvent;
 use rustbgpd_policy::PolicyChain;
 
 type Family = (Afi, Safi);
@@ -36,6 +39,8 @@ const PEERS: u8 = 8;
 const LOCAL: u8 = 0;
 const KEYS: usize = 14 * 16;
 const CONTROL_ASN: u32 = 64_999;
+/// Room for all that BMP is told in one history.
+const BMP_EVENTS: usize = 1 << 16;
 const BOTH: [Family; 2] = [V4, V6];
 
 fn address(n: u8) -> Ipv4Addr {
@@ -176,6 +181,11 @@ struct Client {
     joined: u64,
     /// Its policy or limits changed: no exact table is known at End-of-RIB.
     changed: bool,
+    /// The most prefixes of each family it may have if it has a limit. A
+    /// session that came up around the edit keeps what it was sent before, and
+    /// so many messages of that time are still unread.
+    most: [usize; 2],
+    unread: usize,
     /// Nothing sent before the hold can still arrive.
     quiet_rows: [bool; 2],
     /// The prefixes that the hold keeps.
@@ -222,6 +232,8 @@ impl Client {
             was_parked: false,
             joined: 0,
             changed: false,
+            most: [0; 2],
+            unread: 0,
             quiet_rows: [false; 2],
             held: Default::default(),
             quiet_marker: [false; 2],
@@ -243,6 +255,22 @@ impl Client {
             rows.sort();
         }
         table
+    }
+
+    /// How many prefixes of each family it was sent and still has.
+    fn prefixes(&self) -> [usize; 2] {
+        let mut prefixes: Vec<_> = self.rows.keys().map(|key| key.0).collect();
+        prefixes.dedup();
+        let v6 = (prefixes.iter())
+            .filter(|prefix| slot_of(prefix) == 1)
+            .count();
+        [prefixes.len() - v6, v6]
+    }
+
+    /// It has a new limit.
+    fn is_limited(&mut self) {
+        self.most = self.prefixes();
+        self.unread = self.rx.len();
     }
 
     /// It registers while `holds` are as they are.
@@ -349,6 +377,10 @@ impl Client {
                 self.ends.push(*end);
                 ends.push(*end);
             }
+            if self.unread > 0 {
+                self.unread -= 1;
+                self.most = self.prefixes();
+            }
         }
         ends
     }
@@ -382,7 +414,9 @@ struct Shape {
     stale: Option<u8>,
     /// Only neighbor 8 is awaited.
     late_hold: bool,
-    /// Rows per page of a restart, or `None` to take each table in one turn
+    /// BMP is told each change of the Loc-RIB.
+    monitored: bool,
+    /// Rows per page of a restart or of a lost table, or `None` to take each table in one turn
     /// and select all of it again.
     restart_page: Option<usize>,
     /// Rows from which a client's first table waits for a quiet turn. With a
@@ -465,11 +499,20 @@ struct World {
     tx: mpsc::Sender<RibUpdate>,
     metrics: BgpMetrics,
     shape: Shape,
+    bmp: Option<mpsc::Receiver<BmpEvent>>,
+    monitored: BTreeMap<Prefix, String>,
     clients: Vec<Client>,
     /// What a neighbor sent before its last restart and not again since.
     stale: BTreeMap<u8, BTreeSet<(Prefix, u32)>>,
     /// The families of the neighbors that are restarting.
     restarting: BTreeMap<u8, Vec<Family>>,
+    /// When the restart time of those that are away ends.
+    restart_ends: BTreeMap<u8, tokio::time::Instant>,
+    /// The neighbors whose restart time ended before they were back.
+    restarts_ended: Vec<u8>,
+    /// Prefixes whose routes left with a restart time that the actor may not
+    /// have handled yet: its timers have no place in the message order.
+    expiring: BTreeSet<Prefix>,
     /// What the clients that are away still have.
     away: BTreeMap<u8, returning_client::Kept>,
     /// How many of the keys are in use.
@@ -533,6 +576,10 @@ struct Seen {
     expired: usize,
     reloads: usize,
     limits: usize,
+    /// Reads of a client with a limit, per family.
+    limited_reads: usize,
+    /// The prefixes that BMP knows at the end.
+    monitored: usize,
     denials: usize,
     tables: usize,
     rows: usize,
@@ -673,14 +720,22 @@ fn long_lived_stale(n: u8, session: u64) -> RibUpdate {
 }
 
 fn reference(input: &Input, shape: Shape, clients: &[Wanted]) -> Vec<Table> {
-    let (_, clients) = reference_manager(input, shape, clients);
+    let (_, clients) = reference_manager(input, shape, clients, None);
     clients.iter().map(Client::table).collect()
 }
 
-fn reference_manager(input: &Input, shape: Shape, clients: &[Wanted]) -> (RibManager, Vec<Client>) {
+fn reference_manager(
+    input: &Input,
+    shape: Shape,
+    clients: &[Wanted],
+    bmp: Option<mpsc::Sender<BmpEvent>>,
+) -> (RibManager, Vec<Client>) {
     let page = TEST_PAGE_ROWS.replace(crate::loc_rib::REGISTRATION_PAGE_SIZE);
     let (_tx, rx) = mpsc::channel(1);
     let mut manager = new_manager(rx, shape);
+    if let Some(bmp) = bmp {
+        manager = manager.with_bmp_tx(bmp);
+    }
     manager.first_group_build_min_routes = usize::MAX;
     manager.initial_dump_defer_min_routes = usize::MAX;
     let mut out = Vec::new();
@@ -737,6 +792,10 @@ impl World {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one manager with every choice of the seed"
+    )]
     fn shaped(
         seed: u64,
         record_limit: Option<usize>,
@@ -775,6 +834,7 @@ impl World {
             deny: false,
             stale: None,
             late_hold: false,
+            monitored: false,
             restart_page: Some(crate::manager::ROUTES_RECEIVED_CHUNK_SIZE),
             defer: 0,
         };
@@ -796,6 +856,12 @@ impl World {
             let start = tokio::time::Instant::now();
             manager = manager.with_eor_source_wait(waiters, start, start + limit);
         }
+        let mut bmp = None;
+        if shape.monitored {
+            let (tx, rx) = mpsc::channel(BMP_EVENTS);
+            manager = manager.with_bmp_tx(tx);
+            bmp = Some(rx);
+        }
         shape.set_page_sizes(&mut manager);
         if let Some(bytes) = record_limit {
             manager.pending_group_admitted.set_test_peer_limit(bytes);
@@ -807,9 +873,14 @@ impl World {
             tx,
             metrics,
             shape,
+            bmp,
+            monitored: BTreeMap::new(),
             clients: Vec::new(),
             stale: BTreeMap::new(),
             restarting: BTreeMap::new(),
+            restart_ends: BTreeMap::new(),
+            restarts_ended: Vec::new(),
+            expiring: BTreeSet::new(),
             away: BTreeMap::new(),
             keys: KEYS,
             senders: BTreeMap::new(),
@@ -896,6 +967,7 @@ impl World {
         self.read();
         if idle && self.tx.capacity() == self.tx.max_capacity() {
             self.applied = self.sent;
+            self.expiring.clear();
             // A hold starts with the session. One that takes over withdraws
             // what the last one sent, right before the hold starts.
             let started = !self.starting;
@@ -968,6 +1040,7 @@ impl World {
                 continue;
             }
             let ends = self.clients[at].read(&self.context);
+            self.check_limits(at);
             let client = &self.clients[at];
             if ends.is_empty() || client.changed {
                 continue;
@@ -1020,6 +1093,7 @@ impl World {
                 ends.iter().any(|end| slot(*end) == slot_of(prefix))
                     && !hold.holds_rows()
                     && !refreshing
+                    && !self.expiring.contains(*prefix)
                     && (self.touched.get(prefix).is_none_or(|at| *at < since)
                         || self
                             .changed_by
@@ -1225,6 +1299,15 @@ impl World {
     }
 
     async fn join(&mut self, n: u8) {
+        // A session that is handled before a restart time that is over keeps
+        // the routes.
+        for _ in 0..200_000 {
+            if self.expiring.is_empty() {
+                break;
+            }
+            self.poll().await;
+        }
+        assert!(self.expiring.is_empty(), "{}", self.context);
         self.clock += 1;
         self.sessions += 1;
         let session = self.sessions;
@@ -1232,11 +1315,13 @@ impl World {
             self.log(|| format!("{n} up"));
             self.senders.insert(n, session);
             self.restarting.remove(&n);
+            self.restart_ends.remove(&n);
             self.session_up(n, &BOTH, false);
             self.settle_holds();
             for message in receive_only_waiter(id(n), session, &BOTH) {
                 self.send(message).await;
             }
+            self.meet_restart_time(n, None).await;
             return;
         }
         let families = match self.next(6) {
@@ -1245,6 +1330,7 @@ impl World {
             _ => &BOTH[..],
         };
         let back = self.restarting.remove(&n);
+        self.restart_ends.remove(&n);
         let families = back.as_deref().unwrap_or(families);
         let policy = (self.next(3) == 0).then(|| community_chain(0x0002_0000));
         let (out, rx) = mpsc::channel([1, 2, 64][self.next(3)]);
@@ -1273,6 +1359,7 @@ impl World {
         for message in registration(n, session, out, self.shape, families, policy, true) {
             self.send(message).await;
         }
+        self.meet_restart_time(n, None).await;
     }
 
     fn end_client(&mut self, n: u8, delete: bool) {
@@ -1622,6 +1709,29 @@ impl World {
         PolicyChain::from_named(policies)
     }
 
+    /// Client `at` was sent no more prefixes than its limit, or than it had
+    /// when that limit came.
+    fn check_limits(&mut self, at: usize) {
+        let client = &mut self.clients[at];
+        let Some(limits) = self.limits.get(&client.n) else {
+            return;
+        };
+        let sent = client.prefixes();
+        for (slot, limit) in limits.iter().enumerate() {
+            let Some(limit) = *limit else { continue };
+            assert!(
+                sent[slot] <= client.most[slot].max(limit as usize),
+                "{}: client {} was sent {} of {:?} with a limit of {limit}",
+                self.context,
+                client.n,
+                sent[slot],
+                BOTH[slot]
+            );
+            self.seen.limited_reads += 1;
+        }
+        client.most = sent;
+    }
+
     async fn limit(&mut self, limits: BTreeMap<u8, [Option<u32>; 2]>) {
         self.clock += 1;
         self.txn += 1;
@@ -1654,6 +1764,11 @@ impl World {
         self.limits_accepted.push(accepted);
         if accepted {
             self.seen.limits += 1;
+            for client in &mut self.clients {
+                if limits.get(&client.n) != self.limits.get(&client.n) {
+                    client.is_limited();
+                }
+            }
             self.limits = limits;
         }
     }
@@ -1789,9 +1904,10 @@ impl World {
         }
     }
 
-    /// The startup timer can end both holds on the way.
+    /// The startup timer can end both holds on the way, and restart times end.
     async fn advance(&mut self, by: Duration) {
         tokio::time::advance(by).await;
+        self.end_restart_times();
         if self.started.elapsed() >= Duration::from_mins(2) && !self.expired {
             self.expired = true;
             self.clock += 1;
@@ -1898,7 +2014,34 @@ impl World {
             .iter()
             .map(|client| (client.n, client.families.clone(), client.policy.clone()))
             .collect();
-        let expected = reference(&self.input, self.shape, &clients);
+        let (tx, mut rx) = mpsc::channel(BMP_EVENTS);
+        let bmp = self.shape.monitored.then_some(tx);
+        let (mut manager, expected) = reference_manager(&self.input, self.shape, &clients, bmp);
+        let expected: Vec<_> = expected.iter().map(Client::table).collect();
+        if let Some(events) = &mut self.bmp {
+            // The routes of a neighbor that is still away are stale for BMP too.
+            for (&n, families) in &self.restarting {
+                let mut restart = gr_with_llgr(id(n), 4_000, families.clone(), vec![], 0);
+                if let RibUpdate::PeerGracefulRestart { session_id, .. } = &mut restart {
+                    *session_id = 1;
+                }
+                manager.handle_update(restart);
+                drain_source_departure(&mut manager);
+            }
+            read_monitored(events, &mut self.monitored, false);
+            let mut told = BTreeMap::new();
+            read_monitored(&mut rx, &mut told, false);
+            let wrong: BTreeMap<_, _> = (told.keys().chain(self.monitored.keys()))
+                .filter(|key| told.get(key) != self.monitored.get(key))
+                .map(|key| (key, (self.monitored.get(key), told.get(key))))
+                .collect();
+            assert!(
+                wrong.is_empty(),
+                "{}: BMP: got, expected {wrong:?}",
+                self.context
+            );
+            self.seen.monitored += told.len();
+        }
         for (client, expected) in self.clients.iter().zip(&expected) {
             let got = client.table();
             let keys = expected.keys().chain(got.keys());
@@ -2017,8 +2160,8 @@ async fn random_holds_with_little_record_room() {
 /// page compared it.
 const DENIED_BETWEEN_PAGES: [u64; 3] = [288, 795, 3836];
 
-/// The same with policies that deny routes. A client can still owe records of
-/// denied paths when a hold starts or ends, and when it moves again.
+/// The same with policies that deny routes. A client can still be owed denied
+/// paths when a hold starts or ends, and when it moves again.
 #[tokio::test(start_paused = true)]
 async fn random_holds_and_denials_match_a_new_manager() {
     let first = setting("HOLD_FIRST", 0);
@@ -2060,7 +2203,7 @@ async fn run(
         "paged_initial_replays",
         "initial_replay_reconciles",
         "release_fanout",
-        "denial_record_entries",
+        "denial_event_entries",
     ];
     let before = names.map(work);
     let mut causes = BTreeMap::new();
@@ -2095,6 +2238,8 @@ async fn run(
         all.expired += seen.expired;
         all.reloads += seen.reloads;
         all.limits += seen.limits;
+        all.limited_reads += seen.limited_reads;
+        all.monitored += seen.monitored;
         all.tables += seen.tables;
         all.rows += seen.rows;
         all.received += seen.received;
@@ -2579,7 +2724,7 @@ impl World {
             .iter()
             .map(|client| (client.n, client.families.clone(), client.policy.clone()))
             .collect();
-        let (expected, _) = reference_manager(&self.input, self.shape, &clients);
+        let (expected, _) = reference_manager(&self.input, self.shape, &clients, None);
         let mut count = 0;
         for (n, ..) in clients {
             let [got, expected] =
@@ -2870,6 +3015,44 @@ async fn events_beside_a_shared_list_match_a_new_manager() {
                 world.compare();
             }
         }
+    }
+}
+
+/// The replacement session starts between pages of the second family.
+#[tokio::test(start_paused = true)]
+async fn random_reconnects_in_the_second_release_match_a_new_manager() {
+    let first = setting("HOLD_FIRST", 0);
+    for seed in first..first + setting("HOLD_SEEDS", 16) {
+        let mut world = World::shaped(seed, None, |shape, _| {
+            shape.kinds = [Kind::Plain; 3];
+            shape.reflector = false;
+            shape.threshold = 1;
+            shape.build = 1;
+            shape.page = 2;
+        });
+        world.waiting_clients(&[(5, &BOTH), (6, &BOTH)], 6).await;
+        let [one, two] = if seed.is_multiple_of(2) {
+            [V4, V6]
+        } else {
+            [V6, V4]
+        };
+        for n in [7, 8] {
+            world.end_of_rib(n, one).await;
+        }
+        for _ in 0..400 {
+            world.poll().await;
+        }
+        world.halfway(two).await;
+        world.leave(6, false).await;
+        world.join(6).await;
+        for _ in 0..3 {
+            let [a, b] = [[7, 8], [8, 7]][world.next(2)];
+            world.announce(a, 12).await;
+            world.withdraw(b, 8).await;
+            world.reload(Some(6)).await;
+        }
+        world.finish().await;
+        world.compare();
     }
 }
 

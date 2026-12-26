@@ -6,6 +6,7 @@ use super::{
 use crate::PeerId;
 use crate::loc_rib::labeled_tiebreak_orr;
 use crate::route::{LabeledRibRoute, LabeledRibRouteKey};
+use crate::update::ExactExportKey;
 use rustbgpd_wire::Prefix;
 
 /// The wire AFI/SAFI pair for a labeled prefix identity.
@@ -66,11 +67,13 @@ impl RibManager {
             labeled_announce,
             labeled_withdraw,
             None,
+            None,
             &mut || {},
         );
     }
 
     #[expect(
+        clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "labeled staging mirrors the VPN multipath/single-best distribution context for RR/export parity"
     )]
@@ -80,9 +83,11 @@ impl RibManager {
         target: &mut super::ExportTarget<'_>,
         labeled_announce: &mut Vec<LabeledRibRoute>,
         labeled_withdraw: &mut Vec<LabeledRibRouteKey>,
+        refused: Option<super::RefusedKeys<'_>>,
         mut partition: Option<&mut super::ExportIntern>,
         checkpoint: &mut impl FnMut(),
-    ) {
+    ) -> Vec<ExactExportKey> {
+        let offered_before = labeled_announce.len();
         let mut export = None;
         let mut start_export = || TypedExport::new(partition.take(), keys.len());
         let checkpoint = std::cell::RefCell::new(checkpoint);
@@ -712,9 +717,22 @@ impl RibManager {
                 }
             }
         }
+        let checkpoint = checkpoint.into_inner();
         if let Some(export) = export {
-            export.retire(checkpoint.into_inner());
+            export.retire(checkpoint);
         }
+        super::stale_refusals(
+            refused,
+            add_path_send_limits,
+            keys.iter().map(|&prefix| {
+                let key_at =
+                    move |path_id| ExactExportKey::Labeled(LabeledRibRouteKey { prefix, path_id });
+                (labeled_afi_safi(&prefix), key_at)
+            }),
+            (labeled_announce[offered_before..].iter())
+                .map(|row| ExactExportKey::Labeled(row.key())),
+            checkpoint,
+        )
     }
 
     /// Recompute Loc-RIB best path and distribute changes for
@@ -1033,6 +1051,7 @@ impl RibManager {
 
             let mut labeled_announce = Vec::new();
             let mut labeled_withdraw = Vec::new();
+            let mut stale_refusals = Vec::new();
             let mut target = super::ExportTarget::Peer {
                 peer,
                 peer_asn: target_peer_asn,
@@ -1041,18 +1060,21 @@ impl RibManager {
                 policy_stats: &mut *policy_stats,
                 peer_label: &target_peer_label,
             };
+            let refused = (self.peer_unexportable.get(&peer))
+                .map(|keys| (keys, self.refused_labeled_path_id_max));
             let unstaged =
                 crate::manager::outbound_owing::stage_within_budget(staged_keys, budget, |keys| {
                     let before = labeled_announce.len() + labeled_withdraw.len();
-                    Self::stage_labeled_routes_with_checkpoint(
+                    stale_refusals.extend(Self::stage_labeled_routes_with_checkpoint(
                         &context,
                         keys,
                         &mut target,
                         &mut labeled_announce,
                         &mut labeled_withdraw,
+                        refused,
                         Some(&mut self.export_intern),
                         &mut checkpoint,
-                    );
+                    ));
                     labeled_announce.len() + labeled_withdraw.len() - before
                 });
             crate::manager::add_export_tally(&mut self.export_policy_counters, peer, export_tally);
@@ -1063,8 +1085,10 @@ impl RibManager {
                     .map(|key| crate::manager::outbound_owing::OwedKey::Labeled(*key)),
             );
 
-            if (!labeled_announce.is_empty() || !labeled_withdraw.is_empty())
-                && let Err(failure) = self.try_send_and_commit_outbound_update(
+            let sent = if labeled_announce.is_empty() && labeled_withdraw.is_empty() {
+                Ok(())
+            } else {
+                self.try_send_and_commit_outbound_update(
                     peer,
                     OutboundCommitBatch {
                         labeled_announce,
@@ -1072,9 +1096,14 @@ impl RibManager {
                         ..OutboundCommitBatch::default()
                     },
                 )
-                && self.owing_send_failed(peer, bounded, failure)
-            {
-                warn!(%peer, "outbound channel full — labeled update deferred");
+            };
+            match sent {
+                Ok(()) => self.clear_exact_export_rejections(peer, stale_refusals),
+                Err(failure) => {
+                    if self.owing_send_failed(peer, bounded, failure) {
+                        warn!(%peer, "outbound channel full — labeled update deferred");
+                    }
+                }
             }
         }
         // After the receiver loop, as for unicast: an evicted receiver's
