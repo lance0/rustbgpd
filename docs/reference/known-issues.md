@@ -33,32 +33,6 @@ resolved.
   that time, even if a next hop is gone. BGP sessions and received updates are
   not affected.
 
-- **A policy reload soon after one that changed very many routes can wait.**
-  This affects v0.90.1 and v0.90.2, and mostly an undo of a reload that denied most
-  routes. The times below were measured with v0.90.1.
-  After an export policy reload denies routes to clients of an update group, or
-  allows them again, the RIB updates a record for every such route and client in
-  the background. The next reload that gives these clients another policy
-  starts only when the records are complete. Until then the clients keep the
-  routes they have, and other neighbors' updates go on. In tests with 70 clients
-  and 400,000 denied routes, the records took 44 to 54 seconds. The deny was
-  taken back 5 seconds after it was sent, three times with each version:
-
-  | | v0.90.0 | v0.90.1 |
-  |---|---|---|
-  | All clients have their routes again, counted from the deny | 36 to 40 s | 49 to 67 s |
-  | Longest wait of another neighbor's update | 28 to 30 s | 2.6 to 3.1 s |
-
-  In v0.90.1 the deny reaches all clients within seconds, so most of them are
-  also without the routes for longer than in v0.90.0. An undo sent 75 seconds or
-  more after the deny had arrived took about 5 seconds. The wait grows with the
-  number of changed routes times the number of clients, so ordinary policy
-  changes hardly notice it. A reload that waits for more than 2 minutes fails,
-  and the clients keep the policy they have. **What to do:** before you reload a
-  policy that could deny most routes, see what it would remove with
-  [`rbgp policy compare`](../how-to/explain.md). If a reload failed this way,
-  send it again.
-
 - **Some slow-peer isolation moves hold the RIB for a whole table.** With
   `slow_peer_isolation = true` and at least 10,000 routes in the Loc-RIB,
   a caught-up eBGP unicast peer in a single-best group with no locally
@@ -484,7 +458,7 @@ resolved.
   It ends by itself, so do not restart the daemon.
 
   In v0.90.2 the RIB works through the source's table in pages in this state
-  too, but only to mark its routes stale. In later versions it also does so when
+  too, but only to mark its routes stale. From v0.90.3 it also does so when
   the routes leave or change rank: when the source drops without Graceful
   Restart or drops again, when a restart timer or a long-lived stale time ends,
   at the End-of-RIB of the source that is back, and with BMP Loc-RIB monitoring.
@@ -556,6 +530,42 @@ resolved.
   without an ESI is installed. On the sender, use
   `overlay_index_mode = "interface_less"`. `"gateway_ip"` works too if the
   receiver runs v0.90.1 or later.
+
+- **A new client could wait forever for its first table after a policy reload or
+  rollback (affected: v0.84.0 to v0.90.2).** This needs a table of at least 10,000
+  routes and a reload, timeout or rollback that changes the export policy of two or
+  more clients. If only one of them is connected and it leaves, or the change is
+  undone, before it takes the new table, no other table can be built. From then on,
+  a client that needs a new table of its own gets no routes, and the RIB task uses a
+  full CPU core. Changing a single neighbor does not cause this. Fixed in v0.90.3.
+  On an older version, restart the daemon if this happens.
+
+- **A policy reload soon after one that changed very many routes can wait
+  (affected: v0.90.1 and v0.90.2).** This is mostly an undo of a reload that denied
+  most routes. From v0.90.3 the update group keeps this record once, so the reload
+  no longer waits for it. The times below were measured with v0.90.1.
+  After an export policy reload denies routes to clients of an update group, or
+  allows them again, the RIB updates a record for every such route and client in
+  the background. The next reload that gives these clients another policy
+  starts only when the records are complete. Until then the clients keep the
+  routes they have, and other neighbors' updates go on. In tests with 70 clients
+  and 400,000 denied routes, the records took 44 to 54 seconds. The deny was
+  taken back 5 seconds after it was sent, three times with each version:
+
+  | | v0.90.0 | v0.90.1 |
+  |---|---|---|
+  | All clients have their routes again, counted from the deny | 36 to 40 s | 49 to 67 s |
+  | Longest wait of another neighbor's update | 28 to 30 s | 2.6 to 3.1 s |
+
+  In v0.90.1 the deny reaches all clients within seconds, so most of them are
+  also without the routes for longer than in v0.90.0. An undo sent 75 seconds or
+  more after the deny had arrived took about 5 seconds. The wait grows with the
+  number of changed routes times the number of clients, so ordinary policy
+  changes hardly notice it. A reload that waits for more than 2 minutes fails,
+  and the clients keep the policy they have. **What to do:** before you reload a
+  policy that could deny most routes, see what it would remove with
+  [`rbgp policy compare`](../how-to/explain.md). If a reload failed this way,
+  send it again.
 
 - **After a planned restart and a policy change, clients could miss most routes
   of one address family (affected: v0.90.1).** This needs about 100 clients with
