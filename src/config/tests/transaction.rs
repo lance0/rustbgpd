@@ -1528,3 +1528,50 @@ fn transaction_v1_commits_next_session_settings() {
     let class = classify_config_transaction_v1(&diff_config(&old, &new));
     assert_eq!(class.unsupported_sections, ["mixed transaction families"]);
 }
+
+/// The diagnostic settings are no session change: they must not turn a live
+/// policy edit into a reset, nor reset the sessions of a dynamic range.
+#[test]
+fn transaction_v1_next_session_settings_reset_no_session() {
+    let toml = format!(
+        r#"{}
+import_policy_chain = ["edge"]
+
+[policy.definitions.edge]
+[[policy.definitions.edge.statements]]
+action = "deny"
+prefix = "192.0.2.0/24"
+
+[peer_groups.clients]
+families = ["ipv4_unicast"]
+
+[[dynamic_neighbors]]
+prefix = "10.9.0.0/16"
+peer_group = "clients"
+remote_asn = 65009
+"#,
+        valid_toml()
+    );
+    let old = parse(&toml).unwrap();
+    let mut new = old.clone();
+    new.policy.explain.enabled = !old.policy.explain.enabled;
+    new.policy.reject_retention.enabled = !old.policy.reject_retention.enabled;
+    let diff = diff_config(&old, &new);
+    assert!(
+        diff.effective_neighbor_impact.is_empty(),
+        "{:?}",
+        diff.effective_neighbor_impact
+    );
+
+    let edited = toml.replace("192.0.2.0/24", "198.51.100.0/24");
+    let mut new = parse(&edited).unwrap();
+    new.policy.reject_retention.enabled = !old.policy.reject_retention.enabled;
+    assert_eq!(
+        classify_config_transaction_v1(&diff_config(&old, &new)).supported_sections,
+        [
+            "[policy] definitions",
+            "[policy] live impact",
+            "[policy.reject_retention]"
+        ]
+    );
+}

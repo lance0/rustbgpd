@@ -5041,13 +5041,12 @@ fn resolved_session_change(
     )
 }
 
-/// Classify the transport separately so accepted dynamic members can compare
-/// the candidate with the session they still run, even after several reloads.
-pub(crate) fn transport_session_change(
-    mut probe: rustbgpd_transport::TransportConfig,
+/// Take over the settings a session reads when it next starts, so that a
+/// comparison does not see a session change in them.
+fn take_next_session_settings(
+    probe: &mut rustbgpd_transport::TransportConfig,
     next: &rustbgpd_transport::TransportConfig,
-    applies_hot_knobs: bool,
-) -> Option<ReloadPeerActionKind> {
+) {
     // Forwarding responsibility is read when the next OPEN is emitted. Its
     // snapshot/source identity is not a reason to reconfigure a session.
     probe
@@ -5057,6 +5056,16 @@ pub(crate) fn transport_session_change(
     probe.explain_cache_size = next.explain_cache_size;
     probe.reject_retention_enabled = next.reject_retention_enabled;
     probe.reject_retention_capacity = next.reject_retention_capacity;
+}
+
+/// Classify the transport separately so accepted dynamic members can compare
+/// the candidate with the session they still run, even after several reloads.
+pub(crate) fn transport_session_change(
+    mut probe: rustbgpd_transport::TransportConfig,
+    next: &rustbgpd_transport::TransportConfig,
+    applies_hot_knobs: bool,
+) -> Option<ReloadPeerActionKind> {
+    take_next_session_settings(&mut probe, next);
     let knobs_unchanged = probe == *next;
     probe.max_prefix_warning_percent = next.max_prefix_warning_percent;
     probe.gr_stale_routes_time = next.gr_stale_routes_time;
@@ -7792,9 +7801,7 @@ fn compute_effective_neighbor_impact(
         // policy-chain move the live-impact executor can re-apply in place; it
         // must route through a session reconfigure instead.
         let mut prior_transport = old_resolved.transport_config.clone();
-        prior_transport
-            .local_forwarding_state
-            .clone_from(&new_resolved.transport_config.local_forwarding_state);
+        take_next_session_settings(&mut prior_transport, &new_resolved.transport_config);
         let transport_changed = prior_transport != new_resolved.transport_config;
         let peer_group_reassigned = old_resolved.peer_group != new_resolved.peer_group;
 
@@ -8075,9 +8082,7 @@ fn dynamic_range_effective_impact(
         // classifier so a combined transport + policy edit is not mistaken for a
         // pure policy-chain move and silently committed without the reconfigure.
         let mut prior_transport = old_resolved.transport_config.clone();
-        prior_transport
-            .local_forwarding_state
-            .clone_from(&new_resolved.transport_config.local_forwarding_state);
+        take_next_session_settings(&mut prior_transport, &new_resolved.transport_config);
         let transport_changed =
             old_vantage != new_vantage || prior_transport != new_resolved.transport_config;
 

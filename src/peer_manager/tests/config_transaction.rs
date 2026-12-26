@@ -2780,7 +2780,8 @@ async fn transaction_commit_publishes_diagnostic_settings() {
         None,
         base.clone(),
     );
-    let published = mgr.diagnostics.subscribe();
+    let mut published = mgr.diagnostics.subscribe();
+    let refused = candidate.clone();
     let task = tokio::spawn(mgr.run());
     acknowledge_initial_dampening_owners(&mut rib_rx).await;
     tokio::spawn(async move { while rib_rx.recv().await.is_some() {} });
@@ -2807,5 +2808,27 @@ async fn transaction_commit_publishes_diagnostic_settings() {
         done.await.unwrap().unwrap();
         assert_eq!(published.borrow().explain_enabled, next);
     }
+
+    // A session rebuilt while a refused candidate was staged has its settings,
+    // so the rollback must publish the old ones again.
+    let (reply, done) = oneshot::channel();
+    internal_tx
+        .send(InternalCommand::StageTransactionConfig {
+            candidate: Box::new(refused),
+            scope: TransactionConfigScope::Full,
+            reply,
+        })
+        .await
+        .unwrap();
+    let rollback = done.await.unwrap().unwrap();
+    published.mark_unchanged();
+    let (reply, done) = oneshot::channel();
+    internal_tx
+        .send(InternalCommand::RestoreTransactionConfig { rollback, reply })
+        .await
+        .unwrap();
+    done.await.unwrap().unwrap();
+    assert!(published.has_changed().unwrap());
+    assert_eq!(published.borrow().explain_enabled, before);
     task.abort();
 }
