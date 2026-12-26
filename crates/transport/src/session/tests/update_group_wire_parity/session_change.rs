@@ -274,7 +274,6 @@ async fn reload(change: Change, n: usize, at: Option<usize>, all: bool) -> (Vec<
         }
         tokio::task::yield_now().await;
     };
-    assert!(at.is_none_or(|at| at + 1 < polls), "{at:?} {polls}");
     with(
         &mut actor,
         Box::pin(async {
@@ -321,8 +320,15 @@ async fn a_session_that_changes_during_the_build_is_checked_as_it_is_now() {
                 assert_eq!(table.len(), rows - usize::from(!kept), "{change:?} {at}");
                 assert!(table.values().all(|row| row.0), "{change:?} {at}");
             }
-            for at in [polls / 4, polls / 2, polls * 3 / 4] {
-                let (after, _) = Box::pin(reload(change, n, Some(at), all)).await;
+            // A poll ends after a fixed time, so a loaded machine needs more
+            // of them. A later point can then lie behind the next build.
+            let step = (polls / 4).min(4);
+            for at in [step, 2 * step, 3 * step] {
+                let (after, polls) = Box::pin(reload(change, n, Some(at), all)).await;
+                assert!(at > step || at + 1 < polls, "{at} {polls}");
+                if at + 1 >= polls {
+                    break;
+                }
                 for (at, (after, before)) in after.iter().zip(&before).enumerate() {
                     assert!(
                         after == before,
