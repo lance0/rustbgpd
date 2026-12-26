@@ -203,6 +203,7 @@ check-fast:
 
 # Lint the protobuf schemas and reject wire- or JSON-breaking changes against BASE (installs the pinned buf on first use).
 proto-lint base="origin/main":
+    python3 -m unittest -v scripts/test_check_proto_names.py
     bash scripts/check-proto.sh {{base}}
 
 # Check the slower repository contracts: public tracker ids, documentation paths, and metric consumers (minutes, no compilation).

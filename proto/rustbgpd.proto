@@ -1582,7 +1582,7 @@ message PeerGroupDefinition {
   // must be greater than zero. Omit to retain fail-closed shutdown semantics.
   optional uint32 max_prefix_restart_seconds = 26;
   // Write requests may set md5_password. Read responses redact the value and
-  // set has_md5_password instead so clients can preserve or display presence.
+  // set md5_password_set instead so clients can preserve or display presence.
   optional string md5_password = 3;
   optional bool ttl_security = 4;
   // Maximum expected distance in hops for RFC 5082 GTSM. Valid range
@@ -1613,9 +1613,10 @@ message PeerGroupDefinition {
   repeated string export_policy_chain = 20;
   // Read responses set this to expose presence without exposing the secret.
   // For SetPeerGroup, omitted or true with no md5_password preserves the
-  // existing value for read/modify/write clients; false with no md5_password
-  // explicitly clears it.
-  optional bool has_md5_password = 21;
+  // existing value for read/modify/write clients. False with no md5_password
+  // creates a new group without a password; it can't remove the password of
+  // an existing group.
+  optional bool md5_password_set = 21;
   // RFC 9107 Optimal Route Reflection vantage point inherited by neighbors
   // in this group: an IP address identifying the clients' IGP location as a
   // BGP-LS topology node. Requires route_reflector_client = true.
@@ -5515,7 +5516,8 @@ message BgpLsRouteEntry {
   string nlri_type_name = 4;
   bytes route_distinguisher = 5;
   bytes payload = 6;
-  bytes descriptor = 7;
+  // Descriptor TLVs of a known NLRI type, as received; otherwise empty.
+  bytes raw_descriptor = 7;
   string next_hop = 8;
   string peer_address = 9;
   repeated uint32 as_path = 10;

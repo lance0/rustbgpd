@@ -95,7 +95,7 @@ fn json_peer_group_detail(
         send_hold_time: def.send_hold_time,
         max_prefixes: def.max_prefixes,
         max_prefix_restart_seconds: def.max_prefix_restart_seconds,
-        has_md5_password: def.has_md5_password.unwrap_or(false),
+        has_md5_password: def.md5_password_set.unwrap_or(false),
         ttl_security: def.ttl_security,
         ttl_security_hops: def.ttl_security_hops,
         families: def.families.clone(),
@@ -127,7 +127,7 @@ fn json_peer_group_summary(pg: &crate::proto::NamedPeerGroup) -> JsonPeerGroupSu
     JsonPeerGroupSummary {
         name: pg.name.clone(),
         families: def.map(|d| d.families.clone()).unwrap_or_default(),
-        has_md5_password: def.and_then(|d| d.has_md5_password).unwrap_or(false),
+        has_md5_password: def.and_then(|d| d.md5_password_set).unwrap_or(false),
         add_path_send: def.and_then(|d| d.add_path_send).unwrap_or(false),
         add_path_send_max: def.and_then(|d| d.add_path_send_max).unwrap_or(0),
         import_chain_len: def.map(|d| d.import_policy_chain.len()).unwrap_or(0),
@@ -217,7 +217,7 @@ pub async fn get(connection: Connection, name: &str, json: bool) -> Result<(), C
         if let Some(seconds) = def.max_prefix_restart_seconds {
             outln!("Max Prefix Restart:    {seconds}s")?;
         }
-        if def.has_md5_password.unwrap_or(false) {
+        if def.md5_password_set.unwrap_or(false) {
             outln!("MD5 Password:          (set)")?;
         }
         if let Some(t) = def.ttl_security {
@@ -442,7 +442,7 @@ mod tests {
                 "export_policy_chain-value".to_string(),
                 "second-chain".to_string(),
             ],
-            has_md5_password: Some(false),
+            md5_password_set: Some(true),
             orr_vantage: Some("orr_vantage-value".to_string()),
             send_hold_time: Some(0),
             per_client_best: Some(true),
@@ -481,7 +481,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(json_peer_group_summary(&group)).unwrap(),
             serde_json::json!({"name": "customers", "families": ["families-value"],
-                "has_md5_password": false, "add_path_send": false, "add_path_send_max": 116,
+                "has_md5_password": true, "add_path_send": false, "add_path_send_max": 116,
                 "import_chain_len": 1, "export_chain_len": 2})
         );
         let group = crate::proto::NamedPeerGroup {

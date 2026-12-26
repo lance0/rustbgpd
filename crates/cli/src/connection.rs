@@ -1372,7 +1372,7 @@ mod tests {
             nlri_type: 1,
             nlri_type_name: "node".to_string(),
             payload: vec![0xab; payload_len],
-            descriptor: vec![0x04, 0x05],
+            raw_descriptor: vec![0x04, 0x05],
             next_hop: "192.0.2.1".to_string(),
             peer_address: "198.51.100.1".to_string(),
             as_path: vec![64512],

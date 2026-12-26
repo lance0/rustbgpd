@@ -419,8 +419,10 @@ the usual case and package-version rules. `buf breaking` uses the `WIRE_JSON`
 category plus `PACKAGE_NO_DELETE`, `PACKAGE_SERVICE_NO_DELETE`, and
 `RPC_NO_DELETE`, so a renumbered field, a changed wire type, a renamed field or
 enum value, or a deleted package, service, or RPC fails against the base.
-Moving a definition between files of the same package is allowed. Run both
-with:
+Moving a definition between files of the same package is allowed.
+`scripts/check_proto_names.py` rejects a field name that collides with a
+function generated for clients, such as `has_x` beside `optional string x`.
+Run all of them with:
 
 ```bash
 just proto-lint                # compare against origin/main

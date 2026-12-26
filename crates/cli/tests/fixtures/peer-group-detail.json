@@ -26,7 +26,7 @@
     "export_policy_chain-value",
     "second-chain"
   ],
-  "has_md5_password": false,
+  "has_md5_password": true,
   "orr_vantage": "orr_vantage-value",
   "send_hold_time": 0,
   "per_client_best": true,
