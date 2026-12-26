@@ -1171,4 +1171,5 @@ mod private_departure;
 mod refresh_jobs;
 mod release_window;
 mod retirement_intake;
+mod session_change;
 mod sparse_warm_join;

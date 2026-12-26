@@ -75,6 +75,8 @@ pub(in crate::manager) use policy_transition::{
     OptionalInventoryRetirement, PrestagedInventoryOutcome, PrestagedTransitionInventory,
 };
 mod reload_comparison;
+#[cfg(test)]
+pub(in crate::manager) use reload_comparison::ENCODE_AT_COMMIT;
 pub(in crate::manager) use reload_comparison::ReloadComparison;
 mod rule_classes;
 pub(super) mod slow_handoff;
@@ -92,9 +94,10 @@ pub(in crate::manager) use payload::{
     AdvEntry, BatchedMemberSupplement, BatchedTransitionInventory, CleanPolicyTransitionInventory,
     CleanPolicyTransitionInventoryBuilder, EvpnGroupDelta, EvpnGroupEntry, EvpnGroupInput,
     EvpnGroupStageOutput, GroupDelta, GroupEvalAccumulator, GroupStageOutput, LaneDelta,
-    PerClientBestPrefixStage, PolicyTransitionGroupStart, PriorGroupSlots, RsTagTransition,
-    RunnerUp, SharedUnicastPayload, VpnGroupDelta, VpnGroupStageOutput, VpnMemberStage,
-    WithdrawnSlot, capture_source_attrs, emit_evpn_group_deltas_for_member_with_checkpoint,
+    PagedEncodings, PerClientBestPrefixStage, PolicyTransitionGroupStart, PriorGroupSlots,
+    RsTagTransition, RunnerUp, SharedUnicastPayload, VpnGroupDelta, VpnGroupStageOutput,
+    VpnMemberStage, WithdrawnSlot, capture_source_attrs,
+    emit_evpn_group_deltas_for_member_with_checkpoint,
     emit_group_deltas_for_member_with_checkpoint, emit_lane_deltas_for_member_with_checkpoint,
     emit_pcb_rs_member_with_checkpoint, emit_rs_tag_transitions_with_checkpoint,
     emit_vpn_group_deltas_for_member_with_checkpoint, may_suppress, rt_passes,
@@ -1955,7 +1958,7 @@ impl GroupRibOut {
             }
             match self.rs_slot_change(source, member, key, rs) {
                 SlotChange::Same => {}
-                SlotChange::Announce(row) => changes.announce.push(*row),
+                SlotChange::Announce(row) => changes.push(*row),
                 SlotChange::Withdraw => changes.withdraw.push(key),
             }
         };

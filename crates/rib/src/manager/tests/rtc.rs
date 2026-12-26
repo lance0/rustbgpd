@@ -4076,10 +4076,10 @@ fn role_change_while_evpn_deferred(old: bool, new: bool) {
         "released reflection withdraws the old role's row {old}->{new}"
     );
     assert!(
-        released.iter().all(
-            |update| update.evpn_announce.is_empty() != expected_announce
-                || update.evpn_announce.iter().all(|route| route.key() == key)
-        ),
+        released
+            .iter()
+            .flat_map(|update| update.evpn_announce.iter())
+            .all(|route| route.key() == key),
         "no unrelated EVPN announcements after release"
     );
 }
