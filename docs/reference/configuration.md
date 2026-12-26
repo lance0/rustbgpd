@@ -722,8 +722,9 @@ configuration transaction name `config_epoch` or
 section. The v1 transaction rejects such a candidate outright instead of
 persisting or partly adopting it. A runtime mutation rewrites the file with the
 explicit effective epoch and boolean. That does not change the effective
-posture, and neither does a file that leaves them out again: reloading either
-one keeps the running tuple and logs nothing, `rbgp config plan` reports no
+posture. Neither does a file that leaves them out, if their defaults have the
+same effective epoch and boolean: reloading either one keeps the running tuple
+and logs nothing, `rbgp config plan` reports no
 changes, and `rustbgpd --diff` and `rbgp config diff` print the tuple
 transition as information only.
 
