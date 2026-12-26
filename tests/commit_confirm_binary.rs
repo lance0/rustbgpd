@@ -2489,6 +2489,67 @@ fn undo_restores_the_rpol_policy_that_ran_before() {
     });
 }
 
+/// An edit that a transaction can make in place keeps the session on every
+/// path of the transaction. The plan says so.
+#[test]
+fn an_edit_in_place_keeps_the_session_through_a_transaction() {
+    let policy = PolicyLab::new(40);
+    let lab = &policy.lab;
+    let running = std::fs::read_to_string(&lab.config_path).unwrap();
+    let label = |edit: &str| {
+        let edited = running.replace(
+            "remote_asn = 64601\n",
+            &format!("remote_asn = 64601\n{edit}"),
+        );
+        assert_ne!(edited, running);
+        std::fs::write(&lab.candidate_path, edited).unwrap();
+    };
+    let _daemon = policy.start();
+    let peer = policy.peer.to_string();
+    let neighbor = || rbgp_json(&lab.grpc_addr, &["--json", "neighbor", &peer]);
+    let check = |context: &str, description: &str| {
+        let now = neighbor();
+        assert_eq!(now["state"], "Established", "{context}: {now}");
+        assert_eq!(now["flap_count"], 0, "{context}: {now}");
+        assert_eq!(now["description"], description, "{context}: {now}");
+        policy.wait_for_route(true, context);
+    };
+    check("start", &peer);
+
+    let plan = || {
+        let candidate = lab.candidate_path.to_str().unwrap();
+        let plan = rbgp(&lab.grpc_addr, &["config", "plan", candidate]);
+        String::from_utf8_lossy(&plan.stdout).into_owned()
+    };
+    label("max_prefixes = 200\n");
+    let limit = plan();
+    assert!(limit.contains("1 session will reset"), "{limit}");
+
+    label("description = \"rack 1\"\n");
+    let labeled = plan();
+    lab.apply_plain(&lab.candidate_path);
+    check("apply", "rack 1");
+    assert!(labeled.contains("no session resets expected"), "{labeled}");
+
+    label(
+        "description = \"rack 2\"\nlog_level = \"debug\"\nadmin_down_reason = \"moved\"\n\
+         gr_eor_grace_time = 60\n",
+    );
+    assert!(policy.apply("600").status.success());
+    check("confirmed apply", "rack 2");
+    rbgp_json(&lab.grpc_addr, &["--json", "config", "abort", "policy"]);
+    check("abort", "rack 1");
+
+    assert!(policy.apply("3").status.success());
+    check("confirmed apply before the timeout", "rack 2");
+    lab.wait_for_auto_revert();
+    check("timeout", "rack 1");
+
+    assert!(policy.apply("600").status.success());
+    rbgp_json(&lab.grpc_addr, &["--json", "config", "confirm", "policy"]);
+    check("confirm", "rack 2");
+}
+
 /// While a transaction waits for its confirmation, a reload of a changed
 /// policy or dataset file is refused. The undo still brings back the policy
 /// and the dataset that ran before, and the next reload loads the changed file.

@@ -189,8 +189,10 @@ rules, which depend on runtime state. An edit that resolves to the values a sess
 already runs is not counted. A group edit counts only the static members
 whose sessions the reload replaces, plus each dynamic range whose members a
 `discard_path_attributes` change resets. In a config transaction plan the count
-covers every changed static neighbor, whatever the field, and every
-`session_reshape` entry, because a transaction rebuilds or resets all of them.
+covers every `session_reshape` entry and every changed static neighbor, because
+a transaction rebuilds or resets them, also for a field marked `hot_applied`.
+The exception is a neighbor that changes only
+[fields that keep the session](#neighbor-fields-that-keep-the-session).
 
 ---
 
@@ -236,6 +238,22 @@ Dynamic-range
 peer-group reassignments and mixed policy/session effective-impact candidates
 remain rejected even though SIGHUP can hot-reconcile some of those shapes
 best-effort.
+
+### Neighbor fields that keep the session
+
+A transaction that changes only `description`, `admin_down_reason`, `log_level`
+or `gr_eor_grace_time` of a static `[[neighbors]]` entry applies them in place,
+as SIGHUP does, and the session stays up. The same holds when the transaction is
+aborted, times out or fails.
+
+For any other field a transaction rebuilds the neighbor and so resets its
+session, although SIGHUP applies many of them in place. The text of
+`rbgp config plan` ends with the number of sessions. To change such a field
+without a reset, edit the config file and send SIGHUP.
+
+A transaction refuses a direct edit of a neighbor's import or export policy or
+chain (`mixed transaction families`). Edit the policy definition instead, or use
+SIGHUP.
 
 ### Which dynamic members are reset
 
@@ -489,7 +507,7 @@ Confirming the change keeps the trial limit and does not restart the neighbor.
 | `address` | restart-required (identity) | Part of the diff key. Edit = delete + add. To change the peer address in place, delete the old neighbor (gRPC or remove from config + reload), then add the new one. |
 | `interface` | restart-required (identity) | Part of the diff key. Same as `address`. Used by IPv6 link-local + BGP unnumbered peering. |
 | `remote_asn` | live (session reset, identity) | Not part of the diff key: on SIGHUP the reconciler rebuilds the session immediately with the new ASN. Equivalent to delete + add of the neighbor — no daemon restart needed. Annotated "session reset: peer re-established with new ASN" by `rustbgpd --diff`. |
-| `description` | live | Metadata only; hot-applied in place — session task untouched. |
+| `description` | live | Metadata only; hot-applied in place — session task untouched, also by a config transaction. |
 | `admin_down` | live | Hot-applied in place through the operator disable/enable path; see [Administrative state](#administrative-state). Setting it sends Cease/Administrative Shutdown with `admin_down_reason`; clearing it starts the session unless a max-prefix latch, a session-crash latch or a dampening capacity block holds the peer, which stays down until an explicit enable. Mixed with a session-reset edit, the peer is rebuilt once and comes back in the new state; a rebuild that takes the peer down also sends `admin_down_reason`. A reload that fails and is compensated restores each peer's prior administrative state, including a runtime toggle. |
 | `admin_down_reason` | live | RFC 9003 shutdown communication, at most 128 bytes. A change is recorded in place and sent with the next `admin_down` shutdown. |
 | `peer_group` | live (session reset) | A reassignment changes the peer's effective inherited config, so SIGHUP reconcile (and the transaction session-reshape executor) rebuild the session. Group *field* edits on an unchanged membership hot-apply per the `[peer_groups.<name>]` table below. |
@@ -682,7 +700,8 @@ configuration:
 |---|---|
 | Neighbor added | Discovery starts on the interface. Adding the first interface-only neighbor also starts the discovery actor. A peer is created once an address is learned, as at startup. |
 | Neighbor deleted | Its session ends, its Adj-RIB-In (including retained Graceful Restart and LLGR routes) is purged, and its RIB identity is released. This also releases the learned address it held or reserved, so another neighbor may take that address. Discovery stops on the interface, after a final Router Advertisement with lifetime 0 when it was advertising, and its `peer="interface:<name>"` metric series, including `bgp_unnumbered_*`, are removed, bound or not. Deleting the last interface-only neighbor stops the discovery actor and closes its raw sockets. |
-| Session settings edited, directly or through the peer group (`remote_asn`, including `"external"`/`"internal"`, `peer_group` membership, timers, families, `admin_down`, max-prefix settings, `description`, and so on) | A bound peer is rebound at once to the same learned address under the new settings, including an address learned from an inbound connection. This resets the session and keeps the neighbor's RIB identity and a max-prefix shutdown. A changed `admin_down` takes effect; otherwise an operator's enable or disable is kept, as for a static neighbor. An unbound neighbor uses the new settings when it next binds. `rustbgpd --diff` counts the neighbor as a session reset. |
+| Session settings edited, directly or through the peer group (`remote_asn`, including `"external"`/`"internal"`, `peer_group` membership, timers, families, `admin_down`, max-prefix settings, and so on) | A bound peer is rebound at once to the same learned address under the new settings, including an address learned from an inbound connection. This resets the session and keeps the neighbor's RIB identity and a max-prefix shutdown. A changed `admin_down` takes effect; otherwise an operator's enable or disable is kept, as for a static neighbor. An unbound neighbor uses the new settings when it next binds. `rustbgpd --diff` counts the neighbor as a session reset. |
+| `description` | Live; the session is kept, also in a config transaction. |
 | `ttl_security`, directly or through the peer group | A session-settings edit, rebound as above. When the change gives an interface-only neighbor GTSM, the IPv6 listener's outbound Hop Limit is raised to 255 before the neighbor can bind, so an RA-silent GTSM peer that dials in is learned. It is never lowered. A deleted or rebound neighbor's listener selector is removed after its peer. |
 | Policy-only edit (`import_policy*`, `export_policy*`, policy definitions) | Live, as for a static neighbor; the session is kept. A config transaction applies it to the bound peer through the live-policy executor, which restores the prior chains if persistence fails. |
 | `tcp_mss`, directly or through the peer group | restart-required. SIGHUP keeps the running neighbor for this reload, with its running peer group if the reload removes that group, and logs an `ERROR`. A new neighbor that would take a clamp, its own or a new group's, is held until restart. `rustbgpd --diff` reports it with the other `tcp_mss` changes and routes the rest of the reload as SIGHUP applies it; a config transaction rejects it. |

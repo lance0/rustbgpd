@@ -547,6 +547,7 @@ impl PeerManager {
                     .neighbors
                     .changed
                     .iter()
+                    .filter(|neighbor| !crate::config::transaction_keeps_session(&neighbor.changes))
                     .map(|neighbor| (neighbor.address.as_str(), neighbor.interface.as_deref())),
             )
             .chain(
@@ -604,6 +605,10 @@ impl PeerManager {
             &classification.unsupported_sections,
             &classification.restart_required_sections,
         );
+        if status == RuntimeConfigTransactionStatus::Committable {
+            human_text.push_str(&crate::config::plan_summary_line(operational_diff));
+            human_text.push('\n');
+        }
         if materialization.is_some() {
             human_text.push_str(
                 "The RFC 8212 tuple is materialized to its exact unchanged effective posture.\n",
