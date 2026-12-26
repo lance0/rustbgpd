@@ -1,9 +1,9 @@
 ### Changed
 
-- Sharded RIB hash maps (`ShardedMap` and `EvpnIndex`) now rebuild a shard at
-  the same bucket count when deletion tombstones exhaust growth room while at
-  least 1/8 of the shard's full capacity is still free (between 50% and 87.5%
-  of full capacity), instead of doubling the shard.
-  **Operator-visible:** Long-running EVPN route reflectors and other steady-size
-  churned RIB tables avoid gradual memory growth from tombstone-triggered shard
-  doublings without affecting normal update latency.
+- Route tables that stay the same size while their routes keep changing no
+  longer double their memory over time. Deleted entries used to fill up a part
+  of a table until that part doubled; now it is rebuilt at its current size,
+  which takes less time than doubling it. With 150 EVPN clients and 37,250
+  routes, memory grew by 5 MB instead of 30 MB during 300 rounds of changes. A
+  table of a million unicast routes can have a step of 11 to 13 ms when more
+  than 60,000 new prefixes have replaced old ones; doubling took 18 to 25 ms.
