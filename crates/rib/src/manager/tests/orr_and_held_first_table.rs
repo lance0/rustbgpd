@@ -198,10 +198,6 @@ fn register_rr_source_with_families(
     });
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "test registration helper mirrors RibUpdate::PeerUp fields"
-)]
 fn rr_client_peer_up(
     addr: Ipv4Addr,
     session_id: u64,
@@ -367,6 +363,10 @@ async fn orr_first_table_reads_one_page_per_step() {
 /// held after restart): red on `18a2ecada`, green after allowing a held sibling
 /// unicast family beside a live one.
 #[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "work-count test checks K=8 and K=32 cohorts plus post-release convergence"
+)]
 async fn add_path_dual_stack_beside_held_family_reads_one_page_per_step() {
     let routes = 4 * REGISTRATION_PAGE_SIZE;
     let page = REGISTRATION_PAGE_SIZE * 2;
@@ -572,6 +572,10 @@ async fn add_path_dual_stack_beside_held_family_reads_one_page_per_step() {
 /// their candidates toward `PAGE_CANDIDATE_BUDGET` (16,384), not just 1 per
 /// prefix. Red on `18a2ecada` for both ORR and Add-Path.
 #[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "test populates 200 candidates per prefix for ORR and Add-Path paths"
+)]
 async fn first_table_page_counts_candidate_paths() {
     const CANDIDATES_PER_PREFIX: usize = 200;
     const PREFIXES: usize = 300; // 300 * 200 = 60,000; 256 bucket visits hits >100 prefixes (>20,000 > 16,384)
@@ -693,8 +697,11 @@ async fn first_table_page_counts_candidate_paths() {
 /// agree for ORR (without Add-Path), dual-stack beside a held sibling family,
 /// and ineligible combinations (ORR without unicast, both families held).
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "matrix verifies pending and registered eligibility across six ORR and hold cases"
+)]
 fn pending_and_registered_first_table_answers_agree_for_orr_and_dual_stack_hold() {
-    let _guard = PageSizeGuard::set(1, 16);
     #[derive(Clone, Copy, Debug)]
     enum Case {
         OrrV4,
@@ -704,6 +711,7 @@ fn pending_and_registered_first_table_answers_agree_for_orr_and_dual_stack_hold(
         AddPathDualStackBothHeld,
         AddPathV4OnlyHeld,
     }
+    let _guard = PageSizeGuard::set(1, 16);
     for (case, expected) in [
         (Case::OrrV4, true),
         (Case::OrrNoUnicast, false),
@@ -1089,6 +1097,10 @@ impl Arm {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "differential random-history oracle drives all interleaved event classes in one seed loop"
+)]
 fn run_oracle_seed(seed: u64) {
     let mode = OracleMode::from_seed(seed);
     let mut rng = Rng::new(seed);
@@ -1662,9 +1674,13 @@ fn orr_and_held_first_table_random_histories_batch_2() {
 }
 
 /// Held-family deferral timer expiring while live IPv4 pages are still running:
-/// IPv4 rows precede IPv4 EoR, IPv6 rows precede IPv6 EoR, and both families
-/// converge cleanly without leaking End-of-RIB early.
+/// IPv4 rows precede IPv4 End-of-RIB, IPv6 rows precede IPv6 End-of-RIB, and
+/// both families converge cleanly without leaking End-of-RIB early.
 #[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "paused-time timer-expiry test verifies ordering and convergence across both families"
+)]
 async fn held_family_timer_expiry_during_live_pages_orders_routes_before_eor() {
     let _guard = PageSizeGuard::set(4, 16);
     let (tx, rx) = mpsc::channel(32);
@@ -1845,7 +1861,7 @@ fn superseding_orr_vantage_change_mid_pages_rebinds_and_cleans_old_vantage() {
             assert_eq!(r.next_hop, orr_nh_y());
             page1_rows += 1;
         }
-        assert!(u.end_of_rib.is_empty());
+        assert_eq!(u.end_of_rib.as_slice(), &[]);
     }
     assert!(page1_rows > 0 && page1_rows < 24);
     assert!(manager.orr.resolved.contains_key(&vantage_b));
