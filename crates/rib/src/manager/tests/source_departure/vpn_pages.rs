@@ -6,6 +6,7 @@ use super::super::timer_cutoffs::restart;
 use super::*;
 use crate::orr::fixtures::{A, B, X, Y};
 use crate::route::{VpnRibRoute, VpnRibRouteKey};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const V4: (Afi, Safi) = (Afi::Ipv4, Safi::MplsVpn);
 const V6: (Afi, Safi) = (Afi::Ipv6, Safi::MplsVpn);
@@ -44,6 +45,8 @@ enum Kind {
     /// A group of one, because no other client has its export policy.
     OwnPolicy,
     AddPath,
+    /// Add-Path without a limit.
+    AllPaths,
     Vantage,
 }
 
@@ -84,6 +87,7 @@ fn vpn_join(
             ]));
         }
         Kind::AddPath => *add_path_send_families = vec![(V4, 2)],
+        Kind::AllPaths => *add_path_send_families = vec![(V4, u32::MAX)],
         Kind::Vantage => {
             *orr_vantage = Some(IpAddr::V4(Ipv4Addr::new(10, 0, B, X)));
             (*route_reflector_client, *is_ebgp, *peer_asn) = (true, false, 65000);
@@ -457,4 +461,92 @@ async fn vpn_departure_reads_whole_refusal_sets_above_the_path_id_limit() {
         let fallback = [("source_departure", "ineligible_shape", 1.0)];
         assert_paced_fallbacks(&manager.metrics, if over { &fallback } else { &[] });
     }
+}
+
+/// All paths of a prefix leave in one page, which looks the prefix up once and
+/// not once for each path.
+#[tokio::test(start_paused = true)]
+async fn vpn_departure_looks_up_a_prefix_with_many_paths_once() {
+    let (_tx, mut manager, mut receivers) = setup(&[Kind::Grouped]);
+    let refused = peer_v4(Ipv4Addr::new(10, 1, 0, 9));
+    manager.handle_update(RibUpdate::SetPeerExportEncoder {
+        peer: refused,
+        session_id: 1,
+        encoder: ReusableExactExportEncoder::with_limits(1, 1, 5_000, 4_096),
+    });
+    receivers.push(vpn_join(&mut manager, 8, Kind::AllPaths));
+    feed(&mut manager, SOURCE, 2_000, 200);
+    let paths = (1..=1_000).map(|path_id| {
+        let mut route = vpn(SOURCE, 5_000, 200);
+        route.path_id = path_id;
+        route
+    });
+    manager.handle_update(update(SOURCE, paths.collect(), vec![]));
+    assert_eq!(manager.peer_unexportable[&refused].len(), 3_000);
+    assert_eq!(manager.refused_labeled_path_id_max, 1_000);
+    let reads = count_refusal_reads(&mut manager);
+    manager.handle_update(down(SOURCE));
+    let mut most = 0;
+    while manager.source_departure.is_some() {
+        manager.poll_source_departure_turn();
+        most = most.max(reads.swap(0, Ordering::Relaxed));
+    }
+    assert!(most <= QUIET_PAGE + 1_024, "one page read {most} refusals");
+    assert!(manager.peer_unexportable.is_empty());
+    let mut wire = Wire::new();
+    assert_eq!(read(&mut receivers[1], &mut wire), 0);
+    assert_paced_fallbacks(&manager.metrics, &[]);
+}
+
+/// An UPDATE between two pages can raise the highest refused path ID so far
+/// that a page cannot look up even one prefix. The large clients are then read
+/// after the last page.
+#[tokio::test(start_paused = true)]
+async fn vpn_departure_stops_lookups_that_a_later_path_id_makes_too_dear() {
+    for (path_id, over) in [(1_000, false), (70_000, true)] {
+        let (_tx, mut manager, _receivers) = setup(&[Kind::Grouped]);
+        let refused = peer_v4(Ipv4Addr::new(10, 1, 0, 9));
+        manager.handle_update(RibUpdate::SetPeerExportEncoder {
+            peer: refused,
+            session_id: 1,
+            encoder: ReusableExactExportEncoder::with_limits(1, 1, 5_000, 4_096),
+        });
+        let _receiver = vpn_join(&mut manager, 8, Kind::Grouped);
+        feed(&mut manager, SOURCE, 2_000, 200);
+        feed(&mut manager, OTHER, 1, 100);
+        let reads = count_refusal_reads(&mut manager);
+        manager.handle_update(down(SOURCE));
+        assert_eq!(
+            (manager.source_departure.as_ref().unwrap().refusals)
+                .looked_up
+                .len(),
+            1
+        );
+        let mut late = vpn(OTHER, 0, 100).key();
+        late.path_id = path_id;
+        let late = crate::update::ExactExportKey::Vpn(late);
+        manager.set_exact_export_rejection(refused, late, true);
+        while manager.source_departure.is_some() {
+            manager.poll_source_departure_turn();
+            let turn = reads.swap(0, Ordering::Relaxed);
+            assert!(turn <= QUIET_PAGE + 1_024, "one page read {turn} refusals");
+        }
+        // The prefix that the other source still has.
+        assert_eq!(manager.peer_unexportable[&refused].len(), 2);
+        let fallback = [("source_departure", "ineligible_shape", 1.0)];
+        assert_paced_fallbacks(&manager.metrics, if over { &fallback } else { &[] });
+    }
+}
+
+/// Counts the keys that a departure checks for a route or looks up.
+fn count_refusal_reads(manager: &mut RibManager) -> Arc<AtomicUsize> {
+    let reads = Arc::new(AtomicUsize::new(0));
+    manager.replacement_readiness_test_hook = Some(Arc::new({
+        let reads = Arc::clone(&reads);
+        move |stage| {
+            let read = usize::from(stage == "exact_rejection_retirement");
+            reads.fetch_add(read, Ordering::Relaxed);
+        }
+    }));
+    reads
 }
