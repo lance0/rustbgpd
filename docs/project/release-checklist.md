@@ -51,7 +51,8 @@ applicable to the release diff actually ran before tagging.
       Manager docs, release-checklist source paths, and
       performance receipt provenance and freshness. Its `markdown-pinned-tests`
       job runs the Rust tests that read a changed Markdown file, as listed in
-      `.github/markdown-test-pins.json`.
+      `.github/markdown-test-pins.json`. If other files changed too, the main CI
+      lane runs them.
 - [ ] **Embedding docs contract** — the `embedding-doc-contract` matrix job in
       `.github/workflows/public-docs-contract.yml` is green. Its
       seconds-cheap Python checks now run unfiltered beside the public-docs

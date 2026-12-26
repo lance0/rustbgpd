@@ -245,11 +245,11 @@ inside the bounded window does.
   max-prefix latched peer also reads 0 there; `BgpMaxPrefixLatched` covers it,
   and `BgpSessionCrashLatched` covers a peer held off by repeated
   session-task crashes.
-- For exact session state, query the one-hot `bgp_peer_session_state` vector
-  directly (no shipped panel plots it); preserving
-  `interface` keeps scoped siblings distinct and summing the six rows provides
-  a built-in integrity check:
+- Query `bgp_peer_session_state` directly, keeping `interface` to distinguish
+  scoped peers. Between transitions, the six rows sum to one per peer:
   `sum by (instance,peer,interface) (bgp_peer_session_state) == 1`.
+  A scrape during a transition can mix old and new rows. Do not alert on
+  a single mismatch.
   Recent Established losses can be grouped without log parsing via
   `sum by (instance,peer,interface,reason)
   (increase(bgp_session_down_total[$__rate_interval]))`. The fixed `reason`

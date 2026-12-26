@@ -169,6 +169,9 @@ jobs:
                         usr/share/doc/rustbgpd/monitoring/rustbgpd-alerts.yml \
                         usr/share/doc/rustbgpd/monitoring/rustbgpd-alerts_test.yml \
                         usr/share/rustbgpd/proto/rustbgpd.proto \
+                        usr/share/rustbgpd/examples/route-server/config.toml \
+                        usr/share/rustbgpd/examples/route-server/hygiene.rpol \
+                        usr/share/rustbgpd/examples/route-reflector/config.toml \
                         usr/share/doc/rustbgpd/examples/route-server/config.toml \
                         usr/share/doc/rustbgpd/examples/route-server/hygiene.rpol \
                         usr/share/doc/rustbgpd/examples/route-reflector/config.toml; do

@@ -435,8 +435,8 @@ struct JsonLinesEnd {
     next_page_token: String,
 }
 
-/// `rbgp-rib` stream version: 1.1 added the end record's `next_page_token`.
-const JSON_LINES_FORMAT_VERSION: &str = "1.1";
+/// `rbgp-rib` stream version: 1.2 covers the optional route lease.
+const JSON_LINES_FORMAT_VERSION: &str = "1.2";
 
 async fn write_route_json_lines(
     writer: &mut impl Write,
@@ -1819,6 +1819,20 @@ pub(crate) fn advertised_path_id_line(
     }
 }
 
+/// No route is left to advertise: import policy may have denied it.
+fn missing_candidate_hint(
+    explain: &crate::proto::ExplainAdvertisedRouteResponse,
+) -> Option<&'static str> {
+    let missing = explain.decision == ExplainDecision::NoBestRoute as i32
+        || explain.reasons.iter().any(|reason| {
+            matches!(
+                reason.code.as_str(),
+                "no_per_client_candidate" | "no_orr_candidate"
+            )
+        });
+    missing.then_some(crate::error::REJECTED_ROUTES_HINT)
+}
+
 fn print_explain_advertised(
     explain: &crate::proto::ExplainAdvertisedRouteResponse,
     json: bool,
@@ -1903,6 +1917,9 @@ fn print_explain_advertised(
         for reason in &explain.reasons {
             outln!("- {}: {}", reason.code, reason.message)?;
         }
+    }
+    if let Some(hint) = missing_candidate_hint(explain) {
+        outln!("{hint}")?;
     }
     if let Some(mods) = explain.modifications.as_ref()
         && (mods.set_local_pref.is_some()
@@ -3566,10 +3583,10 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|entry| entry["id"] == "rbgp-rib/1.1")
+            .find(|entry| entry["id"] == "rbgp-rib/1.2")
             .unwrap();
         assert_eq!(
-            JSON_LINES_FORMAT_VERSION, "1.1",
+            JSON_LINES_FORMAT_VERSION, "1.2",
             "a format bump renames the rbgp-rib inventory contract"
         );
         let shapes = &contract["record_json_contracts"];
@@ -3590,6 +3607,12 @@ mod tests {
             router_id: "192.0.2.9".into(),
         });
         route.atomic_aggregate = true;
+        route.injection_owner = "rtbh-pop1".into();
+        route.lease_generation = Some(crate::proto::LeaseGeneration {
+            incarnation: u64::MAX,
+            sequence: 7,
+        });
+        route.lease_remaining_ms = Some(9_500);
         let record = serde_json::to_value(JsonLinesRoute {
             r#type: "route",
             route: JsonRouteRef(&route),
@@ -3600,6 +3623,12 @@ mod tests {
         assert_json_lines_inventory_shape(
             &record["route"]["aggregator"],
             &contract["nested_json_contracts"][1],
+        );
+        let lease = &record["route"]["lease"];
+        assert_json_lines_inventory_shape(lease, &contract["nested_json_contracts"][2]);
+        assert_json_lines_inventory_shape(
+            &lease["generation"],
+            &contract["nested_json_contracts"][3],
         );
         let end = serde_json::to_value(JsonLinesEnd {
             r#type: "end",
@@ -3633,6 +3662,7 @@ mod tests {
                     peer_address: "fe80::1".into(),
                     peer_interface: "eth0".into(),
                     path_id: 7,
+                    injection_owner: "rtbh-pop1".into(),
                     ..Default::default()
                 };
                 *server.state.list_route_pages.lock().await = vec![
@@ -3670,7 +3700,8 @@ mod tests {
                     .unwrap();
                 let records = json_lines_records(&bytes);
                 assert_eq!(records[0]["format"], "rbgp-rib");
-                assert_eq!(records[0]["format_version"], "1.1");
+                assert_eq!(records[0]["format_version"], "1.2");
+                assert_eq!(records[1]["route"]["lease"]["owner"], "rtbh-pop1");
                 assert_eq!(
                     records[0]["view"],
                     match rpc {
@@ -4835,6 +4866,30 @@ mod tests {
             serde_json::to_value(explain_to_json(&resp)).unwrap()["orr_candidates"][0]["path_id"],
             0
         );
+    }
+
+    #[test]
+    fn an_export_without_a_candidate_points_to_the_rejected_routes() {
+        use crate::proto::{ExplainAdvertisedRouteResponse, ExplainReason};
+        let explain = |decision: ExplainDecision, code: &str| {
+            missing_candidate_hint(&ExplainAdvertisedRouteResponse {
+                decision: decision as i32,
+                reasons: vec![ExplainReason {
+                    code: code.to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+        for hint in [
+            explain(ExplainDecision::NoBestRoute, ""),
+            explain(ExplainDecision::Deny, "no_per_client_candidate"),
+            explain(ExplainDecision::Deny, "no_orr_candidate"),
+        ] {
+            assert!(hint.unwrap().contains("rbgp rib received PEER --rejected"));
+        }
+        assert!(explain(ExplainDecision::Deny, "policy_denied").is_none());
+        assert!(explain(ExplainDecision::Advertise, "").is_none());
     }
 
     #[test]

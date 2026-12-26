@@ -63,11 +63,17 @@ import_policy_chain = ["f"]
             .supported_sections
             .contains(&"[policy] live impact".to_string())
     );
+    // A label rebuilds no session, so it needs no interface.
+    let label = "remote_asn = 65005\ndescription = \"changed\"";
+    let labeled = mgr
+        .plan_config_transaction(&initial.replace("remote_asn = 65005", label), None, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        labeled.status,
+        rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Committable
+    );
     for candidate in [
-        initial.replace(
-            "remote_asn = 65005",
-            "remote_asn = 65005\ndescription = \"changed\"",
-        ),
         initial.replace("remote_asn = 65005", "remote_asn = 65005\nhold_time = 90"),
         initial.replace(
             "[peer_groups.edge]",
@@ -824,7 +830,10 @@ route_server_client = true
         plan.status,
         rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Committable
     );
-    assert_eq!(plan.supported_sections, vec!["[[neighbors]] modify"]);
+    assert_eq!(
+        plan.supported_sections,
+        ["[[neighbors]] modify", "effective neighbor session reshape"]
+    );
     let diff_json: serde_json::Value = serde_json::from_str(&plan.diff.diff_json).unwrap();
     let changes = diff_json["reload_applied"]["neighbors"]["changed"][0]["changes"]
         .as_array()
@@ -2656,4 +2665,170 @@ async fn unrelated_full_transaction_rollback_preserves_enabled_and_releases_idle
     drop(client_stream);
     tx.send(PeerManagerCommand::Shutdown).await.unwrap();
     handle.await.unwrap();
+}
+
+/// An operator applies their own copy again and again. It omits what the first
+/// commit wrote out, and that must never look like a posture change.
+#[tokio::test]
+async fn an_operators_copy_without_the_epoch_stays_committable_after_a_commit() {
+    let source = |description: &str| {
+        crate::test_support::tier_authorized_uds_test_config(&format!(
+            r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+ebgp_requires_policy = true
+
+[global.telemetry]
+prometheus_addr = "0.0.0.0:9179"
+log_format = "json"
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+description = "{description}"
+"#
+        ))
+    };
+    let running =
+        crate::config::Config::load_toml_with_diagnostics(&source("one"), "test").unwrap();
+    let (_tx, rx) = mpsc::channel(4);
+    let (_internal_tx, internal_rx) = mpsc::channel(1);
+    let (rib_tx, mut rib_rx) = mpsc::channel(4);
+    let mut mgr = PeerManager::new_with_config(
+        rx,
+        internal_rx,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+        None,
+        running,
+    );
+    let responder = tokio::spawn(async move {
+        while let Some(update) = rib_rx.recv().await {
+            if let RibUpdate::QueryUpdateGroupSnapshot { reply } = update {
+                let _ = reply.send(rustbgpd_rib::UpdateGroupSnapshot { peers: Vec::new() });
+            }
+        }
+    });
+    for description in ["two", "three", "four"] {
+        let plan = mgr
+            .plan_config_transaction(&source(description), None, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.status,
+            rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Committable,
+            "{description}: {}",
+            plan.human_text
+        );
+        let committed = plan.committed_candidate.expect("one candidate");
+        assert!(committed.as_str().contains("config_epoch = 1"));
+        assert!(committed.as_str().contains("ebgp_requires_policy = true"));
+        // What a commit leaves running: the persisted document.
+        mgr.current_config =
+            crate::config::Config::load_toml_with_diagnostics(committed.as_str(), "commit")
+                .unwrap();
+    }
+
+    // A real change is refused and says what to do.
+    let changed = source("four").replace("ebgp_requires_policy = true\n", "");
+    let plan = mgr
+        .plan_config_transaction(&changed, None, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        plan.restart_required_sections,
+        ["[global].ebgp_requires_policy"]
+    );
+    assert!(
+        plan.human_text
+            .contains("edit the daemon's config file and restart rustbgpd"),
+        "{}",
+        plan.human_text
+    );
+    drop(mgr);
+    responder.abort();
+}
+
+/// Sessions read the diagnostic settings from the published value when they
+/// establish: a staged candidate must stay invisible, a committed one and the
+/// commit of its rollback must both arrive.
+#[tokio::test]
+async fn transaction_commit_publishes_diagnostic_settings() {
+    let (tx, rx) = mpsc::channel(8);
+    let (internal_tx, internal_rx) = mpsc::channel(8);
+    let (rib_tx, mut rib_rx) = mpsc::channel(8);
+    let base = make_dynamic_manager_config();
+    let mut candidate = base.clone();
+    candidate.policy.explain.enabled = !base.policy.explain.enabled;
+    let mgr = PeerManager::new_with_config(
+        rx,
+        internal_rx,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+        None,
+        base.clone(),
+    );
+    let mut published = mgr.diagnostics.subscribe();
+    let refused = candidate.clone();
+    let task = tokio::spawn(mgr.run());
+    acknowledge_initial_dampening_owners(&mut rib_rx).await;
+    tokio::spawn(async move { while rib_rx.recv().await.is_some() {} });
+    let (before, after) = (
+        base.policy.explain.enabled,
+        candidate.policy.explain.enabled,
+    );
+    for (config, prior, next) in [(candidate, before, after), (base, after, before)] {
+        let (reply, done) = oneshot::channel();
+        internal_tx
+            .send(InternalCommand::StageTransactionConfig {
+                candidate: Box::new(config),
+                scope: TransactionConfigScope::Full,
+                reply,
+            })
+            .await
+            .unwrap();
+        done.await.unwrap().unwrap();
+        assert_eq!(published.borrow().explain_enabled, prior);
+        let (reply, done) = oneshot::channel();
+        tx.send(PeerManagerCommand::CommitConfigSnapshotStage { reply })
+            .await
+            .unwrap();
+        done.await.unwrap().unwrap();
+        assert_eq!(published.borrow().explain_enabled, next);
+    }
+
+    // A session rebuilt while a refused candidate was staged has its settings,
+    // so the rollback must publish the old ones again.
+    let (reply, done) = oneshot::channel();
+    internal_tx
+        .send(InternalCommand::StageTransactionConfig {
+            candidate: Box::new(refused),
+            scope: TransactionConfigScope::Full,
+            reply,
+        })
+        .await
+        .unwrap();
+    let rollback = done.await.unwrap().unwrap();
+    published.mark_unchanged();
+    let (reply, done) = oneshot::channel();
+    internal_tx
+        .send(InternalCommand::RestoreTransactionConfig { rollback, reply })
+        .await
+        .unwrap();
+    done.await.unwrap().unwrap();
+    assert!(published.has_changed().unwrap());
+    assert_eq!(published.borrow().explain_enabled, before);
+    task.abort();
 }
