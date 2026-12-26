@@ -264,6 +264,8 @@ The same holds when the transaction is aborted, times out or fails. An edit of
 the last four can be refused, with no effect, while the RIB has no room for the
 routes that the neighbor sent or when its session does not answer in time. Its
 undo is not refused: it then rebuilds the neighbor, which resets the session.
+The abort reply or the automatic rollback status names each neighbor whose
+session reset for that reason.
 
 For other changes to resolved settings a transaction resets the neighbor's
 session, although SIGHUP applies many of them in place, such as the prefix
