@@ -8422,7 +8422,8 @@ impl RibManager {
                 // No proof names this writer's keys, so the planner below
                 // cannot move the receipt. Move it from local provenance; a
                 // send that cannot be counted clears it at commit.
-                (vpn_announce.is_empty() && vpn_withdraw.is_empty())
+                let vpn = !(vpn_announce.is_empty() && vpn_withdraw.is_empty());
+                (!vpn)
                     .then(|| {
                         self.proofless_admitted_counts(
                             peer,
@@ -8434,6 +8435,10 @@ impl RibManager {
                         )
                     })
                     .flatten()
+                    .or_else(|| {
+                        let vpn = vpn.then_some(&vpn_announce[..]);
+                        self.level_admitted_counts(peer, receipt, &announce, &withdraw, vpn)
+                    })
             } else {
                 self.planned_initial_group_admitted_counts(
                     peer,
@@ -14065,6 +14070,64 @@ impl RibManager {
         for slot in (0..2).filter(|&slot| complete[slot]) {
             let [all, hosts] = rows[slot];
             (counts[slot], counts[4 + slot], counts[6 + slot]) = (all, all, hosts);
+        }
+        Some(counts)
+    }
+
+    /// The receipt after a send whose keys [`Self::proofless_admitted_counts`]
+    /// cannot settle one by one. A writer that owes nothing is level with its
+    /// group after the send, in each family that nothing holds and no release
+    /// still walks. The group table already has the change, so its counts of
+    /// the families that the send names are the writer's, up to the writer's
+    /// own maximum. The other counts stay. The table has no count of host
+    /// routes, so a changed one makes that count unknown.
+    ///
+    /// `vpn` has the VPN routes of a send that changes any. Before its own turn
+    /// in the release of a VPN family, a writer lacks what the group had before
+    /// the wait. Until then its count grows by the routes it is sent. One that
+    /// is sent twice counts twice, but never above the count of the group.
+    pub(in crate::manager) fn level_admitted_counts(
+        &self,
+        peer: PeerId,
+        mut counts: [usize; 8],
+        announce: &[crate::route::Route],
+        withdraw: &[(Prefix, u32)],
+        vpn: Option<&[crate::route::VpnRibRoute]>,
+    ) -> Option<[usize; 8]> {
+        if self.dirty_peers.contains(&peer) {
+            return None;
+        }
+        let lens = self.grouped_exportable_unicast_lens(peer)?;
+        let mut named = [false; 2];
+        let rows = announce.iter().map(|route| &route.prefix);
+        for prefix in rows.chain(withdraw.iter().map(|(prefix, _)| prefix)) {
+            self.replacement_checkpoint(false);
+            let slot = usize::from(matches!(prefix, Prefix::V6(_)));
+            named[slot] = true;
+            if is_unicast_host(prefix) {
+                counts[6 + slot] = usize::MAX;
+            }
+        }
+        let held = self.held_unicast();
+        for (slot, afi) in [Afi::Ipv4, Afi::Ipv6].into_iter().enumerate() {
+            if named[slot] {
+                if held[slot] || self.unicast_release_in_progress(afi) {
+                    return None;
+                }
+                let len = self.limited_grouped_len(peer, afi, lens[slot])?;
+                counts[slot] = len;
+                counts[4 + slot] = len;
+            }
+            if let Some(vpn) = vpn {
+                let family = (afi, Safi::MplsVpn);
+                let mut len = self.grouped_exportable_vpn_lens(peer)?[slot];
+                if self.selection_peer_convergence_held(peer, family) {
+                    let rows = vpn.iter().inspect(|_| self.replacement_checkpoint(false));
+                    let sent = rows.filter(|route| route.afi_safi() == family).count();
+                    len = len.min(counts[2 + slot] + sent);
+                }
+                counts[2 + slot] = len;
+            }
         }
         Some(counts)
     }

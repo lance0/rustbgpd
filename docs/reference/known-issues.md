@@ -1238,9 +1238,18 @@ resolved.
 
 - **The advertised route count of a client without a sent-route record can be
   wrong while an address family waits after a restart.** The daemon had no
-  space left for the record, as above. The routes that the client gets do not
-  depend on this count, but a new or lower `max_prefixes_out_ipv4_unicast` or
-  `max_prefixes_out_ipv6_unicast` is checked against it.
+  space left for the record, as above. The count, also in metrics and in the
+  CLI, can then be the one of the whole update group, with routes of the
+  waiting family that the client was not sent. This can happen to a client that
+  was up before the first family was released, or that has missed updates, for
+  example because its outbound queue was full. It can also happen to a client
+  whose VPN routes were released while another family still waits. It lasts until the last family
+  is released and the client has been sent its routes; just before that send,
+  other clients without the record can show such a count too. The routes that
+  the client gets do not depend on this count. But a new or lower
+  `max_prefixes_out_ipv4_unicast` or `max_prefixes_out_ipv6_unicast` is
+  checked against it, so rustbgpd can refuse a limit that the client does not
+  exceed.
 
 - **Required-family enforcement is local.** `required_families` lets rustbgpd
   require selected AFI/SAFIs from a peer's OPEN, but BGP has no symmetric

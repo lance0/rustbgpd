@@ -1122,6 +1122,20 @@ impl RibManager {
             .unwrap_or(0)
     }
 
+    /// How many of the `all` prefixes that its group has for a member were let
+    /// through by the member's maximum. `None` while that set is rebuilt.
+    pub(super) fn limited_grouped_len(&self, peer: PeerId, afi: Afi, all: usize) -> Option<usize> {
+        let Some((limits, family)) = self
+            .outbound_prefix_limits
+            .get(&peer)
+            .and_then(|limits| Some((limits, limits.family(afi)?)))
+            .filter(|(_, family)| family.limit.is_some())
+        else {
+            return Some(all);
+        };
+        (!family.rebuilding).then(|| limits.grouped_len(afi))
+    }
+
     /// Resolve inheritance separately before taking the tighter maximum.
     /// A missing override in one configuration may inherit a lower group cap.
     fn effective_limits(
