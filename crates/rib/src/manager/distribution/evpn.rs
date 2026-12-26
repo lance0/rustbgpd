@@ -8,7 +8,7 @@ use crate::attr_set::AttrSet;
 use crate::manager::LocalEvpnOwner;
 use crate::manager::helpers::evpn_routes_equal_for_target;
 use crate::manager::source_departure::{DELIVERY_UNIT_BUDGET, quiet_clock};
-use crate::update::LocalEvpnOrigin;
+use crate::update::{ExactExportKey, LocalEvpnOrigin};
 
 impl RibManager {
     /// Unpaced, for tests that apply one chunk directly.
@@ -843,6 +843,26 @@ impl RibManager {
         memo.retire_with(checkpoint);
     }
 
+    /// The refused routes among the `keys` that a staging pass did not offer.
+    pub(in crate::manager) fn stale_evpn_refusals(
+        refused: Option<&HashSet<ExactExportKey>>,
+        keys: &HashSet<rustbgpd_wire::EvpnRouteKey>,
+        offered: &[crate::route::EvpnRibRoute],
+        checkpoint: &mut impl FnMut(),
+    ) -> Vec<ExactExportKey> {
+        super::stale_refusals(
+            refused.map(|refused| (refused, 0)),
+            None,
+            keys.iter().map(|&key| {
+                let key_at = move |_| ExactExportKey::Evpn(key);
+                ((Afi::L2Vpn, Safi::Evpn), key_at)
+            }),
+            |key| matches!(key, ExactExportKey::Evpn(key) if keys.contains(key)),
+            (offered.iter()).map(|route| ExactExportKey::Evpn(route.key())),
+            checkpoint,
+        )
+    }
+
     /// Intern the policy outcomes `produced` routes carry that recur in this
     /// call, that the table already holds, or that `admission` has seen from
     /// another receiver, so receivers and routes with an equal outcome share
@@ -1348,6 +1368,8 @@ impl RibManager {
             Some((&mut self.attr_intern, &mut self.export_admission)),
             checkpoint,
         );
+        let refused = self.peer_unexportable.get(&peer);
+        let stale = Self::stale_evpn_refusals(refused, keys, &evpn_announce, checkpoint);
         crate::manager::add_export_tally(&mut self.export_policy_counters, peer, export_tally);
 
         if (!evpn_announce.is_empty() || !evpn_withdraw.is_empty())
@@ -1359,10 +1381,13 @@ impl RibManager {
                     ..OutboundCommitBatch::default()
                 },
             )
-            && self.owing_send_failed(peer, bounded, failure)
         {
-            warn!(%peer, "outbound channel full — EVPN update deferred");
+            if self.owing_send_failed(peer, bounded, failure) {
+                warn!(%peer, "outbound channel full — EVPN update deferred");
+            }
+            return;
         }
+        self.clear_exact_export_rejections(peer, stale);
     }
 }
 
