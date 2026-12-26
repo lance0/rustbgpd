@@ -2001,6 +2001,7 @@ impl RibManager {
         // Add-Path, every path of a prefix is its one row.
         let mut withdraw = std::collections::BTreeMap::<ExemptKey, Vec<ExemptKey>>::new();
         let mut done = Vec::new();
+        let mut retired = Vec::new();
         let mut refreshed = Vec::new();
         let mut modes = Vec::new();
         for key in candidates {
@@ -2015,6 +2016,12 @@ impl RibManager {
             };
             let row = match (mode, &key) {
                 (HelperWithdrawal::Retire, _) => {
+                    // Our End-of-RIB went out, but a queued one can be lost
+                    // with this session. Keep the key for the next helper
+                    // session while a hold can still withhold that marker.
+                    if self.helper_stale_family_may_hold(peer, family) {
+                        retired.push(key.clone());
+                    }
                     done.push(key);
                     continue;
                 }
@@ -2051,6 +2058,9 @@ impl RibManager {
         }
         if !refreshed.is_empty() {
             self.record_hold_exempt_withdrawn(peer, refreshed, "helper_stale_ledger");
+        }
+        if !retired.is_empty() {
+            self.record_hold_exempt_withdrawn(peer, retired, "helper_stale_ledger");
         }
         let refused = !self.send_helper_stale_page(peer, &snapshot, withdraw, &mut done);
         let carried = self

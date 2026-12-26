@@ -4205,3 +4205,5 @@ mod displaced_rtbh;
 mod flowspec;
 mod held_policy_move;
 mod unread_replacement;
+
+mod replaced_blackhole;
