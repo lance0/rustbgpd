@@ -176,7 +176,7 @@ fn rows_read() -> usize {
 pub(super) fn whole_tables(manager: &RibManager) -> usize {
     let work = super::policy_work::snapshot();
     let of = |stage: &str| work.get(stage).copied().unwrap_or(0);
-    usize::try_from(manager.adj_rib_out_commit_stats.resync_builds).unwrap()
+    manager.adj_rib_out_commit_stats.resync_builds
         + of("initial_table_turns")
         + of("synchronous_group_builds")
 }

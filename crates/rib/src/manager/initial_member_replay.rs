@@ -1193,11 +1193,20 @@ impl RibManager {
     }
 
     /// A caller does not requeue a live replay; a rewind that was pending
-    /// must keep its one queue place across this turn.
-    fn keep_rewinding_replay_queued(&mut self, peer: PeerId) {
+    /// must keep its one queue place across this turn. The replay takes over
+    /// a `forced` resync. If it sends its table again (`resend`), the rules
+    /// beside the pages go out again too.
+    fn requeue_rewound_replay(&mut self, peer: PeerId, forced: bool, resend: bool) {
         let replays = &mut self.initial_member_replays;
         if !replays.ready.contains(&peer) && !replays.blocked.contains(&peer) {
             replays.ready.push_back(peer);
+        }
+        if forced {
+            self.force_outbound_peers.remove(&peer);
+            self.refresh_eor_retry(peer);
+        }
+        if resend {
+            self.send_rules_beside_pages(peer);
         }
     }
 
@@ -1263,15 +1272,9 @@ impl RibManager {
             // A release skips a member that a waiting force will resend.
             let resend = dirty || self.force_outbound_peers.contains(&peer);
             if replay.coalesce_rewind(cause, resend) {
-                replay.forced |= cause == Cause::ForcedResync;
-                if cause == Cause::ForcedResync {
-                    self.force_outbound_peers.remove(&peer);
-                    self.refresh_eor_retry(peer);
-                }
-                self.keep_rewinding_replay_queued(peer);
-                if resend {
-                    self.send_rules_beside_pages(peer);
-                }
+                let forced = cause == Cause::ForcedResync;
+                replay.forced |= forced;
+                self.requeue_rewound_replay(peer, forced, resend);
                 return true;
             }
             if replay.rearms > MAX_REARMS {
@@ -1296,19 +1299,12 @@ impl RibManager {
                 // A rider leaves its cohort's scan: the rescan is its own.
                 let (rode, universe) = (replay.lap.take().is_some(), replay.universe);
                 self.stop_replay_scan(peer, rode, universe);
-                self.keep_rewinding_replay_queued(peer);
-                if cause == Cause::ForcedResync {
-                    self.force_outbound_peers.remove(&peer);
-                    self.refresh_eor_retry(peer);
-                }
+                self.requeue_rewound_replay(peer, cause == Cause::ForcedResync, resend);
                 self.note_paced_fallback(job, cause, peer);
                 #[cfg(feature = "bench-internals")]
                 self.observe_initial_replay(peer, BenchReplayEvent::Reconciled(cause.as_str()));
                 #[cfg(test)]
                 Self::count_reconcile(cause);
-                if resend {
-                    self.send_rules_beside_pages(peer);
-                }
                 return true;
             }
         }
