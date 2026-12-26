@@ -539,7 +539,8 @@ async fn one_step_retirements_in_a_hold_are_counted() {
 #[tokio::test]
 async fn a_source_lost_while_a_hold_waits_for_a_refresh_takes_one_step() {
     let waiter = peer_v4(WAITER);
-    for selected in [false, true] {
+    // Before the first turn of the release, within it, and after it.
+    for (least, selected) in [(0, false), (4, false), (4, true)] {
         let mut manager = manager_with_dormant_waiter();
         let _out = join_groups(&mut manager, 2);
         announce(&mut manager, SOURCE, rows(SOURCE, 2048, 100));
@@ -551,12 +552,13 @@ async fn a_source_lost_while_a_hold_waits_for_a_refresh_takes_one_step() {
             peer: waiter,
             session_id: 2,
         });
-        while manager.loc_rib.len() < 4 || manager.release_delivery_pending() {
+        while manager.loc_rib.len() < least || manager.release_delivery_pending() {
             manager.advance_unicast_release();
         }
         if selected {
             drain_unicast_release(&mut manager);
         }
+        assert_eq!(manager.loc_rib.is_empty(), least == 0);
         assert_eq!(manager.unicast_release_in_progress(FAMILY.0), !selected);
         assert!(manager.selection_convergence_held(FAMILY) && !manager.selection_deferred(FAMILY));
 
@@ -564,11 +566,11 @@ async fn a_source_lost_while_a_hold_waits_for_a_refresh_takes_one_step() {
             peer: peer_v4(SOURCE),
             session_id: 1,
         });
-        assert!(!manager.paging_source_input(), "selected={selected}");
+        assert!(!manager.paging_source_input(), "{least} {selected}");
         let labels = [("job", "source_departure"), ("cause", "selection_release")];
         let counted =
             counter_metric_value(&manager.metrics, "bgp_rib_paced_fallback_total", &labels);
-        assert!((counted - 1.0).abs() < f64::EPSILON, "selected={selected}");
+        assert!((counted - 1.0).abs() < f64::EPSILON, "{least} {selected}");
     }
 }
 

@@ -309,63 +309,82 @@ async fn a_hold_whose_time_ends_between_pages_ends_with_the_last_one() {
     }
 }
 
-/// The last source leaves while another neighbor owes a refresh after a session
-/// collision. After the pages the family is selected and sent, but its
-/// End-of-RIB waits for the refresh.
+/// After the last source, the family still waits for a refresh: of another
+/// neighbor whose sessions collided, or of the source itself, if its other
+/// session is live and was not registered as a receiver yet. After the pages
+/// the family is selected and sent, but its End-of-RIB waits for the refresh.
 #[test]
 fn a_family_that_then_waits_for_a_refresh_is_selected_after_the_pages() {
     const ROWS: u32 = 64;
-    let mut all_ends = Vec::new();
-    for pages in [false, true] {
-        let waiters: [(_, &[_]); 2] = [(SOURCE, &[FAMILY]), (WAITER, &[FAMILY])];
-        let (_tx, mut manager) = manager_waiting_for(&waiters);
-        let mut out = join_groups(&mut manager, 2);
-        for (address, session) in [(SOURCE, 1), (WAITER, 2)] {
-            for message in receive_only_waiter(peer_v4(address), session, &[FAMILY]) {
-                manager.handle_update(message);
+    for collided in [WAITER, SOURCE] {
+        let mut all_ends = Vec::new();
+        for pages in [false, true] {
+            let waiters: [(_, &[_]); 2] = [(SOURCE, &[FAMILY]), (WAITER, &[FAMILY])];
+            let (tx, mut manager) = manager_waiting_for(&waiters);
+            let mut out = join_groups(&mut manager, 2);
+            let sessions = [(SOURCE, 1), (WAITER, 2), (SOURCE, 2)];
+            let own = collided == SOURCE;
+            for (address, session) in &sessions[..if own { 3 } else { 2 }] {
+                let [context, withheld, up] =
+                    receive_only_waiter(peer_v4(*address), *session, &[FAMILY]);
+                manager.handle_update(context);
+                manager.handle_update(withheld);
+                if own && *address == SOURCE {
+                    register_deferred_test_peer(&mut manager, &tx, peer_v4(SOURCE), *session);
+                } else {
+                    manager.handle_update(up);
+                }
             }
-        }
-        manager.handle_update(down(WAITER, 2));
-        manager.handle_update(received(SOURCE, 1, rows(SOURCE, ROWS, 100)));
-        drain_route_chunks(&mut manager);
-        announce_others(&mut manager);
-        assert!(manager.selection_deferred(FAMILY));
+            if own {
+                manager.handle_update(end_of_rib(WAITER, 2, FAMILY));
+            } else {
+                manager.handle_update(down(WAITER, 2));
+            }
+            let current = if own { 2 } else { 1 };
+            manager.handle_update(received(SOURCE, current, rows(SOURCE, ROWS, 100)));
+            drain_route_chunks(&mut manager);
+            announce_others(&mut manager);
+            assert!(manager.selection_deferred(FAMILY));
 
-        paged(&mut manager, pages);
-        manager.handle_update(down(SOURCE, 1));
-        assert_eq!(manager.paging_source_input(), pages);
-        while pages && manager.source_departure.is_some() {
-            assert!(manager.selection_deferred(FAMILY) && manager.loc_rib.is_empty());
-            manager.advance_source_departure();
-        }
-        assert!(!manager.selection_deferred(FAMILY));
-        drain_source_departure(&mut manager);
-        drain_unicast_release(&mut manager);
-        assert_eq!(manager.loc_rib.len(), OTHERS as usize);
-        assert!(manager.selection_convergence_held(FAMILY));
+            paged(&mut manager, pages);
+            manager.handle_update(down(SOURCE, current));
+            assert_eq!(manager.paging_source_input(), pages, "{collided}");
+            while pages && manager.source_departure.is_some() {
+                assert!(manager.selection_deferred(FAMILY) && manager.loc_rib.is_empty());
+                manager.advance_source_departure();
+            }
+            assert!(!manager.selection_deferred(FAMILY));
+            drain_source_departure(&mut manager);
+            drain_unicast_release(&mut manager);
+            assert_eq!(manager.loc_rib.len(), OTHERS as usize);
+            assert!(manager.selection_convergence_held(FAMILY));
+            while manager.registration_runnable() {
+                manager.advance_pending_initial_registration();
+            }
 
-        let (peer, session_id, (afi, safi)) = (peer_v4(WAITER), 1, FAMILY);
-        manager.handle_update(RibUpdate::BeginRouteRefresh {
-            peer,
-            session_id,
-            afi,
-            safi,
-        });
-        manager.handle_update(received(WAITER, 1, rows(WAITER, ROWS, 100)));
-        drain_route_chunks(&mut manager);
-        manager.handle_update(RibUpdate::EndRouteRefresh {
-            peer,
-            session_id,
-            afi,
-            safi,
-        });
-        drain_unicast_release(&mut manager);
-        assert!(!manager.selection_convergence_held(FAMILY));
-        let end = ends(&manager, &mut out);
-        assert_eq!(end.1.len(), (ROWS + OTHERS) as usize);
-        all_ends.push(end);
+            let (peer, session_id, (afi, safi)) = (peer_v4(collided), 1, FAMILY);
+            manager.handle_update(RibUpdate::BeginRouteRefresh {
+                peer,
+                session_id,
+                afi,
+                safi,
+            });
+            manager.handle_update(received(collided, 1, rows(collided, ROWS, 100)));
+            drain_route_chunks(&mut manager);
+            manager.handle_update(RibUpdate::EndRouteRefresh {
+                peer,
+                session_id,
+                afi,
+                safi,
+            });
+            drain_unicast_release(&mut manager);
+            assert!(!manager.selection_convergence_held(FAMILY), "{collided}");
+            let end = ends(&manager, &mut out);
+            assert_eq!(end.1.len(), (ROWS + OTHERS) as usize);
+            all_ends.push(end);
+        }
+        assert_eq!(all_ends[0], all_ends[1], "{collided}");
     }
-    assert_eq!(all_ends[0], all_ends[1]);
 }
 
 /// A walk over changed ROAs delays the first selection of a family. Before it
