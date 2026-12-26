@@ -970,6 +970,9 @@ Before rolling any versions:
    - `ghcr.io/lance0/rustbgpd:X.Y` (rolls forward within the minor)
    - `ghcr.io/lance0/rustbgpd:latest` (auto-published for non-prerelease
      tags via the action's default `latest=auto` flavor)
+
+   A [release candidate](#release-candidates) gets the first tag only.
+
    These **container-image** tags are emitted **without** the `v` prefix —
    `0.45.0`, not `v0.45.0` (`docker/metadata-action` strips it). The **git tag
    stays `vX.Y.Z`** (step 8); only the image tag drops the `v`. The container
@@ -1089,6 +1092,47 @@ After the tag publishes:
     `docker buildx imagetools inspect ghcr.io/lance0/rustbgpd:X.Y.Z` lists
     `linux/amd64` and `linux/arm64`. Leave dated and historical examples
     unchanged.
+
+### Release candidates
+
+A tag with a prerelease part, `vX.Y.Z-rc.N`, publishes a build that testers
+can pin. It never becomes "latest": GitHub marks the release as a prerelease,
+the image gets only its full version tag, `install.sh` without `--tag` keeps
+installing the last stable release, and rbgp.rs is not notified. Number
+candidates `rc.1`, `rc.2`, and so on; the packages carry the version as
+`X.Y.Z~rc.N`, which dpkg and rpm sort before `X.Y.Z`.
+
+Follow the steps above with `X.Y.Z-rc.N` as the version, with these
+differences:
+
+- **Version edits (step 3).** The workspace version, the daemon-line pins,
+  `Cargo.lock` and `baseline_release` all name the candidate. The candidate of
+  a new release line already appends the upgrade exercise, with the final
+  `vX.Y.0` tag as `to_release`: the stable-surface check counts a candidate as
+  a step toward that release and does not ask for its tag yet. Leave the
+  README baseline at the last stable release.
+- **Changelog (step 1).** The candidate has its own dated
+  `## [X.Y.Z-rc.N]` section. `release.yml` publishes only the section that
+  matches the tag, so for the stable release merge the candidate sections into
+  `## [X.Y.Z]`; its notes then cover everything since the last stable release.
+  The metric release-note check does the same: it ignores candidate tags.
+- **After the tag.** Skip steps 13 and 14, and publish the library crates with
+  the stable release. Confirm that "latest" did not move:
+
+  ```sh
+  gh api repos/lance0/rustbgpd/releases/latest --jq .tag_name   # last stable tag
+  gh release view vX.Y.Z-rc.N --json isPrerelease               # true
+  docker buildx imagetools inspect ghcr.io/lance0/rustbgpd:X.Y.Z-rc.N
+  docker buildx imagetools inspect ghcr.io/lance0/rustbgpd:latest   # old digest
+  ```
+
+- **Tell testers which installer to use.** Installers released before
+  candidates were supported refuse the tag, so point to
+  [the candidate's own installer](../how-to/deployment.md#release-candidates).
+
+The stable release needs its own version commit and tag: both publication
+workflows require the tag to equal the workspace version, so a candidate commit
+cannot be tagged again as `vX.Y.Z`.
 
 ### Published-crate version edits
 
