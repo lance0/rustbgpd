@@ -32,7 +32,7 @@ adds a peer-group template, an auto-accept client range, and the non-client
 session to the pair's second reflector; it passes `rustbgpd --check --strict`
 as written. The same file is at `share/examples/route-reflector/config.toml`
 in an extracted release archive and at
-`/usr/share/doc/rustbgpd/examples/route-reflector/config.toml` after a `.deb`
+`/usr/share/rustbgpd/examples/route-reflector/config.toml` after a `.deb`
 or `.rpm` install.
 
 ```toml

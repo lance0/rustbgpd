@@ -210,10 +210,9 @@ fn ebgp_requires_policy_diff_is_restart_required_named_and_pinned() {
     assert!(downgrade.rfc8212_posture().policy_effective);
 }
 
-/// The daemon's own saved form of an omitted tuple stays visible in both
-/// renderings but is no change to apply; a partial edit stays restart-required.
-/// Pinning must restore the complete raw tuple, not just its equal effective
-/// false value.
+/// The same effective values written differently stay visible in both
+/// renderings but are no change to apply, in either direction. Pinning must
+/// restore the complete raw tuple, not just its equal effective false value.
 #[test]
 fn rfc8212_representation_only_diff_and_pin_cover_the_complete_raw_tuple() {
     let old = parse(valid_toml()).unwrap();
@@ -234,12 +233,16 @@ fn rfc8212_representation_only_diff_and_pin_cover_the_complete_raw_tuple() {
     assert!(!text.contains("restart"), "{text}");
     assert!(super::classify_config_transaction_v1(&diff).is_noop());
 
-    // Dropping the explicit tuple again is an operator edit.
-    let class = super::classify_config_transaction_v1(&super::diff_config(&explicit, &old));
-    assert_eq!(
-        class.restart_required_sections,
-        ["config_epoch", "[global].ebgp_requires_policy"]
-    );
+    // An operator's own copy that never had the tuple is no change either.
+    let omitted = super::diff_config(&explicit, &old);
+    assert!(super::classify_config_transaction_v1(&omitted).is_noop());
+    assert!(!super::format_config_diff(&omitted).contains("restart"));
+    let mut reloaded = old.clone();
+    assert!(!super::pin_rfc8212_posture_startup_only(
+        &mut reloaded,
+        &explicit
+    ));
+    assert_eq!(reloaded.rfc8212_posture(), explicit.rfc8212_posture());
 
     // The fully explicit epoch-1/false tuple is the canonical writer's form of
     // the live omitted tuple: the running tuple is retained, nothing reported.
@@ -248,12 +251,50 @@ fn rfc8212_representation_only_diff_and_pin_cover_the_complete_raw_tuple() {
     assert_eq!(running.rfc8212_posture(), old.rfc8212_posture());
     assert!(!super::diff_config(&old, &running).has_any_changes());
 
-    // A partial representation edit is not that form: pinned and reported.
+    // Only one of the two written out: the same.
     let mut partial = parse(&rfc8212_representation_toml(Some("1"), None)).unwrap();
-    assert!(super::diff_config(&old, &partial).config_epoch_changed);
-    assert!(super::pin_rfc8212_posture_startup_only(&mut partial, &old));
+    assert!(!super::diff_config(&old, &partial).config_epoch_changed);
+    assert!(!super::pin_rfc8212_posture_startup_only(&mut partial, &old));
     assert_eq!(partial.rfc8212_posture(), old.rfc8212_posture());
     assert!(!super::diff_config(&old, &partial).has_any_changes());
+}
+
+/// Leaving a value out must never change the running posture: where the
+/// omission means something else, it is a real change and names that value.
+#[test]
+fn rfc8212_omission_with_another_meaning_stays_restart_required() {
+    for (live, desired, sections) in [
+        // The epoch left out means 1, the running epoch is 2.
+        (
+            (Some("2"), Some(true)),
+            (None, Some(true)),
+            vec!["config_epoch"],
+        ),
+        // Both left out: epoch 1 and enforcement off.
+        (
+            (Some("2"), Some(true)),
+            (None, None),
+            vec!["config_epoch", "[global].ebgp_requires_policy"],
+        ),
+        // The boolean left out means `true` at epoch 2, `false` at epoch 1.
+        (
+            (Some("2"), Some(false)),
+            (Some("2"), None),
+            vec!["[global].ebgp_requires_policy"],
+        ),
+        (
+            (Some("1"), Some(true)),
+            (Some("1"), None),
+            vec!["[global].ebgp_requires_policy"],
+        ),
+    ] {
+        let running = parse(&rfc8212_representation_toml(live.0, live.1)).unwrap();
+        let mut file = parse(&rfc8212_representation_toml(desired.0, desired.1)).unwrap();
+        let class = super::classify_config_transaction_v1(&super::diff_config(&running, &file));
+        assert_eq!(class.restart_required_sections, sections, "{live:?}");
+        assert!(super::pin_rfc8212_posture_startup_only(&mut file, &running));
+        assert_eq!(file.rfc8212_posture(), running.rfc8212_posture());
+    }
 }
 
 /// The raw RFC 8212 fields must remain optional in input without advertising

@@ -550,7 +550,7 @@ fn connect_failure_class(error: &(dyn std::error::Error + 'static)) -> String {
             return match io.kind() {
                 std::io::ErrorKind::NotFound => "socket does not exist".into(),
                 std::io::ErrorKind::ConnectionRefused => "connection refused".into(),
-                std::io::ErrorKind::PermissionDenied => "permission denied".into(),
+                std::io::ErrorKind::PermissionDenied => crate::error::PERMISSION_DENIED.into(),
                 std::io::ErrorKind::TimedOut => "connection timed out".into(),
                 _ => io.to_string(),
             };

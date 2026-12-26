@@ -23,10 +23,14 @@ topology:
       image: rustbgpd:dev
       cmd: sleep infinity
       binds:
-        - ./configs/rustbgpd-m44-tier-authz.toml:/etc/rustbgpd/config.toml:ro
+        - ./configs/rustbgpd-m44-tier-authz.toml:/etc/rustbgpd/config.template.toml:ro
         - ./configs/m44-certs:/etc/rustbgpd/certs:ro
         - ./scripts/start-rustbgpd.sh:/usr/local/bin/start-rustbgpd.sh:ro
-      # No `exec` data-plane setup and no `links:` — this is a
+      # The daemon refuses a mutation before it looks at the neighbor when
+      # the config file is itself a mount, so give it a plain copy.
+      exec:
+        - cp /etc/rustbgpd/config.template.toml /etc/rustbgpd/config.toml
+      # No data-plane setup and no `links:` — this is a
       # single-node topology that only exercises the gRPC management
       # listener over the container's management network. The
       # configured neighbor never establishes a session; it exists

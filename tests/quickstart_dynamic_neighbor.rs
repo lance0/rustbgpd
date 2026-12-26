@@ -311,7 +311,7 @@ fn run_starter(label: &str, source: &str, group_json: &str, commands: &[String])
     );
     let missing_stderr = String::from_utf8_lossy(&missing.stderr).to_ascii_lowercase();
     assert!(
-        missing_stderr.contains("peer_group") && missing_stderr.contains("not defined"),
+        missing_stderr.contains("not found") && missing_stderr.contains("peer group ix-members"),
         "{label}: missing-group rejection lost its prerequisite meaning:\n{missing_stderr}"
     );
     let initial_ranges = rbgp(
