@@ -580,7 +580,10 @@ fn an_interface_only_change_is_a_committable_snapshot_transaction() {
     // Mutation-red: classifying it restart-required rejects the transaction.
     assert_eq!(
         class.supported_sections,
-        [TRANSACTION_INTERFACE_ONLY_SECTION]
+        [
+            TRANSACTION_INTERFACE_ONLY_SECTION,
+            TRANSACTION_SESSION_RESHAPE_SECTION
+        ]
     );
     assert!(class.is_committable(), "{class:?}");
 

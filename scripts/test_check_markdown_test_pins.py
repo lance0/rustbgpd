@@ -102,11 +102,33 @@ class MarkdownTestPinTests(unittest.TestCase):
 
     def test_select_runs_owning_targets_and_markdown_scanners(self) -> None:
         self.assertEqual(
-            guard.select(self.root, ["docs/guide.md", "src/lib.rs"]),
+            guard.select(self.root, ["docs/guide.md"]),
             ["-p demo --test guide --test scanner"],
         )
         self.assertEqual(guard.select(self.root, ["docs/scan.md"]), ["-p demo --test scanner"])
+        self.assertEqual(guard.select(self.root, []), [])
+
+    def test_select_leaves_mixed_changes_to_the_main_ci_lane(self) -> None:
+        self.assertEqual(guard.select(self.root, ["docs/guide.md", "src/lib.rs"]), [])
         self.assertEqual(guard.select(self.root, ["src/lib.rs", "Cargo.toml"]), [])
+
+    def test_select_keeps_changes_larger_than_the_path_filter_reads(self) -> None:
+        other = [f"docs/{number}.md" for number in range(299)] + ["src/lib.rs"]
+        self.assertEqual(guard.select(self.root, other), [])
+        self.assertEqual(
+            guard.select(self.root, ["docs/guide.md", *other]),
+            ["-p demo --test guide --test scanner"],
+        )
+
+    def test_main_ci_lane_ignores_only_markdown(self) -> None:
+        # `select` relies on this: every change with another file runs that lane.
+        workflow = (guard.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        triggers = workflow.split("\non:\n", 1)[1].split("\njobs:\n", 1)[0]
+        ignored = triggers.split("workflow_dispatch:", 1)[0]
+        self.assertEqual(ignored.count("paths-ignore:"), 2)
+        self.assertEqual(ignored.count("      - "), 2)
+        self.assertEqual(ignored.count('      - "**/*.md"\n'), 2)
+        self.assertNotIn("paths:", ignored)
 
     def test_repository_use_cases_selects_the_strict_config_test(self) -> None:
         selected = guard.select(guard.ROOT, ["docs/explanation/use-cases.md"])

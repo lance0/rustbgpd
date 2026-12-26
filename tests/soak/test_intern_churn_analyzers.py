@@ -430,7 +430,7 @@ docker() {
  missing:*config\ plan*) echo '{}';;
  exit2:*config\ plan*) printf '{\n "runtime_snapshot_token": "token"\n}\n'; return 2;;
  apply:*config\ plan*) printf '{\n "runtime_snapshot_token": "token"\n}\n';;
- apply:*config\ apply*) return 13;;
+ apply:*config\ apply*) echo "the reason" >&2; return 13;;
  good:*config\ plan*) printf '{\n "runtime_snapshot_token": "token"\n}\n';;
  esac
 }
@@ -441,6 +441,11 @@ run_apply_cycle 1
             with self.subTest(mode=mode):
                 result = self.bash("run-soak-hot-reload.sh", f"MODE={mode}\n{body}")
                 self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual("apply failed: the reason" in result.stdout, mode == "apply")
+                # The soak loop tests the result, so `set -e` is off inside.
+                tested = f"MODE={mode}\n{body.rstrip()} || exit 9"
+                result = self.bash("run-soak-hot-reload.sh", tested)
+                self.assertEqual(result.returncode, 9 if code else 0, result.stderr)
 
     def test_hot_runner_uses_positional_config_candidates(self):
         # Load-bearing: restoring either runner call to the retired alias

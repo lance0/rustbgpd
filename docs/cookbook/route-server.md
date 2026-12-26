@@ -42,7 +42,7 @@ fork is in the [cookbook index](README.md#ixp-provisioning-three-modes).
 Start from the route-server starter files. They live at
 `examples/route-server/` in a source checkout, at
 `share/examples/route-server/` in an extracted release archive, and at
-`/usr/share/doc/rustbgpd/examples/route-server/` after a `.deb` or `.rpm`
+`/usr/share/rustbgpd/examples/route-server/` after a `.deb` or `.rpm`
 install:
 
 ```bash
@@ -333,6 +333,11 @@ Then:
 ```console
 $ rbgp summary                           # both members Established
 ```
+
+An FRR member that is Established but shows `PfxRcd` 0 needs
+`no neighbor <route-server> enforce-first-as` in its own config: a transparent
+route server is not the first AS in the path, and FRR drops such routes
+without an error. See [Failure modes](#failure-modes).
 
 Distribution mode per member — the mitigation each one uses is visible in
 the detail view (`single_best` / `add_path` / `per_client_best`):

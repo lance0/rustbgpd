@@ -24,7 +24,8 @@ service. --download-only writes the verified artifact and checksum manifest to
 DIR without installing anything.
 
 --tag accepts a stable release tag, such as v0.69.0, or a release candidate
-tag, such as v1.0.0-rc.1. Without --tag, the latest stable release is used.
+tag, such as v1.0.0-rc.1; the leading v may be left out. Without --tag, the
+latest stable release is used.
 EOF
 }
 
@@ -138,6 +139,10 @@ printf '%s\n' "$glibc" | awk '
     || die 'requires GNU glibc 2.31 or newer'
 
 if [ -n "$tag" ]; then
+    # Image tags have no leading v, so accept a version copied from one.
+    case "$tag" in
+        [0-9]*) tag="v$tag" ;;
+    esac
     release_tag "$tag" || die "requires a release tag such as v0.69.0 or v1.0.0-rc.1"
 else
     resolved_url=$(curl -fsSIL -o /dev/null -w '%{url_effective}' "$LATEST_URL") \
@@ -253,4 +258,5 @@ case "$install_kind" in
     rpm) run_privileged dnf install -y "$tmpdir/$artifact" < /dev/null ;;
     *) die 'internal error: no native package selected' ;;
 esac
-echo 'Installed verified rustbgpd package. Edit its configuration, then run: rbgp doctor'
+echo 'Installed verified rustbgpd package. Edit /etc/rustbgpd/config.toml, then run:'
+echo '  sudo systemctl enable --now rustbgpd && sudo rbgp doctor'
