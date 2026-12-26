@@ -862,6 +862,33 @@ async fn a_compensated_failure_has_one_code_on_every_path() {
     }
 }
 
+/// A withdrawn export update settles nothing the neighbor owed before it, and
+/// an export chain that was unknown before stays unknown.
+#[tokio::test(start_paused = true)]
+async fn a_withdrawn_export_update_keeps_what_was_owed_before() {
+    for import in [None, Some(deny_policy_chain())] {
+        for unknown in [false, true] {
+            let shape = format!("import={} unknown={unknown}", import.is_some());
+            let (mut mgr, _rib, rib_task) = manager_with_rib();
+            let _ = scripted(&mut mgr, FIRST, &[], &[Stall]);
+            let managed = mgr.peers.get_mut(&key(FIRST)).unwrap();
+            managed.pending_refresh = true;
+            managed.pending_export_apply = true;
+            managed.export_install_unknown = unknown;
+            mgr.update_runtime_policies(FIRST, import.clone(), Some(deny_policy_chain()))
+                .await
+                .expect_err("the session does not take the export chain");
+            let managed = &mgr.peers[&key(FIRST)];
+            assert!(managed.pending_refresh, "{shape}");
+            assert!(managed.pending_export_apply, "{shape}");
+            assert_eq!(managed.export_install_unknown, unknown, "{shape}");
+            assert_eq!(managed.import_policy, import, "{shape}");
+            assert_eq!(managed.export_policy, None, "{shape}");
+            rib_task.abort();
+        }
+    }
+}
+
 /// A cohort commits, then the one-peer remainder fails its first step.
 #[tokio::test(start_paused = true)]
 async fn a_remainder_failure_restores_the_committed_cohort() {

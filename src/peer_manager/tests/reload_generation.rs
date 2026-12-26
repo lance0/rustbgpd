@@ -58,6 +58,10 @@ struct GenerationSessionCounters {
     /// three times the wait for an answer. Requests queued behind one are
     /// taken together with it.
     long_turns: AtomicU32,
+    /// Milliseconds: length of a long turn (0: the default) and of a second
+    /// one that starts after the first command answered behind it.
+    long_turn_ms: AtomicU32,
+    second_turn_ms: AtomicU32,
     on_refresh: Mutex<Option<import_repair::RefreshHook>>,
     on_down_read: Mutex<Option<import_repair::DownHook>>,
     down_reads: AtomicU32,
@@ -93,7 +97,12 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
     let in_task = counters.clone();
     let task = tokio::spawn(async move {
         let mut queued = 0;
+        let (mut turn_done, mut second_turn) = (false, false);
         while let Some(command) = session_rx.recv().await {
+            if std::mem::take(&mut second_turn) {
+                let ms = in_task.second_turn_ms.load(Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(ms.into())).await;
+            }
             let command = crate::peer_manager::test_support::acknowledge_test_shutdown(command);
             queued = usize::saturating_sub(queued, 1);
             match command {
@@ -187,7 +196,14 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                 } => {
                     if queued == 0 && in_task.long_turns.load(Ordering::SeqCst) > 0 {
                         in_task.long_turns.fetch_sub(1, Ordering::SeqCst);
-                        tokio::time::sleep(PEER_LIFECYCLE_COMMAND_TIMEOUT * 3).await;
+                        let ms = in_task.long_turn_ms.load(Ordering::SeqCst);
+                        tokio::time::sleep(if ms == 0 {
+                            PEER_LIFECYCLE_COMMAND_TIMEOUT * 3
+                        } else {
+                            Duration::from_millis(ms.into())
+                        })
+                        .await;
+                        turn_done = true;
                         queued = session_rx.len() + 1;
                     }
                     in_task.refresh_families.lock().unwrap().push((afi, safi));
@@ -199,6 +215,7 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                     if !ticket.claim() {
                         continue;
                     }
+                    second_turn |= std::mem::take(&mut turn_done);
                     let outcome = in_task
                         .refresh_failures
                         .lock()
@@ -223,6 +240,7 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                     }
                 }
                 PeerCommand::QueryState { reply } => {
+                    second_turn |= std::mem::take(&mut turn_done);
                     let query = in_task.state_queries.fetch_add(1, Ordering::SeqCst) + 1;
                     let resume = in_task.resume_state_query.lock().unwrap().take();
                     if let Some(resume) = resume {

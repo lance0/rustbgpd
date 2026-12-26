@@ -7,10 +7,13 @@
   session had installed the policy, so it shut down.
   **Operator-visible:** when a session does not take a policy change in time,
   the change is withdrawn and the session keeps the policy it had. The edit or
-  reload is rejected with `the session was busy and did not take the policy`,
-  and neighbors that had already taken it get their old policy back. Repeat the
-  change. The daemon still stops when a neighbor runs a new policy and does not
-  take the old one back, and when a reload or peer-group edit changes both
-  policies of a neighbor and its session takes only the import policy.
+  reload is rejected, and neighbors that had already taken it get their old
+  policy back. The daemon log then says `the session was busy and did not take
+  the policy`; an API policy edit itself returns only
+  `policy_preflight_rejected`. Repeat the change. The daemon still stops when a
+  neighbor runs a new policy and does not take the old one back. It can also
+  still stop when a peer-group edit, or a reload that changes neighbors one by
+  one, changes both policies of a neighbor and its session takes only the
+  import policy.
   A dataset reload now asks a busy session a second time to re-evaluate its
   routes, within 2 seconds, before the reload fails.

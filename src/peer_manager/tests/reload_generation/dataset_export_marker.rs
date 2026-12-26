@@ -1371,6 +1371,30 @@ async fn real_rib_busy_dependent_is_asked_again() {
     rig.shutdown().await;
 }
 
+/// The time one busy neighbor's refresh request needs is not taken from the
+/// state check that ends the step: a miss there stops the daemon.
+#[tokio::test(start_paused = true)]
+async fn real_rib_busy_dependent_does_not_spend_the_last_state_check() {
+    let mut stopped = Vec::new();
+    for (first, second) in [(1_500, 1_200), (2_300, 350)] {
+        let mut rig = RealRib::start(Failure::None).await;
+        let session = Arc::clone(&rig.harness.counters[&addr(REFRESHED)]);
+        session.long_turns.store(1, Ordering::SeqCst);
+        session.long_turn_ms.store(first, Ordering::SeqCst);
+        session.second_turn_ms.store(second, Ordering::SeqCst);
+        let outcome = rig.reload(20, Failure::None).await;
+        println!("RESULT: {first}+{second}: {outcome:?}");
+        if matches!(outcome, ReloadGenerationOutcome::CompensationAmbiguous(_)) {
+            stopped.push((first, second));
+        }
+        rig.shutdown().await;
+    }
+    assert!(
+        stopped.is_empty(),
+        "RESULT: the daemon stops for {stopped:?}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn real_rib_late_failure_after_ok() {
     compensated(Failure::AfterOk).await;

@@ -7369,6 +7369,9 @@ impl PeerManager {
             self.reevaluate_dataset_exports(exports, operator_reads, swaps)
                 .await?;
         }
+        // The retries have an allowance of their own: a miss in the state checks
+        // below stops the daemon, so a busy session must not use up theirs.
+        let mut refresh_window = CleanStateQueryWindow::default();
         for (dependent, is_established) in dependents.iter().zip(&established) {
             if dependent.import
                 && *is_established
@@ -7376,7 +7379,7 @@ impl PeerManager {
                     .send_policy_refresh_with_retry(
                         &dependent.peer,
                         None,
-                        &mut window,
+                        &mut refresh_window,
                         operator_reads,
                     )
                     .await
