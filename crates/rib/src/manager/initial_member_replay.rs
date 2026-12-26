@@ -14,7 +14,7 @@ mod observation;
 #[cfg(feature = "bench-internals")]
 pub use observation::BenchReplayEvent;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use changes::ReplayChanges;
@@ -298,12 +298,6 @@ struct Replay {
     // Once R1 has visited every key, repair and sweep turns alternate, so a
     // change before every turn cannot hold R2 back.
     sweep_due: bool,
-    // R3's position in the member's denial history: the last prefix it
-    // visited, and whether it is done. A denied prefix that left the
-    // Loc-RIB while the replay had lost track of its changes is in that
-    // history alone, so neither R1 nor R2 reaches it.
-    denied: Option<Prefix>,
-    denials_done: bool,
     // A grouped resync (dirty retry or direct force) owes no End-of-RIB
     // of its own and counts fallbacks separately from initial joins.
     resync: bool,
@@ -316,7 +310,7 @@ struct Replay {
 impl Replay {
     /// The first scan's join has nothing to withdraw.
     fn sweeps_done(&self) -> bool {
-        self.mode == Mode::Initial || (self.sweep_done && self.denials_done)
+        self.mode == Mode::Initial || self.sweep_done
     }
 
     /// Successive batches of a release share one rewind. A release leaves a
@@ -875,8 +869,6 @@ impl RibManager {
                 swept: None,
                 sweep_done: false,
                 sweep_due: false,
-                denied: None,
-                denials_done: true,
                 resync: false,
                 dirty_since: None,
             },
@@ -1292,8 +1284,6 @@ impl RibManager {
                 replay.carry.clear();
                 replay.swept = None;
                 replay.sweep_done = false;
-                replay.denied = None;
-                replay.denials_done = false;
                 // A forced resync must resend even freshly released rows.
                 replay.forced |= cause == Cause::ForcedResync;
                 let job = if replay.resync {
@@ -1772,8 +1762,6 @@ impl RibManager {
                 // R1 revisits every Loc-RIB key's denials; R3 pages through
                 // the history for denied routes that left while the member
                 // was dirty.
-                denied: None,
-                denials_done: false,
                 resync: true,
                 dirty_since: Some(since),
             },
@@ -1970,11 +1958,7 @@ impl RibManager {
             // keys this sweep has already passed.
             replay.forced = false;
             replay.sweep_due = false;
-            if replay.sweep_done && !replay.denials_done {
-                self.sweep_initial_member_denials(peer, gid);
-            } else {
-                self.sweep_initial_member_page(peer, gid, operation);
-            }
+            self.sweep_initial_member_page(peer, gid, operation);
         } else {
             replay.sweep_due = true;
             self.count_repair_page(peer);
@@ -2448,47 +2432,6 @@ impl RibManager {
         }
     }
 
-    /// R3: reconcile one page of the member's denial history, in prefix
-    /// order, for prefixes the Loc-RIB no longer holds. R1 reconciled the
-    /// denials of every key the Loc-RIB holds, and the live passes keep
-    /// them current; a prefix that left while the replay had lost track of
-    /// its changes is found only here.
-    fn sweep_initial_member_denials(&mut self, peer: PeerId, gid: usize) {
-        use std::ops::Bound::{Excluded, Unbounded};
-
-        let after = self.initial_member_replays.members[&peer].denied;
-        let mut visits = 0;
-        let mut last = None;
-        let departed: HashSet<Prefix> = self
-            .policy_filtered_routes
-            .get(&peer)
-            .into_iter()
-            .flat_map(|history| history.range((after.map_or(Unbounded, Excluded), Unbounded)))
-            .take(registration_page_rows())
-            .map(|(prefix, _)| {
-                visits += 1;
-                last = Some(*prefix);
-                *prefix
-            })
-            .filter(|prefix| self.loc_rib.get(prefix).is_none())
-            .collect();
-        #[cfg(test)]
-        super::slice_timing::record_work("initial_member_replay_denial_visits", visits);
-        if !departed.is_empty() {
-            self.apply_initial_replay_page_policy(peer, gid, &departed);
-        }
-        let replay = self
-            .initial_member_replays
-            .members
-            .get_mut(&peer)
-            .expect("live replay");
-        replay.denials_done = visits < registration_page_rows();
-        replay.denied = last;
-        if self.outbound_channel_full(peer) || !self.complete_initial_member_replay(peer) {
-            self.initial_member_replays.ready.push_back(peer);
-        }
-    }
-
     fn commit_initial_member_batch(
         &mut self,
         peer: PeerId,
@@ -2552,17 +2495,14 @@ impl RibManager {
         } else {
             let denials = self.replay_reconciles_denials(peer, gid);
             let group = &self.group_ribs[&gid];
-            let history = self.policy_filtered_routes.get(&peer);
             let page = self
                 .loc_rib
                 .take_member_replay_page(peer, &group.table, denials, || {
-                    let old = history.map_or(0, BTreeMap::len);
-                    let limit = registration_page_rows().checked_sub(old)?;
-                    let mut keys: Vec<_> = group.list_policy_filtered(limit)?.collect();
-                    keys.extend(history.into_iter().flat_map(BTreeMap::keys));
-                    keys.sort_unstable();
-                    keys.dedup();
-                    Some(keys)
+                    Some(
+                        group
+                            .list_policy_filtered(registration_page_rows())?
+                            .collect(),
+                    )
                 });
             #[cfg(test)]
             super::slice_timing::record_work(

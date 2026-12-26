@@ -234,10 +234,9 @@ pub(super) fn retained_policy_rejection_keys(
     target: PeerId,
 ) -> HashSet<PolicyFilteredRouteKey> {
     manager
-        .policy_filtered_routes
-        .get(&target)
-        .into_iter()
-        .flat_map(|prefixes| prefixes.values().flat_map(|keys| keys.iter().copied()))
+        .recorded_denials(target)
+        .values()
+        .flat_map(|keys| keys.iter().copied())
         .collect()
 }
 
@@ -2068,6 +2067,7 @@ mod cursor_presize;
 mod dataplane_paging;
 mod dataset_lookup;
 mod deferred_session_ingress;
+mod denied_event_histories;
 mod distribution_window;
 mod eor_deferral_accounting;
 mod eor_grace;
