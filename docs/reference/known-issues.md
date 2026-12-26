@@ -405,7 +405,7 @@ resolved.
   `gr_eor_grace_time` (`--check` warns above 240 seconds; the schema
   maximum is 4095). Tracking is
   limited to 65,536 carried keys per helper peer, and 65,536
-  withdrawn or replaced keys per peer or update group; keys past that limit are
+  withdrawn or replaced keys per peer; keys past that limit are
   not recorded, so a deleted RTBH among them stays at the helper until
   its family's End-of-RIB. IPv4 and IPv6 share the per-helper allowance.
   A large recheck or cleanup takes several turns. All helpers share a
@@ -422,9 +422,11 @@ resolved.
   While that replacement remains selected and may go to the helper, rustbgpd
   leaves the stale rule in place until it can send the replacement or
   End-of-RIB. Otherwise rustbgpd withdraws the stale rule during the hold.
-  When a group stages local routes during the paged build for its first
-  receiver, it visits its current exempt IPv4 keys before its IPv6 keys
-  when collecting the carry. IPv4 can fill the remaining allowance.
+  Keys still carried from an earlier session keep their place in the
+  allowance. The room left goes first to the routes that rustbgpd still
+  advertised when the session ended (unicast before FlowSpec), then to the
+  withdrawn or replaced ones. At the limit, even a route that was still
+  advertised can be left out.
   Mitigations: keep `gr_eor_grace_time` short; an RTBH controller that
   replaces a blackhole with an ordinary route at the same prefix should
   expect the old RTBH to stay at a flapped helper until that replacement is
