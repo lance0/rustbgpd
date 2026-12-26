@@ -54,7 +54,7 @@ finishes the unit it is in, and one unit can be a whole table.
 | Dual-stack (IPv4 and IPv6 unicast) | As its row above; one table holds both families | As its row above | As above, per family | Per family | As its row above | Each family released separately | Selection as its row above; separate unicast pages per AFI |
 | Unicast plus EVPN or VPN | Table build and initial table together in **one turn**; not measured | EVPN fanout in **bounded turns**; later input waits for it | EVPN and private VPN **paced** cursor; grouped VPN: member resync one turn | One turn; RT change walks the group VPN table | Members **paced** by command; not measured | Unicast as plain; VPN and EVPN selection one turn, private rows by cursor | Large unicast fanout **paced**. EVPN and VPN selection in teardown turn. Last member's group output **paced**, including VPN and per-client best paths, unless the group owns EVPN routes |
 | Labeled unicast | Initial table one turn; not measured | One message at a time; not measured | **paced** cursor per AFI; fallback resync one turn | One turn; not measured | Members **paced** by command; not measured | Selection one turn; rows by cursor; not timed | Labeled routes in teardown turn. Not measured |
-| Group member holding a private family | Private family built in the initial-table turn | Private family staged per receiver | EVPN, labeled or FlowSpec cursor; far behind: a capture of the group table | As the family's row | Members **paced** by command; not measured | Private family follows from the resync ticks | By family. Large unicast and FlowSpec fanout **paced** |
+| Group member holding a private family | With at most 1,024 FlowSpec rules and no other family: unicast **paced**, rules sent as the pages start. Otherwise the private family is built in the initial-table turn | Private family staged per receiver | EVPN, labeled or FlowSpec cursor; far behind: a capture of the group table. FlowSpec beside a unicast resync: as when the session comes up | As the family's row | Members **paced** by command; not measured | Private family follows from the resync ticks | By family. Large unicast and FlowSpec fanout **paced** |
 
 How to read the rows:
 
@@ -426,7 +426,8 @@ if needed. Any other session keeps its own Adj-RIB-Out.
 
 - *Paced build.* `defer_first_group_registration` in
   [`membership.rs`](../../crates/rib/src/manager/update_groups/membership.rs)
-  admits a session that negotiated only IPv4 or IPv6 unicast, with an
+  admits a session that negotiated only IPv4 or IPv6 unicast, or these and
+  FlowSpec while the RIB has at most 1,024 FlowSpec rules, with an
   optional group-shareable export policy. A per-client-best session must be
   eBGP. Both profiles allow route-server controls
   and the BGP Roles `route_server` and `provider`, whose sessions only add
@@ -609,7 +610,8 @@ if needed. Any other session keeps its own Adj-RIB-Out.
   That includes grouped sessions whose role can withhold routes
   (`route_server_client`, `customer`, `peer`) and
   any session that also negotiated VPN,
-  EVPN or another non-unicast family. It runs inside the registration
+  EVPN or another non-unicast family, except FlowSpec with at most 1,024
+  rules. It runs inside the registration
   turn: `install_registration_state` reaches it through `join_group`, and
   the initial table below follows without the actor returning to its
   queues (`complete_deferred_registration`). Other peers wait for the
@@ -652,12 +654,20 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   with other peers' updates between pages. Below that threshold, the same replay applies when an
   existing group has vacant slots and more than 1,024 slots in total. A
   large withdrawal can leave such a group with very few live routes.
-  A client joining an existing single-best group can also negotiate
-  global or VPN FlowSpec for IPv4 or IPv6 alongside unicast if the
-  Loc-RIB holds no FlowSpec rules in either scope when it registers.
-  A rule arriving during replay uses normal FlowSpec delivery. This
-  exception does not apply to building the group or resynchronizing a
-  lagging member.
+  A client can also negotiate global or VPN FlowSpec for IPv4 or IPv6
+  alongside unicast if the Loc-RIB holds at most 1,024 FlowSpec rules in both
+  scopes together. It gets the rules in one update when its pages start, and
+  its End-of-RIB for FlowSpec goes out with the one for unicast, as in a
+  one-turn table. If its writer has no room for the rules, they follow later
+  and that End-of-RIB waits for them. A receiver that validates rules against its unicast routes
+  (RFC 8955, section 6, and RFC 9117) holds the rules before those routes and
+  checks them again as the routes arrive. A rule that changes later, also
+  between two pages, uses normal FlowSpec delivery. The same applies to a
+  resync, which also withdraws the rules that are gone. With more rules, the
+  table or the resync goes out in one turn, counted `ineligible_shape`. If
+  the number passes 1,024 during the pages, they go on, but a paged group
+  build ends and counts `first_group_build/source_changed`. Tests:
+  [`flowspec_client.rs`](../../crates/rib/src/manager/tests/first_group_build/flowspec_client.rs).
   End-of-RIB follows the pass over the table and the changes that were
   queued when the pass ended. Changes behind those belong to later updates
   (RFC 4724, section 2), so a client whose writer is slower than the input

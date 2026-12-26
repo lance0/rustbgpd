@@ -893,6 +893,7 @@ impl RibManager {
         for family in families {
             self.owe_eor(peer, family);
         }
+        self.send_rules_beside_pages(peer);
         true
     }
 
@@ -1225,10 +1226,8 @@ impl RibManager {
             // A removed outbound limit withheld rows from earlier pages.
             | Cause::PrefixLimit
             | Cause::AlreadyDirty => true,
-            // The paged reconcile resends only unicast. A rule admitted
-            // since registration also needs fresh wire attributes on GSHUT.
             Cause::ForcedResync => {
-                !self.peer_orf_filters.contains_key(&peer) && self.grouped_unicast_only(peer)
+                !self.peer_orf_filters.contains_key(&peer) && self.holds_few_rules(peer)
             }
             _ => false,
         } && (!dirty || self.resync_reconcile_refusal(peer, Live).is_ok());
@@ -1270,6 +1269,9 @@ impl RibManager {
                     self.refresh_eor_retry(peer);
                 }
                 self.keep_rewinding_replay_queued(peer);
+                if resend {
+                    self.send_rules_beside_pages(peer);
+                }
                 return true;
             }
             if replay.rearms > MAX_REARMS {
@@ -1304,6 +1306,9 @@ impl RibManager {
                 self.observe_initial_replay(peer, BenchReplayEvent::Reconciled(cause.as_str()));
                 #[cfg(test)]
                 Self::count_reconcile(cause);
+                if resend {
+                    self.send_rules_beside_pages(peer);
+                }
                 return true;
             }
         }
@@ -1435,7 +1440,8 @@ impl RibManager {
         {
             return Err(None);
         }
-        let cause = if !self.paced_session_shape(record)
+        let cause = if !self.paced_shape(record)
+            || !self.holds_few_rules(peer)
             || self
                 .peer_otc_blocked
                 .get(&peer)
@@ -1765,11 +1771,58 @@ impl RibManager {
         self.start_initial_replay_policy(peer, gid);
         self.refresh_group_recovery_gauges();
         self.refresh_eor_retry(peer);
+        self.send_rules_beside_pages(peer);
         tracing::debug!(%peer, forced, "grouped resync enrolls a paced reconcile");
         #[cfg(feature = "bench-internals")]
         self.observe_initial_replay(peer, BenchReplayEvent::ResyncReconcile);
         #[cfg(test)]
         super::slice_timing::record_work("grouped_resync_reconciles", 1);
+    }
+
+    /// Whether the `FlowSpec` rules `peer` was sent, some of which can be gone
+    /// from the Loc-RIB, fit in the one update beside its pages.
+    fn holds_few_rules(&self, peer: PeerId) -> bool {
+        self.adj_ribs_out
+            .get(&peer)
+            .is_none_or(|sent| sent.flowspec_len() <= crate::loc_rib::REGISTRATION_PAGE_SIZE)
+    }
+
+    /// The pages of a first table or a resync carry only unicast. Send
+    /// `peer` its `FlowSpec` rules as they start, and withdraw those that are
+    /// gone. From here on each later change of a rule uses ordinary delivery.
+    /// Rules that its writer does not take become owed rows, and those hold
+    /// the family's End-of-RIB.
+    fn send_rules_beside_pages(&mut self, peer: PeerId) {
+        if !self
+            .peer_sendable_families
+            .get(&peer)
+            .is_some_and(|families| {
+                families
+                    .iter()
+                    .any(|f| matches!(f.1, Safi::FlowSpec | Safi::FlowSpecVpn))
+            })
+        {
+            return;
+        }
+        let sent = self.adj_ribs_out.get(&peer).into_iter();
+        let keys: HashSet<_> = self
+            .loc_rib
+            .iter_flowspec()
+            .chain(sent.flat_map(crate::adj_rib_out::AdjRibOut::iter_flowspec))
+            .map(crate::route::FlowSpecRoute::selection_key)
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        self.distribute_flowspec_to_peers(&keys, &[peer], false, false);
+        self.log_owed_flowspec_rows(&keys);
+        // As in a one-turn resync, a new policy can bar a rule that a settled
+        // carry still protects.
+        if let Some(carried) = self.helper_stale_exempt.get_mut(&peer)
+            && matches!(carried.keys.last(), Some(super::ExemptKey::FlowSpec(..)))
+        {
+            carried.settled = false;
+        }
     }
 
     /// The resync tick's one-turn unit for `peer` ran. When it built the

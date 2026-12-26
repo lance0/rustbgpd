@@ -5,11 +5,11 @@ use std::collections::BTreeSet;
 use super::*;
 use crate::loc_rib::REGISTRATION_PAGE_SIZE;
 use crate::manager::tests::lifecycle::test_session_routes_received;
-use crate::route::RouteOrigin;
+use crate::route::{FlowSpecKey, RouteOrigin};
 
 const V4: [(Afi, Safi); 1] = [DUAL[0]];
 
-fn registration(
+pub(super) fn registration(
     peer: PeerId,
     session: u64,
     client: bool,
@@ -68,7 +68,7 @@ fn source_up(manager: &mut RibManager, source: Ipv4Addr, session: u64, client: b
 }
 
 /// Each source's routes, by session.
-type Routes = [(Ipv4Addr, u64, bool, Vec<Prefix>); 2];
+pub(super) type Routes = [(Ipv4Addr, u64, bool, Vec<Prefix>); 2];
 
 fn learned(source: Ipv4Addr, prefixes: &[Prefix]) -> Vec<Route> {
     let own = |&prefix| {
@@ -80,7 +80,7 @@ fn learned(source: Ipv4Addr, prefixes: &[Prefix]) -> Vec<Route> {
 }
 
 /// A reflector that pages every table, or none.
-fn reflector(routes: &Routes, paged: bool) -> (RibManager, mpsc::Sender<RibUpdate>) {
+pub(super) fn reflector(routes: &Routes, paged: bool) -> (RibManager, mpsc::Sender<RibUpdate>) {
     let (tx, rx) = mpsc::channel(32);
     let cluster = Some(Ipv4Addr::new(198, 51, 100, 254));
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, cluster, BgpMetrics::new());
@@ -102,7 +102,7 @@ fn reflector(routes: &Routes, paged: bool) -> (RibManager, mpsc::Sender<RibUpdat
 }
 
 /// A client's odd rows and a non-client's even rows.
-fn halves(rows: u16) -> Routes {
+pub(super) fn halves(rows: u16) -> Routes {
     let of = |rest| {
         (0..rows)
             .filter(|n| n % 2 == rest)
@@ -113,14 +113,17 @@ fn halves(rows: u16) -> Routes {
 }
 
 #[derive(Default)]
-struct Pair {
-    table: BTreeSet<Prefix>,
-    ends: usize,
+pub(super) struct Pair {
+    pub(super) table: BTreeSet<Prefix>,
+    pub(super) rules: HashMap<FlowSpecKey, Option<u32>>,
+    pub(super) ends: Vec<(Afi, Safi)>,
+    /// Its routes and rules when the last family ended.
+    pub(super) at_end: (usize, usize),
 }
 
 impl Pair {
     /// Returns the rows read.
-    fn read(&mut self, rx: &mut mpsc::Receiver<OutboundRouteUpdate>) -> usize {
+    pub(super) fn read(&mut self, rx: &mut mpsc::Receiver<OutboundRouteUpdate>) -> usize {
         let mut rows = 0;
         while let Ok(update) = rx.try_recv().map(delivered) {
             for (prefix, _) in update.unicast_withdrawals() {
@@ -131,7 +134,19 @@ impl Pair {
                 self.table.insert(row.prefix);
                 rows += 1;
             }
-            self.ends += update.end_of_rib.len();
+            for key in &update.flowspec_withdraw {
+                self.rules.remove(key);
+                rows += 1;
+            }
+            for rule in &update.flowspec_announce {
+                self.rules
+                    .insert(rule.selection_key(), rule.local_pref_attr());
+                rows += 1;
+            }
+            if !update.end_of_rib.is_empty() {
+                self.ends.extend(update.end_of_rib);
+                self.at_end = (self.table.len(), self.rules.len());
+            }
         }
         rows
     }
@@ -158,7 +173,7 @@ fn rows_read() -> usize {
 }
 
 /// Tables that one turn read or sent whole.
-fn whole_tables(manager: &RibManager) -> usize {
+pub(super) fn whole_tables(manager: &RibManager) -> usize {
     let work = super::policy_work::snapshot();
     let of = |stage: &str| work.get(stage).copied().unwrap_or(0);
     usize::try_from(manager.adj_rib_out_commit_stats.resync_builds).unwrap()
@@ -168,7 +183,7 @@ fn whole_tables(manager: &RibManager) -> usize {
 
 /// Run turns until every pair holds a table and nothing is owed. Returns the
 /// most rows that one turn read, and that it sent.
-fn drive(
+pub(super) fn drive(
     manager: &mut RibManager,
     pairs: &mut [(Pair, mpsc::Receiver<OutboundRouteUpdate>)],
 ) -> (usize, usize) {
@@ -186,7 +201,7 @@ fn drive(
             manager.resync_dirty_peers_bounded();
         }
         let sent = pairs.iter_mut().map(|(pair, rx)| pair.read(rx)).sum();
-        if !working && manager.dirty_peers.is_empty() {
+        if !working && !manager.resync_timer_pending() && !manager.marker_retry_pending() {
             return peak;
         }
         peak = (peak.0.max(rows_read() - before), peak.1.max(sent));
@@ -216,7 +231,7 @@ fn a_reflector_pair_gets_its_table_and_its_resync_one_page_per_turn() {
             }
             for (pair, _) in &pairs {
                 assert_eq!(pair.table.len(), usize::from(rows) / 2);
-                assert_eq!(pair.ends, 1);
+                assert_eq!(pair.ends, V4);
             }
             assert_eq!(whole_tables(&manager), whole);
             assert_paced_fallbacks(&manager.metrics, &[]);
@@ -225,7 +240,7 @@ fn a_reflector_pair_gets_its_table_and_its_resync_one_page_per_turn() {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum During {
+pub(super) enum During {
     Build,
     Join,
     Resync,
@@ -233,7 +248,7 @@ enum During {
 
 /// Take turns until one of them has read a page of an unfinished table. A
 /// build that has to start again reads its first page once more.
-fn behind_a_page(manager: &mut RibManager, during: During) {
+pub(super) fn behind_a_page(manager: &mut RibManager, during: During) {
     for _ in 0..64 {
         let before = rows_read();
         manager.wake_initial_member_replay();
@@ -256,7 +271,7 @@ fn one_step(routes: &Routes) -> BTreeSet<Prefix> {
     let (mut manager, _tx) = reflector(routes, false);
     let mut pair = [(Pair::default(), pair_up(&mut manager, 1, 4096))];
     drive(&mut manager, &mut pair);
-    assert_eq!(pair[0].0.ends, 1);
+    assert_eq!(pair[0].0.ends, V4);
     std::mem::take(&mut pair[0].0.table)
 }
 
@@ -300,7 +315,7 @@ fn a_source_that_changes_its_role_between_pages_leaves_a_new_sessions_table() {
                 let want = one_step(&routes);
                 for (index, (pair, _)) in pairs.iter().enumerate() {
                     assert_eq!(pair.table, want, "{context}: pair {index}");
-                    assert_eq!(pair.ends, 1, "{context}: pair {index}");
+                    assert_eq!(pair.ends, V4, "{context}: pair {index}");
                 }
                 // A replay or a resync reads its table again.
                 let expected = match during {
@@ -344,7 +359,7 @@ fn a_neighbor_that_returns_with_the_other_role_gets_the_table_of_that_role() {
             // A client gets every route, a non-client those of clients.
             let want = usize::from(if client { rows } else { rows / 2 });
             assert_eq!(returned[0].0.table.len(), want, "{context}");
-            assert_eq!(returned[0].0.ends, 1, "{context}");
+            assert_eq!(returned[0].0.ends, V4, "{context}");
         }
     }
 }

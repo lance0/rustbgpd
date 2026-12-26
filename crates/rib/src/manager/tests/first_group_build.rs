@@ -3903,6 +3903,7 @@ mod authoritative_metadata;
 mod authoritative_order;
 mod authoritative_reload;
 mod authoritative_scope;
+mod flowspec_client;
 mod held_input;
 mod initial_member_replay;
 mod join_wait;
