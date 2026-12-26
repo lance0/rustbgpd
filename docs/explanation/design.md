@@ -551,7 +551,7 @@ Added 2026-04 per ADR-0050. Extends the RIB / transport / gRPC stack with a para
 ### Key architectural decisions
 
 **Separate route tables.** EVPN routes use typed keys rather than the unicast
-`Prefix` and its longest-prefix match. `AdjRibIn` and `AdjRibOut` keep EVPN
+`Prefix` and its longest-prefix match. `AdjRibIn`, `LocRib` and `AdjRibOut` keep EVPN
 routes in pages. The index stores a fingerprint and a slot number, so growing
 the index does not move the routes. Lookups check the full key in the slot.
 
@@ -559,6 +559,12 @@ the index does not move the routes. Lookups check the full key in the slot.
 receivers and for update groups. The key includes the route distinguisher,
 prefix and Add-Path ID. A separate index lists the advertised path IDs for
 each route distinguisher and prefix, storing a single ID inline.
+
+The VPN best table uses the same pages but selects one winner per route
+distinguisher and prefix. Its path ID and install time belong to the winner,
+not the key. Both best tables can reuse withdrawn slots. Route pages and
+BMP dumps resume by key, never by slot. EVPN Ethernet Segment reads still
+walk the ordered Type 4 keys only.
 
 **Split payload from identity.** `EvpnRoute` carries the full RFC 7432 wire payload (labels, optional IPs, gateway) — needed to round-trip through reflection. `EvpnRouteKey` carries only the identifying fields per route type and is `Copy + Eq + Hash` — suitable as the RIB HashMap key. EAD per-ES and EAD per-EVI share wire format but get distinct key variants so the RIB never collapses them.
 

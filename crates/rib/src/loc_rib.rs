@@ -15,12 +15,14 @@ use rustbgpd_wire::{Origin, PathAttribute};
 
 use crate::PeerId;
 use crate::best_path::{best_path_cmp, best_path_cmp_ranked, compare_bgp_identifier, stale_rank};
+use crate::fast_hash::evpn::RouteIndex;
 use crate::fast_hash::{FastMap as HashMap, FastSet, ShardedMap};
 use crate::prefix_map::FamilyPrefixMap;
 use crate::route::{
     BgpLsFamily, BgpLsRibRoute, BgpLsRouteKey, EvpnRibRoute, FlowSpecKey, FlowSpecRoute,
     LabeledRibRoute, Route, RtcRibRoute, RtcRibRouteKey, VpnRibRoute,
 };
+use crate::slab::RouteSlab;
 use crate::update::{RouteQueryKey, route_query_key};
 
 /// Floor for the ordered-index journal cap: below this table size, replaying
@@ -332,6 +334,10 @@ enum OrderedIndexMode {
     Dataplane,
 }
 
+// The advertised layout checks cover the shared index and EVPN body.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+const _: () = assert!(size_of::<Option<(VpnRibRoute, SystemTime)>>() == 160);
+
 /// The local RIB storing the best route per prefix.
 pub struct LocRib {
     /// Best route per prefix, paired with its wall-clock install time —
@@ -372,7 +378,8 @@ pub struct LocRib {
     /// `FlowSpec` Loc-RIB: best route per `FlowSpec` rule.
     flowspec_routes: HashMap<FlowSpecKey, FlowSpecRoute>,
     /// EVPN Loc-RIB: best route per RFC 7432 route identity.
-    evpn_routes: ShardedMap<EvpnRouteKey, EvpnRibRoute>,
+    evpn_routes: RouteIndex,
+    evpn_bodies: RouteSlab<EvpnRibRoute>,
     /// Keys of the Type 4 (Ethernet Segment) rows in `evpn_routes`, so ES
     /// readers cost O(Type 4) instead of a walk of a Type 2-dominated table.
     evpn_es_keys: std::collections::BTreeSet<EvpnRouteKey>,
@@ -383,7 +390,8 @@ pub struct LocRib {
     /// selection collapses Add-Path path IDs — the winning route's own
     /// `path_id` records which received path won. Paired with the
     /// wall-clock install time, like `routes`.
-    vpn_routes: ShardedMap<rustbgpd_wire::VpnRouteKey, (VpnRibRoute, SystemTime)>,
+    vpn_routes: RouteIndex,
+    vpn_bodies: RouteSlab<(VpnRibRoute, SystemTime)>,
     /// Labeled-unicast Loc-RIB: best route per prefix identity, collapsing
     /// Add-Path path IDs like `vpn_routes` — the winning route's own
     /// `path_id` records which received path won. Deliberately separate from
@@ -463,10 +471,12 @@ impl LocRib {
             ordered_rebuild: false,
             ordered_index_mode: OrderedIndexMode::Lazy,
             flowspec_routes: HashMap::default(),
-            evpn_routes: ShardedMap::default(),
+            evpn_routes: RouteIndex::default(),
+            evpn_bodies: RouteSlab::default(),
             evpn_es_keys: std::collections::BTreeSet::new(),
             bgpls_routes: HashMap::default(),
-            vpn_routes: ShardedMap::default(),
+            vpn_routes: RouteIndex::default(),
+            vpn_bodies: RouteSlab::default(),
             labeled_routes: ShardedMap::default(),
             rtc_routes: HashMap::default(),
             second_family: SecondFamilyCounts::default(),
@@ -581,7 +591,9 @@ impl LocRib {
     }
 
     pub(crate) fn copy_vpn_staleness(&mut self, route: &VpnRibRoute) {
-        if let Some((best, _)) = self.vpn_routes.get_mut(&route.nlri.key())
+        if let Some((best, _)) = self
+            .vpn_routes
+            .lookup_mut(&mut self.vpn_bodies, &route.nlri.key())
             && best.peer == route.peer
             && best.path_id == route.path_id
         {
@@ -623,7 +635,7 @@ impl LocRib {
         peer: PeerId,
         stale: bool,
     ) -> Option<EvpnRibRoute> {
-        let best = self.evpn_routes.get_mut(key)?;
+        let best = self.evpn_routes.lookup_mut(&mut self.evpn_bodies, key)?;
         if best.peer != peer || best.is_stale == stale || best.is_llgr_stale {
             return None;
         }
@@ -1616,7 +1628,7 @@ impl LocRib {
                 second.flowspec,
             ),
             flowspec_vpn: second.flowspec_vpn,
-            vpn: split(self.vpn_routes.len(), second.vpn),
+            vpn: split(self.vpn_len(), second.vpn),
             labeled: split(self.labeled_routes.len(), second.labeled),
             bgpls: split(self.bgpls_routes.len(), second.bgpls),
         }
@@ -1816,7 +1828,7 @@ impl LocRib {
                 // flag flip, label/VNI change, Router MAC, ESI Label, or
                 // any other attribute change must trigger redistribution —
                 // `peer` alone would miss all of these cases.
-                let changed = self.evpn_routes.get(&key).is_none_or(|old| {
+                let changed = self.get_evpn(&key).is_none_or(|old| {
                     old.peer != new_best.peer
                         || old.is_stale != new_best.is_stale
                         || old.is_llgr_stale != new_best.is_llgr_stale
@@ -1829,7 +1841,8 @@ impl LocRib {
                     if matches!(key, EvpnRouteKey::Es { .. }) {
                         self.evpn_es_keys.insert(key);
                     }
-                    self.evpn_routes.insert(key, new_best);
+                    self.evpn_routes
+                        .insert_route(&mut self.evpn_bodies, &key, new_best, |_| ());
                 }
                 changed
             }
@@ -1840,18 +1853,20 @@ impl LocRib {
     /// Look up the best EVPN route for a key.
     #[must_use]
     pub fn get_evpn(&self, key: &EvpnRouteKey) -> Option<&EvpnRibRoute> {
-        self.evpn_routes.get(key)
+        self.evpn_routes
+            .lookup(&self.evpn_bodies, key)
+            .map(|(_, route)| route)
     }
 
     /// Iterate over all best EVPN routes.
     pub fn iter_evpn(&self) -> impl Iterator<Item = &EvpnRibRoute> {
-        self.evpn_routes.values()
+        self.evpn_routes.winners(&self.evpn_bodies)
     }
 
     /// Return the number of best EVPN routes.
     #[must_use]
     pub fn evpn_len(&self) -> usize {
-        self.evpn_routes.len()
+        self.evpn_bodies.len()
     }
 
     /// Iterate over the best Type 4 (Ethernet Segment) routes only, in
@@ -1859,13 +1874,13 @@ impl LocRib {
     pub fn iter_evpn_es(&self) -> impl Iterator<Item = &EvpnRibRoute> {
         self.evpn_es_keys
             .iter()
-            .filter_map(|key| self.evpn_routes.get(key))
+            .filter_map(|key| self.get_evpn(key))
     }
 
     /// Remove the best EVPN route for a key. Returns `true` if it existed.
     pub fn remove_evpn(&mut self, key: &EvpnRouteKey) -> bool {
         self.evpn_es_keys.remove(key);
-        self.evpn_routes.remove(key).is_some()
+        self.evpn_routes.discard_route(&mut self.evpn_bodies, key)
     }
 
     // --- BGP-LS methods (RFC 9552) ---
@@ -1958,7 +1973,7 @@ impl LocRib {
             .min_by(|a, b| vpn_tiebreak(a, b));
         match best {
             Some(new_best) => {
-                let changed = self.vpn_routes.get(&key).is_none_or(|(old, _)| {
+                let changed = self.get_vpn(&key).is_none_or(|old| {
                     old.peer != new_best.peer
                         || old.path_id != new_best.path_id
                         || old.is_stale != new_best.is_stale
@@ -1997,7 +2012,7 @@ impl LocRib {
         key: rustbgpd_wire::VpnRouteKey,
         challengers: impl Iterator<Item = &'a VpnRibRoute>,
     ) -> bool {
-        let Some((best, _)) = self.vpn_routes.get(&key) else {
+        let Some(best) = self.get_vpn(&key) else {
             return false;
         };
         let Some(winner) = challengers
@@ -2021,7 +2036,12 @@ impl LocRib {
         let v6 = matches!(key.prefix, rustbgpd_wire::VpnPrefix::V6 { .. });
         let added = self
             .vpn_routes
-            .insert(key, (route, SystemTime::now()))
+            .insert_route(
+                &mut self.vpn_bodies,
+                &key,
+                (route, SystemTime::now()),
+                |_| (),
+            )
             .is_none();
         track(&mut self.second_family.vpn, v6, added, false);
     }
@@ -2029,7 +2049,7 @@ impl LocRib {
     /// Look up the selected VPN route for an RD+prefix identity.
     #[must_use]
     pub fn get_vpn(&self, key: &rustbgpd_wire::VpnRouteKey) -> Option<&VpnRibRoute> {
-        self.vpn_routes.get(key).map(|(route, _)| route)
+        self.get_vpn_with_install_time(key).map(|(route, _)| route)
     }
 
     /// Look up the selected VPN route together with its wall-clock
@@ -2041,22 +2061,20 @@ impl LocRib {
         key: &rustbgpd_wire::VpnRouteKey,
     ) -> Option<(&VpnRibRoute, SystemTime)> {
         self.vpn_routes
-            .get(key)
-            .map(|(route, installed_at)| (route, *installed_at))
+            .lookup(&self.vpn_bodies, key)
+            .map(|(_, (route, installed_at))| (route, *installed_at))
     }
 
     /// Wall-clock install time of the current selected VPN route for
     /// `key`, captured when the selection last changed.
     #[must_use]
     pub fn vpn_install_time(&self, key: &rustbgpd_wire::VpnRouteKey) -> Option<SystemTime> {
-        self.vpn_routes
-            .get(key)
-            .map(|(_, installed_at)| *installed_at)
+        self.get_vpn_with_install_time(key).map(|(_, time)| time)
     }
 
     /// Iterate over all selected VPN routes.
     pub fn iter_vpn(&self) -> impl Iterator<Item = &VpnRibRoute> {
-        self.vpn_routes.values().map(|(route, _)| {
+        self.vpn_routes.winners(&self.vpn_bodies).map(|(route, _)| {
             #[cfg(test)]
             crate::manager::grouped_move_work::count("vpn route iter visits", 1);
             route
@@ -2066,12 +2084,12 @@ impl LocRib {
     /// Return the number of selected VPN routes.
     #[must_use]
     pub fn vpn_len(&self) -> usize {
-        self.vpn_routes.len()
+        self.vpn_bodies.len()
     }
 
     /// Remove the selected VPN route for a key. Returns `true` if it existed.
     pub fn remove_vpn(&mut self, key: &rustbgpd_wire::VpnRouteKey) -> bool {
-        let removed = self.vpn_routes.remove(key).is_some();
+        let removed = self.vpn_routes.discard_route(&mut self.vpn_bodies, key);
         let v6 = matches!(key.prefix, rustbgpd_wire::VpnPrefix::V6 { .. });
         track(&mut self.second_family.vpn, v6, false, removed);
         removed
@@ -3068,6 +3086,7 @@ impl Default for LocRib {
 
 #[cfg(test)]
 mod tests {
+    mod best_slots;
     mod registration_repairs;
 
     use crate::PeerId;

@@ -1,4 +1,4 @@
-//! Both EVPN adjacencies and advertised VPN routes keep their exact key in the body.
+//! EVPN and VPN route indexes keep the exact key in the body.
 use hashbrown::hash_table::Entry;
 use rustbgpd_wire::EvpnRouteKey;
 
@@ -30,6 +30,15 @@ impl IndexedRoute for VpnRibRoute {
     type Key = VpnRibRouteKey;
     fn index_key(&self) -> Self::Key {
         self.key()
+    }
+}
+
+// The selected VPN route carries its install time. Unlike an advertised
+// path, its identity excludes the winning Add-Path ID.
+impl IndexedRoute for (VpnRibRoute, std::time::SystemTime) {
+    type Key = rustbgpd_wire::VpnRouteKey;
+    fn index_key(&self) -> Self::Key {
+        self.0.nlri.key()
     }
 }
 
@@ -81,6 +90,44 @@ impl RouteIndex {
             found.is_some()
         })?;
         Some((slot, found?))
+    }
+
+    /// Only non-key fields (such as GR state) may change through this borrow.
+    pub(crate) fn lookup_mut<'a, R: IndexedRoute>(
+        &self,
+        bodies: &'a mut RouteSlab<R>,
+        key: &R::Key,
+    ) -> Option<&'a mut R> {
+        let (slot, _) = self.lookup(bodies, key)?;
+        bodies.get_mut(slot)
+    }
+
+    /// Walk packed winners sequentially. After withdrawals, follow only
+    /// live handles so a sparse table never scans a run of vacant slots.
+    /// Neither order is stable across writes; cursors must use route keys.
+    pub(crate) fn winners<'a, R: IndexedRoute>(
+        &'a self,
+        bodies: &'a RouteSlab<R>,
+    ) -> impl Iterator<Item = &'a R> {
+        let (packed, sparse) = if bodies.len() == bodies.slot_count() {
+            (bodies.len(), 0)
+        } else {
+            (0, bodies.len())
+        };
+        (0..packed)
+            .map(|i| u32::try_from(i).expect("route slab uses u32 handles"))
+            .chain(self.values().copied().take(sparse))
+            .map(|slot| bodies.get(slot).expect("winner occupies a live slot"))
+    }
+
+    /// Unlink before freeing the slot for reuse by another key.
+    pub(crate) fn discard_route<R: IndexedRoute>(
+        &mut self,
+        bodies: &mut RouteSlab<R>,
+        key: &R::Key,
+    ) -> bool {
+        self.remove_slot(bodies, key)
+            .is_some_and(|slot| bodies.discard(slot))
     }
 
     /// One probe. On replacement, read any retention state from the matched
@@ -163,7 +210,7 @@ impl RouteIndex {
 }
 
 #[cfg(test)]
-mod collisions;
+pub(crate) mod collisions;
 
 #[cfg(test)]
 mod tests {

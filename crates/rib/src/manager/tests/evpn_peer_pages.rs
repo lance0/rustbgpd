@@ -114,6 +114,41 @@ fn evpn_all_peers_walk_keeps_same_key_rows_from_each_source() {
 }
 
 #[test]
+fn evpn_best_page_resumes_by_key_after_slot_reuse_and_withdrawal() {
+    let (mut manager, peer) = fixture();
+    let route = |tag| make_evpn_imet(Ipv4Addr::new(10, 0, 0, 1), tag);
+    for tag in [2, 5, 4, 3] {
+        let row = route(tag);
+        assert!(
+            manager
+                .loc_rib
+                .recompute_evpn(row.key(), std::iter::once(&row))
+        );
+    }
+    let scope = RouteQueryScope::Best;
+    let first = page(&mut manager, scope, None, None, 1).unwrap();
+    let after = (first.routes[0].key(), crate::update::PageSource::of(peer));
+    assert_eq!(after.0, route(2).key());
+    assert!(manager.loc_rib.remove_evpn(&after.0));
+    let new = route(6);
+    assert!(
+        manager
+            .loc_rib
+            .recompute_evpn(new.key(), std::iter::once(&new))
+    );
+    assert!(manager.loc_rib.remove_evpn(&route(4).key()));
+    let next = page(&mut manager, scope, Some(after), Some(first.version), 10).unwrap();
+    assert_eq!(
+        next.routes
+            .iter()
+            .map(crate::route::EvpnRibRoute::key)
+            .collect::<Vec<_>>(),
+        [3, 5, 6].map(|tag| route(tag).key())
+    );
+    assert!(!next.has_more);
+}
+
+#[test]
 fn evpn_pages_bound_copy_and_order_without_losing_non_best_rows() {
     let (mut manager, peer) = fixture();
     for tag in (0..1005).rev() {

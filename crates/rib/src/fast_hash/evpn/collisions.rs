@@ -20,7 +20,7 @@ use crate::{AttrSet, PeerId};
 
 thread_local! {
     // Only change this while the test thread owns no live index.
-    pub(super) static MASK: Cell<u32> = const { Cell::new(u32::MAX) };
+    pub(crate) static MASK: Cell<u32> = const { Cell::new(u32::MAX) };
 }
 
 const EVPN: (Afi, Safi) = (Afi::L2Vpn, Safi::Evpn);
@@ -35,7 +35,7 @@ fn esi(index: u32) -> EthernetSegmentIdentifier {
 }
 
 /// Replacements change non-key fields. The router ID records the last write.
-fn route(index: u32, version: u32) -> EvpnRibRoute {
+pub(crate) fn route(index: u32, version: u32) -> EvpnRibRoute {
     let (kind, number) = (index % 8, index / 8);
     let rd = RouteDistinguisher([0, 1, 10, 0, 0, 1, 0, u8::try_from(number % 3).unwrap()]);
     let ethernet_tag = EthernetTagId(number / 3);

@@ -36,6 +36,29 @@ fn vpn_page(
 }
 
 #[test]
+fn vpn_best_page_resumes_by_key_after_slot_reuse_and_withdrawal() {
+    let (mut manager, peer) = fixture();
+    let route = |i| make_vpn_rib_route(peer, i, 100, 100);
+    for i in [2, 5, 4, 3] {
+        manager.loc_rib.insert_vpn(route(i));
+    }
+    let scope = RouteQueryScope::Best;
+    let first = vpn_page(&mut manager, scope, None, None, 1).unwrap();
+    let last = &first.routes[0];
+    let after = (last.nlri.key(), PageSource::of(last.peer), last.path_id);
+    assert_eq!(after.0, route(2).nlri.key());
+    assert!(manager.loc_rib.remove_vpn(&after.0));
+    manager.loc_rib.insert_vpn(route(6));
+    assert!(manager.loc_rib.remove_vpn(&route(4).nlri.key()));
+    let next = vpn_page(&mut manager, scope, Some(after), Some(first.version), 10).unwrap();
+    assert_eq!(
+        next.routes.iter().map(|r| r.nlri.key()).collect::<Vec<_>>(),
+        [3, 5, 6].map(|i| route(i).nlri.key())
+    );
+    assert!(!next.has_more);
+}
+
+#[test]
 fn vpn_family_pages_bound_order_and_keep_add_path_candidates() {
     let (mut manager, peer) = fixture();
     let mut route = make_vpn_rib_route(peer, 1, 100, 100);
