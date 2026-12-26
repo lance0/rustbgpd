@@ -311,7 +311,7 @@ fn only_a_role_that_withholds_routes_keeps_the_one_turn_table() {
                 settle(&mut manager);
                 assert!(manager.grouped_member_of(receiver(n)).is_some());
                 let record = manager.live_sessions[&receiver(n)].last().unwrap();
-                assert_eq!(manager.paced_session_shape(record), paged, "{context}");
+                assert_eq!(manager.paced_shape(record), paged, "{context}");
                 receivers.push(rx);
             }
             assert_eq!(

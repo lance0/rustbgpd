@@ -189,6 +189,8 @@ impl Client {
 struct Config {
     clients: [Client; CLIENTS],
     ibgp: bool,
+    /// Bit set of the peers that start as non-clients of the iBGP reflector.
+    non_clients: u8,
     small_pages: bool,
     /// Bytes for records of what a behind client holds; `None` is the
     /// daemon's own limit.
@@ -785,6 +787,7 @@ struct Harness {
     routes: [BTreeMap<(Fam, u8), Body>; PEERS + 1],
     policies: [u8; CLIENTS],
     limits: [u8; CLIENTS],
+    non_clients: u8,
     attached: [bool; CLIENTS],
     withheld: [bool; CLIENTS],
     condition: bool,
@@ -831,6 +834,7 @@ impl Harness {
             routes: Default::default(),
             policies: config.clients.map(|client| client.policy),
             limits: config.clients.map(|client| client.limit),
+            non_clients: config.non_clients,
             attached: config.clients.map(|client| client.conditional),
             withheld: config.clients.map(|client| client.withheld),
             condition: false,
@@ -993,7 +997,7 @@ impl Harness {
         *peer_router_id = addr(peer);
         *sendable_families = sendable.clone().map(|fam| fam.afi_safi()).collect();
         *is_ebgp = !self.config.ibgp;
-        *route_reflector_client = self.config.ibgp;
+        *route_reflector_client = self.config.ibgp && self.non_clients & (1 << peer) == 0;
         if let Some(client) = client {
             *export_policy = policy(self.policies[peer]);
             *per_client_best = client.per_client_best;
@@ -1569,6 +1573,7 @@ fn random_config(rng: &mut Rng) -> Config {
     Config {
         clients,
         ibgp,
+        non_clients: 0,
         small_pages: false,
         proof_limit: rng.pick(&[None, None, Some(0), Some(0), Some(0), Some(0), Some(8192)]),
         paced_from: rng.pick(&[None, Some(1), Some(1), Some(32)]),

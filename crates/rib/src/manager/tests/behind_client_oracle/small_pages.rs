@@ -36,6 +36,8 @@ pub(super) enum Op {
     Restart(usize),
     /// An operator asks for the client's table again.
     Replay(usize),
+    /// A peer returns as a client of the reflector, or as a non-client.
+    Role(usize),
 }
 
 thread_local! {
@@ -134,6 +136,10 @@ impl Harness {
         match op {
             Op::Turns(count) => turns(count).await,
             Op::Swap(seed) => self.swap(seed).await,
+            Op::Role(peer) => {
+                self.non_clients ^= 1 << peer;
+                self.up(peer).await;
+            }
             Op::Restart(source) => {
                 let Some(session) = self.sessions[source].take() else {
                     return;
@@ -322,8 +328,46 @@ fn paged_history(seed: u64) -> (Config, Vec<super::Op>) {
     (config, ops)
 }
 
+/// The histories of a route reflector whose peers change between client and
+/// non-client. A source can do so with its routes kept, so only the role
+/// says that some peers must gain or lose them.
+fn reflector_history(seed: u64) -> (Config, Vec<super::Op>) {
+    let (mut config, ops) = paged_history(seed);
+    let mut rng = Rng(!seed.rotate_left(32));
+    config.ibgp = true;
+    config.non_clients = rng.byte(1 << PEERS);
+    for client in &mut config.clients {
+        client.rs = false;
+        client.per_client_best = false;
+        client.role = None;
+    }
+    let ops = ops
+        .into_iter()
+        .flat_map(|op| {
+            let source = rng.pick(&[CLIENTS, CLIENTS + 1]);
+            let role = match rng.below(12) {
+                0 => [None, Some(Op::Role(rng.index(CLIENTS)))],
+                1 => [None, Some(Op::Role(source))],
+                2..=4 => [Some(Op::Restart(source)), Some(Op::Role(source))],
+                _ => [None, None],
+            };
+            std::iter::once(op).chain(role.into_iter().flatten().map(super::Op::Paged))
+        })
+        .collect();
+    (config, ops)
+}
+
 #[test]
 fn clients_whose_tables_go_out_in_pages_end_with_a_new_sessions_table() {
+    check_histories(paged_history);
+}
+
+#[test]
+fn reflector_peers_whose_roles_change_end_with_a_new_sessions_table() {
+    check_histories(reflector_history);
+}
+
+fn check_histories(history: fn(u64) -> (Config, Vec<super::Op>)) {
     let seeds = std::env::var("BEHIND_CLIENT_SEEDS").map_or(0..HISTORIES, |_| seeds());
     let threads = std::env::var("BEHIND_CLIENT_THREADS").map_or(2, |n| n.parse().unwrap());
     let next = AtomicU64::new(seeds.start);
@@ -338,7 +382,7 @@ fn clients_whose_tables_go_out_in_pages_end_with_a_new_sessions_table() {
                     if seed >= seeds.end {
                         break;
                     }
-                    let (config, ops) = paged_history(seed);
+                    let (config, ops) = history(seed);
                     if let Err(reason) = run(config, &ops) {
                         failures.lock().unwrap().push((seed, reason));
                     }
@@ -361,7 +405,7 @@ fn clients_whose_tables_go_out_in_pages_end_with_a_new_sessions_table() {
         eprintln!("seed {seed}: {reason}");
     }
     if let Some((seed, reason)) = failures.first() {
-        let (config, ops) = paged_history(*seed);
+        let (config, ops) = history(*seed);
         let ops = shrink(config, ops, reason);
         let reason = run(config, &ops).expect_err("the shrunk history fails");
         panic!("seed {seed}: {reason}\n{config:#?}\n{ops:#?}");
@@ -402,6 +446,7 @@ fn a_resync_beside_a_policy_removal_reaches_a_per_client_best_member() {
             },
         ],
         ibgp: false,
+        non_clients: 0,
         small_pages: true,
         proof_limit: None,
         paced_from: Some(1),

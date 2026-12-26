@@ -28,6 +28,7 @@ fn client(manager: &mut RibManager) -> Feed {
         1,
         &[DUAL[0], FLOW, (Afi::Ipv4, Safi::FlowSpecVpn)],
     );
+    super::super::finish(manager);
     while rx.try_recv().is_ok() {}
     rx
 }
@@ -59,6 +60,7 @@ fn rule_budget_counts_selected_keys_once_not_once_per_view() {
                 &[DUAL[0], (Afi::Ipv6, Safi::FlowSpec)],
             )
         };
+        super::super::finish(&mut manager);
         receive(
             &mut manager,
             (0..count)

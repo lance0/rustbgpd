@@ -78,6 +78,8 @@ pub(super) struct FirstGroupBuild {
     // Turns behind a waiter, or with repairs after discovery for a lone
     // per-client founder. A new waiter never inherits the latter count.
     behind_turns: u16,
+    // Rows of this table were decided by a source's old reflection role.
+    source_role_changed: bool,
     policy: Option<Box<FirstGroupPolicy>>,
     pcb: Option<Box<pcb::FirstGroupPcb>>,
     table: GroupRibOut,
@@ -355,6 +357,7 @@ impl RibManager {
             other_destination_waits: false,
             prepare_source: None,
             behind_turns: 0,
+            source_role_changed: false,
             table,
             policy,
             pcb,
@@ -1439,11 +1442,12 @@ impl RibManager {
         // back-to-back UPDATEs of the largest size are over before that,
         // and no other peer's input is held.
         if !current
+            || job.source_role_changed
             || self.group_ribs.contains_key(&job.gid)
             || self.loc_rib.registration_scan_status() == RegistrationScanStatus::Overflow
             || (outrun && (job.reload.is_some() || founder_wait))
         {
-            let cause = if !current {
+            let cause = if !current || job.source_role_changed {
                 PacedFallbackCause::SourceChanged
             } else if self.group_ribs.contains_key(&job.gid) {
                 PacedFallbackCause::GroupChanged
@@ -1490,7 +1494,10 @@ impl RibManager {
             if writer_wait {
                 self.seal_first_group_commit_frontier();
             }
-            if current && job.writer.is_none() && cause == PacedFallbackCause::ScanRepairLimit {
+            if job.writer.is_none()
+                && cause != PacedFallbackCause::Lag
+                && cause != PacedFallbackCause::GroupChanged
+            {
                 self.count_founder_overflow(&job);
             }
             job.stop_scan(&mut self.loc_rib);
@@ -1504,6 +1511,18 @@ impl RibManager {
             self.seal_first_group_commit_frontier();
         }
         self.advance_first_group_page(job, allow_finish, keeps_waiting);
+    }
+
+    /// A source of routes became a route-reflector client or stopped being
+    /// one. That decides whether a non-client gets its routes, and no Loc-RIB
+    /// write reports it to the scan. Build such a table again.
+    pub(super) fn note_first_group_source_role(&mut self) {
+        if let Some(job) = &mut self.first_group_build
+            && !job.table.is_ebgp
+            && !job.table.is_rr_client
+        {
+            job.source_role_changed = true;
+        }
     }
 
     fn first_group_outrun(
@@ -1687,8 +1706,10 @@ impl RibManager {
             && !self.registration_waits_for_optional_destination(peer)
     }
 
-    // Past the restart bound, sustained ingest completes the founder
-    // through the one-turn `ensure_group_table`. LAN-3470 paces it instead.
+    // Past the restart bound, sustained ingest or repeated changes of a
+    // source's role complete the founder through the one-turn
+    // `ensure_group_table`. So does a founder that repeatedly stops fitting
+    // the pages, as with `FlowSpec` rules that keep crossing their limit.
     fn count_founder_overflow(&mut self, job: &FirstGroupBuild) {
         let Some(record) = self
             .live_sessions
@@ -1706,7 +1727,7 @@ impl RibManager {
         };
         if record.registration_overflows > restarts {
             record.registration_policy_fallback = true;
-            tracing::debug!(peer = %job.peer, "first group build overflowed again; using the synchronous build");
+            tracing::debug!(peer = %job.peer, "first group build restarted too often; using the synchronous build");
         }
     }
 
@@ -2075,6 +2096,7 @@ impl RibManager {
         );
         job.table = job.table.empty_first_group_table();
         job.behind_turns = 0;
+        job.source_role_changed = false;
         self.loc_rib.start_registration_scan();
         job.policy = job
             .table

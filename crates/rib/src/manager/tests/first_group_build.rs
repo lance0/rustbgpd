@@ -3903,6 +3903,7 @@ mod authoritative_metadata;
 mod authoritative_order;
 mod authoritative_reload;
 mod authoritative_scope;
+mod flowspec_client;
 mod held_input;
 mod initial_member_replay;
 mod join_wait;
@@ -3916,6 +3917,7 @@ mod policy_fallback;
 mod policy_oracle;
 mod policy_work;
 mod real_policy_reloads;
+mod reflector_pair;
 mod rs_cohort_work;
 mod sustained_feed;
 

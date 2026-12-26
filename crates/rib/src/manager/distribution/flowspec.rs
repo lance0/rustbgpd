@@ -935,7 +935,7 @@ impl RibManager {
     /// `departure` marks a paced source-departure page, which counts a
     /// member it hands to the dirty resync and may stop before the last peer.
     /// Returns the number of peers served.
-    fn distribute_flowspec_to_peers(
+    pub(in crate::manager) fn distribute_flowspec_to_peers(
         &mut self,
         changed_keys: &HashSet<FlowSpecKey>,
         peers: &[PeerId],
