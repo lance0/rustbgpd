@@ -3974,7 +3974,7 @@ impl BgpMetrics {
         let bmp_loc_rib_source_drops = IntCounterVec::new(
             Opts::new(
                 "bmp_loc_rib_source_drops_total",
-                "RFC 9069 Loc-RIB events dropped at the RIB/PeerManager→BmpManager channel, by event (route_monitoring, stats) and bounded reason (channel_full, channel_closed)",
+                "RFC 9069 Loc-RIB events dropped at the internal channel to the BMP manager, by event (route_monitoring, stats) and bounded reason (channel_full, channel_closed)",
             ),
             &["event", "reason"],
         )

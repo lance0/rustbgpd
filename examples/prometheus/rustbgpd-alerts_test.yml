@@ -1794,9 +1794,10 @@ tests:
   # Mixed history for BgpPolicyTransitionActorPollExceededReadinessBudget:
   # - edge4: seeded at 0, single 300ms slow poll at 2m fires at 5m and clears
   #   after 15m (at 18m).
-  # - edge5: historical slow poll aged out before the 15m window; one 100ms
-  #   fast poll inside the window (count 1->2, le="0.2" 0->1) produces a
-  #   small extrapolation residual (1/14) that stays below 0.5 and silent.
+  # - edge5: a slow poll before the 15m window, then one fast poll in it
+  #   (count 1->2, le="0.2" 0->1): silent.
+  # - edge6: the same with eight fast polls between two scrapes. Two separate
+  #   increases leave 0.57 here.
   - interval: 1m
     input_series:
       - series: 'bgp_rib_policy_transition_actor_poll_duration_seconds_count{instance="edge4:9179", job="rustbgpd", poll_kind="finalize"}'
@@ -1807,6 +1808,10 @@ tests:
         values: "1x10 2x12"
       - series: 'bgp_rib_policy_transition_actor_poll_duration_seconds_bucket{instance="edge5:9179", job="rustbgpd", poll_kind="finalize", le="0.2"}'
         values: "0x10 1x12"
+      - series: 'bgp_rib_policy_transition_actor_poll_duration_seconds_count{instance="edge6:9179", job="rustbgpd", poll_kind="finalize"}'
+        values: "1x10 9x12"
+      - series: 'bgp_rib_policy_transition_actor_poll_duration_seconds_bucket{instance="edge6:9179", job="rustbgpd", poll_kind="finalize", le="0.2"}'
+        values: "0x10 8x12"
     alert_rule_test:
       - eval_time: 5m
         alertname: BgpPolicyTransitionActorPollExceededReadinessBudget

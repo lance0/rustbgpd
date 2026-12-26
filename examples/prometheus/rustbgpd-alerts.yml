@@ -838,17 +838,19 @@ groups:
             silent actor.
 
       - alert: BgpPolicyTransitionActorPollExceededReadinessBudget
-        # Histogram subtraction estimates observations above the exact
-        # 200ms bucket boundary. `ignoring(le)` is required to match the
-        # histogram count and bucket series while retaining bounded
-        # instance/job/poll_kind identity. Requiring >= 0.5 suppresses small
-        # positive extrapolation artifacts when an older slow poll ages out
-        # while a fast poll occurs in the window.
+        # The number of polls above the exact 200ms bucket boundary is the
+        # count minus the le="0.2" bucket. `ignoring(le)` matches the two
+        # series and keeps instance, job and poll_kind. Both come from one
+        # scrape, so the difference is a counter too. The subquery takes the
+        # increase of that difference: two separate increases are
+        # extrapolated differently and leave a remainder if all polls were
+        # fast.
         expr: >-
-          increase(bgp_rib_policy_transition_actor_poll_duration_seconds_count[15m])
+          increase((
+          bgp_rib_policy_transition_actor_poll_duration_seconds_count
           - ignoring(le)
-          increase(bgp_rib_policy_transition_actor_poll_duration_seconds_bucket{le="0.2"}[15m])
-          >= 0.5
+          bgp_rib_policy_transition_actor_poll_duration_seconds_bucket{le="0.2"}
+          )[15m:1m]) > 0
         for: 0m
         labels:
           severity: warning

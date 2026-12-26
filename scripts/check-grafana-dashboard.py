@@ -442,10 +442,10 @@ TARGETS = {
         '{instance=~"$instance"}[15m])))'
     ),
     ("Policy-transition actor polls over 200ms", "A"): (
-        "increase(bgp_rib_policy_transition_actor_poll_duration_seconds_count"
-        '{instance=~"$instance"}[15m]) - ignoring(le) '
-        "increase(bgp_rib_policy_transition_actor_poll_duration_seconds_bucket"
-        '{instance=~"$instance",le="0.2"}[15m])'
+        "increase((bgp_rib_policy_transition_actor_poll_duration_seconds_count"
+        '{instance=~"$instance"} - ignoring(le) '
+        "bgp_rib_policy_transition_actor_poll_duration_seconds_bucket"
+        '{instance=~"$instance",le="0.2"})[15m:1m])'
     ),
     ("Policy transition outcomes", "A"): (
         "sum by (instance, outcome) (rate(bgp_rib_policy_transition_total"
@@ -713,6 +713,8 @@ def dashboard_metric_references(dashboard: dict[str, Any]) -> dict[str, list[str
         if not isinstance(expression, str) or not expression.strip():
             raise ValueError(f"empty query at {context}")
         syntax = re.sub(r'"(?:\\.|[^"\\])*"', '""', expression)
+        # The colon of a subquery range is not part of a name.
+        syntax = re.sub(r"\[[^]]*\]", "[]", syntax)
         if re.search(r"[A-Za-z_:][A-Za-z0-9_:]*:[A-Za-z0-9_:]*", syntax):
             raise ValueError(f"unsupported bare/colon metric alias at {context}: {expression}")
         names = re.findall(r"(?<![$\w:])([A-Za-z_:][A-Za-z0-9_:]*)\s*(?=\{)", syntax)

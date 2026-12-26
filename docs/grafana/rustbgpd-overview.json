@@ -2796,7 +2796,7 @@
       "id": 54,
       "type": "timeseries",
       "title": "Policy-transition actor polls over 200ms",
-      "description": "Fifteen-minute increase estimate for actor polls above the exact 200ms bucket boundary (subtracting le=\"0.2\" from _count), preserving instance, scrape job, and poll kind. Independent range extrapolation can show a small non-zero residual when an older slow poll ages out during fast polls; check the p99 panel to confirm.",
+      "description": "Fifteen-minute increase estimate for actor polls above the exact 200ms bucket boundary (subtracting le=\"0.2\" from _count), preserving instance, scrape job, and poll kind.",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "gridPos": { "h": 6, "w": 4, "x": 12, "y": 140 },
       "fieldConfig": { "defaults": { "unit": "short", "min": 0 }, "overrides": [] },
@@ -2804,7 +2804,7 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
-          "expr": "increase(bgp_rib_policy_transition_actor_poll_duration_seconds_count{instance=~\"$instance\"}[15m]) - ignoring(le) increase(bgp_rib_policy_transition_actor_poll_duration_seconds_bucket{instance=~\"$instance\",le=\"0.2\"}[15m])",
+          "expr": "increase((bgp_rib_policy_transition_actor_poll_duration_seconds_count{instance=~\"$instance\"} - ignoring(le) bgp_rib_policy_transition_actor_poll_duration_seconds_bucket{instance=~\"$instance\",le=\"0.2\"})[15m:1m])",
           "legendFormat": "{{instance}} {{job}} {{poll_kind}}",
           "refId": "A"
         }
