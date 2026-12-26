@@ -2,6 +2,8 @@
 
 use std::future::{Future, poll_fn};
 
+use rustbgpd_policy::{NextHopAction, Policy, PolicyAction, PolicyChain};
+
 use super::policy_work::{Build, Counts, snapshot};
 use super::*;
 
@@ -33,6 +35,7 @@ const WORK: &[&str] = &[
     "group_build_growing_slots",
     "group_source_writes",
     "group_denials_written",
+    "group_denials_removed",
 ];
 
 // The member's paced replay after the build publishes.
@@ -51,6 +54,8 @@ const CHARGED: &[&str] = &[
     "pcb_fallback_projection_visits",
     "pcb_fallback_retired_rows",
     "pcb_committed_prefixes",
+    "group_denials_written",
+    "group_denials_removed",
 ];
 
 fn seed(manager: &mut RibManager, prefix_count: u16, paths_per_prefix: u32) {
@@ -89,12 +94,39 @@ pub(super) fn seed_crowded_prefixes(
 }
 
 async fn cold_server(prefix_count: u16, paths_per_prefix: u32) -> Build {
-    cold_server_with(prefix_count, paths_per_prefix, false).await
+    cold_server_with(prefix_count, paths_per_prefix, false, None).await
+}
+
+/// Denies the paths that win in the Loc-RIB. The rest get a community and a
+/// next hop, so every permitted row fills the policy side tables as well.
+fn deny_preferred() -> PolicyChain {
+    let any = Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0);
+    let mut deny = super::super::update_groups::deny_statement(any);
+    deny.prefix = None;
+    deny.match_local_pref_ge = Some(150);
+    let mut permit = super::super::update_groups::deny_statement(any);
+    permit.prefix = None;
+    permit.action = PolicyAction::Permit;
+    permit.modifications.communities_add.push(0xfde9_0007);
+    permit.modifications.set_next_hop = Some(NextHopAction::Specific(IpAddr::V4(OTHER)));
+    PolicyChain::new(vec![Policy {
+        entries: vec![deny, permit],
+        default_action: PolicyAction::Deny,
+    }])
 }
 
 /// `reconcile` forces an outbound refresh once the member's first replay row
 /// arrives, so the replay rescans and sweeps its proof in pages.
-async fn cold_server_with(prefix_count: u16, paths_per_prefix: u32, reconcile: bool) -> Build {
+#[expect(
+    clippy::too_many_lines,
+    reason = "one actor run with its per-poll checks"
+)]
+async fn cold_server_with(
+    prefix_count: u16,
+    paths_per_prefix: u32,
+    reconcile: bool,
+    policy: Option<PolicyChain>,
+) -> Build {
     let (mut manager, tx, _) = fixture(0);
     // Offer the paced initial replay at every size this test builds.
     manager.initial_member_replays.min_routes = Some(0);
@@ -110,6 +142,7 @@ async fn cold_server_with(prefix_count: u16, paths_per_prefix: u32, reconcile: b
     let RibUpdate::PeerUp {
         peer_asn,
         per_client_best,
+        export_policy,
         ..
     } = &mut up
     else {
@@ -117,6 +150,8 @@ async fn cold_server_with(prefix_count: u16, paths_per_prefix: u32, reconcile: b
     };
     *peer_asn = CLIENT_ASN;
     *per_client_best = true;
+    let denying = policy.is_some();
+    *export_policy = policy;
     tx.try_send(up).unwrap();
     let mut tx = Some(tx);
     let mut actor = Box::pin(manager.run_actor());
@@ -183,18 +218,32 @@ async fn cold_server_with(prefix_count: u16, paths_per_prefix: u32, reconcile: b
             "{stage}"
         );
     }
-    assert_replay_pages(&replay, prefix_count, paths_per_prefix);
+    assert_replay_pages(&replay, prefix_count, paths_per_prefix, !denying);
     assert!(
         charged.peak["work_units"] <= CANDIDATE_BUDGET,
         "{:?}",
         charged.peak
     );
+    if denying {
+        let stats = manager.export_policy_counters[&peer].snapshot();
+        let prefixes = u64::from(prefix_count);
+        assert_eq!(
+            (
+                stats.export_policy_routes_permitted,
+                stats.export_policy_routes_denied
+            ),
+            // The replay counts the table once, also when a refresh turns it
+            // into a reconcile.
+            (prefixes, prefixes * u64::from(paths_per_prefix - 1))
+        );
+        return build;
+    }
     assert!(build.total["first_pcb_fallback_appends"] > 0);
     assert!(build.total["pcb_rs_index_keys"] >= usize::from(prefix_count));
     build
 }
 
-fn assert_replay_pages(replay: &Build, prefix_count: u16, paths_per_prefix: u32) {
+fn assert_replay_pages(replay: &Build, prefix_count: u16, paths_per_prefix: u32, suppressed: bool) {
     if usize::from(prefix_count) <= PAGE {
         // A table below the paging threshold replays in one turn.
         assert_eq!(
@@ -222,7 +271,7 @@ fn assert_replay_pages(replay: &Build, prefix_count: u16, paths_per_prefix: u32)
     let searches = |counts: &Counts| counts.get("pcb_rs_fallback_search").copied().unwrap_or(0);
     assert!(searches(&replay.peak) <= PAGE + paths, "{replay:?}");
     assert!(
-        searches(&replay.total) >= usize::from(prefix_count),
+        !suppressed || searches(&replay.total) >= usize::from(prefix_count),
         "{replay:?}"
     );
 }
@@ -302,8 +351,87 @@ async fn pcb_reconcile_bounds_fallback_searches_per_poll() {
             .unwrap_or(0)
     };
     let before = reconciles();
-    cold_server_with(2_048, 32, true).await;
+    cold_server_with(2_048, 32, true, None).await;
     assert_eq!(reconciles() - before, 1);
+}
+
+// An export policy is evaluated per candidate, and a denied path is stored.
+// Both spend the poll's candidate budget: 199 denied paths ahead of the one
+// permitted path of a prefix take more polls, not a longer one.
+#[tokio::test]
+async fn pcb_cold_build_bounds_policy_evaluations_per_poll() {
+    let small = cold_server_with(1_024, 2, false, Some(deny_preferred())).await;
+    for (prefixes, paths) in [(4_096, 2), (512, 200), (1, 8_192)] {
+        let large = cold_server_with(prefixes, paths, false, Some(deny_preferred())).await;
+        assert!(large.polls > small.polls, "{prefixes} x {paths}: {large:?}");
+        for stage in ["first_pcb_eval_calls", "group_denials_written"] {
+            assert!(
+                (1..=CANDIDATE_BUDGET).contains(&large.peak[stage]),
+                "{prefixes} x {paths} {stage}: {:?}",
+                large.peak
+            );
+        }
+    }
+}
+
+// A refresh turns the replay of such a table into a paged reconcile.
+#[tokio::test]
+async fn pcb_reconcile_with_a_policy_goes_out_in_pages() {
+    cold_server_with(2_048, 8, true, Some(deny_preferred())).await;
+}
+
+// The totals by source and label follow a published table. A live change
+// touches them once per path that it stages again, whatever the number of
+// clients and prefixes.
+#[test]
+fn a_live_change_counts_each_denied_path_of_its_prefix_once() {
+    const PATHS: u32 = 200;
+    let run = |prefix_count: u16, clients: u8| {
+        let (mut manager, _tx, _) = fixture(0);
+        seed(&mut manager, prefix_count, PATHS);
+        let policy = deny_preferred();
+        let mut writers = Vec::new();
+        for n in 1..=clients {
+            let (out, rx) = mpsc::channel(4_096);
+            writers.push(rx);
+            let mut up = test_peer_up(receiver(n), 1, out);
+            let RibUpdate::PeerUp {
+                peer_asn,
+                per_client_best,
+                export_policy,
+                ..
+            } = &mut up
+            else {
+                unreachable!()
+            };
+            *peer_asn = CLIENT_ASN + u32::from(n);
+            *per_client_best = true;
+            *export_policy = Some(policy.share());
+            manager.handle_update(up);
+            finish(&mut manager);
+        }
+        let group = |n| manager.grouped_member_of(receiver(n)).unwrap();
+        assert_eq!(group(1), group(clients));
+        let before = snapshot();
+        let mut row = route(prefixes(0)[0], SOURCE, 210);
+        row.path_id = 5;
+        manager.handle_update(test_routes_received(row.peer, vec![row]));
+        drain_route_chunks(&mut manager);
+        let after = snapshot();
+        for group in manager.group_ribs.values() {
+            group.assert_denial_counts();
+        }
+        ["denial_totals_added", "denial_totals_removed"]
+            .map(|stage| after[stage] - before.get(stage).copied().unwrap_or(0))
+    };
+    let denied = PATHS as usize - 1;
+    for (prefixes, clients) in [(4, 1), (64, 1), (4, 8), (64, 8)] {
+        assert_eq!(
+            run(prefixes, clients),
+            [denied; 2],
+            "{prefixes} prefixes, {clients} clients"
+        );
+    }
 }
 
 fn register(manager: &mut RibManager, n: u8, asn: u32) -> mpsc::Receiver<OutboundRouteUpdate> {
@@ -1223,4 +1351,57 @@ async fn overflowed_founder_registers_while_input_stays_queued() {
     assert!(manager.grouped_member_of(peer).is_some());
     let joined_at = joined_at.expect("no End-of-RIB");
     assert!(joined_at < CAP / 4, "joined only at poll {joined_at}");
+}
+
+// Input changes one path of every crowded prefix each turn, so many prefixes
+// come due for a rank that ends in one turn. Each of them takes its own turn.
+#[test]
+fn forced_ranks_do_not_share_a_turn() {
+    const PREFIXES: u16 = 24;
+    const PATHS: u32 = 200;
+    let (mut manager, _tx, _) = fixture(0);
+    seed(&mut manager, PREFIXES, PATHS);
+    let (out, _rx) = mpsc::channel(4_096);
+    let mut up = test_peer_up(receiver(1), 1, out);
+    let RibUpdate::PeerUp {
+        peer_asn,
+        per_client_best,
+        export_policy,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *peer_asn = CLIENT_ASN;
+    *per_client_best = true;
+    *export_policy = Some(deny_preferred());
+    manager.handle_update(up);
+    let (mut turns, mut forced) = (0, 0);
+    while manager.first_group_build.is_some() {
+        assert!(turns < 1_000, "the build did not end");
+        turns += 1;
+        if turns < 60 {
+            let rows = (0..PREFIXES)
+                .map(|n| {
+                    let mut row = route(prefixes(n)[0], SOURCE, 200 + turns % 2);
+                    row.path_id = 5;
+                    row
+                })
+                .collect();
+            manager.handle_update(test_routes_received(peer_v4(SOURCE), rows));
+            drain_route_chunks(&mut manager);
+        }
+        let before = snapshot();
+        manager.advance_pending_initial_registration();
+        let after = snapshot();
+        let work = |stage: &str| {
+            after.get(stage).copied().unwrap_or(0) - before.get(stage).copied().unwrap_or(0)
+        };
+        forced += work("pcb_forced_ranks");
+        assert!(work("pcb_forced_ranks") <= 1, "turn {turns}");
+        // One whole prefix behind what the poll had already ranked.
+        let limit = PATHS as usize + CANDIDATE_BUDGET;
+        assert!(work("first_pcb_eval_calls") <= limit, "turn {turns}");
+    }
+    assert!(forced > 0);
 }

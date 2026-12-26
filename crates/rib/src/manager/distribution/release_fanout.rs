@@ -460,7 +460,8 @@ impl RibManager {
                 let denials = pass.denials.as_deref_mut().expect("ranked PCB denials");
                 let group = self.group_ribs.get_mut(&gid).expect("group being staged");
                 let before = group.newest_denial();
-                if denials.poll_group(group) {
+                let mut budget = DENIALS_PER_POLL;
+                if denials.poll_group(group, &mut budget) {
                     self.tell_new_denials(gid, &denials.take_new(), denials.number(), before);
                     pass.phase = self.next_release_group_phase(gid);
                 }
