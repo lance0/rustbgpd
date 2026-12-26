@@ -5794,6 +5794,11 @@ impl BgpMetrics {
         let _ = self.0.max_prefix_exceeded.with_label_values(&[peer]);
         let _ = self.0.session_flaps.with_label_values(&[peer]);
         let _ = self.0.session_established.with_label_values(&[peer]);
+    }
+
+    /// Seed the per-peer BMP source-drop counters at 0 when a neighbor starts
+    /// on a daemon with BMP configured, so `BmpSourceDrops` sees the first drop.
+    pub fn seed_bmp_peer_source_drops(&self, peer: &str) {
         for reason in [
             "channel_full",
             "channel_closed",
@@ -9026,12 +9031,6 @@ impl BgpMetrics {
             .remove_label_values(labels);
     }
 
-    /// Remove every collector-labeled BMP counter series for `collector`.
-    ///
-    /// Counterpart of [`Self::reap_bmp_loc_rib_dump_live_buffer`] for the
-    /// counter families, called from the same collector-teardown site
-    /// (`BmpManager`'s `Drop`) so a collector that leaves the config does
-    /// not keep its series alive in a long-lived registry.
     /// Seed per-collector BMP drop counters at 0 when a collector starts so
     /// Prometheus `increase()` alerts see the collector's first drop.
     pub fn seed_bmp_collector_alert_counters(&self, collector: &str) {
@@ -9070,6 +9069,12 @@ impl BgpMetrics {
         }
     }
 
+    /// Remove every collector-labeled BMP counter series for `collector`.
+    ///
+    /// Counterpart of [`Self::reap_bmp_loc_rib_dump_live_buffer`] for the
+    /// counter families, called from the same collector-teardown site
+    /// (`BmpManager`'s `Drop`) so a collector that leaves the config does
+    /// not keep its series alive in a long-lived registry.
     pub fn reap_bmp_collector_series(&self, collector: &str) {
         Self::reap_label_series_from_vec(&self.0.bmp_collector_drops, &[("collector", collector)]);
         Self::reap_label_series_from_vec(&self.0.bmp_replay_attempts, &[("collector", collector)]);
@@ -10474,6 +10479,11 @@ mod tests {
 
         // Dynamic scopes seed at 0 when their neighbor, collector, or watcher starts.
         m.seed_per_peer_alert_counters(peer);
+        assert!(
+            !gather_text(&m).contains("bmp_source_drops_total"),
+            "non-BMP peer seeding must not create bmp_source_drops_total"
+        );
+        m.seed_bmp_peer_source_drops(peer);
         m.seed_bmp_collector_alert_counters(collector);
         let _guard = m.event_stream_subscriber_guard("watch_events", "route");
         let seeded = gather_text(&m);

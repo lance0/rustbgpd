@@ -1,18 +1,18 @@
 ### Fixed
 
-- Seeded zero baselines for bounded loss, error, flap, and policy-transition
-  poll alert metrics (`bgp_event_stream_lagged_total`,
-  `bmp_source_drops_total`, `bmp_loc_rib_source_drops_total`,
-  `bmp_collector_drops_total`, `bmp_control_event_drops_total`,
-  `bgp_policy_eval_errors_total`, `bgp_blackhole_discard_rejected_total`,
-  `bgp_session_flaps_total`, `bgp_session_established_total`, and
-  `bgp_rib_policy_transition_actor_poll_duration_seconds`) so `increase()`
-  alerts detect the first event on a fresh daemon, peer, collector, or
-  watcher.
+- Seeded zero baselines for the counters behind `BgpEventStreamLagged`,
+  `BmpSourceDrops`, `BmpLocRibSourceDrops`, `BmpCollectorDrops`,
+  `BmpControlEventDrops`, `BgpPolicyEvalErrors`,
+  `BgpBlackholeDiscardAdmissionLimited`, `BgpSessionFlapping`, and
+  `BgpPolicyTransitionActorPollExceededReadinessBudget` so each alert sees the
+  first event on a fresh daemon, neighbor, collector, or watcher.
 - Emitted the `SIGHUP settled with an authoritative partial runtime receipt`
   warning during graceful shutdown drain when an in-flight sequential reload
   completes with a known-partial receipt.
-- Tightened Prometheus alert thresholds, annotations, Grafana dashboard
-  expressions/legends/descriptions, and log troubleshooting documentation so
-  reported counts, multi-instance labels, zero EVPN gauges, and log
-  expectations match runtime behavior.
+- Updated Prometheus alerts, Grafana dashboards, and log troubleshooting docs:
+  `BgpSessionFlapping` rounds its 15-minute estimate so five flaps do not page,
+  `BgpPolicyTransitionActorPollExceededReadinessBudget` requires at least `0.5`
+  to avoid fast-poll extrapolation false positives, Adj-RIB Overview panels are
+  renamed from prefixes to paths, multi-instance Overview legends include
+  `{{instance}}`, EVPN zero-valued binary counts display `0` instead of no
+  data, and log docs match actual emitted lines and timing.

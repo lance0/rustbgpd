@@ -2646,12 +2646,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "gridPos": {
-        "h": 8,
-        "w": 24,
-        "x": 0,
-        "y": 123
-      },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 123 },
       "fieldConfig": {
         "defaults": {
           "unit": "ops",
@@ -2687,12 +2682,7 @@
       "type": "row",
       "title": "Operator signals",
       "collapsed": false,
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 131
-      },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 131 },
       "panels": []
     },
     {
@@ -2700,40 +2690,13 @@
       "type": "timeseries",
       "title": "Outbound queue by peer",
       "description": "Absolute coalesced UPDATE frames buffered for each peer. A sustained backlog is stronger evidence than a short convergence burst.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 0,
-        "y": 132
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "decimals": 0
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 132 },
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0 }, "overrides": [] },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_peer_outbound_queue_depth{instance=~\"$instance\",peer=~\"$peer\"}",
           "legendFormat": "{{peer}}",
           "refId": "A"
@@ -2745,44 +2708,13 @@
       "type": "timeseries",
       "title": "Slow peers",
       "description": "1 while an Established peer has persistently failed to drain its outbound queue; 0 after recovery or teardown.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 8,
-        "y": 132
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "min": 0,
-          "max": 1,
-          "custom": {
-            "lineInterpolation": "stepAfter"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 132 },
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0, "max": 1, "custom": { "lineInterpolation": "stepAfter" } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_peer_slow{instance=~\"$instance\",peer=~\"$peer\"}",
           "legendFormat": "{{peer}}",
           "refId": "A"
@@ -2794,32 +2726,13 @@
       "type": "table",
       "title": "Update group by peer",
       "description": "Current stable update-group ID for each peer. -1 is a legitimate value: that peer uses the per-peer fallback path.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 16,
-        "y": 132
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "decimals": 0
-        },
-        "overrides": []
-      },
-      "options": {
-        "showHeader": true
-      },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 132 },
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0 }, "overrides": [] },
+      "options": { "showHeader": true },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_peer_update_group{instance=~\"$instance\",peer=~\"$peer\"}",
           "format": "table",
           "instant": true,
@@ -2832,41 +2745,13 @@
       "type": "stat",
       "title": "Policy transition in progress",
       "description": "Current ownership state only: 1 while the RIB actor owns an export-policy transition, otherwise 0.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 6,
-        "w": 4,
-        "x": 0,
-        "y": 140
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "min": 0,
-          "max": 1
-        },
-        "overrides": []
-      },
-      "options": {
-        "colorMode": "value",
-        "graphMode": "none",
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "fields": "",
-          "values": false
-        }
-      },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 6, "w": 4, "x": 0, "y": 140 },
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0, "max": 1 }, "overrides": [] },
+      "options": { "colorMode": "value", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_rib_policy_transition_in_progress{instance=~\"$instance\"}",
           "refId": "A"
         }
@@ -2877,39 +2762,13 @@
       "type": "stat",
       "title": "Last completed policy transition",
       "description": "Terminal duration of the most recently completed transition. This retained sample is not the live elapsed time of an in-progress transition.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 6,
-        "w": 4,
-        "x": 4,
-        "y": 140
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ms"
-        },
-        "overrides": []
-      },
-      "options": {
-        "colorMode": "value",
-        "graphMode": "area",
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "fields": "",
-          "values": false
-        }
-      },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 6, "w": 4, "x": 4, "y": 140 },
+      "fieldConfig": { "defaults": { "unit": "ms" }, "overrides": [] },
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_rib_policy_transition_last_duration_milliseconds{instance=~\"$instance\"}",
           "refId": "A"
         }
@@ -2920,39 +2779,13 @@
       "type": "timeseries",
       "title": "Policy-transition actor poll p99",
       "description": "Fifteen-minute p99 by instance, scrape job, and bounded poll kind. This is actor occupancy per poll, not total transition duration.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 6,
-        "w": 4,
-        "x": 8,
-        "y": 140
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "s"
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 6, "w": 4, "x": 8, "y": 140 },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "histogram_quantile(0.99, sum by (instance, job, poll_kind, le) (rate(bgp_rib_policy_transition_actor_poll_duration_seconds_bucket{instance=~\"$instance\"}[15m])))",
           "legendFormat": "{{instance}} {{job}} {{poll_kind}}",
           "refId": "A"
@@ -2964,40 +2797,13 @@
       "type": "timeseries",
       "title": "Policy-transition actor polls over 200ms",
       "description": "Fifteen-minute increase estimate for actor polls above the exact 200ms bucket boundary (subtracting le=\"0.2\" from _count), preserving instance, scrape job, and poll kind. Independent range extrapolation can show a small non-zero residual when an older slow poll ages out during fast polls; check the p99 panel to confirm.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 6,
-        "w": 4,
-        "x": 12,
-        "y": 140
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "min": 0
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 6, "w": 4, "x": 12, "y": 140 },
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0 }, "overrides": [] },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "increase(bgp_rib_policy_transition_actor_poll_duration_seconds_count{instance=~\"$instance\"}[15m]) - ignoring(le) increase(bgp_rib_policy_transition_actor_poll_duration_seconds_bucket{instance=~\"$instance\",le=\"0.2\"}[15m])",
           "legendFormat": "{{instance}} {{job}} {{poll_kind}}",
           "refId": "A"
@@ -3009,40 +2815,13 @@
       "type": "timeseries",
       "title": "Policy transition outcomes",
       "description": "Terminal actor-owned policy transitions by instance and bounded outcome.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 6,
-        "w": 8,
-        "x": 16,
-        "y": 140
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops",
-          "min": 0
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 6, "w": 8, "x": 16, "y": 140 },
+      "fieldConfig": { "defaults": { "unit": "ops", "min": 0 }, "overrides": [] },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "sum by (instance, outcome) (rate(bgp_rib_policy_transition_total{instance=~\"$instance\"}[$__rate_interval]))",
           "legendFormat": "{{instance}} {{outcome}}",
           "refId": "A"
@@ -3054,40 +2833,13 @@
       "type": "stat",
       "title": "Accepted policy generation age",
       "description": "Informational age of the last successfully accepted full policy generation. It is not an alert threshold; rejected reloads intentionally leave the timestamp unchanged.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 6,
-        "w": 24,
-        "x": 0,
-        "y": 146
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "s",
-          "min": 0
-        },
-        "overrides": []
-      },
-      "options": {
-        "colorMode": "value",
-        "graphMode": "area",
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "fields": "",
-          "values": false
-        }
-      },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 6, "w": 24, "x": 0, "y": 146 },
+      "fieldConfig": { "defaults": { "unit": "s", "min": 0 }, "overrides": [] },
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "clamp_min(time() - bgp_policy_generation_loaded_timestamp_seconds{instance=~\"$instance\"}, 0)",
           "refId": "A"
         }
@@ -3098,50 +2850,19 @@
       "type": "timeseries",
       "title": "Max-prefix usage and finite limit",
       "description": "Authoritative live session-actor usage and finite configured limit by family and policy stage (accepted after import policy, received before it). Limit series are absent for unlimited bounds; every series is absent while disconnected.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 152
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "decimals": 0,
-          "min": 0
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 152 },
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0, "min": 0 }, "overrides": [] },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_max_prefix_usage{instance=~\"$instance\",peer=~\"$peer\"}",
           "legendFormat": "{{instance}} {{peer}} {{family}} {{stage}} usage",
           "refId": "A"
         },
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_max_prefix_limit{instance=~\"$instance\",peer=~\"$peer\"}",
           "legendFormat": "{{instance}} {{peer}} {{family}} {{stage}} limit",
           "refId": "B"
@@ -3153,41 +2874,13 @@
       "type": "timeseries",
       "title": "Max-prefix remaining headroom",
       "description": "Saturating finite-limit headroom by live peer, family and stage. No data means unlimited or disconnected, not zero headroom.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 152
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "decimals": 0,
-          "min": 0
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "asc"
-        }
-      },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 152 },
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0, "min": 0 }, "overrides": [] },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "asc" } },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_max_prefix_headroom{instance=~\"$instance\",peer=~\"$peer\"}",
           "legendFormat": "{{instance}} {{peer}} {{family}} {{stage}}",
           "refId": "A"
@@ -3199,12 +2892,7 @@
       "type": "row",
       "title": "Route safety",
       "collapsed": false,
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 160
-      },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 160 },
       "panels": []
     },
     {
@@ -3212,58 +2900,25 @@
       "type": "timeseries",
       "title": "Export rejections / malformed UPDATEs / inbound attribute discards",
       "description": "Exact-export rejections, malformed UPDATE dispositions, and inbound attribute discards (the operator-configured list and the RFC 7606 external-neighbor ORIGINATOR_ID/CLUSTER_LIST rule) are route-safety signals partitioned by bounded labels.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 0,
-        "y": 161
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops",
-          "min": 0
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 161 },
+      "fieldConfig": { "defaults": { "unit": "ops", "min": 0 }, "overrides": [] },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "sum by (instance, peer, family, reason) (rate(bgp_exact_export_rejections_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval])) > 0",
           "legendFormat": "exact {{instance}} {{peer}} {{family}} {{reason}}",
           "refId": "A"
         },
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "sum by (instance, peer, disposition) (rate(bgp_update_malformed_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval])) > 0",
           "legendFormat": "malformed {{instance}} {{peer}} {{disposition}}",
           "refId": "B"
         },
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "sum by (instance, peer, type_code) (rate(bgp_path_attribute_discarded_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval])) > 0",
           "legendFormat": "discard {{instance}} {{peer}} type {{type_code}}",
           "refId": "C"
@@ -3275,53 +2930,19 @@
       "type": "timeseries",
       "title": "Selection-deferral state",
       "description": "Raw per-family gate state and frozen-roster waiter count. These are normal convergence state, not alert conditions; step rendering preserves discrete transitions.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 8,
-        "y": 161
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "decimals": 0,
-          "min": 0,
-          "custom": {
-            "lineInterpolation": "stepAfter"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 161 },
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0, "min": 0, "custom": { "lineInterpolation": "stepAfter" } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_selection_deferral_active{instance=~\"$instance\"}",
           "legendFormat": "{{instance}} {{family}} active",
           "refId": "A"
         },
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_selection_deferral_waiters{instance=~\"$instance\"}",
           "legendFormat": "{{instance}} {{family}} waiters",
           "refId": "B"
@@ -3333,49 +2954,19 @@
       "type": "timeseries",
       "title": "Selection-deferral exceptional events",
       "description": "Per-family rates for timer fallback and bounded-ledger overflow. Ordinary all-EoR, collision-refresh, and all-excluded releases are intentionally omitted.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 16,
-        "y": 161
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops",
-          "min": 0
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 161 },
+      "fieldConfig": { "defaults": { "unit": "ops", "min": 0 }, "overrides": [] },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "sum by (instance, family) (rate(bgp_selection_deferral_timeouts_total{instance=~\"$instance\"}[$__rate_interval])) > 0",
           "legendFormat": "{{instance}} {{family}} timeout",
           "refId": "A"
         },
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "sum by (instance, family) (rate(bgp_selection_deferral_ledger_overflows_total{instance=~\"$instance\"}[$__rate_interval])) > 0",
           "legendFormat": "{{instance}} {{family}} ledger overflow",
           "refId": "B"
@@ -3387,16 +2978,8 @@
       "type": "timeseries",
       "title": "RFC 8212 missing policy",
       "description": "Raw configured-peer state by direction. Zero-valued series remain present while enforcement is off; 1 means the reserved fail-closed policy is installed for that direction.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 169
-      },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 169 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -3407,49 +2990,25 @@
             {
               "type": "value",
               "options": {
-                "0": {
-                  "text": "not missing",
-                  "color": "green"
-                },
-                "1": {
-                  "text": "missing",
-                  "color": "red"
-                }
+                "0": { "text": "not missing", "color": "green" },
+                "1": { "text": "missing", "color": "red" }
               }
             }
           ],
-          "custom": {
-            "lineInterpolation": "stepAfter"
-          }
+          "custom": { "lineInterpolation": "stepAfter" }
         },
         "overrides": []
       },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_rfc8212_missing_import_policy{instance=~\"$instance\",peer=~\"$peer\"}",
           "legendFormat": "{{peer}} missing import",
           "refId": "A"
         },
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_rfc8212_missing_export_policy{instance=~\"$instance\",peer=~\"$peer\"}",
           "legendFormat": "{{peer}} missing export",
           "refId": "B"
@@ -3461,89 +3020,43 @@
       "type": "timeseries",
       "title": "Outbound prefix capacity",
       "description": "Current peer/family usage, finite limit, saturating headroom, and 0/1 blocking state. Limit and headroom are absent when unlimited. Usage and headroom are absent while unique-prefix usage is unknown during recovery; known limit and blocking remain visible. Cumulative blocked events are intentionally excluded.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 169
-      },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 169 },
       "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "decimals": 0,
-          "min": 0
-        },
+        "defaults": { "unit": "short", "decimals": 0, "min": 0 },
         "overrides": [
           {
-            "matcher": {
-              "id": "byFrameRefID",
-              "options": "D"
-            },
+            "matcher": { "id": "byFrameRefID", "options": "D" },
             "properties": [
-              {
-                "id": "custom.axisPlacement",
-                "value": "right"
-              },
-              {
-                "id": "custom.lineInterpolation",
-                "value": "stepAfter"
-              },
-              {
-                "id": "max",
-                "value": 1
-              }
+              { "id": "custom.axisPlacement", "value": "right" },
+              { "id": "custom.lineInterpolation", "value": "stepAfter" },
+              { "id": "max", "value": 1 }
             ]
           }
         ]
       },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_outbound_prefix_usage{instance=~\"$instance\",peer=~\"$peer\"}",
           "legendFormat": "{{peer}} {{family}} usage",
           "refId": "A"
         },
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_outbound_prefix_limit{instance=~\"$instance\",peer=~\"$peer\"}",
           "legendFormat": "{{peer}} {{family}} limit",
           "refId": "B"
         },
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_outbound_prefix_headroom{instance=~\"$instance\",peer=~\"$peer\"}",
           "legendFormat": "{{peer}} {{family}} headroom",
           "refId": "C"
         },
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_outbound_prefix_blocking{instance=~\"$instance\",peer=~\"$peer\"}",
           "legendFormat": "{{peer}} {{family}} blocking",
           "refId": "D"
@@ -3555,59 +3068,25 @@
       "type": "timeseries",
       "title": "Dynamic-neighbor admission capacity",
       "description": "Process-global dynamic-neighbor slots per selected scrape instance. The daemon metrics are label-free: no listener- or range-level breakdown exists.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 177
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "decimals": 0,
-          "min": 0
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 177 },
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0, "min": 0 }, "overrides": [] },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_dynamic_neighbor_slots_used{instance=~\"$instance\"}",
           "legendFormat": "{{instance}} used",
           "refId": "A"
         },
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_dynamic_neighbor_slots_limit{instance=~\"$instance\"}",
           "legendFormat": "{{instance}} limit",
           "refId": "B"
         },
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_dynamic_neighbor_slots_headroom{instance=~\"$instance\"}",
           "legendFormat": "{{instance}} headroom",
           "refId": "C"
@@ -3619,40 +3098,13 @@
       "type": "timeseries",
       "title": "Dynamic-neighbor admission rejections",
       "description": "Per-instance rate of matching inbound dynamic connections rejected because the process-global slot limit was full. Zero-valued series are suppressed.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 177
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops",
-          "min": 0
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 177 },
+      "fieldConfig": { "defaults": { "unit": "ops", "min": 0 }, "overrides": [] },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "rate(bgp_inbound_connections_dropped_total{instance=~\"$instance\",reason=\"dynamic_limit\"}[$__rate_interval]) > 0",
           "legendFormat": "{{instance}} rejected",
           "refId": "A"
@@ -3668,12 +3120,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "gridPos": {
-        "h": 8,
-        "w": 24,
-        "x": 0,
-        "y": 185
-      },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 185 },
       "fieldConfig": {
         "defaults": {
           "unit": "ops",
@@ -3709,12 +3156,7 @@
       "type": "row",
       "title": "MRT dump export",
       "collapsed": false,
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 193
-      },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 193 },
       "panels": []
     },
     {
@@ -3722,59 +3164,20 @@
       "type": "stat",
       "title": "Last successful MRT dump",
       "description": "mrt_last_dump_success_timestamp_seconds rendered as an age. 'never' means no dump has been published since start; MrtDumpStale fires only when mrt_dump_interval_seconds > 0, anchors a never-successful target at process start, and holds for 5 minutes after exceeding twice mrt_dump_interval_seconds. Check mrt_dump_failures_total by stage when stale.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 6,
-        "x": 0,
-        "y": 194
-      },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 194 },
       "fieldConfig": {
         "defaults": {
           "unit": "dateTimeFromNow",
-          "mappings": [
-            {
-              "type": "value",
-              "options": {
-                "0": {
-                  "text": "never",
-                  "index": 0
-                }
-              }
-            }
-          ],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "text",
-                "value": null
-              }
-            ]
-          }
+          "mappings": [ { "type": "value", "options": { "0": { "text": "never", "index": 0 } } } ],
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "text", "value": null } ] }
         },
         "overrides": []
       },
-      "options": {
-        "colorMode": "value",
-        "graphMode": "none",
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "fields": "",
-          "values": false
-        }
-      },
+      "options": { "colorMode": "value", "graphMode": "none", "reduceOptions": { "calcs": [ "lastNotNull" ], "fields": "", "values": false } },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "mrt_last_dump_success_timestamp_seconds{instance=~\"$instance\"} * 1000",
           "legendFormat": "{{instance}}",
           "refId": "A"
@@ -3786,12 +3189,7 @@
       "type": "row",
       "title": "ORR",
       "collapsed": false,
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 198
-      },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 198 },
       "panels": []
     },
     {
@@ -3799,58 +3197,25 @@
       "type": "timeseries",
       "title": "ORR SPF activity and topology",
       "description": "Per-instance RFC 9107 ORR SPF computation rate with the current cached topology node and usable directed-link counts for context. All three series remain zero while ORR has no configured vantage.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 24,
-        "x": 0,
-        "y": 199
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "min": 0
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 199 },
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0 }, "overrides": [] },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "sum by (instance) (rate(bgp_orr_spf_runs_total{instance=~\"$instance\"}[$__rate_interval]))",
           "legendFormat": "{{instance}} SPF runs/s",
           "refId": "A"
         },
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_orr_topology_nodes{instance=~\"$instance\"}",
           "legendFormat": "{{instance}} nodes",
           "refId": "B"
         },
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_orr_topology_links{instance=~\"$instance\"}",
           "legendFormat": "{{instance}} usable links",
           "refId": "C"
@@ -3862,12 +3227,7 @@
       "type": "row",
       "title": "Kernel discard routes",
       "collapsed": false,
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 207
-      },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 207 },
       "panels": []
     },
     {
@@ -3875,49 +3235,19 @@
       "type": "timeseries",
       "title": "BLACKHOLE discard activity",
       "description": "Successful RFC 7999 discard install/removal event rates per instance.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 16,
-        "x": 0,
-        "y": 208
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops",
-          "min": 0
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 16, "x": 0, "y": 208 },
+      "fieldConfig": { "defaults": { "unit": "ops", "min": 0 }, "overrides": [] },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "rate(bgp_blackhole_discard_installed_total{instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "{{instance}} installed/s",
           "refId": "A"
         },
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "rate(bgp_blackhole_discard_withdrawn_total{instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "{{instance}} withdrawn/s",
           "refId": "B"
@@ -3929,41 +3259,21 @@
       "type": "stat",
       "title": "BLACKHOLE active rows",
       "description": "Current receipt-authorized owned and adopted-pending discard rows.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 16,
-        "y": 208
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "min": 0,
-          "decimals": 0
-        },
-        "overrides": []
-      },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 208 },
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0, "decimals": 0 }, "overrides": [] },
       "options": {
         "colorMode": "value",
         "graphMode": "area",
         "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ],
+          "calcs": ["lastNotNull"],
           "fields": "",
           "values": false
         }
       },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_blackhole_discard_active{instance=~\"$instance\"}",
           "legendFormat": "{{instance}} active",
           "refId": "A"
@@ -3975,12 +3285,7 @@
       "type": "row",
       "title": "Peer identity",
       "collapsed": false,
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 216
-      },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 216 },
       "panels": []
     },
     {
@@ -3988,57 +3293,25 @@
       "type": "table",
       "title": "Peer identity",
       "description": "Configured identity of every selected peer from bgp_peer_info: remote ASN, description, and peer group. The description falls back to the neighbor address when none is configured; free-text labels are scrubbed and bounded to 128 characters.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 217
-      },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 217 },
       "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "decimals": 0
-        },
+        "defaults": { "unit": "short", "decimals": 0 },
         "overrides": [
           {
-            "matcher": {
-              "id": "byName",
-              "options": "Value"
-            },
-            "properties": [
-              {
-                "id": "custom.hidden",
-                "value": true
-              }
-            ]
+            "matcher": { "id": "byName", "options": "Value" },
+            "properties": [ { "id": "custom.hidden", "value": true } ]
           },
           {
-            "matcher": {
-              "id": "byName",
-              "options": "Time"
-            },
-            "properties": [
-              {
-                "id": "custom.hidden",
-                "value": true
-              }
-            ]
+            "matcher": { "id": "byName", "options": "Time" },
+            "properties": [ { "id": "custom.hidden", "value": true } ]
           }
         ]
       },
-      "options": {
-        "showHeader": true
-      },
+      "options": { "showHeader": true },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_peer_info{instance=~\"$instance\",peer=~\"$peer\"}",
           "format": "table",
           "instant": true,
@@ -4051,16 +3324,8 @@
       "type": "timeseries",
       "title": "Session truth by member identity",
       "description": "The exact active-primary Established state from the session-truth panel, joined to bgp_peer_info so the legend names the member instead of the bare address. A peer with no bgp_peer_info row is absent here and still visible on the session-truth panel.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 217
-      },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 217 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -4078,22 +3343,12 @@
         "overrides": []
       },
       "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "desc" }
       },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_peer_session_established{instance=~\"$instance\",peer=~\"$peer\"} * on (instance, peer, interface) group_left(remote_asn, description) bgp_peer_info{instance=~\"$instance\",peer=~\"$peer\"}",
           "legendFormat": "{{instance}} {{description}} AS{{remote_asn}} {{peer}} {{interface}}",
           "refId": "A"
