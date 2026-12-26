@@ -728,9 +728,9 @@ resolved.
   stayed even when their source withdrew them, and neither
   `rbgp neighbor ADDRESS refresh-out` nor a policy change took them away. A PE
   normally does not use such routes, because no VRF imports them, but it keeps
-  them in memory. They left when the client asked for the route target again
-  and gave it up again, or when the session reset. To find such routes on these
-  versions, compare the VPN routes on the client with
+  them in memory. If the source still announced them, they left when the client
+  asked for the route target again and gave it up again. Otherwise only a
+  session reset removed them. To find such routes on these versions, compare the VPN routes on the client with
   `rbgp rib advertised ADDRESS`. If only the client has them, run
   `rbgp neighbor ADDRESS reset`.
 
