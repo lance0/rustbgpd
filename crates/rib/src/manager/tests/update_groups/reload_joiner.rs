@@ -887,7 +887,16 @@ async fn run(case: Case) -> Outcome {
         }
         for _ in 0..1024 {
             manager.advance_pending_initial_registration();
+            if manager.loc_rib.first_table_open(private()) || manager.resync_tick_pending() {
+                manager.resync_dirty_peers_bounded();
+            }
             feed.read();
+            if !manager.pending_initial_registrations.contains(&private())
+                && !manager.loc_rib.first_table_open(private())
+                && !manager.resync_tick_pending()
+            {
+                break;
+            }
         }
         let IpAddr::V4(addr) = private().addr() else {
             unreachable!()
@@ -898,7 +907,7 @@ async fn run(case: Case) -> Outcome {
         feeds.iter_mut().for_each(Feed::read);
         feed
     });
-    // An ungrouped member's registration is not paced.
+    // Capture baseline metrics after private setup finishes.
     let registered = metrics(&manager.metrics);
     // A joiner whose replay ends during the build starts near its end.
     let near = if matches!(event, ReplayEnds | MarkerWithheld | ReadyDeparts) {
