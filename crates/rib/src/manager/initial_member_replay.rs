@@ -1668,7 +1668,7 @@ impl RibManager {
         }
         if source == destination
             || self.outbound_channel_gone(peer)
-            || !self.shared_policy_transition_ready_but_replay(peer)
+            || !self.shared_policy_transition_ready_but_replay(peer, false)
             || !self.can_move_reconciling_member(peer, source, destination)
         {
             return false;

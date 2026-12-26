@@ -2,7 +2,7 @@ use super::*;
 use crate::update::PeerExportPolicyReplacement;
 
 #[test]
-fn authoritative_destination_requires_only_unicast() {
+fn authoritative_destination_requires_unicast_and_allows_private_rules() {
     let v6 = [(Afi::Ipv6, Safi::Unicast)];
     let evpn = [(Afi::L2Vpn, Safi::Evpn)];
     let mixed = [(Afi::Ipv4, Safi::Unicast), (Afi::Ipv4, Safi::MplsVpn)];
@@ -12,7 +12,9 @@ fn authoritative_destination_requires_only_unicast() {
         (&v6[..], false, true),
         (&DUAL[..], false, true),
         (&labeled[..], false, false),
-        (&flowspec[..], false, false),
+        (&flowspec[..], false, true),
+        (&flowspec[..], true, true),
+        (&flowspec[1..], false, false),
         (&evpn[..], false, false),
         (&mixed[..], false, false),
         (&v6[..], true, true),
@@ -68,8 +70,7 @@ fn authoritative_destination_requires_only_unicast() {
                 manager.advance_first_group_build();
             }
         }
-        // The build and the authoritative batch decide separately. The
-        // batch cannot share a delta with a receiver of a private family.
+        // The build and the authoritative batch decide separately.
         let expected: &[_] = if paged {
             &[]
         } else {

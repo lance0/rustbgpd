@@ -2826,10 +2826,10 @@ pages. If the detached input was refused, its subsequent receiver delivery adds
 no second departure count. Deletion, failover, session replacement and GR entry
 count `ineligible_shape` when they synchronously remove routes, with the
 exceptions below. The EVPN and VPN routes of a session that ends leave in the
-same pages, and up to 1,024 labeled, FlowSpec and RT-Constrain routes in the turn
-before them. A table that stays in place, as at GR entry, still counts
-`ineligible_shape` if it holds routes that are not unicast. Cleanup of an empty
-peer adds zero.
+same pages, and up to 1,024 labeled, FlowSpec and RT-Constrain routes in the
+turn before them, with the FlowSpec withdrawals in the first pages. A table that
+stays in place, as at GR entry, still counts `ineligible_shape` if it holds
+routes that are not unicast. Cleanup of an empty peer adds zero.
 
 When the restart timer or the last long-lived stale time ends and the neighbor
 is still away, a table that is larger than one page leaves in the same pages,

@@ -159,7 +159,8 @@ pub(super) struct DenialCounts {
 
 impl DenialCounts {
     /// The denials that `peer` counts, without the families that a selection
-    /// hold keeps back: the release evaluates and counts those.
+    /// hold keeps back: the release evaluates and counts those. The caller adds
+    /// the injected routes that the hold lets pass.
     pub(super) fn extend_counter_rows(
         &self,
         peer: PeerId,
