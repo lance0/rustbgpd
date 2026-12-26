@@ -1173,8 +1173,8 @@ counts. The summary repeats the mode and result beside the row table.
 | `PathAttribute` | 48 bytes |
 | `AsPath` | 24 bytes |
 | `AsPathSegment` | 32 bytes |
-| `AdjRibIn` | 1736 bytes |
-| `LocRib` | 1128 bytes |
+| `AdjRibIn` | 1768 bytes |
+| `LocRib` | 1240 bytes |
 
 `PathAttribute` grew from 112 to 208 bytes after the earlier figures in this
 doc: new attribute variants (RFC 6514 `PmsiTunnel`, RFC 9234
@@ -1203,8 +1203,10 @@ labeled unicast, plus BGP-LS VPN), so the per-family `bgp_rib_loc_prefixes`
 series are published without walking a table. A sixth counter, for IPv4 VPN
 FlowSpec rules in the FlowSpec table, took it to 1112 bytes. The matching
 IPv6 VPN FlowSpec counter added eight more bytes. The optional cursor for
-building a new unicast update group brings the total to 1128 bytes. The RIB
-allocates the cursor and its changed-key log only during a build.
+building a new unicast update group brought the total to 1128 bytes. The RIB
+allocates the cursor and its changed-key log only during a build. The VPN
+and EVPN best-route tables add two 56-byte page directories and free lists
+(1240 bytes total). Their route pages allocate on first use.
 
 Of the 1384 bytes, 48 are two inline, allocation-free
 `RpkiValidationCounts` values, one for each unicast family. They keep the
@@ -1256,6 +1258,8 @@ no longer requires a scan of the peer's rules. A pointer to the unicast
 routes a reconnect left unrefreshed, allocated only while it holds one,
 brings the total to 1728 bytes. The mixed-source route counter that
 selects path-ID ordered paging adds 8 bytes, bringing the total to 1736 bytes.
+The index for received VPN routes with path ID zero adds a 32-byte header,
+bringing the total to 1768 bytes. Its buckets allocate only when needed.
 
 `Route.attributes` is `Arc<AttrSet>` — cloning a route between
 Adj-RIB-In, Loc-RIB, and Adj-RIB-Out shares the attribute allocation via

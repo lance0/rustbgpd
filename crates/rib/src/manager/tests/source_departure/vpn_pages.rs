@@ -199,6 +199,68 @@ async fn vpn_departure_work_per_poll_does_not_grow_with_the_table() {
     }
 }
 
+/// The bucket pages take each path once, with the other paths of its prefix,
+/// from a table with holes, whatever path IDs the source sent.
+#[test]
+fn vpn_pages_take_every_path_with_its_siblings() {
+    for (ids, rows) in [
+        (vec![0], 0),
+        (vec![0], 20_000),
+        (vec![7], 20_000),
+        (vec![0, 4, 7], 6_000),
+    ] {
+        let mut rib = AdjRibIn::new(peer_v4(SOURCE));
+        let mut paths: BTreeMap<_, HashSet<_>> = BTreeMap::new();
+        for row in 0..rows {
+            // Some prefixes have only path zero, some only other paths.
+            for &id in ids
+                .iter()
+                .filter(|&&id| ids.len() == 1 || row % 3 != id % 3)
+            {
+                let mut route = vpn(SOURCE, row, 100);
+                route.path_id = id;
+                let key = route.key();
+                rib.insert_vpn(route);
+                if row % 5 == 0 {
+                    assert!(rib.withdraw_vpn(&key));
+                } else {
+                    let prefix = format!("{:?}", key.nlri_key);
+                    assert!(paths.entry(prefix).or_default().insert(key));
+                }
+            }
+        }
+        let (mut next, mut turns) = ((0, 0), 0);
+        loop {
+            let mut visited = 0;
+            let page = rib.take_vpn_departure_page(&mut next, 512, 64, || visited += 1);
+            assert!(visited <= 512, "{visited} buckets in one page");
+            let Some(page) = page else {
+                break;
+            };
+            turns += 1;
+            assert!(
+                page.len() < 64 + ids.len(),
+                "{} keys in one page",
+                page.len()
+            );
+            let mut left = page.len();
+            for prefix in page.iter().map(|key| format!("{:?}", key.nlri_key)) {
+                if let Some(whole) = paths.remove(&prefix) {
+                    left -= whole.len();
+                    assert!(whole.is_subset(&page), "{prefix} spans two pages");
+                }
+            }
+            assert_eq!(left, 0, "a path left twice");
+        }
+        assert!(turns > 0 && paths.is_empty() && rib.vpn_len() == 0);
+        while rib.vpn_slot_count() != 0 {
+            let before = rib.vpn_slot_count();
+            rib.free_departure_slots(true, 512, || ());
+            assert_eq!(before - rib.vpn_slot_count(), before.min(512));
+        }
+    }
+}
+
 /// An UPDATE for a key whose page is still to come. The departed route is
 /// the stored best and would win, but every kind of client must follow the
 /// sources that are left, at once and at the end.

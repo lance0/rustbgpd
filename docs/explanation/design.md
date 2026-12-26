@@ -550,7 +550,27 @@ Added 2026-04 per ADR-0050. Extends the RIB / transport / gRPC stack with a para
 
 ### Key architectural decisions
 
-**Parallel tables, not `Prefix` extension.** `Prefix` is `Copy` and participates in longest-prefix-match semantics — neither fits EVPN routes, which are variable-length typed TLVs. `AdjRibIn`, `AdjRibOut`, and `LocRib` each gain `HashMap<EvpnRouteKey, EvpnRibRoute>` tables alongside `flowspec_routes`. The compiler enforces parallel method coverage; FlowSpec already proved the pattern scales.
+**Separate route tables.** EVPN routes use typed keys rather than the unicast
+`Prefix` and its longest-prefix match. `AdjRibIn`, `LocRib` and `AdjRibOut` keep EVPN
+routes in pages. The index stores a fingerprint and a slot number, so growing
+the index does not move the routes. Lookups check the full key in the slot.
+
+Received VPNv4 and VPNv6 routes share one set of pages per peer. Path ID
+zero, the ordinary case without Add-Path, uses the same compact index as
+EVPN. Nonzero IDs use the ordered path index. A lookup by route distinguisher
+and prefix returns zero first if present, then the other IDs in order.
+Adding or removing a sibling leaves the other paths’ slot numbers unchanged.
+
+`AdjRibOut` uses the compact index for every VPNv4 and VPNv6 path ID, both
+for individual receivers and for update groups. The key includes the route
+distinguisher, prefix and Add-Path ID. A separate index lists the advertised
+path IDs for each route distinguisher and prefix, storing a single ID inline.
+
+The VPN best table uses the same pages but selects one winner per route
+distinguisher and prefix. Its path ID and install time belong to the winner,
+not the key. Both best tables can reuse withdrawn slots. Route pages and
+BMP dumps resume by key, never by slot. EVPN Ethernet Segment reads still
+walk the ordered Type 4 keys only.
 
 **Split payload from identity.** `EvpnRoute` carries the full RFC 7432 wire payload (labels, optional IPs, gateway) — needed to round-trip through reflection. `EvpnRouteKey` carries only the identifying fields per route type and is `Copy + Eq + Hash` — suitable as the RIB HashMap key. EAD per-ES and EAD per-EVI share wire format but get distinct key variants so the RIB never collapses them.
 
