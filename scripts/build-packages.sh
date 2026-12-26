@@ -8,7 +8,7 @@
 #                man pages, completions and snapshot adapters under share/
 #                (see "Package binaries" in .github/workflows/release.yml)
 #   deb-arch     amd64 | arm64
-#   version      package version, no leading v (e.g. 0.63.0)
+#   version      package version, no leading v (e.g. 0.63.0 or 1.0.0-rc.1)
 #   out-dir      where the .deb/.rpm land
 #   nfpm-binary  path to nfpm (default: nfpm on PATH)
 #
@@ -148,6 +148,16 @@ sed -e "s|\${ARCH}|$arch|g" -e "s|\${VERSION}|$version|g" \
     -e "s|\${PKGROOT}|$pkgroot|g" packaging/nfpm.yaml > "$config"
 "$nfpm" package --config "$config" --packager deb --target "$outdir/"
 "$nfpm" package --config "$config" --packager rpm --target "$outdir/"
+
+# nfpm writes a prerelease version as 1.0.0~rc.1, which dpkg and rpm sort
+# before 1.0.0. Keep the `~` inside the package only: GitHub renames release
+# assets that contain it, and install.sh and the checksums need the tag's name.
+if [[ "$version" == *-* ]]; then
+    for package in "$outdir"/rustbgpd*~*.{deb,rpm}; do
+        name=${package##*/}
+        mv "$package" "$outdir/${name/\~/-}"
+    done
+fi
 
 echo "built:"
 ls -l "$outdir"/rustbgpd*"$version"*.{deb,rpm}

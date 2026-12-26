@@ -269,7 +269,13 @@ jobs:
           while IFS= read -r tag; do
             test -n "$tag" && tag_args+=(--tag "$tag")
           done <<< "$TAGS"
-          test "${#tag_args[@]}" -ge 4
+          # metadata-action gives a stable tag X.Y.Z, X.Y and latest. A
+          # candidate must get its full version and nothing that moves.
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            test "$TAGS" = "${REGISTRY}/${IMAGE_NAME}:${GITHUB_REF_NAME#v}"
+          else
+            test "${#tag_args[@]}" -ge 4
+          fi
           test -n "$INDEX_DESCRIPTION"
           docker buildx imagetools create \
             --annotation "index:org.opencontainers.image.description=${INDEX_DESCRIPTION}" \
@@ -280,7 +286,7 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -t tags < <(printf '%s\n' "$TAGS" | sed '/^$/d')
-          test "${#tags[@]}" -ge 2
+          test "${#tags[@]}" -ge 1
           canonical="$(docker buildx imagetools inspect "${tags[0]}" --format '{{json .Manifest}}' | jq -r '.digest')"
           [[ "$canonical" =~ ^sha256:[0-9a-f]{64}$ ]]
           manifest="$(docker buildx imagetools inspect "${tags[0]}" --format '{{json .Manifest}}')"

@@ -1770,11 +1770,19 @@ def workspace_release() -> tuple[str, tuple[int, int, int]]:
         raw = manifest["workspace"]["package"]["version"]
     except (OSError, tomllib.TOMLDecodeError, KeyError, TypeError) as error:
         fail(f"cannot read workspace package version: {error}")
-    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", raw)
+    return parse_workspace_version(raw)
+
+
+def parse_workspace_version(raw: str) -> tuple[str, tuple[int, int, int]]:
+    """Return the release tag and the MAJOR.MINOR.PATCH it is or leads to.
+
+    A candidate such as 1.0.0-rc.1 keeps its own tag but counts as 1.0.0, so it
+    never starts a release line of its own.
+    """
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?", raw)
     if not match:
-        fail(f"workspace package version {raw!r} is not MAJOR.MINOR.PATCH")
-    version = tuple(map(int, match.groups()))
-    return f"v{raw}", version
+        fail(f"workspace package version {raw!r} is not MAJOR.MINOR.PATCH[-PRERELEASE]")
+    return f"v{raw}", tuple(map(int, match.groups()))
 
 
 @lru_cache(maxsize=None)
@@ -1946,6 +1954,25 @@ def check_release_line_selftests() -> None:
         valid = release_line_chain_error(transitions, baseline_version) is None
         if valid != expected_valid:
             fail(f"internal release-line regression self-test failed: {label}")
+
+    for raw, expected in (
+        ("1.0.0", ("v1.0.0", v1_0)),
+        ("0.51.1", ("v0.51.1", (0, 51, 1))),
+        ("1.0.0-rc.1", ("v1.0.0-rc.1", v1_0)),
+    ):
+        if parse_workspace_version(raw) != expected:
+            fail(f"internal release-line regression self-test failed: workspace version {raw}")
+    for raw in ("1.0", "1.0.0-", "1.0.0rc1", "v1.0.0"):
+        expect_checker_failure(
+            lambda raw=raw: parse_workspace_version(raw),
+            "is not MAJOR.MINOR.PATCH",
+            f"workspace version {raw!r}",
+        )
+    expect_checker_failure(
+        lambda: parse_release_tag("v1.0.0-rc.1"),
+        "must be a full vMAJOR.MINOR.PATCH tag",
+        "candidate as an upgrade exercise endpoint",
+    )
 
     undeclared_gap = release_line_chain_error(
         [(v0_50, v0_51, False), (v0_51, v0_60, False)], v0_60
@@ -2163,6 +2190,8 @@ def check_upgrade_exercises(inventory: dict) -> None:
             f"baseline_release must match the workspace package version: expected {baseline}, "
             f"found {inventory.get('baseline_release')!r}"
         )
+    # The one release that need not be tagged yet; a candidate's is its target.
+    pending_release = "v{}.{}.{}".format(*baseline_version)
     exercises = inventory["upgrade_exercises"]
     if not exercises:
         fail("at least one consecutive-release upgrade exercise is required")
@@ -2180,7 +2209,7 @@ def check_upgrade_exercises(inventory: dict) -> None:
         }:
             fail(f"upgrade exercise has no recognized accepted result: {exercise.get('result')!r}")
         require_git_tag(exercise["from_release"])
-        if exercise["to_release"] != baseline:
+        if exercise["to_release"] != pending_release:
             require_git_tag(exercise["to_release"])
 
         fixture_relative = safe_relative_path(
@@ -2222,7 +2251,7 @@ def check_upgrade_exercises(inventory: dict) -> None:
                     f"archived fixture {fixture.relative_to(ROOT)} does not match "
                     f"{exercise['from_release']}:{tag_path}"
                 )
-            if exercise["to_release"] != baseline and tagged_file(
+            if exercise["to_release"] != pending_release and tagged_file(
                 exercise["to_release"], tag_path
             ) is None:
                 fail(f"required tag path {exercise['to_release']}:{tag_path} is unavailable")
