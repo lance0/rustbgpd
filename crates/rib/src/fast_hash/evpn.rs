@@ -102,22 +102,28 @@ impl RouteIndex {
         bodies.get_mut(slot)
     }
 
-    /// Walk packed winners sequentially. After withdrawals, follow only
-    /// live handles so a sparse table never scans a run of vacant slots.
+    /// Walk the routes in memory order while there is at most one vacant slot
+    /// for every eight routes: following the handles instead lands each step
+    /// on another page. A sparser table follows only its live handles, so a
+    /// walk never scans a long run of vacant slots.
     /// Neither order is stable across writes; cursors must use route keys.
-    pub(crate) fn winners<'a, R: IndexedRoute>(
+    pub(crate) fn rows<'a, R: IndexedRoute>(
         &'a self,
         bodies: &'a RouteSlab<R>,
     ) -> impl Iterator<Item = &'a R> {
-        let (packed, sparse) = if bodies.len() == bodies.slot_count() {
-            (bodies.len(), 0)
+        let live = bodies.len();
+        let (slots, handles) = if bodies.slot_count() - live <= live / 8 {
+            (bodies.slot_count(), 0)
         } else {
-            (0, bodies.len())
+            (0, live)
         };
-        (0..packed)
-            .map(|i| u32::try_from(i).expect("route slab uses u32 handles"))
-            .chain(self.values().copied().take(sparse))
-            .map(|slot| bodies.get(slot).expect("winner occupies a live slot"))
+        (0..slots)
+            .filter_map(|i| bodies.get(u32::try_from(i).expect("route slab uses u32 handles")))
+            .chain(
+                self.values()
+                    .take(handles)
+                    .map(|&slot| bodies.get(slot).expect("index names a live slot")),
+            )
     }
 
     /// Unlink before freeing the slot for reuse by another key.

@@ -116,6 +116,29 @@ fn vpn_best_table_matches_keyed_map_across_churn() {
     MASK.set(u32::MAX);
 }
 #[test]
+fn best_walks_stay_in_memory_order_with_a_few_vacant_slots() {
+    let backward = |rows: Vec<usize>| rows.windows(2).filter(|pair| pair[1] < pair[0]).count();
+    let mut loc = LocRib::new();
+    for index in 0..4000 {
+        loc.insert_vpn(vpn_row(index, 0));
+        let route = evpn_route(index, 0);
+        assert!(loc.recompute_evpn(route.key(), std::iter::once(&route)));
+    }
+    assert!(loc.remove_vpn(&vpn_key(7)));
+    assert!(loc.remove_evpn(&evpn_key(7)));
+    let vpn: Vec<_> = loc
+        .iter_vpn()
+        .map(|r| std::ptr::from_ref(r).addr())
+        .collect();
+    let evpn: Vec<_> = loc
+        .iter_evpn()
+        .map(|r| std::ptr::from_ref(r).addr())
+        .collect();
+    assert_eq!((vpn.len(), backward(vpn)), (3999, 0));
+    assert_eq!((evpn.len(), backward(evpn)), (3999, 0));
+}
+
+#[test]
 fn vpn_install_time_keeps_noops_and_refreshes_replacements() {
     MASK.set(7);
     let mut loc = LocRib::new();

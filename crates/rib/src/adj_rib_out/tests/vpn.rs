@@ -15,6 +15,29 @@ fn row(n: u32, path: u32, revision: u32) -> VpnRibRoute {
     route
 }
 
+/// Steps of a walk that go to an earlier address.
+fn backward_steps(rib: &AdjRibOut) -> usize {
+    let rows: Vec<_> = rib
+        .iter_vpn()
+        .map(|row| std::ptr::from_ref(row).addr())
+        .collect();
+    rows.windows(2).filter(|pair| pair[1] < pair[0]).count()
+}
+
+#[test]
+fn walk_stays_in_memory_order_with_a_few_vacant_slots() {
+    const ROWS: u32 = 4000; // One slab segment.
+    let mut rib = AdjRibOut::new(PeerId::from_addr(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    (0..ROWS).for_each(|n| rib.insert_vpn(row(n, 0, 0)));
+    assert_eq!(backward_steps(&rib), 0, "no vacant slot");
+    assert!(rib.remove_vpn(&row(7, 0, 0).key()));
+    assert_eq!(backward_steps(&rib), 0, "one vacant slot");
+    assert_eq!(rib.iter_vpn().count(), 3999);
+    // Mostly vacant: the walk returns the live rows alone, in any order.
+    (8..ROWS - 3).for_each(|n| assert!(rib.remove_vpn(&row(n, 0, 0).key())));
+    assert_eq!(rib.iter_vpn().count(), 10);
+}
+
 #[derive(Default)]
 struct OldTable {
     routes: ShardedMap<VpnRibRouteKey, VpnRibRoute>,

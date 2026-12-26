@@ -2442,10 +2442,7 @@ impl AdjRibOut {
 
     /// Iterate over all advertised VPN routes.
     pub fn iter_vpn(&self) -> impl Iterator<Item = &VpnRibRoute> {
-        let bodies = &self.vpn_bodies;
-        self.vpn_routes
-            .values()
-            .map(|&handle| indexed_body(bodies, handle))
+        self.vpn_routes.rows(&self.vpn_bodies)
     }
 
     /// The current VPN key-set version; equal versions hold equal key sets.

@@ -1860,7 +1860,7 @@ impl LocRib {
 
     /// Iterate over all best EVPN routes.
     pub fn iter_evpn(&self) -> impl Iterator<Item = &EvpnRibRoute> {
-        self.evpn_routes.winners(&self.evpn_bodies)
+        self.evpn_routes.rows(&self.evpn_bodies)
     }
 
     /// Return the number of best EVPN routes.
@@ -2074,7 +2074,7 @@ impl LocRib {
 
     /// Iterate over all selected VPN routes.
     pub fn iter_vpn(&self) -> impl Iterator<Item = &VpnRibRoute> {
-        self.vpn_routes.winners(&self.vpn_bodies).map(|(route, _)| {
+        self.vpn_routes.rows(&self.vpn_bodies).map(|(route, _)| {
             #[cfg(test)]
             crate::manager::grouped_move_work::count("vpn route iter visits", 1);
             route
