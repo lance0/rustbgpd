@@ -75,6 +75,20 @@ impl Late {
         late
     }
 
+    fn connect(&mut self, session_id: u64) {
+        let (tx, rx) = mpsc::channel(64);
+        let mut up = registration_with_sender(peer_v4(CLIENTS[0]), session_id, tx.clone());
+        let RibUpdate::PeerUp {
+            sendable_families, ..
+        } = &mut up
+        else {
+            unreachable!()
+        };
+        *sendable_families = vec![V4, V6, (Afi::Ipv4, Safi::MplsVpn)];
+        self.m.handle_update(up);
+        (self.tx, self.rx) = (tx, rx);
+    }
+
     fn change(&mut self, announced: Vec<Route>, gone: &[Prefix]) {
         let mut message = update(OTHER, announced);
         let RibUpdate::RoutesReceived { withdrawn, .. } = &mut message else {
@@ -209,4 +223,63 @@ fn a_running_release_does_not_give_the_count_of_its_group() {
     assert_eq!((late.rows.len(), lens), (0, Some([20, 20])));
     assert!(!late.m.selection_deferred(V4) && late.m.unicast_release_in_progress(Afi::Ipv4));
     assert_eq!(late.level(&v4_from_other(1)[0]), None);
+}
+
+/// A client that connects with a maximum has the rows that it lets through,
+/// not all that its group has.
+#[test]
+fn a_maximum_limits_the_count_taken_from_the_group() {
+    use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
+    let rows = v4_from_other(23);
+    let mut late = Late::join();
+    let peer = peer_v4(CLIENTS[0]);
+    late.m.handle_update(RibUpdate::PeerDown {
+        peer,
+        session_id: 1,
+    });
+    let config = limit_config(&[(peer, Some(21), None)], &[]);
+    prepare(&mut late.m, 1, config).unwrap();
+    apply(&mut late.m, 1, true).unwrap();
+    late.rows.clear();
+    late.connect(2);
+    late.check("connected");
+    for row in &rows[20..] {
+        late.change(vec![row.clone()], &[]);
+        late.check("new");
+    }
+    assert_eq!(late.rows.len(), 21);
+    late.change(vec![other_next_hop(rows[0].clone())], &[]);
+    late.check("changed");
+    assert!(late.m.selection_deferred(V6) && !late.m.dirty_peers.contains(&peer));
+}
+
+/// The group has VPN-IPv6 routes from before the wait for that family.
+#[test]
+fn a_waiting_vpn_family_does_not_give_the_count_of_its_group() {
+    let vpn = |routes| RibUpdate::VpnRoutesReceived {
+        peer: peer_v4(OTHER),
+        session_id: 1,
+        announced: routes,
+        withdrawn: vec![],
+    };
+    let vpn6 = (Afi::Ipv6, Safi::MplsVpn);
+    let families = [V4, V6, (Afi::Ipv4, Safi::MplsVpn), vpn6];
+    let (_tx, rx) = mpsc::channel(64);
+    let mut m = manager_waiting_for(rx, &[(V6_WAITER, vpn6)]);
+    m.handle_update(registering_peer_up(peer_v4(OTHER), 1));
+    let (up, _first) = client_up(CLIENTS[1], &families);
+    m.handle_update(up);
+    m.handle_update(vpn(vec![make_vpn6_rib_route_with_rts(OTHER, 1, vec![])]));
+    drain_route_chunks(&mut m);
+    m.pending_group_admitted.set_test_daemon_limit(0);
+    for update in receive_only_waiter(peer_v4(V6_WAITER), 1, &[vpn6]) {
+        m.handle_update(update);
+    }
+    let (up, _client) = client_up(CLIENTS[0], &families);
+    m.handle_update(up);
+    m.handle_update(vpn(vec![make_vpn_rib_route(OTHER, 1, 100, 100)]));
+    drain_route_chunks(&mut m);
+    assert!(m.selection_deferred(vpn6) && m.admission_proof_refused(peer_v4(CLIENTS[0])));
+    let counts = m.grouped_vpn_advertised_lens(peer_v4(CLIENTS[0]));
+    assert_eq!(counts, Some([1, 0]));
 }

@@ -14077,9 +14077,10 @@ impl RibManager {
     /// cannot settle one by one. A writer that owes nothing is level with its
     /// group after the send, in each family that nothing holds and no release
     /// still walks. The group table already has the change, so its counts of
-    /// the families that the send names are the writer's. The other counts
-    /// stay. The table has no count of host routes, so a changed one makes
-    /// that count unknown.
+    /// the families that the send names are the writer's, up to the writer's
+    /// own maximum. The other counts stay, as does the one of a VPN family
+    /// that waits. The table has no count of host routes, so a changed one
+    /// makes that count unknown.
     pub(in crate::manager) fn level_admitted_counts(
         &self,
         peer: PeerId,
@@ -14088,13 +14089,7 @@ impl RibManager {
         withdraw: &[(Prefix, u32)],
         vpn: bool,
     ) -> Option<[usize; 8]> {
-        if self.dirty_peers.contains(&peer)
-            || self.is_initial_member_replay(peer)
-            || self.force_outbound_peers.contains(&peer)
-            || self.pending_regroup_baseline.contains_key(&peer)
-            || self.pending_extra_withdraws.contains_key(&peer)
-            || self.outbound_prefix_limits.contains_key(&peer)
-        {
+        if self.dirty_peers.contains(&peer) {
             return None;
         }
         let lens = self.grouped_exportable_unicast_lens(peer)?;
@@ -14114,12 +14109,13 @@ impl RibManager {
                 if held[slot] || self.unicast_release_in_progress(afi) {
                     return None;
                 }
-                counts[slot] = lens[slot];
-                counts[4 + slot] = lens[slot];
+                let len = self.limited_grouped_len(peer, afi, lens[slot])?;
+                counts[slot] = len;
+                counts[4 + slot] = len;
             }
-        }
-        if vpn {
-            [counts[2], counts[3]] = self.grouped_exportable_vpn_lens(peer)?;
+            if vpn && !self.selection_deferred((afi, Safi::MplsVpn)) {
+                counts[2 + slot] = self.grouped_exportable_vpn_lens(peer)?[slot];
+            }
         }
         Some(counts)
     }
