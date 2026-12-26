@@ -109,11 +109,14 @@ not perpetual replacement, closed writers or starvation by other actor lanes.
   pages also compare the new table with the old one, which the model leaves
   out: the old table is read once, and behind the sealed intake nothing adds
   to its change log.
-* **Records of denied paths** follow a shared move in pages of their own.
-  They are not modeled either. Their list is fixed when the clients move,
-  input adds nothing to it, and every page finishes at least one entry. A
-  reload of the same clients waits for them, and then the pages get as much
-  time as the input.
+* **Events of denied paths** go out in pages of their own. They are not
+  modeled either. A pass reads the group's denied paths in prefix order and
+  tells those up to a number that is fixed when it starts, so input adds
+  nothing to it. A page has the usual bounds of rows, events and candidate
+  paths, and every page passes at least one prefix. Every other page of a group
+  goes to its oldest pass, so later passes do not hold it back. A page waits
+  for the end of an open distribution window, which has a bound of its own. No
+  reload waits for the pages.
 * **Departure:** four detached pages. Independent input cannot grow that
   inventory and conflicting input waits. All pages finish.
 

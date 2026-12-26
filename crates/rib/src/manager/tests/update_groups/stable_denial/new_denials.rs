@@ -123,26 +123,6 @@ fn withdrawal_only_validates_the_writer_generation() {
 }
 
 #[test]
-fn first_denial_must_not_be_hidden_by_stale_history() {
-    assert_refused_before_emission(
-        (&filter(4..4), &filter(8..9)),
-        "stale history",
-        |manager, peers| {
-            let prefix = Prefix::V4(row(8));
-            let key = PolicyFilteredRouteKey {
-                prefix,
-                path_id: 0,
-                source_peer: peer_v4(OVERLAP_SOURCE),
-                target_peer: peers[2],
-            };
-            manager
-                .policy_filtered_routes
-                .insert(peers[2], [(prefix, One(key))].into());
-        },
-    );
-}
-
-#[test]
 fn changing_keys_requires_fresh_limit_admission_even_for_a_shrink() {
     for old in [filter(4..4), filter(4..5)] {
         let new = filter(8..9);
@@ -221,18 +201,19 @@ fn compare(edit: Edit) {
         } else if edit == Edit::Seam {
             new_permits::commit_with_seam(&mut manager, &peers, &new);
         } else {
-            assert_eq!(
-                transition(&mut manager, &peers, &new),
-                Ok(()),
-                "{path} {edit:?}"
-            );
+            let moved = transition(&mut manager, &peers, &new);
+            assert_eq!(moved, Ok(()), "{path} {edit:?}");
         }
+        while manager.advance_denial_scans() {}
         let mut events: Vec<_> = manager
             .route_event_history
             .iter()
             .filter(|e| e.event_id >= event)
             .map(|e| (e.event_type, e.prefix, e.peer, e.target_peer, e.path_id))
             .collect();
+        // A path that goes before its page is no event.
+        let gone = (RouteEventType::PolicyFiltered, Prefix::V4(row(7)));
+        events.retain(|event| edit != Edit::Seam || (event.0, event.1) != gone);
         events.sort_unstable();
         let mut members = vec![];
         for (&peer, writer) in peers.iter().zip(&mut writers) {
@@ -260,7 +241,7 @@ fn compare(edit: Edit) {
                     .count();
                 assert_eq!(
                     denied,
-                    usize::from(!own && (i != 7 || edit != Edit::Before)),
+                    usize::from(!own && present),
                     "{edit:?} {path} {peer} {i}"
                 );
                 assert!(sent.iter().all(|s| !s.0.contains_key(&(prefix, 0))));

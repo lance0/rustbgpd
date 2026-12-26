@@ -64,11 +64,11 @@ fn distinct_reload_restamps_new_and_retained_denials_and_withdraws_nothing_for_s
     let (mut manager, peers, mut receivers) =
         direct_clean_transition_manager_with_policy(&permit, 1, 2, None);
     let peer = peers[0];
-    assert!(!manager.policy_filtered_routes.contains_key(&peer));
+    assert!(manager.recorded_denials(peer).is_empty());
     reset_distinct_reload_visits();
     replace(&mut manager, peer, &deny);
     assert_delta(&mut receivers[0], &[], &[(prefix, 0)]);
-    assert!(manager.policy_filtered_routes[&peer].contains_key(&prefix));
+    assert!(manager.recorded_denials(peer).contains_key(&prefix));
     assert_eq!(denial_events(&manager, peer, prefix), 1);
     assert_eq!(distinct_reload_visits(), 2);
 
@@ -77,13 +77,13 @@ fn distinct_reload_restamps_new_and_retained_denials_and_withdraws_nothing_for_s
     reset_distinct_reload_visits();
     replace(&mut manager, peer, &permit);
     assert_delta(&mut receivers[0], &[(prefix, 0)], &[]);
-    assert!(!manager.policy_filtered_routes.contains_key(&peer));
+    assert!(manager.recorded_denials(peer).is_empty());
     assert_eq!(denial_events(&manager, peer, prefix), 1);
     assert_eq!(distinct_reload_visits(), 0);
 
     replace(&mut manager, peer, &deny);
     assert_delta(&mut receivers[0], &[], &[(prefix, 0)]);
-    assert!(manager.policy_filtered_routes[&peer].contains_key(&prefix));
+    assert!(manager.recorded_denials(peer).contains_key(&prefix));
     assert_eq!(denial_events(&manager, peer, prefix), 2);
 }
 
@@ -97,7 +97,7 @@ fn distinct_reload_restore_restamps_the_forward_denial_history() {
     let peer = peers[0];
     replace(&mut manager, peer, &deny);
     assert_delta(&mut receivers[0], &[], &[(prefix, 0)]);
-    assert!(manager.policy_filtered_routes[&peer].contains_key(&prefix));
+    assert!(manager.recorded_denials(peer).contains_key(&prefix));
 
     // The restored destination has no group denial; only the mover's
     // forward history requires the restore to restamp.
@@ -123,7 +123,7 @@ fn distinct_reload_restore_restamps_the_forward_denial_history() {
         1
     );
     assert_delta(&mut receivers[0], &[(prefix, 0)], &[]);
-    assert!(!manager.policy_filtered_routes.contains_key(&peer));
+    assert!(manager.recorded_denials(peer).is_empty());
     assert_eq!(distinct_reload_visits(), 0);
 }
 
@@ -165,7 +165,7 @@ fn distinct_reload_full_writer_skips_denial_scope_and_heals_the_withdrawal() {
         withdrawals.extend(update.unicast_withdrawals().copied());
     }
     assert_eq!(withdrawals, [(denied, 0)]);
-    assert!(manager.policy_filtered_routes[&peer].contains_key(&denied));
+    assert!(manager.recorded_denials(peer).contains_key(&denied));
 }
 
 #[test]

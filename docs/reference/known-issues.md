@@ -405,7 +405,7 @@ resolved.
   `gr_eor_grace_time` (`--check` warns above 240 seconds; the schema
   maximum is 4095). Tracking is
   limited to 65,536 carried keys per helper peer, and 65,536
-  withdrawn or replaced keys per peer or update group; keys past that limit are
+  withdrawn or replaced keys per peer; keys past that limit are
   not recorded, so a deleted RTBH among them stays at the helper until
   its family's End-of-RIB. IPv4 and IPv6 share the per-helper allowance.
   A large recheck or cleanup takes several turns. All helpers share a
@@ -422,9 +422,11 @@ resolved.
   While that replacement remains selected and may go to the helper, rustbgpd
   leaves the stale rule in place until it can send the replacement or
   End-of-RIB. Otherwise rustbgpd withdraws the stale rule during the hold.
-  When a group stages local routes during the paged build for its first
-  receiver, it visits its current exempt IPv4 keys before its IPv6 keys
-  when collecting the carry. IPv4 can fill the remaining allowance.
+  Keys still carried from an earlier session keep their place in the
+  allowance. The room left goes first to the routes that rustbgpd still
+  advertised when the session ended (unicast before FlowSpec), then to the
+  withdrawn or replaced ones. At the limit, even a route that was still
+  advertised can be left out.
   Mitigations: keep `gr_eor_grace_time` short; an RTBH controller that
   replaces a blackhole with an ordinary route at the same prefix should
   expect the old RTBH to stay at a flapped helper until that replacement is
@@ -1236,9 +1238,17 @@ resolved.
 
 - **The advertised route count of a client without a sent-route record can be
   wrong while an address family waits after a restart.** The daemon had no
-  space left for the record, as above. The routes that the client gets do not
-  depend on this count, but a new or lower `max_prefixes_out_ipv4_unicast` or
-  `max_prefixes_out_ipv6_unicast` is checked against it.
+  space left for the record, as above. The count, also in metrics and in the
+  CLI, can then be the one of the whole update group, with routes of the
+  waiting family that the client was not sent. This can happen to a client that
+  was up before the first family was released, or that has missed updates, for
+  example because its outbound queue was full. It lasts until the last family
+  is released and the client has been sent its routes; just before that send,
+  other clients without the record can show such a count too. The routes that
+  the client gets do not depend on this count. But a new or lower
+  `max_prefixes_out_ipv4_unicast` or `max_prefixes_out_ipv6_unicast` is
+  checked against it, so rustbgpd can refuse a limit that the client does not
+  exceed.
 
 - **Required-family enforcement is local.** `required_families` lets rustbgpd
   require selected AFI/SAFIs from a peer's OPEN, but BGP has no symmetric

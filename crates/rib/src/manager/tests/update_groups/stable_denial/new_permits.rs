@@ -341,17 +341,6 @@ fn encoder_rejects_a_newly_permitted_row_before_commit() {
 }
 
 #[test]
-fn history_must_match_old_even_when_the_last_denial_goes_away() {
-    assert_refused_before_emission(
-        (&filter(0), &community_chain(OLD)),
-        "missing history",
-        |manager, peers| {
-            manager.policy_filtered_routes.remove(&peers[1]);
-        },
-    );
-}
-
-#[test]
 fn inbound_path_is_not_the_zero_outbound_path() {
     let (old, new) = (filter(1), filter(0));
     let (mut manager, peers, mut writers) =
@@ -365,7 +354,7 @@ fn inbound_path_is_not_the_zero_outbound_path() {
         let sent = envelopes(writer);
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0.keys().copied().collect::<Vec<_>>(), keys(1));
-        assert!(!manager.policy_filtered_routes.contains_key(&peer));
+        assert!(manager.recorded_denials(peer).is_empty());
     }
 }
 

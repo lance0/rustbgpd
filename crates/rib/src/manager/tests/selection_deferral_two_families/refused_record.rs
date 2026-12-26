@@ -1594,12 +1594,12 @@ fn a_blackhole_from_a_policy_change_before_the_hold_leaves_without_a_record() {
     }
 }
 
+mod advertised_count;
 mod repeated_pass;
 
 /// A client that connects while one family waits is not sent the routes of
-/// that family that its group already has. If the daemon then loses count of
-/// the client's routes, the start of the other family's wait must not count
-/// the group's routes instead.
+/// that family that its group already has. Neither a changed route nor the
+/// start of the other family's wait may count them.
 #[test]
 fn a_client_without_the_waiting_familys_routes_is_not_counted_as_its_group() {
     let (_tx, rx) = mpsc::channel(64);
@@ -1642,7 +1642,7 @@ fn a_client_without_the_waiting_familys_routes_is_not_counted_as_its_group() {
             .then_some(record.selection_initial_admitted)
     };
     assert_eq!(counts(&m), Some([20, 0, 0, 0, 20, 0, 20, 0]));
-    // Without a record the RIB cannot count a changed route.
+    // The changed host route makes only the count of host routes unknown.
     let mut changed = v4[0].clone();
     changed.attributes = AttrSet::new(
         (changed.attributes.iter().cloned())
@@ -1651,7 +1651,8 @@ fn a_client_without_the_waiting_familys_routes_is_not_counted_as_its_group() {
     );
     m.handle_update(update(OTHER, vec![changed]));
     drain_route_chunks(&mut m);
-    assert_eq!(counts(&m), None);
+    let sent = Some([20, 0, 0, 0, 20, 0, usize::MAX, 0]);
+    assert_eq!(counts(&m), sent);
 
     hold(&mut m, SOURCE, V4);
     let mut rows = BTreeSet::new();
@@ -1659,5 +1660,6 @@ fn a_client_without_the_waiting_familys_routes_is_not_counted_as_its_group() {
         rows.extend(update.announce.iter().map(|route| route.prefix));
     }
     assert_eq!(rows.len(), 20, "only IPv4 routes were sent");
-    assert_eq!(counts(&m), None, "the group's routes were counted");
+    let sent = Some([20, 0, 0, 0, 20, 0, 20, 0]);
+    assert_eq!(counts(&m), sent, "the group's routes were counted");
 }

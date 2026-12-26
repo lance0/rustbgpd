@@ -35,7 +35,7 @@ without answer Outbound
     check_model 180s 2
     for action in add drop refresh begin end eor down up second \
         refresh-waits down-waits add-passes-request eor-passes-request down-passes-request \
-        add-passes-end eor-passes-end refresh-shared wait-then-build; do
+        add-passes-end eor-passes-end refresh-shared; do
         grep -Fq "\"REACHED $action\"" "$work/model.log" || { echo "$action never reached" >&2; exit 1; }
     done
     without() {

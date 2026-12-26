@@ -13,28 +13,47 @@ use super::{PeerId, PolicyLabel};
 type Identity = (PeerId, u32);
 type Label = Option<PolicyLabel>;
 
+/// One denied path of a group's table.
+#[derive(Clone, Debug, Default)]
+pub(in crate::manager) struct Denial {
+    pub(in crate::manager) label: Label,
+    /// The number of the denial, from the manager's one counter. Zero stands
+    /// for [`GroupRibOut::installed_denials`](super::GroupRibOut).
+    pub(in crate::manager) number: u64,
+}
+
+impl Denial {
+    pub(super) fn number_or(&self, installed: u64) -> u64 {
+        if self.number == 0 {
+            installed
+        } else {
+            self.number
+        }
+    }
+}
+
 /// Staging replaces the entire prefix. Only a second distinct denied path
 /// needs a table, and replacing the prefix drops that table again.
 #[derive(Clone, Debug, Default)]
 pub(in crate::manager) enum GroupDenials {
     #[default]
     Empty,
-    One(Identity, Label),
-    Many(AddrMap<Identity, Label>),
+    One(Identity, Denial),
+    Many(AddrMap<Identity, Denial>),
 }
 
 impl GroupDenials {
-    pub(in crate::manager) fn insert(&mut self, key: Identity, label: Label) -> Option<Label> {
+    pub(in crate::manager) fn insert(&mut self, key: Identity, denial: Denial) -> Option<Denial> {
         match self {
-            Self::Empty => *self = Self::One(key, label),
-            Self::One(old, prior) if *old == key => return Some(std::mem::replace(prior, label)),
+            Self::Empty => *self = Self::One(key, denial),
+            Self::One(old, prior) if *old == key => return Some(std::mem::replace(prior, denial)),
             Self::One(old, prior) => {
                 let mut map = AddrMap::default();
-                map.insert(*old, prior.take());
-                map.insert(key, label);
+                map.insert(*old, std::mem::take(prior));
+                map.insert(key, denial);
                 *self = Self::Many(map);
             }
-            Self::Many(map) => return map.insert(key, label),
+            Self::Many(map) => return map.insert(key, denial),
         }
         None
     }
@@ -54,18 +73,27 @@ impl GroupDenials {
         }
     }
 
-    pub(in crate::manager) fn get(&self, key: &Identity) -> Option<&Label> {
+    pub(in crate::manager) fn get(&self, key: &Identity) -> Option<&Denial> {
         match self {
             Self::Empty => None,
-            Self::One(k, label) => (key == k).then_some(label),
+            Self::One(k, denial) => (key == k).then_some(denial),
             Self::Many(map) => map.get(key),
         }
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = (&Identity, &Label)> {
+    pub(in crate::manager) fn iter(&self) -> impl Iterator<Item = (&Identity, &Denial)> {
         let (one, many) = match self {
             Self::Empty => (None, None),
-            Self::One(k, label) => (Some((k, label)), None),
+            Self::One(k, denial) => (Some((k, denial)), None),
+            Self::Many(map) => (None, Some(map)),
+        };
+        one.into_iter().chain(many.into_iter().flatten())
+    }
+
+    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (&Identity, &mut Denial)> {
+        let (one, many) = match self {
+            Self::Empty => (None, None),
+            Self::One(k, denial) => (Some((&*k, denial)), None),
             Self::Many(map) => (None, Some(map)),
         };
         one.into_iter().chain(many.into_iter().flatten())
@@ -84,12 +112,12 @@ impl GroupDenials {
 /// Both PCB retirement and selection release charge each denied path
 /// against their page, including a singleton.
 pub(in crate::manager) enum RetiringDenials {
-    One(std::option::IntoIter<(Identity, Label)>),
-    Many(std::collections::hash_map::IntoIter<Identity, Label>),
+    One(std::option::IntoIter<(Identity, Denial)>),
+    Many(std::collections::hash_map::IntoIter<Identity, Denial>),
 }
 
 impl IntoIterator for GroupDenials {
-    type Item = (Identity, Label);
+    type Item = (Identity, Denial);
     type IntoIter = RetiringDenials;
 
     fn into_iter(self) -> Self::IntoIter {
@@ -102,7 +130,7 @@ impl IntoIterator for GroupDenials {
 }
 
 impl Iterator for RetiringDenials {
-    type Item = (Identity, Label);
+    type Item = (Identity, Denial);
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
@@ -183,9 +211,9 @@ impl DenialCounts {
         denials: GroupDenials,
         checkpoint: &mut impl FnMut(),
     ) {
-        for ((source, _), label) in denials {
+        for ((source, _), denial) in denials {
             checkpoint();
-            self.remove(prefix, source, label);
+            self.remove(prefix, source, denial.label);
         }
     }
 }
@@ -229,16 +257,6 @@ impl<K: Hash + Ord, V> PolicyRows<K, V> {
         self.get(key).is_some()
     }
 
-    pub(super) fn get_or_default(&mut self, key: K) -> &mut V
-    where
-        V: Default,
-    {
-        match self {
-            Self::Sharded(map) => map.get_or_default(key),
-            Self::Ordered(map) => map.entry(key).or_default(),
-        }
-    }
-
     pub(super) fn insert(&mut self, key: K, value: V) -> Option<V> {
         match self {
             Self::Sharded(map) => map.insert(key, value),
@@ -263,17 +281,6 @@ impl<K: Hash + Ord, V> PolicyRows<K, V> {
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Sharded(map) => map.len(),
-            Self::Ordered(map) => map.len(),
-        }
-    }
-
-    /// How many slots [`Self::iter`] walks, empty ones included.
-    pub(super) fn slots(&self) -> usize {
-        match self {
-            Self::Sharded(map) => {
-                let shards = map.shards().iter();
-                shards.fold(0, |slots, shard| slots + shard.num_buckets())
-            }
             Self::Ordered(map) => map.len(),
         }
     }

@@ -5142,15 +5142,6 @@ impl RibManager {
                         {
                             fall_back!(PacedFallbackCause::IneligibleShape);
                         }
-                        if manager.denial_record_pending(peer)
-                            || !manager.clean_denial_history_matches(peer, source)
-                            || (!inventory.withdraw.is_empty()
-                                && !manager.group_ribs[&source].has_policy_filtered_routes()
-                                && manager.policy_filtered_routes.contains_key(&peer))
-                        {
-                            manager.debug_refused_clean_inventory(source, destination, Some(peer));
-                            fall_back!(PacedFallbackCause::InventoryRejected);
-                        }
                         let Some(session_id) = manager.outbound_session_ids.get(&peer).copied() else {
                             fall_back!(PacedFallbackCause::SourceChanged);
                         };
@@ -8459,7 +8450,8 @@ impl RibManager {
                 // No proof names this writer's keys, so the planner below
                 // cannot move the receipt. Move it from local provenance; a
                 // send that cannot be counted clears it at commit.
-                (vpn_announce.is_empty() && vpn_withdraw.is_empty())
+                let vpn = !(vpn_announce.is_empty() && vpn_withdraw.is_empty());
+                (!vpn)
                     .then(|| {
                         self.proofless_admitted_counts(
                             peer,
@@ -8471,6 +8463,9 @@ impl RibManager {
                         )
                     })
                     .flatten()
+                    .or_else(|| {
+                        self.level_admitted_counts(peer, receipt, &announce, &withdraw, vpn)
+                    })
             } else {
                 self.planned_initial_group_admitted_counts(
                     peer,
@@ -10609,8 +10604,8 @@ impl RibManager {
                 residual.extend(members);
             }
         }
-        // Small records need no further turn.
-        self.advance_denial_records();
+        // A few new denials need no further turn.
+        self.advance_denial_scans();
         // A later cohort may adopt the same table, or need the slot for
         // an unrelated destination. Only now do we know which tables lost.
         if !unused.is_empty() {
@@ -10624,7 +10619,7 @@ impl RibManager {
             while self.optional_destination_retirement_active() {
                 self.advance_optional_destination_retirement();
             }
-            while self.advance_denial_records() {}
+            while self.advance_denial_scans() {}
         }
         let n_residual_members = residual.len();
         // A paced command stops at a caller-order boundary: what it applies
@@ -11322,6 +11317,9 @@ impl RibManager {
                 }
             }
         };
+        if let Some(new_denials) = inventory.new_denials {
+            self.denials_compared(source, destination, new_denials);
+        }
         if paged_build {
             let group = self.group_ribs.get_mut(&destination);
             group
@@ -11807,10 +11805,6 @@ impl RibManager {
             .member_emit_state_us
             .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
         let phase = std::time::Instant::now();
-        let denied = std::mem::take(&mut inventory.denied);
-        let moved = members.iter().copied();
-        let moved = moved.filter(|peer| !lagging.contains(peer));
-        self.queue_denial_records(destination, moved, denied);
         self.finish_clean_policy_transition_commit();
         if let Some(batch_id) = source_batch {
             self.record_policy_source_disposition(batch_id, source, destination, members.len());
@@ -14141,6 +14135,53 @@ impl RibManager {
         for slot in (0..2).filter(|&slot| complete[slot]) {
             let [all, hosts] = rows[slot];
             (counts[slot], counts[4 + slot], counts[6 + slot]) = (all, all, hosts);
+        }
+        Some(counts)
+    }
+
+    /// The receipt after a send whose keys [`Self::proofless_admitted_counts`]
+    /// cannot settle one by one. A writer that owes nothing is level with its
+    /// group after the send, in each family that nothing holds and no release
+    /// still walks. The group table already has the change, so its counts of
+    /// the families that the send names are the writer's, up to the writer's
+    /// own maximum. The other counts stay, as does the one of a VPN family
+    /// that waits. The table has no count of host routes, so a changed one
+    /// makes that count unknown.
+    pub(in crate::manager) fn level_admitted_counts(
+        &self,
+        peer: PeerId,
+        mut counts: [usize; 8],
+        announce: &[crate::route::Route],
+        withdraw: &[(Prefix, u32)],
+        vpn: bool,
+    ) -> Option<[usize; 8]> {
+        if self.dirty_peers.contains(&peer) {
+            return None;
+        }
+        let lens = self.grouped_exportable_unicast_lens(peer)?;
+        let mut named = [false; 2];
+        let rows = announce.iter().map(|route| &route.prefix);
+        for prefix in rows.chain(withdraw.iter().map(|(prefix, _)| prefix)) {
+            self.replacement_checkpoint(false);
+            let slot = usize::from(matches!(prefix, Prefix::V6(_)));
+            named[slot] = true;
+            if is_unicast_host(prefix) {
+                counts[6 + slot] = usize::MAX;
+            }
+        }
+        let held = self.held_unicast();
+        for (slot, afi) in [Afi::Ipv4, Afi::Ipv6].into_iter().enumerate() {
+            if named[slot] {
+                if held[slot] || self.unicast_release_in_progress(afi) {
+                    return None;
+                }
+                let len = self.limited_grouped_len(peer, afi, lens[slot])?;
+                counts[slot] = len;
+                counts[4 + slot] = len;
+            }
+            if vpn && !self.selection_deferred((afi, Safi::MplsVpn)) {
+                counts[2 + slot] = self.grouped_exportable_vpn_lens(peer)?[slot];
+            }
         }
         Some(counts)
     }
@@ -17122,7 +17163,10 @@ impl RibManager {
                                     }
                                 }
                             }
-                            if denial_receipt.is_none() {
+                            // Only its refused exports need them here.
+                            if denial_receipt.is_none()
+                                && self.peer_unexportable.contains_key(&peer)
+                            {
                                 let mut filtered = group
                                     .policy_filtered_for_member_with_checkpoint(
                                         peer,
@@ -18271,15 +18315,11 @@ impl RibManager {
                                 None,
                             );
                         if commit.is_ok() {
-                            if let Some(receipt) = denial_receipt.as_deref_mut() {
-                                receipt.denials = true;
-                            } else {
-                                self.update_policy_filtered_routes_for_prefixes(
-                                    peer,
-                                    &effective_prefixes,
-                                    &current_policy_filtered_routes,
-                                );
-                            }
+                            self.update_policy_filtered_routes_for_prefixes(
+                                peer,
+                                &effective_prefixes,
+                                &current_policy_filtered_routes,
+                            );
                             if let Some(drain) = drain.as_deref_mut() {
                                 drain.outcome = Some(Ok(()));
                             }
@@ -18443,15 +18483,11 @@ impl RibManager {
                         self.replacement_checkpoint(true);
                         drop((announce, nh_override_flags));
                         self.replacement_checkpoint(true);
-                        if let Some(receipt) = denial_receipt.as_deref_mut() {
-                            receipt.denials = true;
-                        } else {
-                            self.update_policy_filtered_routes_for_prefixes(
-                                peer,
-                                &effective_prefixes,
-                                &current_policy_filtered_routes,
-                            );
-                        }
+                        self.update_policy_filtered_routes_for_prefixes(
+                            peer,
+                            &effective_prefixes,
+                            &current_policy_filtered_routes,
+                        );
                         if let Some(drain) = drain.as_deref_mut() {
                             drain.outcome = Some(Ok(()));
                         }
