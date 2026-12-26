@@ -2248,7 +2248,8 @@ had FlowSpec, labeled or RT-Constrain routes, since no page covers all of
 those, or if it would cost more than a page allows. The limit is 4,096 lookups
 per prefix: one for each large client and each path ID up to the highest one
 refused since the daemon started. For VPN prefixes that is the highest one of
-VPN and labeled routes, for the others the highest one of unicast routes. Then
+VPN and labeled routes, for the others the highest one of unicast routes. An
+UPDATE between two pages can raise it above the limit. In all these cases
 each turn after the last page reads all records of one large client, and the
 departure counts one `ineligible_shape` unless it already counted a fallback.
 Records of EVPN and VPN routes that leave in pages end with their page or after

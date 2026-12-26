@@ -238,12 +238,14 @@ pub(super) struct RefusalCleanup {
 
 impl RefusalCleanup {
     /// The most keys a page may look up. An UPDATE between two pages can raise
-    /// the highest refused path ID, which makes the next pages narrower.
+    /// the highest refused path ID, which makes the next pages narrower. Above
+    /// the limit at the start, the next page with keys to look up ends the
+    /// lookups.
     fn width(&self, path_id_max: u32) -> usize {
         QUIET_PAGE_RECEIVER_KEYS
             .checked_div(self.looked_up.len() * (path_id_max as usize + 1))
             .unwrap_or(usize::MAX)
-            .max(1)
+            .max(KEYS_PER_PAGE)
     }
 }
 
@@ -982,10 +984,13 @@ impl RibManager {
         if let PrimaryTurn::AfterBatch { head, offset } = work.primary {
             work.primary = PrimaryTurn::CheckFrom { head, offset };
         }
-        self.forget_delivered_refusals(
-            (delivered.into_iter().map(ExactExportKey::Evpn))
-                .chain(vpn.into_iter().map(ExactExportKey::Vpn)),
-        );
+        self.forget_delivered_refusals((delivered.into_iter().map(ExactExportKey::Evpn)).chain(
+            (vpn.into_iter()).map(|key| {
+                // Each path of a prefix has a key, and the lookup covers
+                // every path ID.
+                ExactExportKey::Vpn(VpnRibRouteKey { path_id: 0, ..key })
+            }),
+        ));
     }
 
     fn select_departure_input_page(&mut self) {
@@ -1310,7 +1315,7 @@ impl RibManager {
         let clients = std::mem::take(&mut work.refusals.looked_up);
         let unicast_max = self.refused_path_id_max;
         let vpn_max = self.refused_labeled_path_id_max;
-        self.with_replacement_readiness(|manager| {
+        let looked_up = self.with_replacement_readiness(|manager| {
             let readiness = manager.replacement_readiness.clone();
             let mut checkpoint = || {
                 super::replacement_readiness_checkpoint_at(
@@ -1319,11 +1324,23 @@ impl RibManager {
                     false,
                 );
             };
-            let mut gone: Vec<_> = keys.collect();
+            let mut gone: HashSet<_> = keys.collect();
             gone.retain(|key| {
                 checkpoint();
                 !manager.exact_export_nlri_is_live(key, &mut checkpoint)
             });
+            // An UPDATE can have raised the highest path ID since the job
+            // chose these clients or since the page got its width.
+            let path_id_max = match gone.iter().next() {
+                Some(ExactExportKey::Unicast(..)) => unicast_max,
+                Some(ExactExportKey::Vpn(_)) => vpn_max,
+                _ => 0,
+            };
+            if gone.len().max(KEYS_PER_PAGE) * clients.len() * (path_id_max as usize + 1)
+                > QUIET_PAGE_RECEIVER_KEYS
+            {
+                return false;
+            }
             for &peer in &clients {
                 let mut forget = |key| {
                     checkpoint();
@@ -1348,9 +1365,14 @@ impl RibManager {
                     }
                 }
             }
+            true
         });
         let work = self.source_departure.as_mut().expect("active departure");
-        work.refusals.looked_up = clients;
+        if looked_up {
+            work.refusals.looked_up = clients;
+        } else {
+            work.refusals.uncounted = true;
+        }
     }
 
     /// Prune the refusals of the next clients that no page looked up. Returns

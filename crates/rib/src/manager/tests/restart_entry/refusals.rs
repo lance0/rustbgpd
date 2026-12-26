@@ -418,6 +418,58 @@ async fn refusals_that_pages_cannot_look_up_are_pruned_after_the_last_page() {
     }
 }
 
+/// An UPDATE between two pages can raise the highest refused path ID so far
+/// that a page cannot look up even one prefix. The rest of the refusals is then
+/// read after the last page.
+#[tokio::test(start_paused = true)]
+async fn a_departure_stops_lookups_that_a_later_path_id_makes_too_dear() {
+    for (path_id, over) in [(1_000, false), (40_000, true)] {
+        let mut manager = new_manager();
+        let _out = [0, 1].map(|index| join(&mut manager, index, Receives::Winner));
+        announce(&mut manager, SOURCE, rows(SOURCE, 4096, 100));
+        announce(&mut manager, OTHER, rows(OTHER, 1, 50));
+        let refuse = |manager: &mut RibManager, row, id| {
+            for index in 0..2 {
+                let key = ExactExportKey::Unicast(Prefix::V4(prefix(row)), id);
+                manager.set_exact_export_rejection(peer_v4(client(index)), key, true);
+            }
+        };
+        (0..2048).for_each(|row| refuse(&mut manager, row, 0));
+        let reads = Arc::new(AtomicUsize::new(0));
+        manager.replacement_readiness_test_hook = Some(Arc::new({
+            let reads = Arc::clone(&reads);
+            move |stage| {
+                let read = usize::from(stage == "exact_rejection_retirement");
+                reads.fetch_add(read, Ordering::Relaxed);
+            }
+        }));
+        manager.handle_update(RibUpdate::PeerDown {
+            peer: peer_v4(SOURCE),
+            session_id: 1,
+        });
+        let work = manager.source_departure.as_ref().expect("paged departure");
+        assert_eq!(work.refusals.looked_up.len(), 2);
+        refuse(&mut manager, 0, path_id);
+        while manager.source_departure.is_some() {
+            manager.poll_source_departure_turn();
+            let turn = reads.swap(0, Ordering::Relaxed);
+            assert!(
+                turn <= QUIET_PAGE_RECEIVER_KEYS + PAGE,
+                "one page read {turn} refusals"
+            );
+        }
+        for index in 0..2 {
+            // The other source still has this row, which reached the clients
+            // under path ID 0.
+            let late = ExactExportKey::Unicast(Prefix::V4(prefix(0)), path_id);
+            let left = &manager.peer_unexportable[&peer_v4(client(index))];
+            assert_eq!(*left, HashSet::from([late]));
+        }
+        let fallback = [("source_departure", "ineligible_shape", 1.0)];
+        assert_paced_fallbacks(&manager.metrics, if over { &fallback } else { &[] });
+    }
+}
+
 /// A teardown whose prefixes are all held starts no departure, so it ends the
 /// refusals itself.
 #[tokio::test(start_paused = true)]
