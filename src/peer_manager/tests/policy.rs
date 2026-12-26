@@ -1847,6 +1847,72 @@ async fn validation_cache_refresh_times_out_unresponsive_route_refresh() {
     assert_validation_import_refresh_metric(&mgr, "rpki", "failed", 1.0);
 }
 
+/// Nothing repeats a validation refresh before the cache changes again, so a
+/// session too busy to answer in time must still find the request later.
+#[tokio::test(start_paused = true)]
+async fn validation_cache_refresh_stays_queued_for_a_busy_session() {
+    let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 17));
+    let families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+    for local in [false, true] {
+        let mut mgr = test_peer_manager();
+        let (commands, mut receiver) = mpsc::channel(8);
+        let (held, mut requests) = mpsc::unbounded_channel();
+        let session = tokio::spawn(async move {
+            while let Some(command) = receiver.recv().await {
+                match command {
+                    PeerCommand::QueryState { reply } => {
+                        let _ = reply.send(policy_test_peer_state(addr, SessionState::Established));
+                    }
+                    PeerCommand::RevalidateImport { reply, .. } => {
+                        let _ = reply.send(rustbgpd_transport::ImportRevalidation::Incomplete);
+                    }
+                    PeerCommand::SendRouteRefresh {
+                        afi,
+                        safi,
+                        ticket,
+                        reply,
+                        ..
+                    } => {
+                        held.send(((afi, safi), ticket, reply)).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        });
+        insert_test_managed_peer(
+            &mut mgr,
+            addr,
+            PeerHandle::from_parts(commands, session),
+            false,
+        );
+        let managed = mgr.peers.get_mut(&key(addr)).unwrap();
+        managed.import_policy = Some(validation_policy_chain(ImportValidationDependency::Rpki));
+        managed.transport_config.peer.families.clone_from(&families);
+        let started = tokio::time::Instant::now();
+        let result = if local {
+            mgr.revalidate_import_validation_dependents(rustbgpd_transport::ValidationDelta::Rpki(
+                None,
+            ))
+            .await
+        } else {
+            mgr.soft_reset_import_validation_dependents(ImportValidationDependency::Rpki)
+                .await
+        };
+        assert!(result.unwrap_err().contains("timed out"), "local={local}");
+        assert_eq!(started.elapsed(), PEER_POLICY_UPDATE_TIMEOUT);
+        let mut queued = Vec::new();
+        while let Ok((family, ticket, _reply)) = requests.try_recv() {
+            assert!(
+                ticket.claim(),
+                "local={local}: the busy session must still send the refresh"
+            );
+            queued.push(family);
+        }
+        assert_eq!(queued, families, "local={local}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn validation_cache_state_timeout_fails_and_arms_pending_refresh() {
     let mut mgr = test_peer_manager();

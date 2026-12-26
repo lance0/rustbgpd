@@ -839,7 +839,7 @@ impl RibManager {
             && !peer.is_superseded()
             && !self.outbound_peers.contains_key(&peer)
             && self.ribs.get(&peer).is_some_and(|rib| {
-                rib.needs_paged_unicast_retirement(super::ROUTES_RECEIVED_CHUNK_SIZE)
+                rib.needs_paged_unicast_retirement(self.retention_page_rows())
                     && self.detached_input_refusal(rib).is_none()
             })
     }
@@ -880,24 +880,34 @@ impl RibManager {
         }
     }
 
+    /// Why no job can re-select or remove the routes of `rib` in pages.
+    ///
+    /// A page reads, for each of its prefixes, the paths of all sources and
+    /// whether the family's selection is held. While the job lives, the actor
+    /// runs no release step and no timer, and it admits only UPDATEs of other
+    /// sources that share no prefix with the job. The release of a family, an
+    /// End-of-RIB, a changed limit or policy, a session end, a refresh and an
+    /// injected route wait for the last page. So no page sees another hold
+    /// than the first one did, and a release goes on from the finished table.
+    ///
+    /// Pages can therefore run beside a family that is being released. They
+    /// can also run beside a unicast family that waits for a neighbor, if
+    /// neither the source nor the Loc-RIB has a route of it. Without a
+    /// neighbor to wait for, this same turn may stage or release it.
     pub(super) fn detached_input_refusal(&self, rib: &AdjRibIn) -> Option<PacedFallbackCause> {
-        self.input_retirement_refusal(rib, false)
-    }
-
-    fn input_retirement_refusal(
-        &self,
-        rib: &AdjRibIn,
-        teardown: bool,
-    ) -> Option<PacedFallbackCause> {
         let refusal = self.input_pages_refusal(rib);
         if refusal != Some(PacedFallbackCause::SlotBusy)
             && let Some(state) = &self.selection_deferral
-            && state.may_hold()
-            && !(teardown
-                && state.sole_waiting_family().is_some_and(|family| {
-                    self.live_family_beside_empty_hold(family).is_some()
-                        && rib.unicast_lens()[usize::from(family.0 == Afi::Ipv6)] == 0
-                }))
+            && !state.unreleased_families().all(|family| {
+                let index = match family {
+                    (Afi::Ipv4, Safi::Unicast) => 0,
+                    (Afi::Ipv6, Safi::Unicast) => 1,
+                    _ => return false,
+                };
+                state.waits_for_neighbor(family)
+                    && rib.unicast_lens()[index] == 0
+                    && self.loc_rib.family_lens().unicast[index] == 0
+            })
         {
             return Some(PacedFallbackCause::SelectionRelease);
         }
@@ -970,25 +980,22 @@ impl RibManager {
             crate::manager::helpers::FLOWSPEC_FAMILIES,
             flowspec,
         );
-        // A teardown confined to the released family can leave a sibling
-        // waiting. Reset and retention still need the atomic selection view.
-        // So do conditional advertisement and FlowSpec validation: they read
-        // several prefixes together, and a page-by-page view can show them a
-        // state that never existed as a whole.
-        let input_refused = if pace_departure
-            && rib.needs_paged_unicast_retirement(super::ROUTES_RECEIVED_CHUNK_SIZE)
-        {
-            let cause = self.input_retirement_refusal(&rib, true);
-            if let Some(cause) = cause {
-                self.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);
-                true
+        // Conditional advertisement and FlowSpec validation need the atomic
+        // teardown: they read several prefixes together, and a page-by-page
+        // view can show them a state that never existed as a whole.
+        let input_refused =
+            if pace_departure && rib.needs_paged_unicast_retirement(self.retention_page_rows()) {
+                let cause = self.detached_input_refusal(&rib);
+                if let Some(cause) = cause {
+                    self.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);
+                    true
+                } else {
+                    self.start_detached_source_departure(peer, rib);
+                    return;
+                }
             } else {
-                self.start_detached_source_departure(peer, rib);
-                return;
-            }
-        } else {
-            false
-        };
+                false
+            };
         self.with_peer_teardown_readiness(|manager| {
             let readiness = manager.replacement_readiness.clone();
             #[cfg(test)]
