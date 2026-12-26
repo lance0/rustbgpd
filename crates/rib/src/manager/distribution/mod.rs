@@ -1450,6 +1450,13 @@ fn orf_warn_due(
 /// A client's refused keys, with the highest refused VPN or labeled path ID.
 type RefusedKeys<'a> = (&'a HashSet<ExactExportKey>, u32);
 
+/// What reading all of a client's refused keys costs, in lookups. A set keeps
+/// its room when keys end, and reading it passes over the empty room, about a
+/// thousand places in the time of a lookup.
+pub(super) fn refusal_read_cost(refused: &HashSet<ExactExportKey>) -> usize {
+    refused.len() + refused.capacity() / 1024
+}
+
 /// The refused keys of the routes that a staging pass handled without
 /// offering them. A refused row is not in Adj-RIB-Out, so each pass offers it
 /// again for as long as the client may have it. The work is one lookup for
@@ -1475,7 +1482,7 @@ pub(super) fn stale_refusals<K: Fn(u32) -> ExactExportKey>(
     let fewer_refused = handled.clone().any(|(family, _)| {
         checkpoint();
         lookups += highest(family) as usize + 1;
-        lookups > refused.len()
+        lookups > refusal_read_cost(refused)
     });
     if fewer_refused {
         let handled_keys = refused.iter().inspect(|_| checkpoint());
@@ -11064,6 +11071,13 @@ impl RibManager {
             cleared.push(key);
         };
         if records.capacity() < inventory.announce.len() {
+            // The index costs a read of every announced route.
+            let mut keys = records
+                .iter()
+                .inspect(|_| self.replacement_checkpoint(false));
+            if !keys.any(|key| matches!(key, ExactExportKey::Unicast(..))) {
+                return;
+            }
             let sources =
                 shared_sources.get_or_insert_with(|| self.announced_sources(&inventory.announce));
             for key in records {
@@ -11177,19 +11191,14 @@ impl RibManager {
         // Dataset handles keep their identity when content is restored.
         // Until dependent re-evaluation runs, either staged view can still
         // describe the other generation. An occupied group cannot be rebuilt
-        // here without emitting its incumbents' deltas, so retain the
-        // authoritative per-member path for this mutable-input boundary.
+        // here without emitting its incumbents' deltas, so such a view keeps
+        // the authoritative per-member path.
         if destination_owned
             && [source, destination]
                 .iter()
                 .inspect(|_| self.replacement_checkpoint(false))
-                .any(|gid| {
-                    self.group_ribs.get(gid).is_some_and(|group| {
-                        group.export_chain.as_ref().is_some_and(|chain| {
-                            chain.compiled().referenced_datasets().next().is_some()
-                        })
-                    })
-                })
+                .filter_map(|gid| self.group_ribs.get(gid))
+                .any(|group| !group.datasets_current())
         {
             self.note_authoritative_cohort_refusal(PacedFallbackCause::IneligibleShape);
             receipt.cohort_precheck_us = receipt
@@ -11900,9 +11909,7 @@ impl RibManager {
             }
             receipt.emits_succeeded += 1;
             self.apply_batched_transition_counters(peer, &inventory);
-            if !held_peers.contains_key(&peer) {
-                self.retire_unoffered_refusals(peer, destination, None);
-            }
+            self.retire_unoffered_refusals(peer, destination, None);
             receipt.filtered_scope_member_visits += scope_len;
             let advertised = self
                 .grouped_advertised_unicast_lens(peer)
@@ -13497,6 +13504,19 @@ impl RibManager {
             ));
     }
 
+    /// A route that cannot be used is received, but as good as withdrawn for
+    /// every client: end its refusals with this chunk.
+    fn note_unusable_routes(&mut self, announced: &[crate::route::Route]) {
+        if !self.peer_unexportable.is_empty() {
+            self.pending_exact_export_withdrawals.extend(
+                announced
+                    .iter()
+                    .filter(|route| !crate::srv6::unicast_eligible(route))
+                    .map(|route| ExactExportKey::Unicast(route.prefix, route.path_id)),
+            );
+        }
+    }
+
     pub(super) fn process_next_route_chunk(&mut self) -> bool {
         if self.pending_evpn_fanout.is_some() {
             self.continue_parked_evpn_fanout();
@@ -13549,6 +13569,7 @@ impl RibManager {
                 self.process_withdraw_chunk(peer, withdrawn, history);
             }
             PendingRouteChunk::Announced(announced) => {
+                self.note_unusable_routes(&announced);
                 if !Self::dampening_source_blocked(&pending.source) {
                     if let Some(admitted) = pending.dampening_source {
                         for route in &announced {
@@ -14578,6 +14599,18 @@ impl RibManager {
         self.refresh_group_residue_gauge();
     }
 
+    /// The row can still be in the group's table, for other members. A record
+    /// names it too, but can be given up during the hold.
+    fn owe_held_vpn_withdrawals(&mut self, peer: PeerId, owed: Vec<rustbgpd_wire::VpnRouteKey>) {
+        let mut extras = (self.pending_extra_withdraws.remove(&peer)).unwrap_or_default();
+        extras.vpn.extend(
+            owed.into_iter()
+                .inspect(|_| self.replacement_checkpoint_at("held_vpn_withdrawals", false)),
+        );
+        self.pending_extra_withdraws.insert(peer, extras);
+        self.refresh_group_residue_gauge();
+    }
+
     /// Partial recovery exports local RTBH while ordinary admitted rows stay frozen.
     fn filter_deferred_unicast_recovery(
         &mut self,
@@ -14681,11 +14714,7 @@ impl RibManager {
             !held
         });
         if !owed.is_empty() {
-            // The row can still be in the group's table, for other members. A
-            // record names it too, but can be given up during the hold.
-            let extras = self.pending_extra_withdraws.entry(peer).or_default();
-            extras.vpn.extend(owed);
-            self.refresh_group_residue_gauge();
+            self.owe_held_vpn_withdrawals(peer, owed);
         }
         if partial {
             self.mark_selection_partial_recovery(peer);
@@ -17750,7 +17779,7 @@ impl RibManager {
                         .filter(|drain| !drain.whole)
                         .map_or(usize::MAX, |drain| drain.budget);
                     if !effective_flowspec_rules.is_empty() {
-                        Self::stage_flowspec_rules_with_checkpoint(
+                        stale_refusals.extend(Self::stage_flowspec_rules_with_checkpoint(
                             loc_rib,
                             rib_out,
                             &self.peer_is_rr_client,
@@ -17771,8 +17800,9 @@ impl RibManager {
                             &mut fs_announce,
                             &mut fs_withdraw,
                             &mut export_memo,
+                            self.peer_unexportable.get(&peer),
                             &mut || checkpoint(),
-                        );
+                        ));
                         Self::hold_learned_flowspec(
                             self.selection_deferral.as_ref(),
                             rib_out,
@@ -18758,7 +18788,7 @@ impl RibManager {
                     );
                     if resync
                         && !commit_refused
-                        && !self.dirty_peers.contains(&peer)
+                        && !self.resync_pending(peer)
                         && let Some(gid) = member_of
                     {
                         self.retire_unoffered_refusals(peer, gid, None);
