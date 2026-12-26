@@ -540,6 +540,15 @@ async fn run(connection: Connection, opts: &AdvertisedDiffOpts) -> Result<(Strin
         )
         .await?;
 
+        if negotiated_families.is_empty() && live.route_count() == 0 && incumbent.route_count() == 0
+        {
+            report.incomparable_reasons.push(format!(
+                "peer {peer_display}: both tables empty and session not established or \
+                 negotiation unavailable; equality refused"
+            ));
+            continue;
+        }
+
         let peer_report = ribdiff::diff(&incumbent, &live);
         report.incomparable_reasons.extend(
             peer_report
@@ -1525,6 +1534,7 @@ mod tests {
                 families: vec!["ipv4_unicast".to_string(), "ipv6_unicast".to_string()],
                 ..Default::default()
             }),
+            state: server_proto::SessionState::Established as i32,
             negotiation_available: Some(true),
             negotiated_session: Some(server_proto::NegotiatedSessionState {
                 families: vec!["ipv4_unicast".into(), "ipv6_unicast".into()],
@@ -2261,6 +2271,46 @@ mod tests {
         let (rendered, code) = run_against(&server, &opts(file.path())).await.unwrap();
         assert_eq!(code, EXIT_INCOMPARABLE, "output was:\n{rendered}");
         assert!(rendered.contains("ASN mismatch"));
+    }
+
+    #[tokio::test]
+    async fn empty_tables_without_negotiation_refuse_equality() {
+        let file = snapshot_file(&[header_line(), trailer_line(0)]);
+        let mut pinned = opts(file.path());
+        pinned.peers = vec![PEER.into()];
+        let server = server_with_pages(vec![page(vec![], "", 0)]).await;
+        let mut down = neighbor(PEER, PEER_ASN);
+        down.state = server_proto::SessionState::Idle as i32;
+        down.negotiation_available = Some(false);
+        down.negotiated_session = None;
+        *server.state.list_neighbors_response.lock().await = vec![down];
+        let (reason, code) = run_against(&server, &pinned).await.unwrap();
+        assert_eq!(code, EXIT_INCOMPARABLE, "{reason}");
+        assert!(reason.contains("negotiation unavailable"));
+    }
+
+    #[tokio::test]
+    async fn empty_tables_with_negotiation_are_in_sync() {
+        let file = snapshot_file(&[header_line(), trailer_line(0)]);
+        let mut pinned = opts(file.path());
+        pinned.peers = vec![PEER.into()];
+        let server = server_with_pages(vec![page(vec![], "", 0)]).await;
+        let (rendered, code) = run_against(&server, &pinned).await.unwrap();
+        assert_eq!(code, EXIT_IN_SYNC, "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn live_routes_without_negotiation_still_compare() {
+        let file = snapshot_file(&[header_line(), trailer_line(0)]);
+        let mut pinned = opts(file.path());
+        pinned.peers = vec![PEER.into()];
+        let server = server_with_pages(vec![page(vec![live_route("10.0.0.0", 0)], "", 1)]).await;
+        let mut older = neighbor(PEER, PEER_ASN);
+        older.negotiation_available = None;
+        older.negotiated_session = None;
+        *server.state.list_neighbors_response.lock().await = vec![older];
+        let (rendered, code) = run_against(&server, &pinned).await.unwrap();
+        assert_eq!(code, EXIT_DIVERGENT, "{rendered}");
     }
 
     #[tokio::test]
