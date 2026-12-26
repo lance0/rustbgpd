@@ -178,6 +178,7 @@ async fn install_permit_while_established(fixture: &RetainedRows) {
         Some(permit_chain()),
         ImportPolicyInstall::Change,
         None,
+        rustbgpd_transport::CommandTicket::default(),
     )
     .await
     .expect("the Established source accepts a changed import chain");

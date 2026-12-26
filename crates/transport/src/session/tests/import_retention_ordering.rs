@@ -72,6 +72,7 @@ async fn an_import_purge_joins_the_sessions_rib_queue_behind_its_graceful_restar
             limits: None,
             policy: Some(Box::new(deny_chain())),
             install: crate::ImportPolicyInstall::Change,
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -167,6 +168,7 @@ async fn a_purged_retention_cannot_end_a_later_connections_routes() {
             limits: None,
             policy: Some(Box::new(deny_chain())),
             install: crate::ImportPolicyInstall::Change,
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -227,6 +229,7 @@ async fn an_equal_import_install_binds_no_purge_claim() {
             limits: None,
             policy: current,
             install: crate::ImportPolicyInstall::Change,
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -273,6 +276,7 @@ async fn an_established_install_owes_only_refreshable_families() {
                 limits: None,
                 policy: Some(Box::new(deny_chain())),
                 install: crate::ImportPolicyInstall::Change,
+                ticket: crate::CommandTicket::default(),
                 reply,
             })
             .await;
@@ -608,6 +612,7 @@ async fn restore_of_inherited_retention_requires_an_ordered_end() {
             limits: None,
             policy: Some(Box::new(deny_chain())),
             install: crate::ImportPolicyInstall::Restore,
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -632,6 +637,7 @@ async fn install_change(session: &mut PeerSession, policy: Option<PolicyChain>) 
             limits: None,
             policy: policy.map(Box::new),
             install: crate::ImportPolicyInstall::Change,
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -695,6 +701,7 @@ async fn a_restore_while_established_requires_its_own_replay() {
             limits: None,
             policy: prior.map(Box::new),
             install: crate::ImportPolicyInstall::Restore,
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -1126,6 +1133,7 @@ async fn a_restore_before_a_drop_withholds_retention_until_replay() {
             limits: None,
             policy: prior.map(Box::new),
             install: crate::ImportPolicyInstall::Restore,
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -1161,6 +1169,7 @@ async fn a_restore_keeps_an_older_committed_installs_debt() {
             limits: None,
             policy: Some(Box::new(deny_chain())),
             install: crate::ImportPolicyInstall::Restore,
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -1224,6 +1233,7 @@ async fn a_withheld_replay_drop_releases_the_captured_rollback_read() {
             limits: None,
             policy: Some(Box::new(deny_chain())),
             install: crate::ImportPolicyInstall::Restore,
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
