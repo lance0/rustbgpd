@@ -830,10 +830,21 @@ fn supports_outbound_registration(version: Option<&str>) -> bool {
     let Some(version) = version else {
         return false;
     };
+    let identifier = |id: &str| {
+        let leading_zero = id.len() > 1 && id.starts_with('0');
+        !id.is_empty()
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !(leading_zero && id.bytes().all(|b| b.is_ascii_digit()))
+    };
+    // Build metadata after a `+` is not part of the prerelease.
+    let is_prerelease = |suffix: &str| {
+        let prerelease = suffix.split_once('+').map_or(suffix, |(id, _)| id);
+        prerelease.split('.').all(identifier)
+    };
     // A prerelease precedes its release, so the first one past v0.50.0 belongs
     // to v0.50.1.
     let (release, minimum) = match version.split_once('-') {
-        Some((release, prerelease)) if !prerelease.is_empty() => (release, (0, 50, 1)),
+        Some((release, prerelease)) if is_prerelease(prerelease) => (release, (0, 50, 1)),
         _ => (version, (0, 50, 0)),
     };
     let mut parts = release.split('.');
@@ -8622,6 +8633,8 @@ remote_asn = 65003
             "0.50.1-rc.1",
             "0.72.0",
             "1.0.0-rc.1",
+            "1.0.0-0.a-b.x01",
+            "1.0.0-rc.1+build.7",
             "1.0.0",
         ] {
             assert!(supports_outbound_registration(Some(version)), "{version}");
@@ -8637,6 +8650,11 @@ remote_asn = 65003
             Some("0.50.0-rc1"),
             Some("0.49.0-rc.1"),
             Some("1.0.0-"),
+            Some("1.0.0-rc..1"),
+            Some("1.0.0-.rc"),
+            Some("1.0.0-rc."),
+            Some("1.0.0-rc.01"),
+            Some("1.0.0-rc_1"),
             Some("1.0-rc.1"),
             Some("0.72.0+custom"),
             Some("+1.0.0"),

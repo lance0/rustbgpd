@@ -1208,6 +1208,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::FailedPrecondition);
         assert!(err.message().contains("runtime config snapshot changed"));
+        assert!(err.message().ends_with("; plan again"));
     }
 
     #[tokio::test]

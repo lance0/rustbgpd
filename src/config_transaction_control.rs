@@ -3495,7 +3495,7 @@ async fn commit_apply_family_inner(
             ))
         }
         ApplyFamily::LivePolicyImpact => {
-            let (refreshed, reset, left) = commit_live_policy_impact_locked(
+            let (refreshed, reconfigured, reset, left) = commit_live_policy_impact_locked(
                 &deps.peer_mgr_tx,
                 peer_mgr_internal_tx,
                 config_tx,
@@ -3507,12 +3507,16 @@ async fn commit_apply_family_inner(
             .await?;
             sessions.reset_sessions = reset;
             sessions.dynamic_bounce = left;
+            let mut message = format!(
+                "Committed live policy-impact runtime config transaction.\n{refreshed} live session(s) re-evaluated under the new resolved policy.\n"
+            );
+            if reconfigured > 0 {
+                let _ = writeln!(message, "{reconfigured} neighbor(s) reconfigured.");
+            }
             Ok(committable_response(
                 post_commit_runtime_snapshot_token,
                 supported_sections,
-                format!(
-                    "Committed live policy-impact runtime config transaction.\n{refreshed} live session(s) re-evaluated under the new resolved policy.\n"
-                ),
+                message,
                 Some(update_group_impact),
             ))
         }
@@ -4209,19 +4213,20 @@ struct SessionReport {
 
 /// Outcome of a committed peer-group/session reshape transaction.
 struct PeerSessionReshapeCommit {
-    /// Static members reconfigured in place with captured priors.
+    /// Static members reconfigured in place with captured priors, and
+    /// interface-only neighbors that the peer manager rebinds.
     reconfigured: usize,
     /// Live dynamic sessions gracefully reset after persist (plus any
     /// per-peer signaling failures, reported rather than swallowed).
     dynamic_bounce: DynamicPeerBounceOutcome,
 }
 
-/// Human text for a committed peer-group/session reshape: static reconfigure
-/// count and dynamic reset count. [`not_reset`] adds the sessions that keep
+/// Human text for a committed peer-group/session reshape: reconfigured
+/// neighbors, with a session or without, and dynamic reset count. [`not_reset`] adds the sessions that keep
 /// their running config, for every family.
 fn peer_session_reshape_commit_message(commit: &PeerSessionReshapeCommit) -> String {
     let mut message = format!(
-        "Committed peer-group/session reshape runtime config transaction.\n{} live session(s) reconfigured.\n",
+        "Committed peer-group/session reshape runtime config transaction.\n{} neighbor(s) reconfigured.\n",
         commit.reconfigured
     );
     if commit.dynamic_bounce.signaled > 0 {
@@ -4319,7 +4324,8 @@ async fn commit_peer_session_reshape_locked(
             rollback_snapshot_after_error(peer_mgr_internal_tx, rollback, error.into()).await,
         );
     }
-    let reconfigured = targets.static_targets.len();
+    let reconfigured = targets.static_targets.len()
+        + crate::config::interface_only_rebinds(rollback.previous(), candidate).len();
     let groups = changed_dynamic_groups(rollback.previous(), candidate);
 
     let priors = match send_apply_peer_reshape_snapshot(peer_mgr_tx, targets.static_targets).await {

@@ -959,8 +959,9 @@ The corresponding `grpc_authz` request summaries never log `candidate_toml`
 content; they record only redacted metadata such as request body size and token
 presence.
 
-`rbgp config plan` and `apply` stream candidates by default. Plan prints its
-ephemeral plan token only when present and emits a JSON string or `null`;
+`rbgp config plan` and `apply` stream candidates by default. Plan prints
+its ephemeral plan token, when there is one, as part of the `next:` apply
+command, and emits a JSON string or `null`;
 Apply accepts `--plan-token`, or obtains one by streaming a fresh plan for the
 same candidate and expected runtime snapshot. Plan and automatically planned
 Apply receive one unary compatibility attempt only when the streaming call
