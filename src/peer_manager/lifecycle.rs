@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::net::IpAddr;
 
-use futures::FutureExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use rustbgpd_api::peer_types::{
     ConfigEvent, DynamicPeerBounceOutcome, DynamicRangeTarget, OutboundRefreshError, PeerKey,
     PeerLifecycleError, PeerManagerNeighborConfig, PeerReconfigureError,
@@ -5308,6 +5308,7 @@ impl PeerManager {
             commands: managed.handle().commands_sender(),
             configured_families: managed.transport_config.peer.families.clone(),
             replay_retained: true,
+            at_once: false,
             keeps_input: managed.transport_config.retain_pre_policy,
         })
     }
@@ -5320,6 +5321,11 @@ pub(super) struct SoftResetTarget {
     commands: tokio::sync::mpsc::Sender<PeerCommand>,
     configured_families: Vec<(Afi, Safi)>,
     replay_retained: bool,
+    /// Queue every family's request before the first answer, for a caller
+    /// that stops waiting and leaves them queued (as many as the session's
+    /// command channel holds). Otherwise a family is asked for only after the
+    /// previous one was answered.
+    pub(super) at_once: bool,
     /// With `retain_pre_policy` each family may be replayed from kept input,
     /// so a peer without Route Refresh can refuse one and accept the next.
     keeps_input: bool,
@@ -5345,19 +5351,30 @@ impl SoftResetTarget {
 
         let mut refreshed = Vec::with_capacity(target_families.len());
         let mut unsupported: Vec<(Afi, Safi)> = Vec::new();
-        for (afi, safi) in &target_families {
-            match PeerHandle::send_route_refresh_with(
-                self.commands.clone(),
-                *afi,
-                *safi,
-                self.replay_retained,
-                deadline.map_or(PEER_LIFECYCLE_COMMAND_TIMEOUT, |end| {
-                    end.saturating_duration_since(tokio::time::Instant::now())
-                }),
-            )
-            .await
-            {
-                Ok(()) => refreshed.push((*afi, *safi)),
+        let window = if self.at_once {
+            target_families.len().max(1)
+        } else {
+            1
+        };
+        let commands = &self.commands;
+        let mut answers = futures::stream::iter(target_families)
+            .map(|(afi, safi)| async move {
+                let answer = PeerHandle::send_route_refresh_with(
+                    commands.clone(),
+                    afi,
+                    safi,
+                    self.replay_retained,
+                    deadline.map_or(PEER_LIFECYCLE_COMMAND_TIMEOUT, |end| {
+                        end.saturating_duration_since(tokio::time::Instant::now())
+                    }),
+                )
+                .await;
+                ((afi, safi), answer)
+            })
+            .buffered(window);
+        while let Some((family, answer)) = answers.next().await {
+            match answer {
+                Ok(()) => refreshed.push(family),
                 // ADR-0112: "everything" is bounded by the *negotiated* set,
                 // not the configured one. A configured family the peer did not
                 // negotiate has no `AdjRibIn` to re-evaluate, so refusing to
@@ -5368,14 +5385,16 @@ impl SoftResetTarget {
                 // errors: the caller named it, so it deserves the answer.
                 Err(PeerCommandError::FamilyNotNegotiated { .. }) if refresh_all => {}
                 Err(PeerCommandError::RouteRefreshUnsupported) if self.keeps_input => {
-                    unsupported.push((*afi, *safi));
+                    unsupported.push(family);
                 }
                 Err(e) => {
                     warn!(peer = %address, error = %e, "failed to send route refresh");
                     // Conservative by construction: an already-accepted family
-                    // is delivery, and so is a reply we never got. Only a
-                    // definite session-side rejection on the very first family
-                    // (no capability, not Established, the writer refused to
+                    // is delivery, and so is a dropped reply. A timed-out
+                    // request was withdrawn before the session took it, but
+                    // counts too: its callers ask again. Only a definite
+                    // session-side rejection on the very first family (no
+                    // capability, not Established, the writer refused to
                     // queue) proves nothing was asked for.
                     let acknowledgement_lost = matches!(
                         e,
@@ -5436,12 +5455,13 @@ impl SoftResetTarget {
 /// been asked for before it failed.
 pub(super) struct SoftResetFailure {
     pub(super) error: PeerLifecycleError,
-    /// True when at least one family's request was accepted, or when the
-    /// failing reply was ambiguous (timeout, dropped reply) and therefore
-    /// cannot prove the request did not reach the peer.
+    /// True when at least one family's request was accepted, or when no
+    /// answer came: a dropped reply cannot prove the request did not reach the
+    /// peer, and a timeout, which withdraws it, is reported the same way.
     pub(super) delivery_began: bool,
-    /// A command may have been accepted without an authoritative reply. Keep
-    /// this distinct from a definite rejection after earlier family delivery.
+    /// The request timed out (and was withdrawn) or its reply was dropped, so
+    /// a session that is still up can be asked again. Keep this distinct from
+    /// a definite rejection after earlier family delivery.
     pub(super) acknowledgement_lost: bool,
     /// This family's request was definitely refused: not Established, no
     /// Route Refresh, or the named family not negotiated. It may follow an

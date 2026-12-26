@@ -1459,14 +1459,16 @@ enum ValidationPass {
 /// empty = every negotiated family), bounded by the policy-update timeout.
 ///
 /// Nothing repeats this request before the cache changes again, so a session
-/// too busy to answer in time must still send it later. The command's own
-/// deadline withdraws it; this wait ends first and leaves it queued.
+/// too busy to answer in time must still send it later, for every family. The
+/// command's own deadline withdraws it; this wait ends first and leaves all of
+/// them queued.
 async fn refresh_validation_dependent(
     peer_key: &PeerKey,
-    target: super::lifecycle::SoftResetTarget,
+    mut target: super::lifecycle::SoftResetTarget,
     families: Vec<(rustbgpd_wire::Afi, rustbgpd_wire::Safi)>,
     dependency: ImportValidationDependency,
 ) -> Result<(), String> {
+    target.at_once = true;
     let withdraw_at = tokio::time::Instant::now() + 2 * PEER_POLICY_UPDATE_TIMEOUT;
     let request = target.send(families, Some(withdraw_at));
     match tokio::time::timeout(PEER_POLICY_UPDATE_TIMEOUT, request).await {
@@ -5909,11 +5911,10 @@ impl PeerManager {
             .await
     }
 
-    /// A Route Refresh retried once when the session may have taken the
-    /// request without answering: the same bounded retry, from the same
-    /// shared allowance, as the operation's state probes
-    /// ([`Self::query_clean_session_state`]). A repeated request is
-    /// harmless; the session queues at most one per family.
+    /// A Route Refresh retried once when the session did not answer: the
+    /// same bounded retry, from the same shared allowance, as the operation's
+    /// state probes ([`Self::query_clean_session_state`]). A repeated request
+    /// is harmless; the session queues at most one per family.
     async fn send_policy_refresh_with_retry(
         &mut self,
         peer_key: &PeerKey,
@@ -5941,7 +5942,8 @@ impl PeerManager {
             .send_policy_refresh(peer_key, Some(retry_started + remaining), operator_reads)
             .await;
         window.charge_retry_since(retry_started);
-        // The unanswered first request may still have reached the peer.
+        // The first round may have asked for some families before the one that
+        // went unanswered.
         retried.map_err(|retry| super::lifecycle::SoftResetFailure {
             delivery_began: true,
             ..retry
