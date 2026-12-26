@@ -9,7 +9,6 @@ use crate::peer_manager::policy::PolicySnapshotFailureKind::{
 enum Answer {
     Ack,
     Drop,
-    Late,
     Full,
     Closed,
     Refuse,
@@ -36,7 +35,7 @@ fn session(
                     let first = observed.state_queries.fetch_add(1, Ordering::SeqCst) == 0;
                     if first && answer == Answer::Full {
                         // Occupy the only mailbox slot before answering cohort selection.
-                        // NEW expires waiting for capacity; OLD gets the freed slot.
+                        // NEW expires waiting for capacity, so the session never takes it.
                         weak.upgrade()
                             .unwrap()
                             .try_send(PeerCommand::Start)
@@ -50,9 +49,7 @@ fn session(
                         tokio::time::sleep(PEER_POLICY_UPDATE_TIMEOUT * 3 / 2).await;
                     }
                 }
-                PeerCommand::UpdateExportPolicy {
-                    policy, mut reply, ..
-                } => {
+                PeerCommand::UpdateExportPolicy { policy, reply, .. } => {
                     updates += 1;
                     let chain = policy.map(|p| *p);
                     attempts.lock().unwrap().push((address, chain.clone()));
@@ -70,12 +67,6 @@ fn session(
                         match answer {
                             Answer::Drop | Answer::DropThenRefuse => continue,
                             Answer::DropThenExit => break,
-                            Answer::Late => {
-                                // Completion came after the manager stopped waiting for NEW.
-                                reply.closed().await;
-                                assert!(reply.send(Ok(())).is_err());
-                                continue;
-                            }
                             _ => {}
                         }
                     }
@@ -171,19 +162,20 @@ async fn check(index: usize, answer: Answer) {
     );
     let cause = match answer {
         Answer::Drop | Answer::DropThenRefuse | Answer::DropThenExit => "dropped reply",
-        Answer::Late | Answer::Full => "timed out",
+        Answer::Full => "did not take the policy",
         Answer::Closed => "session task exited",
         Answer::Refuse => "refused export",
         Answer::Ack => unreachable!(),
     };
     assert!(failure.message.contains(cause), "{failure:?}");
 
-    // A closed mailbox never takes either command. A full one sees OLD only.
+    // A closed or full mailbox takes neither command, and a member that never
+    // took NEW needs no OLD.
     let mut expected: Vec<_> = peers[..index].iter().map(|&p| (p, new.clone())).collect();
     if !matches!(answer, Answer::Full | Answer::Closed) {
         expected.push((target, new.clone()));
     }
-    if !ended {
+    if !ended && answer != Answer::Full {
         expected.push((target, old.clone()));
     }
     expected.extend(peers[..index].iter().rev().map(|&p| (p, old.clone())));
@@ -191,7 +183,7 @@ async fn check(index: usize, answer: Answer) {
 
     // The RIB reverses each same-chain batch: a single forward-order payload
     // means exactly one newest-first repair per member whose session took OLD.
-    let include = !failed && answer != Answer::Refuse;
+    let include = !failed && !matches!(answer, Answer::Refuse | Answer::Full);
     let members = &peers[..index + usize::from(include)];
     let commands = rig.commands.lock().unwrap().clone();
     let batch: Vec<_> = commands
@@ -244,9 +236,7 @@ async fn check(index: usize, answer: Answer) {
 #[tokio::test(start_paused = true)]
 async fn missing_reply_restores_each_position_once_newest_first() {
     for index in 0..PAIR.len() {
-        for answer in [Answer::Drop, Answer::Late] {
-            Box::pin(check(index, answer)).await;
-        }
+        Box::pin(check(index, Answer::Drop)).await;
     }
 }
 
@@ -273,7 +263,7 @@ async fn combined_change_is_restored_in_the_rib_with_its_import_and_refresh() {
     // still puts it in the shared restore, which reasserts both chains.
     change[1].import_policy = Some(deny_policy_chain());
     let counters = Arc::clone(&rig.harness.counters[&target]);
-    counters.late_export_acks.store(1, Ordering::SeqCst);
+    counters.lost_export_acks.store(1, Ordering::SeqCst);
     let failure = rig
         .harness
         .mgr
@@ -284,7 +274,7 @@ async fn combined_change_is_restored_in_the_rib_with_its_import_and_refresh() {
     assert!(
         failure
             .message
-            .contains("export: update_export_policy timed out"),
+            .contains("export: session task dropped reply"),
         "{failure:?}"
     );
     let commands = rig.commands.lock().unwrap().clone();
@@ -320,7 +310,7 @@ async fn missing_ack_during_restore_never_reinstalls_the_candidate() {
     rig.commands.lock().unwrap().clear();
     let target = addr(PAIR[1]);
     rig.harness.counters[&target]
-        .late_export_acks
+        .lost_export_acks
         .store(1, Ordering::SeqCst);
     let failure = rig
         .harness
@@ -485,7 +475,7 @@ async fn a_late_rib_restore_receipt_cannot_turn_the_failure_clean() {
     let mut rig = RealRib::start_with(PAIR.map(|p| member(p, MOVED, false, true)).to_vec()).await;
     let change = targets(&rig);
     rig.harness.counters[&addr(PAIR[1])]
-        .late_export_acks
+        .lost_export_acks
         .store(1, Ordering::SeqCst);
     let (mut release, relay) = hold_restore_receipts(&mut rig, &PAIR[..2]);
     let failure = rig

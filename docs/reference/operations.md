@@ -2811,9 +2811,10 @@ reader can delay recovery. While the family is being released after a planned
 restart, recovery waits for the end of that release.
 `slot_busy` means another departure owns the cursor.
 `selection_release` means that route selection still waits after a planned
-restart, and that a family of the source is among those that wait (also for a
-route refresh after a session collision), a family other than IPv4 and IPv6
-unicast waits, or no awaited neighbor has connected.
+restart, and that the source was the last neighbor that a family waited for,
+the RIB has already selected a route of a waiting family (such as an injected
+one), a family waits for a route refresh after a session collision, a family
+other than IPv4 and IPv6 unicast waits, or no awaited neighbor has connected.
 `ineligible_shape` covers other route families (including retained EVPN, VPN
 or labeled storage), configured conditional advertisements, and enabled RFC
 9117 FlowSpec validation. The last two read several prefixes together, and a
@@ -2852,10 +2853,10 @@ cannot use them. The same holds when a long-lived stale time ends while the
 neighbor replays such a table.
 
 All of these pages also run while a selection release is under way, which waits
-for them, and while the other unicast family still waits for a neighbor. A GR
-entry that only marks routes stale uses them during any selection hold. A table
-that cannot use its pages in that state takes one turn and counts
-`selection_release`. If it has changes to send, that turn grows with the
+for them, and while IPv4 or IPv6 unicast still waits for a neighbor, also if the
+source has routes of the family that waits. A GR entry that only marks routes
+stale uses them during any selection hold. A table that cannot use its pages in
+that state takes one turn and counts `selection_release`. If it has changes to send, that turn grows with the
 source's routes, the export policy statements and the number of update groups.
 While it runs, sessions stay up and `/readyz` stays 200, but updates from other
 neighbors wait. A turn over 200 ms logs `slow RIB actor turn` with `kind`
@@ -2920,7 +2921,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `clean_transition` | A clean policy transition occupied or took over the requested slot |
 | `owed_row_cap` | The receiver fell behind the owed-row list cap during the job and was evicted to a whole-table resync; `bgp_rib_outbound_owing_fallback_total` counts the same eviction |
 | `inventory_missing`, `inventory_incomplete` | A dense scan started because a prepared inventory was absent, unfinished or no longer covered the cohort. For `reload_build`, the comparison made with the build pages did not cover both tables, so the last turn compared them again |
-| `inventory_rejected` | The comparison of the old and new tables, during preparation or at commit, failed a check on group state, route identity, a next-hop-only change, the groups' export denials or a member's denial history. The smaller denial table must fit in 16,384 hash buckets (up to 14,336 unchanged unicast denials) or 16,384 ordered entries. Each scanned prefix must have exactly one denied path. Two oversized hash tables can force authoritative apply even after most denials are removed. Empty tables always pass the size check. |
+| `inventory_rejected` | The comparison of the old and new tables, during preparation or at commit, failed a check on group state, route identity, a next-hop-only change, or the groups' export denials. The smaller denial table can hold at most 16,384 prefixes. Each scanned prefix must have exactly one denied path. |
 | `rs_control_changed` | A changed route's RFC 7947 control communities differ between the current and destination groups' copies of its source route, so a member's suppression or prepend could change. Both groups normally hold the same source route, so this cause marks a defensive check. Routes whose control communities are unchanged go through the clean transition under shared rules |
 | `rs_control_member` | `authoritative_cohort` only: a route-server member held by selection deferral, holding an exact-export refusal, or named by more control-tagged routes than the shared turn may still look up could not take the shared move and took a whole-table resync alone. It counts once per member, not once per batch |
 | `dirty_proof_retired` | Dirty-row reconciliation discarded a completed export proof. More than 1,024 rows needed probing or the changed-row probe failed. Withdrawals alone require no new encoded lengths. |
@@ -5881,7 +5882,7 @@ Use the narrowest surface for the question you are asking:
 |----------|---------------|-------|
 | "What is changing right now?" | `rbgp events watch` / `EventService.WatchEvents` | Default live route + session stream. Policy, EVPN, dataplane, and BFD streams are opt-in with `--category` or matching `--type`. No replay after reconnect. |
 | "What just changed for this prefix?" | `rbgp events --prefix 203.0.113.0/24` / `ListRouteEvents` | Exact-prefix route history from the bounded in-memory RIB ring. |
-| "Why did this prefix not reach a peer?" | `rbgp events watch --neighbor 10.0.0.2 --type policy_filtered --prefix 203.0.113.0/24` / `ListRouteEvents` | Export-policy denials where the peer is the denied outbound target. |
+| "Why did this prefix not reach a peer?" | `rbgp events watch --neighbor 10.0.0.2 --type policy_filtered --prefix 203.0.113.0/24` / `ListRouteEvents` | Export-policy denials where the peer is the denied outbound target. A denial that ended within seconds may be missing, so no event does not mean that the route was permitted. `rbgp rib --prefix P advertised PEER --explain` shows the decision now. |
 | "Did FIB apply fail for this prefix?" | `rbgp events watch --category dataplane --type dataplane_route_failed --prefix 203.0.113.0/24` / `EventService.WatchEvents` | Live ADR-0061 route apply outcome. No replay after reconnect; use `rbgp rib fib` for current ownership. |
 | "What policy changed recently?" | `rbgp events policy` / `ListPolicyEvents` | Recent policy / neighbor-set / peer-group / chain mutation summaries from the bounded peer-manager ring. |
 | "What EVPN route changed recently?" | `rbgp events evpn --route-type 2 --rd 65000:100` / `ListEvpnEvents` | Recent EVPN route add / withdraw / best-change history from the bounded RIB ring. |

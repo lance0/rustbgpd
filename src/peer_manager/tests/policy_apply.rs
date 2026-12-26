@@ -2276,8 +2276,8 @@ struct WindowSessionScript {
     refresh_not_established: bool,
     /// Answer this many state queries, then leave the rest unanswered.
     answered_queries: Option<usize>,
-    /// Take the candidate import chain but leave the install unacknowledged.
-    hold_candidate_install_reply: bool,
+    /// Take the candidate import chain but lose the acknowledgement.
+    lose_candidate_install_reply: bool,
 }
 
 /// A session that holds the import chain it was last given and evaluates the
@@ -2325,9 +2325,7 @@ fn route_evaluating_session(
                     if accepted {
                         rib_tx.send(evaluate(true)).await.unwrap();
                     }
-                    if accepted && script.hold_candidate_install_reply {
-                        held.push(reply);
-                    } else {
+                    if !(accepted && script.lose_candidate_install_reply) {
                         let _ = reply.send(Ok(()));
                     }
                 }
@@ -2763,7 +2761,7 @@ async fn rollback_refresh_retry_after_a_timeout_restores_exactly() {
 async fn failed_rollback_refresh_after_unacknowledged_import_is_not_exact() {
     let script = Arc::new(WindowSessionScript {
         held_refreshes: AtomicUsize::new(usize::MAX),
-        hold_candidate_install_reply: true,
+        lose_candidate_install_reply: true,
         ..WindowSessionScript::default()
     });
     let rollback = WindowRollback::run(false, &script).await;
@@ -3680,16 +3678,17 @@ async fn catalog_targets_apply_in_neighbor_order() {
     assert_eq!(applied, peers);
 }
 
-/// The second of two reloads waits in the RIB for the records of what the
-/// first one denied, until the manager gives up on it. No client had moved,
-/// so the rollback changes nothing in the RIB and does not wait for the
-/// records in its turn.
+/// The first of two reloads denies every route, and its events go out in
+/// pages. The manager gives up on the second one while the RIB works on it.
+/// The rollback waits for the end of that reload and moves the clients back.
+/// Both read the table a few times, and neither waits for the events, which
+/// take pages for each client.
 #[expect(
     clippy::too_many_lines,
     reason = "the real RIB, its relay, both reloads and the rollback form one sequence"
 )]
 #[tokio::test(start_paused = true)]
-async fn the_rollback_of_a_waiting_reload_does_not_wait() {
+async fn the_rollback_of_a_reload_does_not_wait_for_events() {
     use crate::peer_manager::policy::PolicySnapshotFailureKind;
 
     const ROUTES: u32 = 12 * 1024;
@@ -3734,7 +3733,7 @@ async fn the_rollback_of_a_waiting_reload_does_not_wait() {
                     *outbound_tx = table_tx;
                     tokio::spawn(async move { while table.recv().await.is_some() {} });
                 }
-                // A preparation would give the records time to finish.
+                // A preparation would give the events time to go out.
                 if expire.load(Ordering::SeqCst)
                     && let RibUpdate::PrepareExportPolicyDestination { reply, .. } = update
                 {
@@ -3843,7 +3842,7 @@ async fn the_rollback_of_a_waiting_reload_does_not_wait() {
     assert!(failure.message().contains("did not reply within"));
     assert_ne!(restore_at.load(Ordering::SeqCst), 0);
     assert!(
-        waited < pages / 4,
+        waited < pages / 2,
         "answered after {waited} of {pages} pages"
     );
     assert!(rest > pages / 2, "only {rest} of {pages} pages were left");

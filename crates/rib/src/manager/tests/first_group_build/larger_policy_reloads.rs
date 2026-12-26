@@ -1871,7 +1871,7 @@ fn check8_paged_dataset_rebind_and_rollback_continue_hit_counters() {
                 break;
             }
         }
-        while m.advance_denial_records() {}
+        while m.advance_denial_scans() {}
         pages
     };
     let counters = |m: &RibManager, peer: PeerId| -> (u64, u64) {
@@ -2211,7 +2211,7 @@ fn refused_reload(case: RefusedReload, paced: bool) -> RefusedCounts {
                 break;
             }
         }
-        while m.advance_denial_records() {}
+        while m.advance_denial_scans() {}
         pages
     };
     let past = m.route_event_history.len();
@@ -2320,8 +2320,8 @@ fn check9_refused_batches_count_like_the_one_turn_build() {
         // Evaluations of 1,500 routes: the old table's, then the reload's.
         for (refusal, evals, denied) in [
             (Writers(0), vec![3_000], [1, 1]),
-            (Writers(1), vec![3_000, 3_000], [0, 1]),
-            (Writers(2), vec![3_000, 4_500, 4_500], [0, 0]),
+            (Writers(1), vec![3_000, 3_000], [1, 1]),
+            (Writers(2), vec![3_000, 4_500, 4_500], [1, 1]),
             (NextHop, vec![3_000, 4_500, 4_500], [0, 0]),
         ] {
             let case = case(refusal);

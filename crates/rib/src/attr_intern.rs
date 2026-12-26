@@ -7,8 +7,8 @@
 //! but stored one copy *per peer* when many peers carry the same set —
 //! the common route-reflector / route-server reality (reflection
 //! preserves `NEXT_HOP`, so dual-fed clients advertise byte-identical
-//! attribute vectors). A split table is reclaimed one shard per actor turn
-//! for large callers; small or unsplit tables keep the immediate full sweep.
+//! attribute vectors). Once due, a deferred sweep runs in one pass on an
+//! unsplit table or one shard per actor turn on a split table.
 //!
 //! Ownership makes this lock-free: the manager task is the only writer,
 //! so the table is a plain field threaded by `&mut` — no `Mutex`, no
@@ -16,10 +16,11 @@
 //!
 //! Reclaim is the `Arc::strong_count` sweep the per-peer tables already
 //! used: an entry whose only reference is the table itself is dropped by
-//! [`AttrInternTable::gc`]. On a large table, received batches of every
-//! family, local injections and EVPN export commits amortize sweeps with a
-//! displaced-route limit and an actor deadline; explicit teardown, final
-//! unicast withdrawal, GR/LLGR and refresh seams retain immediate sweeps.
+//! [`AttrInternTable::gc`]. Received batches, local injections and EVPN
+//! export commits amortize sweeps across as many displacements as the table's
+//! capacity, capped by the displaced-route limit and an actor deadline.
+//! Explicit teardown, final unicast withdrawal, GR/LLGR and refresh seams
+//! still trigger collection without waiting for that deadline.
 //! `Arc`'s reference count *is* the refcount; there is no separate bookkeeping
 //! to drift out of sync.
 use crate::adj_rib_out::{RetirementCheckpoint, RetirementProgress};
