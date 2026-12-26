@@ -696,7 +696,8 @@ async fn startup_defers_missing_link_local_neighbor_while_numbered_peer_establis
     mgr.adopt_inbound_link_local_scope(&ll_key, arrived);
     let updated = &mgr.peers[&ll_key].transport_config;
     assert_eq!(updated.peer_scope_id, Some(9));
-    assert_eq!(updated.remote_addr, "[fe80::1%9]:179".parse().unwrap());
+    let dialed: SocketAddr = format!("[fe80::1%9]:{DIAL_PORT}").parse().unwrap();
+    assert_eq!(updated.remote_addr, dialed);
 
     for (_, managed) in mgr.peers.drain() {
         let (handle, _, _) = managed.into_parts();

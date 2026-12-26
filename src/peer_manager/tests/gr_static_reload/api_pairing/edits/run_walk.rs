@@ -415,6 +415,19 @@ struct Traffic {
     received: AtomicU64,
 }
 
+impl std::fmt::Debug for Traffic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (received, sent) = self.metrics.peer_message_totals(&self.label);
+        let before = self.before.lock().unwrap();
+        write!(
+            f,
+            "client sent {:?} and received {:?}, daemon received {received} and sent {sent}, \
+             {before:?} before",
+            self.sent, self.received
+        )
+    }
+}
+
 impl Traffic {
     fn begin(&self) {
         *self.before.lock().unwrap() = self.metrics.peer_message_totals(&self.label);
@@ -886,8 +899,9 @@ impl Walk {
         PeerKey::new(address(name, self.found).ip(), interface)
     }
 
-    /// What the daemon reports. `None` while a session comes up or goes down.
-    async fn views(&self) -> Option<BTreeMap<&'static str, View>> {
+    /// What the daemon reports, or what is still on its way while a session
+    /// comes up or goes down.
+    async fn views(&self) -> Result<BTreeMap<&'static str, View>, String> {
         let (reply, infos) = oneshot::channel();
         let command = PeerManagerCommand::ListPeers { reply };
         self.daemon.peers.send(command).await.unwrap();
@@ -902,20 +916,24 @@ impl Walk {
             });
             let Some(info) = info else {
                 if link.is_some() {
-                    return None;
+                    return Err(format!("{name} is connected and not a neighbor"));
                 }
                 continue;
             };
             let up = info.state == SessionState::Established;
             if up != link.is_some() {
-                return None;
+                let link = link.map(|link| &link.traffic);
+                return Err(format!("{name} is {:?} with {link:?}", info.state));
             }
             let hold_time = info.hold_time.unwrap();
             if let Some(link) = link
                 && (link.hold.load(Ordering::SeqCst) != u32::from(hold_time)
                     || !link.traffic.delivered())
             {
-                return None;
+                return Err(format!(
+                    "{name} is up with hold time {hold_time}, its client has {:?} and {:?}",
+                    link.hold, link.traffic
+                ));
             }
             let row = |family: &str| {
                 let rows = info.inbound_prefix_limits.iter();
@@ -935,7 +953,7 @@ impl Walk {
                 AdminDownReason::SessionCrashLatched => Held::Crash,
             });
             if info.enabled != held.is_none() {
-                return None;
+                return Err(format!("{name} is enabled: {}, {held:?}", info.enabled));
             }
             let view = View {
                 held,
@@ -948,7 +966,7 @@ impl Walk {
             };
             views.insert(name, view);
         }
-        Some(views)
+        Ok(views)
     }
 
     /// Wait until the daemon is quiet in a state the documents allow.
@@ -972,8 +990,13 @@ impl Walk {
                 agreed = 0;
                 if started.elapsed() > self.settles {
                     let mut error = format!("at second {}, reported:\n", self.now);
-                    for view in views.iter().flatten() {
-                        writeln!(error, "  {view:?}").unwrap();
+                    match &views {
+                        Ok(views) => {
+                            for view in views {
+                                writeln!(error, "  {view:?}").unwrap();
+                            }
+                        }
+                        Err(unsettled) => writeln!(error, "  {unsettled}").unwrap(),
                     }
                     for world in &self.worlds {
                         writeln!(error, "allowed:").unwrap();
