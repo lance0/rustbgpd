@@ -1685,6 +1685,9 @@ impl RibManager {
         if families.is_empty() {
             return;
         }
+        // The FIB now gets only the frozen best path of a held prefix. Tell it
+        // while the other paths still exist: their loss in the hold is silent.
+        self.wake_fib_candidates();
         if families
             .iter()
             .any(|family| matches!(family.1, Safi::BgpLs | Safi::BgpLsVpn))

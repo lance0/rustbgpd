@@ -1111,7 +1111,7 @@ impl RibManager {
         }
     }
 
-    fn wake_fib_candidates(&self) {
+    pub(super) fn wake_fib_candidates(&self) {
         self.fib_candidate_changes_tx
             .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
