@@ -1363,7 +1363,11 @@ systemd's `Restart=on-failure`. If the config moves the socket, set
   neighbor add`, policy edits, gNMI `Set`, `rbgp config apply`. Config
   persistence rewrites the file with a temp-file + rename, so the
   *directory*, not just the file, has to be writable, and every mutating
-  RPC is rejected without it. Mount it `:ro` only when the config is
+  RPC is rejected without it. Mount the directory, not `config.toml` alone:
+  a file that is mounted by itself cannot be replaced, so the daemon refuses
+  each such change, before it touches a neighbor, with
+  `it is a mount point, so it cannot be replaced; mount its directory instead
+  of the file`. Mount the directory `:ro` only when the config is
   managed entirely from outside and reloaded with SIGHUP.
 
 - **Settlement fail-stop**: `--stop-timeout=1920` gives the daemon a 32-minute
@@ -1374,8 +1378,7 @@ systemd's `Restart=on-failure`. If the config moves the socket, set
   acknowledged compensation returns cleanly; otherwise known divergence fences
   recovery. A post-rename directory-fsync failure is `PublicationAmbiguous`:
   the complete visible candidate is adopted without rollback, and restart
-  selects durable authority. A read-only bind-mounted config *file* can have a
-  writable parent yet still fail replacement as `NotPublished`. A fenced daemon
+  selects durable authority. A fenced daemon
   marks readiness unavailable, closes persisted-mutation admission, and exits
   70 within five seconds; a silent owner is fenced at 30 minutes and exits five
   seconds later. This standalone command has no restart policy; use bounded
