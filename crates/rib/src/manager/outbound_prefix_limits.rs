@@ -2341,7 +2341,9 @@ impl RibManager {
                 self.begin_grouped_limit_recovery(peer);
                 return TypedGroupedAdmitted::collect(afi, std::iter::empty());
             }
-            if !grouped {
+            // An ended session can have lost its proof, and the group's table
+            // is then not what it was sent. It gets no more routes.
+            if !grouped || self.outbound_channel_gone(peer) {
                 // A refused proof can leave only local provenance for
                 // rows admitted before the handoff. These keys still
                 // occupy slots even without a private route body.

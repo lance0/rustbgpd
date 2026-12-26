@@ -169,10 +169,10 @@ struct Lap {
     seq: u64,
     // The repairs in the log up to the member's page.
     served: u64,
-    // The member's pass must read the Loc-RIB buckets too. A denied key has
-    // no row in the group table, and the member's own denial history can name
-    // keys the group no longer denies. Changes from here on are repairs.
-    denials: bool,
+    // The member's pass must read the Loc-RIB buckets too: a key that it was
+    // refused can have no row in the group table. Changes from here on are
+    // repairs.
+    refusals: bool,
 }
 
 /// The group, its table stamp at enrollment and the view class: the
@@ -841,7 +841,7 @@ impl RibManager {
             }
         };
         self.refresh_group_recovery_gauges();
-        let lap = self.join_cohort_scan(peer, gid, universe);
+        let lap = self.join_cohort_scan(peer, universe);
         let previous = self.initial_member_replays.members.insert(
             peer,
             Replay {
@@ -2046,7 +2046,7 @@ impl RibManager {
             // A scan registered earlier would log changes already covered by
             // that first pass and could overflow during proof preparation.
             // A member that left for a reconcile has its own scan instead.
-            self.start_cohort_scan(peer, gid);
+            self.start_cohort_scan(peer);
             return true;
         }
         let table = &self.group_ribs[&gid].table;
@@ -2122,7 +2122,6 @@ impl RibManager {
         }
         let rs_control = self.rs_control_context(peer);
         let waiting = self.held_unicast();
-        let denials = self.replay_reconciles_denials(peer, gid);
         let replay = self
             .initial_member_replays
             .members
@@ -2144,9 +2143,8 @@ impl RibManager {
         while units < registration_page_rows()
             && let Some(prefix) = replay.carry.pop_front()
         {
-            // One unit per key, plus each fallback row its slot searched and
-            // each denied path that the page compares with old refusals.
-            units += 1 + usize::from(denials) * group.denied_paths(&prefix);
+            // One unit per key, plus each fallback row its slot searched.
+            units += 1;
             keys.insert(prefix);
             // Grouped single-best outbound identities use path ID zero,
             // including when the received winner has its own Add-Path ID.
@@ -2211,7 +2209,7 @@ impl RibManager {
             .expect("live replay")
             .changes
             .settle_coalesced(&reconciled);
-        self.apply_initial_replay_page_policy(peer, gid, &keys);
+        self.retire_unoffered_refusals(peer, gid, Some(&keys));
         free_unused_slot(held);
         if self.outbound_channel_full(peer) || !self.complete_initial_member_replay(peer) {
             self.initial_member_replays.ready.push_back(peer);
@@ -2487,16 +2485,22 @@ impl RibManager {
             };
             keys
         } else {
-            let denials = self.replay_reconciles_denials(peer, gid);
+            let refusals = self.replay_reconciles_refusals(peer);
             let group = &self.group_ribs[&gid];
             let page = self
                 .loc_rib
-                .take_member_replay_page(peer, &group.table, denials, || {
-                    Some(
-                        group
-                            .list_policy_filtered(registration_page_rows())?
-                            .collect(),
-                    )
+                .take_member_replay_page(peer, &group.table, refusals, || {
+                    let refused = self.peer_unexportable.get(&peer);
+                    refused
+                        .is_none_or(|keys| keys.len() <= registration_page_rows())
+                        .then(|| {
+                            let keys = refused.into_iter().flatten();
+                            keys.filter_map(|key| match key {
+                                ExactExportKey::Unicast(prefix, 0) => Some(*prefix),
+                                _ => None,
+                            })
+                            .collect()
+                        })
                 });
             #[cfg(test)]
             super::slice_timing::record_work(
@@ -2516,8 +2520,8 @@ impl RibManager {
 
     /// Reserve a place on the cohort scan. A late rider still needs a
     /// complete pass from the current cursor, not from its first send.
-    fn join_cohort_scan(&mut self, peer: PeerId, gid: usize, universe: SnapshotHandle) -> Lap {
-        let denials = self.replay_reconciles_denials(peer, gid);
+    fn join_cohort_scan(&mut self, peer: PeerId, universe: SnapshotHandle) -> Lap {
+        let refusals = self.replay_reconciles_refusals(peer);
         let replays = &mut self.initial_member_replays;
         let cohort = replays
             .cohorts
@@ -2531,26 +2535,25 @@ impl RibManager {
             }),
             seq: cohort.base + cohort.log.len() as u64,
             served: 0,
-            denials,
+            refusals,
         }
     }
 
     /// Start the scan of `peer`'s cohort, once it has walked its table and a
-    /// rider is about to send. Each rider's need for the denied keys is read
-    /// again. No denial would be missed without that, but if the last one goes
-    /// during the walk, this saves the pass over the buckets.
-    fn start_cohort_scan(&mut self, peer: PeerId, gid: usize) {
+    /// rider is about to send. Each rider's need for the keys without a row is
+    /// read again: a refusal may have come or gone during the walk.
+    fn start_cohort_scan(&mut self, peer: PeerId) {
         let Some((index, None, _)) = self.ride(peer) else {
             return;
         };
         let riders: Vec<_> = self.cohort_riders(index).map(|(peer, _)| peer).collect();
         for rider in riders {
-            let denials = self.replay_reconciles_denials(rider, gid);
+            let refusals = self.replay_reconciles_refusals(rider);
             let replay = self.initial_member_replays.members.get_mut(&rider);
             replay
                 .and_then(|replay| replay.lap.as_mut())
                 .expect("rider")
-                .denials = denials;
+                .refusals = refusals;
         }
         let replays = &mut self.initial_member_replays;
         let scan = replays.next_scan;
@@ -2804,16 +2807,16 @@ impl RibManager {
             // own pass can end before a later rider's, and steady repairs
             // can keep that rider from ever taking the lead.
             let mut discover = false;
-            let mut denials = false;
+            let mut refusals = false;
             for replay in self.initial_member_replays.members.values() {
                 if replay.universe == Some(handle)
                     && let Some(rider) = replay.lap
-                    && (!discover || rider.denials)
+                    && (!discover || rider.refusals)
                     && !self.loc_rib.cohort_replay_lap_reached(scan, rider.end)
                 {
                     discover = true;
-                    if rider.denials {
-                        denials = true;
+                    if rider.refusals {
+                        refusals = true;
                         break;
                     }
                 }
@@ -2822,7 +2825,7 @@ impl RibManager {
                 scan,
                 discover,
                 &self.group_ribs[&gid].table,
-                denials,
+                refusals,
             );
             #[cfg(test)]
             {
@@ -3026,7 +3029,7 @@ impl RibManager {
             }
         }
         self.trim_cohort_log(index);
-        self.apply_initial_replay_page_policy(peer, gid, &prefixes);
+        self.retire_unoffered_refusals(peer, gid, Some(&prefixes));
         let replay = self
             .initial_member_replays
             .members

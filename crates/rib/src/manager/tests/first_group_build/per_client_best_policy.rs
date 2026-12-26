@@ -4,12 +4,13 @@
 //! turns, routes of every rank come and go, sources and clients flap, a
 //! client asks for its table again, its policy changes alone or with the
 //! others, a data set that a policy reads changes, a policy fails for some
-//! routes, and a selection hold ends. A client never gets a route that its
-//! first policy denies, nor End-of-RIB before a route that did not change.
-//! Once all is quiet, the table of each client's group, with its winners,
-//! runners-up, fallback lists and denied paths, and the routes the client
-//! holds must equal those of a RIB that gets the final routes and builds each
-//! table in one step.
+//! routes, and a selection hold ends. Some clients can't be sent each fifth
+//! prefix. A client never gets a route that its first policy denies, nor
+//! End-of-RIB before a route that did not change. Once all is quiet, the
+//! table of each client's group, with its winners, runners-up, fallback lists
+//! and denied paths, the routes the client holds and those that count as
+//! refused must equal those of a RIB that gets the final routes and builds
+//! each table in one step.
 //!
 //! `PCB_POLICY_SEEDS=FIRST..END` selects the histories.
 use std::future::{Future, poll_fn};
@@ -23,6 +24,7 @@ use rustbgpd_wire::BgpRole;
 use super::*;
 use crate::manager::helpers::prefix_family;
 use crate::manager::tests::cursor_presize::{prefix_dataset, rpol_chain};
+use crate::manager::tests::exportability::refuse_prefixes;
 use crate::manager::tests::lifecycle::test_session_routes_received;
 use crate::manager::tests::local_route_export::allowed_dataset_chain;
 use crate::manager::tests::retained_policy_rejection_keys;
@@ -142,6 +144,7 @@ struct Client {
     role: Option<BgpRole>,
     session: u64,
     control: bool,
+    refuses: bool,
     up: bool,
 }
 
@@ -210,7 +213,7 @@ fn session_messages(
     client: Client,
     policies: &Policies,
     out: mpsc::Sender<OutboundRouteUpdate>,
-) -> [RibUpdate; 3] {
+) -> [RibUpdate; 4] {
     let peer = peer_v4(SOURCES[FIRST_CLIENT + index]);
     let mut up = test_peer_up(peer, client.session, out);
     let RibUpdate::PeerUp {
@@ -237,7 +240,9 @@ fn session_messages(
         session_id: client.session,
         local_role: client.role,
     };
-    [control, role, up]
+    let refused = (0..KEYS).filter(|n| client.refuses && n % 5 == 2);
+    let encoder = refuse_prefixes(peer, client.session, refused.flat_map(prefixes));
+    [control, role, encoder, up]
 }
 
 fn withdrawal(peer: PeerId, session: u64, keys: Vec<(Prefix, u32)>) -> RibUpdate {
@@ -310,6 +315,7 @@ impl Run {
                 role: [None, None, Some(BgpRole::RouteServer), Some(BgpRole::Peer)][rng.below(4)],
                 session: 0,
                 control: rng.one_in(2),
+                refuses: rng.one_in(2),
                 up: false,
             }),
             receivers: (0..2).map(|_| Receiver::new(1).1).collect(),
@@ -797,6 +803,8 @@ impl Run {
                 retained_policy_rejection_keys(&fresh, peer),
                 "{name}: denied paths that were reported"
             );
+            let refused = |manager: &RibManager| manager.peer_unexportable.get(&peer).cloned();
+            assert_eq!(refused(&manager), refused(&fresh), "{name}: refused routes");
             want.read();
             self.receivers[index].read();
             let wire = &self.receivers[index].wire;
@@ -866,6 +874,7 @@ fn a_build_with_a_policy_continues_or_names_why_it_stops() {
             role: None,
             session: 1,
             control: false,
+            refuses: false,
             up: true,
         };
         for message in session_messages(0, client, &policies, out) {
@@ -937,6 +946,7 @@ fn a_data_set_that_never_rests_costs_one_fallback() {
         role: None,
         session: 1,
         control: false,
+        refuses: false,
         up: true,
     };
     for message in session_messages(0, client, &policies, out) {

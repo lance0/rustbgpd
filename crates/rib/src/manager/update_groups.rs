@@ -3221,22 +3221,6 @@ impl GroupRibOut {
         self.policy_filtered.len() + self.otc_blocked.storage_shape().0
     }
 
-    /// Whether the policy denies `member` a path of `prefix` that it did not
-    /// send itself.
-    pub(in crate::manager) fn denies_member(&self, member: PeerId, prefix: &Prefix) -> bool {
-        self.policy_filtered
-            .get(prefix)
-            .is_some_and(|paths| paths.iter().any(|(&(source, _), _)| source != member))
-    }
-
-    /// The denied prefixes, if listing them visits at most `limit` slots.
-    pub(in crate::manager) fn list_policy_filtered(
-        &self,
-        limit: usize,
-    ) -> Option<impl Iterator<Item = Prefix>> {
-        (self.policy_filtered.len() <= limit).then(|| self.policy_filtered.keys().copied())
-    }
-
     pub(in crate::manager) fn has_policy_filtered_routes(&self) -> bool {
         !self.policy_filtered.is_empty()
     }
@@ -3267,125 +3251,28 @@ impl GroupRibOut {
         }
     }
 
-    /// The member's view of the group-verdict denial set, restamped
-    /// with the member as target and restricted to `prefixes` (the
-    /// pass's evaluation scope). The member's own-sourced denials are
-    /// excluded — the per-peer path's split horizon returns before the
-    /// policy evaluation for those.
-    ///
-    /// Iterates whichever side is smaller: on the churn hot path the
-    /// staged scope is a handful of prefixes against a residue that can
-    /// hold most of the table, so probing the residue per staged prefix
-    /// keeps each distribution pass at O(members × staged) instead of
-    /// O(members × residue) — the per-pass lane-scan shape that
-    /// saturated the actor at high overlap. A scope wider than the
-    /// residue (resync-scale callers pass the whole table) keeps the
-    /// residue scan, which is the small side by the same argument.
+    /// The denied paths of `prefixes`, without those that `member` sent itself.
     #[cfg(test)]
     pub(in crate::manager) fn policy_filtered_for_member(
         &self,
         member: PeerId,
         prefixes: &HashSet<Prefix>,
     ) -> Vec<PolicyFilteredRouteKey> {
-        self.policy_filtered_for_member_with_checkpoint(member, prefixes, &mut || {})
-    }
-
-    pub(in crate::manager) fn policy_filtered_for_member_with_checkpoint(
-        &self,
-        member: PeerId,
-        prefixes: &HashSet<Prefix>,
-        checkpoint: &mut impl FnMut(),
-    ) -> Vec<PolicyFilteredRouteKey> {
-        #[cfg(any(test, feature = "bench-internals"))]
-        let mut visits = 0_usize;
-        // A resync with only policy diagnostics often ties. Stream the
-        // ordered map then, rather than doing a tree lookup for every key.
-        let probe = prefixes.len() < self.policy_filtered.len();
-        let capacity = if probe {
-            #[cfg(test)]
-            crate::manager::tests::grouped_move_work::count("denial probes", prefixes.len());
-            prefixes
-                .iter()
-                .map(|prefix| {
-                    checkpoint();
-                    self.policy_filtered
-                        .get(prefix)
-                        .map_or(0, GroupDenials::len)
-                })
-                .sum()
-        } else {
-            self.policy_filtered
-                .iter()
-                .map(|(prefix, denials)| {
-                    checkpoint();
-                    if prefixes.contains(prefix) {
-                        denials.len()
-                    } else {
-                        0
-                    }
-                })
-                .sum()
-        };
-        let mut restamped = Vec::with_capacity(capacity);
-        let mut collect = |prefix: Prefix, denials: &GroupDenials, checkpoint: &mut dyn FnMut()| {
-            checkpoint();
-            restamped.extend(
-                denials
-                    .iter()
-                    .map(|(key, _)| key)
-                    .inspect(|_| checkpoint())
+        prefixes
+            .iter()
+            .filter_map(|prefix| Some((*prefix, self.policy_filtered.get(prefix)?)))
+            .flat_map(|(prefix, denials)| {
+                (denials.iter().map(|(key, _)| key))
                     .filter(|(source_peer, _)| *source_peer != member)
-                    .map(|&(source_peer, path_id)| PolicyFilteredRouteKey {
+                    .map(move |&(source_peer, path_id)| PolicyFilteredRouteKey {
                         target_peer: member,
                         source_peer,
                         prefix,
                         path_id,
-                    }),
-            );
-        };
-        if probe {
-            for prefix in prefixes {
-                checkpoint();
-                #[cfg(any(test, feature = "bench-internals"))]
-                {
-                    visits += 1;
-                }
-                if let Some(denials) = self.policy_filtered.get(prefix) {
-                    collect(*prefix, denials, checkpoint);
-                }
-            }
-        } else {
-            for (prefix, denials) in &self.policy_filtered {
-                checkpoint();
-                #[cfg(any(test, feature = "bench-internals"))]
-                {
-                    visits += 1;
-                }
-                if prefixes.contains(prefix) {
-                    collect(*prefix, denials, checkpoint);
-                }
-            }
-        }
-        #[cfg(any(test, feature = "bench-internals"))]
-        assert_scoped_visit_bound(visits, prefixes.len(), self.policy_filtered.len());
-        restamped
+                    })
+            })
+            .collect()
     }
-}
-
-/// Tripwire for the scoped derived-view queries: a query must touch at
-/// most `min(scope, residue)` slots of the residue it consults, keeping
-/// the per-pass emit cost O(members × staged prefixes). Restoring a
-/// per-member full scan of the lane or denial residue trips this in
-/// `cargo test` and in the bench-internals smoke instead of surfacing
-/// as actor saturation four hours into a campaign. Compiled into test
-/// and bench-internals builds only.
-#[cfg(any(test, feature = "bench-internals"))]
-fn assert_scoped_visit_bound(visits: usize, scope: usize, residue: usize) {
-    assert!(
-        visits <= scope.min(residue),
-        "scoped derived-view query visited {visits} residue slots; \
-         bound is min(scope {scope}, residue {residue})"
-    );
 }
 
 pub(in crate::manager) use rustbgpd_telemetry::reason_labels::UpdateGroupRecoveryFallbackCause as RecoveryFallbackCause;
