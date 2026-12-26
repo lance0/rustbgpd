@@ -2003,6 +2003,18 @@ pub(crate) fn log_config_advisories(config: &Config, prior: Option<&Config>) {
     }
 }
 
+/// Print why the config did not load. A new user's first start often has no
+/// config at all, for example a container without a mounted one.
+fn print_config_load_error(diagnostic: &str, config_path: &str) {
+    eprintln!("{diagnostic}");
+    if matches!(Path::new(config_path).try_exists(), Ok(false)) {
+        eprintln!(
+            "  hint: put a config at this path, or mount one there; \
+             `rustbgpd --init-config lab` prints one to start from"
+        );
+    }
+}
+
 /// Print one `--check` warning as a framed stderr block.
 ///
 /// Framed and on stderr so the exit-0 summary line on stdout cannot be the
@@ -3411,7 +3423,7 @@ fn main() -> ExitCode {
             Ok(None) => match AcceptedConfigSnapshot::load(Path::new(&config_path), None) {
                 Ok(snapshot) => Arc::new(snapshot),
                 Err(diagnostic) => {
-                    eprintln!("{diagnostic}");
+                    print_config_load_error(&diagnostic, &config_path);
                     process::exit(1);
                 }
             },
@@ -3427,7 +3439,7 @@ fn main() -> ExitCode {
         match AcceptedConfigSnapshot::load(Path::new(&config_path), None) {
             Ok(snapshot) => Arc::new(snapshot),
             Err(diagnostic) => {
-                eprintln!("{diagnostic}");
+                print_config_load_error(&diagnostic, &config_path);
                 // `--diff` documents 2 for a config that cannot be loaded on
                 // either side, the same code its candidate load uses below;
                 // 1 there means the diff carries actionable changes. Boot and

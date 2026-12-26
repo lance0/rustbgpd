@@ -1432,7 +1432,7 @@ impl rustbgpd_api::proto::neighbor_service_server::NeighborService for MockNeigh
                 hold_time: 90,
                 send_hold_time: Some(480),
                 per_client_best: false,
-                max_prefixes: 0,
+                max_prefixes: None,
                 families: vec!["ipv4_unicast".to_string()],
                 required_families: Vec::new(),
                 remove_private_as: String::new(),
