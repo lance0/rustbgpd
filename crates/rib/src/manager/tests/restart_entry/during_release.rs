@@ -336,6 +336,35 @@ async fn routes_that_leave_in_a_hold_take_turns_of_one_size() {
     }
 }
 
+/// A source leaves before the first turn of the release, so its pages select the
+/// first rows. The Loc-RIB has its full size from the first page on, as when the
+/// release comes first, and no page copies a part of it to a larger one.
+#[test]
+fn pages_before_the_first_turn_of_a_release_find_room_in_the_loc_rib() {
+    const ROWS: u32 = 4096;
+    let mut manager = manager_with_dormant_waiter();
+    let _out = join_groups(&mut manager, 2);
+    announce(&mut manager, SOURCE, rows(SOURCE, ROWS, 200));
+    announce(&mut manager, OTHER, rows(OTHER, ROWS, 100));
+    manager.retention_page_rows = 64;
+    end_the_wait(&mut manager);
+    assert!(manager.unicast_release_in_progress(FAMILY.0) && manager.loc_rib.is_empty());
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(SOURCE),
+        session_id: 1,
+    });
+    assert!(manager.paging_source_input());
+    let room = manager.loc_rib.physical_buckets();
+    assert!(room >= ROWS as usize, "{room}");
+    while manager.source_departure.is_some() {
+        manager.advance_source_departure();
+        assert_eq!(manager.loc_rib.physical_buckets(), room);
+    }
+    drain_unicast_release(&mut manager);
+    assert_eq!(manager.loc_rib.len(), ROWS as usize);
+    assert_eq!(manager.loc_rib.physical_buckets(), room);
+}
+
 /// The source is the last neighbor that the family waits for. The release
 /// starts after the pages, with no timer and no other message.
 #[tokio::test(start_paused = true)]

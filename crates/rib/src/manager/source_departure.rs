@@ -596,6 +596,13 @@ impl RibManager {
         input: Option<SourceInput>,
     ) {
         debug_assert!(self.source_departure.is_none());
+        // These pages can select the first rows of a family whose release has
+        // not had a turn yet.
+        for afi in [Afi::Ipv4, Afi::Ipv6] {
+            if input.is_some() && self.unicast_release_in_progress(afi) {
+                self.make_room_for_release(afi);
+            }
+        }
         let (detached, retention) = input.map_or_else(Default::default, SourceInput::into_parts);
         let (held, unicast) = self.departure_unicast_keys(&affected, &best);
         let readiness = self.replacement_readiness.clone();

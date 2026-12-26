@@ -730,7 +730,7 @@ impl RibManager {
     }
 
     /// Room for the best paths of `afi`, before the first of them.
-    fn make_room_for_release(&mut self, afi: Afi) {
+    pub(in crate::manager) fn make_room_for_release(&mut self, afi: Afi) {
         let prefixes = self.most_held_prefixes(afi);
         let readiness = &self.replacement_readiness;
         self.loc_rib.reserve_prefixes(prefixes, &mut || {
