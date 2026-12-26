@@ -217,3 +217,27 @@ async fn nothing_else_runs_in_an_open_page() {
     .await;
     assert!(WAITED.get() > 0, "no message waited for a page");
 }
+
+/// Each selected page records its keys for the hold under a handoff of its
+/// own, although the page itself keeps its worker.
+#[tokio::test(start_paused = true)]
+async fn departure_handoffs_beside_a_hold_do_not_grow_with_its_pages() {
+    let mut seen = Vec::new();
+    for rows in [4_096, 8_192] {
+        let (mut m, _tx, mut outputs) = setup(CLIENTS, rows);
+        let _tables = initial(&mut outputs);
+        let before = crate::manager::executor_handoffs().0;
+        m.handle_update(down(SOURCE));
+        let mut turns = 0;
+        while m.source_departure.is_some() {
+            m.poll_source_departure_turn();
+            for rx in &mut outputs {
+                while rx.try_recv().is_ok() {}
+            }
+            turns += 1;
+        }
+        assert!(turns > 3, "{turns}");
+        seen.push(crate::manager::executor_handoffs().0 - before);
+    }
+    assert_eq!(seen[0], seen[1], "handoffs for 4,096 and 8,192 rows");
+}

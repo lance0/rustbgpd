@@ -1467,14 +1467,15 @@ impl RibManager {
     }
 
     /// The exempt rows the session holds or may still hold: its table's,
-    /// and those withdrawn or replaced (`keys`), whose changes may not have
-    /// reached the peer. The flush withdraws none whose key still has a
-    /// desired row, so an over-carried key never removes a row the helper
-    /// rightly keeps.
+    /// then those withdrawn or replaced (`queued`), whose changes may not
+    /// have reached the peer. At the limit the table's go first: a queued
+    /// one may be long gone from the peer. The flush withdraws none whose
+    /// key still has a desired row, so an over-carried key never removes a
+    /// row the helper rightly keeps.
     fn carry_helper_stale_exempt_owned(
         &mut self,
         peer: PeerId,
-        mut keys: std::collections::BTreeSet<ExemptKey>,
+        mut queued: std::collections::BTreeSet<ExemptKey>,
     ) {
         let readiness = self.replacement_readiness.clone();
         let checkpoint = || {
@@ -1491,20 +1492,21 @@ impl RibManager {
             .inspect(|_| checkpoint())
             .filter(|(_, source)| source.deferral_exempt)
             .map(|(key, _)| *key);
-        insert_bounded(&mut keys, exempt, &mut || {});
+        let mut live = std::collections::BTreeSet::new();
+        insert_bounded(&mut live, exempt, &mut || {});
         for route in own_record
             .into_iter()
             .flat_map(crate::adj_rib_out::AdjRibOut::iter_flowspec)
         {
             checkpoint();
             if route.peer == LOCAL_PEER {
-                insert_bounded(&mut keys, [route.selection_key()], &mut || {});
-            } else if !keys.is_empty() || self.helper_stale_exempt.contains_key(&peer) {
+                insert_bounded(&mut live, [route.selection_key()], &mut || {});
+            } else if !queued.is_empty() || self.helper_stale_exempt.contains_key(&peer) {
                 // The helper may have read the learned rule, or still hold
                 // the injection. Protect the former only while it survives.
                 let key = ExemptKey::from(route.selection_key());
-                if keys.remove(&key) {
-                    keys.insert(key.with_replacement(true));
+                if queued.remove(&key) {
+                    queued.insert(key.with_replacement(true));
                 } else if let Some(earlier) = self.helper_stale_exempt.get_mut(&peer)
                     && earlier.keys.remove(&key)
                 {
@@ -1513,12 +1515,13 @@ impl RibManager {
             }
         }
         let Some(ended) = self.outbound_peers.get(&peer).map(mpsc::Sender::downgrade) else {
-            self.retire_helper_set(keys);
+            self.retire_helper_set(live);
+            self.retire_helper_set(queued);
             return;
         };
         // An earlier session's carry also moves to this session when it
         // advertised no exempt route, so its end does not spend the carry.
-        if !keys.is_empty() || self.helper_stale_exempt.contains_key(&peer) {
+        if !live.is_empty() || !queued.is_empty() || self.helper_stale_exempt.contains_key(&peer) {
             let carried =
                 self.helper_stale_exempt
                     .entry(peer)
@@ -1538,7 +1541,7 @@ impl RibManager {
             carried.gate_blocked.clear();
             // The last session's disposition supersedes any earlier one.
             // A match consumes one slot even across repeated flaps.
-            for key in keys {
+            for key in live.into_iter().chain(queued) {
                 checkpoint();
                 if let ExemptKey::FlowSpec(_, _, replaced) = &key {
                     carried
@@ -2009,6 +2012,7 @@ impl RibManager {
         // Add-Path, every path of a prefix is its one row.
         let mut withdraw = std::collections::BTreeMap::<ExemptKey, Vec<ExemptKey>>::new();
         let mut done = Vec::new();
+        let mut retired = Vec::new();
         let mut refreshed = Vec::new();
         let mut modes = Vec::new();
         for key in candidates {
@@ -2023,6 +2027,12 @@ impl RibManager {
             };
             let row = match (mode, &key) {
                 (HelperWithdrawal::Retire, _) => {
+                    // Our End-of-RIB went out, but a queued one can be lost
+                    // with this session. Keep the key for the next helper
+                    // session while a hold can still withhold that marker.
+                    if self.helper_stale_family_may_hold(peer, family) {
+                        retired.push(key.clone().with_replacement(false));
+                    }
                     done.push(key);
                     continue;
                 }
@@ -2059,6 +2069,9 @@ impl RibManager {
         }
         if !refreshed.is_empty() {
             self.record_hold_exempt_withdrawn(peer, refreshed, "helper_stale_ledger");
+        }
+        if !retired.is_empty() {
+            self.record_hold_exempt_withdrawn(peer, retired, "helper_stale_ledger");
         }
         let refused = !self.send_helper_stale_page(peer, &snapshot, withdraw, &mut done);
         let carried = self
