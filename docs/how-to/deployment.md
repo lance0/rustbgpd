@@ -2018,7 +2018,8 @@ running daemon, not the file on disk.
    harmless for neighbors that already keep routes or cannot keep them, while a
    stop without it costs seconds of traffic with a neighbor that has plain
    graceful restart. Leave out `rbgp prepare-restart` when the host is staying
-   down rather than restarting within the printed deadline. See
+   down rather than restarting within the printed deadline, and when the
+   installed release is v0.90.0 or earlier, which doesn't have the command. See
    [Planned restart](../reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors)
    and [Graceful shutdown](../reference/operations.md#graceful-shutdown-daemon-exit).
    With GR enabled, the new process can advertise `R=1` while sessions rebuild.
