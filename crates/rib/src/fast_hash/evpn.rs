@@ -209,7 +209,7 @@ mod tests {
         const ROUTES: u32 = 37_250;
         const SHIFT: u32 = 3_750;
         const ROUNDS: u32 = 120;
-        let attrs = Arc::new(crate::AttrSet::new(Vec::new()));
+        let attrs = crate::AttrSet::new(Vec::new());
         let make = |i: u32| {
             let [_, a, b, c] = i.to_be_bytes();
             let key = EvpnRouteKey::MacIp {
@@ -241,8 +241,8 @@ mod tests {
             (key, route)
         };
 
-        let mut bodies = Bodies::default();
-        let mut index = EvpnIndex::default();
+        let mut bodies = RouteSlab::default();
+        let mut index = RouteIndex::default();
         for i in 0..ROUTES {
             let (key, route) = make(i);
             assert!(
