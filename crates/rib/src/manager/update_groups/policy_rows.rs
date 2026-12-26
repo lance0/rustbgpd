@@ -182,6 +182,8 @@ impl DenialCounts {
     }
 
     pub(super) fn add(&mut self, prefix: &Prefix, source: PeerId, label: Label) {
+        #[cfg(test)]
+        crate::manager::slice_timing::record_work("denial_totals_added", 1);
         let v6 = matches!(prefix, Prefix::V6(_));
         let (total, sources) = self.labels.entry((v6, label)).or_default();
         *total += 1;
@@ -189,6 +191,8 @@ impl DenialCounts {
     }
 
     pub(super) fn remove(&mut self, prefix: &Prefix, source: PeerId, label: Label) {
+        #[cfg(test)]
+        crate::manager::slice_timing::record_work("denial_totals_removed", 1);
         let key = (matches!(prefix, Prefix::V6(_)), label);
         let std::collections::btree_map::Entry::Occupied(mut entry) = self.labels.entry(key) else {
             unreachable!("counted denial label");

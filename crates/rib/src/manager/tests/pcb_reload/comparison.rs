@@ -426,7 +426,7 @@ fn a_long_message_refuses_only_whom_it_does_not_fit() {
         (long_first, 1, 4096, None, &[][..], 0),
         (long_first, 1, 4097, None, &[1, 3], 1),
         (long_first, 1, 5000, Some(100), &[], 1),
-        (long_first, 1, 70_000, None, &[0, 1, 2, 3], 4),
+        (long_first, 1, 70_000, None, &[0, 1, 2, 3], 1),
         (long_first, 1, 70_000, Some(100), &[], 1),
         // Another client's own row.
         (long_first, 2, 5000, None, &[], 1),

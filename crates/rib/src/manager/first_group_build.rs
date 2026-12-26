@@ -269,6 +269,17 @@ impl FirstGroupBuild {
             || self.pcb.as_ref().is_some_and(|pcb| pcb.active_changed(loc))
     }
 
+    /// Errors are never subtracted, so a second one already decides the
+    /// fallback at publication. Stop before staging the rest of the table.
+    fn evaluation_failed(&self) -> bool {
+        self.policy.is_some()
+            && self
+                .table
+                .export_chain
+                .as_ref()
+                .is_some_and(|chain| chain.hit_counters().eval_errors() > 1)
+    }
+
     fn stop_scan(&mut self, loc_rib: &mut crate::loc_rib::LocRib) {
         self.memo = ExportMemo::default();
         let displaced = loc_rib.stop_registration_scan();
@@ -1565,15 +1576,7 @@ impl RibManager {
                 self.compare_reload_rows(comparison, &mut job.table, &prefixes);
             }
         }
-        // Errors are never subtracted, so a second one already decides the
-        // fallback at publication. Stop before staging the rest of the table.
-        if job.policy.is_some()
-            && job
-                .table
-                .export_chain
-                .as_ref()
-                .is_some_and(|chain| chain.hit_counters().eval_errors() > 1)
-        {
+        if job.evaluation_failed() {
             Err(job)
         } else {
             Ok(job)
@@ -1600,6 +1603,10 @@ impl RibManager {
                     PacedFallbackCause::Lag,
                     job.peer,
                 );
+            }
+            if job.evaluation_failed() {
+                self.fallback_policy_first_group(job);
+                return;
             }
             if !complete {
                 self.first_group_build = Some(job);
@@ -1896,7 +1903,7 @@ impl RibManager {
         {
             record.registration_policy_fallback = true;
             self.note_paced_fallback(
-                PacedJob::FirstGroupBuild,
+                job.paced_job(),
                 PacedFallbackCause::PolicyEvaluation,
                 job.peer,
             );

@@ -3,6 +3,8 @@
 //! encodes all of them in its last turn.
 use std::sync::atomic::AtomicUsize;
 
+mod both_checks;
+
 use super::*;
 use crate::manager::update_groups::ENCODE_AT_COMMIT;
 use crate::update::{
@@ -84,14 +86,19 @@ impl ExactExportSnapshot for LengthSnapshot {
         &self,
         candidate: ExactExportCandidate<'_>,
     ) -> Result<ExactExportResult, ExactExportError> {
-        let ExactExportCandidate::Unicast { route, .. } = candidate else {
+        let ExactExportCandidate::Unicast {
+            route,
+            next_hop_override,
+        } = candidate
+        else {
             unreachable!("only unicast paths here");
         };
         let med = route.attributes.iter().find_map(|attr| match attr {
             PathAttribute::Med(med) => Some(*med as usize),
             _ => None,
         });
-        self.result(med.unwrap_or(60) + if self.longer { LONGER } else { 0 })
+        let extra = both_checks::extra(route, next_hop_override);
+        self.result(med.unwrap_or(60) + extra + if self.longer { LONGER } else { 0 })
     }
 
     fn reuse_successful_probes(

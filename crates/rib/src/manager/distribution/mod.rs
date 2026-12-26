@@ -339,6 +339,9 @@ pub(in crate::manager) struct SharedUnicastProbeCache {
         Arc<Vec<crate::route::Route>>,
         super::update_groups::PagedEncodings,
     )>,
+    /// A shared row that a member could not take. The next one tries it
+    /// before it encodes them all.
+    refused_row: Option<(Arc<Vec<crate::route::Route>>, usize)>,
 }
 
 /// Deferred advertised-state input for the ordinary clean grouped path.
@@ -1055,6 +1058,29 @@ struct SharedUnicastProbeCacheEntry {
 }
 
 impl SharedUnicastProbeCache {
+    /// Whether the shared row that an earlier member could not take is too
+    /// long for this one as well.
+    fn refused_again(
+        &self,
+        announce: &Arc<Vec<crate::route::Route>>,
+        next_hop_override: &[Option<rustbgpd_policy::NextHopAction>],
+        snapshot: &dyn crate::update::ExactExportSnapshot,
+    ) -> bool {
+        let refused = self.refused_row.as_ref();
+        refused.is_some_and(|(rows, at)| {
+            if !Arc::ptr_eq(rows, announce) {
+                return false;
+            }
+            #[cfg(test)]
+            super::slice_timing::record_work("encoded_rows", 1);
+            let row = crate::update::ExactExportCandidate::Unicast {
+                route: &rows[*at],
+                next_hop_override: next_hop_override[*at].as_ref(),
+            };
+            snapshot.probe_announcement(row).is_err()
+        })
+    }
+
     fn payload_key(
         announce: &Arc<Vec<crate::route::Route>>,
         next_hop_override: &Arc<Vec<Option<rustbgpd_policy::NextHopAction>>>,
@@ -6999,7 +7025,7 @@ impl RibManager {
             defer_grouped_refresh_prior,
             force_unicast_replay: _,
             clean_sibling_delta: _,
-            complete: _,
+            complete,
             on_proof_refusal,
             held_policy_release_page,
             staged_departure_group,
@@ -8477,16 +8503,37 @@ impl RibManager {
                 // cannot move the receipt. Move it from local provenance; a
                 // send that cannot be counted clears it at commit.
                 let vpn = !(vpn_announce.is_empty() && vpn_withdraw.is_empty());
-                (!vpn)
+                // A full group resync without a baseline sends every open
+                // VPN family, unlike a delta or a single-family replay.
+                // Count the final rows even though the writer is still dirty.
+                let full_vpn = vpn
+                    && complete == Some([true; 2])
+                    && without_record.is_some()
+                    && self.vpn_grouped_member_of(peer).is_some()
+                    && !self.pending_regroup_baseline.contains_key(&peer);
+                (!vpn || full_vpn)
                     .then(|| {
-                        self.proofless_admitted_counts(
+                        let mut counts = self.proofless_admitted_counts(
                             peer,
                             receipt,
                             without_record.unwrap_or_default(),
                             &announce,
                             &withdraw,
                             announce_source_exclusion,
-                        )
+                        )?;
+                        if full_vpn {
+                            let mut sent = [0; 2];
+                            for route in vpn_announce.iter() {
+                                self.replacement_checkpoint(false);
+                                sent[usize::from(route.afi_safi().0 == Afi::Ipv6)] += 1;
+                            }
+                            for (slot, afi) in [Afi::Ipv4, Afi::Ipv6].into_iter().enumerate() {
+                                if !self.selection_deferred((afi, Safi::MplsVpn)) {
+                                    counts[2 + slot] = sent[slot];
+                                }
+                            }
+                        }
+                        Some(counts)
                     })
                     .flatten()
                     .or_else(|| {
@@ -11347,12 +11394,6 @@ impl RibManager {
         if let Some(new_denials) = inventory.new_denials {
             self.denials_compared(source, destination, new_denials);
         }
-        if paged_build {
-            let group = self.group_ribs.get_mut(&destination);
-            group
-                .expect("ensured destination")
-                .stop_private_denial_counts();
-        }
         // Controlled movers find their own corrections through the index.
         if inventory.fallback_changed {
             let readiness = &self.replacement_readiness;
@@ -12358,6 +12399,9 @@ impl RibManager {
                     return Err("shared payload exceeds the member's message ceiling");
                 }
                 None => {
+                    if probe_cache.refused_again(announce, next_hop_override, snapshot.as_ref()) {
+                        return Err("shared payload exact-export probe rejected");
+                    }
                     let mut candidates: Vec<crate::update::ExactExportCandidate<'_>> = announce
                         .iter()
                         .inspect(|_| self.replacement_checkpoint(false))
@@ -12391,6 +12435,11 @@ impl RibManager {
                             .inspect(|_| self.replacement_checkpoint(false))
                             .any(Result::is_err)
                     {
+                        probe_cache.refused_row = results
+                            .iter()
+                            .inspect(|_| self.replacement_checkpoint(false))
+                            .position(Result::is_err)
+                            .map(|at| (Arc::clone(announce), at));
                         super::retire_vec(&mut results, &mut || {
                             self.replacement_checkpoint(false);
                         });
@@ -14222,7 +14271,7 @@ impl RibManager {
     /// is settled: each withdrawal carries this writer's local provenance,
     /// and the receipt's own witness places each announced key on the wire or
     /// off it. An unsettled key makes it `None`, so the witness fails closed
-    /// until the release. The caller does the same for a VPN change. Markers,
+    /// until the release. The caller counts VPN rows separately. Markers,
     /// or withdrawals from an exact zero, keep it.
     ///
     /// Of a `complete` family the send names every row that the peer should

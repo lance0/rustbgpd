@@ -242,10 +242,10 @@ fn a_flow_spec_hold_keeps_a_lost_source_in_one_step() {
     drop(tx);
 }
 
-/// A release that is finishing while an older validation walk keeps its
-/// selection staged is still not a sole waiting family for source loss.
+/// The hold is over, but an open validation walk delays the first selection of
+/// the family. Until then a source leaves in pages, as beside a hold.
 #[test]
-fn finishing_release_during_validation_walk_keeps_selection_release_fallback() {
+fn a_source_leaves_in_pages_while_a_walk_delays_the_other_familys_release() {
     let (tx, rx) = mpsc::channel(64);
     let mut m = manager(rx);
     for msg in receive_only_waiter(peer_v4(SOURCE), 1, &[V4]) {
@@ -257,6 +257,7 @@ fn finishing_release_during_validation_walk_keeps_selection_release_fallback() {
     m.handle_update(update(SOURCE, v4_rows(ROWS)));
     drain_route_chunks(&mut m);
     m.handle_update(update(V6_WAITER, v6_rows(7)));
+    drain_route_chunks(&mut m);
     m.handle_update(end_of_rib(SOURCE, V4));
     drain_unicast_release(&mut m);
     assert!(m.selection_deferred(V6));
@@ -274,13 +275,18 @@ fn finishing_release_during_validation_walk_keeps_selection_release_fallback() {
     assert!(m.validation_walk.is_some(), "validation walk must be open");
     m.expire_selection_deferral();
     assert!(m.selection_deferred(V6), "release waits for the walk");
-    let metrics = m.metrics.clone();
     m.handle_update(down(SOURCE));
-    assert_paced_fallbacks_where(
-        &metrics,
-        |job| job == "source_departure",
-        &[("source_departure", "selection_release", 1.0)],
-    );
+    assert!(m.paging_source_input());
+    while m.source_departure.is_some() {
+        assert!(m.selection_deferred(V6));
+        m.advance_source_departure();
+    }
+    assert_paced_fallbacks_where(&m.metrics, |job| job == "source_departure", &[]);
+    assert!(m.loc_rib.is_empty());
+    while m.advance_validation_walk() {}
+    assert!(m.validation_walk.is_none());
+    drain_unicast_release(&mut m);
+    assert_eq!(m.loc_rib.len(), 7);
     drop(tx);
 }
 
