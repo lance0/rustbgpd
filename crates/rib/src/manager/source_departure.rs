@@ -231,20 +231,19 @@ pub(super) struct RefusalCleanup {
     pub(super) looked_up: Vec<PeerId>,
     /// Large clients lost the lookup, and no fallback counts this departure.
     pub(super) uncounted: bool,
-    /// The highest path ID a page looks up. A VPN UPDATE between two pages
-    /// can add higher ones, which its prefix then looks up as well.
-    path_id_max: u32,
     /// The other clients. After the last page a turn prunes whole sets, up to
     /// about [`super::ROUTES_RECEIVED_CHUNK_SIZE`] entries.
     others: Option<Vec<PeerId>>,
 }
 
 impl RefusalCleanup {
-    /// The most keys a page may look up.
-    fn width(&self) -> usize {
+    /// The most keys a page may look up. An UPDATE between two pages can raise
+    /// the highest refused path ID, which makes the next pages narrower.
+    fn width(&self, path_id_max: u32) -> usize {
         QUIET_PAGE_RECEIVER_KEYS
-            .checked_div(self.looked_up.len() * (self.path_id_max as usize + 1))
+            .checked_div(self.looked_up.len() * (path_id_max as usize + 1))
             .unwrap_or(usize::MAX)
+            .max(1)
     }
 }
 
@@ -333,7 +332,7 @@ impl SourceDeparture {
         self.peers[at..].iter().take(limit).copied().collect()
     }
 
-    fn next_page(&mut self, quiet: bool) -> Option<Page> {
+    fn next_page(&mut self, quiet: bool, path_id_max: u32) -> Option<Page> {
         // An arrival waits for the pinned page to reach its entire roster:
         // a plain group page keeps its width whatever the roster, but quiet
         // private and ranked pages narrow as the roster grows. A waiting
@@ -372,7 +371,7 @@ impl SourceDeparture {
                     }
                     Exporters::Mixed => page_width(keys.len(), KEYS_PER_PAGE, KEYS_PER_PAGE),
                 }
-                .min(self.refusals.width());
+                .min(self.refusals.width(path_id_max));
                 let mut page: HashSet<_> =
                     keys.drain(keys.len().saturating_sub(key_limit)..).collect();
                 self.page_rows = page.len() * self.peers.len();
@@ -922,7 +921,7 @@ impl RibManager {
                 match rib.take_vpn_departure_page(
                     &mut work.later.vpn_bucket,
                     QUIET_UNIT_RECEIVER_KEYS,
-                    vpn_width.min(work.refusals.width()),
+                    vpn_width.min(work.refusals.width(self.refused_path_id_max)),
                     &mut visit,
                 ) {
                     Some(keys) => vpn = keys,
@@ -1152,7 +1151,7 @@ impl RibManager {
             .as_mut()
             .expect("departure owns the actor");
         let page = work.page.take().or_else(|| {
-            let page = work.next_page(quiet);
+            let page = work.next_page(quiet, self.refused_path_id_max);
             #[cfg(test)]
             if page.is_some() {
                 DEPARTURE_PAGES.set(DEPARTURE_PAGES.get() + 1);
@@ -1269,7 +1268,6 @@ impl RibManager {
         RefusalCleanup {
             looked_up,
             uncounted: lost,
-            path_id_max,
             others: None,
         }
     }

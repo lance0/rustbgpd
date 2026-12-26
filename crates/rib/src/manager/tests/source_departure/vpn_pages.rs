@@ -367,3 +367,48 @@ async fn vpn_routes_that_all_expire_leave_in_pages() {
         assert!(wire.is_empty());
     }
 }
+
+/// A group member that was refused every route gets no withdrawal, and one
+/// page looks up at most `QUIET_PAGE` refusals, also if an UPDATE between two
+/// pages raises the highest refused path ID.
+#[tokio::test(start_paused = true)]
+async fn vpn_departure_refusal_lookups_follow_the_highest_path_id() {
+    let (_tx, mut manager, mut receivers) = setup(&[Kind::Grouped]);
+    let refused = peer_v4(Ipv4Addr::new(10, 1, 0, 9));
+    manager.handle_update(RibUpdate::SetPeerExportEncoder {
+        peer: refused,
+        session_id: 1,
+        encoder: ReusableExactExportEncoder::with_limits(1, 1, 5_000, 4_096),
+    });
+    receivers.push(vpn_join(&mut manager, 8, Kind::Grouped));
+    assert!(manager.vpn_grouped_member_of(refused).is_some());
+    let rows = 8_000;
+    feed(&mut manager, SOURCE, rows, 200);
+    let marks = |manager: &RibManager| {
+        manager
+            .peer_unexportable
+            .get(&refused)
+            .map_or(0, HashSet::len)
+    };
+    assert_eq!(marks(&manager), rows as usize);
+    manager.handle_update(down(SOURCE));
+    manager.poll_source_departure_turn();
+    // What an UPDATE that leaves path ID 255 refused does.
+    manager.refused_path_id_max = 255;
+    let mut last = marks(&manager);
+    let mut most = 0;
+    while manager.source_departure.is_some() {
+        manager.poll_source_departure_turn();
+        let left = marks(&manager);
+        most = most.max((last - left) * 256);
+        last = left;
+    }
+    assert_eq!(last, 0);
+    let mut wire = Wire::new();
+    assert_eq!(
+        read(&mut receivers[1], &mut wire),
+        0,
+        "a withdrawal of a refused route"
+    );
+    assert!(most <= QUIET_PAGE, "one page looked up {most} refusals");
+}

@@ -2050,7 +2050,9 @@ goes on with the next client. A single client is never split, so a client whose
 export policy takes longer than that for one page gets a turn of its own. A VPN
 page has no such limit in time. With clients outside a group it evaluates up to
 8,192 routes (16 per client with more than 512 clients) in one turn, which takes
-long only if their export policies are very long.
+long only if their export policies are very long. If all clients are grouped, the
+page is wide even if each group has a single client, so 64 such groups can mean
+about 65,000 policy evaluations in one turn.
 
 - *Other families.* FlowSpec, labeled and RT-Constrain routes have no pages. Up to
   1,024 of them together leave in the turn that starts the job. A usual PE has

@@ -200,7 +200,6 @@ impl<K, V, const SPLIT: usize, const N: usize, const PRESIZE: usize>
         }
     }
 
-    /// Remove every entry, keeping the shard tables' allocations.
     /// Take the entries of up to `buckets` buckets out, from `*next` (shard,
     /// bucket) on, and hand each bucket's entry to `take` until it returns
     /// false. Returns false when no bucket is left. The map must not change
@@ -231,6 +230,7 @@ impl<K, V, const SPLIT: usize, const N: usize, const PRESIZE: usize>
         true
     }
 
+    /// Remove every entry, keeping the shard tables' allocations.
     pub(crate) fn clear(&mut self) {
         self.shards_mut().iter_mut().for_each(Shard::clear);
     }
