@@ -1,11 +1,10 @@
 ### Fixed
 
-- Retire `peer_unexportable` entries for live VPN and labeled unicast routes
-  when export policy, suppression, or RT-Constrain filtering stops exporting
-  them, at O(1) lookup cost per handled route (and linear in a grouped VPN
-  resync).
-  **Operator-visible:** re-permitting or re-subscribing a previously refused
-  VPN or labeled route records a fresh `bgp_exact_export_rejections_total`
-  refusal episode, and subsequent policy reloads no longer fall back with
-  `bgp_rib_paced_fallback_total{cause="ineligible_shape"}` after all refused
-  routes are filtered out.
+- A VPN or labeled-unicast route that a client could not be sent, for example
+  because its UPDATE is too long, no longer counts as refused after export
+  policy, suppression or RT-Constrain has stopped it.
+  **Operator-visible:** if the route is permitted again and still cannot be
+  sent, `bgp_exact_export_rejections_total` counts it again. Policy reloads for
+  a client whose refused routes are all stopped no longer add
+  `bgp_rib_paced_fallback_total{cause="ineligible_shape"}`. A client that fell
+  behind can get more withdrawals of routes it never had, which BGP ignores.

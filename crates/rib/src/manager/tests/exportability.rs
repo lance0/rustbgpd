@@ -4297,6 +4297,7 @@ fn setup_refusal_manager(
     rejected: impl IntoIterator<Item = ExactExportKey>,
     private: bool,
     channel_cap: usize,
+    paths: u32,
 ) -> (
     RibManager,
     mpsc::Receiver<RibUpdate>,
@@ -4329,13 +4330,17 @@ fn setup_refusal_manager(
         peer_router_id: peer_ip,
         outbound_tx: out,
         export_policy: None,
+        add_path_send_families: if paths > 1 {
+            super::add_path_limits(sendable_families.clone(), paths)
+        } else {
+            vec![]
+        },
         sendable_families,
         is_ebgp: true,
         route_reflector_client: false,
         orr_vantage: None,
         per_client_best: false,
         interpret_rfc1997: true,
-        add_path_send_families: vec![],
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -4394,6 +4399,7 @@ async fn refused_private_vpn_and_labeled_keys_retire_when_policy_denies() {
         [vpn_key.clone(), labeled_key.clone()],
         true,
         16,
+        1,
     );
     manager.handle_update(RibUpdate::VpnRoutesReceived {
         peer: peer_v4(source),
@@ -4473,6 +4479,7 @@ async fn refused_vpn_keys_retire_when_rtc_filter_drops_them() {
             vec![(Afi::Ipv4, Safi::MplsVpn), (Afi::Ipv4, Safi::RtConstrain)],
             [vpn_key.clone()],
             private,
+            1,
             1,
         );
         assert_eq!(manager.vpn_grouped_member_of(peer).is_some(), !private);
@@ -4558,7 +4565,7 @@ fn single_change_refusal_work(refused_count: u32, labeled: bool, private: bool) 
     }
     let target_key = rejected[0].clone();
     let (mut manager, _dummy, mut out_rx) =
-        setup_refusal_manager(source, peer_ip, vec![family], rejected, private, 16);
+        setup_refusal_manager(source, peer_ip, vec![family], rejected, private, 16, 1);
     if !labeled {
         assert_eq!(manager.vpn_grouped_member_of(peer).is_some(), !private);
     }
@@ -4662,6 +4669,7 @@ fn vpn_resync_refusal_work(count: u32, private: bool) -> usize {
         rejected,
         private,
         16,
+        1,
     );
     assert_eq!(manager.vpn_grouped_member_of(peer).is_some(), !private);
     manager.handle_update(RibUpdate::VpnRoutesReceived {
@@ -4709,4 +4717,146 @@ async fn vpn_and_labeled_refusal_retirement_work_is_flat_and_resync_linear() {
             "private={private}: resync work grew super-linearly from 100 to 1000 ({small} -> {large})"
         );
     }
+}
+
+/// Both paths of an Add-Path client are refused. When policy stops the second,
+/// its refusal ends and the first, which is still offered, stays.
+#[tokio::test]
+async fn an_add_path_refusal_ends_with_its_own_path() {
+    use rustbgpd_policy::{CommunityMatch, Policy, PolicyAction, PolicyChain};
+
+    const DENIED: u32 = 0xFDE8_029A;
+    let mut deny = super::update_groups::deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
+    deny.prefix = None;
+    deny.match_community = vec![CommunityMatch::Standard { value: DENIED }];
+    let policy = PolicyChain::new(vec![Policy {
+        entries: vec![deny],
+        default_action: PolicyAction::Permit,
+    }]);
+    let first = Ipv4Addr::new(192, 0, 2, 10);
+    let second = Ipv4Addr::new(192, 0, 2, 11);
+    let peer_ip = Ipv4Addr::new(10, 0, 1, 5);
+    for labeled in [false, true] {
+        let key = |path_id| {
+            if labeled {
+                let mut key = make_labeled_rib_route(first, 0, 200, 100).key();
+                key.path_id = path_id;
+                ExactExportKey::Labeled(key)
+            } else {
+                let mut key = make_vpn_rib_route(first, 0, 100, 100).key();
+                key.path_id = path_id;
+                ExactExportKey::Vpn(key)
+            }
+        };
+        let family = if labeled {
+            (Afi::Ipv4, Safi::LabeledUnicast)
+        } else {
+            (Afi::Ipv4, Safi::MplsVpn)
+        };
+        let (mut manager, _dummy, mut out_rx) =
+            setup_refusal_manager(first, peer_ip, vec![family], [key(1), key(2)], true, 16, 2);
+        manager.handle_update(registering_peer_up(peer_v4(second), 0));
+        manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+            peer: peer_v4(peer_ip),
+            expected_registration: None,
+            export_policy: Some(policy.clone()),
+            reply: oneshot::channel().0,
+        });
+        let mut announce = |source: Ipv4Addr, local_pref, communities: Vec<u32>| {
+            let tag = |attributes: &mut Arc<AttrSet>| {
+                AttrSet::edit(attributes, |attrs| {
+                    attrs.push(PathAttribute::Communities(communities));
+                });
+            };
+            manager.handle_update(if labeled {
+                let mut route = make_labeled_rib_route(source, 0, 200, local_pref);
+                tag(&mut route.attributes);
+                RibUpdate::LabeledRoutesReceived {
+                    peer: peer_v4(source),
+                    session_id: 0,
+                    announced: vec![route],
+                    withdrawn: vec![],
+                }
+            } else {
+                let mut route = make_vpn_rib_route(source, 0, 100, local_pref);
+                tag(&mut route.attributes);
+                RibUpdate::VpnRoutesReceived {
+                    peer: peer_v4(source),
+                    session_id: 0,
+                    announced: vec![route],
+                    withdrawn: vec![],
+                }
+            });
+            while out_rx.try_recv().is_ok() {}
+            manager.peer_unexportable[&peer_v4(peer_ip)].clone()
+        };
+        announce(first, 200, vec![]);
+        assert_eq!(
+            announce(second, 100, vec![]),
+            HashSet::from([key(1), key(2)])
+        );
+        assert_eq!(announce(second, 100, vec![DENIED]), HashSet::from([key(1)]));
+    }
+}
+
+/// A client that is behind leaves its update group with a withdrawal to come
+/// for a route it was refused. The refusal outlives the private client's
+/// staging of that route, so the client gets no withdrawal of a route it never
+/// had, and ends with the resync.
+#[tokio::test]
+async fn a_refusal_outlives_staging_until_the_owed_withdrawal_is_dropped() {
+    let source = Ipv4Addr::new(192, 0, 2, 10);
+    let peer_ip = Ipv4Addr::new(10, 0, 1, 6);
+    let peer = peer_v4(peer_ip);
+    let refused = vpn_route_at(source, 0);
+    let key = ExactExportKey::Vpn(refused.key());
+    let vpn = vec![(Afi::Ipv4, Safi::MplsVpn)];
+    let (mut manager, _dummy, mut out_rx) =
+        setup_refusal_manager(source, peer_ip, vpn, [key.clone()], false, 1, 1);
+    assert!(manager.vpn_grouped_member_of(peer).is_some());
+    // No room for a record of what the client has.
+    manager.pending_group_admitted.set_test_daemon_limit(0);
+    let suppressed = |med| {
+        let mut route = refused.clone();
+        AttrSet::edit(&mut route.attributes, |attrs| {
+            attrs.push(PathAttribute::Communities(vec![0xFFFF_FF02]));
+            attrs.push(PathAttribute::Med(med));
+        });
+        route
+    };
+    let announce = |manager: &mut RibManager, route: VpnRibRoute| {
+        manager.handle_update(RibUpdate::VpnRoutesReceived {
+            peer: peer_v4(source),
+            session_id: 0,
+            announced: vec![route],
+            withdrawn: vec![],
+        });
+    };
+    while out_rx.try_recv().is_ok() {}
+    announce(&mut manager, refused.clone());
+    // The first route fills the writer and the second leaves the client behind.
+    announce(&mut manager, vpn_route_at(source, 1));
+    announce(&mut manager, vpn_route_at(source, 2));
+    assert!(manager.dirty_peers.contains(&peer));
+    announce(&mut manager, suppressed(1));
+    manager.handle_update(RibUpdate::PeerSlowState {
+        peer,
+        session_id: 1,
+        slow: true,
+    });
+    assert!(manager.vpn_grouped_member_of(peer).is_none());
+    assert!(
+        manager.pending_extra_withdraws[&peer]
+            .vpn
+            .contains(&refused.nlri.key())
+    );
+
+    announce(&mut manager, suppressed(2));
+    assert!(manager.peer_unexportable[&peer].contains(&key));
+    while out_rx.try_recv().is_ok() {}
+    manager.resync_dirty_peers(true);
+    let resync = delivered(out_rx.try_recv().expect("resync"));
+    assert_eq!(resync.vpn_announce.len(), 2);
+    assert_eq!(resync.vpn_withdraw, []);
+    assert!(!manager.peer_unexportable.contains_key(&peer));
 }

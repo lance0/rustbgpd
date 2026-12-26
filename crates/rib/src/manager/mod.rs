@@ -892,8 +892,6 @@ struct VpnLabeledStagingContext<'a> {
     add_path_send_limits: Option<&'a HashMap<(Afi, Safi), u32>>,
     add_path_send_families: &'a [(Afi, Safi)],
     export_pol: Option<&'a PolicyChain>,
-    rejected: Option<&'a HashSet<ExactExportKey>>,
-    refused_path_id_max: u32,
     force: bool,
 }
 
@@ -1162,6 +1160,9 @@ pub struct RibManager {
     /// The highest unicast outbound path ID ever refused, so a prefix's
     /// refusals can be looked up without reading a client's whole set.
     refused_path_id_max: u32,
+    /// The same for VPN and labeled routes, apart so that a high rank there
+    /// costs a unicast source departure nothing.
+    refused_labeled_path_id_max: u32,
     #[cfg(test)]
     grouped_advertised_count_calls: std::sync::atomic::AtomicUsize,
     /// Complete EVPN feed builds started, for work regressions.
@@ -3928,6 +3929,7 @@ impl RibManager {
             peer_export_encoders: HashMap::new(),
             peer_unexportable: HashMap::new(),
             refused_path_id_max: 0,
+            refused_labeled_path_id_max: 0,
             #[cfg(test)]
             grouped_advertised_count_calls: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]

@@ -4178,8 +4178,6 @@ impl RibManager {
             add_path_send_limits: self.peer_add_path_send_limits.get(&peer),
             add_path_send_families: &add_path_send_families,
             export_pol: self.export_policy_for(peer),
-            rejected: None,
-            refused_path_id_max: 0,
             force: false,
         };
 
@@ -4290,8 +4288,6 @@ impl RibManager {
             add_path_send_limits: self.peer_add_path_send_limits.get(&peer),
             add_path_send_families: &add_path_send_families,
             export_pol: self.export_policy_for(peer),
-            rejected: None,
-            refused_path_id_max: 0,
             force: false,
         };
 

@@ -141,10 +141,13 @@ impl RibManager {
             self.adjust_group_rejection(peer, &key, true, staged_unicast);
             self.unicast_release.rejections.record(peer, &key, true);
             match key {
-                ExactExportKey::Unicast(_, path_id)
-                | ExactExportKey::Vpn(VpnRibRouteKey { path_id, .. })
-                | ExactExportKey::Labeled(crate::route::LabeledRibRouteKey { path_id, .. }) => {
+                ExactExportKey::Unicast(_, path_id) => {
                     self.refused_path_id_max = self.refused_path_id_max.max(path_id);
+                }
+                ExactExportKey::Vpn(VpnRibRouteKey { path_id, .. })
+                | ExactExportKey::Labeled(crate::route::LabeledRibRouteKey { path_id, .. }) => {
+                    self.refused_labeled_path_id_max =
+                        self.refused_labeled_path_id_max.max(path_id);
                 }
                 _ => {}
             }

@@ -1412,6 +1412,44 @@ fn orf_warn_due(
     (count.is_power_of_two(), *count)
 }
 
+/// A client's refused keys, with the highest refused VPN or labeled path ID.
+type RefusedKeys<'a> = (&'a HashSet<ExactExportKey>, u32);
+
+/// The refused keys of the routes that a staging pass handled without
+/// offering them. A refused row is not in Adj-RIB-Out, so each pass offers it
+/// again for as long as the client may have it.
+fn stale_refusals<K: Fn(u32) -> ExactExportKey>(
+    refused: Option<RefusedKeys<'_>>,
+    send_limits: Option<&HashMap<(Afi, Safi), u32>>,
+    handled: impl Iterator<Item = K>,
+    offered: impl Iterator<Item = ExactExportKey>,
+    checkpoint: &mut impl FnMut(),
+) -> Vec<ExactExportKey> {
+    let mut stale = Vec::new();
+    let Some((refused, path_id_max)) = refused else {
+        return stale;
+    };
+    let send_max = send_limits.and_then(|limits| limits.values().copied().max());
+    let path_id_max = path_id_max.min(send_max.unwrap_or(0));
+    for key_at in handled {
+        for path_id in 0..=path_id_max {
+            checkpoint();
+            stale.extend(Some(key_at(path_id)).filter(|key| refused.contains(key)));
+        }
+    }
+    if !stale.is_empty() {
+        let offered: HashSet<_> = offered
+            .inspect(|_| checkpoint())
+            .filter(|key| refused.contains(key))
+            .collect();
+        stale.retain(|key| {
+            checkpoint();
+            !offered.contains(key)
+        });
+    }
+    stale
+}
+
 impl RibManager {
     /// Whether the member's resolved prior slot — RFC 7947 fallback
     /// included — was admitted to its wire.
@@ -16856,7 +16894,7 @@ impl RibManager {
                     let mut vpn_withdraw = Vec::new();
                     let mut labeled_announce = Vec::new();
                     let mut labeled_withdraw = Vec::new();
-                    let mut retired_vpn_labeled_rejections = Vec::new();
+                    let mut stale_refusals = Vec::new();
                     let mut rtc_announce = Vec::new();
                     let mut rtc_withdraw = Vec::new();
                     let mut group_otc_blocked = Vec::new();
@@ -16963,7 +17001,7 @@ impl RibManager {
                                         group,
                                         peer,
                                         member_filter.as_ref(),
-                                        &mut retired_vpn_labeled_rejections,
+                                        &mut stale_refusals,
                                     );
                                 }
                             } else if let Some(stage) = group_stage.get(&gid) {
@@ -17654,11 +17692,11 @@ impl RibManager {
                         add_path_send_limits: peer_add_path_send_limits,
                         add_path_send_families: &peer_add_path_send_families,
                         export_pol: export_pol.as_ref(),
-                        rejected: self.peer_unexportable.get(&peer),
-                        refused_path_id_max: self.refused_path_id_max,
                         force: is_force,
                     };
 
+                    let refused = (self.peer_unexportable.get(&peer))
+                        .map(|keys| (keys, self.refused_labeled_path_id_max));
                     // A VPN-staging group member's VPN resync was assembled from
                     // the group table above — no per-peer staging, no policy
                     // re-evaluation.
@@ -17676,17 +17714,18 @@ impl RibManager {
                                     policy_stats: &mut *policy_stats,
                                     peer_label: target_peer_label,
                                 };
-                                Self::stage_vpn_routes_with_checkpoint(
+                                let stale = Self::stage_vpn_routes_with_checkpoint(
                                     &vpn_labeled_context,
                                     keys,
                                     &mut target,
                                     rtc_filter.as_ref(),
                                     &mut vpn_announce,
                                     &mut vpn_withdraw,
-                                    Some(&mut retired_vpn_labeled_rejections),
+                                    refused,
                                     Some(export_memo.partition()),
                                     &mut || checkpoint(),
                                 );
+                                stale_refusals.extend(stale);
                                 vpn_announce.len() + vpn_withdraw.len() - before
                             },
                         );
@@ -17711,16 +17750,17 @@ impl RibManager {
                                     policy_stats: &mut *policy_stats,
                                     peer_label: target_peer_label,
                                 };
-                                Self::stage_labeled_routes_with_checkpoint(
+                                let stale = Self::stage_labeled_routes_with_checkpoint(
                                     &vpn_labeled_context,
                                     keys,
                                     &mut target,
                                     &mut labeled_announce,
                                     &mut labeled_withdraw,
-                                    Some(&mut retired_vpn_labeled_rejections),
+                                    refused,
                                     Some(export_memo.partition()),
                                     &mut || checkpoint(),
                                 );
+                                stale_refusals.extend(stale);
                                 labeled_announce.len() + labeled_withdraw.len() - before
                             },
                         );
@@ -18445,8 +18485,8 @@ impl RibManager {
                         &mut current_policy_filtered_routes,
                         is_dirty && !commit_refused && !self.dirty_peers.contains(&peer),
                     );
-                    if !commit_refused && !retired_vpn_labeled_rejections.is_empty() {
-                        self.clear_exact_export_rejections(peer, retired_vpn_labeled_rejections);
+                    if !commit_refused {
+                        self.clear_exact_export_rejections(peer, stale_refusals);
                     }
                     super::retire_hash_set(&mut effective_flowspec_rules, &mut || {
                         self.replacement_checkpoint(false);

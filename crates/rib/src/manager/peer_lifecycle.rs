@@ -5025,8 +5025,6 @@ impl RibManager {
             add_path_send_limits: self.peer_add_path_send_limits.get(&peer),
             add_path_send_families: &peer_add_path_send_families,
             export_pol: export_pol.as_ref(),
-            rejected: None,
-            refused_path_id_max: 0,
             force: false, // initial dump — equality check is correct
         };
         if !all_l3vpn_keys.is_empty() && !vpn_group_replayed {

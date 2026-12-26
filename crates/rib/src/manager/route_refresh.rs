@@ -1557,7 +1557,7 @@ impl RibManager {
         let mut vpn_withdraw = Vec::new();
         let mut labeled_announce = Vec::new();
         let mut labeled_withdraw = Vec::new();
-        let mut retired_vpn_labeled_rejections = Vec::new();
+        let mut stale_refusals = Vec::new();
         let mut rtc_announce = Vec::new();
         let mut rtc_withdraw = Vec::new();
         let export_pol = self
@@ -1937,8 +1937,6 @@ impl RibManager {
                         add_path_send_limits: self.peer_add_path_send_limits.get(&peer),
                         add_path_send_families: &peer_add_path_send_families,
                         export_pol: export_pol.as_ref(),
-                        rejected: self.peer_unexportable.get(&peer),
-                        refused_path_id_max: self.refused_path_id_max,
                         force: true, // a refresh re-emits unchanged rows
                     };
                     let mut target = super::distribution::ExportTarget::Peer {
@@ -1949,14 +1947,15 @@ impl RibManager {
                         policy_stats: &mut *policy_stats,
                         peer_label: &target_peer_label,
                     };
-                    Self::stage_vpn_routes_with_checkpoint(
+                    stale_refusals = Self::stage_vpn_routes_with_checkpoint(
                         &context,
                         &vpn_keys,
                         &mut target,
                         rtc_filter.as_ref(),
                         &mut vpn_announce,
                         &mut vpn_withdraw,
-                        Some(&mut retired_vpn_labeled_rejections),
+                        (self.peer_unexportable.get(&peer))
+                            .map(|keys| (keys, self.refused_labeled_path_id_max)),
                         Some(&mut self.export_intern),
                         &mut || {
                             super::replacement_readiness_checkpoint(
@@ -2017,8 +2016,6 @@ impl RibManager {
                     add_path_send_limits: self.peer_add_path_send_limits.get(&peer),
                     add_path_send_families: &peer_add_path_send_families,
                     export_pol: export_pol.as_ref(),
-                    rejected: self.peer_unexportable.get(&peer),
-                    refused_path_id_max: self.refused_path_id_max,
                     force: true, // a refresh re-emits unchanged rows
                 };
                 let mut target = super::distribution::ExportTarget::Peer {
@@ -2029,13 +2026,14 @@ impl RibManager {
                     policy_stats: &mut *policy_stats,
                     peer_label: &target_peer_label,
                 };
-                Self::stage_labeled_routes_with_checkpoint(
+                stale_refusals = Self::stage_labeled_routes_with_checkpoint(
                     &context,
                     &labeled_keys,
                     &mut target,
                     &mut labeled_announce,
                     &mut labeled_withdraw,
-                    Some(&mut retired_vpn_labeled_rejections),
+                    (self.peer_unexportable.get(&peer))
+                        .map(|keys| (keys, self.refused_labeled_path_id_max)),
                     Some(&mut self.export_intern),
                     &mut || {
                         super::replacement_readiness_checkpoint(&self.replacement_readiness, false);
@@ -2883,9 +2881,7 @@ impl RibManager {
             &all_prefixes,
             &current_policy_filtered_routes,
         );
-        if !retired_vpn_labeled_rejections.is_empty() {
-            self.clear_exact_export_rejections(peer, retired_vpn_labeled_rejections);
-        }
+        self.clear_exact_export_rejections(peer, stale_refusals);
         if matches!(replay_kind, FamilyReplayKind::PeerRefresh { .. }) {
             // Same key-checked reader as `lift_orf_gate`: a completed
             // response must not leave (or create) an empty entry.

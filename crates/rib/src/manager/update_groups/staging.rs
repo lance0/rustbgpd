@@ -1098,8 +1098,6 @@ impl RibManager {
                 add_path_send_limits: None, // Effective cap is inapplicable to grouped peers.
                 add_path_send_families: &[],
                 export_pol: chain.as_ref(),
-                rejected: None,
-                refused_path_id_max: 0,
                 force: false,
             };
             let mut partition = chain
@@ -1125,7 +1123,6 @@ impl RibManager {
                     None,
                     &mut announce,
                     &mut withdraw,
-                    None,
                     &mut export,
                     &mut start_export,
                     &mut || self.replacement_checkpoint(false),
