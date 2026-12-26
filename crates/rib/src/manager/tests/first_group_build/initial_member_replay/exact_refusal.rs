@@ -185,3 +185,57 @@ async fn coalesced_admitted_key_refused_by_exact_export_is_withdrawn() {
     assert!(!manager.dirty_peers.contains(&peer));
     assert!(rx.is_empty());
 }
+
+// Two changes of a route wait in the log while the writer is full: a version
+// that can't be sent, then its withdrawal. The withdrawal's own cleanup runs
+// before the log offers the refused version, so the refusal ends with the
+// page that visits each logged key after the log.
+#[tokio::test(start_paused = true)]
+async fn a_logged_route_that_is_gone_again_does_not_stay_refused() {
+    let (mut manager, _tx, _) = fixture(V4_ROWS);
+    manager.initial_member_replays.min_routes = Some(1);
+    let peer = receiver(1);
+    let mut rx = member(&mut manager, peer, 1, false, false);
+    let first = first_page(&mut manager, &mut rx);
+    let sent = first.announce[0].prefix;
+    let new = prefixes(V4_ROWS + 1)[0];
+    let stays = first.announce[1].prefix;
+    let encoder = MockExactExportEncoder::accepting(1);
+    let keys = [sent, new, stays].map(|prefix| ExactExportKey::Unicast(prefix, 0));
+    encoder.set_profile(2, keys.clone());
+    manager.peer_export_encoders.insert(peer, encoder.clone());
+
+    let changed = [sent, new, stays].map(|prefix| route(prefix, SOURCE, 200));
+    manager.handle_update(test_routes_received(peer_v4(SOURCE), changed.to_vec()));
+    drain_route_chunks(&mut manager);
+    let mut gone = test_routes_received(peer_v4(SOURCE), vec![]);
+    if let RibUpdate::RoutesReceived { withdrawn, .. } = &mut gone {
+        *withdrawn = vec![(sent, 0), (new, 0)];
+    }
+    manager.handle_update(gone);
+    drain_route_chunks(&mut manager);
+    assert!(manager.is_initial_member_replay(peer));
+    assert!(encoder.probed().is_empty(), "the log has not been sent");
+
+    drop(first);
+    let mut withdrawn = BTreeSet::new();
+    let mut last = false;
+    for _ in 0..1024 {
+        manager.wake_initial_member_replay();
+        manager.advance_pending_initial_registration();
+        while let Ok(page) = rx.try_recv() {
+            withdrawn.extend(page.unicast_withdrawals().map(|(prefix, _)| *prefix));
+            last |= !page.end_of_rib.is_empty();
+        }
+        if last {
+            break;
+        }
+    }
+    assert!(last, "no End-of-RIB");
+    assert_eq!(withdrawn, BTreeSet::from([sent, stays]));
+    assert!(keys.iter().all(|key| encoder.probed().contains(key)));
+    assert_eq!(
+        manager.peer_unexportable[&peer],
+        HashSet::from([keys[2].clone()])
+    );
+}

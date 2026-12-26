@@ -160,6 +160,23 @@ impl ExactExportSnapshot for MockExactExportSnapshot {
     }
 }
 
+/// Gives `peer`'s session an encoder that refuses `prefixes`, whatever their
+/// path IDs are.
+pub(super) fn refuse_prefixes(
+    peer: PeerId,
+    session_id: u64,
+    prefixes: impl IntoIterator<Item = Prefix>,
+) -> RibUpdate {
+    let encoder = MockExactExportEncoder::accepting(1);
+    let keys = |prefix| (0..8).map(move |id| ExactExportKey::Unicast(prefix, id));
+    encoder.set_profile(1, prefixes.into_iter().flat_map(keys));
+    RibUpdate::SetPeerExportEncoder {
+        peer,
+        session_id,
+        encoder,
+    }
+}
+
 impl ExactExportEncoder for MockExactExportEncoder {
     fn owner_id(&self) -> u64 {
         1
@@ -4351,7 +4368,7 @@ fn setup_refusal_manager(
     (manager, dummy_rx, out_rx)
 }
 
-fn message_too_long_rejections(manager: &RibManager, peer: PeerId, family: &str) -> f64 {
+pub(super) fn message_too_long_rejections(manager: &RibManager, peer: PeerId, family: &str) -> f64 {
     counter_metric_value(
         &manager.metrics,
         "bgp_exact_export_rejections_total",
@@ -4453,6 +4470,213 @@ async fn refused_private_vpn_and_labeled_keys_retire_when_policy_denies() {
             < f64::EPSILON,
         "re-permitted labeled refusal must record a new rejection episode"
     );
+}
+
+/// A refused IPv4 route of a private client, with one path per prefix or with
+/// Add-Path, is forgotten once export policy denies it, and a route the policy
+/// still permits stays refused.
+#[tokio::test]
+async fn refused_private_unicast_routes_retire_when_policy_denies() {
+    let family = (Afi::Ipv4, Safi::Unicast);
+    let source = Ipv4Addr::new(192, 0, 2, 10);
+    let peer_ip = Ipv4Addr::new(10, 0, 1, 1);
+    let peer = peer_v4(peer_ip);
+    for add_path in [vec![], vec![(family, 2)]] {
+        let prefixes = [1, 2].map(|n| Ipv4Prefix::new(Ipv4Addr::new(198, 51, n, 0), 24));
+        let path_id = u32::from(!add_path.is_empty());
+        let keys = prefixes.map(|prefix| ExactExportKey::Unicast(Prefix::V4(prefix), path_id));
+        let (mut manager, _dummy, mut out_rx) = setup_refusal_manager(
+            source,
+            peer_ip,
+            vec![family],
+            keys.clone(),
+            true,
+            16,
+            add_path,
+        );
+        assert!(manager.grouped_member_of(peer).is_none());
+        manager.handle_update(RibUpdate::RoutesReceived {
+            peer: peer_v4(source),
+            session_id: 0,
+            announced: prefixes.map(|prefix| make_route(prefix, source)).to_vec(),
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(&mut manager);
+        let mut replace = |policy| {
+            let (reply, _done) = oneshot::channel();
+            manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+                peer,
+                expected_registration: None,
+                export_policy: policy,
+                reply,
+            });
+            while let Ok(update) = out_rx.try_recv().map(delivered) {
+                assert!(update.announce.is_empty() && update.withdraw.is_empty());
+            }
+            (
+                manager.peer_unexportable[&peer].clone(),
+                message_too_long_rejections(&manager, peer, "ipv4_unicast").to_string(),
+            )
+        };
+        let deny = deny_prefixes_chain(&[Prefix::V4(prefixes[0])]);
+        assert_eq!(
+            replace(Some(deny)),
+            (HashSet::from([keys[1].clone()]), "2".to_string()),
+            "path ID {path_id}: denied"
+        );
+        assert_eq!(
+            replace(None),
+            (HashSet::from(keys), "3".to_string()),
+            "path ID {path_id}: permitted again"
+        );
+    }
+}
+
+/// A refused route of a private client is forgotten once the client's own
+/// prefix filter excludes it, or the client's role stops it, and is counted
+/// again when it is offered again.
+#[tokio::test]
+async fn refused_private_unicast_routes_retire_when_a_filter_or_role_stops_them() {
+    let family = (Afi::Ipv4, Safi::Unicast);
+    let source = Ipv4Addr::new(192, 0, 2, 10);
+    let peer_ip = Ipv4Addr::new(10, 0, 1, 1);
+    let peer = peer_v4(peer_ip);
+    let route = make_indexed_route(1, source);
+    let mut to_customers = route.clone();
+    AttrSet::edit(&mut to_customers.attributes, |attrs| {
+        attrs.push(PathAttribute::OnlyToCustomer(65_002));
+    });
+    let filter = |match_| {
+        let (reply, _done) = oneshot::channel();
+        RibUpdate::PeerOrfUpdate {
+            peer,
+            session_id: 1,
+            afi: family.0,
+            safi: family.1,
+            when: rustbgpd_wire::WhenToRefresh::Immediate,
+            groups: vec![vec![rustbgpd_wire::AddressPrefixOrf {
+                action: rustbgpd_wire::OrfAction::Add,
+                match_,
+                sequence: 1,
+                min_len: 0,
+                max_len: 32,
+                prefix: Some(Prefix::V4(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0))),
+            }]],
+            reply,
+        }
+    };
+    let received = |route: &Route| {
+        let routes = vec![route.clone()];
+        lifecycle::test_session_routes_received(peer_v4(source), 0, routes)
+    };
+    for add_path in [vec![], vec![(family, 2)]] {
+        let path_id = u32::from(!add_path.is_empty());
+        let key = ExactExportKey::Unicast(route.prefix, path_id);
+        for (stop, offer) in [
+            (
+                filter(rustbgpd_wire::OrfMatch::Deny),
+                filter(rustbgpd_wire::OrfMatch::Permit),
+            ),
+            (received(&to_customers), received(&route)),
+        ] {
+            let (mut manager, _dummy, mut out_rx) = setup_refusal_manager(
+                source,
+                peer_ip,
+                vec![family],
+                [key.clone()],
+                true,
+                16,
+                add_path.clone(),
+            );
+            manager
+                .peer_local_roles
+                .insert(peer, Some(rustbgpd_wire::BgpRole::Customer));
+            for (step, (update, refused, counted)) in [
+                (received(&route), true, 1.0),
+                (stop, false, 1.0),
+                (offer, true, 2.0),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                manager.handle_update(update);
+                drain_route_chunks(&mut manager);
+                assert_eq!(
+                    (
+                        (manager.peer_unexportable.get(&peer))
+                            .is_some_and(|refusals| refusals.contains(&key)),
+                        message_too_long_rejections(&manager, peer, "ipv4_unicast"),
+                    ),
+                    (refused, counted),
+                    "path ID {path_id}, step {step}"
+                );
+                while let Ok(update) = out_rx.try_recv().map(delivered) {
+                    assert!(update.announce.is_empty() && update.withdraw.is_empty());
+                }
+            }
+        }
+    }
+}
+
+/// One changed route of a private client costs the same with 100 and with
+/// 10,000 refused routes beside it.
+#[tokio::test]
+async fn private_unicast_refusal_work_is_flat() {
+    let family = (Afi::Ipv4, Safi::Unicast);
+    let source = Ipv4Addr::new(192, 0, 2, 10);
+    let peer_ip = Ipv4Addr::new(10, 0, 1, 1);
+    let peer = peer_v4(peer_ip);
+    let work = [100, 10_000].map(|refused: u32| {
+        let route = make_indexed_route(0, source);
+        let key = ExactExportKey::Unicast(route.prefix, 0);
+        let (mut manager, _dummy, mut out_rx) = setup_refusal_manager(
+            source,
+            peer_ip,
+            vec![family],
+            [key.clone()],
+            true,
+            16,
+            vec![],
+        );
+        let mut announce = |manager: &mut RibManager, route| {
+            let before = crate::manager::slice_timing::checkpoint_count();
+            manager.handle_update(RibUpdate::RoutesReceived {
+                peer: peer_v4(source),
+                session_id: 0,
+                announced: vec![route],
+                withdrawn: vec![],
+                flowspec_announced: vec![],
+                flowspec_withdrawn: vec![],
+                evpn_announced: vec![],
+                evpn_withdrawn: vec![],
+                validated_with: None,
+            });
+            drain_route_chunks(manager);
+            while out_rx.try_recv().is_ok() {}
+            crate::manager::slice_timing::checkpoint_count() - before
+        };
+        announce(&mut manager, route.clone());
+        assert!(manager.peer_unexportable[&peer].contains(&key));
+        for index in 1..=refused {
+            let other = make_indexed_route(index, source);
+            let other = ExactExportKey::Unicast(other.prefix, 0);
+            manager.set_exact_export_rejection(peer, other, true);
+        }
+        let mut suppressed = route;
+        AttrSet::edit(&mut suppressed.attributes, |attrs| {
+            attrs.push(PathAttribute::Communities(vec![0xFFFF_FF02]));
+        });
+        let work = announce(&mut manager, suppressed);
+        assert!(!manager.peer_unexportable[&peer].contains(&key));
+        assert_eq!(manager.peer_unexportable[&peer].len(), refused as usize);
+        work
+    });
+    assert_eq!(work[0], work[1]);
 }
 
 /// Refused VPN routes (private and dirty grouped RTC) must not remain in

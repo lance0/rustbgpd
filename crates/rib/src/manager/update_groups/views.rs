@@ -672,42 +672,10 @@ impl RibManager {
         self.bump_export_counters(peer, &rows);
     }
 
-    /// Whether `peer`'s replay has to look at denied keys: they have no row,
-    /// but an earlier refusal of such a key ends with the denial.
-    pub(in crate::manager) fn replay_reconciles_denials(&self, peer: PeerId, gid: usize) -> bool {
-        self.group_ribs[&gid].has_policy_filtered_routes()
-            && self.is_member_reconcile(peer)
-            && self.peer_unexportable.contains_key(&peer)
-    }
-
-    /// A reconcile has settled `prefixes`, whether from a replay page or an
-    /// intervening live change. Retire the refused exports of denied paths.
-    pub(in crate::manager) fn apply_initial_replay_page_policy(
-        &mut self,
-        peer: PeerId,
-        gid: usize,
-        prefixes: &HashSet<Prefix>,
-    ) {
-        if !self.replay_reconciles_denials(peer, gid) {
-            return;
-        }
-        let group = &self.group_ribs[&gid];
-        let held = self.held_unicast();
-        let mut current = group
-            .policy_filtered_for_member_with_checkpoint(peer, prefixes, &mut || {
-                self.replacement_checkpoint(false);
-            })
-            .into_iter()
-            .filter(|key| {
-                self.initial_unicast_denial_evaluated(
-                    held,
-                    key.prefix,
-                    key.source_peer,
-                    key.path_id,
-                )
-            })
-            .collect();
-        self.retire_member_denials(peer, &mut current, true);
+    /// Whether `peer`'s replay has to look at keys without a row: an earlier
+    /// refusal of such a key ends, whatever took its row.
+    pub(in crate::manager) fn replay_reconciles_refusals(&self, peer: PeerId) -> bool {
+        self.is_member_reconcile(peer) && self.peer_unexportable.contains_key(&peer)
     }
 
     /// Reconstruct a joining member's export counters from the group's

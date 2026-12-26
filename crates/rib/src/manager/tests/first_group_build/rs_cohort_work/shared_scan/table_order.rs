@@ -202,8 +202,7 @@ fn a_denial_lifted_during_the_walk_leaves_the_buckets_out() {
     } = published;
     turn(&mut manager);
     block(&mut manager, &handle, [], &[200, 1]);
-    let gid = manager.grouped_member_of(receiver(200)).unwrap();
-    assert!(!manager.replay_reconciles_denials(receiver(1), gid));
+    assert!(!manager.replay_reconciles_refusals(receiver(1)));
     let before = buckets();
     run(&mut manager, &mut riders, &[], complete);
     assert_eq!(buckets(), before);

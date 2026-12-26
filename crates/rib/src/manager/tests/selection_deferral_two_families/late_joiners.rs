@@ -546,3 +546,47 @@ async fn the_end_of_a_replay_gives_its_slot_to_a_waiting_client() {
         actor.abort();
     }
 }
+
+/// The session of a late client ends, a release page drops the record of what
+/// it was sent, and its first limit installs before the end is handled. The
+/// limit must not charge it the group's whole table.
+#[test]
+fn a_first_limit_charges_an_ended_late_session_nothing() {
+    use super::super::outbound_prefix_limits::{apply, limit_config, prepare};
+
+    const LIMIT: u32 = 10;
+    let (mut m, _tx, mut early) = mid_release(false, false);
+    let peer = peer_v4(client(1));
+    let (message, late) = up(1, 1, None, 4_096);
+    m.handle_update(message);
+    assert!(m.pending_group_admitted.contains_key(&peer));
+    drop(late);
+    while m.pending_group_admitted.contains_key(&peer) {
+        assert!(m.unicast_release_runnable());
+        m.advance_unicast_release();
+    }
+    let group = m.grouped_member_of(peer).unwrap();
+    let held = m.group_ribs[&group].table.unicast_prefix_count(Afi::Ipv4);
+    assert!(held > LIMIT as usize);
+
+    let config = limit_config(&[(peer, Some(LIMIT), None)], &[]);
+    prepare(&mut m, 1, config).unwrap();
+    apply(&mut m, 1, true).unwrap();
+    let limits = m.outbound_prefix_limit_rows(peer);
+    let row = limits.iter().find(|row| row.family == "ipv4_unicast");
+    let row = row.unwrap();
+    assert_eq!(
+        (row.limit, row.usage, row.blocking),
+        (Some(LIMIT), 0, false)
+    );
+
+    m.handle_update(RibUpdate::PeerDown {
+        peer,
+        session_id: 1,
+    });
+    while m.unicast_release_runnable() {
+        m.advance_unicast_release();
+        early.read(tokio::time::Instant::now());
+    }
+    early.complete(ROWS, "the client that was there before");
+}
