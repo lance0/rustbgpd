@@ -13,6 +13,7 @@ use super::selection_deferral_denied_blackhole::reload_together;
 use super::*;
 use crate::update::DatasetSwap;
 
+mod private_pages;
 mod random;
 
 const SOURCE: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
