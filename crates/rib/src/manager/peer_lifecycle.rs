@@ -94,7 +94,6 @@ impl AfterDeparture {
             Self::Failback => {
                 manager.register_active_session(peer, ActiveSessionRegistration::CollisionFailback);
                 manager.request_inbound_refresh(peer);
-                manager.settle_selection_sessions();
             }
         }
     }
@@ -891,9 +890,13 @@ impl RibManager {
     /// than the first one did, and a release goes on from the finished table.
     ///
     /// Pages can therefore run beside a family that is being released. They
-    /// can also run beside a unicast family that waits for a neighbor, if
-    /// neither the source nor the Loc-RIB has a route of it. Without a
-    /// neighbor to wait for, this same turn may stage or release it.
+    /// can also run beside a unicast family whose selection is held, if the
+    /// Loc-RIB has no route of it. The source's own routes of that family go
+    /// through the same pages, which select and send nothing for them. That
+    /// includes the source that the family waited for last: its hold goes on
+    /// until the pages are done ([`Self::settle_selection_sessions`]). A family
+    /// that is selected but waits for a refresh is not held in this sense, and
+    /// one that waits for its first neighbor may not be held yet.
     pub(super) fn detached_input_refusal(&self, rib: &AdjRibIn) -> Option<PacedFallbackCause> {
         let refusal = self.input_pages_refusal(rib);
         if refusal != Some(PacedFallbackCause::SlotBusy)
@@ -904,9 +907,7 @@ impl RibManager {
                     (Afi::Ipv6, Safi::Unicast) => 1,
                     _ => return false,
                 };
-                state.waits_for_neighbor(family)
-                    && rib.unicast_lens()[index] == 0
-                    && self.loc_rib.family_lens().unicast[index] == 0
+                state.selection_deferred(family) && self.loc_rib.family_lens().unicast[index] == 0
             })
         {
             return Some(PacedFallbackCause::SelectionRelease);
@@ -5042,6 +5043,7 @@ impl RibManager {
                 rtc_filter.as_ref(),
                 &mut vpn_announce,
                 &mut vpn_withdraw,
+                None,
                 Some(&mut self.export_intern),
                 &mut checkpoint,
             );
@@ -5108,6 +5110,7 @@ impl RibManager {
                 &mut target,
                 &mut labeled_announce,
                 &mut labeled_withdraw,
+                None,
                 Some(&mut self.export_intern),
                 &mut checkpoint,
             );

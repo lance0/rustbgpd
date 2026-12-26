@@ -1330,6 +1330,38 @@ fn a_release_moves_no_best_path_of_an_empty_table() {
     }
 }
 
+/// Two families whose releases are both queued get their room together, before
+/// the first turn of a release or the first page of a source that leaves.
+#[test]
+fn two_queued_releases_get_room_for_both_families() {
+    let moved = || crate::test_support::REHASHED_KEYS.get();
+    for leaves in [false, true] {
+        let mut rig = Rig::held(300, 1, &[V4, V6]);
+        rig.m.handle_update(update(V6_WAITER, v6_rows(20_000)));
+        rig.m.handle_update(update(FEED, v6_rows(20_000)));
+        rig.settle();
+        rig.m.handle_update(end_of_rib(SOURCE, V4));
+        rig.m.handle_update(end_of_rib(V6_WAITER, V6));
+        assert!(rig.m.loc_rib.is_empty());
+        let before = moved();
+        if leaves {
+            rig.m.handle_update(RibUpdate::PeerDown {
+                peer: peer_v4(FEED),
+                session_id: 1,
+            });
+            drain_source_departure(&mut rig.m);
+            assert!(!rig.m.loc_rib.is_empty(), "the pages come first");
+        }
+        while rig.m.unicast_release_runnable() {
+            rig.m.advance_unicast_release();
+            rig.read();
+        }
+        assert_eq!(moved(), before, "a source leaves: {leaves}");
+        rig.check("room", &[V4, V6]);
+        assert_eq!(rig.m.loc_rib.len(), 20_300);
+    }
+}
+
 /// Room for a family: neither the other one nor a second neighbor with the
 /// same prefixes counts, nor one that left. The index keeps that one until the
 /// release.

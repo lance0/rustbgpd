@@ -2100,6 +2100,7 @@ mod flowspec_departure_commit;
 mod gr_helper_stale_exempt;
 mod gr_llgr;
 pub(crate) mod grouped_move_work;
+mod held_multipath;
 mod hold_release_owed_drain;
 mod host_key_receipt;
 mod import_rollback_teardown;

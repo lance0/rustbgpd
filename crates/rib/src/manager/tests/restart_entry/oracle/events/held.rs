@@ -1,5 +1,7 @@
 //! Every way in which a source's routes leave or change rank, beside a hold: in
-//! the middle of the release of their family, and after it while IPv6 waits.
+//! the middle of the release of IPv4, after it while IPv6 waits, and while both
+//! wait. The source has IPv4 routes, or both families on its session. In the
+//! last phase it is itself the neighbor that its families still wait for.
 
 use super::super::super::super::bmp::read_monitored;
 use super::*;
@@ -24,15 +26,22 @@ pub(super) enum Step {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Phase {
     /// A client has the first rows of IPv4.
-    Releasing { ipv6_waits: bool },
+    Releasing {
+        ipv6_waits: bool,
+    },
     /// IPv4 is out.
     OtherWaits,
+    BothWait,
+    /// The source is the last neighbor that its families wait for.
+    LastSource,
 }
 
-const PHASES: [Phase; 3] = [
+const PHASES: [Phase; 5] = [
+    Phase::BothWait,
     Phase::Releasing { ipv6_waits: false },
     Phase::Releasing { ipv6_waits: true },
     Phase::OtherWaits,
+    Phase::LastSource,
 ];
 
 impl Step {
@@ -124,8 +133,13 @@ impl Side {
 async fn every_event(step: Step) {
     let ranks = [Receives::Winner, Receives::AddPath, Receives::ClientBest];
     let mut ranks = ranks.into_iter().cycle();
-    for phase in PHASES {
-        let job = Job::Held(step, phase);
+    // Nobody waits for a source that is away.
+    let away = matches!(step, Step::TimeEnds | Step::TurnsLongLived);
+    let jobs = PHASES
+        .into_iter()
+        .filter(|&phase| !(away && phase == Phase::LastSource))
+        .flat_map(|phase| [false, true].map(|both| Job::Held { step, phase, both }));
+    for job in jobs {
         for event in step.events() {
             for turns in [0, 4, 9] {
                 let ranks = ranks.next().unwrap();

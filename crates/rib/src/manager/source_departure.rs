@@ -540,6 +540,7 @@ impl RibManager {
     }
 
     fn start_retention_pages(&mut self, source: PeerId, pages: RetentionPages) {
+        self.make_room_for_releases();
         self.install_source_departure(
             source,
             HashSet::new(),
@@ -550,6 +551,7 @@ impl RibManager {
     }
 
     pub(super) fn start_detached_source_departure(&mut self, source: PeerId, rib: AdjRibIn) {
+        self.make_room_for_releases();
         self.install_source_departure(
             source,
             HashSet::new(),
@@ -568,7 +570,6 @@ impl RibManager {
 
     /// Whether the live job still has routes of its source to mark or remove.
     /// One that only delivers does not.
-    #[cfg(test)]
     pub(super) fn paging_source_input(&self) -> bool {
         self.paging_retention()
             || (self.source_departure.as_ref()).is_some_and(|work| work.input_pending())
@@ -959,10 +960,7 @@ impl RibManager {
                     });
                 });
             }
-            self.finish_source_departure_markers();
-            if let Some(after) = after {
-                after.finish(self, source);
-            }
+            self.end_source_departure(source, after);
             if had_input {
                 super::slice_timing::source_departure_finished(source);
             }
@@ -997,6 +995,15 @@ impl RibManager {
             work.primary = PrimaryTurn::CheckFrom { head, offset };
         }
         self.forget_page_refusals(&page);
+    }
+
+    fn end_source_departure(&mut self, source: PeerId, after: Option<AfterDeparture>) {
+        self.finish_source_departure_markers();
+        if let Some(after) = after {
+            after.finish(self, source);
+        }
+        // The hold may have waited only for these pages.
+        self.settle_selection_sessions();
     }
 
     /// Choose the clients whose refusals the pages look up. `absent` is a

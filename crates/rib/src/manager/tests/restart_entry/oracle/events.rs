@@ -51,8 +51,13 @@ enum Job {
     /// The end of session 1 in the middle of a selection release. IPv6 is
     /// held too, and stays so if `ipv6_waits`.
     Release { ipv6_waits: bool },
-    /// A step that selects, beside a hold.
-    Held(held::Step, held::Phase),
+    /// A step that selects, beside a hold. `both` says that every session has
+    /// IPv6 routes beside its IPv4 routes.
+    Held {
+        step: held::Step,
+        phase: held::Phase,
+        both: bool,
+    },
 }
 
 /// Awaited for the End-of-RIB of IPv4 and of IPv6. They send no routes.
@@ -148,19 +153,23 @@ fn other_rows() -> Vec<Route> {
 }
 
 impl Side {
-    /// A manager that waits for both of [`AWAITED`].
-    async fn held(entry: Entry, monitored: bool) -> Self {
+    /// A manager that waits for both of [`AWAITED`], and for the source in
+    /// `families`.
+    async fn held(entry: Entry, monitored: bool, families: &[(Afi, Safi)]) -> Self {
         crate::loc_rib::TEST_PAGE_ROWS.set(PAGE);
         let (bmp, monitor) = mpsc::channel(4096);
         let mut side = Self::with(entry, |manager| {
             let mut manager = manager.with_selection_deferral(SelectionDeferralConfig {
                 timeout: Duration::from_mins(5),
                 waiters: AWAITED
-                    .map(|(address, family)| SelectionDeferralWaiterConfig {
+                    .map(|(address, family)| (address, vec![family]))
+                    .into_iter()
+                    .chain([(SOURCE, families.to_vec())])
+                    .map(|(address, families)| SelectionDeferralWaiterConfig {
                         peer: peer_v4(address).into(),
-                        families: vec![family],
+                        families,
                     })
-                    .into(),
+                    .collect(),
             });
             manager.actor_turn_check = Some(count_release_page_turn);
             if monitored {
@@ -237,7 +246,10 @@ impl Side {
         let (reply, prepared) = oneshot::channel();
         self.send(RibUpdate::PrepareOutboundPrefixLimits {
             txn,
-            config: limit_config(&[(peer_v4(address), Some(limit), None)], &[]),
+            config: limit_config(
+                &[(peer_v4(address), Some(limit), self.both.then_some(limit))],
+                &[],
+            ),
             reply,
         })
         .await;
@@ -495,11 +507,20 @@ async fn check(
     // A client at its limit gets the withheld routes within a second or so.
     let settled = Duration::from_millis(if limit.is_some() { 3000 } else { 100 });
     let mut met_pages = false;
-    let mut reference: Option<Vec<(Outcome, _)>> = None;
+    let mut reference: Option<Vec<(Outcome, BTreeMap<Prefix, String>)>> = None;
     for entry in [Entry::Full, Entry::Paged(PAGE)] {
         let mut side = match job {
-            Job::Release { .. } => Side::held(entry, false).await,
-            Job::Held(step, _) => Side::held(entry, step == held::Step::Monitored).await,
+            Job::Release { .. } => Side::held(entry, false, &[]).await,
+            Job::Held { step, phase, both } => {
+                let families: &[_] = match (phase, both) {
+                    (held::Phase::LastSource, false) => &[FAMILY],
+                    (held::Phase::LastSource, true) => &[FAMILY, (Afi::Ipv6, Safi::Unicast)],
+                    _ => &[],
+                };
+                let mut side = Side::held(entry, step == held::Step::Monitored, families).await;
+                side.both = both;
+                side
+            }
             _ => Side::new(entry),
         };
         for (index, receives) in [Receives::Winner, Receives::Winner, ranks]
@@ -521,21 +542,39 @@ async fn check(
         }
         tokio::time::sleep(settled).await;
         side.outcome().await;
-        if let Job::Held(step, _) = job {
+        if let Job::Held { step, .. } = job {
             side.before_the_hold_ends(step).await;
             tokio::time::sleep(settled).await;
             side.outcome().await;
         }
-        if let Job::Held(_, held::Phase::OtherWaits) = job {
+        if let Job::Held {
+            phase: held::Phase::OtherWaits,
+            ..
+        } = job
+        {
             side.awaited_end(0).await;
             tokio::time::sleep(settled).await;
             side.outcome().await;
+        } else if let Job::Held {
+            phase: held::Phase::LastSource,
+            ..
+        } = job
+        {
+            side.awaited_end(0).await;
+            side.awaited_end(1).await;
+            tokio::time::sleep(settled).await;
+            side.outcome().await;
+            assert!(side.wires.values().all(|(_, table)| table.is_empty()));
         } else if let Job::Release { ipv6_waits }
-        | Job::Held(_, held::Phase::Releasing { ipv6_waits }) = job
+        | Job::Held {
+            phase: held::Phase::Releasing { ipv6_waits },
+            ..
+        } = job
         {
             assert!(side.wires.values().all(|(_, table)| table.is_empty()));
             if !ipv6_waits {
                 side.awaited_end(1).await;
+                tokio::time::sleep(settled).await;
                 side.outcome().await;
             }
             side.half_released().await;
@@ -543,7 +582,7 @@ async fn check(
         let mut before = PAGE_TURNS.get()[0];
         let in_release = PAGES_IN_RELEASE.get();
 
-        if let Job::Held(step, _) = job {
+        if let Job::Held { step, .. } = job {
             side.start(step).await;
             if turns > 0 && matches!(entry, Entry::Paged(_)) {
                 until(|| PAGE_TURNS.get()[0] != before).await;
@@ -579,7 +618,7 @@ async fn check(
         let at_event = PAGE_TURNS.get()[0];
         side.event(event, long_lived).await;
         let mut outcomes = Vec::new();
-        if let Job::Held(..) = job {
+        if let Job::Held { .. } = job {
             // The first table of a source that returned: each page waits until
             // it has read the one before.
             for _ in 0..ROWS {
@@ -588,7 +627,19 @@ async fn check(
             }
         }
         for wait in [settled, Duration::from_secs(70)] {
-            tokio::time::sleep(wait).await;
+            // A client gets withheld routes of the second family once it has
+            // read those of the first.
+            for _ in 0..10 {
+                tokio::time::sleep(wait / 10).await;
+                side.fold_wires();
+            }
+            outcomes.push((side.outcome().await.0, side.monitored()));
+        }
+        if let Job::Held { .. } = job {
+            // What the pages left of a family that still waited is selected.
+            side.awaited_end(0).await;
+            side.awaited_end(1).await;
+            tokio::time::sleep(settled).await;
             outcomes.push((side.outcome().await.0, side.monitored()));
         }
         if matches!(entry, Entry::Paged(_)) {
@@ -598,15 +649,40 @@ async fn check(
             assert!(
                 !matches!(
                     job,
-                    Job::Release { .. } | Job::Held(_, held::Phase::Releasing { .. })
+                    Job::Release { .. }
+                        | Job::Held {
+                            phase: held::Phase::Releasing { .. },
+                            ..
+                        }
                 ) || PAGES_IN_RELEASE.get() > in_release,
                 "{event:?} no page in the release"
             );
         }
-        if let Some(reference) = &reference {
-            for (index, (got, want)) in outcomes.iter().zip(reference).enumerate() {
+        if let Some(reference) = reference.take() {
+            for (index, (got, mut want)) in outcomes.iter_mut().zip(reference).enumerate() {
+                if let Job::Held {
+                    phase: held::Phase::LastSource,
+                    ..
+                } = job
+                {
+                    // A release that starts earlier can beat a second path
+                    // that leaves before the pages are done. BMP is not told
+                    // the reason for a winner again when a loser leaves.
+                    for state in got.1.values_mut().chain(want.1.values_mut()) {
+                        state.truncate(state.find("reason:").unwrap_or(state.len()));
+                    }
+                }
+                if let Job::Held {
+                    phase: held::Phase::BothWait,
+                    ..
+                } = job
+                {
+                    // A page that only sets flags makes the FIB read again. A
+                    // full step does not if every prefix is held.
+                    got.0.fib_woken &= want.0.fib_woken;
+                }
                 assert_eq!(
-                    got, want,
+                    *got, want,
                     "{job:?} {event:?} long_lived={long_lived} {ranks:?} turns={turns} \
                      point={index}"
                 );
