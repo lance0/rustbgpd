@@ -8,6 +8,7 @@ use std::task::Poll;
 use super::super::outbound_owing::PeerOwing;
 use super::exportability::refuse_prefixes;
 use super::*;
+use crate::event::RouteEventType;
 use crate::loc_rib::{
     PAGE_CANDIDATE_BUDGET, REGISTRATION_PAGE_SIZE, TEST_PAGE_CANDIDATES, TEST_PAGE_ROWS,
 };
@@ -1687,5 +1688,83 @@ fn random_histories_match_a_one_turn_join() {
     let _guard = PageSizeGuard::set(4, 16);
     for seed in 0..200 {
         history(seed);
+    }
+}
+
+/// An ORR client that waits behind another one for its first page gets a
+/// change ahead of its resync, and that change is denied or role-blocked for
+/// it. The route leaves before the first page, and its record with it.
+#[test]
+fn a_denial_before_the_first_page_ends_with_its_route() {
+    let _guard = PageSizeGuard::set(1, 16);
+    for role in [false, true] {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut manager = orr_seeded_manager(rx, 4);
+        manager.handle_update(RibUpdate::SetPeerExportContext {
+            peer: client(),
+            session_id: 1,
+            local_role: role.then_some(rustbgpd_wire::BgpRole::Customer),
+        });
+        let mut join = |address, policy| {
+            let (outbound_tx, output) = mpsc::channel(4096);
+            let vantage = Some(orr_vantage_b());
+            manager.handle_update(rr_client_peer_up(
+                address,
+                1,
+                outbound_tx,
+                vec![V4],
+                vantage,
+                Vec::new(),
+                policy,
+            ));
+            output
+        };
+        let _ahead = join(Ipv4Addr::new(10, 210, 0, 9), None);
+        let policy = (!role).then(|| deny_prefixes_chain(&[v4_prefix(0)]));
+        let mut output = join(CLIENT, policy);
+        // As after a change of the topology.
+        manager.mark_outbound_dirty(client());
+        let announce = |manager: &mut RibManager| {
+            let mut route = ibgp_route(v4_prefix(0), SRC_Y, orr_nh_y(), 110, Vec::new());
+            AttrSet::edit(&mut route.attributes, |attributes| {
+                attributes.push(PathAttribute::OnlyToCustomer(65_001));
+            });
+            manager.handle_update(received(SRC_Y, 1, vec![route], Vec::new()));
+            drain_route_chunks(manager);
+        };
+        announce(&mut manager);
+        let recorded = |manager: &RibManager| {
+            let denied = manager.policy_filtered_routes.get(&client());
+            let blocked = manager.peer_otc_blocked.get(&client());
+            let count = denied.map_or(0, BTreeMap::len) + blocked.map_or(0, BTreeMap::len);
+            (count, manager.loc_rib.first_table_unread(client()))
+        };
+        assert_eq!(recorded(&manager), (1, true), "role {role}");
+        let _ = manager.resync_dirty_peers(true);
+        assert!(!manager.dirty_peers.contains(&client()));
+        for source in [SRC_X, SRC_Y] {
+            let gone = vec![(v4_prefix(0), 0)];
+            manager.handle_update(received(source, 1, Vec::new(), gone));
+            drain_route_chunks(&mut manager);
+        }
+        assert_eq!(recorded(&manager), (1, true), "role {role}");
+
+        for _ in 0..50 {
+            if manager.resync_tick_pending() {
+                let _ = manager.resync_dirty_peers(true);
+            }
+        }
+        assert!(!manager.loc_rib.first_table_open(client()));
+        let updates = std::iter::from_fn(|| output.try_recv().ok());
+        assert_eq!(
+            updates.map(|update| update.announce.len()).sum::<usize>(),
+            3
+        );
+        assert_eq!(recorded(&manager), (0, false), "role {role}");
+        // So the denial of the next route is reported as well.
+        announce(&mut manager);
+        let events = manager.route_event_history.iter();
+        let denials = events.filter(|event| event.event_type == RouteEventType::PolicyFiltered);
+        assert_eq!(denials.count(), if role { 0 } else { 2 });
     }
 }

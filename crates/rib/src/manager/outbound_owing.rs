@@ -2889,9 +2889,13 @@ impl RibManager {
     }
 
     /// Whether `peer` waits for the first page of its first table and holds
-    /// nothing. The scan reads whatever the change log has for it by then.
+    /// nothing. The scan reads whatever the change log has for it by then. Not
+    /// so once a change was denied or blocked for the client: only the log has
+    /// the routes of those records that left.
     fn first_table_waits(&self, peer: PeerId) -> bool {
         self.loc_rib.first_table_unread(peer)
+            && !self.policy_filtered_routes.contains_key(&peer)
+            && !self.peer_otc_blocked.contains_key(&peer)
             && self
                 .adj_ribs_out
                 .get(&peer)

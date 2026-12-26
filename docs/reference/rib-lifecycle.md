@@ -861,7 +861,8 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   Clients that join together are served in join order: the oldest one that
   can take rows gets the next page. One that stops reading is passed over
   until it reads again. Clients that owe other routes keep their turns.
-  A client that waits for its first page cannot fall behind the change log.
+  A client that waits for its first page cannot fall behind the change log,
+  unless a route change was already denied for it or blocked by its role.
   Raising or removing an outbound prefix limit during the join keeps the
   table paged. If the limit withheld routes, the scan starts over and skips
   unchanged paths the client already has. After a raise, the limit still
