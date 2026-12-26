@@ -3820,29 +3820,16 @@ fn config_dir_disk_checks(
     shown_config: &Path,
     state_disk_dir: Option<&Path>,
 ) -> Vec<Check> {
-    let (probe, free) = match disk_free_bytes_result(config_file) {
-        Ok(free) => (config_file, free),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let Some(dir) = config_file.parent() else {
-                return Vec::new();
-            };
-            match disk_free_bytes_result(dir) {
-                Ok(free) => (dir, free),
-                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                    return Vec::new();
-                }
-                Err(error) => {
-                    return vec![Check {
-                        name: "config_dir.disk".to_string(),
-                        status: CheckStatus::Warn,
-                        detail: format!(
-                            "could not stat free space for {}: {error}",
-                            shown_config.display()
-                        ),
-                    }];
-                }
-            }
-        }
+    let mut probe = config_file;
+    let mut free = disk_free_bytes_result(probe);
+    if let (Err(error), Some(dir)) = (&free, config_file.parent())
+        && error.kind() == std::io::ErrorKind::NotFound
+    {
+        probe = dir;
+        free = disk_free_bytes_result(probe);
+    }
+    let free = match free {
+        Ok(free) => free,
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return Vec::new(),
         Err(error) => {
             return vec![Check {
@@ -10760,16 +10747,13 @@ paths = ["x"]
             .spawn()
             .expect("spawn sleep");
         let proc_config = PathBuf::from(format!("/proc/{}/cwd/config.toml", child.id()));
-        let checks =
-            config_dir_disk_checks(&proc_config, Path::new("/etc/rustbgpd/config.toml"), None);
+        let shown = Path::new("/etc/rustbgpd/config.toml");
+        let checks = config_dir_disk_checks(&proc_config, shown, None);
+        let same_disk = config_dir_disk_checks(&proc_config, shown, Some(root.path()));
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(checks.len(), 1, "{checks:?}");
-        let expected = human_bytes(disk_free_bytes_result(root.path()).unwrap());
-        assert!(
-            checks[0].detail.contains(&expected),
-            "{checks:?} expected {expected}"
-        );
+        assert!(same_disk.is_empty(), "{same_disk:?}");
         assert!(
             checks[0].detail.contains("/etc/rustbgpd/config.toml"),
             "{checks:?}"
