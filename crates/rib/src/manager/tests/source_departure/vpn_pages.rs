@@ -317,8 +317,8 @@ async fn vpn_departure_ends_the_refusals_of_every_path_with_their_page() {
         last = left;
     }
     assert!(turns > 4);
-    // As after one turn, a refusal lasts while its prefix has any route.
-    assert_eq!(last, 200);
+    // One path is left of each prefix that both sources had.
+    assert_eq!(last, 100);
     for key in &manager.peer_unexportable[&refused] {
         let crate::update::ExactExportKey::Vpn(key) = key else {
             unreachable!()
@@ -394,7 +394,7 @@ async fn vpn_departure_refusal_lookups_follow_the_highest_path_id() {
     manager.handle_update(down(SOURCE));
     manager.poll_source_departure_turn();
     // What an UPDATE that leaves path ID 255 refused does.
-    manager.refused_path_id_max = 255;
+    manager.refused_labeled_path_id_max = 255;
     let mut last = marks(&manager);
     let mut most = 0;
     while manager.source_departure.is_some() {
@@ -411,4 +411,30 @@ async fn vpn_departure_refusal_lookups_follow_the_highest_path_id() {
         "a withdrawal of a refused route"
     );
     assert!(most <= QUIET_PAGE, "one page looked up {most} refusals");
+}
+
+/// Too many refused path IDs of VPN routes keep the pages from looking up
+/// refusals. Each large client is then read after the last page.
+#[tokio::test(start_paused = true)]
+async fn vpn_departure_reads_whole_refusal_sets_above_the_path_id_limit() {
+    for (path_id_max, over) in [(4_095, false), (4_096, true)] {
+        let (_tx, mut manager, _receivers) = setup(&[Kind::Grouped]);
+        let refused = peer_v4(Ipv4Addr::new(10, 1, 0, 9));
+        manager.handle_update(RibUpdate::SetPeerExportEncoder {
+            peer: refused,
+            session_id: 1,
+            encoder: ReusableExactExportEncoder::with_limits(1, 1, 5_000, 4_096),
+        });
+        let _receiver = vpn_join(&mut manager, 8, Kind::Grouped);
+        feed(&mut manager, SOURCE, 2_000, 200);
+        assert_eq!(manager.peer_unexportable[&refused].len(), 2_000);
+        manager.refused_labeled_path_id_max = path_id_max;
+        manager.handle_update(down(SOURCE));
+        let work = manager.source_departure.as_ref().unwrap();
+        assert_eq!(work.refusals.looked_up.is_empty(), over);
+        drain_source_departure(&mut manager);
+        assert!(manager.peer_unexportable.is_empty());
+        let fallback = [("source_departure", "ineligible_shape", 1.0)];
+        assert_paced_fallbacks(&manager.metrics, if over { &fallback } else { &[] });
+    }
 }

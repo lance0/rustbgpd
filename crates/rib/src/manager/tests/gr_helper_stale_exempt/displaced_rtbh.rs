@@ -44,7 +44,7 @@ fn set_policy(manager: &mut RibManager, denied: &[Prefix]) {
 /// Move all of `peers` together, `clean` for the path without a hand-back.
 fn set_policy_of(manager: &mut RibManager, peers: &[PeerId], denied: &[Prefix], clean: bool) {
     // The emptied group and the records of the last change go first.
-    while manager.advance_denial_records() {}
+    while manager.advance_denial_scans() {}
     while manager.optional_destination_retirement_active() {
         manager.advance_optional_destination_retirement();
     }

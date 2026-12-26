@@ -506,7 +506,6 @@ pub(in crate::manager) type NewDenials = Vec<(u32, crate::manager::PolicyFiltere
 pub(in crate::manager) struct CleanPolicyTransitionInventory {
     /// Old denials now advertised. Only these prefixes leave member history.
     pub(in crate::manager) newly_permitted: HashSet<Prefix>,
-    pub(super) newly_denied: NewDenials,
     /// Old advertised keys in slab order, before member exclusions.
     pub(in crate::manager) withdraw: crate::update::SharedWithdrawals,
     pub(in crate::manager) announce: std::sync::Arc<Vec<Route>>,
@@ -672,7 +671,6 @@ impl CleanPolicyTransitionInventoryBuilder {
         };
         CleanPolicyTransitionInventory {
             newly_permitted: self.newly_permitted,
-            newly_denied,
             withdraw,
             announce,
             next_hop_override,
@@ -1204,9 +1202,9 @@ pub(in crate::manager) struct BatchedTransitionInventory {
     /// the ADR-0126 lane substitution toward each winner's source
     /// (announce) and the displaced/retired own-sourced slot (withdraw).
     pub(in crate::manager) supplements: AddrMap<PeerId, BatchedMemberSupplement>,
-    /// Every prefix that either table denies a path of, in no order. The
-    /// members' own records can differ from the destination only there.
-    pub(in crate::manager) denied: Vec<Prefix>,
+    /// Set if pages compared the tables, and so gave the denials of the new
+    /// one the numbers of the old one. Whether some are new, by family.
+    pub(in crate::manager) new_denials: Option<[bool; 2]>,
     pub(super) counters: BatchedTransitionCounters,
 }
 

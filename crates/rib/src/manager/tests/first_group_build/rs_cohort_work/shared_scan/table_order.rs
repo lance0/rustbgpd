@@ -21,13 +21,12 @@ fn fifths() -> BTreeSet<Prefix> {
         .collect()
 }
 
-/// The denials a member is recorded to have: prefix and source.
-fn denials(manager: &RibManager, n: u8) -> BTreeSet<(Prefix, PeerId)> {
+/// The denials a member was told of in the end: prefix and source.
+fn denials(manager: &mut RibManager, n: u8) -> BTreeSet<(Prefix, PeerId)> {
+    while manager.advance_denial_scans() {}
     manager
-        .policy_filtered_routes
-        .get(&receiver(n))
-        .into_iter()
-        .flat_map(|history| history.values())
+        .recorded_denials(receiver(n))
+        .values()
         .flat_map(crate::manager::PolicyFilteredBucket::iter)
         .map(|key| (key.prefix, key.source_peer))
         .collect()
@@ -94,16 +93,16 @@ fn tables_at_the_edges_of_a_page_go_out_once() {
             expected.retain(|key, _| !blocked.contains(key));
             assert_eq!(riders[0].rows.len(), expected.len(), "{rows} {deny}");
             assert_eq!(riders[0].table, expected, "{rows} {deny}");
-            assert_eq!(denials(&published.manager, 1), sourced(blocked));
+            assert_eq!(denials(&mut published.manager, 1), sourced(blocked));
             crate::manager::tests::assert_paced_fallbacks(&published.manager.metrics, &[]);
         }
     }
 }
 
-// Rider 2 joins in the table part of a pass and rider 3 among the buckets.
-// Each owes itself the rest of that part, and the other part whole.
+// Riders 2 and 3 join while the pass goes on. The denied keys are told from
+// the group's table, so no rider needs the Loc-RIB buckets for them.
 #[test]
-fn denied_keys_reach_riders_that_join_in_either_part_of_a_pass() {
+fn denied_keys_reach_riders_that_join_during_a_pass() {
     TEST_PAGE_ROWS.set(PAGE);
     let blocked = fifths();
     let all_but_one = |keep: Prefix| {
@@ -126,20 +125,17 @@ fn denied_keys_reach_riders_that_join_in_either_part_of_a_pass() {
         run(&mut manager, &mut riders, &[], |_, riders| {
             !riders[0].table.is_empty()
         });
-        if SMALL - blocked.len() > PAGE {
-            assert_eq!(buckets(), start, "rider 2 joins in the table part");
-        }
         riders.push(Rider::new(2, policy_client(&mut manager, 2, None, &policy)));
-        run(&mut manager, &mut riders, &[], |_, _| buckets() > start);
-        assert_eq!(riders[0].markers, 0, "rider 3 joins among the buckets");
+        turn(&mut manager);
         riders.push(Rider::new(3, policy_client(&mut manager, 3, None, &policy)));
         run(&mut manager, &mut riders, &[], complete);
+        assert_eq!(buckets(), start);
         let mut expected = table_from(SOURCE, SMALL);
         expected.retain(|key, _| !blocked.contains(key));
         for rider in &riders {
             assert!(rider.table == expected, "rider {}", rider.n);
             assert_eq!(rider.rows.len(), expected.len(), "rider {}", rider.n);
-            let denied = denials(&manager, rider.n);
+            let denied = denials(&mut manager, rider.n);
             assert!(
                 denied == sourced(blocked.iter().copied()),
                 "rider {}: {} denials",
@@ -151,8 +147,8 @@ fn denied_keys_reach_riders_that_join_in_either_part_of_a_pass() {
     }
 }
 
-// Table rows and Loc-RIB buckets read per cohort stay flat as it grows, also
-// when every member has denials to publish.
+// Table rows read per cohort stay flat as it grows, also when every member has
+// denials to publish, and nobody reads the Loc-RIB buckets.
 #[test]
 fn a_cohort_reads_the_denied_keys_once_whatever_its_size() {
     TEST_PAGE_ROWS.set(PAGE);
@@ -178,14 +174,15 @@ fn a_cohort_reads_the_denied_keys_once_whatever_its_size() {
         run(&mut manager, &mut riders, &[], complete);
         for rider in &riders {
             assert_eq!(rider.table.len(), SMALL - blocked.len());
-            assert_eq!(denials(&manager, rider.n).len(), blocked.len());
+            assert_eq!(denials(&mut manager, rider.n).len(), blocked.len());
         }
         read.push([rows() - before[0], buckets() - before[1]]);
         crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
     }
     eprintln!("[units, buckets] read at 8 and 32 riders: {read:?}");
     for (small, large) in read[0].iter().zip(read[1]) {
-        assert!(large <= small + small / 4, "{read:?}");
+        // The later joins take up to two pages of a second lap.
+        assert!(large <= small + 2 * PAGE, "{read:?}");
     }
 }
 
@@ -274,7 +271,7 @@ fn a_few_denied_routes_cost_a_client_that_starts_over_one_turn() {
 }
 
 // What is denied changes before each turn of a client that starts over: in
-// the table, before, at and behind the list or the buckets, and in the sweep.
+// the table, before, at and behind the list or the buckets.
 #[test]
 fn denials_that_change_before_any_turn_reach_a_client_that_starts_over() {
     TEST_PAGE_ROWS.set(PAGE);
@@ -317,7 +314,7 @@ fn denials_that_change_before_any_turn_reach_a_client_that_starts_over() {
             assert_eq!(denials(manager, 1), sourced(new.clone()), "{context}");
             at += 1;
         }
-        assert!(at > 2 * SMALL / PAGE, "{at} turns");
+        assert!(at > SMALL / PAGE, "{at} turns");
     }
 }
 
@@ -420,7 +417,7 @@ fn a_denial_during_the_walk_reaches_the_rider() {
     block(&mut manager, &handle, [denied], &[200, 1]);
     run(&mut manager, &mut riders, &[], complete);
     assert_eq!(riders[0].table.len(), SMALL - 1);
-    assert_eq!(denials(&manager, 1), sourced([denied]));
+    assert_eq!(denials(&mut manager, 1), sourced([denied]));
     crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
 }
 
@@ -441,7 +438,7 @@ fn a_rejoin_starts_without_a_denial_the_group_no_longer_has() {
         ..
     } = published;
     run(&mut manager, &mut riders, &[], complete);
-    assert_eq!(denials(&manager, 1), sourced([denied]));
+    assert_eq!(denials(&mut manager, 1), sourced([denied]));
     manager.handle_update(RibUpdate::PeerGracefulRestart {
         peer: receiver(1),
         session_id: 1,
@@ -460,13 +457,13 @@ fn a_rejoin_starts_without_a_denial_the_group_no_longer_has() {
     );
     let gid = manager.grouped_member_of(receiver(200)).unwrap();
     assert!(!manager.group_ribs[&gid].has_policy_filtered_routes());
-    assert_eq!(denials(&manager, 1), BTreeSet::new());
+    assert_eq!(denials(&mut manager, 1), BTreeSet::new());
     let mut riders = vec![Rider::new(1, policy_client(&mut manager, 1, None, &policy))];
     settle(&mut manager);
     assert!(manager.rides_cohort_scan(receiver(1)));
     run(&mut manager, &mut riders, &[], complete);
     assert_eq!(riders[0].table.len(), SMALL - 1);
-    assert_eq!(denials(&manager, 1), BTreeSet::new());
+    assert_eq!(denials(&mut manager, 1), BTreeSet::new());
     crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
 }
 
@@ -571,7 +568,7 @@ fn a_gained_key_reaches_a_waiting_rider(gain: Gain, alone: bool) {
         assert_eq!(rider.rows.len(), expected.len(), "{context}: {}", rider.n);
         if gain == Gain::Dataset {
             let denied = missing.iter().copied().filter(|key| *key != gained);
-            assert_eq!(denials(&manager, rider.n), sourced(denied), "{context}");
+            assert_eq!(denials(&mut manager, rider.n), sourced(denied), "{context}");
         }
     }
     crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);

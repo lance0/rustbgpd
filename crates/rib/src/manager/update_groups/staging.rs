@@ -853,10 +853,16 @@ impl RibManager {
         if adjust_rejections {
             self.adjust_staged_unicast_rejections(gid, None, prefixes, false);
         }
-        if !speculative && !paged_pcb_denials {
-            self.forget_renewed_denials(gid, labeled_filtered.iter().map(|(key, _)| key));
-            self.log_new_denials(gid, labeled_filtered.iter().map(|(key, _)| key.prefix));
-        }
+        // Without clients there is nobody to tell. The first one that joins
+        // gives these denials their number.
+        let staged = &self.group_ribs[&gid];
+        let before = staged.newest_denial;
+        let number = if staged.members.is_empty() {
+            0
+        } else {
+            self.denials_told.next_number()
+        };
+        let mut newly_denied = Vec::new();
         let dirty = self.with_staged_group(gid, |group, readiness, live| {
             let mut checkpoint = || {
                 checkpoint_with_summary_reader(
@@ -920,7 +926,12 @@ impl RibManager {
             }
             group.record_otc_blocked(prefixes, &out.otc_blocked, &mut checkpoint);
             if !paged_pcb_denials {
-                group.record_policy_filtered(prefixes, &labeled_filtered, &mut checkpoint);
+                newly_denied = group.record_policy_filtered(
+                    prefixes,
+                    &labeled_filtered,
+                    number,
+                    &mut checkpoint,
+                );
             }
             // The release delivers each staged delta to dirty members as well.
             // Their page records these same tombstones and source-flip withdrawals.
@@ -951,6 +962,7 @@ impl RibManager {
                 None
             }
         });
+        self.tell_new_denials(gid, &newly_denied, number, before);
         if let Some(dirty) = dirty {
             self.replacement_checkpoint(true);
             let scoped_reads = self.replacement_summary_groups.is_some();

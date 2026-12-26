@@ -11,6 +11,28 @@ resolved.
 
 ## Open issues
 
+- **A withdrawn route can stay best after a planned restart.** A neighbor
+  with `graceful_restart = false` can supply the best route before rustbgpd
+  starts waiting for another neighbor's End-of-RIB. If the first neighbor
+  withdraws the route or disconnects during the wait, `rbgp rib` still shows
+  it as best, even if another path is available. Clients that received the
+  route keep it. If you install routes in the kernel, traffic can still go
+  to the old next hop. The wait ends when the remaining neighbors finish
+  sending routes or the [restart window](configuration.md#planned-restart-window)
+  expires (by default, 120 seconds after shutdown). **What to do:** if the
+  first neighbor supports graceful restart, enable it for that neighbor
+  before the planned restart.
+
+- **Route reads can time out while rustbgpd waits after a planned restart.**
+  This is rare. Once every awaited neighbor has sent End-of-RIB, rustbgpd
+  selects its routes in steps. If another neighbor joins the wait before the
+  last step, for example after a session collision, `rbgp rib` and other route
+  reads time out until that neighbor is done or the
+  [restart window](configuration.md#planned-restart-window) expires. The kernel
+  route sync reads in the same way, so installed routes stay as they are for
+  that time, even if a next hop is gone. BGP sessions and received updates are
+  not affected.
+
 - **A policy reload soon after one that changed very many routes can wait.**
   This affects v0.90.1 and v0.90.2, and mostly an undo of a reload that denied most
   routes. The times below were measured with v0.90.1.
@@ -405,7 +427,7 @@ resolved.
   `gr_eor_grace_time` (`--check` warns above 240 seconds; the schema
   maximum is 4095). Tracking is
   limited to 65,536 carried keys per helper peer, and 65,536
-  withdrawn or replaced keys per peer or update group; keys past that limit are
+  withdrawn or replaced keys per peer; keys past that limit are
   not recorded, so a deleted RTBH among them stays at the helper until
   its family's End-of-RIB. IPv4 and IPv6 share the per-helper allowance.
   A large recheck or cleanup takes several turns. All helpers share a
@@ -422,9 +444,11 @@ resolved.
   While that replacement remains selected and may go to the helper, rustbgpd
   leaves the stale rule in place until it can send the replacement or
   End-of-RIB. Otherwise rustbgpd withdraws the stale rule during the hold.
-  When a group stages local routes during the paged build for its first
-  receiver, it visits its current exempt IPv4 keys before its IPv6 keys
-  when collecting the carry. IPv4 can fill the remaining allowance.
+  Keys still carried from an earlier session keep their place in the
+  allowance. The room left goes first to the routes that rustbgpd still
+  advertised when the session ended (unicast before FlowSpec), then to the
+  withdrawn or replaced ones. At the limit, even a route that was still
+  advertised can be left out.
   Mitigations: keep `gr_eor_grace_time` short; an RTBH controller that
   replaces a blackhole with an ordinary route at the same prefix should
   expect the old RTBH to stay at a flapped helper until that replacement is
@@ -466,12 +490,18 @@ resolved.
   at the End-of-RIB of the source that is back, and with BMP Loc-RIB monitoring.
   One step remains when:
 
-  - the source has routes of a unicast family that still waits for a neighbor.
-    While a family waits, no paths are selected and nothing is sent for it, so
-    the step doesn't depend on the policy or on the groups. In a test with
-    400,000 routes it took 0.3 to 0.6 s with 1 group and with 10. A source
-    with IPv4 and IPv6 routes on one session also has the changes of the
-    released family in this step, and those do;
+  - the source is the last neighbor that a unicast family waits for, and its
+    session ends without Graceful Restart or with BMP Loc-RIB monitoring. Two
+    route reflectors with one upstream are like this. In a test with 300,000
+    IPv4 and 100,000 IPv6 routes on one session and 40 clients, a source that
+    dropped took 0.4 to 0.8 s with 1 group and with 10. With BMP Loc-RIB
+    monitoring it took up to 2 s with 1 group and up to 9 s with 10, unless
+    both families still waited (0.6 s). A source that restarted and came back
+    during the wait also takes one step if its own End-of-RIB ends the wait.
+    That step only removes the routes that it did not send again, and selects
+    nothing;
+  - the RIB has already selected a route of a family that still waits, for
+    example a blackhole route that was injected through the API;
   - no neighbor that a family waits for has connected yet;
   - two sessions of a neighbor that the family waits for collided, and the
     family now waits for that neighbor's route refresh;
@@ -1238,9 +1268,18 @@ resolved.
 
 - **The advertised route count of a client without a sent-route record can be
   wrong while an address family waits after a restart.** The daemon had no
-  space left for the record, as above. The routes that the client gets do not
-  depend on this count, but a new or lower `max_prefixes_out_ipv4_unicast` or
-  `max_prefixes_out_ipv6_unicast` is checked against it.
+  space left for the record, as above. The count, also in metrics and in the
+  CLI, can then be the one of the whole update group, with routes of the
+  waiting family that the client was not sent. This can happen to a client that
+  was up before the first family was released, or that has missed updates, for
+  example because its outbound queue was full. It can also happen to a client
+  whose VPN routes were released while another family still waits. It lasts until the last family
+  is released and the client has been sent its routes; just before that send,
+  other clients without the record can show such a count too. The routes that
+  the client gets do not depend on this count. But a new or lower
+  `max_prefixes_out_ipv4_unicast` or `max_prefixes_out_ipv6_unicast` is
+  checked against it, so rustbgpd can refuse a limit that the client does not
+  exceed.
 
 - **Required-family enforcement is local.** `required_families` lets rustbgpd
   require selected AFI/SAFIs from a peer's OPEN, but BGP has no symmetric

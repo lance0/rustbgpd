@@ -1,4 +1,4 @@
-reviewed: 74c15204fe64e6eb
+reviewed: 4729b1372286347e
 crates/rib/src/manager/parked_primaries.rs classify 3ca0ff863e2afeb8
 crates/rib/src/manager/parked_primaries.rs Ahead::could_pass f73e3e62d014ceeb
 crates/rib/src/manager/parked_primaries.rs Ahead::passes 82bbdbd1261a7ca3
@@ -21,8 +21,6 @@ crates/rib/src/manager/first_group_order.rs RibManager::marker_passes_retained_e
 crates/rib/src/manager/first_group_order.rs RibManager::holds_earlier_input_of 1e478cb7fe5267aa
 crates/rib/src/manager/first_group_order.rs RibManager::first_group_writer_affects_peer d83dadf8e08bc042
 crates/rib/src/manager/first_group_order.rs RibManager::parked_head_applies 474a4ecd8898088b
-crates/rib/src/manager/first_group_order.rs RibManager::take_first_group_deferred_intent 5357bf3545ca1bf4
+crates/rib/src/manager/first_group_order.rs RibManager::take_first_group_deferred_intent e45e1f6acc88dbd0
 crates/rib/src/best_path.rs stale_tier 0f3e9c19e181268f
-crates/rib/src/manager/first_group_build.rs RibManager::first_group_pending_writer debb4c080945ccd9
-crates/rib/src/manager/first_group_build.rs RibManager::held_for_denial_records 865e938e7c543776
-crates/rib/src/manager/first_group_build.rs RibManager::clients_lacking_denials c3f5b85e28905e4d
+crates/rib/src/manager/first_group_build.rs RibManager::first_group_pending_writer 51b6e18abf5a616c

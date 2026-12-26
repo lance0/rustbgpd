@@ -1,7 +1,7 @@
 //! Count full walks, including the paced handback, and check every receiver's winner.
 use super::lifecycle::{test_peer_up, test_routes_received};
 use super::update_groups::{
-    batch_replacements, community_chain, deny_statement, finish_paced_replacements, run_held_reload,
+    batch_replacements, community_chain, deny_statement, finish_paced_replacements,
 };
 use super::*;
 use rustbgpd_policy::NextHopAction;
@@ -11,7 +11,6 @@ mod comparison;
 mod denials;
 mod leaving_routes;
 mod pages;
-mod record_waits;
 
 const RS: u32 = 64512;
 const OLD: u32 = 0xfde8_000b;

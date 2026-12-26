@@ -627,6 +627,8 @@ impl RibManager {
     /// source's do not change what VPN and EVPN routes they get.
     pub(super) fn start_detached_source_departure(&mut self, source: PeerId, mut rib: AdjRibIn) {
         let (flowspec, labeled, rtc) = rib.take_unpaged_routes();
+        let vpn_lookups = usize::from(rib.vpn_slot_count() != 0)
+            * (self.refused_labeled_path_id_max as usize + 1);
         self.with_peer_teardown_readiness(|manager| {
             if !flowspec.is_empty() {
                 manager.recompute_and_distribute_flowspec(&flowspec);
@@ -645,10 +647,13 @@ impl RibManager {
             &HashSet::new(),
             Some(SourceInput::Detached(Box::new(rib))),
         );
-        // No page looks up the refusals of these routes.
-        if (flowspec.len() + labeled.len() + rtc.len() != 0)
-            && let Some(work) = &mut self.source_departure
+        // No page looks up the refusals of the routes that left above, and
+        // the VPN lookups have the same limit as the unicast ones.
+        if let Some(work) = &mut self.source_departure
             && !work.refusals.looked_up.is_empty()
+            && (flowspec.len() + labeled.len() + rtc.len() != 0
+                || work.refusals.looked_up.len() * vpn_lookups
+                    > QUIET_PAGE_RECEIVER_KEYS / KEYS_PER_PAGE)
         {
             work.refusals.looked_up.clear();
             work.refusals.uncounted = true;
@@ -921,7 +926,7 @@ impl RibManager {
                 match rib.take_vpn_departure_page(
                     &mut work.later.vpn_bucket,
                     QUIET_UNIT_RECEIVER_KEYS,
-                    vpn_width.min(work.refusals.width(self.refused_path_id_max)),
+                    vpn_width.min(work.refusals.width(self.refused_labeled_path_id_max)),
                     &mut visit,
                 ) {
                     Some(keys) => vpn = keys,
@@ -1293,7 +1298,8 @@ impl RibManager {
         // However fast this unit is, it ends the quiet run.
         work.quiet_run_limit = Some(std::time::Duration::ZERO);
         let clients = std::mem::take(&mut work.refusals.looked_up);
-        let path_id_max = self.refused_path_id_max;
+        let unicast_max = self.refused_path_id_max;
+        let vpn_max = self.refused_labeled_path_id_max;
         self.with_replacement_readiness(|manager| {
             let readiness = manager.replacement_readiness.clone();
             let mut checkpoint = || {
@@ -1319,12 +1325,10 @@ impl RibManager {
                     }
                 };
                 for key in &gone {
-                    let path_ids = 0..=path_id_max;
                     match key {
-                        &ExactExportKey::Unicast(prefix, _) => {
-                            path_ids.for_each(|id| forget(ExactExportKey::Unicast(prefix, id)));
-                        }
-                        ExactExportKey::Vpn(key) => path_ids.for_each(|path_id| {
+                        &ExactExportKey::Unicast(prefix, _) => (0..=unicast_max)
+                            .for_each(|id| forget(ExactExportKey::Unicast(prefix, id))),
+                        ExactExportKey::Vpn(key) => (0..=vpn_max).for_each(|path_id| {
                             forget(ExactExportKey::Vpn(VpnRibRouteKey {
                                 path_id,
                                 ..key.clone()

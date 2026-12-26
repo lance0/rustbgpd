@@ -35,6 +35,7 @@ impl Fixture {
                 policy: Some(Box::new(chain)),
                 limits: None,
                 install: ImportPolicyInstall::Change,
+                ticket: crate::CommandTicket::default(),
                 reply,
             })
             .await;
