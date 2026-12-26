@@ -107,7 +107,7 @@ fn sample_bgpls_route(peer_filter: &str) -> server_proto::BgpLsRouteEntry {
         nlri_type_name: "node".to_string(),
         route_distinguisher: vec![],
         payload: vec![0x01, 0x02, 0x03],
-        descriptor: vec![0x04, 0x05],
+        raw_descriptor: vec![0x04, 0x05],
         next_hop: "192.0.2.1".to_string(),
         peer_address: if peer_filter.is_empty() {
             "198.51.100.1".to_string()

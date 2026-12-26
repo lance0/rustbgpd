@@ -35,6 +35,7 @@ actual=$("$buf" --version)
 
 "$buf" lint
 echo "buf lint passed"
+"$buf" build -o -#format=json | python3 scripts/check_proto_names.py
 
 if ! grep -Eq '^[[:space:]]*option[[:space:]]+go_package[[:space:]]*=[[:space:]]*"[^"]+";' proto/rustbgpd.proto; then
     echo "proto/rustbgpd.proto must declare option go_package" >&2

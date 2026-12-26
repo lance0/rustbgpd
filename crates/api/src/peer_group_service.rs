@@ -239,7 +239,7 @@ fn input_definition_to_proto(definition: &PeerGroupDefinition) -> proto::PeerGro
         max_prefix_restart_seconds: definition.max_prefix_restart_seconds,
         // Read RPCs expose the group shape, not credential material.
         md5_password: None,
-        has_md5_password: Some(definition.md5_password.is_some()),
+        md5_password_set: Some(definition.md5_password.is_some()),
         ttl_security: definition.ttl_security,
         ttl_security_hops: definition
             .ttl_security_hops
@@ -743,7 +743,7 @@ impl proto::peer_group_service_server::PeerGroupService for PeerGroupService {
                 definition
                     .and_then(|definition| definition.md5_password.as_ref())
                     .is_some(),
-                definition.and_then(|definition| definition.has_md5_password),
+                definition.and_then(|definition| definition.md5_password_set),
             )
         };
         set_request_summary(&request, summary);
@@ -761,9 +761,9 @@ impl proto::peer_group_service_server::PeerGroupService for PeerGroupService {
             .definition
             .ok_or_else(|| Status::invalid_argument("definition is required"))?;
         let preserve_md5_password =
-            definition.md5_password.is_none() && definition.has_md5_password.unwrap_or(true);
+            definition.md5_password.is_none() && definition.md5_password_set.unwrap_or(true);
         let allow_passwordless_create =
-            definition.md5_password.is_none() && definition.has_md5_password.is_none();
+            definition.md5_password.is_none() && definition.md5_password_set.is_none();
         let definition = proto_definition_to_input(definition)?;
         let persist_permit = reserve_config_event_slot(self.config_tx.clone()).await?;
 
@@ -1255,7 +1255,7 @@ mod tests {
 
         let output = input_definition_to_proto(&definition);
         assert_eq!(output.md5_password, None);
-        assert_eq!(output.has_md5_password, Some(true));
+        assert_eq!(output.md5_password_set, Some(true));
 
         let debug = format!("{definition:?}");
         assert!(debug.contains("<redacted>"));
@@ -1298,7 +1298,7 @@ mod tests {
             .as_ref()
             .expect("peer-group definition missing");
         assert_eq!(definition.md5_password, None);
-        assert_eq!(definition.has_md5_password, Some(true));
+        assert_eq!(definition.md5_password_set, Some(true));
     }
 
     #[tokio::test]
@@ -1351,7 +1351,7 @@ mod tests {
                 Request::new(proto::SetPeerGroupRequest {
                     name: "rs-clients".into(),
                     definition: Some(proto::PeerGroupDefinition {
-                        has_md5_password: Some(true),
+                        md5_password_set: Some(true),
                         md5_password: None,
                         families: vec!["ipv6_unicast".into()],
                         ..Default::default()
@@ -1602,7 +1602,7 @@ mod tests {
                 Request::new(proto::SetPeerGroupRequest {
                     name: "missing".into(),
                     definition: Some(proto::PeerGroupDefinition {
-                        has_md5_password: Some(true),
+                        md5_password_set: Some(true),
                         md5_password: None,
                         ..Default::default()
                     }),
@@ -1642,7 +1642,7 @@ mod tests {
                 Request::new(proto::SetPeerGroupRequest {
                     name: "rs-clients".into(),
                     definition: Some(proto::PeerGroupDefinition {
-                        has_md5_password: Some(false),
+                        md5_password_set: Some(false),
                         md5_password: None,
                         families: vec!["ipv6_unicast".into()],
                         ..Default::default()
