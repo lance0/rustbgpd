@@ -483,7 +483,7 @@ resolved.
   These steps are counted as above. The last case counts `ineligible_shape` if
   none of the others applies.
 
-  A source with VPN, labeled, FlowSpec, BGP-LS or RT-Constrain routes,
+  A source with labeled, FlowSpec, BGP-LS or RT-Constrain routes,
   conditional advertisements, or RFC 9117 FlowSpec validation takes one step
   with or without a planned restart,
   counted as `ineligible_shape`.

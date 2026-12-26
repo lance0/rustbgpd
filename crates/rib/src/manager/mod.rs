@@ -9026,10 +9026,12 @@ impl RibManager {
         let replay = self.may_refresh_gr(peer);
         let mut refreshed = false;
         let mut displaced = 0usize;
-        let source = distribution::ReceiveSource {
+        // Between two pages of a departure a stored best can be a route of the
+        // departed source, which no received route may lose against.
+        let source = (self.source_departure.is_none()).then_some(distribution::ReceiveSource {
             peer,
             withdraw_only: announced.is_empty(),
-        };
+        });
 
         {
             let rib = self.ribs.entry(peer).or_insert_with(|| AdjRibIn::new(peer));
@@ -9080,7 +9082,7 @@ impl RibManager {
         if refreshed && affected.is_empty() {
             self.advance_table_pages_except_flowspec();
         }
-        self.recompute_and_distribute_vpn(&affected, Some(source), None);
+        self.recompute_and_distribute_vpn(&affected, source, None);
         if displaced != 0 || !affected.is_empty() {
             self.defer_attr_gc(displaced);
             self.sync_attr_intern_gauge();

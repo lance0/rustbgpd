@@ -11,6 +11,7 @@ mod private_retirement;
 mod private_retirement_work;
 mod restart_entry;
 mod stale_expiry;
+mod vpn_pages;
 
 use std::cell::Cell;
 use std::future::{Future, poll_fn};

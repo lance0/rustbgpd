@@ -11,5 +11,5 @@
   **Operator-visible:** these departures no longer add to
   `bgp_rib_paced_fallback_total{job="source_departure",cause="ineligible_shape"}`.
   A departure whose EVPN routes fit into one page now counts
-  `cause="small_departure"`. A neighbor that also has VPN, labeled, FlowSpec,
+  `cause="small_departure"`. A neighbor that also has labeled, FlowSpec,
   BGP-LS or RT-Constrain routes still leaves in one step.

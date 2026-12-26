@@ -276,7 +276,7 @@ async fn source_departure_with_vpn_removes_the_selected_vpn_nlri() {
         update,
         expected,
         |m| m.loc_rib.get_vpn(&key).map(|r| r.peer),
-        &[("source_departure", "ineligible_shape", 1.0)],
+        &[],
     );
 }
 

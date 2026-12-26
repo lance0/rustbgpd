@@ -2,9 +2,9 @@
 //! physical slot pages. The actor distributes changes over key/member pages. A shared stage
 //! owns the actor until its last member has consumed the previous group state.
 //!
-//! The source's EVPN routes follow the last unicast page. Each of their pages
-//! is selected and sent as if a source had withdrawn its keys, so nothing but
-//! the detached table and the scan position lives between two pages.
+//! The source's VPN and then EVPN routes follow the last unicast page. Each of
+//! their pages is selected and sent as if a source had withdrawn its keys, so
+//! nothing but the detached table and the scan position lives between two pages.
 //!
 //! A source whose routes stay, stale, runs the same job. Its table stays in
 //! place, and each page re-selects the next prefixes of it.
@@ -21,11 +21,13 @@ use super::peer_lifecycle::AfterDeparture;
 use super::private_departure::PrivateTables;
 use super::{Afi, HashMap, HashSet, Overtake, PeerId, Prefix, RibManager, RibUpdate, Safi};
 use crate::adj_rib_in::AdjRibIn;
-use crate::route::{FlowSpecKey, Route};
+use crate::route::{FlowSpecKey, Route, VpnRibRouteKey};
 use crate::update::{ExactExportKey, WireRoutesReceived};
 use std::collections::hash_set;
 
 const EVPN: (Afi, Safi) = (Afi::L2Vpn, Safi::Evpn);
+const VPNV4: (Afi, Safi) = (Afi::Ipv4, Safi::MplsVpn);
+const VPNV6: (Afi, Safi) = (Afi::Ipv6, Safi::MplsVpn);
 
 pub(super) const KEYS_PER_PAGE: usize = 16;
 /// Keys in a pressured shared group page and in the widest quiet private or
@@ -229,8 +231,8 @@ pub(super) struct RefusalCleanup {
     pub(super) looked_up: Vec<PeerId>,
     /// Large clients lost the lookup, and no fallback counts this departure.
     pub(super) uncounted: bool,
-    /// The highest path ID to look up. An UPDATE that runs between two pages
-    /// shares no prefix with the job, so it adds none.
+    /// The highest path ID a page looks up. A VPN UPDATE between two pages
+    /// can add higher ones, which its prefix then looks up as well.
     path_id_max: u32,
     /// The other clients. After the last page a turn prunes whole sets, up to
     /// about [`super::ROUTES_RECEIVED_CHUNK_SIZE`] entries.
@@ -253,6 +255,8 @@ struct LaterPages {
     scan: usize,
     /// Next index bucket (shard, bucket) of the source's EVPN table.
     bucket: (usize, usize),
+    /// The same position in the source's VPN index.
+    vpn_bucket: (usize, usize),
     /// EVPN keys whose delivery is not complete.
     page: HashSet<EvpnRouteKey>,
 }
@@ -302,10 +306,17 @@ impl SourceDeparture {
     }
 
     fn hold_later_families(&mut self) {
-        if let Some(rib) = &self.detached
-            && rib.evpn_len() != 0
-        {
-            self.family_keys.insert(EVPN, rib.evpn_len());
+        if let Some(rib) = &self.detached {
+            // The table does not count the two VPN families apart.
+            for (family, count) in [
+                (EVPN, rib.evpn_len()),
+                (VPNV4, rib.vpn_len()),
+                (VPNV6, rib.vpn_len()),
+            ] {
+                if count != 0 {
+                    self.family_keys.insert(family, count);
+                }
+            }
         }
     }
 
@@ -456,7 +467,7 @@ impl SourceDeparture {
         offset: usize,
     ) -> PrimaryHead {
         let Some((peer, announced, withdrawn)) = shape.unicast_rows(op) else {
-            return if self.passes_evpn_pages(op, shape) {
+            return if self.passes_later_pages(op, shape) {
                 PrimaryHead::Independent(0)
             } else {
                 PrimaryHead::Fenced
@@ -469,7 +480,7 @@ impl SourceDeparture {
     /// gone. No page is half done then, and no selection reads the detached
     /// table: a key they share with it is settled early, and its own page
     /// changes nothing.
-    fn passes_evpn_pages(&self, op: &RibUpdate, shape: RouteInput) -> bool {
+    fn passes_later_pages(&self, op: &RibUpdate, shape: RouteInput) -> bool {
         let peer = match (shape, op) {
             (RouteInput::Vpn, RibUpdate::VpnRoutesReceived { peer, .. }) => peer,
             (
@@ -492,7 +503,7 @@ impl SourceDeparture {
             _ => return false,
         };
         *peer != self.source
-            && self.holds_family(EVPN)
+            && (self.holds_family(EVPN) || self.holds_family(VPNV4))
             && (self.detached.as_ref()).is_none_or(|rib| rib.unicast_departed())
     }
 }
@@ -828,13 +839,31 @@ impl RibManager {
             .min(self.retention_page_rows())
     }
 
-    /// Select the next page of the source's EVPN routes and send it, or go on
-    /// sending the last one. The unit ends between two clients once it has
-    /// used [`DELIVERY_UNIT_BUDGET`].
-    fn advance_departure_evpn_page(&mut self) {
+    /// VPN routes in one page of a departure. An update group evaluates a key
+    /// once for all of its members.
+    pub(super) fn vpn_departure_page_rows(&self) -> usize {
+        let grouped = (self.outbound_peers.keys()).all(|&peer| {
+            self.vpn_grouped_member_of(peer).is_some()
+                || (self.peer_sendable_families.get(&peer))
+                    .is_none_or(|families| families.iter().all(|&(_, safi)| safi != Safi::MplsVpn))
+        });
+        if !grouped {
+            return self.evpn_departure_page_rows();
+        }
+        (QUIET_PAGE_RECEIVER_KEYS / self.outbound_peers.len().max(1))
+            .clamp(KEYS_PER_PAGE, super::ROUTES_RECEIVED_CHUNK_SIZE)
+            .min(self.retention_page_rows())
+    }
+
+    /// Select and send the next page of the source's VPN routes, or of its
+    /// EVPN routes once those are gone. An EVPN unit ends between two clients
+    /// once it has used [`DELIVERY_UNIT_BUDGET`], and the next one goes on.
+    fn advance_departure_later_page(&mut self) {
+        let mut vpn = HashSet::new();
         if self.pending_evpn_fanout.is_some() {
             self.advance_evpn_fanout();
         } else {
+            let vpn_width = self.vpn_departure_page_rows();
             let width = self.evpn_departure_page_rows();
             let readiness = self.replacement_readiness.clone();
             #[cfg(test)]
@@ -844,6 +873,7 @@ impl RibManager {
                 .as_mut()
                 .expect("departure owns the actor");
             let rib = work.detached.as_mut().expect("detached source");
+            let vpn_page = rib.vpn_slot_count() != 0;
             let mut visited = 0;
             let mut visit = || {
                 visited += 1;
@@ -854,32 +884,56 @@ impl RibManager {
                 );
                 #[cfg(test)]
                 if let Some(observer) = &observer {
-                    observer("peer_down_collect_evpn");
+                    observer(if vpn_page {
+                        "peer_down_collect_vpn"
+                    } else {
+                        "peer_down_collect_evpn"
+                    });
                 }
             };
+            let mut evpn = HashSet::new();
             // Remote routers fail over a whole segment or service on a few
             // routes, so these leave first. They stay in the table, and their
             // own page changes nothing.
-            let keys = if work.later.scan < rib.evpn_slot_count() {
-                rib.evpn_segment_keys(&mut work.later.scan, QUIET_UNIT_RECEIVER_KEYS, width, visit)
-            } else if let Some(keys) = rib.take_evpn_departure_page(
-                &mut work.later.bucket,
-                QUIET_UNIT_RECEIVER_KEYS,
-                width,
-                &mut visit,
-            ) {
-                keys
+            if vpn_page {
+                match rib.take_vpn_departure_page(
+                    &mut work.later.vpn_bucket,
+                    QUIET_UNIT_RECEIVER_KEYS,
+                    vpn_width.min(work.refusals.width()),
+                    &mut visit,
+                ) {
+                    Some(keys) => vpn = keys,
+                    None => rib.free_departure_slots(true, QUIET_UNIT_RECEIVER_KEYS, visit),
+                }
+            } else if work.later.scan < rib.evpn_slot_count() {
+                evpn = rib.evpn_segment_keys(
+                    &mut work.later.scan,
+                    QUIET_UNIT_RECEIVER_KEYS,
+                    width,
+                    visit,
+                );
             } else {
-                rib.free_evpn_departure_slots(QUIET_UNIT_RECEIVER_KEYS, visit);
-                HashSet::new()
-            };
-            work.progress += visited + keys.len() * work.peers.len();
-            self.recompute_and_distribute_evpn_paced(&keys);
+                match rib.take_evpn_departure_page(
+                    &mut work.later.bucket,
+                    QUIET_UNIT_RECEIVER_KEYS,
+                    width,
+                    &mut visit,
+                ) {
+                    Some(keys) => evpn = keys,
+                    None => rib.free_departure_slots(false, QUIET_UNIT_RECEIVER_KEYS, visit),
+                }
+            }
+            work.progress += visited + (vpn.len() + evpn.len()) * work.peers.len();
+            if vpn_page {
+                self.recompute_and_distribute_vpn(&vpn, None, None);
+            } else {
+                self.recompute_and_distribute_evpn_paced(&evpn);
+            }
             self.source_departure
                 .as_mut()
                 .expect("departure owns the actor")
                 .later
-                .page = keys;
+                .page = evpn;
         }
         if self.pending_evpn_fanout.is_some() {
             return;
@@ -889,22 +943,29 @@ impl RibManager {
             .as_mut()
             .expect("departure owns the actor");
         let delivered = std::mem::take(&mut work.later.page);
-        if (work.detached.as_ref()).is_some_and(|rib| rib.evpn_slot_count() == 0) {
+        if (work.detached.as_ref())
+            .is_some_and(|rib| rib.vpn_slot_count() + rib.evpn_slot_count() == 0)
+        {
             work.detached = None;
         }
         if let PrimaryTurn::AfterBatch { head, offset } = work.primary {
             work.primary = PrimaryTurn::CheckFrom { head, offset };
         }
-        self.forget_delivered_refusals(delivered.into_iter().map(ExactExportKey::Evpn));
+        self.forget_delivered_refusals(
+            (delivered.into_iter().map(ExactExportKey::Evpn))
+                .chain(vpn.into_iter().map(ExactExportKey::Vpn)),
+        );
     }
 
     fn select_departure_input_page(&mut self) {
         if self.pending_evpn_fanout.is_some()
             || (self.source_departure.as_ref())
                 .and_then(|work| work.detached.as_ref())
-                .is_some_and(|rib| rib.unicast_departed() && rib.evpn_slot_count() != 0)
+                .is_some_and(|rib| {
+                    rib.unicast_departed() && rib.vpn_slot_count() + rib.evpn_slot_count() != 0
+                })
         {
-            self.advance_departure_evpn_page();
+            self.advance_departure_later_page();
             return;
         }
         let work = self
@@ -964,7 +1025,7 @@ impl RibManager {
         super::bench_support::retirement_page_end(1, retirement, rib.len(), done);
         #[cfg(feature = "bench-internals")]
         let selected_last_slot = rib.unicast_slots_retired();
-        if done && rib.evpn_slot_count() == 0 {
+        if done && rib.vpn_slot_count() + rib.evpn_slot_count() == 0 {
             work.detached = None;
         } else if done && matches!(work.primary, PrimaryTurn::Fenced) {
             // An EVPN or VPN UPDATE that waited for the unicast routes can go.
@@ -1210,8 +1271,8 @@ impl RibManager {
         }
         // However fast this unit is, it ends the quiet run.
         work.quiet_run_limit = Some(std::time::Duration::ZERO);
-        let path_id_max = work.refusals.path_id_max;
         let clients = std::mem::take(&mut work.refusals.looked_up);
+        let path_id_max = self.refused_path_id_max;
         self.with_replacement_readiness(|manager| {
             let readiness = manager.replacement_readiness.clone();
             let mut checkpoint = || {
@@ -1237,12 +1298,18 @@ impl RibManager {
                     }
                 };
                 for key in &gone {
-                    if let ExactExportKey::Unicast(prefix, _) = *key {
-                        for path_id in 0..=path_id_max {
-                            forget(ExactExportKey::Unicast(prefix, path_id));
+                    let path_ids = 0..=path_id_max;
+                    match key {
+                        &ExactExportKey::Unicast(prefix, _) => {
+                            path_ids.for_each(|id| forget(ExactExportKey::Unicast(prefix, id)));
                         }
-                    } else {
-                        forget(key.clone());
+                        ExactExportKey::Vpn(key) => path_ids.for_each(|path_id| {
+                            forget(ExactExportKey::Vpn(VpnRibRouteKey {
+                                path_id,
+                                ..key.clone()
+                            }));
+                        }),
+                        _ => forget(key.clone()),
                     }
                 }
             }

@@ -847,6 +847,7 @@ impl RibManager {
     fn needs_paged_departure(&self, rib: &AdjRibIn) -> bool {
         rib.needs_paged_unicast_retirement(self.retention_page_rows())
             || rib.evpn_slot_count() > self.evpn_departure_page_rows()
+            || rib.vpn_slot_count() > self.vpn_departure_page_rows()
     }
 
     fn clear_replaced_input(
@@ -1077,9 +1078,9 @@ impl RibManager {
             let mut counted = input_refused;
             if !input_refused {
                 // The detached input and its receiver delivery belong to this one teardown.
-                let cause = if (!evpn_affected.is_empty() && !pace_departure)
+                let paged = !evpn_affected.is_empty() || !vpn_affected.is_empty();
+                let cause = if (paged && !pace_departure)
                     || !bgpls_affected.is_empty()
-                    || !vpn_affected.is_empty()
                     || !labeled_affected.is_empty()
                     || !rtc_affected.is_empty()
                 {
@@ -1087,8 +1088,8 @@ impl RibManager {
                 } else if keys != 0 {
                     fanout_refusal
                 } else {
-                    // At most one page of EVPN routes.
-                    (!evpn_affected.is_empty()).then_some(PacedFallbackCause::SmallDeparture)
+                    // At most one page of EVPN and one of VPN routes.
+                    paged.then_some(PacedFallbackCause::SmallDeparture)
                 };
                 if let Some(cause) = cause {
                     manager.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);

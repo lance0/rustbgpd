@@ -973,13 +973,19 @@ impl AdjRibIn {
     pub(crate) fn only_paged_families(&self) -> bool {
         self.flowspec_len() == 0
             && self.bgpls_len() == 0
-            && self.vpn_routes.routes.retirement_finished()
             && self.labeled_routes.routes.retirement_finished()
             && self.rtc_len() == 0
     }
 
     pub(crate) fn only_unicast_retirement(&self) -> bool {
-        self.only_paged_families() && self.evpn_routes.routes.retirement_finished()
+        self.only_paged_families()
+            && self.evpn_routes.routes.retirement_finished()
+            && self.vpn_routes.routes.retirement_finished()
+    }
+
+    /// VPN slots, including holes left by previous withdrawals.
+    pub(crate) fn vpn_slot_count(&self) -> usize {
+        self.vpn_routes.routes.slot_count()
     }
 
     /// EVPN slots, including holes left by previous withdrawals.
@@ -1041,17 +1047,52 @@ impl AdjRibIn {
         taken.then_some(keys)
     }
 
-    /// Free the next `budget` EVPN slots of a detached table whose routes are
-    /// all taken.
-    pub(crate) fn free_evpn_departure_slots(&mut self, budget: usize, mut visit: impl FnMut()) {
+    /// Free the next `budget` VPN or EVPN slots of a detached table. The
+    /// routes in them are all taken.
+    pub(crate) fn free_departure_slots(
+        &mut self,
+        vpn: bool,
+        budget: usize,
+        mut visit: impl FnMut(),
+    ) {
         for _ in 0..budget {
-            if self.evpn_slot_count() == 0 {
-                break;
-            }
+            let taken = if vpn {
+                if self.vpn_slot_count() == 0 {
+                    break;
+                }
+                self.vpn_routes.routes.pop_retiring_slot().is_none()
+            } else {
+                if self.evpn_slot_count() == 0 {
+                    break;
+                }
+                self.evpn_routes.routes.pop_retiring_slot().is_none()
+            };
             visit();
-            let route = self.evpn_routes.routes.pop_retiring_slot();
-            debug_assert!(route.is_none(), "every route left with its bucket");
+            debug_assert!(taken, "every route left with its bucket");
         }
+    }
+
+    /// [`Self::take_evpn_departure_page`] for VPN routes. All paths of a
+    /// prefix leave in one page, so the last ones can exceed `limit`.
+    pub(crate) fn take_vpn_departure_page(
+        &mut self,
+        next: &mut (usize, usize),
+        buckets: usize,
+        limit: usize,
+        mut visit: impl FnMut(),
+    ) -> Option<std::collections::HashSet<VpnRibRouteKey>> {
+        let PathSlab { index, routes, .. } = &mut self.vpn_routes;
+        let mut keys = std::collections::HashSet::with_capacity(limit);
+        let taken = index.take_buckets(next, buckets, |entry| {
+            visit();
+            if let Some((_, paths)) = entry {
+                for (_, slot) in paths.iter() {
+                    keys.extend(routes.remove(slot).map(|route| route.key()));
+                }
+            }
+            keys.len() < limit
+        });
+        taken.then_some(keys)
     }
 
     #[cfg(feature = "bench-internals")]
@@ -5040,7 +5081,8 @@ mod tests {
         let key = vpn.key();
         rib.insert_vpn(vpn);
         assert!(rib.withdraw_vpn(&key));
-        assert!(!rib.only_paged_families());
+        assert!(!rib.only_unicast_retirement());
+        assert!(rib.only_paged_families(), "a departure has VPN pages");
         let mut rib = AdjRibIn::new(PeerId::from_ipv4(addr));
         let key = labeled.key();
         rib.insert_labeled(labeled);
