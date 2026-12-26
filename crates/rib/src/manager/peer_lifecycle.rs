@@ -4866,6 +4866,7 @@ impl RibManager {
                 &mut fs_announce,
                 &mut fs_withdraw,
                 &mut export_memo,
+                None,
                 &mut checkpoint,
             );
             fs_announce.retain(|route| {

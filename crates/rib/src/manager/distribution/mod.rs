@@ -17779,7 +17779,7 @@ impl RibManager {
                         .filter(|drain| !drain.whole)
                         .map_or(usize::MAX, |drain| drain.budget);
                     if !effective_flowspec_rules.is_empty() {
-                        Self::stage_flowspec_rules_with_checkpoint(
+                        stale_refusals.extend(Self::stage_flowspec_rules_with_checkpoint(
                             loc_rib,
                             rib_out,
                             &self.peer_is_rr_client,
@@ -17800,8 +17800,9 @@ impl RibManager {
                             &mut fs_announce,
                             &mut fs_withdraw,
                             &mut export_memo,
+                            self.peer_unexportable.get(&peer),
                             &mut || checkpoint(),
-                        );
+                        ));
                         Self::hold_learned_flowspec(
                             self.selection_deferral.as_ref(),
                             rib_out,

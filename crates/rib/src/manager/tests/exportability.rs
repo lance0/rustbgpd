@@ -4013,12 +4013,17 @@ fn assert_targeted_unindexed_rejection_retirement_flat(family: UnindexedRejectio
         }
         while target_rx.try_recv().is_ok() {}
         assert_eq!(manager.peer_unexportable[&target], rejected_keys);
+        // Staging ends the refusals of FlowSpec rules for a client that it
+        // reaches. With a full writer they are left to this retirement.
+        let full = matches!(family, UnindexedRejectionFamily::FlowSpec)
+            .then(|| super::outbound_prefix_limits::fill_writer(&manager, target));
         let before = manager.test_exact_export_liveness_reads;
         let visits_before = manager
             .test_exact_export_liveness_row_visits
             .load(std::sync::atomic::Ordering::Relaxed);
         family.withdraw(&mut manager, peer_v4(source_ip(0)), source_ip(0), withdrawn);
         assert!(!manager.peer_unexportable.contains_key(&target));
+        drop(full);
         (
             manager.test_exact_export_liveness_reads - before,
             manager
