@@ -3939,9 +3939,9 @@ completed. Without the gauges, the duration of missing registration is
 reported as unknown.
 Unavailable snapshots and stale session observations do not establish absence. An empty
 field also requires a recognized daemon health version of at least `0.50.0`,
-a release that exposes membership. Missing, older, malformed, or prerelease
-version strings leave registration unknown; any nonempty group remains evidence
-of registration. The warning does not change readiness or make doctor exit red.
+a release that exposes membership; a release candidate of a later version counts.
+Missing, older, or malformed version strings leave registration unknown; any
+nonempty group remains evidence of registration. The warning does not change readiness or make doctor exit red.
 
 RIB membership is address-level. Same-address IPv6 link-local sessions on
 different interfaces share the membership evidence: one registered sibling can
