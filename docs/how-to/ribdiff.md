@@ -174,7 +174,11 @@ Live-source limitations (also printed in every `diff advertised` report):
 - The aggregate equal verdict is refused when **any** requested peer or
   family is unavailable: a peer missing from the daemon, a snapshot/daemon
   ASN mismatch, or an explicitly requested family the peer does not
-  negotiate all make the comparison `incomparable` (exit 2).
+  negotiate all make the comparison `incomparable` (exit 2). With `--family`,
+  a down session or a daemon that does not report negotiated families also
+  gives exit 2. Configuring a family does not prove it negotiated.
+  Without `--family`, two empty tables count as equal only if the daemon
+  reports at least one negotiated family for that peer.
 
 Memory is bounded by processing one peer at a time: live pages stream
 into that peer's route set as they arrive, and each peer's data is
@@ -213,6 +217,9 @@ duplicates; multiplicity is compared):
   compared against the AS its session negotiated, and is incomparable while
   that session is down. An interface-only neighbor is matched at its learned
   link-local address (`fe80::2%swp1`) and is incomparable until it has one.
+  When more than one peer uses the same address, select one interface with
+  `--neighbor fe80::2%swp1`. A bare address or an omitted selector gives
+  exit 2 and lists the matching peers. Compare each interface separately.
 - `prefix`: `addr/len`; the family is inferred from the address.
 - `origin`: 0 = IGP, 1 = EGP, 2 = INCOMPLETE. Omit when absent.
 - `as_path`: flat ASN list (compared as one `AS_SEQUENCE`). Omit or `[]`

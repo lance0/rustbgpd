@@ -380,14 +380,14 @@ pub fn interface_only_session_changes<'a>(old: &Config, new: &'a Config) -> Vec<
 }
 
 /// Everything a bound peer takes from its resolution only when it binds:
-/// all of it except the policy chains, which follow a reload live.
+/// all of it except the policy chains and the description, which follow a
+/// reload live.
 /// Destructured without `..`, so a new resolved field must be classified
 /// here before it compiles.
 pub(crate) type BindTimeProjection = (
     rustbgpd_transport::TransportConfig,
     Option<String>,
     Option<u32>,
-    String,
     Option<String>,
     bool,
 );
@@ -422,7 +422,7 @@ fn bind_time_projection(resolved: ResolvedNeighbor) -> BindTimeProjection {
         mut transport_config,
         admin_down,
         max_prefix_restart_seconds,
-        label,
+        label: _,
         import_policy: _,
         export_policy: _,
         peer_group,
@@ -443,7 +443,6 @@ fn bind_time_projection(resolved: ResolvedNeighbor) -> BindTimeProjection {
         transport_config,
         admin_down,
         max_prefix_restart_seconds,
-        label,
         peer_group,
         rfc8212_external,
     )

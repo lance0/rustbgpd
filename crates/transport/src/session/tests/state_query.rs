@@ -994,6 +994,13 @@ async fn collision_dump_sends_cease7_only_when_connected() {
                 cease_subcode::CONNECTION_COLLISION_RESOLUTION
             );
             assert_eq!(sent, 1, "connected collision dump must count Cease/7");
+            let notifications = counter_samples(&session.metrics, "bgp_messages_sent_total")
+                .into_iter()
+                .find(|(labels, _)| {
+                    labels.get("peer") == Some(&session.peer_label)
+                        && labels.get("type").map(String::as_str) == Some("notification")
+                });
+            assert_eq!(notifications.map(|(_, count)| count), Some(1.0));
         } else {
             assert_eq!(
                 sent, 0,

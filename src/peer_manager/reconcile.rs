@@ -547,6 +547,7 @@ impl PeerManager {
                     .neighbors
                     .changed
                     .iter()
+                    .filter(|neighbor| !crate::config::transaction_keeps_session(&neighbor.changes))
                     .map(|neighbor| (neighbor.address.as_str(), neighbor.interface.as_deref())),
             )
             .chain(
@@ -604,6 +605,10 @@ impl PeerManager {
             &classification.unsupported_sections,
             &classification.restart_required_sections,
         );
+        if status == RuntimeConfigTransactionStatus::Committable {
+            human_text.push_str(&crate::config::plan_summary_line(operational_diff));
+            human_text.push('\n');
+        }
         if materialization.is_some() {
             human_text.push_str(
                 "The RFC 8212 tuple is materialized to its exact unchanged effective posture.\n",
@@ -743,6 +748,7 @@ fn format_transaction_plan_text(
         for section in supported_sections {
             let _ = writeln!(out, "  - {section}");
         }
+        out.push_str(&crate::config::next_session_note(supported_sections));
     }
     if !unsupported_sections.is_empty() {
         out.push_str("Unsupported sections:\n");
@@ -755,6 +761,10 @@ fn format_transaction_plan_text(
         for section in restart_required_sections {
             let _ = writeln!(out, "  - {section}");
         }
+        out.push_str(
+            "To change these, edit the daemon's config file and restart rustbgpd. \
+             To apply the rest now, keep their running values in the candidate.\n",
+        );
     }
     out
 }
