@@ -5141,8 +5141,7 @@ impl RibManager {
                 }
                 let peers = peers.as_slice();
                 let bounded = swaps.and_then(|swaps| manager.dataset_swap_bound(peers, swaps));
-                let evaluated =
-                    manager.dataset_generations_after(peers, swaps.filter(|_| bounded.is_some()));
+                let evaluated = manager.dataset_generations_after(peers, swaps, bounded.is_some());
                 let mode = if bounded.is_some() { "delta" } else { "full" };
                 let affected = bounded.as_ref().map(|bound| bound.prefixes.len());
                 let affected_vpn = bounded.as_ref().map(|bound| bound.vpn.len());
@@ -5207,12 +5206,14 @@ impl RibManager {
 
     /// The dataset generations that the tables of `peers` stand for once a
     /// re-evaluation is done. One that is bounded to the routes `swaps` can
-    /// change moves only a table that was current before those swaps. A held
+    /// change moves only a table that was current before those swaps. A full
+    /// one can pass over a table that reads no swapped dataset. A held
     /// best-path selection keeps rows out of both.
     fn dataset_generations_after(
         &self,
         peers: &[PeerId],
         swaps: Option<&[DatasetSwap]>,
+        bounded: bool,
     ) -> Vec<(usize, Box<[u64]>)> {
         if self.selection_deferred_any() || self.release_owns_selection() {
             return Vec::new();
@@ -5222,9 +5223,10 @@ impl RibManager {
             .collect();
         (groups.into_iter())
             .filter_map(|gid| {
-                let group = self.group_ribs.get(&gid)?;
+                let group = (self.group_ribs.get(&gid))
+                    .filter(|group| group.reads_swapped_dataset(swaps))?;
                 let mut live = dataset_generations(group.export_chain.as_ref());
-                if let Some(swaps) = swaps {
+                if let Some(swaps) = swaps.filter(|_| bounded) {
                     let slots = group
                         .export_chain
                         .as_ref()?
