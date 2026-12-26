@@ -268,6 +268,43 @@ fn every_client_ends_while_changes_go_on() {
     }
 }
 
+// The first riders can stay at the log tail after their own pass ends.
+// Later riders must still get the whole table and the changes owed at
+// End-of-RIB, without leaving the shared scan for a private one.
+fn late_clients(clients: u8, room: usize, per: usize) -> usize {
+    let mut feed = Feed::new(4_096, per);
+    let mut joined = joined(4_096, clients, room);
+    let rows = || work("initial_member_replay_visits") + work("initial_member_replay_units");
+    let before = rows();
+    let passes = joined.passes(2_560, |manager| feed.pass(manager));
+    let per_client = (rows() - before) / usize::from(clients);
+    eprintln!(
+        "{clients} clients, {room} slots, {per} changes: {passes} passes, {per_client} rows/client"
+    );
+    assert_paced_fallbacks_where(
+        &joined.published.manager.metrics,
+        |job| job == "initial_replay",
+        &[],
+    );
+    per_client
+}
+
+#[test]
+fn late_clients_finish_the_shared_pass_during_steady_changes() {
+    late_clients(64, 1, 64);
+    late_clients(32, 1, 2_048);
+    late_clients(64, 4, 2_048);
+}
+
+#[test]
+fn shared_pass_work_per_client_stays_flat_during_steady_changes() {
+    // Keep the input per round of clients fixed. At a fixed message size
+    // four times as many clients would have four times as much to repair.
+    let small = late_clients(8, 1, 2_048 / 8);
+    let large = late_clients(32, 1, 2_048 / 32);
+    assert!(large <= small + small / 4, "{small} vs {large}");
+}
+
 // Changed rows are worked out once per page of repairs, whatever the clients.
 // Every round gives each client one turn and then changes a page of the first
 // 4,096 prefixes: all of them in turn, or a mixed choice, so that a prefix

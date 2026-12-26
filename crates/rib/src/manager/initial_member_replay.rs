@@ -1114,15 +1114,17 @@ impl RibManager {
             return false;
         };
         if replay.rewind
-            || matches!(replay.phase, Phase::PrepareProof)
             || !self.pending_route_batches.is_empty()
             || self.unicast_distribution_pending()
         {
             return false;
         }
-        let (_, repairs, _) = self.replay_scan_view(peer);
-        repairs > REGISTRATION_REPAIR_LIMIT / 2
-            || replay.repair_pages == REPAIR_PAGES_BEFORE_CATCH_UP
+        let (offered, repairs, _) = self.replay_scan_view(peer);
+        // Other riders can have walked the proof and offered this member
+        // its whole table before it gets its first send turn.
+        (offered || !matches!(replay.phase, Phase::PrepareProof))
+            && (repairs > REGISTRATION_REPAIR_LIMIT / 2
+                || replay.repair_pages == REPAIR_PAGES_BEFORE_CATCH_UP)
     }
 
     /// Count `peer`'s next page if only repairs are left.
@@ -1149,8 +1151,8 @@ impl RibManager {
     }
 
     /// Send `peer` page after page, so that no input can add to its repairs
-    /// before its replay ends, or before the scan moves on. A turn is unfinished if
-    /// it began with only repairs left, or if it left the scan where it was.
+    /// before its replay ends, or before the scan moves on. A turn is
+    /// unfinished if it began with only repairs left and did not finish.
     /// The member then keeps its place and the next intake slot, and the
     /// number of its pages in these turns is limited. A full writer ends the
     /// turn uncounted, unless it filled on the last page that the turn allows.
@@ -1158,8 +1160,11 @@ impl RibManager {
         #[cfg(test)]
         super::slice_timing::record_work("initial_replay_catch_ups", 1);
         let start = std::time::Instant::now();
-        let (offered, ..) = self.replay_scan_view(peer);
-        let last = offered && self.initial_member_replays.members[&peer].sweeps_done();
+        let (offered, _, unread) = self.replay_scan_view(peer);
+        // Another rider may have taken a whole log of pages for this one.
+        // Reading them is still part of its pass, not a stall on repairs.
+        let last =
+            offered && unread == 0 && self.initial_member_replays.members[&peer].sweeps_done();
         let mut operation = None;
         let mut pages = 0;
         while pages < CATCH_UP_PAGES {
@@ -2861,18 +2866,24 @@ impl RibManager {
             if cohort.log.len() >= depth {
                 self.evict_cohort_laggards(index);
             }
-            // A member that has seen a whole pass takes only repairs: the
-            // rest of the pass belongs to riders that joined later.
-            let discover = !self.loc_rib.cohort_replay_lap_reached(scan, lap.end);
-            // The denied keys come last in a pass, and only while a rider
-            // still owes itself some.
-            let denials = discover
-                && self.initial_member_replays.members.values().any(|replay| {
-                    replay.universe == Some(handle)
-                        && replay.lap.is_some_and(|lap| {
-                            lap.denials && !self.loc_rib.cohort_replay_lap_reached(scan, lap.end)
-                        })
-                });
+            // The rider at the tail takes the next page for everyone. Its
+            // own pass can end before a later rider's, and steady repairs
+            // can keep that rider from ever taking the lead.
+            let mut discover = false;
+            let mut denials = false;
+            for replay in self.initial_member_replays.members.values() {
+                if replay.universe == Some(handle)
+                    && let Some(rider) = replay.lap
+                    && (!discover || rider.denials)
+                    && !self.loc_rib.cohort_replay_lap_reached(scan, rider.end)
+                {
+                    discover = true;
+                    if rider.denials {
+                        denials = true;
+                        break;
+                    }
+                }
+            }
             let page = self.loc_rib.take_cohort_replay_page(
                 scan,
                 discover,
