@@ -2817,6 +2817,20 @@ impl RibManager {
         self.is_initial_member_replay(peer) && self.replay_scan_view(peer).0
     }
 
+    /// The peers and families whose pass over the first table has ended: what
+    /// changes from then on may follow the End-of-RIB.
+    #[cfg(test)]
+    pub(super) fn first_tables_ended(&self) -> HashSet<(PeerId, (Afi, Safi))> {
+        let replays = self.initial_member_replays.members.iter();
+        replays
+            .flat_map(|(&peer, replay)| {
+                let table = &replay.first_table;
+                let families = table.families.iter().chain(&table.complete);
+                families.map(move |&family| (peer, family))
+            })
+            .collect()
+    }
+
     /// Queue a repair at `prefix` on the scan `peer` reads. `false` once
     /// that scan's repair log has overflowed.
     pub(super) fn record_replay_scan_change(&mut self, peer: PeerId, prefix: Prefix) -> bool {

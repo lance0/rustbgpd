@@ -9,7 +9,7 @@
 //! accepted the same limits and the same restart times ended.
 
 use super::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 thread_local! {
     /// Turns with pages of a restart left while a family's routes are held,
@@ -23,6 +23,40 @@ thread_local! {
     /// Whether [`check_turn`] compares the flags of the best routes.
     static FLAGS: Cell<bool> = const { Cell::new(false) };
     static COMPARED: Cell<usize> = const { Cell::new(0) };
+    /// Messages sent before this poll, and how many of them were applied when a
+    /// turn last ended with none in between.
+    pub(super) static SENT: Cell<usize> = const { Cell::new(0) };
+    static APPLIED: Cell<usize> = const { Cell::new(0) };
+    /// Clients whose pass over their first table has ended, and how many
+    /// messages were applied before the turn in which it did.
+    pub(super) static PASS_ENDED: RefCell<HashMap<(PeerId, Family), usize>> =
+        RefCell::default();
+}
+
+pub(super) fn forget_passes() {
+    APPLIED.set(0);
+    PASS_ENDED.take();
+}
+
+fn note_ended_passes(manager: &RibManager) {
+    let now = manager.first_tables_ended();
+    PASS_ENDED.with_borrow_mut(|ended| {
+        ended.retain(|pass, _| now.contains(pass));
+        for pass in now {
+            ended.entry(pass).or_insert(APPLIED.get());
+        }
+    });
+    let waiting = [
+        manager.parked.len(),
+        manager.pending_route_batches.len(),
+        manager.waiting_validation.len(),
+        manager.first_group_deferred_intents.len(),
+        manager.release_general_reads.len(),
+        manager.release_primary_reads.len(),
+    ];
+    if waiting == [0; 6] {
+        APPLIED.set(SENT.get() - manager.rx.len());
+    }
 }
 
 /// After each turn. With no hold, release or job left, every best route has the
@@ -30,6 +64,7 @@ thread_local! {
 pub(super) fn check_turn(manager: &RibManager) {
     live_family::records_are_complete(manager);
     let releasing = manager.release_owns_selection();
+    note_ended_passes(manager);
     TIMES.set(std::array::from_fn(|n| {
         let peer = id(u8::try_from(n).unwrap());
         manager.gr_stale_deadlines.get(&peer).copied()

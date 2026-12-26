@@ -196,9 +196,13 @@ struct Client {
     waited: [bool; 2],
     /// Refreshes it asked for and may still be answered.
     asked: [usize; 2],
-    /// How many messages the actor had applied before the poll that queued each
-    /// unread update, and before the last marker of each family.
-    queued_at: VecDeque<usize>,
+    /// How many messages the actor had applied before the pass over the first
+    /// table ended. Later changes may follow the marker
+    /// (RFC 4724, section 2), also if a full writer holds the marker back.
+    pass_ended_at: [Option<usize>; 2],
+    /// The same for the marker of each family, if it is in this unread update.
+    /// Without such a pass: before the poll that queued the update.
+    queued_at: VecDeque<[usize; 2]>,
     marker_at: [usize; 2],
     messages: usize,
     received: usize,
@@ -239,6 +243,7 @@ impl Client {
             quiet_marker: [false; 2],
             waited: [false; 2],
             asked: [0; 2],
+            pass_ended_at: [None; 2],
             queued_at: VecDeque::new(),
             marker_at: [0; 2],
             messages: 0,
@@ -288,9 +293,9 @@ impl Client {
         let mut ends = Vec::new();
         while let Ok(update) = self.rx.try_recv() {
             self.messages += 1;
-            let queued_at = self.queued_at.pop_front().unwrap_or(0);
+            let queued_at = self.queued_at.pop_front().unwrap_or_default();
             for end in &update.end_of_rib {
-                self.marker_at[slot(*end)] = queued_at;
+                self.marker_at[slot(*end)] = queued_at[slot(*end)];
             }
             if setting("HOLD_TRACE", 0) != 0 && context != "reference" {
                 let announced: Vec<_> = update.announce.iter().map(|row| row.prefix).collect();
@@ -492,6 +497,9 @@ enum Extra {
     Injected,
     /// Some policies deny routes.
     Denials,
+    /// Planted fault: each marker comes before the routes that changed since
+    /// the client joined.
+    EarlyMarker,
 }
 
 struct World {
@@ -872,6 +880,7 @@ impl World {
         if let Some(bytes) = record_limit {
             manager.pending_group_admitted.set_test_peer_limit(bytes);
         }
+        restarting_source::forget_passes();
         manager.actor_turn_check = Some(restarting_source::check_turn);
         let metrics = manager.metrics.clone();
         Self {
@@ -955,6 +964,7 @@ impl World {
     /// One actor poll, then every client that reads does. `true` if the actor
     /// did not ask for another turn: it waits for a message or a timer.
     async fn poll(&mut self) -> bool {
+        restarting_source::SENT.set(self.sent);
         let flag = Arc::new(Flag(AtomicBool::new(false)));
         let waker = Waker::from(Arc::clone(&flag));
         let actor = &mut self.actor;
@@ -968,9 +978,16 @@ impl World {
         assert!(!ended, "{}: the actor ended", self.context);
         self.resync_rows += work.total("resync table rows");
         tokio::task::yield_now().await;
-        for client in &mut self.clients {
-            client.queued_at.resize(client.rx.len(), self.applied);
-        }
+        restarting_source::PASS_ENDED.with_borrow(|ended| {
+            for client in &mut self.clients {
+                let now = BOTH.map(|family| ended.get(&(id(client.n), family)).copied());
+                // The marker of a pass that is gone went out in this poll.
+                let ended = std::mem::replace(&mut client.pass_ended_at, now);
+                let queued_at =
+                    std::array::from_fn(|slot| now[slot].or(ended[slot]).unwrap_or(self.applied));
+                client.queued_at.resize(client.rx.len(), queued_at);
+            }
+        });
         let idle = !flag.0.load(Ordering::Relaxed);
         self.read();
         if idle && self.tx.capacity() == self.tx.max_capacity() {
@@ -1082,14 +1099,26 @@ impl World {
             }
             // A key that nothing changed since the client joined, or since its
             // family's release was asked for, must be right at the marker. So
-            // must one whose last change was applied before the marker was queued.
+            // must one whose last change was applied before the pass over the
+            // table ended, or before the marker was queued if it had none.
             let expected = reference(
                 &self.input,
                 self.shape,
                 &[(client.n, client.families.clone(), client.policy.clone())],
             )
             .remove(0);
-            let got = client.table();
+            let mut got = client.table();
+            // Changed since it joined, and before the pass or marker above.
+            let before_marker = |prefix: &Prefix| {
+                let changed_by = self.changed_by.get(prefix);
+                changed_by.is_some_and(|at| *at <= client.marker_at[slot_of(prefix)])
+            };
+            if self.extra == Extra::EarlyMarker {
+                got.retain(|prefix, _| {
+                    let changed = self.touched.get(prefix);
+                    changed.is_none_or(|at| *at < client.joined) || !before_marker(prefix)
+                });
+            }
             let stable = |prefix: &&Prefix| {
                 let hold = &self.holds[slot_of(prefix)];
                 let since = if client.was_parked || !client.waited[slot_of(prefix)] {
@@ -1103,10 +1132,7 @@ impl World {
                     && !refreshing
                     && !self.expiring.contains(*prefix)
                     && (self.touched.get(prefix).is_none_or(|at| *at < since)
-                        || self
-                            .changed_by
-                            .get(prefix)
-                            .is_some_and(|at| *at <= client.marker_at[slot_of(prefix)]))
+                        || before_marker(prefix))
             };
             for prefix in expected.keys().chain(got.keys()).filter(stable) {
                 assert_eq!(
@@ -2933,27 +2959,46 @@ impl World {
     }
 }
 
+fn resend_world(seed: u64) -> World {
+    let limit = [None, None, Some(1_000), Some(4_000)][usize::try_from(seed % 4).unwrap()];
+    World::shaped(seed, limit, |shape, pick| {
+        shape.kinds = match pick(3) {
+            0 => [Kind::Plain; 3],
+            1 => [Kind::PerClientBest; 3],
+            _ => [Kind::Plain, Kind::PerClientBest, Kind::Plain],
+        };
+        shape.control = pick(3) == 0;
+        shape.reflector = false;
+        shape.threshold = 1;
+        shape.build = [1, usize::MAX][pick(2)];
+        shape.page = 2 + pick(5);
+    })
+}
+
 #[tokio::test(start_paused = true)]
 async fn random_resends_beside_churn_match_a_new_manager() {
     let first = setting("HOLD_FIRST", 0);
-    for seed in first..first + setting("HOLD_SEEDS", 60) {
-        let limit = [None, None, Some(1_000), Some(4_000)][usize::try_from(seed % 4).unwrap()];
-        let mut world = World::shaped(seed, limit, |shape, pick| {
-            shape.kinds = match pick(3) {
-                0 => [Kind::Plain; 3],
-                1 => [Kind::PerClientBest; 3],
-                _ => [Kind::Plain, Kind::PerClientBest, Kind::Plain],
-            };
-            shape.control = pick(3) == 0;
-            shape.reflector = false;
-            shape.threshold = 1;
-            shape.build = [1, usize::MAX][pick(2)];
-            shape.page = 2 + pick(5);
-        });
+    // In seed 11,230 routes change between the end of a client's pass and
+    // its marker, which waits for a full writer.
+    let chosen = [11_230].into_iter().filter(|_| first == 0);
+    for seed in (first..first + setting("HOLD_SEEDS", 60)).chain(chosen) {
+        let mut world = resend_world(seed);
         world.resend_beside_churn().await;
         world.finish().await;
         world.compare();
         world.compare_denials().await;
+    }
+}
+
+/// The histories above notice a marker that comes before a route that changed
+/// between the join and the end of the pass.
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "at End-of-RIB")]
+async fn a_marker_before_the_last_routes_of_a_pass_is_noticed() {
+    for seed in 0..60 {
+        let mut world = resend_world(seed);
+        world.extra = Extra::EarlyMarker;
+        world.resend_beside_churn().await;
     }
 }
 
