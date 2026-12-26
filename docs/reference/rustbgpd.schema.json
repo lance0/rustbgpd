@@ -1679,7 +1679,6 @@
           "type": "integer",
           "format": "uint32",
           "default": 384,
-          "maximum": 511,
           "minimum": 0
         },
         "path": {

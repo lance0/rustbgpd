@@ -1102,7 +1102,6 @@ pub struct GrpcUdsListenerConfig {
     pub path: Option<String>,
     /// Socket file mode bits. Default `0o600`.
     #[serde(default = "default_grpc_uds_mode")]
-    #[schemars(range(max = 511))]
     pub mode: u32,
     /// ADR-0064 per-method listener ceiling. When omitted, the listener
     /// serves every tier (`operator_only`). A ceiling below `mutating`

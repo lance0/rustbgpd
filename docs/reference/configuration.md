@@ -7907,7 +7907,7 @@ quoting it:
 | `prometheus_addr` must be a valid `ip:port` | `invalid prometheus_addr` |
 | `grpc_tcp.address` must be a valid `ip:port` when `grpc_tcp` is enabled | `invalid gRPC config` |
 | `grpc_uds.path` must be absolute and must not contain `..` components when configured | `invalid gRPC config` |
-| `grpc_uds.mode` must be <= `0o777` | `invalid gRPC config` |
+| `grpc_uds.mode` must be <= `0o777` when `grpc_uds` is enabled | `invalid gRPC config` |
 | `grpc_*.max_tier` must be `read`, `sensitive_read`, `mutating`, or `operator_only` | TOML parse error |
 | `grpc_*.token_file` must exist, be readable, and contain a non-empty token when configured | `invalid gRPC config` |
 | `grpc_*.principal` must not be empty when configured | `invalid gRPC config` |

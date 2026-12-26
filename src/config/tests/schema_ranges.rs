@@ -146,11 +146,6 @@ fn config_for(definition: &str, field: &str, value: i64) -> Option<String> {
         ("Global", "blackhole_discard_install_burst") => global_line(&format!(
             "blackhole_discard_install_rate_per_minute = 1\n{line}"
         )),
-        ("GrpcUdsListenerConfig", "mode") => format!(
-            "{}\n[security.grpc.roles]\n\"ops\" = \"operator\"\n\
-             [global.telemetry.grpc_uds]\nmode = {value}\nprincipal = \"ops\"\n",
-            valid_toml_no_grpc_security()
-        ),
         ("Neighbor", "min_hold_time") => {
             valid_toml().replacen("hold_time = 90", &format!("hold_time = {value}\n{line}"), 1)
         }
