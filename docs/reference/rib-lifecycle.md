@@ -47,14 +47,14 @@ finishes the unit it is in, and one unit can be a whole table.
 | Group-shareable export policy | Single-best unicast table build and initial table **paced** | As plain | As plain | As plain | As plain | As plain; not measured with policy | As plain. Policy shape not measured |
 | Route-server control, single best | Table build **paced**, with the first client's control index; initial table **paced** from 10,000 routes, also for each client of a rejoining cohort | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured |
 | BGP Role `route_server` or `provider` | As the same client without a role; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain. Role shape not measured |
-| BGP Role `route_server_client`, `customer` or `peer`, which can withhold a route | Table build and initial table together in **one turn**; not measured | As plain; not measured | Resync **one turn**; not measured | As plain; not measured | As plain if nothing is OTC-blocked; not measured | As plain; not measured | As plain. Role shape not measured |
+| BGP Role `route_server_client`, `customer` or `peer`, which can withhold a route | Table build and initial table together in **one turn**; not measured | As plain; not measured | Resync **one turn**; not measured | As plain; not measured | Clean cohort and occupied-destination shared batch as plain if nothing is OTC-blocked; paged reload build and cold shared batch always refused; not measured | As plain; not measured | As plain. Role shape not measured |
 | Route-server per-client best | Cold eBGP unicast group build with a shared export policy or none, and with no role or with `route_server` or `provider`, and initial table **paced**; with a policy that reads the client's address, ASN or neighbor set, private and **one turn** | Window; per-client ranking not measured | eBGP, also with a shared export policy: as plain. Not measured | One turn per request, never shared | A cohort's table is built in pages from 10,000 routes, then committed in **one turn**; other members **paced** by command | **paced** between batches, as plain; a crowded prefix alone | Selection **paced** above 1,024 unicast slots, otherwise one turn. Quiet delivery can use larger pages when all receivers are grouped |
 | Kept private: ORF, conditional advertisement, peer-context policy, slow-peer isolation | Initial table **one turn** per receiver; not measured | Window; work grows with receivers | **paced** row cursor; fallback resync one turn | One turn per request | Members **paced** by command, a whole-table resync each; not measured | **paced** row cursor | Large fanout **paced**. Private single-best measured |
 | Add-Path send or ORR vantage | Initial unicast table **paced** from 10,000 routes (including dual-stack while one unicast family is held after a restart); with an outbound prefix limit, as kept private. Not measured | As kept private | As kept private; not measured with several paths | One turn per request | As kept private | As kept private; not measured with several paths | Large fanout uses narrow key pages. Not measured |
 | Dual-stack (IPv4 and IPv6 unicast) | As its row above; one table holds both families | As its row above | As above, per family | Per family | As its row above | Each family released separately | Selection as its row above; separate unicast pages per AFI |
 | Unicast plus EVPN or VPN | Table build and initial table together in **one turn**; not measured | EVPN fanout in **bounded turns**; later input waits for it | EVPN and private VPN **paced** cursor; grouped VPN: member resync one turn | One turn; RT change walks the group VPN table | Members **paced** by command; not measured | Unicast as plain; VPN and EVPN selection one turn, private rows by cursor | Large unicast fanout **paced**. EVPN and VPN selection and fanout **paced**. Last member's group output **paced**, including VPN and per-client best paths, unless the group owns EVPN routes |
 | Labeled unicast | Initial table one turn; not measured | One message at a time; not measured | **paced** cursor per AFI; fallback resync one turn | One turn; not measured | Members **paced** by command; not measured | Selection one turn; rows by cursor; not timed | Labeled routes in teardown turn. Not measured |
-| Group member holding a private family | Private family built in the initial-table turn | Private family staged per receiver | EVPN, labeled or FlowSpec cursor; far behind: a capture of the group table | As the family's row | Members **paced** by command; not measured | Private family follows from the resync ticks | By family. Large unicast and FlowSpec fanout **paced** |
+| Group member holding a private family | Private family built in the initial-table turn | Private family staged per receiver | EVPN, labeled, FlowSpec or BGP-LS cursor; far behind: a capture of the group table | As the family's row | Members **paced** by command; not measured | Private family follows from the resync ticks | By family. Large unicast and FlowSpec fanout **paced** |
 
 How to read the rows:
 
@@ -78,7 +78,8 @@ How to read the rows:
   - it has per-client best together with VPN or RT-Constrain (per-client
     best on unicast alone is grouped: its own row);
   - it has an ORR vantage (optimal route reflection);
-  - it has an ORF installed by the peer;
+  - it negotiated receiving an Address-Prefix ORF (kept private for the
+    session even before a filter is installed or after a reset clears it);
   - it has conditional advertisements attached.
 
   Slow-peer isolation is decided at run time, not by the classifier: with
@@ -134,7 +135,9 @@ What backs each **paced** and **bounded turns** mark:
   for VPN, `a_vpn_release_drains_in_steps_of_one_chunk_charged_and_unlatched`
   in [`tests/owed_vpn_cursor.rs`](../../crates/rib/src/manager/tests/owed_vpn_cursor.rs);
   for FlowSpec, `flowspec_cursor_drains_in_chunks_charged_with_one_marker`
-  in [`tests/outbound_owing/flowspec_cursor.rs`](../../crates/rib/src/manager/tests/outbound_owing/flowspec_cursor.rs).
+  in [`tests/outbound_owing/flowspec_cursor.rs`](../../crates/rib/src/manager/tests/outbound_owing/flowspec_cursor.rs);
+  for BGP-LS, `bgpls_cursor_drains_in_charged_pages_before_one_marker`
+  in [`tests/outbound_owing/bgpls_cursor.rs`](../../crates/rib/src/manager/tests/outbound_owing/bgpls_cursor.rs).
   Work counts, not timings. The cursor runs from the resync tick, and route
   input is served between ticks.
 - *Policy change, clean cohort: bounded turns.*
@@ -645,7 +648,10 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   in-process harness). The paged replay for this shape is not timed.
 - Paged replay: a member of a single-best or per-client-best group joining
   a table of at least 10,000 routes receives it in pages of about 1,024 keys,
-  with other peers' updates between pages. Below that threshold, the same replay applies when an
+  with other peers' updates between pages. The same shape rules as the paced
+  build above apply, including refusing blocking BGP Roles
+  (`route_server_client`, `customer` and `peer`) and an iBGP non-client on a
+  route reflector. Below that threshold, the same replay applies when an
   existing group has vacant slots and more than 1,024 slots in total. A
   large withdrawal can leave such a group with very few live routes.
   A client joining an existing single-best group can also negotiate
@@ -1215,7 +1221,9 @@ against what it holds.
 
 - An eligible grouped unicast member resyncs through the same paced
   reconcile as the initial replay when the Loc-RIB or the member's
-  retained advertised table has at least 10,000 routes. The tick enrolls the
+  retained advertised table has at least 10,000 routes. The same shape
+  check applies (`paced_session_shape`), so blocking BGP Roles and an iBGP
+  non-client on a route reflector are refused. The tick enrolls the
   member. The reconcile rescans the table in pages against the keys the member
   was sent, then sweeps those keys in pages to withdraw what the table no
   longer holds. A resync owes no End-of-RIB of its own. If the member
@@ -1388,8 +1396,9 @@ the deferrals below applies (`handle_route_refresh_request` in
   is built for it, and the resync tick retries it once the channel
   drains or the operation ends (`retry_deferred_refreshes`, same file).
 
-**ORF.** A session with an installed Address-Prefix ORF is kept private
-(RFC 5291, RFC 5292). A pushed ORF update is applied in one turn
+**ORF.** A session that negotiated receiving an Address-Prefix ORF is kept
+private for the life of the session, even before any filter is installed or
+after a reset clears it (RFC 5291, RFC 5292). A pushed ORF update is applied in one turn
 (`handle_peer_orf_update` in
 [`distribution/mod.rs`](../../crates/rib/src/manager/distribution/mod.rs)).
 With When-to-refresh `IMMEDIATE`, once the family's initial End-of-RIB has been
@@ -1446,10 +1455,16 @@ for any shape.
 
 An export-policy change moves sessions between update groups, because the
 export chain is part of a group's identity. The peer manager hands the
-changed sessions to the RIB, which moves them by one of three paths.
+changed sessions to the RIB, which moves them by one of three paths. A
+dataset refresh (re-evaluating existing export policies after a prefix or
+ASN list changes without replacing the chain) does not take any of these
+paths: it always re-evaluates and distributes in one turn
+(`handle_reevaluate_peer_export_policies` in
+[`update_groups.rs`](../../crates/rib/src/manager/update_groups.rs)).
 
 - **Clean cohort: paged comparison and commit.** A clean, unicast-only, single-best
-  cohort moves as one transaction split into actor polls
+  cohort of at least two replacements (unless resuming a partially committed
+  pair) moves as one transaction split into actor polls
   ([ADR-0105](../adr/0105-grouped-export-policy-transition.md);
   [receipt](../perf/prestaged-transition-inventory-2026-10.md), 700 peers,
   400,400 prefixes). Clean means grouped to grouped across one pair of
@@ -1539,7 +1554,11 @@ changed sessions to the RIB, which moves them by one of three paths.
   10,000 winners, the RIB can build the destination across several turns.
   The movers must use one ranking, single best or per-client best, and send
   the same unicast families: IPv4, IPv6, or both. They share one scan and
-  one page budget. Clients can also send FlowSpec or VPN FlowSpec if the
+  one page budget. This paged build always refuses blocking BGP Roles
+  (`route_server_client`, `customer` and `peer`) and an iBGP non-client on a
+  route reflector (`reload_build_pair` in
+  [`membership.rs`](../../crates/rib/src/manager/update_groups/membership.rs)).
+  Clients can also send FlowSpec or VPN FlowSpec if the
   Loc-RIB and each client's advertised table each have at most 1,024 rules
   across those families. The RIB checks that limit again at commit. It
   evaluates the current rules under the new policy for each client and
@@ -1703,8 +1722,13 @@ changed sessions to the RIB, which moves them by one of three paths.
   holds or that has an exact-export refusal. An announce-to-none tag counts
   toward every client, so many of them can still send most clients back.
   Those clients keep their old policy until their own command, even below
-  10,000 winners. An OTC-blocked route, or a policy that replaces a winner
-  with one carrying different control tags, sends the whole group back.
+  10,000 winners. A blocking BGP Role (`route_server_client`, `customer` or
+  `peer`) always refuses a cold shared destination
+  (`cold_shared_inventory_eligible` in
+  [`policy_transition.rs`](../../crates/rib/src/manager/update_groups/policy_transition.rs))
+  and a speculative per-client-best build. An OTC-blocked route in either
+  group, or a policy that replaces a winner with one carrying different
+  control tags, sends the whole group back even for an occupied destination.
   If alternative paths carry communities, that last case is found only when
   the finished table is compared. The table then retires in pages and the
   first of the remaining members builds it again.
@@ -1815,7 +1839,8 @@ of them taken it waits until a replay ends, which wakes the tick, and no
 fallback is counted. A smaller
 table goes out in one turn. So does the table of a client that a paged
 resync refuses: for example one with an outbound prefix limit, with a role
-that withholds routes per client (OTC), with address families besides IPv4
+that withholds routes per client (OTC), an iBGP non-client on a route
+reflector, with address families besides IPv4
 and IPv6 unicast on the session, or with both of these while the other one is
 also going out or none of the neighbors it waits for has connected yet. The
 same applies while a family of the session has gone out but still waits for a
