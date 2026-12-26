@@ -4,8 +4,9 @@
 //! Every page compares the rows it staged with the old table. A log on the
 //! old table names the rows that input changed there since; a page of it is
 //! compared again each turn. The old table is also read once, for rows whose
-//! prefix the Loc-RIB no longer has, which no page would name. The commit then
-//! takes the move as it stands and compares nothing.
+//! prefix the Loc-RIB no longer has, which no page would name. A page also
+//! encodes what its rows send, so that the longest message is known. The
+//! commit then takes the move as it stands and compares nothing.
 
 use super::optional_retirement::retire_supplements;
 use super::policy_transition::{
@@ -13,15 +14,17 @@ use super::policy_transition::{
 };
 use super::{
     AddrMap, BatchedMemberSupplement, BatchedTransitionCounters, BatchedTransitionInventory,
-    GroupRibOut, NextHopAction, RejectedBatchedInventory, RuleClasses, SlotChange,
+    GroupRibOut, NextHopAction, PagedEncodings, RejectedBatchedInventory, RuleClasses, SlotChange,
 };
 use crate::PeerId;
 use crate::adj_rib_out::BucketCursor;
 use crate::fast_hash::{FastSet, ShardedMap};
 use crate::loc_rib::registration_page_rows;
 use crate::manager::RibManager;
+use crate::manager::distribution::probe_exact_export_announcements;
 use crate::manager::initial_member_replay::{PacedFallbackCause, PacedJob};
 use crate::route::Route;
+use crate::update::ExactExportCandidate;
 use rustbgpd_wire::Prefix;
 
 /// The list that holds the private correction for a row's own source.
@@ -89,11 +92,28 @@ pub(in crate::manager) struct ReloadComparison {
     /// Rows that refused the shared move when last compared. Input reaches
     /// the old table first, so a row can refuse until its page repairs it.
     refused: FastSet<Prefix>,
+    /// `None` once a row did not encode. The commit then checks every row.
+    encoded: Option<PagedEncodings>,
     validity: Validity,
 }
 
 /// Why a group's shared move is refused, and what it had built.
 type RefusedMove = (PacedFallbackCause, Option<Box<RejectedBatchedInventory>>);
+
+#[cfg(test)]
+thread_local! {
+    /// Encode nothing in the pages, so that the commit checks every row.
+    pub(in crate::manager) static ENCODE_AT_COMMIT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Count the rows that one more would move to a larger allocation.
+#[cfg(test)]
+fn count_growth<T>(rows: &Vec<T>) {
+    if rows.len() == rows.capacity() {
+        crate::manager::slice_timing::record_work("reload_rows_moved", rows.len());
+    }
+}
 
 fn position(len: usize) -> u32 {
     u32::try_from(len).expect("one entry per slab slot at most")
@@ -212,6 +232,8 @@ impl ReloadComparison {
             } else {
                 rule.class(route, &mut self.classes, self.most_rows)
             };
+            #[cfg(test)]
+            count_growth(&self.announce);
             self.rules.push(class);
             self.next_hop_override.push(row.next_hop);
             self.announce.push(route.clone());
@@ -228,6 +250,17 @@ impl ReloadComparison {
             if let Some(announced) = announced {
                 rows.own = OwnRow::Announce;
                 rows.own_index = position(supplement.announce.len());
+                if supplement.announce.capacity() == 0 {
+                    let rows = [old, new].map(|table| {
+                        let counts = table.source_counts.get(&route.peer);
+                        counts.map_or(0, |counts| counts[0] + counts[1])
+                    });
+                    let most = rows[0].max(rows[1]);
+                    let spare = most.min(registration_page_rows());
+                    supplement.announce.reserve_exact(most + spare);
+                }
+                #[cfg(test)]
+                count_growth(&supplement.announce);
                 supplement.announce.push(announced);
             } else {
                 rows.own = OwnRow::Withdraw;
@@ -244,6 +277,56 @@ impl ReloadComparison {
             self.slots.resize(slot + 1, SlotRows::default());
         }
         self.slots[slot] = rows;
+    }
+
+    /// Encode what each of `prefixes` contributed. Call this after comparing
+    /// them: an entry without it would make `encoded` wrong for the move.
+    fn encode<'a>(
+        &mut self,
+        new: &GroupRibOut,
+        prefixes: impl IntoIterator<Item = &'a Prefix>,
+        checkpoint: &mut impl FnMut(),
+    ) {
+        if !self.is_current() {
+            return;
+        }
+        let Some(mut encoded) = self.encoded.take() else {
+            return;
+        };
+        let mut candidates = Vec::new();
+        for prefix in prefixes {
+            let slot = new.table.handle(prefix, 0).map(|slot| slot as usize);
+            let Some((slot, rows)) = slot.and_then(|slot| Some((slot, self.slots.get(slot)?)))
+            else {
+                continue;
+            };
+            if let Some(index) = (rows.announce as usize).checked_sub(1) {
+                candidates.push(ExactExportCandidate::Unicast {
+                    route: &self.announce[index],
+                    next_hop_override: self.next_hop_override[index].as_ref(),
+                });
+            }
+            if matches!(rows.own, OwnRow::Announce) {
+                let source = new.table.unicast_slot(slot).expect("staged row").peer;
+                let own = &self.supplements[&source].announce;
+                let (route, next_hop) = &own[rows.own_index as usize];
+                candidates.push(ExactExportCandidate::Unicast {
+                    route,
+                    next_hop_override: next_hop.as_ref(),
+                });
+            }
+        }
+        let (results, complete) = probe_exact_export_announcements(
+            encoded.peer,
+            encoded.encoder.as_ref(),
+            &candidates,
+            checkpoint,
+        );
+        for result in &results {
+            let Ok(result) = result else { return };
+            encoded.longest = encoded.longest.max(result.encoded_len);
+        }
+        self.encoded = complete.then_some(encoded);
     }
 
     /// Release under a shared retirement budget. `false` leaves the rest.
@@ -274,8 +357,17 @@ impl RibManager {
     pub(in crate::manager) fn begin_reload_comparison(
         &mut self,
         source: usize,
-        clients: impl Iterator<Item = PeerId>,
+        clients: impl Iterator<Item = PeerId> + Clone,
     ) -> Option<Box<ReloadComparison>> {
+        let encoded = clients.clone().find_map(|peer| {
+            Some(PagedEncodings {
+                peer,
+                encoder: self.peer_export_encoders.get(&peer)?.snapshot(),
+                longest: 0,
+            })
+        });
+        #[cfg(test)]
+        let encoded = encoded.filter(|_| !ENCODE_AT_COMMIT.get());
         let clients: AddrMap<_, _> = clients
             .map(|peer| (peer, self.rs_control_context(peer)))
             .collect();
@@ -290,27 +382,30 @@ impl RibManager {
             return None;
         }
         old.inventory_log = Some(ShardedMap::default());
+        // Growing would move every row collected so far in one page.
+        let most_rows = self.loc_rib.len() + registration_page_rows();
         Some(Box::new(ReloadComparison {
             source,
             clients,
             rs_asns,
-            announce: Vec::new(),
-            next_hop_override: Vec::new(),
-            rules: Vec::new(),
+            announce: Vec::with_capacity(most_rows),
+            next_hop_override: Vec::with_capacity(most_rows),
+            rules: Vec::with_capacity(most_rows),
             classes: RuleClasses::default(),
-            most_rows: self.loc_rib.len() + registration_page_rows(),
+            most_rows,
             supplements: AddrMap::default(),
             withdraw: ShardedMap::default(),
             denied: Vec::new(),
             listed: ShardedMap::default(),
             matched: 0,
             fallback_changed: false,
-            slots: Vec::new(),
+            slots: Vec::with_capacity(most_rows),
             changed: ShardedMap::default(),
             cursor: BucketCursor::default(),
             old_slot: 0,
             old_finished: false,
             refused: FastSet::default(),
+            encoded,
             validity: Validity::Current,
         }))
     }
@@ -333,16 +428,17 @@ impl RibManager {
         &self,
         comparison: &mut ReloadComparison,
         new: &GroupRibOut,
-        prefixes: impl IntoIterator<Item = &'a Prefix>,
+        prefixes: impl IntoIterator<Item = &'a Prefix> + Clone,
     ) {
         let Some(old) = self.group_ribs.get(&comparison.source) else {
             comparison.validity = Validity::Unusable(PacedFallbackCause::GroupChanged);
             return;
         };
-        for prefix in prefixes {
+        for prefix in prefixes.clone() {
             self.replacement_checkpoint_at("shared_inventory", false);
             comparison.compare(old, new, prefix);
         }
+        comparison.encode(new, prefixes, &mut || self.replacement_checkpoint(false));
     }
 
     /// Compare one page of what changed in the old table again, and look for
@@ -371,11 +467,14 @@ impl RibManager {
         }
         let old = &self.group_ribs[&comparison.source];
         let mut budget = registration_page_rows();
+        let mut compared = Vec::new();
         while let Some((key, _)) = comparison.cursor.next(&mut comparison.changed, &mut budget) {
             self.replacement_checkpoint_at("shared_inventory", false);
             debug_assert_eq!(key.1, 0, "a shared table has one path per prefix");
             comparison.compare(old, new, &key.0);
+            compared.push(key.0);
         }
+        comparison.encode(new, &compared, &mut || self.replacement_checkpoint(false));
         if comparison.old_finished || !comparison.is_current() {
             return;
         }
@@ -481,6 +580,10 @@ impl RibManager {
             Validity::Current if comparison.refused.is_empty() => {
                 *rs_asns = std::mem::take(&mut comparison.rs_asns);
                 let inventory = self.compared_move(*comparison, new);
+                if inventory.encoded.is_none() {
+                    let cause = PacedFallbackCause::ProofState;
+                    self.note_paced_fallback(PacedJob::ReloadBuild, cause, members[0]);
+                }
                 #[cfg(test)]
                 self.assert_compared_move((old, new), members, rs_asns, &inventory);
                 return Some(Ok(inventory));
@@ -530,6 +633,11 @@ impl RibManager {
         }
         done.supplements
             .retain(|_, rows| !rows.announce.is_empty() || !rows.withdraw.is_empty());
+        if done.encoded.is_some() {
+            for rows in done.supplements.values_mut() {
+                rows.encoded = rows.announce.len();
+            }
+        }
         BatchedTransitionInventory {
             announce: done.announce.into(),
             next_hop_override: done.next_hop_override.into(),
@@ -540,6 +648,7 @@ impl RibManager {
             withdraw,
             supplements: done.supplements,
             denied: done.denied,
+            encoded: done.encoded,
             counters: new.batched_transition_counters(),
         }
     }
@@ -609,6 +718,22 @@ impl RibManager {
         };
         assert_eq!(private(paged), private(&walked), "private corrections");
         assert!(paged.fallback_changed || !walked.fallback_changed);
+        if let Some(encoded) = &paged.encoded {
+            let own = paged.supplements.values().flat_map(|own| {
+                assert_eq!(own.encoded, own.announce.len());
+                own.announce.iter().map(|(route, nh)| (route, nh))
+            });
+            let rows = paged.announce.iter().zip(&*paged.next_hop_override);
+            for (route, next_hop) in rows.chain(own) {
+                let candidate = ExactExportCandidate::Unicast {
+                    route,
+                    next_hop_override: next_hop.as_ref(),
+                };
+                let result = encoded.encoder.probe_announcement(candidate);
+                let len = result.expect("the pages encoded this row").encoded_len;
+                assert!(len <= encoded.longest, "{}: {len} bytes", route.prefix);
+            }
+        }
         let peers = self.outbound_peers.keys().chain(new.source_counts.keys());
         for &peer in peers {
             let rows = |inventory: &BatchedTransitionInventory| {

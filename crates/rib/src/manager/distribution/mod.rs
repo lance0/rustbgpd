@@ -333,6 +333,12 @@ struct SharedUnicastProbeGroupCache {
 pub(in crate::manager) struct SharedUnicastProbeCache {
     groups: HashMap<usize, SharedUnicastProbeGroupCache>,
     prestaged_origin: Option<(PeerId, u64, u64)>,
+    /// What the pages of a reload encoded, for these shared rows and for the
+    /// members' own.
+    paged: Option<(
+        Arc<Vec<crate::route::Route>>,
+        super::update_groups::PagedEncodings,
+    )>,
 }
 
 /// Deferred advertised-state input for the ordinary clean grouped path.
@@ -1241,6 +1247,7 @@ impl SharedUnicastProbeCache {
         }
         crate::adj_rib_out::release_hash_map(&mut self.groups, checkpoint);
         self.prestaged_origin = None;
+        self.paged = None;
     }
 }
 
@@ -1254,6 +1261,8 @@ pub(super) fn probe_exact_export_announcements(
     Vec<Result<crate::update::ExactExportResult, crate::update::ExactExportError>>,
     bool,
 ) {
+    #[cfg(test)]
+    super::slice_timing::record_work("encoded_rows", candidates.len());
     let mut batch_results = snapshot.probe_announcements_with_checkpoint(candidates, checkpoint);
     let cardinality_correct = batch_results.len() == candidates.len();
     if cardinality_correct {
@@ -11319,7 +11328,13 @@ impl RibManager {
         let phase = std::time::Instant::now();
         let shared_encode = (!inventory.announce.is_empty())
             .then(|| Arc::new(crate::update::SharedGroupEncode::default()));
-        let mut probe_cache = SharedUnicastProbeCache::default();
+        let mut probe_cache = SharedUnicastProbeCache {
+            paged: inventory
+                .encoded
+                .take()
+                .map(|encoded| (Arc::clone(&inventory.announce), encoded)),
+            ..SharedUnicastProbeCache::default()
+        };
         let mut prepared = HashMap::new();
         let mut held_inventory = [None, None, None];
         let mut held_sources = [None, None, None];
@@ -11892,20 +11907,28 @@ impl RibManager {
             // Probe the shared payload: the first member's full batch probe
             // seeds the cohort cache; every compatible member afterwards
             // proves only the largest encoded message against its own
-            // ceiling (the clean transition's reuse shape).
-            self.probe_batched_shared_payload(
-                peer,
-                destination,
-                &inventory.announce,
-                &inventory.next_hop_override,
-                &snapshot,
-                probe_cache,
-            )
-            .map_err(|reason| (ExactExport, reason))?;
+            // ceiling (the clean transition's reuse shape). A paged reload
+            // brings that message for these and the member's own rows.
+            let paged =
+                self.paged_encodings_fit(peer, destination, inventory, &snapshot, probe_cache);
+            if !paged {
+                self.probe_batched_shared_payload(
+                    peer,
+                    destination,
+                    &inventory.announce,
+                    &inventory.next_hop_override,
+                    &snapshot,
+                    probe_cache,
+                )
+                .map_err(|reason| (ExactExport, reason))?;
+            }
             // Probe the member-scoped lane substitutions.
             if let Some(entry) = supplement {
-                for (route, next_hop) in &entry.announce {
+                let checked = if paged { entry.encoded } else { 0 };
+                for (route, next_hop) in &entry.announce[checked..] {
                     self.replacement_checkpoint(false);
+                    #[cfg(test)]
+                    super::slice_timing::record_work("encoded_rows", 1);
                     if snapshot
                         .probe_announcement(crate::update::ExactExportCandidate::Unicast {
                             route,
@@ -12109,6 +12132,50 @@ impl RibManager {
         });
         self.replacement_checkpoint(true);
         result
+    }
+
+    /// Whether the pages of a reload already encoded every row of the move as
+    /// `snapshot` does, and the longest message fits.
+    ///
+    /// One that does not fit can belong to a row that changed since, or to
+    /// another member. Nothing is refused for it. The rows are then checked
+    /// once more, by the encoder of the pages, for all members that encode
+    /// alike.
+    fn paged_encodings_fit(
+        &self,
+        peer: PeerId,
+        destination: usize,
+        inventory: &super::update_groups::BatchedTransitionInventory,
+        snapshot: &Arc<dyn crate::update::ExactExportSnapshot>,
+        probe_cache: &mut SharedUnicastProbeCache,
+    ) -> bool {
+        let Some((announce, encoded)) = &probe_cache.paged else {
+            return false;
+        };
+        // A held member's rows are not those of the move.
+        if !Arc::ptr_eq(announce, &inventory.announce) {
+            return false;
+        }
+        let fits = snapshot.reuse_successful_probes(encoded.encoder.as_ref(), &[encoded.longest]);
+        match fits.as_deref() {
+            Some([Ok(_)]) => return true,
+            Some([Err(_)]) => {}
+            // This member encodes in another way.
+            _ => return false,
+        }
+        let pages = Arc::clone(&encoded.encoder);
+        probe_cache.paged = None;
+        self.note_paced_fallback(PacedJob::ReloadBuild, PacedFallbackCause::ProofState, peer);
+        // Should this fail, nothing is cached and `peer` checks for itself.
+        let _ = self.probe_batched_shared_payload(
+            peer,
+            destination,
+            &inventory.announce,
+            &inventory.next_hop_override,
+            &pages,
+            probe_cache,
+        );
+        false
     }
 
     /// Prove one shared unicast payload against a batch member's exact-export

@@ -11,6 +11,9 @@ use crate::manager::first_group_build::{
 use crate::manager::first_group_order::Intake;
 use crate::manager::slice_timing::{checkpoint_count, group_work};
 
+pub(super) mod encodings;
+use encodings::Encoders;
+
 const THIRD: u32 = 0xfde8_000d;
 /// Several pages of up to 1,024 buckets.
 const ROWS: u16 = 3000;
@@ -77,6 +80,8 @@ struct Model {
     /// Set until the refresh request is handled.
     refreshes: Vec<Arc<AtomicBool>>,
     replies: Vec<Pending>,
+    /// Encoders that give each row a length of its own.
+    encoders: Option<Encoders>,
 }
 
 impl Model {
@@ -92,6 +97,9 @@ impl Model {
                     )
                 });
             });
+        }
+        if let Some(encoders) = &self.encoders {
+            encoders.set_length(&mut route, [seed, i.into(), source.into()]);
         }
         Some(route)
     }
@@ -118,7 +126,8 @@ impl Model {
             .keys()
             .nth(salt as usize % self.sources.len())
             .unwrap();
-        let block = (0..self.rows).filter(|i| u32::from(*i) % 97 == salt % 97);
+        let blocks = if self.rows < 97 { 7 } else { 97 };
+        let block = (0..self.rows).filter(move |i| u32::from(*i) % blocks == salt % blocks);
         match event {
             Event::Replace | Event::Retag => {
                 let (mut announced, mut gone) = (Vec::new(), Vec::new());
@@ -204,7 +213,8 @@ impl Model {
             self.sources.insert(n, session);
         }
         self.clients.insert(n, (rx, Wire::new()));
-        messages.into()
+        let encoder = self.encoders.as_mut().map(|own| own.join(n, session));
+        encoder.into_iter().chain(messages).collect()
     }
 
     /// Clients 1 and 2 send paths as well; source 3 is no client.
@@ -223,8 +233,12 @@ impl Model {
     }
 
     fn read(&mut self) {
-        for (rx, wire) in self.clients.values_mut() {
-            read_feed(rx, wire);
+        for (n, (rx, wire)) in &mut self.clients {
+            read_feed_with(rx, wire, |update| {
+                if let Some(encoders) = &mut self.encoders {
+                    encoders.read(*n, update);
+                }
+            });
         }
     }
 
@@ -249,6 +263,9 @@ impl Model {
         assert!(refreshes.all(|queued| !queued.load(Ordering::Acquire)));
         let clients: Vec<_> = self.clients.keys().copied().collect();
         let mut peers = Exchange::with_clients(&self.policy, &clients, self.profile);
+        if let Some(encoders) = &self.encoders {
+            encoders.install(&mut peers.manager);
+        }
         for session in self.sources.values_mut() {
             *session = 0;
         }
@@ -268,6 +285,9 @@ impl Model {
             assert_eq!(wire.len(), fresh.len(), "{context} client {n}");
             let [now, fresh] = [manager, &peers.manager]
                 .map(|manager| retained_policy_rejection_keys(manager, client(*n)));
+            assert_eq!(now, fresh, "{context} client {n}");
+            let [now, fresh] =
+                [manager, &peers.manager].map(|manager| manager.peer_unexportable.get(&client(*n)));
             assert_eq!(now, fresh, "{context} client {n}");
         }
     }
@@ -295,14 +315,11 @@ fn installed_clients(
     profile: Profile,
     old: PolicyChain,
 ) -> (RibManager, mpsc::Sender<RibUpdate>, Model) {
-    let Exchange {
-        mut manager,
-        primary,
-        ..
-    } = Exchange::with_clients(&old, &[], profile);
-    // Which messages share a turn decides how many pages a build has.
-    super::super::distribution_window::untimed_window(&mut manager);
-    let mut model = Model {
+    install(clients, model(seed, rows, profile, old))
+}
+
+fn model(seed: u32, rows: u16, profile: Profile, old: PolicyChain) -> Model {
+    Model {
         seed,
         rows,
         paths: BTreeMap::new(),
@@ -312,7 +329,18 @@ fn installed_clients(
         clients: BTreeMap::new(),
         refreshes: Vec::new(),
         replies: Vec::new(),
-    };
+        encoders: None,
+    }
+}
+
+fn install(clients: u8, mut model: Model) -> (RibManager, mpsc::Sender<RibUpdate>, Model) {
+    let Exchange {
+        mut manager,
+        primary,
+        ..
+    } = Exchange::with_clients(&model.policy, &[], model.profile);
+    // Which messages share a turn decides how many pages a build has.
+    super::super::distribution_window::untimed_window(&mut manager);
     for n in 1..=clients {
         for message in model.join(n, 1) {
             manager.handle_update(message);
@@ -322,8 +350,8 @@ fn installed_clients(
         if !model.sources.contains_key(&source) {
             continue;
         }
-        for i in 0..rows {
-            if let Some(route) = model.path(seed, i, source) {
+        for i in 0..model.rows {
+            if let Some(route) = model.path(model.seed, i, source) {
                 model.paths.insert((i, source), route);
             }
         }

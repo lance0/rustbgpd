@@ -1563,9 +1563,20 @@ changed sessions to the RIB, which moves them by one of three paths.
   are used up, and takes the finished comparison without reading the tables
   ([`tests/pcb_reload/comparison.rs`](../../crates/rib/src/manager/tests/pcb_reload/comparison.rs)).
   If the comparison no longer fits the tables, one turn compares them again
-  and counts the cause under `reload_build`. Membership changes and outbound
-  commit still run in one shared turn, which also completes the counters of
-  permitted and denied routes. The batch replies after the turn finishes.
+  and counts the cause under `reload_build`. Each page also encodes the routes
+  it compared, for the first client in the batch that has an encoder, and
+  keeps the length of the longest message. The last turn compares only that
+  length with the limit of every client that encodes in the same way. If it
+  does not fit one of them, or a route could not be encoded, the last turn
+  encodes the whole table once more and counts `reload_build/proof_state`.
+  The message can be of a route that has changed since, so only a client for
+  which a route is too long at that time stays behind. Clients that encode in another way, for
+  example with 2-byte AS numbers, cost one more pass over the table for each
+  such encoding in the last turn, which is not counted. The same is true of
+  the routes that control communities change for some clients. Membership
+  changes and outbound commit still run in one shared turn, which also
+  completes the counters of permitted and denied routes. The batch replies
+  after the turn finishes.
   Each client also has its own record of the paths that its policy denied,
   which `route_policy_filtered` events follow. That turn writes one page of
   these records and every ordinary turn after it writes another, in turn with

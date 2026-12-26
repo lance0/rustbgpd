@@ -1207,6 +1207,8 @@ pub(in crate::manager) struct BatchedTransitionInventory {
     /// Every prefix that either table denies a path of, in no order. The
     /// members' own records can differ from the destination only there.
     pub(in crate::manager) denied: Vec<Prefix>,
+    /// Set when the pages of a reload checked every row above.
+    pub(in crate::manager) encoded: Option<PagedEncodings>,
     pub(super) counters: BatchedTransitionCounters,
 }
 
@@ -1237,10 +1239,24 @@ impl BatchedTransitionInventory {
     }
 }
 
+/// What the pages of a reload found when they encoded each row of its move.
+#[derive(Clone)]
+pub(in crate::manager) struct PagedEncodings {
+    pub(in crate::manager) peer: PeerId,
+    /// The encoder of `peer` when the build started.
+    pub(in crate::manager) encoder: Arc<dyn crate::update::ExactExportSnapshot>,
+    /// The longest message of any row that was ever part of the move. That
+    /// row can have changed since, so only a fit is conclusive.
+    pub(in crate::manager) longest: usize,
+}
+
 /// One member's corrections beside the shared batched-transition payload.
 #[derive(Default)]
 pub(in crate::manager) struct BatchedMemberSupplement {
     pub(in crate::manager) announce: Vec<(Route, Option<NextHopAction>)>,
+    /// How many of the first rows of `announce` are covered by the
+    /// inventory's [`PagedEncodings`].
+    pub(in crate::manager) encoded: usize,
     pub(in crate::manager) withdraw: Vec<(Prefix, u32)>,
 }
 

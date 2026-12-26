@@ -2911,7 +2911,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `prefix_limit` | The member has an outbound prefix limit. For a paged initial table or resync under way, a limit that withheld routes from earlier pages was removed, so the pages started over |
 | `retained_proof` | The member's admitted-key proof is held while its initial table waits on selection deferral |
 | `orf_pending` | The member's initial table waits for its ORF ROUTE-REFRESH (RFC 5291) |
-| `proof_state` | A member’s proof could not start a replay or seal a complete feed. For `policy_inventory`, a retained export proof became invalid before reuse. |
+| `proof_state` | A member’s proof could not start a replay or seal a complete feed. For `policy_inventory`, a retained export proof became invalid before reuse. For `reload_build`, the pages found a route that could not be encoded, or a message too long for one of the clients, so the last step encoded the whole table again. A client for which a route is still too long is counted under `authoritative_cohort/exact_export` |
 | `proof_budget` | The replay's proof fits under neither recovery cap, for a joiner that shares another registration's one-turn send. A joiner that sends alone reports `peer_limit` or `daemon_limit` instead |
 | `policy_evaluation` | The export policy could not be evaluated privately, page by page (for example, a dataset that the new policy uses changed during the build, or evaluation hit more than one error) |
 | `source_changed` | The reload lost its last eligible original session, its source or destination changed, or its RPKI/ASPA snapshot changed. A client whose control communities setting changed during the build also counts here |

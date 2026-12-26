@@ -11,6 +11,7 @@ mod comparison;
 mod denials;
 mod leaving_routes;
 mod pages;
+pub(super) use pages::encodings::LengthEncoder;
 mod record_waits;
 
 const RS: u32 = 64512;
@@ -378,7 +379,16 @@ impl Exchange {
 }
 
 fn read_feed(rx: &mut mpsc::Receiver<OutboundRouteUpdate>, wire: &mut Wire) {
+    read_feed_with(rx, wire, |_| {});
+}
+
+fn read_feed_with(
+    rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
+    wire: &mut Wire,
+    mut see: impl FnMut(&OutboundRouteUpdate),
+) {
     while let Ok(update) = rx.try_recv().map(delivered) {
+        see(&update);
         for key in update.unicast_withdrawals() {
             wire.remove(key);
         }

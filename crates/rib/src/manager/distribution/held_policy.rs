@@ -445,8 +445,12 @@ impl RibManager {
             })
             .copied()
             .collect();
-        view.supplements
-            .insert(peer, BatchedMemberSupplement { announce, withdraw });
+        let supplement = BatchedMemberSupplement {
+            announce,
+            encoded: 0,
+            withdraw,
+        };
+        view.supplements.insert(peer, supplement);
     }
 
     /// Before the OLD sweep finishes, even a released family can be staging

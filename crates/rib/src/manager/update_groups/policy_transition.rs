@@ -2596,6 +2596,7 @@ impl RibManager {
             withdraw,
             supplements,
             denied,
+            encoded: None,
             counters,
         })
     }

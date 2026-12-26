@@ -1,6 +1,7 @@
 //! The old and new tables of a reload, compared while the new one is built.
 //! Every move that a test commits this way is also checked against the walk
 //! of both tables that it replaces.
+use super::pages::Pending;
 use super::*;
 use crate::loc_rib::TEST_PAGE_ROWS;
 use crate::manager::slice_timing::{checkpoint_count, group_work};
@@ -29,28 +30,28 @@ fn send(exchange: &mut Exchange, source: u8, rows: std::ops::Range<u16>, med: u3
 }
 
 /// `clients` and a paged reload of all of them that has not staged a row.
-fn reloading(
-    clients: u8,
-    rows: u16,
-) -> (
-    Exchange,
-    oneshot::Receiver<Result<Vec<PeerId>, crate::RibCommandError>>,
-) {
+fn reloading(clients: u8, rows: u16) -> (Exchange, Pending) {
+    let mut exchange = installed(clients, rows);
+    let response = start_reload(&mut exchange, NEW);
+    (exchange, response)
+}
+
+fn installed(clients: u8, rows: u16) -> Exchange {
     let ids: Vec<u8> = (1..=clients).collect();
     let mut exchange = Exchange::with_clients(&community_chain(OLD), &ids, PER_CLIENT_BEST);
     for source in 1..=3 {
         send(&mut exchange, source, 0..rows, 0);
         exchange.read();
     }
-    let manager = &mut exchange.manager;
-    manager.first_group_build_min_routes = 1;
-    let (reply, response) = oneshot::channel();
-    manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
-        replacements: batch_replacements(&exchange.members, &community_chain(NEW)),
-        reply,
-    });
-    assert!(manager.first_group_build.is_some());
-    (exchange, response)
+    exchange.manager.first_group_build_min_routes = 1;
+    exchange
+}
+
+fn start_reload(exchange: &mut Exchange, tag: u32) -> Pending {
+    let (command, response) = pages::reload_command(&exchange.members, &community_chain(tag));
+    exchange.manager.handle_update(command);
+    assert!(exchange.manager.first_group_build.is_some());
+    response
 }
 
 fn finish(exchange: &mut Exchange) {
@@ -346,5 +347,236 @@ fn a_client_that_stays_can_own_the_best_path() {
         assert!(attrs.iter().any(|attr| {
             matches!(attr, PathAttribute::Communities(tags) if tags.contains(&NEW))
         }));
+    }
+}
+
+/// Whatever the number of clients, no turn encodes more than the rows of its
+/// own pages, or moves the rows of the pages before it to a larger list.
+#[test]
+fn no_turn_encodes_or_moves_what_other_pages_did() {
+    let work = || {
+        ["encoded_rows", "reload_rows_moved"]
+            .map(|stage| group_work().get(stage).copied().unwrap_or(0))
+    };
+    for rows in [8 * 1024, 32 * 1024] {
+        let most = [8, 32].map(|clients| {
+            let (mut exchange, mut response) = reloading(clients, rows);
+            let mut most = [0; 2];
+            let start = work();
+            while exchange.manager.first_group_build.is_some() {
+                let before = work();
+                exchange.manager.advance_first_group_build();
+                let after = work();
+                most = [0, 1].map(|i| most[i].max(after[i] - before[i]));
+            }
+            assert_eq!(response.try_recv().unwrap().unwrap(), []);
+            assert_paced_fallbacks_where(
+                &exchange.manager.metrics,
+                |job| job == "reload_build",
+                &[],
+            );
+            // Each row once for all clients and once for its own source.
+            assert_eq!(work()[0] - start[0], 2 * usize::from(rows));
+            most
+        });
+        eprintln!("rows={rows} most in a turn={most:?}");
+        assert_eq!(most[0], most[1]);
+        assert!(most[0][0] <= 4 * 1024, "{most:?}");
+        assert_eq!(most[0][1], 0, "{most:?}");
+    }
+}
+
+const SHORT: usize = 4096;
+const LONG: usize = 65535;
+
+/// Give every client the limit that `limits` has for it, and all of them
+/// paths that are as long as their MED.
+fn limit_messages(exchange: &mut Exchange, limits: &[usize]) -> Vec<Arc<LengthEncoder>> {
+    let encoders: Vec<_> = (1..)
+        .zip(limits)
+        .map(|(owner, &limit)| LengthEncoder::new(owner, limit))
+        .collect();
+    for (&member, encoder) in exchange.members.iter().zip(&encoders) {
+        let encoders = &mut exchange.manager.peer_export_encoders;
+        encoders.insert(member, Arc::clone(encoder) as _);
+    }
+    encoders
+}
+
+#[track_caller]
+fn assert_reload_fallbacks(exchange: &Exchange, expected: &[(&str, &str, f64)]) {
+    let metrics = &exchange.manager.metrics;
+    assert_paced_fallbacks_where(metrics, |job| job == "reload_build", expected);
+}
+
+/// A page compares row 7 while the path of `source` is `med` bytes long. Later
+/// input can change it. Only clients that cannot take a row of their own at
+/// the end are refused. A longest message that does not fit someone costs
+/// one more check of the table, however many clients it does not fit.
+#[test]
+fn a_long_message_refuses_only_whom_it_does_not_fit() {
+    const ROWS: u16 = 2048;
+    TEST_PAGE_ROWS.set(256);
+    let long_first = [LONG, SHORT, LONG, SHORT];
+    let short_first = [SHORT, LONG, LONG, LONG];
+    // Source 1 is client 1 and has all best paths. Source 2 has the paths
+    // that client 1 gets instead. `checks` counts whole tables.
+    for (limits, source, med, later, refused, checks) in [
+        (long_first, 1, 4096, None, &[][..], 0),
+        (long_first, 1, 4097, None, &[1, 3], 1),
+        (long_first, 1, 5000, Some(100), &[], 1),
+        (long_first, 1, 70_000, None, &[0, 1, 2, 3], 4),
+        (long_first, 1, 70_000, Some(100), &[], 1),
+        // Another client's own row.
+        (long_first, 2, 5000, None, &[], 1),
+        (long_first, 2, 70_000, None, &[0], 1),
+        // No client gets the third path.
+        (long_first, 3, 70_000, None, &[], 0),
+        (short_first, 1, 5000, None, &[0], 2),
+        (short_first, 2, 5000, None, &[0], 1),
+        (short_first, 2, 5000, Some(100), &[], 1),
+        // It becomes too long behind the scan.
+        (long_first, 1, 100, Some(5000), &[1, 3], 1),
+        (long_first, 2, 100, Some(5000), &[], 1),
+    ] {
+        let context = format!("{limits:?} {source} {med} {later:?}");
+        let mut exchange = installed(4, ROWS);
+        limit_messages(&mut exchange, &limits);
+        send(&mut exchange, source, 7..8, med);
+        exchange.read();
+        let mut response = start_reload(&mut exchange, NEW);
+        for _ in 0..9 {
+            exchange.manager.advance_first_group_build();
+        }
+        assert!(exchange.manager.first_group_build.is_some(), "{context}");
+        if let Some(med) = later {
+            send(&mut exchange, source, 7..8, med);
+            exchange.read();
+        }
+        let old = exchange.wire.clone();
+        let encoded = || group_work().get("encoded_rows").copied().unwrap_or(0);
+        let mut before = encoded();
+        while exchange.manager.first_group_build.is_some() {
+            before = encoded();
+            exchange.manager.advance_first_group_build();
+        }
+        let work = encoded() - before;
+        let pending = response.try_recv().unwrap().unwrap();
+        let refused: Vec<_> = refused
+            .iter()
+            .map(|&n: &usize| exchange.members[n])
+            .collect();
+        assert_eq!(pending, refused, "{context}");
+        let counted = [("reload_build", "proof_state", 1.0)];
+        assert_reload_fallbacks(&exchange, if checks == 0 { &[] } else { &counted });
+        // Client 1 can have its own rows checked one by one after that.
+        let table = usize::from(ROWS);
+        assert!(work >= checks * table, "{context}: {work}");
+        assert!(work <= (checks + 1) * table + 1024, "{context}: {work}");
+        exchange.read();
+        for (n, wire) in exchange.wire.iter().enumerate() {
+            let moved = !refused.contains(&exchange.members[n]);
+            for (_, attributes, _) in wire.values() {
+                let has = |attr: &PathAttribute| match attr {
+                    PathAttribute::Med(med) => !moved || *med as usize <= limits[n],
+                    PathAttribute::Communities(tags) => tags.contains(&NEW) == moved,
+                    _ => true,
+                };
+                assert!(attributes.iter().all(has), "{context} client {n}");
+            }
+            // A row can have been too long for it under the old policy too.
+            let rows = if moved { table } else { old[n].len() };
+            assert_eq!(wire.len(), rows, "{context} client {n}");
+        }
+    }
+}
+
+/// The encoder of the pages, client 1's, takes every row. What client 2 gets
+/// instead of its own best path is too long for client 2.
+#[test]
+fn a_long_path_for_one_client_refuses_that_client() {
+    let mut exchange = installed(3, 512);
+    limit_messages(&mut exchange, &[LONG, SHORT, LONG]);
+    let mut gone = test_routes_received(exchange.members[0], vec![]);
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut gone else {
+        unreachable!()
+    };
+    withdrawn.push((Prefix::V4(prefix(7)), 0));
+    exchange.manager.handle_update(gone);
+    send(&mut exchange, 3, 7..8, 5000);
+    exchange.read();
+    let mut response = start_reload(&mut exchange, NEW);
+    finish(&mut exchange);
+    let pending = response.try_recv().unwrap().unwrap();
+    assert_eq!(pending, [exchange.members[1]]);
+    assert_reload_fallbacks(&exchange, &[("reload_build", "proof_state", 1.0)]);
+}
+
+/// The longest message belongs to one build. Neither the build that starts
+/// over after an overflow nor the next reload knows a row that is gone.
+#[test]
+fn a_new_build_forgets_the_longest_message() {
+    const ROWS: u16 = 8192;
+    TEST_PAGE_ROWS.set(1024);
+    for overflow in [false, true] {
+        let mut exchange = installed(2, ROWS);
+        limit_messages(&mut exchange, &[LONG, SHORT]);
+        send(&mut exchange, 1, 0..ROWS, 5000);
+        exchange.read();
+        let mut response = start_reload(&mut exchange, NEW);
+        for _ in 0..4 {
+            exchange.manager.advance_first_group_build();
+        }
+        // More than 4,096 changes that wait for repair start the scan over.
+        for rows in [0..ROWS / 2, ROWS / 2..ROWS] {
+            send(&mut exchange, 1, rows, 100);
+            for _ in 0..if overflow { 0 } else { 8 } {
+                exchange.manager.advance_first_group_build();
+            }
+        }
+        finish(&mut exchange);
+        assert_eq!(response.try_recv().unwrap().unwrap(), []);
+        let cause = if overflow {
+            "scan_repair_limit"
+        } else {
+            "proof_state"
+        };
+        let counted = [("reload_build", cause, 1.0)];
+        assert_reload_fallbacks(&exchange, &counted);
+        while exchange.manager.optional_destination_retirement_active() {
+            exchange.manager.advance_optional_destination_retirement();
+        }
+        let mut response = start_reload(&mut exchange, OLD);
+        finish(&mut exchange);
+        assert_eq!(response.try_recv().unwrap().unwrap(), []);
+        assert_reload_fallbacks(&exchange, &counted);
+    }
+}
+
+/// Clients whose sessions change their encoding during the build are checked
+/// against the rows, once for all that encode alike. The others are not.
+#[test]
+fn a_client_that_encodes_in_another_way_is_checked_apart() {
+    const ROWS: u16 = 2048;
+    TEST_PAGE_ROWS.set(256);
+    // Each row takes eight bytes more in the other encoding.
+    for (med, refused) in [(4088, &[][..]), (4089, &[2, 3])] {
+        let mut exchange = installed(5, ROWS);
+        let encoders = limit_messages(&mut exchange, &[SHORT; 5]);
+        send(&mut exchange, 1, 7..8, med);
+        exchange.read();
+        let mut response = start_reload(&mut exchange, NEW);
+        for _ in 0..4 {
+            exchange.manager.advance_first_group_build();
+        }
+        encoders[2].change(SHORT, true);
+        encoders[3].change(SHORT, true);
+        finish(&mut exchange);
+        let refused: Vec<_> = refused
+            .iter()
+            .map(|&n: &usize| exchange.members[n])
+            .collect();
+        assert_eq!(response.try_recv().unwrap().unwrap(), refused, "{med}");
+        assert_reload_fallbacks(&exchange, &[]);
     }
 }
