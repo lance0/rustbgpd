@@ -40,7 +40,7 @@ use std::collections::BTreeMap;
 
 use crate::attr_set::AttrSet;
 use crate::fast_hash::ShardedMap;
-use crate::fast_hash::evpn::EvpnIndex;
+use crate::fast_hash::evpn::RouteIndex;
 use crate::prefix_map::FamilyPrefixMap;
 use crate::route::{
     BgpLsFamily, BgpLsRibRoute, BgpLsRouteKey, EvpnRibRoute, FlowSpecKey, FlowSpecRoute,
@@ -566,7 +566,7 @@ type UnpagedKeys = (
 /// can resume a bounded walk without retaining a second copy of the table.
 #[derive(Debug, Default)]
 struct EvpnSlab {
-    index: EvpnIndex,
+    index: RouteIndex,
     routes: RouteSlab<EvpnRibRoute>,
     counts: StaleCounters,
     /// A reset invalidates snapshot cursors even if its new slots look alike.
@@ -691,8 +691,8 @@ pub(crate) mod path_index_lookups {
 ///
 /// A best-path rescan of one key walks the key's handles in path-ID order and
 /// reads each body from its slot, instead of probing a large hashed route map
-/// once per stored path. Every write goes through the methods below, so the
-/// index, the slab and the stale counts change together.
+/// once per stored path. VPN path zero uses `AdjRibIn::vpn_zero` instead of
+/// the ordered index, but shares this slab and its stale counters.
 #[derive(Debug)]
 struct PathSlab<K, R> {
     routes: RouteSlab<R>,
@@ -769,6 +769,10 @@ impl<K: Eq + std::hash::Hash, R: RetainedRoute> PathSlab<K, R> {
         if ids.is_empty() {
             self.index.remove(key);
         }
+        self.discard_handle(handle)
+    }
+
+    fn discard_handle(&mut self, handle: u32) -> bool {
         let Some(route) = self.routes.get(handle) else {
             return false;
         };
@@ -908,10 +912,12 @@ pub struct AdjRibIn {
     evpn_routes: EvpnSlab,
     /// BGP-LS routes keyed by opaque RFC 9552 route identity.
     bgpls_routes: StaleTracked<BgpLsRouteKey, BgpLsRibRoute>,
-    /// VPNv4/VPNv6 routes in a slab, indexed by RFC 4364 RD + prefix
-    /// identity and then Add-Path path ID (the SAFI 128 analog of `routes`
-    /// and `prefix_index`). The single-path case is inline in the index.
+    /// All VPNv4/VPNv6 bodies. Only nonzero path IDs need the ordered
+    /// sibling index. Neither index moves a body when siblings come or go.
     vpn_routes: PathSlab<rustbgpd_wire::VpnRouteKey, VpnRibRoute>,
+    /// Path zero (including ordinary BGP) sorts before every other ID.
+    /// Compare the complete key in the shared slab on fingerprint matches.
+    vpn_zero: RouteIndex,
     /// Labeled-unicast routes in a slab, indexed by RFC 8277 prefix and then
     /// Add-Path path ID (the SAFI 4 analog of `vpn_routes`). Deliberately
     /// separate from the unicast `routes` slab (ADR-0077 §2).
@@ -950,6 +956,7 @@ impl AdjRibIn {
         crate::adj_rib_out::release_sharded_map(&mut self.flowspec_routes.map, checkpoint);
         self.evpn_routes.retire_with(checkpoint);
         crate::adj_rib_out::release_sharded_map(&mut self.bgpls_routes.map, checkpoint);
+        crate::adj_rib_out::release_sharded_map(&mut self.vpn_zero, checkpoint);
         self.vpn_routes.retire_with(checkpoint);
         self.labeled_routes.retire_with(checkpoint);
         crate::adj_rib_out::release_sharded_map(&mut self.rtc_routes.map, checkpoint);
@@ -1103,8 +1110,10 @@ impl AdjRibIn {
         }
     }
 
-    /// [`Self::take_evpn_departure_page`] for VPN routes. All paths of a
-    /// prefix leave in one page, so the last ones can exceed `limit`.
+    /// [`Self::take_evpn_departure_page`] for VPN routes. The shards of the
+    /// index for path ID zero come first, then those of the other path IDs.
+    /// All paths of a prefix leave in one page, so the last ones can exceed
+    /// `limit`.
     pub(crate) fn take_vpn_departure_page(
         &mut self,
         next: &mut (usize, usize),
@@ -1114,15 +1123,38 @@ impl AdjRibIn {
     ) -> Option<std::collections::HashSet<VpnRibRouteKey>> {
         let PathSlab { index, routes, .. } = &mut self.vpn_routes;
         let mut keys = std::collections::HashSet::with_capacity(limit);
-        let taken = index.take_buckets(next, buckets, |entry| {
-            visit();
-            if let Some((_, paths)) = entry {
-                for (_, slot) in paths.iter() {
-                    keys.extend(routes.remove(slot).map(|route| route.key()));
+        let zero_shards = self.vpn_zero.shards().len();
+        let (mut left, mut taken) = (buckets, false);
+        if next.0 < zero_shards {
+            let siblings = !index.is_empty();
+            taken = self.vpn_zero.take_buckets(next, buckets, |entry| {
+                visit();
+                left -= 1;
+                if let Some(route) = entry.and_then(|(_, slot)| routes.remove(slot)) {
+                    let key = route.key();
+                    if siblings && let Some(paths) = index.remove(&key.nlri_key) {
+                        for (_, slot) in paths.iter() {
+                            keys.extend(routes.remove(slot).map(|route| route.key()));
+                        }
+                    }
+                    keys.insert(key);
                 }
-            }
-            keys.len() < limit
-        });
+                keys.len() < limit
+            });
+        }
+        if next.0 >= zero_shards && left != 0 && keys.len() < limit {
+            let mut at = (next.0 - zero_shards, next.1);
+            taken |= index.take_buckets(&mut at, left, |entry| {
+                visit();
+                if let Some((_, paths)) = entry {
+                    for (_, slot) in paths.iter() {
+                        keys.extend(routes.remove(slot).map(|route| route.key()));
+                    }
+                }
+                keys.len() < limit
+            });
+            *next = (at.0 + zero_shards, at.1);
+        }
         taken.then_some(keys)
     }
 
@@ -1222,6 +1254,7 @@ impl AdjRibIn {
             evpn_routes: EvpnSlab::default(),
             bgpls_routes: StaleTracked::default(),
             vpn_routes: PathSlab::default(),
+            vpn_zero: RouteIndex::default(),
             labeled_routes: PathSlab::default(),
             rtc_routes: StaleTracked::default(),
             evpn_llgr_stale_local_tags: ShardedMap::default(),
@@ -1463,6 +1496,7 @@ impl AdjRibIn {
         self.clear_flowspec();
         self.evpn_routes.clear();
         self.bgpls_routes.clear();
+        self.vpn_zero.clear();
         self.vpn_routes.clear();
         self.labeled_routes.clear();
         self.rtc_routes.clear();
@@ -3115,13 +3149,11 @@ impl AdjRibIn {
         self.clear_stale_bgpls_with_checkpoint(family, true, &mut || {});
     }
 
-    /// Per-shard capacities of the VPN key index, and the VPN slab's slot
-    /// capacity.
+    /// Per-shard capacities of the path-zero index and shared VPN slab capacity.
     #[cfg(test)]
     pub(crate) fn vpn_storage_capacities(&self) -> (Vec<usize>, usize) {
         (
-            self.vpn_routes
-                .index
+            self.vpn_zero
                 .shards()
                 .iter()
                 .map(crate::fast_hash::Shard::capacity)
@@ -3145,7 +3177,20 @@ impl AdjRibIn {
         if !self.vpn_llgr_stale_local_tags.is_empty() {
             self.vpn_llgr_stale_local_tags.remove(&key);
         }
-        self.vpn_routes.insert(key.nlri_key, key.path_id, route)
+        if key.path_id != 0 {
+            return self.vpn_routes.insert(key.nlri_key, key.path_id, route);
+        }
+        #[cfg(test)]
+        path_index_lookups::record();
+        let after = route.retention();
+        let previous = self.vpn_zero.insert_route(
+            &mut self.vpn_routes.routes,
+            &key,
+            route,
+            RetainedRoute::retention,
+        );
+        self.vpn_routes.counts.shift(previous.flatten(), after);
+        previous.is_some()
     }
 
     /// Withdraw a VPN route. Returns `true` if it existed.
@@ -3171,8 +3216,17 @@ impl AdjRibIn {
         if !self.vpn_llgr_stale_local_tags.is_empty() {
             self.vpn_llgr_stale_local_tags.remove(key);
         }
-        self.vpn_routes
-            .discard_with_checkpoint(&key.nlri_key, key.path_id, checkpoint)
+        if key.path_id != 0 {
+            return self
+                .vpn_routes
+                .discard_with_checkpoint(&key.nlri_key, key.path_id, checkpoint);
+        }
+        #[cfg(test)]
+        path_index_lookups::record();
+        checkpoint();
+        let handle = self.vpn_zero.remove_slot(&self.vpn_routes.routes, key);
+        checkpoint();
+        handle.is_some_and(|slot| self.vpn_routes.discard_handle(slot))
     }
 
     /// Iterate the VPN routes stored for one RD+prefix identity across all
@@ -3183,7 +3237,19 @@ impl AdjRibIn {
     ) -> impl Iterator<Item = &'a VpnRibRoute> + 'a {
         #[cfg(test)]
         FAMILY_TABLE_VISITS.set(FAMILY_TABLE_VISITS.get() + 1);
-        self.vpn_routes.iter_key(nlri_key)
+        // A received Add-Path ID may itself be zero. Yield it first even
+        // when this NLRI has nonzero siblings, without sorting or copying.
+        let zero = if self.vpn_zero.is_empty() {
+            None
+        } else {
+            self.get_vpn(&VpnRibRouteKey {
+                nlri_key: *nlri_key,
+                path_id: 0,
+            })
+        };
+        let siblings =
+            (!self.vpn_routes.index.is_empty()).then(|| self.vpn_routes.iter_key(nlri_key));
+        zero.into_iter().chain(siblings.into_iter().flatten())
     }
 
     /// Withdraw all VPN routes from this Adj-RIB-In.
@@ -3199,6 +3265,7 @@ impl AdjRibIn {
     /// `LLGR_STALE` tags with them.
     pub fn withdraw_all_vpn(&mut self) -> Vec<VpnRibRouteKey> {
         let keys: Vec<_> = self.vpn_routes.iter().map(VpnRibRoute::key).collect();
+        self.vpn_zero.clear();
         self.vpn_routes.clear();
         self.vpn_llgr_stale_local_tags.clear();
         keys
@@ -3207,7 +3274,14 @@ impl AdjRibIn {
     /// Look up a VPN route by RD + prefix + path-id key.
     #[must_use]
     pub fn get_vpn(&self, key: &VpnRibRouteKey) -> Option<&VpnRibRoute> {
-        self.vpn_routes.get(&key.nlri_key, key.path_id)
+        if key.path_id != 0 {
+            return self.vpn_routes.get(&key.nlri_key, key.path_id);
+        }
+        #[cfg(test)]
+        path_index_lookups::record();
+        self.vpn_zero
+            .lookup(&self.vpn_routes.routes, key)
+            .map(|(_, route)| route)
     }
 
     /// Iterate over all VPN routes in this Adj-RIB-In.
@@ -4477,9 +4551,16 @@ impl AdjRibIn {
     ) {
         for key in keys {
             checkpoint();
-            self.vpn_routes.update(&key.nlri_key, key.path_id, |route| {
+            let clear = |route: &mut VpnRibRoute| {
                 AttrSet::edit(&mut route.attributes, remove_llgr_stale_community_attrs);
-            });
+            };
+            if key.path_id == 0 {
+                if let Some(route) = self.vpn_zero.lookup_mut(&mut self.vpn_routes.routes, key) {
+                    clear(route);
+                }
+            } else {
+                self.vpn_routes.update(&key.nlri_key, key.path_id, clear);
+            }
             self.vpn_llgr_stale_local_tags.remove(key);
         }
     }
@@ -4873,6 +4954,56 @@ mod tests {
     }
 
     #[test]
+    fn vpn_zero_collisions_preserve_siblings_through_sweep_and_reuse() {
+        use crate::fast_hash::evpn::collisions::MASK;
+        MASK.set(0);
+        let mut rib = AdjRibIn::new(PeerId::LOCAL);
+        let route = |n, id, label| {
+            let mut r = make_vpn_route(vpn_nlri([10, 0, n, 0], 24, label), 1);
+            r.path_id = id;
+            r
+        };
+        let ids = |rib: &AdjRibIn, n| {
+            rib.iter_vpn_for_nlri(&route(n, 0, 100).nlri.key())
+                .map(|r| r.path_id)
+                .collect::<Vec<_>>()
+        };
+        for n in 0..32 {
+            for id in [u32::MAX, 0, 3] {
+                assert!(!rib.insert_vpn(route(n, id, 100)));
+            }
+        }
+        assert!(rib.insert_vpn(route(2, 0, 200)));
+        assert_eq!(ids(&rib, 2), [0, 3, u32::MAX]);
+        assert_eq!(
+            rib.get_vpn(&route(2, 0, 100).key()).unwrap().nlri,
+            route(2, 0, 200).nlri
+        );
+        assert_eq!(
+            rib.get_vpn(&route(3, 0, 100).key()).unwrap().nlri,
+            route(3, 0, 100).nlri
+        );
+        assert!(rib.withdraw_vpn(&route(2, 0, 100).key()));
+        assert!(!rib.insert_vpn(route(33, 0, 100)));
+        assert!(!rib.withdraw_vpn(&route(2, 0, 100).key()));
+        assert_eq!(ids(&rib, 2), [3, u32::MAX]);
+        assert_eq!(ids(&rib, 33), [0]);
+        let family = (Afi::Ipv4, Safi::MplsVpn);
+        rib.mark_stale_vpn(family);
+        assert!(rib.insert_vpn(route(3, 3, 200)));
+        assert!(rib.insert_vpn(route(33, 0, 200)));
+        assert_eq!(rib.sweep_stale_family_vpn(family).len(), 94);
+        assert_eq!(ids(&rib, 3), [3]);
+        assert_eq!(ids(&rib, 33), [0]);
+        assert_eq!(rib.gr_stale_family_len(family), 0);
+        assert_eq!(rib.withdraw_all_vpn().len(), 2);
+        assert!(!rib.insert_vpn(route(3, 0, 300)));
+        assert_eq!(ids(&rib, 3), [0]);
+        drop(rib);
+        MASK.set(u32::MAX);
+    }
+
+    #[test]
     fn crowded_path_indexes_bound_actual_comparisons() {
         for n in [1024_u32, 2048, 4096] {
             let mut rib = AdjRibIn::new(PeerId::from_ipv4(Ipv4Addr::new(10, 0, 0, 1)));
@@ -4900,12 +5031,11 @@ mod tests {
             for id in 0..n {
                 assert!(rib.get(&unicast.prefix, id).is_some());
                 assert!(
-                    rib.vpn_routes
-                        .index
-                        .get(&vpn.nlri.key())
-                        .unwrap()
-                        .get(id)
-                        .is_some()
+                    rib.get_vpn(&VpnRibRouteKey {
+                        nlri_key: vpn.nlri.key(),
+                        path_id: id,
+                    })
+                    .is_some()
                 );
                 assert!(
                     rib.labeled_routes
@@ -4920,9 +5050,12 @@ mod tests {
             assert!(lookup <= budget, "lookup N={n}: {lookup} > {budget}");
             for _ in 0..n {
                 assert!(rib.get(&unicast.prefix, n).is_none());
-                assert_eq!(
-                    rib.vpn_routes.index.get(&vpn.nlri.key()).unwrap().get(n),
-                    None
+                assert!(
+                    rib.get_vpn(&VpnRibRouteKey {
+                        nlri_key: vpn.nlri.key(),
+                        path_id: n,
+                    })
+                    .is_none()
                 );
                 assert_eq!(
                     rib.labeled_routes
@@ -4944,7 +5077,7 @@ mod tests {
             let remove = path_comparisons();
             assert!(remove <= budget, "remove N={n}: {remove} > {budget}");
             assert!(rib.prefix_index.get(&unicast.prefix).is_none());
-            assert!(rib.vpn_routes.index.is_empty());
+            assert!(rib.vpn_zero.is_empty() && rib.vpn_routes.index.is_empty());
             assert!(rib.labeled_routes.index.is_empty());
             eprintln!(
                 "PATH_INDEX N={n} budget={budget} insert={insert} replace={replace} lookup={lookup} absent={absent} remove={remove}"
@@ -5184,7 +5317,7 @@ mod tests {
                 &mut || {},
             );
             assert!(rib.prefix_index.iter_from(None).next().is_none());
-            assert!(rib.vpn_routes.index.is_empty());
+            assert!(rib.vpn_zero.is_empty() && rib.vpn_routes.index.is_empty());
             assert!(rib.labeled_routes.index.is_empty());
             for id in 0..16 {
                 let (unicast, vpn, labeled) = crowded_path_routes(id);
@@ -5194,7 +5327,7 @@ mod tests {
             }
             rib.clear();
             assert!(rib.prefix_index.iter_from(None).next().is_none());
-            assert!(rib.vpn_routes.index.is_empty());
+            assert!(rib.vpn_zero.is_empty() && rib.vpn_routes.index.is_empty());
             assert!(rib.labeled_routes.index.is_empty());
         }
     }
@@ -9038,7 +9171,10 @@ mod tests {
                 assert!(rib.withdraw_labeled(&labeled.key()), "cycle {cycle}");
             }
             assert_eq!(rib.vpn_len() + rib.labeled_len(), 0, "cycle {cycle}");
-            assert!(rib.vpn_routes.index.is_empty(), "cycle {cycle}");
+            assert!(
+                rib.vpn_zero.is_empty() && rib.vpn_routes.index.is_empty(),
+                "cycle {cycle}"
+            );
             assert!(rib.labeled_routes.index.is_empty(), "cycle {cycle}");
         }
     }
@@ -9143,7 +9279,9 @@ mod tests {
                     + rib.vpn_len()
                     + rib.labeled_len()
                     + rib.rtc_len();
-                let indexes = rib.vpn_routes.index.len() + rib.labeled_routes.index.len();
+                let indexes = rib.vpn_zero.len()
+                    + rib.vpn_routes.index.len()
+                    + rib.labeled_routes.index.len();
                 let owned_tags = if std::mem::needs_drop::<FlowSpecRouteKey>() {
                     rib.flowspec_llgr_stale_local_tags.len()
                 } else {

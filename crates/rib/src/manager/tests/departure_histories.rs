@@ -634,6 +634,8 @@ impl History {
             3 | 4 => {
                 let label = 100 + u32::try_from(self.rng.next(4)).unwrap();
                 let mut route = make_vpn_rib_route(SOURCES[source], octet, label, 100);
+                // Path ID zero has an index of its own.
+                route.path_id = u32::try_from(self.rng.next(4)).unwrap().saturating_sub(1);
                 if octet.is_multiple_of(2) {
                     let bits = [0x2001, 0xdb8, 0, octet.into(), 0, 0, 0, 0];
                     route.nlri.prefix = VpnPrefix::v6(Ipv6Addr::from(bits), 64).unwrap();
@@ -658,7 +660,8 @@ impl History {
                 route.attributes = AttrSet::new(attrs);
                 Row::Rule(route)
             }
-            7 => {
+            // The third source is a client that did not negotiate RT-Constrain.
+            7 if source != 2 => {
                 // Clients ask for some of these targets too.
                 let target = 100 * (1 + u16::from(octet) % 5);
                 let mut route = make_rtc_rib_route(SOURCES[source], target, 100);
