@@ -710,6 +710,27 @@ async fn a_limit_refused_after_the_policy_step_still_fences() {
     }
 }
 
+/// A limit step that times out changed nothing itself, but after an accepted
+/// policy step the neighbor is half updated, so the edit still fences.
+#[tokio::test]
+async fn a_limit_timed_out_after_the_policy_step_still_fences() {
+    for (policy_changes, class) in [(true, Class::Fences), (false, Class::NoEffect)] {
+        let (mut mgr, _rib, rib_task) = manager_with_rib();
+        let exports: &[Answer] = if policy_changes {
+            &[Accept, Stall]
+        } else {
+            &[Stall]
+        };
+        let _ = scripted(&mut mgr, FIRST, &[], exports);
+        let mut config = make_config(FIRST, 65002);
+        config.export_policy = policy_changes.then(deny_policy_chain);
+        config.max_prefixes = Some(5_000);
+        let outcome = mgr.hot_update_peer_owned(config).await;
+        assert_eq!(hot_class(&outcome), class, "{outcome:?}");
+        rib_task.abort();
+    }
+}
+
 /// The same for a peer-group edit: a later member's refusal puts the earlier
 /// members back, unless one that took the edit never answers for that.
 #[tokio::test]

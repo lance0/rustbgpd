@@ -5791,6 +5791,7 @@ impl Fixture {
             afi: V4.0,
             safi: V4.1,
             replay_retained: false,
+            ticket: crate::CommandTicket::default(),
             reply,
         };
         let _ = self.session.handle_command(command).await;

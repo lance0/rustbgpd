@@ -650,16 +650,19 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   arrive between any two turns do not hold it open.
   A member's scan takes a page of its pass after at most four pages of
   repairs, but changes that never pause could still fill every page after the
-  pass. A member
-  is owed a catch-up turn when its scan holds more than half of the longest
-  repair log, or when only repairs were left for four of its pages. At the next
-  boundary between route batches, the first member in the queue that is owed
-  one sends up to eight pages in one turn, and ends if nothing is
-  left. The turn starts no page after 25 ms. If the member had only repairs
-  left and still did not end, it keeps its place
-  and the next input slot. After 64 pages in such turns of one scan it takes the
-  one-turn resync (counted as `lag`). A turn that the client's full writer
-  cuts short does not count. A turn that fills it with the last page it may
+  pass. A member is owed a catch-up turn when its scan holds more than half
+  of the longest repair log, or when only repairs were left for four of its
+  pages. Once a shared scan has offered a member its whole table, even its
+  first turn can be a catch-up. At the next boundary between route batches,
+  the first member in the queue that is owed one sends up to eight pages
+  in one turn, and ends if nothing is left. The turn starts no page after
+  25 ms. If the member had already been offered its whole table and still
+  did not end, it keeps its place and the next input slot. After 64 pages
+  in such turns of one scan it takes the one-turn resync (counted as
+  `lag`). Pages that other joiners put into the shared log before the turn
+  do not count, but each turn counts at least one page. A turn that the
+  client's full writer cuts short does not count. A turn that fills the
+  writer with the last page it may
   send does. A client whose writer fills earlier in every turn therefore keeps
   its replay, one of 64, until the changes slow down.
   A per-client-best member's slot also follows its runner-up, and
@@ -733,7 +736,9 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   change prefixes all over the table can therefore still cost every turn a
   page of work. A
   late joiner starts at the scan's position and completes when the scan
-  comes back around to it. Each joiner works through the log at its own
+  comes back around to it. The scan keeps going until it has made a full
+  pass for every joiner, even if the client taking new pages now needs
+  only repairs. Each joiner works through the log at its own
   writer's pace; one that falls 64 pages behind the newest, or whose scan
   overflows its 4,096 changed keys, leaves the shared scan and rescans on
   its own in pages (the reconcile above), so a stalled peer does not hold
@@ -1712,8 +1717,15 @@ one bit per key of that list. A client that was sent more than 1,024 routes
 before the first release records the keys itself. So do an Add-Path client, and
 any client for a key outside the lists, such as a route injected while its
 family was held.
-A client that connects, or comes back, while a family is being released does
-not join that family's list. It records the keys that it is still sent.
+
+A grouped client with only unicast families and no Add-Path that connects
+or reconnects during the release can join both lists while they still exist.
+Its bits start clear, even for pages that went out before it connected.
+Only routes sent to the new session set bits. A list exists only as long as
+some client uses it. If a list is gone or the client has no room for its
+bits, the client records those keys itself. If a released family has more than
+1,024 routes and no list any more, the client joins no list at first: clients
+that connect together then share one record of their first table.
 The limit for one client (64 MiB) counts the larger of its two lists, not
 both, besides what the client records itself. The limit for the daemon
 (512 MiB) counts each list once, however many clients share it. A list is

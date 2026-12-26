@@ -1224,9 +1224,11 @@ resolved.
   can miss most routes of that family, or keep their old attributes, until the
   other family is released too. Clients without Add-Path that are up
   and have at most 1,024 routes when that release starts share one list of its
-  routes, with room for about 1.7 million. Other clients each note its routes
-  themselves, with room for about 1 million for one client and 16 million for all
-  of them together.
+  routes, with room for about 1.7 million. A grouped unicast client without
+  Add-Path that connects or reconnects during the release can join the list
+  while another client still uses it. Clients without a list each note the
+  routes themselves, with room for about 1 million for one client and 16
+  million for all of them together.
   If the record names more than 1,024 routes to withdraw, a route refresh for a
   released family can get no answer, and new changes then also wait, until the
   last family is released. See
