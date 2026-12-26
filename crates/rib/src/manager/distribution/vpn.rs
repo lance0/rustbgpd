@@ -114,7 +114,9 @@ impl RibManager {
             refused,
             context.add_path_send_limits,
             keys.iter().map(|&nlri_key| {
-                move |path_id| ExactExportKey::Vpn(VpnRibRouteKey { nlri_key, path_id })
+                let key_at =
+                    move |path_id| ExactExportKey::Vpn(VpnRibRouteKey { nlri_key, path_id });
+                (vpn_afi_safi(&nlri_key), key_at)
             }),
             (vpn_announce[offered_before..].iter()).map(|row| ExactExportKey::Vpn(row.key())),
             checkpoint,

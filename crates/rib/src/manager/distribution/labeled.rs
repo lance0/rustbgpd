@@ -725,7 +725,9 @@ impl RibManager {
             refused,
             add_path_send_limits,
             keys.iter().map(|&prefix| {
-                move |path_id| ExactExportKey::Labeled(LabeledRibRouteKey { prefix, path_id })
+                let key_at =
+                    move |path_id| ExactExportKey::Labeled(LabeledRibRouteKey { prefix, path_id });
+                (labeled_afi_safi(&prefix), key_at)
             }),
             (labeled_announce[offered_before..].iter())
                 .map(|row| ExactExportKey::Labeled(row.key())),

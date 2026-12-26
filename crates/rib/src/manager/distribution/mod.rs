@@ -1421,7 +1421,7 @@ type RefusedKeys<'a> = (&'a HashSet<ExactExportKey>, u32);
 fn stale_refusals<K: Fn(u32) -> ExactExportKey>(
     refused: Option<RefusedKeys<'_>>,
     send_limits: Option<&HashMap<(Afi, Safi), u32>>,
-    handled: impl Iterator<Item = K>,
+    handled: impl Iterator<Item = ((Afi, Safi), K)>,
     offered: impl Iterator<Item = ExactExportKey>,
     checkpoint: &mut impl FnMut(),
 ) -> Vec<ExactExportKey> {
@@ -1429,10 +1429,9 @@ fn stale_refusals<K: Fn(u32) -> ExactExportKey>(
     let Some((refused, path_id_max)) = refused else {
         return stale;
     };
-    let send_max = send_limits.and_then(|limits| limits.values().copied().max());
-    let path_id_max = path_id_max.min(send_max.unwrap_or(0));
-    for key_at in handled {
-        for path_id in 0..=path_id_max {
+    for (family, key_at) in handled {
+        let send_max = send_limits.and_then(|limits| limits.get(&family).copied());
+        for path_id in 0..=path_id_max.min(send_max.unwrap_or(0)) {
             checkpoint();
             stale.extend(Some(key_at(path_id)).filter(|key| refused.contains(key)));
         }
