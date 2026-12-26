@@ -77,7 +77,7 @@ fn walk_session(
                 command => command,
             });
             match command {
-                Some(PeerCommand::UpdateExportPolicy { policy, reply }) => {
+                Some(PeerCommand::UpdateExportPolicy { policy, reply, .. }) => {
                     counters.chains.lock().unwrap().1 = policy.map(|chain| *chain);
                     counters.exports.fetch_add(1, Ordering::SeqCst);
                     if let Some(hook) = counters.on_export.lock().unwrap().take() {

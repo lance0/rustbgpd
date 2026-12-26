@@ -506,6 +506,7 @@ async fn switching_to_shutdown_enforces_the_path_limit_of_vpn_and_labeled_famili
                 .handle_command(PeerCommand::UpdateRuntimeConfig {
                     refusable: true,
                     config: Box::new(update),
+                    ticket: crate::CommandTicket::default(),
                     reply,
                 })
                 .await;
@@ -774,6 +775,7 @@ async fn runtime_family_limit_lowering_enforces_and_removal_drops_series() {
             .handle_command(PeerCommand::UpdateRuntimeConfig {
                 refusable: true,
                 config,
+                ticket: crate::CommandTicket::default(),
                 reply
             })
             .await,
@@ -789,6 +791,7 @@ async fn runtime_family_limit_lowering_enforces_and_removal_drops_series() {
             .handle_command(PeerCommand::UpdateRuntimeConfig {
                 refusable: true,
                 config,
+                ticket: crate::CommandTicket::default(),
                 reply
             })
             .await,

@@ -896,6 +896,7 @@ async fn refused_updates_leave_the_parked_session_unchanged() {
                 limits: None,
                 policy: Some(chain()),
                 install: crate::ImportPolicyInstall::Change,
+                ticket: crate::CommandTicket::default(),
                 reply,
             },
             _ => PeerCommand::UpdateGracefulShutdown {
@@ -922,6 +923,7 @@ async fn refused_updates_leave_the_parked_session_unchanged() {
     let command = PeerCommand::UpdateRuntimeConfig {
         refusable: true,
         config: Box::new(config),
+        ticket: crate::CommandTicket::default(),
         reply,
     };
     assert!(session.handle_command(command).await.is_continue());
@@ -959,6 +961,7 @@ async fn a_parked_session_takes_an_import_restore_an_export_policy_and_a_complet
         limits: None,
         policy: Some(Box::new(chain.clone())),
         install: crate::ImportPolicyInstall::Restore,
+        ticket: crate::CommandTicket::default(),
         reply,
     };
     assert!(session.handle_command(command).await.is_continue());
@@ -966,6 +969,7 @@ async fn a_parked_session_takes_an_import_restore_an_export_policy_and_a_complet
     let (reply, mut answer) = oneshot::channel();
     let command = PeerCommand::UpdateExportPolicy {
         policy: Some(Box::new(chain.clone())),
+        ticket: crate::CommandTicket::default(),
         reply,
     };
     assert!(session.handle_command(command).await.is_continue());
@@ -974,6 +978,7 @@ async fn a_parked_session_takes_an_import_restore_an_export_policy_and_a_complet
     let command = PeerCommand::UpdateRuntimeConfig {
         config: Box::new(limit_update(&session, 5_000)),
         refusable: false,
+        ticket: crate::CommandTicket::default(),
         reply,
     };
     assert!(session.handle_command(command).await.is_continue());
@@ -1943,6 +1948,7 @@ async fn rib_park_answers_route_refresh_without_releasing_held_input() {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
             replay_retained: false,
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await
@@ -1963,6 +1969,7 @@ async fn rib_park_answers_route_refresh_without_releasing_held_input() {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
             replay_retained: false,
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await

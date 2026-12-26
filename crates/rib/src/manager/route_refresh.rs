@@ -1557,6 +1557,7 @@ impl RibManager {
         let mut vpn_withdraw = Vec::new();
         let mut labeled_announce = Vec::new();
         let mut labeled_withdraw = Vec::new();
+        let mut stale_refusals = Vec::new();
         let mut rtc_announce = Vec::new();
         let mut rtc_withdraw = Vec::new();
         let export_pol = self
@@ -1946,13 +1947,15 @@ impl RibManager {
                         policy_stats: &mut *policy_stats,
                         peer_label: &target_peer_label,
                     };
-                    Self::stage_vpn_routes_with_checkpoint(
+                    stale_refusals = Self::stage_vpn_routes_with_checkpoint(
                         &context,
                         &vpn_keys,
                         &mut target,
                         rtc_filter.as_ref(),
                         &mut vpn_announce,
                         &mut vpn_withdraw,
+                        (self.peer_unexportable.get(&peer))
+                            .map(|keys| (keys, self.refused_labeled_path_id_max)),
                         Some(&mut self.export_intern),
                         &mut || {
                             super::replacement_readiness_checkpoint(
@@ -2023,12 +2026,14 @@ impl RibManager {
                     policy_stats: &mut *policy_stats,
                     peer_label: &target_peer_label,
                 };
-                Self::stage_labeled_routes_with_checkpoint(
+                stale_refusals = Self::stage_labeled_routes_with_checkpoint(
                     &context,
                     &labeled_keys,
                     &mut target,
                     &mut labeled_announce,
                     &mut labeled_withdraw,
+                    (self.peer_unexportable.get(&peer))
+                        .map(|keys| (keys, self.refused_labeled_path_id_max)),
                     Some(&mut self.export_intern),
                     &mut || {
                         super::replacement_readiness_checkpoint(&self.replacement_readiness, false);
@@ -2162,16 +2167,6 @@ impl RibManager {
                             }),
                     );
                 }
-                let filtered = group
-                    .policy_filtered_for_member_with_checkpoint(peer, &all_prefixes, &mut || {
-                        super::replacement_readiness_checkpoint(&self.replacement_readiness, false);
-                    })
-                    .into_iter();
-                super::extend_policy_filtered_routes_with_readiness(
-                    &mut current_policy_filtered_routes,
-                    filtered,
-                    &self.replacement_readiness,
-                );
                 grouped_otc_blocked = group.otc_blocked_for_member_with_checkpoint(
                     peer,
                     rs_control_asn.zip(target_peer_asn),
@@ -2876,6 +2871,7 @@ impl RibManager {
             &all_prefixes,
             &current_policy_filtered_routes,
         );
+        self.clear_exact_export_rejections(peer, stale_refusals);
         if matches!(replay_kind, FamilyReplayKind::PeerRefresh { .. }) {
             // Same key-checked reader as `lift_orf_gate`: a completed
             // response must not leave (or create) an empty entry.

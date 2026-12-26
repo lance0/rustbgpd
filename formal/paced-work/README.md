@@ -84,7 +84,14 @@ not perpetual replacement, closed writers or starvation by other actor lanes.
   that one meets only open batches and the other only boundaries. Whenever
   `b` ends, a new client takes its place. The changed keys fit the log, so
   no restart can end a replay. `a` still ends, because a boundary serves
-  the first replay in the queue that is owed a catch-up.
+  the first replay in the queue that is owed a catch-up. The model gives
+  each client its own scan. It does not model the shared proof walk or the
+  log between a shared scan and its readers. In Rust, a scan can offer a
+  reader its whole pass before its first send turn. The reader can then
+  take a catch-up. Log pages that were unread when the turn started do not
+  count toward the unfinished-page limit, but each turn counts at least one. The
+  [steady-change tests](../../crates/rib/src/manager/tests/first_group_build/rs_cohort_work/shared_scan/steady_changes.rs)
+  cover that case.
 * **Per-client best:** after discovery, two crowded keys need repeated
   ranking. A losing-path change can invalidate a partial rank or queue a
   completed key again. The lone founder borrows up to four turns after
@@ -102,11 +109,14 @@ not perpetual replacement, closed writers or starvation by other actor lanes.
   pages also compare the new table with the old one, which the model leaves
   out: the old table is read once, and behind the sealed intake nothing adds
   to its change log.
-* **Records of denied paths** follow a shared move in pages of their own.
-  They are not modeled either. Their list is fixed when the clients move,
-  input adds nothing to it, and every page finishes at least one entry. A
-  reload of the same clients waits for them, and then the pages get as much
-  time as the input.
+* **Events of denied paths** go out in pages of their own. They are not
+  modeled either. A pass reads the group's denied paths in prefix order and
+  tells those up to a number that is fixed when it starts, so input adds
+  nothing to it. A page has the usual bounds of rows, events and candidate
+  paths, and every page passes at least one prefix. Every other page of a group
+  goes to its oldest pass, so later passes do not hold it back. A page waits
+  for the end of an open distribution window, which has a bound of its own. No
+  reload waits for the pages.
 * **Departure:** four detached pages. Independent input cannot grow that
   inventory and conflicting input waits. All pages finish.
 

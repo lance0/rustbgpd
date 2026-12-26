@@ -43,6 +43,7 @@ async fn a_replay_behind_a_held_export_report_is_refused_without_effect() {
     let (reply, mut answer) = oneshot::channel();
     let export = PeerCommand::UpdateExportPolicy {
         policy: Some(Box::new(rustbgpd_policy::PolicyChain::new(vec![]))),
+        ticket: crate::CommandTicket::default(),
         reply,
     };
     assert!(session.handle_command(export).await.is_continue());
@@ -176,6 +177,7 @@ async fn deferred_replay_keeps_a_nested_mutation_before_its_snapshot() {
             // An ordering probe, not a policy change: exempt from the
             // Route Refresh refusal.
             install: crate::handle::ImportPolicyInstall::Restore,
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .unwrap();
@@ -573,6 +575,7 @@ async fn exercise_live_replay_admission(wait: ReplayAdmissionWait) {
                 // An ordering probe, not a policy change: exempt from the
                 // Route Refresh refusal.
                 install: crate::handle::ImportPolicyInstall::Restore,
+                ticket: crate::CommandTicket::default(),
                 reply,
             })
             .unwrap();

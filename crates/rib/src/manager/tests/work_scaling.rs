@@ -360,8 +360,10 @@ fn policy_reload(size: usize) -> Work {
                 .apply_export_policy_replacements_synchronously(replacements)
                 .unwrap();
         }
+        while manager.advance_denial_scans() {}
     });
     assert_eq!(drain(&mut receivers), (0, size), "size {size}");
+    assert!((0..size).all(|n| policy_rejection_events(&manager, member(n)) == 1));
     work
 }
 
@@ -458,11 +460,7 @@ fn last_rs_member_down_checkpoints_every_control_index_entry() {
 
 #[test]
 fn policy_reload_work_is_linear() {
-    assert_linear(
-        "policy reload",
-        &[ALL, "shared_inventory", "policy_filtered_retained"],
-        policy_reload,
-    );
+    assert_linear("policy reload", &[ALL, "shared_inventory"], policy_reload);
 }
 
 /// The EVPN fleets a cohort reload starts from.
@@ -3561,7 +3559,7 @@ fn incremental_policy_rejection_updates(size: usize) -> Work {
         peer: target,
         session_id: 1,
     });
-    assert!(!manager.policy_filtered_routes.contains_key(&target));
+    assert!(manager.recorded_denials(target).is_empty());
     assert_eq!(manager.ribs[&source].len(), count);
     assert_eq!(manager.loc_rib.len(), count);
     eprintln!("incremental policy rejection size {size}: {work:?}");
@@ -3572,7 +3570,7 @@ fn incremental_policy_rejection_updates(size: usize) -> Work {
 fn incremental_policy_rejection_updates_work_is_linear() {
     assert_linear(
         "incremental policy rejection retention",
-        &[ALL, "policy_filtered_retained"],
+        &[ALL],
         incremental_policy_rejection_updates,
     );
 }
@@ -3648,7 +3646,11 @@ fn deferred_withdraw_rejection_history(ungrouped: bool) {
     manager.mark_outbound_dirty(member(1));
     withdraw_policy_rejection(&mut manager, 0);
     assert_eq!(manager.loc_rib.len(), 1);
-    assert_eq!(retained_policy_rejection_keys(&manager, member(1)).len(), 1);
+    // The denial leaves a group's table at once.
+    assert_eq!(
+        retained_policy_rejection_keys(&manager, member(1)).len(),
+        usize::from(ungrouped)
+    );
     resync_retires_stale_rejection_history(manager, receivers);
 }
 
@@ -3690,7 +3692,10 @@ fn failed_send_rejection_history(ungrouped: bool) {
     // exercise dirty recovery's rejection-history retirement explicitly.
     manager.mark_outbound_dirty(member(1));
     assert_eq!(manager.loc_rib.len(), 2);
-    assert_eq!(retained_policy_rejection_keys(&manager, member(1)).len(), 1);
+    assert_eq!(
+        retained_policy_rejection_keys(&manager, member(1)).len(),
+        usize::from(ungrouped)
+    );
     resync_retires_stale_rejection_history(manager, receivers);
 }
 
@@ -3845,7 +3850,7 @@ fn single_denial_history_bucket_is_inline() {
         &HashSet::from([Prefix::V4(prefix(1, 0))]),
         &HashSet::from([key(0)]),
     );
-    let history = &manager.policy_filtered_routes[&member(1)];
+    let history = manager.recorded_denials(member(1));
     assert!(matches!(
         history[&Prefix::V4(prefix(1, 0))],
         PolicyFilteredBucket::One(retained) if retained == key(0)
@@ -3855,7 +3860,7 @@ fn single_denial_history_bucket_is_inline() {
         &HashSet::from([Prefix::V4(prefix(1, 0))]),
         &HashSet::from([key(0), key(2)]),
     );
-    let history = &manager.policy_filtered_routes[&member(1)];
+    let history = manager.recorded_denials(member(1));
     let PolicyFilteredBucket::Many(keys) = &history[&Prefix::V4(prefix(1, 0))] else {
         panic!("two denials share a set");
     };
@@ -3866,7 +3871,7 @@ fn single_denial_history_bucket_is_inline() {
         &HashSet::from([Prefix::V4(prefix(1, 0))]),
         &HashSet::from([key(2)]),
     );
-    let history = &manager.policy_filtered_routes[&member(1)];
+    let history = manager.recorded_denials(member(1));
     assert!(matches!(
         history[&Prefix::V4(prefix(1, 0))],
         PolicyFilteredBucket::One(retained) if retained == key(2)

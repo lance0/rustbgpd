@@ -6,6 +6,7 @@ use super::{
 use crate::PeerId;
 use crate::loc_rib::vpn_tiebreak_orr;
 use crate::route::{VpnRibRoute, VpnRibRouteKey};
+use crate::update::ExactExportKey;
 use rustbgpd_wire::{VpnAddressFamily, VpnRouteKey};
 
 /// The wire AFI/SAFI pair for a VPN RD+prefix identity.
@@ -71,6 +72,7 @@ impl RibManager {
             rtc_filter,
             vpn_announce,
             vpn_withdraw,
+            None,
             partition,
             &mut || {},
         );
@@ -87,9 +89,11 @@ impl RibManager {
         rtc_filter: Option<&crate::manager::RtcMembership>,
         vpn_announce: &mut Vec<VpnRibRoute>,
         vpn_withdraw: &mut Vec<VpnRibRouteKey>,
+        refused: Option<super::RefusedKeys<'_>>,
         mut partition: Option<&mut super::ExportIntern>,
         checkpoint: &mut impl FnMut(),
-    ) {
+    ) -> Vec<ExactExportKey> {
+        let offered_before = vpn_announce.len();
         let mut export = None;
         let mut start_export = || TypedExport::new(partition.take(), keys.len());
         Self::stage_vpn_routes_with_export(
@@ -106,6 +110,17 @@ impl RibManager {
         if let Some(export) = export {
             export.retire(checkpoint);
         }
+        super::stale_refusals(
+            refused,
+            context.add_path_send_limits,
+            keys.iter().map(|&nlri_key| {
+                let key_at =
+                    move |path_id| ExactExportKey::Vpn(VpnRibRouteKey { nlri_key, path_id });
+                (vpn_afi_safi(&nlri_key), key_at)
+            }),
+            (vpn_announce[offered_before..].iter()).map(|row| ExactExportKey::Vpn(row.key())),
+            checkpoint,
+        )
     }
 
     #[expect(
@@ -1302,6 +1317,7 @@ impl RibManager {
 
             let mut vpn_announce = Vec::new();
             let mut vpn_withdraw = Vec::new();
+            let mut stale_refusals = Vec::new();
             let mut target = super::ExportTarget::Peer {
                 peer,
                 peer_asn: target_peer_asn,
@@ -1314,16 +1330,19 @@ impl RibManager {
             let mut partition = export_pol
                 .as_ref()
                 .map(|_| std::mem::take(&mut self.export_intern));
+            let refused = (self.peer_unexportable.get(&peer))
+                .map(|keys| (keys, self.refused_labeled_path_id_max));
             let unstaged =
                 crate::manager::outbound_owing::stage_within_budget(staged_keys, budget, |keys| {
                     let before = vpn_announce.len() + vpn_withdraw.len();
-                    Self::stage_vpn_routes_with_checkpoint(
+                    stale_refusals.extend(Self::stage_vpn_routes_with_checkpoint(
                         &context,
                         keys,
                         &mut target,
                         rtc_filter.as_ref(),
                         &mut vpn_announce,
                         &mut vpn_withdraw,
+                        refused,
                         partition.as_mut(),
                         &mut || {
                             #[cfg(test)]
@@ -1331,7 +1350,7 @@ impl RibManager {
                             #[cfg(not(test))]
                             self.replacement_checkpoint(false);
                         },
-                    );
+                    ));
                     vpn_announce.len() + vpn_withdraw.len() - before
                 });
             if let Some(partition) = partition {
@@ -1345,8 +1364,10 @@ impl RibManager {
                     .map(|key| crate::manager::outbound_owing::OwedKey::Vpn(*key)),
             );
 
-            if (!vpn_announce.is_empty() || !vpn_withdraw.is_empty())
-                && let Err(failure) = self.try_send_and_commit_outbound_update(
+            let sent = if vpn_announce.is_empty() && vpn_withdraw.is_empty() {
+                Ok(())
+            } else {
+                self.try_send_and_commit_outbound_update(
                     peer,
                     OutboundCommitBatch {
                         vpn_announce: vpn_announce.into(),
@@ -1354,9 +1375,14 @@ impl RibManager {
                         ..OutboundCommitBatch::default()
                     },
                 )
-                && self.owing_send_failed(peer, bounded, failure)
-            {
-                warn!(%peer, "outbound channel full — VPN update deferred");
+            };
+            match sent {
+                Ok(()) => self.clear_exact_export_rejections(peer, stale_refusals),
+                Err(failure) => {
+                    if self.owing_send_failed(peer, bounded, failure) {
+                        warn!(%peer, "outbound channel full — VPN update deferred");
+                    }
+                }
             }
         }
         // After the receiver loop, as for unicast: an evicted receiver's

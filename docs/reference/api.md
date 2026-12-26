@@ -2788,6 +2788,8 @@ causes no event. Read `stale` from the route instead.
 Policy-filtered events are route-level export-policy denials: `peer_address`
 is the source route peer, `target_peer_address` is the outbound peer whose
 export policy denied the route, and `reason` is currently `policy_denied`.
+They do not count denials: one that ends within seconds may not be reported,
+and one that lasts can be reported again.
 
 Each `RouteEvent` carries an `event_id`, a monotonic process-local cursor that
 is assigned before the event is written to history and broadcast to live
@@ -3804,12 +3806,21 @@ category, type, peer, family, and prefix filters after compatibility validation.
 | EVPN | `BGP_EVENT_TYPE_EVPN_ROUTE_ADDED`, `BGP_EVENT_TYPE_EVPN_ROUTE_WITHDRAWN`, `BGP_EVENT_TYPE_EVPN_ROUTE_BEST_CHANGED`, `BGP_EVENT_TYPE_STREAM_LAGGED` |
 | BFD | `BGP_EVENT_TYPE_BFD_SESSION_UP`, `BGP_EVENT_TYPE_BFD_SESSION_DOWN`, `BGP_EVENT_TYPE_BFD_SESSION_STATE_CHANGED`, `BGP_EVENT_TYPE_STREAM_LAGGED` |
 
-Route events are sourced from the structured RIB broadcast,
-including export-policy denial events (`route_policy_filtered`) for unicast
-routes present in Loc-RIB but filtered from an outbound peer (reported once
-per session with that peer while the route stays denied; after a policy reload
-shared by a group these follow in pages, and a path that is withdrawn before
-its page gets none);
+Route events are sourced from the structured RIB broadcast, including
+export-policy denial events (`route_policy_filtered`) for unicast routes
+present in Loc-RIB but filtered from an outbound peer, reported once per
+session with that peer while the route stays denied. Many denials at once
+follow in pages, and a path that is permitted or withdrawn before its page gets
+none. A denial that ends within seconds may therefore not be reported, for
+example when a policy change is undone quickly, and counting these events does
+not count denials. An event reports the policy decision, whether or not the
+peer can take updates at the time. A peer without an update group, such as an
+Add-Path peer or one that left its group because it is slow, is told only when
+its writer takes the update. An event can repeat for a path that stays denied
+when a peer's policy changes again before the events of the last change are
+out, when the update group that the peer left permits the path before that, or
+when a selection hold ends. A consumer must therefore accept repeated denial
+events;
 session events are sourced from the peer manager's session broadcast and cover
 both lifecycle transitions and metadata-only BGP NOTIFICATION sent/received
 events; policy events are sourced from the peer manager after a runtime policy

@@ -657,6 +657,13 @@ fn refusals_left(kind: Refused, held: usize) -> [usize; 2] {
     [left.difference(pruned).count(), stay - pruned.len()]
 }
 
+fn vpn_and_labeled_keys(path_id: u32) -> [ExactExportKey; 2] {
+    let mut vpn = crate::manager::tests::make_vpn_rib_route(OTHER, 0, 100, 100).key();
+    let mut labeled = crate::manager::tests::make_labeled_rib_route(OTHER, 0, 100, 100).key();
+    (vpn.path_id, labeled.path_id) = (path_id, path_id);
+    [ExactExportKey::Vpn(vpn), ExactExportKey::Labeled(labeled)]
+}
+
 /// A departure whose large clients lose the page lookups counts one fallback.
 /// Four thousand and ninety-six lookups per prefix are still allowed.
 #[tokio::test(start_paused = true)]
@@ -665,6 +672,9 @@ async fn a_departure_that_cannot_look_up_refusals_is_counted_once() {
     enum Case {
         /// The highest path ID ever refused.
         PathId(u32),
+        /// A VPN and a labeled route refused at a path ID that would be too
+        /// high for a unicast one.
+        OtherFamilies,
         /// Rules, but no client with more refusals than one turn reads.
         SmallClient,
         Hold,
@@ -674,10 +684,11 @@ async fn a_departure_that_cannot_look_up_refusals_is_counted_once() {
         Kept,
         Deleted,
     }
-    use Case::{Counted, Deleted, Hold, Kept, PathId, Rules, SmallClient};
+    use Case::{Counted, Deleted, Hold, Kept, OtherFamilies, PathId, Rules, SmallClient};
     for (case, expected) in [
         (PathId(4095), 0),
         (PathId(4096), 1),
+        (OtherFamilies, 0),
         (SmallClient, 0),
         (Hold, 1),
         (Rules, 1),
@@ -733,13 +744,18 @@ async fn a_departure_that_cannot_look_up_refusals_is_counted_once() {
         drain_route_chunks(&mut manager);
         let path_id = match case {
             PathId(path_id) => path_id,
-            Hold | Rules => 0,
+            Hold | Rules | OtherFamilies => 0,
             SmallClient | Counted | Kept | Deleted => 4096,
         };
         let refused = if case == SmallClient { PAGE } else { PAGE + 1 };
         for row in 0..u32::try_from(refused).unwrap() {
             let key = ExactExportKey::Unicast(Prefix::V4(prefix(100_000 + row)), path_id);
             manager.set_exact_export_rejection(peer_v4(client(0)), key, true);
+        }
+        if case == OtherFamilies {
+            for key in vpn_and_labeled_keys(4096) {
+                manager.set_exact_export_rejection(peer_v4(client(0)), key, true);
+            }
         }
         let end = match case {
             Kept => restart(SOURCE, 1, 120, 360),

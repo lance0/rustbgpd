@@ -222,6 +222,7 @@ fn stage_vpn(
         &mut announce,
         &mut withdraw,
         None,
+        None,
         &mut || {},
     );
     (announce, withdraw)
@@ -279,6 +280,7 @@ fn stage_labeled(
         &mut target,
         &mut announce,
         &mut withdraw,
+        None,
         None,
         &mut || {},
     );

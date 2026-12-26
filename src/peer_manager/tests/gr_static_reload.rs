@@ -1067,7 +1067,8 @@ async fn send_import_install(
     install: rustbgpd_transport::ImportPolicyInstall,
 ) -> Result<(), rustbgpd_transport::PeerCommandError> {
     let commands = fixture.mgr.peers[&key(SOURCE)].handle().commands_sender();
-    PeerHandle::update_import_policy_via(commands, policy, install, None).await
+    let ticket = rustbgpd_transport::CommandTicket::default();
+    PeerHandle::update_import_policy_via(commands, policy, install, None, ticket).await
 }
 
 #[tokio::test]

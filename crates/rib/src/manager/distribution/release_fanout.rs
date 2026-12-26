@@ -28,6 +28,9 @@ pub(super) struct ReleaseMembers<'a> {
     pub(super) stage: &'a HashMap<usize, GroupStageOutput>,
     pub(super) rs_verdicts: Option<&'a mut HashMap<(usize, u32), bool>>,
     pub(super) denial_receipt: Option<&'a mut MemberVerdicts>,
+    /// The number of members the page serves. Set only if the page may stop
+    /// after its time budget, which lowers it.
+    pub(super) served: Option<&'a mut usize>,
 }
 
 enum Phase {
@@ -39,7 +42,7 @@ enum Phase {
     GroupDenials(usize),
     PrepareFallback(usize, Prefix),
     RetireFallback(usize, Prefix),
-    MemberDenials(PeerId, MemberVerdicts),
+    MemberCounters(PeerId, MemberVerdicts),
     RetireVerdicts(usize, Prefix),
     AdjustRejections {
         gid: usize,
@@ -412,7 +415,8 @@ impl RibManager {
                     pass.pcb_scope.insert(prefix);
                     pass.next_member = 0;
                     let rows = std::mem::take(&mut prepared.rows.policy_filtered);
-                    pass.denials = Some(Box::new(ReleaseDenials::new(group, prefix, rows)));
+                    let number = self.denials_told.take_number();
+                    pass.denials = Some(Box::new(ReleaseDenials::new(prefix, rows, number)));
                     if self.release_fallback_needs_pages(gid, prefix, &prepared.stage) {
                         pass.fallback = Some(Box::default());
                         pass.phase = Phase::PrepareFallback(gid, prefix);
@@ -454,7 +458,10 @@ impl RibManager {
             }
             Phase::GroupDenials(gid) => {
                 let denials = pass.denials.as_deref_mut().expect("ranked PCB denials");
-                if denials.poll_group(self.group_ribs.get_mut(&gid).expect("group being staged")) {
+                let group = self.group_ribs.get_mut(&gid).expect("group being staged");
+                let before = group.newest_denial();
+                if denials.poll_group(group) {
+                    self.tell_new_denials(gid, &denials.take_new(), denials.number(), before);
                     pass.phase = self.next_release_group_phase(gid);
                 }
             }
@@ -473,7 +480,7 @@ impl RibManager {
                     }
                 }
             }
-            Phase::MemberDenials(peer, receipt) => {
+            Phase::MemberCounters(peer, receipt) => {
                 let denials = pass
                     .denials
                     .as_deref_mut()
@@ -587,7 +594,7 @@ impl RibManager {
                 } else {
                     pass.member_limit(maximum)
                 };
-                let end =
+                let mut end =
                     pinned.unwrap_or_else(|| (pass.next_member + members).min(pass.current.len()));
                 let peers = &pass.current[pass.next_member..end];
                 if !peers.is_empty() {
@@ -609,6 +616,10 @@ impl RibManager {
                         .map(|keys| std::mem::take(&mut keys.rs_verdicts));
                     let scope = pass.scope();
                     let mut receipt = MemberVerdicts::default();
+                    // A group's policy ran in its stage. RS counts also cover
+                    // every member of a pinned page.
+                    let stoppable = pass.departure.is_some() && group.is_none();
+                    let mut served = peers.len();
                     let best = pass.departure.as_ref().map_or(scope, |keys| &keys.best);
                     let narrowed = (pass.departure.is_some() && !pass.pcb_scope.is_empty())
                         .then(|| scope.intersection(best).copied().collect::<HashSet<_>>());
@@ -628,6 +639,7 @@ impl RibManager {
                             stage: &pass.staged,
                             rs_verdicts: rs_verdicts.as_mut(),
                             denial_receipt: pass.denials.is_some().then_some(&mut receipt),
+                            served: stoppable.then_some(&mut served),
                         }),
                     );
                     if pass.departure.is_none() {
@@ -640,10 +652,11 @@ impl RibManager {
                     }
                     self.settle_eor_after_pass();
                     let target = peers[0];
+                    end = pass.next_member + served;
                     pass.next_member = end;
                     pass.phase = Phase::Deliver;
-                    if receipt.counters || receipt.denials {
-                        pass.phase = Phase::MemberDenials(target, receipt);
+                    if receipt.counters {
+                        pass.phase = Phase::MemberCounters(target, receipt);
                         return false;
                     }
                 }

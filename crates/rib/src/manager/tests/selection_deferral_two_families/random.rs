@@ -8,6 +8,7 @@
 //! given only the final state.
 
 mod late_clients;
+mod late_flaps;
 mod live_family;
 mod record_in_use;
 mod restarting_source;
@@ -2159,8 +2160,8 @@ async fn random_holds_with_little_record_room() {
 /// page compared it.
 const DENIED_BETWEEN_PAGES: [u64; 3] = [288, 795, 3836];
 
-/// The same with policies that deny routes. A client can still owe records of
-/// denied paths when a hold starts or ends, and when it moves again.
+/// The same with policies that deny routes. A client can still be owed denied
+/// paths when a hold starts or ends, and when it moves again.
 #[tokio::test(start_paused = true)]
 async fn random_holds_and_denials_match_a_new_manager() {
     let first = setting("HOLD_FIRST", 0);
@@ -2202,7 +2203,7 @@ async fn run(
         "paged_initial_replays",
         "initial_replay_reconciles",
         "release_fanout",
-        "denial_record_entries",
+        "denial_event_entries",
     ];
     let before = names.map(work);
     let mut causes = BTreeMap::new();
@@ -3014,6 +3015,44 @@ async fn events_beside_a_shared_list_match_a_new_manager() {
                 world.compare();
             }
         }
+    }
+}
+
+/// The replacement session starts between pages of the second family.
+#[tokio::test(start_paused = true)]
+async fn random_reconnects_in_the_second_release_match_a_new_manager() {
+    let first = setting("HOLD_FIRST", 0);
+    for seed in first..first + setting("HOLD_SEEDS", 16) {
+        let mut world = World::shaped(seed, None, |shape, _| {
+            shape.kinds = [Kind::Plain; 3];
+            shape.reflector = false;
+            shape.threshold = 1;
+            shape.build = 1;
+            shape.page = 2;
+        });
+        world.waiting_clients(&[(5, &BOTH), (6, &BOTH)], 6).await;
+        let [one, two] = if seed.is_multiple_of(2) {
+            [V4, V6]
+        } else {
+            [V6, V4]
+        };
+        for n in [7, 8] {
+            world.end_of_rib(n, one).await;
+        }
+        for _ in 0..400 {
+            world.poll().await;
+        }
+        world.halfway(two).await;
+        world.leave(6, false).await;
+        world.join(6).await;
+        for _ in 0..3 {
+            let [a, b] = [[7, 8], [8, 7]][world.next(2)];
+            world.announce(a, 12).await;
+            world.withdraw(b, 8).await;
+            world.reload(Some(6)).await;
+        }
+        world.finish().await;
+        world.compare();
     }
 }
 

@@ -6,6 +6,7 @@
 
 use super::*;
 
+mod busy_session;
 mod full_mailbox;
 
 use std::collections::VecDeque;
@@ -15,7 +16,7 @@ use rustbgpd_api::peer_types::{
 };
 use rustbgpd_api::runtime_config_settlement::RuntimeConfigPolicyFailureCode;
 use rustbgpd_rib::ingest_budget::FleetIngest;
-use rustbgpd_transport::PeerCommandError;
+use rustbgpd_transport::{CommandTicket, PeerCommandError};
 
 /// Sent to prove the session handled everything before it.
 const MARKER: [u8; 4] = [192, 0, 2, 0];
@@ -375,13 +376,16 @@ enum Answer {
     Refuse,
     /// Installed, but the reply is lost.
     Lose,
-    /// Installed, but no reply comes before the caller's deadline.
+    /// Not taken before the caller's deadline, which withdraws it.
     Stall,
+    /// Taken at once and installed, but answered after the caller's deadline.
+    Late,
 }
-use Answer::{Accept, Lose, Refuse, Stall};
+use Answer::{Accept, Late, Lose, Refuse, Stall};
 
 /// The updates a scripted session received, in order, and what it did.
 type Updates = Arc<Mutex<Vec<(&'static str, Answer)>>>;
+type Reply = oneshot::Sender<Result<(), PeerCommandError>>;
 
 /// An Established session that answers its next updates from `imports` and
 /// `exports`, then accepts. Limit updates take their answers from `exports`.
@@ -398,13 +402,20 @@ fn scripted(
     let (tx, mut rx) = mpsc::channel(8);
     let task = tokio::spawn(async move {
         let mut stalled = Vec::new();
-        let mut settle = |leg, answer, reply: oneshot::Sender<Result<(), PeerCommandError>>| {
+        let mut settle = |leg, answer, ticket: CommandTicket, reply: Reply| {
             seen.lock().unwrap().push((leg, answer));
             match answer {
                 Accept => drop(reply.send(Ok(()))),
                 Refuse => drop(reply.send(Err(PeerCommandError::PendingRibAdmission))),
                 Lose => drop(reply),
                 Stall => stalled.push(reply),
+                Late => {
+                    assert!(ticket.claim());
+                    tokio::spawn(async move {
+                        tokio::time::sleep(PEER_POLICY_UPDATE_TIMEOUT * 2).await;
+                        let _ = reply.send(Ok(()));
+                    });
+                }
             }
         };
         while let Some(command) = rx.recv().await {
@@ -414,14 +425,27 @@ fn scripted(
                     state.negotiated_session = Some(test_negotiated_session(true));
                     let _ = reply.send(state);
                 }
-                PeerCommand::UpdateImportPolicy { reply, .. } => {
-                    settle("import", imports.pop_front().unwrap_or(Accept), reply);
+                PeerCommand::UpdateImportPolicy { ticket, reply, .. } => {
+                    settle(
+                        "import",
+                        imports.pop_front().unwrap_or(Accept),
+                        ticket,
+                        reply,
+                    );
                 }
-                PeerCommand::UpdateExportPolicy { reply, .. } => {
-                    settle("export", exports.pop_front().unwrap_or(Accept), reply);
+                PeerCommand::UpdateExportPolicy { ticket, reply, .. } => {
+                    settle(
+                        "export",
+                        exports.pop_front().unwrap_or(Accept),
+                        ticket,
+                        reply,
+                    );
                 }
                 PeerCommand::UpdateRuntimeConfig {
-                    refusable, reply, ..
+                    refusable,
+                    ticket,
+                    reply,
+                    ..
                 } => {
                     let (result, limit) = oneshot::channel();
                     let leg = if refusable {
@@ -429,7 +453,7 @@ fn scripted(
                     } else {
                         "completing limit"
                     };
-                    settle(leg, exports.pop_front().unwrap_or(Accept), result);
+                    settle(leg, exports.pop_front().unwrap_or(Accept), ticket, result);
                     if let Ok(result) = limit.await {
                         let _ = reply.send(result.map(|()| false));
                     }
@@ -458,46 +482,71 @@ fn export_unknown(mgr: &PeerManager, peer: IpAddr) -> bool {
 /// A backlog that clears right after the refusal changes nothing: the old
 /// chain is still installed, so there is no second update to send, and the
 /// export step never starts.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_refused_import_change_is_not_followed_by_a_restore() {
-    let (mut mgr, _rib, rib_task) = manager_with_rib();
-    let updates = scripted(&mut mgr, FIRST, &[Refuse, Accept], &[]);
-    let change = vec![policy(
-        FIRST,
-        Some(deny_policy_chain()),
-        Some(deny_policy_chain()),
-    )];
-    let (class, reply) = apply_snapshot(&mut mgr, change).await;
-    assert_eq!(class, Class::NoEffect, "{reply}");
-    assert_eq!(*updates.lock().unwrap(), [("import", Refuse)]);
-    assert!(mgr.peers[&key(FIRST)].policy_settled(None, None));
-    rib_task.abort();
-}
-
-/// The first of several members to refuse ends the change with no effect: the
-/// members after it were never sent anything.
-#[tokio::test]
-async fn the_first_members_refused_import_change_had_no_effect() {
-    for cohort in [true, false] {
+    for refusal in [Refuse, Stall] {
         let (mut mgr, _rib, rib_task) = manager_with_rib();
-        let first = scripted(&mut mgr, FIRST, &[Refuse], &[]);
-        let second = scripted(&mut mgr, SECOND, &[], &[]);
-        let (class, reply) = Box::pin(apply_snapshot(&mut mgr, two_members(cohort, true))).await;
-        assert_eq!(class, Class::NoEffect, "cohort={cohort}: {reply}");
-        assert_eq!(*first.lock().unwrap(), [("import", Refuse)]);
-        assert!(second.lock().unwrap().is_empty(), "cohort={cohort}");
-        for peer in [FIRST, SECOND] {
-            assert!(mgr.peers[&key(peer)].policy_settled(None, None));
-        }
+        let updates = scripted(&mut mgr, FIRST, &[refusal, Accept], &[]);
+        let change = vec![policy(
+            FIRST,
+            Some(deny_policy_chain()),
+            Some(deny_policy_chain()),
+        )];
+        let (class, reply) = apply_snapshot(&mut mgr, change).await;
+        assert_eq!(class, Class::NoEffect, "{reply}");
+        assert_eq!(*updates.lock().unwrap(), [("import", refusal)]);
+        assert!(mgr.peers[&key(FIRST)].policy_settled(None, None));
         rib_task.abort();
     }
 }
 
-/// A lost or late reply proves nothing about the install. When the old chain
-/// is not acknowledged either, the session may run the new one: fence.
+/// The first of several members to refuse ends the change with no effect: the
+/// members after it were never sent anything.
+#[tokio::test(start_paused = true)]
+async fn the_first_members_refused_change_had_no_effect() {
+    for cohort in [true, false] {
+        for (leg, refusal) in [("import", Refuse), ("import", Stall), ("export", Stall)] {
+            let shape = format!("cohort={cohort} {leg} {refusal:?}");
+            let (mut mgr, _rib, rib_task) = manager_with_rib();
+            let first = scripted(&mut mgr, FIRST, &[refusal], &[refusal]);
+            let second = scripted(&mut mgr, SECOND, &[], &[]);
+            let targets = two_members(cohort, leg == "import");
+            let (class, reply) = Box::pin(apply_snapshot(&mut mgr, targets)).await;
+            assert_eq!(class, Class::NoEffect, "{shape}: {reply}");
+            assert_eq!(*first.lock().unwrap(), [(leg, refusal)], "{shape}");
+            assert!(second.lock().unwrap().is_empty(), "{shape}");
+            for peer in [FIRST, SECOND] {
+                assert!(mgr.peers[&key(peer)].policy_settled(None, None), "{shape}");
+            }
+            rib_task.abort();
+        }
+    }
+}
+
+/// A chain the session took before the deadline is never withdrawn: the change
+/// waits for the real answer.
+#[tokio::test(start_paused = true)]
+async fn a_chain_taken_in_time_settles_with_its_late_answer() {
+    for cohort in [true, false] {
+        for (imports, exports) in [([Late], [Accept]), ([Accept], [Late])] {
+            let shape = format!("cohort={cohort} {imports:?} {exports:?}");
+            let (mut mgr, _rib, rib_task) = manager_with_rib();
+            let first = scripted(&mut mgr, FIRST, &imports, &exports);
+            let _ = scripted(&mut mgr, SECOND, &[], &[]);
+            let (class, reply) =
+                Box::pin(apply_snapshot(&mut mgr, two_members(cohort, true))).await;
+            assert_eq!(class, Class::Applied, "{shape}: {reply}");
+            assert_eq!(first.lock().unwrap().len(), 2, "{shape}: sent once each");
+            rib_task.abort();
+        }
+    }
+}
+
+/// A lost reply proves nothing about the install. When the session does not
+/// take the old chain back either, it may run the new one: fence.
 #[tokio::test(start_paused = true)]
 async fn an_export_reply_that_proves_nothing_still_fences() {
-    for exports in [[Lose, Lose], [Stall, Lose]] {
+    for exports in [[Lose, Lose], [Lose, Stall]] {
         let (mut mgr, _rib, rib_task) = manager_with_rib();
         let updates = scripted(&mut mgr, FIRST, &[], &exports);
         let change = vec![policy(FIRST, None, Some(deny_policy_chain()))];
@@ -545,45 +594,44 @@ fn two_members(cohort: bool, import: bool) -> Vec<ResolvedPeerPolicy> {
     ]
 }
 
-/// How a member fails its step: it refuses the import chain, or never answers
-/// for the export chain and then takes the old one back.
-fn failing_member(mgr: &mut PeerManager, address: IpAddr, import: bool) -> Updates {
-    if import {
-        scripted(mgr, address, &[Refuse], &[])
-    } else {
-        scripted(mgr, address, &[], &[Lose, Accept])
-    }
-}
+/// How a member fails its step, and all it must have been sent. It refuses the
+/// import chain, or does not take a chain in time: that proves its old chains.
+/// Or it loses the reply for the export chain, then takes the old one back.
+const MEMBER_FAILURES: [&[(&str, Answer)]; 4] = [
+    &[("import", Refuse)],
+    &[("import", Stall)],
+    &[("export", Stall)],
+    &[("export", Lose), ("export", Accept)],
+];
 
-/// What [`failing_member`] must have been sent. A refusal proves its old
-/// chains, so nothing follows one.
-fn failing_member_updates(import: bool) -> &'static [(&'static str, Answer)] {
-    if import {
-        &[("import", Refuse)]
-    } else {
-        &[("export", Lose), ("export", Accept)]
-    }
+/// A member that fails its step as one of [`MEMBER_FAILURES`], and whether that
+/// is at the import chain.
+fn failing_member(
+    mgr: &mut PeerManager,
+    address: IpAddr,
+    failure: &[(&str, Answer)],
+) -> (Updates, bool) {
+    let import = failure[0].0 == "import";
+    let answers: Vec<_> = failure.iter().map(|(_, answer)| *answer).collect();
+    let imports = if import { &answers[..] } else { &[] };
+    (scripted(mgr, address, imports, &answers), import)
 }
 
 /// A later member's failure, of either chain, restores the members already
 /// changed. If a member that runs the new chain does not answer for the old
 /// one, the daemon must still fence.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_later_members_failure_is_compensated_unless_a_restore_is_lost() {
     for cohort in [true, false] {
-        for import in [false, true] {
-            for restore in [Accept, Lose] {
-                let shape = format!("cohort={cohort} import={import} restore={restore:?}");
+        for failure in MEMBER_FAILURES {
+            for restore in [Accept, Lose, Stall] {
+                let shape = format!("cohort={cohort} {failure:?} restore={restore:?}");
                 let (mut mgr, _rib, rib_task) = manager_with_rib();
                 let first = scripted(&mut mgr, FIRST, &[], &[Accept, restore]);
-                let second = failing_member(&mut mgr, SECOND, import);
+                let (second, import) = failing_member(&mut mgr, SECOND, failure);
                 let (class, reply) =
                     Box::pin(apply_snapshot(&mut mgr, two_members(cohort, import))).await;
-                assert_eq!(
-                    *second.lock().unwrap(),
-                    failing_member_updates(import),
-                    "{shape}"
-                );
+                assert_eq!(*second.lock().unwrap(), failure, "{shape}");
                 let exports: Vec<_> = first
                     .lock()
                     .unwrap()
@@ -611,28 +659,23 @@ async fn a_later_members_failure_is_compensated_unless_a_restore_is_lost() {
     }
 }
 
-/// A session can take the import chain and then not answer for the export
-/// chain. Both old chains are offered back; only a lost restore may fence.
-#[tokio::test]
-async fn an_accepted_import_is_restored_after_a_lost_export() {
-    for cohort in [true, false] {
-        for restore in [Accept, Lose] {
-            let shape = format!("cohort={cohort} restore={restore:?}");
+/// A session can take the import chain and then not the export chain. Each old
+/// chain it may no longer run is offered back; only a failed restore may fence.
+#[tokio::test(start_paused = true)]
+async fn an_accepted_import_is_restored_after_a_failed_export() {
+    for (cohort, export) in [(true, Lose), (false, Lose), (true, Stall), (false, Stall)] {
+        for restore in [Accept, Lose, Stall] {
+            let shape = format!("cohort={cohort} export={export:?} restore={restore:?}");
             let (mut mgr, _rib, rib_task) = manager_with_rib();
-            let first = scripted(&mut mgr, FIRST, &[Accept, restore], &[Lose]);
+            let first = scripted(&mut mgr, FIRST, &[Accept, restore], &[export]);
             let _ = scripted(&mut mgr, SECOND, &[], &[]);
             let (class, reply) =
                 Box::pin(apply_snapshot(&mut mgr, two_members(cohort, true))).await;
-            assert_eq!(
-                *first.lock().unwrap(),
-                [
-                    ("import", Accept),
-                    ("export", Lose),
-                    ("import", restore),
-                    ("export", Accept)
-                ],
-                "{shape}"
-            );
+            let mut expected = vec![("import", Accept), ("export", export), ("import", restore)];
+            if export == Lose {
+                expected.push(("export", Accept));
+            }
+            assert_eq!(*first.lock().unwrap(), expected, "{shape}");
             assert!(!export_unknown(&mgr, FIRST), "{shape}");
             let managed = &mgr.peers[&key(FIRST)];
             if restore == Accept {
@@ -647,18 +690,18 @@ async fn an_accepted_import_is_restored_after_a_lost_export() {
     }
 }
 
-/// A transaction rollback finds the candidate chains live. A session that
-/// never answers may keep them live, so the rollback must fence.
-#[tokio::test]
-async fn a_lost_rollback_of_a_live_candidate_still_fences() {
+/// A transaction rollback finds the candidate chains live. A session that does
+/// not take the old ones may keep them live, so the rollback must fence.
+#[tokio::test(start_paused = true)]
+async fn a_failed_rollback_of_a_live_candidate_still_fences() {
     for cohort in [true, false] {
-        for import in [false, true] {
-            let shape = format!("cohort={cohort} import={import}");
+        for (import, failure) in [(false, Lose), (true, Lose), (false, Stall), (true, Stall)] {
+            let shape = format!("cohort={cohort} import={import} {failure:?}");
             let (mut mgr, _rib, rib_task) = manager_with_rib();
             let (imports, exports) = if import {
-                ([Accept, Lose], [Accept, Accept])
+                ([Accept, failure], [Accept, Accept])
             } else {
-                ([Accept, Accept], [Accept, Lose])
+                ([Accept, Accept], [Accept, failure])
             };
             let _ = scripted(&mut mgr, FIRST, &imports, &exports);
             let _ = scripted(&mut mgr, SECOND, &[], &[]);
@@ -710,18 +753,44 @@ async fn a_limit_refused_after_the_policy_step_still_fences() {
     }
 }
 
+/// A limit step that times out changed nothing itself, but after an accepted
+/// policy step the neighbor is half updated, so the edit still fences.
+#[tokio::test]
+async fn a_limit_timed_out_after_the_policy_step_still_fences() {
+    for (policy_changes, class) in [(true, Class::Fences), (false, Class::NoEffect)] {
+        let (mut mgr, _rib, rib_task) = manager_with_rib();
+        let exports: &[Answer] = if policy_changes {
+            &[Accept, Stall]
+        } else {
+            &[Stall]
+        };
+        let _ = scripted(&mut mgr, FIRST, &[], exports);
+        let mut config = make_config(FIRST, 65002);
+        config.export_policy = policy_changes.then(deny_policy_chain);
+        config.max_prefixes = Some(5_000);
+        let outcome = mgr.hot_update_peer_owned(config).await;
+        assert_eq!(hot_class(&outcome), class, "{outcome:?}");
+        rib_task.abort();
+    }
+}
+
 /// The same for a peer-group edit: a later member's refusal puts the earlier
 /// members back, unless one that took the edit never answers for that.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_refused_group_member_is_compensated_unless_a_restore_is_lost() {
     // The `edge` members of the test config.
     let second = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9));
-    for limit in [false, true] {
-        for restore in [Accept, Lose] {
-            let shape = format!("limit={limit} restore={restore:?}");
+    for (limit, refusal) in [
+        (false, Refuse),
+        (true, Refuse),
+        (false, Stall),
+        (true, Stall),
+    ] {
+        for restore in [Accept, Lose, Stall] {
+            let shape = format!("limit={limit} {refusal:?} restore={restore:?}");
             let (mgr, _rib, rib_task) = manager_with_rib_for(load_test_config(GROUP_RELOAD_TOML));
             let mut mgr = mgr;
-            for (member, answers) in [(SOURCE, [Accept, restore]), (second, [Refuse, Accept])] {
+            for (member, answers) in [(SOURCE, [Accept, restore]), (second, [refusal, Accept])] {
                 // The edit moves one chain or one limit, so one list is used.
                 let _ = scripted(&mut mgr, member, &answers, &answers);
                 let managed = mgr.peers.get_mut(&key(member)).unwrap();
@@ -767,43 +836,70 @@ async fn a_hot_update_that_took_only_the_import_chain_still_fences() {
 
 /// A cohort and a per-peer walk report a later member's failure, of either
 /// chain, with the same code.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_compensated_failure_has_one_code_on_every_path() {
     for cohort in [true, false] {
-        for import in [false, true] {
+        for failure in MEMBER_FAILURES {
             let (mut mgr, _rib, rib_task) = manager_with_rib();
             let _ = scripted(&mut mgr, FIRST, &[], &[]);
-            let _ = failing_member(&mut mgr, SECOND, import);
-            let code = if import {
-                RuntimeConfigPolicyFailureCode::PreflightRejected
-            } else {
+            let (_, import) = failing_member(&mut mgr, SECOND, failure);
+            let code = if failure[0].1 == Lose {
                 RuntimeConfigPolicyFailureCode::SessionApplyRejected
+            } else {
+                RuntimeConfigPolicyFailureCode::PreflightRejected
             };
             let targets = two_members(cohort, import);
-            let failure = Box::pin(mgr.apply_resolved_policy_snapshot_classified(targets, true))
+            let error = Box::pin(mgr.apply_resolved_policy_snapshot_classified(targets, true))
                 .await
                 .unwrap_err();
             assert_eq!(
-                (failure.kind, failure.code),
+                (error.kind, error.code),
                 (PolicySnapshotFailureKind::FullyCompensated, code),
-                "cohort={cohort} import={import}: {failure:?}"
+                "cohort={cohort} {failure:?}: {error:?}"
             );
             rib_task.abort();
         }
     }
 }
 
+/// A withdrawn export update settles nothing the neighbor owed before it, and
+/// an export chain that was unknown before stays unknown.
+#[tokio::test(start_paused = true)]
+async fn a_withdrawn_export_update_keeps_what_was_owed_before() {
+    for import in [None, Some(deny_policy_chain())] {
+        for unknown in [false, true] {
+            let shape = format!("import={} unknown={unknown}", import.is_some());
+            let (mut mgr, _rib, rib_task) = manager_with_rib();
+            let _ = scripted(&mut mgr, FIRST, &[], &[Stall]);
+            let managed = mgr.peers.get_mut(&key(FIRST)).unwrap();
+            managed.pending_refresh = true;
+            managed.pending_export_apply = true;
+            managed.export_install_unknown = unknown;
+            mgr.update_runtime_policies(FIRST, import.clone(), Some(deny_policy_chain()))
+                .await
+                .expect_err("the session does not take the export chain");
+            let managed = &mgr.peers[&key(FIRST)];
+            assert!(managed.pending_refresh, "{shape}");
+            assert!(managed.pending_export_apply, "{shape}");
+            assert_eq!(managed.export_install_unknown, unknown, "{shape}");
+            assert_eq!(managed.import_policy, import, "{shape}");
+            assert_eq!(managed.export_policy, None, "{shape}");
+            rib_task.abort();
+        }
+    }
+}
+
 /// A cohort commits, then the one-peer remainder fails its first step.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_remainder_failure_restores_the_committed_cohort() {
     let third = IpAddr::V4(Ipv4Addr::new(10, 46, 0, 3));
-    for import in [false, true] {
+    for failure in MEMBER_FAILURES {
         for restore in [Accept, Lose] {
-            let shape = format!("import={import} restore={restore:?}");
+            let shape = format!("{failure:?} restore={restore:?}");
             let (mut mgr, _rib, rib_task) = manager_with_rib();
             let first = scripted(&mut mgr, FIRST, &[], &[Accept, restore]);
             let second = scripted(&mut mgr, SECOND, &[], &[]);
-            let failing = failing_member(&mut mgr, third, import);
+            let (failing, import) = failing_member(&mut mgr, third, failure);
             let mut targets = two_members(true, false);
             targets.push(policy(
                 third,
@@ -811,11 +907,7 @@ async fn a_remainder_failure_restores_the_committed_cohort() {
                 Some(distinct_deny_policy_chain(2)),
             ));
             let (class, reply) = Box::pin(apply_snapshot(&mut mgr, targets)).await;
-            assert_eq!(
-                *failing.lock().unwrap(),
-                failing_member_updates(import),
-                "{shape}"
-            );
+            assert_eq!(*failing.lock().unwrap(), failure, "{shape}");
             assert_eq!(first.lock().unwrap().len(), 2, "{shape}: there and back");
             assert_eq!(second.lock().unwrap().len(), 2, "{shape}: there and back");
             let expected = if restore == Accept {

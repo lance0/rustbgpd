@@ -881,6 +881,9 @@ pub enum PeerCommand {
         /// `retain_pre_policy` keeps through it again instead, if that covers
         /// the family. False asks the peer in any case.
         replay_retained: bool,
+        /// Withdrawn by a caller whose wait ended: the command is then a
+        /// no-op.
+        ticket: CommandTicket,
         /// Reply channel for success/failure.
         reply: oneshot::Sender<Result<(), PeerCommandError>>,
     },
@@ -901,6 +904,8 @@ pub enum PeerCommand {
         limits: Option<Box<ImportLimits>>,
         /// Whether this is a change the session may refuse.
         install: ImportPolicyInstall,
+        /// Decides between the session and a caller whose deadline passed.
+        ticket: CommandTicket,
         /// Reply channel for success/failure.
         reply: oneshot::Sender<Result<(), PeerCommandError>>,
     },
@@ -937,6 +942,8 @@ pub enum PeerCommand {
     UpdateExportPolicy {
         /// New effective export policy chain (`None` = permit-all).
         policy: Option<Box<PolicyChain>>,
+        /// Decides between the session and a caller whose deadline passed.
+        ticket: CommandTicket,
         /// Reply channel for success/failure.
         reply: oneshot::Sender<Result<(), PeerCommandError>>,
     },
@@ -955,6 +962,9 @@ pub enum PeerCommand {
         /// policy step the session accepted in the same edit: refusing
         /// either would leave the edit half applied.
         refusable: bool,
+        /// Withdrawn by a caller whose wait ended: the command is then a
+        /// no-op.
+        ticket: CommandTicket,
         /// Whether this update queued an IPv6 family unlock and no other
         /// sendable family's wire form requires a refresh.
         reply: oneshot::Sender<Result<bool, PeerCommandError>>,
@@ -4037,6 +4047,7 @@ impl PeerHandle {
                 afi,
                 safi,
                 replay_retained: false,
+                ticket: CommandTicket::default(),
                 reply: reply_tx,
             })
             .await
@@ -4085,12 +4096,17 @@ impl PeerHandle {
     ///
     /// Wraps both the command-channel send and the session-side reply wait so a
     /// single stalled peer cannot park the peer-manager actor during
-    /// `soft_reset_in`.
+    /// `soft_reset_in`. A command still queued at `deadline` is withdrawn via
+    /// [`CommandTicket`], so `TimedOut` proves the session did not send the
+    /// refresh and will ignore it later; if the session claimed the ticket
+    /// first, its synchronous reply is awaited so the caller learns the actual
+    /// outcome.
     ///
     /// # Errors
     ///
     /// Returns a typed error describing why the message was not sent, including
-    /// [`PeerCommandError::TimedOut`] when the deadline expires.
+    /// [`PeerCommandError::TimedOut`] when the deadline expires before the
+    /// session claims the command.
     pub async fn send_route_refresh_timeout(
         &self,
         afi: Afi,
@@ -4114,27 +4130,20 @@ impl PeerHandle {
         replay_retained: bool,
         deadline: Duration,
     ) -> Result<(), PeerCommandError> {
-        match tokio::time::timeout(deadline, async move {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            commands
-                .send(PeerCommand::SendRouteRefresh {
-                    afi,
-                    safi,
-                    replay_retained,
-                    reply: reply_tx,
-                })
-                .await
-                .map_err(|_| PeerCommandError::SessionExited)?;
-            reply_rx.await.map_err(|_| PeerCommandError::ReplyDropped)?
-        })
+        Self::send_ticketed_command_until(
+            commands,
+            |reply, ticket| PeerCommand::SendRouteRefresh {
+                afi,
+                safi,
+                replay_retained,
+                ticket,
+                reply,
+            },
+            "send_route_refresh",
+            tokio::time::Instant::now() + deadline,
+            deadline,
+        )
         .await
-        {
-            Ok(result) => result,
-            Err(_elapsed) => Err(PeerCommandError::TimedOut {
-                operation: "send_route_refresh",
-                deadline,
-            }),
-        }
     }
 
     /// Query the current session state.
@@ -4298,20 +4307,23 @@ impl PeerHandle {
         policy: Option<PolicyChain>,
         install: ImportPolicyInstall,
     ) -> Result<(), PeerCommandError> {
-        Self::update_import_policy_via(self.commands.clone(), policy, install, None).await
+        let ticket = CommandTicket::default();
+        Self::update_import_policy_via(self.commands.clone(), policy, install, None, ticket).await
     }
 
     /// Bounded variant of [`Self::update_import_policy`].
     ///
-    /// Wraps both the command-channel send and the reply wait in
-    /// `tokio::time::timeout`. Use this from the peer-manager actor —
-    /// without a deadline a single back-pressured peer can park the actor
-    /// and cascade into a `GetHealth` wedge.
+    /// Use this from the peer-manager actor: without a deadline a single
+    /// back-pressured peer can park the actor and cascade into a `GetHealth`
+    /// wedge. A command still queued at `deadline` is withdrawn via
+    /// [`CommandTicket`], so `TimedOut` proves the session kept the chain it
+    /// had. If the session claimed the ticket first, its real answer is
+    /// returned.
     ///
     /// # Errors
     ///
     /// Returns `Err` if the session is unreachable, replies with one, or
-    /// doesn't acknowledge inside `deadline`.
+    /// doesn't claim the command inside `deadline`.
     pub async fn update_import_policy_timeout(
         &self,
         policy: Option<PolicyChain>,
@@ -4328,7 +4340,7 @@ impl PeerHandle {
     /// # Errors
     ///
     /// Returns an error if the session is unreachable, replies with one, or
-    /// does not acknowledge inside `deadline`.
+    /// does not claim the command inside `deadline`.
     pub async fn update_import_policy_with(
         commands: mpsc::Sender<PeerCommand>,
         policy: Option<PolicyChain>,
@@ -4336,18 +4348,20 @@ impl PeerHandle {
         limits: Option<ImportLimits>,
         deadline: Duration,
     ) -> Result<(), PeerCommandError> {
-        match tokio::time::timeout(
+        Self::send_ticketed_command_until(
+            commands,
+            |reply, ticket| PeerCommand::UpdateImportPolicy {
+                policy: policy.map(Box::new),
+                limits: limits.map(Box::new),
+                install,
+                ticket,
+                reply,
+            },
+            "update_import_policy",
+            tokio::time::Instant::now() + deadline,
             deadline,
-            Self::update_import_policy_via(commands, policy, install, limits),
         )
         .await
-        {
-            Ok(result) => result,
-            Err(_elapsed) => Err(PeerCommandError::TimedOut {
-                operation: "update_import_policy",
-                deadline,
-            }),
-        }
     }
 
     /// Owned-sender, deadline-free variant of [`Self::update_import_policy`].
@@ -4363,6 +4377,7 @@ impl PeerHandle {
         policy: Option<PolicyChain>,
         install: ImportPolicyInstall,
         limits: Option<ImportLimits>,
+        ticket: CommandTicket,
     ) -> Result<(), PeerCommandError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         commands
@@ -4370,6 +4385,7 @@ impl PeerHandle {
                 policy: policy.map(Box::new),
                 limits: limits.map(Box::new),
                 install,
+                ticket,
                 reply: reply_tx,
             })
             .await
@@ -4520,7 +4536,8 @@ impl PeerHandle {
         &self,
         policy: Option<PolicyChain>,
     ) -> Result<(), PeerCommandError> {
-        Self::update_export_policy_via(self.commands.clone(), policy).await
+        let ticket = CommandTicket::default();
+        Self::update_export_policy_via(self.commands.clone(), policy, ticket).await
     }
 
     /// Bounded variant of [`Self::update_export_policy`]. See
@@ -4529,7 +4546,7 @@ impl PeerHandle {
     /// # Errors
     ///
     /// Returns an error if the session is unreachable, replies with one,
-    /// or doesn't acknowledge inside `deadline`.
+    /// or doesn't claim the command inside `deadline`.
     pub async fn update_export_policy_timeout(
         &self,
         policy: Option<PolicyChain>,
@@ -4545,20 +4562,24 @@ impl PeerHandle {
     /// # Errors
     ///
     /// Returns an error if the session is unreachable, replies with one, or
-    /// does not acknowledge inside `deadline`.
+    /// does not claim the command inside `deadline`.
     pub async fn update_export_policy_with(
         commands: mpsc::Sender<PeerCommand>,
         policy: Option<PolicyChain>,
         deadline: Duration,
     ) -> Result<(), PeerCommandError> {
-        match tokio::time::timeout(deadline, Self::update_export_policy_via(commands, policy)).await
-        {
-            Ok(result) => result,
-            Err(_elapsed) => Err(PeerCommandError::TimedOut {
-                operation: "update_export_policy",
-                deadline,
-            }),
-        }
+        Self::send_ticketed_command_until(
+            commands,
+            |reply, ticket| PeerCommand::UpdateExportPolicy {
+                policy: policy.map(Box::new),
+                ticket,
+                reply,
+            },
+            "update_export_policy",
+            tokio::time::Instant::now() + deadline,
+            deadline,
+        )
+        .await
     }
 
     /// Owned-sender, deadline-free variant of [`Self::update_export_policy`].
@@ -4569,7 +4590,9 @@ impl PeerHandle {
     /// for the time it actually spends driving the round trip. A wall-clock
     /// `tokio::time::timeout` inside the round trip would keep counting
     /// while the caller is busy elsewhere, deducting that time from the
-    /// session's allowance.
+    /// session's allowance. At its deadline that caller claims `ticket` to
+    /// withdraw the command; if the session was first, it awaits this future
+    /// for the answer.
     ///
     /// # Errors
     ///
@@ -4580,11 +4603,13 @@ impl PeerHandle {
     pub async fn update_export_policy_via(
         commands: mpsc::Sender<PeerCommand>,
         policy: Option<PolicyChain>,
+        ticket: CommandTicket,
     ) -> Result<(), PeerCommandError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         commands
             .send(PeerCommand::UpdateExportPolicy {
                 policy: policy.map(Box::new),
+                ticket,
                 reply: reply_tx,
             })
             .await
@@ -4594,16 +4619,19 @@ impl PeerHandle {
 
     /// Bounded hot-apply of reload-matrix `live` per-session runtime
     /// knobs ([`PeerCommand::UpdateRuntimeConfig`]). Mirrors
-    /// [`Self::update_import_policy_timeout`]'s bounded shape for the
-    /// same reason: the peer-manager actor calls this and must not park
-    /// behind a wedged session task.
+    /// [`Self::update_graceful_shutdown_timeout`]: a command still queued at
+    /// `deadline` is withdrawn via [`CommandTicket`], so `TimedOut` proves the
+    /// live session kept its old settings and will ignore the queued command
+    /// later. If the session already claimed the ticket first, its synchronous
+    /// reply is awaited so the caller learns the real outcome and queues any
+    /// required outbound refresh.
     /// `Ok(true)` means an IPv6 unlock was queued, which sends that family's
     /// table once the RIB takes it, and no other family needs a forced refresh.
     ///
     /// # Errors
     ///
     /// Returns an error if the session is unreachable, replies with one,
-    /// or doesn't acknowledge inside `deadline`.
+    /// or doesn't claim the command inside `deadline`.
     #[expect(
         clippy::too_many_arguments,
         reason = "one parameter per hot-appliable runtime knob, mirroring PeerCommand::UpdateRuntimeConfig"
@@ -4650,6 +4678,11 @@ impl PeerHandle {
     }
 
     /// Owned sender form of [`Self::update_runtime_config_timeout`].
+    ///
+    /// After a timeout, the command is withdrawn via [`CommandTicket`] and the
+    /// live session keeps its old settings. If the session claimed the ticket
+    /// before withdrawal, its synchronous reply is awaited instead of returning
+    /// `TimedOut`.
     #[doc(hidden)]
     pub async fn update_runtime_config_with(
         commands: mpsc::Sender<PeerCommand>,
@@ -4657,26 +4690,19 @@ impl PeerHandle {
         refusable: bool,
         deadline: Duration,
     ) -> Result<bool, PeerCommandError> {
-        match tokio::time::timeout(deadline, async move {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            commands
-                .send(PeerCommand::UpdateRuntimeConfig {
-                    config: Box::new(config),
-                    refusable,
-                    reply: reply_tx,
-                })
-                .await
-                .map_err(|_| PeerCommandError::SessionExited)?;
-            reply_rx.await.map_err(|_| PeerCommandError::ReplyDropped)?
-        })
+        Self::send_ticketed_command_until(
+            commands,
+            |reply, ticket| PeerCommand::UpdateRuntimeConfig {
+                config: Box::new(config),
+                refusable,
+                ticket,
+                reply,
+            },
+            "update_runtime_config",
+            tokio::time::Instant::now() + deadline,
+            deadline,
+        )
         .await
-        {
-            Ok(result) => result,
-            Err(_elapsed) => Err(PeerCommandError::TimedOut {
-                operation: "update_runtime_config",
-                deadline,
-            }),
-        }
     }
 
     /// Bounded add-only TCP-AO generation apply.
@@ -6132,5 +6158,163 @@ mod tests {
             call.await.unwrap(),
             Err(PeerCommandError::PendingRibAdmission)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn update_runtime_config_with_takes_reply_when_session_claims_before_deadline() {
+        let deadline = Duration::from_millis(50);
+        let update = || PeerRuntimeConfigUpdate {
+            max_prefixes: Some(7),
+            max_prefixes_ipv4: None,
+            max_prefixes_ipv6: None,
+            max_prefixes_received_ipv4: None,
+            max_prefixes_received_ipv6: None,
+            max_prefixes_family: crate::config::FamilyPrefixLimits::default(),
+            max_prefix_action: crate::config::MaxPrefixAction::Shutdown,
+            max_prefix_warning_percent: None,
+            gr_stale_routes_time: 360,
+            gr_peer_restart_time_max: 4095,
+            local_ipv6_nexthop: None,
+            remove_private_as: crate::config::RemovePrivateAs::All,
+            retain_pre_policy: false,
+        };
+
+        let (claimed_tx, mut claimed_rx) = mpsc::channel(2);
+        let (wedged_tx, mut wedged_rx) = mpsc::channel(2);
+        let fleet = tokio::spawn({
+            let update_a = update();
+            let update_b = update();
+            async move {
+                tokio::join!(
+                    PeerHandle::update_runtime_config_with(claimed_tx, update_a, true, deadline),
+                    PeerHandle::update_runtime_config_with(wedged_tx, update_b, true, deadline),
+                )
+            }
+        });
+
+        let Some(PeerCommand::UpdateRuntimeConfig {
+            ticket: claimed_ticket,
+            reply: claimed_reply,
+            ..
+        }) = claimed_rx.recv().await
+        else {
+            panic!("expected UpdateRuntimeConfig on claimed session");
+        };
+        assert!(
+            claimed_ticket.claim(),
+            "session claims ticket before deadline"
+        );
+
+        let Some(PeerCommand::UpdateRuntimeConfig {
+            ticket: wedged_ticket,
+            reply: _wedged_reply,
+            ..
+        }) = wedged_rx.recv().await
+        else {
+            panic!("expected UpdateRuntimeConfig on wedged session");
+        };
+
+        tokio::time::advance(deadline + Duration::from_millis(1)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !wedged_ticket.claim(),
+            "caller withdrew wedged session's ticket at the deadline"
+        );
+        claimed_reply.send(Ok(false)).unwrap();
+
+        let (claimed_res, wedged_res) = fleet.await.unwrap();
+        assert_eq!(claimed_res, Ok(false));
+        assert!(matches!(
+            wedged_res,
+            Err(PeerCommandError::TimedOut {
+                operation: "update_runtime_config",
+                ..
+            })
+        ));
+
+        // Held-RIB refusal claimed before deadline -> PendingRibAdmission.
+        let (refused_tx, mut refused_rx) = mpsc::channel(2);
+        let call = tokio::spawn(PeerHandle::update_runtime_config_with(
+            refused_tx,
+            update(),
+            true,
+            deadline,
+        ));
+        let Some(PeerCommand::UpdateRuntimeConfig { ticket, reply, .. }) = refused_rx.recv().await
+        else {
+            panic!("expected UpdateRuntimeConfig on refused session");
+        };
+        assert!(ticket.claim());
+        tokio::time::advance(deadline + Duration::from_millis(1)).await;
+        reply
+            .send(Err(PeerCommandError::PendingRibAdmission))
+            .unwrap();
+        assert_eq!(
+            call.await.unwrap(),
+            Err(PeerCommandError::PendingRibAdmission)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn send_route_refresh_with_takes_reply_when_session_claims_before_deadline() {
+        let deadline = Duration::from_millis(50);
+        let (claimed_tx, mut claimed_rx) = mpsc::channel(2);
+        let (wedged_tx, mut wedged_rx) = mpsc::channel(2);
+        let fleet = tokio::spawn(async move {
+            tokio::join!(
+                PeerHandle::send_route_refresh_with(
+                    claimed_tx,
+                    Afi::Ipv4,
+                    Safi::Unicast,
+                    false,
+                    deadline,
+                ),
+                PeerHandle::send_route_refresh_with(
+                    wedged_tx,
+                    Afi::Ipv4,
+                    Safi::Unicast,
+                    false,
+                    deadline,
+                ),
+            )
+        });
+
+        let Some(PeerCommand::SendRouteRefresh {
+            ticket: claimed_ticket,
+            reply: claimed_reply,
+            ..
+        }) = claimed_rx.recv().await
+        else {
+            panic!("expected SendRouteRefresh on claimed session");
+        };
+        assert!(claimed_ticket.claim());
+
+        let Some(PeerCommand::SendRouteRefresh {
+            ticket: wedged_ticket,
+            reply: _wedged_reply,
+            ..
+        }) = wedged_rx.recv().await
+        else {
+            panic!("expected SendRouteRefresh on wedged session");
+        };
+
+        tokio::time::advance(deadline + Duration::from_millis(1)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!wedged_ticket.claim());
+        claimed_reply.send(Ok(())).unwrap();
+
+        let (claimed_res, wedged_res) = fleet.await.unwrap();
+        assert_eq!(claimed_res, Ok(()));
+        assert!(matches!(
+            wedged_res,
+            Err(PeerCommandError::TimedOut {
+                operation: "send_route_refresh",
+                ..
+            })
+        ));
     }
 }

@@ -2023,13 +2023,13 @@ impl PeerSession {
             match cmd {
                 PeerCommand::UpdateImportPolicy {
                     install: ImportPolicyInstall::Change,
+                    ticket,
                     reply,
                     ..
-                } if !fleet_paced => {
-                    let _ = reply.send(Err(PeerCommandError::PendingRibAdmission));
-                    return ControlFlow::Continue(());
                 }
-                PeerCommand::UpdateGracefulShutdown { ticket, reply, .. } if !fleet_paced => {
+                | PeerCommand::UpdateGracefulShutdown { ticket, reply, .. }
+                    if !fleet_paced =>
+                {
                     // Claim synchronously before replying so a caller whose
                     // deadline passed after this refusal receives the refusal
                     // without waiting on anything asynchronous.
@@ -2051,10 +2051,13 @@ impl PeerSession {
                 }
                 PeerCommand::UpdateRuntimeConfig {
                     refusable: true,
+                    ticket,
                     reply,
                     ..
                 } if !fleet_paced => {
-                    let _ = reply.send(Err(PeerCommandError::PendingRibAdmission));
+                    if ticket.claim() {
+                        let _ = reply.send(Err(PeerCommandError::PendingRibAdmission));
+                    }
                     return ControlFlow::Continue(());
                 }
                 PeerCommand::ShutdownUnlessEstablished { reply, ticket }
@@ -2351,11 +2354,19 @@ impl PeerSession {
                 self.start_outbound_replay(reply).await;
                 ControlFlow::Continue(())
             }
+            PeerCommand::SendRouteRefresh { ticket, .. } if !ticket.claim() => {
+                info!(
+                    peer = %self.peer_label,
+                    "route-refresh command withdrawn by its caller; ignoring it"
+                );
+                ControlFlow::Continue(())
+            }
             PeerCommand::SendRouteRefresh {
                 afi,
                 safi,
                 replay_retained,
                 reply,
+                ..
             } => {
                 let _ = reply.send(self.answer_route_refresh(afi, safi, replay_retained));
                 ControlFlow::Continue(())
@@ -2365,11 +2376,22 @@ impl PeerSession {
                 let _ = reply.send(self.revalidate_import(&delta));
                 ControlFlow::Continue(())
             }
+            PeerCommand::UpdateImportPolicy { ticket, .. }
+            | PeerCommand::UpdateExportPolicy { ticket, .. }
+                if !ticket.claim() =>
+            {
+                info!(
+                    peer = %self.peer_label,
+                    "policy update withdrawn by its caller; ignoring it"
+                );
+                ControlFlow::Continue(())
+            }
             PeerCommand::UpdateImportPolicy {
                 policy,
                 limits,
                 install,
                 reply,
+                ..
             } => {
                 let mut policy = policy.map(|policy| *policy);
                 let changes_chain = policy != self.import_policy;
@@ -2500,7 +2522,7 @@ impl PeerSession {
                 self.answer_import_policy_term_hits(reply);
                 ControlFlow::Continue(())
             }
-            PeerCommand::UpdateExportPolicy { policy, reply } => {
+            PeerCommand::UpdateExportPolicy { policy, reply, .. } => {
                 // Answered at once, with or without room in the RIB: the
                 // peer manager owns the outbound commit, and its own command
                 // also records the policy for a session that has still to
@@ -2516,6 +2538,13 @@ impl PeerSession {
                         "RIB channel closed while updating export policy".to_string(),
                     )
                 }));
+                ControlFlow::Continue(())
+            }
+            PeerCommand::UpdateRuntimeConfig { ticket, .. } if !ticket.claim() => {
+                info!(
+                    peer = %self.peer_label,
+                    "runtime config update withdrawn by its caller; ignoring it"
+                );
                 ControlFlow::Continue(())
             }
             PeerCommand::UpdateRuntimeConfig { config, reply, .. } => {

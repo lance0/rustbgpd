@@ -1150,6 +1150,7 @@ async fn draining_writer_session_in(target_state: SessionState) -> PeerSession {
         session
             .handle_command(PeerCommand::UpdateExportPolicy {
                 policy: None,
+                ticket: crate::CommandTicket::default(),
                 reply,
             })
             .await,

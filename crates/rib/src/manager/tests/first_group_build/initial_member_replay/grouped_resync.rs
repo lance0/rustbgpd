@@ -79,8 +79,7 @@ impl Lagged {
 
     /// As [`Self::new`], behind an export policy that denies every route
     /// at [`DENY_FROM`] or above. OTHER alone holds `denied` more routes,
-    /// all denied, which it withdraws while the member is dirty: those
-    /// denials are then in the member's history alone.
+    /// all denied, which it withdraws while the member is dirty.
     fn denying(rows: u16, missed: u16, denied: u16) -> Self {
         Self::build(rows, 2, missed, Some(denied))
     }
@@ -164,8 +163,8 @@ impl Lagged {
                 lagged.model.remove(prefix);
             }
             assert!(
-                lagged.denials().iter().any(|key| key.prefix == gone[0]),
-                "the dirty member's history lost a departed denial"
+                lagged.denials().iter().all(|key| key.prefix != gone[0]),
+                "a denial outlived its route"
             );
         }
         assert!(lagged.manager.dirty_peers.contains(&peer));
@@ -280,6 +279,7 @@ impl Lagged {
     fn settle(&mut self, mut between: impl FnMut(&mut Self, usize)) {
         for n in 0..20_000 {
             if !self.reconciling() && !self.manager.dirty_peers.contains(&self.peer) {
+                while self.manager.advance_denial_scans() {}
                 self.read();
                 return;
             }
@@ -358,20 +358,32 @@ fn private_rewind_repairs_both_sides_of_a_deleted_cursor() {
     lagged.assert_paced(&[]);
 }
 
+// The policy decides, not the writer: a member that waits for its resync is
+// told of a denial at once, and its resync tells it of nothing again.
 #[test]
-fn private_rewind_records_a_denial_missing_from_the_group_table() {
+fn a_lagged_member_is_told_of_a_denial_once() {
     let mut lagged = Lagged::denying(V4_ROWS, 0, 0);
     let denied = prefixes(42)[0];
     lagged.set(42, OTHER, Some(300));
-    assert!(!lagged.denials().iter().any(|key| key.prefix == denied));
+    let events = |lagged: &Lagged| {
+        let history = lagged.manager.route_event_history.iter();
+        history
+            .filter(|event| {
+                event.event_type == RouteEventType::PolicyFiltered
+                    && event.prefix == denied
+                    && event.peer == Some(IpAddr::V4(OTHER))
+                    && event.target_peer == Some(lagged.peer.addr())
+            })
+            .count()
+    };
+    assert_eq!(events(&lagged), 1);
+    assert!(lagged.manager.dirty_peers.contains(&lagged.peer));
     lagged.settle(|_, _| {});
     lagged.assert_paced(&[]);
-    assert!(
-        lagged
-            .denials()
-            .iter()
-            .any(|key| key.prefix == denied && key.source_peer == peer_v4(OTHER))
-    );
+    assert_eq!(events(&lagged), 1);
+    let denials = lagged.denials();
+    let mut denials = denials.iter();
+    assert!(denials.any(|key| key.prefix == denied && key.source_peer == peer_v4(OTHER)));
 }
 
 // Churn between the reconcile's turns lands behind and ahead of its scan.
@@ -1299,47 +1311,6 @@ fn a_paged_resync_retires_a_refusal_only_after_the_live_key_is_denied() {
     assert_eq!(lagged.reconciles(), before + 1);
     lagged.assert_exact();
     assert!(!lagged.manager.peer_unexportable.contains_key(&peer));
-}
-
-// The departed denials are reconciled one page of history per turn, from 8
-// to 32 pages, and the reconcile completes only once they are.
-#[test]
-fn a_denial_history_reconciles_one_page_per_turn_from_8_to_32_pages() {
-    const VISITS: &str = "initial_member_replay_denial_visits";
-    for pages in [8_u16, 32] {
-        let denied = pages * u16::try_from(REGISTRATION_PAGE_SIZE).unwrap();
-        let mut lagged = Lagged::denying(V4_ROWS, 30, denied);
-        let start = work(VISITS);
-        lagged.tick();
-        let mut peak = work(VISITS) - start;
-        let mut turns = 0;
-        while lagged.reconciling() {
-            let before = work(VISITS);
-            lagged.turn();
-            peak = peak.max(work(VISITS) - before);
-            turns += 1;
-            assert!(
-                turns < 50 * usize::from(pages),
-                "the reconcile never completed"
-            );
-        }
-        let total = work(VISITS) - start;
-        eprintln!("pages={pages}: peak={peak} total denial visits={total} turns={turns}");
-        assert!(peak <= REGISTRATION_PAGE_SIZE, "pages={pages}: peak {peak}");
-        assert!(
-            total >= usize::from(denied)
-                && total <= usize::from(denied) + 2 * REGISTRATION_PAGE_SIZE,
-            "pages={pages}: {total}"
-        );
-        assert!(
-            lagged
-                .denials()
-                .iter()
-                .all(|key| key.prefix < prefixes(DENIED)[0]),
-            "pages={pages}: a departed denial outlived the reconcile"
-        );
-        lagged.assert_paced(&[]);
-    }
 }
 
 // A reconcile that falls back owes the member a one-turn resync. A session

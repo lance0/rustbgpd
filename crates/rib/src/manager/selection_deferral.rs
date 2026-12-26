@@ -1192,6 +1192,12 @@ impl RibManager {
         if affected.is_empty() || !self.deferred_selection_recording_active() {
             return;
         }
+        // One page of an owned job is no reason to move the worker.
+        if self.replacement_readiness.is_some()
+            && affected.len() <= super::ROUTES_RECEIVED_CHUNK_SIZE
+        {
+            return work(self);
+        }
         super::with_executor_handoff(|| self.with_replacement_readiness(work));
     }
 

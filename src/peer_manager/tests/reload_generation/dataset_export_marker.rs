@@ -185,6 +185,18 @@ struct Expected {
     armed: usize,
 }
 
+/// Fail the next Route Refresh, including the retry after a missing answer.
+fn fail_refresh(session: &GenerationSessionCounters, error: PeerCommandError) {
+    let mut failures = session.refresh_failures.lock().unwrap();
+    if matches!(
+        error,
+        PeerCommandError::ReplyDropped | PeerCommandError::TimedOut { .. }
+    ) {
+        failures.push_back(error.clone());
+    }
+    failures.push_back(error);
+}
+
 impl Row {
     #[expect(
         clippy::too_many_lines,
@@ -270,8 +282,10 @@ impl Row {
             ),
             Self::Refresh(index, failure) => (
                 match failure {
-                    RefreshFailure::SendFailed | RefreshFailure::Unsupported => Kind::Rejected,
-                    RefreshFailure::ReplyDropped | RefreshFailure::TimedOut => Kind::Ambiguous,
+                    RefreshFailure::ReplyDropped => Kind::Ambiguous,
+                    // A timed-out request was withdrawn: the session keeps
+                    // its routes, and the unwind asks again.
+                    _ => Kind::Rejected,
                 },
                 format!("dataset import refresh {}: ", DEPENDENTS[index]),
                 all(),
@@ -382,11 +396,7 @@ impl Row {
                         deadline: Duration::from_millis(500),
                     },
                 };
-                session(index)
-                    .refresh_failures
-                    .lock()
-                    .unwrap()
-                    .push_back(error);
+                fail_refresh(session(index), error);
             }
             Self::LastGone(index) => gone_at(index, 2),
             // An import-only dependent has no query after its own export.
@@ -721,6 +731,8 @@ enum Failure {
     ExportRises,
     /// The peer's Route Refresh fails.
     Refresh,
+    /// The peer's session is too busy to take the Route Refresh in time.
+    RefreshTimesOut,
     /// A down peer is up at the final check.
     Rises,
     /// A session replacement fails after the dataset step returned `Ok`.
@@ -734,7 +746,7 @@ impl Failure {
             Self::ExportRises => {
                 "dataset dependent 10.0.3.2 established during down-peer export settlement"
             }
-            Self::Refresh => "dataset import refresh 10.0.2.5: ",
+            Self::Refresh | Self::RefreshTimesOut => "dataset import refresh 10.0.2.5: ",
             Self::Rises => "dataset dependent 10.0.3.1 established during refresh settlement",
             Self::AfterOk => "injected reconfigure failure for 10.0.4.1",
         }
@@ -992,6 +1004,10 @@ impl RealRib {
             Failure::None => {}
             Failure::ExportRises => script(EXPORT_RISES),
             Failure::Rises => script(RISES),
+            Failure::RefreshTimesOut => self.fail_refresh(PeerCommandError::TimedOut {
+                operation: "send_route_refresh",
+                deadline: Duration::from_millis(500),
+            }),
             Failure::Refresh => self.fail_refresh(PeerCommandError::SendFailed(
                 "scripted writer rejection".to_string(),
             )),
@@ -1005,11 +1021,7 @@ impl RealRib {
     }
 
     fn fail_refresh(&self, error: PeerCommandError) {
-        self.harness.counters[&addr(REFRESHED)]
-            .refresh_failures
-            .lock()
-            .unwrap()
-            .push_back(error);
+        fail_refresh(&self.harness.counters[&addr(REFRESHED)], error);
     }
 
     /// The candidate with `moved` at `med` and new dataset contents.
@@ -1329,9 +1341,58 @@ async fn compensated(failure: Failure) {
 
 #[tokio::test(start_paused = true)]
 async fn real_rib_forward_rejection_then_unwind() {
-    for failure in [Failure::ExportRises, Failure::Refresh, Failure::Rises] {
+    for failure in [
+        Failure::ExportRises,
+        Failure::Refresh,
+        Failure::RefreshTimesOut,
+        Failure::Rises,
+    ] {
         Box::pin(compensated(failure)).await;
     }
+}
+
+/// A dependent works through a burst of long import turns. One such turn
+/// must not fail the reload, and above all not the undo of the reload, after
+/// which the daemon stops.
+#[tokio::test(start_paused = true)]
+async fn real_rib_busy_dependent_is_asked_again() {
+    let mut rig = RealRib::start(Failure::None).await;
+    let session = Arc::clone(&rig.harness.counters[&addr(REFRESHED)]);
+    session.long_turns.store(2, Ordering::SeqCst);
+    let outcome = rig.reload(20, Failure::None).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "RESULT: {outcome:?}"
+    );
+    assert_eq!(session.long_turns.load(Ordering::SeqCst), 1);
+    let requests = session.route_refreshes.load(Ordering::SeqCst);
+    assert_eq!(requests, 2, "one withdrawn, one answered");
+    assert!(!rig.harness.mgr.peers[&key(addr(REFRESHED))].pending_refresh);
+    rig.shutdown().await;
+}
+
+/// The time one busy neighbor's refresh request needs is not taken from the
+/// state check that ends the step: a miss there stops the daemon.
+#[tokio::test(start_paused = true)]
+async fn real_rib_busy_dependent_does_not_spend_the_last_state_check() {
+    let mut stopped = Vec::new();
+    for (first, second) in [(1_500, 1_200), (2_300, 350)] {
+        let mut rig = RealRib::start(Failure::None).await;
+        let session = Arc::clone(&rig.harness.counters[&addr(REFRESHED)]);
+        session.long_turns.store(1, Ordering::SeqCst);
+        session.long_turn_ms.store(first, Ordering::SeqCst);
+        session.second_turn_ms.store(second, Ordering::SeqCst);
+        let outcome = rig.reload(20, Failure::None).await;
+        println!("RESULT: {first}+{second}: {outcome:?}");
+        if matches!(outcome, ReloadGenerationOutcome::CompensationAmbiguous(_)) {
+            stopped.push((first, second));
+        }
+        rig.shutdown().await;
+    }
+    assert!(
+        stopped.is_empty(),
+        "RESULT: the daemon stops for {stopped:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]

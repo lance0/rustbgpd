@@ -929,8 +929,8 @@ leaves some peers behind, and the running config advances with it. A peer
 is left behind when:
 
 - its chains could not be resolved;
-- its session did not acknowledge the new chains (a policy update timeout or
-  a departed session task), so the daemon keeps recording its prior chains;
+- its session did not take the new chains (it was busy for 500 ms, or its
+  session task had departed), so the daemon keeps recording its prior chains;
 - the peer manager could not confirm withdrawal of retained routes, so
   some routes the new chains reject may remain; or
 - it took the new chains but still owes follow-up work: the RIB rejected its
@@ -1008,9 +1008,10 @@ These also retarget a left-behind peer:
 - A later change to the knob, including reverting it.
 - A daemon restart.
 
-A session that did not acknowledge a policy update may still have installed
-it after the deadline. The daemon keeps recording the prior chain for that
-peer but treats the session's installed chain as unknown, so the next apply
+A policy update that a busy session does not take within 500 ms is withdrawn:
+the session keeps its prior chain. A session task that ends without answering
+may have installed the new one. The daemon keeps recording the prior chain for
+that peer but treats the installed chain as unknown, so the next apply
 that reaches the peer, such as a revert of the knob, resends its chain and
 refreshes even when the chain matches the record. A later acknowledged
 update clears that state.
