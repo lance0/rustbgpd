@@ -754,19 +754,16 @@ impl RibManager {
         self.indexed_prefixes(afi).min(held)
     }
 
-    /// Pages of a source can select the first rows of a family whose release
-    /// has not had a turn yet.
-    pub(in crate::manager) fn make_room_beside_release(&mut self) {
-        for afi in [Afi::Ipv4, Afi::Ipv6] {
-            if self.unicast_release_in_progress(afi) {
-                self.make_room_for_release(afi);
-            }
+    /// Room for the best paths of every family that is being released, before
+    /// the first of them. The pages of a source can select that one ahead of a
+    /// release that has not had a turn yet.
+    pub(in crate::manager) fn make_room_for_releases(&mut self) {
+        let families = [Afi::Ipv4, Afi::Ipv6].into_iter();
+        let released = families.filter(|&afi| self.unicast_release_in_progress(afi));
+        let prefixes = released.map(|afi| self.most_held_prefixes(afi)).sum();
+        if prefixes == 0 {
+            return;
         }
-    }
-
-    /// Room for the best paths of `afi`, before the first of them.
-    fn make_room_for_release(&mut self, afi: Afi) {
-        let prefixes = self.most_held_prefixes(afi);
         let readiness = &self.replacement_readiness;
         self.loc_rib.reserve_prefixes(prefixes, &mut || {
             super::super::replacement_readiness_checkpoint(readiness, false);
@@ -876,7 +873,7 @@ impl RibManager {
                 self.unicast_release.jobs.push_back(job);
                 return;
             }
-            self.make_room_for_release(job.afi);
+            self.make_room_for_releases();
             job.phase = Phase::Walk(Box::new(Walk {
                 inventory: self.unicast_release_inventory(job.afi),
                 exhausted: false,

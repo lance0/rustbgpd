@@ -540,7 +540,7 @@ impl RibManager {
     }
 
     fn start_retention_pages(&mut self, source: PeerId, pages: RetentionPages) {
-        self.make_room_beside_release();
+        self.make_room_for_releases();
         self.install_source_departure(
             source,
             HashSet::new(),
@@ -551,7 +551,7 @@ impl RibManager {
     }
 
     pub(super) fn start_detached_source_departure(&mut self, source: PeerId, rib: AdjRibIn) {
-        self.make_room_beside_release();
+        self.make_room_for_releases();
         self.install_source_departure(
             source,
             HashSet::new(),
