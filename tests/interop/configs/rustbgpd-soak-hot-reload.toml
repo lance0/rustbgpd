@@ -4,8 +4,7 @@
 # mutate the neighbor description, exercising the ADR-0063
 # shape-gated live-apply path.
 #
-# The policy mode is explicit because the first apply writes it into the
-# file, and a later candidate that omits it would need a restart.
+# The policy mode is explicit, as in the file that the first apply writes.
 config_epoch = 1
 
 [global]
