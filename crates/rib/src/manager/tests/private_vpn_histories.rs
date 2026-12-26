@@ -40,12 +40,16 @@ fn connect(
     rx
 }
 
+fn vpn_row(i: u32) -> VpnRibRoute {
+    let mut route = make_vpn_rib_route(SOURCE, 1, 100, 100);
+    route.nlri.prefix = VpnPrefix::v4(Ipv4Addr::from(0x0b00_0000 + i), 32).unwrap();
+    route
+}
+
 fn seed_table(m: &mut RibManager, family: (Afi, Safi), rows: u32) {
     for i in 0..rows {
         if family == VPN {
-            let mut route = make_vpn_rib_route(SOURCE, 1, 100, 100);
-            route.nlri.prefix = VpnPrefix::v4(Ipv4Addr::from(0x0b00_0000 + i), 32).unwrap();
-            m.loc_rib.insert_vpn(route);
+            m.loc_rib.insert_vpn(vpn_row(i));
         } else {
             let route = make_evpn_imet(SOURCE, i);
             m.loc_rib
@@ -301,4 +305,44 @@ async fn private_first_tables_match_one_turn_with_churn_and_rtc() {
     }
     TEST_PAGE_ROWS.set(prior);
     eprintln!("{runs} private table histories");
+}
+
+/// New rows make the table rehash while a client reads it. Rows ahead of the
+/// client's position can then lie behind it.
+#[tokio::test]
+async fn a_table_that_grows_while_it_is_read_loses_no_row() {
+    // The single table grows, it splits into shards, and a shard grows.
+    for (rows, grown) in [(3_000, 4_000), (16_000, 17_000), (56_000, 60_000)] {
+        for family in [VPN, EVPN] {
+            let mut m = manager(1);
+            seed_table(&mut m, family, rows);
+            let mut rx = connect(&mut m, peer_v4(CLIENT), vec![family], 4096);
+            for _ in 0..3 {
+                assert!(m.owing_peer_step(peer_v4(CLIENT)));
+            }
+            // The same rows again, and new ones.
+            seed_table(&mut m, family, grown);
+            let keys: HashSet<_> = (rows..grown)
+                .map(|n| vpn_row(n).nlri.key())
+                .filter(|_| family == VPN)
+                .collect();
+            m.log_owed_vpn_rows(&keys);
+            let keys: HashSet<_> = (rows..grown)
+                .map(|n| make_evpn_imet(SOURCE, n).key())
+                .filter(|_| family == EVPN)
+                .collect();
+            m.log_owed_evpn_rows(&keys);
+            while m.owes(peer_v4(CLIENT), family) {
+                assert!(m.owing_peer_step(peer_v4(CLIENT)));
+            }
+            let (mut received, mut ended) = (0, false);
+            while let Ok(update) = rx.try_recv() {
+                assert!(!ended, "a row after End-of-RIB");
+                received += update.vpn_announce.len() + update.evpn_announce.len();
+                ended = update.end_of_rib.contains(&family);
+            }
+            assert!(ended);
+            assert_eq!(received, grown as usize, "{family:?} from {rows} rows");
+        }
+    }
 }

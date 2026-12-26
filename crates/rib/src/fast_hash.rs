@@ -307,6 +307,16 @@ impl<K: std::hash::Hash, V, const SPLIT: usize, const N: usize, const PRESIZE: u
         shard.len() == shard.capacity()
     }
 
+    /// Whether the next `insert(key, ..)` can move entries of the shard it
+    /// writes. The other shards never move.
+    pub(crate) fn insert_may_move_own_shard(&self, key: &K) -> bool {
+        let shard = match self {
+            Self::One(_) => 0,
+            Self::Split(_) => shard_of::<N>(hash_of(key)),
+        };
+        self.insert_may_move_buckets(key, shard)
+    }
+
     /// Move a single table's entries into the shards. Inserts split at
     /// `SPLIT`, so this moves at most that many entries.
     fn split(&mut self) {

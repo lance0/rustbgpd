@@ -1907,7 +1907,12 @@ impl LocRib {
                     if matches!(key, EvpnRouteKey::Es { .. }) {
                         self.evpn_es_keys.insert(key);
                     }
-                    if let Some(scans) = &mut self.registration_scans {
+                    // Asked once: an insert that moves nothing costs the same
+                    // however many tables are being read.
+                    if let Some(scans) = &mut self.registration_scans
+                        && !scans.vpn_tables.is_empty()
+                        && self.evpn_routes.insert_may_move_own_shard(&key)
+                    {
                         for (&(_, afi), scan) in &mut scans.vpn_tables {
                             if afi == Afi::L2Vpn as u16 {
                                 scan.rewind_before_insert(&self.evpn_routes, key);
@@ -2103,7 +2108,12 @@ impl LocRib {
 
     /// The one VPN insert path, keeping the VPN-IPv6 count in step.
     fn store_vpn(&mut self, key: rustbgpd_wire::VpnRouteKey, route: VpnRibRoute) {
-        if let Some(scans) = &mut self.registration_scans {
+        // Asked once: an insert that moves nothing costs the same however many
+        // tables are being read.
+        if let Some(scans) = &mut self.registration_scans
+            && !scans.vpn_tables.is_empty()
+            && self.vpn_routes.insert_may_move_own_shard(&key)
+        {
             // Both AFIs share the map, so either can move the other's keys.
             for (&(_, afi), scan) in &mut scans.vpn_tables {
                 if afi != Afi::L2Vpn as u16 {
