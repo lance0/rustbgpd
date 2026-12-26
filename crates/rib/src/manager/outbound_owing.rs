@@ -2813,7 +2813,11 @@ impl RibManager {
     /// armed selection gate holds it, so that family drains whole. Credit
     /// is not part of it: the tick polls for returned credit.
     fn owing_peer_runnable(&self, peer: PeerId) -> bool {
-        if self.owing_drain_blocked(peer) {
+        // A drain passes over a client whose paged replay goes on. The rules
+        // that its writer did not take follow the last page.
+        if self.owing_drain_blocked(peer)
+            || (self.is_initial_member_replay(peer) && !self.outbound_closing)
+        {
             return false;
         }
         let Some(owing) = self.owing(peer) else {

@@ -182,6 +182,34 @@ fn rules_that_change_between_pages_leave_a_new_sessions_table() {
     }
 }
 
+// A drain passes over a client whose replay goes on, so its owed rules are no
+// work yet, also when its writer has room again.
+#[test]
+fn rules_owed_beside_a_replay_wait_for_its_last_page() {
+    let rows = 4 * u16::try_from(REGISTRATION_PAGE_SIZE).unwrap();
+    let (mut manager, _tx) = reflector(&halves(rows), true);
+    let before = few(3, 100);
+    change(&mut manager, &Rules::new(), &before);
+    let mut clients = vec![joins(&mut manager, 1, 64)];
+    drive(&mut manager, &mut clients);
+    clients.push(joins(&mut manager, 2, 1));
+    behind_a_page(&mut manager, During::Join);
+    let rules = few(3, 200);
+    change(&mut manager, &before, &rules);
+    let (client, rx) = &mut clients[1];
+    client.read(rx);
+    assert!(manager.is_initial_member_replay(receiver(2)));
+    assert!(manager.owing(receiver(2)).is_some(), "the rules are owed");
+    assert!(!manager.owing_tick_due());
+    drive(&mut manager, &mut clients);
+    let want = one_step(rows, &rules);
+    for (client, _) in &clients {
+        assert_eq!(client.table, want.table);
+        assert_eq!(client.rules, want.rules);
+        assert_eq!(client.ends, want.ends);
+    }
+}
+
 // The RIB has few rules left, but a client that fell behind still holds many:
 // its withdrawals do not fit beside a page. With few rules, a resync and a
 // forced resend are paged.
