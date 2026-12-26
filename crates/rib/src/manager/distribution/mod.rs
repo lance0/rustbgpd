@@ -1058,6 +1058,29 @@ struct SharedUnicastProbeCacheEntry {
 }
 
 impl SharedUnicastProbeCache {
+    /// Whether the shared row that an earlier member could not take is too
+    /// long for this one as well.
+    fn refused_again(
+        &self,
+        announce: &Arc<Vec<crate::route::Route>>,
+        next_hop_override: &[Option<rustbgpd_policy::NextHopAction>],
+        snapshot: &dyn crate::update::ExactExportSnapshot,
+    ) -> bool {
+        let refused = self.refused_row.as_ref();
+        refused.is_some_and(|(rows, at)| {
+            if !Arc::ptr_eq(rows, announce) {
+                return false;
+            }
+            #[cfg(test)]
+            super::slice_timing::record_work("encoded_rows", 1);
+            let row = crate::update::ExactExportCandidate::Unicast {
+                route: &rows[*at],
+                next_hop_override: next_hop_override[*at].as_ref(),
+            };
+            snapshot.probe_announcement(row).is_err()
+        })
+    }
+
     fn payload_key(
         announce: &Arc<Vec<crate::route::Route>>,
         next_hop_override: &Arc<Vec<Option<rustbgpd_policy::NextHopAction>>>,
@@ -12308,18 +12331,8 @@ impl RibManager {
                     return Err("shared payload exceeds the member's message ceiling");
                 }
                 None => {
-                    if let Some((rows, at)) = &probe_cache.refused_row
-                        && Arc::ptr_eq(rows, announce)
-                    {
-                        #[cfg(test)]
-                        super::slice_timing::record_work("encoded_rows", 1);
-                        let row = crate::update::ExactExportCandidate::Unicast {
-                            route: &announce[*at],
-                            next_hop_override: next_hop_override[*at].as_ref(),
-                        };
-                        if snapshot.probe_announcement(row).is_err() {
-                            return Err("shared payload exact-export probe rejected");
-                        }
+                    if probe_cache.refused_again(announce, next_hop_override, snapshot.as_ref()) {
+                        return Err("shared payload exact-export probe rejected");
                     }
                     let mut candidates: Vec<crate::update::ExactExportCandidate<'_>> = announce
                         .iter()
