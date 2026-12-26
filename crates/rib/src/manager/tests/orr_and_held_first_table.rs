@@ -7,6 +7,7 @@ use std::task::Poll;
 
 use super::super::outbound_owing::PeerOwing;
 use super::exportability::refuse_prefixes;
+use super::own_policy_first_table::run_jobs;
 use super::*;
 use crate::event::RouteEventType;
 use crate::loc_rib::{
@@ -873,6 +874,12 @@ fn pending_and_registered_first_table_answers_agree_for_orr_and_dual_stack_hold(
     }
 }
 
+/// A long run chooses the histories itself: `HOLD_FIRST=1000 HOLD_SEEDS=3000
+/// cargo test --release -p rustbgpd-rib --lib one_turn_join`.
+pub(super) fn setting(name: &str, default: u64) -> u64 {
+    std::env::var(name).map_or(default, |text| text.parse().unwrap())
+}
+
 pub(super) struct Rng(u64);
 
 impl Rng {
@@ -1024,6 +1031,22 @@ fn client() -> PeerId {
 }
 
 impl Session {
+    fn new(manager: RibManager, capacity: usize) -> Self {
+        Self {
+            manager,
+            rx: mpsc::channel(1).1,
+            reader: Reader::default(),
+            id: 0,
+            capacity,
+            paused: false,
+            changed: HashMap::new(),
+            joined: 0,
+            now: 0,
+            faults: Vec::new(),
+            judged: false,
+        }
+    }
+
     fn read(&mut self) {
         if self.paused {
             return;
@@ -1072,20 +1095,15 @@ impl Session {
     fn step(&mut self) {
         self.read();
         self.manager.settle_orr_rebuild();
-        if self.manager.source_departure.is_some() {
-            self.manager.advance_source_departure();
-        }
-        if self.manager.unicast_release_runnable() {
-            self.manager.advance_unicast_release();
-        }
-        if self.manager.resync_tick_pending() || self.manager.eor_retry_pending(client()) {
-            let _ = self.manager.resync_dirty_peers(true);
-        }
+        self.manager.wake_initial_member_replay();
+        run_jobs(&mut self.manager, client());
         self.read();
     }
 
     fn quiet(&self) -> bool {
         !self.manager.loc_rib.first_table_open(client())
+            && self.manager.first_group_build.is_none()
+            && !self.manager.is_initial_member_replay(client())
             && self.manager.source_departure.is_none()
             && !self.manager.unicast_release_runnable()
             && !self.manager.resync_tick_pending()
@@ -1262,19 +1280,7 @@ fn history(seed: u64) {
             v4_prefix(index)
         }
     };
-    let mut s = Session {
-        manager,
-        rx: mpsc::channel(1).1,
-        reader: Reader::default(),
-        id: 0,
-        capacity,
-        paused: false,
-        changed: HashMap::new(),
-        joined: 0,
-        now: 0,
-        faults: Vec::new(),
-        judged: false,
-    };
+    let mut s = Session::new(manager, capacity);
     for source in [SRC_X, SRC_Y, FLAPPER] {
         let mut routes = Vec::new();
         for i in 0..24 {
@@ -1645,8 +1651,17 @@ fn history(seed: u64) {
             .collect();
         // A family that is selected but waits for a refresh sends its routes.
         // Rows that a limit withheld follow only after that refresh.
+        // A limit removed in the hold recovers after it, so the client can
+        // still lack an injected route that the limit withheld.
         if s.manager.selection_deferred(held) {
-            assert_eq!(sent, injected, "seed {seed}: injected routes in the hold");
+            let withheld: Vec<_> = injected.difference(&sent).collect();
+            assert!(
+                sent.is_subset(&injected)
+                    && (withheld.is_empty()
+                        || s.manager.peer_has_outbound_limit_recovery(client())),
+                "seed {seed}: injected routes in the hold: {sent:?}, not {injected:?}; {}",
+                s.state()
+            );
             compare(&mut s, &[live], "in the hold");
         } else if txn == 0 {
             compare(&mut s, &sendable.clone(), "before the refresh");
@@ -1685,9 +1700,159 @@ fn history(seed: u64) {
 /// early, twice or never.
 #[test]
 fn random_histories_match_a_one_turn_join() {
+    // A limit withholds an injected route until the hold ends.
+    const WITHHELD: [u64; 4] = [8986, 12463, 31385, 33277];
     let _guard = PageSizeGuard::set(4, 16);
-    for seed in 0..200 {
-        history(seed);
+    let first = setting("HOLD_FIRST", 0);
+    match setting("HOLD_SEEDS", 0) {
+        0 => (0..200).chain(WITHHELD).for_each(history),
+        count => (first..first + count).for_each(history),
+    }
+}
+
+/// A random history in which a resend waited for a release that a second
+/// restarting neighbor ended. Nothing ran the resend, and it held the pages
+/// back.
+#[test]
+fn history_38075_settles_in_the_hold() {
+    let _guard = PageSizeGuard::set(4, 16);
+    history(38_075);
+}
+
+/// How the client of [`resend_during_a_release`] gets its table.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Client {
+    InPages,
+    OwnTable,
+    Grouped,
+}
+
+/// Sends a client its routes again after `turns` of the release of IPv4, and
+/// lets another restarting neighbor hold IPv4 again if `again`. Returns
+/// whether the release was still running.
+fn resend_during_a_release(shape: Client, turns: usize, again: bool) -> bool {
+    const ROUTES: usize = 24;
+    let case = format!("{shape:?}, {turns} turns, held again {again}");
+    let grouped = shape == Client::Grouped;
+    let in_pages = shape == Client::InPages;
+    let (_tx, rx) = mpsc::channel(64);
+    let metrics = BgpMetrics::new();
+    let waiters = [V6_WAITER, LATE_WAITER].map(|addr| SelectionDeferralWaiterConfig {
+        peer: peer_v4(addr).into(),
+        families: vec![V4],
+    });
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, Some(CLUSTER_ID), metrics)
+        .with_selection_deferral(SelectionDeferralConfig {
+            timeout: Duration::from_mins(5),
+            waiters: waiters.into(),
+        });
+    manager.flush_poll_budget = Duration::ZERO;
+    register_rr_source(&mut manager, SRC_X, 1);
+    waiter_up(&mut manager, V6_WAITER, 1, V4);
+    let mut s = Session::new(manager, 64);
+    let routes = (0..ROUTES)
+        .flat_map(|i| [v4_prefix(i), v6_prefix(i)])
+        .map(|prefix| ibgp_route(prefix, SRC_X, orr_nh_x(), 100, Vec::new()))
+        .collect();
+    s.change(SRC_X, 1, routes, Vec::new());
+    let min_routes = if in_pages { 1 } else { usize::MAX };
+    s.manager.initial_dump_defer_min_routes = min_routes;
+    s.manager.initial_member_replays.min_routes = Some(min_routes);
+    let (tx, rx) = mpsc::channel(s.capacity);
+    (s.id, s.now, s.joined, s.rx) = (1, 1, 1, rx);
+    let add_path = if grouped {
+        Vec::new()
+    } else {
+        vec![(V4, 2), (V6, 2)]
+    };
+    s.manager.handle_update(rr_client_peer_up(
+        CLIENT,
+        1,
+        tx,
+        vec![V4, V6],
+        None,
+        add_path,
+        None,
+    ));
+    if in_pages {
+        assert!(s.manager.loc_rib.first_table_open(client()), "{case}");
+    } else {
+        assert!(s.settle(100), "{case}: join");
+        assert_eq!(s.reader.rows.len(), ROUTES, "{case}");
+    }
+    assert_eq!(
+        s.manager.grouped_member_of(client()).is_some(),
+        grouped,
+        "{case}"
+    );
+    // The first neighbor comes back on the session that a collision left,
+    // and only its refresh is still due.
+    waiter_up(&mut s.manager, V6_WAITER, 2, V4);
+    s.manager.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(V6_WAITER),
+        session_id: 2,
+    });
+    for _ in 0..turns {
+        s.manager.advance_unicast_release();
+        drain_route_chunks(&mut s.manager);
+    }
+    assert!(!s.manager.selection_deferred(V4), "{case}");
+    if !s.manager.unicast_release_in_progress(Afi::Ipv4) {
+        return false;
+    }
+    let (reply, _rx) = oneshot::channel();
+    s.manager.handle_update(RibUpdate::RefreshPeerOutbound {
+        peer: client(),
+        reply,
+        done: None,
+    });
+    if again {
+        waiter_up(&mut s.manager, LATE_WAITER, 1, V4);
+        assert!(s.manager.selection_deferred(V4), "{case}");
+    }
+    assert!(
+        s.settle(500),
+        "{case}: does not settle in the hold; {}",
+        s.state()
+    );
+    assert_eq!((s.markers(V6), s.markers(V4)), (1, 0), "{case}");
+    // A release that did not finish can have sent a part of its routes.
+    let sent: BTreeSet<_> = s.reader.rows.keys().map(|key| key.0).collect();
+    let live: BTreeSet<_> = (0..ROUTES).map(v6_prefix).collect();
+    assert!(sent.is_superset(&live), "{case}: {}", sent.len());
+    if !again {
+        assert_eq!(sent.len(), 2 * ROUTES, "{case}: released routes");
+    }
+    if !in_pages {
+        let repeats: BTreeSet<_> = s.reader.repeats.iter().copied().collect();
+        assert!(repeats.is_superset(&live), "{case}: not sent again");
+    }
+    s.manager.expire_selection_deferral();
+    assert!(s.settle(500), "{case}: {}", s.state());
+    assert_eq!((s.markers(V6), s.markers(V4)), (1, 1), "{case}");
+    assert_eq!(s.reader.rows.len(), 2 * ROUTES, "{case}");
+    assert!(!s.manager.resync_pending(client()), "{case}");
+    assert_eq!(s.faults, Vec::<String>::new(), "{case}");
+    true
+}
+
+/// A client is sent its routes again at any turn while a family is being
+/// released. Whether that release finishes or another restarting neighbor
+/// starts the hold again, the resend runs, the client has the released routes,
+/// and a first table that still goes out in pages ends.
+#[test]
+fn a_resend_during_a_release_does_not_wait_for_the_next_one() {
+    let _guard = PageSizeGuard::set(4, 64);
+    for shape in [Client::InPages, Client::OwnTable, Client::Grouped] {
+        for again in [true, false] {
+            let turns = (0..1_000)
+                .take_while(|&turns| resend_during_a_release(shape, turns, again))
+                .count();
+            assert!(
+                (7..1_000).contains(&turns),
+                "{shape:?}: a release of {turns} turns"
+            );
+        }
     }
 }
 
