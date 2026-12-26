@@ -19,11 +19,13 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 
+use super::super::bmp::read_monitored;
 use super::super::outbound_prefix_limits::limit_config;
 use super::super::update_groups::{community_chain, deny_statement};
 use super::*;
 use crate::loc_rib::TEST_PAGE_ROWS;
 use crate::update::{ExportPolicyCohortOutcome, PeerExportPolicyReplacement};
+use rustbgpd_bmp::BmpEvent;
 use rustbgpd_policy::PolicyChain;
 
 type Family = (Afi, Safi);
@@ -36,6 +38,8 @@ const PEERS: u8 = 8;
 const LOCAL: u8 = 0;
 const KEYS: usize = 14 * 16;
 const CONTROL_ASN: u32 = 64_999;
+/// Room for all that BMP is told in one history.
+const BMP_EVENTS: usize = 1 << 16;
 const BOTH: [Family; 2] = [V4, V6];
 
 fn address(n: u8) -> Ipv4Addr {
@@ -176,6 +180,11 @@ struct Client {
     joined: u64,
     /// Its policy or limits changed: no exact table is known at End-of-RIB.
     changed: bool,
+    /// The most prefixes of each family it may have if it has a limit. A
+    /// session that came up around the edit keeps what it was sent before, and
+    /// so many messages of that time are still unread.
+    most: [usize; 2],
+    unread: usize,
     /// Nothing sent before the hold can still arrive.
     quiet_rows: [bool; 2],
     /// The prefixes that the hold keeps.
@@ -222,6 +231,8 @@ impl Client {
             was_parked: false,
             joined: 0,
             changed: false,
+            most: [0; 2],
+            unread: 0,
             quiet_rows: [false; 2],
             held: Default::default(),
             quiet_marker: [false; 2],
@@ -243,6 +254,22 @@ impl Client {
             rows.sort();
         }
         table
+    }
+
+    /// How many prefixes of each family it was sent and still has.
+    fn prefixes(&self) -> [usize; 2] {
+        let mut prefixes: Vec<_> = self.rows.keys().map(|key| key.0).collect();
+        prefixes.dedup();
+        let v6 = (prefixes.iter())
+            .filter(|prefix| slot_of(prefix) == 1)
+            .count();
+        [prefixes.len() - v6, v6]
+    }
+
+    /// It has a new limit.
+    fn is_limited(&mut self) {
+        self.most = self.prefixes();
+        self.unread = self.rx.len();
     }
 
     /// It registers while `holds` are as they are.
@@ -348,6 +375,10 @@ impl Client {
                 );
                 self.ends.push(*end);
                 ends.push(*end);
+            }
+            if self.unread > 0 {
+                self.unread -= 1;
+                self.most = self.prefixes();
             }
         }
         ends
@@ -467,6 +498,8 @@ struct World {
     tx: mpsc::Sender<RibUpdate>,
     metrics: BgpMetrics,
     shape: Shape,
+    bmp: Option<mpsc::Receiver<BmpEvent>>,
+    monitored: BTreeMap<Prefix, String>,
     clients: Vec<Client>,
     /// What a neighbor sent before its last restart and not again since.
     stale: BTreeMap<u8, BTreeSet<(Prefix, u32)>>,
@@ -542,6 +575,10 @@ struct Seen {
     expired: usize,
     reloads: usize,
     limits: usize,
+    /// Reads of a client with a limit, per family.
+    limited_reads: usize,
+    /// The prefixes that BMP knows at the end.
+    monitored: usize,
     denials: usize,
     tables: usize,
     rows: usize,
@@ -682,14 +719,22 @@ fn long_lived_stale(n: u8, session: u64) -> RibUpdate {
 }
 
 fn reference(input: &Input, shape: Shape, clients: &[Wanted]) -> Vec<Table> {
-    let (_, clients) = reference_manager(input, shape, clients);
+    let (_, clients) = reference_manager(input, shape, clients, None);
     clients.iter().map(Client::table).collect()
 }
 
-fn reference_manager(input: &Input, shape: Shape, clients: &[Wanted]) -> (RibManager, Vec<Client>) {
+fn reference_manager(
+    input: &Input,
+    shape: Shape,
+    clients: &[Wanted],
+    bmp: Option<mpsc::Sender<BmpEvent>>,
+) -> (RibManager, Vec<Client>) {
     let page = TEST_PAGE_ROWS.replace(crate::loc_rib::REGISTRATION_PAGE_SIZE);
     let (_tx, rx) = mpsc::channel(1);
     let mut manager = new_manager(rx, shape);
+    if let Some(bmp) = bmp {
+        manager = manager.with_bmp_tx(bmp);
+    }
     manager.first_group_build_min_routes = usize::MAX;
     manager.initial_dump_defer_min_routes = usize::MAX;
     let mut out = Vec::new();
@@ -810,9 +855,11 @@ impl World {
             let start = tokio::time::Instant::now();
             manager = manager.with_eor_source_wait(waiters, start, start + limit);
         }
+        let mut bmp = None;
         if shape.monitored {
-            // Nothing reads what BMP is told; only the work for it matters.
-            manager = manager.with_bmp_tx(mpsc::channel(1).0);
+            let (tx, rx) = mpsc::channel(BMP_EVENTS);
+            manager = manager.with_bmp_tx(tx);
+            bmp = Some(rx);
         }
         shape.set_page_sizes(&mut manager);
         if let Some(bytes) = record_limit {
@@ -825,6 +872,8 @@ impl World {
             tx,
             metrics,
             shape,
+            bmp,
+            monitored: BTreeMap::new(),
             clients: Vec::new(),
             stale: BTreeMap::new(),
             restarting: BTreeMap::new(),
@@ -990,6 +1039,7 @@ impl World {
                 continue;
             }
             let ends = self.clients[at].read(&self.context);
+            self.check_limits(at);
             let client = &self.clients[at];
             if ends.is_empty() || client.changed {
                 continue;
@@ -1658,6 +1708,29 @@ impl World {
         PolicyChain::from_named(policies)
     }
 
+    /// Client `at` was sent no more prefixes than its limit, or than it had
+    /// when that limit came.
+    fn check_limits(&mut self, at: usize) {
+        let client = &mut self.clients[at];
+        let Some(limits) = self.limits.get(&client.n) else {
+            return;
+        };
+        let sent = client.prefixes();
+        for (slot, limit) in limits.iter().enumerate() {
+            let Some(limit) = *limit else { continue };
+            assert!(
+                sent[slot] <= client.most[slot].max(limit as usize),
+                "{}: client {} was sent {} of {:?} with a limit of {limit}",
+                self.context,
+                client.n,
+                sent[slot],
+                BOTH[slot]
+            );
+            self.seen.limited_reads += 1;
+        }
+        client.most = sent;
+    }
+
     async fn limit(&mut self, limits: BTreeMap<u8, [Option<u32>; 2]>) {
         self.clock += 1;
         self.txn += 1;
@@ -1690,6 +1763,11 @@ impl World {
         self.limits_accepted.push(accepted);
         if accepted {
             self.seen.limits += 1;
+            for client in &mut self.clients {
+                if limits.get(&client.n) != self.limits.get(&client.n) {
+                    client.is_limited();
+                }
+            }
             self.limits = limits;
         }
     }
@@ -1935,7 +2013,34 @@ impl World {
             .iter()
             .map(|client| (client.n, client.families.clone(), client.policy.clone()))
             .collect();
-        let expected = reference(&self.input, self.shape, &clients);
+        let (tx, mut rx) = mpsc::channel(BMP_EVENTS);
+        let bmp = self.shape.monitored.then_some(tx);
+        let (mut manager, expected) = reference_manager(&self.input, self.shape, &clients, bmp);
+        let expected: Vec<_> = expected.iter().map(Client::table).collect();
+        if let Some(events) = &mut self.bmp {
+            // The routes of a neighbor that is still away are stale for BMP too.
+            for (&n, families) in &self.restarting {
+                let mut restart = gr_with_llgr(id(n), 4_000, families.clone(), vec![], 0);
+                if let RibUpdate::PeerGracefulRestart { session_id, .. } = &mut restart {
+                    *session_id = 1;
+                }
+                manager.handle_update(restart);
+                drain_source_departure(&mut manager);
+            }
+            read_monitored(events, &mut self.monitored, false);
+            let mut told = BTreeMap::new();
+            read_monitored(&mut rx, &mut told, false);
+            let wrong: BTreeMap<_, _> = (told.keys().chain(self.monitored.keys()))
+                .filter(|key| told.get(key) != self.monitored.get(key))
+                .map(|key| (key, (self.monitored.get(key), told.get(key))))
+                .collect();
+            assert!(
+                wrong.is_empty(),
+                "{}: BMP: got, expected {wrong:?}",
+                self.context
+            );
+            self.seen.monitored += told.len();
+        }
         for (client, expected) in self.clients.iter().zip(&expected) {
             let got = client.table();
             let keys = expected.keys().chain(got.keys());
@@ -2132,6 +2237,8 @@ async fn run(
         all.expired += seen.expired;
         all.reloads += seen.reloads;
         all.limits += seen.limits;
+        all.limited_reads += seen.limited_reads;
+        all.monitored += seen.monitored;
         all.tables += seen.tables;
         all.rows += seen.rows;
         all.received += seen.received;
@@ -2616,7 +2723,7 @@ impl World {
             .iter()
             .map(|client| (client.n, client.families.clone(), client.policy.clone()))
             .collect();
-        let (expected, _) = reference_manager(&self.input, self.shape, &clients);
+        let (expected, _) = reference_manager(&self.input, self.shape, &clients, None);
         let mut count = 0;
         for (n, ..) in clients {
             let [got, expected] =

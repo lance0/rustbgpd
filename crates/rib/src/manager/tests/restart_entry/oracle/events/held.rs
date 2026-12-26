@@ -1,7 +1,7 @@
 //! Every way in which a source's routes leave or change rank, beside a hold: in
 //! the middle of the release of their family, and after it while IPv6 waits.
 
-use super::super::super::super::bmp::decode_pdu;
+use super::super::super::super::bmp::read_monitored;
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -112,23 +112,8 @@ impl Side {
 
     /// What BMP was told last about each prefix.
     pub(super) fn monitored(&mut self) -> BTreeMap<Prefix, String> {
-        while let Some(Ok(event)) = self.bmp.as_mut().map(mpsc::Receiver::try_recv) {
-            let rustbgpd_bmp::BmpEvent::LocRibRouteMonitoring {
-                update_pdu,
-                path_status,
-                ..
-            } = event
-            else {
-                panic!("{event:?}");
-            };
-            let update = decode_pdu(&update_pdu);
-            for row in &update.withdrawn {
-                self.monitored.remove(&Prefix::V4(row.prefix));
-            }
-            for row in &update.announced {
-                let state = format!("{:?} {path_status:?}", update.attributes);
-                self.monitored.insert(Prefix::V4(row.prefix), state);
-            }
+        if let Some(rx) = &mut self.bmp {
+            read_monitored(rx, &mut self.monitored, true);
         }
         self.monitored.clone()
     }
