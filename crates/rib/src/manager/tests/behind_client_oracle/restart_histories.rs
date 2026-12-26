@@ -369,6 +369,7 @@ impl World {
         let config = Config {
             clients: [blank; CLIENTS],
             ibgp: setup.ibgp,
+            non_clients: 0,
             small_pages: false,
             proof_limit: setup.proof_limit,
             paced_from: None,

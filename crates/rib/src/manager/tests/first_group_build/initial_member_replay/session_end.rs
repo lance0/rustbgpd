@@ -120,7 +120,7 @@ async fn close_mid_replay_withdraws_a_rule_an_evicted_member_is_owed() {
     use crate::outbound_credit::OutboundCharge;
     let rules = (Afi::Ipv4, Safi::FlowSpec);
     let (mut m, _tx, _expected) = replay_fixture();
-    // Only a member joining an existing group replays with FlowSpec negotiated.
+    // The group exists, so the next member only replays.
     let _sibling = join(&mut m, receiver(2), 7, &[FAMILY, rules]);
     finish(&mut m);
     let peer = receiver(1);

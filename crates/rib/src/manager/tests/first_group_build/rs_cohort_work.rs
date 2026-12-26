@@ -358,10 +358,10 @@ fn check_first_rule_order(family: (Afi, Safi)) {
         };
         if before {
             settle(&mut manager);
-            assert!(!manager.is_initial_member_replay(peer));
         } else {
             assert_eq!(manager.owes(peer, family), capacity == 1);
         }
+        assert!(manager.is_initial_member_replay(peer));
         let mut seen = HashSet::new();
         let mut rules = 0;
         let mut ends = HashSet::new();
@@ -867,8 +867,18 @@ fn an_unpaced_shape_counts_only_a_unicast_initial_table() {
         let _none = client(&mut manager, 101, 1 << 12, None, &[]);
         settle(&mut manager);
         crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
-        // A populated private family still requires the one-turn dump.
-        insert_first_rule(&mut manager);
+        // More rules than fit beside a page still require the one-turn dump.
+        manager.handle_update(other_route_input(|update| {
+            let RibUpdate::RoutesReceived {
+                flowspec_announced, ..
+            } = update
+            else {
+                unreachable!()
+            };
+            let count = crate::loc_rib::REGISTRATION_PAGE_SIZE + 1;
+            flowspec_announced.extend((0..count).map(|n| super::flowspec_client::rule(n, 100)));
+        }));
+        drain_route_chunks(&mut manager);
         // Draining the rule can consume the fixture's queued input.
         tx.try_send(test_routes_received(peer_v4(SOURCE), vec![]))
             .unwrap();

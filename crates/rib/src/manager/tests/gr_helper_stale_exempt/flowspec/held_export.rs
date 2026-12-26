@@ -520,3 +520,136 @@ fn rule_of_a_source_that_changes_its_reflector_role() {
         }
     }
 }
+
+/// The client is back with a full writer, inside its End-of-RIB window. The
+/// rule that it kept from the last session is still wanted, so it stays.
+/// Then the policy changes while a resync waits for the writer, and that
+/// resync is paged. If the new policy bars the rule, the client must not keep
+/// it until the window ends.
+#[tokio::test(start_paused = true)]
+#[expect(clippy::too_many_lines, reason = "one session's history in order")]
+async fn a_policy_change_in_pages_drops_a_kept_rule_that_it_bars() {
+    for barred in [true, false] {
+        crate::loc_rib::TEST_PAGE_ROWS.set(4);
+        let injected = rule(PLAIN, 1, crate::PeerId::LOCAL);
+        let (key, family) = (injected.selection_key(), injected.family());
+        let client = peer_v4(OBSERVER);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let mut manager = RibManager::new(
+            mpsc::channel(8).1,
+            dummy_query_rx(),
+            None,
+            None,
+            BgpMetrics::new(),
+        )
+        .with_eor_grace(crate::EorGraceConfig {
+            peers: vec![crate::EorGracePeerConfig {
+                peer: client.into(),
+                deadline,
+                families: vec![family],
+            }],
+            replay_owners: vec![],
+        });
+        manager.initial_member_replays.min_routes = Some(1);
+        manager.initial_dump_defer_min_routes = 1;
+        let host = |n| Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, n), 32));
+        let bars = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 32));
+        let before = deny_prefixes_chain(&[host(250)]);
+        let after = deny_prefixes_chain(&[if barred { bars } else { host(251) }]);
+        let _source = connect_waiter_for(&mut manager, SOURCE, &[family]);
+        let receive = |manager: &mut RibManager, hosts: std::ops::Range<u8>| {
+            let rows = hosts
+                .map(|n| {
+                    let mut row = make_route_with_lp(Ipv4Prefix::new(SOURCE, 32), SOURCE, 100);
+                    row.prefix = host(n);
+                    row
+                })
+                .collect();
+            manager.handle_update(super::super::lifecycle::test_session_routes_received(
+                peer_v4(SOURCE),
+                u64::from(SOURCE.octets()[3]),
+                rows,
+            ));
+            drain_route_chunks(manager);
+        };
+        receive(&mut manager, 0..40);
+        let connect = |manager: &mut RibManager, session_id, full| {
+            let families = [FAMILY, family];
+            let export = Some(before.clone());
+            connect_with(manager, session_id, &families, full, true, export)
+        };
+        let settle = |manager: &mut RibManager| {
+            for _ in 0..200 {
+                manager.wake_initial_member_replay();
+                manager.advance_pending_initial_registration();
+                manager.resync_dirty_peers_bounded();
+            }
+        };
+        // Another client already has the table that the client moves to.
+        let (other, _other) = mpsc::channel(64);
+        let mut up = super::super::lifecycle::test_peer_up(peer_v4(INTERNAL), 1, other);
+        if let RibUpdate::PeerUp {
+            sendable_families,
+            export_policy,
+            ..
+        } = &mut up
+        {
+            *sendable_families = vec![FAMILY, family];
+            *export_policy = Some(after.clone());
+        }
+        manager.handle_update(up);
+        let (_old, mut old, _) = connect(&mut manager, SESSION, false);
+        inject(&mut manager, injected.clone());
+        settle(&mut manager);
+        let mut rules = Rules::new();
+        read(&mut old, &mut rules, family, &[]);
+        assert_eq!(rules.len(), 1);
+        end_session(&mut manager, family);
+        let (writer, mut new, full) = connect(&mut manager, SESSION + 1, true);
+        settle(&mut manager);
+        assert!(manager.is_initial_member_replay(client), "a paged join");
+        // The writer has room again. The next change checks the kept rule:
+        // it is still wanted, and its turn to go out has not come.
+        drop(full);
+        receive(&mut manager, 40..41);
+        // The pages end. The rule waits for the next tick.
+        for _ in 0..60 {
+            manager.wake_initial_member_replay();
+            manager.advance_pending_initial_registration();
+            read(&mut new, &mut rules, family, &[]);
+        }
+        assert!(!manager.is_initial_member_replay(client));
+
+        let full = occupy(&writer);
+        let (reply, _response) = oneshot::channel();
+        manager.handle_update(RibUpdate::RefreshPeerOutbound {
+            peer: client,
+            reply,
+            done: None,
+        });
+        let (reply, mut response) = oneshot::channel();
+        manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements: super::super::update_groups::batch_replacements(&[client], &after),
+            reply,
+        });
+        let pending = response.try_recv().unwrap().unwrap();
+        super::super::update_groups::finish_paced_replacements(&mut manager, pending, &after);
+        let carried = manager.helper_stale_exempt.get(&client);
+        assert!(
+            carried.is_some_and(|carried| carried.settled),
+            "{carried:?}"
+        );
+        drop(full);
+        manager.resync_dirty_peers_bounded();
+        assert!(manager.is_member_reconcile(client), "a paged resync");
+        for _ in 0..60 {
+            manager.wake_initial_member_replay();
+            manager.advance_pending_initial_registration();
+            manager.resync_dirty_peers_bounded();
+            read(&mut new, &mut rules, family, &[]);
+        }
+        assert!(!manager.is_initial_member_replay(client));
+        assert!(manager.eor_withheld(client, family), "inside the window");
+        assert_eq!(rules.contains_key(&key), !barred, "barred: {barred}");
+    }
+}
