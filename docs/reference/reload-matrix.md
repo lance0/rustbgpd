@@ -263,6 +263,13 @@ applies them in place, as SIGHUP does, and the session stays up:
 `log_level` is the exception: a transaction saves it, and it takes effect at the
 next SIGHUP or restart.
 
+An eBGP session without an IPv6 next hop holds back IPv6 unicast. Setting
+`local_ipv6_nexthop` on it sends those routes at once. Removing the value again,
+by an edit, a SIGHUP or an undo, withdraws them. Until the session restarts,
+`--explain` then reports each route as denied instead of an unsupported family,
+and each refusal counts in `bgp_exact_export_rejections_total`
+(`missing_ipv6_next_hop`).
+
 The same holds when the transaction is aborted, times out or fails. An edit of
 the last four can be refused, with no effect, while the RIB has no room for the
 routes that the neighbor sent or when its session does not answer in time. Its
