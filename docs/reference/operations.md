@@ -2807,8 +2807,13 @@ slots normally retires its input in pages, including when an outbound prefix
 limit is configured. A client that was at its limit can then hold fewer routes
 than the limit while the pages run. Recovery fills the free slots,
 normally within about one second after the departure. A backlog or a slow
-reader can delay recovery. `slot_busy` means another departure owns the cursor.
-`selection_release` means selection deferral may hold a family.
+reader can delay recovery. While the family is being released after a planned
+restart, recovery waits for the end of that release.
+`slot_busy` means another departure owns the cursor.
+`selection_release` means that route selection still waits after a planned
+restart, and that a family of the source is among those that wait (also for a
+route refresh after a session collision), a family other than IPv4 and IPv6
+unicast waits, or no awaited neighbor has connected.
 `ineligible_shape` covers other route families (including retained EVPN, VPN
 or labeled storage), configured conditional advertisements, and enabled RFC
 9117 FlowSpec validation. The last two read several prefixes together, and a
@@ -2836,7 +2841,9 @@ counts once, even if it keeps
 every route: `slot_busy` and `selection_release` as above, and
 `ineligible_shape` also when a unicast family with routes is not retained,
 when a new session replaces the old one before it ended, and when the restart
-timer ends after the peer has returned. A smaller table that keeps every route
+timer ends after the peer has returned. Without long-lived graceful restart,
+that last case counts `selection_release` if a selection hold also keeps the
+table from the pages. A smaller table that keeps every route
 adds zero. An outbound prefix limit does not refuse these pages either, with
 the same effect on a client at its limit. An IPv4 or IPv6 unicast End-of-RIB
 after a restart removes the routes that did not come back in the same pages,
@@ -2844,16 +2851,17 @@ and counts once for the same causes when a table of more than 1,024 slots
 cannot use them. The same holds when a long-lived stale time ends while the
 neighbor replays such a table.
 
-A GR entry that only marks routes stale uses its pages during a selection hold
-or release too. The release waits for them. It takes one turn and counts
-`selection_release` only if it also has to select paths: with BMP Loc-RIB
-monitoring, for a family that becomes long-lived stale at once, when it
-deletes routes that an earlier restart left, or when the source has routes in a
-unicast family that is not kept. That turn grows with the source's routes, the
-export policy statements and the number of update groups. While it runs,
-sessions stay up and `/readyz` stays 200, but updates from other neighbors
-wait. A turn over 200 ms logs `slow RIB actor turn` with `kind`
-`peer_lifecycle`; see [known issues](known-issues.md#open-issues).
+All of these pages also run while a selection release is under way, which waits
+for them, and while the other unicast family still waits for a neighbor. A GR
+entry that only marks routes stale uses them during any selection hold. A table
+that cannot use its pages in that state takes one turn and counts
+`selection_release`. If it has changes to send, that turn grows with the
+source's routes, the export policy statements and the number of update groups.
+While it runs, sessions stay up and `/readyz` stays 200, but updates from other
+neighbors wait. A turn over 200 ms logs `slow RIB actor turn` with `kind`
+`peer_lifecycle`, `peer_down` or `end_of_rib`. A timer that ends logs nothing
+and shows in `bgp_rib_actor_slice_seconds`. See
+[known issues](known-issues.md#open-issues).
 
 After a cache update the RIB checks unicast routes in batches. When a
 full VRP scan overlaps an ASPA update, the scan starts again with both
@@ -2895,7 +2903,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `commit_refused` | A fail-closed commit gate refused the page; `bgp_outbound_commit_refusals_total` has the reason. For `initial_replay`, a page can also stop at a route that the client may have in an older form, because its address family waits again after a planned restart. A resync then sends the route; that counter does not count this stop |
 | `release_fanout` | A selection-release fan-out reached a replaying member |
 | `forced_resync` | An operator outbound refresh, a non-IMMEDIATE ORF reset, or a pre-End-of-RIB ORF IMMEDIATE change forced a resync of a replaying member or of a client with Add-Path send amid its initial table |
-| `selection_release` | A family selection release, or a partial one, was pending |
+| `selection_release` | A family selection release, or a partial one, was pending. For `source_departure`, route selection still waits after a planned restart, as described above |
 | `ineligible_shape` | For `initial_replay`, the registration's shape is not paced (see the lifecycle matrix). For `reload_build`, the batch needs a one-turn build, for example because members come from different groups, take different policies or send different family sets. A group sending both IPv4 and IPv6 unicast can use the paged build. For `source_retirement`, a policy change frees the old table in one pass if it stages VPN routes, owns EVPN routes or holds OTC entries. On disconnect, including graceful restart, only a shared table that owns EVPN routes takes this fallback. Reflectors keep EVPN output private |
 | `ungrouped` | The member has no update group |
 | `replay_cap` | Every one of the 64 replay slots was taken |

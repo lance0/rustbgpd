@@ -1,4 +1,4 @@
-reviewed: 28a201a05fe461e4
+reviewed: 59c702e08afeea1c
 crates/transport/src/session/validation_retention.rs ValidationRetention::gap 5f86a32924113fc5
 crates/transport/src/session/validation_retention.rs ValidationRetention::lacks_only_withheld 75d179fd810287b1
 crates/transport/src/session/validation_retention.rs ValidationRetention::covers_validation 70472cdf553e3953
@@ -44,4 +44,4 @@ crates/transport/src/session/mod.rs PeerSession::expire_import_allowance 756ee50
 crates/transport/src/session/mod.rs PeerSession::enforce_prefix_limits 6b116ea3cf4c748b
 crates/transport/src/session/mod.rs PeerSession::enforce_path_limit_now 75e5c0af8f940052
 crates/transport/src/session/refresh_accounting.rs PeerSession::refresh_boundary_held d8c9aedece12fa17
-src/peer_manager/policy.rs PeerManager::reset_unrefreshable_restore 6fa9c7704a96ea78
+src/peer_manager/policy.rs PeerManager::reset_unrefreshable_restore 4990e9d63e74a8e7

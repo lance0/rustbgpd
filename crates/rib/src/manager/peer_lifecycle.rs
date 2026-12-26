@@ -839,7 +839,7 @@ impl RibManager {
             && !peer.is_superseded()
             && !self.outbound_peers.contains_key(&peer)
             && self.ribs.get(&peer).is_some_and(|rib| {
-                rib.needs_paged_unicast_retirement(super::ROUTES_RECEIVED_CHUNK_SIZE)
+                rib.needs_paged_unicast_retirement(self.retention_page_rows())
                     && self.detached_input_refusal(rib).is_none()
             })
     }
@@ -880,24 +880,34 @@ impl RibManager {
         }
     }
 
+    /// Why no job can re-select or remove the routes of `rib` in pages.
+    ///
+    /// A page reads, for each of its prefixes, the paths of all sources and
+    /// whether the family's selection is held. While the job lives, the actor
+    /// runs no release step and no timer, and it admits only UPDATEs of other
+    /// sources that share no prefix with the job. The release of a family, an
+    /// End-of-RIB, a changed limit or policy, a session end, a refresh and an
+    /// injected route wait for the last page. So no page sees another hold
+    /// than the first one did, and a release goes on from the finished table.
+    ///
+    /// Pages can therefore run beside a family that is being released. They
+    /// can also run beside a unicast family that waits for a neighbor, if
+    /// neither the source nor the Loc-RIB has a route of it. Without a
+    /// neighbor to wait for, this same turn may stage or release it.
     pub(super) fn detached_input_refusal(&self, rib: &AdjRibIn) -> Option<PacedFallbackCause> {
-        self.input_retirement_refusal(rib, false)
-    }
-
-    fn input_retirement_refusal(
-        &self,
-        rib: &AdjRibIn,
-        teardown: bool,
-    ) -> Option<PacedFallbackCause> {
         let refusal = self.input_pages_refusal(rib);
         if refusal != Some(PacedFallbackCause::SlotBusy)
             && let Some(state) = &self.selection_deferral
-            && state.may_hold()
-            && !(teardown
-                && state.sole_waiting_family().is_some_and(|family| {
-                    self.live_family_beside_empty_hold(family).is_some()
-                        && rib.unicast_lens()[usize::from(family.0 == Afi::Ipv6)] == 0
-                }))
+            && !state.unreleased_families().all(|family| {
+                let index = match family {
+                    (Afi::Ipv4, Safi::Unicast) => 0,
+                    (Afi::Ipv6, Safi::Unicast) => 1,
+                    _ => return false,
+                };
+                state.waits_for_neighbor(family)
+                    && rib.unicast_lens()[index] == 0
+                    && self.loc_rib.family_lens().unicast[index] == 0
+            })
         {
             return Some(PacedFallbackCause::SelectionRelease);
         }
@@ -970,25 +980,22 @@ impl RibManager {
             crate::manager::helpers::FLOWSPEC_FAMILIES,
             flowspec,
         );
-        // A teardown confined to the released family can leave a sibling
-        // waiting. Reset and retention still need the atomic selection view.
-        // So do conditional advertisement and FlowSpec validation: they read
-        // several prefixes together, and a page-by-page view can show them a
-        // state that never existed as a whole.
-        let input_refused = if pace_departure
-            && rib.needs_paged_unicast_retirement(super::ROUTES_RECEIVED_CHUNK_SIZE)
-        {
-            let cause = self.input_retirement_refusal(&rib, true);
-            if let Some(cause) = cause {
-                self.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);
-                true
+        // Conditional advertisement and FlowSpec validation need the atomic
+        // teardown: they read several prefixes together, and a page-by-page
+        // view can show them a state that never existed as a whole.
+        let input_refused =
+            if pace_departure && rib.needs_paged_unicast_retirement(self.retention_page_rows()) {
+                let cause = self.detached_input_refusal(&rib);
+                if let Some(cause) = cause {
+                    self.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);
+                    true
+                } else {
+                    self.start_detached_source_departure(peer, rib);
+                    return;
+                }
             } else {
-                self.start_detached_source_departure(peer, rib);
-                return;
-            }
-        } else {
-            false
-        };
+                false
+            };
         self.with_peer_teardown_readiness(|manager| {
             let readiness = manager.replacement_readiness.clone();
             #[cfg(test)]
@@ -1459,14 +1466,15 @@ impl RibManager {
     }
 
     /// The exempt rows the session holds or may still hold: its table's,
-    /// and those withdrawn or replaced (`keys`), whose changes may not have
-    /// reached the peer. The flush withdraws none whose key still has a
-    /// desired row, so an over-carried key never removes a row the helper
-    /// rightly keeps.
+    /// then those withdrawn or replaced (`queued`), whose changes may not
+    /// have reached the peer. At the limit the table's go first: a queued
+    /// one may be long gone from the peer. The flush withdraws none whose
+    /// key still has a desired row, so an over-carried key never removes a
+    /// row the helper rightly keeps.
     fn carry_helper_stale_exempt_owned(
         &mut self,
         peer: PeerId,
-        mut keys: std::collections::BTreeSet<ExemptKey>,
+        mut queued: std::collections::BTreeSet<ExemptKey>,
     ) {
         let readiness = self.replacement_readiness.clone();
         let checkpoint = || {
@@ -1483,20 +1491,21 @@ impl RibManager {
             .inspect(|_| checkpoint())
             .filter(|(_, source)| source.deferral_exempt)
             .map(|(key, _)| *key);
-        insert_bounded(&mut keys, exempt, &mut || {});
+        let mut live = std::collections::BTreeSet::new();
+        insert_bounded(&mut live, exempt, &mut || {});
         for route in own_record
             .into_iter()
             .flat_map(crate::adj_rib_out::AdjRibOut::iter_flowspec)
         {
             checkpoint();
             if route.peer == LOCAL_PEER {
-                insert_bounded(&mut keys, [route.selection_key()], &mut || {});
-            } else if !keys.is_empty() || self.helper_stale_exempt.contains_key(&peer) {
+                insert_bounded(&mut live, [route.selection_key()], &mut || {});
+            } else if !queued.is_empty() || self.helper_stale_exempt.contains_key(&peer) {
                 // The helper may have read the learned rule, or still hold
                 // the injection. Protect the former only while it survives.
                 let key = ExemptKey::from(route.selection_key());
-                if keys.remove(&key) {
-                    keys.insert(key.with_replacement(true));
+                if queued.remove(&key) {
+                    queued.insert(key.with_replacement(true));
                 } else if let Some(earlier) = self.helper_stale_exempt.get_mut(&peer)
                     && earlier.keys.remove(&key)
                 {
@@ -1505,12 +1514,13 @@ impl RibManager {
             }
         }
         let Some(ended) = self.outbound_peers.get(&peer).map(mpsc::Sender::downgrade) else {
-            self.retire_helper_set(keys);
+            self.retire_helper_set(live);
+            self.retire_helper_set(queued);
             return;
         };
         // An earlier session's carry also moves to this session when it
         // advertised no exempt route, so its end does not spend the carry.
-        if !keys.is_empty() || self.helper_stale_exempt.contains_key(&peer) {
+        if !live.is_empty() || !queued.is_empty() || self.helper_stale_exempt.contains_key(&peer) {
             let carried =
                 self.helper_stale_exempt
                     .entry(peer)
@@ -1530,7 +1540,7 @@ impl RibManager {
             carried.gate_blocked.clear();
             // The last session's disposition supersedes any earlier one.
             // A match consumes one slot even across repeated flaps.
-            for key in keys {
+            for key in live.into_iter().chain(queued) {
                 checkpoint();
                 if let ExemptKey::FlowSpec(_, _, replaced) = &key {
                     carried
@@ -2001,6 +2011,7 @@ impl RibManager {
         // Add-Path, every path of a prefix is its one row.
         let mut withdraw = std::collections::BTreeMap::<ExemptKey, Vec<ExemptKey>>::new();
         let mut done = Vec::new();
+        let mut retired = Vec::new();
         let mut refreshed = Vec::new();
         let mut modes = Vec::new();
         for key in candidates {
@@ -2015,6 +2026,12 @@ impl RibManager {
             };
             let row = match (mode, &key) {
                 (HelperWithdrawal::Retire, _) => {
+                    // Our End-of-RIB went out, but a queued one can be lost
+                    // with this session. Keep the key for the next helper
+                    // session while a hold can still withhold that marker.
+                    if self.helper_stale_family_may_hold(peer, family) {
+                        retired.push(key.clone().with_replacement(false));
+                    }
                     done.push(key);
                     continue;
                 }
@@ -2051,6 +2068,9 @@ impl RibManager {
         }
         if !refreshed.is_empty() {
             self.record_hold_exempt_withdrawn(peer, refreshed, "helper_stale_ledger");
+        }
+        if !retired.is_empty() {
+            self.record_hold_exempt_withdrawn(peer, retired, "helper_stale_ledger");
         }
         let refused = !self.send_helper_stale_page(peer, &snapshot, withdraw, &mut done);
         let carried = self
