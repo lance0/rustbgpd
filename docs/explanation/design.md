@@ -197,43 +197,12 @@ process-local, fixed-size, and resets on daemon restart.
 
 gRPC failures use standard status codes (`INVALID_ARGUMENT`,
 `FAILED_PRECONDITION`, `ABORTED`, `UNAVAILABLE`, `INTERNAL`, and so on) with a
-human-readable message. Some runtime-config outcomes add a metadata trailer,
-such as `rustbgpd-runtime-config-outcome: fully-compensated` (see the
-[API error taxonomy](../reference/api.md#error-taxonomy)). The proto defines
-an `ErrorDetail` payload reserved for typed, machine-parseable details; the
-daemon does not populate it today. The reserved shape:
-
-```protobuf
-message ErrorDetail {
-  oneof kind {
-    BgpProtocolError bgp = 1;
-    ResourceLimitError resource = 2;
-    ConfigError config = 3;
-  }
-}
-
-message BgpProtocolError {
-  uint32 error_code = 1;        // RFC 4271 §4.5 error code
-  uint32 error_subcode = 2;     // RFC 4271 §4.5 error subcode
-  string description = 3;       // human-readable description
-  string peer_address = 4;      // peer involved
-  string peer_interface = 5;    // its interface, if IPv6 link-local
-}
-
-message ResourceLimitError {
-  string limit_name = 1;        // e.g., "max_prefixes", "channel_capacity"
-  uint64 current_value = 2;     // current usage
-  uint64 max_value = 3;         // configured limit
-  string peer_address = 4;      // peer involved, if applicable
-  string peer_interface = 5;    // its interface, if IPv6 link-local
-}
-
-message ConfigError {
-  string field_path = 1;        // e.g., "neighbors[0].hold_time"
-  string message = 2;           // validation failure description
-  string provided_value = 3;    // what was given
-}
-```
+human-readable message. Where one code covers several reasons that a program must
+tell apart, such as a lost lease or a rule held by another owner, the error
+carries a `google.rpc.ErrorInfo` detail with `domain: "rustbgpd"`. Two outcomes
+add trailing metadata instead: a runtime-config change that was fully
+compensated, and a `DisableNeighbor` whose session has not stopped yet. See the
+[API error taxonomy](../reference/api.md#error-taxonomy).
 
 ---
 

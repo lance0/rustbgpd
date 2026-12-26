@@ -3701,7 +3701,10 @@ mod tests {
                 let records = json_lines_records(&bytes);
                 assert_eq!(records[0]["format"], "rbgp-rib");
                 assert_eq!(records[0]["format_version"], "1.2");
-                assert_eq!(records[1]["route"]["lease"]["owner"], "rtbh-pop1");
+                let lease = records[1]["route"]["lease"].as_object().unwrap();
+                assert_eq!(lease.get("owner"), Some(&serde_json::json!("rtbh-pop1")));
+                assert_eq!(lease.get("generation"), Some(&serde_json::Value::Null));
+                assert_eq!(lease.get("remaining_ms"), Some(&serde_json::Value::Null));
                 assert_eq!(
                     records[0]["view"],
                     match rpc {

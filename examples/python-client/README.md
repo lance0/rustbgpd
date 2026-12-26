@@ -3,8 +3,9 @@
 Two worked scripts that drive a running rustbgpd from Python over the native
 `rustbgpd.v1` gRPC API.
 
-This is an example, not a package: there is nothing to install beyond the two
-pinned dependencies, and nothing here is part of the build.
+This is an example, not a package: there is nothing to install beyond the
+pinned dependencies in `requirements.txt`, and nothing here is part of the
+build.
 
 ## When this beats shelling out to `rbgp`
 
@@ -138,20 +139,19 @@ python controller.py \
 ```
 
 The bearer token is attached with `grpc.metadata_call_credentials` composed
-into the channel credentials via `grpc.composite_channel_credentials`, never
-as per-call `metadata=`. The credential then lives on the channel, so no call
-site can forget it and no traceback or log line carries it. gRPC only ships
-call credentials over a channel with transport security, which is why a token
-requires TLS (or, on loopback and Unix sockets,
-`grpc.local_channel_credentials`).
+into the channel credentials via `grpc.composite_channel_credentials`, not as
+per-call `metadata=`. The credential then lives on the channel, so no call site
+can forget it and no traceback or log line carries it. gRPC only ships call credentials over a
+channel with transport security, which is why a token requires TLS (or, on
+loopback and Unix sockets, `grpc.local_channel_credentials`).
 
 `controller.py` reuses `add_connection_arguments`, `connect`, and
 `parse_prefix` from `explain.py` rather than restating them.
 
 Supply `--tls-cert` and `--tls-key` together with `--tls-ca`; incomplete
 combinations and empty credential paths fail before credentials are read or a
-channel is created.
-`--tls-ca` alone enables server-authenticated TLS without a client certificate.
+channel is created. The daemon's own TLS listener always requires a client
+certificate, so `--tls-ca` alone works only with a TLS proxy in front of it.
 
 The controller preserves the first unary RPC error and exits nonzero, without
 automatic cleanup or retries. A deadline or transport failure can occur after

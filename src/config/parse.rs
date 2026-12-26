@@ -528,8 +528,10 @@ pub(super) fn parse_neighbor_set(
 ) -> Result<NeighborSetMatch, ConfigError> {
     if name.trim().is_empty() {
         return Err(ConfigError::InvalidNeighborSet {
-            reason: "give the neighbor set a name containing a non-whitespace character"
-                .to_string(),
+            reason: format!(
+                "[policy.neighbor_sets.{name:?}]: give the neighbor set a name containing a \
+                 non-whitespace character"
+            ),
         });
     }
     if set.addresses.is_empty() && set.remote_asns.is_empty() && set.peer_groups.is_empty() {
@@ -557,6 +559,7 @@ pub(super) fn parse_neighbor_set(
         if !peer_groups.contains_key(group) {
             return Err(ConfigError::UndefinedPeerGroup {
                 name: group.clone(),
+                context: None,
             });
         }
     }

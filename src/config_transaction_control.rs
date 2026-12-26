@@ -1453,8 +1453,7 @@ impl ConfigTransactionController {
                             Some(confirmed.confirm_id.clone());
                     }
                     let message = format!(
-                        "refusing confirmed apply: v3 pending authority publication failed ({:?}); {}",
-                        error.kind(),
+                        "refusing confirmed apply: v3 pending authority publication failed: {error}; {}",
                         if error.authority_retained() {
                             "locator authority may be durable and config mutations are blocked until restart"
                         } else {

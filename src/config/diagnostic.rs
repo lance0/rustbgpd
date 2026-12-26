@@ -95,7 +95,7 @@ fn error_span_and_label(source: &str, error: &ConfigError) -> Option<(Range<usiz
             "must not be empty",
         ),
         ConfigError::InvalidGrpcConfig { reason } => grpc_error_span_and_label(source, reason),
-        ConfigError::UndefinedPeerGroup { name } => find_value_anywhere(
+        ConfigError::UndefinedPeerGroup { name, .. } => find_value_anywhere(
             source,
             "peer_group",
             name,

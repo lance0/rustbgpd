@@ -77,6 +77,12 @@ curl -fsSLO "$base/rustbgpd.proto" &&
 Each command runs only if the previous one succeeded, so a failed download or
 a checksum mismatch never regenerates stubs.
 
+The proto names its Go package, so Go needs no `-M` option:
+
+```bash
+protoc -I . --go_out=. --go-grpc_out=. rustbgpd.proto
+```
+
 Commit the tag, and the checksum if you like, next to the generated code.
 Moving to a new release means changing `TAG`, verifying again and
 regenerating. A release that predates the asset has none; take its file with
@@ -100,6 +106,13 @@ timeout and can wait behind a policy-transition fence without one (see
 
 For long-lived streams over TCP, enable HTTP/2 keepalive with a 30-second
 interval and a 20-second timeout, matching the daemon's TCP listener.
+
+Over a Unix socket (`unix:///...`), some gRPC versions, such as Python's
+`grpcio` 1.83, send the socket path as the HTTP/2 `:authority`. The daemon
+resets such a call, and the client reports `INTERNAL` with `RST_STREAM` error
+code 1. Set the channel's default authority to a host name:
+`("grpc.default_authority", "localhost")` in Python,
+`GRPC_ARG_DEFAULT_AUTHORITY` in C++. Go needs no setting.
 
 ## Service overview
 
@@ -311,20 +324,20 @@ for `grpc_authz` logs and the related Prometheus metrics live in
 
 The API uses gRPC status codes consistently across services:
 
-| Code | Meaning |
-|------|---------|
-| `UNAUTHENTICATED` | Listener authentication failed: missing bearer token, non-ASCII authorization metadata, or a token mismatch |
-| `PERMISSION_DENIED` | The request reached a read-only listener but called a mutating RPC, the RPC method tier exceeds the listener `max_tier` ceiling, the principal is unmapped in tier mode, or the principal's role is below the method tier |
-| `INVALID_ARGUMENT` | Client-supplied request data is malformed, missing, out of range, uses an unsupported enum value, or combines incompatible filters |
-| `NOT_FOUND` | A named or targeted resource does not exist: peer, policy, neighbor set, peer group, IP-VRF, route-event target, or injected route |
-| `ALREADY_EXISTS` | A create request targets an existing resource, such as duplicate neighbor creation or an exact-duplicate dynamic-neighbor range |
-| `FAILED_PRECONDITION` | The request is valid but the daemon is not in a state where it can complete it, such as MRT export being disabled or a policy object still being referenced |
-| `ABORTED` | A paged listing or dry-run walk was invalidated between pages because the route table or route content, export policy or export state, dataset, peer session, or lease generation changed (or the daemon restarted). Discard partial rows and restart the walk from the beginning (with an empty `page_token` where the RPC uses one). |
-| `RESOURCE_EXHAUSTED` | A bounded limit is reached: a streamed config plan or apply is busy (one operator waiter is allowed), a candidate chunk is over 1 MiB or the candidate is over 384 MiB or cannot be allocated, a gNMI render would exceed 65,536 leaf updates or 64 `Subscribe` streams are in use, all 64 `WatchEvents` streams are in use, both policy dry-run slots are in use, an all-path import-policy explain has more than 4,096 matches, or an injection lease or mutation-window cap is reached (64 live owners, 16,384 keys per owner, 64 live windows per owner, 4,096 total). Reduce the request or close unused streams, specify `path_id` for the explain, or wait for leases or windows to expire; retry with backoff. The refused request changed nothing. |
-| `DEADLINE_EXCEEDED` | A bounded actor or session read did not complete before its operation deadline; this does not mean the targeted runtime state is absent |
-| `UNAVAILABLE` | A required actor or session task exited, or a required actor, command channel, or persistence queue is unavailable, closed, or back-pressured; or the daemon is starting and has not registered its configured neighbors yet |
-| `UNIMPLEMENTED` | The RPC is reserved in the protobuf but runtime support has not shipped yet, the connected daemon predates the RPC, or a gNMI path or extension is outside the supported subset |
-| `INTERNAL` | An internal daemon actor, metrics encoder, or RIB boundary failed unexpectedly after the request passed validation |
+| Code | Meaning | What to do |
+|------|---------|------------|
+| `UNAUTHENTICATED` | Listener authentication failed: missing bearer token, non-ASCII authorization metadata, or a token mismatch | Fix the credentials; do not retry unchanged |
+| `PERMISSION_DENIED` | The request reached a read-only listener but called a mutating RPC, the RPC method tier exceeds the listener `max_tier` ceiling, the principal is unmapped in tier mode, or the principal's role is below the method tier | Have an operator change the listener tier or `[security.grpc.roles]`; do not retry unchanged |
+| `INVALID_ARGUMENT` | Client-supplied request data is malformed, missing, out of range, uses an unsupported enum value, or combines incompatible filters | Fix the request; do not retry unchanged |
+| `NOT_FOUND` | A named or targeted resource does not exist: peer, policy, neighbor set, peer group, IP-VRF, route-event target, or injected route. On `ExplainAdvertisedRoute`, a configured neighbor whose session is not Established also returns `NOT_FOUND` (`peer not registered for outbound updates`) | Fix the request. For a repeated delete, the object is already gone. For `ExplainAdvertisedRoute`, `GetNeighborState` tells an unknown neighbor from one that is down |
+| `ALREADY_EXISTS` | A create request targets an existing resource, such as duplicate neighbor creation or an exact-duplicate dynamic-neighbor range | The existing object can have other settings: read it before you treat the call as done |
+| `FAILED_PRECONDITION` | The request is valid but the daemon is not in a state where it can complete it, such as MRT export being disabled, a policy object still being referenced, a stale config-transaction token, no pending transaction to confirm, or a lease that is no longer live | The code alone is not enough. Where the error carries `google.rpc.ErrorInfo` (`domain: "rustbgpd"`), act on its `reason`; the [InjectionService](#injectionservice) rules explain each one. For a stale snapshot token, read the configuration again, build the candidate from it, plan and apply. Otherwise the message names what must change first; do not retry unchanged |
+| `ABORTED` | A paged listing or dry-run walk was invalidated between pages because the route table or route content, export policy or export state, dataset, peer session, or lease generation changed (or the daemon restarted). | Discard the rows and start again with an empty `page_token`. On a busy unicast table, `live_paging` avoids this |
+| `RESOURCE_EXHAUSTED` | A bounded limit is reached: a streamed config plan or apply is busy (one operator waiter is allowed), a candidate chunk is over 1 MiB or the candidate is over 384 MiB or cannot be allocated, a gNMI render would exceed 65,536 leaf updates or 64 `Subscribe` streams are in use, all 64 `WatchEvents` streams are in use, both policy dry-run slots are in use, an all-path import-policy explain has more than 4,096 matches, or an injection lease or mutation-window cap is reached (64 live owners, 16,384 keys per owner, 64 live windows per owner, 4,096 total). The refused request changed nothing. | Make the request smaller, close unused streams, name a `path_id` for the explain, or wait for leases or windows to expire. Then retry with backoff |
+| `DEADLINE_EXCEEDED` | A bounded actor or session read, or the client's own deadline, expired; this does not mean the targeted runtime state is absent | Retry a read. After a change the outcome is unknown: read the state back first. `DisableNeighbor` with the trailing metadata `rustbgpd-neighbor-outcome: disabled` took effect; do not repeat it |
+| `UNAVAILABLE` | A required actor or session task exited, or a required actor, command channel, or persistence queue is unavailable, closed, or back-pressured; or the daemon is starting and has not registered its configured neighbors yet. Clients also report it when they cannot connect, including after a failed TLS handshake | Retry a read with backoff. After a change the outcome can be unknown: read the state back first. A TLS handshake that keeps failing needs a certificate fix. `GetHealth` with `ErrorInfo` reason `DAEMON_SHUTTING_DOWN` or `RUNTIME_CONFIG_RECOVERY_FENCE` stays so until the daemon restarts |
+| `UNIMPLEMENTED` | The RPC is reserved in the protobuf but runtime support has not shipped yet, the connected daemon predates the RPC, or a gNMI path or extension is outside the supported subset | Do not retry; compare the daemon version with the one the client was built for |
+| `INTERNAL` | An internal daemon actor, metrics encoder, or RIB boundary failed unexpectedly after the request passed validation | Read the daemon log. After a change, read the state back first; do not retry blindly |
 
 For neighbor, peer-group, and policy runtime-config mutations, and for
 `ApplyConfigTransaction`, `RollbackConfigTransaction`,
@@ -415,7 +428,6 @@ neighbor; the interface is empty for a numbered neighbor:
 | `PolicyChainStats` | `peer_interface` (empty on the `global` row) |
 | `TestPolicyDiff`, `TestPolicyRejectedRoute`, `ComparePolicyRoute` | `peer_interface` (beside `peer`) |
 | `TcpAoKeyState` | `peer_interface` (the owning neighbor's interface for a link-local key address) |
-| `BgpProtocolError`, `ResourceLimitError` (reserved `ErrorDetail` shapes, not populated today) | `peer_interface` |
 
 `OrrVantageStatusEntry.peers` is a list of peer strings rather than a
 `peer_address` field, so it carries the scope inside the string: a link-local
@@ -889,6 +901,15 @@ retain tonic's 4 MiB decode default.
 | `PreviewConfigRollback` | Outside-v1 read-only rollback plan for a retained payload (`rbgp config diff --history N`). Requires index 1 or higher and the same source-provenance checks as rollback. Returns the unchanged redacted `ConfigTransactionPlanResponse`; missing, metadata-only, unreadable, and source-mismatched rows fail without mutation. Available at `sensitive_read` tier. |
 | `RollbackConfigTransaction` | Restore a provenance-verified payload through the same transaction executor as apply — same plan/impact classification and receipts (`rbgp config rollback N`). Metadata-only rows return `FAILED_PRECONDITION` before payload/source access, planning, confirm authority, or mutation; index zero remains `INVALID_ARGUMENT`. Unreadable rows and provenance mismatches fail closed before planning or mutation. |
 
+**Repeating a call:** after `ApplyConfigTransaction` changed something, a
+repeat with the same `expected_runtime_snapshot_token` returns
+`FAILED_PRECONDITION`, and a new plan of the same candidate is a `NOOP`.
+`ConfirmConfigTransaction` and `AbortConfigTransaction` return
+`FAILED_PRECONDITION` once the transaction is settled;
+`GetConfigTransactionStatus` tells how it ended. Do not repeat
+`RollbackConfigTransaction` blindly: each rollback is itself a commit, so a
+second one with index 1 undoes the first.
+
 Rollback preview is an as-of plan: it reserves neither a history index nor a
 future commit. It captures the bounded retained envelope under the existing
 config coordinator, then releases it before external-source loading or planner
@@ -1071,6 +1092,11 @@ publishes the exact accepted normalized prior to
 `<runtime_state_dir>/commit-confirm-v3-prior.toml`, its provenance and
 file-identity metadata to `commit-confirm-v3-metadata.json`, then the sole boot
 authority to `<absolute lexical config path>.commit-confirm-locator.json`.
+`<runtime_state_dir>` and the directory of the config file must belong to the
+daemon's user and not be group- or world-writable. If the config path is a
+symbolic link, this also holds for the directory of its target. Otherwise a
+confirmed apply returns `FAILED_PRECONDITION`, names the directory, its mode
+and its owner, and changes nothing.
 Startup checks that locator before candidate contents and verifies the complete
 chain before restoring; unsafe, torn, or mismatched state fails closed.
 Confirm and successful rollback become terminal only after locator unlink and
@@ -1320,7 +1346,25 @@ rbgp config abort deploy-2026-06-03-003
 ## NeighborService
 
 Peer lifecycle management. Supports static peers from config and dynamic peers
-added at runtime.
+added at runtime. There is no `UpdateNeighbor` RPC. Change a neighbor's
+settings, such as `description`, `hold_time` or `families`, with
+`ConfigService.ApplyConfigTransaction`; the plan says how many sessions will
+reset. The peer group has its own call, `PeerGroupService.SetNeighborPeerGroup`,
+and so have the policy chains, `PolicyService.SetNeighborImportChain` and
+`SetNeighborExportChain`.
+
+**Repeating a call:**
+
+- `AddNeighbor` and `AddDynamicNeighbor` return `ALREADY_EXISTS`;
+  `DeleteNeighbor` and `DeleteDynamicNeighbor` return `NOT_FOUND`.
+- `DisableNeighbor` and `EnableNeighbor` return `OK` and publish another
+  `PeerDisabled` or `PeerEnabled` event. Enabling an Established neighbor
+  leaves its session up. Enabling a disabled dynamic peer removes it, so a
+  second call returns `NOT_FOUND` until the peer connects again. A dynamic
+  peer whose range was deleted cannot be enabled (`FAILED_PRECONDITION`).
+- `ResetNeighbor` resets the session again, and returns `FAILED_PRECONDITION`
+  for a disabled neighbor.
+- `SetGracefulShutdown` returns `OK` and sends the neighbor's routes again.
 
 | RPC | Description |
 |-----|-------------|
@@ -1542,9 +1586,12 @@ The create override mask has a closed top-level path set:
 nested, duplicate, unknown, or partial
 Add-Path paths are rejected. The four Add-Path paths are one atomic block.
 Masked booleans preserve explicit `false`; masked family lists replace
-inherited lists and must be non-empty. Values outside the mask must retain
-their protobuf defaults. Omit `discard_path_attributes` to inherit; mask it
-to replace the list or clear it with an empty list.
+inherited lists and must be non-empty. Of these ten fields, one that is not in
+the mask must keep its protobuf default. All other `NeighborConfig` fields,
+such as `address`, `remote_asn`, `hold_time` or `max_prefixes`, are set in
+`intent.config` and are not allowed in the mask. Omit
+`discard_path_attributes` to inherit; mask it to replace the list or clear it
+with an empty list.
 
 CLI positive/negative pairs are mutually exclusive:
 `--[no-]route-server-client`, `--[no-]per-client-best`, and
@@ -1815,6 +1862,9 @@ Named policy definition CRUD plus global and per-neighbor chain assignment.
 Chain changes apply immediately for future route processing. Import-policy
 changes do not retroactively re-evaluate existing Adj-RIB-In state; use
 `SoftResetIn` if you need a full inbound refresh.
+
+**Repeating a call:** the `Set` and `Clear` RPCs return `OK` again;
+`DeletePolicy` and `DeleteNeighborSet` return `NOT_FOUND`.
 
 | RPC | Description |
 |-----|-------------|
@@ -2161,6 +2211,9 @@ peer-group CRUD. An empty neighbor list inherits it and cannot clear it; a
 non-empty neighbor list overrides it. Every effective requirement must be a
 subset of the member's effective configured families.
 
+**Repeating a call:** the `Set` and `Clear` RPCs return `OK` again;
+`DeletePeerGroup` returns `NOT_FOUND`.
+
 | RPC | Description |
 |-----|-------------|
 | `ListPeerGroups` | List peer-group definitions ordered by name; supports optional keyset pagination via `page_size` (0 = full list; values above 1000 clamp, trimmed to ~3 MiB while keeping at least one row) and signed `page_token` / `next_page_token` + `total_count` |
@@ -2443,7 +2496,9 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 
 This dry-runs the current export decision for a single prefix and peer. The
 response includes the final decision, decisive reasons, selected best-route
-identity, and any export modifications that would be applied.
+identity, and any export modifications that would be applied. A neighbor whose
+session is down returns `NOT_FOUND`, like an unknown one; `GetNeighborState`
+tells the two apart.
 
 In `ExplainModifications`, used by this response, `ExplainImportPolicy` and
 `TestPolicy`, `as_path_prepend` lists the ASNs the policy chain places in
@@ -4127,10 +4182,21 @@ Optional fields: `as_path`, `origin`, `local_pref`, `med`, `communities`, `exten
 
 The `prefix` and `next_hop` fields accept both IPv4 and IPv6 addresses. Prefix
 length is validated against the address family (max 32 for IPv4, 128 for IPv6).
+Host bits are masked without an error: `198.51.100.1` with length 24 becomes
+`198.51.100.0/24`. The delete RPCs, FlowSpec prefixes, EVPN Type 5 prefixes and
+the prefix filters of listings, explains and `WatchEvents` do the same.
+`ExplainEvpnRoute` refuses host bits with `INVALID_ARGUMENT`.
 An IPv4 prefix takes either next-hop family (RFC 8950). An IPv6 prefix requires
 an IPv6 next hop; an IPv4 `next_hop` is rejected with `INVALID_ARGUMENT`.
 Multicast and broadcast next hops are rejected.
 `path_id` defaults to `0` (default path) when omitted.
+
+**Repeating a call:** `AddPath`, `AddFlowSpec` and their leased forms report
+`CREATED`, `REPLACED` or `UNCHANGED`. `AddEvpnRoute` also replaces the route
+of the same key, but its response is empty. `DeletePath` and `DeleteFlowSpec`
+return `NOT_FOUND` for a missing entry, or `NOT_PRESENT` with `allow_missing`;
+`DeleteEvpnRoute` always returns `NOT_FOUND`. `RenewLease` sets the deadline
+anew each time.
 
 #### Next-hop self
 
@@ -4861,11 +4927,15 @@ uses one of these transports:
   daemon resets.
 - **Loopback TCP with a bearer token.** Configure
   `[global.telemetry.grpc_tcp]` on `127.0.0.1` with `token_file` and a
-  `principal` mapped to `operator` in `[security.grpc.roles]`, and send
-  `authorization: Bearer <token>` as metadata on every call. Add it to each
-  call directly: gRPC attaches call credentials such as an access token only
-  to a channel it considers secure, and whether local loopback credentials
-  qualify depends on the gRPC version.
+  `principal` mapped to `operator` in `[security.grpc.roles]`. Attach the
+  token to the channel where your library allows that without TLS, so that no
+  call can miss it: in Python with `grpc.composite_channel_credentials` over
+  `grpc.local_channel_credentials`, as in
+  [`examples/python-client`](../../examples/python-client/README.md); in Go
+  with `grpc.WithPerRPCCredentials` whose `RequireTransportSecurity` returns
+  false. Python and C++ refuse call credentials over an insecure channel, and
+  whether local credentials are enough depends on the gRPC version. Otherwise
+  add `authorization: Bearer <token>` as metadata to every call.
 
 In C++ these are, for example:
 
@@ -5024,7 +5094,7 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
     "afi_safi": "ADDRESS_FAMILY_IPV4_FLOWSPEC",
     "components": [
       { "type": 1, "prefix": "203.0.113.0/24" },
-      { "type": 4, "value": "=80" }
+      { "type": 4, "value": "==80" }
     ],
     "actions": [
       { "traffic_rate": { "rate": 0.0 } }
@@ -5041,11 +5111,17 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
     "afi_safi": "ADDRESS_FAMILY_IPV4_FLOWSPEC",
     "components": [
       { "type": 1, "prefix": "203.0.113.0/24" },
-      { "type": 4, "value": "=80" }
+      { "type": 4, "value": "==80" }
     ]
   }' \
   localhost:50051 rustbgpd.v1.InjectionService/DeleteFlowSpec
 ```
+
+The daemon returns values in one canonical form: `80` and `=80` come back as
+`==80`, `>=1024&<=65535` as `>=1024 & <=65535`, and the TCP flags `2` as
+`0x0002/match`. The order of terms stays. A controller that compares text must
+compare this form, or it takes its own live rule for a stale one. Deletes
+accept every spelling.
 
 FlowSpec component lists must be non-empty, in strictly ascending type-code
 order with no type repeated, and limited to the supported RFC 8955 /
