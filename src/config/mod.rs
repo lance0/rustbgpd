@@ -5043,7 +5043,7 @@ fn resolved_session_change(
 
 /// Take over the settings a session reads when it next starts, so that a
 /// comparison does not see a session change in them.
-fn take_next_session_settings(
+pub(crate) fn take_next_session_settings(
     probe: &mut rustbgpd_transport::TransportConfig,
     next: &rustbgpd_transport::TransportConfig,
 ) {
