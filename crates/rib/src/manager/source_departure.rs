@@ -540,6 +540,7 @@ impl RibManager {
     }
 
     fn start_retention_pages(&mut self, source: PeerId, pages: RetentionPages) {
+        self.make_room_beside_release();
         self.install_source_departure(
             source,
             HashSet::new(),
@@ -550,6 +551,7 @@ impl RibManager {
     }
 
     pub(super) fn start_detached_source_departure(&mut self, source: PeerId, rib: AdjRibIn) {
+        self.make_room_beside_release();
         self.install_source_departure(
             source,
             HashSet::new(),
@@ -617,13 +619,6 @@ impl RibManager {
         input: Option<SourceInput>,
     ) {
         debug_assert!(self.source_departure.is_none());
-        // These pages can select the first rows of a family whose release has
-        // not had a turn yet.
-        for afi in [Afi::Ipv4, Afi::Ipv6] {
-            if input.is_some() && self.unicast_release_in_progress(afi) {
-                self.make_room_for_release(afi);
-            }
-        }
         let (detached, retention) = input.map_or_else(Default::default, SourceInput::into_parts);
         let (held, unicast) = self.departure_unicast_keys(&affected, &best);
         let readiness = self.replacement_readiness.clone();
@@ -965,12 +960,7 @@ impl RibManager {
                     });
                 });
             }
-            self.finish_source_departure_markers();
-            if let Some(after) = after {
-                after.finish(self, source);
-            }
-            // The hold may have waited only for these pages.
-            self.settle_selection_sessions();
+            self.end_source_departure(source, after);
             if had_input {
                 super::slice_timing::source_departure_finished(source);
             }
@@ -1005,6 +995,15 @@ impl RibManager {
             work.primary = PrimaryTurn::CheckFrom { head, offset };
         }
         self.forget_page_refusals(&page);
+    }
+
+    fn end_source_departure(&mut self, source: PeerId, after: Option<AfterDeparture>) {
+        self.finish_source_departure_markers();
+        if let Some(after) = after {
+            after.finish(self, source);
+        }
+        // The hold may have waited only for these pages.
+        self.settle_selection_sessions();
     }
 
     /// Choose the clients whose refusals the pages look up. `absent` is a

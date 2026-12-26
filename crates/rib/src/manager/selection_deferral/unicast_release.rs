@@ -754,8 +754,18 @@ impl RibManager {
         self.indexed_prefixes(afi).min(held)
     }
 
+    /// Pages of a source can select the first rows of a family whose release
+    /// has not had a turn yet.
+    pub(in crate::manager) fn make_room_beside_release(&mut self) {
+        for afi in [Afi::Ipv4, Afi::Ipv6] {
+            if self.unicast_release_in_progress(afi) {
+                self.make_room_for_release(afi);
+            }
+        }
+    }
+
     /// Room for the best paths of `afi`, before the first of them.
-    pub(in crate::manager) fn make_room_for_release(&mut self, afi: Afi) {
+    fn make_room_for_release(&mut self, afi: Afi) {
         let prefixes = self.most_held_prefixes(afi);
         let readiness = &self.replacement_readiness;
         self.loc_rib.reserve_prefixes(prefixes, &mut || {

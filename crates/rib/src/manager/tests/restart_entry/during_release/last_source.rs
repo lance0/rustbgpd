@@ -365,7 +365,7 @@ fn a_family_that_then_waits_for_a_refresh_is_selected_after_the_pages() {
         assert_eq!(end.1.len(), (ROWS + OTHERS) as usize);
         all_ends.push(end);
     }
-    assert!(all_ends[0] == all_ends[1]);
+    assert_eq!(all_ends[0], all_ends[1]);
 }
 
 /// A walk over changed ROAs delays the first selection of a family. Before it
