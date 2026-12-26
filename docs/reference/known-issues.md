@@ -1219,7 +1219,7 @@ resolved.
   and have at most 1,024 routes when that release starts share one list of its
   routes, with room for about 1.7 million. A grouped unicast client without
   Add-Path that connects or reconnects during the release can join the list
-  while it still exists. Clients without a list each note the routes themselves,
+  while another client still uses it. Clients without a list each note the routes themselves,
   with room for about 1 million for one client and 16 million for all of them
   together.
   If the record names more than 1,024 routes to withdraw, a route refresh for a

@@ -1716,8 +1716,11 @@ family was held.
 A grouped client with only unicast families and no Add-Path that connects
 or reconnects during the release can join both lists while they still exist.
 Its bits start clear, even for pages that went out before it connected.
-Only routes sent to the new session set bits. If a list is gone or the
-client has no room for its bits, it records those keys itself.
+Only routes sent to the new session set bits. A list exists only as long as
+some client uses it. If a list is gone or the client has no room for its
+bits, the client records those keys itself. If a released family has more than
+1,024 routes and no list any more, the client joins no list at first: clients
+that connect together then share one record of their first table.
 The limit for one client (64 MiB) counts the larger of its two lists, not
 both, besides what the client records itself. The limit for the daemon
 (512 MiB) counts each list once, however many clients share it. A list is
