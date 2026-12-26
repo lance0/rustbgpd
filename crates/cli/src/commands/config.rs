@@ -956,6 +956,16 @@ fn last_reload_human(
     for effect in &record.unapplied {
         lines.push(format!("  unapplied {} {}", effect.bucket, effect.target));
     }
+    let next_session: Vec<&str> = (record.applied.iter())
+        .filter(|effect| effect.bucket == "policy.explain.sync")
+        .map(|effect| effect.target.as_str())
+        .collect();
+    if !next_session.is_empty() {
+        lines.push(format!(
+            "{}: applies at each neighbor's next session; reset a neighbor to use it now.",
+            next_session.join(", ")
+        ));
+    }
     if !record.pending_restart_required_fields.is_empty() {
         lines.push(format!(
             "Pending restart-required fields: {}",
@@ -1814,6 +1824,20 @@ mod tests {
         assert!(rendered.contains("Applied operations: 1 (0 omitted)\nUnapplied operations: 1"));
         assert!(rendered.contains("  applied policy.add edge\n  unapplied neighbors.reconcile"));
         assert!(rendered.ends_with('\n'));
+        assert!(!rendered.contains("next session"));
+        let diagnostics = SighupReloadRecord {
+            applied: ["[policy.explain]", "[policy.reject_retention]"]
+                .map(|target| crate::proto::SighupReloadEffect {
+                    bucket: "policy.explain.sync".to_string(),
+                    target: target.to_string(),
+                })
+                .to_vec(),
+            ..Default::default()
+        };
+        assert!(last_reload_human(Some(&diagnostics), None).ends_with(
+            "\n[policy.explain], [policy.reject_retention]: applies at each neighbor's next \
+             session; reset a neighbor to use it now.\n"
+        ));
         assert_eq!(
             last_reload_human(None, None),
             "No SIGHUP reload has completed in this daemon process.\n"

@@ -260,7 +260,7 @@ For any other field a transaction rebuilds the neighbor and so resets its
 session, although SIGHUP applies many of them in place, such as the prefix
 limits and `admin_down`. The plan then lists `effective neighbor session
 reshape` among its supported sections, as it does for a peer-group edit that
-resets members, and the text of `rbgp config plan` ends with the number of
+resets members, and `rbgp config plan` prints the number of
 sessions. To change such a field without a reset, edit the config file and send
 SIGHUP.
 

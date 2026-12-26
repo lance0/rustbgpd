@@ -17,3 +17,7 @@
   **Operator-visible:** in the unversioned `--diff --json` document,
   `policy_explain_changed` and `policy_reject_retention_changed` moved from
   `restart_required` to `reload_applied`.
+  `rbgp config last-reload` no longer lists the two sections in
+  `pending_restart_required_fields`. A reload that changes them records
+  `policy.explain.sync` with the section name as an applied operation, also
+  when it changes neighbors or policies too.

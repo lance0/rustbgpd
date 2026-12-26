@@ -1438,10 +1438,11 @@ RPKI cache and BMP collector lists share one field name, such as
 which list entries changed. If the EVPN coordinator rejects a change to an
 existing IP-VRF's VNI, VRF device, L3VXLAN device or table ID, the receipt
 names the changed identity fields. A reload of the same edited file reports
-the drift again. `[policy.explain]` and `[policy.reject_retention]` are the
-exception: the daemon adopts their new values on that reload, sessions
-established after it pick them up, and reloading the same file again lists
-neither section. Reverting the file and reloading clears the corresponding entries.
+the drift again. Reverting the file and reloading clears the corresponding
+entries. `[policy.explain]` and `[policy.reject_retention]` need no restart and
+are never in this list. A reload that changes them records
+`policy.explain.sync` with the section name as an applied operation, and the
+CLI adds that the setting applies at each neighbor's next session.
 An attempt that fails before it can compare the configuration has an empty
 list. Use the outcome and failing bucket to distinguish an early failure
 from a completed reload with no pending fields. The record's

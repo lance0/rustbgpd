@@ -11,6 +11,6 @@
   **Operator-visible:** other direct neighbor edits, such as a prefix limit,
   still reset the session in a transaction. The plan now names that: its
   supported sections include `effective neighbor session reshape`, as for a
-  peer-group edit, and the text of `rbgp config plan` ends with the number of
-  sessions that will reset. See
+  peer-group edit, and `rbgp config plan` prints how many sessions will reset.
+  See
   [the reload matrix](../docs/reference/reload-matrix.md#neighbor-fields-that-keep-the-session).
