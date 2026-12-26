@@ -2276,8 +2276,8 @@ struct WindowSessionScript {
     refresh_not_established: bool,
     /// Answer this many state queries, then leave the rest unanswered.
     answered_queries: Option<usize>,
-    /// Take the candidate import chain but leave the install unacknowledged.
-    hold_candidate_install_reply: bool,
+    /// Take the candidate import chain but lose the acknowledgement.
+    lose_candidate_install_reply: bool,
 }
 
 /// A session that holds the import chain it was last given and evaluates the
@@ -2325,9 +2325,7 @@ fn route_evaluating_session(
                     if accepted {
                         rib_tx.send(evaluate(true)).await.unwrap();
                     }
-                    if accepted && script.hold_candidate_install_reply {
-                        held.push(reply);
-                    } else {
+                    if !(accepted && script.lose_candidate_install_reply) {
                         let _ = reply.send(Ok(()));
                     }
                 }
@@ -2763,7 +2761,7 @@ async fn rollback_refresh_retry_after_a_timeout_restores_exactly() {
 async fn failed_rollback_refresh_after_unacknowledged_import_is_not_exact() {
     let script = Arc::new(WindowSessionScript {
         held_refreshes: AtomicUsize::new(usize::MAX),
-        hold_candidate_install_reply: true,
+        lose_candidate_install_reply: true,
         ..WindowSessionScript::default()
     });
     let rollback = WindowRollback::run(false, &script).await;
