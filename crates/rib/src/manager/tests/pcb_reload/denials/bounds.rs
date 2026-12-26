@@ -1,6 +1,7 @@
 //! Bounds of the work and of the waits of the pages.
 use super::*;
 use crate::manager::slice_timing::group_work;
+use crate::{SelectionDeferralConfig, SelectionDeferralWaiterConfig};
 
 fn work(unit: &str) -> usize {
     group_work().get(unit).copied().unwrap_or_default()
@@ -373,4 +374,86 @@ fn a_full_client_hears_of_a_short_denial_only_in_a_group() {
         }));
     }
     assert_eq!(heard, [[1, 1], [1, 0]]);
+}
+
+/// Clients of one group that move together again and again while a selection
+/// hold keeps their events back need the last two tables that they left. The
+/// hold keeps back all but local paths, so those are the denied ones.
+#[tokio::test(start_paused = true)]
+async fn a_hold_keeps_no_table_that_no_client_needs() {
+    const CLIENTS: u8 = 8;
+    const ROWS: u16 = 64;
+    let family = (Afi::Ipv4, Safi::Unicast);
+    for hold in [false, true] {
+        let mut exchange = installed(TRANSPARENT, CLIENTS, ROWS, 1, |_, _| true, &deny(OLD));
+        let members = exchange.members.clone();
+        if hold {
+            let (_, rx) = mpsc::channel(1);
+            let empty = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+            let manager = std::mem::replace(&mut exchange.manager, empty);
+            exchange.manager = manager.with_selection_deferral(SelectionDeferralConfig {
+                timeout: std::time::Duration::from_mins(2),
+                waiters: vec![SelectionDeferralWaiterConfig {
+                    peer: source(9).into(),
+                    families: vec![family],
+                }],
+            });
+            for message in receive_only_waiter(source(9), 1, &[family]) {
+                exchange.manager.handle_update(message);
+            }
+        }
+        for i in 0..ROWS {
+            let route = local_route(Prefix::V4(prefix(ROWS + i)), DENIED);
+            inject_local(&mut exchange.manager, route);
+        }
+        drain_route_chunks(&mut exchange.manager);
+        let manager = &mut exchange.manager;
+        assert_eq!(manager.held_unicast(), [hold, false]);
+        while manager.advance_denial_scans() {}
+        let mut kept = Vec::new();
+        for n in 1..=12 {
+            let (command, mut answer) = reload_command(&members, &deny(OLD + n));
+            manager.handle_update(command);
+            assert_eq!(answer.try_recv().unwrap().unwrap(), []);
+            // As many turns as the pages want.
+            while manager.advance_denial_scans() {}
+            kept.push(manager.left_denials());
+        }
+        // The first table that they left has twice as many rows as the others.
+        let most = if hold { 3 * usize::from(ROWS) } else { 0 };
+        assert!(
+            kept.iter().all(|&rows| rows <= most),
+            "hold {hold}: {kept:?}"
+        );
+    }
+}
+
+/// The pages that free old tables also go on with the events.
+#[test]
+fn old_tables_are_freed_beside_the_events() {
+    const CLIENTS: u8 = 8;
+    const ROWS: u16 = 1024;
+    let mut exchange = installed(TRANSPARENT, CLIENTS, ROWS, 1, |_, _| true, &deny(OLD));
+    let members = exchange.members.clone();
+    let manager = &mut exchange.manager;
+    for (&peer, tag) in members.iter().zip(OLD + 100..) {
+        let moved = manager.replace_peer_export_policy_synchronously(peer, Some(deny(tag)));
+        assert!(moved.is_ok());
+        while manager.advance_denial_scans() {}
+    }
+    crate::loc_rib::TEST_PAGE_ROWS.set(64);
+    let (command, mut answer) = reload_command(&members, &deny(NEW));
+    manager.handle_update(command);
+    assert_eq!(answer.try_recv().unwrap().unwrap(), []);
+    let mut pages = 0;
+    while members.iter().any(|&peer| manager.owes_denials(peer)) {
+        assert!(manager.advance_denial_scans());
+        pages += 1;
+    }
+    // Each client reads the table on its own, and its old one has as many rows.
+    let pass = usize::from(ROWS) / 64 + 1;
+    assert!(pages <= usize::from(CLIENTS) * pass, "{pages} pages");
+    while manager.advance_denial_scans() {}
+    assert_eq!(manager.left_denials(), 0);
+    crate::loc_rib::TEST_PAGE_ROWS.set(1024);
 }

@@ -1,4 +1,4 @@
-reviewed: 37fcd28a051da53d
+reviewed: e9d728dd4a36b993
 crates/rib/src/manager/first_group_order.rs RibManager::intake_for addae8aa4b8ba163
 crates/rib/src/manager/first_group_order.rs RibManager::reload_route_intake a3536b31686a9f77
 crates/rib/src/manager/first_group_order.rs RibManager::retain_first_group_intent 2ca911e42a7c19ee
@@ -34,6 +34,6 @@ crates/rib/src/manager/source_departure.rs SourceDeparture::classify 625ac453380
 crates/rib/src/manager/source_departure.rs RibManager::poll_source_departure_unit 89667d2bc577a619
 crates/rib/src/manager/update_groups/reload_comparison.rs ReloadComparison::walked 618603b0403aeb26
 crates/rib/src/manager/update_groups/reload_comparison.rs RibManager::reload_comparison_settled 2838f48dd290dbad
-crates/rib/src/manager/denials_told.rs RibManager::write_denial_page 668cb76ad92352fb
-crates/rib/src/manager/denials_told.rs RibManager::next_readers 7dca8ce524870dcd
+crates/rib/src/manager/denials_told.rs RibManager::write_denial_page 2793515e968448b5
+crates/rib/src/manager/denials_told.rs RibManager::next_readers fac7f0b34574e9b2
 crates/rib/src/manager/denials_told.rs RibManager::tell_readers 49a3d6f60312c54e

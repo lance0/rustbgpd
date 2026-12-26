@@ -127,6 +127,8 @@ pub(super) struct DenialsTold {
     before: HashMap<PeerId, Before>,
     /// Those tables that are gone, by `Before::table`.
     left: HashMap<u64, LeftTable>,
+    /// A client may need one of `left` no more since a page looked at them.
+    check_left: bool,
     /// Tables that no client needs any more, to be freed in pages.
     unused: Vec<LeftTable>,
     /// Clients with an open scan, each with the number of its pass.
@@ -204,9 +206,7 @@ impl DenialsTold {
     pub(super) fn remove(&mut self, peer: PeerId) {
         self.clients.remove(&peer);
         self.scanning.remove(&peer);
-        if self.before.remove(&peer).is_some() {
-            self.release_left_tables();
-        }
+        self.check_left |= self.before.remove(&peer).is_some();
     }
 
     /// Whether a client that left the table `installed` still needs its denied
@@ -225,14 +225,10 @@ impl DenialsTold {
         }
     }
 
-    /// A client needs two tables at most. Every page looks for tables that
-    /// none needs any more, and this asks for one when no client needs a page.
-    fn keeps_too_many_tables(&self) -> bool {
-        self.left.len() > 2 * self.before.len()
-    }
-
+    /// Every page does this, once for all clients that moved, ended their pass
+    /// or left since the last one.
     fn release_left_tables(&mut self) {
-        if self.left.is_empty() {
+        if !std::mem::take(&mut self.check_left) || self.left.is_empty() {
             return;
         }
         #[cfg(test)]
@@ -251,13 +247,11 @@ impl DenialsTold {
     }
 
     /// Forget where those clients came from that have read their new table.
-    /// The next page looks for the tables that this leaves without a client,
-    /// once for all of them.
     fn end_passes(&mut self, peers: impl IntoIterator<Item = PeerId>) {
         let held = self.held != [false; 2];
         for peer in peers {
             if !held && !self.scanning.contains_key(&peer) {
-                self.before.remove(&peer);
+                self.check_left |= self.before.remove(&peer).is_some();
             }
         }
     }
@@ -349,6 +343,7 @@ impl RibManager {
             if let Some(earlier) = &mut before.earlier {
                 earlier.earlier = None;
             }
+            told.check_left = true;
             told.before.insert(peer, before);
         }
         let told = &mut self.denials_told;
@@ -547,7 +542,7 @@ impl RibManager {
         !self.distribution_window_open()
             && (!self.denials_told.scanning.is_empty()
                 || !self.denials_told.unused.is_empty()
-                || self.denials_told.keeps_too_many_tables()
+                || self.denials_told.check_left
                 || self.denials_released())
     }
 
@@ -558,21 +553,21 @@ impl RibManager {
     /// One page for clients that read together. It charges each row, and each
     /// owed path for each of those clients, and it has the usual bound of paths
     /// to look at. Only the paths of one prefix, for one client, can take more
-    /// than a page.
+    /// than a page. It also frees a page of a table that no client needs, so
+    /// that neither waits for the other.
     fn write_denial_page(&mut self) -> bool {
         if self.denials_released() {
             self.scan_released_denials();
         }
         self.denials_told.release_left_tables();
-        if let Some(table) = self.denials_told.unused.last_mut() {
-            if table.release_page() {
-                self.denials_told.unused.pop();
-            }
-            return true;
+        let unused = self.denials_told.unused.last_mut();
+        let freed = unused.map(LeftTable::release_page);
+        if freed == Some(true) {
+            self.denials_told.unused.pop();
         }
         let Some(readers) = self.next_readers() else {
             self.denials_told.scanning.clear();
-            return false;
+            return freed.is_some();
         };
         self.tell_readers(readers);
         true
@@ -583,14 +578,16 @@ impl RibManager {
     /// to read together, and the one of the oldest pass, which new passes at
     /// the start of the table must not hold back.
     fn next_readers(&mut self) -> Option<Readers> {
-        let position = |told: &[Told; 2]| {
+        let clients = &self.denials_told.clients;
+        let position = |peer: &PeerId| {
+            let told = clients.get(peer)?;
             let index = usize::from(told[0].scan.is_none());
-            told[index].scan.map(|scan| (index, scan.after))
+            Some((index, told[index].scan?.after))
         };
-        let mut groups: BTreeMap<usize, Vec<PeerId>> = BTreeMap::new();
+        let mut groups: BTreeMap<usize, Vec<_>> = BTreeMap::new();
         for &peer in self.denials_told.scanning.keys() {
-            if let Some(gid) = self.grouped_member_of(peer) {
-                groups.entry(gid).or_default().push(peer);
+            if let (Some(gid), Some(at)) = (self.grouped_member_of(peer), position(&peer)) {
+                groups.entry(gid).or_default().push((peer, at));
             }
         }
         let turn = self.denials_told.turn;
@@ -603,22 +600,19 @@ impl RibManager {
         self.denials_told.turn = gid;
         let oldest = self.denials_told.oldest;
         let passes = &self.denials_told.scanning;
-        let clients = &self.denials_told.clients;
-        let positions = || {
-            let told = peers
-                .iter()
-                .filter_map(|peer| Some((*peer, clients.get(peer)?)));
-            told.filter_map(|(peer, told)| Some((peer, position(told)?)))
-        };
-        let first = positions().min_by_key(|(peer, at)| ((!oldest).then_some(*at), passes[peer]));
-        let (_, (index, after)) = first?;
+        let first = peers
+            .iter()
+            .min_by_key(|(peer, at)| ((!oldest).then_some(*at), passes[peer]));
+        let &(_, (index, after)) = first?;
         // Where the page meets other clients, they read on together.
-        let meet = positions()
+        let meet = peers
+            .iter()
             .filter_map(|(_, at)| (at.0 == index).then_some(at.1?))
             .filter(|&prefix| after.is_none_or(|after| prefix > after))
             .min();
-        let mut cohort: Vec<_> = positions()
-            .filter_map(|(peer, at)| (at == (index, after)).then_some(peer))
+        let mut cohort: Vec<_> = peers
+            .iter()
+            .filter_map(|&(peer, at)| (at == (index, after)).then_some(peer))
             .collect();
         cohort.sort_by_key(|peer| passes[peer]);
         // Clients that moved here from other groups read on their own.

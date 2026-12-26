@@ -1583,21 +1583,23 @@ changed sessions to the RIB, which moves them by one of three paths.
   new table from the beginning and skips each path that it was told of before
   the move and that both tables have denied since. For that it remembers the
   last two tables that it left. The denied paths of a table whose last client
-  has left stay in memory until no pass needs them, and are then freed in
-  pages. Each takes about 100 bytes per denied route. This matters if every
-  client has a policy of its own and two policy changes follow each other
-  before the pages are through, or inside the wait of a restart: with 150 such
-  clients and 400,000 denied routes each, 300 old tables take about 12 GB
-  beside the 6 GB of the tables in use. An event can repeat after a third move
-  before the pass ends, for a path that the old group permits before the pass
-  reaches it, and after a selection hold, which keeps events back until it
-  ends. A new session starts with nothing told. A full writer or a due resync
-  has no effect on these events for a client in a group. A client without one,
-  such as an Add-Path client or one that left its group because it is slow, has
-  a record of its own and is told only when its writer takes the update. A
-  client that leaves its group for a table of its own writes its own record of
-  the denied paths in that turn, and a group that it joins later skips the
-  paths in it
+  has left stay in memory until no client needs them, and are then freed in
+  pages, beside the events. Each takes about 100 bytes per denied route. Clients
+  that move together share these tables. This matters if every client has a
+  policy of its own and two policy changes follow each other before the pages
+  are through: with 150 such clients and 400,000 denied routes each, 300 old
+  tables take about 12 GB beside the 6 GB of the tables in use. During a
+  restart, a denied local route of a family that is still held back keeps the
+  old tables of its clients until the routes of that family go out. An event can
+  repeat after a third move before the pass ends, for a path that the old group
+  permits before the pass reaches it, and after a selection hold, which keeps
+  events back until it ends. A new session starts with nothing told. A full
+  writer or a due resync has no effect on these events for a client in a group.
+  A client without one, such as an Add-Path client or one that left its group
+  because it is slow, has a record of its own and is told only when its writer
+  takes the update. A client that leaves its group for a table of its own writes
+  its own record of the denied paths in that turn, and a group that it joins
+  later skips the paths in it
   ([`tests/pcb_reload/denials.rs`](../../crates/rib/src/manager/tests/pcb_reload/denials.rs)).
   An occupied destination already has its table, and an authoritative batch
   adopts a prepared table handed over from a classified single-group clean

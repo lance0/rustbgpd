@@ -12,9 +12,10 @@
 //!   cases, which are counted apart: after a third move before the actor was
 //!   idle, if the group that it left denied the path then and stopped before
 //!   the actor was idle, after a selection hold ends, and in a new session.
-//!
-//! * No client is told of a path that its policy permits. An event of the
-//!   session before can still come after a client is back, and is counted.
+//! * No client is told of a path that its policy permits. Two cases are
+//!   counted apart: an event of the session before that comes after a client
+//!   is back, and a new data set that denies a path before the actor applies
+//!   input that is in the queue.
 //!
 //! One gap is counted and does not fail: a client without a group has a record
 //! of its own, which follows its writer. If it was behind, as its channel was
@@ -71,6 +72,9 @@ const PERMITTED: &str = "told of a permitted path";
 /// not read yet that it ended, or was removing it: if the client was the best
 /// source of a prefix, the next best path can be one that its policy denies.
 const SESSION_BEFORE: &str = "told of a path that the session before was denied";
+/// Not a fault: a data set takes effect at once, also for a route that newer
+/// input in the queue changes.
+const NEW_DATA: &str = "told of a path that a new data set denied before queued input";
 const THIRD_MOVE: &str = "again after three moves without a rest";
 const OLD_GROUP: &str = "again as the group that it left stopped denying the path";
 const RELEASE: &str = "again after a hold";
@@ -358,6 +362,9 @@ struct World {
     listed: BTreeSet<Prefix>,
     /// The data set that a refresh in progress replaces.
     old_listed: Option<BTreeSet<Prefix>>,
+    /// By family, the version of the last data set that came before input was
+    /// applied.
+    data_ahead: [u64; 2],
     /// Counts the changes that were sent. The actor has taken in `applied`
     /// completely, by family.
     version: u64,
@@ -507,6 +514,7 @@ impl World {
             data_chain,
             listed,
             old_listed: None,
+            data_ahead: [0; 2],
             version: 1,
             applied: [0; 2],
             holds: Default::default(),
@@ -801,6 +809,7 @@ impl World {
     fn told(&mut self, n: u8, path: Path) {
         let family = slot(&path.1);
         let (version, applied, now) = (self.version, self.applied[family], self.clock);
+        let data_ahead = applied < self.data_ahead[family];
         self.note(
             Some(path.1),
             format!("  told {n} of the one from {}", path.0),
@@ -821,6 +830,14 @@ impl World {
         let what = if !client.may_be_denied.contains(&path) && opened <= applied {
             if applied < client.joined && client.denied_before.contains(&path) {
                 SESSION_BEFORE
+            } else if data_ahead
+                && client
+                    .old_rules
+                    .iter()
+                    .chain([&client.rule])
+                    .any(|rule| rule.denies == Denies::Unlisted)
+            {
+                NEW_DATA
             } else {
                 PERMITTED
             }
@@ -1404,7 +1421,9 @@ impl World {
         self.taken().await;
         let listed = some_keys(&mut self.random, self.keys);
         self.old_listed = Some(std::mem::replace(&mut self.listed, listed));
+        let queued = self.applied.map(|applied| applied < self.version);
         self.changed();
+        self.data_ahead = queued.map(|queued| if queued { self.version } else { 0 });
         self.data.refresh(data_of(&self.listed));
         let mut peers = self.present();
         peers.retain(|n| self.clients[n].rule.denies == Denies::Unlisted);
