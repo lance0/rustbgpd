@@ -4448,11 +4448,16 @@ fn resolve_peer_session_reshape_targets(
         ));
     }
 
+    let config_only: std::collections::HashSet<_> = (diff.neighbors.changed.iter())
+        .filter(|change| change.config_only())
+        .map(|change| (change.address.as_str(), change.interface.as_deref()))
+        .collect();
     if neighbor_diff.changed.iter().any(|neighbor| {
-        !diff
-            .effective_neighbor_impact
-            .iter()
-            .any(|impact| impact.names(neighbor))
+        !config_only.contains(&crate::config::neighbor_key(neighbor))
+            && !diff
+                .effective_neighbor_impact
+                .iter()
+                .any(|impact| impact.names(neighbor))
     }) {
         return Err(ConfigTransactionApplyError::Internal(
             "peer-session reshape executor received non-reshape neighbor changes".to_string(),

@@ -2576,6 +2576,16 @@ pub(crate) const TRANSACTION_SESSION_RESHAPE_SECTION: &str = "effective neighbor
 /// Interface-only `[[neighbors]]`: staged with the full candidate snapshot and
 /// reconciled by the peer manager once the commit clears the stage.
 pub(crate) const TRANSACTION_INTERFACE_ONLY_SECTION: &str = "[[neighbors]] interface-only";
+/// Sections of one family: its executors stage the full candidate snapshot. The
+/// live-impact section stems from a policy, peer-group or chain edit.
+const TRANSACTION_CATALOG_SECTIONS: [&str; 6] = [
+    TRANSACTION_PEER_GROUP_CATALOG_SECTION,
+    TRANSACTION_POLICY_DEFINITIONS_SECTION,
+    TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION,
+    TRANSACTION_POLICY_GLOBAL_CHAINS_SECTION,
+    TRANSACTION_POLICY_LIVE_IMPACT_SECTION,
+    TRANSACTION_INTERFACE_ONLY_SECTION,
+];
 /// Diagnostic settings that a session reads when it establishes. They ride in
 /// the full candidate snapshot, so they combine with every family but FIB.
 pub(crate) const TRANSACTION_NEXT_SESSION_SECTIONS: [&str; 2] =
@@ -3842,6 +3852,14 @@ pub struct NeighborChangeSummary {
     /// Whether a SIGHUP of the diff ends the session.
     #[serde(skip)]
     pub resets_session: bool,
+}
+
+impl NeighborChangeSummary {
+    /// Whether the neighbor resolves to the settings that it already has.
+    pub(crate) fn config_only(&self) -> bool {
+        !self.changes.is_empty()
+            && (self.changes.iter()).all(|c| c.impact == Some(ConfigFieldImpact::ConfigOnly))
+    }
 }
 
 impl ConfigDiff {
@@ -5188,17 +5206,7 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
             .supported_sections
             .push(TRANSACTION_NEIGHBOR_DELETE_SECTION.to_string());
     }
-    // The interface-only executor stages the full snapshot. Spelling out
-    // static defaults alongside it requires no second executor.
-    if !diff.neighbors.changed.is_empty()
-        && (!diff.interface_only_neighbors_changed
-            || diff.neighbors.changed.iter().any(|n| {
-                n.changes.is_empty()
-                    || n.changes
-                        .iter()
-                        .any(|c| c.impact != Some(ConfigFieldImpact::ConfigOnly))
-            }))
-    {
+    if !diff.neighbors.changed.is_empty() {
         class
             .supported_sections
             .push(TRANSACTION_NEIGHBOR_MODIFY_SECTION.to_string());
@@ -5298,6 +5306,13 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
         if changed {
             class.supported_sections.push(section.to_string());
         }
+    }
+    // Every catalog executor stages the full snapshot, so neighbors that only
+    // spell out their settings need no second executor next to it.
+    if (class.supported_sections.iter()).any(|s| TRANSACTION_CATALOG_SECTIONS.contains(&s.as_str()))
+        && (diff.neighbors.changed.iter()).all(NeighborChangeSummary::config_only)
+    {
+        (class.supported_sections).retain(|s| s != TRANSACTION_NEIGHBOR_MODIFY_SECTION);
     }
     if !transaction_sections_are_one_family(&class.supported_sections) {
         class
@@ -5599,11 +5614,12 @@ fn session_reshape_transaction(diff: &ConfigDiff) -> bool {
         return true;
     }
     diff.neighbors.changed.iter().all(|neighbor| {
-        diff.effective_neighbor_impact.iter().any(|impact| {
-            !impact.is_dynamic_range
-                && impact.address == neighbor.address
-                && impact.interface == neighbor.interface
-        })
+        neighbor.config_only()
+            || diff.effective_neighbor_impact.iter().any(|impact| {
+                !impact.is_dynamic_range
+                    && impact.address == neighbor.address
+                    && impact.interface == neighbor.interface
+            })
     })
 }
 
@@ -5622,17 +5638,7 @@ fn transaction_sections_are_one_family(sections: &[String]) -> bool {
             | TRANSACTION_NEIGHBOR_MODIFY_SECTION => {
                 has_static_neighbor = true;
             }
-            TRANSACTION_PEER_GROUP_CATALOG_SECTION
-            | TRANSACTION_POLICY_DEFINITIONS_SECTION
-            | TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION
-            | TRANSACTION_POLICY_GLOBAL_CHAINS_SECTION
-            // The live-impact section co-occurs with the catalog record sections
-            // it stems from (a policy/peer-group/chain edit), so it counts as
-            // the same family rather than tripping the mixed-family guard.
-            | TRANSACTION_POLICY_LIVE_IMPACT_SECTION
-            | TRANSACTION_INTERFACE_ONLY_SECTION => {
-                has_catalog = true;
-            }
+            section if TRANSACTION_CATALOG_SECTIONS.contains(&section) => has_catalog = true,
             // The FIB executor adopts only the tables; every other one adopts
             // the full candidate, which carries these settings.
             section if TRANSACTION_NEXT_SESSION_SECTIONS.contains(&section) => {

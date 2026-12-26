@@ -248,7 +248,10 @@ or undoing the transaction restores inheritance.
 
 This also applies when you send back the output of `rbgp config effective`.
 It spells out many defaults and inherited values. Replace every `<redacted>`
-placeholder with the real secret before submitting the file.
+placeholder with the real secret before submitting the file. A peer-group edit
+that leaves the settings of these neighbors alone can go into the same
+transaction. An edit that also changes their policies cannot (`mixed
+transaction families`): send it first, or use SIGHUP.
 
 A transaction that changes only these fields of a static `[[neighbors]]` entry
 applies them in place, as SIGHUP does, and the session stays up:

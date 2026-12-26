@@ -7594,6 +7594,50 @@ fn transaction_targets_select_one_of_same_address_neighbors() {
     assert_eq!(reshaped, [("fe80::5".to_string(), Some("lo"))]);
 }
 
+/// A group edit resets its members, while another neighbor in the same file only
+/// writes out the value it inherits. What the plan offers must be applicable.
+#[test]
+fn a_group_edit_commits_next_to_a_neighbor_that_only_writes_out_its_settings() {
+    let load = |edge: u32, port: u32, own: &str| {
+        let toml = base_toml(&format!(
+            r#"
+[peer_groups.edge]
+hold_time = {edge}
+[peer_groups.core]
+hold_time = 90
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65003
+peer_group = "edge"
+[[neighbors]]
+address = "10.0.0.4"
+remote_asn = 65004
+peer_group = "core"
+{own}
+[[neighbors]]
+interface = "swp1"
+remote_asn = "external"
+families = ["ipv6_unicast"]
+hold_time = {port}
+"#
+        ));
+        Config::load_toml_with_diagnostics(&toml, "group edit").unwrap()
+    };
+    let previous = load(90, 90, "");
+    for (edge, port, reset) in [(60, 90, vec!["10.0.0.3"]), (90, 60, vec![])] {
+        let candidate = load(edge, port, "hold_time = 90");
+        let diff = crate::config::diff_config(&previous, &candidate);
+        let class = crate::config::classify_config_transaction_v1(&diff);
+        assert!(class.is_committable(), "{class:?}");
+        let family = apply_family(&class.supported_sections);
+        assert!(matches!(family, Some(ApplyFamily::PeerSessionReshape)));
+        let scope = TransactionConfigScope::Full;
+        let targets = resolve_peer_session_reshape_targets(&previous, &candidate, scope).unwrap();
+        let targets = targets.static_targets.iter().map(|t| t.address.to_string());
+        assert_eq!(targets.collect::<Vec<_>>(), reset);
+    }
+}
+
 fn resolved_dynamic_policy_target(toml: &str, address: &str) -> ResolvedPeerPolicy {
     let config =
         Config::load_toml_with_diagnostics(toml, "dynamic policy config").expect("valid TOML");
