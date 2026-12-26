@@ -365,8 +365,18 @@ impl RibManager {
                 .is_some_and(AdmittedKeyView::takes_group_pool)
         {
             let lists = ledger.live_release_lists(self.unicast_release.key_lists);
-            for afi in lists.into_iter().flatten() {
-                self.join_release_key_list(&[peer], afi);
+            // A table that goes out in this turn and has no list left needs the
+            // pool, or each client would note all of its keys.
+            let pool = [Afi::Ipv4, Afi::Ipv6].into_iter().any(|afi| {
+                !lists.contains(&Some(afi))
+                    && !self.initial_selection_deferred((afi, Safi::Unicast))
+                    && self.indexed_prefixes(afi) > REGISTRATION_PAGE_SIZE
+                    && self.peer_sendable_families[&peer].contains(&(afi, Safi::Unicast))
+            });
+            if !pool {
+                for afi in lists.into_iter().flatten() {
+                    self.join_release_key_list(&[peer], afi);
+                }
             }
         }
         pending

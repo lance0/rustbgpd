@@ -1,6 +1,8 @@
 //! Clients that are up before the first awaited source share one key list
 //! during the release. Each test acts in the middle of that release.
 
+mod late_order;
+
 use super::super::update_groups::batch_replacements;
 use super::early_clients::{Table, early_client};
 use super::*;

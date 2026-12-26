@@ -8,6 +8,7 @@
 //! given only the final state.
 
 mod late_clients;
+mod late_flaps;
 mod live_family;
 mod record_in_use;
 mod restarting_source;

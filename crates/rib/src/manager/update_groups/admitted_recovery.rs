@@ -2940,7 +2940,9 @@ impl AdmittedRecovery {
     ) -> [Option<Afi>; 2] {
         let [v4, v6] = handles.map(|handle| handle.and_then(|h| self.snapshot_index(h)));
         let mut order = [v4.map(|_| Afi::Ipv4), v6.map(|_| Afi::Ipv6)];
-        if v6.is_some_and(|i| self.snapshots[i].next.is_some()) {
+        // The older list comes first, as in a client that was up for both
+        // releases. Every link goes from the older list to the newer one.
+        if v6.is_some() && v6 < v4 {
             order.reverse();
         }
         order
