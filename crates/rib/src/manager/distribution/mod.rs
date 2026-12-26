@@ -16544,6 +16544,15 @@ impl RibManager {
                                     .map(crate::route::EvpnRibRoute::key),
                             );
                         }
+                        // A refused route can be received but no longer selected.
+                        let refused = self.peer_unexportable.get(&peer);
+                        all.extend(refused.into_iter().flatten().filter_map(|key| {
+                            checkpoint();
+                            match key {
+                                ExactExportKey::Evpn(key) => Some(*key),
+                                _ => None,
+                            }
+                        }));
                         if let Some(handle) = private_evpn_recovery
                             && let Ok(Some(proof)) = self.evpn_recovery.proof(handle)
                         {
@@ -17805,6 +17814,7 @@ impl RibManager {
                         // a drain stages here.
                         let rr_clients = &self.peer_is_rr_client;
                         let readiness = &self.replacement_readiness;
+                        let refused = self.peer_unexportable.get(&peer);
                         let mut stage =
                             |intern: &mut crate::attr_intern::AttrInternTable,
                              admission: &mut ExportAdmission,
@@ -17814,6 +17824,12 @@ impl RibManager {
                                     drain_budget,
                                     |keys| {
                                         let before = evpn_announce.len() + evpn_withdraw.len();
+                                        let offered = evpn_announce.len();
+                                        let mut checkpoint = || {
+                                            super::checkpoint_with_summary_reader(
+                                                readiness, None, false, live,
+                                            );
+                                        };
                                         Self::stage_evpn_routes_with_checkpoint(
                                             loc_rib,
                                             rib_out,
@@ -17839,12 +17855,14 @@ impl RibManager {
                                             &mut evpn_withdraw,
                                             is_force,
                                             Some((&mut *intern, &mut *admission)),
-                                            &mut || {
-                                                super::checkpoint_with_summary_reader(
-                                                    readiness, None, false, live,
-                                                );
-                                            },
+                                            &mut checkpoint,
                                         );
+                                        stale_refusals.extend(Self::stale_evpn_refusals(
+                                            refused,
+                                            keys,
+                                            &evpn_announce[offered..],
+                                            &mut checkpoint,
+                                        ));
                                         evpn_announce.len() + evpn_withdraw.len() - before
                                     },
                                 )
