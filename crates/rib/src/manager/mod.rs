@@ -2521,7 +2521,7 @@ fn service_replacement_readiness(context: &ReplacementReadinessContext, force: b
     );
 }
 
-#[inline(never)]
+#[inline]
 fn service_replacement_readiness_with_origin(
     context: &ReplacementReadinessContext,
     force: bool,
@@ -2535,6 +2535,23 @@ fn service_replacement_readiness_with_origin(
     {
         return;
     }
+    service_replacement_readiness_slow(
+        context,
+        force,
+        live,
+        #[cfg(feature = "bench-internals")]
+        cleanup_body,
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn service_replacement_readiness_slow(
+    context: &ReplacementReadinessContext,
+    force: bool,
+    live: Option<&RibManager>,
+    #[cfg(feature = "bench-internals")] cleanup_body: bool,
+) {
     let mut readiness = context
         .state
         .lock()
