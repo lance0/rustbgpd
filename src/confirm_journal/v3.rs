@@ -998,15 +998,16 @@ fn unsafe_directory(path: &Path, mode: u32, owner: u32, daemon: u32) -> Option<S
     if owner == daemon && mode & 0o022 == 0 {
         return None;
     }
-    let path = path.display();
     // No command for a directory of another user or with the sticky bit: it
-    // can be a shared one, such as /tmp.
-    let fix = if owner == daemon && mode & 0o1000 == 0 {
-        let quoted = path.to_string().replace('\'', r"'\''");
-        format!("run `chmod go-w '{quoted}'`")
-    } else {
-        format!("use a directory that uid {daemon} owns and no other user writes to")
+    // can be a shared one, such as /tmp. None either for a path that cannot
+    // be printed exactly.
+    let fix = match path.to_str() {
+        Some(exact) if owner == daemon && mode & 0o1000 == 0 => {
+            format!("run `chmod go-w '{}'`", exact.replace('\'', r"'\''"))
+        }
+        _ => format!("use a directory that uid {daemon} owns and no other user writes to"),
     };
+    let path = path.display();
     Some(format!(
         "directory {path} has mode {mode:04o} and owner uid {owner}, but it must belong to \
          the daemon (uid {daemon}) and not be group- or world-writable; {fix}"
@@ -1768,6 +1769,10 @@ mod tests {
                 "{shared}"
             );
         }
+        // The printed name of this directory would be another directory.
+        let inexact = Path::new(OsStr::from_bytes(b"/srv/\xff"));
+        let inexact = unsafe_directory(inexact, 0o775, 1000, 1000).unwrap();
+        assert!(!inexact.contains("chmod"), "{inexact}");
     }
 
     #[test]
