@@ -5,6 +5,7 @@
 use std::future::{Future, poll_fn};
 use std::task::Poll;
 
+use super::super::outbound_owing::PeerOwing;
 use super::*;
 use crate::loc_rib::{
     PAGE_CANDIDATE_BUDGET, REGISTRATION_PAGE_SIZE, TEST_PAGE_CANDIDATES, TEST_PAGE_ROWS,
@@ -339,9 +340,8 @@ async fn join_orr_at_once(routes: usize, clients: u8) -> (usize, f64) {
     (peak, median_tables)
 }
 
-/// Work-count regression for Cell 4 (ORR without Add-Path): red on `18a2ecada`,
-/// green after paging ORR private first tables. Peak candidate reads per step
-/// stay flat across table size and client count (K = 8 -> 32).
+/// ORR without Add-Path: the most candidates read in one step stay flat across
+/// table size and client count.
 #[tokio::test(start_paused = true)]
 async fn orr_first_table_reads_one_page_per_step() {
     let page = REGISTRATION_PAGE_SIZE * 2;
@@ -359,9 +359,8 @@ async fn orr_first_table_reads_one_page_per_step() {
     );
 }
 
-/// Work-count regression for Cell 5 (dual-stack Add-Path client while IPv6 is
-/// held after restart): red on `18a2ecada`, green after allowing a held sibling
-/// unicast family beside a live one.
+/// A dual-stack Add-Path client while IPv6 is held after a restart reads one
+/// page per step.
 #[tokio::test(start_paused = true)]
 #[expect(
     clippy::too_many_lines,
@@ -570,7 +569,7 @@ async fn add_path_dual_stack_beside_held_family_reads_one_page_per_step() {
 
 /// Candidate-budget regression: prefixes with 200 candidates each must count
 /// their candidates toward `PAGE_CANDIDATE_BUDGET` (16,384), not just 1 per
-/// prefix. Red on `18a2ecada` for both ORR and Add-Path.
+/// prefix.
 #[tokio::test(start_paused = true)]
 #[expect(
     clippy::too_many_lines,
@@ -872,8 +871,6 @@ fn pending_and_registered_first_table_answers_agree_for_orr_and_dual_stack_hold(
     }
 }
 
-// ---- Random-history differential oracle (3,072 seeds) ----
-
 struct Rng(u64);
 
 impl Rng {
@@ -895,79 +892,284 @@ impl Rng {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum OracleMode {
-    OrrV4,
-    AddPathDualStackHeld,
-    OrrDualStackHeld,
-    OrrAddPathV4,
-}
+const LATE_WAITER: Ipv4Addr = Ipv4Addr::new(10, 255, 2, 2);
+const FLAPPER: Ipv4Addr = Ipv4Addr::new(10, 255, 1, 3);
+const CLIENT: Ipv4Addr = Ipv4Addr::new(10, 210, 0, 1);
+const FRESH: Ipv4Addr = Ipv4Addr::new(10, 211, 0, 1);
 
-impl OracleMode {
-    fn from_seed(seed: u64) -> Self {
-        match seed % 4 {
-            0 => Self::OrrV4,
-            1 => Self::AddPathDualStackHeld,
-            2 => Self::OrrDualStackHeld,
-            _ => Self::OrrAddPathV4,
-        }
-    }
+type Row = (PeerId, IpAddr, Vec<PathAttribute>);
 
-    fn dual_stack_held(self) -> bool {
-        matches!(self, Self::AddPathDualStackHeld | Self::OrrDualStackHeld)
-    }
-
-    fn has_orr(self) -> bool {
-        matches!(
-            self,
-            Self::OrrV4 | Self::OrrDualStackHeld | Self::OrrAddPathV4
-        )
-    }
-
-    fn add_path_limit(self) -> u32 {
-        match self {
-            Self::AddPathDualStackHeld | Self::OrrAddPathV4 => 2,
-            Self::OrrV4 | Self::OrrDualStackHeld => 0,
-        }
-    }
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-struct WireState {
-    routes: BTreeMap<(Prefix, u32), (PeerId, IpAddr, u32)>,
+#[derive(Default)]
+struct Reader {
+    rows: BTreeMap<(Prefix, u32), Row>,
     markers: HashMap<(Afi, Safi), usize>,
+    /// Rows received although held as they were.
+    repeats: Vec<Prefix>,
 }
 
-impl WireState {
-    fn path_sets(&self) -> BTreeMap<Prefix, BTreeSet<(PeerId, IpAddr, u32)>> {
-        let mut by_prefix: BTreeMap<Prefix, BTreeSet<(PeerId, IpAddr, u32)>> = BTreeMap::new();
-        for (&(prefix, _path_id), &val) in &self.routes {
-            by_prefix.entry(prefix).or_default().insert(val);
-        }
-        by_prefix
+fn family(prefix: &Prefix) -> (Afi, Safi) {
+    if matches!(prefix, Prefix::V4(_)) {
+        V4
+    } else {
+        V6
     }
+}
 
-    fn apply(&mut self, update: &OutboundRouteUpdate) {
-        for &(prefix, path_id) in update.withdraw.iter().chain(update.shared_withdraw.iter()) {
-            self.routes.remove(&(prefix, path_id));
+impl Reader {
+    fn take(&mut self, update: &OutboundRouteUpdate, due: &dyn Fn((Afi, Safi), &Self)) {
+        for key in update.withdraw.iter().chain(update.shared_withdraw.iter()) {
+            self.rows.remove(key);
         }
         for route in update.announce.iter() {
-            let lp = route
-                .attributes
-                .iter()
-                .find_map(|a| match a {
-                    PathAttribute::LocalPref(lp) => Some(*lp),
-                    _ => None,
-                })
-                .unwrap_or(0);
-            self.routes.insert(
-                (route.prefix, route.path_id),
-                (route.peer, route.next_hop, lp),
+            let row: Row = (
+                route.peer,
+                route.next_hop,
+                route.attributes.iter().cloned().collect(),
             );
+            let old = self.rows.insert((route.prefix, route.path_id), row.clone());
+            if old == Some(row) {
+                self.repeats.push(route.prefix);
+            }
         }
-        for &family in &update.end_of_rib {
-            *self.markers.entry(family).or_default() += 1;
+        if update.refresh_markers.is_empty() {
+            for &f in &update.end_of_rib {
+                *self.markers.entry(f).or_default() += 1;
+                due(f, self);
+            }
         }
+    }
+
+    fn paths(&self, families: &[(Afi, Safi)]) -> BTreeMap<Prefix, Vec<String>> {
+        let mut by: BTreeMap<Prefix, Vec<String>> = BTreeMap::new();
+        for ((prefix, _), row) in &self.rows {
+            if families.contains(&family(prefix)) {
+                by.entry(*prefix).or_default().push(format!("{row:?}"));
+            }
+        }
+        for rows in by.values_mut() {
+            rows.sort();
+        }
+        by
+    }
+}
+
+fn received(
+    peer: Ipv4Addr,
+    session_id: u64,
+    announced: Vec<Route>,
+    withdrawn: Vec<(Prefix, u32)>,
+) -> RibUpdate {
+    RibUpdate::RoutesReceived {
+        session_id,
+        peer: peer_v4(peer),
+        announced,
+        withdrawn,
+        flowspec_announced: Vec::new(),
+        flowspec_withdrawn: Vec::new(),
+        evpn_announced: Vec::new(),
+        evpn_withdrawn: Vec::new(),
+        validated_with: None,
+    }
+}
+
+fn install_limits(manager: &mut RibManager, txn: u64, peer: PeerId, ipv4: u32, ipv6: u32) {
+    let pair = crate::update::OutboundPrefixLimitPair {
+        ipv4: std::num::NonZeroU32::new(ipv4),
+        ipv6: std::num::NonZeroU32::new(ipv6),
+    };
+    let config = crate::update::OutboundPrefixLimitConfig {
+        neighbors: [(peer.addr().into(), pair)].into_iter().collect(),
+        interfaces: HashMap::new(),
+        groups: HashMap::new(),
+    };
+    let (reply, mut rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::PrepareOutboundPrefixLimits { txn, config, reply });
+    if !matches!(rx.try_recv(), Ok(Ok(()))) {
+        return;
+    }
+    let (reply, _rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::ApplyOutboundPrefixLimits {
+        txn,
+        activate: true,
+        reply,
+    });
+}
+
+struct Session {
+    manager: RibManager,
+    rx: mpsc::Receiver<OutboundRouteUpdate>,
+    reader: Reader,
+    id: u64,
+    capacity: usize,
+    paused: bool,
+    /// The step of the last change of each prefix.
+    changed: HashMap<Prefix, usize>,
+    joined: usize,
+    now: usize,
+    faults: Vec<String>,
+    /// The export policy or a limit changed since the join.
+    judged: bool,
+}
+
+fn client() -> PeerId {
+    peer_v4(CLIENT)
+}
+
+impl Session {
+    fn read(&mut self) {
+        if self.paused {
+            return;
+        }
+        let faults = std::cell::RefCell::new(Vec::new());
+        while let Ok(update) = self.rx.try_recv() {
+            let due = |f: (Afi, Safi), reader: &Reader| {
+                if reader.markers[&f] > 1 {
+                    faults
+                        .borrow_mut()
+                        .push(format!("second End-of-RIB of {f:?}"));
+                    return;
+                }
+                if self.judged {
+                    return;
+                }
+                let held: HashSet<Prefix> = reader.rows.keys().map(|(p, _)| *p).collect();
+                let denied = self.manager.policy_filtered_routes.get(&client());
+                for route in self.manager.loc_rib.iter() {
+                    let quiet = self
+                        .changed
+                        .get(&route.prefix)
+                        .is_none_or(|&at| at < self.joined);
+                    if family(&route.prefix) == f
+                        && quiet
+                        && !held.contains(&route.prefix)
+                        && !denied.is_some_and(|denied| denied.contains_key(&route.prefix))
+                    {
+                        faults
+                            .borrow_mut()
+                            .push(format!("End-of-RIB of {f:?} before {:?}", route.prefix));
+                    }
+                }
+            };
+            self.reader.take(&update, &due);
+        }
+        self.faults.extend(faults.into_inner());
+    }
+
+    fn step(&mut self) {
+        self.read();
+        self.manager.settle_orr_rebuild();
+        if self.manager.source_departure.is_some() {
+            self.manager.advance_source_departure();
+        }
+        if self.manager.unicast_release_runnable() {
+            self.manager.advance_unicast_release();
+        }
+        if self.manager.resync_tick_pending() || self.manager.eor_retry_pending(client()) {
+            let _ = self.manager.resync_dirty_peers(true);
+        }
+        self.read();
+    }
+
+    fn quiet(&self) -> bool {
+        !self.manager.loc_rib.first_table_open(client())
+            && self.manager.source_departure.is_none()
+            && !self.manager.unicast_release_runnable()
+            && !self.manager.resync_tick_pending()
+            && !self.manager.eor_retry_pending(client())
+    }
+
+    fn settle(&mut self, steps: usize) -> bool {
+        self.paused = false;
+        for _ in 0..steps {
+            self.step();
+            drain_route_chunks(&mut self.manager);
+            if self.quiet() {
+                self.read();
+                return true;
+            }
+        }
+        false
+    }
+
+    fn change(
+        &mut self,
+        source: Ipv4Addr,
+        id: u64,
+        announced: Vec<Route>,
+        withdrawn: Vec<(Prefix, u32)>,
+    ) {
+        let gone = withdrawn.iter().map(|w| w.0);
+        for prefix in announced.iter().map(|r| r.prefix).chain(gone) {
+            self.changed.insert(prefix, self.now);
+        }
+        self.manager
+            .handle_update(received(source, id, announced, withdrawn));
+        drain_route_chunks(&mut self.manager);
+    }
+
+    fn markers(&self, f: (Afi, Safi)) -> usize {
+        self.reader.markers.get(&f).copied().unwrap_or(0)
+    }
+
+    fn state(&self) -> String {
+        format!(
+            "open {} dirty {} force {} deferred {:?} may hold {:?} rows {} markers {:?} owing {:?}",
+            self.manager.loc_rib.first_table_open(client()),
+            self.manager.dirty_peers.contains(&client()),
+            self.manager.force_outbound_peers.contains(&client()),
+            [V4, V6].map(|f| self.manager.selection_deferred(f)),
+            [V4, V6].map(|f| self
+                .manager
+                .selection_deferral
+                .as_ref()
+                .is_some_and(|d| d.may_hold_family(f))),
+            self.reader.rows.len(),
+            self.reader.markers,
+            self.manager.owing(client()).map(PeerOwing::rendered),
+        )
+    }
+}
+
+fn next_hop_of(source: Ipv4Addr) -> IpAddr {
+    if source == SRC_Y {
+        orr_nh_y()
+    } else {
+        orr_nh_x()
+    }
+}
+
+struct Shape {
+    orr: bool,
+    add_path: u32,
+    dual: bool,
+    /// The family a hold keeps back, if any.
+    held: Option<(Afi, Safi)>,
+}
+
+fn shape(seed: u64) -> Shape {
+    let (orr, add_path) =
+        [(true, 0), (false, 2), (true, 2), (false, u32::MAX)][usize::try_from(seed % 4).unwrap()];
+    let held = [None, Some(V6), Some(V4), Some(V6)][usize::try_from(seed / 4 % 4).unwrap()];
+    Shape {
+        orr,
+        add_path,
+        dual: held.is_some() || seed.is_multiple_of(3),
+        held,
+    }
+}
+
+fn waiter_up(manager: &mut RibManager, addr: Ipv4Addr, id: u64, f: (Afi, Safi)) {
+    for update in receive_only_waiter(peer_v4(addr), id, &[f]) {
+        manager.handle_update(update);
+    }
+}
+
+fn eor(peer: Ipv4Addr, session_id: u64, f: (Afi, Safi)) -> RibUpdate {
+    RibUpdate::EndOfRib {
+        peer: peer_v4(peer),
+        session_id,
+        afi: f.0,
+        safi: f.1,
     }
 }
 
@@ -992,934 +1194,460 @@ fn oracle_policy(kind: usize) -> Option<rustbgpd_policy::PolicyChain> {
     }
 }
 
-struct Arm {
-    manager: RibManager,
-    rx: Option<mpsc::Receiver<OutboundRouteUpdate>>,
-    wire: WireState,
-    session_id: u64,
-    capacity: usize,
-    paused: bool,
-}
-
-impl Arm {
-    fn new(mode: OracleMode, paged: bool, capacity: usize) -> Self {
-        let (_tx, rib_rx) = mpsc::channel(64);
-        let mut manager = RibManager::new(
-            rib_rx,
-            dummy_query_rx(),
-            None,
-            Some(CLUSTER_ID),
-            BgpMetrics::new(),
-        );
-        if mode.dual_stack_held() {
-            manager = manager.with_selection_deferral(SelectionDeferralConfig {
-                timeout: Duration::from_mins(5),
-                waiters: vec![
-                    SelectionDeferralWaiterConfig {
-                        peer: peer_v4(SRC_X).into(),
-                        families: vec![V4],
-                    },
-                    SelectionDeferralWaiterConfig {
-                        peer: peer_v4(V6_WAITER).into(),
-                        families: vec![V6],
-                    },
-                ],
-            });
-        }
-        if paged {
-            manager.initial_dump_defer_min_routes = 1;
-            manager.initial_member_replays.min_routes = Some(1);
-        } else {
-            manager.initial_dump_defer_min_routes = usize::MAX;
-            manager.initial_member_replays.min_routes = Some(usize::MAX);
-        }
-        manager.flush_poll_budget = Duration::ZERO;
-        register_rr_source(&mut manager, ORR_FEED, 1);
-        register_rr_source_with_families(&mut manager, SRC_X, 1, vec![V4]);
-        register_rr_source(&mut manager, SRC_Y, 1);
-        if mode.dual_stack_held() {
-            register_rr_source_with_families(&mut manager, V6_WAITER, 1, vec![V4, V6]);
-        }
-        Self {
-            manager,
-            rx: None,
-            wire: WireState::default(),
-            session_id: 0,
-            capacity,
-            paused: false,
-        }
-    }
-
-    fn drain_wire(&mut self) {
-        if self.paused {
-            return;
-        }
-        if let Some(rx) = &mut self.rx {
-            while let Ok(update) = rx.try_recv() {
-                self.wire.apply(&update);
-            }
-        }
-    }
-
-    fn step(&mut self, peer: PeerId) {
-        self.drain_wire();
-        self.manager.settle_orr_rebuild();
-        if self.manager.source_departure.is_some() {
-            self.manager.advance_source_departure();
-        }
-        if self.manager.unicast_release_runnable() {
-            self.manager.advance_unicast_release();
-        }
-        if self.manager.resync_tick_pending() || self.manager.eor_retry_pending(peer) {
-            let _ = self.manager.resync_dirty_peers(true);
-        }
-        self.drain_wire();
-    }
-
-    fn settle(&mut self, peer: PeerId) {
-        self.paused = false;
-        for _ in 0..20_000 {
-            self.step(peer);
-            drain_route_chunks(&mut self.manager);
-            if !self.manager.loc_rib.first_table_open(peer)
-                && !self.manager.dirty_peers.contains(&peer)
-                && !self.manager.force_outbound_peers.contains(&peer)
-                && self.manager.owing(peer).is_none()
-                && self.manager.source_departure.is_none()
-                && !self.manager.unicast_release_runnable()
-                && !self.manager.resync_tick_pending()
-                && !self.manager.eor_retry_pending(peer)
-            {
-                break;
-            }
-        }
-        self.drain_wire();
-    }
-}
-
 #[expect(
     clippy::too_many_lines,
-    reason = "differential random-history oracle drives all interleaved event classes in one seed loop"
+    reason = "one random history with every event, and its checks"
 )]
-fn run_oracle_seed(seed: u64) {
-    let mode = OracleMode::from_seed(seed);
-    let mut rng = Rng::new(seed);
-    let capacity = [2usize, 3, 4, 64][rng.next(4)];
-    let client_addr = Ipv4Addr::new(10, 210, 0, 1);
-    let client_peer = peer_v4(client_addr);
-    let mut paged = Arm::new(mode, true, capacity);
-    let mut reference = Arm::new(mode, false, 4096);
-
-    let sendable = if mode.dual_stack_held() {
-        vec![V4, V6]
-    } else {
-        vec![V4]
-    };
-    let vantage = mode.has_orr().then(orr_vantage_b);
-    let add_path: Vec<_> = if mode.add_path_limit() > 0 {
-        sendable
-            .iter()
-            .copied()
-            .map(|f| (f, mode.add_path_limit()))
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    // Initial BGP-LS topology (sometimes start unresolved!).
-    let init_topo = rng.next(3);
-    if init_topo != 2 {
-        let topo = if init_topo == 0 {
-            square_topology(ORR_FEED)
-        } else {
-            flipped_square_topology(ORR_FEED)
-        };
-        for arm in [&mut paged, &mut reference] {
-            arm.manager.handle_update(RibUpdate::BgpLsRoutesReceived {
-                session_id: 1,
-                peer: peer_v4(ORR_FEED),
-                announced: topo.clone(),
-                withdrawn: Vec::new(),
-            });
-        }
-    }
-
-    // Seed 18 IPv4 prefixes (and 6 IPv6 prefixes when dual-stack) + optional local blackholes.
-    let mut initial_x = Vec::new();
-    let mut initial_y = Vec::new();
-    for i in 0..18 {
-        let comm_x = if rng.next(4) == 0 {
-            vec![0xFDE8_0001]
-        } else {
-            Vec::new()
-        };
-        let comm_y = if rng.next(4) == 0 {
-            vec![0xFDE8_0001]
-        } else {
-            Vec::new()
-        };
-        initial_x.push(ibgp_route(v4_prefix(i), SRC_X, orr_nh_x(), 100, comm_x));
-        if rng.next(3) != 0 {
-            initial_y.push(ibgp_route(v4_prefix(i), SRC_Y, orr_nh_y(), 100, comm_y));
-        }
-    }
-    let initial_v6: Vec<Route> = if mode.dual_stack_held() {
-        (0..6)
-            .map(|i| ibgp_route(v6_prefix(i), V6_WAITER, orr_nh_x(), 100, Vec::new()))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let init_bh_v6 = mode.dual_stack_held() && rng.next(2) == 0;
-    for arm in [&mut paged, &mut reference] {
-        for (src, routes) in [(SRC_X, &initial_x), (SRC_Y, &initial_y)] {
-            arm.manager.handle_update(RibUpdate::RoutesReceived {
-                session_id: 1,
-                peer: peer_v4(src),
-                announced: routes.clone(),
-                withdrawn: Vec::new(),
-                flowspec_announced: Vec::new(),
-                flowspec_withdrawn: Vec::new(),
-                evpn_announced: Vec::new(),
-                evpn_withdrawn: Vec::new(),
-                validated_with: None,
-            });
-            drain_route_chunks(&mut arm.manager);
-        }
-        if !initial_v6.is_empty() {
-            arm.manager.handle_update(RibUpdate::RoutesReceived {
-                session_id: 1,
-                peer: peer_v4(V6_WAITER),
-                announced: initial_v6.clone(),
-                withdrawn: Vec::new(),
-                flowspec_announced: Vec::new(),
-                flowspec_withdrawn: Vec::new(),
-                evpn_announced: Vec::new(),
-                evpn_withdrawn: Vec::new(),
-                validated_with: None,
-            });
-            drain_route_chunks(&mut arm.manager);
-        }
-        if init_bh_v6 {
-            let (reply, mut rx) = oneshot::channel();
-            arm.manager.handle_update(RibUpdate::InjectRoute {
-                route: local_blackhole_route(v6_prefix(100)),
-                reply,
-            });
-            rx.try_recv().unwrap().unwrap();
-        }
-        if mode.dual_stack_held() {
-            arm.manager.handle_update(RibUpdate::EndOfRib {
-                peer: peer_v4(SRC_X),
-                session_id: 1,
-                afi: Afi::Ipv4,
-                safi: Safi::Unicast,
-            });
-            drain_unicast_release(&mut arm.manager);
-        }
-    }
-
-    // Join client on both arms (paged must open a first-table scan!).
-    let init_policy = oracle_policy(rng.next(4));
-    for arm in [&mut paged, &mut reference] {
-        arm.session_id += 1;
-        let (out_tx, out_rx) = mpsc::channel(arm.capacity);
-        arm.rx = Some(out_rx);
-        arm.wire = WireState::default();
-        arm.manager.handle_update(rr_client_peer_up(
-            client_addr,
-            arm.session_id,
-            out_tx,
-            sendable.clone(),
-            vantage,
-            add_path.clone(),
-            init_policy.clone(),
-        ));
-    }
-    assert!(
-        paged.manager.loc_rib.first_table_open(client_peer),
-        "seed {seed} ({mode:?}): paged arm must open a first-table scan"
-    );
-    assert!(
-        !reference.manager.loc_rib.first_table_open(client_peer),
-        "seed {seed} ({mode:?}): reference arm must join in one step"
-    );
-
-    let mut v6_released = !mode.dual_stack_held();
-    let mut topo_present = init_topo != 2;
-    let mut current_policy_kind = 0usize;
-
-    for step_idx in 0..24 {
-        // Advance paged arm by 0..=2 steps to interleave events between pages!
-        let polls = rng.next(3);
-        for _ in 0..polls {
-            paged.step(client_peer);
-            reference.step(client_peer);
-        }
-        // Randomly toggle receiver backpressure on the paged arm's small queue.
-        if rng.next(5) == 0 {
-            paged.paused = !paged.paused;
-        }
-        let op = rng.next(11);
-        match op {
-            0..=2 => {
-                // Announce or update a unicast route (including non-Loc-RIB-best candidate).
-                let idx = rng.next(20);
-                let src_is_x = rng.next(2) == 0;
-                let (src, nh) = if src_is_x {
-                    (SRC_X, orr_nh_x())
-                } else {
-                    (SRC_Y, orr_nh_y())
-                };
-                let lp = [90, 100, 110][rng.next(3)];
-                let comm = if rng.next(3) == 0 {
-                    vec![0xFDE8_0001]
-                } else {
-                    Vec::new()
-                };
-                let prefix = if mode.dual_stack_held() && rng.next(4) == 0 {
-                    v6_prefix(idx % 8)
-                } else {
-                    v4_prefix(idx)
-                };
-                let route = ibgp_route(prefix, src, nh, lp, comm);
-                for arm in [&mut paged, &mut reference] {
-                    arm.manager.handle_update(RibUpdate::RoutesReceived {
-                        session_id: 1,
-                        peer: peer_v4(src),
-                        announced: vec![route.clone()],
-                        withdrawn: Vec::new(),
-                        flowspec_announced: Vec::new(),
-                        flowspec_withdrawn: Vec::new(),
-                        evpn_announced: Vec::new(),
-                        evpn_withdrawn: Vec::new(),
-                        validated_with: None,
-                    });
-                    drain_route_chunks(&mut arm.manager);
-                }
-            }
-            3..=4 => {
-                // Withdraw a unicast candidate.
-                let idx = rng.next(20);
-                let src = if rng.next(2) == 0 { SRC_X } else { SRC_Y };
-                let prefix = if mode.dual_stack_held() && rng.next(4) == 0 {
-                    v6_prefix(idx % 8)
-                } else {
-                    v4_prefix(idx)
-                };
-                for arm in [&mut paged, &mut reference] {
-                    arm.manager.handle_update(RibUpdate::RoutesReceived {
-                        session_id: 1,
-                        peer: peer_v4(src),
-                        announced: Vec::new(),
-                        withdrawn: vec![(prefix, 0)],
-                        flowspec_announced: Vec::new(),
-                        flowspec_withdrawn: Vec::new(),
-                        evpn_announced: Vec::new(),
-                        evpn_withdrawn: Vec::new(),
-                        validated_with: None,
-                    });
-                    drain_route_chunks(&mut arm.manager);
-                }
-            }
-            5 => {
-                // BGP-LS topology change: flip costs, withdraw, or restore.
-                let action = rng.next(3);
-                let (announced, withdrawn) = match action {
-                    0 => {
-                        topo_present = true;
-                        (square_topology(ORR_FEED), Vec::new())
-                    }
-                    1 => {
-                        topo_present = true;
-                        (flipped_square_topology(ORR_FEED), Vec::new())
-                    }
-                    _ => {
-                        let w = if topo_present {
-                            topo_present = false;
-                            square_topology(ORR_FEED)
-                                .into_iter()
-                                .map(|r| r.key())
-                                .collect()
-                        } else {
-                            topo_present = true;
-                            Vec::new()
-                        };
-                        let a = if w.is_empty() {
-                            square_topology(ORR_FEED)
-                        } else {
-                            Vec::new()
-                        };
-                        (a, w)
-                    }
-                };
-                for arm in [&mut paged, &mut reference] {
-                    arm.manager.handle_update(RibUpdate::BgpLsRoutesReceived {
-                        session_id: 1,
-                        peer: peer_v4(ORR_FEED),
-                        announced: announced.clone(),
-                        withdrawn: withdrawn.clone(),
-                    });
-                }
-            }
-            6 => {
-                // Export policy change mid-pages.
-                current_policy_kind = (current_policy_kind + 1 + rng.next(3)) % 4;
-                let pol = oracle_policy(current_policy_kind);
-                for arm in [&mut paged, &mut reference] {
-                    let (reply, _rx) = oneshot::channel();
-                    arm.manager
-                        .handle_update(RibUpdate::ReplacePeerExportPolicy {
-                            peer: client_peer,
-                            expected_registration: None,
-                            export_policy: pol.clone(),
-                            reply,
-                        });
-                }
-            }
-            7 => {
-                // Route Refresh or forced outbound resend mid-pages.
-                if rng.next(2) == 0 {
-                    for arm in [&mut paged, &mut reference] {
-                        arm.manager.handle_update(RibUpdate::RouteRefreshRequest {
-                            peer: client_peer,
-                            session_id: arm.session_id,
-                            afi: Afi::Ipv4,
-                            safi: Safi::Unicast,
-                            queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                        });
-                    }
-                } else {
-                    for arm in [&mut paged, &mut reference] {
-                        let (reply, _rx) = oneshot::channel();
-                        arm.manager.handle_update(RibUpdate::RefreshPeerOutbound {
-                            peer: client_peer,
-                            reply,
-                            done: None,
-                        });
-                    }
-                }
-            }
-            8 if !v6_released => {
-                // Release held IPv6 family during IPv4 pages!
-                v6_released = true;
-                for arm in [&mut paged, &mut reference] {
-                    arm.manager.handle_update(RibUpdate::EndOfRib {
-                        peer: peer_v4(V6_WAITER),
-                        session_id: 1,
-                        afi: Afi::Ipv6,
-                        safi: Safi::Unicast,
-                    });
-                }
-            }
-            9 if step_idx % 7 == 3 => {
-                // Client flap or vantage change (PeerDown + PeerUp, or superseding PeerUp).
-                let pol = oracle_policy(current_policy_kind);
-                let supersede = rng.next(2) == 0;
-                let new_vantage = if mode.has_orr() {
-                    [
-                        Some(orr_vantage_b()),
-                        Some(IpAddr::V4(Ipv4Addr::new(10, 0, A, X))),
-                        Some(IpAddr::V4(Ipv4Addr::new(10, 0, 99, 99))),
-                    ][rng.next(3)]
-                } else {
-                    vantage
-                };
-                for arm in [&mut paged, &mut reference] {
-                    let old_sid = arm.session_id;
-                    if !supersede {
-                        arm.manager.handle_update(RibUpdate::PeerDown {
-                            peer: client_peer,
-                            session_id: old_sid,
-                        });
-                    }
-                    arm.session_id += 1;
-                    let (out_tx, out_rx) = mpsc::channel(arm.capacity);
-                    arm.rx = Some(out_rx);
-                    arm.wire = WireState::default();
-                    arm.paused = false;
-                    let mut up = rr_client_peer_up(
-                        client_addr,
-                        arm.session_id,
-                        out_tx,
-                        sendable.clone(),
-                        new_vantage,
-                        add_path.clone(),
-                        pol.clone(),
-                    );
-                    if supersede && let RibUpdate::PeerUp { supersedes, .. } = &mut up {
-                        *supersedes = std::num::NonZeroU64::new(old_sid);
-                    }
-                    arm.manager.handle_update(up);
-                }
-            }
-            _ => {
-                // Toggle an exempt local blackhole route (V4 or held V6).
-                let prefix = if mode.dual_stack_held() && rng.next(2) == 0 {
-                    v6_prefix(100)
-                } else {
-                    v4_prefix(100)
-                };
-                let add = rng.next(2) == 0;
-                for arm in [&mut paged, &mut reference] {
-                    if add {
-                        let (reply, mut rx) = oneshot::channel();
-                        arm.manager.handle_update(RibUpdate::InjectRoute {
-                            route: local_blackhole_route(prefix),
-                            reply,
-                        });
-                        let _ = rx.try_recv();
-                    } else {
-                        let (reply, mut rx) = oneshot::channel();
-                        arm.manager.handle_update(RibUpdate::WithdrawInjected {
-                            prefix,
-                            path_id: 0,
-                            allow_missing: true,
-                            owner: String::new(),
-                            override_owner: false,
-                            reply,
-                        });
-                        let _ = rx.try_recv();
-                    }
-                }
-            }
-        }
-    }
-
-    // If V6 is still held, verify V4 converges and V6 EoR has NOT leaked yet,
-    // then release V6 and verify full convergence!
-    if !v6_released {
-        paged.paused = false;
-        for _ in 0..2_000 {
-            paged.step(client_peer);
-            reference.step(client_peer);
-            if paged.wire.markers.get(&V4).copied().unwrap_or(0) >= 1
-                && reference.wire.markers.get(&V4).copied().unwrap_or(0) >= 1
-                && !paged.manager.loc_rib.first_table_open(client_peer)
-                && !paged.manager.resync_tick_pending()
-                && !reference.manager.resync_tick_pending()
-            {
-                break;
-            }
-        }
-        assert_eq!(
-            paged.wire.markers.get(&V6).copied().unwrap_or(0),
-            0,
-            "seed {seed} ({mode:?}): held V6 EoR leaked before release"
-        );
-        assert_eq!(
-            paged.wire.path_sets(),
-            reference.wire.path_sets(),
-            "seed {seed} ({mode:?}): pre-release wire mismatch while V6 still held              (cap={}, tx_cap={:?}, first_table_open={}, dirty={}, dirty_due={}, partial_caught_up={}, resync_held={}, sel_resync_held={}, parked={}, op_live={}, force={}, tick_pending={}, owing={:?}, v4_eor={}, ref_v4_eor={})",
-            paged.capacity,
-            paged
-                .manager
-                .outbound_peers
-                .get(&client_peer)
-                .map(mpsc::Sender::capacity),
-            paged.manager.loc_rib.first_table_open(client_peer),
-            paged.manager.dirty_peers.contains(&client_peer),
-            paged.manager.dirty_unit_due(client_peer),
-            paged.manager.selection_partial_caught_up(client_peer),
-            paged.manager.resync_unit_held(client_peer),
-            paged.manager.selection_resync_held(client_peer),
-            paged.manager.held_policy_retry_parked(client_peer),
-            paged.manager.outbound_operation_live(client_peer),
-            paged.manager.force_outbound_peers.contains(&client_peer),
-            paged.manager.resync_tick_pending(),
-            paged
-                .manager
-                .owing(client_peer)
-                .map(super::super::outbound_owing::PeerOwing::rendered),
-            paged.wire.markers.get(&V4).copied().unwrap_or(0),
-            reference.wire.markers.get(&V4).copied().unwrap_or(0),
-        );
-        for arm in [&mut paged, &mut reference] {
-            arm.manager.handle_update(RibUpdate::EndOfRib {
-                peer: peer_v4(V6_WAITER),
-                session_id: 1,
-                afi: Afi::Ipv6,
-                safi: Safi::Unicast,
-            });
-        }
-    }
-
-    paged.settle(client_peer);
-    reference.settle(client_peer);
-
-    assert!(
-        !paged.manager.loc_rib.first_table_open(client_peer),
-        "seed {seed} ({mode:?}): paged scan stayed open (cap={}, tx_cap={:?}, dirty={}, dirty_due={}, op_live={}, force={}, tick_pending={}, owing={:?}, eor_pending={:?})",
-        paged.capacity,
-        paged
-            .manager
-            .outbound_peers
-            .get(&client_peer)
-            .map(mpsc::Sender::capacity),
-        paged.manager.dirty_peers.contains(&client_peer),
-        paged.manager.dirty_unit_due(client_peer),
-        paged.manager.outbound_operation_live(client_peer),
-        paged.manager.force_outbound_peers.contains(&client_peer),
-        paged.manager.resync_tick_pending(),
-        paged
-            .manager
-            .owing(client_peer)
-            .map(super::super::outbound_owing::PeerOwing::rendered),
-        paged.manager.eor_pending(client_peer),
-    );
-    assert!(
-        !paged.manager.dirty_peers.contains(&client_peer),
-        "seed {seed} ({mode:?}): paged peer stayed dirty"
-    );
-    assert!(
-        paged.manager.owing(client_peer).is_none(),
-        "seed {seed} ({mode:?}): paged peer kept owed state"
-    );
-    assert_eq!(
-        paged.wire.path_sets(),
-        reference.wire.path_sets(),
-        "seed {seed} ({mode:?}): final wire routes diverged from one-step join"
-    );
-    assert_eq!(
-        paged.wire.routes.len(),
-        reference.wire.routes.len(),
-        "seed {seed} ({mode:?}): final wire path count diverged"
-    );
-    let paged_out: BTreeMap<Prefix, BTreeSet<(PeerId, IpAddr)>> = paged
-        .manager
-        .adj_ribs_out
-        .get(&client_peer)
-        .map_or_else(BTreeMap::new, |out| {
-            let mut m: BTreeMap<Prefix, BTreeSet<(PeerId, IpAddr)>> = BTreeMap::new();
-            for r in out.iter() {
-                m.entry(r.prefix).or_default().insert((r.peer, r.next_hop));
-            }
-            m
-        });
-    let ref_out: BTreeMap<Prefix, BTreeSet<(PeerId, IpAddr)>> = reference
-        .manager
-        .adj_ribs_out
-        .get(&client_peer)
-        .map_or_else(BTreeMap::new, |out| {
-            let mut m: BTreeMap<Prefix, BTreeSet<(PeerId, IpAddr)>> = BTreeMap::new();
-            for r in out.iter() {
-                m.entry(r.prefix).or_default().insert((r.peer, r.next_hop));
-            }
-            m
-        });
-    assert_eq!(
-        paged_out, ref_out,
-        "seed {seed} ({mode:?}): final Adj-RIB-Out diverged"
-    );
-    let paged_denied: BTreeSet<_> = paged
-        .manager
-        .policy_filtered_routes
-        .get(&client_peer)
-        .into_iter()
-        .flat_map(|m| {
-            m.values()
-                .flat_map(|s| s.iter().map(|k| (k.prefix, k.source_peer, k.path_id)))
-        })
-        .collect();
-    let ref_denied: BTreeSet<_> = reference
-        .manager
-        .policy_filtered_routes
-        .get(&client_peer)
-        .into_iter()
-        .flat_map(|m| {
-            m.values()
-                .flat_map(|s| s.iter().map(|k| (k.prefix, k.source_peer, k.path_id)))
-        })
-        .collect();
-    assert_eq!(
-        paged_denied, ref_denied,
-        "seed {seed} ({mode:?}): policy_filtered_routes diverged"
-    );
-    for &family in &sendable {
-        let paged_eors = paged.wire.markers.get(&family).copied().unwrap_or(0);
-        let ref_eors = reference.wire.markers.get(&family).copied().unwrap_or(0);
-        assert!(
-            paged_eors >= 1 && ref_eors >= 1,
-            "seed {seed} ({mode:?}): missing End-of-RIB for {family:?} (paged={paged_eors}, ref={ref_eors})"
-        );
-        assert!(
-            paged_eors <= ref_eors,
-            "seed {seed} ({mode:?}): paged emitted extra End-of-RIB for {family:?} (paged={paged_eors}, ref={ref_eors})"
-        );
-    }
-}
-
-#[test]
-fn orr_and_held_first_table_random_histories_batch_0() {
-    let _guard = PageSizeGuard::set(4, 16);
-    for seed in 0..1_024u64 {
-        run_oracle_seed(seed);
-    }
-}
-
-#[test]
-fn orr_and_held_first_table_random_histories_batch_1() {
-    let _guard = PageSizeGuard::set(4, 16);
-    for seed in 1_024..2_048u64 {
-        run_oracle_seed(seed);
-    }
-}
-
-#[test]
-fn orr_and_held_first_table_random_histories_batch_2() {
-    let _guard = PageSizeGuard::set(4, 16);
-    for seed in 2_048..3_072u64 {
-        run_oracle_seed(seed);
-    }
-}
-
-/// Held-family deferral timer expiring while live IPv4 pages are still running:
-/// IPv4 rows precede IPv4 End-of-RIB, IPv6 rows precede IPv6 End-of-RIB, and
-/// both families converge cleanly without leaking End-of-RIB early.
-#[tokio::test(start_paused = true)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "paused-time timer-expiry test verifies ordering and convergence across both families"
-)]
-async fn held_family_timer_expiry_during_live_pages_orders_routes_before_eor() {
-    let _guard = PageSizeGuard::set(4, 16);
-    let (tx, rx) = mpsc::channel(32);
+fn history(seed: u64) {
+    let shape = shape(seed);
+    let mut rng = Rng::new(seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
+    let capacity = [1, 2, 3, 64][rng.next(4)];
+    let (_tx, rib_rx) = mpsc::channel(64);
     let mut manager = RibManager::new(
-        rx,
+        rib_rx,
         dummy_query_rx(),
         None,
         Some(CLUSTER_ID),
         BgpMetrics::new(),
-    )
-    .with_selection_deferral(SelectionDeferralConfig {
-        timeout: Duration::from_secs(5),
-        waiters: vec![
-            SelectionDeferralWaiterConfig {
-                peer: peer_v4(SRC_X).into(),
-                families: vec![V4],
-            },
-            SelectionDeferralWaiterConfig {
-                peer: peer_v4(V6_WAITER).into(),
-                families: vec![V6],
-            },
-        ],
-    });
+    );
+    if let Some(held) = shape.held {
+        let waiter = |addr: Ipv4Addr| SelectionDeferralWaiterConfig {
+            peer: peer_v4(addr).into(),
+            families: vec![held],
+        };
+        manager = manager.with_selection_deferral(SelectionDeferralConfig {
+            timeout: Duration::from_mins(5),
+            waiters: vec![waiter(V6_WAITER), waiter(LATE_WAITER)],
+        });
+    }
     manager.initial_dump_defer_min_routes = 1;
     manager.initial_member_replays.min_routes = Some(1);
-    for src in [SRC_X, SRC_Y] {
-        register_rr_source(&mut manager, src, 1);
-        let announced = (0..40)
-            .map(|i| ibgp_route(v4_prefix(i), src, IpAddr::V4(src), 100, Vec::new()))
-            .collect();
-        manager.handle_update(RibUpdate::RoutesReceived {
-            session_id: 1,
-            peer: peer_v4(src),
-            announced,
-            withdrawn: Vec::new(),
-            flowspec_announced: Vec::new(),
-            flowspec_withdrawn: Vec::new(),
-            evpn_announced: Vec::new(),
-            evpn_withdrawn: Vec::new(),
-            validated_with: None,
-        });
-        drain_route_chunks(&mut manager);
-    }
-    register_rr_source_with_families(&mut manager, V6_WAITER, 1, vec![V4, V6]);
-    let v6_routes: Vec<Route> = (0..20)
-        .map(|i| {
-            ibgp_route(
-                v6_prefix(i),
-                V6_WAITER,
-                IpAddr::V4(V6_WAITER),
-                100,
-                Vec::new(),
-            )
-        })
-        .collect();
-    manager.handle_update(RibUpdate::RoutesReceived {
-        session_id: 1,
-        peer: peer_v4(V6_WAITER),
-        announced: v6_routes,
-        withdrawn: Vec::new(),
-        flowspec_announced: Vec::new(),
-        flowspec_withdrawn: Vec::new(),
-        evpn_announced: Vec::new(),
-        evpn_withdrawn: Vec::new(),
-        validated_with: None,
-    });
-    drain_route_chunks(&mut manager);
-    manager.handle_update(RibUpdate::EndOfRib {
-        peer: peer_v4(SRC_X),
-        session_id: 1,
-        afi: Afi::Ipv4,
-        safi: Safi::Unicast,
-    });
-    drain_unicast_release(&mut manager);
-    assert!(!manager.selection_deferred(V4));
-    assert!(manager.selection_deferred(V6));
     manager.flush_poll_budget = Duration::ZERO;
-
-    let client_addr = Ipv4Addr::new(10, 204, 0, 1);
-    let (out_tx, mut out_rx) = mpsc::channel(4096);
-    tx.try_send(rr_client_peer_up(
-        client_addr,
-        1,
-        out_tx,
-        vec![V4, V6],
-        None,
-        vec![(V4, 2), (V6, 2)],
-        None,
-    ))
-    .unwrap();
-
-    let mut actor = Box::pin(manager.run_actor());
-    let mut seen_v4 = HashSet::new();
-    let mut seen_v6 = HashSet::new();
-    let mut eor_v4 = false;
-    let mut eor_v6 = false;
-    let mut timer_fired = false;
-
-    for _ in 0..20_000 {
-        poll_fn(|context| {
-            assert!(actor.as_mut().poll(context).is_pending());
-            Poll::Ready(())
-        })
-        .await;
-        while let Ok(update) = out_rx.try_recv() {
-            for route in update.announce.iter() {
-                match route.prefix {
-                    Prefix::V4(_) => {
-                        assert!(!eor_v4, "IPv4 route arrived after IPv4 End-of-RIB");
-                        seen_v4.insert((route.prefix, route.path_id));
-                    }
-                    Prefix::V6(_) => {
-                        assert!(!eor_v6, "IPv6 route arrived after IPv6 End-of-RIB");
-                        seen_v6.insert((route.prefix, route.path_id));
-                    }
+    register_rr_source(&mut manager, ORR_FEED, 1);
+    for source in [SRC_X, SRC_Y, FLAPPER] {
+        register_rr_source(&mut manager, source, 1);
+    }
+    if let Some(held) = shape.held {
+        waiter_up(&mut manager, V6_WAITER, 1, held);
+        assert!(manager.selection_deferred(held));
+    }
+    if rng.next(4) != 0 {
+        manager.handle_update(RibUpdate::BgpLsRoutesReceived {
+            session_id: 1,
+            peer: peer_v4(ORR_FEED),
+            announced: square_topology(ORR_FEED),
+            withdrawn: Vec::new(),
+        });
+    }
+    let sendable = if shape.dual { vec![V4, V6] } else { vec![V4] };
+    let any_prefix = |rng: &mut Rng, bound: usize| {
+        let index = rng.next(bound);
+        if shape.dual && rng.next(2) == 0 {
+            v6_prefix(index)
+        } else {
+            v4_prefix(index)
+        }
+    };
+    let mut s = Session {
+        manager,
+        rx: mpsc::channel(1).1,
+        reader: Reader::default(),
+        id: 0,
+        capacity,
+        paused: false,
+        changed: HashMap::new(),
+        joined: 0,
+        now: 0,
+        faults: Vec::new(),
+        judged: false,
+    };
+    for source in [SRC_X, SRC_Y, FLAPPER] {
+        let mut routes = Vec::new();
+        for i in 0..24 {
+            let v6 = shape.dual.then(|| v6_prefix(i));
+            for prefix in [Some(v4_prefix(i)), v6].into_iter().flatten() {
+                if rng.next(4) != 0 {
+                    let next_hop = next_hop_of(source);
+                    routes.push(ibgp_route(prefix, source, next_hop, 100, Vec::new()));
                 }
             }
-            if update.end_of_rib.contains(&V4) {
-                assert!(!eor_v4, "duplicate IPv4 EoR");
-                assert_eq!(seen_v4.len(), 80, "IPv4 EoR arrived before all IPv4 routes");
-                eor_v4 = true;
+        }
+        s.change(source, 1, routes, Vec::new());
+    }
+    let mut policy = oracle_policy(rng.next(4));
+    let mut vantage = shape.orr.then(orr_vantage_b);
+    let add_path: Vec<_> = if shape.add_path > 0 {
+        sendable.iter().map(|&f| (f, shape.add_path)).collect()
+    } else {
+        Vec::new()
+    };
+    let waiter_id = 1;
+    let mut late = false;
+    let mut flapper_id = 1;
+    let mut txn = 0;
+    let mut limited = false;
+    let mut free_repeats = false;
+    let connect = |s: &mut Session,
+                   policy: &Option<rustbgpd_policy::PolicyChain>,
+                   vantage: Option<IpAddr>,
+                   supersede: bool| {
+        let old = s.id;
+        if old != 0 && !supersede {
+            s.manager.handle_update(RibUpdate::PeerDown {
+                peer: client(),
+                session_id: old,
+            });
+        }
+        s.id += 1;
+        s.now += 1;
+        let (out_tx, out_rx) = mpsc::channel(s.capacity);
+        s.rx = out_rx;
+        s.reader = Reader::default();
+        s.paused = false;
+        s.joined = s.now;
+        s.judged = false;
+        let mut up = rr_client_peer_up(
+            CLIENT,
+            s.id,
+            out_tx,
+            sendable.clone(),
+            vantage,
+            add_path.clone(),
+            policy.clone(),
+        );
+        if supersede && let RibUpdate::PeerUp { supersedes, .. } = &mut up {
+            *supersedes = std::num::NonZeroU64::new(old);
+        }
+        s.manager.handle_update(up);
+    };
+    connect(&mut s, &policy, vantage, false);
+    assert!(
+        s.manager.loc_rib.first_table_open(client()),
+        "seed {seed}: no pages"
+    );
+    for _ in 0..30 {
+        for _ in 0..rng.next(3) {
+            s.step();
+        }
+        s.now += 1;
+        if rng.next(6) == 0 {
+            s.paused = !s.paused;
+        }
+        let op = rng.next(20);
+        match op {
+            0..=3 => {
+                let source = [SRC_X, SRC_Y, FLAPPER][rng.next(3)];
+                let id = if source == FLAPPER { flapper_id } else { 1 };
+                let lp = [90, 100, 110][rng.next(3)];
+                let count = [1, 1, 3, 12][rng.next(4)];
+                let bound = [26, 26, 90][rng.next(3)];
+                let next_hop = next_hop_of(source);
+                let routes = (0..count)
+                    .map(|_| any_prefix(&mut rng, bound))
+                    .map(|prefix| ibgp_route(prefix, source, next_hop, lp, Vec::new()))
+                    .collect();
+                s.change(source, id, routes, Vec::new());
             }
-            if update.end_of_rib.contains(&V6) {
-                assert!(!eor_v6, "duplicate IPv6 EoR");
-                assert_eq!(seen_v6.len(), 20, "IPv6 EoR arrived before all IPv6 routes");
-                eor_v6 = true;
+            4..=6 => {
+                let source = [SRC_X, SRC_Y, FLAPPER][rng.next(3)];
+                let id = if source == FLAPPER { flapper_id } else { 1 };
+                let count = [1, 1, 5][rng.next(3)];
+                let gone = (0..count).map(|_| (any_prefix(&mut rng, 26), 0)).collect();
+                s.change(source, id, Vec::new(), gone);
+            }
+            7 | 8 => {
+                let (announced, withdrawn) = match rng.next(4) {
+                    0 => (square_topology(ORR_FEED), Vec::new()),
+                    1 | 2 => (flipped_square_topology(ORR_FEED), Vec::new()),
+                    _ => (
+                        Vec::new(),
+                        square_topology(ORR_FEED)
+                            .into_iter()
+                            .map(|r| r.key())
+                            .collect(),
+                    ),
+                };
+                s.manager.handle_update(RibUpdate::BgpLsRoutesReceived {
+                    session_id: 1,
+                    peer: peer_v4(ORR_FEED),
+                    announced,
+                    withdrawn,
+                });
+            }
+            9 => {
+                policy = oracle_policy(rng.next(4));
+                s.judged = true;
+                let (reply, _rx) = oneshot::channel();
+                s.manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+                    peer: client(),
+                    expected_registration: None,
+                    export_policy: policy.clone(),
+                    reply,
+                });
+            }
+            10 => {
+                free_repeats = true;
+                if rng.next(2) == 0 {
+                    s.manager.handle_update(RibUpdate::RouteRefreshRequest {
+                        peer: client(),
+                        session_id: s.id,
+                        afi: Afi::Ipv4,
+                        safi: Safi::Unicast,
+                        queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                    });
+                } else {
+                    let (reply, _rx) = oneshot::channel();
+                    s.manager.handle_update(RibUpdate::RefreshPeerOutbound {
+                        peer: client(),
+                        reply,
+                        done: None,
+                    });
+                }
+            }
+            11 | 12 => {
+                // The hold: its End-of-RIB, a session collision that leaves
+                // only a refresh to wait for, a second waiter that arms it
+                // again, or the timer.
+                let Some(held) = shape.held else { continue };
+                match rng.next(7) {
+                    0 | 1 => s.manager.handle_update(eor(V6_WAITER, waiter_id, held)),
+                    2 | 3 => {
+                        waiter_up(&mut s.manager, V6_WAITER, waiter_id + 1, held);
+                        s.manager.handle_update(RibUpdate::PeerDown {
+                            peer: peer_v4(V6_WAITER),
+                            session_id: waiter_id + 1,
+                        });
+                    }
+                    4 | 5 if !late => {
+                        late = true;
+                        waiter_up(&mut s.manager, LATE_WAITER, 1, held);
+                    }
+                    4 | 5 => s.manager.handle_update(eor(LATE_WAITER, 1, held)),
+                    _ => s.manager.expire_selection_deferral(),
+                }
+            }
+            13 => {
+                let supersede = rng.next(2) == 0;
+                if shape.orr {
+                    vantage = Some(
+                        [
+                            orr_vantage_b(),
+                            IpAddr::V4(Ipv4Addr::new(10, 0, A, X)),
+                            IpAddr::V4(Ipv4Addr::new(10, 0, 99, 99)),
+                        ][rng.next(3)],
+                    );
+                }
+                if limited {
+                    txn += 1;
+                    install_limits(&mut s.manager, txn, client(), 0, 0);
+                    limited = false;
+                }
+                free_repeats = false;
+                connect(&mut s, &policy, vantage, supersede);
+            }
+            14 | 15 => {
+                let index = rng.next(3) * 13;
+                let prefix = if shape.dual && rng.next(2) == 0 {
+                    v6_prefix(index)
+                } else {
+                    v4_prefix(index)
+                };
+                s.changed.insert(prefix, s.now);
+                if rng.next(3) != 0 {
+                    let (reply, _rx) = oneshot::channel();
+                    s.manager.handle_update(RibUpdate::InjectRoute {
+                        route: local_blackhole_route(prefix),
+                        reply,
+                    });
+                } else {
+                    let (reply, _rx) = oneshot::channel();
+                    s.manager.handle_update(RibUpdate::WithdrawInjected {
+                        prefix,
+                        path_id: 0,
+                        allow_missing: true,
+                        owner: String::new(),
+                        override_owner: false,
+                        reply,
+                    });
+                }
+            }
+            16 => {
+                // A source leaves; its routes go in pages.
+                for i in 0..90 {
+                    s.changed.insert(v4_prefix(i), s.now);
+                    s.changed.insert(v6_prefix(i), s.now);
+                }
+                s.manager.handle_update(RibUpdate::PeerDown {
+                    peer: peer_v4(FLAPPER),
+                    session_id: flapper_id,
+                });
+                for _ in 0..rng.next(3) {
+                    s.step();
+                }
+                drain_source_departure(&mut s.manager);
+                flapper_id += 1;
+                register_rr_source(&mut s.manager, FLAPPER, flapper_id);
+                drain_route_chunks(&mut s.manager);
+            }
+            _ => {
+                txn += 1;
+                s.judged = true;
+                let v4 = [0, 0, 5, 20, 400][rng.next(5)];
+                let v6 = [0, 0, 5, 20, 400][rng.next(5)];
+                let v6 = if shape.dual { v6 } else { 0 };
+                limited = (v4, v6) != (0, 0);
+                install_limits(&mut s.manager, txn, client(), v4, v6);
             }
         }
-        // Expire the IPv6 selection-deferral timer mid-IPv4-pages!
-        if !timer_fired && !seen_v4.is_empty() && !eor_v4 {
-            timer_fired = true;
-            tokio::time::advance(Duration::from_secs(6)).await;
-        } else if eor_v4 && eor_v6 {
-            break;
-        } else {
-            tokio::time::advance(Duration::from_millis(5)).await;
+        s.read();
+    }
+    if limited {
+        txn += 1;
+        install_limits(&mut s.manager, txn, client(), 0, 0);
+    }
+    let compare = |s: &mut Session, families: &[(Afi, Safi)], when: &str| {
+        let was = s
+            .manager
+            .initial_member_replays
+            .min_routes
+            .replace(usize::MAX);
+        let (tx, mut rx) = mpsc::channel(4096);
+        s.manager.handle_update(rr_client_peer_up(
+            FRESH,
+            1,
+            tx,
+            sendable.clone(),
+            vantage,
+            add_path.clone(),
+            policy.clone(),
+        ));
+        s.manager.complete_outbound_registration(peer_v4(FRESH));
+        assert!(!s.manager.loc_rib.first_table_open(peer_v4(FRESH)));
+        for _ in 0..200 {
+            if s.quiet() {
+                break;
+            }
+            s.step();
         }
+        let mut fresh = Reader::default();
+        while let Ok(update) = rx.try_recv() {
+            fresh.take(&update, &|_, _| ());
+        }
+        let (got, want) = (s.reader.paths(families), fresh.paths(families));
+        for prefix in got.keys().chain(want.keys()) {
+            assert_eq!(
+                got.get(prefix),
+                want.get(prefix),
+                "seed {seed} {when}: {prefix:?}, client | one turn; {}",
+                s.state()
+            );
+        }
+        let denied = |s: &Session, peer| -> BTreeSet<_> {
+            let of = s.manager.policy_filtered_routes.get(&peer).into_iter();
+            of.flat_map(|m| m.values())
+                .flat_map(super::super::PolicyFilteredBucket::iter)
+                .map(|k| (k.prefix, k.source_peer))
+                .filter(|(p, _)| families.contains(&family(p)))
+                .collect()
+        };
+        assert_eq!(
+            denied(s, client()),
+            denied(s, peer_v4(FRESH)),
+            "seed {seed} {when}: denials"
+        );
+        s.manager.handle_update(RibUpdate::PeerDown {
+            peer: peer_v4(FRESH),
+            session_id: 1,
+        });
+        s.manager.initial_member_replays.min_routes = was;
+    };
+    let may_hold = |s: &Session, held| {
+        let deferral = s.manager.selection_deferral.as_ref();
+        deferral.is_some_and(|d| d.may_hold_family(held))
+    };
+    assert!(
+        s.settle(3_000),
+        "seed {seed}: does not settle in the hold; {}",
+        s.state()
+    );
+    if let Some(held) = shape.held.filter(|&held| may_hold(&s, held)) {
+        let live = if held == V4 { V6 } else { V4 };
+        assert_eq!(
+            s.markers(live),
+            1,
+            "seed {seed}: live marker in the hold; {}",
+            s.state()
+        );
+        assert_eq!(s.markers(held), 0, "seed {seed}: held marker");
+        // Of the held family only the injected routes go out in the hold.
+        let sent: BTreeSet<_> = s
+            .reader
+            .rows
+            .iter()
+            .filter(|((p, _), row)| family(p) == held && row.0 == LOCAL_PEER)
+            .map(|((p, _), _)| *p)
+            .collect();
+        let injected: BTreeSet<_> = [0, 13, 26]
+            .map(|i| {
+                if held == V4 {
+                    v4_prefix(i)
+                } else {
+                    v6_prefix(i)
+                }
+            })
+            .into_iter()
+            .filter(|p| {
+                let rib = s.manager.ribs.get(&LOCAL_PEER);
+                rib.is_some_and(|rib| rib.iter_prefix(p).next().is_some())
+            })
+            .filter(|p| {
+                let denied = s.manager.policy_filtered_routes.get(&client());
+                !denied.is_some_and(|denied| denied.contains_key(p))
+            })
+            .collect();
+        // A family that is selected but waits for a refresh sends its routes.
+        // Rows that a limit withheld follow only after that refresh.
+        if s.manager.selection_deferred(held) {
+            assert_eq!(sent, injected, "seed {seed}: injected routes in the hold");
+            compare(&mut s, &[live], "in the hold");
+        } else if txn == 0 {
+            compare(&mut s, &sendable.clone(), "before the refresh");
+        }
+        s.manager.expire_selection_deferral();
     }
     assert!(
-        eor_v4 && eor_v6,
-        "both families must finish with routes strictly before EoR"
+        s.settle(6_000),
+        "seed {seed}: does not settle; {}",
+        s.state()
     );
     assert!(
-        timer_fired,
-        "timer must have fired while IPv4 pages were still in flight"
+        s.manager.owing(client()).is_none()
+            && !s.manager.dirty_peers.contains(&client())
+            && !s.manager.outbound_limit_recovery_pending(),
+        "seed {seed}: work is left; {}",
+        s.state()
     );
+    compare(&mut s, &sendable.clone(), "at the end");
+    for &f in &sendable {
+        assert_eq!(s.markers(f), 1, "seed {seed}: End-of-RIB of {f:?}");
+    }
+    assert_eq!(s.faults, Vec::<String>::new(), "seed {seed}");
+    if !free_repeats && txn == 0 {
+        assert_eq!(
+            s.reader.repeats,
+            Vec::<Prefix>::new(),
+            "seed {seed}: sent again; {}",
+            s.state()
+        );
+    }
 }
 
-/// Superseding `PeerUp` changing or clearing `orr_vantage` mid-pages must
-/// switch selection cleanly, deliver routes before End-of-RIB, and release the
-/// old vantage when no other peer uses it.
+/// The client ends with what a client that joins in one turn gets, in the hold
+/// and after it, and no End-of-RIB comes early, twice or never.
 #[test]
-fn superseding_orr_vantage_change_mid_pages_rebinds_and_cleans_old_vantage() {
+fn random_histories_match_a_one_turn_join() {
     let _guard = PageSizeGuard::set(4, 16);
-    let (_tx, rx) = mpsc::channel(32);
-    let mut manager = orr_seeded_manager(rx, 24);
-    let client_addr = Ipv4Addr::new(10, 205, 0, 1);
-    let client_peer = peer_v4(client_addr);
-    let vantage_a = IpAddr::V4(Ipv4Addr::new(10, 0, A, X));
-    let vantage_b = orr_vantage_b();
-
-    let (out1_tx, mut out1_rx) = mpsc::channel(64);
-    manager.handle_update(rr_client_peer_up(
-        client_addr,
-        1,
-        out1_tx,
-        vec![V4],
-        Some(vantage_b),
-        Vec::new(),
-        None,
-    ));
-    assert!(manager.loc_rib.first_table_open(client_peer));
-    // Run one page under vantage B (expects next-hop Y).
-    let _ = manager.resync_dirty_peers(true);
-    let mut page1_rows = 0usize;
-    while let Ok(u) = out1_rx.try_recv() {
-        for r in u.announce.iter() {
-            assert_eq!(r.next_hop, orr_nh_y());
-            page1_rows += 1;
-        }
-        assert_eq!(u.end_of_rib.as_slice(), &[]);
+    for seed in 0..200 {
+        history(seed);
     }
-    assert!(page1_rows > 0 && page1_rows < 24);
-    assert!(manager.orr.resolved.contains_key(&vantage_b));
-
-    // Supersede session 1 with session 2 bound to vantage A (prefers next-hop X).
-    let (out2_tx, mut out2_rx) = mpsc::channel(64);
-    let mut up2 = rr_client_peer_up(
-        client_addr,
-        2,
-        out2_tx,
-        vec![V4],
-        Some(vantage_a),
-        Vec::new(),
-        None,
-    );
-    if let RibUpdate::PeerUp { supersedes, .. } = &mut up2 {
-        *supersedes = std::num::NonZeroU64::new(1);
-    }
-    manager.handle_update(up2);
-    assert!(
-        !manager.orr.resolved.contains_key(&vantage_b),
-        "old vantage B must be dropped once superseded"
-    );
-    assert!(manager.orr.resolved.contains_key(&vantage_a));
-
-    let mut rows2 = HashMap::new();
-    let mut eor2 = 0usize;
-    for _ in 0..500 {
-        let _ = manager.resync_dirty_peers(true);
-        while let Ok(u) = out2_rx.try_recv() {
-            for r in u.announce.iter() {
-                assert_eq!(eor2, 0, "route arrived after End-of-RIB on session 2");
-                rows2.insert(r.prefix, r.next_hop);
-            }
-            if u.end_of_rib.contains(&V4) {
-                eor2 += 1;
-            }
-        }
-        if eor2 > 0 && !manager.loc_rib.first_table_open(client_peer) {
-            break;
-        }
-    }
-    assert_eq!(eor2, 1);
-    assert_eq!(rows2.len(), 24);
-    assert!(
-        rows2.values().all(|&nh| nh == orr_nh_x()),
-        "vantage A must select next-hop X for all 24 prefixes"
-    );
-
-    // Supersede session 2 with session 3 having `orr_vantage: None`.
-    let (out3_tx, _out3_rx) = mpsc::channel(64);
-    let mut up3 = rr_client_peer_up(client_addr, 3, out3_tx, vec![V4], None, Vec::new(), None);
-    if let RibUpdate::PeerUp { supersedes, .. } = &mut up3 {
-        *supersedes = std::num::NonZeroU64::new(2);
-    }
-    manager.handle_update(up3);
-    assert!(
-        !manager.peer_orr_vantage.contains_key(&client_peer) && manager.orr.is_empty(),
-        "clearing orr_vantage on superseding PeerUp must unbind the previous vantage"
-    );
 }
