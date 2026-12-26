@@ -2877,7 +2877,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `first_group_build` | A cold group's first table, including export-policy groups |
 | `per_client_best_build` | A per-client-best founder's first table |
 | `reload_build` | An export-policy reload's destination table |
-| `initial_replay` | A grouped member's initial table, or the unicast initial table of a client with Add-Path send |
+| `initial_replay` | A grouped member's initial table, or the unicast initial table of a client with Add-Path send or an ORR vantage |
 | `source_departure` | Withdrawals and replacements after a source session ends, marking and re-selection of the routes a restart keeps, and removal of the ones that did not come back |
 | `release_selection` | Best-path selection during IPv4 or IPv6 unicast release |
 | `release_fanout` | Delivery of rows released by RFC 4724 selection deferral |
@@ -2894,7 +2894,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `cause` | Meaning |
 |---------|---------|
 | `group_changed` | The member's group, or the group table the job builds, changed under it |
-| `already_dirty` | An existing dirty mark made the member restart its replay or hand it to resync. For a client with Add-Path send, a resync, for example after an export-policy change, started the pages of its initial table over, or sent the table in one turn if the client got an outbound prefix limit or a family that waits for its ORF meanwhile, holds more than 1,024 prefixes of a family that became sendable meanwhile, or has another family under a restart selection hold |
+| `already_dirty` | An existing dirty mark made the member restart its replay or hand it to resync. For a client with Add-Path send or an ORR vantage, a resync, for example after an export-policy change or, with ORR, a change of the BGP-LS topology, started the pages of its initial table over, or sent the table in one turn if the client got an outbound prefix limit or a family that waits for its ORF meanwhile, holds more than 1,024 prefixes of a family that became sendable meanwhile, or still owes a resync that a restart selection hold of another family keeps open |
 | `scan_repair_limit` | More rows changed behind the job's scan than its repair log holds (4,096) |
 | `cohort_lag` | A joiner fell 64 pages behind the Loc-RIB scan it shares with the other joiners of its group, and left that scan. Its writer stayed full while theirs drained, or many clients joined together while many routes changed |
 | `change_outside_scan` | A change reached the member outside its scan's repair scope |
@@ -2903,7 +2903,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `writer_unavailable` | The member's writer was full, closed or not registered |
 | `commit_refused` | A fail-closed commit gate refused the page; `bgp_outbound_commit_refusals_total` has the reason. For `initial_replay`, a page can also stop at a route that the client may have in an older form, because its address family waits again after a planned restart. A resync then sends the route; that counter does not count this stop |
 | `release_fanout` | A selection-release fan-out reached a replaying member |
-| `forced_resync` | An operator outbound refresh, a non-IMMEDIATE ORF reset, or a pre-End-of-RIB ORF IMMEDIATE change forced a resync of a replaying member or of a client with Add-Path send amid its initial table |
+| `forced_resync` | An operator outbound refresh, a non-IMMEDIATE ORF reset, or a pre-End-of-RIB ORF IMMEDIATE change forced a resync of a replaying member or of a client with Add-Path send or an ORR vantage amid its initial table |
 | `selection_release` | A family selection release, or a partial one, was pending. For `source_departure`, route selection still waits after a planned restart, as described above |
 | `ineligible_shape` | For `initial_replay`, the registration's shape is not paced (see the lifecycle matrix). For `reload_build`, the batch needs a one-turn build, for example because members come from different groups, take different policies or send different family sets. A group sending both IPv4 and IPv6 unicast can use the paged build. For `source_retirement`, a policy change frees the old table in one pass if it stages VPN routes, owns EVPN routes or holds OTC entries. On disconnect, including graceful restart, only a shared table that owns EVPN routes takes this fallback. Reflectors keep EVPN output private |
 | `ungrouped` | The member has no update group |
@@ -2916,7 +2916,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `proof_budget` | The replay's proof fits under neither recovery cap, for a joiner that shares another registration's one-turn send. A joiner that sends alone reports `peer_limit` or `daemon_limit` instead |
 | `policy_evaluation` | The export policy could not be evaluated privately, page by page (for example, a dataset that the new policy uses changed during the build, or evaluation hit more than one error) |
 | `source_changed` | The reload lost its last eligible original session, its source or destination changed, or its RPKI/ASPA snapshot changed. A client whose control communities setting changed during the build also counts here |
-| `lag` | A build or destination preparation exceeded its lag or rewind budget, or a clean cohort reached its precommit time limit. For `initial_replay` and `grouped_resync`, the replay rewound more than 8 times: churn overflowed its repair log, or policy moves, dirty marks, forced refreshes or releases arrived faster than its rescan could finish. For a client with Add-Path send, inserts moved the Loc-RIB's buckets under one pass over its initial table 64 times, and the table went out in one turn. For `release_selection`, a prefix finished over budget after the walk discarded eight partial selections |
+| `lag` | A build or destination preparation exceeded its lag or rewind budget, or a clean cohort reached its precommit time limit. For `initial_replay` and `grouped_resync`, the replay rewound more than 8 times: churn overflowed its repair log, or policy moves, dirty marks, forced refreshes or releases arrived faster than its rescan could finish. For a client with Add-Path send or an ORR vantage, its pages started over more than 8 times, or inserts moved the Loc-RIB's buckets under one pass over its initial table 64 times, and the table went out in one turn. For `release_selection`, a prefix finished over budget after the walk discarded eight partial selections |
 | `slot_busy` | Another paced build held the build slot. For `source_retirement`, the slot already held another table, so the old table was released inside the commit |
 | `clean_transition` | A clean policy transition occupied or took over the requested slot |
 | `owed_row_cap` | The receiver fell behind the owed-row list cap during the job and was evicted to a whole-table resync; `bgp_rib_outbound_owing_fallback_total` counts the same eviction |

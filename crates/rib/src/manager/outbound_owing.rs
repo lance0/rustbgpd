@@ -1726,8 +1726,9 @@ impl RibManager {
         self.owing(peer).is_some_and(|owing| owing.resend_pages)
     }
 
-    /// The unicast families of `peer`'s first table. `None` when an ORF or a
-    /// restart selection hold keeps one of them back.
+    /// The unicast families of `peer`'s first table. `None` when an ORF keeps
+    /// one of them back, or a restart selection hold does without a live
+    /// sibling family beside it.
     fn first_table_families(&self, peer: PeerId) -> Option<Vec<OwedFamily>> {
         self.first_table_families_in(peer, None)
     }
@@ -2870,10 +2871,8 @@ impl RibManager {
         // aborted scan leaves the recovery to the resync that replaces it.
         if keys.is_empty() && !self.loc_rib.first_table_open(peer) {
             if self.peer_has_outbound_limit_recovery(peer) {
-                for ((family, covered), held) in
-                    OwedFamily::UNICAST.into_iter().zip(whole).zip(deferred)
-                {
-                    if covered && !held {
+                for (family, covered) in OwedFamily::UNICAST.into_iter().zip(whole) {
+                    if covered {
                         self.settle_limit_recovery(peer, family.afi_safis()[0].0);
                     }
                 }

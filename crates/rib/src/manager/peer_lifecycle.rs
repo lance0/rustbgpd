@@ -3672,8 +3672,8 @@ impl RibManager {
         if pace && self.start_initial_member_replay(peer) {
             return None;
         }
-        // A private Add-Path client's unicast routes follow in pages. The turn
-        // still sends its other families.
+        // The unicast routes of a private Add-Path or ORR client follow in
+        // pages. The turn still sends its other families.
         if !self.start_first_table(peer) {
             self.note_unpaced_initial_table(peer, unpaced);
         }

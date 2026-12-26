@@ -1,9 +1,12 @@
 ### Changed
 
-- Paged private unicast initial tables (`>= 10,000` routes) now cover
-  RFC 9107 Optimal Route Reflection (ORR) clients without Add-Path send
-  and dual-stack Add-Path or ORR clients joining while one unicast family
-  is live and the other is still held under a restart selection deferral.
-  Each page also ends at the next prefix boundary once candidate paths
-  gathered reach the shared 16,384-candidate page budget. See
+- A client with an `orr_vantage`, and a client with Add-Path send or an
+  `orr_vantage` that joins after a planned restart while only one of its IPv4
+  and IPv6 unicast families still waits, now gets its first table in small
+  steps from 10,000 routes, as other Add-Path clients do. Before, the whole
+  table went out in one step, and other neighbors and `rbgp` waited for it:
+  about 1.2 s with 400,000 IPv4 routes in a test. The steps of these
+  tables, and those of Add-Path clients, are also smaller now when prefixes
+  have many paths. The routes and their order before End-of-RIB are as before.
+  A client with an outbound prefix limit still gets its table in one step. See
   [RIB lifecycle](../docs/reference/rib-lifecycle.md#session-comes-up).

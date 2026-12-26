@@ -389,18 +389,20 @@ decides between three cases:
   `route_server_client`, `customer` and `peer`, an outbound prefix limit,
   ORF, and most families other than IPv4 and IPv6 unicast. An Add-Path or ORR
   client pages its own IPv4 or IPv6 unicast table when it is otherwise
-  eligible, including with a blocking BGP Role, ORR, per-client best, or a
-  dual-stack sibling unicast family held after a restart while the other is
-  live. With ORR, its registration turn runs one shortest-path calculation if
-  no other client uses its vantage, and none otherwise. The first ORR client
-  also builds the link-state topology. That work grows with the BGP-LS table,
-  not with the route table or the number of vantages. An Add-Path or ORR
-  client waits for a pause with an outbound prefix limit, until its first
-  ROUTE-REFRESH opens its ORF gate, when no negotiated unicast family is live
-  during a restart selection hold, or with any other negotiated family except
-  an empty FlowSpec table. A client that leaves loses its place
-  and the next one takes the turn. A new session or export policy is used as
-  it stands when the client registers. Tests:
+  eligible, including with a blocking BGP Role or per-client best, and while a
+  restart selection hold covers one of its two unicast families. With ORR, its
+  registration turn runs one shortest-path calculation if no other client uses
+  its vantage, and none otherwise. The first ORR client also builds the
+  link-state topology. That work grows with the BGP-LS table, not with the
+  route table or the number of vantages. An Add-Path or ORR client waits for a
+  pause with an outbound prefix limit, until its first ROUTE-REFRESH opens its
+  ORF gate, during a restart selection hold unless the hold covers only one of
+  its two unicast families, or with any other negotiated family except an empty
+  FlowSpec table. It also waits if the gate of one of its unicast families can
+  still close, because no neighbor that the family waits for has connected yet,
+  and while the release of one runs. A client that leaves loses its place and
+  the next one takes the turn. A new session or export policy is used as it
+  stands when the client registers. Tests:
   [`join_wait.rs`](../../crates/rib/src/manager/tests/first_group_build/join_wait.rs).
 - *Cold paced build.* A session eligible for the paced build below (with
   at least 10,000 routes in the Loc-RIB) is deferred even when the actor
@@ -784,10 +786,10 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   ORR vantage for IPv4 or IPv6 unicast keeps its own table. From 10,000
   routes that table goes out in pages of up to 1,024 prefixes, ending earlier
   at the next prefix boundary once candidate paths gathered reach the shared
-  16,384-candidate page budget. On a dual-stack session where one unicast
-  family is live while the other is held by a restart selection deferral, the
-  pages deliver the live family and any exempt local routes of the held family
-  while holding the deferred family's End-of-RIB until release. An actor poll
+  16,384-candidate page budget. If a restart selection hold covers one of the
+  client's two unicast families, the pages carry the live family and the
+  injected routes that the hold lets pass. The release sends the rest of the
+  held family, and that family's End-of-RIB follows it. An actor poll
   sends pages for about 25 ms, then other peers' updates get a turn. The client
   owes the table as a receiver that fell behind does
   ([Receiver falls behind](#receiver-falls-behind)): each page is an ordinary
@@ -822,15 +824,16 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   such as IPv6 when a reload adds its
   next hop, joins the pages. The table goes out in one turn instead after eight
   such restarts, after a resync of a client that got an outbound prefix limit,
-  has another family under a restart selection hold with a pending partial
-  resync, got a family that waits
-  for its ORF, or got one of which it already holds more than 1,024 prefixes
-  (a ROUTE-REFRESH ahead of the resync can send them), when the client falls
-  behind the cap of the change log, or when inserts moved the Loc-RIB's buckets
-  under one pass of the scan 64 times. An unfinished outbound refresh is part of that turn.
+  still owes a resync that a restart selection hold of another family keeps open,
+  got a family that waits for its ORF, or got one of which it already holds
+  more than 1,024 prefixes (a ROUTE-REFRESH ahead of the resync can send them),
+  when the client falls behind the cap of the change log, or when inserts moved
+  the Loc-RIB's buckets under one pass of the scan 64 times. An unfinished
+  outbound refresh is part of that turn.
   `bgp_rib_paced_fallback_total` counts each one. A client with an outbound
-  prefix limit, one whose table waits for its ORF, or one with no live
-  unicast family during a restart selection hold still gets it in one turn. Tests:
+  prefix limit, one whose table waits for its ORF, or one that joins in a
+  restart selection hold without a live unicast family beside the held one,
+  still gets it in one turn. Tests:
   [`add_path_first_table.rs`](../../crates/rib/src/manager/tests/add_path_first_table.rs),
   [`orr_and_held_first_table.rs`](../../crates/rib/src/manager/tests/orr_and_held_first_table.rs).
 - Not measured: the paged private unicast table, the paged initial table's turn
