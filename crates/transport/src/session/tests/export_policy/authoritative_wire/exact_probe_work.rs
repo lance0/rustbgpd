@@ -259,11 +259,12 @@ async fn authoritative_reload_exact_probe_work_is_bounded_by_source_shapes() {
     let pages = rustbgpd_rib::authoritative_reload_build_pages() - before;
     let large = Box::pin(authoritative_probe_work(32, 2_048)).await;
     // The pages of the reload encode each row once, however many members there
-    // are. Each page prepares and builds one message per source. The members
-    // then prove only their own ceiling against the maximum message size.
+    // are. Each page of 1,024 table slots prepares and builds one message per
+    // source. The members then prove only their own ceiling against the
+    // maximum message size.
     let sources = usize::from(SOURCES);
     let rows = sources * 2_048;
-    let built = |rows: usize| sources * rows.div_ceil(512);
+    let built = sources * 32;
     // Each source fills a 2,048-route production slice. Its /24 NLRI
     // occupies four bytes per row, so it packs into three standard 4 KiB
     // UPDATEs with the source's small, fixed path attributes.
@@ -271,8 +272,8 @@ async fn authoritative_reload_exact_probe_work_is_bounded_by_source_shapes() {
     assert_eq!(
         [small, large],
         [
-            ([built(rows), built(rows), rows, 8], frames),
-            ([built(rows), built(rows), rows, 32], frames),
+            ([built, built, rows, 8], frames),
+            ([built, built, rows, 32], frames),
         ]
     );
     // Still above 10,000 winners, with fewer build pages and the same eight
@@ -283,13 +284,8 @@ async fn authoritative_reload_exact_probe_work_is_bounded_by_source_shapes() {
     let fewer_pages = rustbgpd_rib::authoritative_reload_build_pages() - before;
     assert!(fewer_pages < pages, "build pages {fewer_pages} vs {pages}");
     let rows = sources * 1_536;
-    assert_eq!(
-        shorter,
-        (
-            [built(rows), built(rows), rows, 8],
-            [2, 3, 3, 2, 2, 3, 3, 2]
-        )
-    );
+    let built = sources * 16;
+    assert_eq!(shorter, ([built, built, rows, 8], [2, 3, 3, 2, 2, 3, 3, 2]));
 }
 
 async fn change_proof_rows(
