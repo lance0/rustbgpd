@@ -1324,7 +1324,7 @@ pub struct ServeConfig {
     pub config_rollback_preview: Option<ConfigRollbackPreviewFn>,
     /// Descriptor-pinned runtime-state authority used only for temporary
     /// streamed config-plan ingress. `None` keeps that RPC fail-closed.
-    pub stream_plan_runtime_state_directory: Option<Arc<std::fs::File>>,
+    pub stream_plan_runtime_state_directory: Option<StreamPlanStorage>,
     /// The streamed config-plan state every run of the server shares. Pass
     /// `StreamPlanSlot::default()`.
     pub stream_plan: StreamPlanSlot,
@@ -1629,6 +1629,14 @@ const fn uds_stream_plan_authenticated(bearer_enabled: bool, mode: u32) -> bool 
     bearer_enabled || uds_mode_is_owner_only(mode)
 }
 
+/// Descriptor-pinned runtime-state authority and display path for temporary
+/// streamed config-plan ingress.
+#[derive(Clone)]
+pub struct StreamPlanStorage {
+    pub directory: Arc<std::fs::File>,
+    pub display_path: std::path::PathBuf,
+}
+
 /// The streamed config-plan state of one daemon: its issued plan tokens and
 /// its one-at-a-time plan admission. Every clone shares one slot, prepared by
 /// the first [`serve`] run that needs it, so a gRPC server restarted in place
@@ -1642,7 +1650,7 @@ pub struct StreamPlanSlot(
 impl StreamPlanSlot {
     fn get_or_prepare(
         &self,
-        runtime_state_directory: Option<&Arc<std::fs::File>>,
+        runtime_state_directory: Option<&StreamPlanStorage>,
     ) -> Option<Arc<crate::config_service::stream::StreamPlanState>> {
         self.0
             .get_or_init(|| prepare_stream_plan_state(runtime_state_directory))
@@ -1651,10 +1659,13 @@ impl StreamPlanSlot {
 }
 
 fn prepare_stream_plan_state(
-    runtime_state_directory: Option<&Arc<std::fs::File>>,
+    runtime_state_directory: Option<&StreamPlanStorage>,
 ) -> Option<Arc<crate::config_service::stream::StreamPlanState>> {
     runtime_state_directory.and_then(|directory| {
-        match crate::config_service::stream::StreamPlanState::prepare(directory.as_ref()) {
+        match crate::config_service::stream::StreamPlanState::prepare(
+            directory.directory.as_ref(),
+            &directory.display_path,
+        ) {
             Ok(state) => Some(state),
             Err(error) => {
                 warn!(%error, "streamed config-plan storage unavailable");
