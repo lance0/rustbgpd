@@ -2,6 +2,13 @@ use std::fmt;
 
 use crate::connection::{CONNECTION_LOST, connection_lost};
 
+/// The `Connect` failure class for a socket that this user cannot open.
+pub(crate) const PERMISSION_DENIED: &str = "permission denied";
+
+/// A route that import denied is in no RIB, so an explain cannot find it.
+pub(crate) const REJECTED_ROUTES_HINT: &str = "hint: a route that import policy denied is not in \
+     the RIB; list those with `rbgp rib received PEER --rejected`";
+
 pub enum CliError {
     /// Failed to reach the daemon at connect time. `addr` is the endpoint the
     /// CLI actually dialed; `detail` is a short human failure class derived
@@ -23,6 +30,15 @@ pub enum CliError {
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            CliError::Connect { addr, detail }
+                if detail == PERMISSION_DENIED && addr.starts_with("unix:") =>
+            {
+                write!(
+                    f,
+                    "cannot reach rustbgpd at {addr} ({detail})\n  \
+                     hint: only the daemon's user and root can open this socket; run rbgp with sudo"
+                )
+            }
             CliError::Connect { addr, detail } => write!(
                 f,
                 "cannot reach rustbgpd at {addr} ({detail})\n  \
@@ -120,6 +136,9 @@ impl From<tonic::Status> for CliError {
                 };
             return CliError::Rpc(format!("{prefix}: {message}\n  hint: {hint}"));
         }
+        if message.starts_with("no paths for prefix ") {
+            return CliError::Rpc(format!("{prefix}: {message}\n  {REJECTED_ROUTES_HINT}"));
+        }
         CliError::Rpc(format!("{prefix}: {message}"))
     }
 }
@@ -158,6 +177,37 @@ mod tests {
             "cannot reach rustbgpd at unix:///var/lib/rustbgpd/grpc.sock (socket does not exist)\n  \
              hint: is the daemon running? if it uses a different endpoint, pass -s or set RUSTBGPD_ADDR"
         );
+    }
+
+    #[test]
+    fn connect_error_for_an_owner_only_socket_names_sudo() {
+        let connect = |addr: &str| {
+            CliError::Connect {
+                addr: addr.into(),
+                detail: PERMISSION_DENIED.into(),
+            }
+            .to_string()
+        };
+        let text = connect("unix:///var/lib/rustbgpd/grpc.sock");
+        assert!(text.contains("(permission denied)\n  hint: "), "{text}");
+        assert!(text.contains("run rbgp with sudo"), "{text}");
+        assert!(!text.contains("is the daemon running"), "{text}");
+        // sudo does not help a TCP endpoint.
+        let text = connect("http://192.0.2.1:50051");
+        assert!(!text.contains("sudo"), "{text}");
+    }
+
+    #[test]
+    fn a_prefix_without_paths_points_to_the_rejected_routes() {
+        let text = CliError::from(Status::not_found(
+            "no paths for prefix 192.0.2.0/24 in any Adj-RIB-In",
+        ))
+        .to_string();
+        assert!(
+            text.starts_with("not found: no paths for prefix 192.0.2.0/24 in any Adj-RIB-In\n"),
+            "{text}"
+        );
+        assert!(text.contains("rbgp rib received PEER --rejected"), "{text}");
     }
 
     #[test]
