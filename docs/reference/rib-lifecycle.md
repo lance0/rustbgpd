@@ -1745,8 +1745,12 @@ table goes out in one turn. So does the table of a client that a paged
 resync refuses: for example one with an outbound prefix limit, with a role
 that withholds routes per client (OTC), with address families besides IPv4
 and IPv6 unicast on the session, or with both of these while the other one is
-still held or going out. For a large table that is counted in
-`bgp_rib_paced_fallback_total` with `job="initial_replay"`.
+also going out or none of the neighbors it waits for has connected yet. The
+same applies while a family of the session has gone out but still waits for a
+neighbor's route refresh after a session collision. If the other family is
+only held for a connected neighbor, the pages go out beside it. A large table
+that goes out in one turn is counted in `bgp_rib_paced_fallback_total` with
+`job="initial_replay"`.
 
 The ticks follow each other every 10 ms while another waiting client has
 room in its writer and does not wait for a slot, so 100 clients take about
@@ -2040,8 +2044,7 @@ export rejections. When the last member disconnects, the same job frees
 the group's unicast and VPN tables, including per-client best paths,
 fallback paths and OTC records. If the last member was behind, the RIB
 first clears the group's shared lists of pending unicast and VPN withdrawals
-in one pass, outside the page budget. The separate record of withdrawals
-during a selection hold is freed in pages. Reflectors keep EVPN output
+in one pass, outside the page budget. Reflectors keep EVPN output
 private. Output replaced during collision or failover still retires in
 one turn.
 
@@ -2143,7 +2146,13 @@ threshold applies to ordinary loss outside graceful restart.
   the primary queue can run once the staged page finishes its receiver
   pass. A conflicting head stays in place and holds later messages.
 - On an empty queue, or behind a head already known to conflict, the
-  actor can run consecutive delivery units for a nominal 10 ms. A quiet
+  actor can run consecutive delivery units for a nominal 10 ms. The limit
+  is 2.5 ms once a unit delivers FlowSpec rules, or unicast prefixes to a
+  client outside an update group that has an export policy, or to one for
+  which policy denied one of these prefixes. A private unicast or FlowSpec
+  unit that has run for 2.5 ms also stops before its next client. If the pages
+  belong to a restart, the end of a stale timer, an End-of-RIB, or a deleted
+  or replaced session, the actor runs one unit per turn. A quiet
   private unicast or FlowSpec page is 65,536 divided by the receiver count,
   with a minimum of one key and a maximum of 256. A quiet page for a plain
   grouped unicast roster is up to 1,024 keys, whatever the roster size.
