@@ -1905,23 +1905,6 @@ pub fn outbound_prefix_limits_loosen(rollback: &Config, candidate: &Config) -> b
             (None, _) => false,
         }
     }
-    fn effective(
-        config: &Config,
-        neighbor: &Neighbor,
-    ) -> (Option<std::num::NonZeroU32>, Option<std::num::NonZeroU32>) {
-        let group = neighbor
-            .peer_group
-            .as_deref()
-            .and_then(|name| config.peer_groups.get(name));
-        (
-            neighbor
-                .max_prefixes_out_ipv4_unicast
-                .or_else(|| group.and_then(|group| group.max_prefixes_out_ipv4_unicast)),
-            neighbor
-                .max_prefixes_out_ipv6_unicast
-                .or_else(|| group.and_then(|group| group.max_prefixes_out_ipv6_unicast)),
-        )
-    }
 
     // Dynamic children have no `[[neighbors]]` row, so group defaults are
     // compared directly as well as through each static member.
@@ -1939,8 +1922,8 @@ pub fn outbound_prefix_limits_loosen(rollback: &Config, candidate: &Config) -> b
         let Some(prior) = prior else {
             return false;
         };
-        let (prior_v4, prior_v6) = effective(rollback, prior);
-        let (v4, v6) = effective(candidate, neighbor);
+        let (prior_v4, prior_v6) = effective_outbound_limits(rollback, prior);
+        let (v4, v6) = effective_outbound_limits(candidate, neighbor);
         looser(prior_v4, v4) || looser(prior_v6, v6)
     };
     groups_loosen
@@ -1968,7 +1951,25 @@ pub fn outbound_prefix_limits_loosen(rollback: &Config, candidate: &Config) -> b
             })
 }
 
-#[derive(Clone)]
+pub(super) fn effective_outbound_limits(
+    config: &Config,
+    neighbor: &Neighbor,
+) -> (Option<std::num::NonZeroU32>, Option<std::num::NonZeroU32>) {
+    let group = neighbor
+        .peer_group
+        .as_deref()
+        .and_then(|name| config.peer_groups.get(name));
+    (
+        neighbor
+            .max_prefixes_out_ipv4_unicast
+            .or_else(|| group.and_then(|group| group.max_prefixes_out_ipv4_unicast)),
+        neighbor
+            .max_prefixes_out_ipv6_unicast
+            .or_else(|| group.and_then(|group| group.max_prefixes_out_ipv6_unicast)),
+    )
+}
+
+#[derive(Clone, PartialEq)]
 pub struct ResolvedNeighbor {
     /// `cluster_id` is always `None` here. The daemon takes
     /// [`Config::cluster_id`] once at startup, RFC 4456 reflection mode is
