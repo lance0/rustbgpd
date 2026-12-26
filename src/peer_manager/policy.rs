@@ -1460,17 +1460,18 @@ enum ValidationPass {
 ///
 /// Nothing repeats this request before the cache changes again, so a session
 /// too busy to answer in time must still send it later, for every family. The
-/// command's own deadline withdraws it; this wait ends first and leaves all of
-/// them queued.
-async fn refresh_validation_dependent(
+/// commands get a deadline this wait never reaches, however late it is polled:
+/// when it ends, the queued requests stay queued and nobody withdraws them.
+pub(super) async fn refresh_validation_dependent(
     peer_key: &PeerKey,
     mut target: super::lifecycle::SoftResetTarget,
     families: Vec<(rustbgpd_wire::Afi, rustbgpd_wire::Safi)>,
     dependency: ImportValidationDependency,
 ) -> Result<(), String> {
+    const NEVER_WITHDRAWN: std::time::Duration = std::time::Duration::from_hours(24 * 365);
     target.at_once = true;
-    let withdraw_at = tokio::time::Instant::now() + 2 * PEER_POLICY_UPDATE_TIMEOUT;
-    let request = target.send(families, Some(withdraw_at));
+    let deadline = tokio::time::Instant::now() + NEVER_WITHDRAWN;
+    let request = target.send(families, Some(deadline));
     match tokio::time::timeout(PEER_POLICY_UPDATE_TIMEOUT, request).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(failure)) => {
@@ -5007,7 +5008,7 @@ impl PeerManager {
                 failure.error
             )),
             delivery_began: false,
-            acknowledgement_lost: false,
+            unanswered: None,
             refused: false,
             session: super::lifecycle::SoftResetSession::Live,
         })
@@ -5929,7 +5930,7 @@ impl PeerManager {
             Ok(()) => return Ok(()),
             Err(failure) => failure,
         };
-        if !failure.acknowledgement_lost
+        if failure.unanswered.is_none()
             || failure.session != super::lifecycle::SoftResetSession::Live
         {
             return Err(failure);
@@ -7334,11 +7335,15 @@ impl PeerManager {
                     "dataset import refresh {}: {}",
                     dependent.peer, failure.error
                 );
-                return Err(if failure.acknowledgement_lost {
-                    DatasetRefreshFailure::Ambiguous(message)
-                } else {
-                    DatasetRefreshFailure::Rejected(message)
-                });
+                // The session never acts on a withdrawn request, so the unwind
+                // can put the old dataset back and ask every dependent again.
+                return Err(
+                    if failure.unanswered == Some(super::lifecycle::Unanswered::ReplyLost) {
+                        DatasetRefreshFailure::Ambiguous(message)
+                    } else {
+                        DatasetRefreshFailure::Rejected(message)
+                    },
+                );
             }
         }
         rib_budget.exclude_since(refresh_started);

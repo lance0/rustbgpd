@@ -5299,7 +5299,7 @@ impl PeerManager {
         let managed = self.peers.get(peer).ok_or_else(|| SoftResetFailure {
             error: PeerLifecycleError::NotFound(peer.clone()),
             delivery_began: false,
-            acknowledgement_lost: false,
+            unanswered: None,
             refused: false,
             session: SoftResetSession::Live,
         })?;
@@ -5396,17 +5396,18 @@ impl SoftResetTarget {
                     // session-side rejection on the very first family (no
                     // capability, not Established, the writer refused to
                     // queue) proves nothing was asked for.
-                    let acknowledgement_lost = matches!(
-                        e,
-                        PeerCommandError::TimedOut { .. } | PeerCommandError::ReplyDropped
-                    );
-                    let delivery_began = !refreshed.is_empty() || acknowledgement_lost;
+                    let unanswered = match e {
+                        PeerCommandError::TimedOut { .. } => Some(Unanswered::Withdrawn),
+                        PeerCommandError::ReplyDropped => Some(Unanswered::ReplyLost),
+                        _ => None,
+                    };
+                    let delivery_began = !refreshed.is_empty() || unanswered.is_some();
                     return Err(SoftResetFailure {
                         error: PeerLifecycleError::Internal(format!(
                             "send failed: route refresh to {address}: {e}"
                         )),
                         delivery_began,
-                        acknowledgement_lost,
+                        unanswered,
                         refused: matches!(
                             e,
                             PeerCommandError::NotEstablished
@@ -5441,7 +5442,7 @@ impl SoftResetTarget {
                     "send failed: route refresh to {address} for {unsupported:?}: {error}"
                 )),
                 delivery_began: !refreshed.is_empty(),
-                acknowledgement_lost: false,
+                unanswered: None,
                 refused: true,
                 session: SoftResetSession::Unsupported,
             });
@@ -5459,10 +5460,9 @@ pub(super) struct SoftResetFailure {
     /// answer came: a dropped reply cannot prove the request did not reach the
     /// peer, and a timeout, which withdraws it, is reported the same way.
     pub(super) delivery_began: bool,
-    /// The request timed out (and was withdrawn) or its reply was dropped, so
-    /// a session that is still up can be asked again. Keep this distinct from
-    /// a definite rejection after earlier family delivery.
-    pub(super) acknowledgement_lost: bool,
+    /// No answer came, so a session that is still up can be asked again. Keep
+    /// this distinct from a definite rejection after earlier family delivery.
+    pub(super) unanswered: Option<Unanswered>,
     /// This family's request was definitely refused: not Established, no
     /// Route Refresh, or the named family not negotiated. It may follow an
     /// earlier family that was accepted; the mapper checks
@@ -5471,6 +5471,15 @@ pub(super) struct SoftResetFailure {
     pub(super) refused: bool,
     /// What the failure says about the session.
     pub(super) session: SoftResetSession,
+}
+
+/// Why a Route Refresh request got no answer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Unanswered {
+    /// It timed out, which withdrew it: the session never acts on it.
+    Withdrawn,
+    /// The reply was dropped: the session may have acted on it.
+    ReplyLost,
 }
 
 /// The session a failed Route Refresh was addressed to, as its failure shows.
@@ -5539,13 +5548,13 @@ pub(super) fn soft_reset_in_status_error(failure: SoftResetFailure) -> PeerLifec
     let SoftResetFailure {
         error,
         delivery_began,
-        acknowledgement_lost,
+        unanswered,
         refused,
         session,
     } = failure;
     match error {
         PeerLifecycleError::Internal(detail) => {
-            if acknowledgement_lost {
+            if unanswered.is_some() {
                 PeerLifecycleError::DeadlineExceeded(detail)
             } else if !delivery_began && (refused || session == SoftResetSession::Ending) {
                 PeerLifecycleError::Precondition(detail)
@@ -5563,14 +5572,14 @@ mod soft_reset_status_tests {
 
     fn failure(
         delivery_began: bool,
-        acknowledgement_lost: bool,
+        reply_lost: bool,
         refused: bool,
         session: SoftResetSession,
     ) -> SoftResetFailure {
         SoftResetFailure {
             error: PeerLifecycleError::Internal("detail".to_string()),
             delivery_began,
-            acknowledgement_lost,
+            unanswered: reply_lost.then_some(Unanswered::ReplyLost),
             refused,
             session,
         }
@@ -5612,7 +5621,7 @@ mod soft_reset_status_tests {
                     None
                 )),
                 delivery_began: false,
-                acknowledgement_lost: false,
+                unanswered: None,
                 refused: false,
                 session: SoftResetSession::Live,
             }),
