@@ -727,6 +727,23 @@ resolved.
   these versions, `rbgp neighbor ADDRESS refresh-out` sends the client its
   routes again.
 
+- **After a planned restart, a client could keep VPN routes of a route target
+  that it had given up (affected: v0.87.0 to v0.90.3).** This needs a client
+  with IPv4 and IPv6 unicast and VPN routes with RT-Constrain in a shared
+  update group, and a daemon that ran out of space to record what it sent to
+  the client, which happens with about 70 clients and 400,000 routes. While one
+  unicast family and the VPN family waited for End-of-RIB and the other unicast
+  family did not, the client gave up a route target, for example because a VRF
+  was removed. It then kept the VPN routes of that target after the wait. They
+  stayed even when their source withdrew them, and neither
+  `rbgp neighbor ADDRESS refresh-out` nor a policy change took them away. A PE
+  normally does not use such routes, because no VRF imports them, but it keeps
+  them in memory. If the source still announced them, they left when the client
+  asked for the route target again and gave it up again. Otherwise only a
+  session reset removed them. To find such routes on these versions, compare the VPN routes on the client with
+  `rbgp rib advertised ADDRESS`. If only the client has them, run
+  `rbgp neighbor ADDRESS reset`.
+
 - **After a planned restart, a client could keep a route that a dataset change
   denied, or that was withdrawn behind a blackhole (affected: v0.90.0; older
   versions were not tested).** This needs a client with both IPv4 and IPv6 in a
