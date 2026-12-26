@@ -462,14 +462,6 @@ resolved.
   deleted unicast route until End-of-RIB. FlowSpec rules are not affected,
   because FRR drops them when the session goes down.
 
-- **Clients with Add-Path that join during a planned restart can hold the RIB
-  for a long time.** This affects clients that are sent several paths per prefix
-  and use both IPv4 and IPv6, from 10,000 routes, while one family still waits.
-  Each first table then goes out in one step, and other work waits for it;
-  `rbgp health` fails after 30 s.
-  `bgp_rib_paced_fallback_total{job="initial_replay",cause="ineligible_shape"}`
-  rises. It ends by itself, so do not restart the daemon.
-
 - **A route source that drops while route selection waits or resumes after a
   planned restart can hold the RIB for a long time.** In v0.90.1 and earlier
   versions this affects every source with more than 1,024 unicast routes that
@@ -500,9 +492,12 @@ resolved.
   - a family other than IPv4 and IPv6 unicast waits, for example FlowSpec or
     EVPN.
 
-  These steps are counted as above. A source with routes of other families,
-  conditional advertisements or RFC 9117 FlowSpec validation takes one step with
-  or without a planned restart, counted as `ineligible_shape` in any other state.
+  These steps are counted as above. A source with BGP-LS routes or with more than
+  1,024 labeled, FlowSpec and RT-Constrain routes together, conditional
+  advertisements or RFC 9117 FlowSpec validation takes one step with or without a
+  planned restart, counted as `ineligible_shape` in any other state. So does the
+  start of Graceful Restart, or a unicast End-of-RIB after it, for a source that
+  also has routes that are not unicast.
   [Session ends](rib-lifecycle.md#session-ends) lists all such cases.
 
 - **Some forced outbound resends beside a waiting family still take one step.**
@@ -584,8 +579,17 @@ resolved.
   `rbgp health` fails after 30 s. It ends by itself, so do not restart a daemon
   that runs one of these versions. After a planned restart on v0.90.0, inject
   such routes only when `bgp_selection_deferral_active` is 0 for their family.
-  Newer versions send these tables in pages. Clients with Add-Path are still
-  affected (above).
+  Newer versions send these tables in pages.
+
+- **Clients with Add-Path or ORR that joined during a planned restart could
+  hold the RIB for a long time (affected: v0.90.2 and earlier versions).** This
+  concerns clients that are sent several paths per prefix or have an
+  `orr_vantage`, and use both IPv4 and IPv6, from 10,000 routes, while one
+  family still waits. Each first table then goes out in one step, and other
+  work waits for it; `rbgp health` fails after 30 s.
+  `bgp_rib_paced_fallback_total{job="initial_replay",cause="ineligible_shape"}`
+  rises. It ends by itself, so do not restart the daemon. Newer versions send
+  these tables in pages.
 
 - **After a planned restart, some clients could get no updates for one address
   family while the other still waited (affected: v0.90.0 and v0.89.1).** This
@@ -714,7 +718,7 @@ resolved.
   routes again.
 
 - **After a planned restart, a client could keep VPN routes of a route target
-  that it had given up (affected: v0.87.0 to v0.90.2).** This needs a client
+  that it had given up (affected: v0.87.0 to v0.90.3).** This needs a client
   with IPv4 and IPv6 unicast and VPN routes with RT-Constrain in a shared
   update group, and a daemon that ran out of space to record what it sent to
   the client, which happens with about 70 clients and 400,000 routes. While one

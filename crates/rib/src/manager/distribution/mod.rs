@@ -333,6 +333,15 @@ struct SharedUnicastProbeGroupCache {
 pub(in crate::manager) struct SharedUnicastProbeCache {
     groups: HashMap<usize, SharedUnicastProbeGroupCache>,
     prestaged_origin: Option<(PeerId, u64, u64)>,
+    /// What the pages of a reload encoded, for these shared rows and for the
+    /// members' own.
+    paged: Option<(
+        Arc<Vec<crate::route::Route>>,
+        super::update_groups::PagedEncodings,
+    )>,
+    /// A shared row that a member could not take. The next one tries it
+    /// before it encodes them all.
+    refused_row: Option<(Arc<Vec<crate::route::Route>>, usize)>,
 }
 
 /// Deferred advertised-state input for the ordinary clean grouped path.
@@ -1049,6 +1058,29 @@ struct SharedUnicastProbeCacheEntry {
 }
 
 impl SharedUnicastProbeCache {
+    /// Whether the shared row that an earlier member could not take is too
+    /// long for this one as well.
+    fn refused_again(
+        &self,
+        announce: &Arc<Vec<crate::route::Route>>,
+        next_hop_override: &[Option<rustbgpd_policy::NextHopAction>],
+        snapshot: &dyn crate::update::ExactExportSnapshot,
+    ) -> bool {
+        let refused = self.refused_row.as_ref();
+        refused.is_some_and(|(rows, at)| {
+            if !Arc::ptr_eq(rows, announce) {
+                return false;
+            }
+            #[cfg(test)]
+            super::slice_timing::record_work("encoded_rows", 1);
+            let row = crate::update::ExactExportCandidate::Unicast {
+                route: &rows[*at],
+                next_hop_override: next_hop_override[*at].as_ref(),
+            };
+            snapshot.probe_announcement(row).is_err()
+        })
+    }
+
     fn payload_key(
         announce: &Arc<Vec<crate::route::Route>>,
         next_hop_override: &Arc<Vec<Option<rustbgpd_policy::NextHopAction>>>,
@@ -1241,6 +1273,7 @@ impl SharedUnicastProbeCache {
         }
         crate::adj_rib_out::release_hash_map(&mut self.groups, checkpoint);
         self.prestaged_origin = None;
+        self.paged = None;
     }
 }
 
@@ -1254,6 +1287,8 @@ pub(super) fn probe_exact_export_announcements(
     Vec<Result<crate::update::ExactExportResult, crate::update::ExactExportError>>,
     bool,
 ) {
+    #[cfg(test)]
+    super::slice_timing::record_work("encoded_rows", candidates.len());
     let mut batch_results = snapshot.probe_announcements_with_checkpoint(candidates, checkpoint);
     let cardinality_correct = batch_results.len() == candidates.len();
     if cardinality_correct {
@@ -10564,11 +10599,11 @@ impl RibManager {
                     && members
                         .iter()
                         .any(|peer| self.peer_rs_control.contains_key(peer)));
-            // The shared delta re-exports unicast only; a mover with any
-            // other sendable family or private-family row takes the
-            // per-member path, which re-exports every family.
+            // Only a completed reload build can pair the shared unicast
+            // delta with a private FlowSpec operation.
             // A completed join may share the paged result only with the
             // same lag, writer and reservation checks as a ready member.
+            let paged = self.reload_destination_matches(destination);
             let mut counted_refusal = false;
             let unrecorded_mask = members
                 .iter()
@@ -10581,12 +10616,12 @@ impl RibManager {
                 .filter(|&peer| {
                     self.unrecorded_hold_mask(peer) & exposed != 0
                         && self.shared_capture_group(peer).is_some()
-                        && self.shared_policy_transition_member_ready(peer)
+                        && self.policy_transition_member_ready(peer, paged)
                 })
                 .collect();
             self.record_before_held_move(&unrecorded);
             members.retain(|&peer| {
-                if self.shared_policy_transition_member_ready(peer)
+                if self.policy_transition_member_ready(peer, paged)
                     && self.reload_session_member(peer, defer_retries.then_some(destination))
                 {
                     // Keep OLD authoritative until this member's paced
@@ -11080,7 +11115,7 @@ impl RibManager {
             }
         }
         if let Some(supplement) = inventory.supplements.get(&peer) {
-            for (row, _) in &supplement.announce {
+            for row in &supplement.announce {
                 self.replacement_checkpoint(false);
                 #[cfg(test)]
                 super::slice_timing::record_work("reserved_supplement", 1);
@@ -11359,12 +11394,6 @@ impl RibManager {
         if let Some(new_denials) = inventory.new_denials {
             self.denials_compared(source, destination, new_denials);
         }
-        if paged_build {
-            let group = self.group_ribs.get_mut(&destination);
-            group
-                .expect("ensured destination")
-                .stop_private_denial_counts();
-        }
         // Controlled movers find their own corrections through the index.
         if inventory.fallback_changed {
             let readiness = &self.replacement_readiness;
@@ -11432,7 +11461,13 @@ impl RibManager {
         let phase = std::time::Instant::now();
         let shared_encode = (!inventory.announce.is_empty())
             .then(|| Arc::new(crate::update::SharedGroupEncode::default()));
-        let mut probe_cache = SharedUnicastProbeCache::default();
+        let mut probe_cache = SharedUnicastProbeCache {
+            paged: inventory
+                .encoded
+                .take()
+                .map(|encoded| (Arc::clone(&inventory.announce), encoded)),
+            ..SharedUnicastProbeCache::default()
+        };
         let mut prepared = HashMap::new();
         let mut held_inventory = [None, None, None];
         let mut held_sources = [None, None, None];
@@ -11514,6 +11549,8 @@ impl RibManager {
                 });
                 let supplement = inventory.supplements.entry(peer).or_default();
                 supplement.announce.extend(changes.announce);
+                let next_hops = changes.next_hop_override;
+                supplement.next_hop_override.extend(next_hops);
                 supplement.withdraw.extend(changes.withdraw);
                 true
             });
@@ -11522,6 +11559,11 @@ impl RibManager {
                     && self.peer_rs_control.contains_key(&peer)
                     && private);
             let held = held && !ruled_refusal;
+            // The member's own rows go out as they are, unless they are read
+            // again once its envelopes are reserved.
+            let mut own = (!private)
+                .then(|| inventory.supplements.remove(&peer))
+                .flatten();
             let (view, encode) = if held {
                 let view = held_inventory[mask - 1].get_or_insert_with(|| {
                     self.held_policy_shared_payload(destination, mask, &inventory)
@@ -11552,12 +11594,16 @@ impl RibManager {
                     source,
                     destination,
                     view,
+                    &mut own,
                     &inventory.withdraw,
                     slots,
                     encode,
                     &mut probe_cache,
                 )
             };
+            if let Some(own) = own {
+                inventory.supplements.insert(peer, own);
+            }
             if handback.is_some() && result.is_ok() {
                 let rows = self.withdrawn_rows(peer, &moved);
                 if let Some(left) = withdrawn_lookups.checked_sub(rows) {
@@ -11567,6 +11613,27 @@ impl RibManager {
                         PacedFallbackCause::IneligibleShape,
                         "the turn looks up no further member's withdrawn blackholes",
                     ));
+                }
+            }
+            // Reserve both deliveries before changing membership. A full
+            // writer or live resync hands the whole member back on OLD.
+            let mut rules = None;
+            if paged_build
+                && result.is_ok()
+                && self.peer_sendable_families[&peer]
+                    .iter()
+                    .any(|family| super::EXEMPT_FLOWSPEC.contains(family))
+                && (self.loc_rib.flowspec_len() != 0
+                    || self
+                        .adj_ribs_out
+                        .get(&peer)
+                        .is_some_and(|rib| rib.flowspec_len() != 0))
+            {
+                match self.begin_outbound_operation(peer, 1) {
+                    Ok(mut op) => rules = Some(op.slot().expect("one reserved envelope")),
+                    Err(failure) => {
+                        result = Err((failure.paced_fallback_cause(), "no FlowSpec slot"));
+                    }
                 }
             }
             let mut new_keys = Vec::new();
@@ -11635,7 +11702,7 @@ impl RibManager {
                         proof_refusals.insert(peer);
                         receipt.held_list_growth_refused += 1;
                     }
-                    prepared.insert(peer, envelopes);
+                    prepared.insert(peer, (envelopes, rules));
                     if held {
                         held_peers.insert(peer, (mask - 1, new_keys));
                     }
@@ -11802,9 +11869,11 @@ impl RibManager {
             .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
 
         let phase = std::time::Instant::now();
+        let mut selected = None;
+        let mut memo = ExportMemo::default();
         for &peer in members.iter() {
             self.replacement_checkpoint(false);
-            let Some(envelopes) = prepared.remove(&peer) else {
+            let Some((envelopes, rules)) = prepared.remove(&peer) else {
                 continue;
             };
             if let Some((slot, new_keys)) = held_peers.get(&peer) {
@@ -11821,8 +11890,37 @@ impl RibManager {
             } else {
                 self.clear_uncounted_admitted_receipt(peer, true);
             }
+            let rules = rules.and_then(|slot| {
+                let keys = selected.get_or_insert_with(|| {
+                    self.loc_rib
+                        .iter_flowspec()
+                        .map(|route| {
+                            self.replacement_checkpoint(false);
+                            route.selection_key()
+                        })
+                        .collect()
+                });
+                let mut batch = self.reload_flowspec_batch(peer, keys, &mut memo)?;
+                batch.slot = Some(slot);
+                batch.exact_export_snapshot = envelopes
+                    .first()
+                    .and_then(|(_, u)| u.exact_export_snapshot.clone());
+                Some(batch)
+            });
+            // Match transport's order for a mixed resync: all unicast
+            // before FlowSpec, with no other actor turn between them.
             for (permit, update) in envelopes {
                 permit.send(update);
+            }
+            if let Some(batch) = rules
+                && let Err(failure) = self.try_send_and_commit_outbound_update(peer, batch)
+            {
+                self.note_paced_fallback(
+                    PacedJob::AuthoritativeCohort,
+                    failure.paced_fallback_cause(),
+                    peer,
+                );
+                self.mark_outbound_dirty(peer);
             }
             receipt.emits_succeeded += 1;
             self.apply_batched_transition_counters(peer, &inventory);
@@ -11840,6 +11938,7 @@ impl RibManager {
             );
             self.refresh_outbound_gauges(peer);
         }
+        memo.retire_with(&mut || self.replacement_checkpoint(false));
         receipt.member_emit_state_us = receipt
             .member_emit_state_us
             .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
@@ -11919,6 +12018,7 @@ impl RibManager {
         source: usize,
         destination: usize,
         inventory: &super::update_groups::BatchedTransitionInventory,
+        own: &mut Option<super::update_groups::BatchedMemberSupplement>,
         shared_withdraw: &[(Prefix, u32)],
         withdrawn_slots: Option<&[Option<WithdrawnSlot>]>,
         shared_encode: Option<&Arc<crate::update::SharedGroupEncode>>,
@@ -11940,7 +12040,7 @@ impl RibManager {
         if snapshot.owner_id() != encoder.owner_id() {
             return Err((ExactExport, "exact-export encoder churned"));
         }
-        let supplement = inventory.supplements.get(&peer);
+        let supplement = own.as_ref().or_else(|| inventory.supplements.get(&peer));
         let supplement_announce = supplement.map_or(0, |entry| entry.announce.len());
         // A key leaving the table is withdrawn only from members that held
         // it in the source group, which is still authoritative here: never
@@ -12001,24 +12101,32 @@ impl RibManager {
             // Probe the shared payload: the first member's full batch probe
             // seeds the cohort cache; every compatible member afterwards
             // proves only the largest encoded message against its own
-            // ceiling (the clean transition's reuse shape).
-            self.probe_batched_shared_payload(
-                peer,
-                destination,
-                &inventory.announce,
-                &inventory.next_hop_override,
-                &snapshot,
-                probe_cache,
-            )
-            .map_err(|reason| (ExactExport, reason))?;
+            // ceiling (the clean transition's reuse shape). A paged reload
+            // brings that message for these and the member's own rows.
+            let paged =
+                self.paged_encodings_fit(peer, destination, inventory, &snapshot, probe_cache);
+            if !paged {
+                self.probe_batched_shared_payload(
+                    peer,
+                    destination,
+                    &inventory.announce,
+                    &inventory.next_hop_override,
+                    &snapshot,
+                    probe_cache,
+                )
+                .map_err(|reason| (ExactExport, reason))?;
+            }
             // Probe the member-scoped lane substitutions.
-            if let Some(entry) = supplement {
-                for (route, next_hop) in &entry.announce {
+            if let Some(entry) = own.as_ref().or_else(|| inventory.supplements.get(&peer)) {
+                let checked = if paged { entry.encoded } else { 0 };
+                for (route, next_hop_override) in entry.rows().skip(checked) {
                     self.replacement_checkpoint(false);
+                    #[cfg(test)]
+                    super::slice_timing::record_work("encoded_rows", 1);
                     if snapshot
                         .probe_announcement(crate::update::ExactExportCandidate::Unicast {
                             route,
-                            next_hop_override: next_hop.as_ref(),
+                            next_hop_override,
                         })
                         .is_err()
                     {
@@ -12186,19 +12294,21 @@ impl RibManager {
                 }
             }
             if let Some(permit) = supplement_permit {
-                let (announce, next_hop_override): (
-                    Vec<crate::route::Route>,
-                    Vec<Option<rustbgpd_policy::NextHopAction>>,
-                ) = supplement
-                    .map(|entry| {
-                        entry
-                            .announce
-                            .iter()
-                            .inspect(|_| self.replacement_checkpoint(false))
-                            .cloned()
-                            .unzip()
-                    })
-                    .unwrap_or_default();
+                let (announce, next_hop_override) = if let Some(own) = own {
+                    let next_hops = std::mem::take(&mut own.next_hop_override);
+                    (std::mem::take(&mut own.announce), next_hops)
+                } else {
+                    let own = inventory.supplements.get(&peer);
+                    own.into_iter()
+                        .flat_map(super::update_groups::BatchedMemberSupplement::rows)
+                        .inspect(|_| {
+                            self.replacement_checkpoint(false);
+                            #[cfg(test)]
+                            super::slice_timing::record_work("own_row_copies", 1);
+                        })
+                        .map(|(route, next_hop)| (route.clone(), next_hop.cloned()))
+                        .unzip()
+                };
                 envelopes.push((
                     permit,
                     OutboundRouteUpdate {
@@ -12218,6 +12328,50 @@ impl RibManager {
         });
         self.replacement_checkpoint(true);
         result
+    }
+
+    /// Whether the pages of a reload already encoded every row of the move as
+    /// `snapshot` does, and the longest message fits.
+    ///
+    /// One that does not fit can belong to a row that changed since, or to
+    /// another member. Nothing is refused for it. The rows are then checked
+    /// once more, by the encoder of the pages, for all members that encode
+    /// alike.
+    fn paged_encodings_fit(
+        &self,
+        peer: PeerId,
+        destination: usize,
+        inventory: &super::update_groups::BatchedTransitionInventory,
+        snapshot: &Arc<dyn crate::update::ExactExportSnapshot>,
+        probe_cache: &mut SharedUnicastProbeCache,
+    ) -> bool {
+        let Some((announce, encoded)) = &probe_cache.paged else {
+            return false;
+        };
+        // A held member's rows are not those of the move.
+        if !Arc::ptr_eq(announce, &inventory.announce) {
+            return false;
+        }
+        let fits = snapshot.reuse_successful_probes(encoded.encoder.as_ref(), &[encoded.longest]);
+        match fits.as_deref() {
+            Some([Ok(_)]) => return true,
+            Some([Err(_)]) => {}
+            // This member encodes in another way.
+            _ => return false,
+        }
+        let pages = Arc::clone(&encoded.encoder);
+        probe_cache.paged = None;
+        self.note_paced_fallback(PacedJob::ReloadBuild, PacedFallbackCause::ProofState, peer);
+        // Should this fail, nothing is cached and `peer` checks for itself.
+        let _ = self.probe_batched_shared_payload(
+            peer,
+            destination,
+            &inventory.announce,
+            &inventory.next_hop_override,
+            &pages,
+            probe_cache,
+        );
+        false
     }
 
     /// Prove one shared unicast payload against a batch member's exact-export
@@ -12245,6 +12399,9 @@ impl RibManager {
                     return Err("shared payload exceeds the member's message ceiling");
                 }
                 None => {
+                    if probe_cache.refused_again(announce, next_hop_override, snapshot.as_ref()) {
+                        return Err("shared payload exact-export probe rejected");
+                    }
                     let mut candidates: Vec<crate::update::ExactExportCandidate<'_>> = announce
                         .iter()
                         .inspect(|_| self.replacement_checkpoint(false))
@@ -12278,6 +12435,11 @@ impl RibManager {
                             .inspect(|_| self.replacement_checkpoint(false))
                             .any(Result::is_err)
                     {
+                        probe_cache.refused_row = results
+                            .iter()
+                            .inspect(|_| self.replacement_checkpoint(false))
+                            .position(Result::is_err)
+                            .map(|at| (Arc::clone(announce), at));
                         super::retire_vec(&mut results, &mut || {
                             self.replacement_checkpoint(false);
                         });

@@ -75,6 +75,8 @@ pub(in crate::manager) use policy_transition::{
     OptionalInventoryRetirement, PrestagedInventoryOutcome, PrestagedTransitionInventory,
 };
 mod reload_comparison;
+#[cfg(test)]
+pub(in crate::manager) use reload_comparison::ENCODE_AT_COMMIT;
 pub(in crate::manager) use reload_comparison::ReloadComparison;
 mod rule_classes;
 pub(super) mod slow_handoff;
@@ -92,9 +94,10 @@ pub(in crate::manager) use payload::{
     AdvEntry, BatchedMemberSupplement, BatchedTransitionInventory, CleanPolicyTransitionInventory,
     CleanPolicyTransitionInventoryBuilder, EvpnGroupDelta, EvpnGroupEntry, EvpnGroupInput,
     EvpnGroupStageOutput, GroupDelta, GroupEvalAccumulator, GroupStageOutput, LaneDelta,
-    PerClientBestPrefixStage, PolicyTransitionGroupStart, PriorGroupSlots, RsTagTransition,
-    RunnerUp, SharedUnicastPayload, VpnGroupDelta, VpnGroupStageOutput, VpnMemberStage,
-    WithdrawnSlot, capture_source_attrs, emit_evpn_group_deltas_for_member_with_checkpoint,
+    PagedEncodings, PerClientBestPrefixStage, PolicyTransitionGroupStart, PriorGroupSlots,
+    RsTagTransition, RunnerUp, SharedUnicastPayload, VpnGroupDelta, VpnGroupStageOutput,
+    VpnMemberStage, WithdrawnSlot, capture_source_attrs,
+    emit_evpn_group_deltas_for_member_with_checkpoint,
     emit_group_deltas_for_member_with_checkpoint, emit_lane_deltas_for_member_with_checkpoint,
     emit_pcb_rs_member_with_checkpoint, emit_rs_tag_transitions_with_checkpoint,
     emit_vpn_group_deltas_for_member_with_checkpoint, may_suppress, rt_passes,
@@ -815,12 +818,8 @@ pub(in crate::manager) struct GroupRibOut {
     /// so outer emptiness remains "no denials". In prefix order, so that a
     /// scan can go on behind a prefix whatever happened to the table.
     policy_filtered: BTreeMap<Prefix, GroupDenials>,
-    /// Totals of `policy_filtered` by source and label, for a table that
-    /// `counts_denials`.
+    /// Totals of `policy_filtered` by source and label.
     denial_counts: policy_rows::DenialCounts,
-    /// Single-best tables always do. A per-client-best table does only while
-    /// the paged reload that commits it keeps it private.
-    counts_denials: bool,
     /// Default-Permit label for every staged unicast and VPN entry.
     /// Export-chain identity is group-uniform and immutable, and a chain
     /// Permit is always attributed to the shared chain sentinel, so retaining
@@ -1187,7 +1186,6 @@ impl GroupRibOut {
             newest_denial: [0; 2],
             policy_filtered: BTreeMap::new(),
             denial_counts: policy_rows::DenialCounts::default(),
-            counts_denials: !per_client_best,
             permit_policy_label,
             vpn_policy_denied: ShardedMap::default(),
             otc_blocked: OtcBlocked::Ordinary(FastMap::default()),
@@ -1960,7 +1958,7 @@ impl GroupRibOut {
             }
             match self.rs_slot_change(source, member, key, rs) {
                 SlotChange::Same => {}
-                SlotChange::Announce(row) => changes.announce.push(*row),
+                SlotChange::Announce(row) => changes.push(*row),
                 SlotChange::Withdraw => changes.withdraw.push(key),
             }
         };
@@ -2892,7 +2890,9 @@ impl GroupRibOut {
     }
 
     /// Replace the denials of `prefix` and return the old ones. `newest` is
-    /// the number of those that the old ones lack.
+    /// the number of those that the old ones lack, zero for none. The caller
+    /// pages the totals of both with [`Self::count_denial`] and
+    /// [`Self::uncount_denial`].
     pub(in crate::manager) fn set_release_denials(
         &mut self,
         prefix: Prefix,
@@ -2903,8 +2903,10 @@ impl GroupRibOut {
             self.per_client_best,
             "only PCB release pages denial histories"
         );
-        if let Some(newest) = newest {
-            let family = usize::from(matches!(prefix, Prefix::V6(_)));
+        let family = usize::from(matches!(prefix, Prefix::V6(_)));
+        if newest == Some(0) {
+            self.unnumbered_denials[family] = true;
+        } else if let Some(newest) = newest {
             debug_assert!(self.newest_denial[family] < newest, "numbers only rise");
             self.newest_denial[family] = newest;
         }
@@ -2915,6 +2917,24 @@ impl GroupRibOut {
             self.policy_filtered.insert(prefix, denials)
         };
         old.unwrap_or_default()
+    }
+
+    pub(in crate::manager) fn count_denial(
+        &mut self,
+        prefix: &Prefix,
+        source: PeerId,
+        label: Option<PolicyLabel>,
+    ) {
+        self.denial_counts.add(prefix, source, label);
+    }
+
+    pub(in crate::manager) fn uncount_denial(
+        &mut self,
+        prefix: &Prefix,
+        source: PeerId,
+        label: Option<PolicyLabel>,
+    ) {
+        self.denial_counts.remove(prefix, source, label);
     }
 
     /// The stored number of a path that stays denied.
@@ -3022,14 +3042,12 @@ impl GroupRibOut {
                     self.newest_denial[family] = number;
                 }
             }
-            if self.counts_denials {
-                if let Some(old) = old {
-                    self.denial_counts
-                        .remove(&key.prefix, key.source_peer, old.label);
-                }
+            if let Some(old) = old {
                 self.denial_counts
-                    .add(&key.prefix, key.source_peer, label.clone());
+                    .remove(&key.prefix, key.source_peer, old.label);
             }
+            self.denial_counts
+                .add(&key.prefix, key.source_peer, label.clone());
             #[cfg(test)]
             super::slice_timing::record_work("group_denials_written", 1);
         }
@@ -3059,12 +3077,8 @@ impl GroupRibOut {
                     self.log_inventory_write((prefix, 0));
                 }
             }
-            if self.counts_denials {
-                self.denial_counts
-                    .retire_prefix(&prefix, denials, checkpoint);
-            } else {
-                denials.release(checkpoint);
-            }
+            self.denial_counts
+                .retire_prefix(&prefix, denials, checkpoint);
         }
         new
     }
@@ -3073,7 +3087,6 @@ impl GroupRibOut {
     /// A chain attributes every permit, runner-up entries included, to one
     /// label.
     fn batched_transition_counters(&self) -> BatchedTransitionCounters {
-        debug_assert!(self.counts_denials);
         let mut counters = BatchedTransitionCounters::default();
         let label = &self.permit_policy_label;
         let permits = |rows: usize| FastMap::from_iter([(label.clone(), rows as u64)]);
@@ -3102,20 +3115,86 @@ impl GroupRibOut {
         counters
     }
 
-    /// Input keeps a published per-client-best table current without totals.
-    pub(in crate::manager) fn stop_private_denial_counts(&mut self) {
-        if self.per_client_best {
-            self.counts_denials = false;
-            self.denial_counts = policy_rows::DenialCounts::default();
+    /// How many paths of `prefix` the group's policy denies.
+    pub(in crate::manager) fn denied_paths(&self, prefix: &Prefix) -> usize {
+        self.policy_filtered
+            .get(prefix)
+            .map_or(0, GroupDenials::len)
+    }
+
+    #[cfg(test)]
+    pub(in crate::manager) fn assert_denial_counts(&self) {
+        let mut walked = policy_rows::DenialCounts::default();
+        for (prefix, denials) in &self.policy_filtered {
+            for ((source, _), denial) in denials.iter() {
+                walked.add(prefix, *source, denial.label.clone());
+            }
         }
+        assert_eq!(
+            self.denial_counts.labels, walked.labels,
+            "the denial totals differ from the denied paths"
+        );
+    }
+
+    /// Each prefix's winner, runner-up, fallback list and denied paths.
+    #[cfg(test)]
+    pub(in crate::manager) fn rows_for_test(&self) -> BTreeMap<Prefix, Vec<String>> {
+        let entry = |entry: AdvEntry<'_>| {
+            format!(
+                "{:?}",
+                (
+                    (entry.route.peer, entry.route.peer_router_id),
+                    (entry.route.next_hop, entry.route.path_id, entry.nh),
+                    &*entry.route.attributes,
+                    (entry.source_attrs, entry.policy_label, entry.local_source),
+                )
+            )
+        };
+        let mut rows: BTreeMap<Prefix, Vec<String>> = BTreeMap::new();
+        for route in self.table.iter() {
+            let prefix = route.prefix;
+            let key = (prefix, route.path_id);
+            let row = AdvEntry {
+                route,
+                local_source: self.table.local_export_source(&prefix, route.path_id),
+                nh: self.table.next_hop_override(&prefix, route.path_id),
+                source_attrs: self.source_attrs.get(&key),
+                policy_label: self.permit_policy_label.as_ref(),
+            };
+            rows.entry(prefix)
+                .or_default()
+                .push(format!("winner {}", entry(row)));
+        }
+        for (prefix, lane) in self.runner_up.iter() {
+            rows.entry(*prefix).or_default().push(format!(
+                "runner-up {:?} {}",
+                lane.winner_source,
+                entry(lane.adv_entry())
+            ));
+        }
+        for (prefix, list) in self.rs_fallback.iter() {
+            for row in list.iter() {
+                rows.entry(*prefix)
+                    .or_default()
+                    .push(format!("then {}", entry(row.adv_entry())));
+            }
+        }
+        for (prefix, denials) in &self.policy_filtered {
+            let mut denied: Vec<_> = denials
+                .iter()
+                .map(|(path, denial)| (*path, denial.label.clone()))
+                .collect();
+            denied.sort_unstable();
+            rows.entry(*prefix)
+                .or_default()
+                .push(format!("denied {denied:?}"));
+        }
+        rows
     }
 
     /// Stored denials and fallback candidates that staging `prefix` replaces.
     pub(in crate::manager) fn release_history_len(&self, prefix: &Prefix) -> usize {
-        self.policy_filtered
-            .get(prefix)
-            .map_or(0, GroupDenials::len)
-            + self.rs_fallback.get(prefix).map_or(0, |list| list.len())
+        self.denied_paths(prefix) + self.rs_fallback.get(prefix).map_or(0, |list| list.len())
     }
 
     pub(in crate::manager) fn small_release_history(&self, prefix: &Prefix, limit: usize) -> bool {

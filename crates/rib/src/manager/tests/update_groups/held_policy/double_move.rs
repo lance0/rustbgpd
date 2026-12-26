@@ -264,11 +264,12 @@ fn a_first_move_without_room_sends_the_live_family_and_no_held_route() {
 }
 
 /// After the release, a reload built in pages moves clients that still wait for
-/// the sweep of their last change. The IPv4 rows are the sweep's to send.
+/// the sweep of their last change. The IPv4 rows are the sweep's to send. One
+/// that is too long for the second client does not count against its move.
 #[test]
 fn a_paged_reload_leaves_the_held_rows_to_a_waiting_sweep() {
     let [gone, added, v6a, v6b] = fixture_prefixes();
-    for denied in [None, Some(added)] {
+    for (denied, long) in [(None, false), (Some(added), false), (None, true)] {
         let mut fleet = old_fleet(added);
         let movers = fleet.members[..2].to_vec();
         let mut clients: [Client; 2] = Default::default();
@@ -296,7 +297,18 @@ fn a_paged_reload_leaves_the_held_rows_to_a_waiting_sweep() {
         }
 
         fleet.manager.first_group_build_min_routes = 1;
-        let latest = policy(NEW, denied);
+        let mut latest = policy(NEW, denied);
+        if long {
+            let entries = &mut latest.policies[0].policy.entries;
+            let mut statement = entries[0].clone();
+            statement.prefix = Some(gone);
+            statement.modifications.set_med = Some(5000);
+            entries.insert(0, statement);
+            for (&peer, (owner, limit)) in movers.iter().zip([(1, 65535), (2, 4096)]) {
+                let encoder = super::super::super::pcb_reload::LengthEncoder::new(owner, limit);
+                fleet.manager.peer_export_encoders.insert(peer, encoder);
+            }
+        }
         let (reply, mut response) = oneshot::channel();
         fleet
             .manager
@@ -309,9 +321,13 @@ fn a_paged_reload_leaves_the_held_rows_to_a_waiting_sweep() {
             fleet.manager.advance_first_group_build();
         }
         assert_eq!(response.try_recv().unwrap().unwrap(), vec![], "{denied:?}");
+        assert_paced_fallbacks_where(&fleet.manager.metrics, |job| job == "reload_build", &[]);
         for (i, client) in clients.iter_mut().enumerate() {
             client.read(&mut fleet.receivers[i]);
             assert_table(client, [(gone, OLD), (v6a, NEW), (v6b, NEW)]);
+        }
+        if long {
+            continue;
         }
         let expected: Vec<_> = [gone, added, v6a, v6b]
             .into_iter()
