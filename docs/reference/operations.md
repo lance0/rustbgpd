@@ -451,9 +451,9 @@ rbgp --json config diff /tmp/new-config.toml
 rbgp config plan /tmp/new-config.toml
 rbgp --json config plan /tmp/new-config.toml
 
-# Apply can plan the same candidate automatically, or consume the exact token
-# printed by `config plan` when a separate review/approval step is required.
-# The runtime snapshot token is opaque — capture it and pass it back verbatim:
+# Apply needs the runtime snapshot token of a plan. A committable plan ends
+# with the complete apply command (`next: ...`). In a script, capture the
+# opaque token and pass it back verbatim:
 RUNTIME_SNAPSHOT_TOKEN="$(rbgp --json config plan /tmp/new-config.toml \
   | jq -r .runtime_snapshot_token)"
 rbgp config apply /tmp/new-config.toml \
@@ -857,9 +857,10 @@ example `hold_time`, `max_prefixes`, or ORF receive), run
 import or export chain is refused in a transaction: use SIGHUP, or change the
 policy, peer group or global chain that it uses. The transaction stages the
 candidate on disk first, so a config directory the daemon cannot write refuses
-the change before the peer is touched; it then reconfigures that peer using the
-same delete/re-add semantics as SIGHUP and rolls back if apply or publication
-fails.
+the change before the peer is touched. It then rebuilds that peer, which resets
+its session, unless it can apply
+[the changed fields in place](reload-matrix.md#neighbor-fields-that-keep-the-session),
+and rolls back if apply or publication fails.
 
 The live API returns redacted text / JSON diff buckets and never exports the
 daemon's full config snapshot. Transaction apply is intentionally narrower than
@@ -869,7 +870,10 @@ catalog-only policy/neighbor-set/peer-group/global-chain edits). It can also
 commit policy/neighbor-set/peer-group/global-chain edits that only move existing
 static neighbors' or accepted dynamic peers' resolved import/export policy
 chains; the executor re-applies those chains to live sessions and rolls them
-back if apply or persistence fails.
+back if apply or persistence fails. `[policy.explain]` and
+`[policy.reject_retention]` can go with any family except `[[fib_tables]]`, or
+alone; each neighbor uses them from its next session, so reset a neighbor to use
+them now.
 Because import-chain changes are re-evaluated with Route Refresh, every impacted
 Established peer must have negotiated Route Refresh, or keep all its routes
 under [`retain_pre_policy`](configuration.md#keep-pre-policy-routes-retain_pre_policy), or
@@ -891,6 +895,8 @@ effective-impact view:
   named policies, peer groups, global / per-neighbor policy chains, and
   the hot-applied `[global]` flags `honor_graceful_shutdown` and
   control-plane-only `honor_blackhole`. SIGHUP reconciles all of these.
+  `[policy.explain]` and `[policy.reject_retention]` are listed here too, and
+  apply at each neighbor's next session.
 - **Restart-required changes** — `[global]` ASN/router-id/cluster-id,
   `[global.telemetry.grpc_*]` listener config (including TLS / mTLS),
   `[rpki]`, `[bmp]`, `[mrt]`, unsupported EVPN shapes, and
@@ -1432,10 +1438,11 @@ RPKI cache and BMP collector lists share one field name, such as
 which list entries changed. If the EVPN coordinator rejects a change to an
 existing IP-VRF's VNI, VRF device, L3VXLAN device or table ID, the receipt
 names the changed identity fields. A reload of the same edited file reports
-the drift again. `[policy.explain]` and `[policy.reject_retention]` are the
-exception: the daemon adopts their new values on that reload, sessions
-established after it pick them up, and reloading the same file again lists
-neither section. Reverting the file and reloading clears the corresponding entries.
+the drift again. Reverting the file and reloading clears the corresponding
+entries. `[policy.explain]` and `[policy.reject_retention]` need no restart and
+are never in this list. A reload that changes them records
+`policy.explain.sync` with the section name as an applied operation, and the
+CLI adds that the setting applies at each neighbor's next session.
 An attempt that fails before it can compare the configuration has an empty
 list. Use the outcome and failing bucket to distinguish an early failure
 from a completed reload with no pending fields. The record's
@@ -3355,8 +3362,8 @@ one beside it, so `group_left` joins never match two identities for one peer.
 | `bgp_session_crash_latched{peer,interface}` | 1 while a repeated session-task crash latch holds the peer off, from the third crash within the window until an explicit enable; 0 otherwise. A reconfigure keeps it, as the latch survives a reconfigure. Seeded and reaped with the other exact peer-identity gauges. The shipped `BgpSessionCrashLatched` alert holds on it, because the latched peer reads `bgp_peer_admin_enabled` = 0 and stays silent in `BgpSessionNotEstablished` |
 | `bgp_session_task_crashes_total{peer,interface}` | Session tasks of this peer, or of its inbound collision candidates, that ended without a shutdown request (a panic or a run-loop error). Seeded at 0. The peer manager restarts the session (or retires a dynamic peer or candidate as if it went Idle) after the first and second crash within ten minutes, and latches the neighbor disabled on the third, counted across dynamic reconnects; `last_error` names the latest crash while latched or for ten minutes after it. A reconfigure keeps the latch; explicit enable or deleting the neighbor clears it. Reaped with the other exact peer-identity series |
 | `bgp_peer_session_established{peer,interface}` | Current active-primary session truth: 1 Established, 0 otherwise |
-| `bgp_peer_session_state{peer,interface,state}` | Exact active-primary one-hot FSM state; `state` is `idle`, `connect`, `active`, `open_sent`, `open_confirm`, or `established` |
-| `bgp_peer_info{peer,interface,remote_asn,description,peer_group}` | Configured identity of each exact peer, always `1`. Join it onto any per-peer family with `* on (instance, peer, interface) group_left(remote_asn, description, peer_group) bgp_peer_info` so dashboards and alerts name the member instead of the bare address. `remote_asn` is the configured ASN, or the ASN learned from OPEN for an accept-any dynamic range (`0` until then); `description` falls back to the neighbor address when none is configured, and dynamic peers without a range description carry `dynamic:<peer_group>`; `peer_group` is empty for ungrouped neighbors. `description` and `peer_group` are scrubbed — control characters dropped, surrounding whitespace trimmed, and bounded to 128 characters |
+| `bgp_peer_session_state{peer,interface,state}` | Active-primary one-hot FSM state between transitions; `state` is `idle`, `connect`, `active`, `open_sent`, `open_confirm`, or `established` |
+| `bgp_peer_info{peer,interface,remote_asn,description,peer_group}` | Configured identity of each exact peer, always `1`. For metrics without `interface`, use `* on (instance, peer) group_left(remote_asn, description, peer_group) bgp_peer_info`: `peer` already includes the link-local scope. Use `on (instance, peer, interface)` when both sides have `interface`. `remote_asn` is the configured ASN, or the ASN learned from OPEN for an accept-any dynamic range (`0` until then); `description` falls back to the neighbor address when none is configured, and dynamic peers without a range description carry `dynamic:<peer_group>`; `peer_group` is empty for ungrouped neighbors. `description` and `peer_group` are scrubbed — control characters dropped, surrounding whitespace trimmed, and bounded to 128 characters |
 | `bgp_session_established_total` | Cumulative sessions that reached Established (per-process counter; resets on restart) |
 | `bgp_session_flaps_total` | Cumulative session flaps |
 | `bgp_send_hold_expirations_total{peer}` | Sessions torn down because the RFC 9687 send-hold timer expired: the peer stopped draining its TCP socket, so the session closed locally without a NOTIFICATION. The shipped `BgpSendHoldExpired` alert is critical on any increase |
@@ -5643,7 +5650,7 @@ call. `bgp_rejected_route_retention_evictions_total{peer}` counts genuine LRU
 displacements; warnings fire only on the first and power-of-two evictions per
 session. `[policy.reject_retention] enabled = false` disables retention
 entirely (the CLI then reports the disabled state, never an empty
-answer); both knobs are restart-required per peer.
+answer); both knobs apply at each peer's next session.
 
 ### Enable / disable a peer
 

@@ -427,7 +427,7 @@ The JSON-lines format starts with a header, contains one nested `route`
 record per path (including Add-Path identities), and ends with counts:
 
 ```json
-{"type":"header","format":"rbgp-rib","format_version":"1.1","view":"best"}
+{"type":"header","format":"rbgp-rib","format_version":"1.2","view":"best"}
 {"type":"route","route":{"prefix":"203.0.113.0/24","path_id":7}}
 {"type":"end","returned_count":1,"total_count":42,"complete":false,"next_page_token":"<opaque>"}
 ```
@@ -438,6 +438,10 @@ as ordinary route JSON. This is a daemon RIB view, not a wire-complete
 protobuf versions: additive optional fields increment the minor version;
 incompatible field types, meaning, or removal require a major version.
 Consumers must ignore unknown fields within a supported major version.
+Version 1.2 identifies the optional `route.lease` object on owned routes.
+Some 1.1 streams already include it. It carries `owner`, `remaining_ms`
+and `generation` (decimal-string `incarnation` and numeric `sequence`);
+`remaining_ms` and `generation` can be null.
 Version 1.1 adds `next_page_token` to the `end` record; version 1.0
 streams have no such field.
 

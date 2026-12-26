@@ -2903,7 +2903,14 @@ fn check_uds_parent_for_uid(path: &Path, owner: u32) -> Result<Option<String>, S
             if !uds_directory_mode_safe(&metadata, immediate) {
                 return Err(error);
             }
-            note.get_or_insert(error);
+            // Only the owner is wrong: this user is not the daemon's user.
+            note.get_or_insert_with(|| {
+                format!(
+                    "not checked: {} belongs to uid {}, not to this user (uid {owner})",
+                    current.display(),
+                    metadata.uid()
+                )
+            });
         }
     }
     Ok(note)
@@ -3450,7 +3457,9 @@ mod tests {
         let child = temp.path().join("shared");
         let path = child.join("grpc.sock");
         let note = check_uds_parent_for_uid(&path, other).unwrap().unwrap();
-        assert!(note.contains("unsafe ancestor"), "{note}");
+        assert!(note.starts_with("not checked: "), "{note}");
+        assert!(note.contains(&format!("belongs to uid {uid},")), "{note}");
+        assert!(!note.contains("unsafe"), "{note}");
         std::fs::create_dir(&child).unwrap();
         std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o777)).unwrap();
         let error = check_uds_parent_for_uid(&path, other).unwrap_err();
