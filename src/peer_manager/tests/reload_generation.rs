@@ -24,10 +24,9 @@ struct GenerationSessionCounters {
     import_installs: AtomicU32,
     /// Drop the reply to this many import-policy updates without installing.
     drop_import_replies: AtomicU32,
-    /// Install this many import (export) policy updates but answer each only
-    /// after the manager's update deadline has passed.
-    late_import_acks: AtomicU32,
-    late_export_acks: AtomicU32,
+    /// Install this many import (export) policy updates but lose the replies.
+    lost_import_acks: AtomicU32,
+    lost_export_acks: AtomicU32,
     /// The chain this session last installed, as a session holds only its
     /// current chain; meaningful once the matching install counter is nonzero.
     installed_import: Mutex<Option<PolicyChain>>,
@@ -111,7 +110,7 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                     *in_task.installed_import.lock().unwrap() = policy.as_deref().cloned();
                     *in_task.import_install_bound.lock().unwrap() =
                         limits.and_then(|l| l.max_prefixes);
-                    answer_policy_update(&in_task.late_import_acks, reply);
+                    answer_policy_update(&in_task.lost_import_acks, reply);
                 }
                 PeerCommand::UpdateExportPolicy { policy, reply, .. } => {
                     if in_task.reject_export_updates.load(Ordering::SeqCst) > 0 {
@@ -140,7 +139,7 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                     if let Some(hook) = in_task.on_export_install.lock().unwrap().take() {
                         hook(policy.as_deref().cloned());
                     }
-                    answer_policy_update(&in_task.late_export_acks, reply);
+                    answer_policy_update(&in_task.lost_export_acks, reply);
                 }
                 PeerCommand::UpdateRuntimeConfig { config, reply, .. } => {
                     if in_task.refuse_runtime_updates.load(Ordering::SeqCst) > 0 {
@@ -264,18 +263,14 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
     )
 }
 
-/// Acknowledge an installed policy update, or, while `late` is nonzero, only
-/// after the manager's update deadline has passed.
+/// Acknowledge an installed policy update, or lose the reply while `lost` is
+/// nonzero.
 fn answer_policy_update(
-    late: &AtomicU32,
+    lost: &AtomicU32,
     reply: oneshot::Sender<Result<(), rustbgpd_transport::PeerCommandError>>,
 ) {
-    if late.load(Ordering::SeqCst) > 0 {
-        late.fetch_sub(1, Ordering::SeqCst);
-        tokio::spawn(async move {
-            tokio::time::sleep(PEER_POLICY_UPDATE_TIMEOUT * 2).await;
-            let _ = reply.send(Ok(()));
-        });
+    if lost.load(Ordering::SeqCst) > 0 {
+        lost.fetch_sub(1, Ordering::SeqCst);
     } else {
         let _ = reply.send(Ok(()));
     }
@@ -6881,7 +6876,7 @@ async fn ambiguous_catalog_undo_does_not_restore_the_old_gate_alone() {
         .drop_exports_after
         .store(1, Ordering::SeqCst);
     harness.counters[&first]
-        .late_export_acks
+        .lost_export_acks
         .store(1, Ordering::SeqCst);
     let result = Box::pin(
         harness
@@ -8485,26 +8480,25 @@ async fn honor_fan_out_names_and_generation_heals_a_peer_owing_route_refresh() {
     }
 }
 
-/// An import update whose acknowledgement misses its deadline may still have
-/// installed. Bookkeeping keeps the prior chain, so a reload that reverts the
+/// An import update whose acknowledgement is lost may still have installed. Bookkeeping keeps the prior chain, so a reload that reverts the
 /// edit compares equal; it must still resend the prior chain instead of
 /// refreshing under the chain the session actually holds.
 #[tokio::test(start_paused = true)]
-async fn reverting_a_timed_out_import_update_resends_the_prior_chain() {
+async fn reverting_an_unanswered_import_update_resends_the_prior_chain() {
     let prior = export_knob_group_config(1);
     let mut harness = GenerationHarness::new(&prior);
     let addr: IpAddr = "10.0.1.1".parse().unwrap();
     let peer = key(addr);
     let prior_chain = harness.mgr.peers[&peer].import_policy.clone();
     harness.counters[&addr]
-        .late_import_acks
+        .lost_import_acks
         .store(1, Ordering::SeqCst);
 
     let partial = harness
         .mgr
         .set_honor_blackhole(true, None)
         .await
-        .expect_err("the timed-out import update leaves the peer behind");
+        .expect_err("the unanswered import update leaves the peer behind");
     assert_eq!(partial.failed.len(), 1);
     assert_eq!(harness.mgr.peers[&peer].import_policy, prior_chain);
     let installed = |harness: &GenerationHarness| {
@@ -8552,10 +8546,10 @@ async fn reverting_a_timed_out_import_update_resends_the_prior_chain() {
 }
 
 /// The export counterpart: the session can install a new export chain (and
-/// hand it to the RIB) after its acknowledgement timed out, so a reverting
+/// hand it to the RIB) although its acknowledgement was lost, so a reverting
 /// apply must resend the prior export chain to the session.
 #[tokio::test(start_paused = true)]
-async fn reverting_a_timed_out_export_update_resends_the_prior_chain() {
+async fn reverting_an_unanswered_export_update_resends_the_prior_chain() {
     let prior = export_knob_group_config(1);
     let mut harness = GenerationHarness::new(&prior);
     let addr: IpAddr = "10.0.1.1".parse().unwrap();
@@ -8565,14 +8559,14 @@ async fn reverting_a_timed_out_export_update_resends_the_prior_chain() {
     let edited = Some(deny_policy_chain());
     assert_ne!(edited, prior_export);
     harness.counters[&addr]
-        .late_export_acks
+        .lost_export_acks
         .store(1, Ordering::SeqCst);
 
     harness
         .mgr
         .update_runtime_policies(addr, import.clone(), edited.clone())
         .await
-        .expect_err("the export acknowledgement times out");
+        .expect_err("the export acknowledgement is lost");
     assert_eq!(harness.mgr.peers[&peer].export_policy, prior_export);
     let installed = |harness: &GenerationHarness| {
         harness.counters[&addr]
@@ -8615,21 +8609,25 @@ async fn reverting_a_timed_out_export_update_resends_the_prior_chain() {
     harness.shutdown().await;
 }
 
-/// Leave `addr`'s session holding `chain` after its import update timed out,
+/// Leave `addr`'s session holding `chain` after its import update went unanswered,
 /// with the owed Route Refresh already delivered: only the unknown installed
 /// chain still distinguishes the peer from one that converged.
-async fn late_install_import(harness: &mut GenerationHarness, addr: IpAddr, chain: PolicyChain) {
+async fn unanswered_install_import(
+    harness: &mut GenerationHarness,
+    addr: IpAddr,
+    chain: PolicyChain,
+) {
     let peer = key(addr);
     let recorded = harness.mgr.peers[&peer].import_policy.clone();
     let export = harness.mgr.peers[&peer].export_policy.clone();
     harness.counters[&addr]
-        .late_import_acks
+        .lost_import_acks
         .store(1, Ordering::SeqCst);
     harness
         .mgr
         .update_runtime_policies(addr, Some(chain), export)
         .await
-        .expect_err("the import acknowledgement times out");
+        .expect_err("the import acknowledgement is lost");
     let managed = harness.mgr.peers.get_mut(&peer).unwrap();
     assert_eq!(managed.import_policy, recorded);
     managed.pending_refresh = false;
@@ -8644,7 +8642,7 @@ async fn generation_reapplies_a_peer_whose_import_chain_is_unknown() {
     let mut harness = GenerationHarness::new(&prior);
     let addr: IpAddr = "10.0.1.1".parse().unwrap();
     let recorded = harness.mgr.peers[&key(addr)].import_policy.clone();
-    late_install_import(&mut harness, addr, deny_policy_chain()).await;
+    unanswered_install_import(&mut harness, addr, deny_policy_chain()).await;
 
     let candidate = remove_private_as_candidate(&harness.mgr.current_config);
     let outcome = harness.apply(&candidate).await;

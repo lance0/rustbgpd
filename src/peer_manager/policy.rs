@@ -564,6 +564,12 @@ impl PolicyApplyFailure {
     pub(super) fn refused_without_effect(&self) -> bool {
         self.code == RuntimeConfigPolicyFailureCode::PreflightRejected
     }
+
+    /// The same failure, naming the chain it was about.
+    fn at(mut self, chain: &str) -> Self {
+        self.message.insert_str(0, &format!("{chain}: "));
+        self
+    }
 }
 
 impl From<String> for PolicyApplyFailure {
@@ -1023,10 +1029,10 @@ fn unsettled_export(peer: &PeerKey) -> String {
     format!("dataset dependent {peer} has unsettled policy refresh work (export)")
 }
 
-/// Whether the session answered an import install of a chain it does not run by
-/// refusing it before any change, so it still runs the chain it had. The
-/// refusal of a restore is never one of these: there the session keeps the
-/// chain that was to be removed.
+/// Whether the install of a chain changed nothing, so the session still runs
+/// the chain it had: it refused the install, or did not take it in time and the
+/// install was withdrawn. A restore is never one of these: there the session
+/// keeps the chain that was to be removed.
 fn refused_unchanged(
     install: rustbgpd_transport::ImportPolicyInstall,
     result: &Result<(), rustbgpd_transport::PeerCommandError>,
@@ -1035,17 +1041,30 @@ fn refused_unchanged(
     install == rustbgpd_transport::ImportPolicyInstall::Change
         && matches!(
             result,
-            Err(PeerCommandError::RouteRefreshUnsupported | PeerCommandError::PendingRibAdmission)
+            Err(PeerCommandError::RouteRefreshUnsupported
+                | PeerCommandError::PendingRibAdmission
+                | PeerCommandError::TimedOut { .. })
         )
 }
 
-/// The operator-facing text of an install that [`refused_unchanged`] reports.
-fn install_refusal(peer_key: &PeerKey, error: &rustbgpd_transport::PeerCommandError) -> String {
-    match error {
-        rustbgpd_transport::PeerCommandError::RouteRefreshUnsupported => {
-            import_refresh_refusal(peer_key)
-        }
-        error => format!("{peer_key}: {error}"),
+/// The failure of an install that [`refused_unchanged`] reports, when nothing
+/// else of the neighbor's update has taken effect.
+fn install_refusal(
+    peer_key: &PeerKey,
+    error: &rustbgpd_transport::PeerCommandError,
+) -> PolicyApplyFailure {
+    use rustbgpd_transport::PeerCommandError;
+    PolicyApplyFailure {
+        code: RuntimeConfigPolicyFailureCode::PreflightRejected,
+        message: match error {
+            PeerCommandError::RouteRefreshUnsupported => import_refresh_refusal(peer_key),
+            PeerCommandError::TimedOut { .. } => format!(
+                "{peer_key}: {error}: the session was busy and did not take the policy, \
+                 so it keeps the policy it had; retry"
+            ),
+            error => format!("{peer_key}: {error}"),
+        },
+        refresh_delivery_began: false,
     }
 }
 
@@ -2929,7 +2948,7 @@ impl PeerManager {
             Ok(())
         };
         let result = match self
-            .hot_apply_session_policy(round_trip, "purge_import_retention")
+            .hot_apply_session_policy(round_trip, None, "purge_import_retention")
             .await
         {
             Ok(()) => Ok(()),
@@ -3963,14 +3982,20 @@ impl PeerManager {
     /// time spent servicing interleaved readiness queries is not deducted, so
     /// a probe flood cannot spend a healthy session's deadline for it — the
     /// cohort-setup starvation that halted high-overlap reloads.
+    ///
+    /// `ticket` is the one the round trip's command carries, if it carries one:
+    /// `TimedOut` then proves the session never acts on the command. If the
+    /// session claimed it first, its answer follows in that same turn.
     async fn hot_apply_session_policy(
         &mut self,
         round_trip: impl Future<Output = Result<(), rustbgpd_transport::PeerCommandError>>,
+        ticket: Option<rustbgpd_transport::CommandTicket>,
         operation: &'static str,
     ) -> Result<(), rustbgpd_transport::PeerCommandError> {
+        let mut round_trip = std::pin::pin!(round_trip);
         match self
             .await_with_readiness_budget(
-                round_trip,
+                round_trip.as_mut(),
                 PEER_POLICY_UPDATE_TIMEOUT,
                 OperatorReadAdmission::Fenced {
                     reason: "500 ms session hot-apply; the per-session step completes before reads resume",
@@ -3979,6 +4004,7 @@ impl PeerManager {
             .await
         {
             Some(result) => result,
+            None if ticket.is_some_and(|ticket| !ticket.claim()) => round_trip.await,
             None => Err(rustbgpd_transport::PeerCommandError::TimedOut {
                 operation,
                 deadline: PEER_POLICY_UPDATE_TIMEOUT,
@@ -4161,7 +4187,7 @@ impl PeerManager {
             // A seam may replace or disable a session, never remove its peer.
             // Even an idle replacement needs the chains for its next Start.
             // The RIB rechecks live registrations before using the staged table.
-            let prior = {
+            let mut prior = {
                 let managed = self
                     .peers
                     .get(peer_key)
@@ -4228,6 +4254,7 @@ impl PeerManager {
                     .expect("cohort peer existed before import hot-apply")
                     .handle()
                     .commands_sender();
+                let ticket = rustbgpd_transport::CommandTicket::default();
                 let import_result = self
                     .hot_apply_session_policy(
                         rustbgpd_transport::PeerHandle::update_import_policy_via(
@@ -4235,7 +4262,9 @@ impl PeerManager {
                             target.import_policy.clone(),
                             context.install,
                             limits,
+                            ticket.clone(),
                         ),
+                        Some(ticket),
                         "update_import_policy",
                     )
                     .await;
@@ -4245,9 +4274,20 @@ impl PeerManager {
                         self.discard_prepared_export_destination(targets[0], None)
                             .await;
                     }
-                    // The session refused the change outright: nothing was
-                    // installed, so no retry intent is owed and the unwind
-                    // below is exact.
+                    // Nothing was installed: no retry intent is owed, and this
+                    // member needs no restore.
+                    if refused {
+                        captured.push(prior);
+                        return Some(Err(self
+                            .fail_authoritative_walk(
+                                captured,
+                                context,
+                                require_clean_convergence,
+                                target.address,
+                                &install_refusal(peer_key, &error).at("import"),
+                            )
+                            .await));
+                    }
                     // Mirror the authoritative forward-import bail: bookkeeping
                     // retains the prior chain so the next call still sees the
                     // delta and retries, and `pending_refresh` carries the
@@ -4256,35 +4296,14 @@ impl PeerManager {
                     // reply was lost). The export command was never sent for
                     // this member, so only already-captured peers need
                     // restoring.
-                    if !refused && let Some(managed) = self.peers.get_mut(peer_key) {
+                    if let Some(managed) = self.peers.get_mut(peer_key) {
                         managed.pending_refresh = true;
                         managed.import_install_unknown = true;
                     }
-                    let nothing_applied = captured.is_empty();
                     let prior_restore = self
                         .restore_resolved_policies(captured, context, require_clean_convergence)
                         .await;
                     return Some(Err(match prior_restore {
-                        // The first member refused before any chain changed.
-                        Ok(()) if refused && nothing_applied => {
-                            PolicySnapshotFailure::rejected_code(
-                                RuntimeConfigPolicyFailureCode::PreflightRejected,
-                                format!(
-                                    "failed to apply resolved policy to {}: import: {}",
-                                    target.address,
-                                    install_refusal(peer_key, &error)
-                                ),
-                            )
-                        }
-                        Ok(()) if refused => PolicySnapshotFailure::compensated_code(
-                            RuntimeConfigPolicyFailureCode::PreflightRejected,
-                            format!(
-                                "failed to apply resolved policy to {}: import: {}; \
-                                 already-applied peers restored",
-                                target.address,
-                                install_refusal(peer_key, &error)
-                            ),
-                        ),
                         Ok(()) => PolicySnapshotFailure::ambiguous_code(
                             RuntimeConfigPolicyFailureCode::SessionApplyRejected,
                             format!(
@@ -4325,19 +4344,37 @@ impl PeerManager {
             let apply_result = if held {
                 Ok(())
             } else {
+                let ticket = rustbgpd_transport::CommandTicket::default();
                 self.hot_apply_session_policy(
                     rustbgpd_transport::PeerHandle::update_export_policy_via(
                         commands,
                         target.export_policy.clone(),
+                        ticket.clone(),
                     ),
+                    Some(ticket),
                     "update_export_policy",
                 )
                 .await
             };
+            let refused = refused_unchanged(context.install, &apply_result);
             if let Err(error) = apply_result {
                 if prestaged {
                     self.discard_prepared_export_destination(targets[0], None)
                         .await;
+                }
+                // Only an import chain this member took is left to restore.
+                prior.work.export.unchanged = refused;
+                if refused && !import_changed {
+                    captured.push(prior);
+                    return Some(Err(self
+                        .fail_authoritative_walk(
+                            captured,
+                            context,
+                            require_clean_convergence,
+                            target.address,
+                            &install_refusal(peer_key, &error).at("export"),
+                        )
+                        .await));
                 }
                 // A missing export acknowledgement can mean NEW reached
                 // registration. The shared restore must then cover the RIB as
@@ -4367,11 +4404,14 @@ impl PeerManager {
                         .expect("cohort peer existed while restoring failed export hot-apply")
                         .handle()
                         .commands_sender();
+                    let ticket = rustbgpd_transport::CommandTicket::default();
                     self.hot_apply_session_policy(
                         rustbgpd_transport::PeerHandle::update_export_policy_via(
                             restore_commands,
                             prior.policy.export_policy.clone(),
+                            ticket.clone(),
                         ),
+                        Some(ticket),
                         "update_export_policy",
                     )
                     .await
@@ -4379,7 +4419,8 @@ impl PeerManager {
                         format!("{} session restore failed: {restore_error}", target.address)
                     })
                 };
-                if (include_in_restore || failing_restore.is_err())
+                if !refused
+                    && (include_in_restore || failing_restore.is_err())
                     && let Some(managed) = self.peers.get_mut(peer_key)
                 {
                     managed.export_install_unknown = true;
@@ -4400,6 +4441,7 @@ impl PeerManager {
                         .expect("cohort peer existed while restoring acked import hot-apply")
                         .handle()
                         .commands_sender();
+                    let ticket = rustbgpd_transport::CommandTicket::default();
                     match self
                         .hot_apply_session_policy(
                             rustbgpd_transport::PeerHandle::update_import_policy_via(
@@ -4407,7 +4449,9 @@ impl PeerManager {
                                 prior.policy.import_policy.clone(),
                                 rustbgpd_transport::ImportPolicyInstall::Restore,
                                 restore_limits,
+                                ticket.clone(),
                             ),
+                            Some(ticket),
                             "update_import_policy",
                         )
                         .await
@@ -4982,6 +5026,7 @@ impl PeerManager {
                                 .await
                                 .map_err(|_| rustbgpd_transport::PeerCommandError::SessionExited)
                         },
+                        None,
                         "administrative reset",
                     )
                     .await
@@ -7624,15 +7669,11 @@ impl PeerManager {
             if let Some(budget) = rib_budget.as_deref_mut() {
                 budget.exclude_since(session_started);
             }
-            // The session refused the change outright, so nothing moved:
+            // The session did not take the change, so nothing moved:
             // restore the retry intent taken above and touch nothing else.
             managed.pending_refresh = had_pending_refresh;
             managed.pending_export_apply = had_pending_export_apply;
-            return Err(PolicyApplyFailure {
-                code: RuntimeConfigPolicyFailureCode::PreflightRejected,
-                message: install_refusal(&peer_key, error),
-                refresh_delivery_began: false,
-            });
+            return Err(install_refusal(&peer_key, error));
         }
         let import_apply_failed = if let Err(error) = &import_apply_result {
             warn!(
@@ -7678,7 +7719,24 @@ impl PeerManager {
             Ok(())
         };
         let managed = self.peers.get_mut(&peer_key).expect("owned policy update");
-        if export_changed && let Some(w) = work.as_deref_mut() {
+        let export_refused = refused_unchanged(install, &export_apply_result);
+        if let Err(error) = &export_apply_result
+            && export_refused
+            && !import_changed
+        {
+            if let Some(budget) = rib_budget.as_deref_mut() {
+                budget.exclude_since(session_started);
+            }
+            // As for a refused import. After an accepted import the update is
+            // half done, which the bail below reports.
+            managed.pending_refresh = had_pending_refresh;
+            managed.pending_export_apply = had_pending_export_apply;
+            return Err(install_refusal(&peer_key, error));
+        }
+        if export_changed
+            && !export_refused
+            && let Some(w) = work.as_deref_mut()
+        {
             w.export.unchanged = false;
         }
         let export_apply_failed = if let Err(error) = &export_apply_result {
@@ -7687,7 +7745,7 @@ impl PeerManager {
                 error = %error,
                 "failed to hot-apply export policy to peer session; retaining prior policy in daemon bookkeeping for retry"
             );
-            managed.export_install_unknown = true;
+            managed.export_install_unknown |= !export_refused;
             true
         } else {
             if export_changed {
@@ -7796,7 +7854,9 @@ impl PeerManager {
                 if needs_refresh {
                     managed.pending_refresh = true;
                 }
-                if needs_export_apply {
+                // A withdrawn export install owes nothing new: the record
+                // still differs from the requested chain, so a retry sends it.
+                if needs_export_apply && (!export_refused || had_pending_export_apply) {
                     managed.pending_export_apply = true;
                 }
             }

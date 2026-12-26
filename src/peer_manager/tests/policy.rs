@@ -2263,7 +2263,7 @@ async fn pending_refresh_re_arms_when_peer_still_not_established() {
 }
 
 #[tokio::test]
-async fn channel_full_policy_update_bails_and_preserves_pending_refresh() {
+async fn channel_full_policy_update_is_refused_without_effect() {
     use rustbgpd_transport::PeerCommand;
 
     let (session_tx, session_rx) = mpsc::channel::<PeerCommand>(1);
@@ -2310,14 +2310,13 @@ async fn channel_full_policy_update_bails_and_preserves_pending_refresh() {
     );
     let err = result.unwrap_err();
     assert!(
-        err.contains("timed out") && err.contains("import:"),
-        "error should preserve the channel-full timeout detail: {err}"
+        err.contains("timed out") && err.contains("did not take the policy"),
+        "error should say that the session did not take the policy: {err}"
     );
     let managed = mgr.peers.get(&key(addr)).expect("peer remains managed");
     assert!(
-        managed.pending_refresh,
-        "pending_refresh must be set so a later policy update retries after the \
-         session command channel drains"
+        !managed.pending_refresh && !managed.import_install_unknown,
+        "the session never took the chain, so nothing is owed or unknown"
     );
     assert!(
         managed.import_policy.is_none(),

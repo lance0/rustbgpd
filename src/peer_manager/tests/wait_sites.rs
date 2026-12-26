@@ -4575,7 +4575,7 @@ impl HonorKnobKind {
 
 #[derive(Clone, Copy)]
 enum HonorMiddleMode {
-    /// Park every command (install + post-install state query time out).
+    /// Park every command (the install times out).
     Silent,
     /// Park `UpdateImportPolicy` so install times out, while still answering `QueryState`.
     ParkImportInstall,
@@ -4793,8 +4793,8 @@ async fn assert_honor_walk_exclusion_preserves_later_rib_step(
 /// burn the shared RIB budget for later healthy peers.
 #[tokio::test(start_paused = true)]
 async fn honor_walk_silent_sessions_do_not_exhaust_rib_budget_for_later_healthy_peer() {
-    // 205 silent peers x (500 ms import timeout + 100 ms state timeout) = 123 s > 2 min.
-    const SILENT_COUNT: usize = 205;
+    // 246 silent peers x 500 ms import timeout = 123 s > 2 min.
+    const SILENT_COUNT: usize = 246;
 
     for kind in [HonorKnobKind::GracefulShutdown, HonorKnobKind::Blackhole] {
         assert_honor_walk_exclusion_preserves_later_rib_step(
@@ -4955,7 +4955,7 @@ async fn honor_walk_stalled_rib_stays_expired_across_later_silent_sessions() {
 /// bounded to `RIB_BATCH_REPLY_TIMEOUT` across the walk.
 #[tokio::test(start_paused = true)]
 async fn honor_walk_cumulative_rib_waits_still_hit_two_minute_budget() {
-    const SILENT_COUNT: usize = 205;
+    const SILENT_COUNT: usize = 246;
 
     for kind in [HonorKnobKind::GracefulShutdown, HonorKnobKind::Blackhole] {
         let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(32);

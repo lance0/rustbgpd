@@ -158,12 +158,11 @@ async fn soft_reset_serves_readiness_during_session_admission() {
 #[tokio::test(start_paused = true)]
 async fn import_serves_readiness_during_session_admission() {
     let (mut mgr, readiness) = wedged_primary();
-    // After a failed install the manager still queries session state.
-    one_readiness_serving_window(&readiness, WINDOW + PEER_QUERY_TIMEOUT, async move {
+    one_readiness_serving_window(&readiness, WINDOW, async move {
         mgr.update_runtime_policies(WEDGED[0], Some(deny_policy_chain()), None)
             .await
             .unwrap_err();
-        assert!(mgr.peers[&key(WEDGED[0])].import_install_unknown);
+        assert!(!mgr.peers[&key(WEDGED[0])].import_install_unknown);
     })
     .await;
 }
@@ -171,11 +170,11 @@ async fn import_serves_readiness_during_session_admission() {
 #[tokio::test(start_paused = true)]
 async fn export_serves_readiness_during_session_admission() {
     let (mut mgr, readiness) = wedged_primary();
-    one_readiness_serving_window(&readiness, WINDOW + PEER_QUERY_TIMEOUT, async move {
+    one_readiness_serving_window(&readiness, WINDOW, async move {
         mgr.update_runtime_policies(WEDGED[0], None, Some(deny_policy_chain()))
             .await
             .unwrap_err();
-        assert!(mgr.peers[&key(WEDGED[0])].export_install_unknown);
+        assert!(!mgr.peers[&key(WEDGED[0])].export_install_unknown);
     })
     .await;
 }

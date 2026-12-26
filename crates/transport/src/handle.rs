@@ -904,6 +904,8 @@ pub enum PeerCommand {
         limits: Option<Box<ImportLimits>>,
         /// Whether this is a change the session may refuse.
         install: ImportPolicyInstall,
+        /// Decides between the session and a caller whose deadline passed.
+        ticket: CommandTicket,
         /// Reply channel for success/failure.
         reply: oneshot::Sender<Result<(), PeerCommandError>>,
     },
@@ -940,6 +942,8 @@ pub enum PeerCommand {
     UpdateExportPolicy {
         /// New effective export policy chain (`None` = permit-all).
         policy: Option<Box<PolicyChain>>,
+        /// Decides between the session and a caller whose deadline passed.
+        ticket: CommandTicket,
         /// Reply channel for success/failure.
         reply: oneshot::Sender<Result<(), PeerCommandError>>,
     },
@@ -4303,20 +4307,23 @@ impl PeerHandle {
         policy: Option<PolicyChain>,
         install: ImportPolicyInstall,
     ) -> Result<(), PeerCommandError> {
-        Self::update_import_policy_via(self.commands.clone(), policy, install, None).await
+        let ticket = CommandTicket::default();
+        Self::update_import_policy_via(self.commands.clone(), policy, install, None, ticket).await
     }
 
     /// Bounded variant of [`Self::update_import_policy`].
     ///
-    /// Wraps both the command-channel send and the reply wait in
-    /// `tokio::time::timeout`. Use this from the peer-manager actor —
-    /// without a deadline a single back-pressured peer can park the actor
-    /// and cascade into a `GetHealth` wedge.
+    /// Use this from the peer-manager actor: without a deadline a single
+    /// back-pressured peer can park the actor and cascade into a `GetHealth`
+    /// wedge. A command still queued at `deadline` is withdrawn via
+    /// [`CommandTicket`], so `TimedOut` proves the session kept the chain it
+    /// had. If the session claimed the ticket first, its real answer is
+    /// returned.
     ///
     /// # Errors
     ///
     /// Returns `Err` if the session is unreachable, replies with one, or
-    /// doesn't acknowledge inside `deadline`.
+    /// doesn't claim the command inside `deadline`.
     pub async fn update_import_policy_timeout(
         &self,
         policy: Option<PolicyChain>,
@@ -4333,7 +4340,7 @@ impl PeerHandle {
     /// # Errors
     ///
     /// Returns an error if the session is unreachable, replies with one, or
-    /// does not acknowledge inside `deadline`.
+    /// does not claim the command inside `deadline`.
     pub async fn update_import_policy_with(
         commands: mpsc::Sender<PeerCommand>,
         policy: Option<PolicyChain>,
@@ -4341,18 +4348,20 @@ impl PeerHandle {
         limits: Option<ImportLimits>,
         deadline: Duration,
     ) -> Result<(), PeerCommandError> {
-        match tokio::time::timeout(
+        Self::send_ticketed_command_until(
+            commands,
+            |reply, ticket| PeerCommand::UpdateImportPolicy {
+                policy: policy.map(Box::new),
+                limits: limits.map(Box::new),
+                install,
+                ticket,
+                reply,
+            },
+            "update_import_policy",
+            tokio::time::Instant::now() + deadline,
             deadline,
-            Self::update_import_policy_via(commands, policy, install, limits),
         )
         .await
-        {
-            Ok(result) => result,
-            Err(_elapsed) => Err(PeerCommandError::TimedOut {
-                operation: "update_import_policy",
-                deadline,
-            }),
-        }
     }
 
     /// Owned-sender, deadline-free variant of [`Self::update_import_policy`].
@@ -4368,6 +4377,7 @@ impl PeerHandle {
         policy: Option<PolicyChain>,
         install: ImportPolicyInstall,
         limits: Option<ImportLimits>,
+        ticket: CommandTicket,
     ) -> Result<(), PeerCommandError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         commands
@@ -4375,6 +4385,7 @@ impl PeerHandle {
                 policy: policy.map(Box::new),
                 limits: limits.map(Box::new),
                 install,
+                ticket,
                 reply: reply_tx,
             })
             .await
@@ -4525,7 +4536,8 @@ impl PeerHandle {
         &self,
         policy: Option<PolicyChain>,
     ) -> Result<(), PeerCommandError> {
-        Self::update_export_policy_via(self.commands.clone(), policy).await
+        let ticket = CommandTicket::default();
+        Self::update_export_policy_via(self.commands.clone(), policy, ticket).await
     }
 
     /// Bounded variant of [`Self::update_export_policy`]. See
@@ -4534,7 +4546,7 @@ impl PeerHandle {
     /// # Errors
     ///
     /// Returns an error if the session is unreachable, replies with one,
-    /// or doesn't acknowledge inside `deadline`.
+    /// or doesn't claim the command inside `deadline`.
     pub async fn update_export_policy_timeout(
         &self,
         policy: Option<PolicyChain>,
@@ -4550,20 +4562,24 @@ impl PeerHandle {
     /// # Errors
     ///
     /// Returns an error if the session is unreachable, replies with one, or
-    /// does not acknowledge inside `deadline`.
+    /// does not claim the command inside `deadline`.
     pub async fn update_export_policy_with(
         commands: mpsc::Sender<PeerCommand>,
         policy: Option<PolicyChain>,
         deadline: Duration,
     ) -> Result<(), PeerCommandError> {
-        match tokio::time::timeout(deadline, Self::update_export_policy_via(commands, policy)).await
-        {
-            Ok(result) => result,
-            Err(_elapsed) => Err(PeerCommandError::TimedOut {
-                operation: "update_export_policy",
-                deadline,
-            }),
-        }
+        Self::send_ticketed_command_until(
+            commands,
+            |reply, ticket| PeerCommand::UpdateExportPolicy {
+                policy: policy.map(Box::new),
+                ticket,
+                reply,
+            },
+            "update_export_policy",
+            tokio::time::Instant::now() + deadline,
+            deadline,
+        )
+        .await
     }
 
     /// Owned-sender, deadline-free variant of [`Self::update_export_policy`].
@@ -4574,7 +4590,9 @@ impl PeerHandle {
     /// for the time it actually spends driving the round trip. A wall-clock
     /// `tokio::time::timeout` inside the round trip would keep counting
     /// while the caller is busy elsewhere, deducting that time from the
-    /// session's allowance.
+    /// session's allowance. At its deadline that caller claims `ticket` to
+    /// withdraw the command; if the session was first, it awaits this future
+    /// for the answer.
     ///
     /// # Errors
     ///
@@ -4585,11 +4603,13 @@ impl PeerHandle {
     pub async fn update_export_policy_via(
         commands: mpsc::Sender<PeerCommand>,
         policy: Option<PolicyChain>,
+        ticket: CommandTicket,
     ) -> Result<(), PeerCommandError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         commands
             .send(PeerCommand::UpdateExportPolicy {
                 policy: policy.map(Box::new),
+                ticket,
                 reply: reply_tx,
             })
             .await

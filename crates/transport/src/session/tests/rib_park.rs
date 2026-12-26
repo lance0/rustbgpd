@@ -896,6 +896,7 @@ async fn refused_updates_leave_the_parked_session_unchanged() {
                 limits: None,
                 policy: Some(chain()),
                 install: crate::ImportPolicyInstall::Change,
+                ticket: crate::CommandTicket::default(),
                 reply,
             },
             _ => PeerCommand::UpdateGracefulShutdown {
@@ -960,6 +961,7 @@ async fn a_parked_session_takes_an_import_restore_an_export_policy_and_a_complet
         limits: None,
         policy: Some(Box::new(chain.clone())),
         install: crate::ImportPolicyInstall::Restore,
+        ticket: crate::CommandTicket::default(),
         reply,
     };
     assert!(session.handle_command(command).await.is_continue());
@@ -967,6 +969,7 @@ async fn a_parked_session_takes_an_import_restore_an_export_policy_and_a_complet
     let (reply, mut answer) = oneshot::channel();
     let command = PeerCommand::UpdateExportPolicy {
         policy: Some(Box::new(chain.clone())),
+        ticket: crate::CommandTicket::default(),
         reply,
     };
     assert!(session.handle_command(command).await.is_continue());

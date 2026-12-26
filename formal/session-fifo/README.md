@@ -76,7 +76,7 @@ Eligible reads may run between outbound slices and inside owned work, once they 
 
 `refresh` models the frame that `SendRouteRefresh` can send. When `answer_route_refresh` can replay retained input instead, it queues that work without sending the frame. The command still has the same place in the queue.
 
-The callers of `SendRouteRefresh`, `UpdateRuntimeConfig` and `UpdateGracefulShutdown` withdraw the command when their deadline passes first. It then sends no frame and changes no setting, but keeps its place in the queue, which is all the model tracks for these classes.
+The callers of `SendRouteRefresh`, `UpdateImportPolicy`, `UpdateExportPolicy`, `UpdateRuntimeConfig` and `UpdateGracefulShutdown` withdraw the command when their deadline passes first. It then sends no frame and changes no policy or setting, but keeps its place in the queue, which is all the model tracks for these classes.
 
 Five mutations can end the session as a side effect. `UpdateRuntimeConfig` can lower a prefix limit below the current count. `UpdateImportPolicy` can install limits with the policy, acknowledge the change and then stop the session when it enforces the limits. The three `ApplyTcpAo*` commands can leave a key change half applied in the kernel. These are mutations, so owned work does not stop for them.
 

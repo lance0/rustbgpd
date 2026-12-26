@@ -161,6 +161,7 @@ async fn live_policy_change_precedes_the_read_behind_it() {
                 default_action: PolicyAction::Deny,
             }]))),
             install: crate::handle::ImportPolicyInstall::Restore,
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .unwrap();

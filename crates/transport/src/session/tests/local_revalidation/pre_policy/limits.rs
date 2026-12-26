@@ -97,6 +97,7 @@ impl Fixture {
                 policy: Some(Box::new(chain)),
                 limits: Some(Box::new(limits)),
                 install: ImportPolicyInstall::Change,
+                ticket: crate::CommandTicket::default(),
                 reply,
             })
             .await;
@@ -1464,6 +1465,7 @@ async fn roll_back(f: &mut Fixture, chain: PolicyChain, limits: ImportLimits) {
             policy: Some(Box::new(chain)),
             limits: Some(Box::new(limits)),
             install: ImportPolicyInstall::Restore,
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -5224,6 +5226,7 @@ async fn a_policy_that_reads_no_table_during_a_replay_keeps_the_session() {
                     policy: Some(Box::new(chain)),
                     limits,
                     install,
+                    ticket: crate::CommandTicket::default(),
                     reply,
                 })
                 .await;

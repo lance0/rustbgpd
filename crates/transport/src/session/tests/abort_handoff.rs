@@ -918,6 +918,7 @@ async fn replacement_follows_every_pending_end() {
     let _ = s2
         .handle_command(PeerCommand::UpdateExportPolicy {
             policy: None,
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -1655,6 +1656,7 @@ async fn a_new_export_policy_leaves_the_held_session_ends_in_place() {
         let _ = session
             .handle_command(PeerCommand::UpdateExportPolicy {
                 policy: policy.map(Box::new),
+                ticket: crate::CommandTicket::default(),
                 reply,
             })
             .await;
