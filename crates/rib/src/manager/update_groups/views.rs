@@ -798,7 +798,7 @@ impl RibManager {
                     bump(&denial.label, PolicyAction::Deny);
                 }
             }
-            // VPN dimension (only staged for non-RTC groups): permits
+            // VPN dimension: permits
             // from the staged labels, denies from the denial residue —
             // own-sourced excluded on both sides (the per-peer path's
             // split horizon returns before the policy evaluation).
