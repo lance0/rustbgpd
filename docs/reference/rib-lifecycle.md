@@ -1570,7 +1570,9 @@ changed sessions to the RIB, which moves them by one of three paths.
   does not fit one of them, or a route could not be encoded, the last turn
   encodes the whole table once more and counts `reload_build/proof_state`.
   The message can be of a route that has changed since, so only a client for
-  which a route is too long at that time stays behind. Clients that encode in
+  which a route is too long at that time stays behind. The clients after it try
+  that route first, so one that is too long for many clients does not cost each
+  of them a pass over the table. Clients that encode in
   another way, for example with 2-byte AS numbers, cost one more pass over the
   table for each such encoding in the last turn, which is not counted. The
   same is true of the routes that control communities change for some clients.

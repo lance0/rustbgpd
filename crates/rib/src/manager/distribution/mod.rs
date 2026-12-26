@@ -339,6 +339,9 @@ pub(in crate::manager) struct SharedUnicastProbeCache {
         Arc<Vec<crate::route::Route>>,
         super::update_groups::PagedEncodings,
     )>,
+    /// A shared row that a member could not take. The next one tries it
+    /// before it encodes them all.
+    refused_row: Option<(Arc<Vec<crate::route::Route>>, usize)>,
 }
 
 /// Deferred advertised-state input for the ordinary clean grouped path.
@@ -12305,6 +12308,19 @@ impl RibManager {
                     return Err("shared payload exceeds the member's message ceiling");
                 }
                 None => {
+                    if let Some((rows, at)) = &probe_cache.refused_row
+                        && Arc::ptr_eq(rows, announce)
+                    {
+                        #[cfg(test)]
+                        super::slice_timing::record_work("encoded_rows", 1);
+                        let row = crate::update::ExactExportCandidate::Unicast {
+                            route: &announce[*at],
+                            next_hop_override: next_hop_override[*at].as_ref(),
+                        };
+                        if snapshot.probe_announcement(row).is_err() {
+                            return Err("shared payload exact-export probe rejected");
+                        }
+                    }
                     let mut candidates: Vec<crate::update::ExactExportCandidate<'_>> = announce
                         .iter()
                         .inspect(|_| self.replacement_checkpoint(false))
@@ -12338,6 +12354,11 @@ impl RibManager {
                             .inspect(|_| self.replacement_checkpoint(false))
                             .any(Result::is_err)
                     {
+                        probe_cache.refused_row = results
+                            .iter()
+                            .inspect(|_| self.replacement_checkpoint(false))
+                            .position(Result::is_err)
+                            .map(|at| (Arc::clone(announce), at));
                         super::retire_vec(&mut results, &mut || {
                             self.replacement_checkpoint(false);
                         });
