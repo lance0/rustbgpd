@@ -120,13 +120,15 @@ impl StreamPlanState {
         runtime_state_path: &Path,
         limits: StreamLimits,
     ) -> Result<Arc<Self>, String> {
+        let spool_path = runtime_state_path.join(SPOOL_DIRECTORY);
+        let failed = |cause: &dyn std::fmt::Display| format!("{}: {cause}", spool_path.display());
         match mkdirat(
             runtime_state_directory,
             SPOOL_DIRECTORY,
             Mode::from_bits_truncate(0o700),
         ) {
             Ok(()) | Err(Errno::EEXIST) => {}
-            Err(error) => return Err(io_error(error).to_string()),
+            Err(error) => return Err(failed(&io_error(error))),
         }
         let fd = openat(
             runtime_state_directory,
@@ -134,18 +136,20 @@ impl StreamPlanState {
             OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
             Mode::empty(),
         )
-        .map_err(|error| io_error(error).to_string())?;
+        .map_err(|error| failed(&io_error(error)))?;
         let directory = File::from(fd);
-        let metadata = directory.metadata().map_err(|error| error.to_string())?;
+        let metadata = directory.metadata().map_err(|error| failed(&error))?;
         if !metadata.is_dir()
             || metadata.uid() != geteuid().as_raw()
             || metadata.mode() & 0o777 != 0o700
         {
-            return Err("stream-plan directory has unsafe type, owner, or mode".to_string());
+            return Err(failed(
+                &"unsafe type, owner, or mode; the daemon's user must own it with mode 0700",
+            ));
         }
         Ok(Arc::new(Self {
             directory: Arc::new(directory),
-            spool_path: runtime_state_path.join(SPOOL_DIRECTORY),
+            spool_path,
             admission: Arc::new(Semaphore::new(1)),
             admission_gate: Mutex::new(()),
             operator_waiter: Arc::new(AtomicBool::new(false)),
@@ -465,7 +469,7 @@ fn principal_role<T>(request: &Request<T>) -> Result<PrincipalRole, Status> {
     reason = "the framing state machine and handoff boundary are reviewed together"
 )]
 pub(super) async fn stream_plan_config_transaction(
-    state: Option<&Arc<StreamPlanState>>,
+    state: Result<Arc<StreamPlanState>, String>,
     authenticated_transport: bool,
     peer_mgr_tx: mpsc::Sender<PeerManagerCommand>,
     request: Request<tonic::Streaming<proto::StreamPlanConfigTransactionRequest>>,
@@ -480,12 +484,12 @@ pub(super) async fn stream_plan_config_transaction(
             "streamed config planning requires an authenticated listener",
         ));
     }
-    let Some(state) = state.cloned() else {
+    let state = state.map_err(|cause| {
         audit.outcome = "storage_unavailable";
-        return Err(Status::failed_precondition(
-            "streamed config planning storage is unavailable",
-        ));
-    };
+        Status::failed_precondition(format!(
+            "streamed config planning storage is unavailable: {cause}"
+        ))
+    })?;
     let deadline = Instant::now() + state.limits.total_timeout;
     let admission = state
         .admit(

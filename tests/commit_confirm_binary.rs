@@ -1205,6 +1205,35 @@ fn peer_as(address: &str, asn: u64) -> rustbgpd_api::gnmi::Update {
     set_neighbor(address, "peer-as", value)
 }
 
+/// The answer to a streamed plan or apply names the folder that the daemon
+/// cannot use and why. After the repair the next plan works, without a restart.
+#[test]
+fn streamed_config_calls_name_an_unusable_plan_folder() {
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+    let folder = lab.journal_path.with_file_name("stream-plan-v1");
+    std::fs::write(&folder, "").unwrap();
+    let daemon = lab.spawn("daemon.stderr.log");
+    let named = |text: &str, context: &str| {
+        for part in [folder.to_str().unwrap(), "Not a directory"] {
+            assert!(text.contains(part), "{context}: {text}");
+        }
+    };
+    named(&daemon.stderr(), "startup log");
+    let candidate = lab.candidate_path.to_str().unwrap();
+    let plan = ["--json", "config", "plan", candidate];
+    let snapshot = "--expected-runtime-snapshot-token";
+    let apply = ["config", "apply", candidate, snapshot, "any"];
+    for args in [&plan[..], &apply[..]] {
+        let output = rbgp(&lab.grpc_addr, args);
+        assert!(!output.status.success(), "{output:?}");
+        named(&String::from_utf8_lossy(&output.stderr), args[1]);
+    }
+    std::fs::remove_file(&folder).unwrap();
+    rbgp_json(&lab.grpc_addr, &plan);
+    assert!(folder.is_dir());
+}
+
 #[test]
 fn abort_keeps_a_file_edit_that_waits_for_a_restart() {
     let temp = tempfile::tempdir().expect("failed to create temp dir");

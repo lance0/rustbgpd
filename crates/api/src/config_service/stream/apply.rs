@@ -72,7 +72,7 @@ impl Drop for ApplyAudit {
 }
 
 pub(crate) async fn stream_apply_config_transaction(
-    state: Option<&Arc<StreamPlanState>>,
+    state: Result<Arc<StreamPlanState>, String>,
     authenticated_transport: bool,
     transaction_apply: Option<ConfigTransactionApplyFn>,
     request: Request<tonic::Streaming<proto::StreamApplyConfigTransactionRequest>>,
@@ -86,12 +86,12 @@ pub(crate) async fn stream_apply_config_transaction(
             "streamed config apply requires an authenticated listener",
         ));
     }
-    let Some(state) = state.cloned() else {
+    let state = state.map_err(|cause| {
         audit.outcome = "storage_unavailable";
-        return Err(Status::failed_precondition(
-            "streamed config apply storage is unavailable",
-        ));
-    };
+        Status::failed_precondition(format!(
+            "streamed config apply storage is unavailable: {cause}"
+        ))
+    })?;
     let Some(transaction_apply) = transaction_apply else {
         audit.outcome = "executor_unavailable";
         return Err(Status::failed_precondition(

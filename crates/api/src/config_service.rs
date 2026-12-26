@@ -192,12 +192,15 @@ impl ConfigService {
         self
     }
 
-    fn resolved_stream_plan(&self) -> Option<std::sync::Arc<stream::StreamPlanState>> {
-        self.stream_plan.clone().or_else(|| {
-            self.stream_plan_provider
-                .as_ref()
-                .and_then(crate::server::StreamPlanProvider::state)
-        })
+    /// The streamed-plan state, or why its storage cannot be used.
+    fn resolved_stream_plan(&self) -> Result<std::sync::Arc<stream::StreamPlanState>, String> {
+        if let Some(state) = &self.stream_plan {
+            return Ok(std::sync::Arc::clone(state));
+        }
+        self.stream_plan_provider
+            .as_ref()
+            .ok_or_else(|| "not configured for this listener".to_string())?
+            .state()
     }
 }
 
@@ -381,9 +384,8 @@ impl proto::config_service_server::ConfigService for ConfigService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
-        let stream_plan = self.resolved_stream_plan();
         stream::stream_plan_config_transaction(
-            stream_plan.as_ref(),
+            self.resolved_stream_plan(),
             self.stream_plan_authenticated_transport,
             self.peer_mgr_tx.clone(),
             request,
@@ -398,9 +400,8 @@ impl proto::config_service_server::ConfigService for ConfigService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
-        let stream_plan = self.resolved_stream_plan();
         stream::apply::stream_apply_config_transaction(
-            stream_plan.as_ref(),
+            self.resolved_stream_plan(),
             self.stream_plan_authenticated_transport,
             self.transaction_apply.clone(),
             request,

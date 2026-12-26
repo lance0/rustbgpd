@@ -1647,7 +1647,9 @@ pub struct StreamPlanProvider {
 }
 
 impl StreamPlanProvider {
-    pub(crate) fn state(&self) -> Option<Arc<crate::config_service::stream::StreamPlanState>> {
+    pub(crate) fn state(
+        &self,
+    ) -> Result<Arc<crate::config_service::stream::StreamPlanState>, String> {
         self.slot.get_or_prepare(self.storage.as_ref())
     }
 }
@@ -1667,35 +1669,31 @@ impl StreamPlanSlot {
     fn get_or_prepare(
         &self,
         runtime_state_directory: Option<&StreamPlanStorage>,
-    ) -> Option<Arc<crate::config_service::stream::StreamPlanState>> {
+    ) -> Result<Arc<crate::config_service::stream::StreamPlanState>, String> {
         let mut slot = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(state) = slot.as_ref() {
-            return Some(Arc::clone(state));
+            return Ok(Arc::clone(state));
         }
         let state = prepare_stream_plan_state(runtime_state_directory)?;
         *slot = Some(Arc::clone(&state));
-        Some(state)
+        Ok(state)
     }
 }
 
+/// The error names the folder and the cause, for the log and for the client.
 fn prepare_stream_plan_state(
     runtime_state_directory: Option<&StreamPlanStorage>,
-) -> Option<Arc<crate::config_service::stream::StreamPlanState>> {
-    runtime_state_directory.and_then(|directory| {
-        match crate::config_service::stream::StreamPlanState::prepare(
-            directory.directory.as_ref(),
-            &directory.display_path,
-        ) {
-            Ok(state) => Some(state),
-            Err(error) => {
-                warn!(%error, "streamed config-plan storage unavailable");
-                None
-            }
-        }
-    })
+) -> Result<Arc<crate::config_service::stream::StreamPlanState>, String> {
+    let directory = runtime_state_directory
+        .ok_or_else(|| "the daemon has no usable runtime-state directory".to_string())?;
+    crate::config_service::stream::StreamPlanState::prepare(
+        directory.directory.as_ref(),
+        &directory.display_path,
+    )
+    .inspect_err(|error| warn!(%error, "streamed config-plan storage unavailable"))
 }
 
 /// Start all configured gRPC listeners. Runs until the shutdown signal fires
@@ -3968,7 +3966,9 @@ mod tests {
             display_path: runtime.path().to_path_buf(),
         };
         let slot = StreamPlanSlot::default();
-        assert!(slot.get_or_prepare(Some(&storage)).is_none());
+        let error = slot.get_or_prepare(Some(&storage)).err().unwrap();
+        assert!(error.starts_with(spool.to_str().unwrap()), "{error}");
+        assert!(error.contains("mode 0700"), "{error}");
         std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(0o700)).unwrap();
         let prepared = slot
             .get_or_prepare(Some(&storage))
@@ -4107,7 +4107,7 @@ mod tests {
         let positions = [
             "let role = principal_role(&request)?",
             "if !authenticated_transport",
-            "let Some(state) = state.cloned()",
+            "let state = state.map_err(",
             "let deadline = Instant::now() + state.limits.total_timeout",
             ".admit(\n            role,\n            deadline,",
             "let mut spool = state.create_spool()?",
