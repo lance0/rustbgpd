@@ -52,9 +52,11 @@ use tokio_util::sync::CancellationToken;
 mod l3_census;
 mod l3_write;
 use l3_census::{
-    L3Confirm, ReceiptKey, ReceiptSource, RestoredL3, resolves_standing_route, withdrawn_l3_rows,
+    L3Confirm, ReceiptKey, ReceiptSource, RestoredL3, is_l3_withdrawal, resolves_standing_route,
+    withdrawn_l3_rows,
 };
 
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 
@@ -3832,6 +3834,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             let mut held_fdb = Vec::new();
             // Neighbors that the kernel failed to remove in this pass.
             let mut standing_neighbors = BTreeSet::new();
+            let planned = LazyCell::new(|| PlannedL3Rows::of(l3_ops_to_apply));
             for op in l3_ops_to_apply {
                 self.state.progress.checkpoint();
                 let l3_key = l3_op_key(op);
@@ -3854,6 +3857,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
                 if l3_mac_change_held(
                     op,
+                    &planned,
                     &self.state,
                     l3_live.as_ref(),
                     &failed_neighbor_keys,
@@ -4568,7 +4572,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 })
                 .flat_map(|(ifindex, router_mac)| {
                     let owned = &self.state.l3_owned;
-                    neighbors_naming(owned, &failed_neighbor_keys, ifindex, router_mac).copied()
+                    neighbors_naming(owned, &failed_neighbor_keys, ifindex, router_mac)
+                        .chain(foreign_neighbors_naming(
+                            l3_live.as_ref(),
+                            ifindex,
+                            router_mac,
+                        ))
+                        .copied()
                 })
                 .collect();
             self.reap_adopted_l3(
@@ -4585,6 +4595,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             for (op, key) in held_fdb {
                 if !l3_mac_change_held(
                     op,
+                    &planned,
                     &self.state,
                     l3_live.as_ref(),
                     &failed_neighbor_keys,
@@ -14904,13 +14915,47 @@ fn neighbors_naming<'a>(
     })
 }
 
+/// The neighbors of other programs that name `router_mac`.
+fn foreign_neighbors_naming(
+    live: Option<&crate::l3_adoption::L3AdoptionDump>,
+    ifindex: u32,
+    router_mac: MacAddress,
+) -> impl Iterator<Item = &(u32, IpAddr)> {
+    let rows = live.into_iter().flat_map(|live| &live.foreign_neighbors);
+    rows.filter(move |(row, mac)| row.0 == ifindex && **mac == Some(router_mac))
+        .map(|(row, _)| row)
+}
+
+/// The rows that the ops of a pass write, each with its op, and those that they
+/// remove. A row can be in both.
+struct PlannedL3Rows<'a> {
+    written: BTreeMap<L3RowKey, &'a DataplaneOp>,
+    removed: BTreeSet<L3RowKey>,
+}
+
+impl<'a> PlannedL3Rows<'a> {
+    fn of(ops: &'a [DataplaneOp]) -> Self {
+        let writes = ops.iter().filter(|op| !is_l3_withdrawal(op));
+        Self {
+            written: writes
+                .filter_map(|op| Some((L3RowKey::of_op(l3_op_key(op)?), op)))
+                .collect(),
+            removed: withdrawn_l3_rows(ops).into_iter().collect(),
+        }
+    }
+}
+
 /// Routes stay while the Router MAC of their next hop changes, so the old
 /// neighbor and FDB rows must work until the new ones do. True for a neighbor
 /// that would name a MAC whose FDB row this pass could not write, and for the
 /// removal of the FDB row that such a neighbor, or one that this pass could
-/// not write, still uses, also if that is now the row of another program.
-fn l3_mac_change_held(
+/// not write, still uses, also if that is now the row of another program. True
+/// too if `op` sends an FDB row to another single destination while a left-over
+/// route uses it like this. A next hop that is to have this MAC follows it, and
+/// a route that is announced over the next hop with another MAC is broken anyway.
+fn l3_mac_change_held<'a>(
     op: &DataplaneOp,
+    planned: &LazyCell<PlannedL3Rows<'a>, impl FnOnce() -> PlannedL3Rows<'a>>,
     state: &ActorState,
     live: Option<&crate::l3_adoption::L3AdoptionDump>,
     failed_neighbor_keys: &std::collections::HashSet<(u32, IpAddr)>,
@@ -14919,14 +14964,16 @@ fn l3_mac_change_held(
     let owned = &state.l3_owned;
     let named_by_failed =
         |ifindex, mac| neighbors_naming(owned, failed_neighbor_keys, ifindex, mac);
-    let has_route = |&(ifindex, next_hop): &(u32, IpAddr)| {
-        let written = owned.installs.values().filter(|it| it.route_installed);
-        let adopted = state.adopted_l3_routes.values();
-        written
-            .map(|it| (it.l3vxlan_ifindex, it.targets.next_hops()))
-            .chain(adopted.map(|it| (it.l3vxlan_ifindex, &it.next_hops[..])))
-            .any(|(device, hops)| device == ifindex && hops.contains(&next_hop))
+    let route_over = |&(ifindex, next_hop): &(u32, IpAddr), left_over: &dyn Fn(_, _) -> bool| {
+        let uses = |device, hops: &[IpAddr]| device == ifindex && hops.contains(&next_hop);
+        let mut written = owned.installs.iter().filter(|(_, it)| it.route_installed);
+        let mut adopted = state.adopted_l3_routes.iter();
+        written.any(|(route, it)| {
+            uses(it.l3vxlan_ifindex, it.targets.next_hops()) && left_over(*route, true)
+        }) || adopted
+            .any(|(route, it)| uses(it.l3vxlan_ifindex, &it.next_hops) && left_over(*route, false))
     };
+    let has_route = |row: &(u32, IpAddr)| route_over(row, &|_, _| true);
     match op {
         DataplaneOp::AddL3Neighbor {
             l3vxlan_ifindex,
@@ -14948,20 +14995,60 @@ fn l3_mac_change_held(
         DataplaneOp::AddL3VxlanFdb {
             l3vxlan_ifindex,
             router_mac,
+            dst,
             ..
-        } => named_by_failed(*l3vxlan_ifindex, *router_mac).any(has_route),
+        } => {
+            let fdb = (*l3vxlan_ifindex, *router_mac);
+            let written = owned.kernel_fdb.get(&fdb).map(|row| row.value != *dst);
+            let same = AdoptedL3VxlanFdbTarget::SingleDst { dst: Some(*dst) };
+            let adopted = state.adopted_l3_fdb.get(&fdb);
+            let moves = written.or_else(|| adopted.map(|row| row.value != same));
+            let open = state.l3_adoption_open();
+            // Whether a route over `row` is not announced over it any more. One
+            // that is removed first is still the old one if it is on record here.
+            // One that goes to `dst` with this MAC gets there sooner without a wait.
+            let left_over = |row: &(u32, IpAddr), route, ours: bool| {
+                let route = L3RowKey::Route(route);
+                let removed = planned.removed.contains(&route);
+                match planned.written.get(&route) {
+                    Some(DataplaneOp::AddRemoteIpRoute {
+                        l3vxlan_ifindex,
+                        next_hop,
+                        router_mac,
+                        ..
+                    }) if (*l3vxlan_ifindex, *next_hop) == *row
+                        || (*l3vxlan_ifindex, *router_mac) == fdb =>
+                    {
+                        false
+                    }
+                    // The cleanup keeps it, and its replacement can wait for
+                    // this row. So the takeover time ends the wait.
+                    Some(_) => open || removed,
+                    // Ours without an op is announced as it is.
+                    None => !ours || removed,
+                }
+            };
+            let follows = |row: &(u32, IpAddr)| {
+                matches!(
+                    planned.written.get(&L3RowKey::Neighbor(*row)),
+                    Some(DataplaneOp::AddL3Neighbor { router_mac, .. }) if *router_mac == fdb.1
+                )
+            };
+            named_by_failed(fdb.0, fdb.1).any(has_route)
+                || moves == Some(true)
+                    && foreign_neighbors_naming(live, fdb.0, fdb.1)
+                        .filter(|row| !follows(row))
+                        .any(|row| route_over(row, &|route, ours| left_over(row, route, ours)))
+        }
         DataplaneOp::RemoveL3VxlanFdb {
             l3vxlan_ifindex,
             router_mac,
             ..
         } => {
-            let mut foreign = live.iter().flat_map(|live| &live.foreign_neighbors);
             named_by_failed(*l3vxlan_ifindex, *router_mac)
                 .next()
                 .is_some()
-                || foreign.any(|(row, mac)| {
-                    (row.0, *mac) == (*l3vxlan_ifindex, Some(*router_mac)) && has_route(row)
-                })
+                || foreign_neighbors_naming(live, *l3vxlan_ifindex, *router_mac).any(has_route)
         }
         _ => false,
     }
