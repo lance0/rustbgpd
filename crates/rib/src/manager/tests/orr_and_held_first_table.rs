@@ -6,6 +6,7 @@ use std::future::{Future, poll_fn};
 use std::task::Poll;
 
 use super::super::outbound_owing::PeerOwing;
+use super::exportability::refuse_prefixes;
 use super::*;
 use crate::loc_rib::{
     PAGE_CANDIDATE_BUDGET, REGISTRATION_PAGE_SIZE, TEST_PAGE_CANDIDATES, TEST_PAGE_ROWS,
@@ -1034,6 +1035,11 @@ impl Session {
                 }
                 let held: HashSet<Prefix> = reader.rows.keys().map(|(p, _)| *p).collect();
                 let denied = self.manager.policy_filtered_routes.get(&client());
+                let refused = self.manager.peer_unexportable.get(&client());
+                let refused = |prefix| {
+                    let key = |id| ExactExportKey::Unicast(prefix, id);
+                    refused.is_some_and(|keys| (0..8).any(|id| keys.contains(&key(id))))
+                };
                 for route in self.manager.loc_rib.iter() {
                     let quiet = self
                         .changed
@@ -1043,6 +1049,7 @@ impl Session {
                         && quiet
                         && !held.contains(&route.prefix)
                         && !denied.is_some_and(|denied| denied.contains_key(&route.prefix))
+                        && !refused(route.prefix)
                     {
                         faults
                             .borrow_mut()
@@ -1287,6 +1294,11 @@ fn history(seed: u64) {
     let mut txn = 0;
     let mut limited = false;
     let mut free_repeats = false;
+    // The clients of every second block of seeds can't be sent these.
+    let refused: Vec<_> = (0..90)
+        .filter(|i| seed / 16 % 2 == 1 && i % 5 == 3)
+        .flat_map(|i| [v4_prefix(i), v6_prefix(i)])
+        .collect();
     let connect = |s: &mut Session,
                    policy: &Option<rustbgpd_policy::PolicyChain>,
                    vantage: Option<IpAddr>,
@@ -1318,6 +1330,8 @@ fn history(seed: u64) {
         if supersede && let RibUpdate::PeerUp { supersedes, .. } = &mut up {
             *supersedes = std::num::NonZeroU64::new(old);
         }
+        s.manager
+            .handle_update(refuse_prefixes(client(), s.id, refused.clone()));
         s.manager.handle_update(up);
     };
     connect(&mut s, &policy, vantage, false);
@@ -1512,6 +1526,8 @@ fn history(seed: u64) {
             .min_routes
             .replace(usize::MAX);
         let (tx, mut rx) = mpsc::channel(4096);
+        let encoder = refuse_prefixes(peer_v4(FRESH), 1, refused.clone());
+        s.manager.handle_update(encoder);
         s.manager.handle_update(rr_client_peer_up(
             FRESH,
             1,
@@ -1554,6 +1570,21 @@ fn history(seed: u64) {
             denied(s, client()),
             denied(s, peer_v4(FRESH)),
             "seed {seed} {when}: denials"
+        );
+        let refusals = |s: &Session, peer| -> BTreeSet<_> {
+            let of = s.manager.peer_unexportable.get(&peer).into_iter();
+            of.flatten()
+                .filter_map(|key| match key {
+                    ExactExportKey::Unicast(prefix, id) => Some((*prefix, *id)),
+                    _ => None,
+                })
+                .filter(|(p, _)| families.contains(&family(p)))
+                .collect()
+        };
+        assert_eq!(
+            refusals(s, client()),
+            refusals(s, peer_v4(FRESH)),
+            "seed {seed} {when}: refused routes"
         );
         s.manager.handle_update(RibUpdate::PeerDown {
             peer: peer_v4(FRESH),
@@ -1602,7 +1633,7 @@ fn history(seed: u64) {
             })
             .filter(|p| {
                 let denied = s.manager.policy_filtered_routes.get(&client());
-                !denied.is_some_and(|denied| denied.contains_key(p))
+                !denied.is_some_and(|denied| denied.contains_key(p)) && !refused.contains(p)
             })
             .collect();
         // A family that is selected but waits for a refresh sends its routes.
@@ -1643,7 +1674,8 @@ fn history(seed: u64) {
 }
 
 /// The client ends with what a client that joins in one turn gets, in the hold
-/// and after it, and no End-of-RIB comes early, twice or never.
+/// and after it, the same routes count as refused, and no End-of-RIB comes
+/// early, twice or never.
 #[test]
 fn random_histories_match_a_one_turn_join() {
     let _guard = PageSizeGuard::set(4, 16);

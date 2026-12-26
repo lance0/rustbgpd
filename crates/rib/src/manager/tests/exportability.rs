@@ -160,6 +160,23 @@ impl ExactExportSnapshot for MockExactExportSnapshot {
     }
 }
 
+/// Gives `peer`'s session an encoder that refuses `prefixes`, whatever their
+/// path IDs are.
+pub(super) fn refuse_prefixes(
+    peer: PeerId,
+    session_id: u64,
+    prefixes: impl IntoIterator<Item = Prefix>,
+) -> RibUpdate {
+    let encoder = MockExactExportEncoder::accepting(1);
+    let keys = |prefix| (0..8).map(move |id| ExactExportKey::Unicast(prefix, id));
+    encoder.set_profile(1, prefixes.into_iter().flat_map(keys));
+    RibUpdate::SetPeerExportEncoder {
+        peer,
+        session_id,
+        encoder,
+    }
+}
+
 impl ExactExportEncoder for MockExactExportEncoder {
     fn owner_id(&self) -> u64 {
         1
