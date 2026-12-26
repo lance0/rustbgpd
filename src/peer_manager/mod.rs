@@ -1399,6 +1399,19 @@ impl PeerManager {
         }
     }
 
+    /// A neighbor that a failed change puts back can come up before the prior
+    /// config is back, so it takes the committed settings.
+    fn session_diagnostics(
+        &self,
+        config: &PeerManagerNeighborConfig,
+    ) -> rustbgpd_transport::config::DiagnosticSettings {
+        if config.restore_admin_enabled.is_some() && self.undoing_trial().is_none() {
+            *self.diagnostics.borrow()
+        } else {
+            Self::diagnostic_settings(&self.current_config)
+        }
+    }
+
     // Do not publish from install_current_config: a generation can still
     // compensate while another session independently redials.
     fn publish_diagnostics(&self) {
@@ -2679,14 +2692,7 @@ impl PeerManager {
         transport.max_as_path_length = self.current_config.global.max_as_path_length;
         transport.diagnostic_updates =
             rustbgpd_transport::config::DiagnosticUpdates::subscribe(&self.diagnostics);
-        // A neighbor that a failed change puts back can come up before the
-        // prior config is back, so it takes the committed settings.
-        let diagnostics =
-            if config.restore_admin_enabled.is_some() && self.undoing_trial().is_none() {
-                *self.diagnostics.borrow()
-            } else {
-                Self::diagnostic_settings(&self.current_config)
-            };
+        let diagnostics = self.session_diagnostics(config);
         transport.explain_enabled = diagnostics.explain_enabled;
         transport.explain_cache_size = diagnostics.explain_cache_size;
         // LAN-472: rejected-route retention wiring — same threading

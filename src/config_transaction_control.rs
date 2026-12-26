@@ -4414,6 +4414,7 @@ pub(crate) async fn send_bounce_dynamic_range_peers(
 /// Resolved commit set for a peer-group/session reshape transaction: static
 /// members reconfigured in place (rollback-capable) plus the dynamic ranges
 /// whose live sessions are gracefully reset after persist.
+#[derive(Default)]
 struct PeerSessionReshapeTargets {
     static_targets: Vec<PeerManagerNeighborConfig>,
     dynamic_bounce_ranges: Vec<DynamicRangeTarget>,
@@ -4463,11 +4464,7 @@ fn resolve_peer_session_reshape_targets(
         ));
     }
 
-    let mut targets = PeerSessionReshapeTargets {
-        static_targets: Vec::new(),
-        dynamic_bounce_ranges: Vec::new(),
-        dynamic_purge_ranges: Vec::new(),
-    };
+    let mut targets = PeerSessionReshapeTargets::default();
     for impact in &diff.effective_neighbor_impact {
         if impact.kind != EffectiveNeighborImpactKind::SessionReshape {
             return Err(ConfigTransactionApplyError::Internal(format!(

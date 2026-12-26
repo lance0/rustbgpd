@@ -1,4 +1,4 @@
-reviewed: c5ea3e1e392f1e35
+reviewed: 1d1d99e3aa2b139a
 src/config_transaction_control.rs check_revertible 5858380a0337e32d
 src/config_transaction_control.rs ConfigTransactionController::revertible_document 0393527e4ea80adc
 src/config_transaction_control.rs ConfigTransactionController::refuse_changed_sources 66a27ca405296ec6
@@ -32,6 +32,6 @@ src/peer_manager/reconcile.rs PeerManager::finish_config_transaction_plan 66e773
 src/config_transaction_control.rs ConfigTransactionController::apply_confirmed_locked 50cba0115e8aa17b
 src/config/mod.rs classify_config_transaction_v1 a331a956306ef1ee
 src/config_transaction_control.rs resolve_static_neighbors 369012f1cec92103
-src/config_transaction_control.rs resolve_peer_session_reshape_targets 23f21cad05ba3915
+src/config_transaction_control.rs resolve_peer_session_reshape_targets 583aa17e9faf6d4f
 src/config_history.rs verify_retained_sources 97cdaa87c504d992
 src/config/resolution.rs Config::resolve_transaction_neighbor e9ccfd8d29419d60
