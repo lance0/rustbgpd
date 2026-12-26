@@ -2881,6 +2881,19 @@ impl RibManager {
             &all_prefixes,
             &current_policy_filtered_routes,
         );
+        if safi == Safi::MplsVpn
+            && let Some(group) = vpn_member_of.and_then(|gid| self.group_ribs.get(&gid))
+        {
+            self.stale_grouped_vpn_rejections(
+                group,
+                peer,
+                rtc_filter.as_ref(),
+                &mut stale_refusals,
+            );
+            stale_refusals.retain(
+                |key| matches!(key, crate::update::ExactExportKey::Vpn(key) if key.afi_safi() == family),
+            );
+        }
         self.clear_exact_export_rejections(peer, stale_refusals);
         if matches!(replay_kind, FamilyReplayKind::PeerRefresh { .. }) {
             // Same key-checked reader as `lift_orf_gate`: a completed

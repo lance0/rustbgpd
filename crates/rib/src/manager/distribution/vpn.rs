@@ -118,6 +118,7 @@ impl RibManager {
                     move |path_id| ExactExportKey::Vpn(VpnRibRouteKey { nlri_key, path_id });
                 (vpn_afi_safi(&nlri_key), key_at)
             }),
+            |key| matches!(key, ExactExportKey::Vpn(key) if keys.contains(&key.nlri_key)),
             (vpn_announce[offered_before..].iter()).map(|row| ExactExportKey::Vpn(row.key())),
             checkpoint,
         )
