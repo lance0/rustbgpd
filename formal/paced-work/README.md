@@ -78,7 +78,10 @@ not perpetual replacement, closed writers or starvation by other actor lanes.
   count as unfinished.
   We scale four pages of repairs to two, eight pages in a turn to three and
   64 pages in unfinished turns to six. The first build ends because the replay does.
-  An endless supply of new replays beside it is not modeled. This run
+  An endless supply of new replays beside it is not modeled. Nor are the
+  FlowSpec rules that a full writer left owed: a turn sends them before its
+  page, but the next free slot belongs to a page, so rules that never stop
+  changing take at most every second slot. This run
   isolates coalesced repairs, not ordered-log drains.
 * **Clients:** two replays take turns in step with one-chunk messages, so
   that one meets only open batches and the other only boundaries. Whenever

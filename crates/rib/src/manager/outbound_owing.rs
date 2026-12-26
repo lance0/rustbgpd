@@ -2826,8 +2826,8 @@ impl RibManager {
     /// armed selection gate holds it, so that family drains whole. Credit
     /// is not part of it: the tick polls for returned credit.
     fn owing_peer_runnable(&self, peer: PeerId) -> bool {
-        // A drain passes over a client whose paged replay goes on. The rules
-        // that its writer did not take follow the last page.
+        // A paged replay sends owed rules itself, in turn with its pages. A
+        // tick could take every free slot of a slow writer from the pages.
         if self.owing_drain_blocked(peer)
             || (self.is_initial_member_replay(peer) && !self.outbound_closing)
         {
@@ -3064,7 +3064,7 @@ impl RibManager {
             let first_table = self.next_first_table();
             ring.retain(|&peer| {
                 first_table == Some(peer)
-                    || !self.loc_rib.first_table_open(peer)
+                    || !(self.loc_rib.first_table_open(peer) || self.is_initial_member_replay(peer))
                     || self.owing_peer_runnable(peer)
             });
             for peer in ring {
