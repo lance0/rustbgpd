@@ -71,9 +71,9 @@ jobs:
           selection="$RUNNER_TEMP/markdown-pinned-tests"
           if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
             # No diff base (a new branch push): select every listed file.
-            git ls-files '*.md' > "$RUNNER_TEMP/changed"
+            git -c core.quotePath=false ls-files '*.md' > "$RUNNER_TEMP/changed"
           else
-            git diff --name-only --no-renames "$base"...HEAD > "$RUNNER_TEMP/changed"
+            git -c core.quotePath=false diff --name-only --no-renames "$base"...HEAD > "$RUNNER_TEMP/changed"
           fi
           python3 scripts/check_markdown_test_pins.py --select \
             < "$RUNNER_TEMP/changed" > "$selection"

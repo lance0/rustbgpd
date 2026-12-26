@@ -112,6 +112,14 @@ class MarkdownTestPinTests(unittest.TestCase):
         self.assertEqual(guard.select(self.root, ["docs/guide.md", "src/lib.rs"]), [])
         self.assertEqual(guard.select(self.root, ["src/lib.rs", "Cargo.toml"]), [])
 
+    def test_select_keeps_changes_larger_than_the_path_filter_reads(self) -> None:
+        other = [f"docs/{number}.md" for number in range(299)] + ["src/lib.rs"]
+        self.assertEqual(guard.select(self.root, other), [])
+        self.assertEqual(
+            guard.select(self.root, ["docs/guide.md", *other]),
+            ["-p demo --test guide --test scanner"],
+        )
+
     def test_main_ci_lane_ignores_only_markdown(self) -> None:
         # `select` relies on this: every change with another file runs that lane.
         workflow = (guard.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
