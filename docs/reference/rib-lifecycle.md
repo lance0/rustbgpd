@@ -639,8 +639,8 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   keep the one-turn path. So do both tables of a client that is owed other
   routes when it joins or first asks for a Route Target, for example a
   client with Add-Path or an ORR vantage whose unicast table goes out in
-  pages, and the EVPN table of a client with grouped VPN. A mixed unicast
-  table still runs in one turn.
+  pages, and the EVPN table of a client with grouped VPN. Any other unicast
+  table beside VPN or EVPN still runs in one turn.
 - Queued joiners of one plain group share a replay: up to 64 registrations
   complete in one turn from one payload (`take_join_cohort`). Per-client
   best groups and sessions with Add-Path, ORF, ORR or conditional
