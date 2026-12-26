@@ -945,10 +945,7 @@ impl RibManager {
                     || (self.selection_deferral.as_ref().is_some_and(|state| state.may_hold_family(family))
                         && !self.live_family_beside_hold(family)
                             .is_some_and(|other| record.sendable_families.contains(&other)))
-            })
-            // With a local RR, export to a non-client depends on each source's
-            // current client status, which can change without a Loc-RIB write.
-            || (self.cluster_id.is_some() && !record.is_ebgp && !record.route_reflector_client))
+            }))
     }
 
     /// The other unicast family, if a selection hold on `family` leaves it

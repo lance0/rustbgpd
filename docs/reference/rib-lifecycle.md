@@ -434,9 +434,8 @@ if needed. Any other session keeps its own Adj-RIB-Out.
   `customer` and `peer` can withhold a route that carries the attribute.
   Replay pages do not keep the record of withheld routes, so those sessions
   are refused.
-  It also refuses an iBGP non-client on a route reflector and any family
-  still inside a restart selection hold, except one unicast family beside the
-  other. The pages then carry the live family and skip the routes of the
+  It also refuses any family still inside a restart selection hold, except
+  one unicast family beside the other. The pages then carry the live family and skip the routes of the
   waiting one, apart from injected routes that the hold lets pass.
   [`first_group_build.rs`](../../crates/rib/src/manager/first_group_build.rs)
   then builds the table privately. Each turn visits at most 1,024 Loc-RIB
@@ -475,6 +474,16 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     member can start a build with its own allowance.
     An RPKI validation walk uses its own paced pages; in the tested
     5,000-route build shape it did not overflow the build.
+  - *Second route reflector.* An iBGP neighbor of a reflector that is not a
+    client gets the routes of clients only. Each page reads that from the
+    route's source. A source whose session is replaced can keep its routes
+    and return with another role, and no route change reports that. The
+    published tables are updated in that turn. An unfinished build starts
+    again and counts `first_group_build/source_changed`. It shares the three
+    restarts of a waiting session with the overflows above, and the fourth
+    change leads to one-turn registration. A policy change of such a neighbor
+    still builds its table in one turn. Tests:
+    [`reflector_pair.rs`](../../crates/rib/src/manager/tests/first_group_build/reflector_pair.rs).
   - For a policy build, the repair log keeps the first displaced winner of
     each queued key. The builder uses it to correct private term-hit counts
     before publishing. A change to the founder's export policy, a referenced

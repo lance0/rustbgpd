@@ -3916,6 +3916,7 @@ mod policy_fallback;
 mod policy_oracle;
 mod policy_work;
 mod real_policy_reloads;
+mod reflector_pair;
 mod rs_cohort_work;
 mod sustained_feed;
 

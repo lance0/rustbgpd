@@ -3169,6 +3169,7 @@ impl RibManager {
             return;
         }
 
+        self.note_first_group_source_role();
         // Both flags are group keys: this covers whole groups. Select tables
         // independently of live receivers so a prepared destination cannot
         // later replay the old role, even if its last prospective member left.
