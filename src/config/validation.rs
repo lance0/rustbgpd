@@ -1141,6 +1141,15 @@ impl Config {
                         reason: e.to_string(),
                     }
                 })?;
+                if addr == IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
+                    return Err(ConfigError::InvalidNeighborConfig {
+                        address: neighbor.label(),
+                        field: "address".to_string(),
+                        reason:
+                            "0.0.0.0 is reserved for local injection; use the peer's actual address"
+                                .to_string(),
+                    });
+                }
                 // A mapped address can only ever work actively: its passive
                 // SYNs arrive as IPv4 and are dropped as unknown. Write the
                 // IPv4 form instead.

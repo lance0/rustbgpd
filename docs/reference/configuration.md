@@ -1145,7 +1145,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 
 | Field                  | Type     | Required | Default | Description                                      |
 |------------------------|----------|----------|---------|--------------------------------------------------|
-| `address`              | string   | yes, unless interface-only | -- | Peer IP address (IPv4 or IPv6). Omit it only together with `interface` for an [interface-only neighbor](#interface-only-neighbors) |
+| `address`              | string   | yes, unless interface-only | -- | Peer IP address (IPv4 or IPv6). `0.0.0.0` is reserved for local injection. Omit it only together with `interface` for an [interface-only neighbor](#interface-only-neighbors) |
 | `interface`            | string   | IPv6 link-local only | -- | Interface name for `fe80::/10` / unnumbered peers |
 | `remote_asn`           | u32 or string | yes | --      | Peer's autonomous system number, or `"external"` (any ASN except `global.asn`) or `"internal"` (`global.asn`). Both string forms are checked against the ASN in the peer's OPEN |
 | `description`          | string   | no       | --      | Human-readable label (used in logs; defaults to address if absent) |
