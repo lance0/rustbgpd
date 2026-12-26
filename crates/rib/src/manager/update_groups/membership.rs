@@ -947,7 +947,7 @@ impl RibManager {
     /// live. A first table's pages carry the injected routes that the hold
     /// lets pass and skip the held family's other rows. The release then
     /// fills that table before the replay resumes, and End-of-RIB follows it.
-    fn live_family_beside_hold(
+    pub(in crate::manager) fn live_family_beside_hold(
         &self,
         family: (rustbgpd_wire::Afi, rustbgpd_wire::Safi),
     ) -> Option<(rustbgpd_wire::Afi, rustbgpd_wire::Safi)> {

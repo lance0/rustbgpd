@@ -1732,6 +1732,17 @@ impl RibManager {
         self.first_table_families_in(peer, None)
     }
 
+    fn orr_vantage_in(
+        &self,
+        peer: PeerId,
+        pending: Option<&super::LiveSessionRecord>,
+    ) -> Option<std::net::IpAddr> {
+        match pending {
+            Some(record) => record.orr_vantage,
+            None => self.peer_orr_vantage.get(&peer).copied(),
+        }
+    }
+
     /// [`Self::first_table_families`] before registration installs the
     /// session's peer maps, when `pending` supplies its negotiated families.
     fn first_table_families_in(
@@ -1743,15 +1754,21 @@ impl RibManager {
             Some(record) => Some(record.sendable_families.as_slice()),
             None => self.peer_sendable_families.get(&peer).map(Vec::as_slice),
         };
+        let sendable = sendable.unwrap_or(&[]);
+        let orf = self.peer_orf_pending.get(&peer);
+        let selection = self.selection_deferral.as_ref();
         let mut families = Vec::new();
-        for &family in sendable.into_iter().flatten() {
+        for &family in sendable {
             if family.1 != Safi::Unicast {
                 continue;
             }
-            let orf = self.peer_orf_pending.get(&peer);
-            let selection = self.selection_deferral.as_ref();
-            if orf.is_some_and(|gated| gated.contains(&family))
-                || selection.is_some_and(|selection| selection.may_hold_family(family))
+            if orf.is_some_and(|gated| gated.contains(&family)) {
+                return None;
+            }
+            if selection.is_some_and(|selection| selection.may_hold_family(family))
+                && !self
+                    .live_family_beside_hold(family)
+                    .is_some_and(|other| sendable.contains(&other))
             {
                 return None;
             }
@@ -1772,12 +1789,15 @@ impl RibManager {
         pending: Option<&super::LiveSessionRecord>,
     ) -> Option<Vec<OwedFamily>> {
         let families = self.first_table_families_in(peer, pending)?;
-        // A session with Add-Path send never joins an update group, so a
-        // waiting one needs no look at the group it would get.
-        if self.loc_rib.len() < self.initial_member_replay_min_routes()
-            || !families.iter().any(|family| {
+        // A session with Add-Path send or an ORR vantage never joins an update
+        // group, so a waiting one needs no look at the group it would get.
+        let eligible_private = self.orr_vantage_in(peer, pending).is_some()
+            || families.iter().any(|family| {
                 self.add_path_send_max_for_family_in(peer, family.afi_safis()[0], pending) > 0
-            })
+            });
+        if self.loc_rib.len() < self.initial_member_replay_min_routes()
+            || families.is_empty()
+            || !eligible_private
             || self.grouped_member_of(peer).is_some()
             || !self.owes_no_resync(peer)
             // Registration installs the credit entry of a waiting session.
@@ -2739,14 +2759,28 @@ impl RibManager {
     }
 
     /// Whether nothing but `peer`'s credit and channel holds the next page of
-    /// its first table. A selection hold keeps it back.
+    /// its first table. A selection hold keeps a family back unless a live
+    /// sibling unicast family is also owed; an ORF gate always holds it back.
     fn first_table_runnable(&self, peer: PeerId) -> bool {
         !self.owing_drain_blocked(peer)
             && self.owing(peer).is_some_and(|owing| {
-                OwedFamily::UNICAST.into_iter().all(|family| {
-                    !owing.is_whole(family)
-                        || self.owed_drain_scope(peer, owing, family) == Some(DrainScope::All)
-                })
+                let orf = self.peer_orf_pending.get(&peer);
+                let mut has_live = false;
+                for family in OwedFamily::UNICAST {
+                    if !owing.is_whole(family) {
+                        continue;
+                    }
+                    let pair = family.afi_safis()[0];
+                    if orf.is_some_and(|gated| gated.contains(&pair)) {
+                        return false;
+                    }
+                    if self.owed_drain_scope(peer, owing, family) == Some(DrainScope::All) {
+                        has_live = true;
+                    } else if !self.selection_deferred(pair) {
+                        return false;
+                    }
+                }
+                has_live
             })
     }
 
@@ -2787,9 +2821,18 @@ impl RibManager {
             return false;
         };
         let whole = OwedFamily::UNICAST.map(|family| owing.is_whole(family));
+        let deferred =
+            OwedFamily::UNICAST.map(|family| self.selection_deferred(family.afi_safis()[0]));
         if OwedFamily::UNICAST
             .iter()
-            .any(|&family| owing.keyed_len(family) != 0)
+            .enumerate()
+            .any(|(index, &family)| {
+                if deferred[index] {
+                    owing.exempt_len(family) != 0
+                } else {
+                    owing.keyed_len(family) != 0
+                }
+            })
         {
             return false;
         }
@@ -2805,15 +2848,32 @@ impl RibManager {
             }
         }
         let starts = self.first_table_waits(peer);
-        let Some(mut keys) = self.loc_rib.take_first_table_page(peer) else {
+        let multi_path = self.has_unicast_multi_path();
+        let ribs = &self.ribs;
+        let prefix_peers = &self.unicast_prefix_peers;
+        let Some(mut keys) = self.loc_rib.take_first_table_page(peer, |prefix| {
+            let index = afi_index(prefix);
+            if !whole[index] {
+                0
+            } else if deferred[index] {
+                usize::from(ribs.get(&super::helpers::LOCAL_PEER).is_some_and(|rib| {
+                    rib.iter_prefix(prefix)
+                        .any(super::helpers::unicast_deferral_exempt)
+                }))
+            } else {
+                Self::unicast_candidate_count_in(ribs, prefix_peers, prefix, multi_path)
+            }
+        }) else {
             return false;
         };
         // Only the call after the last admitted page closes the scan. An
         // aborted scan leaves the recovery to the resync that replaces it.
         if keys.is_empty() && !self.loc_rib.first_table_open(peer) {
             if self.peer_has_outbound_limit_recovery(peer) {
-                for (family, covered) in OwedFamily::UNICAST.into_iter().zip(whole) {
-                    if covered {
+                for ((family, covered), held) in
+                    OwedFamily::UNICAST.into_iter().zip(whole).zip(deferred)
+                {
+                    if covered && !held {
                         self.settle_limit_recovery(peer, family.afi_safis()[0].0);
                     }
                 }
@@ -2827,7 +2887,11 @@ impl RibManager {
             }
             self.put_owing(peer, owing);
         }
-        keys.retain(|prefix| whole[afi_index(prefix)]);
+        keys.retain(|prefix| {
+            let index = afi_index(prefix);
+            whole[index]
+                && (!deferred[index] || self.owed_key_exempt(peer, &OwedKey::Unicast(*prefix)))
+        });
         self.reinsert_owed(peer, keys.into_iter().map(OwedKey::Unicast).collect());
         true
     }
