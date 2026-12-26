@@ -1,9 +1,9 @@
-//! Both EVPN adjacency tables store the identity once, in the route body.
+//! Both EVPN adjacencies and advertised VPN routes keep their exact key in the body.
 use hashbrown::hash_table::Entry;
 use rustbgpd_wire::EvpnRouteKey;
 
 use super::{ShardedMap, hash_of, rehash_entry};
-use crate::route::EvpnRibRoute;
+use crate::route::{EvpnRibRoute, VpnRibRoute, VpnRibRouteKey};
 use crate::slab::RouteSlab;
 
 /// Deliberately not `Eq`: the ordinary keyed map operations must not be
@@ -11,12 +11,30 @@ use crate::slab::RouteSlab;
 #[derive(Debug, Clone, Copy, PartialEq, Hash)]
 pub(crate) struct Fingerprint(u32);
 
-pub(crate) type EvpnIndex = ShardedMap<Fingerprint, u32>;
-type Bodies = RouteSlab<EvpnRibRoute>;
+pub(crate) type RouteIndex = ShardedMap<Fingerprint, u32>;
 type Row = (Fingerprint, u32);
 
+pub(crate) trait IndexedRoute {
+    type Key: std::hash::Hash + Eq;
+    fn index_key(&self) -> Self::Key;
+}
+
+impl IndexedRoute for EvpnRibRoute {
+    type Key = EvpnRouteKey;
+    fn index_key(&self) -> Self::Key {
+        self.key()
+    }
+}
+
+impl IndexedRoute for VpnRibRoute {
+    type Key = VpnRibRouteKey;
+    fn index_key(&self) -> Self::Key {
+        self.key()
+    }
+}
+
 impl Fingerprint {
-    pub(crate) fn of(key: &EvpnRouteKey) -> Self {
+    pub(crate) fn of(key: &impl std::hash::Hash) -> Self {
         let bytes = hash_of(key).to_ne_bytes();
         let (halves, _) = bytes.as_chunks::<4>();
         let word = u32::from_ne_bytes(halves[0]) ^ u32::from_ne_bytes(halves[1]);
@@ -32,29 +50,29 @@ impl Fingerprint {
         hash_of(&self)
     }
 
-    fn resolve<'a>(
+    fn resolve<'a, R: IndexedRoute>(
         self,
         (stored, slot): Row,
-        bodies: &'a Bodies,
-        key: &EvpnRouteKey,
-    ) -> Option<&'a EvpnRibRoute> {
+        bodies: &'a RouteSlab<R>,
+        key: &R::Key,
+    ) -> Option<&'a R> {
         if stored.0 != self.0 {
             return None;
         }
-        let route = bodies.get(slot).expect("EVPN index names a live slot");
-        (route.key() == *key).then_some(route)
+        let route = bodies.get(slot).expect("index names a live slot");
+        (route.index_key() == *key).then_some(route)
     }
 }
 
-impl EvpnIndex {
+impl RouteIndex {
     pub(crate) const ENTRY_BYTES: usize = size_of::<Row>();
 
     /// Return the body we already read to check equality.
-    pub(crate) fn lookup<'a>(
+    pub(crate) fn lookup<'a, R: IndexedRoute>(
         &self,
-        bodies: &'a Bodies,
-        key: &EvpnRouteKey,
-    ) -> Option<(u32, &'a EvpnRibRoute)> {
+        bodies: &'a RouteSlab<R>,
+        key: &R::Key,
+    ) -> Option<(u32, &'a R)> {
         let word = Fingerprint::of(key);
         let hash = word.digest();
         let mut found = None;
@@ -67,12 +85,12 @@ impl EvpnIndex {
 
     /// One probe. On replacement, read any retention state from the matched
     /// body before overwriting it in place. Only a vacancy allocates a slot.
-    pub(crate) fn insert_route<T>(
+    pub(crate) fn insert_route<R: IndexedRoute, T>(
         &mut self,
-        bodies: &mut Bodies,
-        key: &EvpnRouteKey,
-        route: EvpnRibRoute,
-        previous: impl FnOnce(&EvpnRibRoute) -> T,
+        bodies: &mut RouteSlab<R>,
+        key: &R::Key,
+        route: R,
+        previous: impl FnOnce(&R) -> T,
     ) -> Option<T> {
         self.split_if_full();
         let word = Fingerprint::of(key);
@@ -97,7 +115,11 @@ impl EvpnIndex {
     }
 
     /// Unlink the handle before the caller frees the slot.
-    pub(crate) fn remove_slot(&mut self, bodies: &Bodies, key: &EvpnRouteKey) -> Option<u32> {
+    pub(crate) fn remove_slot<R: IndexedRoute>(
+        &mut self,
+        bodies: &RouteSlab<R>,
+        key: &R::Key,
+    ) -> Option<u32> {
         let word = Fingerprint::of(key);
         let hash = word.digest();
         let entry = self
@@ -105,6 +127,38 @@ impl EvpnIndex {
             .find_entry(hash, |row| word.resolve(*row, bodies, key).is_some())
             .ok()?;
         Some(entry.remove().0.1)
+    }
+
+    /// Terminal retirement already popped the row, so compare its unique
+    /// slot rather than looking through the index into the shortened slab.
+    pub(crate) fn unlink_popped(&mut self, key: &VpnRibRouteKey, slot: usize) {
+        let hash = Fingerprint::of(key).digest();
+        self.shard_mut(hash)
+            .find_entry(hash, |row| row.1 as usize == slot)
+            .expect("retired slot was indexed")
+            .remove();
+    }
+
+    pub(crate) fn reserve_routes_with<R: IndexedRoute>(
+        &mut self,
+        bodies: &mut RouteSlab<R>,
+        keys: impl IntoIterator<Item = R::Key>,
+        checkpoint: &mut impl FnMut(),
+    ) {
+        let additional = self.reserve_missing_with(
+            keys,
+            |index, key| {
+                let word = Fingerprint::of(&key);
+                let hash = word.digest();
+                index
+                    .shard(hash)
+                    .find(hash, |row| word.resolve(*row, bodies, &key).is_some())
+                    .is_none()
+                    .then_some(hash)
+            },
+            checkpoint,
+        );
+        bodies.reserve_with(additional, checkpoint);
     }
 }
 

@@ -40,7 +40,7 @@ use std::collections::BTreeMap;
 
 use crate::attr_set::AttrSet;
 use crate::fast_hash::ShardedMap;
-use crate::fast_hash::evpn::EvpnIndex;
+use crate::fast_hash::evpn::RouteIndex;
 use crate::prefix_map::FamilyPrefixMap;
 use crate::route::{
     BgpLsFamily, BgpLsRibRoute, BgpLsRouteKey, EvpnRibRoute, FlowSpecKey, FlowSpecRoute,
@@ -559,7 +559,7 @@ impl<K, V> std::ops::Deref for StaleTracked<K, V> {
 /// can resume a bounded walk without retaining a second copy of the table.
 #[derive(Debug, Default)]
 struct EvpnSlab {
-    index: EvpnIndex,
+    index: RouteIndex,
     routes: RouteSlab<EvpnRibRoute>,
     counts: StaleCounters,
     /// A reset invalidates snapshot cursors even if its new slots look alike.

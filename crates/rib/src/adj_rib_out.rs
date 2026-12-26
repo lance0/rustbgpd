@@ -20,7 +20,7 @@ use smallvec::SmallVec;
 use local_sources::LocalSources;
 pub(crate) use local_sources::SharedLocalSources;
 
-use crate::fast_hash::evpn::EvpnIndex;
+use crate::fast_hash::evpn::RouteIndex;
 use crate::fast_hash::{FastMap as HashMap, FastState, ShardedMap};
 use crate::loc_rib::{FamilyLens, REGISTRATION_PAGE_SIZE, SecondFamilyCounts, split, track};
 use crate::prefix_map::FamilyPrefixMap;
@@ -227,19 +227,20 @@ type EvpnGrowthProbe = (Vec<usize>, usize, Vec<usize>);
 #[cfg(test)]
 type LabeledGrowthProbe = (Vec<usize>, usize, Vec<usize>, usize, Vec<usize>);
 
-// One stored EVPN or labeled route and one index entry. A change to either
+// One stored EVPN, VPN or labeled route and one index entry. A change to either
 // changes the memory per advertised route and the bytes an index rehash moves.
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 const _: () = {
     assert!(std::mem::size_of::<Option<EvpnRibRoute>>() == 144);
-    assert!(EvpnIndex::ENTRY_BYTES == 8);
+    assert!(std::mem::size_of::<Option<VpnRibRoute>>() == 144);
+    assert!(RouteIndex::ENTRY_BYTES == 8);
     assert!(std::mem::size_of::<Option<LabeledRibRoute>>() == 136);
     assert!(std::mem::size_of::<(LabeledRibRouteKey, u32)>() == 28);
 };
 
-/// The route an EVPN index entry names.
-fn evpn_body(bodies: &RouteSlab<EvpnRibRoute>, handle: u32) -> &EvpnRibRoute {
-    bodies.get(handle).expect("EVPN index names a live slot")
+/// Route indexes contain handles only for occupied slots.
+fn indexed_body<R>(bodies: &RouteSlab<R>, handle: u32) -> &R {
+    bodies.get(handle).expect("route index names a live slot")
 }
 
 /// Slots per independent labeled-unicast body chunk (`4,096` routes, ~544 KiB
@@ -750,14 +751,16 @@ pub struct AdjRibOut {
     /// RFC 7432 route identity → slot in `evpn_bodies`. The two change
     /// together in the EVPN methods below and a handle never leaves this
     /// struct, so the index cannot name a freed or reused slot.
-    evpn_index: EvpnIndex,
+    evpn_index: RouteIndex,
     /// EVPN routes advertised to this peer, behind the handles in
     /// `evpn_index`: a growing index moves its 8-byte entries and no route.
     evpn_bodies: RouteSlab<EvpnRibRoute>,
     /// BGP-LS routes advertised to this peer, keyed by opaque RFC 9552 identity.
     bgpls_routes: HashMap<BgpLsRouteKey, BgpLsRibRoute>,
-    /// VPNv4/VPNv6 routes advertised to this peer, keyed by RD + prefix identity.
-    vpn_routes: ShardedMap<VpnRibRouteKey, VpnRibRoute>,
+    /// VPNv4/VPNv6 index. A fingerprint match must also match the body's
+    /// RD, prefix and path ID. Growing the index never moves route bodies.
+    vpn_routes: RouteIndex,
+    vpn_bodies: RouteSlab<VpnRibRoute>,
     /// Secondary index: VPN RD+prefix identity → advertised Add-Path path IDs
     /// (the SAFI 128 analog of `prefix_path_ids`). `SmallVec<[u32; 1]>` inlines
     /// the single-best case (`path_id=0`) without heap allocation.
@@ -1000,10 +1003,11 @@ impl AdjRibOut {
             prefix_path_ids: FamilyPrefixMap::default(),
             path_lists: RouteSlab::default(),
             flowspec_routes: HashMap::default(),
-            evpn_index: EvpnIndex::default(),
+            evpn_index: RouteIndex::default(),
             evpn_bodies: RouteSlab::default(),
             bgpls_routes: HashMap::default(),
-            vpn_routes: ShardedMap::default(),
+            vpn_routes: RouteIndex::default(),
+            vpn_bodies: RouteSlab::default(),
             vpn_key_path_ids: ShardedMap::default(),
             labeled_index: ShardedMap::default(),
             labeled_bodies: LabeledBodySlab::default(),
@@ -1941,6 +1945,7 @@ impl AdjRibOut {
         self.second_family.vpn = 0;
         self.vpn_keys_changed(None);
         self.vpn_routes.clear();
+        self.vpn_bodies.clear();
         self.vpn_key_path_ids.clear();
     }
 
@@ -1949,7 +1954,8 @@ impl AdjRibOut {
     pub fn release_vpn(&mut self) {
         self.second_family.vpn = 0;
         self.vpn_keys_released();
-        self.vpn_routes = ShardedMap::default();
+        self.vpn_routes = RouteIndex::default();
+        self.vpn_bodies = RouteSlab::default();
         self.vpn_key_path_ids = ShardedMap::default();
     }
 
@@ -1958,6 +1964,7 @@ impl AdjRibOut {
         self.second_family.vpn = 0;
         self.vpn_keys_released();
         release_sharded_map(&mut self.vpn_routes, checkpoint);
+        self.vpn_bodies.release_with(checkpoint);
         release_sharded_map(&mut self.vpn_key_path_ids, checkpoint);
     }
 
@@ -1975,7 +1982,8 @@ impl AdjRibOut {
         checkpoint: &mut impl FnMut(),
     ) {
         let keys = routes.clone().into_iter().map(VpnRibRoute::key);
-        self.vpn_routes.reserve_with(keys, checkpoint);
+        self.vpn_routes
+            .reserve_routes_with(&mut self.vpn_bodies, keys, checkpoint);
         let nlri_keys = routes.into_iter().map(|route| route.nlri.key());
         self.vpn_key_path_ids.reserve_with(nlri_keys, checkpoint);
     }
@@ -1989,6 +1997,7 @@ impl AdjRibOut {
         checkpoint: &mut impl FnMut(),
     ) {
         self.vpn_routes.reserve_count_with(rows, checkpoint);
+        self.vpn_bodies.reserve_with(rows, checkpoint);
         self.vpn_key_path_ids.reserve_count_with(keys, checkpoint);
     }
 
@@ -2030,6 +2039,7 @@ impl AdjRibOut {
         self.bgpls_routes.clear();
         self.vpn_keys_changed(None);
         self.vpn_routes.clear();
+        self.vpn_bodies.clear();
         self.vpn_key_path_ids.clear();
         self.labeled_index.clear();
         self.labeled_bodies.clear();
@@ -2062,6 +2072,7 @@ impl AdjRibOut {
         retire_hash_map(&mut self.bgpls_routes, checkpoint);
         self.vpn_keys_released();
         retire_sharded_map(&mut self.vpn_routes, checkpoint);
+        self.vpn_bodies.release_with(checkpoint);
         retire_sharded_map(&mut self.vpn_key_path_ids, checkpoint);
         retire_sharded_map_values(&mut self.labeled_index, checkpoint, |(_key, handle), _| {
             let live = self.labeled_bodies.discard(handle);
@@ -2091,7 +2102,7 @@ impl AdjRibOut {
                 second.flowspec,
             ),
             flowspec_vpn: second.flowspec_vpn,
-            vpn: split(self.vpn_routes.len(), second.vpn),
+            vpn: split(self.vpn_len(), second.vpn),
             labeled: split(self.labeled_bodies.len(), second.labeled),
             bgpls: split(self.bgpls_routes.len(), second.bgpls),
         }
@@ -2294,7 +2305,7 @@ impl AdjRibOut {
         let bodies = &self.evpn_bodies;
         self.evpn_index
             .values()
-            .map(|&handle| evpn_body(bodies, handle))
+            .map(|&handle| indexed_body(bodies, handle))
     }
 
     /// Return the number of advertised EVPN routes.
@@ -2321,7 +2332,7 @@ impl AdjRibOut {
         let tables = self.evpn_index.shards().iter();
         (
             tables.map(crate::fast_hash::Shard::capacity).collect(),
-            EvpnIndex::ENTRY_BYTES,
+            RouteIndex::ENTRY_BYTES,
             self.evpn_bodies.segment_capacities(),
         )
     }
@@ -2369,38 +2380,47 @@ impl AdjRibOut {
     // --- VPNv4/VPNv6 methods (ADR-0077 outbound reflection substrate) ---
 
     /// Insert or replace an advertised VPN route.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a new route needs a slot beyond the slab's `u32` handle space.
     pub fn insert_vpn(&mut self, route: VpnRibRoute) {
         let key = route.key();
-        if self.vpn_routes.insert(key.clone(), route).is_none() {
+        if self
+            .vpn_routes
+            .insert_route(&mut self.vpn_bodies, &key, route, |_| ())
+            .is_none()
+        {
             let v6 = key.afi_safi().0 == Afi::Ipv6;
             track(&mut self.second_family.vpn, v6, true, false);
             self.vpn_keys_changed(Some((key.clone(), true)));
-            let ids = self.vpn_key_path_ids.get_or_default(key.nlri_key);
-            if !ids.contains(&key.path_id) {
-                ids.push(key.path_id);
-            }
+            self.vpn_key_path_ids
+                .get_or_default(key.nlri_key)
+                .push(key.path_id);
         }
     }
 
     /// Remove an advertised VPN route by key. Returns `true` if it existed.
     pub fn remove_vpn(&mut self, key: &VpnRibRouteKey) -> bool {
-        let removed = self.vpn_routes.remove(key).is_some();
+        let Some(handle) = self.vpn_routes.remove_slot(&self.vpn_bodies, key) else {
+            return false;
+        };
+        let live = self.vpn_bodies.discard(handle);
+        debug_assert!(live, "VPN index names a live slot");
         track(
             &mut self.second_family.vpn,
             key.afi_safi().0 == Afi::Ipv6,
             false,
-            removed,
+            true,
         );
-        if removed {
-            self.vpn_keys_changed(Some((key.clone(), false)));
-        }
-        if removed && let Some(ids) = self.vpn_key_path_ids.get_mut(&key.nlri_key) {
+        self.vpn_keys_changed(Some((key.clone(), false)));
+        if let Some(ids) = self.vpn_key_path_ids.get_mut(&key.nlri_key) {
             ids.retain(|id| *id != key.path_id);
             if ids.is_empty() {
                 self.vpn_key_path_ids.remove(&key.nlri_key);
             }
         }
-        removed
+        true
     }
 
     /// Return all Add-Path path IDs currently advertised for a VPN RD+prefix
@@ -2415,12 +2435,17 @@ impl AdjRibOut {
     /// Look up an advertised VPN route by key.
     #[must_use]
     pub fn get_vpn(&self, key: &VpnRibRouteKey) -> Option<&VpnRibRoute> {
-        self.vpn_routes.get(key)
+        self.vpn_routes
+            .lookup(&self.vpn_bodies, key)
+            .map(|(_, route)| route)
     }
 
     /// Iterate over all advertised VPN routes.
     pub fn iter_vpn(&self) -> impl Iterator<Item = &VpnRibRoute> {
-        self.vpn_routes.values()
+        let bodies = &self.vpn_bodies;
+        self.vpn_routes
+            .values()
+            .map(|&handle| indexed_body(bodies, handle))
     }
 
     /// The current VPN key-set version; equal versions hold equal key sets.
@@ -2431,7 +2456,7 @@ impl AdjRibOut {
     /// Return the number of advertised VPN routes.
     #[must_use]
     pub fn vpn_len(&self) -> usize {
-        self.vpn_routes.len()
+        self.vpn_bodies.len()
     }
 
     // --- Labeled-unicast methods (ADR-0077 outbound reflection substrate) ---
@@ -2676,8 +2701,8 @@ impl AdjRibOut {
         for route in self.flowspec_routes.values() {
             bump(route.family());
         }
-        for key in self.vpn_routes.keys() {
-            bump(key.afi_safi());
+        for route in self.iter_vpn() {
+            bump(route.afi_safi());
         }
         for key in self.labeled_index.keys() {
             bump(key.afi_safi());
@@ -4637,6 +4662,8 @@ mod tests {
         }
     }
 
+    mod vpn;
+
     fn make_vpn_route(nlri: VpnNlri, peer_oct: u8) -> VpnRibRoute {
         let peer = PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, peer_oct)));
         VpnRibRoute {
@@ -4667,8 +4694,9 @@ mod tests {
             rib.insert_vpn(route(n));
         }
         assert_eq!(rib.vpn_shard_count(), crate::fast_hash::SHARDS);
-        let target = shard_index(&route(0).key());
-        let mut fresh = (split..).filter(|&n| shard_index(&route(n).key()) == target);
+        let shard = |n| shard_index(&crate::fast_hash::evpn::Fingerprint::of(&route(n).key()));
+        let target = shard(0);
+        let mut fresh = (split..).filter(|&n| shard(n) == target);
         let headroom = |rib: &AdjRibOut| {
             let shard = &rib.vpn_routes.shards()[target];
             shard.capacity() - shard.len()
@@ -4688,7 +4716,7 @@ mod tests {
             let index: Vec<_> = (rib.vpn_key_path_ids.shards().iter())
                 .map(crate::fast_hash::Shard::capacity)
                 .collect();
-            (routes, index)
+            (routes, index, rib.vpn_bodies.segment_capacities())
         };
         let reserved = capacities(&rib);
         for route in batch {

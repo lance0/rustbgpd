@@ -317,19 +317,15 @@ impl OptionalGroupRetirement {
 
     fn retire_vpn(&mut self, budget: &mut usize, checkpoint: &mut impl FnMut()) -> bool {
         let group = &mut self.group;
-        // Finish each map before reusing the cursor for unicast denials.
-        let cursor = &mut self.denials;
-        if group.table.vpn_len() != 0 {
-            while let Some((key, peer)) = group.table.retire_group_vpn_row(cursor, budget) {
-                group.dec_source_slot(peer, GroupRibOut::vpn_count_slot(&key));
-                group.vpn_source_attrs.remove(&key);
-                checkpoint();
-            }
-            if group.table.vpn_len() != 0 {
-                return false;
-            }
-            *cursor = BucketCursor::default();
+        while let Some((key, peer)) = group.table.retire_group_vpn_row(budget) {
+            group.dec_source_slot(peer, GroupRibOut::vpn_count_slot(&key));
+            group.vpn_source_attrs.remove(&key);
+            checkpoint();
         }
+        if !group.table.group_vpn_retired() {
+            return false;
+        }
+        let cursor = &mut self.denials;
         if !group.vpn_policy_denied.is_empty() {
             if !cursor.drain(&mut group.vpn_policy_denied, budget, |_| checkpoint()) {
                 return false;
