@@ -40,6 +40,7 @@ class ProtoNamesTests(unittest.TestCase):
     def test_each_generated_name(self) -> None:
         text, message = field("x"), field("x", "MESSAGE")
         number, many = field("x", "UINT32"), field("x", "UINT32", "REPEATED")
+        texts = field("x", label="REPEATED")
         for owner, name in (
             (number, "set_x"),
             (number, "clear_x"),
@@ -51,6 +52,7 @@ class ProtoNamesTests(unittest.TestCase):
             (many, "x_size"),
             (many, "add_x"),
             (many, "mutable_x"),
+            (texts, "x_bytes"),
         ):
             with self.subTest(name=name):
                 self.assertEqual(collisions(owner, field(name, "BOOL")), [name])

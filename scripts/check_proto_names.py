@@ -5,6 +5,9 @@ For `optional string password`, C++ generates `has_password()` and C#
 generates `HasPassword`. A field `has_password` in the same message needs the
 same name, so the client does not compile. Reads a `buf build` image as JSON
 on standard input. The vendored packages are not checked.
+
+A few reserved names, such as `set_password`, would compile as overloads. They
+are refused as well: the generated code would be hard to read.
 """
 
 from __future__ import annotations
@@ -28,12 +31,12 @@ def generated_names(field: dict) -> set[str]:
     name, kind = field["name"], field["type"]
     names = {f"clear_{name}", f"set_{name}"}
     text = kind in ("TYPE_STRING", "TYPE_BYTES")
+    if kind == "TYPE_STRING":
+        names.add(f"{name}_bytes")  # Java: getNameBytes()
     if field["label"] == "LABEL_REPEATED":
         return names | {f"{name}_size", f"add_{name}", f"mutable_{name}"}
     if text or kind == "TYPE_MESSAGE":
         names |= {f"mutable_{name}", f"release_{name}", f"set_allocated_{name}"}
-    if kind == "TYPE_STRING":
-        names.add(f"{name}_bytes")  # Java: getNameBytes()
     if kind == "TYPE_MESSAGE" or "oneofIndex" in field:
         names.add(f"has_{name}")
     return names
@@ -77,7 +80,7 @@ def main() -> int:
     for error in found:
         print(error, file=sys.stderr)
     if found:
-        print("rename the field: generated clients would not compile", file=sys.stderr)
+        print("rename the field: generated clients may not compile", file=sys.stderr)
         return 1
     print("proto field names have no collisions")
     return 0
