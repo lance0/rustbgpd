@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -60,6 +61,7 @@ impl Default for StreamLimits {
 /// Process-wide state shared by every configured listener.
 pub(crate) struct StreamPlanState {
     directory: Arc<File>,
+    spool_path: PathBuf,
     admission: Arc<Semaphore>,
     admission_gate: Mutex<()>,
     operator_waiter: Arc<AtomicBool>,
@@ -67,6 +69,8 @@ pub(crate) struct StreamPlanState {
     limits: StreamLimits,
     #[cfg(test)]
     corrupt_before_read: AtomicBool,
+    #[cfg(test)]
+    flush_failure: AtomicBool,
 }
 
 struct PlanTokenBinding {
@@ -100,21 +104,31 @@ trait AdmissionAudit {
 impl StreamPlanState {
     /// Prepare the private descriptor-relative child beneath the already
     /// owner-verified runtime-state directory.
-    pub(crate) fn prepare(runtime_state_directory: &File) -> Result<Arc<Self>, String> {
-        Self::prepare_with_limits(runtime_state_directory, StreamLimits::default())
+    pub(crate) fn prepare(
+        runtime_state_directory: &File,
+        runtime_state_path: &Path,
+    ) -> Result<Arc<Self>, String> {
+        Self::prepare_with_limits(
+            runtime_state_directory,
+            runtime_state_path,
+            StreamLimits::default(),
+        )
     }
 
     fn prepare_with_limits(
         runtime_state_directory: &File,
+        runtime_state_path: &Path,
         limits: StreamLimits,
     ) -> Result<Arc<Self>, String> {
+        let spool_path = runtime_state_path.join(SPOOL_DIRECTORY);
+        let failed = |cause: &dyn std::fmt::Display| format!("{}: {cause}", spool_path.display());
         match mkdirat(
             runtime_state_directory,
             SPOOL_DIRECTORY,
             Mode::from_bits_truncate(0o700),
         ) {
             Ok(()) | Err(Errno::EEXIST) => {}
-            Err(error) => return Err(io_error(error).to_string()),
+            Err(error) => return Err(failed(&io_error(error))),
         }
         let fd = openat(
             runtime_state_directory,
@@ -122,17 +136,20 @@ impl StreamPlanState {
             OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
             Mode::empty(),
         )
-        .map_err(|error| io_error(error).to_string())?;
+        .map_err(|error| failed(&io_error(error)))?;
         let directory = File::from(fd);
-        let metadata = directory.metadata().map_err(|error| error.to_string())?;
+        let metadata = directory.metadata().map_err(|error| failed(&error))?;
         if !metadata.is_dir()
             || metadata.uid() != geteuid().as_raw()
             || metadata.mode() & 0o777 != 0o700
         {
-            return Err("stream-plan directory has unsafe type, owner, or mode".to_string());
+            return Err(failed(
+                &"unsafe type, owner, or mode; the daemon's user must own it with mode 0700",
+            ));
         }
         Ok(Arc::new(Self {
             directory: Arc::new(directory),
+            spool_path,
             admission: Arc::new(Semaphore::new(1)),
             admission_gate: Mutex::new(()),
             operator_waiter: Arc::new(AtomicBool::new(false)),
@@ -140,6 +157,8 @@ impl StreamPlanState {
             limits,
             #[cfg(test)]
             corrupt_before_read: AtomicBool::new(false),
+            #[cfg(test)]
+            flush_failure: AtomicBool::new(false),
         }))
     }
 
@@ -291,11 +310,41 @@ impl StreamPlanState {
             || binding.candidate_length != candidate_length
         {
             return Err(Status::failed_precondition(
-                "plan_token does not match the runtime snapshot or candidate bytes",
+                "plan_token does not match the runtime snapshot or candidate bytes; plan again",
             ));
         }
         tokens.remove(index);
         Ok(())
+    }
+
+    fn storage_error(&self, action: &str, error: impl std::fmt::Display) -> Status {
+        Status::internal(format!(
+            "{action} in {}: {error}",
+            self.spool_path.display()
+        ))
+    }
+
+    fn nix_storage_error(&self, action: &str, error: Errno) -> Status {
+        self.storage_error(action, io::Error::from_raw_os_error(error as i32))
+    }
+
+    async fn finish_spool_write(
+        &self,
+        spool: &mut Spool,
+        deadline: Instant,
+        deadline_message: &'static str,
+    ) -> Result<(), Status> {
+        #[cfg(test)]
+        if self.flush_failure.swap(false, Ordering::SeqCst) {
+            return Err(self.storage_error(
+                "failed to spool streamed config",
+                io::Error::from_raw_os_error(Errno::ENOSPC as i32),
+            ));
+        }
+        timeout_at(deadline, spool.file.flush())
+            .await
+            .map_err(|_| Status::deadline_exceeded(deadline_message))?
+            .map_err(|error| self.storage_error("failed to spool streamed config", error))
     }
 
     fn create_spool(&self) -> Result<Spool, Status> {
@@ -318,25 +367,30 @@ impl StreamPlanState {
                         name.as_str(),
                         UnlinkatFlags::NoRemoveDir,
                     )
-                    .map_err(|_| Status::internal("failed to anonymize streamed config storage"))?;
-                    let metadata = file.metadata().map_err(|_| {
-                        Status::internal("failed to validate streamed config storage")
+                    .map_err(|error| {
+                        self.nix_storage_error("failed to anonymize streamed config storage", error)
+                    })?;
+                    let metadata = file.metadata().map_err(|error| {
+                        self.storage_error("failed to validate streamed config storage", error)
                     })?;
                     if !metadata.is_file()
                         || metadata.uid() != geteuid().as_raw()
                         || metadata.mode() & 0o777 != 0o600
                     {
-                        return Err(Status::internal(
-                            "streamed config storage has unsafe type, owner, or mode",
-                        ));
+                        return Err(Status::internal(format!(
+                            "streamed config storage {} has unsafe type, owner, or mode",
+                            self.spool_path.display()
+                        )));
                     }
                     return Ok(Spool {
                         file: tokio::fs::File::from_std(file),
                     });
                 }
                 Err(Errno::EEXIST) => {}
-                Err(_) => {
-                    return Err(Status::internal("failed to create streamed config storage"));
+                Err(error) => {
+                    return Err(
+                        self.nix_storage_error("failed to create streamed config storage", error)
+                    );
                 }
             }
         }
@@ -415,7 +469,7 @@ fn principal_role<T>(request: &Request<T>) -> Result<PrincipalRole, Status> {
     reason = "the framing state machine and handoff boundary are reviewed together"
 )]
 pub(super) async fn stream_plan_config_transaction(
-    state: Option<&Arc<StreamPlanState>>,
+    state: Result<Arc<StreamPlanState>, String>,
     authenticated_transport: bool,
     peer_mgr_tx: mpsc::Sender<PeerManagerCommand>,
     request: Request<tonic::Streaming<proto::StreamPlanConfigTransactionRequest>>,
@@ -430,12 +484,12 @@ pub(super) async fn stream_plan_config_transaction(
             "streamed config planning requires an authenticated listener",
         ));
     }
-    let Some(state) = state.cloned() else {
+    let state = state.map_err(|cause| {
         audit.outcome = "storage_unavailable";
-        return Err(Status::failed_precondition(
-            "streamed config planning storage is unavailable",
-        ));
-    };
+        Status::failed_precondition(format!(
+            "streamed config planning storage is unavailable: {cause}"
+        ))
+    })?;
     let deadline = Instant::now() + state.limits.total_timeout;
     let admission = state
         .admit(
@@ -496,7 +550,9 @@ pub(super) async fn stream_plan_config_transaction(
                     .map_err(|_| {
                         Status::deadline_exceeded("streamed config plan exceeded total deadline")
                     })?
-                    .map_err(|_| Status::internal("failed to spool streamed config"))?;
+                    .map_err(|error| {
+                        state.storage_error("failed to spool streamed config", error)
+                    })?;
                 digest.update(&chunk);
                 audit.chunk_count = audit.chunk_count.saturating_add(1);
                 audit.candidate_bytes = length;
@@ -536,6 +592,13 @@ pub(super) async fn stream_plan_config_transaction(
             "streamed config plan exceeded total deadline",
         ));
     }
+    state
+        .finish_spool_write(
+            &mut spool,
+            deadline,
+            "streamed config plan exceeded total deadline",
+        )
+        .await?;
     #[cfg(test)]
     if state.corrupt_before_read.swap(false, Ordering::SeqCst) {
         timeout_at(deadline, async {
@@ -562,7 +625,7 @@ pub(super) async fn stream_plan_config_transaction(
     })
     .await
     .map_err(|_| Status::deadline_exceeded("streamed config plan exceeded total deadline"))?
-    .map_err(|_| Status::internal("failed to read streamed config"))?;
+    .map_err(|error| state.storage_error("failed to read streamed config", error))?;
     if candidate.len() != capacity {
         return Err(Status::internal(
             "streamed config length changed during validation",
@@ -779,7 +842,8 @@ mod tests {
 
     fn state_at(path: &Path, limits: StreamLimits) -> Arc<StreamPlanState> {
         let directory = File::open(path).expect("open pinned runtime-state directory");
-        StreamPlanState::prepare_with_limits(&directory, limits).expect("prepare stream state")
+        StreamPlanState::prepare_with_limits(&directory, path, limits)
+            .expect("prepare stream state")
     }
 
     fn consume_error_code(result: Result<(), Status>) -> tonic::Code {
@@ -2141,6 +2205,95 @@ mod tests {
         assert!(state.tokens.lock().unwrap().is_empty());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn full_state_spool_failure_names_folder_and_cause_for_plan_and_apply() {
+        let runtime = TempDir::new().unwrap();
+        let state = state_at(runtime.path(), limits(1024, 1024));
+        let folder = runtime.path().join(SPOOL_DIRECTORY).display().to_string();
+        let (peer_tx, mut peer_rx) = mpsc::channel(1);
+        let listener = spawn_listener(Arc::clone(&state), peer_tx.clone(), true).await;
+        state.flush_failure.store(true, Ordering::SeqCst);
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            listener
+                .client
+                .clone()
+                .stream_plan_config_transaction(futures::stream::iter(frames(b"same", None))),
+        )
+        .await
+        .expect("plan must fail before asking the planner")
+        .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Internal);
+        assert!(
+            error.message().contains("failed to spool streamed config"),
+            "{}",
+            error.message()
+        );
+        assert!(error.message().contains(&folder), "{}", error.message());
+        assert!(
+            error.message().contains("No space left on device"),
+            "{}",
+            error.message()
+        );
+        assert!(peer_rx.try_recv().is_err());
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls = Arc::clone(&calls);
+        let hook: ConfigTransactionApplyFn = Arc::new(move |_request, _context| {
+            hook_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(applied_response()) })
+        });
+        let listener = spawn_listener_with_apply(
+            Arc::clone(&state),
+            peer_tx,
+            true,
+            Some(hook),
+            AuthTier::OperatorOnly,
+            PrincipalRole::Operator,
+            AuthTier::OperatorOnly,
+        )
+        .await;
+        let bytes = b"same";
+        let token = state
+            .issue_token(
+                PrincipalRole::Operator,
+                "kv1:runtime:7".to_string(),
+                Sha256::digest(bytes).into(),
+                bytes.len() as u64,
+            )
+            .unwrap();
+        state.flush_failure.store(true, Ordering::SeqCst);
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            listener
+                .client
+                .clone()
+                .stream_apply_config_transaction(futures::stream::iter(apply_frames(
+                    bytes,
+                    &token.to_string(),
+                    "kv1:runtime:7",
+                ))),
+        )
+        .await
+        .expect("apply must fail before handing off")
+        .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Internal);
+        assert!(
+            error.message().contains("failed to spool streamed config"),
+            "{}",
+            error.message()
+        );
+        assert!(error.message().contains(&folder), "{}", error.message());
+        assert!(
+            error.message().contains("No space left on device"),
+            "{}",
+            error.message()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(has_token(&state, token));
+        assert!(spool_is_anonymous(runtime.path()));
+    }
+
     #[tokio::test]
     async fn shared_admission_and_cancellation_keep_ownership_until_planner_finishes() {
         let runtime = TempDir::new().unwrap();
@@ -2557,10 +2710,11 @@ mod tests {
             )
             .unwrap();
         let token_text = token.to_string();
-        assert_eq!(
-            consume_error_code(state.consume_token(&token_text, "kv1:runtime:7", &digest, 8)),
-            tonic::Code::FailedPrecondition
-        );
+        let edited = state
+            .consume_token(&token_text, "kv1:runtime:7", &digest, 8)
+            .unwrap_err();
+        assert_eq!(edited.code(), tonic::Code::FailedPrecondition);
+        assert!(edited.message().ends_with("; plan again"));
         assert!(has_token(&state, token));
         tokio::time::advance(PLAN_TOKEN_TTL + Duration::from_secs(1)).await;
         assert_eq!(
@@ -2597,7 +2751,7 @@ mod tests {
         std::fs::create_dir(&spool).unwrap();
         std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(0o755)).unwrap();
         let directory = File::open(runtime.path()).unwrap();
-        let Err(error) = StreamPlanState::prepare(&directory) else {
+        let Err(error) = StreamPlanState::prepare(&directory, runtime.path()) else {
             panic!("group-visible spool directory must be rejected");
         };
         assert!(error.contains("unsafe type, owner, or mode"), "{error}");

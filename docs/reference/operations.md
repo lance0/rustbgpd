@@ -452,15 +452,13 @@ rbgp config plan /tmp/new-config.toml
 rbgp --json config plan /tmp/new-config.toml
 
 # Apply needs the runtime snapshot token of a plan. A committable plan ends
-# with the complete apply command (`next: ...`). In a script, capture the
-# opaque token and pass it back verbatim:
-RUNTIME_SNAPSHOT_TOKEN="$(rbgp --json config plan /tmp/new-config.toml \
-  | jq -r .runtime_snapshot_token)"
+# with the complete apply command (`next: ...`), which carries the plan token
+# too: it applies the file only as it was planned. In a script, capture the
+# opaque tokens and pass them back verbatim:
+PLAN="$(rbgp --json config plan /tmp/new-config.toml)"
 rbgp config apply /tmp/new-config.toml \
-  --expected-runtime-snapshot-token "$RUNTIME_SNAPSHOT_TOKEN"
-rbgp config apply /tmp/new-config.toml \
-  --plan-token 550e8400-e29b-41d4-a716-446655440000 \
-  --expected-runtime-snapshot-token "$RUNTIME_SNAPSHOT_TOKEN"
+  --expected-runtime-snapshot-token "$(jq -r .runtime_snapshot_token <<<"$PLAN")" \
+  --plan-token "$(jq -r .plan_token <<<"$PLAN")"
 ```
 
 `rbgp config effective` downloads this byte-exact full document with a finite
@@ -469,12 +467,19 @@ allowance covers the effective-config copy collected by `rbgp doctor`; other
 config RPCs retain the ordinary 4 MiB client decode limit.
 
 `rbgp config plan` and `config apply` stream the candidate in bounded frames;
-they are not limited by tonic's 4,194,304-byte unary-message ceiling. The plan
+they are not limited by tonic's 4,194,304-byte unary-message ceiling. The
+streamed ingress spools the candidate beneath `<runtime_state_dir>/stream-plan-v1`;
+a write failure names that folder and the operating-system cause. If the
+runtime-state directory is unusable at startup and repaired later, the next
+request retries preparation without restarting the daemon. The plan
 receipt includes a single-use `plan_token` bound to the candidate digest,
 length, and runtime snapshot. Supplying it with `--plan-token` skips the
-automatic plan and applies only that exact reviewed candidate. Without it,
-`config apply` first streams a plan for the same bytes and applies only a
-`COMMITTABLE` result. `NOOP` and `REJECTED` return a non-mutating status without
+automatic plan and applies only that exact reviewed candidate. A plan token
+expires after 30 minutes, and a daemon restart forgets it. Apply then fails
+before it changes anything and says `plan again`, as it does when the file or
+the running config changed since the plan. Without a plan token,
+`config apply` first streams a plan for the file as it is then and applies only
+a `COMMITTABLE` result. `NOOP` and `REJECTED` return a non-mutating status without
 calling Apply; the CLI prints that receipt and exits `0` for `NOOP` and `3` for
 `REJECTED`. Older daemons are supported only when the streaming method is
 explicitly `UNIMPLEMENTED`; Plan and automatically planned Apply then retry the
@@ -1444,13 +1449,16 @@ which list entries changed. If the EVPN coordinator rejects a change to an
 existing IP-VRF's VNI, VRF device, L3VXLAN device or table ID, the receipt
 names the changed identity fields. A reload of the same edited file reports
 the drift again. Reverting the file and reloading clears the corresponding
-entries. `[policy.explain]` and `[policy.reject_retention]` need no restart and
-are never in this list. A reload that changes them records
-`policy.explain.sync` with the section name as an applied operation, and the
-CLI adds that the setting applies at each neighbor's next session.
+entries, and so does an apply or rollback that takes the edits out of the file.
+`[policy.explain]` and `[policy.reject_retention]` need no restart and are never
+in this list. A reload that changes them records `policy.explain.sync` with the
+section name as an applied operation, and the CLI adds that the setting applies
+at each neighbor's next session.
 An attempt that fails before it can compare the configuration has an empty
-list. Use the outcome and failing bucket to distinguish an early failure
-from a completed reload with no pending fields. The record's
+list, except one that is refused because a transaction waits for its
+confirmation: it keeps the list of the reload before it. Use the outcome and
+failing bucket to distinguish an early failure from a completed reload with no
+pending fields. The record's
 `started_monotonic_micros` is the daemon host's `CLOCK_MONOTONIC` when that
 reload started, which `rbgp reload` compares with its own reading taken
 before it signals. `rbgp doctor` warns when the latest outcome is `rejected_no_effect`,
@@ -1714,7 +1722,16 @@ goes ahead after at most ten seconds and drops the waiting edit.
 `rbgp config apply` and `rbgp config rollback` are different: they write the
 document that you supply or select. A document that contains the waiting edit is
 rejected as restart-required, and one without it removes the edit from the
-file. Restart the daemon first, so that the edit takes effect, and then apply.
+file. This is also the way to take the edit back: if the document is the
+running config, only the config file changes. The plan is then committable, and
+its supported sections name each edit that goes, for example
+`config file only: drop [global].worker_threads`. With `--confirm-id`, the edit
+is out of the file from the apply on; abort, timeout and a restart in the
+confirm window put it back, and that restart then runs with it. After a `Set` or
+an undo that keeps the edit instead, `rbgp config last-reload` still lists it.
+
+To keep the edit, restart the daemon first, so that it takes effect, and then
+apply.
 For example, after a gNMI `Set` that kept a waiting edit, `rbgp config rollback 1`
 is refused as restart-required until the restart.
 
@@ -2907,7 +2924,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `first_group_build` | A cold group's first table, including export-policy groups |
 | `per_client_best_build` | A per-client-best founder's first table |
 | `reload_build` | An export-policy reload's destination table |
-| `initial_replay` | A grouped member's initial table, or the unicast initial table of a client with Add-Path send or an ORR vantage |
+| `initial_replay` | A grouped member's initial table, or the first unicast, VPN or EVPN table of a client that shares no group table for it. A VPN table can start when the client's first Route Target arrives |
 | `source_departure` | Withdrawals and replacements after a source session ends, marking and re-selection of the routes a restart keeps, and removal of the ones that did not come back |
 | `release_selection` | Best-path selection during IPv4 or IPv6 unicast release |
 | `release_fanout` | Delivery of rows released by RFC 4724 selection deferral |
@@ -2924,7 +2941,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `cause` | Meaning |
 |---------|---------|
 | `group_changed` | The member's group, or the group table the job builds, changed under it |
-| `already_dirty` | An existing dirty mark made the member restart its replay or hand it to resync. For a client with Add-Path send or an ORR vantage, a resync, for example after an export-policy change or, with ORR, a change of the BGP-LS topology, started the pages of its initial table over, or sent the table in one turn if the client got an outbound prefix limit or a family that waits for its ORF meanwhile, holds more than 1,024 prefixes of a family that became sendable meanwhile, or still owes a resync that a restart selection hold of another family keeps open |
+| `already_dirty` | An existing dirty mark made the member restart its replay or hand it to resync. For a client with Add-Path send or an ORR vantage, a resync, for example after an export-policy change or, with ORR, a change of the BGP-LS topology, started the pages of its initial table over, or sent the table in one turn if the client got an outbound prefix limit or a family that waits for its ORF meanwhile, holds more than 1,024 prefixes of a family that became sendable meanwhile, or still owes a resync that a restart selection hold of another family keeps open. A resync that overtakes the pages of a first VPN or EVPN table sends the rest in one turn |
 | `scan_repair_limit` | More rows changed behind the job's scan than its repair log holds (4,096) |
 | `cohort_lag` | A joiner fell 64 pages behind the Loc-RIB scan it shares with the other joiners of its group, and left that scan. Its writer stayed full while theirs drained, or many clients joined together while many routes changed |
 | `change_outside_scan` | A change reached the member outside its scan's repair scope |
@@ -2935,7 +2952,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `release_fanout` | A selection-release fan-out reached a replaying member |
 | `forced_resync` | An operator outbound refresh, a non-IMMEDIATE ORF reset, or a pre-End-of-RIB ORF IMMEDIATE change forced a resync of a replaying member or of a client with Add-Path send or an ORR vantage amid its initial table |
 | `selection_release` | A family selection release, or a partial one, was pending. For `source_departure`, route selection still waits after a planned restart, as described above |
-| `ineligible_shape` | For `initial_replay`, the registration's shape is not paced (see the lifecycle matrix). For `reload_build`, the batch needs a one-turn build, for example because members come from different groups, take different policies or send different family sets. A group sending both IPv4 and IPv6 unicast can use the paged build. For `source_retirement`, a policy change frees the old table in one pass if it stages VPN routes, owns EVPN routes or holds OTC entries. On disconnect, including graceful restart, only a shared table that owns EVPN routes takes this fallback. Reflectors keep EVPN output private |
+| `ineligible_shape` | For `initial_replay`, the registration's shape is not paced (see the lifecycle matrix), or a VPN or EVPN table of 10,000 routes or more went out in one turn, for example to a client with an outbound prefix limit or Add-Path send for VPN. For `reload_build`, the batch needs a one-turn build, for example because members come from different groups, take different policies or send different family sets. A group sending both IPv4 and IPv6 unicast can use the paged build. For `source_retirement`, a policy change frees the old table in one pass if it stages VPN routes, owns EVPN routes or holds OTC entries. On disconnect, including graceful restart, only a shared table that owns EVPN routes takes this fallback. Reflectors keep EVPN output private |
 | `ungrouped` | The member has no update group |
 | `replay_cap` | Every one of the 64 replay slots was taken |
 | `unpublished_table` | The member's group table was not published yet |
@@ -2946,7 +2963,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `proof_budget` | The replay's proof fits under neither recovery cap, for a joiner that shares another registration's one-turn send. A joiner that sends alone reports `peer_limit` or `daemon_limit` instead |
 | `policy_evaluation` | The export policy could not be evaluated privately, page by page (for example, a dataset that the new policy uses changed during the build, or evaluation hit more than one error) |
 | `source_changed` | The reload lost its last eligible original session, its source or destination changed, or its RPKI/ASPA snapshot changed. A client whose control communities setting changed during the build also counts here |
-| `lag` | A build or destination preparation exceeded its lag or rewind budget, or a clean cohort reached its precommit time limit. For `initial_replay` and `grouped_resync`, the replay rewound more than 8 times: churn overflowed its repair log, or policy moves, dirty marks, forced refreshes or releases arrived faster than its rescan could finish. For a client with Add-Path send or an ORR vantage, its pages started over more than 8 times, or inserts moved the Loc-RIB's buckets under one pass over its initial table 64 times, and the table went out in one turn. For `release_selection`, a prefix finished over budget after the walk discarded eight partial selections |
+| `lag` | A build or destination preparation exceeded its lag or rewind budget, or a clean cohort reached its precommit time limit. For `initial_replay` and `grouped_resync`, the replay rewound more than 8 times: churn overflowed its repair log, or policy moves, dirty marks, forced refreshes or releases arrived faster than its rescan could finish. For a client with Add-Path send or an ORR vantage, its pages started over more than 8 times, or inserts moved the Loc-RIB's buckets under one pass over its initial table 64 times, and the table went out in one turn. For `release_selection`, a prefix finished over budget after the walk discarded eight partial selections. For the first VPN or EVPN table of a client, inserts moved the Loc-RIB's buckets under its scan 64 times, and a resync sends the rest |
 | `slot_busy` | Another paced build held the build slot. For `source_retirement`, the slot already held another table, so the old table was released inside the commit |
 | `clean_transition` | A clean policy transition occupied or took over the requested slot |
 | `owed_row_cap` | The receiver fell behind the owed-row list cap during the job and was evicted to a whole-table resync; `bgp_rib_outbound_owing_fallback_total` counts the same eviction |
@@ -5077,7 +5094,7 @@ From a remote CLI, listener connections are reachability observations; a
 failure cannot distinguish a failed bind from routing or filtering. Explicit
 daemon loopback addresses cannot be checked remotely. Run doctor on the
 daemon host to verify these binds, including for `--pre-upgrade` diagnostics.
-The `state_dir.*` checks and the `crashes.recent` sweep read the daemon host's
+The `state_dir.*`, `config_dir.disk` checks and the `crashes.recent` sweep read the daemon host's
 disk, so a remote CLI skips them: human output prints one `skip` line, and the
 JSON report and bundle manifest record `sections.crashes` as `skipped: remote
 daemon`. Run doctor on the daemon host for those checks. For a verified
@@ -5113,6 +5130,7 @@ First-deploy checks (network probes are bounded to a 2s timeout; all are read-on
 | `bmp.collector.<addr>.reachable_from_cli` | TCP connect from the `rbgp` process to each `[bmp] collectors` entry | yellow on failure because the daemon may have a different network vantage; inspect rustbgpd and collector logs for actual export state |
 | `gnmi_dialout.<name>.reachable_from_cli` | TCP connect from the `rbgp` process to each `[gnmi_dialout] targets` entry | yellow on failure because the daemon may have a different network vantage; inspect `gnmi_dialout_connected` and daemon logs for actual dial-out state |
 | `state_dir.writable` / `state_dir.disk` | Local daemon only: `runtime_state_dir` against the daemon's startup rule (a directory, not a symlink, owned by the daemon user and not writable by group or others), owner read, write and search permission for a non-root daemon user, and free space (yellow < 1 GiB, red < 100 MiB). The daemon user is the verified Unix-socket peer's effective user; without one, doctor judges for the invoking user and says so. A trailing `/` or `/.` does not let a symlink through. Doctor checks the host's view of the path; systemd sandboxing such as `ProtectSystem=` and `ReadWritePaths=` can give the daemon a different view | yellow only when nothing exists at the path yet; red when the daemon refuses what is there (including a regular file or a dangling symlink), the path ends in `..`, the owner lacks read, write or search permission, or the directory is on a read-only filesystem; yellow when only the owner differs and no verified daemon shows who will run it. The commit-confirm journal and crash reports write there |
+| `config_dir.disk` | Local daemon only when the config file's folder is on a different filesystem from `runtime_state_dir`: free space where the config file is stored (a symlink counts where it points), with the same yellow (< 1 GiB) and red (< 100 MiB) thresholds. Omitted when both folders share one filesystem, so `state_dir.disk` is the one free-space line for that filesystem | same free-space advice as `state_dir.disk`; saved config changes (config apply and persisted mutations) are written here |
 | `credentials.<listener>.<field>`, `credentials.gnmi_dialout.targets[i].<field>` | For a Unix-socket daemon address, each configured gRPC `token_file`, `tls_cert_file`, `tls_key_file`, `tls_client_ca_file` and `tls_client_crl_file`, and each gNMI dial-out target's `tls_ca_file`, `tls_cert_file` and `tls_key_file`, judged by the daemon's [credential file rules](configuration.md#grpc-credential-file-permissions). A verified local daemon supplies its mount namespace and effective user and group; without one, only the mode is judged | red: the daemon refuses the file (not a regular file, larger than 4 MiB, or world-writable); yellow: a token or key readable beyond the daemon, or a file doctor could not inspect |
 | `host.run_context` | systemd / container / unknown from pid-1 facts | tailors remediation lines (e.g. `LimitNOFILE=` vs container ulimits) |
 | `daemon.config_freshness.<pid>` | whether the config file's mtime differs, at full filesystem resolution, from the daemon's last config-file marker (the mtime of the file the daemon last read or wrote); a whole-second marker from an older daemon, or process start when there is no marker, is compared by later second | yellow means on-disk changes may be pending; green does not prove effective runtime agreement, and two saves within one filesystem timestamp tick cannot be told apart |

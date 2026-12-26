@@ -774,6 +774,43 @@ fn an_interface_only_rebind_is_a_session_reset_in_the_diff() {
     assert_eq!(clamp_only.0, 0, "the pinned neighbor keeps running");
 }
 
+/// The plan line and the JSON summary count an interface-only neighbor as they
+/// count a static one, for `--diff`, SIGHUP and transactions alike.
+#[test]
+fn the_plan_summary_counts_interface_only_neighbors() {
+    let swp = |name: &str| SWP1.replace("swp1", name);
+    let old = parse(&with(&format!("{}{}", swp("swp1"), swp("swp2")))).unwrap();
+    let asn = swp("swp1").replace("\"external\"", "65002");
+    for (new, counts, line) in [
+        (
+            format!("{asn}{}", swp("swp2")),
+            [0, 1, 0, 1],
+            "Plan: 1 to change · 1 session will reset",
+        ),
+        (
+            format!("{asn}{}", swp("swp3")),
+            [1, 1, 1, 1],
+            "Plan: 1 to add, 1 to change, 1 to remove · 1 session will reset",
+        ),
+        (
+            format!("{}description = \"up\"\n{}", swp("swp1"), swp("swp2")),
+            [0, 1, 0, 0],
+            "Plan: 1 to change · no session resets expected",
+        ),
+    ] {
+        let diff = diff_config(&old, &parse(&with(&new)).unwrap());
+        assert_eq!(plan_summary_line(&diff), line);
+        let summary = &config_diff_json_value(&diff)["summary"];
+        let keys = [
+            "neighbors_added",
+            "neighbors_changed",
+            "neighbors_removed",
+            "sessions_will_reset",
+        ];
+        assert_eq!(keys.map(|key| summary[key].clone()), counts, "{line}");
+    }
+}
+
 /// A restart-only global edit (`asn`, `router_id`) rebinds no
 /// interface-only neighbor under SIGHUP, which pins those fields; `--diff`
 /// reports it the same way, also beside a `[[dynamic_neighbors]]` edit.

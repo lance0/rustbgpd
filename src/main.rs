@@ -428,9 +428,12 @@ struct WarmCheckpointPlan {
 
 fn stream_plan_runtime_state_authority(
     directory: Option<&PinnedRuntimeStateDirectory>,
-) -> Option<Arc<File>> {
+) -> Option<rustbgpd_api::server::StreamPlanStorage> {
     directory.and_then(|directory| match directory.file.try_clone() {
-        Ok(file) => Some(Arc::new(file)),
+        Ok(file) => Some(rustbgpd_api::server::StreamPlanStorage {
+            directory: Arc::new(file),
+            display_path: directory.display_path.clone(),
+        }),
         Err(error) => {
             warn!(%error, "streamed config-plan runtime-state authority unavailable");
             None
@@ -4773,12 +4776,37 @@ fn sighup_unix_millis(time: SystemTime) -> u64 {
 
 fn publish_last_sighup(
     state: &LastSighupReloadState,
-    record: rustbgpd_api::proto::SighupReloadRecord,
+    mut record: rustbgpd_api::proto::SighupReloadRecord,
 ) {
     let mut state = state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Refused before it read the file: what the reload before it found stands.
+    if record.failure_bucket == "transaction.preflight"
+        && let Some(previous) = state.as_mut()
+    {
+        record.pending_restart_required_fields =
+            std::mem::take(&mut previous.pending_restart_required_fields);
+    }
     *state = Some(record);
+}
+
+/// Take the edits that a transaction removed from the config file off the list
+/// of `record`. Reflection with a derived cluster ID waits for the restart as
+/// long as the file has the client.
+fn drop_removed_edits(
+    record: &mut rustbgpd_api::proto::SighupReloadRecord,
+    accepted: Option<&watch::Receiver<Arc<AcceptedConfigSnapshot>>>,
+) {
+    let derived = accepted.is_some_and(|accepted| {
+        let accepted = accepted.borrow().clone();
+        let file = accepted.config_ref();
+        file.global.cluster_id.is_none() && file.cluster_id().is_some()
+    });
+    let entry = format!("[global].{}", config::DERIVED_CLUSTER_ID_FIELD);
+    record
+        .pending_restart_required_fields
+        .retain(|field| derived && *field == entry);
 }
 
 fn safe_sighup_target(bucket: &str, raw: &str, trace: &SighupReloadTrace) -> String {
@@ -6970,6 +6998,8 @@ async fn run<T>(
     };
     let last_sighup_reload: LastSighupReloadState = Arc::new(Mutex::new(None));
     let last_sighup_reload_read = Arc::clone(&last_sighup_reload);
+    let waiting_edits_removed = Arc::clone(&config_transaction_controller.waiting_edits_removed);
+    let accepted_for_last_reload = accepted_rx.clone();
     let mut serve_config = ServeConfig {
         asn: config.global.asn,
         router_id: config.global.router_id.clone(),
@@ -7137,11 +7167,20 @@ async fn run<T>(
         config_transaction_abort: Some(config_transaction_controller.abort_fn()),
         config_transaction_status: Some(config_transaction_controller.status_fn()),
         last_sighup_reload: Some(Arc::new(move || {
-            let state = last_sighup_reload_read
+            let stored = last_sighup_reload_read
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut record = stored.clone();
+            // Under the lock: a starting reload edits the record and resets
+            // the flag in one step.
+            if let Some(record) = &mut record
+                && waiting_edits_removed.load(Ordering::Acquire)
+            {
+                drop_removed_edits(record, accepted_for_last_reload.as_ref());
+            }
+            drop(stored);
             rustbgpd_api::proto::GetLastSighupReloadResponse {
-                record: state.clone(),
+                record,
                 convergence: None,
             }
         })),
@@ -7894,6 +7933,7 @@ async fn run<T>(
                 let runtime_config_settlement = runtime_config_settlement.clone();
                 let daemon_gate = daemon_gate.clone();
                 let dialout_manager = Arc::clone(&gnmi_dialout_manager);
+                let last_sighup_reload = Arc::clone(&last_sighup_reload);
                 reload_in_flight = Some(tokio::spawn(async move {
                     runtime_config_settlement.execute_owned(
                         RuntimeConfigOperationKind::Sighup,
@@ -7905,6 +7945,22 @@ async fn run<T>(
                         return OwnedRuntimeConfigOutcome::CleanNoEffect(Err(
                             SighupReloadError::preflight("transaction.preflight", error.to_string()),
                         ));
+                    }
+                    // The record of this reload lists what waits in the file.
+                    // Until then the stored one stands, without the edits that
+                    // are gone. No transaction is pending that could put them
+                    // back.
+                    {
+                        let mut stored = last_sighup_reload
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if config_transaction_controller
+                            .waiting_edits_removed
+                            .swap(false, Ordering::AcqRel)
+                            && let Some(record) = stored.as_mut()
+                        {
+                            drop_removed_edits(record, accepted_rx.as_ref());
+                        }
                     }
                     let Some(accepted_rx) = accepted_rx else {
                         return OwnedRuntimeConfigOutcome::CleanNoEffect(Err(
@@ -11051,7 +11107,7 @@ mod tests {
         std::fs::rename(&original, &moved).unwrap();
         std::fs::create_dir(&original).unwrap();
         let authority = stream_plan_runtime_state_authority(Some(&pinned)).unwrap();
-        let authority_inode = authority.metadata().unwrap().ino();
+        let authority_inode = authority.directory.metadata().unwrap().ino();
         assert_eq!(authority_inode, pinned.file.metadata().unwrap().ino());
         assert_eq!(authority_inode, moved.metadata().unwrap().ino());
         assert_ne!(authority_inode, original.metadata().unwrap().ino());
