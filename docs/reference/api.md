@@ -364,10 +364,13 @@ is not an RPC error.
 | `CONFIG_ACCESS_DENIED` | Use an authenticated listener that is not read-only and a principal authorized for the operation. |
 | `WALK_INVALIDATED` | On `ABORTED` from a paged listing or policy dry run, discard partial results and restart at the first page. |
 
-Older daemons, authentication or transport failures, and lost replies may
-provide no reason. That includes a unary request over the 4 MiB message
-limit, which gets `OUT_OF_RANGE`. A missing reply does not establish whether
-a write took effect.
+Older daemons, transport failures and lost replies may provide no reason.
+Neither does a request that the daemon refuses before `ConfigService` sees it:
+failed authentication, a role or listener tier that is too low
+(`PERMISSION_DENIED`), a daemon that is still registering its neighbors
+(`UNAVAILABLE`), or a unary request over the 4 MiB message limit
+(`OUT_OF_RANGE`). A missing reply does not establish whether a write took
+effect.
 Later releases can add reasons. When the reason is absent or unknown to the
 client, check status before resubmitting.
 

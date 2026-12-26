@@ -1223,11 +1223,16 @@ fn streamed_config_calls_name_an_unusable_plan_folder() {
     let candidate = lab.candidate_path.to_str().unwrap();
     let plan = ["--json", "config", "plan", candidate];
     let snapshot = "--expected-runtime-snapshot-token";
+    // Without a plan token, `config apply` would ask for a plan first.
     let apply = ["config", "apply", candidate, snapshot, "any"];
-    for args in [&plan[..], &apply[..]] {
+    let apply = [&apply[..], &["--plan-token", "any"]].concat();
+    for (args, call) in [(&plan[..], "planning"), (&apply[..], "apply")] {
         let output = rbgp(&lab.grpc_addr, args);
         assert!(!output.status.success(), "{output:?}");
-        named(&String::from_utf8_lossy(&output.stderr), args[1]);
+        let error = String::from_utf8_lossy(&output.stderr);
+        named(&error, call);
+        let refusal = format!("streamed config {call} storage is unavailable");
+        assert!(error.contains(&refusal), "{error}");
     }
     std::fs::remove_file(&folder).unwrap();
     rbgp_json(&lab.grpc_addr, &plan);
