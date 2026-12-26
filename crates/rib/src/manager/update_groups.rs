@@ -6307,9 +6307,13 @@ impl RibManager {
         self.with_ingest_readiness(|manager| {
             let before = manager.grouped_member_of(peer);
             let mut evpn_feed = manager.recompute_update_group_for_pass(peer);
-            // The pages of a first table do not depend on the flag.
-            let key_stable = before == manager.grouped_member_of(peer)
-                && (before.is_some() || manager.loc_rib.first_table_open(peer));
+            let after = manager.grouped_member_of(peer);
+            if before.is_none() && after.is_none() {
+                // Nothing that a client with its own table gets depends on
+                // the flag. If it is behind, its retry goes on as before.
+                return;
+            }
+            let key_stable = before == after;
             if !key_stable {
                 manager.mark_outbound_dirty_with_evpn_feed(peer, &mut evpn_feed);
             }

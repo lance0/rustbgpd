@@ -66,7 +66,8 @@ resolved.
   in pages, and other peers' updates run between pages. Other moves, such
   as an iBGP peer's, and moves that fall back resync the peer's whole
   table in one RIB turn each way. Updates to other peers wait for that
-  turn. At that table size,
+  turn. A peer that keeps its own table for another reason, such as Add-Path
+  send, does not move and has no such resync. At that table size,
   `bgp_rib_paced_fallback_total{job="grouped_resync"}` counts these moves
   with their cause. Leave isolation off (the default) to keep slow-peer
   detection without these moves. See

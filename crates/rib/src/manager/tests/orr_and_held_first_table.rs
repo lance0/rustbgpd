@@ -16,9 +16,9 @@ use crate::route::RouteOrigin;
 pub(super) const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
 pub(super) const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
 const CLUSTER_ID: Ipv4Addr = Ipv4Addr::new(10, 255, 0, 1);
-const ORR_FEED: Ipv4Addr = Ipv4Addr::new(10, 255, 0, 250);
-const SRC_X: Ipv4Addr = Ipv4Addr::new(10, 255, 1, 1);
-const SRC_Y: Ipv4Addr = Ipv4Addr::new(10, 255, 1, 2);
+pub(super) const ORR_FEED: Ipv4Addr = Ipv4Addr::new(10, 255, 0, 250);
+pub(super) const SRC_X: Ipv4Addr = Ipv4Addr::new(10, 255, 1, 1);
+pub(super) const SRC_Y: Ipv4Addr = Ipv4Addr::new(10, 255, 1, 2);
 const V6_WAITER: Ipv4Addr = Ipv4Addr::new(10, 255, 2, 1);
 
 pub(super) struct PageSizeGuard {
@@ -50,7 +50,7 @@ fn orr_nh_y() -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(10, 0, Y, A))
 }
 
-fn orr_vantage_b() -> IpAddr {
+pub(super) fn orr_vantage_b() -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(10, 0, B, X))
 }
 
@@ -1136,7 +1136,7 @@ impl Session {
     }
 }
 
-fn next_hop_of(source: Ipv4Addr) -> IpAddr {
+pub(super) fn next_hop_of(source: Ipv4Addr) -> IpAddr {
     if source == SRC_Y {
         orr_nh_y()
     } else {

@@ -837,9 +837,12 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   BGP-LS topology change affecting an ORR client's vantage, or another resync
   of the client starts the pages over and sends its other families at once.
   A slow-peer flag that is set or cleared leaves the pages as they are while
-  the client keeps its own table for any reason. When a change lets the client
+  the client keeps its own table for any reason. After the first table, such a
+  flag causes no resync either: nothing is evaluated or sent, and a client that
+  is behind still gets what it is owed. When a change lets the client
   join an update group, the rest of the table goes out in one turn. So does
-  every whole resync after the first table.
+  every whole resync after the first table. Test:
+  [`slow_mark_own_table.rs`](../../crates/rib/src/manager/tests/slow_mark_own_table.rs).
   An operator's outbound refresh also starts the pages over, and sends
   the rows of earlier pages again. A page follows each of these resyncs if
   the client's queue still has room, so changes that arrive ahead of every
