@@ -2166,6 +2166,7 @@ mod rpki;
 mod rs_control;
 mod rs_control_model;
 mod rtc;
+mod rtc_change;
 mod selection_deferral;
 mod selection_deferral_backpressure;
 mod selection_deferral_conditional_timer;

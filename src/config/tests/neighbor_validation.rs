@@ -727,7 +727,7 @@ fn to_peer_configs_maps_correctly() {
     assert_eq!(transport.peer.remote_asn, 65002);
     assert_eq!(
         transport.remote_addr,
-        "10.0.0.2:179".parse::<SocketAddr>().unwrap()
+        SocketAddr::new("10.0.0.2".parse().unwrap(), DIAL_PORT)
     );
     assert_eq!(label, "peer-1");
 }
