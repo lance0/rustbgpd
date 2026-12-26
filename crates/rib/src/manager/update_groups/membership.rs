@@ -1394,14 +1394,29 @@ impl RibManager {
                 final_row.retire_with(&mut |force| self.replacement_checkpoint(force));
             }
             self.replacement_checkpoint(true);
-            if let Some(group) = self.group_ribs.get_mut(&gid) {
-                group.vpn_inventory_pending = group.stages_vpn() && self.loc_rib.vpn_len() != 0;
-            }
-            if !self
-                .member_rt_filter(peer)
-                .is_some_and(|filter| filter.is_empty())
+            if self
+                .group_ribs
+                .get(&gid)
+                .is_some_and(GroupRibOut::stages_vpn)
             {
-                self.finish_vpn_inventory(gid);
+                self.replacement_checkpoint(true);
+                let mut keys = HashSet::with_capacity(self.loc_rib.vpn_len());
+                self.replacement_checkpoint(true);
+                keys.extend(
+                    self.loc_rib
+                        .iter_vpn()
+                        .inspect(|_| self.replacement_checkpoint(false))
+                        .map(|r| r.nlri.key()),
+                );
+                if !keys.is_empty() {
+                    let mut staged = self.stage_group_vpn_keys(gid, &keys);
+                    staged.retire_with(&mut |force| self.replacement_checkpoint(force));
+                }
+                self.replacement_checkpoint(true);
+                crate::manager::retire_hash_set(&mut keys, &mut || {
+                    self.replacement_checkpoint(false);
+                });
+                self.replacement_checkpoint(true);
             }
             if self
                 .group_ribs
@@ -1435,34 +1450,6 @@ impl RibManager {
         }
     }
 
-    /// Stage cold keys on first use. No member has an earlier visible
-    /// projection, so the ordinary stage's deltas can be discarded.
-    pub(in crate::manager) fn finish_vpn_inventory(&mut self, gid: usize) {
-        if !self
-            .group_ribs
-            .get_mut(&gid)
-            .is_some_and(|group| std::mem::take(&mut group.vpn_inventory_pending))
-        {
-            return;
-        }
-        self.replacement_checkpoint(true);
-        let mut keys = HashSet::with_capacity(self.loc_rib.vpn_len());
-        self.replacement_checkpoint(true);
-        keys.extend(
-            self.loc_rib
-                .iter_vpn()
-                .inspect(|_| self.replacement_checkpoint(false))
-                .map(|r| r.nlri.key()),
-        );
-        if !keys.is_empty() {
-            let mut staged = self.stage_group_vpn_keys(gid, &keys);
-            staged.retire_with(&mut |force| self.replacement_checkpoint(force));
-        }
-        self.replacement_checkpoint(true);
-        crate::manager::retire_hash_set(&mut keys, &mut || self.replacement_checkpoint(false));
-        self.replacement_checkpoint(true);
-    }
-
     /// Install one peer into an already-created group and make the peer's
     /// operator-visible policy handle share the group's actual counter
     /// instance. Every grouped membership path uses this seam: ordinary
@@ -1492,9 +1479,6 @@ impl RibManager {
         // The joining member's advertised-count seed (RTC groups only):
         // the O(table) walk rides the join replay's existing cost.
         let filter = self.member_rt_filter(peer);
-        if filter.as_ref().is_some_and(|filter| !filter.is_empty()) {
-            self.finish_vpn_inventory(gid);
-        }
         let rs_control = self.rs_control_context(peer);
         #[cfg(feature = "bench-internals")]
         if let Some(group) = self.group_ribs.get(&gid) {

@@ -1918,7 +1918,7 @@ async fn initial_dump_to_rtc_peer_stages_no_vpn_then_flows_on_interest() {
 }
 
 #[tokio::test]
-async fn strict_empty_join_defers_cold_vpn_inventory_until_interest() {
+async fn strict_empty_join_stages_group_vpn_but_sends_only_current_routes_on_interest() {
     let (_tx, rx) = mpsc::channel(1);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     let source = Ipv4Addr::new(192, 0, 2, 1);
@@ -1939,7 +1939,8 @@ async fn strict_empty_join_defers_cold_vpn_inventory_until_interest() {
     }
     manager.handle_update(up);
     let gid = manager.vpn_grouped_member_of(peer).unwrap();
-    assert_eq!(manager.group_ribs[&gid].table.vpn_len(), 0);
+    assert_eq!(manager.group_ribs[&gid].table.vpn_len(), 2);
+    assert_eq!(manager.grouped_vpn_advertised_count(peer), Some(0));
     drain_strict_vpn_rtc_initial_dump(&mut reader).await;
     manager.handle_vpn_routes_received(peer_v4(source), vec![route(3)], vec![route(2).key()]);
     manager.handle_update(RibUpdate::RtcRoutesReceived {

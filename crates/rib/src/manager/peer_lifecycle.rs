@@ -4583,7 +4583,7 @@ impl RibManager {
             // would have applied; strict-empty membership replays
             // nothing). Export tail already paid when the table was
             // staged.
-            if group.stages_vpn() && !no_interest {
+            if group.stages_vpn() {
                 vpn_group_replayed = true;
                 for route in group.table.iter_vpn() {
                     checkpoint_at("initial_group_replay");
@@ -5187,26 +5187,25 @@ impl RibManager {
                         )
                 })
             });
-        let omitted_vpn = !no_interest
-            && self
-                .vpn_grouped_member_of(peer)
-                .and_then(|gid| self.group_ribs.get(&gid))
-                .is_some_and(|group| {
-                    let filter = self.member_rt_filter(peer);
-                    group
-                        .table
-                        .iter_vpn()
-                        .inspect(|_| checkpoint())
-                        .any(|route| {
-                            self.selection_deferred(route.afi_safi())
-                                && route.peer != peer
-                                && (!group.rtc_negotiated()
-                                    || super::update_groups::rt_passes(
-                                        filter.as_ref(),
-                                        group.vpn_rt_ecs(route),
-                                    ))
-                        })
-                });
+        let omitted_vpn = self
+            .vpn_grouped_member_of(peer)
+            .and_then(|gid| self.group_ribs.get(&gid))
+            .is_some_and(|group| {
+                let filter = self.member_rt_filter(peer);
+                group
+                    .table
+                    .iter_vpn()
+                    .inspect(|_| checkpoint())
+                    .any(|route| {
+                        self.selection_deferred(route.afi_safi())
+                            && route.peer != peer
+                            && (!group.rtc_negotiated()
+                                || super::update_groups::rt_passes(
+                                    filter.as_ref(),
+                                    group.vpn_rt_ecs(route),
+                                ))
+                    })
+            });
         let selection_initial_pending = late_release_join || omitted_unicast || omitted_vpn;
         // Only the actual held/refused grouped registration keeps the
         // fresh channel's exact zero; any other start is unknown until the

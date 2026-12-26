@@ -52,7 +52,7 @@ finishes the unit it is in, and one unit can be a whole table.
 | Kept private: ORF, ORR, conditional advertisement, peer-context policy, slow-peer isolation | Initial table **one turn** per receiver; not measured | Window; work grows with receivers | **paced** row cursor; fallback resync one turn | One turn per request | Members **paced** by command, a whole-table resync each; not measured | **paced** row cursor | Large fanout **paced**. Private single-best measured |
 | Add-Path send | Initial unicast table **paced** from 10,000 routes; with an outbound prefix limit, as kept private. Not measured | As kept private | As kept private; not measured with several paths | One turn per request | As kept private | As kept private; not measured with several paths | Large fanout uses narrow key pages. Not measured |
 | Dual-stack (IPv4 and IPv6 unicast) | As its row above; one table holds both families | As its row above | As above, per family | Per family | As its row above | Each family released separately | Selection as its row above; separate unicast pages per AFI |
-| Unicast plus EVPN or VPN | Large private EVPN and single-best VPN **paced**; grouped VPN and the mixed unicast table **one turn**. Empty RT interest skips both VPN inventories | EVPN fanout in **bounded turns**; later input waits for it | EVPN and private VPN **paced** cursor; grouped VPN: member resync one turn | One turn; RT change walks the group VPN table | Members **paced** by command; not measured | Unicast as plain; VPN and EVPN selection one turn, private rows by cursor | Large unicast fanout **paced**. EVPN and VPN selection in teardown turn. Last member's group output **paced**, including VPN and per-client best paths, unless the group owns EVPN routes |
+| Unicast plus EVPN or VPN | Large private EVPN and single-best VPN **paced**; grouped VPN and the mixed unicast table **one turn**. Empty RT interest skips private VPN and EVPN inventories | EVPN fanout in **bounded turns**; later input waits for it | EVPN and private VPN **paced** cursor; grouped VPN: member resync one turn | One turn; RT change walks the group VPN table | Members **paced** by command; not measured | Unicast as plain; VPN and EVPN selection one turn, private rows by cursor | Large unicast fanout **paced**. EVPN and VPN selection in teardown turn. Last member's group output **paced**, including VPN and per-client best paths, unless the group owns EVPN routes |
 | Labeled unicast | Initial table one turn; not measured | One message at a time; not measured | **paced** cursor per AFI; fallback resync one turn | One turn; not measured | Members **paced** by command; not measured | Selection one turn; rows by cursor; not timed | Labeled routes in teardown turn. Not measured |
 | Group member holding a private family | Large private EVPN as above; otherwise in the initial-table turn | Private family staged per receiver | EVPN, labeled or FlowSpec cursor; far behind: a capture of the group table | As the family's row | Members **paced** by command; not measured | Private family follows from the resync ticks | By family. Large unicast and FlowSpec fanout **paced** |
 
@@ -69,10 +69,10 @@ How to read the rows:
   session, grouped or not (`owing_family_in_scope` in
   [`outbound_owing.rs`](../../crates/rib/src/manager/outbound_owing.rs)).
   When an RT-Constrain client connects with no Route Targets, the RIB
-  skips the VPN and EVPN inventories. A new VPN group waits for its first
-  interested member to build the full table. That first membership change
-  can still take one turn. A returning client with retained interest
-  receives matching routes immediately.
+  skips its private VPN and EVPN inventories. A new VPN update group
+  still builds its shared table at registration. The client receives no
+  VPN routes until it requests them. A returning client with retained
+  interest receives matching routes without a new request.
 - **Kept private** sessions hold their own unicast Adj-RIB-Out although
   their families could be shared. The classifier
   ([`classify_update_group`](../../crates/rib/src/update.rs)) keeps a
