@@ -873,3 +873,46 @@ async fn sighup_generation_rollback_restores_startup_deferred_link_local_peer() 
         "restored deferred peer must stay present with None scope and Cap 77 opt-in"
     );
 }
+
+/// A failed transaction can have to rebuild a neighbor whose interface is
+/// missing since the start, or was renamed under its session. A forward
+/// replacement is refused, and the neighbor keeps the settings it had.
+#[tokio::test]
+async fn undoing_an_edit_in_place_rebuilds_a_neighbor_without_its_interface() {
+    const MISSING: &str = "rbgp-missing2";
+    assert!(nix::net::if_::if_nametoindex(MISSING).is_err());
+    let address: IpAddr = "fe80::5".parse().unwrap();
+    let peer = PeerKey::new(address, Some(MISSING.to_string()));
+    let config = |stale, scope_id| {
+        let mut config = make_config(address, 65002);
+        config.interface = Some(MISSING.to_string());
+        config.scope_id = scope_id;
+        config.gr_stale_routes_time = stale;
+        config
+    };
+    for (scope, enabled) in [(None, false), (None, true), (Some(7), true)] {
+        let mut mgr = test_peer_manager();
+        let start = config(300, scope);
+        mgr.add_configured_peers(vec![start]).await.unwrap();
+        if !enabled {
+            mgr.disable_peer(peer.clone(), None).await.unwrap();
+        }
+        for (undo, stale) in [(false, 300), (true, 200)] {
+            let session = mgr.peers[&peer].session_id();
+            let (reply, outcome) = oneshot::channel();
+            let command = PeerManagerCommand::ReconfigurePeer {
+                config: config(200, None),
+                undo,
+                reply,
+            };
+            let _ = Box::pin(mgr.dispatch_command(command)).await;
+            let outcome = outcome.await.unwrap();
+            assert_eq!(outcome.is_ok(), undo, "{:?}", outcome.err());
+            let managed = &mgr.peers[&peer];
+            assert_ne!(managed.session_id(), session);
+            assert_eq!(managed.transport_config.gr_stale_routes_time, stale);
+            assert_eq!(managed.transport_config.peer_scope_id, scope);
+            assert_eq!(managed.enabled, enabled);
+        }
+    }
+}

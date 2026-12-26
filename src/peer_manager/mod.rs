@@ -3290,7 +3290,21 @@ impl PeerManager {
                 }
                 let _ = reply.send(outcome);
             }
-            PeerManagerCommand::ReconfigurePeer { config, reply } => {
+            PeerManagerCommand::ReconfigurePeer {
+                mut config,
+                undo,
+                reply,
+            } => {
+                // The undo of a trial has its own rules for both.
+                let peer = PeerKey::new(config.address, config.interface.clone());
+                if undo
+                    && self.undoing_trial().is_none()
+                    && let Some(managed) = self.peers.get(&peer)
+                {
+                    let scope = managed.transport_config.peer_scope_id;
+                    config.restore_admin_enabled = Some(managed.enabled);
+                    config.scope_id = config.scope_id.or(scope);
+                }
                 let result = boxed(|| self.reconfigure_peer_runtime(config)).await;
                 let _ = reply.send(result);
             }

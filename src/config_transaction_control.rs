@@ -4127,7 +4127,7 @@ async fn commit_static_neighbors_locked(
         )));
     }
     for config in changed {
-        match reconfigure_static_peer(peer_mgr_tx, config).await {
+        match reconfigure_static_peer(peer_mgr_tx, config, false).await {
             Ok(previous) => applied.push(AppliedStaticOp::Modified(Box::new(previous))),
             Err(error) => {
                 progress.begin_settling();
@@ -4981,11 +4981,13 @@ async fn delete_static_peer(
 async fn reconfigure_static_peer(
     peer_mgr_tx: &mpsc::Sender<PeerManagerCommand>,
     config: PeerManagerNeighborConfig,
+    undo: bool,
 ) -> Result<PeerManagerNeighborConfig, ConfigTransactionApplyError> {
     let (reply_tx, reply_rx) = oneshot::channel();
     peer_mgr_tx
         .send(PeerManagerCommand::ReconfigurePeer {
             config,
+            undo,
             reply: reply_tx,
         })
         .await
@@ -5031,7 +5033,7 @@ async fn hot_update_static_peer(
         OwnedHotUpdatePeerOutcome::Success { .. } => Ok(false),
         OwnedHotUpdatePeerOutcome::RejectedNoEffect(error) if undo => {
             warn!(%error, "in-place undo refused; rebuilding the neighbor");
-            return reconfigure_static_peer(peer_mgr_tx, config)
+            return reconfigure_static_peer(peer_mgr_tx, config, true)
                 .await
                 .map(|_| true);
         }
@@ -5100,7 +5102,7 @@ async fn rollback_static_ops(
                     })?;
             }
             AppliedStaticOp::Modified(config) => {
-                reconfigure_static_peer(peer_mgr_tx, *config)
+                reconfigure_static_peer(peer_mgr_tx, *config, false)
                     .await
                     .map_err(|error| {
                         ConfigTransactionApplyError::Internal(format!(

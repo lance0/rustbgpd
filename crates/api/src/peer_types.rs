@@ -1179,6 +1179,9 @@ pub enum PeerManagerCommand {
     ReconfigurePeer {
         /// Replacement neighbor configuration.
         config: PeerManagerNeighborConfig,
+        /// The replacement undoes an edit in place. It keeps the admin state
+        /// and scope, and accepts a missing link-local interface.
+        undo: bool,
         /// Reply channel returning the previous config on success.
         reply: oneshot::Sender<Result<PeerManagerNeighborConfig, PeerReconfigureError>>,
     },

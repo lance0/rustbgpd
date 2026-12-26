@@ -2184,7 +2184,7 @@ async fn fake_snapshot_peer_manager_recording_bounces_and_purges(
                     let _ = reply.send(Err(PeerLifecycleError::NotFound(peer)));
                 }
             }
-            PeerManagerCommand::ReconfigurePeer { config, reply } => {
+            PeerManagerCommand::ReconfigurePeer { config, reply, .. } => {
                 let mut peers = peers.lock().await;
                 let _ = reply.send(
                     fake_replace_peer_config(&mut peers, config)
@@ -11091,7 +11091,11 @@ async fn a_refused_undo_in_place_rebuilds_the_neighbor() {
             .send(OwnedHotUpdatePeerOutcome::RejectedNoEffect(refusal))
             .unwrap();
         if undo {
-            let Some(PeerManagerCommand::ReconfigurePeer { config, reply }) = peer_rx.recv().await
+            let Some(PeerManagerCommand::ReconfigurePeer {
+                config,
+                undo: true,
+                reply,
+            }) = peer_rx.recv().await
             else {
                 panic!("expected a rebuild");
             };
