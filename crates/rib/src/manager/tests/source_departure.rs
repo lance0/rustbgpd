@@ -545,6 +545,9 @@ async fn check_sizes(shape: Shape) {
         Shape::Grouped | Shape::RsControl => (72, 144),
         _ => (8, 32),
     };
+    // A page also ends after some real time. On a slow machine that can cut the
+    // only page of the smaller run and make the larger one look like growth.
+    set_quiet_unit_costs(Some([Duration::ZERO; 2]));
     let small = Box::pin(departure(shape, small_count, ROWS, ProbeArrival::Prequeued)).await;
     let small_work = take_flowspec_withdrawal_work();
     let large = Box::pin(departure(shape, large_count, ROWS, ProbeArrival::Prequeued)).await;
@@ -576,6 +579,7 @@ async fn check_sizes(shape: Shape) {
         small.emitted,
         large.emitted
     );
+    set_quiet_unit_costs(None);
 }
 
 #[tokio::test(start_paused = true)]
