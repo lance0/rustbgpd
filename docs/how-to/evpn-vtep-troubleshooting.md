@@ -911,6 +911,10 @@ or installs remote prefixes.
    - Two prefixes whose gateways have the same MAC in different L2VNIs, such
      as a firewall with VLAN subinterfaces, are both dropped. Give each
      subinterface its own MAC.
+
+   A prefix whose route with a Gateway Address is refused uses its next route
+   that fits. The refused route is still counted, so a count does not always
+   mean that a prefix has no route.
 6. `L3 op failed permanently` means the kernel refused an L3 route,
    neighbor or Router MAC write; the log line names the error and
    `evpn_current_apply_failures{vni="<l3vni>",kind="l3"}` counts the writes

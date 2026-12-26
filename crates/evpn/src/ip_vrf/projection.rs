@@ -396,6 +396,9 @@ impl RemoteIpPrefixEntry {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RemoteIpPrefixTable {
     entries: BTreeMap<(IpVrfId, EvpnIpPrefixValue), RemoteIpPrefixEntry>,
+    /// Fallbacks only for a prefix whose best route is overlay-index, through
+    /// its first ordinary route; best next first.
+    fallbacks: BTreeMap<(IpVrfId, EvpnIpPrefixValue), Vec<RemoteIpPrefixEntry>>,
     drops: Vec<DropReason>,
 }
 
@@ -413,6 +416,20 @@ impl RemoteIpPrefixTable {
         self.entries.iter()
     }
 
+    /// Routes for one prefix in preference order: the selected entry first,
+    /// then the retained fallbacks. Empty when the prefix is unknown.
+    pub fn candidates_for(
+        &self,
+        vrf_id: IpVrfId,
+        prefix: EvpnIpPrefixValue,
+    ) -> impl Iterator<Item = &RemoteIpPrefixEntry> {
+        let key = (vrf_id, prefix);
+        self.entries
+            .get(&key)
+            .into_iter()
+            .chain(self.fallbacks.get(&key).into_iter().flatten())
+    }
+
     /// Insert an already-resolved entry for one IP-VRF.
     ///
     /// Projection helpers are the normal production entry point. This
@@ -428,7 +445,9 @@ impl RemoteIpPrefixTable {
         mut entry: RemoteIpPrefixEntry,
     ) -> Option<RemoteIpPrefixEntry> {
         entry.next_hop = entry.targets.representative_next_hop();
-        self.entries.insert((vrf_id, entry.prefix), entry)
+        let key = (vrf_id, entry.prefix);
+        self.fallbacks.remove(&key);
+        self.entries.insert(key, entry)
     }
 
     /// Entries scoped to one IP-VRF.
@@ -618,7 +637,10 @@ impl DropReason {
 /// ## Several routes for one prefix
 ///
 /// An IP-VRF gets one entry per prefix: the first route in `routes` that
-/// can be installed there. Pass the preferred route first. The attributes
+/// can be installed there. Pass the preferred route first. When that first
+/// route is an overlay-index gateway, later installable routes are kept as
+/// fallbacks through the first ordinary route, since only an overlay-index
+/// route can be refused later for a Router MAC conflict. The attributes
 /// that decide are not part of [`ProjectedIpPrefixRoute`].
 pub fn project_ip_prefix_routes<I>(
     vrfs: &crate::ip_vrf::IpVrfTable,
@@ -746,16 +768,9 @@ where
                 kind,
             };
             // PEs use different RDs, so a prefix often arrives more than
-            // once. The first installable route stays.
-            table
-                .entries
-                .entry((vrf.id, route.prefix))
-                .and_modify(|kept| {
-                    if !kept.is_installable() {
-                        *kept = entry.clone();
-                    }
-                })
-                .or_insert(entry);
+            // once. A first installable route stays; only an overlay-index
+            // best route retains later routes as conflict fallbacks.
+            insert_project_entry(&mut table, (vrf.id, route.prefix), entry);
         }
         if !matched_any_rt {
             table.drops.push(DropReason::NoMatchingIpVrf {
@@ -766,6 +781,37 @@ where
     }
 
     table
+}
+
+/// Stores fallbacks only behind an overlay-index best route, through its
+/// first ordinary route.
+fn insert_project_entry(
+    table: &mut RemoteIpPrefixTable,
+    key: (IpVrfId, EvpnIpPrefixValue),
+    entry: RemoteIpPrefixEntry,
+) {
+    let Some(kept) = table.entries.get_mut(&key) else {
+        table.entries.insert(key, entry);
+        return;
+    };
+    if !kept.is_installable() {
+        *kept = entry;
+        return;
+    }
+    // Several PEs announce one gateway: an equal route is no other choice.
+    if !matches!(kept.kind, RemoteIpPrefixKind::Gateway { .. })
+        || *kept == entry
+        || !entry.is_installable()
+    {
+        return;
+    }
+    let fallbacks = table.fallbacks.entry(key).or_default();
+    let closed = fallbacks
+        .last()
+        .is_some_and(|route| route.kind == RemoteIpPrefixKind::InterfaceLess);
+    if !closed && !fallbacks.contains(&entry) {
+        fallbacks.push(entry);
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
