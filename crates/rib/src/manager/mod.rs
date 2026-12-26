@@ -8494,9 +8494,9 @@ impl RibManager {
                         .peers(prefix)
                         .inspect(|_| checkpoint())
                         .any(|peer| {
-                            self.ribs
-                                .get(&peer)
-                                .is_some_and(|rib| rib.iter_prefix(prefix).next().is_some())
+                            self.ribs.get(&peer).is_some_and(|rib| {
+                                rib.iter_prefix(prefix).any(crate::srv6::unicast_eligible)
+                            })
                         })
             }
             // FlowSpec, BGP-LS and RT-Constrain have no per-NLRI index. No
@@ -8664,7 +8664,7 @@ impl RibManager {
         let mut refused = Vec::new();
         for (&peer, rejected) in &self.peer_unexportable {
             checkpoint();
-            if lookups <= rejected.len() {
+            if lookups <= distribution::refusal_read_cost(rejected) {
                 for key in &withdrawn {
                     for path_id in 0..=highest(key) {
                         checkpoint();

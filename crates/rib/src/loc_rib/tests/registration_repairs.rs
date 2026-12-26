@@ -948,7 +948,6 @@ impl Churned {
     fn page(&mut self, peer: PeerId, limit: usize, ends: &mut [usize; 2]) -> RegistrationPage {
         use crate::prefix_map::WALKED;
 
-        // The list also names denied keys that left the Loc-RIB.
         let denied = &self.denied;
         let list = (denied.len() <= limit)
             .then(|| denied.iter().map(|&n| churned_key(n)).collect::<Vec<_>>());
@@ -1022,7 +1021,9 @@ fn random_changes_between_private_pages_reach_the_client() {
             for prefix in page.keys {
                 let n = names[&prefix];
                 if page.repairs == 0 {
-                    assert!(state.live.contains_key(&n), "seed {seed}: {n} is gone");
+                    // The list also names denied keys without a route.
+                    let named = state.live.contains_key(&n) || state.denied.contains(&n);
+                    assert!(named, "seed {seed}: {n} is gone");
                     let queued = state.loc.member_replay_change_recorded(peer, prefix);
                     assert!(!queued, "seed {seed}: {n} waits for its repair");
                 }

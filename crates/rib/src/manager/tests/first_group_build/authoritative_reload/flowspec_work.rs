@@ -128,3 +128,81 @@ fn flowspec_reload_bounds_peak_unicast_work_per_step() {
         check_rows(&mut feeds, rows, 1);
     }
 }
+
+/// A client whose only refused route is a FlowSpec rule adds no index of the
+/// announced unicast routes to the last turn of a reload.
+#[test]
+fn a_refused_rule_indexes_no_unicast_route() {
+    use crate::manager::tests::exportability::MockExactExportEncoder;
+    use crate::update::ExactExportKey;
+
+    let indexed = || {
+        crate::manager::slice_timing::group_work()
+            .get("reserved_index")
+            .copied()
+            .unwrap_or(0)
+    };
+    let final_poll = |refuse: bool| {
+        let (mut manager, _tx, _) = fixture(1500);
+        let peer = receiver(1);
+        let rule = make_flowspec_route(SOURCE);
+        let key = ExactExportKey::FlowSpec(rule.selection_key());
+        let encoder = MockExactExportEncoder::accepting(1);
+        if refuse {
+            encoder.set_profile(2, [key.clone()]);
+        }
+        manager.handle_update(RibUpdate::SetPeerExportEncoder {
+            peer,
+            session_id: 1,
+            encoder,
+        });
+        let mut rx = join(
+            &mut manager,
+            peer,
+            1,
+            &[DUAL[0], (Afi::Ipv4, Safi::FlowSpec)],
+        );
+        super::super::finish(&mut manager);
+        while rx.try_recv().is_ok() {}
+        let mut input = test_routes_received(peer_v4(SOURCE), vec![]);
+        let RibUpdate::RoutesReceived {
+            flowspec_announced, ..
+        } = &mut input
+        else {
+            unreachable!()
+        };
+        flowspec_announced.push(rule);
+        manager.handle_update(input);
+        drain_route_chunks(&mut manager);
+        while rx.try_recv().is_ok() {}
+        assert_eq!(
+            manager.adj_ribs_out[&peer].flowspec_len(),
+            usize::from(!refuse)
+        );
+        if refuse {
+            let records = &manager.peer_unexportable[&peer];
+            assert_eq!(records.len(), 1);
+            assert!(records.contains(&key));
+        }
+        assert!(manager.dirty_peers.is_empty());
+
+        let (op, mut reply) = command(&community_chain(NEW), false, 1);
+        manager.handle_update(op);
+        assert!(manager.accepted_reload_build());
+        for _ in 0..64 {
+            let before = indexed();
+            manager.advance_first_group_build();
+            if !manager.accepted_reload_build() {
+                let work = indexed() - before;
+                assert!(reply.received());
+                assert_paced_fallbacks(&manager.metrics, &[]);
+                check_rows(std::slice::from_mut(&mut rx), 1500, u32::from(!refuse));
+                return work;
+            }
+        }
+        panic!("mixed reload did not finish");
+    };
+    let ordinary = final_poll(false);
+    assert_eq!(ordinary, 0);
+    assert_eq!(final_poll(true), ordinary, "announced routes indexed");
+}

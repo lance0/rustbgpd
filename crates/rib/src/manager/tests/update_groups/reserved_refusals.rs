@@ -396,24 +396,36 @@ async fn a_refusal_waits_only_for_the_release_of_its_own_family() {
 /// route of the other. The refusal ends, and a later one is counted again.
 #[tokio::test]
 async fn a_refusal_ends_while_the_other_family_is_held() {
-    for mode in ["restore", "paced", "batch", "single"] {
+    // The clients connect during the hold, or have a table when it starts.
+    for (mode, joins) in ["restore", "paced", "batch", "single"]
+        .into_iter()
+        .flat_map(|mode| [(mode, true), (mode, false)])
+    {
         let waiter = Ipv4Addr::new(192, 0, 2, 83);
-        let (_tx, rx) = mpsc::channel(1);
-        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
-            .with_selection_deferral(crate::SelectionDeferralConfig {
+        let hold = |manager: RibManager| {
+            let mut manager = manager.with_selection_deferral(crate::SelectionDeferralConfig {
                 timeout: Duration::from_secs(60),
                 waiters: vec![crate::SelectionDeferralWaiterConfig {
                     peer: peer_v4(waiter).into(),
                     families: vec![(Afi::Ipv4, Safi::Unicast)],
                 }],
             });
-        let _waiter = super::super::selection_deferral_dirty_rtbh::connect(
-            &mut manager,
-            waiter,
-            64,
-            true,
-            false,
-        );
+            let feed = super::super::selection_deferral_dirty_rtbh::connect(
+                &mut manager,
+                waiter,
+                64,
+                true,
+                false,
+            );
+            (manager, feed)
+        };
+        let (_tx, rx) = mpsc::channel(1);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let mut _waiter = None;
+        if joins {
+            let (held, feed) = hold(manager);
+            (manager, _waiter) = (held, Some(feed));
+        }
         let v6 = Ipv6Prefix::new("2001:db8::1".parse().unwrap(), 128);
         let refused = ExactExportKey::Unicast(Prefix::V6(v6), 0);
         let peers = [1, 2].map(|n| peer_v4(Ipv4Addr::new(10, 91, 0, n)));
@@ -429,6 +441,13 @@ async fn a_refusal_ends_while_the_other_family_is_held() {
         });
         let source = Ipv4Addr::new(192, 0, 2, 42);
         distribute_dual_stack_routes(&mut manager, source, fixture_prefix(0), v6);
+        if !joins {
+            for feed in &mut feeds {
+                refusal_events(feed);
+            }
+            let (held, feed) = hold(manager);
+            (manager, _waiter) = (held, Some(feed));
+        }
         assert!(manager.selection_deferred((Afi::Ipv4, Safi::Unicast)));
         let counted = |manager: &RibManager| {
             peers.map(|peer| {
@@ -465,30 +484,40 @@ async fn a_refusal_ends_while_the_other_family_is_held() {
                 }
             }
             drain_resync_ticks(&mut manager);
+            // The next resync of a client waits until it has read the last.
+            for feed in &mut feeds {
+                assert_eq!(
+                    refusal_events(feed),
+                    [],
+                    "{mode}, joins {joins}: never sent"
+                );
+            }
             let refusals = peers.map(|peer| manager.peer_unexportable.contains_key(&peer));
             (refusals, counted(&manager))
         };
         let (refusals, _) = set_policy(&deny_prefixes_chain(&[Prefix::V6(v6)]));
-        assert_eq!(refusals, [false; 2], "{mode}: denied");
+        assert_eq!(refusals, [false; 2], "{mode}, joins {joins}: denied");
         let (refusals, count) = set_policy(&deny_prefixes_chain(&[]));
-        assert_eq!(refusals, [true; 2], "{mode}: permitted again");
-        assert_eq!(count, ["2", "2"], "{mode}");
-        for feed in &mut feeds {
-            assert_eq!(refusal_events(feed), [], "{mode}: never sent");
-        }
+        assert_eq!(
+            refusals, [true; 2],
+            "{mode}, joins {joins}: permitted again"
+        );
+        assert_eq!(count, ["2", "2"], "{mode}, joins {joins}");
     }
 }
 
-/// A community stops a refused route while the client is behind. No policy
-/// denies the route, and the refusal ends all the same, whether the client
-/// catches up in one step or in pages.
+/// A community, or an SRv6 service that cannot be used, stops a refused route
+/// while the client is behind. No policy denies the route, and the refusal
+/// ends all the same, whether the client catches up in one step or in pages.
 #[test]
-fn a_refusal_ends_when_a_community_stops_the_route() {
+fn a_refusal_ends_when_a_community_or_service_stops_the_route() {
     // `0:65100`, which stops it for this client, and NO_ADVERTISE.
-    for (community, paged) in [65_100, 0xFFFF_FF02]
-        .into_iter()
-        .flat_map(|community| [(community, false), (community, true)])
-    {
+    let stops = [
+        PathAttribute::Communities(vec![65_100]),
+        PathAttribute::Communities(vec![0xFFFF_FF02]),
+        crate::srv6::tests::unusable_service(),
+    ];
+    for (stop, paged) in stops.iter().flat_map(|stop| [(stop, false), (stop, true)]) {
         let (_tx, rx) = mpsc::channel(1);
         let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
         let peer = peer_v4(Ipv4Addr::new(10, 91, 0, 1));
@@ -504,6 +533,10 @@ fn a_refusal_ends_when_a_community_stops_the_route() {
         refusal_announce(&mut manager, source, sent, 100, false);
         assert_eq!(refusal_events(&mut feed), [('a', Prefix::V4(sent))]);
         assert!(manager.peer_unexportable.contains_key(&peer));
+        // An unusable route leaves the table. It stays longer than one page.
+        let other = fixture_prefix(3);
+        refusal_announce(&mut manager, source, other, 100, false);
+        assert_eq!(refusal_events(&mut feed), [('a', Prefix::V4(other))]);
 
         let sender = manager.outbound_peers[&peer].clone();
         let permits: Vec<_> = (0..sender.capacity())
@@ -513,7 +546,7 @@ fn a_refusal_ends_when_a_community_stops_the_route() {
         assert!(manager.dirty_peers.contains(&peer));
         let mut hidden = crate::test_support::make_route_with_lp(refused, source, 100);
         AttrSet::edit(&mut hidden.attributes, |attributes| {
-            attributes.push(PathAttribute::Communities(vec![community]));
+            attributes.push(stop.clone());
         });
         churn_fixture_source(&mut manager, vec![hidden], vec![]);
         drop(permits);
@@ -532,10 +565,12 @@ fn a_refusal_ends_when_a_community_stops_the_route() {
         }
         drain_resync_ticks(&mut manager);
         events.extend(refusal_events(&mut feed));
+        // A resync can send a current route again.
+        events.retain(|event| event.1 != Prefix::V4(other));
         assert_eq!(events, [('a', Prefix::V4(sent))]);
-        assert_eq!(advertised_count(&mut manager, peer), 1);
+        assert_eq!(advertised_count(&mut manager, peer), 2);
         let left = manager.peer_unexportable.get(&peer);
-        assert_eq!(left, None, "community {community:#x}, paged {paged}");
+        assert_eq!(left, None, "{stop:?}, paged {paged}");
     }
 }
 

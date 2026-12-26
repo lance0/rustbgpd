@@ -1450,6 +1450,13 @@ fn orf_warn_due(
 /// A client's refused keys, with the highest refused VPN or labeled path ID.
 type RefusedKeys<'a> = (&'a HashSet<ExactExportKey>, u32);
 
+/// What reading all of a client's refused keys costs, in lookups. A set keeps
+/// its room when keys end, and reading it passes over the empty room, about a
+/// thousand places in the time of a lookup.
+pub(super) fn refusal_read_cost(refused: &HashSet<ExactExportKey>) -> usize {
+    refused.len() + refused.capacity() / 1024
+}
+
 /// The refused keys of the routes that a staging pass handled without
 /// offering them. A refused row is not in Adj-RIB-Out, so each pass offers it
 /// again for as long as the client may have it. The work is one lookup for
@@ -1475,7 +1482,7 @@ pub(super) fn stale_refusals<K: Fn(u32) -> ExactExportKey>(
     let fewer_refused = handled.clone().any(|(family, _)| {
         checkpoint();
         lookups += highest(family) as usize + 1;
-        lookups > refused.len()
+        lookups > refusal_read_cost(refused)
     });
     if fewer_refused {
         let handled_keys = refused.iter().inspect(|_| checkpoint());
@@ -11064,6 +11071,13 @@ impl RibManager {
             cleared.push(key);
         };
         if records.capacity() < inventory.announce.len() {
+            // The index costs a read of every announced route.
+            let mut keys = records
+                .iter()
+                .inspect(|_| self.replacement_checkpoint(false));
+            if !keys.any(|key| matches!(key, ExactExportKey::Unicast(..))) {
+                return;
+            }
             let sources =
                 shared_sources.get_or_insert_with(|| self.announced_sources(&inventory.announce));
             for key in records {
@@ -11900,9 +11914,7 @@ impl RibManager {
             }
             receipt.emits_succeeded += 1;
             self.apply_batched_transition_counters(peer, &inventory);
-            if !held_peers.contains_key(&peer) {
-                self.retire_unoffered_refusals(peer, destination, None);
-            }
+            self.retire_unoffered_refusals(peer, destination, None);
             receipt.filtered_scope_member_visits += scope_len;
             let advertised = self
                 .grouped_advertised_unicast_lens(peer)
@@ -13549,6 +13561,16 @@ impl RibManager {
                 self.process_withdraw_chunk(peer, withdrawn, history);
             }
             PendingRouteChunk::Announced(announced) => {
+                // A route that cannot be used is received, but as good as
+                // withdrawn for every client.
+                if !self.peer_unexportable.is_empty() {
+                    self.pending_exact_export_withdrawals.extend(
+                        announced
+                            .iter()
+                            .filter(|route| !crate::srv6::unicast_eligible(route))
+                            .map(|route| ExactExportKey::Unicast(route.prefix, route.path_id)),
+                    );
+                }
                 if !Self::dampening_source_blocked(&pending.source) {
                     if let Some(admitted) = pending.dampening_source {
                         for route in &announced {
@@ -14683,8 +14705,15 @@ impl RibManager {
         if !owed.is_empty() {
             // The row can still be in the group's table, for other members. A
             // record names it too, but can be given up during the hold.
-            let extras = self.pending_extra_withdraws.entry(peer).or_default();
-            extras.vpn.extend(owed);
+            let mut extras = self
+                .pending_extra_withdraws
+                .remove(&peer)
+                .unwrap_or_default();
+            extras.vpn.extend(
+                owed.into_iter()
+                    .inspect(|_| self.replacement_checkpoint_at("held_vpn_withdrawals", false)),
+            );
+            self.pending_extra_withdraws.insert(peer, extras);
             self.refresh_group_residue_gauge();
         }
         if partial {
@@ -18758,7 +18787,7 @@ impl RibManager {
                     );
                     if resync
                         && !commit_refused
-                        && !self.dirty_peers.contains(&peer)
+                        && !self.resync_pending(peer)
                         && let Some(gid) = member_of
                     {
                         self.retire_unoffered_refusals(peer, gid, None);
