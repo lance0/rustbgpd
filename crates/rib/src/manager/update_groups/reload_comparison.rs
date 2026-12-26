@@ -164,7 +164,14 @@ impl ReloadComparison {
 
     /// Compare `prefix` in both tables, replacing what it contributed.
     /// A path that both deny gets its number from the old one.
-    fn compare(&mut self, old: &GroupRibOut, new: &mut GroupRibOut, prefix: &Prefix) {
+    fn compare(
+        &mut self,
+        old: &GroupRibOut,
+        new: &mut GroupRibOut,
+        prefix: &Prefix,
+        checkpoint: impl Fn(),
+    ) {
+        checkpoint();
         self.forget(new, prefix);
         if !self.is_current() {
             return;
@@ -173,6 +180,7 @@ impl ReloadComparison {
         crate::manager::slice_timing::record_work("reload_compared_rows", 1);
         if let Some(denials) = new.policy_filtered.get_mut(prefix) {
             for (path, denial) in denials.iter_mut() {
+                checkpoint();
                 let number = old.path_number(prefix, path);
                 self.new_denials[usize::from(matches!(prefix, Prefix::V6(_)))] |= number.is_none();
                 denial.number = number.unwrap_or(0);
@@ -341,8 +349,9 @@ impl RibManager {
             return;
         };
         for prefix in prefixes {
-            self.replacement_checkpoint_at("shared_inventory", false);
-            comparison.compare(old, new, prefix);
+            comparison.compare(old, new, prefix, || {
+                self.replacement_checkpoint_at("shared_inventory", false);
+            });
         }
     }
 
@@ -371,11 +380,14 @@ impl RibManager {
             comparison.cursor = BucketCursor::default();
         }
         let old = &self.group_ribs[&comparison.source];
+        // No limit of paths, as for the repairs of the build: input adds keys,
+        // however many paths they have.
         let mut budget = registration_page_rows();
         while let Some((key, _)) = comparison.cursor.next(&mut comparison.changed, &mut budget) {
-            self.replacement_checkpoint_at("shared_inventory", false);
             debug_assert_eq!(key.1, 0, "a shared table has one path per prefix");
-            comparison.compare(old, new, &key.0);
+            comparison.compare(old, new, &key.0, || {
+                self.replacement_checkpoint_at("shared_inventory", false);
+            });
         }
         if comparison.old_finished || !comparison.is_current() {
             return;

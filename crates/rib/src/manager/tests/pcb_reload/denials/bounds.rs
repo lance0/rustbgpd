@@ -457,3 +457,117 @@ fn old_tables_are_freed_beside_the_events() {
     assert_eq!(manager.left_denials(), 0);
     crate::loc_rib::TEST_PAGE_ROWS.set(1024);
 }
+
+/// Input that denies a page or more of higher prefixes in every turn does not
+/// keep a pass from ending: the next pass tells of the other family and of a
+/// lower prefix. The old table goes too, also after a move during the pass.
+#[test]
+fn a_pass_ends_while_input_denies_higher_prefixes() {
+    const ROWS: u16 = 256;
+    const CLIENTS: u8 = 3;
+    let free = |manager: &mut RibManager| {
+        while manager.optional_destination_retirement_active() {
+            manager.advance_optional_destination_retirement();
+        }
+    };
+    for moves in [false, true] {
+        let old = |i, _| i != 0;
+        let mut exchange = installed(PER_CLIENT_BEST, CLIENTS, ROWS, 1, old, &deny(OLD));
+        let members = exchange.members.clone();
+        move_in_pages(&mut exchange, &community_chain(OLD + 1));
+        free(&mut exchange.manager);
+        while exchange.manager.advance_denial_scans() {}
+        crate::loc_rib::TEST_PAGE_ROWS.set(64);
+        move_in_pages(&mut exchange, &deny(NEW));
+        assert!(exchange.manager.owes_denials(members[0]));
+        let send = |exchange: &mut Exchange, update| {
+            exchange.manager.handle_update(update);
+            drain_route_chunks(&mut exchange.manager);
+            exchange.read();
+        };
+        let mut next = ROWS;
+        let mut turn = |exchange: &mut Exchange| {
+            send(exchange, paths(next..next + 64, DENIED));
+            next += 64;
+            exchange.manager.advance_denial_scans();
+        };
+        turn(&mut exchange);
+        // More events than one page, so none of them is told at once.
+        let six: Vec<_> = (0..32).map(|i| path_key(2 * i + 1)).collect();
+        let routes = six.iter().map(|&key| {
+            let mut route = make_route_with_lp(prefix(0), Ipv4Addr::new(203, 0, 113, 1), DENIED);
+            route.prefix = key;
+            route
+        });
+        send(
+            &mut exchange,
+            test_routes_received(source(1), routes.collect()),
+        );
+        send(&mut exchange, paths(0..1, DENIED));
+        if moves {
+            free(&mut exchange.manager);
+            move_in_pages(&mut exchange, &deny(NEW + 1));
+            // The clients keep their numbers and go on with the pass.
+            assert_eq!(exchange.manager.needed_left_denials(), 0);
+            assert!(exchange.manager.owes_denials(members[0]));
+        }
+        let all = (six.len() + 1) * usize::from(CLIENTS);
+        let lasting: HashSet<_> = six.into_iter().chain([Prefix::V4(prefix(0))]).collect();
+        let (mut events, mut turns) = (0, 0);
+        while events < all {
+            turn(&mut exchange);
+            turns += 1;
+            assert!(turns <= 200, "moves {moves}: {events} of {all}");
+            let new = told(&mut exchange.manager);
+            events += new
+                .iter()
+                .filter(|event| lasting.contains(&event.2))
+                .count();
+        }
+
+        assert_eq!(events, all);
+        assert_eq!(exchange.manager.needed_left_denials(), 0);
+        crate::loc_rib::TEST_PAGE_ROWS.set(1024);
+    }
+}
+
+/// A page that frees an old table frees no more denied paths than it has room
+/// for, however many one prefix has.
+#[test]
+fn a_page_bounds_the_denied_paths_that_it_frees() {
+    const ROWS: u16 = 64;
+    const SOURCES: u8 = 48;
+    let mut exchange = installed(TRANSPARENT, 1, ROWS, SOURCES, |_, _| true, &deny(OLD));
+    let peer = exchange.members[0];
+    let manager = &mut exchange.manager;
+    let moved = manager.replace_peer_export_policy_synchronously(peer, Some(deny(NEW)));
+    assert!(moved.is_ok());
+    crate::loc_rib::TEST_PAGE_ROWS.set(32);
+    let mut left = manager.left_denials();
+    assert_eq!(left, usize::from(ROWS) * usize::from(SOURCES));
+    while manager.advance_denial_scans() {
+        let freed = left - manager.left_denials();
+        assert!(freed <= 32, "{freed} paths in a page");
+        left -= freed;
+    }
+    assert_eq!(left, 0);
+    crate::loc_rib::TEST_PAGE_ROWS.set(1024);
+}
+
+/// Readiness gets a turn at each denied path, also if the client was told of
+/// all of them before.
+#[test]
+fn a_page_answers_readiness_between_the_paths_that_it_skips() {
+    const SOURCES: u8 = 200;
+    let mut exchange = installed(TRANSPARENT, 1, 1, SOURCES, |_, _| true, &deny(OLD));
+    let peer = exchange.members[0];
+    let manager = &mut exchange.manager;
+    let moved = manager.replace_peer_export_policy_synchronously(peer, Some(deny(NEW)));
+    assert!(moved.is_ok());
+    manager.route_event_history.clear();
+    let before = checkpoint_count();
+    assert!(manager.advance_denial_scans());
+    let checkpoints = checkpoint_count() - before;
+    assert_eq!(told(manager), []);
+    assert!(checkpoints >= usize::from(SOURCES), "{checkpoints}");
+}

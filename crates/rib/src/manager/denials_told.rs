@@ -35,6 +35,9 @@ struct Scan {
     /// The last prefix that the pass has read. It stays valid when the table
     /// changes and when the client moves to another table.
     after: Option<Prefix>,
+    /// The last denied prefix when the pass began. No denial up to `until` is
+    /// behind it, so input that denies higher prefixes cannot prolong the pass.
+    end: Option<Prefix>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -418,9 +421,10 @@ impl RibManager {
     /// release.
     fn scan_owed_denials(&mut self, peer: PeerId, gid: usize) {
         let held = self.held_unicast();
-        let Some(newest) = self.group_ribs.get(&gid).map(GroupRibOut::newest_denial) else {
+        let Some(group) = self.group_ribs.get(&gid) else {
             return;
         };
+        let newest = group.newest_denial();
         let Some(told) = self.denials_told.clients.get_mut(&peer) else {
             return;
         };
@@ -440,6 +444,7 @@ impl RibManager {
                     until: newest[index],
                     live: newest[index],
                     after: None,
+                    end: group.last_denied(index),
                 });
                 owed = true;
             }
@@ -638,8 +643,14 @@ impl RibManager {
             mut cohort,
         } = readers;
         let clients = &self.denials_told.clients;
-        let lowest = cohort.iter().map(|peer| clients[peer][index].number).min();
-        let lowest = lowest.expect("clients of the page");
+        let (mut lowest, mut until, mut end) = (u64::MAX, 0, None);
+        for peer in &cohort {
+            let told = clients[peer][index];
+            let scan = told.scan.expect("open scan");
+            lowest = lowest.min(told.number);
+            until = until.max(scan.until);
+            end = end.max(scan.end);
+        }
 
         let group = &self.group_ribs[&gid];
         let page = registration_page_rows();
@@ -648,6 +659,9 @@ impl RibManager {
         let (mut last, mut finished) = (after, true);
         for (&prefix, paths) in group.denials_after(index, after) {
             self.replacement_checkpoint(false);
+            if Some(prefix) > end {
+                break;
+            }
             if meet.is_some_and(|meet| prefix > meet) {
                 (last, finished) = (meet, false);
                 break;
@@ -661,8 +675,10 @@ impl RibManager {
             super::slice_timing::record_work("denial_paths_looked_at", paths.len());
             let first = rows.len();
             for (path @ &(source_peer, path_id), denial) in paths.iter() {
+                self.replacement_checkpoint(false);
                 let number = group.denial_number(denial);
                 if number > lowest
+                    && number <= until
                     && !before
                         .as_ref()
                         .is_some_and(|b| self.told_before(cohort[0], b, &prefix, path, number))
@@ -694,13 +710,12 @@ impl RibManager {
             last = Some(prefix);
         }
         self.tell_denied_rows((gid, index), &cohort, &rows, last, finished);
-        if finished {
-            self.denials_told.end_passes(cohort);
-        }
+        self.denials_told.end_passes(cohort);
     }
 
     /// Send the events of a page to its clients, and move their scans of
-    /// family `index` to `last`, or end them.
+    /// family `index` to `last`, or end them if that is their end or nothing
+    /// is left.
     fn tell_denied_rows(
         &mut self,
         (gid, index): (usize, usize),
@@ -731,7 +746,7 @@ impl RibManager {
             let told = told.expect("scanning client");
             let scan = told[index].scan.as_mut().expect("open scan");
             scan.after = last;
-            if finished {
+            if finished || last >= scan.end {
                 told[index].number = scan.live;
                 told[index].scan = None;
                 if told.iter().all(|told| told.scan.is_none()) {
@@ -830,6 +845,20 @@ impl RibManager {
     }
 }
 
+fn first_ipv6() -> Prefix {
+    Prefix::V6(Ipv6Prefix::new(std::net::Ipv6Addr::UNSPECIFIED, 0))
+}
+
+/// The last denied prefix of one family.
+pub(super) fn last_denied(denied: &BTreeMap<Prefix, GroupDenials>, index: usize) -> Option<Prefix> {
+    let last = if index == 0 {
+        denied.range(..first_ipv6()).next_back()
+    } else {
+        denied.range(first_ipv6()..).next_back()
+    };
+    last.map(|(prefix, _)| *prefix)
+}
+
 /// The denied paths of one family behind `after`.
 pub(super) fn denials_after(
     denied: &BTreeMap<Prefix, GroupDenials>,
@@ -839,10 +868,7 @@ pub(super) fn denials_after(
     let first = match (after, index) {
         (Some(after), _) => Bound::Excluded(after),
         (None, 0) => Bound::Unbounded,
-        (None, _) => Bound::Included(Prefix::V6(Ipv6Prefix::new(
-            std::net::Ipv6Addr::UNSPECIFIED,
-            0,
-        ))),
+        (None, _) => Bound::Included(first_ipv6()),
     };
     denied
         .range((first, Bound::Unbounded))

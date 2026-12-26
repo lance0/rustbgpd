@@ -1573,10 +1573,11 @@ changed sessions to the RIB, which moves them by one of three paths.
   to the oldest pass, so new sessions do not hold back a client that waits. A
   page holds 1,024 rows and events and reads at most 16,384 denied paths, or
   all denied paths of one route for one client if those are more. A pass tells
-  denials up to the newest one at its start, so steady input cannot hold it
-  back, and later ones follow live or in the next pass. A pass covers IPv4 and
-  IPv6. A page waits until the input that is being distributed together has
-  gone out: normally at most 256 messages, 1,024 prefixes or 5 ms, and up to
+  denials up to the newest one at its start and ends at the last denied route of
+  that time, so steady input cannot hold it back, and later ones follow live or
+  in the next pass. A pass covers IPv4 and IPv6. A page waits until the input
+  that is being distributed together has gone out: normally at most 256
+  messages, 1,024 prefixes or 5 ms, and up to
   16,384 routes for the parts of a large UPDATE. While input never stops, there
   is thus one page for each such batch, and the events of a very large change
   can take minutes: 70 clients that are denied 400,000 routes each need about
