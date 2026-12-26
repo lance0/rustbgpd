@@ -6990,7 +6990,7 @@ impl RibManager {
             defer_grouped_refresh_prior,
             force_unicast_replay: _,
             clean_sibling_delta: _,
-            complete: _,
+            complete,
             on_proof_refusal,
             held_policy_release_page,
             staged_departure_group,
@@ -8468,16 +8468,37 @@ impl RibManager {
                 // cannot move the receipt. Move it from local provenance; a
                 // send that cannot be counted clears it at commit.
                 let vpn = !(vpn_announce.is_empty() && vpn_withdraw.is_empty());
-                (!vpn)
+                // A full group resync without a baseline sends every open
+                // VPN family, unlike a delta or a single-family replay.
+                // Count the final rows even though the writer is still dirty.
+                let full_vpn = vpn
+                    && complete == Some([true; 2])
+                    && without_record.is_some()
+                    && self.vpn_grouped_member_of(peer).is_some()
+                    && !self.pending_regroup_baseline.contains_key(&peer);
+                (!vpn || full_vpn)
                     .then(|| {
-                        self.proofless_admitted_counts(
+                        let mut counts = self.proofless_admitted_counts(
                             peer,
                             receipt,
                             without_record.unwrap_or_default(),
                             &announce,
                             &withdraw,
                             announce_source_exclusion,
-                        )
+                        )?;
+                        if full_vpn {
+                            let mut sent = [0; 2];
+                            for route in vpn_announce.iter() {
+                                self.replacement_checkpoint(false);
+                                sent[usize::from(route.afi_safi().0 == Afi::Ipv6)] += 1;
+                            }
+                            for (slot, afi) in [Afi::Ipv4, Afi::Ipv6].into_iter().enumerate() {
+                                if !self.selection_deferred((afi, Safi::MplsVpn)) {
+                                    counts[2 + slot] = sent[slot];
+                                }
+                            }
+                        }
+                        Some(counts)
                     })
                     .flatten()
                     .or_else(|| {
@@ -14088,7 +14109,7 @@ impl RibManager {
     /// is settled: each withdrawal carries this writer's local provenance,
     /// and the receipt's own witness places each announced key on the wire or
     /// off it. An unsettled key makes it `None`, so the witness fails closed
-    /// until the release. The caller does the same for a VPN change. Markers,
+    /// until the release. The caller counts VPN rows separately. Markers,
     /// or withdrawals from an exact zero, keep it.
     ///
     /// Of a `complete` family the send names every row that the peer should

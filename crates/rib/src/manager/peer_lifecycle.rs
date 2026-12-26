@@ -94,7 +94,6 @@ impl AfterDeparture {
             Self::Failback => {
                 manager.register_active_session(peer, ActiveSessionRegistration::CollisionFailback);
                 manager.request_inbound_refresh(peer);
-                manager.settle_selection_sessions();
             }
         }
     }
@@ -891,11 +890,13 @@ impl RibManager {
     /// than the first one did, and a release goes on from the finished table.
     ///
     /// Pages can therefore run beside a family that is being released. They
-    /// can also run beside a unicast family that waits for a neighbor, if the
+    /// can also run beside a unicast family whose selection is held, if the
     /// Loc-RIB has no route of it. The source's own routes of that family go
-    /// through the same pages, which select and send nothing for them. Without
-    /// a neighbor to wait for, this same turn may stage or release the family.
-    /// A source whose session ends no longer counts as one.
+    /// through the same pages, which select and send nothing for them. That
+    /// includes the source that the family waited for last: its hold goes on
+    /// until the pages are done ([`Self::settle_selection_sessions`]). A family
+    /// that is selected but waits for a refresh is not held in this sense, and
+    /// one that waits for its first neighbor may not be held yet.
     pub(super) fn detached_input_refusal(&self, rib: &AdjRibIn) -> Option<PacedFallbackCause> {
         let refusal = self.input_pages_refusal(rib);
         if refusal != Some(PacedFallbackCause::SlotBusy)
@@ -906,7 +907,7 @@ impl RibManager {
                     (Afi::Ipv6, Safi::Unicast) => 1,
                     _ => return false,
                 };
-                state.waits_for_neighbor(family) && self.loc_rib.family_lens().unicast[index] == 0
+                state.selection_deferred(family) && self.loc_rib.family_lens().unicast[index] == 0
             })
         {
             return Some(PacedFallbackCause::SelectionRelease);
