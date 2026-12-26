@@ -49,8 +49,8 @@ finishes the unit it is in, and one unit can be a whole table.
 | BGP Role `route_server` or `provider` | As the same client without a role; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain. Role shape not measured |
 | BGP Role `route_server_client`, `customer` or `peer`, which can withhold a route | Table build and initial table together in **one turn**; not measured | As plain; not measured | Resync **one turn**; not measured | As plain; not measured | As plain if nothing is OTC-blocked; not measured | As plain; not measured | As plain. Role shape not measured |
 | Route-server per-client best | Cold eBGP unicast group build with a shared export policy or none, and with no role or with `route_server` or `provider`, and initial table **paced**; with a policy that reads the client's address, ASN, peer group or neighbor set, private and **paced** from 10,000 routes | Window; per-client ranking not measured | eBGP, also with a shared export policy: as plain. Not measured | One turn per request, never shared | A cohort's table is built in pages from 10,000 routes, then committed in **one turn**; other members **paced** by command | **paced** between batches, as plain; a crowded prefix alone | Selection **paced** above 1,024 unicast slots, otherwise one turn. Quiet delivery can use larger pages when all receivers are grouped |
-| Kept private: ORF | Initial table waits for first ROUTE-REFRESH (**one turn**); not measured | Window; work grows with receivers | **paced** row cursor; fallback resync one turn | One turn per request | Members **paced** by command, a whole-table resync each; not measured | **paced** row cursor | Large fanout **paced**. Private single-best measured |
-| Kept private: Add-Path send, ORR vantage, peer-context policy, conditional advertisement, slow-peer isolation | Initial unicast table **paced** from 10,000 routes (including per-client best and dual-stack while one unicast family is held after a restart); with an outbound prefix limit, one turn. Peer-context policy measured at 400,000 routes | As ORF | As ORF; not measured with several paths | One turn per request | As ORF | As ORF; not measured with several paths | Large fanout uses narrow key pages for Add-Path. Not measured |
+| Kept private: ORF | Initial table **one turn**, at the first ROUTE-REFRESH; not measured | Window; work grows with receivers | **paced** row cursor; fallback resync one turn | One turn per request | Members **paced** by command, a whole-table resync each; not measured | **paced** row cursor | Large fanout **paced**. Private single-best measured |
+| Kept private: Add-Path send, ORR vantage, a policy that reads the client, conditional advertisement, slow-peer isolation | Initial unicast table **paced** from 10,000 routes, also with per-client best and while a restart holds one of two unicast families; with an outbound prefix limit, **one turn**. Measured at 400,000 routes only for a policy that reads the client | As ORF | As ORF; not measured with several paths | One turn per request | As ORF | As ORF; not measured with several paths | Large fanout uses narrow key pages for Add-Path. Not measured |
 | Dual-stack (IPv4 and IPv6 unicast) | As its row above; one table holds both families | As its row above | As above, per family | Per family | As its row above | Each family released separately | Selection as its row above; separate unicast pages per AFI |
 | Unicast plus EVPN or VPN | Table build and initial table together in **one turn**; not measured | EVPN fanout in **bounded turns**; later input waits for it | EVPN and private VPN **paced** cursor; grouped VPN: member resync one turn | One turn; RT change walks the group VPN table | Members **paced** by command; not measured | Unicast as plain; VPN and EVPN selection one turn, private rows by cursor | Large unicast fanout **paced**. EVPN and VPN selection and fanout **paced**. Last member's group output **paced**, including VPN and per-client best paths, unless the group owns EVPN routes |
 | Labeled unicast | Initial table one turn; not measured | One message at a time; not measured | **paced** cursor per AFI; fallback resync one turn | One turn; not measured | Members **paced** by command; not measured | Selection one turn; rows by cursor; not timed | Labeled routes in teardown turn. Not measured |
@@ -350,7 +350,7 @@ flowchart TD
     U -->|"small or quiet RIB"| J
     W --> J["Register"]
     J -->|"grouped"| E["Join update group"]
-    J -->|"private"| V["Own table: Add-Path, ORR, peer-context policy, conditional or slow in pages at 10,000+ routes; others one turn"]
+    J -->|"private"| V["Own table: in pages at 10,000+ routes, one turn with a prefix limit or ORF"]
     E --> F["First member: build group table"]
     E -->|"later member or queued joiner"| T
     F --> N["Eligible single-best or per-client-best unicast: paced turns. Other shapes: in the replay turn"]
@@ -384,20 +384,16 @@ decides between three cases:
   one at a time when no route batch or primary input is waiting. Input that
   never pauses cannot hold back a client whose table goes out in pages: a
   ready group table (the paged replay below) or a private IPv4 or IPv6
-  unicast table of a client with Add-Path send, an ORR vantage, a peer-context
-  export policy, conditional advertisements, or slow-peer isolation (the paged
-  private table below). After
+  unicast table of its own (the paged private table below). After
   every 64 registration turns that find input queued, the oldest such client
   registers at the next turn with no route batch open. One client registers
   per 64 turns, so a large fleet that reconnects under such input still joins
   slowly. A client whose table goes out in one turn has no such bound, because
   that turn would hold the queued input. It waits for a turn that finds no
   input queued. Settings that cause a one-turn table include the BGP Roles
-  `route_server_client`, `customer` and `peer` (when grouped), an outbound
-  prefix limit, ORF, and most families other than IPv4 and IPv6 unicast. A
-  client with Add-Path send, an ORR vantage, a peer-context export policy,
-  conditional advertisements, or slow-peer isolation pages its own IPv4 or IPv6
-  unicast table when it is otherwise
+  `route_server_client`, `customer` and `peer` for a client in an update
+  group, an outbound prefix limit, ORF, and most families other than IPv4 and
+  IPv6 unicast. A client with its own table pages it when it is otherwise
   eligible, including with a blocking BGP Role or per-client best, and while a
   restart selection hold covers one of its two unicast families. With ORR, its
   registration turn runs one shortest-path calculation if no other client uses
@@ -801,17 +797,19 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   and
   [`rs_cohort_work.rs`](../../crates/rib/src/manager/tests/first_group_build/rs_cohort_work.rs)
   count each poll's replay work.
-- Paged private unicast table: a client with Add-Path send, an RFC 9107
-  ORR vantage, a peer-context export policy (best path or per-client best),
-  conditional advertisements, or slow-peer isolation for IPv4 or IPv6 unicast
-  keeps its own table. From 10,000
+- Paged private unicast table: a client keeps its own IPv4 and IPv6 unicast
+  table when it has Add-Path send, an RFC 9107 ORR vantage, an export policy
+  that reads the client (its address, ASN, peer group or neighbor set), or
+  conditional advertisements, or while slow-peer isolation keeps it out of its
+  update group. From 10,000
   routes that table goes out in pages of up to 1,024 prefixes, ending earlier
   at the next prefix boundary once candidate paths gathered reach the shared
   16,384-candidate page budget. If a restart selection hold covers one of the
   client's two unicast families, the pages carry the live family and the
   injected routes that the hold lets pass. The release sends the rest of the
   held family, and that family's End-of-RIB follows it. An actor poll
-  sends pages for about 25 ms, then other peers' updates get a turn. The client
+  sends pages for about 25 ms, then other neighbors' updates get a turn: such
+  an update can wait for two polls, about 50 ms, however many clients join. The client
   owes the table as a receiver that fell behind does
   ([Receiver falls behind](#receiver-falls-behind)): each page is an ordinary
   update charged to its row credit. Changes to the table wait in the shared
@@ -834,14 +832,15 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   removal can still require a one-turn replay. For a family sent with
   Add-Path on an up-to-date session without an outbound route filter, that
   replay skips unchanged paths whether End-of-RIB is pending or already sent.
-  A ROUTE-REFRESH is answered after End-of-RIB. An export-policy change
-  that keeps the client private, a conditional-advertisement flip, a
+  A ROUTE-REFRESH is answered after End-of-RIB. An export-policy change, a
+  condition that starts or stops an advertisement, a
   BGP-LS topology change affecting an ORR client's vantage, or another resync
-  of the client starts the pages over and sends its other families at once
-  (a policy change that moves the client into an update group ends the scan
-  and hands off to the group). Full resyncs after the first table finishes
-  still run in one turn.
-  An operator's outbound refresh does the same and also sends
+  of the client starts the pages over and sends its other families at once.
+  A slow-peer flag that is set or cleared leaves the pages as they are while
+  the client keeps its own table for any reason. When a change lets the client
+  join an update group, the rest of the table goes out in one turn. So does
+  every whole resync after the first table.
+  An operator's outbound refresh also starts the pages over, and sends
   the rows of earlier pages again. A page follows each of these resyncs if
   the client's queue still has room, so changes that arrive ahead of every
   page do not hold the table back. With a queue of one message, a family that
@@ -863,7 +862,8 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   [`add_path_first_table.rs`](../../crates/rib/src/manager/tests/add_path_first_table.rs),
   [`orr_and_held_first_table.rs`](../../crates/rib/src/manager/tests/orr_and_held_first_table.rs),
   [`own_policy_first_table.rs`](../../crates/rib/src/manager/tests/own_policy_first_table.rs).
-- Not measured: the paged private unicast table, the paged initial table's turn
+- Not measured: the paged private unicast table of an Add-Path, ORR,
+  conditional or slow client, the paged initial table's turn
   length at one million routes for a per-client-best member or a rejoining
   route-server cohort, and the
   initial table at one million routes
