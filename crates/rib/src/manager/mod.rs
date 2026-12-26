@@ -1556,7 +1556,7 @@ pub struct RibManager {
     /// the reference for an entry that skips unchanged ones.
     #[cfg(test)]
     full_restart_entry: bool,
-    /// Rows a table must exceed to page its retention, and rows per page.
+    /// Rows a source's table must exceed to be taken in pages, and rows per page.
     #[cfg(test)]
     retention_page_rows: usize,
     #[cfg(test)]
