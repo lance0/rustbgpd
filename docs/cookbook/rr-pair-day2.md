@@ -116,36 +116,46 @@ For anything you would want auto-rolled-back if you cut yourself off,
 use a config transaction with a confirm timer instead of SIGHUP:
 
 ```bash
-rbgp config plan /etc/rustbgpd/candidate.toml
-# plan prints the runtime snapshot token; it is opaque — capture it and pass
-# it back verbatim on apply:
-RUNTIME_SNAPSHOT_TOKEN="$(rbgp --json config plan /etc/rustbgpd/candidate.toml \
-  | jq -r .runtime_snapshot_token)"
+rc=0
+plan_json="$(rbgp --json config plan /etc/rustbgpd/candidate.toml)" || rc=$?
+[ "$rc" -eq 2 ] || exit "$rc"
+RUNTIME_SNAPSHOT_TOKEN="$(jq -r .runtime_snapshot_token <<<"$plan_json")"
+PLAN_TOKEN="$(jq -r .plan_token <<<"$plan_json")"
+
 rbgp config apply /etc/rustbgpd/candidate.toml \
+  --plan-token "$PLAN_TOKEN" \
   --expected-runtime-snapshot-token "$RUNTIME_SNAPSHOT_TOKEN" \
   --confirm-id rr1-edit-$(date -u +%Y%m%d-%H%M) \
   --confirm-timeout 120
 
-rbgp config status        # pending / confirmed / auto_reverted
+rbgp config status                 # pending / confirmed / auto_reverted
 rbgp config confirm rr1-edit-...   # keep it
 rbgp config abort rr1-edit-...     # or roll back now
 ```
 
-If the timer expires unconfirmed — or the daemon restarts inside the
-window — the pre-commit config is re-applied. While a confirm is
-pending, SIGHUP and other config mutators are fenced off. Full
-lifecycle and failure states: [`operations.md`](../reference/operations.md).
+`rbgp config plan` exits `2` when committable (`0` noop, `3` rejected, `1`
+error), so capture the exit code under `set -e`. Changing only a neighbor's own
+policy chain is refused as `mixed transaction families` (edit the policy
+definition, peer group, or global chain, or use SIGHUP; combining it with a
+session setting like `hold_time` on that neighbor commits and resets the
+session). If the timer expires unconfirmed — or the daemon restarts inside the
+window — the pre-commit config is re-applied; SIGHUP and other mutators stay
+fenced until settled. Full rules and failure states:
+[`operations.md`](../reference/operations.md#the-transactional-quartet-check-compare-commit-confirmed-rollback).
 
 ## Draining an RR for maintenance
 
 ```bash
-rbgp gshut --all           # tag all outbound with GRACEFUL_SHUTDOWN (RFC 8326)
-# clients honoring 8326 de-pref this RR; then stop the daemon:
-rbgp shutdown              # writes the GR marker, notifies peers
+sudo rbgp prepare-restart
+sudo systemctl restart rustbgpd
 ```
 
-On a terminal, both commands ask for confirmation first; `--yes` skips the
-prompt, and non-interactive runs never prompt.
+In an iBGP RR pair, the healthy twin carries traffic while one RR restarts, and
+`rbgp prepare-restart` keeps routes on plain-GR clients too. Do not use
+`rbgp gshut --all` (RFC 8326 does not change iBGP `LOCAL_PREF`) or
+`rbgp shutdown` (it always sends Cease even after `prepare-restart`); leave out
+`prepare-restart` only when the RR will stay down rather than restarting.
+See [Planned restart](../reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors).
 
-Bring it back, confirm `rbgp neighbor --wide` converges to the same
-prefix counts as its twin, then repeat on the other RR.
+Confirm `rbgp neighbor --wide` converges to the same prefix counts as its twin,
+then repeat on the other RR.
