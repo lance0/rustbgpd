@@ -2841,8 +2841,10 @@ pages cannot look up the refused routes of clients with more than 1,024
 export refusals. Each of those clients then has all its refusals read in one
 turn. This happens while selection deferral holds a family, when the source
 had FlowSpec, labeled or RT-Constrain routes, or when the number of those
-clients times the highest path ID ever refused, plus one, exceeds 4,096. For a
-source with VPN routes, path IDs refused for VPN and labeled routes count too.
+clients times the highest path ID ever refused, plus one, exceeds 4,096. An
+UPDATE during the departure can raise that path ID, which has the same effect.
+For a source with VPN routes, path IDs refused for VPN and labeled routes count
+too.
 That highest path ID does not go down again until the daemon restarts. A restart that keeps every route
 reads no refusals and adds zero.
 

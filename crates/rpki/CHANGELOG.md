@@ -3,12 +3,13 @@
 This changelog covers the independently versioned `rustbgpd-rpki` crate.
 Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
-## Unreleased
+## 0.12.3 - 2026-12-26
 
 - `VrpTable` validation and covering-VRP diagnostics skip empty prefix-length
-  buckets and narrow each populated bucket with a top-bit start index. Verdicts,
-  covering rows, and public signatures are unchanged; table memory at one
-  million VRPs rises by about 1.6%.
+  buckets and narrow each populated bucket with a top-bit start index. With
+  800,000 IPv4 VRPs, looking up a random route takes about 50 ns instead of
+  138 ns. Verdicts, covering rows, and public signatures are unchanged; table
+  memory at one million VRPs rises by about 1.6%.
 
 ## 0.12.2 - 2026-12-24
 

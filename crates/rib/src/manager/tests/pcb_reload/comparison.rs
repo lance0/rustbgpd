@@ -352,24 +352,41 @@ fn a_client_that_stays_can_own_the_best_path() {
 
 /// Whatever the number of clients, no turn encodes more than the rows of its
 /// own pages, or moves the rows of the pages before it to a larger list. The
-/// last one copies no client's own rows.
+/// last one copies no client's own rows. A new policy can also give every
+/// best path to a source that had none, and input can add routes meanwhile.
 #[test]
 fn no_turn_encodes_or_moves_what_other_pages_did() {
+    const ADDED: u16 = 512;
     let work = || {
         ["encoded_rows", "reload_rows_moved", "own_row_copies"]
             .map(|stage| group_work().get(stage).copied().unwrap_or(0))
     };
-    for rows in [8 * 1024, 32 * 1024] {
+    let deny_best = denying(NEW, |entry| entry.match_local_pref_ge = Some(350));
+    for (rows, policy, batches) in [
+        (8 * 1024, community_chain(NEW), 0),
+        (32 * 1024, community_chain(NEW), 0),
+        (8 * 1024, deny_best, 0),
+        (8 * 1024, community_chain(NEW), 4),
+    ] {
         let most = [8, 32].map(|clients| {
-            let (mut exchange, mut response) = reloading(clients, rows);
+            let mut exchange = installed(clients, rows);
+            let (command, mut response) = pages::reload_command(&exchange.members, &policy);
+            exchange.manager.handle_update(command);
             let mut most = [0; 3];
+            let mut added = (rows..).step_by(ADDED.into()).take(batches);
             let start = work();
             while exchange.manager.first_group_build.is_some() {
                 let before = work();
                 exchange.manager.advance_first_group_build();
                 let after = work();
                 most = [0, 1, 2].map(|i| most[i].max(after[i] - before[i]));
+                if let Some(first) = added.next() {
+                    for source in 1..=3 {
+                        send(&mut exchange, source, first..first + ADDED, 0);
+                    }
+                }
             }
+            assert_eq!(added.next(), None);
             assert_eq!(response.try_recv().unwrap().unwrap(), []);
             assert_paced_fallbacks_where(
                 &exchange.manager.metrics,
@@ -377,10 +394,12 @@ fn no_turn_encodes_or_moves_what_other_pages_did() {
                 &[],
             );
             // Each row once for all clients and once for its own source.
-            assert_eq!(work()[0] - start[0], 2 * usize::from(rows));
+            if batches == 0 {
+                assert_eq!(work()[0] - start[0], 2 * usize::from(rows));
+            }
             most
         });
-        eprintln!("rows={rows} most in a turn={most:?}");
+        eprintln!("rows={rows} batches={batches} most in a turn={most:?}");
         assert_eq!(most[0], most[1]);
         assert!(most[0][0] <= 4 * 1024, "{most:?}");
         assert_eq!(most[0][1..], [0, 0], "{most:?}");

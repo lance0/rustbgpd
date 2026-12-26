@@ -1,4 +1,4 @@
-reviewed: 5a5d2ee18d6c6858
+reviewed: e2ce1e39ef240ab9
 crates/rib/src/manager/update_groups.rs RibManager::group_recovery_fallback 9bcd600ed1c59c48
 crates/rib/src/manager/update_groups.rs RibManager::seed_dirty_private_join_proof c601708888ab6c0f
 crates/rib/src/manager/update_groups.rs RibManager::private_table_is_actual_old df735765bc70c266
@@ -57,8 +57,8 @@ crates/rib/src/manager/distribution/mod.rs RibManager::frozen_unicast_withdraw 7
 crates/rib/src/manager/distribution/mod.rs RibManager::filter_deferred_unicast_recovery 978a49e148e021e7
 crates/rib/src/manager/distribution/mod.rs RibManager::released_without_record 65babe62005ce3f2
 crates/rib/src/manager/selection_deferral.rs RibManager::finish_unicast_release_peer 8cbd65da43a0f370
-crates/rib/src/manager/update_groups/reload_comparison.rs ReloadComparison::compare c810669f8ad4b8c6
+crates/rib/src/manager/update_groups/reload_comparison.rs ReloadComparison::compare b91a2fca1af6701a
 crates/rib/src/manager/update_groups/reload_comparison.rs ReloadComparison::forget 17f0e57ff27b16f1
-crates/rib/src/manager/update_groups/reload_comparison.rs RibManager::advance_reload_comparison 222bcf1987269984
+crates/rib/src/manager/update_groups/reload_comparison.rs RibManager::advance_reload_comparison 6682ceff5eadec0e
 crates/rib/src/manager/update_groups/reload_comparison.rs RibManager::reload_comparison_settled 2838f48dd290dbad
 crates/rib/src/manager/update_groups/reload_comparison.rs RibManager::finish_reload_comparison 294003d80d7bf069
