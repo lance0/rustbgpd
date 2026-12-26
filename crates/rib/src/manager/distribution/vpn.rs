@@ -71,6 +71,7 @@ impl RibManager {
             rtc_filter,
             vpn_announce,
             vpn_withdraw,
+            None,
             partition,
             &mut || {},
         );
@@ -87,6 +88,7 @@ impl RibManager {
         rtc_filter: Option<&crate::manager::RtcMembership>,
         vpn_announce: &mut Vec<VpnRibRoute>,
         vpn_withdraw: &mut Vec<VpnRibRouteKey>,
+        retired_rejections: Option<&mut Vec<crate::update::ExactExportKey>>,
         mut partition: Option<&mut super::ExportIntern>,
         checkpoint: &mut impl FnMut(),
     ) {
@@ -99,6 +101,7 @@ impl RibManager {
             rtc_filter,
             vpn_announce,
             vpn_withdraw,
+            retired_rejections,
             &mut export,
             &mut start_export,
             checkpoint,
@@ -120,6 +123,7 @@ impl RibManager {
         rtc_filter: Option<&crate::manager::RtcMembership>,
         vpn_announce: &mut Vec<VpnRibRoute>,
         vpn_withdraw: &mut Vec<VpnRibRouteKey>,
+        mut retired_rejections: Option<&mut Vec<crate::update::ExactExportKey>>,
         export: &mut Option<TypedExport<'e>>,
         start_export: &mut impl FnMut() -> TypedExport<'e>,
         checkpoint: &mut impl FnMut(),
@@ -142,19 +146,58 @@ impl RibManager {
             add_path_send_limits,
             add_path_send_families,
             export_pol,
+            rejected,
+            refused_path_id_max,
             force,
         } = context;
         let needs_as_path_string = export_pol.is_some_and(PolicyChain::requires_as_path_string);
         // `None` for group staging: split horizon is applied per member
         // at emit time by the VPN source-flip matrix.
         let split_horizon_peer = target.split_horizon_peer();
+        let mut retire_refused = |key: &VpnRouteKey, min_path_id: u32, max_path_id: u32| {
+            let (Some(rejected), Some(retired)) = (rejected, retired_rejections.as_deref_mut())
+            else {
+                return;
+            };
+            if min_path_id == 0 {
+                let candidate = crate::update::ExactExportKey::Vpn(VpnRibRouteKey {
+                    nlri_key: *key,
+                    path_id: 0,
+                });
+                if rejected.contains(&candidate) {
+                    retired.push(candidate);
+                }
+            }
+            for path_id in min_path_id.max(1)..=max_path_id {
+                let candidate = crate::update::ExactExportKey::Vpn(VpnRibRouteKey {
+                    nlri_key: *key,
+                    path_id,
+                });
+                if rejected.contains(&candidate) {
+                    retired.push(candidate);
+                }
+            }
+        };
         for key in keys {
             checkpoint.borrow_mut()();
             let family = vpn_afi_safi(key);
+            let key_send_max = if add_path_send_families.contains(&family) {
+                add_path_send_limits
+                    .and_then(|limits| limits.get(&family).copied())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let max_refused_path_id = if key_send_max > 0 {
+                refused_path_id_max.min(key_send_max)
+            } else {
+                0
+            };
             // Path IDs currently advertised for this identity — the diff
             // baseline for every withdraw decision below.
             let existing_path_ids = rib_out.vpn_path_ids_for_key(key);
-            let withdraw_existing = |vpn_withdraw: &mut Vec<VpnRibRouteKey>, existing: &[u32]| {
+            let mut withdraw_existing = |vpn_withdraw: &mut Vec<VpnRibRouteKey>,
+                                         existing: &[u32]| {
                 for &path_id in existing {
                     checkpoint.borrow_mut()();
                     vpn_withdraw.push(VpnRibRouteKey {
@@ -162,6 +205,7 @@ impl RibManager {
                         path_id,
                     });
                 }
+                retire_refused(key, 0, max_refused_path_id);
             };
 
             if !sendable.is_some_and(|f| f.contains(&family)) {
@@ -180,14 +224,6 @@ impl RibManager {
                 crate::update::ExportGateVerdict::Pass,
                 || format!("peer negotiated {}", super::family_label(family)),
             );
-
-            let key_send_max = if add_path_send_families.contains(&family) {
-                add_path_send_limits
-                    .and_then(|limits| limits.get(&family).copied())
-                    .unwrap_or(0)
-            } else {
-                0
-            };
 
             if key_send_max > 0 {
                 // The multipath arm stages a ranked top-N and is
@@ -385,6 +421,11 @@ impl RibManager {
                             path_id,
                         });
                     }
+                }
+                drop(withdraw_existing);
+                retire_refused(key, 0, 0);
+                if next_rank <= max_refused_path_id {
+                    retire_refused(key, next_rank, max_refused_path_id);
                 }
                 continue;
             }
@@ -1297,11 +1338,14 @@ impl RibManager {
                 add_path_send_limits: self.peer_add_path_send_limits.get(&peer),
                 add_path_send_families: &add_path_send_families,
                 export_pol: export_pol.as_ref(),
+                rejected: self.peer_unexportable.get(&peer),
+                refused_path_id_max: self.refused_path_id_max,
                 force: false,
             };
 
             let mut vpn_announce = Vec::new();
             let mut vpn_withdraw = Vec::new();
+            let mut retired_rejections = Vec::new();
             let mut target = super::ExportTarget::Peer {
                 peer,
                 peer_asn: target_peer_asn,
@@ -1324,6 +1368,7 @@ impl RibManager {
                         rtc_filter.as_ref(),
                         &mut vpn_announce,
                         &mut vpn_withdraw,
+                        Some(&mut retired_rejections),
                         partition.as_mut(),
                         &mut || {
                             #[cfg(test)]
@@ -1345,18 +1390,28 @@ impl RibManager {
                     .map(|key| crate::manager::outbound_owing::OwedKey::Vpn(*key)),
             );
 
-            if (!vpn_announce.is_empty() || !vpn_withdraw.is_empty())
-                && let Err(failure) = self.try_send_and_commit_outbound_update(
+            let committed = if !vpn_announce.is_empty() || !vpn_withdraw.is_empty() {
+                match self.try_send_and_commit_outbound_update(
                     peer,
                     OutboundCommitBatch {
                         vpn_announce: vpn_announce.into(),
                         vpn_withdraw,
                         ..OutboundCommitBatch::default()
                     },
-                )
-                && self.owing_send_failed(peer, bounded, failure)
-            {
-                warn!(%peer, "outbound channel full — VPN update deferred");
+                ) {
+                    Ok(()) => true,
+                    Err(failure) => {
+                        if self.owing_send_failed(peer, bounded, failure) {
+                            warn!(%peer, "outbound channel full — VPN update deferred");
+                        }
+                        false
+                    }
+                }
+            } else {
+                true
+            };
+            if committed && !retired_rejections.is_empty() {
+                self.clear_exact_export_rejections(peer, retired_rejections);
             }
         }
         // After the receiver loop, as for unicast: an evicted receiver's

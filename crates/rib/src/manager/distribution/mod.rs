@@ -10875,6 +10875,45 @@ impl RibManager {
         });
     }
 
+    /// Collect refused VPN keys that a grouped VPN resync (which already
+    /// walks the whole group table) no longer retains for `peer`.
+    pub(super) fn stale_grouped_vpn_rejections(
+        &self,
+        group: &super::update_groups::GroupRibOut,
+        peer: PeerId,
+        filter: Option<&super::RtcMembership>,
+        retired: &mut Vec<ExactExportKey>,
+    ) {
+        let Some(rejected) = self.peer_unexportable.get(&peer) else {
+            return;
+        };
+        for key in rejected {
+            self.replacement_checkpoint(false);
+            if let ExactExportKey::Vpn(vpn_key) = key
+                && !self.selection_deferred(vpn_key.afi_safi())
+                && !group.table.get_vpn(vpn_key).is_some_and(|route| {
+                    route.peer != peer
+                        && super::update_groups::rt_passes(filter, group.vpn_rt_ecs(route))
+                })
+            {
+                retired.push(key.clone());
+            }
+        }
+    }
+
+    pub(super) fn clear_exact_export_rejections(
+        &mut self,
+        peer: PeerId,
+        keys: Vec<ExactExportKey>,
+    ) {
+        for key in keys {
+            self.replacement_checkpoint(false);
+            if !self.peer_owes_proofless_grouped_withdrawal(peer, &key) {
+                self.set_exact_export_rejection(peer, key, false);
+            }
+        }
+    }
+
     /// The refused exports of a member that just moved to `gid`, whose policy
     /// denies them: nothing is left to refuse.
     fn clear_denied_refusals(&mut self, peer: PeerId, gid: usize) {
@@ -16817,6 +16856,7 @@ impl RibManager {
                     let mut vpn_withdraw = Vec::new();
                     let mut labeled_announce = Vec::new();
                     let mut labeled_withdraw = Vec::new();
+                    let mut retired_vpn_labeled_rejections = Vec::new();
                     let mut rtc_announce = Vec::new();
                     let mut rtc_withdraw = Vec::new();
                     let mut group_otc_blocked = Vec::new();
@@ -16918,6 +16958,12 @@ impl RibManager {
                                         &mut |force| {
                                             self.replacement_checkpoint(force);
                                         },
+                                    );
+                                    self.stale_grouped_vpn_rejections(
+                                        group,
+                                        peer,
+                                        member_filter.as_ref(),
+                                        &mut retired_vpn_labeled_rejections,
                                     );
                                 }
                             } else if let Some(stage) = group_stage.get(&gid) {
@@ -17608,6 +17654,8 @@ impl RibManager {
                         add_path_send_limits: peer_add_path_send_limits,
                         add_path_send_families: &peer_add_path_send_families,
                         export_pol: export_pol.as_ref(),
+                        rejected: self.peer_unexportable.get(&peer),
+                        refused_path_id_max: self.refused_path_id_max,
                         force: is_force,
                     };
 
@@ -17635,6 +17683,7 @@ impl RibManager {
                                     rtc_filter.as_ref(),
                                     &mut vpn_announce,
                                     &mut vpn_withdraw,
+                                    Some(&mut retired_vpn_labeled_rejections),
                                     Some(export_memo.partition()),
                                     &mut || checkpoint(),
                                 );
@@ -17668,6 +17717,7 @@ impl RibManager {
                                     &mut target,
                                     &mut labeled_announce,
                                     &mut labeled_withdraw,
+                                    Some(&mut retired_vpn_labeled_rejections),
                                     Some(export_memo.partition()),
                                     &mut || checkpoint(),
                                 );
@@ -18395,6 +18445,9 @@ impl RibManager {
                         &mut current_policy_filtered_routes,
                         is_dirty && !commit_refused && !self.dirty_peers.contains(&peer),
                     );
+                    if !commit_refused && !retired_vpn_labeled_rejections.is_empty() {
+                        self.clear_exact_export_rejections(peer, retired_vpn_labeled_rejections);
+                    }
                     super::retire_hash_set(&mut effective_flowspec_rules, &mut || {
                         self.replacement_checkpoint(false);
                     });

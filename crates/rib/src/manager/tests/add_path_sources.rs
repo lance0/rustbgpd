@@ -210,6 +210,8 @@ fn stage_vpn(
             &[]
         },
         export_pol: None,
+        rejected: None,
+        refused_path_id_max: 0,
         force: false,
     };
     let mut announce = Vec::new();
@@ -221,6 +223,7 @@ fn stage_vpn(
         None,
         &mut announce,
         &mut withdraw,
+        None,
         None,
         &mut || {},
     );
@@ -269,6 +272,8 @@ fn stage_labeled(
             &[]
         },
         export_pol: None,
+        rejected: None,
+        refused_path_id_max: 0,
         force: false,
     };
     let mut announce = Vec::new();
@@ -279,6 +284,7 @@ fn stage_labeled(
         &mut target,
         &mut announce,
         &mut withdraw,
+        None,
         None,
         &mut || {},
     );

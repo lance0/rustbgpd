@@ -5025,6 +5025,8 @@ impl RibManager {
             add_path_send_limits: self.peer_add_path_send_limits.get(&peer),
             add_path_send_families: &peer_add_path_send_families,
             export_pol: export_pol.as_ref(),
+            rejected: None,
+            refused_path_id_max: 0,
             force: false, // initial dump — equality check is correct
         };
         if !all_l3vpn_keys.is_empty() && !vpn_group_replayed {
@@ -5043,6 +5045,7 @@ impl RibManager {
                 rtc_filter.as_ref(),
                 &mut vpn_announce,
                 &mut vpn_withdraw,
+                None,
                 Some(&mut self.export_intern),
                 &mut checkpoint,
             );
@@ -5109,6 +5112,7 @@ impl RibManager {
                 &mut target,
                 &mut labeled_announce,
                 &mut labeled_withdraw,
+                None,
                 Some(&mut self.export_intern),
                 &mut checkpoint,
             );

@@ -892,6 +892,8 @@ struct VpnLabeledStagingContext<'a> {
     add_path_send_limits: Option<&'a HashMap<(Afi, Safi), u32>>,
     add_path_send_families: &'a [(Afi, Safi)],
     export_pol: Option<&'a PolicyChain>,
+    rejected: Option<&'a HashSet<ExactExportKey>>,
+    refused_path_id_max: u32,
     force: bool,
 }
 
