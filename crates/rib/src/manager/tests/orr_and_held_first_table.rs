@@ -14,21 +14,21 @@ use crate::loc_rib::{
 use crate::orr::fixtures::{A, B, X, Y, link_route, square_topology, v4_interface, v4_neighbor};
 use crate::route::RouteOrigin;
 
-const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
-const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
+pub(super) const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
+pub(super) const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
 const CLUSTER_ID: Ipv4Addr = Ipv4Addr::new(10, 255, 0, 1);
 const ORR_FEED: Ipv4Addr = Ipv4Addr::new(10, 255, 0, 250);
 const SRC_X: Ipv4Addr = Ipv4Addr::new(10, 255, 1, 1);
 const SRC_Y: Ipv4Addr = Ipv4Addr::new(10, 255, 1, 2);
 const V6_WAITER: Ipv4Addr = Ipv4Addr::new(10, 255, 2, 1);
 
-struct PageSizeGuard {
+pub(super) struct PageSizeGuard {
     rows: usize,
     candidates: usize,
 }
 
 impl PageSizeGuard {
-    fn set(rows: usize, candidates: usize) -> Self {
+    pub(super) fn set(rows: usize, candidates: usize) -> Self {
         Self {
             rows: TEST_PAGE_ROWS.replace(rows),
             candidates: TEST_PAGE_CANDIDATES.replace(candidates),
@@ -73,12 +73,12 @@ fn flipped_square_topology(peer: Ipv4Addr) -> Vec<BgpLsRibRoute> {
         .collect()
 }
 
-fn v4_prefix(index: usize) -> Prefix {
+pub(super) fn v4_prefix(index: usize) -> Prefix {
     let index = u32::try_from(index).unwrap();
     Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x0a10_0000 + index), 32))
 }
 
-fn v6_prefix(index: usize) -> Prefix {
+pub(super) fn v6_prefix(index: usize) -> Prefix {
     let index = u32::try_from(index).unwrap();
     let segments = [
         0x2001,
@@ -93,7 +93,7 @@ fn v6_prefix(index: usize) -> Prefix {
     Prefix::V6(Ipv6Prefix::new(Ipv6Addr::from(segments), 128))
 }
 
-fn ibgp_route(
+pub(super) fn ibgp_route(
     prefix: Prefix,
     peer: Ipv4Addr,
     next_hop: IpAddr,
@@ -127,7 +127,7 @@ fn ibgp_route(
     }
 }
 
-fn local_blackhole_route(prefix: Prefix) -> Route {
+pub(super) fn local_blackhole_route(prefix: Prefix) -> Route {
     let next_hop = match prefix {
         Prefix::V4(_) => IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
         Prefix::V6(_) => IpAddr::V6("2001:db8::1".parse().unwrap()),
@@ -156,11 +156,11 @@ fn local_blackhole_route(prefix: Prefix) -> Route {
     }
 }
 
-fn register_rr_source(manager: &mut RibManager, addr: Ipv4Addr, session_id: u64) {
+pub(super) fn register_rr_source(manager: &mut RibManager, addr: Ipv4Addr, session_id: u64) {
     register_rr_source_with_families(manager, addr, session_id, Vec::new());
 }
 
-fn register_rr_source_with_families(
+pub(super) fn register_rr_source_with_families(
     manager: &mut RibManager,
     addr: Ipv4Addr,
     session_id: u64,
@@ -200,7 +200,7 @@ fn register_rr_source_with_families(
     });
 }
 
-fn rr_client_peer_up(
+pub(super) fn rr_client_peer_up(
     addr: Ipv4Addr,
     session_id: u64,
     outbound_tx: mpsc::Sender<OutboundRouteUpdate>,
@@ -872,10 +872,10 @@ fn pending_and_registered_first_table_answers_agree_for_orr_and_dual_stack_hold(
     }
 }
 
-struct Rng(u64);
+pub(super) struct Rng(u64);
 
 impl Rng {
-    fn new(seed: u64) -> Self {
+    pub(super) fn new(seed: u64) -> Self {
         Self(seed.wrapping_add(0x9e37_79b9_7f4a_7c15))
     }
 
@@ -888,7 +888,7 @@ impl Rng {
         x
     }
 
-    fn next(&mut self, bound: usize) -> usize {
+    pub(super) fn next(&mut self, bound: usize) -> usize {
         usize::try_from(self.next_u64() % u64::try_from(bound).unwrap()).unwrap()
     }
 }
@@ -901,9 +901,9 @@ const FRESH: Ipv4Addr = Ipv4Addr::new(10, 211, 0, 1);
 type Row = (PeerId, IpAddr, Vec<PathAttribute>);
 
 #[derive(Default)]
-struct Reader {
+pub(super) struct Reader {
     rows: BTreeMap<(Prefix, u32), Row>,
-    markers: HashMap<(Afi, Safi), usize>,
+    pub(super) markers: HashMap<(Afi, Safi), usize>,
     /// Rows received although held as they were.
     repeats: Vec<Prefix>,
 }
@@ -917,7 +917,7 @@ fn family(prefix: &Prefix) -> (Afi, Safi) {
 }
 
 impl Reader {
-    fn take(&mut self, update: &OutboundRouteUpdate, due: &dyn Fn((Afi, Safi), &Self)) {
+    pub(super) fn take(&mut self, update: &OutboundRouteUpdate, due: &dyn Fn((Afi, Safi), &Self)) {
         for key in update.withdraw.iter().chain(update.shared_withdraw.iter()) {
             self.rows.remove(key);
         }
@@ -940,7 +940,7 @@ impl Reader {
         }
     }
 
-    fn paths(&self, families: &[(Afi, Safi)]) -> BTreeMap<Prefix, Vec<String>> {
+    pub(super) fn paths(&self, families: &[(Afi, Safi)]) -> BTreeMap<Prefix, Vec<String>> {
         let mut by: BTreeMap<Prefix, Vec<String>> = BTreeMap::new();
         for ((prefix, _), row) in &self.rows {
             if families.contains(&family(prefix)) {
@@ -954,7 +954,7 @@ impl Reader {
     }
 }
 
-fn received(
+pub(super) fn received(
     peer: Ipv4Addr,
     session_id: u64,
     announced: Vec<Route>,
@@ -973,7 +973,13 @@ fn received(
     }
 }
 
-fn install_limits(manager: &mut RibManager, txn: u64, peer: PeerId, ipv4: u32, ipv6: u32) {
+pub(super) fn install_limits(
+    manager: &mut RibManager,
+    txn: u64,
+    peer: PeerId,
+    ipv4: u32,
+    ipv6: u32,
+) {
     let pair = crate::update::OutboundPrefixLimitPair {
         ipv4: std::num::NonZeroU32::new(ipv4),
         ipv6: std::num::NonZeroU32::new(ipv6),
@@ -1171,7 +1177,7 @@ fn waiter_up(manager: &mut RibManager, addr: Ipv4Addr, id: u64, f: (Afi, Safi)) 
     }
 }
 
-fn eor(peer: Ipv4Addr, session_id: u64, f: (Afi, Safi)) -> RibUpdate {
+pub(super) fn eor(peer: Ipv4Addr, session_id: u64, f: (Afi, Safi)) -> RibUpdate {
     RibUpdate::EndOfRib {
         peer: peer_v4(peer),
         session_id,

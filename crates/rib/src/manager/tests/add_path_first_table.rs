@@ -1370,7 +1370,7 @@ fn a_fallback_finishes_an_outbound_refresh() {
     type Causes = &'static [(&'static str, &'static str, f64)];
     const REFRESH: (&str, &str, f64) = ("initial_replay", "forced_resync", 1.0);
     const LAG: (&str, &str, f64) = ("initial_replay", "lag", 1.0);
-    let ends: [(End, Causes); 5] = [
+    let ends: [(End, Causes); 4] = [
         (
             fall_off_the_change_log,
             &[REFRESH, ("owed_rows", "owed_row_cap", 1.0)],
@@ -1405,23 +1405,6 @@ fn a_fallback_finishes_an_outbound_refresh() {
             },
             &[REFRESH, LAG],
         ),
-        // A policy that asks who the client is changes its group key.
-        (
-            |rig| {
-                let mut policy = deny_prefixes_chain(&[Prefix::V4(prefix(1))]);
-                let entry = &mut policy.policies[0].policy.entries[0];
-                entry.match_neighbor_set = Some(
-                    rustbgpd_policy::NeighborSetMatch {
-                        addresses: vec![],
-                        remote_asns: vec![u32::MAX],
-                        peer_groups: vec![],
-                    }
-                    .into(),
-                );
-                rig.reload_with(PolicyChain::from_named(policy.policies));
-            },
-            &[REFRESH, ("initial_replay", "group_changed", 1.0)],
-        ),
     ];
     let mut lost = Vec::new();
     for (end, causes) in ends {
@@ -1446,7 +1429,7 @@ fn a_fallback_finishes_an_outbound_refresh() {
         lost.push(std::mem::take(&mut rig.unsent).len());
         rig.assert_as_one_turn(LIMIT);
     }
-    assert_eq!(lost, [0; 5], "rows the refresh did not send again");
+    assert_eq!(lost, [0; 4], "rows the refresh did not send again");
 }
 
 /// A route that leaves amid the pages of an outbound refresh and comes back as

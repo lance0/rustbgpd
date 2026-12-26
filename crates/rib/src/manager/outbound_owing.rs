@@ -1751,6 +1751,17 @@ impl RibManager {
         }
     }
 
+    fn export_policy_in<'a>(
+        &'a self,
+        peer: PeerId,
+        pending: Option<&'a super::LiveSessionRecord>,
+    ) -> Option<&'a super::PolicyChain> {
+        match pending {
+            Some(record) => record.export_policy.as_ref(),
+            None => self.export_policy_for(peer),
+        }
+    }
+
     /// [`Self::first_table_families`] before registration installs the
     /// session's peer maps, when `pending` supplies its negotiated families.
     fn first_table_families_in(
@@ -1797,9 +1808,16 @@ impl RibManager {
         pending: Option<&super::LiveSessionRecord>,
     ) -> Option<Vec<OwedFamily>> {
         let families = self.first_table_families_in(peer, pending)?;
-        // A session with Add-Path send or an ORR vantage never joins an update
-        // group, so a waiting one needs no look at the group it would get.
+        // A session with Add-Path send, an ORR vantage, a peer-context export
+        // policy, conditional advertisements, or slow-peer isolation never
+        // joins an update group, so a waiting one needs no look at the group
+        // it would get.
         let eligible_private = self.orr_vantage_in(peer, pending).is_some()
+            || self
+                .export_policy_in(peer, pending)
+                .is_some_and(super::PolicyChain::requires_peer_context)
+            || self.peer_has_conditional_advertisements(peer)
+            || self.slow_isolated_peers.contains(&peer)
             || families.iter().any(|family| {
                 self.add_path_send_max_for_family_in(peer, family.afi_safis()[0], pending) > 0
             });

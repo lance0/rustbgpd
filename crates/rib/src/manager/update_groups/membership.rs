@@ -94,19 +94,28 @@ impl RibManager {
         // OLD before marking dirty so regroup recovery retains its withdrawals.
         let replaying =
             self.fall_back_initial_member_replay(peer, PacedFallbackCause::GroupChanged);
-        self.end_first_table(peer, PacedFallbackCause::GroupChanged);
-        if [super::Afi::Ipv4, super::Afi::Ipv6, super::Afi::L2Vpn]
-            .into_iter()
-            .any(|afi| self.loc_rib.vpn_scan_rewinds(peer, afi).is_some())
-        {
-            self.note_paced_fallback(
-                PacedJob::InitialReplay,
-                PacedFallbackCause::GroupChanged,
-                peer,
-            );
+        // A client that only gets another reason to stay outside every group
+        // keeps the pages of its first table, and the keys it owes.
+        let private =
+            |membership: &GroupMembership| !matches!(membership, GroupMembership::Grouped(_));
+        let pages = self.loc_rib.first_table_open(peer)
+            && private(&membership)
+            && previous.as_ref().is_some_and(private);
+        if !pages {
+            self.end_first_table(peer, PacedFallbackCause::GroupChanged);
+            if [super::Afi::Ipv4, super::Afi::Ipv6, super::Afi::L2Vpn]
+                .into_iter()
+                .any(|afi| self.loc_rib.vpn_scan_rewinds(peer, afi).is_some())
+            {
+                self.note_paced_fallback(
+                    PacedJob::InitialReplay,
+                    PacedFallbackCause::GroupChanged,
+                    peer,
+                );
+            }
+            self.pass_on_resend(peer);
         }
-        self.pass_on_resend(peer);
-        if self.drop_peer_owing(peer) || replaying {
+        if (!pages && self.drop_peer_owing(peer)) || replaying {
             let marked = self.mark_outbound_dirty(peer);
             if marked && replaying {
                 self.restore_resync_episode(peer);
