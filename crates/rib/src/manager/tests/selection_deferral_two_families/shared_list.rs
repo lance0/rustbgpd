@@ -374,7 +374,7 @@ impl Rig {
     }
 
     fn set_policy(&mut self, clients: &[PeerId]) {
-        while self.m.advance_denial_records() {}
+        while self.m.advance_denial_scans() {}
         while self.m.optional_destination_retirement_active() {
             self.m.advance_optional_destination_retirement();
         }

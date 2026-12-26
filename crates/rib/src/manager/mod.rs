@@ -20,7 +20,7 @@ mod departure_probe;
 #[cfg(feature = "bench-internals")]
 pub use departure_probe::{SourceDepartureProbe, SourceDepartureSnapshot};
 mod dampening_history;
-mod denial_records;
+mod denials_told;
 mod distribution;
 mod eor_grace;
 mod eor_hold;
@@ -1491,14 +1491,13 @@ pub struct RibManager {
     /// reconciler wakes for candidate changes that keep the Loc-RIB best
     /// and therefore publish no route event.
     fib_candidate_changes_tx: watch::Sender<u64>,
-    /// Currently surfaced unicast export-policy denials. This keeps
-    /// route-level policy-filtered events transition-based instead of
-    /// re-emitting on every dirty or forced outbound resync. Prefix buckets
+    /// The denied unicast paths that each client without a group was told of.
+    /// This keeps route-level policy-filtered events transition-based instead
+    /// of re-emitting on every dirty or forced outbound resync. A client of a
+    /// group has its number in `denials_told` instead. Prefix buckets
     /// keep incremental refreshes independent of unrelated rejected routes.
     policy_filtered_routes: HashMap<PeerId, BTreeMap<Prefix, PolicyFilteredBucket>>,
-    /// Clients whose denied routes above still lack those of the table that a
-    /// policy reload moved them to.
-    denial_records: VecDeque<denial_records::DenialRecords>,
+    denials_told: denials_told::DenialsTold,
     /// The attached session's export-policy totals handle, keyed by target
     /// peer. The handle belongs to the neighbor (`PeerUp` carries it), so the
     /// totals outlive this registration; only the RIB's reference ends with
@@ -1695,8 +1694,6 @@ pub struct RibManager {
     /// Inert policy requests behind the current preparation, in admission
     /// order. Bounded by the primary channel capacity.
     first_group_deferred_intents: VecDeque<RibUpdate>,
-    /// Clients whose denied-path records the first of them waits for.
-    awaited_denials: HashSet<PeerId>,
     /// The oldest observed head behind the bounded intent queue, across both lanes.
     first_group_held_head: first_group_order::HeldHead,
     /// Process-local mutation versions bound into opaque route-page tokens.
@@ -3150,6 +3147,7 @@ pub(super) struct PolicyFilteredRouteKey {
 /// prefixes carry a single denied source/path identity, which stays inline;
 /// a set is allocated only for two or more.
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub(super) enum PolicyFilteredBucket {
     One(PolicyFilteredRouteKey),
     Many(HashSet<PolicyFilteredRouteKey>),
@@ -4098,7 +4096,7 @@ impl RibManager {
             route_events_tx,
             fib_candidate_changes_tx: watch::channel(0).0,
             policy_filtered_routes: HashMap::new(),
-            denial_records: VecDeque::new(),
+            denials_told: denials_told::DenialsTold::default(),
             export_policy_counters: HashMap::new(),
             route_event_history: VecDeque::new(),
             next_route_event_id: 1,
@@ -4161,7 +4159,6 @@ impl RibManager {
             stale_expiry: None,
             first_group_commit_remaining: None,
             first_group_deferred_intents: VecDeque::new(),
-            awaited_denials: HashSet::new(),
             first_group_held_head: first_group_order::HeldHead::Open,
             parked: parked_primaries::ParkedPrimaries::default(),
             orr_rebuild_owed_updates: 0,
@@ -6697,12 +6694,6 @@ impl RibManager {
             self.release_primary_reads.push_back(update);
             return;
         }
-        let awaited = self.clients_lacking_denials(&update);
-        if !awaited.is_empty() {
-            self.awaited_denials = awaited;
-            self.first_group_deferred_intents.push_front(update);
-            return;
-        }
         if self.reserve_other_policy_destination(&update) {
             self.first_group_deferred_intents.push_front(update);
             return;
@@ -8812,6 +8803,10 @@ impl RibManager {
         prefixes: &HashSet<Prefix>,
         current: &HashSet<PolicyFilteredRouteKey>,
     ) {
+        // The table of its group has the denied paths, see `denials_told`.
+        if self.grouped_member_of(target_peer).is_some() {
+            return;
+        }
         if current.is_empty() && !self.policy_filtered_routes.contains_key(&target_peer) {
             return;
         }
@@ -8858,25 +8853,32 @@ impl RibManager {
         };
         for key in newly_filtered.by_ref() {
             self.replacement_checkpoint(false);
-            self.publish_policy_filtered_key(key, target_peer_scope);
+            let peer_scope = self.denial_source_scope(&key);
+            self.publish_policy_filtered_key(key, peer_scope, target_peer_scope);
         }
         self.replacement_checkpoint(true);
         drop(newly_filtered);
         self.replacement_checkpoint(true);
     }
 
-    fn publish_policy_filtered_key(
-        &mut self,
-        key: PolicyFilteredRouteKey,
-        target_peer_scope: crate::route::AspaContextId,
-    ) {
-        let peer_scope = self
-            .ribs
+    /// The ASPA context of the route that `key` names.
+    fn denial_source_scope(&self, key: &PolicyFilteredRouteKey) -> crate::route::AspaContextId {
+        #[cfg(test)]
+        slice_timing::record_work("denial_source_scope_lookups", 1);
+        self.ribs
             .get(&key.source_peer)
             .and_then(|rib| rib.get(&key.prefix, key.path_id))
             .map_or(crate::route::AspaContextId::DEFAULT, |route| {
                 route.aspa_context
-            });
+            })
+    }
+
+    fn publish_policy_filtered_key(
+        &mut self,
+        key: PolicyFilteredRouteKey,
+        peer_scope: crate::route::AspaContextId,
+        target_peer_scope: crate::route::AspaContextId,
+    ) {
         self.publish_route_event(RouteEvent {
             event_id: 0,
             event_type: RouteEventType::PolicyFiltered,
@@ -9889,10 +9891,6 @@ impl RibManager {
         let latch_released = Arc::clone(&self.outbound_latch_released);
         let mut query_rx_open = true;
         let mut primary_run = PrimaryRunBudget::default();
-        // When a reload began to wait for pages of denied paths, moved on by
-        // the time of resyncs, and the time that its pages took since.
-        let mut awaited_since: Option<std::time::Instant> = None;
-        let mut awaited_pages = std::time::Duration::ZERO;
         // Whether the previous iteration ran a departure turn, and the longest
         // unit the live departure has run so far.
         let mut departure_turn = false;
@@ -10292,14 +10290,11 @@ impl RibManager {
             let sealed_owner = self.first_group_commit_remaining == Some(0)
                 && (self.first_group_pending_writer().is_some()
                     || self.optional_destination_retirement_active());
-            // A wait for denied paths is no job of the writer. It keeps the
-            // turn that it has while the queue is open, only without input.
-            let mut first_group_turn = deferred_intent.is_some()
-                || (sealed_owner && self.held_for_denial_records().is_none());
+            let mut first_group_turn = deferred_intent.is_some() || sealed_owner;
             if !first_group_turn
                 && (self.validation_walk_runnable()
                     || self.flowspec_validation_runnable()
-                    || self.denial_records_runnable()
+                    || self.denial_scans_runnable()
                     || self.dampening_history.retirement_pending())
                 && primary_run.take_owed_run(&self)
             {
@@ -10307,10 +10302,6 @@ impl RibManager {
                 continue;
             }
             let maintenance_progress = if first_group_turn {
-                // No reload waits now. The pages of a wait that begins later
-                // do not make up for the time before it.
-                awaited_since = None;
-                awaited_pages = std::time::Duration::ZERO;
                 false
             } else {
                 let released_read = self.serve_released_read();
@@ -10321,27 +10312,17 @@ impl RibManager {
                 let validated_flowspec = self.process_flowspec_validation_chunk();
                 let retired_dampening =
                     self.dampening_history.retire(ROUTES_RECEIVED_CHUNK_SIZE) > 0;
-                let pages_started = std::time::Instant::now();
-                let recorded_denials = self.advance_denial_records();
-                let page_time = pages_started.elapsed();
+                let told_denials = self.advance_denial_scans();
                 let progressed = validated_unicast
                     || validated_flowspec
                     || retired_dampening
-                    || recorded_denials
+                    || told_denials
                     || released_read;
                 if progressed {
                     self.drain_readiness_queries(None);
                     self.drain_queries(QUERY_BUDGET_PER_CHUNK);
                     tokio::task::yield_now().await;
                 }
-                if self.held_for_denial_records().is_some() {
-                    awaited_since.get_or_insert(pages_started);
-                    awaited_pages += page_time;
-                } else {
-                    awaited_since = None;
-                    awaited_pages = std::time::Duration::ZERO;
-                }
-
                 let release_pending = self.marker_release_pending();
                 if release_pending && !marker_release_armed {
                     marker_release_sleep
@@ -10551,13 +10532,6 @@ impl RibManager {
                 tokio::task::yield_now().await;
                 continue;
             }
-            // One UPDATE can take a hundred times longer than a page, and the
-            // caller of a waiting reload has a deadline. The pages get as much
-            // time as everything else. Resyncs do not count: they have their
-            // own pace, and input would wait for both of them.
-            let pages_owed = awaited_since.map_or(std::time::Duration::ZERO, |since| {
-                since.elapsed().saturating_sub(awaited_pages * 2)
-            });
             let accept_primary = self.can_receive_release_primary();
             let cutoffs = &self.expiry_cutoffs;
             // A re-armed startup Stage can be parked until its deadline. Keep
@@ -10655,7 +10629,7 @@ impl RibManager {
             if resync_due && matches!(self.owed_resume, OwedResume::Ready) && !self.rx.is_closed() {
                 let no_input =
                     self.pending_route_batches.is_empty() && (!accept_primary || backlog == 0);
-                if no_input || !pages_owed.is_zero() {
+                if no_input {
                     self.owed_resume = OwedResume::Wait;
                 }
             } else if resync_due {
@@ -10670,13 +10644,9 @@ impl RibManager {
                     "resync timer fired for dirty peers"
                 );
                 served_resync = true;
-                let started = std::time::Instant::now();
                 let tick = self.traced(PostCommitWork::ResyncTick, |manager| {
                     manager.resync_dirty_peers(false)
                 });
-                if let Some(since) = &mut awaited_since {
-                    *since += started.elapsed();
-                }
                 self.owed_resume = OwedResume::Wait;
                 if self.resync_timer_pending() {
                     self.metrics
@@ -10775,22 +10745,6 @@ impl RibManager {
                     continue;
                 }
                 self.fire_protocol_expiry(ExpiryTimer::SelectionDeferral, now);
-                continue;
-            }
-
-            // The pages that a reload waits for catch up before the jobs below,
-            // each of which admits ordinary input. The timers above had their
-            // turn, and get another after this budget.
-            if !pages_owed.is_zero() {
-                let started = std::time::Instant::now();
-                let budget = pages_owed.min(self.flush_poll_budget);
-                while self.held_for_denial_records().is_some() && started.elapsed() < budget {
-                    self.advance_denial_records();
-                    self.drain_readiness_queries(None);
-                    self.drain_queries(QUERY_BUDGET_PER_CHUNK);
-                    tokio::task::yield_now().await;
-                }
-                awaited_pages += started.elapsed();
                 continue;
             }
 
