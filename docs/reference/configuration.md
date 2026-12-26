@@ -1148,7 +1148,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 
 | Field                  | Type     | Required | Default | Description                                      |
 |------------------------|----------|----------|---------|--------------------------------------------------|
-| `address`              | string   | yes, unless interface-only | -- | Peer IP address (IPv4 or IPv6). Omit it only together with `interface` for an [interface-only neighbor](#interface-only-neighbors) |
+| `address`              | string   | yes, unless interface-only | -- | Peer IP address (IPv4 or IPv6). `0.0.0.0` is reserved for local injection. Omit it only together with `interface` for an [interface-only neighbor](#interface-only-neighbors) |
 | `interface`            | string   | IPv6 link-local only | -- | Interface name for `fe80::/10` / unnumbered peers |
 | `remote_asn`           | u32 or string | yes | --      | Peer's autonomous system number, or `"external"` (any ASN except `global.asn`) or `"internal"` (`global.asn`). Both string forms are checked against the ASN in the peer's OPEN |
 | `description`          | string   | no       | --      | Human-readable label (used in logs; defaults to address if absent) |
@@ -2424,6 +2424,7 @@ and unnumbered peering are unaffected.
 
 Peer groups are reusable neighbor templates defined at the top level under
 `[peer_groups.<name>]`. A neighbor can reference one with `peer_group = "..."`.
+The group name must contain a non-whitespace character.
 Explicit neighbor settings win over peer-group settings. Peer-group definitions
 can also be managed at runtime through the gRPC `PeerGroupService`; successful
 mutations persist back to TOML.
@@ -4797,6 +4798,7 @@ under `[policy.neighbor_sets.<name>]` and can match by exact neighbor address,
 remote ASN, and/or peer-group name. A policy statement references one with
 `match_neighbor_set = "..."`. Neighbor sets are also manageable at runtime via
 the gRPC `PolicyService`.
+The set name must contain a non-whitespace character.
 
 `addresses` cannot contain IPv6 link-local addresses. Two peers can both use
 `fe80::1` on different interfaces, and an address match cannot tell them apart.

@@ -124,7 +124,7 @@ async fn peer_evpn_output_and_rpc_errors() {
         next_page_token: "opaque-next-page".into(),
         total_count: 2,
         page_version: Some(proto::RoutePageVersion {
-            epoch: 1,
+            epoch: 7_854_820_900_572_690_473,
             generation: 2,
         }),
     };
@@ -149,7 +149,13 @@ async fn peer_evpn_output_and_rpc_errors() {
         );
         assert_eq!(value["total_count"], 2);
         assert_eq!(value["next_page_token"], "opaque-next-page");
-        assert_eq!(value["page_version"]["epoch"], 1);
+        assert_eq!(value["page_version"]["epoch"], "7854820900572690473");
+        let wrapped = run(
+            &server.addr,
+            &["-j", "--json-version", "1", "evpn", view, neighbor],
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&wrapped.stdout).unwrap();
+        assert_eq!(doc["data"]["page_version"], value["page_version"]);
         assert_eq!(value["page_version"]["generation"], 2);
     }
     assert_eq!(

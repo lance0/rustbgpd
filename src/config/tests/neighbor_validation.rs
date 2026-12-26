@@ -32,6 +32,12 @@ fn invalid_neighbor_address_rejected() {
 }
 
 #[test]
+fn local_injection_address_cannot_name_a_neighbor() {
+    let err = parse(&valid_toml().replace("10.0.0.2", "0.0.0.0")).unwrap_err();
+    assert!(err.to_string().contains("local injection"), "{err}");
+}
+
+#[test]
 fn duplicate_neighbor_address_rejected() {
     let toml_str = format!(
         r#"

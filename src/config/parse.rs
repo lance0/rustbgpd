@@ -526,6 +526,12 @@ pub(super) fn parse_neighbor_set(
     set: &NeighborSetConfig,
     peer_groups: &HashMap<String, PeerGroupConfig>,
 ) -> Result<NeighborSetMatch, ConfigError> {
+    if name.trim().is_empty() {
+        return Err(ConfigError::InvalidNeighborSet {
+            reason: "give the neighbor set a name containing a non-whitespace character"
+                .to_string(),
+        });
+    }
     if set.addresses.is_empty() && set.remote_asns.is_empty() && set.peer_groups.is_empty() {
         return Err(ConfigError::InvalidNeighborSet {
             reason: format!("neighbor_set {name:?} must not be empty"),

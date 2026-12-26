@@ -1144,7 +1144,7 @@ mod tests {
                 remote_asn: 64512,
                 description: String::new(),
                 hold_time: 90,
-                max_prefixes: 0,
+                max_prefixes: None,
                 families: vec!["ipv4_unicast".into()],
                 remove_private_as: String::new(),
                 peer_group: String::new(),
