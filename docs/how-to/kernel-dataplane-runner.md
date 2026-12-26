@@ -146,10 +146,10 @@ issue #187) so reviewers can distinguish real stability from flake masking.
   `interface_only_neighbors`. Ten further
   L3 selectors run only when the job's `vrf-available` probe loads the `vrf`
   kernel module, and skip otherwise: `l3_multipath`,
-  `managed_ip_vrf_ready`, `l3_all_active_writer`, `foreign_state_l3`,
-  `l3_route_event`, `l3_single_path_cycle`, `l3_foreign_route_cycle`,
-  `l3_router_mac_fdb_drift`, `route_dump_skip_decision`, and
-  `first_install_exclusive`.
+  `managed_ip_vrf_ready`, `l3_all_active_writer`, `first_install_exclusive`,
+  `route_dump_skip_decision`, `foreign_state_l3`, `l3_route_event`,
+  `l3_single_path_cycle`, `l3_foreign_route_cycle`, and
+  `l3_router_mac_fdb_drift`.
   Between `blackhole_discard` and `bfd_runtime`, the job also runs a supplementary
   `bfd_runtime_ipv4` step with `AF_INET6` denied by a seccomp profile, proving
   the IPv4 BFD path does not depend on that family. It is deliberately outside
