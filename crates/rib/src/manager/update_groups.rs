@@ -42,7 +42,7 @@ use rustbgpd_policy::{NextHopAction, PolicyAction, PolicyChain, chain_default_pe
 use rustbgpd_wire::{Afi, BgpRole, LargeCommunity, Prefix, Safi, VpnAddressFamily, VpnRouteKey};
 use tracing::{debug, info, warn};
 
-use super::denials_told::{DenialsTold, denials_after};
+use super::denials_told::{DenialsTold, denials_after, last_denied};
 use super::distribution::OutboundCommitBatch;
 use super::flowspec_validation::prefix_covers;
 use crate::adj_rib_in::AdjRibIn;
@@ -971,6 +971,8 @@ pub(in crate::manager) struct NumberedDenials {
     paths: BTreeMap<Prefix, GroupDenials>,
     /// `GroupRibOut::installed_denials`.
     pub(in crate::manager) installed: u64,
+    /// The paths of a prefix that a page frees in part.
+    retiring: Option<RetiringDenials>,
 }
 
 impl NumberedDenials {
@@ -983,15 +985,33 @@ impl NumberedDenials {
         self.paths.is_empty()
     }
 
+    /// How many denied paths are left.
     #[cfg(test)]
     pub(in crate::manager) fn len(&self) -> usize {
-        self.paths.len()
+        let retiring = self.retiring.as_ref().map_or(0, ExactSizeIterator::len);
+        self.paths.values().map(GroupDenials::len).sum::<usize>() + retiring
     }
 
-    /// Free one page of rows. `true` if none is left.
+    /// Free one page of prefixes, and of the paths of those that have several.
+    /// `true` if none is left.
     pub(in crate::manager) fn release_page(&mut self) -> bool {
         let mut budget = crate::loc_rib::registration_page_rows();
-        PolicyRows::retire_ordered(&mut self.paths, &mut budget, drop)
+        loop {
+            if !crate::adj_rib_out::retire_owned_iter(&mut self.retiring, &mut budget, &mut || {}) {
+                return false;
+            }
+            if self.paths.is_empty() {
+                return true;
+            }
+            if budget == 0 {
+                return false;
+            }
+            budget -= 1;
+            let (_, paths) = self.paths.pop_first().expect("not empty");
+            if paths.len() > 1 {
+                self.retiring = Some(paths.into_iter());
+            }
+        }
     }
 }
 
@@ -2942,6 +2962,7 @@ impl GroupRibOut {
         NumberedDenials {
             paths: std::mem::take(&mut self.policy_filtered),
             installed: self.installed_denials,
+            retiring: None,
         }
     }
 
@@ -3030,7 +3051,10 @@ impl GroupRibOut {
                 let now = self.policy_filtered.get(&prefix);
                 let same = now.map_or(0, GroupDenials::len) == denials.len()
                     && now
-                        .is_none_or(|now| now.iter().all(|(path, _)| denials.get(path).is_some()));
+                        .into_iter()
+                        .flat_map(GroupDenials::iter)
+                        .inspect(|_| checkpoint())
+                        .all(|(path, _)| denials.get(path).is_some());
                 if !same {
                     self.log_inventory_write((prefix, 0));
                 }
@@ -3144,6 +3168,10 @@ impl GroupRibOut {
         after: Option<Prefix>,
     ) -> impl Iterator<Item = (&Prefix, &GroupDenials)> {
         denials_after(&self.policy_filtered, index, after)
+    }
+
+    pub(in crate::manager) fn last_denied(&self, index: usize) -> Option<Prefix> {
+        last_denied(&self.policy_filtered, index)
     }
 
     /// Whether any group denial falls in `prefixes`, walking the smaller side.

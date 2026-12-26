@@ -1417,11 +1417,14 @@ type RefusedKeys<'a> = (&'a HashSet<ExactExportKey>, u32);
 
 /// The refused keys of the routes that a staging pass handled without
 /// offering them. A refused row is not in Adj-RIB-Out, so each pass offers it
-/// again for as long as the client may have it.
+/// again for as long as the client may have it. The work is one lookup for
+/// each path ID of a handled route or one for each of the client's refused
+/// keys, whichever is less: the highest path ID may be another client's.
 fn stale_refusals<K: Fn(u32) -> ExactExportKey>(
     refused: Option<RefusedKeys<'_>>,
     send_limits: Option<&HashMap<(Afi, Safi), u32>>,
-    handled: impl Iterator<Item = ((Afi, Safi), K)>,
+    handled: impl Iterator<Item = ((Afi, Safi), K)> + Clone,
+    was_handled: impl Fn(&ExactExportKey) -> bool,
     offered: impl Iterator<Item = ExactExportKey>,
     checkpoint: &mut impl FnMut(),
 ) -> Vec<ExactExportKey> {
@@ -1429,11 +1432,25 @@ fn stale_refusals<K: Fn(u32) -> ExactExportKey>(
     let Some((refused, path_id_max)) = refused else {
         return stale;
     };
-    for (family, key_at) in handled {
+    let highest = |family| {
         let send_max = send_limits.and_then(|limits| limits.get(&family).copied());
-        for path_id in 0..=path_id_max.min(send_max.unwrap_or(0)) {
-            checkpoint();
-            stale.extend(Some(key_at(path_id)).filter(|key| refused.contains(key)));
+        path_id_max.min(send_max.unwrap_or(0))
+    };
+    let mut lookups = 0;
+    let fewer_refused = handled.clone().any(|(family, _)| {
+        checkpoint();
+        lookups += highest(family) as usize + 1;
+        lookups > refused.len()
+    });
+    if fewer_refused {
+        let handled_keys = refused.iter().inspect(|_| checkpoint());
+        stale.extend(handled_keys.filter(|key| was_handled(key)).cloned());
+    } else {
+        for (family, key_at) in handled {
+            for path_id in 0..=highest(family) {
+                checkpoint();
+                stale.extend(Some(key_at(path_id)).filter(|key| refused.contains(key)));
+            }
         }
     }
     if !stale.is_empty() {
@@ -8464,6 +8481,7 @@ impl RibManager {
                     })
                     .flatten()
                     .or_else(|| {
+                        let vpn = vpn.then_some(&vpn_announce[..]);
                         self.level_admitted_counts(peer, receipt, &announce, &withdraw, vpn)
                     })
             } else {
@@ -14144,16 +14162,20 @@ impl RibManager {
     /// group after the send, in each family that nothing holds and no release
     /// still walks. The group table already has the change, so its counts of
     /// the families that the send names are the writer's, up to the writer's
-    /// own maximum. The other counts stay, as does the one of a VPN family
-    /// that waits. The table has no count of host routes, so a changed one
-    /// makes that count unknown.
+    /// own maximum. The other counts stay. The table has no count of host
+    /// routes, so a changed one makes that count unknown.
+    ///
+    /// `vpn` has the VPN routes of a send that changes any. Before its own turn
+    /// in the release of a VPN family, a writer lacks what the group had before
+    /// the wait. Until then its count grows by the routes it is sent. One that
+    /// is sent twice counts twice, but never above the count of the group.
     pub(in crate::manager) fn level_admitted_counts(
         &self,
         peer: PeerId,
         mut counts: [usize; 8],
         announce: &[crate::route::Route],
         withdraw: &[(Prefix, u32)],
-        vpn: bool,
+        vpn: Option<&[crate::route::VpnRibRoute]>,
     ) -> Option<[usize; 8]> {
         if self.dirty_peers.contains(&peer) {
             return None;
@@ -14179,8 +14201,15 @@ impl RibManager {
                 counts[slot] = len;
                 counts[4 + slot] = len;
             }
-            if vpn && !self.selection_deferred((afi, Safi::MplsVpn)) {
-                counts[2 + slot] = self.grouped_exportable_vpn_lens(peer)?[slot];
+            if let Some(vpn) = vpn {
+                let family = (afi, Safi::MplsVpn);
+                let mut len = self.grouped_exportable_vpn_lens(peer)?[slot];
+                if self.selection_peer_convergence_held(peer, family) {
+                    let rows = vpn.iter().inspect(|_| self.replacement_checkpoint(false));
+                    let sent = rows.filter(|route| route.afi_safi() == family).count();
+                    len = len.min(counts[2 + slot] + sent);
+                }
+                counts[2 + slot] = len;
             }
         }
         Some(counts)

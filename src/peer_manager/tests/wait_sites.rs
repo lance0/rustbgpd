@@ -2905,6 +2905,12 @@ const SESSION_SWEEP_SITES: &[(&str, usize, &str)] = &[
         "individual import and export installs, each 500 ms for admission and acknowledgement",
     ),
     (
+        "policy.rs::hot_apply_session_policy",
+        1,
+        "the answer of a session that took the policy before the 500 ms deadline: it replies in \
+         the same turn, without an await, or drops the reply when it exits",
+    ),
+    (
         "lifecycle.rs::set_graceful_shutdown",
         1,
         "the graceful-shutdown toggles of every targeted peer",
