@@ -547,7 +547,6 @@ impl RibManager {
 
     /// Whether the live job still has routes of its source to mark or remove.
     /// One that only delivers does not.
-    #[cfg(test)]
     pub(super) fn paging_source_input(&self) -> bool {
         self.paging_retention()
             || (self.source_departure.as_ref()).is_some_and(|work| work.input_pending())
@@ -935,6 +934,8 @@ impl RibManager {
             if let Some(after) = after {
                 after.finish(self, source);
             }
+            // The hold may have waited only for these pages.
+            self.settle_selection_sessions();
             if had_input {
                 super::slice_timing::source_departure_finished(source);
             }

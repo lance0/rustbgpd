@@ -1941,39 +1941,42 @@ returned. Without long-lived graceful restart, that last case counts
 `selection_release` if a selection hold also keeps the table from the pages.
 
 **During a selection hold or release.** The pages run beside the release of a
-family. They also run beside a unicast family that waits for a neighbor, if the
+family. They also run beside a unicast family whose selection is held, if the
 Loc-RIB has no route of that family. The source can have some, also on the same
 session as routes of a released family: they go through the same pages, which
-select and send nothing for them. This holds for every use of the pages: a
-restart, a restart timer or long-lived stale time that ends, the End-of-RIB
-below, and a source whose routes leave with its session. A page reads, for each
-of its prefixes, the paths of all sources and whether the family is held.
-Neither the release nor a timer runs between two pages, and what could end or
-start a hold, change a policy or a limit, or change one of the source's prefixes
-waits in queue order for the last page. So no page sees another hold than the
-first one did. A prefix that the release was still selecting is selected again.
+select and send nothing for them. If the source is the last neighbor that the
+family waits for, and its session or its own End-of-RIB ends the wait, the hold
+goes on until the last page and ends in the turn of that page. The release then
+selects each prefix once, without the routes that left. If the time of such a
+hold is over between two pages, it still ends with the last one, and no other
+work comes before. This holds for every use of the pages: a restart, a restart
+timer or long-lived stale time that ends, the End-of-RIB below, and a source
+whose routes leave with its session. A page reads, for each of its prefixes, the
+paths of all sources and whether the family is held. Neither the release nor a
+timer runs between two pages, and what could end or start a hold, change a
+policy or a limit, or change one of the source's prefixes waits in queue order
+for the last page. So no page sees another hold than the first one did. A prefix
+that the release was still selecting is selected again.
 
-A source takes one step, counted as `selection_release`, when it is the last
-neighbor that a family waits for and its session or, after a restart, its
-End-of-RIB ends the wait; when no awaited neighbor has connected yet; when the
-Loc-RIB has a route of a family that waits, such as an injected blackhole; when
-a family other than IPv4 and IPv6 unicast is held; and when the release of a
-family is over except for a neighbor's refresh after a session collision, or
-still waits for a validation walk. If the source was the last one, the same turn
-starts the release. After a collision, a client at its outbound prefix limit
-also gets no withheld route until the refresh ends, so pages that withdraw first
-would leave it with fewer routes until then.
+A source takes one step, counted as `selection_release`, in four states:
 
-A restart that only sets flags needs none of these conditions. It does so if BMP
-Loc-RIB monitoring is off, each unicast family with routes enters the restart
-phase, and no route from an earlier restart is deleted. Its pages select, stage
-and send nothing, and run beside a hold or a release of any family.
+- No neighbor that a family waits for has connected yet.
+- The Loc-RIB already has a route of a unicast family that waits, such as an
+  injected blackhole.
+- A unicast family waits only for a neighbor's route refresh after a session
+  collision, while it is released or later. A client at its outbound prefix
+  limit gets no withheld route until the refresh ends, so pages that withdraw
+  first would leave it with fewer routes until then.
+- A family other than IPv4 and IPv6 unicast waits.
+
+A restart that only sets flags runs in pages in these states too. It does so if
+BMP Loc-RIB monitoring is off, each unicast family with routes enters the
+restart phase, and no route from an earlier restart is deleted. Its pages
+select, stage and send nothing, and run beside a hold or a release of any
+family.
 
 In all cases a release finishes the page it has open and waits for the last page
-of the source. If the source's routes stay, so does a release that is small
-enough to run in a single turn. If the
-source was the last one that a family waited for, that family's release starts
-after the pages. What arrives between two pages follows *What a live departure
+of the source. What arrives between two pages follows *What a live departure
 job holds*: the source's return, another session's end, a joining or leaving
 client, a policy reload and the End-of-RIB that ends another family's hold wait
 in queue order for the last page.
@@ -2089,10 +2092,9 @@ poll. Receivers observe their final withdrawals and negotiated markers on
 their own session writers.
 
 In a selection hold after a planned restart, a teardown runs in pages under the
-conditions named under *During a selection hold or release* above. Losing the
-last neighbor that a family waits for still needs synchronous selection. So do
-mixed-family sources (including retained VPN, labeled or EVPN storage),
-conditional advertisement and FlowSpec validation.
+conditions named under *During a selection hold or release* above. Mixed-family
+sources (including retained VPN, labeled or EVPN storage), conditional
+advertisement and FlowSpec validation still need synchronous selection.
 During cleanup of 1,230,000 keys on a hosted VM,
 unicast readiness checkpoints were under 2 ms apart and in-process replies
 arrived within 50 ms. The corresponding VPN figures were under 10 ms and

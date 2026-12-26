@@ -5,6 +5,8 @@ use super::selection_deferral_dirty_rtbh::{WAITER, manager_with_dormant_waiter};
 use super::*;
 use crate::manager::ROUTES_RECEIVED_CHUNK_SIZE as PAGE;
 
+mod last_source;
+
 /// Rows of another source, so that no release here is small enough to finish
 /// in the turn that starts it.
 const OTHERS: u32 = 64;
@@ -150,19 +152,29 @@ enum Waits {
     Both,
 }
 
+fn manager_waiting_for(
+    waiters: &[(Ipv4Addr, &[(Afi, Safi)])],
+) -> (mpsc::Sender<RibUpdate>, RibManager) {
+    let (tx, rx) = mpsc::channel(16);
+    let waiters = waiters
+        .iter()
+        .map(|&(address, families)| SelectionDeferralWaiterConfig {
+            peer: peer_v4(address).into(),
+            families: families.to_vec(),
+        })
+        .collect();
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_selection_deferral(SelectionDeferralConfig {
+            timeout: Duration::from_mins(20),
+            waiters,
+        });
+    (tx, manager)
+}
+
 /// A manager that waits for a neighbor for each family. Only that of IPv6 is
 /// connected.
 fn manager_with_two_waiters() -> (mpsc::Sender<RibUpdate>, RibManager) {
-    let (tx, rx) = mpsc::channel(16);
-    let waiter = |address, family| SelectionDeferralWaiterConfig {
-        peer: peer_v4(address).into(),
-        families: vec![family],
-    };
-    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
-        .with_selection_deferral(SelectionDeferralConfig {
-            timeout: Duration::from_mins(20),
-            waiters: vec![waiter(WAITER, FAMILY), waiter(IPV6_WAITER, IPV6)],
-        });
+    let (tx, mut manager) = manager_waiting_for(&[(WAITER, &[FAMILY]), (IPV6_WAITER, &[IPV6])]);
     for message in receive_only_waiter(peer_v4(IPV6_WAITER), 1, &[IPV6]) {
         manager.handle_update(message);
     }

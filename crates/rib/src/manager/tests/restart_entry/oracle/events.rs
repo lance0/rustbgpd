@@ -153,19 +153,23 @@ fn other_rows() -> Vec<Route> {
 }
 
 impl Side {
-    /// A manager that waits for both of [`AWAITED`].
-    async fn held(entry: Entry, monitored: bool) -> Self {
+    /// A manager that waits for both of [`AWAITED`], and for the source in
+    /// `families`.
+    async fn held(entry: Entry, monitored: bool, families: &[(Afi, Safi)]) -> Self {
         crate::loc_rib::TEST_PAGE_ROWS.set(PAGE);
         let (bmp, monitor) = mpsc::channel(4096);
         let mut side = Self::with(entry, |manager| {
             let mut manager = manager.with_selection_deferral(SelectionDeferralConfig {
                 timeout: Duration::from_mins(5),
                 waiters: AWAITED
-                    .map(|(address, family)| SelectionDeferralWaiterConfig {
+                    .map(|(address, family)| (address, vec![family]))
+                    .into_iter()
+                    .chain([(SOURCE, families.to_vec())])
+                    .map(|(address, families)| SelectionDeferralWaiterConfig {
                         peer: peer_v4(address).into(),
-                        families: vec![family],
+                        families,
                     })
-                    .into(),
+                    .collect(),
             });
             manager.actor_turn_check = Some(count_release_page_turn);
             if monitored {
@@ -503,12 +507,17 @@ async fn check(
     // A client at its limit gets the withheld routes within a second or so.
     let settled = Duration::from_millis(if limit.is_some() { 3000 } else { 100 });
     let mut met_pages = false;
-    let mut reference: Option<Vec<(Outcome, _)>> = None;
+    let mut reference: Option<Vec<(Outcome, BTreeMap<Prefix, String>)>> = None;
     for entry in [Entry::Full, Entry::Paged(PAGE)] {
         let mut side = match job {
-            Job::Release { .. } => Side::held(entry, false).await,
-            Job::Held { step, both, .. } => {
-                let mut side = Side::held(entry, step == held::Step::Monitored).await;
+            Job::Release { .. } => Side::held(entry, false, &[]).await,
+            Job::Held { step, phase, both } => {
+                let families: &[_] = match (phase, both) {
+                    (held::Phase::LastSource, false) => &[FAMILY],
+                    (held::Phase::LastSource, true) => &[FAMILY, (Afi::Ipv6, Safi::Unicast)],
+                    _ => &[],
+                };
+                let mut side = Side::held(entry, step == held::Step::Monitored, families).await;
                 side.both = both;
                 side
             }
@@ -546,6 +555,16 @@ async fn check(
             side.awaited_end(0).await;
             tokio::time::sleep(settled).await;
             side.outcome().await;
+        } else if let Job::Held {
+            phase: held::Phase::LastSource,
+            ..
+        } = job
+        {
+            side.awaited_end(0).await;
+            side.awaited_end(1).await;
+            tokio::time::sleep(settled).await;
+            side.outcome().await;
+            assert!(side.wires.values().all(|(_, table)| table.is_empty()));
         } else if let Job::Release { ipv6_waits }
         | Job::Held {
             phase: held::Phase::Releasing { ipv6_waits },
@@ -639,8 +658,20 @@ async fn check(
                 "{event:?} no page in the release"
             );
         }
-        if let Some(reference) = &reference {
-            for (index, (got, want)) in outcomes.iter_mut().zip(reference).enumerate() {
+        if let Some(reference) = reference.take() {
+            for (index, (got, mut want)) in outcomes.iter_mut().zip(reference).enumerate() {
+                if let Job::Held {
+                    phase: held::Phase::LastSource,
+                    ..
+                } = job
+                {
+                    // A release that starts earlier can beat a second path
+                    // that leaves before the pages are done. BMP is not told
+                    // the reason for a winner again when a loser leaves.
+                    for state in got.1.values_mut().chain(want.1.values_mut()) {
+                        state.truncate(state.find("reason:").unwrap_or(state.len()));
+                    }
+                }
                 if let Job::Held {
                     phase: held::Phase::BothWait,
                     ..
@@ -651,7 +682,7 @@ async fn check(
                     got.0.fib_woken &= want.0.fib_woken;
                 }
                 assert_eq!(
-                    *got, *want,
+                    *got, want,
                     "{job:?} {event:?} long_lived={long_lived} {ranks:?} turns={turns} \
                      point={index}"
                 );

@@ -7811,7 +7811,11 @@ impl RibManager {
                     {
                         record.evpn_end_of_rib = true;
                     }
-                    if let Some(transition) = selection_transition {
+                    // Pages that remove what the source did not send again come
+                    // first, and the end of their job ends the hold.
+                    if let Some(transition) = selection_transition
+                        && !self.paging_source_input()
+                    {
                         self.apply_selection_deferral_transitions(
                             [transition],
                             "all current-session End-of-RIB markers received",
