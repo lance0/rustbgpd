@@ -795,3 +795,37 @@ fn a_vpn_release_evaluates_each_touched_key_once_for_a_group() {
         }
     }
 }
+
+/// A dataset refresh during a hold leaves the held rows of a table as they
+/// were, so no other client may share that table before it is evaluated again.
+#[test]
+fn a_table_refreshed_during_a_hold_is_not_shared() {
+    let family = (Afi::Ipv4, Safi::Unicast);
+    for refreshed in [false, true] {
+        let handle = dataset("denied", &[]);
+        let (old, new) = (policy(&dataset("blocked", &[])), policy(&handle));
+        let change = Change::PolicyTogether;
+        let mut case = case(family, change, true, 4, &old, false, Record::Kept);
+        let peers: Vec<_> = case.clients.iter().map(|client| client.peer).collect();
+        reload_together(&mut case.manager, &peers[..2], &new);
+        case.settle();
+        case.hold(LEDGER);
+        if refreshed {
+            case.refresh(&handle, true);
+        }
+        let replacements = (peers[2..].iter())
+            .map(|peer| crate::update::PeerExportPolicyReplacement {
+                peer: *peer,
+                export_policy: Some(new.clone()),
+                original_registration: None,
+            })
+            .collect();
+        let (reply, mut left) = oneshot::channel();
+        (case.manager).handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements,
+            reply,
+        });
+        let expected = if refreshed { &peers[2..] } else { &[] };
+        assert_eq!(left.try_recv().unwrap().unwrap(), expected);
+    }
+}
