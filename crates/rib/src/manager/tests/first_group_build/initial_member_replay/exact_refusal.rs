@@ -239,3 +239,75 @@ async fn a_logged_route_that_is_gone_again_does_not_stay_refused() {
         HashSet::from([keys[2].clone()])
     );
 }
+
+/// A sent route is refused in a new form and then withdrawn, and the pages
+/// start over before the repair of that change. The refusal ends all the
+/// same, so the next one is counted.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_of_a_withdrawn_route_ends_when_the_pages_start_over() {
+    use crate::manager::tests::exportability::message_too_long_rejections;
+
+    let (mut manager, _tx, _) = replay_fixture();
+    let peer = receiver(1);
+    let mut rx = member(&mut manager, peer, 1, false, false);
+    let first = first_page(&mut manager, &mut rx);
+    let prefix = first.announce[0].prefix;
+    let key = ExactExportKey::Unicast(prefix, 0);
+    let encoder = MockExactExportEncoder::accepting(1);
+    encoder.set_profile(2, [key.clone()]);
+    manager.peer_export_encoders.insert(peer, encoder);
+    let rejections = |m: &RibManager| message_too_long_rejections(m, peer, "ipv4_unicast");
+    let replace = || test_routes_received(peer_v4(SOURCE), vec![route(prefix, SOURCE, 200)]);
+
+    manager.handle_update(replace());
+    drain_route_chunks(&mut manager);
+    let mut gone = test_routes_received(peer_v4(SOURCE), vec![]);
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut gone else {
+        unreachable!()
+    };
+    withdrawn.push((prefix, 0));
+    manager.handle_update(gone);
+    drain_route_chunks(&mut manager);
+
+    // Commit the logged refusal, then force a rescan before its repair turn.
+    drop(first);
+    manager.wake_initial_member_replay();
+    manager.advance_pending_initial_registration();
+    let held = rx.try_recv().expect("withdrawal of admitted route");
+    assert!(held.unicast_withdrawals().copied().eq([(prefix, 0)]));
+    assert!(manager.peer_unexportable[&peer].contains(&key));
+    assert!((rejections(&manager) - 1.0).abs() < f64::EPSILON);
+    let (reply, result) = oneshot::channel();
+    manager.handle_update(RibUpdate::RefreshPeerOutbound {
+        peer,
+        reply,
+        done: None,
+    });
+    assert!(manager.is_initial_member_replay(peer));
+    drop(held);
+    let mut last = false;
+    for _ in 0..1024 {
+        manager.wake_initial_member_replay();
+        manager.advance_pending_initial_registration();
+        while let Ok(page) = rx.try_recv() {
+            assert!(page.announce.iter().all(|row| row.prefix != prefix));
+            last |= page.end_of_rib.contains(&FAMILY);
+        }
+        if last {
+            break;
+        }
+    }
+    assert!(last, "no End-of-RIB after forced refresh");
+    result.await.unwrap().unwrap();
+    let stale = manager
+        .peer_unexportable
+        .get(&peer)
+        .is_some_and(|keys| keys.contains(&key));
+    manager.handle_update(replace());
+    drain_route_chunks(&mut manager);
+    let count = rejections(&manager);
+    assert!(
+        !stale && (count - 2.0).abs() < f64::EPSILON,
+        "stale refusal at End-of-RIB: {stale}; expected two distinct rejections, got {count}"
+    );
+}

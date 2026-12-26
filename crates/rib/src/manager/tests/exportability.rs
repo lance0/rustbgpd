@@ -4013,12 +4013,17 @@ fn assert_targeted_unindexed_rejection_retirement_flat(family: UnindexedRejectio
         }
         while target_rx.try_recv().is_ok() {}
         assert_eq!(manager.peer_unexportable[&target], rejected_keys);
+        // Staging ends the refusals of FlowSpec rules for a client that it
+        // reaches. With a full writer they are left to this retirement.
+        let full = matches!(family, UnindexedRejectionFamily::FlowSpec)
+            .then(|| super::outbound_prefix_limits::fill_writer(&manager, target));
         let before = manager.test_exact_export_liveness_reads;
         let visits_before = manager
             .test_exact_export_liveness_row_visits
             .load(std::sync::atomic::Ordering::Relaxed);
         family.withdraw(&mut manager, peer_v4(source_ip(0)), source_ip(0), withdrawn);
         assert!(!manager.peer_unexportable.contains_key(&target));
+        drop(full);
         (
             manager.test_exact_export_liveness_reads - before,
             manager
@@ -5286,4 +5291,58 @@ async fn a_stopped_refusal_stays_until_the_update_is_sent() {
     });
     assert_eq!(delivered(out_rx.try_recv().unwrap()).vpn_announce.len(), 2);
     assert!(!marked(&manager), "refresh sent");
+}
+
+/// A refused VPN route is replaced by one whose `SRv6` service cannot be used.
+/// The refusal ends, also for a client that was behind and has caught up.
+#[tokio::test]
+async fn a_refusal_of_an_unusable_private_vpn_route_ends_after_a_resync() {
+    let source = Ipv4Addr::new(192, 0, 2, 10);
+    let peer_ip = Ipv4Addr::new(10, 0, 1, 1);
+    let peer = peer_v4(peer_ip);
+    for behind in [false, true] {
+        let route = make_vpn_rib_route(source, 0, 100, 100);
+        let key = ExactExportKey::Vpn(route.key());
+        let (mut manager, _dummy, mut out_rx) = setup_refusal_manager(
+            source,
+            peer_ip,
+            vec![(Afi::Ipv4, Safi::MplsVpn)],
+            [key.clone()],
+            true,
+            16,
+            vec![],
+        );
+        let receive = |manager: &mut RibManager, route| {
+            manager.handle_update(RibUpdate::VpnRoutesReceived {
+                peer: peer_v4(source),
+                session_id: 0,
+                announced: vec![route],
+                withdrawn: vec![],
+            });
+        };
+        receive(&mut manager, route.clone());
+        while out_rx.try_recv().is_ok() {}
+        assert!(manager.peer_unexportable[&peer].contains(&key));
+
+        if behind {
+            // One unread row uses up the client's credit.
+            manager.outbound_row_credit_override = Some(1);
+            receive(&mut manager, make_vpn_rib_route(source, 1, 100, 100));
+            manager.mark_outbound_dirty(peer);
+        }
+        let mut unusable = route;
+        AttrSet::edit(&mut unusable.attributes, |attributes| {
+            attributes.push(crate::srv6::tests::unusable_service());
+        });
+        assert!(!crate::srv6::vpn_eligible(&unusable));
+        receive(&mut manager, unusable);
+        while out_rx.try_recv().is_ok() {}
+        super::drain_resync_ticks(&mut manager);
+        assert!(!manager.dirty_peers.contains(&peer));
+        assert_eq!(
+            manager.peer_unexportable.get(&peer),
+            None,
+            "behind {behind}"
+        );
+    }
 }
