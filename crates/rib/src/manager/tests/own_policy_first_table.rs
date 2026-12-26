@@ -5,8 +5,8 @@
 use super::cursor_presize::rpol_chain;
 use super::orr_and_held_first_table::{
     PageSizeGuard, Reader, Rng, V4, V6, eor, ibgp_route, install_limits, local_blackhole_route,
-    received, register_rr_source, register_rr_source_with_families, rr_client_peer_up, v4_prefix,
-    v6_prefix,
+    received, register_rr_source, register_rr_source_with_families, rr_client_peer_up, setting,
+    v4_prefix, v6_prefix,
 };
 use super::update_groups::deny_statement;
 use super::*;
@@ -515,6 +515,11 @@ impl Arm {
             event,
             Event::Refresh | Event::Resend | Event::Slow(_) | Event::Release
         );
+        // What a member did not read yet was sent under the denials of its
+        // group. They are not its own at once when it leaves.
+        self.judged |= matches!(event, Event::Slow(_))
+            && self.m.grouped_member_of(client).is_some()
+            && self.rx.as_ref().is_some_and(|rx| !rx.is_empty());
         match event {
             Event::Policy(policy) => {
                 let (reply, _) = oneshot::channel();
@@ -830,9 +835,13 @@ fn run_seed(seed: u64) {
 
 #[test]
 fn own_policy_random_histories_match_one_turn_join() {
+    // A member turns slow before it read its End-of-RIB.
+    const UNREAD: [u64; 4] = [8022, 26_014, 32_430, 35_194];
     let _g = PageSizeGuard::set(3, 12);
-    for s in 0..1_024u64 {
-        run_seed(s);
+    let first = setting("HOLD_FIRST", 0);
+    match setting("HOLD_SEEDS", 0) {
+        0 => (0..1_024).chain(UNREAD).for_each(run_seed),
+        count => (first..first + count).for_each(run_seed),
     }
 }
 
