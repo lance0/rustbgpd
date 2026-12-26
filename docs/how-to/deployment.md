@@ -897,12 +897,12 @@ detects during the read, but a paused writer can leave valid, incomplete TOML.
 ```sh
 systemctl status rustbgpd            # is it running?
 journalctl -u rustbgpd -f            # follow logs
-systemctl reload rustbgpd            # SIGHUP → config reload
+sudo systemctl reload rustbgpd       # SIGHUP → config reload
 sudo rbgp reload                     # SIGHUP, wait, print the outcome receipt
-rbgp config last-reload              # outcome of the latest settled reload
-rbgp config diff /etc/rustbgpd/config.toml  # installed file vs running config
-rbgp prepare-restart && systemctl restart rustbgpd  # restart; neighbors with graceful restart keep the routes
-systemctl restart rustbgpd           # full restart (state drained)
+sudo rbgp config last-reload         # outcome of the latest settled reload
+sudo rbgp config diff /etc/rustbgpd/config.toml  # installed file vs running config
+sudo rbgp prepare-restart && sudo systemctl restart rustbgpd  # restart; neighbors with graceful restart keep the routes
+sudo systemctl restart rustbgpd      # full restart (state drained)
 ```
 
 [Planned restart](../reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors)

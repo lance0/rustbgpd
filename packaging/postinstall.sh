@@ -54,8 +54,13 @@ if [ -n "$active" ]; then
         # The config is the last argument of the unit's ExecStart.
         config=$(systemctl show -P ExecStart "$unit" 2>/dev/null |
             sed -n 's/.*argv\[\]=\([^;]*\) ;.*/\1/p' | awk '{ print $NF }')
+        user=$(systemctl show -P User "$unit" 2>/dev/null || true)
+        case "$user" in
+            ''|root) check_prefix= ;;
+            *) check_prefix="sudo -u $user " ;;
+        esac
         echo "  $unit:"
-        echo "    /usr/bin/rustbgpd --check --strict ${config:-<its config>}"
+        echo "    ${check_prefix}/usr/bin/rustbgpd --check --strict ${config:-<its config>}"
         echo "    systemctl restart $unit"
     done
     echo "Then check that 'rbgp health' on each unit's API (--addr for a template"
