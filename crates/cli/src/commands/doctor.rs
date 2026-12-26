@@ -3786,17 +3786,7 @@ fn disk_space_check(name: &str, dir: &Path, fail: &str, warn: &str) -> Check {
     }
 }
 
-fn disk_space_check_for_free(name: &str, dir: &Path, free: u64, fail: &str, warn: &str) -> Check {
-    disk_space_check_for_free_at(name, dir, free, fail, warn)
-}
-
-fn disk_space_check_for_free_at(
-    name: &str,
-    shown: &Path,
-    free: u64,
-    fail: &str,
-    warn: &str,
-) -> Check {
+fn disk_space_check_for_free(name: &str, shown: &Path, free: u64, fail: &str, warn: &str) -> Check {
     let (status, verdict) = if free < STATE_DIR_DISK_FAIL_BYTES {
         (CheckStatus::Fail, fail)
     } else if free < STATE_DIR_DISK_WARN_BYTES {
@@ -3808,7 +3798,7 @@ fn disk_space_check_for_free_at(
         name: name.to_string(),
         status,
         detail: format!(
-            "free space on {}: {} — {verdict}",
+            "free space for {}: {} — {verdict}",
             shown.display(),
             human_bytes(free)
         ),
@@ -3820,98 +3810,64 @@ fn filesystem_id(path: &Path) -> Option<u64> {
     fs::metadata(path).ok().map(|metadata| metadata.dev())
 }
 
-/// Resolve a config path the way persisted writes do: canonicalize the
-/// existing target, or its parent plus the final name when it does not exist.
-fn config_disk_target(path: &Path) -> std::io::Result<PathBuf> {
-    match fs::canonicalize(path) {
-        Ok(real) => Ok(real),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let name = path.file_name().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("path {} has no file name", path.display()),
-                )
-            })?;
-            let parent = path.parent().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("path {} has no parent", path.display()),
-                )
-            })?;
-            Ok(fs::canonicalize(parent)?.join(name))
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn shown_config_dir(shown_config: &Path) -> PathBuf {
-    let raw_parent = shown_config
-        .parent()
-        .map_or_else(PathBuf::new, Path::to_path_buf);
-    config_disk_target(shown_config)
-        .ok()
-        .and_then(|target| target.parent().map(Path::to_path_buf))
-        .unwrap_or(raw_parent)
-}
-
-/// Free space in the folder of the config file's resolved write target,
-/// unless `state_dir.disk` already reports that same filesystem. An
-/// unreadable `/proc/<pid>/root` view is skipped, matching config freshness;
-/// a real stat error stays yellow.
+/// Free space where the config file is stored, unless `state_dir.disk`
+/// already reports that same filesystem. Stat on the file itself follows a
+/// symlink and keeps `/proc/<pid>/root` in the daemon's namespace; a missing
+/// file falls back to its unresolved parent folder. An unreadable path is
+/// skipped, matching config freshness; a real stat error stays yellow.
 fn config_dir_disk_checks(
     config_file: &Path,
     shown_config: &Path,
     state_disk_dir: Option<&Path>,
 ) -> Vec<Check> {
-    let shown_dir = shown_config_dir(shown_config);
-    let target = match config_disk_target(config_file) {
-        Ok(target) => target,
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return Vec::new(),
-        Err(error) => {
-            return vec![Check {
-                name: "config_dir.disk".to_string(),
-                status: CheckStatus::Warn,
-                detail: format!(
-                    "could not stat free space on {}: {error}",
-                    shown_dir.display()
-                ),
-            }];
+    let (probe, free) = match disk_free_bytes_result(config_file) {
+        Ok(free) => (config_file, free),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let Some(dir) = config_file.parent() else {
+                return Vec::new();
+            };
+            match disk_free_bytes_result(dir) {
+                Ok(free) => (dir, free),
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Vec::new();
+                }
+                Err(error) => {
+                    return vec![Check {
+                        name: "config_dir.disk".to_string(),
+                        status: CheckStatus::Warn,
+                        detail: format!(
+                            "could not stat free space for {}: {error}",
+                            shown_config.display()
+                        ),
+                    }];
+                }
+            }
         }
-    };
-    let Some(dir) = target.parent() else {
-        return Vec::new();
-    };
-    let free = match disk_free_bytes_result(dir) {
-        Ok(free) => free,
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return Vec::new(),
         Err(error) => {
             return vec![Check {
                 name: "config_dir.disk".to_string(),
                 status: CheckStatus::Warn,
                 detail: format!(
-                    "could not stat free space on {}: {error}",
-                    shown_dir.display()
+                    "could not stat free space for {}: {error}",
+                    shown_config.display()
                 ),
             }];
         }
     };
     if let (Some(config_fs), Some(state_fs)) =
-        (filesystem_id(dir), state_disk_dir.and_then(filesystem_id))
+        (filesystem_id(probe), state_disk_dir.and_then(filesystem_id))
         && config_fs == state_fs
     {
         return Vec::new();
     }
-    vec![config_dir_disk_check_for_free(&shown_dir, free)]
-}
-
-fn config_dir_disk_check_for_free(shown: &Path, free: u64) -> Check {
-    disk_space_check_for_free_at(
+    vec![disk_space_check_for_free(
         "config_dir.disk",
-        shown,
+        shown_config,
         free,
         "critically low — saved config changes cannot be written; free space or move the config file",
         "low — saved config changes are written here",
-    )
+    )]
 }
 
 /// A verified local daemon's runtime state dir as this process can read it.
@@ -10675,25 +10631,35 @@ paths = ["x"]
         let alone = config_dir_disk_checks(&config, &config, None);
         assert_eq!(alone.len(), 1);
         assert_eq!(alone[0].name, "config_dir.disk");
-        assert!(alone[0].detail.contains("free space on"), "{:?}", alone[0]);
-        let low = config_dir_disk_check_for_free(
-            Path::new("/etc/rustbgpd"),
+        assert!(alone[0].detail.contains("free space for"), "{:?}", alone[0]);
+        let low = disk_space_check_for_free(
+            "config_dir.disk",
+            Path::new("/etc/rustbgpd/config.toml"),
             STATE_DIR_DISK_WARN_BYTES - 1,
+            "critically low — saved config changes cannot be written; free space or move the config file",
+            "low — saved config changes are written here",
         );
         assert_eq!(low.status, CheckStatus::Warn);
         assert!(
             low.detail.contains("saved config changes are written here"),
             "{low:?}"
         );
-        let critical = config_dir_disk_check_for_free(
-            Path::new("/etc/rustbgpd"),
+        let critical = disk_space_check_for_free(
+            "config_dir.disk",
+            Path::new("/etc/rustbgpd/config.toml"),
             STATE_DIR_DISK_FAIL_BYTES - 1,
+            "critically low — saved config changes cannot be written; free space or move the config file",
+            "low — saved config changes are written here",
         );
         assert_eq!(critical.status, CheckStatus::Fail);
         assert!(
             critical
                 .detail
                 .contains("saved config changes cannot be written"),
+            "{critical:?}"
+        );
+        assert!(
+            critical.detail.contains("/etc/rustbgpd/config.toml"),
             "{critical:?}"
         );
         if filesystem_id(Path::new("/proc")) != filesystem_id(root.path()) {
@@ -10735,27 +10701,80 @@ paths = ["x"]
     }
 
     #[test]
-    fn config_dir_disk_check_uses_resolved_config_target_folder_and_display_path() {
+    fn config_dir_disk_check_follows_symlink_target_disk_but_shows_link_path() {
         use std::os::unix::fs::symlink;
         let root = private_tempdir();
-        let link_dir = root.path().join("links");
-        let target_dir = root.path().join("real");
-        fs::create_dir(&link_dir).unwrap();
-        fs::create_dir(&target_dir).unwrap();
+        let shm = if filesystem_id(Path::new("/dev/shm")) != filesystem_id(root.path()) {
+            let dir = Path::new("/dev/shm").join(format!(
+                "rustbgpd-doctor-symlink-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir(&dir).unwrap();
+            Some(dir)
+        } else {
+            None
+        };
+        let fallback = if shm.is_none() {
+            Some(private_tempdir())
+        } else {
+            None
+        };
+        let target_dir = if let Some(dir) = &shm {
+            dir.clone()
+        } else {
+            fallback.as_ref().unwrap().path().to_path_buf()
+        };
         let target = target_dir.join("config.toml");
         fs::write(&target, "").unwrap();
-        let link = link_dir.join("config.toml");
+        let link = root.path().join("config.toml");
         symlink(&target, &link).unwrap();
-        let checks = config_dir_disk_checks(&link, &link, None);
-        assert_eq!(checks.len(), 1, "{checks:?}");
-        let target_dir_shown = target_dir.canonicalize().unwrap();
+        let same_target_disk = config_dir_disk_checks(&link, &link, Some(&target_dir));
+        assert!(same_target_disk.is_empty(), "{same_target_disk:?}");
+        let alone = config_dir_disk_checks(&link, &link, None);
+        assert_eq!(alone.len(), 1, "{alone:?}");
         assert!(
-            checks[0]
-                .detail
-                .contains(target_dir_shown.to_str().unwrap()),
+            alone[0].detail.contains(&link.display().to_string()),
+            "{alone:?}"
+        );
+        assert!(
+            !alone[0].detail.contains("rustbgpd-doctor-symlink"),
+            "{alone:?}"
+        );
+        if let Some(dir) = shm {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn config_dir_disk_check_reads_disk_through_proc_pid_cwd() {
+        let root = private_tempdir();
+        let config = root.path().join("config.toml");
+        fs::write(&config, "").unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .current_dir(root.path())
+            .spawn()
+            .expect("spawn sleep");
+        let proc_config = PathBuf::from(format!("/proc/{}/cwd/config.toml", child.id()));
+        let checks =
+            config_dir_disk_checks(&proc_config, Path::new("/etc/rustbgpd/config.toml"), None);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(checks.len(), 1, "{checks:?}");
+        let expected = human_bytes(disk_free_bytes_result(root.path()).unwrap());
+        assert!(
+            checks[0].detail.contains(&expected),
+            "{checks:?} expected {expected}"
+        );
+        assert!(
+            checks[0].detail.contains("/etc/rustbgpd/config.toml"),
             "{checks:?}"
         );
-        assert!(!checks[0].detail.contains("links"), "{checks:?}");
+        assert!(!checks[0].detail.contains("/proc/"), "{checks:?}");
     }
 
     /// `state_dir.writable` applies the daemon's owner and mode rule for the
