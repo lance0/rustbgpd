@@ -377,9 +377,10 @@ present:
   a small `elapsed_seconds` with any other reason is a detected
   ambiguity, fenced within seconds of the failure.
 - `response_attached=detached` means no live RPC response waiter
-  existed at the fence — the caller had disconnected, or the operation
-  was daemon-initiated (SIGHUP, auto-revert). It does not weaken
-  anything; it explains why no client saw an error.
+  was attached when the observer prepared the log line — the caller
+  had disconnected (including between the fence and log emission), or
+  the operation was daemon-initiated (SIGHUP, auto-revert). It does
+  not weaken anything; it explains why no client saw an error.
 - `operation_id` is a daemon-generated correlation ID, meaningful only
   for matching this process's own log lines.
 - For `kind=sighup`, `reload_step` names the compile-time reload bucket

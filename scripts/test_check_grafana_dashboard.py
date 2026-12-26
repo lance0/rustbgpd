@@ -303,14 +303,14 @@ let families = self.allocated.collect();'''
 
     def test_evpn_load_bearing_promql_mutations_fail_closed(self):
         mutations = (
-            ("Active DF assignments", ' == 1)', ' >= 0)'),
+            ("Active DF assignments", 'role="df"})', 'role="df"} == 1)'),
             ("Type-5 IP-VRF route state", "sum by", "avg by"),
             (
                 "Time since first recorded move for active quarantines",
                 " and on (instance, vni, mac) ",
                 " + on (instance, vni, mac) ",
             ),
-            ("Quarantined local Type-2 keys", " == 1)", " == 1) or vector(0)"),
+            ("Quarantined local Type-2 keys", 'instance=~"$instance"})', 'instance=~"$instance"} == 1)'),
         )
         for title, old, new in mutations:
             with self.subTest(panel=title):

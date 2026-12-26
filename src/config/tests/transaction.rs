@@ -512,7 +512,8 @@ default_action = "{default_action}"
     let new = parse(&with_policy_and_tcp_ao("deny", "new-secret")).unwrap();
     let peer_groups = diff_peer_groups(&old.peer_groups, &new.peer_groups);
     let policy = diff_policy(&old.policy, &new.policy);
-    let impact = super::compute_effective_neighbor_impact(&old, &new, &peer_groups, &policy);
+    let impact =
+        super::compute_effective_neighbor_impact(&old, &new, &peer_groups, &policy, &mut []);
 
     assert!(
         impact
@@ -1491,6 +1492,25 @@ fn transaction_v1_rejects_dynamic_neighbor_limit_only_edit() {
         class.unsupported_sections,
         vec!["[global].dynamic_neighbor_limit (apply via SIGHUP reload)".to_string()]
     );
+}
+
+/// A direct chain edit alone is refused. With a setting that rebuilds the
+/// neighbor, one rebuild applies both, as `reload-matrix.md` says.
+#[test]
+fn transaction_v1_takes_a_chain_edit_only_with_a_rebuild() {
+    let mut old = parse(valid_toml()).unwrap();
+    old.policy.definitions.insert(
+        "deny-all".to_string(),
+        toml::from_str("default_action = \"deny\"").unwrap(),
+    );
+    let mut new = old.clone();
+    new.neighbors[0].import_policy_chain = vec!["deny-all".to_string()];
+    let class = classify_config_transaction_v1(&diff_config(&old, &new));
+    assert_eq!(class.unsupported_sections, ["mixed transaction families"]);
+
+    new.neighbors[0].hold_time = Some(61);
+    let class = classify_config_transaction_v1(&diff_config(&old, &new));
+    assert!(class.is_committable(), "{class:?}");
 }
 
 /// The diagnostic settings need no daemon restart, so a transaction commits

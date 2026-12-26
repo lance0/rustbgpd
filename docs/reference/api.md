@@ -339,6 +339,38 @@ The API uses gRPC status codes consistently across services:
 | `UNIMPLEMENTED` | The RPC is reserved in the protobuf but runtime support has not shipped yet, the connected daemon predates the RPC, or a gNMI path or extension is outside the supported subset | Do not retry; compare the daemon version with the one the client was built for |
 | `INTERNAL` | An internal daemon actor, metrics encoder, or RIB boundary failed unexpectedly after the request passed validation | Read the daemon log. After a change, read the state back first; do not retry blindly |
 
+`PlanConfigTransaction`, `ApplyConfigTransaction` (including their streamed
+forms), `ConfirmConfigTransaction`, `AbortConfigTransaction`,
+`RollbackConfigTransaction` and `PreviewConfigRollback` return a
+`google.rpc.ErrorInfo` detail in `grpc-status-details-bin` for service
+errors. Match `domain = "rustbgpd"` and `reason`, not the message. The
+detail repeats the message, cut to 2 KiB; the status message is complete. A
+rejected plan in a successful response is not an RPC error.
+
+| Reason | Client action |
+|---|---|
+| `CONFIG_REPLAN_REQUIRED` | Get the current snapshot and plan again. The snapshot, typed candidate or stream binding changed, or the plan token expired or was consumed. |
+| `CONFIG_INVALID_REQUEST` | Correct the request, candidate, confirmation settings or history selection. Do not drop confirmation automatically. |
+| `CONFIG_TRANSACTION_PENDING` | A transaction is applying or awaiting confirmation. Check its status. If it is yours, for example after a lost reply, confirm or abort it; otherwise wait for its owner. Confirm and abort return this reason when another ID is pending: do not take over that ID. |
+| `CONFIG_NO_PENDING_TRANSACTION` | Stop retrying confirm or abort. Check status to find out how the transaction ended. This is not proof of confirmation. |
+| `CONFIG_RETRY_LATER` | Back off before retrying; the request left no lasting change. If it keeps failing, act as for `CONFIG_OPERATOR_REQUIRED`. A streamed apply consumes its token at handoff, so a retry may need a new plan. Check the compensation trailer below. |
+| `CONFIG_OPERATOR_REQUIRED` | Check the daemon, storage, external files and runtime preconditions before resubmitting. |
+| `CONFIG_OUTCOME_UNKNOWN` | Check status, history and running state before resubmitting. The operation may still be running or need recovery. |
+| `CONFIG_ACCESS_DENIED` | Use an authenticated listener that is not read-only and a principal authorized for the operation. |
+| `WALK_INVALIDATED` | On `ABORTED` from a paged listing or policy dry run, discard partial results and restart at the first page. |
+
+Older daemons, authentication or transport failures, and lost replies may
+provide no reason. That includes a unary request over the 4 MiB message
+limit, which gets `OUT_OF_RANGE`. A missing reply does not establish whether
+a write took effect.
+Later releases can add reasons. When the reason is absent or unknown to the
+client, check status before resubmitting.
+
+No other call returns these `CONFIG_*` reasons. gNMI `Set`, the neighbor,
+peer-group, policy and FIB-table changes, and the status, history and diff
+reads of `ConfigService` report the status code and message only, also when a
+pending transaction blocks the change.
+
 For neighbor, peer-group, and policy runtime-config mutations, and for
 `ApplyConfigTransaction`, `RollbackConfigTransaction`,
 `AbortConfigTransaction`, and gNMI `Set`, a failure after transient runtime
@@ -959,8 +991,9 @@ The corresponding `grpc_authz` request summaries never log `candidate_toml`
 content; they record only redacted metadata such as request body size and token
 presence.
 
-`rbgp config plan` and `apply` stream candidates by default. Plan prints its
-ephemeral plan token only when present and emits a JSON string or `null`;
+`rbgp config plan` and `apply` stream candidates by default. Plan prints
+its ephemeral plan token, when there is one, as part of the `next:` apply
+command, and emits a JSON string or `null`;
 Apply accepts `--plan-token`, or obtains one by streaming a fresh plan for the
 same candidate and expected runtime snapshot. Plan and automatically planned
 Apply receive one unary compatibility attempt only when the streaming call
@@ -998,9 +1031,10 @@ state-changing apply future or restores the token.
 `ConfigTransactionPlanResponse` wraps the same redacted diff with:
 
 - `runtime_snapshot_token`: an optimistic-concurrency token for the live runtime
-  snapshot used during planning. It is an opaque, process-local change detector,
-  not a cryptographic commitment or authorization credential; re-plan after a
-  daemon restart.
+  snapshot used during planning, and for the accepted config file if that has an
+  edit that does not run, for example one that waits for a restart. It is an
+  opaque, process-local change detector, not a cryptographic commitment or
+  authorization credential; re-plan after a daemon restart.
 - `supported_sections`: sections the v1 transaction model can commit
   (`[[fib_tables]]`, `[[dynamic_neighbors]]`, static neighbor add/delete/modify,
   catalog-only `[policy]` / `[peer_groups]` changes with no effective impact on
@@ -1009,6 +1043,10 @@ state-changing apply future or restores the token.
   reshape impact — static members and live dynamic sessions, and
   `[policy.explain]` / `[policy.reject_retention]`, which apply at each
   neighbor's next session and combine with every family but `[[fib_tables]]`).
+  If the candidate equals the running config but the config file does not, for
+  example because an edit there waits for a restart, each difference is listed
+  as `config file only: drop <section>`; the commit writes the file and changes
+  nothing else.
 - `unsupported_sections`: hot-reloadable sections v1 refuses until an atomic
   executor exists. Mixed policy/session effective impact and dynamic-range
   peer-group reassignments continue to report
@@ -1137,7 +1175,12 @@ Abort and timer rollback do not depend on the runtime snapshot token. The
 token is a Plan→Apply change detector for callers: it covers the runtime config
 and the live update-group membership, so a session going up or down changes
 it, and a caller's Plan, Apply, or `RollbackConfigTransaction` holding the older
-token still fails with `FAILED_PRECONDITION` and must re-plan. The rollback of a
+token still fails with `FAILED_PRECONDITION` and must re-plan. A SIGHUP that
+accepts an edit into the file changes it too, even if the edit waits for a
+restart, because the apply would remove an edit that the plan did not name. A
+comment or another spelling of the same settings does not. If an abort or timer
+rollback puts such an edit back into the file, plan again: the token that it
+returns does not cover the edit and is refused. The rollback of a
 pending confirmed transaction instead restores the prior snapshot the
 transaction recorded, under the runtime-config coordinator and behind the
 mutation fence, whatever sessions did during the window. It depends on what

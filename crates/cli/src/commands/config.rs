@@ -193,26 +193,31 @@ pub async fn plan(
         print_json(plan_to_json(&resp, plan_token.as_deref()))?;
     } else {
         print_plan_human(&resp)?;
-        if let Some(line) = plan_token_human_line(plan_token.as_deref()) {
-            outln!("{line}")?;
-        }
-        if let Some(line) = next_apply_line(&resp, connection_options, from_file) {
+        if let Some(line) =
+            next_apply_line(&resp, plan_token.as_deref(), connection_options, from_file)
+        {
             outln!("{line}")?;
         }
     }
     transaction_exit_code(resp.status, PLAN_EXIT_CHANGES)
 }
 
-/// The command that applies this plan, ready to copy.
+/// The command that applies this plan, ready to copy. With the plan token it
+/// applies only the file contents that were planned; a daemon without streamed
+/// plans gives none.
 fn next_apply_line(
     resp: &ConfigTransactionPlanResponse,
+    plan_token: Option<&str>,
     connection_options: &str,
     from_file: &str,
 ) -> Option<String> {
     let committable = resp.status == ConfigTransactionPlanStatus::Committable as i32;
     committable.then(|| {
+        let plan_token = plan_token.map_or_else(String::new, |token| {
+            format!(" --plan-token {}", shell_word(token))
+        });
         format!(
-            "next: rbgp{connection_options} config apply {} --expected-runtime-snapshot-token {}",
+            "next: rbgp{connection_options} config apply {} --expected-runtime-snapshot-token {}{plan_token}",
             shell_word(from_file),
             resp.runtime_snapshot_token
         )
@@ -255,10 +260,6 @@ fn shell_word(value: &str) -> String {
     } else {
         format!("'{}'", value.replace('\'', r"'\''"))
     }
-}
-
-fn plan_token_human_line(plan_token: Option<&str>) -> Option<String> {
-    plan_token.map(|token| format!("plan_token: {token}"))
 }
 
 /// Returns the apply's exit code: 0 committed or noop, 3 rejected.
@@ -1893,12 +1894,18 @@ mod tests {
         };
         let committable = plan(ConfigTransactionPlanStatus::Committable);
         assert_eq!(
-            next_apply_line(&committable, "", "/etc/rustbgpd/new.toml").unwrap(),
+            next_apply_line(&committable, None, "", "/etc/rustbgpd/new.toml").unwrap(),
             "next: rbgp config apply /etc/rustbgpd/new.toml \
              --expected-runtime-snapshot-token kv2:ab:1"
         );
+        // Without the token, apply would plan the file again as it is then.
+        assert_eq!(
+            next_apply_line(&committable, Some("550e8400-e29b"), "", "new.toml").unwrap(),
+            "next: rbgp config apply new.toml --expected-runtime-snapshot-token kv2:ab:1 \
+             --plan-token 550e8400-e29b"
+        );
         assert!(
-            next_apply_line(&committable, "", "my file's.toml")
+            next_apply_line(&committable, None, "", "my file's.toml")
                 .unwrap()
                 .contains(r"apply 'my file'\''s.toml' --expected")
         );
@@ -1906,7 +1913,7 @@ mod tests {
             ConfigTransactionPlanStatus::Noop,
             ConfigTransactionPlanStatus::Rejected,
         ] {
-            assert_eq!(next_apply_line(&plan(status), "", "new.toml"), None);
+            assert_eq!(next_apply_line(&plan(status), None, "", "new.toml"), None);
         }
     }
 
@@ -1928,7 +1935,7 @@ mod tests {
             },
         );
         assert_eq!(
-            next_apply_line(&plan, &options, "-new.toml").unwrap(),
+            next_apply_line(&plan, None, &options, "-new.toml").unwrap(),
             "next: rbgp -s https://192.0.2.1:50051 --token-file ./-token \
              --tls-ca '/etc/pki/my ca.pem' --tls-cert client.pem --tls-key client.key \
              --tls-server-name router.example config apply ./-new.toml \

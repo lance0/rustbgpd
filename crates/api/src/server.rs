@@ -390,6 +390,47 @@ async fn accept_tls(
     }
 }
 
+/// Client action for a config transaction, independent of the diagnostic text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConfigErrorReason {
+    Replan,
+    InvalidRequest,
+    Pending,
+    NoPending,
+    RetryLater,
+    OperatorRequired,
+    OutcomeUnknown,
+    AccessDenied,
+}
+
+impl ConfigErrorReason {
+    /// Refuse a transaction precondition without changing its public status code.
+    #[must_use]
+    pub fn refusal(self, message: String) -> ConfigTransactionApplyError {
+        ConfigTransactionApplyError::Refused(self, message)
+    }
+
+    pub(crate) fn status(self, mut status: Status) -> Status {
+        let reason = match self {
+            Self::Replan => "CONFIG_REPLAN_REQUIRED",
+            Self::InvalidRequest => "CONFIG_INVALID_REQUEST",
+            Self::Pending => "CONFIG_TRANSACTION_PENDING",
+            Self::NoPending => "CONFIG_NO_PENDING_TRANSACTION",
+            Self::RetryLater => "CONFIG_RETRY_LATER",
+            Self::OperatorRequired => "CONFIG_OPERATOR_REQUIRED",
+            Self::OutcomeUnknown => "CONFIG_OUTCOME_UNKNOWN",
+            Self::AccessDenied => "CONFIG_ACCESS_DENIED",
+        };
+        let mut detailed = crate::injection_service::status_with_reason(
+            status.code(),
+            reason,
+            status.message().to_owned(),
+        );
+        std::mem::swap(detailed.metadata_mut(), status.metadata_mut());
+        detailed
+    }
+}
+
 /// Error returned by the daemon-owned config transaction apply hook.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ConfigTransactionApplyError {
@@ -397,9 +438,10 @@ pub enum ConfigTransactionApplyError {
     InvalidArgument(String),
     /// The targeted resource no longer exists.
     NotFound(String),
-    /// The request targets a stale runtime snapshot or an unavailable runtime
-    /// precondition such as missing persisted config.
+    /// A runtime precondition that requires operator attention.
     FailedPrecondition(String),
+    /// A precondition for which a client has a more specific response.
+    Refused(ConfigErrorReason, String),
     /// Required runtime actor or persistence channel is unavailable.
     Unavailable(String),
     /// The request could not acquire the runtime config coordinator in time.
@@ -434,15 +476,29 @@ impl ConfigTransactionApplyError {
     /// The gRPC status `ConfigService` returns for this error.
     #[must_use]
     pub fn into_status(self) -> Status {
+        // Encode the final diagnostic, including the compensation prefix and trailer.
+        let cause = match &self {
+            Self::FullyCompensated(inner) => inner.as_ref(),
+            cause => cause,
+        };
+        if let Self::Refused(reason, _) = cause {
+            return (*reason).status(self.plain_status());
+        }
+        crate::config_service::transaction_status(self.plain_status())
+    }
+
+    pub(crate) fn plain_status(self) -> Status {
         match self {
             Self::InvalidArgument(message) => Status::invalid_argument(message),
             Self::NotFound(message) => Status::not_found(message),
-            Self::FailedPrecondition(message) => Status::failed_precondition(message),
+            Self::Refused(_, message) | Self::FailedPrecondition(message) => {
+                Status::failed_precondition(message)
+            }
             Self::Unavailable(message) => Status::unavailable(message),
             Self::DeadlineExceeded(message) => Status::deadline_exceeded(message),
             Self::Internal(message) => Status::internal(message),
             Self::RecoveryRequired { message, .. } => Status::aborted(message),
-            Self::FullyCompensated(error) => fully_compensated_status(&error.into_status()),
+            Self::FullyCompensated(error) => fully_compensated_status(&error.plain_status()),
         }
     }
 }
@@ -452,6 +508,7 @@ impl std::fmt::Display for ConfigTransactionApplyError {
         match self {
             Self::InvalidArgument(message)
             | Self::NotFound(message)
+            | Self::Refused(_, message)
             | Self::FailedPrecondition(message)
             | Self::Unavailable(message)
             | Self::DeadlineExceeded(message)
@@ -1324,7 +1381,7 @@ pub struct ServeConfig {
     pub config_rollback_preview: Option<ConfigRollbackPreviewFn>,
     /// Descriptor-pinned runtime-state authority used only for temporary
     /// streamed config-plan ingress. `None` keeps that RPC fail-closed.
-    pub stream_plan_runtime_state_directory: Option<Arc<std::fs::File>>,
+    pub stream_plan_runtime_state_directory: Option<StreamPlanStorage>,
     /// The streamed config-plan state every run of the server shares. Pass
     /// `StreamPlanSlot::default()`.
     pub stream_plan: StreamPlanSlot,
@@ -1629,39 +1686,71 @@ const fn uds_stream_plan_authenticated(bearer_enabled: bool, mode: u32) -> bool 
     bearer_enabled || uds_mode_is_owner_only(mode)
 }
 
+/// Descriptor-pinned runtime-state authority and display path for temporary
+/// streamed config-plan ingress.
+#[derive(Clone)]
+pub struct StreamPlanStorage {
+    pub directory: Arc<std::fs::File>,
+    pub display_path: std::path::PathBuf,
+}
+
+/// Per-listener access to the process-wide streamed config-plan state. A
+/// request resolves the state so failed runtime-state preparation is retried
+/// after the directory is repaired.
+#[derive(Clone)]
+pub struct StreamPlanProvider {
+    slot: StreamPlanSlot,
+    storage: Option<StreamPlanStorage>,
+}
+
+impl StreamPlanProvider {
+    pub(crate) fn state(
+        &self,
+    ) -> Result<Arc<crate::config_service::stream::StreamPlanState>, String> {
+        self.slot.get_or_prepare(self.storage.as_ref())
+    }
+}
+
 /// The streamed config-plan state of one daemon: its issued plan tokens and
 /// its one-at-a-time plan admission. Every clone shares one slot, prepared by
 /// the first [`serve`] run that needs it, so a gRPC server restarted in place
 /// keeps honoring tokens issued before the restart and never admits a second
-/// plan beside one still running on an older connection.
+/// plan beside one still running on an older connection. A failed preparation
+/// is retried by a later request once the runtime-state directory is repaired.
 #[derive(Clone, Default)]
 pub struct StreamPlanSlot(
-    Arc<std::sync::OnceLock<Option<Arc<crate::config_service::stream::StreamPlanState>>>>,
+    Arc<std::sync::Mutex<Option<Arc<crate::config_service::stream::StreamPlanState>>>>,
 );
 
 impl StreamPlanSlot {
     fn get_or_prepare(
         &self,
-        runtime_state_directory: Option<&Arc<std::fs::File>>,
-    ) -> Option<Arc<crate::config_service::stream::StreamPlanState>> {
-        self.0
-            .get_or_init(|| prepare_stream_plan_state(runtime_state_directory))
-            .clone()
+        runtime_state_directory: Option<&StreamPlanStorage>,
+    ) -> Result<Arc<crate::config_service::stream::StreamPlanState>, String> {
+        let mut slot = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = slot.as_ref() {
+            return Ok(Arc::clone(state));
+        }
+        let state = prepare_stream_plan_state(runtime_state_directory)?;
+        *slot = Some(Arc::clone(&state));
+        Ok(state)
     }
 }
 
+/// The error names the folder and the cause, for the log and for the client.
 fn prepare_stream_plan_state(
-    runtime_state_directory: Option<&Arc<std::fs::File>>,
-) -> Option<Arc<crate::config_service::stream::StreamPlanState>> {
-    runtime_state_directory.and_then(|directory| {
-        match crate::config_service::stream::StreamPlanState::prepare(directory.as_ref()) {
-            Ok(state) => Some(state),
-            Err(error) => {
-                warn!(%error, "streamed config-plan storage unavailable");
-                None
-            }
-        }
-    })
+    runtime_state_directory: Option<&StreamPlanStorage>,
+) -> Result<Arc<crate::config_service::stream::StreamPlanState>, String> {
+    let directory = runtime_state_directory
+        .ok_or_else(|| "the daemon has no usable runtime-state directory".to_string())?;
+    crate::config_service::stream::StreamPlanState::prepare(
+        directory.directory.as_ref(),
+        &directory.display_path,
+    )
+    .inspect_err(|error| warn!(%error, "streamed config-plan storage unavailable"))
 }
 
 /// Start all configured gRPC listeners. Runs until the shutdown signal fires
@@ -1697,9 +1786,13 @@ pub async fn serve(
     let mut listener_tasks = JoinSet::new();
     let mut listener_startup = Vec::with_capacity(listeners.len());
     let dataplane_events = dataplane_event_broadcaster();
-    let stream_plan = config
-        .stream_plan
-        .get_or_prepare(config.stream_plan_runtime_state_directory.as_ref());
+    let stream_plan = StreamPlanProvider {
+        slot: config.stream_plan.clone(),
+        storage: config.stream_plan_runtime_state_directory.clone(),
+    };
+    // Now rather than at the first plan, so that an unusable directory is
+    // logged at startup.
+    let _ = stream_plan.state();
 
     for listener in listeners {
         let (listener_startup_tx, listener_startup_rx) = oneshot::channel();
@@ -1818,7 +1911,7 @@ async fn run_listener(
     shutdown_rx: watch::Receiver<bool>,
     rpc_shutdown_tx: watch::Sender<bool>,
     config_tx: Option<mpsc::Sender<ConfigEvent>>,
-    stream_plan: Option<Arc<crate::config_service::stream::StreamPlanState>>,
+    stream_plan: StreamPlanProvider,
     startup_tx: oneshot::Sender<Result<(), String>>,
 ) -> Result<(), String> {
     let asn = config.asn;
@@ -2113,7 +2206,7 @@ async fn run_tcp_listener(
     shutdown_rx: watch::Receiver<bool>,
     rpc_shutdown_tx: watch::Sender<bool>,
     config_tx: Option<mpsc::Sender<ConfigEvent>>,
-    stream_plan: Option<Arc<crate::config_service::stream::StreamPlanState>>,
+    stream_plan: StreamPlanProvider,
     startup_tx: oneshot::Sender<Result<(), String>>,
 ) -> Result<(), String> {
     let initial_generation = credential_store.load();
@@ -2310,7 +2403,7 @@ async fn run_tcp_listener(
             config_rollback.clone(),
         )
         .with_rollback_preview(config_rollback_preview.clone())
-        .with_stream_plan(stream_plan, stream_authenticated_transport),
+        .with_stream_plan_provider(stream_plan, stream_authenticated_transport),
         interceptor.clone(),
     ));
     routes.add_service(EvpnServiceServer::with_interceptor(
@@ -2458,7 +2551,7 @@ async fn run_uds_listener(
     shutdown_rx: watch::Receiver<bool>,
     rpc_shutdown_tx: watch::Sender<bool>,
     config_tx: Option<mpsc::Sender<ConfigEvent>>,
-    stream_plan: Option<Arc<crate::config_service::stream::StreamPlanState>>,
+    stream_plan: StreamPlanProvider,
     startup_tx: oneshot::Sender<Result<(), String>>,
 ) -> Result<(), String> {
     let (uds_listener, _socket_cleanup) = match bind_uds_listener(&path, mode) {
@@ -2605,7 +2698,7 @@ async fn run_uds_listener(
             config_rollback.clone(),
         )
         .with_rollback_preview(config_rollback_preview.clone())
-        .with_stream_plan(stream_plan, stream_authenticated_transport),
+        .with_stream_plan_provider(stream_plan, stream_authenticated_transport),
         interceptor.clone(),
     ));
     routes.add_service(EvpnServiceServer::with_interceptor(
@@ -3917,6 +4010,32 @@ mod tests {
         assert_eq!(order_rx.recv().await, Some(2));
     }
 
+    #[tokio::test]
+    async fn stream_plan_slot_retries_after_runtime_state_repair() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let runtime = tempfile::tempdir().unwrap();
+        let spool = runtime.path().join("stream-plan-v1");
+        std::fs::create_dir(&spool).unwrap();
+        std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let storage = StreamPlanStorage {
+            directory: Arc::new(std::fs::File::open(runtime.path()).unwrap()),
+            display_path: runtime.path().to_path_buf(),
+        };
+        let slot = StreamPlanSlot::default();
+        let error = slot.get_or_prepare(Some(&storage)).err().unwrap();
+        assert!(error.starts_with(spool.to_str().unwrap()), "{error}");
+        assert!(error.contains("mode 0700"), "{error}");
+        std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let prepared = slot
+            .get_or_prepare(Some(&storage))
+            .expect("repaired runtime state must prepare stream planning");
+        let reused = slot
+            .get_or_prepare(Some(&storage))
+            .expect("prepared state must be retained");
+        assert!(Arc::ptr_eq(&prepared, &reused));
+    }
+
     /// Both listener kinds register `ConfigService` through
     /// `with_sighup_reload_status`, so a complete reload reports the RIB's
     /// convergence instead of the `applied` a missing RIB query yields.
@@ -3979,8 +4098,6 @@ mod tests {
 
     #[test]
     fn streamed_config_production_wiring_is_singleton_and_authentication_is_explicit() {
-        const PREPARE: &str =
-            ".get_or_prepare(config.stream_plan_runtime_state_directory.as_ref())";
         assert_eq!(
             (
                 tcp_stream_plan_authenticated(false, false),
@@ -3995,7 +4112,24 @@ mod tests {
         let source = include_str!("server.rs");
         let production = source.split_once("\n#[cfg(test)]\nmod tests").unwrap().0;
         let (_, listener_loop) = production.split_once("for listener in listeners").unwrap();
-        assert_eq!(production.matches(PREPARE).count(), 1);
+        assert_eq!(
+            production
+                .matches("slot: config.stream_plan.clone(),")
+                .count(),
+            1
+        );
+        assert_eq!(
+            production
+                .matches("storage: config.stream_plan_runtime_state_directory.clone(),")
+                .count(),
+            1
+        );
+        assert_eq!(
+            production
+                .matches("self.slot.get_or_prepare(self.storage.as_ref())")
+                .count(),
+            1
+        );
         for absent in [
             "prepare_stream_plan_state(",
             "StreamPlanState::prepare(",
@@ -4003,13 +4137,14 @@ mod tests {
         ] {
             assert!(!listener_loop.contains(absent));
         }
-        // One state per process, not per run of a restarted server.
+        // One state per process, retried only while preparation has failed.
         assert_eq!(
             production
-                .matches(".get_or_init(|| prepare_stream_plan_state(runtime_state_directory))")
+                .matches("let state = prepare_stream_plan_state(runtime_state_directory)?;")
                 .count(),
             1
         );
+        assert!(production.contains("if let Some(state) = slot.as_ref()"));
         assert_eq!(production.matches("prepare_stream_plan_state(").count(), 2);
         assert_eq!(production.matches("StreamPlanState::prepare(").count(), 1);
         assert!(listener_loop.contains("let stream_plan = stream_plan.clone();"));
@@ -4029,7 +4164,7 @@ mod tests {
         let positions = [
             "let role = principal_role(&request)?",
             "if !authenticated_transport",
-            "let Some(state) = state.cloned()",
+            "let state = state.map_err(",
             "let deadline = Instant::now() + state.limits.total_timeout",
             ".admit(\n            role,\n            deadline,",
             "let mut spool = state.create_spool()?",

@@ -35,7 +35,7 @@ import_policy_chain = ["f"]
     let (rib_tx, mut rib_rx) = mpsc::channel(4);
     mgr.rib_tx = rib_tx;
     let responder = tokio::spawn(async move {
-        for _ in 0..5 {
+        for _ in 0..6 {
             let Some(RibUpdate::QueryUpdateGroupSnapshot { reply }) = rib_rx.recv().await else {
                 panic!("transaction plan snapshot query missing");
             };
@@ -73,8 +73,18 @@ import_policy_chain = ["f"]
         labeled.status,
         rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Committable
     );
+    let explicit = initial.replace("remote_asn = 65005", "remote_asn = 65005\nhold_time = 90");
+    let pinned = mgr
+        .plan_config_transaction(&explicit, None, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        pinned.status,
+        rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Committable
+    );
+    assert_eq!(pinned.supported_sections, ["[[neighbors]] modify"]);
     for candidate in [
-        initial.replace("remote_asn = 65005", "remote_asn = 65005\nhold_time = 90"),
+        initial.replace("remote_asn = 65005", "remote_asn = 65005\nhold_time = 45"),
         initial.replace(
             "[peer_groups.edge]",
             "[peer_groups.edge]\nmax_prefixes = 1000",
@@ -573,6 +583,45 @@ async fn transaction_plan_supports_full_snapshot_family_with_unchanged_external_
     );
     assert_eq!(plan.supported_sections, vec!["[[neighbors]] modify"]);
     assert_eq!(plan.unsupported_sections.len(), 0);
+    responder.await.unwrap();
+}
+
+/// The accepted file has an edit that does not run. The running config as a
+/// candidate drops it from the file, but only with the accepted policy files.
+/// A candidate that is not the document for the file, as from gNMI, is a no-op.
+#[tokio::test]
+async fn transaction_plan_of_the_running_config_drops_an_edit_from_the_file() {
+    use rustbgpd_api::peer_types::RuntimeConfigTransactionStatus as Status;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (config_path, _rpol_path, dataset_path) = external_inputs_fixture(dir.path());
+    let (mut mgr, _accepted, rib_rx, _keepalive) = accepted_identity_manager(&config_path);
+    let responder = answer_snapshot_queries(rib_rx, 4);
+    let same = toml::to_string_pretty(&mgr.current_config).unwrap();
+    mgr.current_config.global.worker_threads = Some(3);
+    let running = toml::to_string_pretty(&mgr.current_config).unwrap();
+
+    let plan = mgr.plan_config_transaction(&running, None, true).await;
+    let plan = plan.unwrap();
+    assert_eq!(plan.status, Status::Committable, "{}", plan.human_text);
+    assert_eq!(
+        plan.supported_sections,
+        ["config file only: drop [global].worker_threads"]
+    );
+    let plan = mgr.plan_config_transaction(&running, None, false).await;
+    assert_eq!(plan.unwrap().status, Status::Noop);
+    let plan = mgr.plan_config_transaction(&same, None, true).await;
+    assert_eq!(
+        plan.unwrap().status,
+        Status::Rejected,
+        "it waits for a restart"
+    );
+
+    std::fs::write(&dataset_path, "64500\n64999\n").unwrap();
+    let plan = mgr.plan_config_transaction(&running, None, true).await;
+    let plan = plan.unwrap();
+    assert_eq!(plan.status, Status::Rejected);
+    assert!(plan.unsupported_sections[0].contains("external inputs"));
     responder.await.unwrap();
 }
 

@@ -723,7 +723,9 @@ impl RuntimeConfigTransactionPlanError {
     pub fn message(&self) -> String {
         match self {
             Self::StaleSnapshot { expected, current } => {
-                format!("runtime config snapshot changed: expected {expected}, current {current}")
+                format!(
+                    "runtime config snapshot changed: expected {expected}, current {current}; plan again"
+                )
             }
             Self::InvalidCandidate(message)
             | Self::Unavailable(message)
@@ -734,17 +736,7 @@ impl RuntimeConfigTransactionPlanError {
 
 impl std::fmt::Display for RuntimeConfigTransactionPlanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::StaleSnapshot { expected, current } => {
-                write!(
-                    f,
-                    "runtime config snapshot changed: expected {expected}, current {current}"
-                )
-            }
-            Self::InvalidCandidate(message)
-            | Self::Unavailable(message)
-            | Self::Internal(message) => f.write_str(message),
-        }
+        f.write_str(&self.message())
     }
 }
 
@@ -1179,6 +1171,9 @@ pub enum PeerManagerCommand {
     ReconfigurePeer {
         /// Replacement neighbor configuration.
         config: PeerManagerNeighborConfig,
+        /// The replacement undoes an edit in place. It keeps the admin state
+        /// and scope, and accepts a missing link-local interface.
+        undo: bool,
         /// Reply channel returning the previous config on success.
         reply: oneshot::Sender<Result<PeerManagerNeighborConfig, PeerReconfigureError>>,
     },

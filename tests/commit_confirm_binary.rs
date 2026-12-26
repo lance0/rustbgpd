@@ -24,7 +24,7 @@ mod support;
 
 use std::fs::File;
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -42,13 +42,14 @@ struct Daemon {
 }
 
 impl Daemon {
-    fn spawn(config_path: &Path, stderr_path: PathBuf) -> Self {
+    fn spawn(config_path: &Path, stderr_path: PathBuf, env: &[(&str, &Path)]) -> Self {
         let stderr = File::create(&stderr_path).expect("failed to create daemon stderr log");
         let stdout = stderr
             .try_clone()
             .expect("failed to clone daemon audit log handle");
         let child = Command::new(env!("CARGO_BIN_EXE_rustbgpd"))
             .arg(config_path)
+            .envs(env.iter().copied())
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr))
             .spawn()
@@ -357,7 +358,11 @@ fn write_v2_pending_authority(lab: &Lab, envelope: &serde_json::Value, confirm_i
 
 impl Lab {
     fn spawn(&self, stderr_name: &str) -> Daemon {
-        let mut daemon = Daemon::spawn(&self.config_path, self.dir.join(stderr_name));
+        self.spawn_with_env(stderr_name, &[])
+    }
+
+    fn spawn_with_env(&self, stderr_name: &str, env: &[(&str, &Path)]) -> Daemon {
+        let mut daemon = Daemon::spawn(&self.config_path, self.dir.join(stderr_name), env);
         wait_until_serving(&self.grpc_addr, &mut daemon);
         daemon
     }
@@ -576,8 +581,9 @@ fn streamed_confirmed_apply_above_eight_mib_aborts_to_previous_config() {
     let human_stdout = String::from_utf8(human_plan.stdout).unwrap();
     let exposed_token = human_stdout
         .lines()
-        .find_map(|line| line.strip_prefix("plan_token: "))
-        .expect("streamed plan human output must expose its single-use plan token");
+        .find_map(|line| line.strip_prefix("next: ")?.split_once(" --plan-token "))
+        .expect("the apply command of a streamed plan must carry its plan token")
+        .1;
     assert!(!exposed_token.is_empty());
     lab.apply_confirmed(&daemon, "stream-abort", "600");
     let plans = lab
@@ -866,7 +872,7 @@ fn damaged_v3_locator_refuses_boot_untouched_after_orderly_stop() {
         &lab.locator_path,
     ];
     let before = files.map(|path| std::fs::read(path).unwrap());
-    let mut refused = Daemon::spawn(&lab.config_path, lab.dir.join("refusal.stderr.log"));
+    let mut refused = Daemon::spawn(&lab.config_path, lab.dir.join("refusal.stderr.log"), &[]);
     let exit = refused.wait_for_exit();
     let stderr = refused.stderr();
     assert_eq!(exit.code(), Some(1), "{stderr}");
@@ -915,30 +921,15 @@ impl Lab {
         self.assert_edit_waits("after the reload");
     }
 
-    /// Replace `from` in the config file and reload until `config
-    /// last-reload` mentions `reported`.
+    /// Replace `from` in the config file and reload. The record of that reload
+    /// mentions `reported`.
     fn edit_and_reload(&self, daemon: &Daemon, from: &str, to: &str, reported: &str) {
         let before = std::fs::read_to_string(&self.config_path).unwrap();
         let edited = before.replace(from, to);
         assert_ne!(edited, before);
         std::fs::write(&self.config_path, edited).unwrap();
-        nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(daemon.child.id().cast_signed()),
-            nix::sys::signal::Signal::SIGHUP,
-        )
-        .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let output = rbgp(&self.grpc_addr, &["--json", "config", "last-reload"]);
-            if String::from_utf8_lossy(&output.stdout).contains(reported) {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "reload did not report the waiting edit: {output:?}"
-            );
-            thread::sleep(Duration::from_millis(50));
-        }
+        let record = self.reload(daemon).to_string();
+        assert!(record.contains(reported), "{record}");
     }
 
     /// The edit is in the file and in the accepted config that history
@@ -978,6 +969,72 @@ impl Lab {
                 "{context}: history must record the written file: {history}"
             );
         }
+    }
+
+    /// Plan `candidate` and apply it.
+    fn apply_with(&self, candidate: &str, extra: &[&str]) -> Output {
+        let plan = rbgp_json(&self.grpc_addr, &["--json", "config", "plan", candidate]);
+        let token = plan["runtime_snapshot_token"].as_str().unwrap();
+        let token = ["--expected-runtime-snapshot-token", token];
+        let args = [&["config", "apply", candidate][..], &token, extra];
+        rbgp(&self.grpc_addr, &args.concat())
+    }
+
+    /// SIGHUP the daemon and return the record of that reload.
+    fn reload(&self, daemon: &Daemon) -> serde_json::Value {
+        self.reload_with(daemon, || {})
+    }
+
+    /// As [`Self::reload`], with a call of `during` after the signal.
+    fn reload_with(&self, daemon: &Daemon, during: impl FnOnce()) -> serde_json::Value {
+        let record = || {
+            let last = rbgp_json(&self.grpc_addr, &["--json", "config", "last-reload"]);
+            last["record"].clone()
+        };
+        let before = record();
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(daemon.child.id().cast_signed()),
+            nix::sys::signal::Signal::SIGHUP,
+        )
+        .unwrap();
+        during();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let now = record();
+            if now["started_unix_millis"] != before["started_unix_millis"] {
+                return now;
+            }
+            assert!(Instant::now() < deadline, "no record of the reload: {now}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Reload a file with a comment and a default that it did not name.
+    fn reload_in_other_words(&self, daemon: &Daemon) {
+        let text = std::fs::read_to_string(&self.config_path).unwrap();
+        std::fs::write(
+            &self.config_path,
+            format!("# note\nconfig_epoch = 1\n{text}"),
+        )
+        .unwrap();
+        assert_eq!(self.reload(daemon)["outcome"], "complete");
+    }
+
+    /// The edits that `config last-reload` lists as waiting for a restart.
+    fn waiting_fields(&self) -> Vec<String> {
+        let answer = rbgp_json(&self.grpc_addr, &["--json", "config", "last-reload"]);
+        let fields = &answer["record"]["pending_restart_required_fields"];
+        serde_json::from_value(fields.clone()).unwrap_or_else(|e| panic!("{e}: {answer}"))
+    }
+
+    /// The file is the running config again, which is still `running`.
+    fn assert_no_edit_waits(&self, running: &serde_json::Value, context: &str) {
+        let text = std::fs::read_to_string(&self.config_path).unwrap();
+        assert!(!text.contains("worker_threads"), "{context}:\n{text}");
+        assert_eq!(&self.effective(), running, "{context}");
+        assert_eq!(self.waiting_fields(), [""; 0], "{context}");
+        let diff = self.config_answer("diff");
+        assert_eq!(diff["global_changes"], serde_json::json!([]), "{context}");
     }
 
     /// `config diff` or `config plan` for the config file. Both exit nonzero
@@ -1148,6 +1205,147 @@ fn peer_as(address: &str, asn: u64) -> rustbgpd_api::gnmi::Update {
     set_neighbor(address, "peer-as", value)
 }
 
+/// The answer to a streamed plan or apply names the folder that the daemon
+/// cannot use and why. After the repair the next plan works, without a restart.
+#[test]
+fn streamed_config_calls_name_an_unusable_plan_folder() {
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+    let folder = lab.journal_path.with_file_name("stream-plan-v1");
+    std::fs::write(&folder, "").unwrap();
+    let daemon = lab.spawn("daemon.stderr.log");
+    let named = |text: &str, context: &str| {
+        for part in [folder.to_str().unwrap(), "Not a directory"] {
+            assert!(text.contains(part), "{context}: {text}");
+        }
+    };
+    named(&daemon.stderr(), "startup log");
+    let candidate = lab.candidate_path.to_str().unwrap();
+    let plan = ["--json", "config", "plan", candidate];
+    let snapshot = "--expected-runtime-snapshot-token";
+    let apply = ["config", "apply", candidate, snapshot, "any"];
+    for args in [&plan[..], &apply[..]] {
+        let output = rbgp(&lab.grpc_addr, args);
+        assert!(!output.status.success(), "{output:?}");
+        named(&String::from_utf8_lossy(&output.stderr), args[1]);
+    }
+    std::fs::remove_file(&folder).unwrap();
+    rbgp_json(&lab.grpc_addr, &plan);
+    assert!(folder.is_dir());
+}
+
+/// The reasons a program sees on the wire during one commit-confirm window.
+#[test]
+fn a_client_reads_the_reasons_of_a_confirm_window() {
+    use rustbgpd_api::proto;
+
+    const WINDOW: &str = "reasons";
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+    let daemon = lab.spawn("daemon.stderr.log");
+    let candidate_toml = std::fs::read_to_string(&lab.candidate_path).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let channel = runtime.block_on(async {
+        tonic::transport::Endpoint::from_shared(lab.grpc_addr.clone())
+            .unwrap()
+            .timeout(Duration::from_secs(30))
+            .connect()
+            .await
+            .unwrap()
+    });
+    let config = proto::config_service_client::ConfigServiceClient::new(channel.clone());
+    // One refused call. The reason is plain text inside the encoded detail.
+    let refused = |status: Result<(), tonic::Status>, reason: &str| {
+        let status = status.expect_err("the daemon must refuse this call");
+        let details = String::from_utf8_lossy(status.details()).into_owned();
+        assert!(details.contains(reason), "{status:?}");
+        assert!(details.contains("google.rpc.ErrorInfo"), "{status:?}");
+    };
+    let apply = |confirm_id: &str| {
+        let mut config = config.clone();
+        let request = proto::ApplyConfigTransactionRequest {
+            candidate_toml: candidate_toml.clone(),
+            expected_runtime_snapshot_token: "not-the-current-snapshot".to_string(),
+            confirm_id: confirm_id.to_string(),
+            confirm_timeout_seconds: 600,
+            ..Default::default()
+        };
+        runtime.block_on(async move { config.apply_config_transaction(request).await.map(drop) })
+    };
+    let confirm = |confirm_id: &str| {
+        let mut config = config.clone();
+        let request = proto::ConfirmConfigTransactionRequest {
+            confirm_id: confirm_id.to_string(),
+        };
+        runtime.block_on(async move { config.confirm_config_transaction(request).await.map(drop) })
+    };
+    let abort = |confirm_id: &str| {
+        let mut config = config.clone();
+        let request = proto::AbortConfigTransactionRequest {
+            confirm_id: confirm_id.to_string(),
+        };
+        runtime.block_on(async move { config.abort_config_transaction(request).await.map(drop) })
+    };
+
+    refused(confirm(WINDOW), "CONFIG_NO_PENDING_TRANSACTION");
+    refused(confirm(""), "CONFIG_INVALID_REQUEST");
+    refused(apply(WINDOW), "CONFIG_REPLAN_REQUIRED");
+    // A TOML error quotes its line. With a long line, the detail beside the
+    // message must not push the reply over the client's header limit.
+    let long_line = format!("x = oops # {}", "192.0.2.0/24,".repeat(600));
+    let mut planner = config.clone();
+    let plan = runtime.block_on(async move {
+        planner
+            .plan_config_transaction(proto::PlanConfigTransactionRequest {
+                candidate_toml: long_line,
+                ..Default::default()
+            })
+            .await
+            .map(drop)
+    });
+    let status = plan.as_ref().unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+    assert!(status.message().len() > 6_000, "{}", status.message());
+    refused(plan, "CONFIG_INVALID_REQUEST");
+
+    lab.apply_confirmed(&daemon, WINDOW, "600");
+    // A repeated apply after a lost reply, and an ID that has ended.
+    refused(apply(WINDOW), "CONFIG_TRANSACTION_PENDING");
+    refused(confirm("ended-before"), "CONFIG_TRANSACTION_PENDING");
+    refused(abort("ended-before"), "CONFIG_TRANSACTION_PENDING");
+    // The single-object calls are blocked too, but name no reason.
+    let mut neighbors = proto::neighbor_service_client::NeighborServiceClient::new(channel);
+    let add = runtime.block_on(async move {
+        neighbors
+            .add_neighbor(proto::AddNeighborRequest {
+                intent: Some(proto::NeighborCreateIntent {
+                    config: Some(proto::NeighborConfig {
+                        address: "198.51.100.7".to_string(),
+                        remote_asn: 65007,
+                        ..Default::default()
+                    }),
+                    override_mask: Some(Default::default()),
+                }),
+            })
+            .await
+            .unwrap_err()
+    });
+    let set = lab
+        .try_gnmi_set(Vec::new(), vec![peer_as("198.51.100.7", 65007)], None)
+        .unwrap_err();
+    for status in [add, set] {
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
+        assert!(status.message().contains("is blocked"), "{status:?}");
+        assert!(status.details().is_empty(), "{status:?}");
+    }
+
+    abort(WINDOW).expect("the owner's abort must succeed");
+    refused(abort(WINDOW), "CONFIG_NO_PENDING_TRANSACTION");
+}
+
 #[test]
 fn abort_keeps_a_file_edit_that_waits_for_a_restart() {
     let temp = tempfile::tempdir().expect("failed to create temp dir");
@@ -1183,6 +1381,110 @@ fn timeout_auto_revert_keeps_a_file_edit_that_waits_for_a_restart() {
     lab.wait_for_auto_revert();
     lab.assert_edit_waits("after the auto-revert");
     assert_eq!(lab.effective(), before);
+}
+
+/// The operator takes back an edit that waits for a restart: apply and rollback
+/// write the document without it, although the running config stays as it is.
+#[test]
+fn a_document_without_the_waiting_edit_takes_it_out_of_the_file() {
+    for rollback in [false, true] {
+        let temp = tempfile::tempdir().expect("failed to create temp dir");
+        let lab = lab(temp.path());
+        std::fs::copy(&lab.config_path, &lab.candidate_path).unwrap();
+        let candidate = lab.candidate_path.to_str().unwrap();
+        let daemon = lab.spawn("daemon.stderr.log");
+        let before = lab.effective();
+        lab.accept_edit_that_waits_for_a_restart(&daemon);
+        let take_back = || {
+            let output = if rollback {
+                rbgp(&lab.grpc_addr, &["config", "rollback", "1"])
+            } else {
+                lab.apply_with(candidate, &[])
+            };
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            (output, text)
+        };
+
+        // The daemon has not read this second edit, so it writes nothing.
+        let accepted = std::fs::read(&lab.config_path).unwrap();
+        let unread = [&accepted[..], b"# by hand\n"].concat();
+        std::fs::write(&lab.config_path, &unread).unwrap();
+        let (refused, _) = take_back();
+        assert!(!refused.status.success(), "{refused:?}");
+        let error = String::from_utf8_lossy(&refused.stderr);
+        assert!(error.contains("changed on disk"), "{error}");
+        assert_eq!(std::fs::read(&lab.config_path).unwrap(), unread);
+        std::fs::write(&lab.config_path, accepted).unwrap();
+        lab.assert_edit_waits("after the refusal");
+
+        let plan = rbgp(&lab.grpc_addr, &["config", "plan", candidate]);
+        assert_eq!(plan.status.code(), Some(2), "{plan:?}");
+        let plan = String::from_utf8_lossy(&plan.stdout).into_owned();
+        let (applied, answer) = take_back();
+        assert!(applied.status.success(), "{applied:?}");
+        for text in [plan, answer] {
+            assert!(text.contains("[global].worker_threads"), "{text}");
+        }
+        lab.assert_no_edit_waits(&before, "after the write");
+
+        // Now the file, the running config and the document are the same.
+        let written = std::fs::metadata(&lab.config_path).unwrap();
+        let unchanged = lab.apply_with(candidate, &[]);
+        assert!(unchanged.status.success(), "{unchanged:?}");
+        let answer = String::from_utf8_lossy(&unchanged.stdout);
+        assert!(answer.contains("No changes."), "{answer}");
+        let after = std::fs::metadata(&lab.config_path).unwrap();
+        assert_eq!(after.ino(), written.ino(), "nothing may be written");
+
+        daemon.sigterm();
+        let _restarted = lab.spawn("restarted.stderr.log");
+        assert_eq!(lab.effective(), before);
+    }
+}
+
+/// With a confirmation, the edit is out of the file from the apply on. Confirm
+/// keeps it out. Abort, timeout and a start in the window put the file back as
+/// it was, so the edit waits again, or takes effect with that start.
+#[test]
+fn a_confirmed_apply_takes_the_waiting_edit_out_until_it_is_undone() {
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+    std::fs::copy(&lab.config_path, &lab.candidate_path).unwrap();
+    let candidate = lab.candidate_path.to_str().unwrap();
+    let daemon = lab.spawn("daemon.stderr.log");
+    let before = lab.effective();
+    lab.accept_edit_that_waits_for_a_restart(&daemon);
+    let apply = |seconds: &str| {
+        let confirm = ["--confirm-id", "take-back", "--confirm-timeout", seconds];
+        let applied = lab.apply_with(candidate, &confirm);
+        assert!(applied.status.success(), "{applied:?}");
+        let answer = String::from_utf8_lossy(&applied.stdout);
+        assert!(answer.contains("[global].worker_threads"), "{answer}");
+        lab.assert_no_edit_waits(&before, "in the confirm window");
+    };
+    let end = |command: &str| {
+        rbgp_json(&lab.grpc_addr, &["--json", "config", command, "take-back"]);
+    };
+    for abort in [true, false] {
+        if abort {
+            apply("600");
+            end("abort");
+        } else {
+            apply("2");
+            lab.wait_for_auto_revert();
+        }
+        lab.assert_edit_waits(&format!("undone, abort {abort}"));
+        assert_eq!(lab.waiting_fields(), ["[global].worker_threads"]);
+        lab.assert_no_v3_authority("undone");
+    }
+    apply("600");
+    end("confirm");
+    lab.assert_no_edit_waits(&before, "confirmed");
+
+    lab.accept_edit_that_waits_for_a_restart(&daemon);
+    assert_eq!(lab.waiting_fields(), ["[global].worker_threads"]);
+    apply("600");
+    lab.restart_takes_only_the_edit(daemon);
 }
 
 /// A waiting edit can name a file that disappears. That must not keep the
@@ -2489,6 +2791,162 @@ fn undo_restores_the_rpol_policy_that_ran_before() {
     });
 }
 
+fn effective_trial(case: u8, timeout: &str) -> (PolicyLab, Daemon) {
+    let policy = PolicyLab::new(case);
+    let lab = &policy.lab;
+    let base = std::fs::read_to_string(&lab.config_path).unwrap().replace(
+        "[[neighbors]]",
+        "[peer_groups.edge]\nhold_time = 48\n[[neighbors]]\npeer_group = \"edge\"",
+    );
+    std::fs::write(&lab.config_path, base).unwrap();
+    let daemon = policy.start();
+    let effective = rbgp(&lab.grpc_addr, &["config", "effective"]);
+    assert!(effective.status.success());
+    std::fs::write(&lab.candidate_path, effective.stdout).unwrap();
+    let applied = policy.apply(timeout);
+    assert!(applied.status.success(), "{applied:?}");
+    let text = std::fs::read_to_string(&lab.config_path).unwrap();
+    let saved: toml::Value = toml::from_str(&text).unwrap();
+    assert_eq!(saved["neighbors"][0]["hold_time"].as_integer(), Some(48));
+    (policy, daemon)
+}
+
+fn check_original_session(policy: &PolicyLab) {
+    let peer = policy.peer.to_string();
+    let state = rbgp_json(&policy.lab.grpc_addr, &["--json", "neighbor", &peer]);
+    assert_eq!(state["state"], "Established", "{state}");
+    assert_eq!(state["flap_count"], 0);
+    policy.wait_for_route(true, "the original peer announced only once");
+}
+
+fn check_inheritance_restored(lab: &Lab) {
+    let text = std::fs::read_to_string(&lab.config_path).unwrap();
+    let saved: toml::Value = toml::from_str(&text).unwrap();
+    assert!(saved["neighbors"][0].get("hold_time").is_none());
+    std::fs::write(
+        &lab.candidate_path,
+        text.replace("hold_time = 48", "hold_time = 60"),
+    )
+    .unwrap();
+    lab.apply_plain(&lab.candidate_path);
+    assert_eq!(lab.effective()["neighbors"][0]["hold_time"], 60);
+}
+
+#[test]
+fn effective_roundtrip_abort_preserves_the_session_and_restores_inheritance() {
+    let (policy, _daemon) = effective_trial(41, "600");
+    rbgp_json(
+        &policy.lab.grpc_addr,
+        &["--json", "config", "abort", "policy"],
+    );
+    check_original_session(&policy);
+    check_inheritance_restored(&policy.lab);
+}
+
+#[test]
+fn effective_roundtrip_timeout_preserves_the_session_and_restores_inheritance() {
+    let (policy, _daemon) = effective_trial(42, "3");
+    policy.lab.wait_for_auto_revert();
+    check_original_session(&policy);
+    check_inheritance_restored(&policy.lab);
+}
+
+#[test]
+fn effective_roundtrip_restart_restores_inheritance() {
+    let (policy, daemon) = effective_trial(43, "600");
+    let peer = policy.peer.to_string();
+    let state = rbgp_json(&policy.lab.grpc_addr, &["--json", "neighbor", &peer]);
+    daemon.sigkill();
+    let _restart = policy.lab.spawn("restarted.log");
+    check_inheritance_restored(&policy.lab);
+    assert_eq!(state["state"], "Established", "session before restart");
+}
+
+#[test]
+fn effective_roundtrip_confirm_pins_the_member_against_later_group_edits() {
+    let (policy, _daemon) = effective_trial(44, "600");
+    let lab = &policy.lab;
+    rbgp_json(&lab.grpc_addr, &["--json", "config", "confirm", "policy"]);
+    check_original_session(&policy);
+    let text = std::fs::read_to_string(&lab.config_path).unwrap();
+    let mut saved: toml::Value = toml::from_str(&text).unwrap();
+    saved["peer_groups"]["edge"]["hold_time"] = 60.into();
+    std::fs::write(&lab.candidate_path, toml::to_string(&saved).unwrap()).unwrap();
+    lab.apply_plain(&lab.candidate_path);
+    assert_eq!(lab.effective()["neighbors"][0]["hold_time"], 48);
+    check_original_session(&policy);
+}
+
+#[test]
+fn effective_roundtrip_reload_and_both_diffs_keep_the_session() {
+    let policy = PolicyLab::new(45);
+    let lab = &policy.lab;
+    let daemon = policy.start();
+    let base = std::fs::read_to_string(&lab.config_path).unwrap();
+    let effective = rbgp(&lab.grpc_addr, &["config", "effective"]);
+    let text = String::from_utf8(effective.stdout).unwrap();
+    std::fs::write(&lab.candidate_path, &text).unwrap();
+    let path = lab.candidate_path.to_str().unwrap();
+    let online = rbgp(&lab.grpc_addr, &["config", "diff", path]);
+    let local = Command::new(env!("CARGO_BIN_EXE_rustbgpd"))
+        .args(["--diff", path])
+        .arg(&lab.config_path)
+        .output()
+        .unwrap();
+    lab.edit_and_reload(&daemon, &base, &text, "complete");
+    check_original_session(&policy);
+    for output in [online, local] {
+        let diff = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            diff.contains("hold_time: (unset) → 90  [configuration only]"),
+            "{diff}"
+        );
+        assert!(diff.contains("no session resets expected"), "{diff}");
+    }
+}
+
+/// A GTSM edit of another neighbor makes a reload take its steps one by one.
+#[test]
+fn a_stepwise_reload_saves_an_override_that_later_group_edits_leave_alone() {
+    let policy = PolicyLab::new(46);
+    let lab = &policy.lab;
+    let base = std::fs::read_to_string(&lab.config_path).unwrap();
+    let text = |group: u32, own: &str, hops: u32| {
+        let member = format!(
+            "[peer_groups.edge]\nhold_time = {group}\n[[neighbors]]\npeer_group = \"edge\"\n{own}"
+        );
+        let other = format!(
+            "\n[[neighbors]]\naddress = \"192.0.2.99\"\nremote_asn = 64999\nttl_security = true\nttl_security_hops = {hops}\n"
+        );
+        base.replace("[[neighbors]]\n", &member) + &other
+    };
+    std::fs::write(&lab.config_path, text(48, "", 1)).unwrap();
+    let daemon = policy.start();
+    let peer = policy.peer.to_string();
+    // The other neighbor counts as one reset each time.
+    let reload = |text: &str, hold_time: u32, resets: &str| {
+        std::fs::write(&lab.candidate_path, text).unwrap();
+        let path = lab.candidate_path.to_str().unwrap();
+        let diff = rbgp(&lab.grpc_addr, &["config", "diff", path]);
+        let diff = String::from_utf8(diff.stdout).unwrap();
+        assert!(diff.contains(resets), "{diff}");
+        let running = std::fs::read_to_string(&lab.config_path).unwrap();
+        lab.edit_and_reload(&daemon, &running, text, "complete");
+        // A rebuilt neighbor goes to the end of the running config.
+        let effective = lab.effective();
+        let neighbors = effective["neighbors"].as_array().unwrap();
+        let own = neighbors.iter().find(|row| row["address"] == peer);
+        assert_eq!(own.unwrap()["hold_time"], hold_time);
+        rbgp_json(&lab.grpc_addr, &["--json", "neighbor", &peer])["flap_count"].clone()
+    };
+    let own = "hold_time = 48\n";
+    assert_eq!(reload(&text(48, own, 2), 48, "1 session will reset"), 0);
+    assert_eq!(reload(&text(60, own, 3), 48, "1 session will reset"), 0);
+    policy.wait_for_route(true, "the original peer announced only once");
+    assert_ne!(reload(&text(60, "", 4), 60, "2 sessions will reset"), 0);
+    assert!(daemon.stderr().contains("sequential without generation"));
+}
+
 /// An edit that a transaction can make in place keeps the session on every
 /// path of the transaction. The plan says so, and names the reset of any other.
 #[test]
@@ -2730,7 +3188,8 @@ impl SourcesLab {
 
     /// Start the daemon and return why it refuses.
     fn refusal(&self) -> String {
-        let mut refused = Daemon::spawn(&self.lab.config_path, self.lab.dir.join("refused.log"));
+        let mut refused =
+            Daemon::spawn(&self.lab.config_path, self.lab.dir.join("refused.log"), &[]);
         let exit = refused.wait_for_exit();
         assert_eq!(exit.code(), Some(1), "{}", refused.stderr());
         refused.stderr()
@@ -2886,4 +3345,207 @@ fn a_start_after_an_interrupted_undo_needs_the_accepted_policy_files() {
     assert_eq!(lab.effective(), before);
     assert_eq!(std::fs::read(&lab.config_path).unwrap(), written[0]);
     lab.assert_no_v3_authority("the start must finish the undo");
+}
+
+/// A first route-reflector client is in the running config after the reload,
+/// but reflection starts at a restart: no document that keeps the client takes
+/// the entry out of `last-reload`.
+#[test]
+fn a_waiting_derived_cluster_id_stays_in_last_reload() {
+    const WAITS: &str = "[global].cluster_id (derived)";
+    let temp = tempfile::tempdir().unwrap();
+    let lab = lab(temp.path());
+    let plain = format!(
+        "{}\n[[neighbors]]\naddress = \"192.0.2.9\"\nremote_asn = 65001\ndescription = \"one\"\n",
+        std::fs::read_to_string(&lab.config_path).unwrap()
+    );
+    std::fs::write(&lab.config_path, &plain).unwrap();
+    let daemon = lab.spawn("daemon.stderr.log");
+    lab.edit_and_reload(
+        &daemon,
+        "description = \"one\"",
+        "description = \"one\"\nroute_reflector_client = true",
+        WAITS,
+    );
+    let client = std::fs::read_to_string(&lab.config_path).unwrap();
+    let candidate = lab.candidate_path.to_str().unwrap();
+    let apply = |document: &str, extra: &[&str]| {
+        std::fs::write(&lab.candidate_path, document).unwrap();
+        let output = lab.apply_with(candidate, extra);
+        assert!(output.status.success(), "{output:?}");
+    };
+
+    apply(&client.replace("\"one\"", "\"two\""), &[]);
+    assert_eq!(lab.waiting_fields(), [WAITS], "after an apply");
+
+    let confirm = ["--confirm-id", "third", "--confirm-timeout", "600"];
+    apply(&client.replace("\"one\"", "\"three\""), &confirm);
+    assert_eq!(lab.waiting_fields(), [WAITS], "in the confirm window");
+    rbgp_json(&lab.grpc_addr, &["--json", "config", "abort", "third"]);
+    assert_eq!(lab.waiting_fields(), [WAITS], "after the abort");
+
+    apply(&plain, &[]);
+    assert!(lab.waiting_fields().is_empty(), "without the client");
+}
+
+/// A reload that runs has no record yet. Until it has one, `last-reload` must
+/// not list an edit again that a transaction took out of the file.
+#[test]
+fn a_running_reload_does_not_list_a_removed_edit_again() {
+    use std::io::{Read as _, Write as _};
+
+    const DERIVED: &str = "[global].cluster_id (derived)";
+    const THREADS: &str = "[global].worker_threads";
+    let temp = tempfile::tempdir().unwrap();
+    let lab = lab(temp.path());
+    let plain = format!(
+        "{}\n[[neighbors]]\naddress = \"192.0.2.9\"\nremote_asn = 65001\n",
+        std::fs::read_to_string(&lab.config_path).unwrap()
+    );
+    std::fs::write(&lab.config_path, &plain).unwrap();
+
+    // Every reload stops after it read the file, until it gets a byte.
+    let hold = temp.path().join("read.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&hold).unwrap();
+    let (arrive, arrived) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            stream.read_exact(&mut [0]).unwrap();
+            if arrive.send(stream).is_err() {
+                break;
+            }
+        }
+    });
+    let daemon = lab.spawn_with_env(
+        "daemon.stderr.log",
+        &[("RUSTBGPD_TEST_SIGHUP_READ_HOLD", &hold)],
+    );
+    let reload = |while_held: Option<&[&str]>| {
+        lab.reload_with(&daemon, || {
+            let mut stream = arrived.recv_timeout(Duration::from_secs(30)).unwrap();
+            if let Some(waiting) = while_held {
+                assert_eq!(lab.waiting_fields(), waiting, "while the reload runs");
+            }
+            stream.write_all(&[1]).unwrap();
+        })
+    };
+
+    let client = format!("{plain}route_reflector_client = true\n");
+    let both = client.replace("listen_port = 0", "listen_port = 0\nworker_threads = 3");
+    std::fs::write(&lab.config_path, &both).unwrap();
+    assert_eq!(reload(None)["outcome"], "complete");
+    assert_eq!(lab.waiting_fields(), [DERIVED, THREADS]);
+
+    // The document keeps the client, so only the other edit goes.
+    std::fs::write(&lab.candidate_path, &client).unwrap();
+    let applied = lab.apply_with(lab.candidate_path.to_str().unwrap(), &[]);
+    assert!(applied.status.success(), "{applied:?}");
+    assert_eq!(lab.waiting_fields(), [DERIVED]);
+
+    // A reload that fails before it compares the file lists nothing.
+    let written = std::fs::read_to_string(&lab.config_path).unwrap();
+    std::fs::write(&lab.config_path, "not a config").unwrap();
+    let failed = reload(Some(&[DERIVED]));
+    assert_eq!(failed["outcome"], "rejected_no_effect", "{failed}");
+    assert_eq!(lab.waiting_fields(), [""; 0]);
+
+    std::fs::write(&lab.config_path, written).unwrap();
+    assert_eq!(reload(Some(&[]))["outcome"], "complete");
+    assert_eq!(lab.waiting_fields(), [DERIVED]);
+}
+
+/// The token of a plan stands for the accepted config file too: after a SIGHUP
+/// that accepts an edit, the apply must not remove what the plan did not name.
+#[test]
+fn an_edit_accepted_after_the_plan_needs_a_new_plan() {
+    let temp = tempfile::tempdir().unwrap();
+    let lab = lab(temp.path());
+    let plain = std::fs::read_to_string(&lab.config_path).unwrap();
+    let candidate = lab.candidate_path.to_str().unwrap();
+    let daemon = lab.spawn("daemon.stderr.log");
+    let plan = || {
+        let answer = rbgp_json(&lab.grpc_addr, &["--json", "config", "plan", candidate]);
+        let text = |field: &str| answer[field].as_str().unwrap_or_default().to_string();
+        (
+            text("status"),
+            text("runtime_snapshot_token"),
+            text("plan_token"),
+        )
+    };
+    let refused = |token: &str, extra: &[&str]| {
+        let apply = ["config", "apply", candidate];
+        let token = ["--expected-runtime-snapshot-token", token];
+        let output = rbgp(&lab.grpc_addr, &[&apply[..], &token, extra].concat());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            error.contains("runtime config snapshot changed"),
+            "{output:?}"
+        );
+        lab.assert_edit_waits("after the refused apply");
+    };
+
+    std::fs::write(&lab.candidate_path, &plain).unwrap();
+    let (status, noop, _) = plan();
+    assert_eq!(status, "noop");
+    let group = "[peer_groups.ix-members]";
+    let other = plain.replace(group, &format!("[peer_groups.other]\n\n{group}"));
+    std::fs::write(&lab.candidate_path, &other).unwrap();
+    let (status, token, plan_token) = plan();
+    assert_eq!((status.as_str(), &token), ("committable", &noop));
+
+    // The same settings in other words change no token.
+    lab.reload_in_other_words(&daemon);
+    assert_eq!(plan().1, token);
+
+    lab.accept_edit_that_waits_for_a_restart(&daemon);
+    refused(&token, &[]);
+    refused(&token, &["--plan-token", &plan_token]);
+    refused(
+        &token,
+        &["--confirm-id", "late", "--confirm-timeout", "600"],
+    );
+    std::fs::write(&lab.candidate_path, &plain).unwrap();
+    refused(&noop, &[]);
+
+    let edit = plan().1;
+    let file = std::fs::read_to_string(&lab.config_path).unwrap();
+    std::fs::write(&lab.config_path, file.replace("threads = 3", "threads = 4")).unwrap();
+    assert_eq!(lab.reload(&daemon)["outcome"], "complete");
+    assert_ne!(plan().1, edit, "another edit waits");
+
+    // The new plan names the edit, and its token is good. The answer has the
+    // token of the next plan.
+    assert_eq!(plan().0, "committable");
+    let output = lab.apply_with(candidate, &["--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer["runtime_snapshot_token"], plan().1);
+    assert_eq!(plan().1, noop, "file and running config are the same again");
+}
+
+/// A SIGHUP that is refused because a transaction waits for its confirmation
+/// compared nothing: what the reload before it found is still true.
+#[test]
+fn a_reload_refused_in_the_confirm_window_keeps_the_waiting_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let lab = lab(temp.path());
+    std::fs::copy(&lab.config_path, &lab.candidate_path).unwrap();
+    let daemon = lab.spawn("daemon.stderr.log");
+    lab.accept_edit_that_waits_for_a_restart(&daemon);
+    let confirm = ["--confirm-id", "window", "--confirm-timeout", "600"];
+    let applied = lab.apply_with(lab.candidate_path.to_str().unwrap(), &confirm);
+    assert!(applied.status.success(), "{applied:?}");
+    assert_eq!(lab.reload(&daemon)["reason_code"], "transaction_pending");
+    assert_eq!(lab.waiting_fields(), [""; 0], "the edit is out of the file");
+    let aborted = rbgp_json(&lab.grpc_addr, &["--json", "config", "abort", "window"]);
+    lab.assert_edit_waits("after the abort");
+    assert_eq!(lab.waiting_fields(), ["[global].worker_threads"]);
+    // The token of the undo does not cover the edit, so it is not accepted.
+    let token = aborted["runtime_snapshot_token"].as_str().unwrap();
+    let apply = ["config", "apply", lab.candidate_path.to_str().unwrap()];
+    let token = ["--expected-runtime-snapshot-token", token];
+    let output = rbgp(&lab.grpc_addr, &[apply.as_slice(), &token].concat());
+    assert!(!output.status.success(), "{output:?}");
+    lab.assert_edit_waits("after the refused apply");
 }

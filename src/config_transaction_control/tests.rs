@@ -1586,8 +1586,8 @@ fn transaction_plan_errors_map_without_string_matching() {
         current: "new".to_string(),
     });
     assert!(matches!(
-        stale,
-        ConfigTransactionApplyError::FailedPrecondition(ref message)
+        &stale,
+        ConfigTransactionApplyError::Refused(ConfigErrorReason::Replan, message)
             if message.contains("expected old, current new")
     ));
 
@@ -2184,7 +2184,7 @@ async fn fake_snapshot_peer_manager_recording_bounces_and_purges(
                     let _ = reply.send(Err(PeerLifecycleError::NotFound(peer)));
                 }
             }
-            PeerManagerCommand::ReconfigurePeer { config, reply } => {
+            PeerManagerCommand::ReconfigurePeer { config, reply, .. } => {
                 let mut peers = peers.lock().await;
                 let _ = reply.send(
                     fake_replace_peer_config(&mut peers, config)
@@ -4129,8 +4129,8 @@ async fn oversized_v3_prior_is_a_precondition_failure_before_publication_or_muta
         .await
         .unwrap_err();
     assert!(matches!(
-        error,
-        ConfigTransactionApplyError::FailedPrecondition(ref message)
+        &error,
+        ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)
             if message.contains(&format!("{prior_bytes} bytes"))
                 && message.contains(&format!("limit of {limit} bytes"))
                 && message.contains("without confirmation")
@@ -5334,7 +5334,7 @@ async fn assert_ambiguous_apply_failure_wedges(
         .await
         .expect_err("a second confirmed apply must be rejected while wedged");
     assert!(
-        matches!(overlap_err, ConfigTransactionApplyError::FailedPrecondition(ref message)
+        matches!(&overlap_err, ConfigTransactionApplyError::Refused(ConfigErrorReason::OutcomeUnknown, message)
             if message.contains("ambiguous")),
         "{overlap_err:?}"
     );
@@ -5715,7 +5715,7 @@ remote_asn = 65010
         .expect_err("pending confirmed transaction must block mutations");
     assert!(matches!(
         gate_err,
-        ConfigTransactionApplyError::FailedPrecondition(_)
+        ConfigTransactionApplyError::Refused(ConfigErrorReason::Pending, _)
     ));
 
     let confirmed = controller
@@ -5750,7 +5750,16 @@ remote_asn = 65010
         .reject_if_pending("test mutation")
         .await
         .expect("confirmed transaction should release mutation gate");
-    drop(controller);
+    let repeated = controller
+        .confirm(proto::ConfirmConfigTransactionRequest {
+            confirm_id: "deploy-1".to_string(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        repeated,
+        ConfigTransactionApplyError::Refused(ConfigErrorReason::NoPending, _)
+    ));
     ack_task.abort();
 }
 
@@ -5909,7 +5918,7 @@ remote_asn = 65010
         .await
         .expect_err("wrong confirm_id must fail");
     assert!(
-        matches!(err, ConfigTransactionApplyError::FailedPrecondition(ref message)
+        matches!(&err, ConfigTransactionApplyError::Refused(ConfigErrorReason::Pending, message)
             if message.contains("confirmed config transaction id mismatch")),
         "{err:?}"
     );
@@ -5932,7 +5941,7 @@ remote_asn = 65010
         .expect_err("pending transaction must still gate mutations");
     assert!(matches!(
         gate_err,
-        ConfigTransactionApplyError::FailedPrecondition(_)
+        ConfigTransactionApplyError::Refused(ConfigErrorReason::Pending, _)
     ));
     ack_task.abort();
 }
@@ -5959,7 +5968,7 @@ remote_asn = 65010
         .await
         .expect_err("second confirmed apply must fail while pending");
     assert!(
-        matches!(err, ConfigTransactionApplyError::FailedPrecondition(ref message)
+        matches!(&err, ConfigTransactionApplyError::Refused(ConfigErrorReason::Pending, message)
             if message.contains("already awaiting confirmation")),
         "{err:?}"
     );
@@ -6108,7 +6117,7 @@ remote_asn = 65010
         .await
         .expect_err("a second confirmed apply must be rejected after a failed abort");
     assert!(
-        matches!(overlap_err, ConfigTransactionApplyError::FailedPrecondition(ref message)
+        matches!(&overlap_err, ConfigTransactionApplyError::Refused(ConfigErrorReason::Pending, message)
             if message.contains("awaiting confirmation")),
         "{overlap_err:?}"
     );
@@ -6767,7 +6776,7 @@ async fn real_token_confirm_window_after_session_drop(
     .await
     .expect_err("a caller's token from before the session drop must be stale");
     assert!(
-        matches!(&stale, ConfigTransactionApplyError::FailedPrecondition(message)
+        matches!(&stale, ConfigTransactionApplyError::Refused(ConfigErrorReason::Replan, message)
             if message.contains("runtime config snapshot changed")),
         "unexpected stale-token error: {stale:?}"
     );
@@ -7638,6 +7647,50 @@ fn transaction_targets_select_one_of_same_address_neighbors() {
     assert_eq!(reshaped, [("fe80::5".to_string(), Some("lo"))]);
 }
 
+/// A group edit resets its members, while another neighbor in the same file only
+/// writes out the value it inherits. What the plan offers must be applicable.
+#[test]
+fn a_group_edit_commits_next_to_a_neighbor_that_only_writes_out_its_settings() {
+    let load = |edge: u32, port: u32, own: &str| {
+        let toml = base_toml(&format!(
+            r#"
+[peer_groups.edge]
+hold_time = {edge}
+[peer_groups.core]
+hold_time = 90
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65003
+peer_group = "edge"
+[[neighbors]]
+address = "10.0.0.4"
+remote_asn = 65004
+peer_group = "core"
+{own}
+[[neighbors]]
+interface = "swp1"
+remote_asn = "external"
+families = ["ipv6_unicast"]
+hold_time = {port}
+"#
+        ));
+        Config::load_toml_with_diagnostics(&toml, "group edit").unwrap()
+    };
+    let previous = load(90, 90, "");
+    for (edge, port, reset) in [(60, 90, vec!["10.0.0.3"]), (90, 60, vec![])] {
+        let candidate = load(edge, port, "hold_time = 90");
+        let diff = crate::config::diff_config(&previous, &candidate);
+        let class = crate::config::classify_config_transaction_v1(&diff);
+        assert!(class.is_committable(), "{class:?}");
+        let family = apply_family(&class.supported_sections);
+        assert!(matches!(family, Some(ApplyFamily::PeerSessionReshape)));
+        let scope = TransactionConfigScope::Full;
+        let targets = resolve_peer_session_reshape_targets(&previous, &candidate, scope).unwrap();
+        let targets = targets.static_targets.iter().map(|t| t.address.to_string());
+        assert_eq!(targets.collect::<Vec<_>>(), reset);
+    }
+}
+
 fn resolved_dynamic_policy_target(toml: &str, address: &str) -> ResolvedPeerPolicy {
     let config =
         Config::load_toml_with_diagnostics(toml, "dynamic policy config").expect("valid TOML");
@@ -8160,7 +8213,7 @@ async fn apply_commits_peer_session_reshape_after_persist_ack() {
         ]
     );
     assert_snapshot_matches_config(&snapshot_toml.lock().await, &candidate_toml);
-    assert!(response.human_text.contains("1 live session"));
+    assert!(response.human_text.contains("1 neighbor(s) reconfigured"));
     let peers = peers.lock().await;
     assert_eq!(peers.len(), 1);
     assert_eq!(peers[0].hold_time, Some(45));
@@ -8550,11 +8603,7 @@ async fn apply_commits_mixed_static_and_dynamic_peer_group_reshape_after_persist
     assert_eq!(bounce_calls.len(), 1, "{bounce_calls:?}");
     assert_eq!(bounce_calls[0].len(), 1);
     assert_eq!(bounce_calls[0][0].peer_group, "edge");
-    assert!(
-        response
-            .human_text
-            .contains("1 live session(s) reconfigured")
-    );
+    assert!(response.human_text.contains("1 neighbor(s) reconfigured"));
     assert!(
         response
             .human_text
@@ -8562,6 +8611,83 @@ async fn apply_commits_mixed_static_and_dynamic_peer_group_reshape_after_persist
         "{}",
         response.human_text
     );
+}
+
+/// The plan counts the reset of an interface-only neighbor, so the result
+/// counts the neighbor too, with either executor that can commit the edit.
+#[tokio::test]
+async fn apply_reports_a_reconfigured_interface_only_neighbor() {
+    let swp = |name: &str, extra: &str| {
+        format!(
+            "[[neighbors]]\ninterface = \"{name}\"\nremote_asn = \"external\"\n\
+             families = [\"ipv6_unicast\"]\n{extra}\n"
+        )
+    };
+    let deny = "[policy.definitions.deny-all]\ndefault_action = \"deny\"\n";
+    let chain = "import_policy_chain = [\"deny-all\"]";
+    let previous_toml = base_toml(&format!("{deny}{}{}", swp("swp1", ""), swp("swp2", "")));
+    let edit = |swp2: &str| {
+        let swp1 = swp("swp1", "hold_time = 60");
+        base_toml(&format!("{deny}{swp1}{}", swp("swp2", swp2)))
+    };
+    let reshape = [
+        TRANSACTION_INTERFACE_ONLY_SECTION,
+        TRANSACTION_SESSION_RESHAPE_SECTION,
+    ];
+    let live = [
+        TRANSACTION_INTERFACE_ONLY_SECTION,
+        TRANSACTION_POLICY_LIVE_IMPACT_SECTION,
+        TRANSACTION_SESSION_RESHAPE_SECTION,
+    ];
+    for (candidate_toml, sections) in [(edit(""), &reshape[..]), (edit(chain), &live[..])] {
+        let load = |toml: &str| Config::load_toml_with_diagnostics(toml, "test").unwrap();
+        let diff = crate::config::diff_config(&load(&previous_toml), &load(&candidate_toml));
+        let class = crate::config::classify_config_transaction_v1(&diff);
+        assert_eq!(class.supported_sections, sections);
+        assert!(class.is_committable(), "{class:?}");
+
+        let plan = plan(
+            RuntimeConfigTransactionStatus::Committable,
+            class.supported_sections,
+        );
+        let snapshot_toml = Arc::new(Mutex::new(previous_toml.clone()));
+        let internal_tx = spawn_typed_transaction_manager(snapshot_toml.clone(), plan.clone());
+        let (peer_tx, peer_rx) = mpsc::channel(8);
+        if sections.len() == 2 {
+            tokio::spawn(fake_snapshot_peer_manager_recording_bounces(
+                peer_rx,
+                plan,
+                snapshot_toml,
+                Arc::default(),
+                Arc::default(),
+            ));
+        } else {
+            tokio::spawn(fake_live_policy_peer_manager(
+                peer_rx,
+                plan,
+                snapshot_toml,
+                Arc::new(Mutex::new(VecDeque::from([Ok(())]))),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+            ));
+        }
+        let (config_tx, config_rx) = mpsc::channel(8);
+        spawn_accepting_persister(config_rx);
+        let response = apply_config_transaction_with_internal(
+            deps(None, peer_tx, Some(config_tx), Vec::new()),
+            proto::ApplyConfigTransactionRequest {
+                candidate_toml,
+                expected_runtime_snapshot_token: "kv1:old:1".to_string(),
+                ..Default::default()
+            },
+            internal_tx,
+        )
+        .await
+        .unwrap();
+        let text = response.human_text;
+        assert!(text.contains("\n1 neighbor(s) reconfigured.\n"), "{text}");
+    }
 }
 
 #[tokio::test]
@@ -11091,7 +11217,11 @@ async fn a_refused_undo_in_place_rebuilds_the_neighbor() {
             .send(OwnedHotUpdatePeerOutcome::RejectedNoEffect(refusal))
             .unwrap();
         if undo {
-            let Some(PeerManagerCommand::ReconfigurePeer { config, reply }) = peer_rx.recv().await
+            let Some(PeerManagerCommand::ReconfigurePeer {
+                config,
+                undo: true,
+                reply,
+            }) = peer_rx.recv().await
             else {
                 panic!("expected a rebuild");
             };
@@ -11101,6 +11231,91 @@ async fn a_refused_undo_in_place_rebuilds_the_neighbor() {
         assert_eq!(result.is_ok(), undo, "{result:?}");
         assert!(peer_rx.recv().await.is_none());
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_undo_reports_the_rebuilt_neighbor_on_abort() {
+    check_refused_undo_report(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_undo_reports_the_rebuilt_neighbor_on_timeout() {
+    check_refused_undo_report(true).await;
+}
+
+async fn check_refused_undo_report(timeout: bool) {
+    let prior = base_toml("");
+    let next = prior.replace(
+        "remote_asn = 65002",
+        "remote_asn = 65002\ngr_stale_routes_time = 200",
+    );
+    let snapshot = Arc::new(Mutex::new(prior.clone()));
+    let modify = plan(
+        RuntimeConfigTransactionStatus::Committable,
+        vec!["[[neighbors]] modify".to_string()],
+    );
+    let (manager_tx, manager_rx) = mpsc::channel(8);
+    let peers = Arc::new(Mutex::new(vec![peer_config_from_toml(&prior, "10.0.0.2")]));
+    tokio::spawn(fake_snapshot_peer_manager(
+        manager_rx,
+        modify.clone(),
+        snapshot.clone(),
+        peers,
+    ));
+    let (peer_tx, rebuilds) = refuse_edits_in_place(manager_tx, 1);
+    let (config_tx, config_rx) = mpsc::channel(8);
+    let acks = tokio::spawn(ack_config_transaction_commits(config_rx));
+    let controller = with_test_preloaded_plan(
+        ConfigTransactionController::new(
+            deps_value(None, peer_tx, Some(config_tx), Vec::new()),
+            BgpMetrics::new(),
+        ),
+        modify,
+        snapshot.clone(),
+    );
+    let applied = controller
+        .clone()
+        .apply(confirmed_dynamic_request(next, "deploy-1", 60))
+        .await
+        .unwrap();
+    assert!(!applied.human_text.contains("rebuilt"));
+    let check = |text: &str| {
+        assert!(
+            text.contains("10.0.0.2") && text.contains("in-place undo"),
+            "{text}"
+        );
+        assert!(!text.contains("Route Refresh"), "{text}");
+    };
+    let reply = if timeout {
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        drop(controller.deps.lock.acquire().await.unwrap());
+        None
+    } else {
+        Some(
+            controller
+                .clone()
+                .abort(proto::AbortConfigTransactionRequest {
+                    confirm_id: "deploy-1".to_string(),
+                })
+                .await
+                .unwrap(),
+        )
+    };
+    assert_eq!(rebuilds.load(Ordering::SeqCst), 1);
+    assert_snapshot_matches_config(&snapshot.lock().await, &prior);
+    if let Some(reply) = reply {
+        check(&reply.human_text);
+    }
+    check(
+        &controller
+            .status()
+            .await
+            .unwrap()
+            .confirmation
+            .unwrap()
+            .human_text,
+    );
+    acks.abort();
 }
 
 /// Run a modify of one or two neighbors against a manager that refuses the
@@ -11132,28 +11347,7 @@ async fn modify_with_refused_edits_in_place(
         snapshot_toml,
         peers,
     ));
-    let (peer_tx, mut peer_rx) = mpsc::channel(8);
-    let rebuilds = Arc::new(AtomicUsize::new(0));
-    let counted = rebuilds.clone();
-    tokio::spawn(async move {
-        let mut in_place = 0;
-        while let Some(command) = peer_rx.recv().await {
-            match command {
-                PeerManagerCommand::HotUpdatePeer { reply, .. } if in_place >= refused_from => {
-                    let refusal = PeerLifecycleError::Precondition("routes wait".to_string());
-                    let _ = reply.send(OwnedHotUpdatePeerOutcome::RejectedNoEffect(refusal));
-                }
-                command => {
-                    in_place +=
-                        usize::from(matches!(command, PeerManagerCommand::HotUpdatePeer { .. }));
-                    if matches!(command, PeerManagerCommand::ReconfigurePeer { .. }) {
-                        counted.fetch_add(1, Ordering::SeqCst);
-                    }
-                    manager_tx.send(command).await.unwrap();
-                }
-            }
-        }
-    });
+    let (peer_tx, rebuilds) = refuse_edits_in_place(manager_tx, refused_from);
     let (config_tx, mut config_rx) = mpsc::channel(8);
     tokio::spawn(async move {
         if let Some(ConfigEvent::ConfigTransactionCommitted {
@@ -11184,6 +11378,35 @@ async fn modify_with_refused_edits_in_place(
     .await
     .unwrap_err();
     (error, rebuilds.load(Ordering::SeqCst))
+}
+
+fn refuse_edits_in_place(
+    manager_tx: mpsc::Sender<PeerManagerCommand>,
+    refused_from: usize,
+) -> (mpsc::Sender<PeerManagerCommand>, Arc<AtomicUsize>) {
+    let (peer_tx, mut peer_rx) = mpsc::channel(8);
+    let rebuilds = Arc::new(AtomicUsize::new(0));
+    let counted = rebuilds.clone();
+    tokio::spawn(async move {
+        let mut in_place = 0;
+        while let Some(command) = peer_rx.recv().await {
+            match command {
+                PeerManagerCommand::HotUpdatePeer { reply, .. } if in_place >= refused_from => {
+                    let refusal = PeerLifecycleError::Precondition("routes wait".to_string());
+                    let _ = reply.send(OwnedHotUpdatePeerOutcome::RejectedNoEffect(refusal));
+                }
+                command => {
+                    in_place +=
+                        usize::from(matches!(command, PeerManagerCommand::HotUpdatePeer { .. }));
+                    if matches!(command, PeerManagerCommand::ReconfigurePeer { .. }) {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                    }
+                    manager_tx.send(command).await.unwrap();
+                }
+            }
+        }
+    });
+    (peer_tx, rebuilds)
 }
 
 /// The peer sees the reset of an undo that had to rebuild its neighbor, so the
@@ -12739,7 +12962,7 @@ async fn rollback_preview_rejects_invalid_missing_and_corrupt_rows() {
         Err(ConfigTransactionApplyError::InvalidArgument(_))
     ));
     assert!(matches!(controller.preview_rollback(9).await,
-        Err(ConfigTransactionApplyError::FailedPrecondition(message)) if message.contains("out of range")));
+        Err(ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)) if message.contains("out of range")));
     let previous = std::fs::read_dir(dir.path())
         .unwrap()
         .map(Result::unwrap)
@@ -12754,12 +12977,12 @@ async fn rollback_preview_rejects_invalid_missing_and_corrupt_rows() {
     std::fs::write(&previous, "corrupt private payload").unwrap();
     let error = controller.preview_rollback(1).await.unwrap_err();
     assert!(
-        matches!(error, ConfigTransactionApplyError::FailedPrecondition(ref message)
+        matches!(&error, ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)
         if message == "cannot roll back an unreadable config history entry")
     );
     std::fs::remove_file(previous).unwrap();
     assert!(matches!(controller.preview_rollback(1).await,
-        Err(ConfigTransactionApplyError::FailedPrecondition(message)) if message.contains("out of range")));
+        Err(ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)) if message.contains("out of range")));
     assert_snapshot_matches_config(&runtime.lock().await, &current);
     ack_task.abort();
 }
@@ -12964,7 +13187,7 @@ async fn rollback_beyond_history_errors_cleanly_without_mutation() {
         .await
         .expect_err("out-of-range rollback must fail");
     assert!(
-        matches!(err, ConfigTransactionApplyError::FailedPrecondition(ref message)
+        matches!(&err, ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)
             if message.contains("index 5 is out of range") && message.contains("1 retained entry")),
         "{err:?}"
     );
@@ -13184,8 +13407,8 @@ async fn history_redacts_unreadable_entry_metadata() {
         .await
         .expect_err("unreadable rollback must stop before the apply path");
     assert!(matches!(
-        error,
-        ConfigTransactionApplyError::FailedPrecondition(ref message)
+        &error,
+        ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)
             if message.contains("unreadable config history entry")
     ));
     assert_snapshot_matches_config(&snapshot_toml.lock().await, &current_toml);
@@ -13353,7 +13576,7 @@ async fn metadata_history_rollback_refuses_before_payload_planning_or_confirm_au
     let initial_roster = roster();
     let error = controller.preview_rollback(1).await.unwrap_err();
     assert!(
-        matches!(error, ConfigTransactionApplyError::FailedPrecondition(message)
+        matches!(error, ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)
         if message.contains("metadata-only"))
     );
     let list = controller.history().unwrap();
@@ -13388,7 +13611,7 @@ async fn metadata_history_rollback_refuses_before_payload_planning_or_confirm_au
             ));
         } else {
             assert!(
-                matches!(err, ConfigTransactionApplyError::FailedPrecondition(ref message)
+                matches!(&err, ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)
                 if message == "cannot roll back: selected config-history row is metadata-only because its normalized TOML exceeded the history payload limit"),
                 "{err:?}"
             );

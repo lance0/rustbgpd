@@ -8,7 +8,7 @@ use rustbgpd_api::peer_types::{
     RuntimeConfigTransactionPlan, RuntimeConfigTransactionStatus,
 };
 use rustbgpd_api::proto;
-use rustbgpd_api::server::ConfigTransactionApplyError;
+use rustbgpd_api::server::{ConfigErrorReason, ConfigTransactionApplyError};
 
 mod deleted_holds;
 mod disable_timeout;
@@ -167,8 +167,10 @@ impl Daemon {
             let result = with_save(apply, save).await;
             let stale = matches!(
                 &result,
-                Err(ConfigTransactionApplyError::FailedPrecondition(message))
-                    if message.starts_with("runtime config snapshot changed")
+                Err(ConfigTransactionApplyError::Refused(
+                    ConfigErrorReason::Replan,
+                    _
+                ))
             );
             if !stale {
                 return result;

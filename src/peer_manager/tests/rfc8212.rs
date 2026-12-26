@@ -276,6 +276,98 @@ async fn rfc8212_gauges_track_a_live_policy_edit_in_both_directions() {
     rib_drainer.await.unwrap();
 }
 
+/// Neighbors that move between the same two export chains are applied as a
+/// batch, not one by one. The export gauge follows that move in both
+/// directions, also for an undo. An import chain that is added or removed takes
+/// the path of a single neighbor, so the import gauge is right as well.
+#[tokio::test]
+async fn rfc8212_gauges_track_a_policy_edit_of_several_neighbors() {
+    let (mut mgr, mut rib_rx) = rfc8212_status_manager();
+    let batches = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&batches);
+    let rib = tokio::spawn(async move {
+        while let Some(update) = rib_rx.recv().await {
+            match update {
+                RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    let _ = reply.send(Ok(rustbgpd_rib::ExportPolicyCohortOutcome::Committed));
+                }
+                RibUpdate::QueryPeerRetainedStale { reply, .. } => {
+                    let _ = reply.send(0);
+                }
+                RibUpdate::ReplacePeerExportPolicy { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+                    replacements,
+                    reply,
+                } => {
+                    let restored = |replacement: rustbgpd_rib::PeerExportPolicyReplacement| {
+                        rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                            original_matched: false,
+                            peer: replacement.peer,
+                        }
+                    };
+                    let _ = reply.send(Ok(replacements.into_iter().rev().map(restored).collect()));
+                }
+                _ => {}
+            }
+        }
+    });
+    let peers = [5, 6].map(|host| IpAddr::V4(Ipv4Addr::new(10, 0, 0, host)));
+    for addr in peers {
+        let handle = scripted_policy_handle(addr, true, usize::MAX, Arc::default());
+        install_rfc8212_peer(&mut mgr, addr, handle, Some(rfc8212_missing_import()));
+        mgr.refresh_rfc8212_policy_metrics(&key(addr));
+    }
+    let targets = |import: PolicyChain, export: PolicyChain| {
+        peers
+            .map(|address| rustbgpd_api::peer_types::ResolvedPeerPolicy {
+                address,
+                interface: None,
+                import_policy: Some(import.clone()),
+                export_policy: Some(export.clone()),
+            })
+            .to_vec()
+    };
+    let check = |mgr: &PeerManager, missing: (i64, i64), context: &str| {
+        for addr in peers {
+            let peer = addr.to_string();
+            let import = mgr.metrics.rfc8212_missing_import_policy(&peer);
+            let export = mgr.metrics.rfc8212_missing_export_policy(&peer);
+            assert_eq!((import, export), missing, "{context}: {peer}");
+        }
+    };
+    check(&mgr, (1, 1), "start");
+
+    let operator = distinct_deny_policy_chain(3);
+    let priors = mgr
+        .apply_resolved_policy_snapshot(targets(rfc8212_missing_import(), operator.clone()))
+        .await
+        .unwrap();
+    check(&mgr, (1, 0), "export set");
+    mgr.restore_resolved_policy_snapshot(priors, false, OperatorReadAdmission::Served)
+        .await
+        .unwrap();
+    check(&mgr, (1, 1), "undo");
+    mgr.apply_resolved_policy_snapshot(targets(operator.clone(), operator.clone()))
+        .await
+        .unwrap();
+    check(&mgr, (0, 0), "both set");
+    mgr.apply_resolved_policy_snapshot(targets(operator.clone(), rfc8212_missing_export()))
+        .await
+        .unwrap();
+    check(&mgr, (0, 1), "export removed");
+    mgr.apply_resolved_policy_snapshot(targets(rfc8212_missing_import(), operator))
+        .await
+        .unwrap();
+    check(&mgr, (1, 0), "import removed, export set");
+    assert_ne!(batches.load(Ordering::SeqCst), 0, "no edit was a batch");
+
+    drop(mgr);
+    rib.await.unwrap();
+}
+
 /// ADR-0112 step 5: a governed direction with no chain at all is unreachable
 /// through resolution, and must never be rounded up to PRESENT.
 ///

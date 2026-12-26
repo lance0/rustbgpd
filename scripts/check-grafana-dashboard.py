@@ -209,15 +209,15 @@ EVPN_TARGETS: dict[tuple[str, str], tuple[str, str]] = {
         "{{instance}} {{vrf}} current drop {{reason}}",
     ),
     ("Active DF assignments", "A"): (
-        'sum by (instance, vni) (evpn_df_role{instance=~"$instance",role="df"} == 1)',
+        'sum by (instance, vni) (evpn_df_role{instance=~"$instance",role="df"})',
         "{{instance}} VNI {{vni}} DF assignments",
     ),
     ("Attachment-circuit gate state", "A"): (
-        'sum by (instance, state) (evpn_es_ac_gate{instance=~"$instance"} == 1)',
+        'sum by (instance, state) (evpn_es_ac_gate{instance=~"$instance"})',
         "{{instance}} {{state}} segments",
     ),
     ("Ethernet-segment drain reasons", "A"): (
-        'sum by (instance, reason) (evpn_es_drained{instance=~"$instance"} == 1)',
+        'sum by (instance, reason) (evpn_es_drained{instance=~"$instance"})',
         "{{instance}} {{reason}} drains",
     ),
     ("DF role changes", "A"): (
@@ -225,7 +225,7 @@ EVPN_TARGETS: dict[tuple[str, str], tuple[str, str]] = {
         "{{instance}} VNI {{vni}} changes/s",
     ),
     ("Quarantined local Type-2 keys", "A"): (
-        'sum by (instance) (evpn_duplicate_mac_quarantine_active{instance=~"$instance"} == 1)',
+        'sum by (instance) (evpn_duplicate_mac_quarantine_active{instance=~"$instance"})',
         "{{instance}} quarantined keys",
     ),
     ("Duplicate-MAC contention activity", "A"): (
@@ -241,7 +241,7 @@ EVPN_TARGETS: dict[tuple[str, str], tuple[str, str]] = {
         "{{instance}} since first recorded move",
     ),
     ("Managed netdev state", "A"): (
-        'sum by (instance, class, state) (evpn_managed_netdev_state{instance=~"$instance"} == 1)',
+        'sum by (instance, class, state) (evpn_managed_netdev_state{instance=~"$instance"})',
         "{{instance}} {{class}} {{state}}",
     ),
     ("FDB-NHG repair and cleanup", "A"): (
@@ -337,7 +337,7 @@ EVPN_TARGETS: dict[tuple[str, str], tuple[str, str]] = {
         "{{instance}} fail-stops/15m",
     ),
     ("Core-isolation segment states", "A"): (
-        'sum by (instance, state) (evpn_es_core_isolation_state{instance=~"$instance"} == 1)',
+        'sum by (instance, state) (evpn_es_core_isolation_state{instance=~"$instance"})',
         "{{instance}} {{state}} segments",
     ),
     ("Core-isolation signals", "A"): (
@@ -442,10 +442,10 @@ TARGETS = {
         '{instance=~"$instance"}[15m])))'
     ),
     ("Policy-transition actor polls over 200ms", "A"): (
-        "increase(bgp_rib_policy_transition_actor_poll_duration_seconds_count"
-        '{instance=~"$instance"}[15m]) - ignoring(le) '
-        "increase(bgp_rib_policy_transition_actor_poll_duration_seconds_bucket"
-        '{instance=~"$instance",le="0.2"}[15m])'
+        "increase((bgp_rib_policy_transition_actor_poll_duration_seconds_count"
+        '{instance=~"$instance"} - ignoring(le) '
+        "bgp_rib_policy_transition_actor_poll_duration_seconds_bucket"
+        '{instance=~"$instance",le="0.2"})[15m:1m])'
     ),
     ("Policy transition outcomes", "A"): (
         "sum by (instance, outcome) (rate(bgp_rib_policy_transition_total"
@@ -563,8 +563,8 @@ TARGETS = {
 }
 
 REQUIRED_LEGENDS = {
-    ("Peer administrative / session truth", "A"): "admin {{peer}} {{interface}}",
-    ("Peer administrative / session truth", "B"): "session {{peer}} {{interface}}",
+    ("Peer administrative / session truth", "A"): "{{instance}} admin {{peer}} {{interface}}",
+    ("Peer administrative / session truth", "B"): "{{instance}} session {{peer}} {{interface}}",
     ("Export rejections / malformed UPDATEs / inbound attribute discards", "A"): (
         "exact {{instance}} {{peer}} {{family}} {{reason}}"
     ),
@@ -608,7 +608,7 @@ REQUIRED_LEGENDS = {
     ("BLACKHOLE discard activity", "B"): "{{instance}} withdrawn/s",
     ("BLACKHOLE active rows", "A"): "{{instance}} active",
     ("Session truth by member identity", "A"): (
-        "{{description}} AS{{remote_asn}} {{peer}} {{interface}}"
+        "{{instance}} {{description}} AS{{remote_asn}} {{peer}} {{interface}}"
     ),
 }
 
@@ -713,6 +713,8 @@ def dashboard_metric_references(dashboard: dict[str, Any]) -> dict[str, list[str
         if not isinstance(expression, str) or not expression.strip():
             raise ValueError(f"empty query at {context}")
         syntax = re.sub(r'"(?:\\.|[^"\\])*"', '""', expression)
+        # The colon of a subquery range is not part of a name.
+        syntax = re.sub(r"\[[^]]*\]", "[]", syntax)
         if re.search(r"[A-Za-z_:][A-Za-z0-9_:]*:[A-Za-z0-9_:]*", syntax):
             raise ValueError(f"unsupported bare/colon metric alias at {context}: {expression}")
         names = re.findall(r"(?<![$\w:])([A-Za-z_:][A-Za-z0-9_:]*)\s*(?=\{)", syntax)

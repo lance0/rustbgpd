@@ -503,8 +503,9 @@ pub(crate) fn catalog_config_error(error: ConfigError) -> CatalogMutationError {
         ConfigError::UndefinedPolicy { name } => {
             CatalogMutationError::not_found(format!("policy {name} not found"))
         }
-        ConfigError::UndefinedPeerGroup { name, .. } => {
-            CatalogMutationError::not_found(format!("peer group {name} not found"))
+        ConfigError::UndefinedPeerGroup { name, context } => {
+            let place = context.map_or_else(String::new, |place| format!("{place}: "));
+            CatalogMutationError::not_found(format!("{place}peer group {name} not found"))
         }
         other => CatalogMutationError::invalid(other.to_string()),
     }
@@ -1262,7 +1263,8 @@ mod tests {
         };
         assert!(matches!(
             catalog_config_error(error),
-            CatalogMutationError::NotFound(_)
+            CatalogMutationError::NotFound(message)
+                if message == "dynamic_neighbors[0] (10.0.0.0/24): peer group gone not found"
         ));
     }
 

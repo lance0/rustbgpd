@@ -3243,6 +3243,16 @@ async fn a_description_edit_keeps_the_bound_session() {
     }
 }
 
+/// Without a peer on the interface there is no session that could reset.
+#[tokio::test]
+async fn a_live_diff_counts_only_a_bound_neighbor_as_a_reset() {
+    let edited = config_with(&port_stanza("swp1", "hold_time = 60\n"));
+    let mut h = harness(&["swp1"], &[("swp1", 7, true)]);
+    assert_eq!(h.mgr.live_rotation_diff(&edited).session_reset_entries(), 0);
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    assert_eq!(h.mgr.live_rotation_diff(&edited).session_reset_entries(), 1);
+}
+
 /// Configuring `admin_down` on a latched neighbor cancels its restart, as on
 /// a static neighbor: the latch stays, and only an enable lifts it.
 #[tokio::test(start_paused = true)]

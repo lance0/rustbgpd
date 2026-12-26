@@ -718,6 +718,12 @@ lifecycle. Mutation-specific RPCs may remain for focused automation, but they
 do not bypass validation, persistence, or the daemon's single-writer planning
 boundary.
 
+A service error of these RPCs carries one `google.rpc.ErrorInfo`
+(`domain: "rustbgpd"`). Its `reason` names what the client can do next, as
+listed in the [API reference](api.md#error-taxonomy). The reason is contract;
+the message text is not. Later releases can add reasons: a client handles one
+it does not know like an error without a reason.
+
 Unary `PlanConfigTransaction` / `ApplyConfigTransaction` is the permanent
 small-candidate path and remains in the frozen inventory. Streaming Plan/Apply,
 `ListConfigHistory`, and `RollbackConfigTransaction` remain outside the initial
