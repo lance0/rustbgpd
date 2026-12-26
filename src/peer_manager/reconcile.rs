@@ -743,6 +743,7 @@ fn format_transaction_plan_text(
         for section in supported_sections {
             let _ = writeln!(out, "  - {section}");
         }
+        out.push_str(&crate::config::next_session_note(supported_sections));
     }
     if !unsupported_sections.is_empty() {
         out.push_str("Unsupported sections:\n");
@@ -755,6 +756,10 @@ fn format_transaction_plan_text(
         for section in restart_required_sections {
             let _ = writeln!(out, "  - {section}");
         }
+        out.push_str(
+            "To change these, edit the daemon's config file and restart rustbgpd. \
+             To apply the rest now, keep their running values in the candidate.\n",
+        );
     }
     out
 }

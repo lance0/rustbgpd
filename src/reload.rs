@@ -3008,10 +3008,11 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     }
     config::pin_rfc8212_posture_startup_only(&mut new_config, current);
     if config::rfc8212_posture_requires_restart(&desired_config, current) {
-        if desired_config.config_epoch != current.config_epoch {
+        let (desired, live) = (desired_config.rfc8212_posture(), current.rfc8212_posture());
+        if desired.config_epoch_effective != live.config_epoch_effective {
             progress.pending_restart("config_epoch");
         }
-        if desired_config.global.ebgp_requires_policy != current.global.ebgp_requires_policy {
+        if desired.policy_effective != live.policy_effective {
             progress.pending_restart("[global].ebgp_requires_policy");
         }
         error!(
@@ -3034,7 +3035,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     // ADR-0073: `[policy.explain]` (enabled / cache_size) and
     // `[policy.reject_retention]` (enabled / capacity) are read when a
     // session reaches Established, so a reload of
-    // either section is restart-required per peer — the new snapshot is
+    // either section applies at each peer's next session — the new snapshot is
     // adopted (new sessions honour it) but live sessions keep their
     // current behaviour until they re-establish. The diff machinery
     // tracks neighbors / policy chains / peer-groups, not these

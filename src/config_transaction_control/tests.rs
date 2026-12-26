@@ -14338,6 +14338,21 @@ async fn confirmed_live_policy_faults_are_enumerated() {
 fn interface_only_sections_join_the_snapshot_staging_families() {
     let section = |name: &str| name.to_string();
     // Mutation-red: an unknown section reaches no executor.
+    // The next-session settings join the family of the other sections.
+    for (others, family) in [
+        (vec![], ApplyFamily::CatalogSnapshot),
+        (
+            vec![section(TRANSACTION_NEIGHBOR_ADD_SECTION)],
+            ApplyFamily::StaticNeighbors,
+        ),
+        (
+            vec![section(TRANSACTION_DYNAMIC_SECTION)],
+            ApplyFamily::DynamicNeighbors,
+        ),
+    ] {
+        let sections = [others, vec![section("[policy.explain]")]].concat();
+        assert_eq!(apply_family(&sections), Some(family), "{sections:?}");
+    }
     assert_eq!(
         apply_family(&[section(TRANSACTION_INTERFACE_ONLY_SECTION)]),
         Some(ApplyFamily::CatalogSnapshot)
