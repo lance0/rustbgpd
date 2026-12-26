@@ -1155,10 +1155,11 @@ impl RibManager {
             self.detached_input_refusal(rib)
         };
         refusal.or_else(|| {
-            [Afi::Ipv4, Afi::Ipv6]
+            let covered = [Afi::Ipv4, Afi::Ipv6]
                 .into_iter()
                 .zip(rib.unicast_lens())
-                .any(|(afi, rows)| rows != 0 && !families.contains(&(afi, Safi::Unicast)))
+                .all(|(afi, rows)| rows == 0 || families.contains(&(afi, Safi::Unicast)));
+            (!covered || !rib.only_unicast_retirement())
                 .then_some(PacedFallbackCause::IneligibleShape)
         })
     }
@@ -2025,7 +2026,7 @@ impl RibManager {
         }
         let rib = self.ribs.get(&peer)?;
         rib.owes_end_of_rib(family, self.llst_ends_gr_stale(peer, family))
-            .then(|| self.detached_input_refusal(rib).map_or(Ok(()), Err))
+            .then(|| self.retained_input_refusal(rib).map_or(Ok(()), Err))
     }
 
     fn start_paged_llgr_expiry(&mut self, peer: PeerId, family: (Afi, Safi)) {
@@ -2419,20 +2420,20 @@ impl RibManager {
         self.retained_source_absent(peer)
             && self.can_detach_reset_input(peer)
             && self.ribs.get(&peer).is_some_and(|rib| {
-                [Afi::Ipv4, Afi::Ipv6]
-                    .into_iter()
-                    .zip(rib.unicast_lens())
-                    .all(|(afi, n)| {
-                        if n == 0 {
-                            return true;
-                        }
-                        let family = (afi, Safi::Unicast);
-                        let mut retained = rib.gr_stale_family_len(family);
-                        if include_llgr {
-                            retained += rib.retained_family_len(family, true);
-                        }
-                        families.contains(&family) && retained == n
+                let expired: u64 = (rib.stale_route_counts())
+                    .filter(|(family, _)| families.contains(family))
+                    .map(|(_, counts)| {
+                        counts.stale + if include_llgr { counts.llgr_stale } else { 0 }
                     })
+                    .sum();
+                let stored = rib.len()
+                    + rib.evpn_len()
+                    + rib.vpn_len()
+                    + rib.flowspec_len()
+                    + rib.labeled_len()
+                    + rib.rtc_len()
+                    + rib.bgpls_len();
+                usize::try_from(expired) == Ok(stored)
             })
     }
 

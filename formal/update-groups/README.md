@@ -124,7 +124,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `first`, `last` | `Replay::first_table`: the pass of the scan, and the changes queued when it ended |
 | `direct` | `replay_takes_change`; `settle_direct_rows` for its part in `fresh` |
 | `late`, `MayEnd` | `release_marker_pending`; `selection_convergence_held` |
-| `InUse` | `shared_policy_transition_member_ready` |
+| `InUse` | `policy_transition_member_ready` |
 | `Marker`, `Retire` | `finish_unicast_release_peer`, `complete_initial_selection_replay`, `retain_initial_group_admitted` |
 | `Resync` in a hold | `filter_deferred_unicast_recovery`, `frozen_unicast_withdraw`, `selection_resync_held`; `resync_owes` in `try_send_and_commit_outbound_update_with_group_prior_and_otc_scope`, `recorded_withdrawals`, `owe_recorded_withdrawals` for a full record; `released_without_record` for none |
 | `ahead` | `selection_partial_caught_up` |

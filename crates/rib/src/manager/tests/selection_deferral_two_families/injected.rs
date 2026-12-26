@@ -627,10 +627,8 @@ async fn an_injected_route_can_hide_one_that_waits() {
     }
 }
 
-/// A route from before the hold that the export policy denies is not evaluated
-/// for a client that joins in the hold. The release counts it.
-#[tokio::test]
-async fn a_denied_route_from_before_the_hold_is_not_counted_at_the_join() {
+/// Tags every route, but denies the upper half of our IPv6 documentation prefix.
+fn upper_half_denied() -> rustbgpd_policy::PolicyChain {
     let mut chain = crate::manager::tests::update_groups::community_chain(0x0002_0001);
     let mut deny = chain.policies[0].policy.entries[0].clone();
     deny.action = rustbgpd_policy::PolicyAction::Deny;
@@ -638,6 +636,14 @@ async fn a_denied_route_from_before_the_hold_is_not_counted_at_the_join() {
     deny.prefix = Some(Prefix::V6(upper_half));
     deny.le = Some(128);
     chain.policies[0].policy.entries.insert(0, deny);
+    chain
+}
+
+/// A route from before the hold that the export policy denies is not evaluated
+/// for a client that joins in the hold. The release counts it.
+#[tokio::test]
+async fn a_denied_route_from_before_the_hold_is_not_counted_at_the_join() {
+    let chain = upper_half_denied();
     let client = |address: Ipv4Addr| {
         let (mut up, rx) = client_up(address, &[V4, V6]);
         if let RibUpdate::PeerUp { export_policy, .. } = &mut up {
@@ -662,6 +668,88 @@ async fn a_denied_route_from_before_the_hold_is_not_counted_at_the_join() {
     assert_eq!(counted.export_policy_routes_permitted, u64::from(ROWS) + 1);
     assert_eq!(counted.export_policy_routes_denied, 0);
     assert!(manager.recorded_denials(peer).is_empty());
+}
+
+/// The hold lets an injected blackhole or host route pass, so the policy has
+/// denied it before a client joins. The client counts it whether its table
+/// goes out in pages or in one turn, and the release counts the same for both.
+#[tokio::test(start_paused = true)]
+async fn a_denied_injected_route_is_counted_at_the_join() {
+    let join = async |per_client: bool, early: bool, paged: bool, released: bool| {
+        let client = |address: Ipv4Addr| {
+            let (mut up, rx) = client_up(address, &[V4, V6]);
+            let RibUpdate::PeerUp {
+                export_policy,
+                per_client_best,
+                is_ebgp,
+                peer_asn,
+                ..
+            } = &mut up
+            else {
+                unreachable!()
+            };
+            *export_policy = Some(upper_half_denied());
+            if per_client {
+                (*per_client_best, *is_ebgp, *peer_asn) = (true, true, 65_100);
+            }
+            (up, rx)
+        };
+        let (tx, rx) = mpsc::channel(64);
+        let mut before = neighbor_first(100);
+        let (up, _early) = client(EARLY_CLIENT);
+        if early {
+            before.push(up);
+        }
+        let mut manager = live_beside_injected(rx, before, 100);
+        let mut host = ordinary(2);
+        host.prefix = Prefix::V6(Ipv6Prefix::new("2001:db8:8002::1".parse().unwrap(), 128));
+        for denied in [host, blackhole(200), ordinary(201)] {
+            manager.handle_update(inject(denied));
+        }
+        if !paged {
+            manager.initial_member_replays.min_routes = Some(usize::MAX);
+            manager.first_group_build_min_routes = usize::MAX;
+        }
+        let metrics = manager.metrics.clone();
+        let (up, mut rx) = client(CLIENT);
+        manager.handle_update(up);
+        let in_pages = manager.first_group_build.is_some()
+            || manager.is_initial_member_replay(peer_v4(CLIENT));
+        assert_eq!(in_pages, paged);
+        let actor = tokio::spawn(manager.run_actor());
+        let mut seen = Seen::default();
+        for release in [false, true] {
+            if release && released {
+                tx.send(end_of_rib(V6_WAITER, V6)).await.unwrap();
+            }
+            for _ in 0..200 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                seen.read(&mut rx);
+            }
+        }
+        drop(tx);
+        let manager = actor.await.unwrap();
+        let context = format!("per client {per_client}, early {early}, paged {paged}");
+        assert_eq!(seen.markers.len(), 1 + usize::from(released), "{context}");
+        assert_eq!(seen.rows.len(), ROWS as usize + 1, "{context}");
+        let counted = manager.export_policy_counters[&peer_v4(CLIENT)].snapshot();
+        assert_paced_fallbacks(&metrics, &[]);
+        (
+            counted.export_policy_routes_permitted,
+            counted.export_policy_routes_denied,
+        )
+    };
+    for (per_client, early) in [(true, true), (true, false), (false, true), (false, false)] {
+        for released in [false, true] {
+            let paged = join(per_client, early, true, released).await;
+            let one_turn = join(per_client, early, false, released).await;
+            let context = format!("per client {per_client}, early {early}, released {released}");
+            assert_eq!(paged, one_turn, "{context}");
+            if !released {
+                assert_eq!(paged, (u64::from(ROWS) + 1, 2), "{context}");
+            }
+        }
+    }
 }
 
 /// The answers of the clients' policy can be different for every route.

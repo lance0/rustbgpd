@@ -141,7 +141,7 @@ impl RibManager {
         let ready = if clean {
             self.clean_policy_transition_peer_ready(peer)
         } else {
-            self.shared_policy_transition_member_ready(peer)
+            self.policy_transition_member_ready(peer, true)
         };
         if !ready || source_group.export_chain.as_ref() == policy || !source_key.is_unicast_only() {
             return None;

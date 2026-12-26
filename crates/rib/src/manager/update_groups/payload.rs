@@ -1202,6 +1202,8 @@ pub(in crate::manager) struct BatchedTransitionInventory {
     /// the ADR-0126 lane substitution toward each winner's source
     /// (announce) and the displaced/retired own-sourced slot (withdraw).
     pub(in crate::manager) supplements: AddrMap<PeerId, BatchedMemberSupplement>,
+    /// Set when the pages of a reload checked every row above.
+    pub(in crate::manager) encoded: Option<PagedEncodings>,
     /// Set if pages compared the tables, and so gave the denials of the new
     /// one the numbers of the old one. Whether some are new, by family.
     pub(in crate::manager) new_denials: Option<[bool; 2]>,
@@ -1235,11 +1237,46 @@ impl BatchedTransitionInventory {
     }
 }
 
+/// What the pages of a reload found when they encoded each row of its move.
+#[derive(Clone)]
+pub(in crate::manager) struct PagedEncodings {
+    pub(in crate::manager) peer: PeerId,
+    /// The encoder of `peer` when the build started.
+    pub(in crate::manager) encoder: Arc<dyn crate::update::ExactExportSnapshot>,
+    /// The longest message of any row that was ever part of the move. That
+    /// row can have changed since, so only a fit is conclusive.
+    pub(in crate::manager) longest: usize,
+}
+
 /// One member's corrections beside the shared batched-transition payload.
 #[derive(Default)]
 pub(in crate::manager) struct BatchedMemberSupplement {
-    pub(in crate::manager) announce: Vec<(Route, Option<NextHopAction>)>,
+    pub(in crate::manager) announce: Vec<Route>,
+    /// Parallel to `announce`, as in the shared rows.
+    pub(in crate::manager) next_hop_override: Vec<Option<NextHopAction>>,
+    /// How many of the first rows of `announce` are covered by the
+    /// inventory's [`PagedEncodings`].
+    pub(in crate::manager) encoded: usize,
     pub(in crate::manager) withdraw: Vec<(Prefix, u32)>,
+}
+
+impl BatchedMemberSupplement {
+    pub(super) fn reserve_exact(&mut self, rows: usize) {
+        self.announce.reserve_exact(rows);
+        self.next_hop_override.reserve_exact(rows);
+    }
+
+    pub(super) fn push(&mut self, (route, next_hop): (Route, Option<NextHopAction>)) {
+        self.announce.push(route);
+        self.next_hop_override.push(next_hop);
+    }
+
+    pub(in crate::manager) fn rows(
+        &self,
+    ) -> impl Iterator<Item = (&Route, Option<&NextHopAction>)> {
+        let next_hops = self.next_hop_override.iter().map(Option::as_ref);
+        self.announce.iter().zip(next_hops)
+    }
 }
 
 /// Pre-aggregated export-counter rows of one batched cohort transition:

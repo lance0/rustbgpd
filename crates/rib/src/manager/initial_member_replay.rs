@@ -1231,7 +1231,7 @@ impl RibManager {
                 !self.peer_orf_filters.contains_key(&peer) && self.grouped_unicast_only(peer)
             }
             _ => false,
-        } && (!dirty || self.resync_reconcile_refusal(peer, Live, None).is_ok());
+        } && (!dirty || self.resync_reconcile_refusal(peer, Live).is_ok());
         let mut cause = cause;
         if reconcilable
             && self
@@ -1375,12 +1375,10 @@ impl RibManager {
     /// table below the pacing threshold, a selection hold, an owed-row cap
     /// eviction (counted as `owed_row_cap`), a selection-held rebuild, or a
     /// replay that already counted the fallback that made the member dirty.
-    /// `destination` is the group a policy move is about to put `peer` in.
     fn resync_reconcile_refusal(
         &self,
         peer: PeerId,
         entry: ReconcileEntry,
-        destination: Option<usize>,
     ) -> Result<usize, Option<PacedFallbackCause>> {
         use PacedFallbackCause as Cause;
         let live = entry == ReconcileEntry::Live;
@@ -1438,12 +1436,6 @@ impl RibManager {
             return Err(None);
         }
         let cause = if !self.paced_session_shape(record)
-            // The session record can already have the policy of a move that
-            // has not run. The pages come from the group's table.
-            || self
-                .group_ribs
-                .get(&destination.unwrap_or(gid))
-                .is_some_and(|group| group.per_client_best && group.export_chain.is_some())
             || self
                 .peer_otc_blocked
                 .get(&peer)
@@ -1511,7 +1503,7 @@ impl RibManager {
         {
             return false;
         }
-        let gid = match self.resync_reconcile_refusal(peer, ReconcileEntry::Clean, None) {
+        let gid = match self.resync_reconcile_refusal(peer, ReconcileEntry::Clean) {
             Ok(gid) => gid,
             Err(cause) => {
                 // A direct force bypasses the dirty tick's fallback accounting.
@@ -1562,7 +1554,7 @@ impl RibManager {
     /// Whether the end of a replay has to free a slot before a client that
     /// connected during a release can go on.
     pub(super) fn late_join_waits_for_slot(&self, peer: PeerId) -> bool {
-        self.resync_reconcile_refusal(peer, ReconcileEntry::Late, None)
+        self.resync_reconcile_refusal(peer, ReconcileEntry::Late)
             == Err(Some(PacedFallbackCause::ReplayCap))
     }
 
@@ -1579,7 +1571,7 @@ impl RibManager {
                 && replay.current == [true; 2]
                 && !replay.held_back;
         }
-        let refusal = match self.resync_reconcile_refusal(peer, ReconcileEntry::Late, None) {
+        let refusal = match self.resync_reconcile_refusal(peer, ReconcileEntry::Late) {
             Ok(gid) if self.pending_group_admitted.begin_paged_reconcile(peer) => {
                 self.enroll_grouped_reconcile(peer, gid, 0, None, None, None);
                 let replays = &mut self.initial_member_replays.members;
@@ -1632,7 +1624,7 @@ impl RibManager {
                 return Ok(());
             }
         }
-        let gid = self.resync_reconcile_refusal(peer, ReconcileEntry::Dirty, None)?;
+        let gid = self.resync_reconcile_refusal(peer, ReconcileEntry::Dirty)?;
         if !self.pending_group_admitted.begin_paged_reconcile(peer) {
             return Err(Some(PacedFallbackCause::MissingProof));
         }
@@ -1655,7 +1647,7 @@ impl RibManager {
         } else {
             ReconcileEntry::Dirty
         };
-        let Ok(source) = self.resync_reconcile_refusal(peer, entry, Some(destination)) else {
+        let Ok(source) = self.resync_reconcile_refusal(peer, entry) else {
             return false;
         };
         // Don't transfer an unfinished proof universe or another writer's
@@ -1670,7 +1662,7 @@ impl RibManager {
         }
         if source == destination
             || self.outbound_channel_gone(peer)
-            || !self.shared_policy_transition_ready_but_replay(peer)
+            || !self.shared_policy_transition_ready_but_replay(peer, false)
             || !self.can_move_reconciling_member(peer, source, destination)
         {
             return false;
@@ -2130,6 +2122,7 @@ impl RibManager {
         }
         let rs_control = self.rs_control_context(peer);
         let waiting = self.held_unicast();
+        let denials = self.replay_reconciles_denials(peer, gid);
         let replay = self
             .initial_member_replays
             .members
@@ -2151,8 +2144,9 @@ impl RibManager {
         while units < registration_page_rows()
             && let Some(prefix) = replay.carry.pop_front()
         {
-            // One unit per key, plus each fallback row its slot searched.
-            units += 1;
+            // One unit per key, plus each fallback row its slot searched and
+            // each denied path that the page compares with old refusals.
+            units += 1 + usize::from(denials) * group.denied_paths(&prefix);
             keys.insert(prefix);
             // Grouped single-best outbound identities use path ID zero,
             // including when the received winner has its own Add-Path ID.

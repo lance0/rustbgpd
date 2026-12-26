@@ -258,11 +258,13 @@ async fn authoritative_reload_exact_probe_work_is_bounded_by_source_shapes() {
     let small = Box::pin(authoritative_probe_work(8, 2_048)).await;
     let pages = rustbgpd_rib::authoritative_reload_build_pages() - before;
     let large = Box::pin(authoritative_probe_work(32, 2_048)).await;
-    // One physical preparation and one real message build per source. There
-    // is one full row walk for the cohort. Every further member proves only
-    // its own ceiling against the maximum message size.
+    // The pages of the reload encode each row once, however many members there
+    // are. Each page of 1,024 table slots prepares and builds one message per
+    // source. The members then prove only their own ceiling against the
+    // maximum message size.
     let sources = usize::from(SOURCES);
     let rows = sources * 2_048;
+    let built = sources * 32;
     // Each source fills a 2,048-route production slice. Its /24 NLRI
     // occupies four bytes per row, so it packs into three standard 4 KiB
     // UPDATEs with the source's small, fixed path attributes.
@@ -270,8 +272,8 @@ async fn authoritative_reload_exact_probe_work_is_bounded_by_source_shapes() {
     assert_eq!(
         [small, large],
         [
-            ([sources, sources, rows, 7], frames),
-            ([sources, sources, rows, 31], frames),
+            ([built, built, rows, 8], frames),
+            ([built, built, rows, 32], frames),
         ]
     );
     // Still above 10,000 winners, with fewer build pages and the same eight
@@ -281,13 +283,9 @@ async fn authoritative_reload_exact_probe_work_is_bounded_by_source_shapes() {
     let shorter = Box::pin(authoritative_probe_work(8, 1_536)).await;
     let fewer_pages = rustbgpd_rib::authoritative_reload_build_pages() - before;
     assert!(fewer_pages < pages, "build pages {fewer_pages} vs {pages}");
-    assert_eq!(
-        shorter,
-        (
-            [sources, sources, sources * 1_536, 7],
-            [2, 3, 3, 2, 2, 3, 3, 2]
-        )
-    );
+    let rows = sources * 1_536;
+    let built = sources * 16;
+    assert_eq!(shorter, ([built, built, rows, 8], [2, 3, 3, 2, 2, 3, 3, 2]));
 }
 
 async fn change_proof_rows(
