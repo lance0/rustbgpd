@@ -84,11 +84,11 @@ async fn departing_waiter_with_held_input_keeps_selection_release_fallback() {
     drop(tx);
 }
 
-/// A source that restarts keeps its routes as stale. Only a lost source may go
-/// in pages beside the hold: stale routes are marked in one turn, and clients
-/// keep them.
+/// A source that restarts keeps its routes as stale. Its pages only set that
+/// flag, which selects no path of either family, so they may run beside the
+/// hold. Clients keep the routes.
 #[tokio::test(start_paused = true)]
-async fn a_restarting_source_does_not_page_beside_the_hold() {
+async fn a_restarting_source_is_marked_in_pages_beside_the_hold() {
     let (mut m, _tx, mut outputs) = setup(CLIENTS, ROWS);
     let mut tables = initial(&mut outputs);
     m.handle_update(RibUpdate::PeerGracefulRestart {
@@ -102,13 +102,12 @@ async fn a_restarting_source_does_not_page_beside_the_hold() {
         peer_llgr_families: vec![],
         llgr_stale_time: 0,
     });
-    assert!(m.source_departure.is_none());
-    assert_paced_fallbacks_where(
-        &m.metrics,
-        |job| job == "source_departure",
-        &[("source_departure", "selection_release", 1.0)],
-    );
+    assert!(m.paging_retention());
+    drain_source_departure(&mut m);
+    assert!(m.loc_rib.iter().all(|best| best.is_stale));
+    assert_paced_fallbacks_where(&m.metrics, |job| job == "source_departure", &[]);
     for (table, rx) in tables.iter_mut().zip(&mut outputs) {
+        assert!(rx.is_empty());
         table.read(rx, true);
         assert_eq!(table.rows.len(), ROWS as usize);
     }

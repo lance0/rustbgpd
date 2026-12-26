@@ -192,7 +192,7 @@ impl L3RowKey {
     }
 }
 
-fn is_l3_withdrawal(op: &DataplaneOp) -> bool {
+pub(super) fn is_l3_withdrawal(op: &DataplaneOp) -> bool {
     matches!(
         op,
         DataplaneOp::RemoveRemoteIpRoute { .. }
