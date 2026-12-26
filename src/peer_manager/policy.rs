@@ -9799,6 +9799,7 @@ impl PeerManager {
     ) -> OwnedCatalogMutationOutcome {
         // Interface-only bindings adopt membership through the port owner,
         // preserving their safety state across its rebind.
+        let mut comparison = crate::config::NeighborComparison::default();
         let mut seen = BTreeSet::new();
         let mut targets: Vec<PeerManagerNeighborConfig> = Vec::new();
         for peer_key in affected_peers
@@ -9823,6 +9824,11 @@ impl PeerManager {
                     )),
                 );
             };
+            if matches!(event, ConfigEvent::SetPeerGroup { .. })
+                && comparison.unchanged(&self.current_config, &neighbor, &next_config, &neighbor)
+            {
+                continue;
+            }
             let resolved = match next_config.resolve_neighbor(&neighbor) {
                 Ok(resolved) => resolved,
                 Err(error) => {

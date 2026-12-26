@@ -512,7 +512,8 @@ default_action = "{default_action}"
     let new = parse(&with_policy_and_tcp_ao("deny", "new-secret")).unwrap();
     let peer_groups = diff_peer_groups(&old.peer_groups, &new.peer_groups);
     let policy = diff_policy(&old.policy, &new.policy);
-    let impact = super::compute_effective_neighbor_impact(&old, &new, &peer_groups, &policy);
+    let impact =
+        super::compute_effective_neighbor_impact(&old, &new, &peer_groups, &policy, &mut []);
 
     assert!(
         impact

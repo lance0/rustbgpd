@@ -2577,6 +2577,16 @@ pub(crate) const TRANSACTION_SESSION_RESHAPE_SECTION: &str = "effective neighbor
 /// Interface-only `[[neighbors]]`: staged with the full candidate snapshot and
 /// reconciled by the peer manager once the commit clears the stage.
 pub(crate) const TRANSACTION_INTERFACE_ONLY_SECTION: &str = "[[neighbors]] interface-only";
+/// Sections of one family: its executors stage the full candidate snapshot. The
+/// live-impact section stems from a policy, peer-group or chain edit.
+const TRANSACTION_CATALOG_SECTIONS: [&str; 6] = [
+    TRANSACTION_PEER_GROUP_CATALOG_SECTION,
+    TRANSACTION_POLICY_DEFINITIONS_SECTION,
+    TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION,
+    TRANSACTION_POLICY_GLOBAL_CHAINS_SECTION,
+    TRANSACTION_POLICY_LIVE_IMPACT_SECTION,
+    TRANSACTION_INTERFACE_ONLY_SECTION,
+];
 /// Diagnostic settings that a session reads when it establishes. They ride in
 /// the full candidate snapshot, so they combine with every family but FIB.
 pub(crate) const TRANSACTION_NEXT_SESSION_SECTIONS: [&str; 2] =
@@ -2749,6 +2759,8 @@ pub struct NeighborDiff {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigFieldImpact {
+    /// The spelling changed, but the neighbor resolves to the same settings.
+    ConfigOnly,
     /// Reload-matrix class `live`: applying the value does not require
     /// replacing the session task. Enforcement of the new value can still
     /// stop BGP, for example when a lowered prefix limit is exceeded.
@@ -3141,17 +3153,18 @@ pub fn neighbor_change_hot_applicable(old: &Neighbor, new: &Neighbor) -> bool {
 pub(crate) fn transaction_keeps_session(changes: &[FieldChange]) -> bool {
     !changes.is_empty()
         && changes.iter().all(|change| {
-            matches!(
-                change.field.as_ref(),
-                "description"
-                    | "admin_down_reason"
-                    | "gr_eor_grace_time"
-                    | "gr_peer_restart_time_max"
-                    | "gr_stale_routes_time"
-                    | "local_ipv6_nexthop"
-                    | "log_level"
-                    | "remove_private_as"
-            )
+            change.impact == Some(ConfigFieldImpact::ConfigOnly)
+                || matches!(
+                    change.field.as_ref(),
+                    "description"
+                        | "admin_down_reason"
+                        | "gr_eor_grace_time"
+                        | "gr_peer_restart_time_max"
+                        | "gr_stale_routes_time"
+                        | "local_ipv6_nexthop"
+                        | "log_level"
+                        | "remove_private_as"
+                )
         })
 }
 
@@ -3284,6 +3297,17 @@ pub struct PeerGroupDiff {
     pub added: Vec<String>,
     pub removed: Vec<String>,
     pub changed: Vec<String>,
+}
+
+impl PeerGroupDiff {
+    fn affected_names(&self) -> HashSet<&str> {
+        self.changed
+            .iter()
+            .chain(&self.added)
+            .chain(&self.removed)
+            .map(String::as_str)
+            .collect()
+    }
 }
 
 /// Differences between two policy configurations.
@@ -3834,6 +3858,14 @@ pub struct NeighborChangeSummary {
     pub resets_session: bool,
 }
 
+impl NeighborChangeSummary {
+    /// Whether the neighbor resolves to the settings that it already has.
+    pub(crate) fn config_only(&self) -> bool {
+        !self.changes.is_empty()
+            && (self.changes.iter()).all(|c| c.impact == Some(ConfigFieldImpact::ConfigOnly))
+    }
+}
+
 impl ConfigDiff {
     /// Changes that SIGHUP will actually reconcile: neighbor
     /// add/remove/modify, plus policy / peer-group / neighbor-set /
@@ -3958,7 +3990,8 @@ impl ConfigDiff {
     /// inheritance-driven impacts that end the session, plus
     /// rebound interface-only neighbors. Counts config entries, not live TCP
     /// sessions (a dynamic range counts once however many sessions it
-    /// currently holds; an unbound interface-only neighbor counts too).
+    /// currently holds). The daemon leaves out an interface-only neighbor that
+    /// has no peer; `rustbgpd --diff` cannot know and counts it.
     pub fn session_reset_entries(&self) -> usize {
         let mut entries: std::collections::BTreeSet<(&str, Option<&str>)> = self
             .neighbors
@@ -5289,6 +5322,13 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
             class.supported_sections.push(section.to_string());
         }
     }
+    // Every catalog executor stages the full snapshot, so neighbors that only
+    // spell out their settings need no second executor next to it.
+    if (class.supported_sections.iter()).any(|s| TRANSACTION_CATALOG_SECTIONS.contains(&s.as_str()))
+        && (diff.neighbors.changed.iter()).all(NeighborChangeSummary::config_only)
+    {
+        (class.supported_sections).retain(|s| s != TRANSACTION_NEIGHBOR_MODIFY_SECTION);
+    }
     if !transaction_sections_are_one_family(&class.supported_sections) {
         class
             .unsupported_sections
@@ -5582,11 +5622,12 @@ fn session_reshape_transaction(diff: &ConfigDiff) -> bool {
         return true;
     }
     diff.neighbors.changed.iter().all(|neighbor| {
-        diff.effective_neighbor_impact.iter().any(|impact| {
-            !impact.is_dynamic_range
-                && impact.address == neighbor.address
-                && impact.interface == neighbor.interface
-        })
+        neighbor.config_only()
+            || diff.effective_neighbor_impact.iter().any(|impact| {
+                !impact.is_dynamic_range
+                    && impact.address == neighbor.address
+                    && impact.interface == neighbor.interface
+            })
     })
 }
 
@@ -5605,17 +5646,7 @@ fn transaction_sections_are_one_family(sections: &[String]) -> bool {
             | TRANSACTION_NEIGHBOR_MODIFY_SECTION => {
                 has_static_neighbor = true;
             }
-            TRANSACTION_PEER_GROUP_CATALOG_SECTION
-            | TRANSACTION_POLICY_DEFINITIONS_SECTION
-            | TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION
-            | TRANSACTION_POLICY_GLOBAL_CHAINS_SECTION
-            // The live-impact section co-occurs with the catalog record sections
-            // it stems from (a policy/peer-group/chain edit), so it counts as
-            // the same family rather than tripping the mixed-family guard.
-            | TRANSACTION_POLICY_LIVE_IMPACT_SECTION
-            | TRANSACTION_INTERFACE_ONLY_SECTION => {
-                has_catalog = true;
-            }
+            section if TRANSACTION_CATALOG_SECTIONS.contains(&section) => has_catalog = true,
             // The FIB executor adopts only the tables; every other one adopts
             // the full candidate, which carries these settings.
             section if TRANSACTION_NEXT_SESSION_SECTIONS.contains(&section) => {
@@ -6379,7 +6410,7 @@ pub fn diff_config_with(
     let old_map: HashMap<(&str, Option<&str>), &Neighbor> =
         old.neighbors.iter().map(|n| (neighbor_key(n), n)).collect();
 
-    let neighbors = NeighborDiffSummary {
+    let mut neighbors = NeighborDiffSummary {
         added: neighbor_diff
             .added
             .iter()
@@ -6439,8 +6470,13 @@ pub fn diff_config_with(
             bindings.insert(Arc::clone(running));
         }
     }
-    let effective_neighbor_impact =
-        compute_effective_neighbor_impact(old, &reload_new, &peer_groups, &policy);
+    let effective_neighbor_impact = compute_effective_neighbor_impact(
+        old,
+        &reload_new,
+        &peer_groups,
+        &policy,
+        &mut neighbors.changed,
+    );
     let blackhole_fib_discard_changed = old.global.install_blackhole_discard
         != new.global.install_blackhole_discard
         || old.global.allow_blackhole_broad_prefixes != new.global.allow_blackhole_broad_prefixes
@@ -6561,42 +6597,28 @@ pub fn diff_config_with(
             &reload_new,
         ),
     };
-    match &diff.sighup_route {
-        SighupReloadRoute::Generation => {
-            expect_generation_neighbor_resets(&mut diff, old, &reload_new);
+    if matches!(diff.sighup_route, SighupReloadRoute::Sequential { .. }) {
+        for change in &mut diff.neighbors.changed {
+            change.resets_session = change.changes.iter().any(FieldChange::resets_session);
         }
-        SighupReloadRoute::Sequential { .. } => {
-            expect_sequential_group_resets(&mut diff, old, &reload_new);
-        }
-        SighupReloadRoute::Rejected { .. } => {}
+        expect_sequential_group_resets(&mut diff, old, &reload_new);
     }
     diff
 }
 
-/// The generation route replaces a changed neighbor only when its resolved
-/// session differs, for example not when it spells out an inherited value.
-fn expect_generation_neighbor_resets(diff: &mut ConfigDiff, old: &Config, new: &Config) {
-    fn by_key(config: &Config) -> HashMap<(&str, Option<&str>), &Neighbor> {
-        let neighbors = config.neighbors.iter();
-        neighbors.map(|n| (neighbor_key(n), n)).collect()
-    }
-    let (before, after) = (by_key(old), by_key(new));
-    let (mut old_stores, mut new_stores) = (ChunkedSetStore::default(), ChunkedSetStore::default());
-    for change in &mut diff.neighbors.changed {
-        let key = (change.address.as_str(), change.interface.as_deref());
-        if let (Some(prior), Some(next)) = (before.get(&key), after.get(&key))
-            && let Ok(prior) = old.resolve_neighbor_for_comparison(prior, old_stores.next_store())
-            && let Ok(next) = new.resolve_neighbor_for_comparison(next, new_stores.next_store())
-        {
-            change.resets_session =
-                resolved_session_change(&prior, &next) == Some(ReloadPeerActionKind::Replace);
-        }
-    }
-}
-
-/// The sequential route applies a group edit to its running members as a
-/// whole: in place, or by rebuilding even those that override every field.
+/// The sequential route rebuilds affected members of a non-hot group edit,
+/// before it reaches their own edits.
 fn expect_sequential_group_resets(diff: &mut ConfigDiff, old: &Config, new: &Config) {
+    let mut comparison = NeighborComparison::default();
+    let old_by_key: HashMap<_, _> = old.neighbors.iter().map(|n| (neighbor_key(n), n)).collect();
+    for change in &mut diff.neighbors.changed {
+        let member = old_by_key[&(change.address.as_str(), change.interface.as_deref())];
+        change.resets_session |= member.peer_group.as_ref().is_some_and(|name| {
+            diff.peer_groups.changed.binary_search(name).is_ok()
+                && !peer_group_change_hot_applicable(&old.peer_groups[name], &new.peer_groups[name])
+                && !comparison.unchanged(old, member, new, member)
+        });
+    }
     let groups: HashMap<_, _> = (old.neighbors.iter())
         .map(|neighbor| (neighbor_key(neighbor), neighbor.peer_group.as_ref()))
         .collect();
@@ -7756,6 +7778,54 @@ fn attribute_chain_move_reasons(
     }
 }
 
+/// Reuse policy set stores across one comparison pass. A failed resolution
+/// never qualifies a change for the configuration-only path.
+#[derive(Default)]
+pub(crate) struct NeighborComparison(ChunkedSetStore, ChunkedSetStore);
+
+impl NeighborComparison {
+    pub(crate) fn unchanged(
+        &mut self,
+        old: &Config,
+        prior: &Neighbor,
+        new: &Config,
+        next: &Neighbor,
+    ) -> bool {
+        matches!(self.compare(old, prior, new, next), Ok((_, _, true)))
+    }
+
+    fn compare(
+        &mut self,
+        old: &Config,
+        prior: &Neighbor,
+        new: &Config,
+        next: &Neighbor,
+    ) -> Result<(ResolvedNeighbor, ResolvedNeighbor, bool), ConfigError> {
+        // These settings live outside the session and its policy chains.
+        fn other<'a>(cfg: &'a Config, n: &'a Neighbor) -> impl PartialEq + 'a {
+            let group = n
+                .peer_group
+                .as_ref()
+                .and_then(|name| cfg.peer_groups.get(name));
+            (
+                neighbor_effective_bfd(n, cfg),
+                cfg.effective_conditional_advertisements(n),
+                resolution::effective_outbound_limits(cfg, n),
+                n.route_flap_dampening
+                    .or_else(|| group.and_then(|g| g.route_flap_dampening)),
+                n.log_level
+                    .as_ref()
+                    .or_else(|| group.and_then(|g| g.log_level.as_ref())),
+            )
+        }
+        let mut before = old.resolve_neighbor_for_comparison(prior, self.0.next_store())?;
+        let after = new.resolve_neighbor_for_comparison(next, self.1.next_store())?;
+        take_next_session_settings(&mut before.transport_config, &after.transport_config);
+        let unchanged = before == after && other(old, prior) == other(new, next);
+        Ok((before, after, unchanged))
+    }
+}
+
 /// Walk neighbors that exist in both configs and surface those whose
 /// resolved effective config differs between old and new through a
 /// reload-applied path — peer-group inheritance, named policy chain
@@ -7780,9 +7850,8 @@ fn attribute_chain_move_reasons(
 ///   peer-groups (its raw record changed, but the cascade is
 ///   surfaced here too for visibility).
 /// - **Peer-group field edits.** The neighbor's peer-group is in
-///   `peer_groups.changed`/`added`/`removed`; field edits like
-///   `hold_time` flow down via `apply_peer_group_change_owned`'s
-///   delete-and-readd path.
+///   `peer_groups.changed`/`added`/`removed` and its effective settings
+///   changed. An override can mask the entire group edit.
 /// - **Named policy / neighbor-set / global-chain edits.**
 ///   Attributed to the specific name where the change was the
 ///   chain-reference itself; otherwise tagged as a coarse
@@ -7801,33 +7870,48 @@ fn compute_effective_neighbor_impact(
     new: &Config,
     peer_groups: &PeerGroupDiff,
     policy: &PolicyDiff,
+    edits: &mut [NeighborChangeSummary],
 ) -> Vec<EffectiveNeighborImpact> {
-    let pg_changed: HashSet<&str> = peer_groups
-        .changed
-        .iter()
-        .map(String::as_str)
-        .chain(peer_groups.added.iter().map(String::as_str))
-        .chain(peer_groups.removed.iter().map(String::as_str))
+    let mut direct: HashMap<_, _> = edits
+        .iter_mut()
+        .map(|n| {
+            (
+                (n.address.as_str(), n.interface.as_deref()),
+                (&mut n.changes, &mut n.resets_session),
+            )
+        })
         .collect();
+    let pg_changed = peer_groups.affected_names();
     let new_by_key: HashMap<(&str, Option<&str>), &Neighbor> =
         new.neighbors.iter().map(|n| (neighbor_key(n), n)).collect();
 
     let mut out: Vec<EffectiveNeighborImpact> = Vec::new();
-    let (mut old_stores, mut new_stores) = (ChunkedSetStore::default(), ChunkedSetStore::default());
+    let mut comparison = NeighborComparison::default();
     for old_neighbor in &old.neighbors {
-        let Some(new_neighbor) = new_by_key.get(&neighbor_key(old_neighbor)) else {
+        let key = neighbor_key(old_neighbor);
+        let Some(&new_neighbor) = new_by_key.get(&key) else {
             continue;
         };
-        let Ok(old_resolved) =
-            old.resolve_neighbor_for_comparison(old_neighbor, old_stores.next_store())
+        let Ok((old_resolved, new_resolved, unchanged)) =
+            comparison.compare(old, old_neighbor, new, new_neighbor)
         else {
             continue;
         };
-        let Ok(new_resolved) =
-            new.resolve_neighbor_for_comparison(new_neighbor, new_stores.next_store())
-        else {
+        let resets = !unchanged
+            && resolved_session_change(&old_resolved, &new_resolved)
+                == Some(ReloadPeerActionKind::Replace);
+        if let Some((changes, resets_session)) = direct.remove(&key) {
+            *resets_session = resets;
+            if unchanged {
+                for change in changes {
+                    change.impact = Some(ConfigFieldImpact::ConfigOnly);
+                    change.annotation = Some("configuration only");
+                }
+            }
+        }
+        if unchanged {
             continue;
-        };
+        }
 
         let import_moved = old_resolved.import_policy != new_resolved.import_policy;
         let export_moved = old_resolved.export_policy != new_resolved.export_policy;
@@ -7836,9 +7920,7 @@ fn compute_effective_neighbor_impact(
         // the neighbor's raw record. Either means the impact is not a pure
         // policy-chain move the live-impact executor can re-apply in place; it
         // must route through a session reconfigure instead.
-        let mut prior_transport = old_resolved.transport_config.clone();
-        take_next_session_settings(&mut prior_transport, &new_resolved.transport_config);
-        let transport_changed = prior_transport != new_resolved.transport_config;
+        let transport_changed = old_resolved.transport_config != new_resolved.transport_config;
         let peer_group_reassigned = old_resolved.peer_group != new_resolved.peer_group;
 
         let mut reasons: Vec<String> = Vec::new();
@@ -7849,7 +7931,7 @@ fn compute_effective_neighbor_impact(
             reasons.push("export policy resolved differently".to_string());
         }
 
-        if old_resolved.peer_group != new_resolved.peer_group {
+        if peer_group_reassigned {
             reasons.push(format!(
                 "peer_group resolved as {} (was {})",
                 new_resolved.peer_group.as_deref().unwrap_or("(unset)"),
@@ -7875,22 +7957,13 @@ fn compute_effective_neighbor_impact(
             );
         }
 
-        if import_moved {
-            attribute_rpol_term_changes(
-                &mut reasons,
-                "import",
-                old_resolved.import_policy.as_ref(),
-                new_resolved.import_policy.as_ref(),
-            );
-        }
-        if export_moved {
-            attribute_rpol_term_changes(
-                &mut reasons,
-                "export",
-                old_resolved.export_policy.as_ref(),
-                new_resolved.export_policy.as_ref(),
-            );
-        }
+        name_rpol_edits(
+            &mut reasons,
+            &old_resolved,
+            &new_resolved,
+            import_moved,
+            export_moved,
+        );
 
         if !reasons.is_empty() {
             let kind = effective_impact_kind(
@@ -7905,8 +7978,7 @@ fn compute_effective_neighbor_impact(
                 reasons,
                 kind,
                 is_dynamic_range: false,
-                resets_session: resolved_session_change(&old_resolved, &new_resolved)
-                    == Some(ReloadPeerActionKind::Replace),
+                resets_session: resets,
                 interface_only: None,
             });
         }
@@ -7978,6 +8050,31 @@ fn interface_only_policy_impact(old: &Config, new: &Config) -> Vec<EffectiveNeig
             })
         })
         .collect()
+}
+
+fn name_rpol_edits(
+    reasons: &mut Vec<String>,
+    old: &ResolvedNeighbor,
+    new: &ResolvedNeighbor,
+    import_moved: bool,
+    export_moved: bool,
+) {
+    if import_moved {
+        attribute_rpol_term_changes(
+            reasons,
+            "import",
+            old.import_policy.as_ref(),
+            new.import_policy.as_ref(),
+        );
+    }
+    if export_moved {
+        attribute_rpol_term_changes(
+            reasons,
+            "export",
+            old.export_policy.as_ref(),
+            new.export_policy.as_ref(),
+        );
+    }
 }
 
 /// Name direct compiled term edits in a changed resolved chain only when its
@@ -8142,22 +8239,13 @@ fn dynamic_range_effective_impact(
         if pg_changed.contains(old_range.peer_group.as_str()) {
             reasons.push(format!("peer_group {:?} changed", old_range.peer_group));
         }
-        if import_moved {
-            attribute_rpol_term_changes(
-                &mut reasons,
-                "import",
-                old_resolved.import_policy.as_ref(),
-                new_resolved.import_policy.as_ref(),
-            );
-        }
-        if export_moved {
-            attribute_rpol_term_changes(
-                &mut reasons,
-                "export",
-                old_resolved.export_policy.as_ref(),
-                new_resolved.export_policy.as_ref(),
-            );
-        }
+        name_rpol_edits(
+            &mut reasons,
+            &old_resolved,
+            &new_resolved,
+            import_moved,
+            export_moved,
+        );
 
         if !reasons.is_empty() {
             let kind = effective_impact_kind(

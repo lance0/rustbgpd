@@ -2653,6 +2653,158 @@ fn undo_restores_the_rpol_policy_that_ran_before() {
     });
 }
 
+fn effective_trial(case: u8, timeout: &str) -> (PolicyLab, Daemon) {
+    let policy = PolicyLab::new(case);
+    let lab = &policy.lab;
+    let base = std::fs::read_to_string(&lab.config_path).unwrap().replace(
+        "[[neighbors]]",
+        "[peer_groups.edge]\nhold_time = 48\n[[neighbors]]\npeer_group = \"edge\"",
+    );
+    std::fs::write(&lab.config_path, base).unwrap();
+    let daemon = policy.start();
+    let effective = rbgp(&lab.grpc_addr, &["config", "effective"]);
+    assert!(effective.status.success());
+    std::fs::write(&lab.candidate_path, effective.stdout).unwrap();
+    let applied = policy.apply(timeout);
+    assert!(applied.status.success(), "{applied:?}");
+    let text = std::fs::read_to_string(&lab.config_path).unwrap();
+    let saved: toml::Value = toml::from_str(&text).unwrap();
+    assert_eq!(saved["neighbors"][0]["hold_time"].as_integer(), Some(48));
+    (policy, daemon)
+}
+
+fn check_original_session(policy: &PolicyLab) {
+    let peer = policy.peer.to_string();
+    let state = rbgp_json(&policy.lab.grpc_addr, &["--json", "neighbor", &peer]);
+    assert_eq!(state["state"], "Established", "{state}");
+    assert_eq!(state["flap_count"], 0);
+    policy.wait_for_route(true, "the original peer announced only once");
+}
+
+fn check_inheritance_restored(lab: &Lab) {
+    let text = std::fs::read_to_string(&lab.config_path).unwrap();
+    let saved: toml::Value = toml::from_str(&text).unwrap();
+    assert!(saved["neighbors"][0].get("hold_time").is_none());
+    std::fs::write(
+        &lab.candidate_path,
+        text.replace("hold_time = 48", "hold_time = 60"),
+    )
+    .unwrap();
+    lab.apply_plain(&lab.candidate_path);
+    assert_eq!(lab.effective()["neighbors"][0]["hold_time"], 60);
+}
+
+#[test]
+fn effective_roundtrip_abort_preserves_the_session_and_restores_inheritance() {
+    let (policy, _daemon) = effective_trial(41, "600");
+    rbgp_json(
+        &policy.lab.grpc_addr,
+        &["--json", "config", "abort", "policy"],
+    );
+    check_original_session(&policy);
+    check_inheritance_restored(&policy.lab);
+}
+
+#[test]
+fn effective_roundtrip_timeout_preserves_the_session_and_restores_inheritance() {
+    let (policy, _daemon) = effective_trial(42, "3");
+    policy.lab.wait_for_auto_revert();
+    check_original_session(&policy);
+    check_inheritance_restored(&policy.lab);
+}
+
+#[test]
+fn effective_roundtrip_restart_restores_inheritance() {
+    let (policy, daemon) = effective_trial(43, "600");
+    let peer = policy.peer.to_string();
+    let state = rbgp_json(&policy.lab.grpc_addr, &["--json", "neighbor", &peer]);
+    daemon.sigkill();
+    let _restart = policy.lab.spawn("restarted.log");
+    check_inheritance_restored(&policy.lab);
+    assert_eq!(state["state"], "Established", "session before restart");
+}
+
+#[test]
+fn effective_roundtrip_confirm_pins_the_member_against_later_group_edits() {
+    let (policy, _daemon) = effective_trial(44, "600");
+    let lab = &policy.lab;
+    rbgp_json(&lab.grpc_addr, &["--json", "config", "confirm", "policy"]);
+    check_original_session(&policy);
+    let text = std::fs::read_to_string(&lab.config_path).unwrap();
+    let mut saved: toml::Value = toml::from_str(&text).unwrap();
+    saved["peer_groups"]["edge"]["hold_time"] = 60.into();
+    std::fs::write(&lab.candidate_path, toml::to_string(&saved).unwrap()).unwrap();
+    lab.apply_plain(&lab.candidate_path);
+    assert_eq!(lab.effective()["neighbors"][0]["hold_time"], 48);
+    check_original_session(&policy);
+}
+
+#[test]
+fn effective_roundtrip_reload_and_both_diffs_keep_the_session() {
+    let policy = PolicyLab::new(45);
+    let lab = &policy.lab;
+    let daemon = policy.start();
+    let base = std::fs::read_to_string(&lab.config_path).unwrap();
+    let effective = rbgp(&lab.grpc_addr, &["config", "effective"]);
+    let text = String::from_utf8(effective.stdout).unwrap();
+    std::fs::write(&lab.candidate_path, &text).unwrap();
+    let path = lab.candidate_path.to_str().unwrap();
+    let online = rbgp(&lab.grpc_addr, &["config", "diff", path]);
+    let local = Command::new(env!("CARGO_BIN_EXE_rustbgpd"))
+        .args(["--diff", path])
+        .arg(&lab.config_path)
+        .output()
+        .unwrap();
+    lab.edit_and_reload(&daemon, &base, &text, "complete");
+    check_original_session(&policy);
+    for output in [online, local] {
+        let diff = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            diff.contains("hold_time: (unset) → 90  [configuration only]"),
+            "{diff}"
+        );
+        assert!(diff.contains("no session resets expected"), "{diff}");
+    }
+}
+
+/// A GTSM edit of another neighbor makes a reload take its steps one by one.
+#[test]
+fn a_stepwise_reload_saves_an_override_that_later_group_edits_leave_alone() {
+    let policy = PolicyLab::new(46);
+    let lab = &policy.lab;
+    let base = std::fs::read_to_string(&lab.config_path).unwrap();
+    let text = |group: u32, own: &str, hops: u32| {
+        let member = format!(
+            "[peer_groups.edge]\nhold_time = {group}\n[[neighbors]]\npeer_group = \"edge\"\n{own}"
+        );
+        let other = format!(
+            "\n[[neighbors]]\naddress = \"192.0.2.99\"\nremote_asn = 64999\nttl_security = true\nttl_security_hops = {hops}\n"
+        );
+        base.replace("[[neighbors]]\n", &member) + &other
+    };
+    std::fs::write(&lab.config_path, text(48, "", 1)).unwrap();
+    let daemon = policy.start();
+    let peer = policy.peer.to_string();
+    // The other neighbor counts as one reset each time.
+    let reload = |text: &str, hold_time: u32, resets: &str| {
+        std::fs::write(&lab.candidate_path, text).unwrap();
+        let path = lab.candidate_path.to_str().unwrap();
+        let diff = rbgp(&lab.grpc_addr, &["config", "diff", path]);
+        let diff = String::from_utf8(diff.stdout).unwrap();
+        assert!(diff.contains(resets), "{diff}");
+        let running = std::fs::read_to_string(&lab.config_path).unwrap();
+        lab.edit_and_reload(&daemon, &running, text, "complete");
+        assert_eq!(lab.effective()["neighbors"][0]["hold_time"], hold_time);
+        rbgp_json(&lab.grpc_addr, &["--json", "neighbor", &peer])["flap_count"].clone()
+    };
+    let own = "hold_time = 48\n";
+    assert_eq!(reload(&text(48, own, 2), 48, "1 session will reset"), 0);
+    assert_eq!(reload(&text(60, own, 3), 48, "1 session will reset"), 0);
+    policy.wait_for_route(true, "the original peer announced only once");
+    assert_ne!(reload(&text(60, "", 4), 60, "2 sessions will reset"), 0);
+    assert!(daemon.stderr().contains("sequential without generation"));
+}
+
 /// An edit that a transaction can make in place keeps the session on every
 /// path of the transaction. The plan says so, and names the reset of any other.
 #[test]

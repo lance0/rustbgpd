@@ -1336,6 +1336,14 @@ impl PeerManager {
             .find_map(|(name, port)| (port.bound.as_ref() == Some(peer)).then_some(name.as_str()))
     }
 
+    /// Whether the interface-only neighbor that the diff calls `label` has a peer.
+    pub(super) fn interface_only_is_bound(&self, label: &str) -> bool {
+        let ports = self.unnumbered.as_ref().map(|owner| &owner.ports);
+        (label.strip_prefix("interface ").zip(ports))
+            .and_then(|(name, ports)| ports.get(name))
+            .is_some_and(|port| port.bound.is_some())
+    }
+
     /// While a BMP collector refuses identity conflicts, any neighbor
     /// already holding `address`: a peer in the table (bound interface-only,
     /// static, or retained) or a configured static neighbor. Without BMP,

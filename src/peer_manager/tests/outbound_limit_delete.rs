@@ -265,7 +265,11 @@ async fn a_replaced_neighbor_keeps_its_outbound_limit() {
     let mut config = make_config(NEIGHBOR, 65002);
     config.hold_time = Some(33);
     let (reply, outcome) = oneshot::channel();
-    let command = PeerManagerCommand::ReconfigurePeer { config, reply };
+    let command = PeerManagerCommand::ReconfigurePeer {
+        config,
+        undo: false,
+        reply,
+    };
     let _ = Box::pin(mgr.dispatch_command(command)).await;
     outcome.await.unwrap().unwrap();
     assert_ne!(mgr.peers[&key(NEIGHBOR)].session_id(), session, "replaced");

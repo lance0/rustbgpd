@@ -936,6 +936,103 @@ fn an_edit_that_resolves_to_the_same_session_is_not_a_reset() {
     }
 }
 
+#[test]
+fn effective_roundtrip_counts_only_a_real_session_change() {
+    let prior = rs(RS_TOML);
+    let mut next = prior.effective_redacted();
+    next.neighbors[1].hold_time = Some(60);
+    let mut diff = diff_config(&prior, &next);
+    assert_eq!(diff.session_reset_entries(), 1);
+    diff.expect_transaction_resets();
+    assert_eq!(diff.session_reset_entries(), 1);
+    let fields = &diff.neighbors.changed;
+    let pinned = fields.iter().find(|n| n.address == "10.0.0.2").unwrap();
+    let hold = pinned
+        .changes
+        .iter()
+        .find(|c| c.field == "hold_time")
+        .unwrap();
+    assert_eq!(serde_json::to_value(hold).unwrap()["impact"], "config_only");
+    assert!(hold.render().contains("configuration only"));
+}
+
+#[test]
+fn effective_roundtrip_pins_an_inherited_value_until_undo() {
+    let prior = rs(RS_TOML);
+    let mut pinned = prior.clone();
+    pinned.neighbors[0].hold_time = Some(90);
+    for (from, to) in [(&prior, &pinned), (&pinned, &prior)] {
+        let mut diff = diff_config(from, to);
+        diff.expect_transaction_resets();
+        assert_eq!(diff.session_reset_entries(), 0);
+        assert_eq!(
+            classify_config_transaction_v1(&diff).supported_sections,
+            [TRANSACTION_NEIGHBOR_MODIFY_SECTION]
+        );
+    }
+    for (base, count) in [(&pinned, 1), (&prior, 2)] {
+        let mut next = base.clone();
+        next.peer_groups.get_mut("members").unwrap().hold_time = Some(60);
+        let mut diff = diff_config(base, &next);
+        assert_eq!(diff.session_reset_entries(), count);
+        diff.expect_transaction_resets();
+        assert_eq!(diff.session_reset_entries(), count);
+    }
+}
+
+#[test]
+fn effective_roundtrip_keeps_overrides_on_the_sequential_route() {
+    let mut prior = rs(RS_TOML);
+    prior.neighbors[0].hold_time = Some(90);
+    let mut next = prior.clone();
+    next.peer_groups.get_mut("members").unwrap().hold_time = Some(60);
+    next.neighbors[2].ttl_security = Some(true);
+    let diff = diff_config(&prior, &next);
+    assert!(matches!(
+        diff.sighup_route,
+        SighupReloadRoute::Sequential { .. }
+    ));
+    assert_eq!(diff.session_reset_entries(), 2);
+}
+
+/// The group edit and the member that keeps the old value are in one file.
+#[test]
+fn a_member_pinned_against_a_group_edit_in_the_same_file_counts_its_resets() {
+    let prior = rs(RS_TOML);
+    let mut next = prior.clone();
+    next.peer_groups.get_mut("members").unwrap().hold_time = Some(60);
+    next.neighbors[0].hold_time = Some(90);
+    let mut diff = diff_config(&prior, &next);
+    assert!(matches!(diff.sighup_route, SighupReloadRoute::Generation));
+    assert_eq!(diff.session_reset_entries(), 1);
+    diff.expect_transaction_resets();
+    assert_eq!(diff.session_reset_entries(), 1);
+
+    next.neighbors[2].ttl_security = Some(true);
+    let diff = diff_config(&prior, &next);
+    assert!(matches!(
+        diff.sighup_route,
+        SighupReloadRoute::Sequential { .. }
+    ));
+    // The group step moves the pinned member to 60, its own edit back to 90.
+    assert_eq!(diff.session_reset_entries(), 3);
+}
+
+#[test]
+fn effective_roundtrip_includes_a_bound_port_without_mixing_executors() {
+    let prior = rs(&format!(
+        "{RS_TOML}\n[[neighbors]]\ninterface = \"swp1\"\nremote_asn = \"external\"\nfamilies = [\"ipv6_unicast\"]\n"
+    ));
+    let mut next = prior.effective_redacted();
+    let mut diff = diff_config(&prior, &next);
+    let class = classify_config_transaction_v1(&diff);
+    assert!(class.is_committable(), "{class:?}");
+    diff.expect_transaction_resets();
+    assert_eq!(diff.session_reset_entries(), 0);
+    next.neighbors[0].hold_time = Some(60);
+    assert!(!classify_config_transaction_v1(&diff_config(&prior, &next)).is_committable());
+}
+
 /// The static-neighbor executor refuses to add, delete or edit a neighbor with
 /// inbound authentication, so its plan must not be committable.
 #[test]

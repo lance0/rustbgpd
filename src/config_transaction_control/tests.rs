@@ -2184,7 +2184,7 @@ async fn fake_snapshot_peer_manager_recording_bounces_and_purges(
                     let _ = reply.send(Err(PeerLifecycleError::NotFound(peer)));
                 }
             }
-            PeerManagerCommand::ReconfigurePeer { config, reply } => {
+            PeerManagerCommand::ReconfigurePeer { config, reply, .. } => {
                 let mut peers = peers.lock().await;
                 let _ = reply.send(
                     fake_replace_peer_config(&mut peers, config)
@@ -7638,6 +7638,50 @@ fn transaction_targets_select_one_of_same_address_neighbors() {
     assert_eq!(reshaped, [("fe80::5".to_string(), Some("lo"))]);
 }
 
+/// A group edit resets its members, while another neighbor in the same file only
+/// writes out the value it inherits. What the plan offers must be applicable.
+#[test]
+fn a_group_edit_commits_next_to_a_neighbor_that_only_writes_out_its_settings() {
+    let load = |edge: u32, port: u32, own: &str| {
+        let toml = base_toml(&format!(
+            r#"
+[peer_groups.edge]
+hold_time = {edge}
+[peer_groups.core]
+hold_time = 90
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65003
+peer_group = "edge"
+[[neighbors]]
+address = "10.0.0.4"
+remote_asn = 65004
+peer_group = "core"
+{own}
+[[neighbors]]
+interface = "swp1"
+remote_asn = "external"
+families = ["ipv6_unicast"]
+hold_time = {port}
+"#
+        ));
+        Config::load_toml_with_diagnostics(&toml, "group edit").unwrap()
+    };
+    let previous = load(90, 90, "");
+    for (edge, port, reset) in [(60, 90, vec!["10.0.0.3"]), (90, 60, vec![])] {
+        let candidate = load(edge, port, "hold_time = 90");
+        let diff = crate::config::diff_config(&previous, &candidate);
+        let class = crate::config::classify_config_transaction_v1(&diff);
+        assert!(class.is_committable(), "{class:?}");
+        let family = apply_family(&class.supported_sections);
+        assert!(matches!(family, Some(ApplyFamily::PeerSessionReshape)));
+        let scope = TransactionConfigScope::Full;
+        let targets = resolve_peer_session_reshape_targets(&previous, &candidate, scope).unwrap();
+        let targets = targets.static_targets.iter().map(|t| t.address.to_string());
+        assert_eq!(targets.collect::<Vec<_>>(), reset);
+    }
+}
+
 fn resolved_dynamic_policy_target(toml: &str, address: &str) -> ResolvedPeerPolicy {
     let config =
         Config::load_toml_with_diagnostics(toml, "dynamic policy config").expect("valid TOML");
@@ -11091,7 +11135,11 @@ async fn a_refused_undo_in_place_rebuilds_the_neighbor() {
             .send(OwnedHotUpdatePeerOutcome::RejectedNoEffect(refusal))
             .unwrap();
         if undo {
-            let Some(PeerManagerCommand::ReconfigurePeer { config, reply }) = peer_rx.recv().await
+            let Some(PeerManagerCommand::ReconfigurePeer {
+                config,
+                undo: true,
+                reply,
+            }) = peer_rx.recv().await
             else {
                 panic!("expected a rebuild");
             };
@@ -11101,6 +11149,91 @@ async fn a_refused_undo_in_place_rebuilds_the_neighbor() {
         assert_eq!(result.is_ok(), undo, "{result:?}");
         assert!(peer_rx.recv().await.is_none());
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_undo_reports_the_rebuilt_neighbor_on_abort() {
+    check_refused_undo_report(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_undo_reports_the_rebuilt_neighbor_on_timeout() {
+    check_refused_undo_report(true).await;
+}
+
+async fn check_refused_undo_report(timeout: bool) {
+    let prior = base_toml("");
+    let next = prior.replace(
+        "remote_asn = 65002",
+        "remote_asn = 65002\ngr_stale_routes_time = 200",
+    );
+    let snapshot = Arc::new(Mutex::new(prior.clone()));
+    let modify = plan(
+        RuntimeConfigTransactionStatus::Committable,
+        vec!["[[neighbors]] modify".to_string()],
+    );
+    let (manager_tx, manager_rx) = mpsc::channel(8);
+    let peers = Arc::new(Mutex::new(vec![peer_config_from_toml(&prior, "10.0.0.2")]));
+    tokio::spawn(fake_snapshot_peer_manager(
+        manager_rx,
+        modify.clone(),
+        snapshot.clone(),
+        peers,
+    ));
+    let (peer_tx, rebuilds) = refuse_edits_in_place(manager_tx, 1);
+    let (config_tx, config_rx) = mpsc::channel(8);
+    let acks = tokio::spawn(ack_config_transaction_commits(config_rx));
+    let controller = with_test_preloaded_plan(
+        ConfigTransactionController::new(
+            deps_value(None, peer_tx, Some(config_tx), Vec::new()),
+            BgpMetrics::new(),
+        ),
+        modify,
+        snapshot.clone(),
+    );
+    let applied = controller
+        .clone()
+        .apply(confirmed_dynamic_request(next, "deploy-1", 60))
+        .await
+        .unwrap();
+    assert!(!applied.human_text.contains("rebuilt"));
+    let check = |text: &str| {
+        assert!(
+            text.contains("10.0.0.2") && text.contains("in-place undo"),
+            "{text}"
+        );
+        assert!(!text.contains("Route Refresh"), "{text}");
+    };
+    let reply = if timeout {
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        drop(controller.deps.lock.acquire().await.unwrap());
+        None
+    } else {
+        Some(
+            controller
+                .clone()
+                .abort(proto::AbortConfigTransactionRequest {
+                    confirm_id: "deploy-1".to_string(),
+                })
+                .await
+                .unwrap(),
+        )
+    };
+    assert_eq!(rebuilds.load(Ordering::SeqCst), 1);
+    assert_snapshot_matches_config(&snapshot.lock().await, &prior);
+    if let Some(reply) = reply {
+        check(&reply.human_text);
+    }
+    check(
+        &controller
+            .status()
+            .await
+            .unwrap()
+            .confirmation
+            .unwrap()
+            .human_text,
+    );
+    acks.abort();
 }
 
 /// Run a modify of one or two neighbors against a manager that refuses the
@@ -11132,28 +11265,7 @@ async fn modify_with_refused_edits_in_place(
         snapshot_toml,
         peers,
     ));
-    let (peer_tx, mut peer_rx) = mpsc::channel(8);
-    let rebuilds = Arc::new(AtomicUsize::new(0));
-    let counted = rebuilds.clone();
-    tokio::spawn(async move {
-        let mut in_place = 0;
-        while let Some(command) = peer_rx.recv().await {
-            match command {
-                PeerManagerCommand::HotUpdatePeer { reply, .. } if in_place >= refused_from => {
-                    let refusal = PeerLifecycleError::Precondition("routes wait".to_string());
-                    let _ = reply.send(OwnedHotUpdatePeerOutcome::RejectedNoEffect(refusal));
-                }
-                command => {
-                    in_place +=
-                        usize::from(matches!(command, PeerManagerCommand::HotUpdatePeer { .. }));
-                    if matches!(command, PeerManagerCommand::ReconfigurePeer { .. }) {
-                        counted.fetch_add(1, Ordering::SeqCst);
-                    }
-                    manager_tx.send(command).await.unwrap();
-                }
-            }
-        }
-    });
+    let (peer_tx, rebuilds) = refuse_edits_in_place(manager_tx, refused_from);
     let (config_tx, mut config_rx) = mpsc::channel(8);
     tokio::spawn(async move {
         if let Some(ConfigEvent::ConfigTransactionCommitted {
@@ -11184,6 +11296,35 @@ async fn modify_with_refused_edits_in_place(
     .await
     .unwrap_err();
     (error, rebuilds.load(Ordering::SeqCst))
+}
+
+fn refuse_edits_in_place(
+    manager_tx: mpsc::Sender<PeerManagerCommand>,
+    refused_from: usize,
+) -> (mpsc::Sender<PeerManagerCommand>, Arc<AtomicUsize>) {
+    let (peer_tx, mut peer_rx) = mpsc::channel(8);
+    let rebuilds = Arc::new(AtomicUsize::new(0));
+    let counted = rebuilds.clone();
+    tokio::spawn(async move {
+        let mut in_place = 0;
+        while let Some(command) = peer_rx.recv().await {
+            match command {
+                PeerManagerCommand::HotUpdatePeer { reply, .. } if in_place >= refused_from => {
+                    let refusal = PeerLifecycleError::Precondition("routes wait".to_string());
+                    let _ = reply.send(OwnedHotUpdatePeerOutcome::RejectedNoEffect(refusal));
+                }
+                command => {
+                    in_place +=
+                        usize::from(matches!(command, PeerManagerCommand::HotUpdatePeer { .. }));
+                    if matches!(command, PeerManagerCommand::ReconfigurePeer { .. }) {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                    }
+                    manager_tx.send(command).await.unwrap();
+                }
+            }
+        }
+    });
+    (peer_tx, rebuilds)
 }
 
 /// The peer sees the reset of an undo that had to rebuild its neighbor, so the

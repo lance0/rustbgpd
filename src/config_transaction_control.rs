@@ -3537,7 +3537,7 @@ async fn commit_apply_family_inner(
             ))
         }
         ApplyFamily::StaticNeighbors => {
-            commit_static_neighbors_locked(
+            sessions.rebuilt = commit_static_neighbors_locked(
                 &deps.peer_mgr_tx,
                 peer_mgr_internal_tx,
                 config_tx,
@@ -4027,7 +4027,7 @@ async fn commit_static_neighbors_locked(
     committed_sections: &[String],
     scope: TransactionConfigScope,
     progress: &RuntimeConfigMutationProgress,
-) -> Result<(), ApplyFailure> {
+) -> Result<Vec<PeerKey>, ApplyFailure> {
     let permit = reserve_persist_permit(config_tx, progress).await?;
     progress.begin_mutation();
     let staged = stage_candidate_config(permit, candidate_toml, progress).await?;
@@ -4087,14 +4087,20 @@ async fn commit_static_neighbors_locked(
     };
     // First: a session can refuse an edit in place, and undoing it resets nothing.
     let undo = scope == TransactionConfigScope::FullRestore;
+    let mut rebuilt_peers = Vec::new();
     for [config, prior] in in_place {
         let new_routes = config.local_ipv6_nexthop != prior.local_ipv6_nexthop
             || config.remove_private_as != prior.remove_private_as;
         match hot_update_static_peer(peer_mgr_tx, config, undo).await {
-            Ok(rebuilt) => applied.push(AppliedStaticOp::HotUpdated {
-                prior: Box::new(prior),
-                peer_sees: new_routes || rebuilt,
-            }),
+            Ok(rebuilt) => {
+                if rebuilt {
+                    rebuilt_peers.push(PeerKey::new(prior.address, prior.interface.clone()));
+                }
+                applied.push(AppliedStaticOp::HotUpdated {
+                    prior: Box::new(prior),
+                    peer_sees: new_routes || rebuilt,
+                });
+            }
             Err(error) => {
                 progress.begin_settling();
                 return Err(rollback_static_and_snapshot(
@@ -4137,7 +4143,7 @@ async fn commit_static_neighbors_locked(
         )));
     }
     for config in changed {
-        match reconfigure_static_peer(peer_mgr_tx, config).await {
+        match reconfigure_static_peer(peer_mgr_tx, config, false).await {
             Ok(previous) => applied.push(AppliedStaticOp::Modified(Box::new(previous))),
             Err(error) => {
                 progress.begin_settling();
@@ -4185,7 +4191,7 @@ async fn commit_static_neighbors_locked(
     }
     // LAN-277 window (a): candidate durable on disk from here on.
     commit_config_snapshot_stage(peer_mgr_tx).await?;
-    Ok(())
+    Ok(rebuilt_peers)
 }
 
 /// What a committed transaction did to live sessions beyond applying the
@@ -4194,6 +4200,8 @@ async fn commit_static_neighbors_locked(
 struct SessionReport {
     /// Forward publication kept until confirm or a successful revert.
     limit_trial: Option<ConfiguredOwnerPublicationReceipt>,
+    /// Reset because the session refused the in-place undo.
+    rebuilt: Vec<PeerKey>,
     /// Reset because the peer did not negotiate Route Refresh.
     reset_sessions: Vec<PeerKey>,
     dynamic_bounce: DynamicPeerBounceOutcome,
@@ -4423,6 +4431,7 @@ pub(crate) async fn send_bounce_dynamic_range_peers(
 /// Resolved commit set for a peer-group/session reshape transaction: static
 /// members reconfigured in place (rollback-capable) plus the dynamic ranges
 /// whose live sessions are gracefully reset after persist.
+#[derive(Default)]
 struct PeerSessionReshapeTargets {
     static_targets: Vec<PeerManagerNeighborConfig>,
     dynamic_bounce_ranges: Vec<DynamicRangeTarget>,
@@ -4456,22 +4465,23 @@ fn resolve_peer_session_reshape_targets(
         ));
     }
 
+    let config_only: std::collections::HashSet<_> = (diff.neighbors.changed.iter())
+        .filter(|change| change.config_only())
+        .map(|change| (change.address.as_str(), change.interface.as_deref()))
+        .collect();
     if neighbor_diff.changed.iter().any(|neighbor| {
-        !diff
-            .effective_neighbor_impact
-            .iter()
-            .any(|impact| impact.names(neighbor))
+        !config_only.contains(&crate::config::neighbor_key(neighbor))
+            && !diff
+                .effective_neighbor_impact
+                .iter()
+                .any(|impact| impact.names(neighbor))
     }) {
         return Err(ConfigTransactionApplyError::Internal(
             "peer-session reshape executor received non-reshape neighbor changes".to_string(),
         ));
     }
 
-    let mut targets = PeerSessionReshapeTargets {
-        static_targets: Vec::new(),
-        dynamic_bounce_ranges: Vec::new(),
-        dynamic_purge_ranges: Vec::new(),
-    };
+    let mut targets = PeerSessionReshapeTargets::default();
     for impact in &diff.effective_neighbor_impact {
         if impact.kind != EffectiveNeighborImpactKind::SessionReshape {
             return Err(ConfigTransactionApplyError::Internal(format!(
@@ -4718,15 +4728,24 @@ fn split_in_place_edits(
             .map_err(|error| ConfigTransactionApplyError::InvalidArgument(error.to_string()))
     };
     let (mut in_place, mut rebuilt) = (Vec::new(), Vec::new());
+    if changed.is_empty() {
+        return Ok((in_place, rebuilt));
+    }
+    let mut comparison = crate::config::NeighborComparison::default();
+    let by_key: std::collections::HashMap<_, _> = previous
+        .neighbors
+        .iter()
+        .map(|n| (crate::config::neighbor_key(n), n))
+        .collect();
     for next in changed {
-        let prior = previous
-            .neighbors
-            .iter()
-            .find(|prior| prior.address == next.address && prior.interface == next.interface)
-            .filter(|prior| transaction_keeps_session(&describe_neighbor_changes(prior, &next)));
-        match prior {
-            Some(prior) => in_place.push([resolve(candidate, &next)?, resolve(previous, prior)?]),
-            None => rebuilt.push(next),
+        let prior = by_key[&crate::config::neighbor_key(&next)];
+        if comparison.unchanged(previous, prior, candidate, &next) {
+            continue;
+        }
+        if transaction_keeps_session(&describe_neighbor_changes(prior, &next)) {
+            in_place.push([resolve(candidate, &next)?, resolve(previous, prior)?]);
+        } else {
+            rebuilt.push(next);
         }
     }
     Ok((in_place, rebuilt))
@@ -4975,11 +4994,13 @@ async fn delete_static_peer(
 async fn reconfigure_static_peer(
     peer_mgr_tx: &mpsc::Sender<PeerManagerCommand>,
     config: PeerManagerNeighborConfig,
+    undo: bool,
 ) -> Result<PeerManagerNeighborConfig, ConfigTransactionApplyError> {
     let (reply_tx, reply_rx) = oneshot::channel();
     peer_mgr_tx
         .send(PeerManagerCommand::ReconfigurePeer {
             config,
+            undo,
             reply: reply_tx,
         })
         .await
@@ -5025,7 +5046,7 @@ async fn hot_update_static_peer(
         OwnedHotUpdatePeerOutcome::Success { .. } => Ok(false),
         OwnedHotUpdatePeerOutcome::RejectedNoEffect(error) if undo => {
             warn!(%error, "in-place undo refused; rebuilding the neighbor");
-            return reconfigure_static_peer(peer_mgr_tx, config)
+            return reconfigure_static_peer(peer_mgr_tx, config, true)
                 .await
                 .map(|_| true);
         }
@@ -5094,7 +5115,7 @@ async fn rollback_static_ops(
                     })?;
             }
             AppliedStaticOp::Modified(config) => {
-                reconfigure_static_peer(peer_mgr_tx, *config)
+                reconfigure_static_peer(peer_mgr_tx, *config, false)
                     .await
                     .map_err(|error| {
                         ConfigTransactionApplyError::Internal(format!(
@@ -5320,6 +5341,18 @@ fn rollback_outcome(summary: &str, sessions: &SessionReport) -> String {
             reset_sessions_without_route_refresh(&sessions.reset_sessions)
         )
     };
+    if !sessions.rebuilt.is_empty() {
+        let peers = sessions
+            .rebuilt
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = write!(
+            outcome,
+            " Reset sessions after a refused in-place undo: {peers}."
+        );
+    }
     for sentence in not_reset(&sessions.dynamic_bounce) {
         let _ = write!(outcome, " {sentence}");
     }
