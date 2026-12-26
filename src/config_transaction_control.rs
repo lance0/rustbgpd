@@ -43,11 +43,11 @@ use rustbgpd_api::runtime_config_settlement::{
     RuntimeConfigFenceReason, before_pre_effect_deadline,
 };
 use rustbgpd_api::server::{
-    CONFIG_PERSIST_RESERVE_TIMEOUT, ConfigHistoryListFn, ConfigMutationGateFn, ConfigRollbackFn,
-    ConfigRollbackPreviewFn, ConfigTransactionAbortFn, ConfigTransactionApplyContext,
-    ConfigTransactionApplyError, ConfigTransactionApplyFn, ConfigTransactionConfirmFn,
-    ConfigTransactionStatusFn, GnmiSetCommitAction, GnmiSetError, GnmiSetFn, GnmiSetOutcome,
-    RuntimeConfigCoordinatorClosed, RuntimeConfigCoordinatorPermit,
+    CONFIG_PERSIST_RESERVE_TIMEOUT, ConfigErrorReason, ConfigHistoryListFn, ConfigMutationGateFn,
+    ConfigRollbackFn, ConfigRollbackPreviewFn, ConfigTransactionAbortFn,
+    ConfigTransactionApplyContext, ConfigTransactionApplyError, ConfigTransactionApplyFn,
+    ConfigTransactionConfirmFn, ConfigTransactionStatusFn, GnmiSetCommitAction, GnmiSetError,
+    GnmiSetFn, GnmiSetOutcome, RuntimeConfigCoordinatorClosed, RuntimeConfigCoordinatorPermit,
 };
 use rustbgpd_api::{MAX_CONFIRM_ID_CHARS, MAX_CONFIRM_TIMEOUT_SECONDS};
 use rustbgpd_telemetry::BgpMetrics;
@@ -850,13 +850,13 @@ impl ConfigTransactionController {
             return Err(ambiguous_failure_fence_error(operation, confirm_id));
         }
         if let Some(pending) = &state.pending {
-            return Err(ConfigTransactionApplyError::FailedPrecondition(format!(
+            return Err(ConfigErrorReason::Pending.refusal(format!(
                 "{operation} is blocked while confirmed config transaction {:?} is awaiting confirmation",
                 pending.confirm_id
             )));
         }
         if let Some(confirm_id) = &state.applying_confirm_id {
-            return Err(ConfigTransactionApplyError::FailedPrecondition(format!(
+            return Err(ConfigErrorReason::Pending.refusal(format!(
                 "{operation} is blocked while confirmed config transaction {confirm_id:?} is applying"
             )));
         }
@@ -1396,7 +1396,7 @@ impl ConfigTransactionController {
         if let Some(launch) = &self.confirm_v3_launch {
             let prior_bytes = prior_document.normalized_toml().len();
             if !launch.accepts_normalized_prior_length(prior_bytes) {
-                return Err(ConfigTransactionApplyError::FailedPrecondition(format!(
+                return Err(ConfigErrorReason::InvalidRequest.refusal(format!(
                     "refusing confirmed apply: current accepted normalized config is {prior_bytes} bytes, exceeding the v3 commit-confirm prior limit of {} bytes; apply the candidate without confirmation or reduce the canonical config size",
                     launch.normalized_prior_limit_bytes()
                 )));
@@ -1412,7 +1412,7 @@ impl ConfigTransactionController {
         // has committed yet, and the same edit is available as an ordinary
         // committed transaction.
         if confirmed_apply_loosens_outbound_limits(&rollback_config, &request.candidate_toml) {
-            return Err(ConfigTransactionApplyError::FailedPrecondition(
+            return Err(ConfigErrorReason::InvalidRequest.refusal(
                 "confirmed transactions may only tighten max_prefixes_out_ipv4_unicast / \
                  max_prefixes_out_ipv6_unicast: raising or removing one leaves an automatic undo \
                  that could become an invalid lowering. Apply the loosening change as an \
@@ -2080,18 +2080,17 @@ impl ConfigTransactionController {
             } else {
                 "entries"
             };
-            return Err(ConfigTransactionApplyError::FailedPrecondition(format!(
+            return Err(ConfigErrorReason::InvalidRequest.refusal(format!(
                 "cannot roll back: config history has {} retained {noun}; index {index} is out of range",
                 entries.len(),
             )));
         };
         if entry.status == crate::config_history::HistoryStatus::Unreadable {
-            return Err(ConfigTransactionApplyError::FailedPrecondition(
-                "cannot roll back an unreadable config history entry".to_string(),
-            ));
+            return Err(ConfigErrorReason::InvalidRequest
+                .refusal("cannot roll back an unreadable config history entry".to_string()));
         }
         if entry.status == crate::config_history::HistoryStatus::MetadataOnly {
-            return Err(ConfigTransactionApplyError::FailedPrecondition(
+            return Err(ConfigErrorReason::InvalidRequest.refusal(
                     "cannot roll back: selected config-history row is metadata-only because its normalized TOML exceeded the history payload limit".to_string(),
                 ));
         }
@@ -2199,13 +2198,13 @@ impl ConfigTransactionController {
             ));
         }
         if let Some(pending) = &state.pending {
-            return Err(ConfigTransactionApplyError::FailedPrecondition(format!(
+            return Err(ConfigErrorReason::Pending.refusal(format!(
                 "confirmed config transaction {:?} is already awaiting confirmation",
                 pending.confirm_id
             )));
         }
         if let Some(active) = &state.applying_confirm_id {
-            return Err(ConfigTransactionApplyError::FailedPrecondition(format!(
+            return Err(ConfigErrorReason::Pending.refusal(format!(
                 "confirmed config transaction {active:?} is already applying"
             )));
         }
@@ -2358,12 +2357,14 @@ impl ConfigTransactionController {
     ) -> Result<PendingConfirmedTransaction, ConfigTransactionApplyError> {
         let state = self.state.lock().await;
         let Some(pending) = &state.pending else {
-            return Err(ConfigTransactionApplyError::FailedPrecondition(
-                "no confirmed config transaction is pending".to_string(),
-            ));
+            return Err(ConfigErrorReason::NoPending
+                .refusal("no confirmed config transaction is pending".to_string()));
         };
         if pending.confirm_id != confirm_id {
-            return Err(ConfigTransactionApplyError::FailedPrecondition(format!(
+            // Not a request to correct: after a lost reply the named
+            // transaction can have ended and another one can have begun. A
+            // client must not take over the ID that is pending now.
+            return Err(ConfigErrorReason::Pending.refusal(format!(
                 "confirmed config transaction id mismatch: pending {:?}",
                 pending.confirm_id
             )));
@@ -2391,14 +2392,13 @@ impl ConfigTransactionController {
     ) -> Result<PendingConfirmedTransaction, ConfigTransactionApplyError> {
         let mut state = self.state.lock().await;
         let Some(pending) = state.pending.take() else {
-            return Err(ConfigTransactionApplyError::FailedPrecondition(
-                "no confirmed config transaction is pending".to_string(),
-            ));
+            return Err(ConfigErrorReason::NoPending
+                .refusal("no confirmed config transaction is pending".to_string()));
         };
         if pending.confirm_id != confirm_id {
             let pending_id = pending.confirm_id.clone();
             state.pending = Some(pending);
-            return Err(ConfigTransactionApplyError::FailedPrecondition(format!(
+            return Err(ConfigErrorReason::Pending.refusal(format!(
                 "confirmed config transaction id mismatch: pending {pending_id:?}"
             )));
         }
@@ -2820,7 +2820,7 @@ impl From<ConfigTransactionApplyError> for ApplyFailure {
 /// The LAN-277 mutation-fence rejection for the wedged (ambiguous confirmed
 /// apply failure) state.
 fn ambiguous_failure_fence_error(operation: &str, confirm_id: &str) -> ConfigTransactionApplyError {
-    ConfigTransactionApplyError::FailedPrecondition(format!(
+    ConfigErrorReason::OutcomeUnknown.refusal(format!(
         "{operation} is blocked: confirmed config transaction {confirm_id:?} failed with an \
          ambiguous outcome and its revert journal is retained; restart rustbgpd to boot-revert \
          to the pre-transaction config before further config mutations"
@@ -3138,7 +3138,7 @@ async fn apply_config_transaction_locked_with_preloaded(
             .as_ref()
             .map(rustbgpd_api::peer_types::RuntimeConfigTransactionCandidate::as_str);
         if typed_candidate != Some(committed_candidate_toml.as_str()) {
-            return Err(ConfigTransactionApplyError::FailedPrecondition(
+            return Err(ConfigErrorReason::Replan.refusal(
                 "typed transaction candidate changed while it was being planned; retry against a fresh runtime snapshot"
                     .to_string(),
             )
@@ -3299,6 +3299,7 @@ fn append_limit_report(error: &mut ConfigTransactionApplyError, report: &str) {
         Error::InvalidArgument(text)
         | Error::NotFound(text)
         | Error::FailedPrecondition(text)
+        | Error::Refused(_, text)
         | Error::Unavailable(text)
         | Error::DeadlineExceeded(text)
         | Error::Internal(text)
@@ -5216,7 +5217,7 @@ fn committable_response(
 fn plan_error_to_status(error: RuntimeConfigTransactionPlanError) -> ConfigTransactionApplyError {
     match error {
         RuntimeConfigTransactionPlanError::StaleSnapshot { .. } => {
-            ConfigTransactionApplyError::FailedPrecondition(error.message())
+            ConfigErrorReason::Replan.refusal(error.message())
         }
         RuntimeConfigTransactionPlanError::InvalidCandidate(message) => {
             ConfigTransactionApplyError::InvalidArgument(message)
@@ -5236,7 +5237,8 @@ fn apply_error_to_gnmi_set_error(error: ConfigTransactionApplyError) -> GnmiSetE
             GnmiSetError::InvalidArgument(message)
         }
         ConfigTransactionApplyError::NotFound(message) => GnmiSetError::NotFound(message),
-        ConfigTransactionApplyError::FailedPrecondition(message) => {
+        ConfigTransactionApplyError::Refused(_, message)
+        | ConfigTransactionApplyError::FailedPrecondition(message) => {
             GnmiSetError::FailedPrecondition(message)
         }
         ConfigTransactionApplyError::Unavailable(message) => GnmiSetError::Unavailable(message),
@@ -5382,7 +5384,8 @@ fn confirm_abort_rollback_error(
             ConfigTransactionApplyError::Internal(message)
         }
         ConfigTransactionApplyError::NotFound(_) => ConfigTransactionApplyError::NotFound(message),
-        ConfigTransactionApplyError::FailedPrecondition(_) => {
+        ConfigTransactionApplyError::Refused(_, _)
+        | ConfigTransactionApplyError::FailedPrecondition(_) => {
             ConfigTransactionApplyError::FailedPrecondition(message)
         }
         ConfigTransactionApplyError::Unavailable(_) => {

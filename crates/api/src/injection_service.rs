@@ -207,7 +207,7 @@ impl InjectionService {
         })
         .await?
         .map_err(|RouteExportPageError::Invalidated| {
-            Status::aborted(
+            walk_invalidated(
                 "a listed local route or FlowSpec rule, the Established or managed peer set \
                  or their export policy changed during pagination; restart with an empty \
                  page_token",
@@ -931,9 +931,19 @@ fn lease_conflict_status(conflict: LeaseConflict, message: String) -> Status {
 /// restart or an owner generation change.
 const WALK_INVALIDATED: &str = "WALK_INVALIDATED";
 
+pub(crate) fn walk_invalidated(message: impl Into<String>) -> Status {
+    status_with_reason(tonic::Code::Aborted, WALK_INVALIDATED, message.into())
+}
+
 /// `code` with a `google.rpc.ErrorInfo` detail naming `reason` in the
 /// `rustbgpd` domain.
+///
+/// The detail repeats the message for clients that show only the detail.
+/// Both travel in one header block, which many clients limit to 16 KiB, so
+/// the copy of a long message is cut: past the limit a client loses the code
+/// and the text as well.
 pub(crate) fn status_with_reason(code: tonic::Code, reason: &str, message: String) -> Status {
+    const MAX_COPIED_MESSAGE_BYTES: usize = 2_048;
     use prost::Message as _;
     let info = ErrorInfo {
         reason: reason.to_string(),
@@ -941,7 +951,7 @@ pub(crate) fn status_with_reason(code: tonic::Code, reason: &str, message: Strin
     };
     let details = RpcStatus {
         code: code as i32,
-        message: message.clone(),
+        message: message[..message.floor_char_boundary(MAX_COPIED_MESSAGE_BYTES)].to_string(),
         details: vec![prost_types::Any {
             type_url: "type.googleapis.com/google.rpc.ErrorInfo".to_string(),
             value: info.encode_to_vec(),
@@ -1893,12 +1903,9 @@ impl proto::injection_service_server::InjectionService for InjectionService {
         })
         .await?
         .ok_or_else(|| {
-            status_with_reason(
-                tonic::Code::Aborted,
-                WALK_INVALIDATED,
+            walk_invalidated(
                 "the daemon restarted or the owner's lease generation changed since this \
-                 listing began; restart it with an empty page_token"
-                    .to_string(),
+                 listing began; restart it with an empty page_token",
             )
         })?;
         let next_page_token = if page.more {
@@ -3088,6 +3095,24 @@ pub(crate) fn parse_route_target(s: &str) -> Result<ExtendedCommunity, Status> {
             0x02, 0x02, a[0], a[1], a[2], a[3], v[0], v[1],
         ])))
     }
+}
+
+/// The `ErrorInfo` reason of a status with code `code`, decoded as a
+/// client reads it.
+#[cfg(test)]
+pub(crate) fn error_info_reason(status: &Status, code: tonic::Code) -> String {
+    use prost::Message as _;
+    assert_eq!(status.code(), code, "{status:?}");
+    let details = RpcStatus::decode(status.details()).expect("google.rpc.Status");
+    assert_eq!(details.code, code as i32);
+    assert_eq!(details.message, status.message());
+    let [any] = details.details.as_slice() else {
+        panic!("one detail expected: {details:?}");
+    };
+    assert_eq!(any.type_url, "type.googleapis.com/google.rpc.ErrorInfo");
+    let info = ErrorInfo::decode(any.value.as_slice()).expect("google.rpc.ErrorInfo");
+    assert_eq!(info.domain, "rustbgpd");
+    info.reason
 }
 
 #[cfg(test)]
@@ -8049,22 +8074,6 @@ mod tests {
     /// trailer.
     pub(super) fn lease_conflict_reason(status: &Status) -> String {
         error_info_reason(status, tonic::Code::FailedPrecondition)
-    }
-
-    /// The `ErrorInfo` reason of a status with code `code`, decoded as a
-    /// client reads it.
-    fn error_info_reason(status: &Status, code: tonic::Code) -> String {
-        use prost::Message as _;
-        assert_eq!(status.code(), code, "{status:?}");
-        let details = RpcStatus::decode(status.details()).expect("google.rpc.Status");
-        assert_eq!(details.code, code as i32);
-        let [any] = details.details.as_slice() else {
-            panic!("one detail expected: {details:?}");
-        };
-        assert_eq!(any.type_url, "type.googleapis.com/google.rpc.ErrorInfo");
-        let info = ErrorInfo::decode(any.value.as_slice()).expect("google.rpc.ErrorInfo");
-        assert_eq!(info.domain, "rustbgpd");
-        info.reason
     }
 
     /// `MarkReplayComplete` through a running RIB holding one grace window

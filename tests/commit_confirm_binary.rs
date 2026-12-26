@@ -1234,6 +1234,118 @@ fn streamed_config_calls_name_an_unusable_plan_folder() {
     assert!(folder.is_dir());
 }
 
+/// The reasons a program sees on the wire during one commit-confirm window.
+#[test]
+fn a_client_reads_the_reasons_of_a_confirm_window() {
+    use rustbgpd_api::proto;
+
+    const WINDOW: &str = "reasons";
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+    let daemon = lab.spawn("daemon.stderr.log");
+    let candidate_toml = std::fs::read_to_string(&lab.candidate_path).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let channel = runtime.block_on(async {
+        tonic::transport::Endpoint::from_shared(lab.grpc_addr.clone())
+            .unwrap()
+            .timeout(Duration::from_secs(30))
+            .connect()
+            .await
+            .unwrap()
+    });
+    let config = proto::config_service_client::ConfigServiceClient::new(channel.clone());
+    // One refused call. The reason is plain text inside the encoded detail.
+    let refused = |status: Result<(), tonic::Status>, reason: &str| {
+        let status = status.expect_err("the daemon must refuse this call");
+        let details = String::from_utf8_lossy(status.details()).into_owned();
+        assert!(details.contains(reason), "{status:?}");
+        assert!(details.contains("google.rpc.ErrorInfo"), "{status:?}");
+    };
+    let apply = |confirm_id: &str| {
+        let mut config = config.clone();
+        let request = proto::ApplyConfigTransactionRequest {
+            candidate_toml: candidate_toml.clone(),
+            expected_runtime_snapshot_token: "not-the-current-snapshot".to_string(),
+            confirm_id: confirm_id.to_string(),
+            confirm_timeout_seconds: 600,
+            ..Default::default()
+        };
+        runtime.block_on(async move { config.apply_config_transaction(request).await.map(drop) })
+    };
+    let confirm = |confirm_id: &str| {
+        let mut config = config.clone();
+        let request = proto::ConfirmConfigTransactionRequest {
+            confirm_id: confirm_id.to_string(),
+        };
+        runtime.block_on(async move { config.confirm_config_transaction(request).await.map(drop) })
+    };
+    let abort = |confirm_id: &str| {
+        let mut config = config.clone();
+        let request = proto::AbortConfigTransactionRequest {
+            confirm_id: confirm_id.to_string(),
+        };
+        runtime.block_on(async move { config.abort_config_transaction(request).await.map(drop) })
+    };
+
+    refused(confirm(WINDOW), "CONFIG_NO_PENDING_TRANSACTION");
+    refused(confirm(""), "CONFIG_INVALID_REQUEST");
+    refused(apply(WINDOW), "CONFIG_REPLAN_REQUIRED");
+    // A TOML error quotes its line. With a long line, the detail beside the
+    // message must not push the reply over the client's header limit.
+    let long_line = format!("x = oops # {}", "192.0.2.0/24,".repeat(600));
+    let mut planner = config.clone();
+    let plan = runtime.block_on(async move {
+        planner
+            .plan_config_transaction(proto::PlanConfigTransactionRequest {
+                candidate_toml: long_line,
+                ..Default::default()
+            })
+            .await
+            .map(drop)
+    });
+    let status = plan.as_ref().unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+    assert!(status.message().len() > 6_000, "{}", status.message());
+    refused(plan, "CONFIG_INVALID_REQUEST");
+
+    lab.apply_confirmed(&daemon, WINDOW, "600");
+    // A repeated apply after a lost reply, and an ID that has ended.
+    refused(apply(WINDOW), "CONFIG_TRANSACTION_PENDING");
+    refused(confirm("ended-before"), "CONFIG_TRANSACTION_PENDING");
+    refused(abort("ended-before"), "CONFIG_TRANSACTION_PENDING");
+    // The single-object calls are blocked too, but name no reason.
+    let mut neighbors = proto::neighbor_service_client::NeighborServiceClient::new(channel);
+    let add = runtime.block_on(async move {
+        neighbors
+            .add_neighbor(proto::AddNeighborRequest {
+                intent: Some(proto::NeighborCreateIntent {
+                    config: Some(proto::NeighborConfig {
+                        address: "198.51.100.7".to_string(),
+                        remote_asn: 65007,
+                        ..Default::default()
+                    }),
+                    override_mask: Some(Default::default()),
+                }),
+            })
+            .await
+            .unwrap_err()
+    });
+    let set = lab
+        .try_gnmi_set(Vec::new(), vec![peer_as("198.51.100.7", 65007)], None)
+        .unwrap_err();
+    for status in [add, set] {
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
+        assert!(status.message().contains("is blocked"), "{status:?}");
+        assert!(status.details().is_empty(), "{status:?}");
+    }
+
+    abort(WINDOW).expect("the owner's abort must succeed");
+    refused(abort(WINDOW), "CONFIG_NO_PENDING_TRANSACTION");
+}
+
 #[test]
 fn abort_keeps_a_file_edit_that_waits_for_a_restart() {
     let temp = tempfile::tempdir().expect("failed to create temp dir");

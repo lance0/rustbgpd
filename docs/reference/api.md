@@ -339,6 +339,38 @@ The API uses gRPC status codes consistently across services:
 | `UNIMPLEMENTED` | The RPC is reserved in the protobuf but runtime support has not shipped yet, the connected daemon predates the RPC, or a gNMI path or extension is outside the supported subset | Do not retry; compare the daemon version with the one the client was built for |
 | `INTERNAL` | An internal daemon actor, metrics encoder, or RIB boundary failed unexpectedly after the request passed validation | Read the daemon log. After a change, read the state back first; do not retry blindly |
 
+`PlanConfigTransaction`, `ApplyConfigTransaction` (including their streamed
+forms), `ConfirmConfigTransaction`, `AbortConfigTransaction`,
+`RollbackConfigTransaction` and `PreviewConfigRollback` return a
+`google.rpc.ErrorInfo` detail in `grpc-status-details-bin` for service
+errors. Match `domain = "rustbgpd"` and `reason`, not the message. The
+detail repeats the message, cut to 2 KiB; the status message is complete. A
+rejected plan in a successful response is not an RPC error.
+
+| Reason | Client action |
+|---|---|
+| `CONFIG_REPLAN_REQUIRED` | Get the current snapshot and plan again. The snapshot, typed candidate or stream binding changed, or the plan token expired or was consumed. |
+| `CONFIG_INVALID_REQUEST` | Correct the request, candidate, confirmation settings or history selection. Do not drop confirmation automatically. |
+| `CONFIG_TRANSACTION_PENDING` | A transaction is applying or awaiting confirmation. Check its status. If it is yours, for example after a lost reply, confirm or abort it; otherwise wait for its owner. Confirm and abort return this reason when another ID is pending: do not take over that ID. |
+| `CONFIG_NO_PENDING_TRANSACTION` | Stop retrying confirm or abort. Check status to find out how the transaction ended. This is not proof of confirmation. |
+| `CONFIG_RETRY_LATER` | Back off before retrying; the request left no lasting change. If it keeps failing, act as for `CONFIG_OPERATOR_REQUIRED`. A streamed apply consumes its token at handoff, so a retry may need a new plan. Check the compensation trailer below. |
+| `CONFIG_OPERATOR_REQUIRED` | Check the daemon, storage, external files and runtime preconditions before resubmitting. |
+| `CONFIG_OUTCOME_UNKNOWN` | Check status, history and running state before resubmitting. The operation may still be running or need recovery. |
+| `CONFIG_ACCESS_DENIED` | Use an authenticated listener that is not read-only and a principal authorized for the operation. |
+| `WALK_INVALIDATED` | On `ABORTED` from a paged listing or policy dry run, discard partial results and restart at the first page. |
+
+Older daemons, authentication or transport failures, and lost replies may
+provide no reason. That includes a unary request over the 4 MiB message
+limit, which gets `OUT_OF_RANGE`. A missing reply does not establish whether
+a write took effect.
+Later releases can add reasons. When the reason is absent or unknown to the
+client, check status before resubmitting.
+
+No other call returns these `CONFIG_*` reasons. gNMI `Set`, the neighbor,
+peer-group, policy and FIB-table changes, and the status, history and diff
+reads of `ConfigService` report the status code and message only, also when a
+pending transaction blocks the change.
+
 For neighbor, peer-group, and policy runtime-config mutations, and for
 `ApplyConfigTransaction`, `RollbackConfigTransaction`,
 `AbortConfigTransaction`, and gNMI `Set`, a failure after transient runtime
