@@ -1723,6 +1723,60 @@ fn a_batch_shares_a_refreshed_table_only_after_its_reevaluation() {
     }
 }
 
+/// A full pass for a dataset that a group does not read leaves its table as it
+/// was, and still behind the dataset that it does read.
+#[test]
+fn a_pass_for_another_dataset_leaves_a_table_behind() {
+    use super::conditional_advertisement_export::{data, dataset_chain};
+    let mut pair = DatasetPair::new(8);
+    let other = Arc::new(rustbgpd_policy::datasets::DatasetHandle::new(
+        "other",
+        rustbgpd_policy::datasets::DatasetKind::Prefix,
+        data(None),
+    ));
+    // An installed condition rules out the pass per group.
+    let set = crate::ConditionalAdvertisementSet {
+        definitions: vec![crate::ConditionalAdvertisement {
+            name: Arc::from("cond"),
+            advertise_policy: dataset_chain("other", &other, " { accept } reject"),
+            advertise_if: crate::ConditionalAdvertiseIf::Present,
+            condition_prefixes: vec![rustbgpd_policy::sets::PrefixSetEntry::exact(Prefix::V4(
+                prefix(1, 0),
+            ))],
+            condition_policy: None,
+            settle_time: Duration::from_secs(1),
+            retiring: false,
+        }],
+        attachments: std::collections::BTreeMap::new(),
+    };
+    pair.manager = pair.manager.with_conditional_advertisements(set);
+    assert_eq!(pair.move_to_next(0..3), 0);
+    let _missed = pair.publish(true);
+    let prior = other.pin();
+    other.refresh(data(Some(prefix(1, 1)))).unwrap();
+    let (reply, mut response) = oneshot::channel();
+    pair.manager
+        .handle_update(RibUpdate::ReevaluatePeerExportPolicies {
+            peers: vec![member(0)],
+            swaps: Some(vec![crate::DatasetSwap {
+                handle: Arc::clone(&other),
+                prior,
+            }]),
+            reply,
+        });
+    response.try_recv().unwrap().unwrap();
+    assert_eq!(
+        pair.manager.grouped_advertised_count(member(0)),
+        Some(RESIDUAL_ROWS),
+        "the pass left this table as it was"
+    );
+    assert_eq!(
+        pair.move_to_next(3..5),
+        2,
+        "a table that is behind is not shared"
+    );
+}
+
 /// Update-group tables no member belongs to.
 fn memberless_groups(manager: &RibManager) -> usize {
     manager
