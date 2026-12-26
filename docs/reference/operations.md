@@ -3018,9 +3018,10 @@ If no originally caught-up member can reserve delivery, `source_changed`
 counts each completed joiner whose reservation was released. The original
 writer's refusal keeps its own cause.
 `ineligible_shape` covers mixed destinations
-within a source group, incompatible group keys, an occupied destination with
-a dataset-dependent policy, a per-client-best source that cannot use a
-speculative destination, or an empty cohort. While route selection waits for
+within a source group, incompatible group keys, a move into an occupied
+destination while the RIB has not yet applied a dataset change to either
+table, a per-client-best source that cannot use a speculative destination, or
+an empty cohort. While route selection waits for
 End-of-RIB, it also counts each client handed back because the records of sent
 routes would gain more routes in one command than the old and new tables have.
 When no member is ready for a shared move, the batch counts

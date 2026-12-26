@@ -33,7 +33,7 @@
 //! of that key; dataset swaps explicitly re-evaluate affected staged output.
 
 use crate::PeerId;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -888,6 +888,10 @@ pub(in crate::manager) struct GroupRibOut {
     // first member (all members are key-equal by construction; a key
     // change moves peers to a different group, so these never mutate).
     pub(in crate::manager) export_chain: Option<PolicyChain>,
+    /// The dataset generations that every row has been evaluated under, in
+    /// the order of the chain's slots. A publication leaves them behind until
+    /// the re-evaluation that follows it.
+    dataset_generations: Box<[u64]>,
     pub(in crate::manager) is_ebgp: bool,
     /// RFC 1997 `NO_EXPORT` egress enforcement — group-uniform (in the
     /// [`GroupKey`]).
@@ -1050,6 +1054,15 @@ pub(in crate::manager) fn observe_table_growth(
     }
 }
 
+/// The published generation of each dataset that `chain` reads.
+fn dataset_generations(chain: Option<&PolicyChain>) -> Box<[u64]> {
+    chain
+        .into_iter()
+        .flat_map(|chain| chain.compiled().referenced_datasets())
+        .map(|slot| slot.handle.pin().generation)
+        .collect()
+}
+
 impl GroupRibOut {
     /// Without swap identities any dataset the group reads may have changed.
     pub(in crate::manager) fn reads_swapped_dataset(&self, swaps: Option<&[DatasetSwap]>) -> bool {
@@ -1134,6 +1147,12 @@ impl GroupRibOut {
         }
         checkpoint();
     }
+    /// Whether no dataset of the chain has changed since the table was
+    /// last evaluated in full.
+    pub(in crate::manager) fn datasets_current(&self) -> bool {
+        self.dataset_generations == dataset_generations(self.export_chain.as_ref())
+    }
+
     #[expect(
         clippy::too_many_arguments,
         clippy::fn_params_excessive_bools,
@@ -1162,6 +1181,7 @@ impl GroupRibOut {
             .as_ref()
             .filter(|chain| !chain.policies.is_empty())
             .map(|_| chain_default_permit_label());
+        let dataset_generations = dataset_generations(export_chain.as_ref());
         Self {
             table: AdjRibOut::with_capacity(GROUP_FILTERED_PLACEHOLDER, capacity)
                 .with_vpn_key_log(),
@@ -1199,6 +1219,7 @@ impl GroupRibOut {
             rs_count_adjust: AddrMap::default(),
             lane_counts: AddrMap::default(),
             export_chain,
+            dataset_generations,
             is_ebgp,
             interpret_rfc1997,
             is_rr_client,
@@ -5120,6 +5141,8 @@ impl RibManager {
                 }
                 let peers = peers.as_slice();
                 let bounded = swaps.and_then(|swaps| manager.dataset_swap_bound(peers, swaps));
+                let evaluated =
+                    manager.dataset_generations_after(peers, swaps.filter(|_| bounded.is_some()));
                 let mode = if bounded.is_some() { "delta" } else { "full" };
                 let affected = bounded.as_ref().map(|bound| bound.prefixes.len());
                 let affected_vpn = bounded.as_ref().map(|bound| bound.vpn.len());
@@ -5160,6 +5183,13 @@ impl RibManager {
                         }
                     }
                 };
+                if result.is_ok() {
+                    for (gid, generations) in evaluated {
+                        if let Some(group) = manager.group_ribs.get_mut(&gid) {
+                            group.dataset_generations = generations;
+                        }
+                    }
+                }
                 info!(
                     peers = peers.len(),
                     mode,
@@ -5173,6 +5203,44 @@ impl RibManager {
             })
         });
         let _ = reply.send(result);
+    }
+
+    /// The dataset generations that the tables of `peers` stand for once a
+    /// re-evaluation is done. One that is bounded to the routes `swaps` can
+    /// change moves only a table that was current before those swaps. A held
+    /// best-path selection keeps rows out of both.
+    fn dataset_generations_after(
+        &self,
+        peers: &[PeerId],
+        swaps: Option<&[DatasetSwap]>,
+    ) -> Vec<(usize, Box<[u64]>)> {
+        if self.selection_deferred_any() || self.release_owns_selection() {
+            return Vec::new();
+        }
+        let groups: BTreeSet<_> = (peers.iter())
+            .filter_map(|peer| self.grouped_member_of(*peer))
+            .collect();
+        (groups.into_iter())
+            .filter_map(|gid| {
+                let group = self.group_ribs.get(&gid)?;
+                let mut live = dataset_generations(group.export_chain.as_ref());
+                if let Some(swaps) = swaps {
+                    let slots = group
+                        .export_chain
+                        .as_ref()?
+                        .compiled()
+                        .referenced_datasets();
+                    for ((slot, live), old) in slots.zip(&mut live).zip(&group.dataset_generations)
+                    {
+                        let swapped = swaps.iter().any(|swap| {
+                            Arc::ptr_eq(&swap.handle, &slot.handle) && swap.prior.generation == *old
+                        });
+                        *live = *old + u64::from(swapped);
+                    }
+                }
+                Some((gid, live))
+            })
+            .collect()
     }
 
     /// The re-evaluation targets and the unicast prefixes and VPN

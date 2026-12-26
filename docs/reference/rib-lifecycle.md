@@ -1749,7 +1749,9 @@ paths: it always re-evaluates and distributes in one turn
   its own record of the denied paths in that turn, and a group that it joins
   later skips the paths in it
   ([`tests/pcb_reload/denials.rs`](../../crates/rib/src/manager/tests/pcb_reload/denials.rs)).
-  An occupied destination already has its table, and an authoritative batch
+  An occupied destination already has its table. A later batch of the same
+  clients shares it, unless a dataset that either policy reads has changed
+  since the tables were last evaluated. An authoritative batch
   adopts a prepared table handed over from a classified single-group clean
   fallback instead of rebuilding it, retiring an emptied source table in pages
   when the whole cohort moves together; the paced per-member walk also adopts
