@@ -2592,6 +2592,7 @@ mod rfc8212;
 mod route_server;
 mod rpki;
 mod rpol;
+mod schema_ranges;
 mod telemetry;
 mod transaction;
 mod transport_auth;

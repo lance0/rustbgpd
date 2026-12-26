@@ -4006,6 +4006,11 @@ fn validate_peer_group(
         });
     }
     EffectiveHoldTimers::for_peer_group(group).validate()?;
+    if let Some(value) = group.slow_peer_threshold_pct
+        && !(1..=100).contains(&value)
+    {
+        return Err(ConfigError::InvalidSlowPeerThreshold { value });
+    }
 
     if group.ttl_security_hops.is_some() && group.ttl_security != Some(true) {
         return Err(ConfigError::InvalidNeighborConfig {

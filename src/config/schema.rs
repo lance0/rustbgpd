@@ -384,11 +384,13 @@ pub struct InboundAdmissionConfig {
     /// IPv4 source aggregation prefix length (8–32). Default 32:
     /// per-host accounting.
     #[serde(default = "default_inbound_admission_v4_aggregation_len")]
+    #[schemars(range(min = 8, max = 32))]
     pub v4_aggregation_len: u8,
     /// IPv6 source aggregation prefix length (16–128). Default 64:
     /// per-/128 accounting is trivially evadable within one on-link
     /// allocation, so accounting aggregates at the /64 boundary.
     #[serde(default = "default_inbound_admission_v6_aggregation_len")]
+    #[schemars(range(min = 16, max = 128))]
     pub v6_aggregation_len: u8,
     /// Maximum tracked source aggregates (64–65536). The tracking
     /// table evicts least-recently-used entries at capacity, bounding
@@ -520,12 +522,14 @@ pub struct RpkiConfig {
     /// resynchronizes with a full table. Unset: 4000000. Must be >= 1 and
     /// <= `max_records_total`. Restart-required like the rest of `[rpki]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
     pub max_records_per_cache: Option<u64>,
     /// Most RPKI records held across all caches, counted as for
     /// `max_records_per_cache`. A full resynchronization counts the cache's
     /// old and new data together until it completes. Unset: 10000000. Must
     /// be >= 1. Restart-required like the rest of `[rpki]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
     pub max_records_total: Option<u64>,
 }
 
@@ -562,12 +566,15 @@ pub struct CacheServer {
     pub tcp_ao: Option<TcpAoKeyringConfig>,
     /// RTR refresh interval in seconds. Default 3600.
     #[serde(default = "default_rpki_refresh")]
+    #[schemars(range(min = 1))]
     pub refresh_interval: u64,
     /// RTR retry interval in seconds. Default 600.
     #[serde(default = "default_rpki_retry")]
+    #[schemars(range(min = 1))]
     pub retry_interval: u64,
     /// RTR expire interval in seconds. Default 7200.
     #[serde(default = "default_rpki_expire")]
+    #[schemars(range(min = 1))]
     pub expire_interval: u64,
     /// Operator ceiling on the effective expire interval in seconds. The
     /// cache-advertised End of Data expire (and `expire_interval`) is clamped
@@ -576,6 +583,7 @@ pub struct CacheServer {
     /// RFC 8210 two-day maximum) and > both `refresh_interval` and
     /// `retry_interval`. Unset: only the two-day maximum applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 2, max = 172_800))]
     pub max_expire_interval: Option<u64>,
 }
 
@@ -619,6 +627,7 @@ pub struct BmpCollector {
     pub address: String,
     /// Seconds between reconnect attempts. Default 30.
     #[serde(default = "default_bmp_reconnect")]
+    #[schemars(range(min = 1))]
     pub reconnect_interval: u64,
     /// Which route-monitoring streams this collector receives.
     /// Default preserves pre-RFC 8671 behavior: pre-policy Adj-RIB-In only.
@@ -628,6 +637,7 @@ pub struct BmpCollector {
     /// default) or 4 (TLV framing per draft-ietf-grow-bmp-tlv-21 —
     /// pre-IANA; Path Marking awaits a non-colliding assignment).
     #[serde(default = "default_bmp_version")]
+    #[schemars(range(min = 3, max = 4))]
     pub version: u8,
     /// What a neighbor whose address another monitored neighbor already
     /// holds (link-local neighbors on different interfaces) does while this
@@ -697,13 +707,16 @@ pub struct GnmiDialoutTarget {
     /// SAMPLE resample interval in seconds. Default 10; values from 1
     /// through 3600 are retained, while zero and values above 3600 are rejected.
     #[serde(default = "default_gnmi_dialout_sample_interval")]
+    #[schemars(range(min = 1))]
     pub sample_interval: u64,
     /// First reconnect delay in seconds after a connection failure;
     /// doubles per consecutive failure. Default 1.
     #[serde(default = "default_gnmi_dialout_backoff_initial")]
+    #[schemars(range(min = 1))]
     pub backoff_initial: u64,
     /// Reconnect delay cap in seconds. Default 30.
     #[serde(default = "default_gnmi_dialout_backoff_max")]
+    #[schemars(range(min = 1))]
     pub backoff_max: u64,
     /// CA certificate(s) (PEM file path) used to verify the collector's
     /// server certificate. Setting this enables TLS for the target.
@@ -749,6 +762,7 @@ pub struct MrtConfig {
     pub output_dir: String,
     /// Seconds between RIB dumps. Default 7200.
     #[serde(default = "default_mrt_dump_interval")]
+    #[schemars(range(min = 1))]
     pub dump_interval: u64,
     /// Gzip-compress dump files.
     #[serde(default)]
@@ -809,6 +823,7 @@ fn default_rpki_expire() -> u64 {
 #[serde(deny_unknown_fields)]
 pub struct Global {
     /// Local autonomous system number.
+    #[schemars(range(min = 1))]
     pub asn: u32,
     /// BGP router ID in IPv4 dotted-quad form (e.g. `"192.0.2.1"`).
     pub router_id: String,
@@ -827,6 +842,7 @@ pub struct Global {
     pub cluster_id: Option<String>,
     /// Maximum number of dynamic (prefix-based) neighbors. Default 100.
     #[serde(default)]
+    #[schemars(range(min = 1))]
     pub dynamic_neighbor_limit: Option<u32>,
     /// Number of tokio runtime worker threads. Unset (the default) caps to
     /// `min(available CPU parallelism, 8)`: spawning one worker per core on a
@@ -1086,6 +1102,7 @@ pub struct GrpcUdsListenerConfig {
     pub path: Option<String>,
     /// Socket file mode bits. Default `0o600`.
     #[serde(default = "default_grpc_uds_mode")]
+    #[schemars(range(max = 511))]
     pub mode: u32,
     /// ADR-0064 per-method listener ceiling. When omitted, the listener
     /// serves every tier (`operator_only`). A ceiling below `mutating`
@@ -1385,10 +1402,12 @@ define_neighbor_and_peer_group_configs! {
                 /// of the outbound writer buffer. The peer is a slow-peer candidate
                 /// while its buffered outbound frames stay at or above this
                 /// fraction. Default: 50.
+                #[schemars(range(min = 1, max = 100))]
             }
             peer_group {
                 /// Slow-peer backlog threshold inherited by neighbors in this
                 /// group. See the neighbor-level `slow_peer_threshold_pct`.
+                #[schemars(range(min = 1, max = 100))]
             }
         }
         slow_peer_duration: Option<u32> {
@@ -1791,9 +1810,11 @@ define_neighbor_and_peer_group_configs! {
         gr_restart_time: Option<u16> {
             neighbor {
                 /// Restart time advertised in GR capability (seconds, max 4095). Default: 120.
+                #[schemars(range(max = 4095))]
             }
             peer_group {
                 /// GR restart time (seconds). See the neighbor-level `gr_restart_time`.
+                #[schemars(range(max = 4095))]
             }
         }
         gr_peer_restart_time_max: Option<u16> {
@@ -1801,21 +1822,25 @@ define_neighbor_and_peer_group_configs! {
                 /// Local upper bound on the peer-advertised GR Restart Time used while
                 /// retaining stale routes after a disconnect (seconds, 1..=4095).
                 /// Requires `graceful_restart`. Default: 4095 (the full RFC 4724 wire range).
+                #[schemars(range(min = 1, max = 4095))]
             }
             peer_group {
                 /// Maximum peer-advertised GR Restart Time used for disconnected stale
                 /// retention. Requires `graceful_restart`. See the neighbor-level
                 /// `gr_peer_restart_time_max`.
+                #[schemars(range(min = 1, max = 4095))]
             }
         }
         gr_stale_routes_time: Option<u64> {
             neighbor {
                 /// Time to retain stale routes after peer restart (seconds).
                 /// Requires `graceful_restart`. Default: 360.
+                #[schemars(range(min = 1, max = 3600))]
             }
             peer_group {
                 /// GR stale-routes time (seconds). Requires `graceful_restart`. See
                 /// the neighbor-level `gr_stale_routes_time`.
+                #[schemars(range(min = 1, max = 3600))]
             }
         }
         gr_eor_grace_time: Option<u16> {
@@ -1844,10 +1869,12 @@ define_neighbor_and_peer_group_configs! {
                 /// Requires `graceful_restart`. When > 0, LLGR capability is advertised
                 /// and routes enter a long-lived stale phase instead of being purged when
                 /// the GR timer expires. Max: `16_777_215` (24-bit, ≈ 194 days).
+                #[schemars(range(max = 16_777_215))]
             }
             peer_group {
                 /// LLGR stale time (RFC 9494, seconds). Requires `graceful_restart`.
                 /// See the neighbor-level `llgr_stale_time`.
+                #[schemars(range(max = 16_777_215))]
             }
         }
         local_ipv6_nexthop: Option<String> {
@@ -2080,10 +2107,12 @@ define_neighbor_and_peer_group_configs! {
                 /// Path-attribute type codes to discard from accepted inbound routes
                 /// after route-safety validation and before import policy. Route-server
                 /// clients only; an explicit empty list clears an inherited group list.
+                #[schemars(with = "Option<Vec<u8>>")]
             }
             peer_group {
                 /// Inbound path-attribute type codes discarded by route-server clients.
                 /// See the neighbor-level `discard_path_attributes`.
+                #[schemars(with = "Option<Vec<u8>>")]
             }
         }
         add_path: Option<AddPathConfig> {
@@ -2742,13 +2771,16 @@ pub struct BfdProfileConfig {
     pub name: String,
     /// Desired minimum transmit interval (ms). Default 300; validated ≥ 100.
     #[serde(default = "default_bfd_interval_ms")]
+    #[schemars(range(min = 100, max = 4_294_967))]
     pub min_tx_interval: u32,
     /// Required minimum receive interval (ms). Default 300; validated ≥ 100.
     #[serde(default = "default_bfd_interval_ms")]
+    #[schemars(range(min = 100, max = 4_294_967))]
     pub min_rx_interval: u32,
     /// Detection multiplier — detection time is `multiplier × negotiated
     /// interval`. Default 3; validated ≥ 2.
     #[serde(default = "default_bfd_multiplier")]
+    #[schemars(range(min = 2, max = 255))]
     pub multiplier: u32,
 }
 
@@ -2833,6 +2865,7 @@ pub struct PolicyConfig {
     /// from the incoming config on every load, so a SIGHUP reload
     /// compiles under the reloaded file's own value.
     #[serde(default = "default_rpol_max_graph_bytes")]
+    #[schemars(range(min = 1_048_576u64, max = 4_294_967_296u64))]
     pub rpol_max_graph_bytes: usize,
     /// Run every loaded `.rpol` unit's in-language `test` blocks at
     /// config load and refuse the load when any test fails. Default
@@ -2851,11 +2884,13 @@ pub struct PolicyConfig {
     #[serde(skip)]
     pub rpol: rustbgpd_policy::rpol::RpolPolicySet,
     /// External dataset file bindings: `[policy.datasets.<name>]`
-    /// maps each `dataset` declared in an `.rpol` file to the snapshot
-    /// file its content loads from. Every declared dataset needs an
-    /// entry and every entry needs a declaration — both directions are
-    /// load errors. Relative paths resolve against the config file's
-    /// directory and are rewritten absolute at load, like `rpol_files`.
+    /// maps each `dataset` declared in a loaded `.rpol` file that defines
+    /// at least one policy to the snapshot file its content loads from.
+    /// A policy-less `.rpol` file's dataset declarations are ignored.
+    /// Every collected declaration needs an entry and every entry needs
+    /// a declaration — both directions are load errors. Relative paths
+    /// resolve against the config file's directory and are rewritten
+    /// absolute at load, like `rpol_files`.
     #[serde(default, serialize_with = "serialize_sorted_hash_map")]
     pub datasets: HashMap<String, DatasetFileConfig>,
     /// Live dataset handles (name → shared handle), populated at load,
@@ -3386,6 +3421,7 @@ pub struct PolicyStatementConfig {
     /// (EAD per-ES/per-EVI), 2 (MAC/IP), 3 (IMET), 4 (Ethernet Segment),
     /// 5 (IP Prefix). `None` means no constraint; non-EVPN routes never
     /// match a set value.
+    #[schemars(range(min = 1, max = 6))]
     pub match_evpn_route_type: Option<u8>,
     /// Minimum `AS_PATH` length (inclusive) to match.
     pub match_as_path_length_ge: Option<u32>,
@@ -3427,8 +3463,10 @@ pub struct PolicyStatementConfig {
 #[serde(deny_unknown_fields)]
 pub struct AsPathPrependConfig {
     /// ASN to prepend.
+    #[schemars(range(min = 1))]
     pub asn: u32,
     /// Number of times to prepend it.
+    #[schemars(range(min = 1, max = 10))]
     pub count: u8,
 }
 
@@ -3476,6 +3514,7 @@ pub struct AsPathPrependConfig {
 #[serde(deny_unknown_fields)]
 pub struct EvpnInstanceConfig {
     /// Local VNI for this instance (`1..=16_777_215`).
+    #[schemars(range(min = 1, max = 16_777_215))]
     pub vni: u32,
     /// Route Distinguisher (RFC 4364 §4.2). Textual form: `asn:val` or `ipv4:val`.
     pub rd: String,
@@ -3495,6 +3534,7 @@ pub struct EvpnInstanceConfig {
     /// Optional local Linux bridge VLAN selector for ADR-0089
     /// VLAN-aware bridge attribution. This is not an EVPN Ethernet Tag.
     #[serde(default)]
+    #[schemars(range(min = 1, max = 4094))]
     pub bridge_vlan: Option<u32>,
     /// EVPN service interface (RFC 7432 §6, ADR-0092). `vlan_based`, the
     /// default, uses Ethernet Tag ID `0`. A `vlan_aware_bundle` row
@@ -3508,6 +3548,7 @@ pub struct EvpnInstanceConfig {
     /// Required for, and only valid with, `service_interface =
     /// "vlan_aware_bundle"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 16_777_215))]
     pub ethernet_tag: Option<u32>,
     /// Originate Type 2 routes for the SVI's own MAC address (RFC 9135 §6.1).
     /// Off by default.
@@ -3611,6 +3652,7 @@ pub struct EvpnIpVrfConfig {
     /// Operator-facing tenant handle.
     pub name: String,
     /// L3VNI (`1..=16_777_215`).
+    #[schemars(range(min = 1, max = 16_777_215))]
     pub vni: u32,
     /// Route Distinguisher (`asn:value` or `ipv4:value`).
     pub rd: String,
@@ -3632,6 +3674,7 @@ pub struct EvpnIpVrfConfig {
     pub l3vxlan_device: String,
     /// VRF route table id, cross-checked against `vrf_device`'s
     /// `IFLA_VRF_TABLE`.
+    #[schemars(range(min = 1))]
     pub table_id: u32,
     /// Outbound Type 5 overlay-index mode (ADR-0087). `"interface_less"`
     /// (default) keeps the RFC 9136 §4.4.2 shape — Gateway Address zero,
@@ -3657,6 +3700,7 @@ pub struct EvpnIpVrfConfig {
     /// Optional L2VNI disambiguator for ESI mode when this IP-VRF links
     /// more than one L2VNI.
     #[serde(default)]
+    #[schemars(range(min = 1, max = 16_777_215))]
     pub overlay_index_l2vni: Option<u32>,
 }
 
@@ -3718,11 +3762,13 @@ pub struct ManagedVxlanNetdevConfig {
     /// Linux VXLAN interface name.
     pub name: String,
     /// Fixed VXLAN VNI (`1..=16_777_215`).
+    #[schemars(range(min = 1, max = 16_777_215))]
     pub vni: u32,
     /// Local source IP for VXLAN encapsulation.
     pub local: std::net::IpAddr,
     /// UDP destination port. Defaults to the IANA VXLAN port.
     #[serde(default = "default_vxlan_dstport")]
+    #[schemars(range(min = 1, max = 65535))]
     pub dstport: u16,
     /// Bridge this VXLAN device must be enslaved to before it can satisfy
     /// EVPN readiness.
@@ -3747,6 +3793,7 @@ pub struct ManagedSvdVxlanNetdevConfig {
     pub local: Option<std::net::IpAddr>,
     /// UDP destination port. Defaults to the IANA VXLAN port.
     #[serde(default = "default_vxlan_dstport")]
+    #[schemars(range(min = 1, max = 65535))]
     pub dstport: u16,
     /// VLAN-aware bridge this SVD VXLAN device must be enslaved to. Matching
     /// `[[evpn_instances]]` rows on this bridge with `bridge_vlan` provide the
@@ -3766,6 +3813,7 @@ pub struct ManagedVrfNetdevConfig {
     /// Linux VRF interface name.
     pub name: String,
     /// Desired VRF table id (`IFLA_VRF_TABLE`).
+    #[schemars(range(min = 1))]
     pub table_id: u32,
 }
 
@@ -3776,11 +3824,13 @@ pub struct ManagedL3VxlanNetdevConfig {
     /// Linux L3 VXLAN interface name.
     pub name: String,
     /// Fixed VXLAN VNI (`1..=16_777_215`).
+    #[schemars(range(min = 1, max = 16_777_215))]
     pub vni: u32,
     /// Local source IP for VXLAN encapsulation.
     pub local: std::net::IpAddr,
     /// UDP destination port. Defaults to the IANA VXLAN port.
     #[serde(default = "default_vxlan_dstport")]
+    #[schemars(range(min = 1, max = 65535))]
     pub dstport: u16,
     /// VRF device this L3 VXLAN must be enslaved to.
     pub vrf: String,
@@ -3803,6 +3853,7 @@ pub struct ManagedVlanUpperNetdevConfig {
     /// Parent Linux bridge name.
     pub bridge: String,
     /// Linux VLAN id (`1..=4094`).
+    #[schemars(range(min = 1, max = 4094))]
     pub vlan: u16,
 }
 
@@ -3839,6 +3890,7 @@ pub struct FibTableConfig {
     /// Linux route table id. Reserved tables are rejected at config
     /// validation time; use an explicit non-reserved table for the
     /// first general-FIB tranche.
+    #[schemars(range(min = 1))]
     pub table_id: u32,
     /// Kernel route metric for daemon-owned rows. Linux treats zero as unset.
     #[schemars(range(min = 1))]
@@ -3859,6 +3911,7 @@ pub struct FibTableConfig {
     /// Optional hard cap for the table. If the eligible route count exceeds
     /// this value, rustbgpd freezes table growth and replacement while still
     /// allowing already-owned rows to be repaired or withdrawn.
+    #[schemars(range(min = 1))]
     pub max_routes: Option<u32>,
     /// Optional maximum number of equal-cost next-hops to install per prefix
     /// (unicast multipath / ECMP, ADR-0066). Unset or `1` programs a single
@@ -3869,18 +3922,21 @@ pub struct FibTableConfig {
     /// prefixes (rows), not the next-hops per row. Validated `>= 1`, capped at
     /// 256.
     #[serde(default)]
+    #[schemars(range(min = 1, max = 256))]
     pub maximum_paths: Option<u32>,
     /// Per-class ECMP cap for **eBGP** equal-cost groups (FRR's
     /// `maximum-paths`). Overrides `maximum_paths` for eBGP best routes; when
     /// unset, eBGP groups fall back to `maximum_paths` (then `1`). Validated
     /// `>= 1`, capped at 256.
     #[serde(default)]
+    #[schemars(range(min = 1, max = 256))]
     pub maximum_paths_ebgp: Option<u32>,
     /// Per-class ECMP cap for **iBGP** equal-cost groups (FRR's
     /// `maximum-paths ibgp`). Overrides `maximum_paths` for iBGP best routes;
     /// when unset, iBGP groups fall back to `maximum_paths` (then `1`).
     /// Validated `>= 1`, capped at 256.
     #[serde(default)]
+    #[schemars(range(min = 1, max = 256))]
     pub maximum_paths_ibgp: Option<u32>,
 }
 
@@ -3958,6 +4014,7 @@ pub struct EthernetSegmentConfig {
     pub member_vnis: Vec<u32>,
     /// RFC 9785 DF preference. Default 32767.
     #[serde(default = "default_df_preference")]
+    #[schemars(range(max = 65535))]
     pub df_preference: u32,
     /// DF algorithm string. Default `"default-modulo"`.
     #[serde(default = "default_df_algorithm")]
