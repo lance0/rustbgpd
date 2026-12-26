@@ -3008,10 +3008,11 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     }
     config::pin_rfc8212_posture_startup_only(&mut new_config, current);
     if config::rfc8212_posture_requires_restart(&desired_config, current) {
-        if desired_config.config_epoch != current.config_epoch {
+        let (desired, live) = (desired_config.rfc8212_posture(), current.rfc8212_posture());
+        if desired.config_epoch_effective != live.config_epoch_effective {
             progress.pending_restart("config_epoch");
         }
-        if desired_config.global.ebgp_requires_policy != current.global.ebgp_requires_policy {
+        if desired.policy_effective != live.policy_effective {
             progress.pending_restart("[global].ebgp_requires_policy");
         }
         error!(
@@ -3033,10 +3034,10 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         && peer_group_diff.changed.is_empty();
     // ADR-0073: `[policy.explain]` (enabled / cache_size) and
     // `[policy.reject_retention]` (enabled / capacity) are read when a
-    // session reaches Established, so a reload of
-    // either section is restart-required per peer — the new snapshot is
-    // adopted (new sessions honour it) but live sessions keep their
-    // current behaviour until they re-establish. The diff machinery
+    // session reaches Established, so a reload of either section applies at
+    // each peer's next session and needs no restart: the record lists it as
+    // applied, and live sessions keep their current behavior until they
+    // re-establish. The diff machinery
     // tracks neighbors / policy chains / peer-groups, not these
     // per-session knobs, so detect them explicitly rather than letting a
     // section-only reload report "no changes detected".
@@ -3044,12 +3045,6 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     let reject_retention_changed =
         current.policy.reject_retention != new_config.policy.reject_retention;
     let policy_snapshot_changed = explain_changed || reject_retention_changed;
-    if explain_changed {
-        progress.pending_restart("[policy.explain]");
-    }
-    if reject_retention_changed {
-        progress.pending_restart("[policy.reject_retention]");
-    }
     let fib_tables_changed = config::fib_tables_changed(current, &new_config);
     if fib_tables_changed && fib_cmd_tx.is_none() {
         progress.pending_restart("[[fib_tables]]");
@@ -3211,6 +3206,12 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             if current.gnmi_dialout != new_config.gnmi_dialout {
                 trace.plan("gnmi_dialout.apply", "[gnmi_dialout]");
             }
+            if explain_changed {
+                trace.plan("policy.explain.sync", "[policy.explain]");
+            }
+            if reject_retention_changed {
+                trace.plan("policy.explain.sync", "[policy.reject_retention]");
+            }
         }
         match &route {
             config::SighupReloadRoute::Rejected { reasons } => {
@@ -3260,12 +3261,6 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                     && current.outbound_prefix_limits() != new_config.outbound_prefix_limits()
                 {
                     trace.plan("prefix_limit.activate", "[neighbors]");
-                }
-                if explain_changed {
-                    trace.plan("policy.explain.sync", "[policy.explain]");
-                }
-                if reject_retention_changed {
-                    trace.plan("policy.explain.sync", "[policy.reject_retention]");
                 }
                 if policy_diff.rpol_changed {
                     trace.plan("policy.rpol.sync", "[policy] rpol_files");
@@ -5275,6 +5270,10 @@ async fn reload_generation_route(
                 trace.dynamic_limit_snapshot_pending = current.global.dynamic_neighbor_limit
                     != new_config.global.dynamic_neighbor_limit;
                 trace.dialout_targets_pending = current.gnmi_dialout != new_config.gnmi_dialout;
+                trace.explain_snapshot_pending =
+                    current.policy.explain != new_config.policy.explain;
+                trace.reject_retention_snapshot_pending =
+                    current.policy.reject_retention != new_config.policy.reject_retention;
             }
             let listener_trim_needed = listener_trim.is_some();
             // The removed sessions are gone: withdraw their listener keys and
@@ -17405,8 +17404,8 @@ peer_group = "secure"
         assert_eq!(reloaded.policy.explain.cache_size, 512);
     }
 
-    /// An explain-only reload plans only `[policy.explain]` and lists it as
-    /// restart-required; the finalizer records its applied target.
+    /// An explain-only reload plans only `[policy.explain]` and needs no
+    /// restart; the finalizer records its applied target.
     #[tokio::test]
     async fn reload_explain_only_names_only_its_section() {
         let new_toml = format!(
@@ -17431,20 +17430,11 @@ peer_group = "secure"
                 .any(|effect| effect.bucket == "policy.explain.sync"
                     && effect.target == "[policy.reject_retention]")
         );
-        assert!(
-            trace
-                .pending_restart_required_fields
-                .contains("[policy.explain]")
-        );
-        assert!(
-            !trace
-                .pending_restart_required_fields
-                .contains("[policy.reject_retention]")
-        );
+        assert!(trace.pending_restart_required_fields.is_empty());
     }
 
     /// A retention-only reload names `[policy.reject_retention]`, not
-    /// `[policy.explain]`, and lists it as restart-required.
+    /// `[policy.explain]`, and needs no restart.
     #[tokio::test]
     async fn reload_reject_retention_only_names_its_section() {
         let new_toml = format!(
@@ -17469,16 +17459,7 @@ peer_group = "secure"
                 .any(|effect| effect.bucket == "policy.explain.sync"
                     && effect.target == "[policy.explain]")
         );
-        assert!(
-            trace
-                .pending_restart_required_fields
-                .contains("[policy.reject_retention]")
-        );
-        assert!(
-            !trace
-                .pending_restart_required_fields
-                .contains("[policy.explain]")
-        );
+        assert!(trace.pending_restart_required_fields.is_empty());
     }
 
     /// A reload that changes both policy-session sections plans each once.
@@ -17506,8 +17487,8 @@ peer_group = "secure"
                 1,
                 "{target} must appear once in the plan"
             );
-            assert!(trace.pending_restart_required_fields.contains(target));
         }
+        assert!(trace.pending_restart_required_fields.is_empty());
     }
 
     /// Reloading the same file again lists neither policy section: the
@@ -17529,32 +17510,40 @@ peer_group = "secure"
         )
         .await;
         let first = outcomes.pop().unwrap().expect("first reload must succeed");
-        {
-            let trace = first_trace.lock().unwrap();
-            assert!(
-                trace
-                    .pending_restart_required_fields
-                    .contains("[policy.explain]")
-            );
-            assert!(
-                trace
-                    .pending_restart_required_fields
-                    .contains("[policy.reject_retention]")
-            );
-        }
+        assert_eq!(first_trace.lock().unwrap().planned.len(), 2);
         let rebuilt = toml::to_string_pretty(&first.runtime).unwrap();
         let second_trace: SighupReloadTraceHandle =
             Arc::new(Mutex::new(SighupReloadTrace::default()));
         let (mut outcomes, _tags) =
             drive_reloads_traced(&rebuilt, &new_toml, 1, Some(Arc::clone(&second_trace))).await;
         outcomes.pop().unwrap().expect("second reload must succeed");
-        let fields = second_trace
-            .lock()
-            .unwrap()
-            .pending_restart_required_fields
-            .clone();
-        assert!(!fields.contains("[policy.explain]"), "{fields:?}");
-        assert!(!fields.contains("[policy.reject_retention]"), "{fields:?}");
+        let trace = second_trace.lock().unwrap();
+        assert!(trace.planned.is_empty(), "{:?}", trace.planned);
+        assert!(trace.pending_restart_required_fields.is_empty());
+    }
+
+    /// With a neighbor edit in the same file, the generation carries both
+    /// sections, and the record still names them.
+    #[tokio::test]
+    async fn generation_reload_names_the_changed_diagnostic_sections() {
+        let new_toml = format!(
+            "{}\n[policy.explain]\ncache_size = 512\n[policy.reject_retention]\nenabled = false\n",
+            baseline_toml().replace("hold_time = 90", "hold_time = 60")
+        );
+        let trace: SighupReloadTraceHandle = Arc::default();
+        let (mut outcomes, _tags) =
+            drive_reloads_traced(baseline_toml(), &new_toml, 1, Some(Arc::clone(&trace))).await;
+        outcomes.pop().unwrap().expect("reload must succeed");
+        let trace = trace.lock().unwrap();
+        assert_eq!(trace.route, Some("generation"));
+        for target in ["[policy.explain]", "[policy.reject_retention]"] {
+            assert!(trace.planned.contains(&SighupEffect {
+                bucket: "policy.explain.sync",
+                target: target.to_string(),
+            }));
+        }
+        assert!(trace.explain_snapshot_pending && trace.reject_retention_snapshot_pending);
+        assert!(trace.pending_restart_required_fields.is_empty());
     }
 
     /// On a mixed reload (a policy edit alongside the section change) the
@@ -17585,16 +17574,7 @@ peer_group = "secure"
                 .any(|effect| effect.bucket == "policy.explain.sync"
                     && effect.target == "[policy.explain]")
         );
-        assert!(
-            trace
-                .pending_restart_required_fields
-                .contains("[policy.reject_retention]")
-        );
-        assert!(
-            !trace
-                .pending_restart_required_fields
-                .contains("[policy.explain]")
-        );
+        assert!(trace.pending_restart_required_fields.is_empty());
     }
 
     /// A mixed reload that changes both sections records each applied target

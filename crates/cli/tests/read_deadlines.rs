@@ -390,7 +390,7 @@ async fn json_lines_end_token_continues_a_limited_walk() {
         let first = finish(run(None)).await;
         assert_eq!(first.status.code(), Some(0), "{view:?}: {first:?}");
         let first = json_lines(&first);
-        assert_eq!(first[0]["format_version"], "1.1");
+        assert_eq!(first[0]["format_version"], "1.2");
         assert_eq!(first[1]["route"]["prefix"], "203.0.113.0/24");
         assert_eq!(
             first[2],

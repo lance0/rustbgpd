@@ -467,7 +467,7 @@ fn owned_transaction_phase_boundaries_are_closed() {
             "async fn commit_static_neighbors_locked(",
             "struct PeerSessionReshapeCommit",
             "rollback_static_and_snapshot(",
-            5,
+            6,
         ),
         (
             live_policy_impact,
@@ -1242,6 +1242,26 @@ fn fib_config(table: &FibTableConfig) -> Config {
         "FIB transaction fixture",
     )
     .unwrap()
+}
+
+/// Otherwise a dynamic member that an earlier edit left behind is named again
+/// by an edit of the diagnostic settings.
+#[test]
+fn next_session_settings_change_no_dynamic_group() {
+    let old = Config::load_toml_with_diagnostics(
+        &base_toml(
+            "[peer_groups.clients]\nfamilies = [\"ipv4_unicast\"]\n\n[[dynamic_neighbors]]\n\
+             prefix = \"10.9.0.0/16\"\npeer_group = \"clients\"\nremote_asn = 65009\n",
+        ),
+        "dynamic range fixture",
+    )
+    .unwrap();
+    let mut new = old.clone();
+    new.policy.explain.enabled = !old.policy.explain.enabled;
+    new.policy.reject_retention.enabled = !old.policy.reject_retention.enabled;
+    assert_eq!(changed_dynamic_groups(&old, &new), [] as [String; 0]);
+    new.peer_groups.get_mut("clients").unwrap().hold_time = Some(30);
+    assert_eq!(changed_dynamic_groups(&old, &new), ["clients"]);
 }
 
 fn peer_config_from_toml(toml: &str, address: &str) -> PeerManagerNeighborConfig {
@@ -2170,6 +2190,13 @@ async fn fake_snapshot_peer_manager_recording_bounces_and_purges(
                     fake_replace_peer_config(&mut peers, config)
                         .map_err(PeerReconfigureError::NoEffect),
                 );
+            }
+            PeerManagerCommand::HotUpdatePeer { config, reply } => {
+                let mut peers = peers.lock().await;
+                fake_replace_peer_config(&mut peers, config).unwrap();
+                let _ = reply.send(OwnedHotUpdatePeerOutcome::Success {
+                    stop_pending: false,
+                });
             }
             PeerManagerCommand::ApplyPeerReshapeSnapshot { targets, reply } => {
                 reshape_calls.lock().await.push(targets.clone());
@@ -10921,6 +10948,221 @@ async fn static_neighbor_modify_persistence_failure_rolls_back_peer_and_snapshot
     assert_eq!(peers[0].hold_time, previous_peer.hold_time);
 }
 
+/// A peer cannot see the undo of a label, so the error carries no compensation
+/// marker. It can see the undo of an edit that rewrites its routes.
+#[tokio::test]
+async fn failed_publication_undoes_an_edit_in_place() {
+    for (edit, seen) in [
+        ("description = \"rack 1\"", false),
+        ("remove_private_as = \"all\"", true),
+    ] {
+        failed_publication_undoes(edit, seen).await;
+    }
+}
+
+async fn failed_publication_undoes(edit: &str, seen: bool) {
+    let previous_toml = base_toml("");
+    let modify = plan(
+        RuntimeConfigTransactionStatus::Committable,
+        vec!["[[neighbors]] modify".to_string()],
+    );
+    let snapshot_toml = Arc::new(Mutex::new(previous_toml.clone()));
+    let previous_peer = peer_config_from_toml(&previous_toml, "10.0.0.2");
+    let peers = Arc::new(Mutex::new(vec![previous_peer.clone()]));
+    let internal_tx = spawn_typed_transaction_manager(snapshot_toml.clone(), modify.clone());
+    let (peer_tx, peer_rx) = mpsc::channel(8);
+    tokio::spawn(fake_snapshot_peer_manager(
+        peer_rx,
+        modify,
+        snapshot_toml.clone(),
+        peers.clone(),
+    ));
+    let (config_tx, mut config_rx) = mpsc::channel(8);
+    let live = peers.clone();
+    let fields = |peer: &PeerManagerNeighborConfig| {
+        (
+            peer.description.clone(),
+            format!("{:?}", peer.remove_private_as),
+        )
+    };
+    let before = fields(&previous_peer);
+    let original = before.clone();
+    tokio::spawn(async move {
+        if let Some(ConfigEvent::ConfigTransactionCommitted {
+            ack: Some(ConfigPersistAck::Staged { staged, commit }),
+            ..
+        }) = config_rx.recv().await
+        {
+            staged.send(Ok(())).unwrap();
+            let reply = commit.await.unwrap();
+            assert_ne!(fields(&live.lock().await[0]), before);
+            let _ = reply.send(ConfigPersistCommitOutcome::NotPublished(
+                "persist failed".to_string(),
+            ));
+        }
+    });
+
+    let err = apply_config_transaction_with_internal(
+        deps(None, peer_tx, Some(config_tx), Vec::new()),
+        proto::ApplyConfigTransactionRequest {
+            candidate_toml: previous_toml
+                .replace("remote_asn = 65002", &format!("remote_asn = 65002\n{edit}")),
+            expected_runtime_snapshot_token: "kv1:old:1".to_string(),
+            client_request_id: String::new(),
+            comment: String::new(),
+            confirm_id: String::new(),
+            confirm_timeout_seconds: 0,
+        },
+        internal_tx,
+    )
+    .await
+    .unwrap_err();
+
+    let error = if seen { compensated(&err) } else { &err };
+    assert!(
+        matches!(error, ConfigTransactionApplyError::FailedPrecondition(message) if message == "persist failed"),
+        "{err:?}"
+    );
+    assert_snapshot_matches_config(&snapshot_toml.lock().await, &previous_toml);
+    assert_eq!(fields(&peers.lock().await[0]), original);
+}
+
+/// A session can refuse an edit in place while its routes wait for the RIB.
+/// That refuses a forward edit. An undo rebuilds the neighbor instead.
+#[tokio::test]
+async fn a_refused_undo_in_place_rebuilds_the_neighbor() {
+    for undo in [false, true] {
+        let config = peer_config_from_toml(&base_toml(""), "10.0.0.2");
+        let (peer_tx, mut peer_rx) = mpsc::channel(8);
+        let edit = tokio::spawn(async move {
+            hot_update_static_peer(&peer_tx, config, undo)
+                .await
+                .map_err(|error| format!("{error:?}"))
+        });
+        let Some(PeerManagerCommand::HotUpdatePeer { reply, .. }) = peer_rx.recv().await else {
+            panic!("expected an edit in place");
+        };
+        let refusal = PeerLifecycleError::Precondition("routes wait".to_string());
+        reply
+            .send(OwnedHotUpdatePeerOutcome::RejectedNoEffect(refusal))
+            .unwrap();
+        if undo {
+            let Some(PeerManagerCommand::ReconfigurePeer { config, reply }) = peer_rx.recv().await
+            else {
+                panic!("expected a rebuild");
+            };
+            assert!(reply.send(Ok(config)).is_ok());
+        }
+        let result = edit.await.unwrap();
+        assert_eq!(result.is_ok(), undo, "{result:?}");
+        assert!(peer_rx.recv().await.is_none());
+    }
+}
+
+/// Run a modify of one or two neighbors against a manager that refuses the
+/// edits in place from number `refused_from` on. Returns the error and the
+/// number of rebuilds that the manager was asked for.
+async fn modify_with_refused_edits_in_place(
+    edits: &[(&str, &str)],
+    refused_from: usize,
+) -> (ConfigTransactionApplyError, usize) {
+    let previous_toml = base_toml("[[neighbors]]\naddress = \"10.0.0.3\"\nremote_asn = 65003\n");
+    let mut candidate_toml = previous_toml.clone();
+    for (anchor, edit) in edits {
+        candidate_toml = candidate_toml.replace(anchor, &format!("{anchor}\n{edit}"));
+    }
+    let modify = plan(
+        RuntimeConfigTransactionStatus::Committable,
+        vec!["[[neighbors]] modify".to_string()],
+    );
+    let snapshot_toml = Arc::new(Mutex::new(previous_toml.clone()));
+    let peers = Arc::new(Mutex::new(vec![
+        peer_config_from_toml(&previous_toml, "10.0.0.2"),
+        peer_config_from_toml(&previous_toml, "10.0.0.3"),
+    ]));
+    let internal_tx = spawn_typed_transaction_manager(snapshot_toml.clone(), modify.clone());
+    let (manager_tx, manager_rx) = mpsc::channel(8);
+    tokio::spawn(fake_snapshot_peer_manager(
+        manager_rx,
+        modify,
+        snapshot_toml,
+        peers,
+    ));
+    let (peer_tx, mut peer_rx) = mpsc::channel(8);
+    let rebuilds = Arc::new(AtomicUsize::new(0));
+    let counted = rebuilds.clone();
+    tokio::spawn(async move {
+        let mut in_place = 0;
+        while let Some(command) = peer_rx.recv().await {
+            match command {
+                PeerManagerCommand::HotUpdatePeer { reply, .. } if in_place >= refused_from => {
+                    let refusal = PeerLifecycleError::Precondition("routes wait".to_string());
+                    let _ = reply.send(OwnedHotUpdatePeerOutcome::RejectedNoEffect(refusal));
+                }
+                command => {
+                    in_place +=
+                        usize::from(matches!(command, PeerManagerCommand::HotUpdatePeer { .. }));
+                    if matches!(command, PeerManagerCommand::ReconfigurePeer { .. }) {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                    }
+                    manager_tx.send(command).await.unwrap();
+                }
+            }
+        }
+    });
+    let (config_tx, mut config_rx) = mpsc::channel(8);
+    tokio::spawn(async move {
+        if let Some(ConfigEvent::ConfigTransactionCommitted {
+            ack: Some(ConfigPersistAck::Staged { staged, commit }),
+            ..
+        }) = config_rx.recv().await
+        {
+            staged.send(Ok(())).unwrap();
+            if let Ok(reply) = commit.await {
+                let _ = reply.send(ConfigPersistCommitOutcome::NotPublished(
+                    "persist failed".to_string(),
+                ));
+            }
+        }
+    });
+    let error = apply_config_transaction_with_internal(
+        deps(None, peer_tx, Some(config_tx), Vec::new()),
+        proto::ApplyConfigTransactionRequest {
+            candidate_toml,
+            expected_runtime_snapshot_token: "kv1:old:1".to_string(),
+            client_request_id: String::new(),
+            comment: String::new(),
+            confirm_id: String::new(),
+            confirm_timeout_seconds: 0,
+        },
+        internal_tx,
+    )
+    .await
+    .unwrap_err();
+    (error, rebuilds.load(Ordering::SeqCst))
+}
+
+/// The peer sees the reset of an undo that had to rebuild its neighbor, so the
+/// error carries the compensation marker even if the edit itself was unseen.
+#[tokio::test]
+async fn an_undo_that_rebuilds_a_neighbor_is_reported_as_compensated() {
+    let edit = [("remote_asn = 65002", "gr_stale_routes_time = 200")];
+    let (error, rebuilds) = modify_with_refused_edits_in_place(&edit, 1).await;
+    assert_eq!(rebuilds, 1);
+    compensated(&error);
+}
+
+/// An edit in place can be refused, so it runs before any session is reset.
+#[tokio::test]
+async fn a_refused_edit_in_place_resets_no_other_neighbor() {
+    let edits = [
+        ("remote_asn = 65002", "hold_time = 30"),
+        ("remote_asn = 65003", "gr_stale_routes_time = 200"),
+    ];
+    let (error, rebuilds) = modify_with_refused_edits_in_place(&edits, 0).await;
+    assert_eq!(rebuilds, 0, "{error:?}");
+}
+
 /// The error a transaction reported under the fully-compensated marker.
 /// Panics when the error is unmarked: the failure followed a runtime change
 /// a peer or the kernel saw, which a bare code would hide from the caller.
@@ -14338,6 +14580,21 @@ async fn confirmed_live_policy_faults_are_enumerated() {
 fn interface_only_sections_join_the_snapshot_staging_families() {
     let section = |name: &str| name.to_string();
     // Mutation-red: an unknown section reaches no executor.
+    // The next-session settings join the family of the other sections.
+    for (others, family) in [
+        (vec![], ApplyFamily::CatalogSnapshot),
+        (
+            vec![section(TRANSACTION_NEIGHBOR_ADD_SECTION)],
+            ApplyFamily::StaticNeighbors,
+        ),
+        (
+            vec![section(TRANSACTION_DYNAMIC_SECTION)],
+            ApplyFamily::DynamicNeighbors,
+        ),
+    ] {
+        let sections = [others, vec![section("[policy.explain]")]].concat();
+        assert_eq!(apply_family(&sections), Some(family), "{sections:?}");
+    }
     assert_eq!(
         apply_family(&[section(TRANSACTION_INTERFACE_ONLY_SECTION)]),
         Some(ApplyFamily::CatalogSnapshot)
@@ -14355,6 +14612,23 @@ fn interface_only_sections_join_the_snapshot_staging_families() {
             section(TRANSACTION_SESSION_RESHAPE_SECTION),
         ]),
         Some(ApplyFamily::PeerSessionReshape)
+    );
+    // A direct edit that resets sessions keeps its executor.
+    assert_eq!(
+        apply_family(&[
+            section(TRANSACTION_INTERFACE_ONLY_SECTION),
+            section(TRANSACTION_POLICY_LIVE_IMPACT_SECTION),
+            section(TRANSACTION_SESSION_RESHAPE_SECTION),
+        ]),
+        Some(ApplyFamily::LivePolicyImpact)
+    );
+    assert_eq!(
+        apply_family(&[
+            section(TRANSACTION_NEIGHBOR_DELETE_SECTION),
+            section(TRANSACTION_NEIGHBOR_MODIFY_SECTION),
+            section(TRANSACTION_SESSION_RESHAPE_SECTION),
+        ]),
+        Some(ApplyFamily::StaticNeighbors)
     );
     // Static neighbor executors do not stage a snapshot.
     assert_eq!(

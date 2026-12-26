@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn blank_catalog_keys_are_not_addressable() {
+    for (table, member) in [
+        ("peer_groups", "hold_time = 30"),
+        ("policy.neighbor_sets", "remote_asns = [65005]"),
+    ] {
+        let config = |key: &str| format!("{}\n[{table}.\"{key}\"]\n{member}\n", valid_toml());
+        for name in ["", "  "] {
+            let err = parse(&config(name)).unwrap_err();
+            assert!(err.to_string().contains("a name"), "{err}");
+        }
+        let parsed = parse(&config(" edge ")).unwrap();
+        assert!(
+            parsed.peer_groups.contains_key(" edge ")
+                || parsed.policy.neighbor_sets.contains_key(" edge ")
+        );
+    }
+}
+
+#[test]
 fn policy_config_parsed() {
     let toml_str = r#"
 [global]

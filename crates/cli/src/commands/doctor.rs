@@ -1613,7 +1613,7 @@ fn inbound_prefix_bound_check(
         || !super::prefix_limits::limits_reported(neighbor)
         || neighbor.state != crate::proto::SessionState::Established as i32
         || neighbor.route_reflector_client
-        || config.max_prefixes != 0
+        || config.max_prefixes.is_some()
         || has_inbound_bound(neighbor, "aggregate")
     {
         return None;
@@ -1776,7 +1776,7 @@ fn evpn_inbound_prefix_bound_check(
     }
     // Aggregate `max_prefixes` counts `known_evpn` alongside every other
     // counted family, so a finite aggregate limit already protects EVPN.
-    if config.max_prefixes != 0
+    if config.max_prefixes.is_some()
         || has_inbound_bound(neighbor, "aggregate")
         || has_inbound_bound(neighbor, "l2vpn_evpn")
     {
@@ -7742,8 +7742,10 @@ remote_asn = 65003
             .expect("a family-only bound must not satisfy the unicast check");
         assert_eq!(check.status, CheckStatus::Warn);
         let mut configured = bound_peer(&DUAL_STACK_PEER, &[]);
-        configured.config.as_mut().unwrap().max_prefixes = 100;
-        assert!(inbound_prefix_bound_check("10.0.0.2", &configured, Some(65001)).is_none());
+        for limit in [0, 100] {
+            configured.config.as_mut().unwrap().max_prefixes = Some(limit);
+            assert!(inbound_prefix_bound_check("10.0.0.2", &configured, Some(65001)).is_none());
+        }
     }
 
     fn bound_peer(families: &[&str], bounds: &[(&str, &str)]) -> crate::proto::NeighborState {
@@ -12102,7 +12104,7 @@ paths = ["x"]
             "",
         );
         peer.update_group = "group:1".to_string();
-        peer.config.as_mut().unwrap().max_prefixes = 10;
+        peer.config.as_mut().unwrap().max_prefixes = Some(10);
         peer.gr_retention_available = Some(true);
         peer.gr_retention = vec![
             rustbgpd_api::proto::GracefulRestartRetentionState {
@@ -14587,7 +14589,7 @@ paths = ["x"]
 
         // 6. Aggregate limit only (`config.max_prefixes` or `"aggregate"` scope) -> protected.
         let mut agg_cfg = ibgp_neg.clone();
-        agg_cfg.config.as_mut().unwrap().max_prefixes = 10_000;
+        agg_cfg.config.as_mut().unwrap().max_prefixes = Some(10_000);
         assert!(evpn_inbound_prefix_bound_check("10.0.0.8", &agg_cfg, Some(65001), None).is_none());
         let agg_scope = evpn_peer(
             65001,
@@ -14835,7 +14837,7 @@ paths = ["x"]
         }];
         // 192.0.2.13: iBGP EVPN with aggregate max_prefixes only -> ok
         let mut p_agg = make_peer("192.0.2.13", 65001, false, &["l2vpn_evpn"]);
-        p_agg.config.as_mut().unwrap().max_prefixes = 2000;
+        p_agg.config.as_mut().unwrap().max_prefixes = Some(2000);
         // 192.0.2.14: eBGP EVPN -> not warned by evpn_prefix_bound (covered by inbound_prefix_bound)
         let p_ebgp = make_peer("192.0.2.14", 65002, false, &["l2vpn_evpn"]);
         // 192.0.2.15: iBGP without EVPN -> ok

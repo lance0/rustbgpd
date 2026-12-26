@@ -2254,7 +2254,7 @@ impl BgpMetrics {
         let max_prefix_usage = PeerGaugeVec::new(
             Opts::new(
                 "bgp_max_prefix_usage",
-                "Accepted NLRI identities currently counted toward max-prefix enforcement.",
+                "Current count toward the max-prefix limit at the indicated stage.",
             ),
             &["peer", "family", "stage"],
         )
@@ -2272,7 +2272,7 @@ impl BgpMetrics {
         let max_prefix_headroom = PeerGaugeVec::new(
             Opts::new(
                 "bgp_max_prefix_headroom",
-                "Remaining accepted NLRI identities before the finite max-prefix limit; absent when unlimited.",
+                "Remaining capacity before the max-prefix limit at the indicated stage; absent when unlimited.",
             ),
             &["peer", "family", "stage"],
         )

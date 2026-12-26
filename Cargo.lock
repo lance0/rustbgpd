@@ -3317,6 +3317,7 @@ dependencies = [
  "rustbgpd-telemetry",
  "rustbgpd-transport",
  "rustbgpd-wire",
+ "rustix 1.1.6",
  "schemars",
  "serde",
  "serde_json",
