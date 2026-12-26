@@ -1,4 +1,4 @@
-reviewed: 5a5d2ee18d6c6858
+reviewed: cc6596a0ffcc3b18
 crates/rib/src/manager/update_groups.rs RibManager::group_recovery_fallback 9bcd600ed1c59c48
 crates/rib/src/manager/update_groups.rs RibManager::seed_dirty_private_join_proof c601708888ab6c0f
 crates/rib/src/manager/update_groups.rs RibManager::private_table_is_actual_old df735765bc70c266
@@ -14,7 +14,7 @@ crates/rib/src/manager/update_groups/policy_transition.rs RibManager::batched_tr
 crates/rib/src/manager/update_groups/policy_transition.rs BatchedRowRule::row 05476d9d69017e84
 crates/rib/src/manager/initial_member_replay.rs RibManager::complete_initial_member_replay bbcf158735b85e72
 crates/rib/src/manager/initial_member_replay.rs RibManager::settle_first_table 92366d32fc7ac7b3
-crates/rib/src/manager/initial_member_replay.rs RibManager::recover_initial_member_replay 1400cc3529a602e1
+crates/rib/src/manager/initial_member_replay.rs RibManager::recover_initial_member_replay bf78662232b0918f
 crates/rib/src/manager/initial_member_replay.rs RibManager::note_replay_release 286ba8ce35f54fcb
 crates/rib/src/manager/initial_member_replay.rs Replay::coalesce_rewind e08c02c41a68ef72
 crates/rib/src/manager/initial_member_replay.rs Replay::note_changed_rows c8c8e9a5d7f1e932
@@ -28,7 +28,7 @@ crates/rib/src/manager/initial_member_replay.rs RibManager::reconcile_grouped_re
 crates/rib/src/manager/update_groups.rs RibManager::retain_selection_group_admission 0c48b67d8bc74efe
 crates/rib/src/manager/update_groups.rs RibManager::retain_initial_group_admitted 3110e8314aea25d8
 crates/rib/src/manager/update_groups.rs RibManager::complete_initial_selection_replay 8edbe031e98ca559
-crates/rib/src/manager/update_groups/membership.rs RibManager::paced_shape bfdb8c675c7e82b1
+crates/rib/src/manager/update_groups/membership.rs RibManager::paced_shape ff3697fac6049c6a
 crates/rib/src/manager/update_groups/membership.rs RibManager::live_family_beside_hold c9175ed72bdc7062
 crates/rib/src/manager/update_groups/membership.rs RibManager::live_family_beside_empty_hold 8258e10fffd912de
 crates/rib/src/manager/helpers.rs unicast_deferral_exempt 629da4dd31d54977
