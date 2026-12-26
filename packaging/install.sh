@@ -13,7 +13,7 @@ die() {
 
 usage() {
     cat <<'EOF'
-Usage: install.sh [--tag vMAJOR.MINOR.PATCH] [--prefix DIR | --download-only DIR]
+Usage: install.sh [--tag vMAJOR.MINOR.PATCH[-PRERELEASE]] [--prefix DIR | --download-only DIR]
 
 Downloads one verified rustbgpd release artifact for this GNU/Linux host.
 Without a mode, Debian/Ubuntu installs the verified .deb and RHEL, Rocky, or
@@ -23,7 +23,8 @@ existing layout into an empty directory; it does not configure or start a
 service. --download-only writes the verified artifact and checksum manifest to
 DIR without installing anything.
 
---tag accepts stable release tags only, such as v0.69.0.
+--tag accepts a stable release tag, such as v0.69.0, or a release candidate
+tag, such as v1.0.0-rc.1. Without --tag, the latest stable release is used.
 EOF
 }
 
@@ -46,6 +47,16 @@ stable_tag() {
             ''|*[!0-9]*) return 1 ;;
         esac
     done
+}
+
+release_tag() {
+    case "$1" in
+        *-*) stable_tag "${1%%-*}" || return 1 ;;
+        *) stable_tag "$1" || return 1; return 0 ;;
+    esac
+    case "${1#*-}" in
+        ''|.*|*.|*..*|*[!0-9A-Za-z.-]*) return 1 ;;
+    esac
 }
 
 normalize_directory() {
@@ -127,7 +138,7 @@ printf '%s\n' "$glibc" | awk '
     || die 'requires GNU glibc 2.31 or newer'
 
 if [ -n "$tag" ]; then
-    stable_tag "$tag" || die "requires a stable release tag such as v0.69.0"
+    release_tag "$tag" || die "requires a release tag such as v0.69.0 or v1.0.0-rc.1"
 else
     resolved_url=$(curl -fsSIL -o /dev/null -w '%{url_effective}' "$LATEST_URL") \
         || die 'could not resolve the latest release tag'
