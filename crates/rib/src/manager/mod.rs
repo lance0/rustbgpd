@@ -8632,99 +8632,94 @@ impl RibManager {
         if withdrawn.is_empty() {
             return;
         }
-        let mut rejected_withdrawn = HashSet::new();
-        for rejected in self.peer_unexportable.values() {
+        // Every withdrawal comes here, and clients can have many refusals.
+        // Look the withdrawn routes up, or read a client's refusals if those
+        // are fewer.
+        let highest = |key: &ExactExportKey| match key {
+            ExactExportKey::Unicast(..) => self.refused_path_id_max,
+            ExactExportKey::Vpn(_) | ExactExportKey::Labeled(_) => self.refused_labeled_path_id_max,
+            // These families have no Add-Path on export.
+            _ => 0,
+        };
+        let lookups = withdrawn.iter().fold(0_usize, |sum, key| {
             checkpoint();
-            for key in rejected {
-                checkpoint();
-                let identity = key.nlri_identity();
-                if withdrawn.contains(&identity) {
-                    rejected_withdrawn.insert(identity);
+            sum.saturating_add(highest(key) as usize + 1)
+        });
+        let mut refused = Vec::new();
+        for (&peer, rejected) in &self.peer_unexportable {
+            checkpoint();
+            if lookups <= rejected.len() {
+                for key in &withdrawn {
+                    for path_id in 0..=highest(key) {
+                        checkpoint();
+                        let key = key.with_path_id(path_id);
+                        if rejected.contains(&key) {
+                            refused.push((peer, key));
+                        }
+                    }
+                }
+            } else {
+                for key in rejected {
+                    checkpoint();
+                    if withdrawn.contains(&key.nlri_identity()) {
+                        refused.push((peer, key.clone()));
+                    }
                 }
             }
         }
-        if rejected_withdrawn.is_empty() {
-            retire_hash_set(&mut withdrawn, &mut checkpoint);
-            retire_hash_set(&mut rejected_withdrawn, &mut checkpoint);
+        retire_hash_set(&mut withdrawn, &mut checkpoint);
+        if refused.is_empty() {
             return;
         }
         // A FlowSpec, BGP-LS or RT-Constrain identity missing at path id 0
         // is confirmed gone by walking that family's rows in every
         // Adj-RIB-In, so then the rest takes the readiness lane. The other
         // families' liveness is indexed and needs no owner.
-        if rejected_withdrawn.iter().any(|identity| {
+        if refused.iter().any(|(_, key)| {
             matches!(
-                identity,
+                key,
                 ExactExportKey::FlowSpec(_) | ExactExportKey::BgpLs(_) | ExactExportKey::Rtc(_)
             )
         }) {
-            self.with_ingest_readiness(|manager| {
-                manager.retire_withdrawn_rejections(withdrawn, rejected_withdrawn);
-            });
+            self.with_ingest_readiness(|manager| manager.retire_withdrawn_rejections(refused));
         } else {
-            self.retire_withdrawn_rejections(withdrawn, rejected_withdrawn);
+            self.retire_withdrawn_rejections(refused);
         }
     }
 
-    /// [`Self::retire_exact_export_rejections`] for the withdrawn identities
-    /// that hold a rejection.
-    fn retire_withdrawn_rejections(
-        &mut self,
-        mut withdrawn: HashSet<ExactExportKey>,
-        mut rejected_withdrawn: HashSet<ExactExportKey>,
-    ) {
-        let mut live = self.resolve_unindexed_export_liveness(&rejected_withdrawn);
+    /// [`Self::retire_exact_export_rejections`] for the refusals of the
+    /// withdrawn routes.
+    fn retire_withdrawn_rejections(&mut self, refused: Vec<(PeerId, ExactExportKey)>) {
+        let mut live = self.resolve_unindexed_export_liveness(refused.iter().map(|(_, key)| key));
         let readiness = self.replacement_readiness.clone();
-        let mut checkpoint = || {
+        let checkpoint = || {
             replacement_readiness_checkpoint_at(&readiness, "exact_rejection_retirement", false);
         };
-        #[cfg(test)]
-        let reads = std::cell::Cell::new(0_u64);
-        for key in &rejected_withdrawn {
-            if live.contains_key(key) {
-                continue;
-            }
+        for (peer, key) in refused {
             checkpoint();
-            #[cfg(test)]
-            reads.set(reads.get() + 1);
-            let is_live = self.exact_export_nlri_is_live(key, &mut || {
-                #[cfg(test)]
-                reads.set(reads.get() + 1);
-                checkpoint();
-            });
-            live.insert(key.clone(), is_live);
-        }
-        #[cfg(test)]
-        {
-            self.test_exact_export_liveness_reads += reads.get();
-        }
-        let mut overlay = std::mem::take(&mut self.peer_unexportable);
-        overlay.retain(|peer, rejected| {
-            checkpoint();
-            rejected.retain(|key| {
-                checkpoint();
-                let identity = key.nlri_identity();
-                let keep = !rejected_withdrawn.contains(&identity)
-                    || live.get(&identity).copied().unwrap_or(false)
-                    || self.peer_owes_proofless_grouped_withdrawal(*peer, key);
-                if !keep {
-                    self.adjust_group_rejection(*peer, key, false, None);
-                    self.unicast_release.rejections.record(*peer, key, false);
-                }
-                keep
-            });
-            if rejected.is_empty() {
-                self.clear_group_rejections(*peer);
+            let is_live = *live
+                .entry(key.nlri_identity())
+                .or_insert_with_key(|identity| {
+                    #[cfg(test)]
+                    let reads = std::cell::Cell::new(1_u64);
+                    let is_live = self.exact_export_nlri_is_live(identity, &mut || {
+                        #[cfg(test)]
+                        reads.set(reads.get() + 1);
+                        checkpoint();
+                    });
+                    #[cfg(test)]
+                    {
+                        self.test_exact_export_liveness_reads += reads.get();
+                    }
+                    is_live
+                });
+            if !is_live && !self.peer_owes_proofless_grouped_withdrawal(peer, &key) {
+                self.set_exact_export_rejection(peer, key, false);
             }
-            !rejected.is_empty()
-        });
-        self.peer_unexportable = overlay;
+        }
         for _ in live.drain() {
             checkpoint();
         }
-        drop(live);
-        retire_hash_set(&mut rejected_withdrawn, &mut checkpoint);
-        retire_hash_set(&mut withdrawn, &mut checkpoint);
     }
 
     /// True while a dirty peer without an admitted-key proof still owes a

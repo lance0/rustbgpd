@@ -3475,6 +3475,8 @@ fn assert_deferred_frozen_rejection_stays_exact(
         safi: family.1,
     };
     let prunes = manager.test_exact_export_full_prune_calls;
+    // Only the End-of-RIB of a source that restarted ends routes.
+    manager.gr_peers.insert(extended, HashSet::from([family]));
     manager.handle_update(end_of_rib(extended));
     assert!(
         manager.test_exact_export_full_prune_calls > prunes,
@@ -3658,6 +3660,7 @@ fn deferred_frozen_labeled_rejection_keeps_the_explain_exact() {
             "{case}: the hold freezes the withdrawn best"
         );
         let prunes = manager.test_exact_export_full_prune_calls;
+        manager.gr_peers.insert(classic, HashSet::from([family]));
         manager.handle_update(RibUpdate::EndOfRib {
             peer: classic,
             session_id: 7,
@@ -3778,7 +3781,11 @@ fn rejection_overlay_fixture(
     (manager, target, encoder, rx)
 }
 
+/// The End-of-RIB of a source that restarted: no other one ends routes.
 fn overlay_end_of_rib(manager: &mut RibManager, peer: PeerId, session_id: u64) {
+    manager
+        .gr_peers
+        .insert(peer, HashSet::from([(Afi::Ipv4, Safi::Unicast)]));
     manager.handle_update(RibUpdate::EndOfRib {
         peer,
         session_id,

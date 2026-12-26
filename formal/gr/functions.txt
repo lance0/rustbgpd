@@ -1,4 +1,4 @@
-reviewed: 8ae6eaeba9af1192
+reviewed: 02b71b55675621ad
 crates/rib/src/update.rs retention_phases 378b5693fcf188c6
 crates/rib/src/update.rs peer_stale_time 06cc68c9b051b60f
 crates/rib/src/manager/helpers.rs LlgrPeerConfig::promoted_families cccb4666818373ff
@@ -21,6 +21,6 @@ crates/rib/src/manager/graceful_restart.rs RibManager::enter_llgr_phase_with_rea
 crates/rib/src/manager/graceful_restart.rs RibManager::retention_page 6c94d04ed498c965
 crates/rib/src/manager/peer_lifecycle.rs RibManager::abort_retention d25abc4b009682a1
 crates/rib/src/manager/peer_lifecycle.rs RibManager::classify_session_teardown 2aa05673cafc92f2
-crates/rib/src/manager/route_refresh.rs RibManager::remove_unrefreshed_stale_family_with 580f5eb10b01482e
+crates/rib/src/manager/route_refresh.rs RibManager::remove_unrefreshed_stale_family_with 224028f3fe6b2d95
 crates/rib/src/manager/route_refresh.rs RibManager::settle_resolved_family 0cc88ce4d070518c
 crates/fsm/src/negotiation.rs validate_open 14bb7b65ecde25f6
