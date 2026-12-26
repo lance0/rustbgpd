@@ -1735,6 +1735,9 @@ pub async fn serve(
         slot: config.stream_plan.clone(),
         storage: config.stream_plan_runtime_state_directory.clone(),
     };
+    // Now rather than at the first plan, so that an unusable directory is
+    // logged at startup.
+    let _ = stream_plan.state();
 
     for listener in listeners {
         let (listener_startup_tx, listener_startup_rx) = oneshot::channel();
