@@ -95,6 +95,7 @@ async fn accepted_export_policy_survives_rib_collision_promotion() {
     let _ = session
         .handle_command(PeerCommand::UpdateExportPolicy {
             policy: Some(Box::new(next.clone())),
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -148,6 +149,7 @@ async fn accepted_export_policy_is_queued_before_ack_even_if_reply_dropped() {
     let _ = session
         .handle_command(PeerCommand::UpdateExportPolicy {
             policy: Some(Box::new(next.clone())),
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -192,6 +194,7 @@ async fn export_policy_is_acked_at_once_while_its_report_waits_for_a_contended_m
     let completion = {
         let command = session.handle_command(PeerCommand::UpdateExportPolicy {
             policy: None,
+            ticket: crate::CommandTicket::default(),
             reply,
         });
         tokio::pin!(command);
@@ -239,6 +242,7 @@ pub(super) async fn answer_export_update(
     let _ = session
         .handle_command(PeerCommand::UpdateExportPolicy {
             policy: policy.map(Box::new),
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -626,6 +630,7 @@ async fn export_policy_accepted_before_establishment_rides_peer_up() {
     let _ = session
         .handle_command(PeerCommand::UpdateExportPolicy {
             policy: Some(Box::new(next.clone())),
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -703,6 +708,7 @@ async fn an_export_policy_update_before_open_allocates_no_handle() {
     let _ = session
         .handle_command(PeerCommand::UpdateExportPolicy {
             policy: Some(Box::new(export_chain(PolicyAction::Permit))),
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -733,4 +739,51 @@ async fn an_export_policy_update_before_open_allocates_no_handle() {
     assert!(allocated.is_live());
     assert_ne!(allocated, PeerId::from_addr(session.peer_ip));
     assert!(allocated.release());
+}
+
+/// A policy update whose caller gave up changes nothing when the session
+/// reaches it. One the session takes is claimed first, so
+/// its caller can no longer withdraw it.
+#[tokio::test]
+async fn a_withdrawn_policy_update_changes_no_policy() {
+    use crate::handle::ImportPolicyInstall;
+
+    let (mut session, _commands, mut rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+    let chain = || Some(Box::new(export_chain(PolicyAction::Deny)));
+    for import in [true, false] {
+        for withdrawn in [true, false] {
+            let ticket = crate::CommandTicket::default();
+            assert!(!withdrawn || ticket.claim());
+            let (reply, answer) = oneshot::channel();
+            let command = if import {
+                PeerCommand::UpdateImportPolicy {
+                    policy: chain(),
+                    limits: None,
+                    install: ImportPolicyInstall::Change,
+                    ticket: ticket.clone(),
+                    reply,
+                }
+            } else {
+                PeerCommand::UpdateExportPolicy {
+                    policy: chain(),
+                    ticket: ticket.clone(),
+                    reply,
+                }
+            };
+            let _ = session.handle_command(command).await;
+            assert!(!ticket.claim(), "import={import}");
+            assert_eq!(answer.await.ok(), (!withdrawn).then_some(Ok(())));
+            let installed = if import {
+                &session.import_policy
+            } else {
+                &session.export_policy
+            };
+            assert_eq!(installed.is_some(), !withdrawn, "import={import}");
+            assert_eq!(
+                rib_rx.try_recv().is_ok(),
+                !import && !withdrawn,
+                "only an installed export chain is reported"
+            );
+        }
+    }
 }

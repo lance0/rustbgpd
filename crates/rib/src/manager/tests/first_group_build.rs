@@ -111,6 +111,7 @@ fn staged_keys(manager: &mut RibManager, expected: &Inventory) -> [[Prefix; 3]; 
 fn finish(manager: &mut RibManager) {
     for _ in 0..64 {
         if manager.pending_initial_registrations.is_empty() && manager.first_group_build.is_none() {
+            while manager.advance_denial_scans() {}
             return;
         }
         manager.advance_pending_initial_registration();

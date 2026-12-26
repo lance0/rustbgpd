@@ -2947,8 +2947,13 @@ re-established session missing EoR still holds selection until completion or
 the restart window expires. See the
 [startup selection amendment](../adr/0141-injection-owner-lease.md#amendment-wait-for-re-established-gr-peers-2026-10-27).
 The [restart window](#planned-restart-window) also bounds the process-start
-selection deferral. API-injected
-RTBH unicast routes (`/32`, `/128` or standard BLACKHOLE `65535:666`) and
+selection deferral.
+
+If a neighbor withdraws a route selected before the wait or disconnects,
+[the route can stay best](known-issues.md#open-issues) until the wait ends.
+To avoid this, enable `graceful_restart` on that neighbor if it supports it.
+
+API-injected RTBH unicast routes (`/32`, `/128` or standard BLACKHOLE `65535:666`) and
 FlowSpec rules are exceptions: only those local candidates compete while
 selection is deferred, subject to the existing export policy and admission
 checks. Other injected unicast, including untagged defaults and aggregates,
