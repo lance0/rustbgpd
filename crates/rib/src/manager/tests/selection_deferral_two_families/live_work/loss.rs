@@ -58,17 +58,18 @@ async fn a_lost_source_reselects_a_page_at_a_time() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_last_waiters_own_table_is_still_removed_before_release() {
+async fn the_last_waiters_own_table_leaves_in_pages_before_the_release() {
     let (mut m, _tx, mut outputs) = setup(CLIENTS, ROWS);
     let mut tables = initial(&mut outputs);
     m.handle_update(update(V6_WAITER, v6_rows(2_048)));
     drain_route_chunks(&mut m);
     m.handle_update(down(V6_WAITER));
-    assert_paced_fallbacks_where(
-        &m.metrics,
-        |job| job == "source_departure",
-        &[("source_departure", "selection_release", 1.0)],
-    );
+    while m.source_departure.is_some() {
+        assert!(m.selection_deferred(V6));
+        m.advance_source_departure();
+    }
+    assert!(!m.selection_deferred(V6));
+    assert_paced_fallbacks_where(&m.metrics, |job| job == "source_departure", &[]);
     drain_unicast_release(&mut m);
     let want = fresh(ROWS, None, false);
     for (t, rx) in tables.iter_mut().zip(&mut outputs) {
@@ -78,9 +79,9 @@ async fn the_last_waiters_own_table_is_still_removed_before_release() {
     }
 }
 
-/// Its loss ends the hold in the same turn, even if it only had live routes.
+/// Its pages end the hold, even if it only had live routes.
 #[tokio::test(start_paused = true)]
-async fn the_last_waiter_with_live_routes_is_removed_before_release() {
+async fn the_last_waiter_with_live_routes_leaves_in_pages_before_the_release() {
     let (mut m, tx, mut outputs) = setup(CLIENTS, ROWS);
     let mut tables = initial(&mut outputs);
     let rows = (ROWS..2 * ROWS).map(|n| make_indexed_route(n, V6_WAITER));
@@ -110,11 +111,7 @@ async fn the_last_waiter_with_live_routes_is_removed_before_release() {
         None,
     )
     .await;
-    assert_paced_fallbacks_where(
-        &metrics,
-        |job| job == "source_departure",
-        &[("source_departure", "selection_release", 1.0)],
-    );
+    assert_paced_fallbacks_where(&metrics, |job| job == "source_departure", &[]);
 }
 
 #[tokio::test(start_paused = true)]
