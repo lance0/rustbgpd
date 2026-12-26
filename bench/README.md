@@ -600,7 +600,7 @@ Verdict labels are:
 - `missing`: no usable baseline pair was found for that row.
 
 Run this mode against the latest release tag
-(`--base "$(git tag --list 'v*' --sort=-v:refname | head -n1)"`; a release tag
+(`--base "$(git tag --list 'v*' --sort=-v:refname | grep -v -e -rc | head -n1)"`; a release tag
 is not always an ancestor of `HEAD`, so `git describe` can name an older one)
 to catch accumulated regressions without failing on noisy
 single-row movement; a single-commit delta usually sits inside the host's
