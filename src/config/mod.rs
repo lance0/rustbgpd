@@ -3125,6 +3125,28 @@ pub fn neighbor_change_hot_applicable(old: &Neighbor, new: &Neighbor) -> bool {
             .all(|change| change.impact == Some(ConfigFieldImpact::HotApplied))
 }
 
+/// True when a config transaction applies the changed fields in place and can
+/// take them back exactly, so the session stays. `log_level` takes effect at
+/// the next SIGHUP, and `gr_eor_grace_time` at the next planned restart. The
+/// other hot-applied fields can stop a session, or lose routes it has
+/// retained, and their undo assumes that the transaction replaced the session.
+pub(crate) fn transaction_keeps_session(changes: &[FieldChange]) -> bool {
+    !changes.is_empty()
+        && changes.iter().all(|change| {
+            matches!(
+                change.field.as_ref(),
+                "description"
+                    | "admin_down_reason"
+                    | "gr_eor_grace_time"
+                    | "gr_peer_restart_time_max"
+                    | "gr_stale_routes_time"
+                    | "local_ipv6_nexthop"
+                    | "log_level"
+                    | "remove_private_as"
+            )
+        })
+}
+
 /// Compare two neighbor lists and return the differences.
 ///
 /// Two neighbors with the same address but different runtime-affecting
@@ -3936,7 +3958,13 @@ impl ConfigDiff {
             .neighbors
             .changed
             .iter()
-            .filter(|change| self.applied_by_transaction || change.resets_session)
+            .filter(|change| {
+                if self.applied_by_transaction {
+                    !transaction_keeps_session(&change.changes)
+                } else {
+                    change.resets_session
+                }
+            })
             .map(|change| (change.address.as_str(), change.interface.as_deref()))
             .collect();
         entries.extend(
@@ -3960,8 +3988,9 @@ impl ConfigDiff {
     }
 
     /// Count the resets of a config transaction instead of a SIGHUP: it
-    /// rebuilds every changed neighbor, whatever the field, and rebuilds or
-    /// resets every inherited change that is not a pure policy move.
+    /// rebuilds every changed neighbor unless [`transaction_keeps_session`],
+    /// and rebuilds or resets every inherited change that is not a pure
+    /// policy move.
     pub fn expect_transaction_resets(&mut self) {
         self.applied_by_transaction = true;
     }
@@ -3971,7 +4000,7 @@ impl ConfigDiff {
 /// add/change/remove counts, the session-reset count from
 /// [`ConfigDiff::session_reset_entries`], and whether a daemon restart is
 /// required for part of the change.
-fn plan_summary_line(diff: &ConfigDiff) -> String {
+pub(crate) fn plan_summary_line(diff: &ConfigDiff) -> String {
     use std::fmt::Write as _;
 
     let mut counts = Vec::new();
@@ -5217,6 +5246,15 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
                 .unsupported_sections
                 .push("effective neighbor inheritance impact".to_string());
         }
+    }
+    // A direct edit that resets sessions is named like an inherited one.
+    let reshape = TRANSACTION_SESSION_RESHAPE_SECTION.to_string();
+    if !class.supported_sections.contains(&reshape)
+        && (!diff.interface_only_rebinds.is_empty()
+            || (diff.neighbors.changed.iter())
+                .any(|neighbor| !transaction_keeps_session(&neighbor.changes)))
+    {
+        class.supported_sections.push(reshape);
     }
     if !transaction_sections_are_one_family(&class.supported_sections) {
         class

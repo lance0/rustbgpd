@@ -63,11 +63,17 @@ import_policy_chain = ["f"]
             .supported_sections
             .contains(&"[policy] live impact".to_string())
     );
+    // A label rebuilds no session, so it needs no interface.
+    let label = "remote_asn = 65005\ndescription = \"changed\"";
+    let labeled = mgr
+        .plan_config_transaction(&initial.replace("remote_asn = 65005", label), None, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        labeled.status,
+        rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Committable
+    );
     for candidate in [
-        initial.replace(
-            "remote_asn = 65005",
-            "remote_asn = 65005\ndescription = \"changed\"",
-        ),
         initial.replace("remote_asn = 65005", "remote_asn = 65005\nhold_time = 90"),
         initial.replace(
             "[peer_groups.edge]",
@@ -824,7 +830,10 @@ route_server_client = true
         plan.status,
         rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Committable
     );
-    assert_eq!(plan.supported_sections, vec!["[[neighbors]] modify"]);
+    assert_eq!(
+        plan.supported_sections,
+        ["[[neighbors]] modify", "effective neighbor session reshape"]
+    );
     let diff_json: serde_json::Value = serde_json::from_str(&plan.diff.diff_json).unwrap();
     let changes = diff_json["reload_applied"]["neighbors"]["changed"][0]["changes"]
         .as_array()

@@ -26,9 +26,10 @@ use rustbgpd_api::peer_types::ConfigPersistCommitOutcome;
 #[cfg(test)]
 use rustbgpd_api::peer_types::ResolvedPeerPolicy;
 use rustbgpd_api::peer_types::{
-    ConfigEvent, ConfigPersistAck, DynamicPeerBounceOutcome, DynamicRangeTarget, PeerKey,
-    PeerLifecycleError, PeerManagerCommand, PeerManagerNeighborConfig, PeerReconfigureError,
-    RuntimeConfigTransactionPlanError, RuntimeConfigTransactionStatus,
+    ConfigEvent, ConfigPersistAck, DynamicPeerBounceOutcome, DynamicRangeTarget,
+    OwnedHotUpdatePeerOutcome, PeerKey, PeerLifecycleError, PeerManagerCommand,
+    PeerManagerNeighborConfig, PeerReconfigureError, RuntimeConfigTransactionPlanError,
+    RuntimeConfigTransactionStatus,
 };
 use rustbgpd_api::peer_types::{
     ConfiguredOwnerPublicationOperation, ConfiguredOwnerPublicationReceipt,
@@ -59,8 +60,8 @@ use crate::config::{
     TRANSACTION_NEIGHBOR_MODIFY_SECTION, TRANSACTION_PEER_GROUP_CATALOG_SECTION,
     TRANSACTION_POLICY_DEFINITIONS_SECTION, TRANSACTION_POLICY_GLOBAL_CHAINS_SECTION,
     TRANSACTION_POLICY_LIVE_IMPACT_SECTION, TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION,
-    TRANSACTION_SESSION_RESHAPE_SECTION, diff_config_with, diff_neighbors,
-    normalized_discard_path_attributes,
+    TRANSACTION_SESSION_RESHAPE_SECTION, describe_neighbor_changes, diff_config_with,
+    diff_neighbors, normalized_discard_path_attributes, transaction_keeps_session,
 };
 use crate::fib_table_control::{
     FibTableControlDeps, FibTransactionReplaceOutcome, read_current_tables,
@@ -3793,6 +3794,7 @@ fn apply_family(sections: &[String]) -> Option<ApplyFamily> {
                 .any(|s| s == TRANSACTION_POLICY_LIVE_IMPACT_SECTION)
                 && sections.iter().all(|s| {
                     s == TRANSACTION_POLICY_LIVE_IMPACT_SECTION
+                        || s == TRANSACTION_SESSION_RESHAPE_SECTION
                         || s == TRANSACTION_INTERFACE_ONLY_SECTION
                         || s == TRANSACTION_PEER_GROUP_CATALOG_SECTION
                         || s == TRANSACTION_POLICY_DEFINITIONS_SECTION
@@ -3801,6 +3803,21 @@ fn apply_family(sections: &[String]) -> Option<ApplyFamily> {
                 }) =>
         {
             Some(ApplyFamily::LivePolicyImpact)
+        }
+        // Direct edits only. The reshape section says that some of them reset
+        // a session.
+        sections
+            if sections
+                .iter()
+                .any(|s| s != TRANSACTION_SESSION_RESHAPE_SECTION)
+                && sections.iter().all(|s| {
+                    s == TRANSACTION_NEIGHBOR_ADD_SECTION
+                        || s == TRANSACTION_NEIGHBOR_DELETE_SECTION
+                        || s == TRANSACTION_NEIGHBOR_MODIFY_SECTION
+                        || s == TRANSACTION_SESSION_RESHAPE_SECTION
+                }) =>
+        {
+            Some(ApplyFamily::StaticNeighbors)
         }
         sections
             if sections
@@ -3829,16 +3846,6 @@ fn apply_family(sections: &[String]) -> Option<ApplyFamily> {
                 }) =>
         {
             Some(ApplyFamily::CatalogSnapshot)
-        }
-        sections
-            if !sections.is_empty()
-                && sections.iter().all(|s| {
-                    s == TRANSACTION_NEIGHBOR_ADD_SECTION
-                        || s == TRANSACTION_NEIGHBOR_DELETE_SECTION
-                        || s == TRANSACTION_NEIGHBOR_MODIFY_SECTION
-                }) =>
-        {
-            Some(ApplyFamily::StaticNeighbors)
         }
         _ => None,
     }
@@ -4009,6 +4016,7 @@ async fn commit_static_neighbors_locked(
         s != TRANSACTION_NEIGHBOR_ADD_SECTION
             && s != TRANSACTION_NEIGHBOR_DELETE_SECTION
             && s != TRANSACTION_NEIGHBOR_MODIFY_SECTION
+            && s != TRANSACTION_SESSION_RESHAPE_SECTION
     }) {
         let error = ConfigTransactionApplyError::Internal(
             "static-neighbor transaction executor received a non-static-neighbor diff".to_string(),
@@ -4032,8 +4040,15 @@ async fn commit_static_neighbors_locked(
             .await);
         }
     };
-    let changed = match resolve_static_neighbors(candidate, &neighbor_diff.changed, scope) {
-        Ok(changed) => changed,
+    let resolved = split_in_place_edits(rollback.previous(), candidate, neighbor_diff.changed)
+        .and_then(|(in_place, rebuilt)| {
+            Ok((
+                in_place,
+                resolve_static_neighbors(candidate, &rebuilt, scope)?,
+            ))
+        });
+    let (in_place, changed) = match resolved {
+        Ok(resolved) => resolved,
         Err(error) => {
             progress.begin_settling();
             return Err(rollback_static_and_snapshot(
@@ -4046,6 +4061,29 @@ async fn commit_static_neighbors_locked(
             .await);
         }
     };
+    // First: a session can refuse an edit in place, and undoing it resets nothing.
+    let undo = scope == TransactionConfigScope::FullRestore;
+    for [config, prior] in in_place {
+        let new_routes = config.local_ipv6_nexthop != prior.local_ipv6_nexthop
+            || config.remove_private_as != prior.remove_private_as;
+        match hot_update_static_peer(peer_mgr_tx, config, undo).await {
+            Ok(rebuilt) => applied.push(AppliedStaticOp::HotUpdated {
+                prior: Box::new(prior),
+                peer_sees: new_routes || rebuilt,
+            }),
+            Err(error) => {
+                progress.begin_settling();
+                return Err(rollback_static_and_snapshot(
+                    peer_mgr_tx,
+                    peer_mgr_internal_tx,
+                    applied,
+                    rollback,
+                    error.into(),
+                )
+                .await);
+            }
+        }
+    }
     for config in added {
         if let Some(error) = runtime_added_neighbor_inbound_auth_error(&config) {
             progress.begin_settling();
@@ -4641,6 +4679,35 @@ fn resolve_static_neighbors(
         .collect()
 }
 
+/// Split off the changed neighbors that keep their session, each as its new
+/// config and the one that undoes it. The others need a rebuild.
+fn split_in_place_edits(
+    previous: &Config,
+    candidate: &Config,
+    changed: Vec<Neighbor>,
+) -> Result<(Vec<[PeerManagerNeighborConfig; 2]>, Vec<Neighbor>), ConfigTransactionApplyError> {
+    // An in-place edit uses no interface, so a missing one is no obstacle.
+    let resolve = |config: &Config, neighbor: &Neighbor| {
+        config
+            .resolve_transaction_neighbor(neighbor, true)
+            .map(|resolved| crate::reload::build_peer_mgr_config(&resolved))
+            .map_err(|error| ConfigTransactionApplyError::InvalidArgument(error.to_string()))
+    };
+    let (mut in_place, mut rebuilt) = (Vec::new(), Vec::new());
+    for next in changed {
+        let prior = previous
+            .neighbors
+            .iter()
+            .find(|prior| prior.address == next.address && prior.interface == next.interface)
+            .filter(|prior| transaction_keeps_session(&describe_neighbor_changes(prior, &next)));
+        match prior {
+            Some(prior) => in_place.push([resolve(candidate, &next)?, resolve(previous, prior)?]),
+            None => rebuilt.push(next),
+        }
+    }
+    Ok((in_place, rebuilt))
+}
+
 async fn commit_config_snapshot_stage(
     peer_mgr_tx: &mpsc::Sender<PeerManagerCommand>,
 ) -> Result<(), ApplyFailure> {
@@ -4905,17 +4972,75 @@ async fn reconfigure_static_peer(
         .map_err(peer_reconfigure_error_to_apply_error)
 }
 
+/// Apply an edit in place, as SIGHUP does. A session whose routes wait for
+/// room in the RIB can refuse it. An undo must not fail for that, so it then
+/// rebuilds the neighbor and returns `true`.
+async fn hot_update_static_peer(
+    peer_mgr_tx: &mpsc::Sender<PeerManagerCommand>,
+    config: PeerManagerNeighborConfig,
+    undo: bool,
+) -> Result<bool, ConfigTransactionApplyError> {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    peer_mgr_tx
+        .send(PeerManagerCommand::HotUpdatePeer {
+            config: config.clone(),
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| {
+            ConfigTransactionApplyError::Unavailable("peer manager is unavailable".to_string())
+        })?;
+    let outcome = reply_rx
+        .await
+        .map_err(|_| ConfigTransactionApplyError::RecoveryRequired {
+            reason: RuntimeConfigFenceReason::AcknowledgementLost,
+            message: "peer manager accepted static-neighbor update but dropped its reply"
+                .to_string(),
+        })?;
+    match outcome {
+        OwnedHotUpdatePeerOutcome::Success { .. } => Ok(false),
+        OwnedHotUpdatePeerOutcome::RejectedNoEffect(error) if undo => {
+            warn!(%error, "in-place undo refused; rebuilding the neighbor");
+            return reconfigure_static_peer(peer_mgr_tx, config)
+                .await
+                .map(|_| true);
+        }
+        OwnedHotUpdatePeerOutcome::RejectedNoEffect(error) => {
+            Err(PeerReconfigureError::NoEffect(error))
+        }
+        OwnedHotUpdatePeerOutcome::KnownDivergence(error) => {
+            Err(PeerReconfigureError::CompensationAmbiguous(error))
+        }
+    }
+    .map_err(peer_reconfigure_error_to_apply_error)
+}
+
 enum AppliedStaticOp {
     Added(PeerKey),
+    HotUpdated {
+        prior: Box<PeerManagerNeighborConfig>,
+        /// The edit changed routes that the peer has received, or reset it.
+        peer_sees: bool,
+    },
     Deleted(Box<PeerManagerNeighborConfig>),
     Modified(Box<PeerManagerNeighborConfig>),
 }
 
+/// Returns whether a peer saw a change or its undo. An add, delete or modify
+/// started, stopped (with a Cease) or replaced a session.
 async fn rollback_static_ops(
     peer_mgr_tx: &mpsc::Sender<PeerManagerCommand>,
     applied: Vec<AppliedStaticOp>,
-) -> Result<(), ConfigTransactionApplyError> {
+) -> Result<bool, ConfigTransactionApplyError> {
+    let mut peers_touched = false;
     for op in applied.into_iter().rev() {
+        peers_touched |= !matches!(
+            op,
+            AppliedStaticOp::HotUpdated {
+                peer_sees: false,
+                ..
+            }
+        );
         match op {
             AppliedStaticOp::Added(peer) => {
                 delete_static_peer(peer_mgr_tx, peer)
@@ -4935,6 +5060,15 @@ async fn rollback_static_ops(
                         ))
                     })?;
             }
+            AppliedStaticOp::HotUpdated { prior, .. } => {
+                peers_touched |= hot_update_static_peer(peer_mgr_tx, *prior, true)
+                    .await
+                    .map_err(|error| {
+                        ConfigTransactionApplyError::Internal(format!(
+                            "static-neighbor rollback update failed: {error}"
+                        ))
+                    })?;
+            }
             AppliedStaticOp::Modified(config) => {
                 reconfigure_static_peer(peer_mgr_tx, *config)
                     .await
@@ -4946,7 +5080,7 @@ async fn rollback_static_ops(
             }
         }
     }
-    Ok(())
+    Ok(peers_touched)
 }
 
 async fn rollback_static_and_snapshot(
@@ -4959,9 +5093,6 @@ async fn rollback_static_and_snapshot(
     if original.fence_reason.is_some() {
         return original;
     }
-    // An applied add, delete or modify started, stopped (with a Cease) or
-    // replaced a session, which its peer saw even though it was undone.
-    let peers_touched = !applied.is_empty();
     let static_rollback = rollback_static_ops(peer_mgr_tx, applied).await;
     let gates_moved = rollback.gates_moved();
     let snapshot_rollback = restore_preloaded_config_snapshot(
@@ -4970,7 +5101,7 @@ async fn rollback_static_and_snapshot(
     )
     .await;
     match (static_rollback, snapshot_rollback) {
-        (Ok(()), Ok(())) => original.snapshot_restored(peers_touched || gates_moved),
+        (Ok(peers_touched), Ok(())) => original.snapshot_restored(peers_touched || gates_moved),
         (static_result, snapshot_result) => combine_rollback_errors(
             &original.error,
             "static rollback",

@@ -1195,7 +1195,10 @@ prefix_orf_receive = {orf}
 
     assert!(!class.is_noop(), "ORF toggle must not classify as a no-op");
     assert!(class.is_committable());
-    assert_eq!(class.supported_sections, vec!["[[neighbors]] modify"]);
+    assert_eq!(
+        class.supported_sections,
+        ["[[neighbors]] modify", "effective neighbor session reshape"]
+    );
     assert_eq!(class.unsupported_sections.len(), 0);
     assert_eq!(class.restart_required_sections.len(), 0);
 }
