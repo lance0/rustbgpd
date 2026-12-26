@@ -703,26 +703,32 @@ impl ExactExportKey {
     /// keying here requires changing that probe too.
     #[must_use]
     pub fn nlri_identity(&self) -> Self {
+        self.with_path_id(0)
+    }
+
+    /// The key of the same NLRI at another outbound path ID. `FlowSpec` and
+    /// EVPN keys have none.
+    pub(crate) fn with_path_id(&self, path_id: u32) -> Self {
         match self {
-            Self::Unicast(prefix, _) => Self::Unicast(*prefix, 0),
+            Self::Unicast(prefix, _) => Self::Unicast(*prefix, path_id),
             Self::FlowSpec(key) => Self::FlowSpec(key.clone()),
             Self::Evpn(key) => Self::Evpn(*key),
             Self::BgpLs(key) => Self::BgpLs(crate::route::BgpLsRouteKey {
                 family: key.family,
                 nlri: key.nlri.clone(),
-                path_id: 0,
+                path_id,
             }),
             Self::Vpn(key) => Self::Vpn(crate::route::VpnRibRouteKey {
                 nlri_key: key.nlri_key,
-                path_id: 0,
+                path_id,
             }),
             Self::Labeled(key) => Self::Labeled(crate::route::LabeledRibRouteKey {
                 prefix: key.prefix,
-                path_id: 0,
+                path_id,
             }),
             Self::Rtc(key) => Self::Rtc(crate::route::RtcRibRouteKey {
                 nlri: key.nlri,
-                path_id: 0,
+                path_id,
             }),
         }
     }

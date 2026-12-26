@@ -863,50 +863,18 @@ fn rtc_rejection_cleanup_answers_readiness_without_outer_owner() {
         m.peer_unexportable.insert(target, entries);
     };
 
-    // Withdrawal path (`retire_exact_export_rejections`): with no other RTC
-    // route in any Adj-RIB-In, the unindexed walk visits zero rows, so every
-    // answered probe comes from the overlay cleanup and set retirement.
-    let (mut m, readiness_tx) = super::llgr_promotion::readiness_manager();
-    peer_up(&mut m, src, 1);
-    let r = rtc_rule(src_ip, 1, 0);
-    let r_key = ExactExportKey::Rtc(r.key());
-    m.handle_update(RibUpdate::RtcRoutesReceived {
-        peer: src,
-        session_id: 1,
-        announced: vec![r.clone()],
-        withdrawn: vec![],
-    });
-    fill_overlay(&mut m, r_key.clone());
-    assert!(m.replacement_readiness.is_none());
-    let counts = super::ingest_readiness::count_answered_readiness(&mut m, readiness_tx, |m| {
-        m.handle_update(RibUpdate::RtcRoutesReceived {
-            peer: src,
-            session_id: 1,
-            announced: vec![],
-            withdrawn: vec![r.key()],
-        });
-    });
-    assert!(!m.peer_unexportable[&target].contains(&r_key));
-    assert!(
-        counts
-            .get("exact_rejection_retirement")
-            .copied()
-            .unwrap_or(0)
-            >= 128,
-        "RTC withdrawal overlay cleanup must answer readiness without an outer owner: {counts:?}"
-    );
-
-    // Full prune path (`prune_exact_export_rejections` from `PeerDown`, which
-    // runs outside any readiness section): same zero-row walk, large overlay.
+    // `PeerDown` ends the refusal of its own route first and then prunes
+    // (`prune_exact_export_rejections`), outside any readiness section. The
+    // refused route is another one, so the prune finds it and walks no row.
     let (mut m, readiness_tx) = super::llgr_promotion::readiness_manager();
     peer_up(&mut m, src, 1);
     m.handle_update(RibUpdate::RtcRoutesReceived {
         peer: src,
         session_id: 1,
-        announced: vec![r.clone()],
+        announced: vec![rtc_rule(src_ip, 1, 0)],
         withdrawn: vec![],
     });
-    fill_overlay(&mut m, r_key.clone());
+    fill_overlay(&mut m, ExactExportKey::Rtc(rtc_rule(src_ip, 2, 0).key()));
     assert!(m.replacement_readiness.is_none());
     let counts = super::ingest_readiness::count_answered_readiness(&mut m, readiness_tx, |m| {
         m.handle_update(RibUpdate::PeerDown {
@@ -1086,4 +1054,71 @@ async fn eorr_unrelated_sweep_performs_zero_exact_export_liveness_reads() {
             (0, 0)
         );
     }
+}
+
+/// Retiring the refusals of withdrawn routes costs the same however many
+/// other routes the clients were refused, and finds every path ID.
+#[test]
+fn retirement_work_does_not_grow_with_the_refusals_of_other_routes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let refusals = |row: u32| {
+        let network = Ipv4Addr::from(0x0a00_0000 | row << 8);
+        let prefix = Prefix::V4(Ipv4Prefix::new(network, 24));
+        let labeled = |path_id| crate::route::LabeledRibRouteKey { prefix, path_id };
+        [
+            ExactExportKey::Unicast(prefix, 0),
+            ExactExportKey::Unicast(prefix, 4),
+            ExactExportKey::Labeled(labeled(0)),
+            ExactExportKey::Labeled(labeled(3)),
+        ]
+    };
+    let work = |others: u32| {
+        let mut manager = test_manager();
+        let clients = [1, 2, 3].map(|host| peer_v4(Ipv4Addr::new(192, 0, 2, host)));
+        for client in clients {
+            for key in (0..=others).flat_map(refusals) {
+                manager.set_exact_export_rejection(client, key, true);
+            }
+        }
+        let reads = Arc::new(AtomicUsize::new(0));
+        manager.replacement_readiness_test_hook = Some(Arc::new({
+            let reads = Arc::clone(&reads);
+            move |stage| {
+                let read = usize::from(stage == "exact_rejection_retirement");
+                reads.fetch_add(read, Ordering::Relaxed);
+            }
+        }));
+        manager.with_ingest_readiness(|manager| {
+            manager.retire_exact_export_rejections(refusals(0));
+        });
+        let left: HashSet<_> = (1..=others).flat_map(refusals).collect();
+        for client in clients {
+            let refused = manager.peer_unexportable.get(&client);
+            assert_eq!(refused.cloned().unwrap_or_default(), left, "{client}");
+        }
+        reads.load(Ordering::Relaxed)
+    };
+    // A client with fewer refusals than lookups has its refusals read.
+    work(0);
+    let few = work(25);
+    assert!(few > 0);
+    assert_eq!(few, work(250), "reads with 25 and 250 other routes");
+}
+
+/// The End-of-RIB of a source that did not restart ends no route, so it
+/// reads no refusals.
+#[test]
+fn an_end_of_rib_without_a_restart_reads_no_refusals() {
+    let source = peer_v4(Ipv4Addr::new(198, 51, 100, 12));
+    let mut manager = test_manager();
+    stable_overlay(&mut manager);
+    peer_up(&mut manager, source, 1);
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: source,
+        session_id: 1,
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+    });
+    assert_eq!(manager.test_exact_export_full_prune_calls, 0);
 }

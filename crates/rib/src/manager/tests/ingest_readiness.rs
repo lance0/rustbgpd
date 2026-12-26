@@ -703,7 +703,7 @@ fn rtc_withdrawal_answers_readiness_while_retiring_its_rejection() {
     );
 }
 
-/// An End-of-RIB prunes the rejection overlay. A rejected BGP-LS identity
+/// The End-of-RIB of a restarted source prunes the rejection overlay. A rejected BGP-LS identity
 /// that no longer exists is confirmed gone by walking every stored BGP-LS
 /// route, and the walk answers readiness at every route.
 #[test]
@@ -721,6 +721,8 @@ fn end_of_rib_prune_answers_readiness_while_walking_bgpls_routes() {
         .or_default()
         .insert(ExactExportKey::BgpLs(dead.key()));
     let counts = count_answered_readiness(&mut manager, readiness_tx, |manager| {
+        let families = HashSet::from([(Afi::BgpLs, Safi::BgpLs)]);
+        manager.gr_peers.insert(peer_v4(FEED), families);
         manager.handle_update(RibUpdate::EndOfRib {
             session_id: 0,
             peer: peer_v4(FEED),
