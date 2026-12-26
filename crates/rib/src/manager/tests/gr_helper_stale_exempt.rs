@@ -4204,6 +4204,7 @@ fn what_a_full_queue_kept_back_waits_only_once_the_awaited_neighbor_is_back() {
 mod displaced_rtbh;
 mod flowspec;
 mod held_policy_move;
+mod kept_keys;
 mod unread_replacement;
 
 mod replaced_blackhole;

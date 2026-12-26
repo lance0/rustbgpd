@@ -1,6 +1,8 @@
 ### Fixed
 
-- A GR helper client that kept a deleted blackhole after its session was
-  replaced ended before reading our End-of-RIB could miss the withdrawal on its
-  returning session during a planned restart. The RIB now carries the exempt
-  key to the next session so the deleted route is withdrawn inside the wait.
+- After a planned restart, a client that is a Graceful Restart helper could
+  keep a deleted blackhole or a deleted injected FlowSpec rule until
+  End-of-RIB. This happened when its previous session ended before the client
+  read the End-of-RIB that rustbgpd had queued for it. rustbgpd now remembers
+  the deleted route across that session and withdraws it when the client
+  returns while End-of-RIB is held.
