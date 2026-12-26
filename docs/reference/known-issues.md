@@ -12,7 +12,8 @@ resolved.
 ## Open issues
 
 - **A policy reload soon after one that changed very many routes can wait.**
-  This affects v0.90.1, and mostly an undo of a reload that denied most routes.
+  This affects v0.90.1 and v0.90.2, and mostly an undo of a reload that denied most
+  routes. The times below were measured with v0.90.1.
   After an export policy reload denies routes to clients of an update group, or
   allows them again, the RIB updates a record for every such route and client in
   the background. The next reload that gives these clients another policy
@@ -445,17 +446,51 @@ resolved.
   `bgp_rib_paced_fallback_total{job="initial_replay",cause="ineligible_shape"}`
   rises. It ends by itself, so do not restart the daemon.
 
-- **A route source that drops while route selection resumes after a planned
-  restart can hold the RIB for a long time.** For a source that keeps its
-  routes through Graceful Restart, from more than 1,024 routes, all of its
-  prefixes are then checked against export policy again in one step. The step
-  grows with the source's routes, the policy statements and the number of
-  update groups: about 7 s for 100,000 routes, 10,500 statements and one group
-  on a busy machine. Sessions stay up and `/readyz` stays 200, but updates from
-  other neighbors wait for the step and for part of the remaining release. Look
-  for `slow RIB actor turn` with `kind` `peer_lifecycle` in the log and
+- **A route source that drops while route selection waits or resumes after a
+  planned restart can hold the RIB for a long time.** In v0.90.1 and earlier
+  versions this affects every source with more than 1,024 unicast routes that
+  keeps them through Graceful Restart: all of its prefixes are then checked
+  against export policy again in one step. The step grows with the source's
+  routes, the policy statements and the number of update groups: about 8 s for
+  100,000 routes, 10,500 statements and one group on a busy machine. Sessions
+  stay up and `/readyz` stays 200, but updates from other neighbors wait for
+  the step and for part of the remaining release. Look for `slow RIB actor
+  turn` with `kind` `peer_lifecycle` in the log and
   `bgp_rib_paced_fallback_total{job="source_departure",cause="selection_release"}`.
   It ends by itself, so do not restart the daemon.
+
+  In later versions such a source only has its routes marked stale, in pages.
+  While a family still waits or is being released, one step remains when:
+
+  - BMP Loc-RIB monitoring is on;
+  - the source's routes become long-lived stale, at once (restart time zero) or
+    when its restart timer ends;
+  - its restart timer or long-lived stale time ends and deletes routes;
+  - the source drops again before its End-of-RIB, and the routes it had not
+    sent again are deleted: Notification Graceful Restart (RFC 8538) was not
+    negotiated on the session that ends, and the family has no long-lived stale
+    time;
+  - the source has routes in a unicast family that its Graceful Restart does
+    not keep;
+  - the source is back and its End-of-RIB removes the routes it did not send
+    again;
+  - the source drops without Graceful Restart while the family of its routes
+    waits or is being released. Only the choice of new best paths is one step
+    then, about 2 s for 1,000,000 routes; the changes go out in pages. The log
+    line has `kind` `peer_down`.
+
+  These steps are counted as above, with two exceptions that count
+  `ineligible_shape`: a restart timer that deletes routes, and a long-lived
+  stale time that ends while the source is away. Except in the last case, a
+  step also grows with the number of update groups. With 400,000 routes, 100
+  policy statements and 10 groups, the longest one took about 12 s while the
+  family was being released, and about 21 s when only the other family still
+  waited. Both were restart timers that deleted routes for which another source
+  had a path. With one group they took 2 to 3 s.
+
+  A source with routes of other families, conditional advertisements, or RFC
+  9117 FlowSpec validation takes one step with or without a planned restart,
+  counted as `ineligible_shape`.
 
 - **Some forced outbound resends beside a waiting family still take one step.**
   After a planned restart, while one unicast family still waits for End-of-RIB,
@@ -505,6 +540,17 @@ resolved.
   without an ESI is installed. On the sender, use
   `overlay_index_mode = "interface_less"`. `"gateway_ip"` works too if the
   receiver runs v0.90.1 or later.
+
+- **After a planned restart and a policy change, clients could miss most routes
+  of one address family (affected: v0.90.1).** This needs about 100 clients with
+  IPv4 and IPv6 in one update group and a million routes. Each client had at
+  least one route before the first family was released, such as an injected
+  blackhole or a route from a neighbor that nobody waits for, and the group's
+  export policy changed during the wait. The clients then missed most routes of
+  the released family until the other family was released too. The daemon ran
+  out of space to record what it sent to them. From v0.90.2, clients that had
+  at most 1,024 routes by then share this record; for the others, the limit
+  above still applies.
 
 - **A client without a sent-route record could get the same routes many times
   while an address family waited after a restart (affected: v0.90.1).** The
@@ -1181,9 +1227,14 @@ resolved.
   route that only loses its `BLACKHOLE` community can keep that community
   there. If the policy changes before the first family is released, the client
   can miss most routes of that family, or keep their old attributes, until the
-  other family is released too. If the record names more than 1,024 routes to
-  withdraw, a route refresh for a released family can get no answer, and new
-  changes then also wait, until the last family is released. See
+  other family is released too. Clients without Add-Path that are up
+  and have at most 1,024 routes when that release starts share one list of its
+  routes, with room for about 1.7 million. Other clients each note its routes
+  themselves, with room for about 1 million for one client and 16 million for all
+  of them together.
+  If the record names more than 1,024 routes to withdraw, a route refresh for a
+  released family can get no answer, and new changes then also wait, until the
+  last family is released. See
   [update-group recovery fallback](operations.md#update-group-recovery-fallback).
 
 - **The advertised route count of a client without a sent-route record can be
