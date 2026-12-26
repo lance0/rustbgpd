@@ -3348,6 +3348,7 @@ impl PeerManager {
                 );
             }
             PeerManagerCommand::CommitConfigSnapshotStage { reply } => {
+                self.publish_diagnostics();
                 self.local_forwarding_state
                     .publish_fib(&self.current_config.fib_tables);
                 if let Some(prior) = self.staged_policy_routes_prior.take() {

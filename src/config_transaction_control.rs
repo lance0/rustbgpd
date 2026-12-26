@@ -57,11 +57,12 @@ use crate::config::{
     AcceptedConfigSnapshot, Config, EffectiveNeighborImpactKind, Neighbor,
     TRANSACTION_DYNAMIC_SECTION, TRANSACTION_FIB_SECTION, TRANSACTION_INTERFACE_ONLY_SECTION,
     TRANSACTION_NEIGHBOR_ADD_SECTION, TRANSACTION_NEIGHBOR_DELETE_SECTION,
-    TRANSACTION_NEIGHBOR_MODIFY_SECTION, TRANSACTION_PEER_GROUP_CATALOG_SECTION,
-    TRANSACTION_POLICY_DEFINITIONS_SECTION, TRANSACTION_POLICY_GLOBAL_CHAINS_SECTION,
-    TRANSACTION_POLICY_LIVE_IMPACT_SECTION, TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION,
-    TRANSACTION_SESSION_RESHAPE_SECTION, describe_neighbor_changes, diff_config_with,
-    diff_neighbors, normalized_discard_path_attributes, transaction_keeps_session,
+    TRANSACTION_NEIGHBOR_MODIFY_SECTION, TRANSACTION_NEXT_SESSION_SECTIONS,
+    TRANSACTION_PEER_GROUP_CATALOG_SECTION, TRANSACTION_POLICY_DEFINITIONS_SECTION,
+    TRANSACTION_POLICY_GLOBAL_CHAINS_SECTION, TRANSACTION_POLICY_LIVE_IMPACT_SECTION,
+    TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION, TRANSACTION_SESSION_RESHAPE_SECTION,
+    describe_neighbor_changes, diff_config_with, diff_neighbors,
+    normalized_discard_path_attributes, transaction_keeps_session,
 };
 use crate::fib_table_control::{
     FibTableControlDeps, FibTransactionReplaceOutcome, read_current_tables,
@@ -3449,7 +3450,7 @@ async fn commit_apply_family_inner(
             .await?;
             Ok(committable_response(
                 post_commit_runtime_snapshot_token,
-                vec![TRANSACTION_DYNAMIC_SECTION.to_string()],
+                supported_sections,
                 format!(
                     "Committed [[dynamic_neighbors]] transaction.\n{} range(s) active.\n",
                     candidate.dynamic_neighbors.len()
@@ -3543,6 +3544,8 @@ async fn commit_apply_family_inner(
         }
     };
     response.map(|mut response| {
+        let note = crate::config::next_session_note(&response.committed_sections);
+        response.human_text.push_str(&note);
         for sentence in not_reset(&sessions.dynamic_bounce) {
             let _ = writeln!(response.human_text, "{sentence}");
         }
@@ -3781,7 +3784,11 @@ enum ApplyFamily {
 }
 
 fn apply_family(sections: &[String]) -> Option<ApplyFamily> {
-    match sections {
+    // Every full-snapshot executor also adopts the next-session settings.
+    let (next_session, others): (Vec<_>, Vec<_>) = (sections.iter().cloned())
+        .partition(|s| TRANSACTION_NEXT_SESSION_SECTIONS.contains(&s.as_str()));
+    match others.as_slice() {
+        [] if !next_session.is_empty() => Some(ApplyFamily::CatalogSnapshot),
         [section] if section == TRANSACTION_FIB_SECTION => Some(ApplyFamily::FibTables),
         [section] if section == TRANSACTION_DYNAMIC_SECTION => Some(ApplyFamily::DynamicNeighbors),
         // A live-impact transaction carries the `[policy] live impact` marker
@@ -4017,6 +4024,7 @@ async fn commit_static_neighbors_locked(
             && s != TRANSACTION_NEIGHBOR_DELETE_SECTION
             && s != TRANSACTION_NEIGHBOR_MODIFY_SECTION
             && s != TRANSACTION_SESSION_RESHAPE_SECTION
+            && !TRANSACTION_NEXT_SESSION_SECTIONS.contains(&s.as_str())
     }) {
         let error = ConfigTransactionApplyError::Internal(
             "static-neighbor transaction executor received a non-static-neighbor diff".to_string(),

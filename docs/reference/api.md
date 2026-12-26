@@ -920,7 +920,7 @@ omitted bytes or authorize use of commit-confirm cleanup residue.
 For a supported transaction with an independent mutation, the plan carries one canonical committed candidate
 through token, runtime stage, persistence, and accepted history. It may materialize omitted RFC 8212 presence
 (epoch-1 omission as epoch 1 plus explicit `false`; epoch-2 omission as epoch 2 plus explicit `true`)
-without changing effective policy. A candidate that differs only by that materialization is `NOOP`; partial or
+without changing effective policy. A candidate that differs only in how it writes the same effective values is `NOOP`;
 posture-changing candidates are rejected before mutation. FIB transactions stage the full tables-plus-posture snapshot;
 determinate failures attempt to restore both. Lost persistence acknowledgement remains ambiguous after attempted restore; rollback or post-durable finalization failure is also ambiguous.
 
@@ -985,7 +985,9 @@ state-changing apply future or restores the token.
   catalog-only `[policy]` / `[peer_groups]` changes with no effective impact on
   static neighbors or dynamic ranges, pure live policy-chain impact for
   static neighbors or accepted dynamic peers, and peer-group/session
-  reshape impact — static members and live dynamic sessions).
+  reshape impact — static members and live dynamic sessions, and
+  `[policy.explain]` / `[policy.reject_retention]`, which apply at each
+  neighbor's next session and combine with every family but `[[fib_tables]]`).
 - `unsupported_sections`: hot-reloadable sections v1 refuses until an atomic
   executor exists. Mixed policy/session effective impact and dynamic-range
   peer-group reassignments continue to report

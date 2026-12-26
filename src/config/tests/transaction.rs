@@ -1492,3 +1492,39 @@ fn transaction_v1_rejects_dynamic_neighbor_limit_only_edit() {
         vec!["[global].dynamic_neighbor_limit (apply via SIGHUP reload)".to_string()]
     );
 }
+
+/// The diagnostic settings need no daemon restart, so a transaction commits
+/// them, alone or with any edit whose executor adopts the full candidate.
+#[test]
+fn transaction_v1_commits_next_session_settings() {
+    let old = parse(valid_toml()).unwrap();
+    let mut new = old.clone();
+    new.policy.explain.enabled = !old.policy.explain.enabled;
+    new.policy.reject_retention.capacity += 1;
+    let class = classify_config_transaction_v1(&diff_config(&old, &new));
+    assert_eq!(
+        class.supported_sections,
+        ["[policy.explain]", "[policy.reject_retention]"]
+    );
+    assert!(class.is_committable(), "{class:?}");
+    assert_eq!(
+        next_session_note(&class.supported_sections),
+        "[policy.explain], [policy.reject_retention]: applies at each neighbor's next session; \
+         reset a neighbor to use it now.\n"
+    );
+    assert_eq!(next_session_note(&["[policy] definitions".to_string()]), "");
+
+    new.neighbors.push(test_neighbor("10.0.0.77", 65077));
+    let class = classify_config_transaction_v1(&diff_config(&old, &new));
+    assert!(class.is_committable(), "{class:?}");
+
+    // The FIB executor adopts only the tables.
+    let mut old = old;
+    old.fib_tables = vec![crate::test_support::basic_fib_table("edge", 1000)];
+    let mut new = old.clone();
+    new.fib_tables[0].metric += 1;
+    assert!(classify_config_transaction_v1(&diff_config(&old, &new)).is_committable());
+    new.policy.explain.cache_size += 1;
+    let class = classify_config_transaction_v1(&diff_config(&old, &new));
+    assert_eq!(class.unsupported_sections, ["mixed transaction families"]);
+}

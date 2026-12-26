@@ -401,10 +401,10 @@ fn policy_cache_caps_are_validated_even_when_disabled() {
 }
 
 #[test]
-fn diff_config_flags_reject_retention_as_restart_required() {
-    // LAN-472: a [policy.reject_retention] edit is restart-required-per-
-    // peer and must be visible in `--diff` (JSON + text), matching the
-    // [policy.explain] contract.
+fn diff_config_applies_reject_retention_at_the_next_session() {
+    // A [policy.reject_retention] edit needs no daemon restart and must be
+    // visible in `--diff` (JSON + text), matching the [policy.explain]
+    // contract.
     let old = parse(valid_toml()).unwrap();
     let mut new = old.clone();
     new.policy.reject_retention.enabled = false;
@@ -412,26 +412,27 @@ fn diff_config_flags_reject_retention_as_restart_required() {
 
     let diff = super::diff_config(&old, &new);
     assert!(diff.policy_reject_retention_changed);
-    assert!(diff.has_restart_required_changes());
-    assert!(
-        !diff.has_reload_applied_changes(),
-        "a reject-retention-only edit does not hot-apply"
-    );
+    assert!(!diff.has_restart_required_changes());
+    assert!(diff.has_reload_applied_changes());
 
     let json = super::config_diff_json_value(&diff);
     assert_eq!(
-        json["restart_required"]["policy_reject_retention_changed"],
+        json["reload_applied"]["policy_reject_retention_changed"],
         true
     );
 
     let text = super::format_config_diff_with_style(&diff, &super::ConfigDiffTextStyle::default());
-    assert!(text.contains("[policy.reject_retention]"), "{text}");
+    assert!(
+        text.contains("~ [policy.reject_retention] applies at each neighbor's next session"),
+        "{text}"
+    );
+    assert!(!text.contains("restart"), "{text}");
 }
 
 #[test]
-fn diff_config_flags_policy_explain_as_restart_required() {
-    // ADR-0073: a [policy.explain] edit is restart-required-per-peer and
-    // must be visible in `--diff` (JSON + text), not silently dropped.
+fn diff_config_applies_policy_explain_at_the_next_session() {
+    // ADR-0073: a [policy.explain] edit applies per peer without a daemon
+    // restart and must be visible in `--diff` (JSON + text).
     let old = parse(valid_toml()).unwrap();
     let mut new = old.clone();
     new.policy.explain.enabled = false;
@@ -439,17 +440,18 @@ fn diff_config_flags_policy_explain_as_restart_required() {
 
     let diff = super::diff_config(&old, &new);
     assert!(diff.policy_explain_changed);
-    assert!(diff.has_restart_required_changes());
-    assert!(
-        !diff.has_reload_applied_changes(),
-        "an explain-only edit does not hot-apply"
-    );
+    assert!(!diff.has_restart_required_changes());
+    assert!(diff.has_reload_applied_changes());
 
     let json = super::config_diff_json_value(&diff);
-    assert_eq!(json["restart_required"]["policy_explain_changed"], true);
+    assert_eq!(json["reload_applied"]["policy_explain_changed"], true);
 
     let text = super::format_config_diff_with_style(&diff, &super::ConfigDiffTextStyle::default());
-    assert!(text.contains("[policy.explain]"), "{text}");
+    assert!(
+        text.contains("~ [policy.explain] applies at each neighbor's next session"),
+        "{text}"
+    );
+    assert!(!text.contains("restart"), "{text}");
 }
 
 #[test]
@@ -1983,10 +1985,10 @@ fn config_diff_summary_line_covers_restart_and_no_reset_cases() {
         "{text}"
     );
 
-    // Restart-required change ([policy.explain]): the summary names the
-    // restart and makes no "no resets" claim.
+    // Restart-required change ([inbound_admission]): the summary names the restart
+    // and makes no "no resets" claim.
     let mut new = old.clone();
-    new.policy.explain.cache_size = 512;
+    new.inbound_admission.enabled = true;
     let diff = super::diff_config(&old, &new);
     let text = super::format_config_diff_with_style(&diff, &super::ConfigDiffTextStyle::default());
     assert!(
