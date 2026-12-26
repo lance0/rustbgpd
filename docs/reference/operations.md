@@ -856,9 +856,11 @@ is then refused before it changes anything.
 
 For a static-neighbor edit, change the neighbor in the candidate file (for
 example `hold_time`, `max_prefixes`, or ORF receive), run
-`config plan`, then apply with the returned token. A change of a neighbor's own
-import or export chain is refused in a transaction: use SIGHUP, or change the
-policy, peer group or global chain that it uses. The transaction stages the
+`config plan`, then apply with the returned token. Changing only a neighbor's
+own import or export chain is refused as `mixed transaction families`: use
+SIGHUP, or change the policy, peer group, or global chain that it uses;
+combining that chain edit with a session-changing field such as `hold_time` on
+the same neighbor is committable and resets that session. The transaction stages the
 candidate on disk first, so a config directory the daemon cannot write refuses
 the change before the peer is touched. It then rebuilds that peer, which resets
 its session, unless it can apply
@@ -1841,9 +1843,13 @@ quiesce the daemon first — `--offline` is an operator assertion, not a daemon
 probe — and see [`CONFIGURATION.md`](configuration.md) → `config_epoch` for
 what each action writes.
 
-When Graceful Restart is enabled (the default), a coordinated stop writes a GR
-restart marker. See [Graceful shutdown](#graceful-shutdown-daemon-exit) for which neighbors
-keep the routes until then. On the next start, the daemon advertises `R=1` to static peers, asking them to retain
+When Graceful Restart is enabled (the default), run `rbgp prepare-restart`
+immediately before `systemctl stop` or `systemctl restart` so neighbors with
+plain graceful restart also keep rustbgpd's routes across the stop; a stop
+without it costs seconds of traffic with such a neighbor. Leave out
+`prepare-restart` if the host is staying down rather than restarting. See
+[Planned restart](#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors)
+and [Graceful shutdown](#graceful-shutdown-daemon-exit). On the next start, the daemon advertises `R=1` to static peers, asking them to retain
 eligible routes while sessions rebuild. Configured kernel
 installers still advertise `forwarding_preserved = false`; control-plane-only
 families advertise F=1 under the [role rules](rfc-notes.md#3--graceful-restart-capability).
@@ -5670,9 +5676,22 @@ answer); both knobs apply at each peer's next session.
 ### Enable / disable a peer
 
 ```bash
-rbgp neighbor 10.0.0.2 enable
+# Planned maintenance on a live eBGP peer with an alternate path: drain first
+rbgp gshut --neighbor 10.0.0.2
+# wait for traffic to shift away from 10.0.0.2, then disable:
 rbgp neighbor 10.0.0.2 disable --reason "maintenance"
+
+# Bring it back
+rbgp gshut --neighbor 10.0.0.2 --clear
+rbgp neighbor 10.0.0.2 enable
 ```
+
+Disabling first sends Cease / Hard Reset before downstream routers reconverge,
+dropping packets in flight; `rbgp gshut --neighbor` drains outbound routes to
+the peer first. See
+[RFC 8326 graceful-shutdown community](#rfc-8326-graceful-shutdown-community-planned-maintenance)
+for emptying routes learned *from* the peer as well before taking its link or
+router down.
 
 On an idle peer, `enable` also clears the NOTIFICATION reconnect backoff,
 so the next attempt starts immediately and any later failure streak
@@ -6513,6 +6532,13 @@ rbgp gshut --all --clear
 An all-peers change asks `[y/N]` first when stdin and stdout are both
 terminals; `-y`/`--yes` skips it. `rbgp gshut` without `--all` or
 `--neighbor` is a usage error (exit `64`) and changes nothing.
+
+`rbgp gshut --neighbor <peer>` tags only outbound routes advertised *to*
+`<peer>`. To empty traffic in the reverse direction (routes learned *from*
+`<peer>`) before taking its link or router offline, have `<peer>` send
+`GRACEFUL_SHUTDOWN` (`65535:0`) with `honor_graceful_shutdown = true`, or
+temporarily lower `local_pref` on `<peer>`'s import policy, and wait for both
+directions to shift before running `rbgp neighbor <peer> disable`.
 
 The toggle is **operator-runtime state**, not config — it lives on
 the `ManagedPeer` desired-state record, mirrors to the live session,

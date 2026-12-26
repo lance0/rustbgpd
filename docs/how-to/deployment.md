@@ -2006,21 +2006,27 @@ running daemon, not the file on disk.
    the restart. Set `admin_down = true` in the config for every neighbor that
    must stay down.
 
-   Stop the running daemon cleanly, then confirm it is down:
+   Prepare the restart, stop the running daemon cleanly, and confirm it is down:
 
    ```sh
-   sudo systemctl stop rustbgpd
+   sudo rbgp prepare-restart &&
+     sudo systemctl stop rustbgpd
    systemctl is-active rustbgpd # expected: inactive
    ```
 
-   The coordinated stop writes the GR restart marker and closes sessions with
-   Cease / Administrative Shutdown; see
-   [Graceful shutdown](../reference/operations.md#graceful-shutdown-daemon-exit)
-   for which neighbors keep rustbgpd's routes. With GR enabled, the new process can
-   advertise `R=1` while sessions rebuild. Families with configured
-   kernel installers (FIB, blackhole discard, EVPN) still advertise
-   `forwarding_preserved = false`, while control-plane-only families advertise
-   F=1 under the [role rules](../reference/rfc-notes.md#3--graceful-restart-capability).
+   If `rbgp prepare-restart` fails, the daemon keeps running; fix the cause first.
+   Run it before the stop on every normal restart: it is
+   harmless for neighbors that already keep routes or cannot keep them, while a
+   stop without it costs seconds of traffic with a neighbor that has plain
+   graceful restart. Leave out `rbgp prepare-restart` when the host is staying
+   down rather than restarting within the printed deadline, and when the
+   installed release is v0.90.0 or earlier, which doesn't have the command. See
+   [Planned restart](../reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors)
+   and [Graceful shutdown](../reference/operations.md#graceful-shutdown-daemon-exit).
+   With GR enabled, the new process can advertise `R=1` while sessions rebuild.
+   Families with configured kernel installers (FIB, blackhole discard, EVPN)
+   still advertise `forwarding_preserved = false`, while control-plane-only
+   families advertise F=1 under the [role rules](../reference/rfc-notes.md#3--graceful-restart-capability).
    This is not a forwarding-continuity guarantee; use a drained route-server
    pair when traffic continuity matters.
 

@@ -26,7 +26,7 @@ Look up commands, configuration, and compatibility boundaries.
 - [Stable surface inventory](v1-stable-surface.json) — Machine-readable inventory of the narrow v1 contract.
 - [Capability evidence](capabilities.md) — Scoped capabilities linked to the dated interop evidence behind them.
 - [Format and version namespaces](format-version-namespaces.md) — Independent versions for stored and exchanged formats.
-- [RFC implementation notes](rfc-notes.md) — Protocol interpretations and deviations.
+- [RFC implementation notes](rfc-notes.md) — Protocol interpretations and deviations, including [operational differences](rfc-notes.md#operational-differences).
 - [ASPA conformance](aspa-conformance.md) — Verification procedures and route-server scope.
 - [NOTIFICATION registry](notification-registry.md) — Error code and subcode descriptions for session diagnostics.
 - [Path-attribute registry](path-attribute-registry.md) — Implementation, propagation, and evidence by attribute.
