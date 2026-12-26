@@ -148,7 +148,9 @@ impl RouteIndex {
             found = word.resolve(*row, shared, key);
             found.is_some()
         };
-        match self.shard_mut(hash).entry(hash, matches, rehash_entry) {
+        let table = self.shard_mut(hash);
+        super::compact_if_tombstone_full(table);
+        match table.entry(hash, matches, rehash_entry) {
             Entry::Occupied(entry) => {
                 let old = previous(found.expect("occupied entry matched a live route"));
                 bodies.set(entry.get().1, route);
@@ -218,7 +220,7 @@ mod tests {
     use crate::fast_hash::{SHARDS, shard_index};
     use rustbgpd_wire::{EthernetTagId, MacAddress, RouteDistinguisher};
     use std::collections::HashSet;
-    use std::net::Ipv4Addr;
+    use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
     fn sequential_macs_spread_tags_and_starting_buckets_within_each_shard() {
@@ -243,5 +245,87 @@ mod tests {
                 assert!(starts[shard].len() >= 2300);
             }
         }
+    }
+
+    #[test]
+    fn evpn_index_steady_churn_keeps_shard_capacity() {
+        use crate::route::EvpnRibRoute;
+        use rustbgpd_wire::{EvpnMacIp, EvpnRoute, MplsLabel};
+        use std::sync::Arc;
+
+        const ROUTES: u32 = 37_250;
+        const SHIFT: u32 = 3_750;
+        const ROUNDS: u32 = 120;
+        let attrs = crate::AttrSet::new(Vec::new());
+        let make = |i: u32| {
+            let [_, a, b, c] = i.to_be_bytes();
+            let key = EvpnRouteKey::MacIp {
+                rd: RouteDistinguisher([0, 1, 240, 1, 0, 1, 0, 1]),
+                ethernet_tag: EthernetTagId(0),
+                mac: MacAddress([2, 0, 0, a, b, c]),
+                ip: Some(Ipv4Addr::new(10, a, b, c).into()),
+            };
+            let route = EvpnRibRoute {
+                route: EvpnRoute::MacIp(EvpnMacIp {
+                    rd: RouteDistinguisher([0, 1, 240, 1, 0, 1, 0, 1]),
+                    esi: rustbgpd_wire::EthernetSegmentIdentifier::ZERO,
+                    ethernet_tag: EthernetTagId(0),
+                    mac: MacAddress([2, 0, 0, a, b, c]),
+                    ip: Some(Ipv4Addr::new(10, a, b, c).into()),
+                    label1: MplsLabel::new(100),
+                    label2: None,
+                }),
+                next_hop: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                link_local_next_hop: None,
+                peer: crate::PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+                attributes: Arc::clone(&attrs),
+                received_at: std::time::Instant::now(),
+                origin_type: crate::route::RouteOrigin::Ibgp,
+                peer_router_id: Ipv4Addr::new(192, 0, 2, 1),
+                is_stale: false,
+                is_llgr_stale: false,
+            };
+            (key, route)
+        };
+
+        let mut bodies = RouteSlab::default();
+        let mut index = RouteIndex::default();
+        for i in 0..ROUTES {
+            let (key, route) = make(i);
+            assert!(
+                index
+                    .insert_route(&mut bodies, &key, route, |_| ())
+                    .is_none()
+            );
+        }
+        let initial_allocated = index.allocated_capacity();
+        assert_eq!(index.shards().len(), SHARDS);
+        assert_eq!(initial_allocated, SHARDS * 3_584);
+
+        let mut head = 0_u32;
+        let mut tail = ROUTES;
+        for _ in 0..ROUNDS {
+            for _ in 0..SHIFT {
+                let (key, route) = make(tail);
+                assert!(
+                    index
+                        .insert_route(&mut bodies, &key, route, |_| ())
+                        .is_none()
+                );
+                tail += 1;
+            }
+            for _ in 0..SHIFT {
+                let (key, _) = make(head);
+                let slot = index.remove_slot(&bodies, &key).expect("present");
+                bodies.remove(slot);
+                head += 1;
+            }
+        }
+        assert_eq!(index.len(), ROUTES as usize);
+        assert_eq!(
+            index.allocated_capacity(),
+            initial_allocated,
+            "steady EVPN index churn at constant size doubled one or more shards"
+        );
     }
 }
