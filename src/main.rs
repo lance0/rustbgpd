@@ -4789,6 +4789,24 @@ fn publish_last_sighup(
     *state = Some(record);
 }
 
+/// Take the edits that a transaction removed from the config file off the list
+/// of `record`. Reflection with a derived cluster ID waits for the restart as
+/// long as the file has the client.
+fn drop_removed_edits(
+    record: &mut rustbgpd_api::proto::SighupReloadRecord,
+    accepted: Option<&watch::Receiver<Arc<AcceptedConfigSnapshot>>>,
+) {
+    let derived = accepted.is_some_and(|accepted| {
+        let accepted = accepted.borrow().clone();
+        let file = accepted.config_ref();
+        file.global.cluster_id.is_none() && file.cluster_id().is_some()
+    });
+    let entry = format!("[global].{}", config::DERIVED_CLUSTER_ID_FIELD);
+    record
+        .pending_restart_required_fields
+        .retain(|field| derived && *field == entry);
+}
+
 fn safe_sighup_target(bucket: &str, raw: &str, trace: &SighupReloadTrace) -> String {
     let section = match bucket {
         "reload.preflight" => trace.rejection_target.as_deref().unwrap_or("[config]"),
@@ -7147,25 +7165,18 @@ async fn run<T>(
         config_transaction_abort: Some(config_transaction_controller.abort_fn()),
         config_transaction_status: Some(config_transaction_controller.status_fn()),
         last_sighup_reload: Some(Arc::new(move || {
-            let mut record = last_sighup_reload_read
+            let stored = last_sighup_reload_read
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut record = stored.clone();
+            // Under the lock: a starting reload edits the record and resets
+            // the flag in one step.
             if let Some(record) = &mut record
                 && waiting_edits_removed.load(Ordering::Acquire)
             {
-                // Reflection with a derived cluster ID waits for the restart
-                // as long as the file has the client.
-                let derived = accepted_for_last_reload.as_ref().is_some_and(|accepted| {
-                    let accepted = accepted.borrow().clone();
-                    let file = accepted.config_ref();
-                    file.global.cluster_id.is_none() && file.cluster_id().is_some()
-                });
-                let entry = format!("[global].{}", config::DERIVED_CLUSTER_ID_FIELD);
-                record
-                    .pending_restart_required_fields
-                    .retain(|field| derived && *field == entry);
+                drop_removed_edits(record, accepted_for_last_reload.as_ref());
             }
+            drop(stored);
             rustbgpd_api::proto::GetLastSighupReloadResponse {
                 record,
                 convergence: None,
@@ -7920,6 +7931,7 @@ async fn run<T>(
                 let runtime_config_settlement = runtime_config_settlement.clone();
                 let daemon_gate = daemon_gate.clone();
                 let dialout_manager = Arc::clone(&gnmi_dialout_manager);
+                let last_sighup_reload = Arc::clone(&last_sighup_reload);
                 reload_in_flight = Some(tokio::spawn(async move {
                     runtime_config_settlement.execute_owned(
                         RuntimeConfigOperationKind::Sighup,
@@ -7933,9 +7945,21 @@ async fn run<T>(
                         ));
                     }
                     // The record of this reload lists what waits in the file.
-                    config_transaction_controller
-                        .waiting_edits_removed
-                        .store(false, Ordering::Release);
+                    // Until then the stored one stands, without the edits that
+                    // are gone. No transaction is pending that could put them
+                    // back.
+                    {
+                        let mut stored = last_sighup_reload
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if config_transaction_controller
+                            .waiting_edits_removed
+                            .swap(false, Ordering::AcqRel)
+                            && let Some(record) = stored.as_mut()
+                        {
+                            drop_removed_edits(record, accepted_rx.as_ref());
+                        }
+                    }
                     let Some(accepted_rx) = accepted_rx else {
                         return OwnedRuntimeConfigOutcome::CleanNoEffect(Err(
                             SighupReloadError::preflight("authority.preflight", "accepted-config authority unavailable"),
