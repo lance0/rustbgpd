@@ -3,21 +3,10 @@
 
 use super::*;
 
-fn work(name: &str) -> usize {
-    let work = crate::manager::slice_timing::group_work();
-    work.get(name).copied().unwrap_or(0)
-}
-
-pub(super) fn joins() -> [usize; 3] {
-    ["late_join_none", "late_join_one", "late_join_two"].map(work)
-}
-
 #[tokio::test(start_paused = true)]
 async fn random_flaps_during_a_release_match_a_new_manager() {
     let first = setting("HOLD_FIRST", 0);
     let mut causes = BTreeMap::new();
-    let names = ["late_join_none", "late_join_one", "late_join_two"];
-    let before = names.map(work);
     let mut flaps = 0;
     for seed in first..first + setting("HOLD_SEEDS", 40) {
         let limit = [None, Some(4_000), Some(9_000), Some(14_000), Some(20_000)]
@@ -64,9 +53,7 @@ async fn random_flaps_during_a_release_match_a_new_manager() {
         // Both releases run at once in one history of four.
         let together = world.next(4) == 0;
         let steps = world.next(8);
-        for n in [7, 8] {
-            world.end_of_rib(n, one).await;
-        }
+        world.release(one).await;
         if !together {
             // Some come and go before the second release starts.
             for _ in 0..steps {
@@ -79,9 +66,7 @@ async fn random_flaps_during_a_release_match_a_new_manager() {
                 world.poll().await;
             }
         }
-        for n in [7, 8] {
-            world.end_of_rib(n, two).await;
-        }
+        world.release(two).await;
         for _ in 0..setting("HOLD_STEPS", 70) {
             for _ in 0..world.next(3) {
                 world.poll().await;
@@ -119,12 +104,17 @@ async fn random_flaps_during_a_release_match_a_new_manager() {
             world.empty().await;
         }
     }
-    let joins = names.map(work);
-    let joins: Vec<_> = (0..3).map(|at| joins[at] - before[at]).collect();
-    eprintln!("{flaps} flaps, joins of no, one, two lists {joins:?}; fallbacks {causes:?}");
+    assert!(flaps > 0);
+    eprintln!("{flaps} flaps; fallbacks {causes:?}");
 }
 
 impl World {
+    async fn release(&mut self, family: (Afi, Safi)) {
+        for n in [7, 8] {
+            self.end_of_rib(n, family).await;
+        }
+    }
+
     /// One client leaves, comes back or does both at once.
     async fn flap(&mut self, flaps: &mut usize) {
         let n = 1 + u8::try_from(self.next(CLIENTS.into())).unwrap();
