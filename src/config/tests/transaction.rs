@@ -1562,11 +1562,6 @@ remote_asn = 65009
         "{:?}",
         diff.effective_neighbor_impact
     );
-    // Otherwise a member that an earlier edit left behind is named again.
-    assert_eq!(
-        crate::config_transaction_control::changed_dynamic_groups(&old, &new),
-        [] as [String; 0]
-    );
 
     let edited = toml.replace("192.0.2.0/24", "198.51.100.0/24");
     let mut new = parse(&edited).unwrap();

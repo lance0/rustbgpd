@@ -1244,6 +1244,26 @@ fn fib_config(table: &FibTableConfig) -> Config {
     .unwrap()
 }
 
+/// Otherwise a dynamic member that an earlier edit left behind is named again
+/// by an edit of the diagnostic settings.
+#[test]
+fn next_session_settings_change_no_dynamic_group() {
+    let old = Config::load_toml_with_diagnostics(
+        &base_toml(
+            "[peer_groups.clients]\nfamilies = [\"ipv4_unicast\"]\n\n[[dynamic_neighbors]]\n\
+             prefix = \"10.9.0.0/16\"\npeer_group = \"clients\"\nremote_asn = 65009\n",
+        ),
+        "dynamic range fixture",
+    )
+    .unwrap();
+    let mut new = old.clone();
+    new.policy.explain.enabled = !old.policy.explain.enabled;
+    new.policy.reject_retention.enabled = !old.policy.reject_retention.enabled;
+    assert_eq!(changed_dynamic_groups(&old, &new), [] as [String; 0]);
+    new.peer_groups.get_mut("clients").unwrap().hold_time = Some(30);
+    assert_eq!(changed_dynamic_groups(&old, &new), ["clients"]);
+}
+
 fn peer_config_from_toml(toml: &str, address: &str) -> PeerManagerNeighborConfig {
     let config =
         Config::load_toml_with_diagnostics(toml, "test config").expect("test config must parse");
