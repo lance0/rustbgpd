@@ -5008,7 +5008,7 @@ impl PeerManager {
                 failure.error
             )),
             delivery_began: false,
-            acknowledgement_lost: false,
+            unanswered: None,
             refused: false,
             session: super::lifecycle::SoftResetSession::Live,
         })
@@ -5930,7 +5930,7 @@ impl PeerManager {
             Ok(()) => return Ok(()),
             Err(failure) => failure,
         };
-        if !failure.acknowledgement_lost
+        if failure.unanswered.is_none()
             || failure.session != super::lifecycle::SoftResetSession::Live
         {
             return Err(failure);
@@ -7335,11 +7335,15 @@ impl PeerManager {
                     "dataset import refresh {}: {}",
                     dependent.peer, failure.error
                 );
-                return Err(if failure.acknowledgement_lost {
-                    DatasetRefreshFailure::Ambiguous(message)
-                } else {
-                    DatasetRefreshFailure::Rejected(message)
-                });
+                // The session never acts on a withdrawn request, so the unwind
+                // can put the old dataset back and ask every dependent again.
+                return Err(
+                    if failure.unanswered == Some(super::lifecycle::Unanswered::ReplyLost) {
+                        DatasetRefreshFailure::Ambiguous(message)
+                    } else {
+                        DatasetRefreshFailure::Rejected(message)
+                    },
+                );
             }
         }
         rib_budget.exclude_since(refresh_started);

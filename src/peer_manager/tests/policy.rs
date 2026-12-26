@@ -108,6 +108,7 @@ async fn set_neighbor_set_refuses_link_local_before_catalog_publication() {
 
 #[tokio::test]
 async fn dataset_refresh_distinguishes_partial_delivery_from_lost_acknowledgement() {
+    use crate::peer_manager::lifecycle::Unanswered;
     for (accepted_first, drop_reply, report_timeout) in [
         (false, false, false),
         (true, false, false),
@@ -153,7 +154,14 @@ async fn dataset_refresh_distinguishes_partial_delivery_from_lost_acknowledgemen
             )
             .await
             .expect_err("scripted refresh failure");
-        assert_eq!(failure.acknowledgement_lost, drop_reply || report_timeout);
+        assert_eq!(
+            failure.unanswered,
+            if report_timeout {
+                Some(Unanswered::Withdrawn)
+            } else {
+                drop_reply.then_some(Unanswered::ReplyLost)
+            }
+        );
         assert_eq!(
             failure.delivery_began,
             accepted_first || drop_reply || report_timeout
@@ -219,7 +227,7 @@ async fn a_refused_family_does_not_stop_the_refresh_of_the_next() {
             continue;
         }
         assert_eq!(requested, vec![ipv4, ipv6]);
-        assert!(failure.refused && !failure.acknowledgement_lost);
+        assert!(failure.refused && failure.unanswered.is_none());
         assert_eq!(failure.delivery_began, refused.len() == 1);
         let error = failure.error.to_string();
         for (family, name) in [(ipv4, "Ipv4"), (ipv6, "Ipv6")] {
