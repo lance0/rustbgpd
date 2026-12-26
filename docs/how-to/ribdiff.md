@@ -174,7 +174,9 @@ Live-source limitations (also printed in every `diff advertised` report):
 - The aggregate equal verdict is refused when **any** requested peer or
   family is unavailable: a peer missing from the daemon, a snapshot/daemon
   ASN mismatch, or an explicitly requested family the peer does not
-  negotiate all make the comparison `incomparable` (exit 2).
+  negotiate all make the comparison `incomparable` (exit 2). With `--family`,
+  a down session or a daemon that does not report negotiated families also
+  gives exit 2. Configuring a family does not prove it negotiated.
 
 Memory is bounded by processing one peer at a time: live pages stream
 into that peer's route set as they arrive, and each peer's data is

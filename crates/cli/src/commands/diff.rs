@@ -273,9 +273,8 @@ where
         .map_err(CliError::from)
 }
 
-/// The daemon's neighbors by address, for comparing a peer's snapshot:
-/// (the AS the peer must have, configured families, the neighbor's
-/// selector, scoped for an IPv6 link-local neighbor as the daemon requires).
+/// The daemon's neighbors by address: the AS the peer must have, negotiated
+/// families and the RPC selector (scoped for an IPv6 link-local neighbor).
 ///
 /// A neighbor with `remote_asn = "external"` or `"internal"` (read as 0 with
 /// its mode) has the AS its session negotiated, `None` while it is not
@@ -285,7 +284,7 @@ where
 /// session or configured families.
 fn live_neighbor_map(
     neighbors: &[crate::proto::NeighborState],
-) -> BTreeMap<IpAddr, (Option<u32>, Vec<String>, String)> {
+) -> BTreeMap<IpAddr, (Option<u32>, &[String], String)> {
     let mut map = BTreeMap::new();
     for state in neighbors {
         let Some(config) = state
@@ -318,7 +317,11 @@ fn live_neighbor_map(
             // Numeric, and an older daemon without the mode.
             _ => Some(config.remote_asn),
         };
-        map.insert(addr, (remote_asn, config.families.clone(), selector));
+        let negotiated = state
+            .negotiated_session
+            .as_ref()
+            .map_or(&[][..], |session| session.families.as_slice());
+        map.insert(addr, (remote_asn, negotiated, selector));
     }
     map
 }
@@ -432,7 +435,7 @@ async fn run(connection: Connection, opts: &AdvertisedDiffOpts) -> Result<(Strin
             .get(peer_addr)
             .map_or_else(|| peer_addr.to_string(), Clone::clone);
         let snapshot_bucket = snapshot.peers.remove(peer_addr);
-        let Some((remote_asn, configured_families, selector)) = neighbor_map.get(peer_addr) else {
+        let Some((remote_asn, negotiated_families, selector)) = neighbor_map.get(peer_addr) else {
             report.incomparable_reasons.push(format!(
                 "peer {peer_display}: not configured on the daemon; equality refused"
             ));
@@ -459,10 +462,10 @@ async fn run(connection: Connection, opts: &AdvertisedDiffOpts) -> Result<(Strin
         let mut family_unavailable = false;
         for family in &family_filter {
             let name = family_name(*family);
-            if !configured_families.iter().any(|f| f == name) {
+            if !negotiated_families.iter().any(|f| f == name) {
                 report.incomparable_reasons.push(format!(
-                    "peer {peer_display}: requested family {name} is not configured; \
-                     equality refused"
+                    "peer {peer_display}: requested family {name} was not negotiated or \
+                     negotiation is unavailable; equality refused"
                 ));
                 family_unavailable = true;
             }
@@ -1464,7 +1467,7 @@ mod tests {
         let older = row("192.0.2.6", "", 65006, RemoteAsnMode::Unspecified);
         let mut retained = row("192.0.2.7", "", 65007, RemoteAsnMode::Numeric);
         retained.retention_only = Some(true);
-        let map = live_neighbor_map(&[
+        let rows = [
             bound,
             unbound,
             down_external,
@@ -1472,7 +1475,8 @@ mod tests {
             numeric,
             older,
             retained,
-        ]);
+        ];
+        let map = live_neighbor_map(&rows);
         let entry = |addr: &str| {
             map.get(&addr.parse::<IpAddr>().unwrap())
                 .map(|(asn, _, selector)| (*asn, selector.as_str()))
@@ -1493,6 +1497,11 @@ mod tests {
                 address: addr.to_string(),
                 remote_asn: asn,
                 families: vec!["ipv4_unicast".to_string(), "ipv6_unicast".to_string()],
+                ..Default::default()
+            }),
+            negotiation_available: Some(true),
+            negotiated_session: Some(server_proto::NegotiatedSessionState {
+                families: vec!["ipv4_unicast".into(), "ipv6_unicast".into()],
                 ..Default::default()
             }),
             ..Default::default()
@@ -2229,27 +2238,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn requested_family_not_configured_refuses_equal_verdict() {
+    async fn requested_family_requires_observed_negotiation() {
         let file = snapshot_file(&[
             header_line(),
             route_line("10.0.0.0/24", None),
             trailer_line(1),
         ]);
         let server = spawn_mock_server(None).await;
-        *server.state.list_neighbors_response.lock().await = vec![server_proto::NeighborState {
-            config: Some(server_proto::NeighborConfig {
-                address: PEER.to_string(),
-                remote_asn: PEER_ASN,
-                families: vec!["ipv4_unicast".to_string()],
-                ..Default::default()
-            }),
-            ..Default::default()
-        }];
         let mut v6 = opts(file.path());
-        v6.families = vec!["ipv6_unicast".to_string()];
+        v6.peers = vec![PEER.into()];
+        v6.families = vec!["ipv6_unicast".into()];
+        let mut peer = neighbor(PEER, PEER_ASN);
+        peer.negotiated_session
+            .as_mut()
+            .unwrap()
+            .families
+            .truncate(1);
+        for available in [Some(true), Some(false), None] {
+            peer.negotiation_available = available;
+            if available != Some(true) {
+                peer.negotiated_session = None;
+            }
+            *server.state.list_neighbors_response.lock().await = vec![peer.clone()];
+            *server.state.list_route_pages.lock().await = vec![page(vec![], "", 0)];
+            let (rendered, code) = run_against(&server, &v6).await.unwrap();
+            assert_eq!(code, EXIT_INCOMPARABLE, "output was:\n{rendered}");
+            assert!(rendered.contains("family ipv6_unicast"));
+        }
+        assert!(server.state.list_route_requests.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn requested_family_not_configured_refuses_equal_verdict() {
+        let file = snapshot_file(&[header_line(), trailer_line(0)]);
+        let server = spawn_mock_server(None).await;
+        let mut peer = neighbor(PEER, PEER_ASN);
+        peer.config.as_mut().unwrap().families.truncate(1);
+        peer.negotiated_session = None;
+        *server.state.list_neighbors_response.lock().await = vec![peer];
+        let mut v6 = opts(file.path());
+        v6.peers = vec![PEER.into()];
+        v6.families = vec!["ipv6_unicast".into()];
         let (rendered, code) = run_against(&server, &v6).await.unwrap();
         assert_eq!(code, EXIT_INCOMPARABLE, "output was:\n{rendered}");
-        assert!(rendered.contains("family ipv6_unicast is not configured"));
+        assert!(rendered.contains("family ipv6_unicast"));
     }
 
     #[tokio::test]
