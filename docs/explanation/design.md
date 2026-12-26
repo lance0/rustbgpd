@@ -555,10 +555,16 @@ Added 2026-04 per ADR-0050. Extends the RIB / transport / gRPC stack with a para
 routes in pages. The index stores a fingerprint and a slot number, so growing
 the index does not move the routes. Lookups check the full key in the slot.
 
-`AdjRibOut` uses the same layout for VPNv4 and VPNv6, both for individual
-receivers and for update groups. The key includes the route distinguisher,
-prefix and Add-Path ID. A separate index lists the advertised path IDs for
-each route distinguisher and prefix, storing a single ID inline.
+Received VPNv4 and VPNv6 routes share one set of pages per peer. Path ID
+zero, the ordinary case without Add-Path, uses the same compact index as
+EVPN. Nonzero IDs use the ordered path index. A lookup by route distinguisher
+and prefix returns zero first if present, then the other IDs in order.
+Adding or removing a sibling leaves the other paths’ slot numbers unchanged.
+
+`AdjRibOut` uses the compact index for every VPNv4 and VPNv6 path ID, both
+for individual receivers and for update groups. The key includes the route
+distinguisher, prefix and Add-Path ID. A separate index lists the advertised
+path IDs for each route distinguisher and prefix, storing a single ID inline.
 
 The VPN best table uses the same pages but selects one winner per route
 distinguisher and prefix. Its path ID and install time belong to the winner,
