@@ -1892,7 +1892,7 @@ impl GroupRibOut {
             }
             match self.rs_slot_change(source, member, key, rs) {
                 SlotChange::Same => {}
-                SlotChange::Announce(row) => changes.announce.push(*row),
+                SlotChange::Announce(row) => changes.push(*row),
                 SlotChange::Withdraw => changes.withdraw.push(key),
             }
         };

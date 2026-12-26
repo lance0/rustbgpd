@@ -10979,7 +10979,7 @@ impl RibManager {
             }
         }
         if let Some(supplement) = inventory.supplements.get(&peer) {
-            for (row, _) in &supplement.announce {
+            for row in &supplement.announce {
                 self.replacement_checkpoint(false);
                 #[cfg(test)]
                 super::slice_timing::record_work("reserved_supplement", 1);
@@ -11416,6 +11416,8 @@ impl RibManager {
                 });
                 let supplement = inventory.supplements.entry(peer).or_default();
                 supplement.announce.extend(changes.announce);
+                let next_hops = changes.next_hop_override;
+                supplement.next_hop_override.extend(next_hops);
                 supplement.withdraw.extend(changes.withdraw);
                 true
             });
@@ -11424,6 +11426,11 @@ impl RibManager {
                     && self.peer_rs_control.contains_key(&peer)
                     && private);
             let held = held && !ruled_refusal;
+            // The member's own rows go out as they are, unless they are read
+            // again once its envelopes are reserved.
+            let mut own = (!private)
+                .then(|| inventory.supplements.remove(&peer))
+                .flatten();
             let (view, encode) = if held {
                 let view = held_inventory[mask - 1].get_or_insert_with(|| {
                     self.held_policy_shared_payload(destination, mask, &inventory)
@@ -11454,12 +11461,16 @@ impl RibManager {
                     source,
                     destination,
                     view,
+                    &mut own,
                     &inventory.withdraw,
                     slots,
                     encode,
                     &mut probe_cache,
                 )
             };
+            if let Some(own) = own {
+                inventory.supplements.insert(peer, own);
+            }
             if handback.is_some() && result.is_ok() {
                 let rows = self.withdrawn_rows(peer, &moved);
                 if let Some(left) = withdrawn_lookups.checked_sub(rows) {
@@ -11825,6 +11836,7 @@ impl RibManager {
         source: usize,
         destination: usize,
         inventory: &super::update_groups::BatchedTransitionInventory,
+        own: &mut Option<super::update_groups::BatchedMemberSupplement>,
         shared_withdraw: &[(Prefix, u32)],
         withdrawn_slots: Option<&[Option<WithdrawnSlot>]>,
         shared_encode: Option<&Arc<crate::update::SharedGroupEncode>>,
@@ -11846,7 +11858,7 @@ impl RibManager {
         if snapshot.owner_id() != encoder.owner_id() {
             return Err((ExactExport, "exact-export encoder churned"));
         }
-        let supplement = inventory.supplements.get(&peer);
+        let supplement = own.as_ref().or_else(|| inventory.supplements.get(&peer));
         let supplement_announce = supplement.map_or(0, |entry| entry.announce.len());
         // A key leaving the table is withdrawn only from members that held
         // it in the source group, which is still authoritative here: never
@@ -11923,16 +11935,16 @@ impl RibManager {
                 .map_err(|reason| (ExactExport, reason))?;
             }
             // Probe the member-scoped lane substitutions.
-            if let Some(entry) = supplement {
+            if let Some(entry) = own.as_ref().or_else(|| inventory.supplements.get(&peer)) {
                 let checked = if paged { entry.encoded } else { 0 };
-                for (route, next_hop) in &entry.announce[checked..] {
+                for (route, next_hop_override) in entry.rows().skip(checked) {
                     self.replacement_checkpoint(false);
                     #[cfg(test)]
                     super::slice_timing::record_work("encoded_rows", 1);
                     if snapshot
                         .probe_announcement(crate::update::ExactExportCandidate::Unicast {
                             route,
-                            next_hop_override: next_hop.as_ref(),
+                            next_hop_override,
                         })
                         .is_err()
                     {
@@ -12100,19 +12112,21 @@ impl RibManager {
                 }
             }
             if let Some(permit) = supplement_permit {
-                let (announce, next_hop_override): (
-                    Vec<crate::route::Route>,
-                    Vec<Option<rustbgpd_policy::NextHopAction>>,
-                ) = supplement
-                    .map(|entry| {
-                        entry
-                            .announce
-                            .iter()
-                            .inspect(|_| self.replacement_checkpoint(false))
-                            .cloned()
-                            .unzip()
-                    })
-                    .unwrap_or_default();
+                let (announce, next_hop_override) = if let Some(own) = own {
+                    let next_hops = std::mem::take(&mut own.next_hop_override);
+                    (std::mem::take(&mut own.announce), next_hops)
+                } else {
+                    let own = inventory.supplements.get(&peer);
+                    own.into_iter()
+                        .flat_map(super::update_groups::BatchedMemberSupplement::rows)
+                        .inspect(|_| {
+                            self.replacement_checkpoint(false);
+                            #[cfg(test)]
+                            super::slice_timing::record_work("own_row_copies", 1);
+                        })
+                        .map(|(route, next_hop)| (route.clone(), next_hop.cloned()))
+                        .unzip()
+                };
                 envelopes.push((
                     permit,
                     OutboundRouteUpdate {

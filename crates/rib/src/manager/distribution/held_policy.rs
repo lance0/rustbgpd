@@ -421,9 +421,8 @@ impl RibManager {
         let proof = self
             .initial_group_admitted(peer)
             .expect("held policy member has a complete proof");
-        let announce = lane
-            .announce
-            .iter()
+        let (announce, next_hop_override) = lane
+            .rows()
             .filter(|(r, _)| {
                 self.replacement_checkpoint(false);
                 mask & (1 << usize::from(matches!(r.prefix, Prefix::V6(_)))) == 0
@@ -433,8 +432,8 @@ impl RibManager {
                             .and_then(|entry| entry.local_source)
                             .is_some_and(|s| s.deferral_exempt))
             })
-            .cloned()
-            .collect();
+            .map(|(route, next_hop)| (route.clone(), next_hop.cloned()))
+            .unzip();
         let withdraw = lane
             .withdraw
             .iter()
@@ -447,6 +446,7 @@ impl RibManager {
             .collect();
         let supplement = BatchedMemberSupplement {
             announce,
+            next_hop_override,
             encoded: 0,
             withdraw,
         };

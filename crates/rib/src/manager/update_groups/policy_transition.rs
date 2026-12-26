@@ -2466,11 +2466,9 @@ impl RibManager {
             };
             match row.own {
                 OwnSlot::Controlled(SlotChange::Same) | OwnSlot::Same => {}
-                OwnSlot::Controlled(SlotChange::Announce(row)) => supplements
-                    .entry(route.peer)
-                    .or_default()
-                    .announce
-                    .push(*row),
+                OwnSlot::Controlled(SlotChange::Announce(row)) => {
+                    supplements.entry(route.peer).or_default().push(*row);
+                }
                 OwnSlot::Controlled(SlotChange::Withdraw) => supplements
                     .entry(route.peer)
                     .or_default()
@@ -2480,12 +2478,10 @@ impl RibManager {
                     let supplement = supplements.entry(route.peer).or_default();
                     if supplement.announce.capacity() == 0 {
                         checkpoint(true);
-                        supplement.announce.reserve_exact(source_count());
+                        supplement.reserve_exact(source_count());
                         checkpoint(true);
                     }
-                    supplement
-                        .announce
-                        .push((entry.route.clone(), entry.nh.clone()));
+                    supplement.push((entry.route.clone(), entry.nh.clone()));
                 }
                 OwnSlot::Withdraw => {
                     let supplement = supplements.entry(route.peer).or_default();

@@ -351,23 +351,24 @@ fn a_client_that_stays_can_own_the_best_path() {
 }
 
 /// Whatever the number of clients, no turn encodes more than the rows of its
-/// own pages, or moves the rows of the pages before it to a larger list.
+/// own pages, or moves the rows of the pages before it to a larger list. The
+/// last one copies no client's own rows.
 #[test]
 fn no_turn_encodes_or_moves_what_other_pages_did() {
     let work = || {
-        ["encoded_rows", "reload_rows_moved"]
+        ["encoded_rows", "reload_rows_moved", "own_row_copies"]
             .map(|stage| group_work().get(stage).copied().unwrap_or(0))
     };
     for rows in [8 * 1024, 32 * 1024] {
         let most = [8, 32].map(|clients| {
             let (mut exchange, mut response) = reloading(clients, rows);
-            let mut most = [0; 2];
+            let mut most = [0; 3];
             let start = work();
             while exchange.manager.first_group_build.is_some() {
                 let before = work();
                 exchange.manager.advance_first_group_build();
                 let after = work();
-                most = [0, 1].map(|i| most[i].max(after[i] - before[i]));
+                most = [0, 1, 2].map(|i| most[i].max(after[i] - before[i]));
             }
             assert_eq!(response.try_recv().unwrap().unwrap(), []);
             assert_paced_fallbacks_where(
@@ -382,7 +383,7 @@ fn no_turn_encodes_or_moves_what_other_pages_did() {
         eprintln!("rows={rows} most in a turn={most:?}");
         assert_eq!(most[0], most[1]);
         assert!(most[0][0] <= 4 * 1024, "{most:?}");
-        assert_eq!(most[0][1], 0, "{most:?}");
+        assert_eq!(most[0][1..], [0, 0], "{most:?}");
     }
 }
 

@@ -174,7 +174,7 @@ impl RejectedBatchedInventory {
             if !retire_inventory_vec(&mut supplement.announce, budget) || *budget == 0 {
                 return false;
             }
-            // Withdrawal keys are Copy; only their allocation remains.
+            // The other rows own nothing; only their allocations remain.
             *budget -= 1;
             supplements.remove(&source);
         }
@@ -231,7 +231,7 @@ pub(super) fn retire_supplements(
         if !retire_inventory_vec(&mut supplement.announce, budget) || *budget == 0 {
             return false;
         }
-        // Withdrawal keys are Copy; only their allocation remains.
+        // The other rows own nothing; only their allocations remain.
         *budget -= 1;
         supplements.remove(&source);
     }

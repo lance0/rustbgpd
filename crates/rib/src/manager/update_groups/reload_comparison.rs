@@ -165,8 +165,9 @@ impl ReloadComparison {
                 OwnRow::None => None,
                 OwnRow::Announce => {
                     supplement.announce.swap_remove(index);
+                    supplement.next_hop_override.swap_remove(index);
                     let moved = supplement.announce.get(index);
-                    moved.map(|(route, _)| route.prefix)
+                    moved.map(|route| route.prefix)
                 }
                 OwnRow::Withdraw => {
                     supplement.withdraw.swap_remove(index);
@@ -257,11 +258,11 @@ impl ReloadComparison {
                     });
                     let most = rows[0].max(rows[1]);
                     let spare = most.min(registration_page_rows());
-                    supplement.announce.reserve_exact(most + spare);
+                    supplement.reserve_exact(most + spare);
                 }
                 #[cfg(test)]
                 count_growth(&supplement.announce);
-                supplement.announce.push(announced);
+                supplement.push(announced);
             } else {
                 rows.own = OwnRow::Withdraw;
                 rows.own_index = position(supplement.withdraw.len());
@@ -308,11 +309,11 @@ impl ReloadComparison {
             }
             if matches!(rows.own, OwnRow::Announce) {
                 let source = new.table.unicast_slot(slot).expect("staged row").peer;
-                let own = &self.supplements[&source].announce;
-                let (route, next_hop) = &own[rows.own_index as usize];
+                let own = &self.supplements[&source];
+                let index = rows.own_index as usize;
                 candidates.push(ExactExportCandidate::Unicast {
-                    route,
-                    next_hop_override: next_hop.as_ref(),
+                    route: &own.announce[index],
+                    next_hop_override: own.next_hop_override[index].as_ref(),
                 });
             }
         }
@@ -706,9 +707,9 @@ impl RibManager {
             let rows = inventory.supplements.iter();
             let rows = rows.filter(|(peer, _)| members.contains(peer));
             rows.map(|(&peer, own)| {
-                let announce = own.announce.iter();
-                let announce: HashMap<Prefix, _> = announce
-                    .map(|(route, nh)| (route.prefix, (row(route), nh.clone())))
+                let announce: HashMap<Prefix, _> = own
+                    .rows()
+                    .map(|(route, nh)| (route.prefix, (row(route), nh.cloned())))
                     .collect();
                 let mut withdraw = own.withdraw.clone();
                 withdraw.sort_unstable();
@@ -721,13 +722,14 @@ impl RibManager {
         if let Some(encoded) = &paged.encoded {
             let own = paged.supplements.values().flat_map(|own| {
                 assert_eq!(own.encoded, own.announce.len());
-                own.announce.iter().map(|(route, nh)| (route, nh))
+                own.rows()
             });
-            let rows = paged.announce.iter().zip(&*paged.next_hop_override);
-            for (route, next_hop) in rows.chain(own) {
+            let next_hops = paged.next_hop_override.iter().map(Option::as_ref);
+            let rows = paged.announce.iter().zip(next_hops);
+            for (route, next_hop_override) in rows.chain(own) {
                 let candidate = ExactExportCandidate::Unicast {
                     route,
-                    next_hop_override: next_hop.as_ref(),
+                    next_hop_override,
                 };
                 let result = encoded.encoder.probe_announcement(candidate);
                 let len = result.expect("the pages encoded this row").encoded_len;
