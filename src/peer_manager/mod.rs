@@ -31,7 +31,9 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
-use crate::config::{Config, raw_config_document_bounded};
+#[cfg(test)]
+use crate::config::BGP_PORT;
+use crate::config::{Config, DIAL_PORT, raw_config_document_bounded};
 use crate::policy_admin::{
     global_policy_chains_from_config, named_neighbor_set_from_config,
     named_neighbor_sets_from_config, named_peer_group_from_config, named_peer_groups_from_config,
@@ -83,7 +85,6 @@ pub(super) fn boxed<F: Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>
 
 const DEFAULT_HOLD_TIME: u16 = rustbgpd_fsm::DEFAULT_HOLD_TIME;
 const DEFAULT_CONNECT_RETRY_SECS: u32 = crate::config::DEFAULT_CONNECT_RETRY_SECS;
-const BGP_PORT: u16 = 179;
 const BMP_STATS_INTERVAL_SECS: u64 = 60;
 
 /// The current policy-transaction phase used to label operator-read waits.
@@ -2625,9 +2626,9 @@ impl PeerManager {
         });
         let remote_addr = match (config.address, scope_id) {
             (IpAddr::V6(v6), Some(scope_id)) => {
-                SocketAddr::V6(std::net::SocketAddrV6::new(v6, BGP_PORT, 0, scope_id))
+                SocketAddr::V6(std::net::SocketAddrV6::new(v6, DIAL_PORT, 0, scope_id))
             }
-            _ => SocketAddr::new(config.address, BGP_PORT),
+            _ => SocketAddr::new(config.address, DIAL_PORT),
         };
         let mut transport = TransportConfig::new(peer, remote_addr);
         transport.local_forwarding_state =

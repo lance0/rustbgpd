@@ -22,7 +22,11 @@ pub(super) const DEFAULT_DYNAMIC_NEIGHBOR_LIMIT: u32 = 100;
 /// non-config peer construction both apply the same default, so peers
 /// built outside config resolution can never sit on a stale value.
 pub(crate) const DEFAULT_CONNECT_RETRY_SECS: u32 = 5;
-pub(super) const BGP_PORT: u16 = 179;
+pub(crate) const BGP_PORT: u16 = 179;
+/// The port a neighbor is dialed on. Unit tests run real sessions against
+/// loopback addresses, where whatever serves the BGP port of the machine would
+/// answer; nothing can listen on port 0, so their dials are always refused.
+pub(crate) const DIAL_PORT: u16 = if cfg!(test) { 0 } else { BGP_PORT };
 
 #[cfg(test)]
 pub(super) static PERSISTENCE_PROBE_DIRECT_MAPS: std::sync::atomic::AtomicUsize =
