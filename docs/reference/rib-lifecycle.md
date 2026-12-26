@@ -694,8 +694,9 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   (RFC 8955, section 6, and RFC 9117) holds the rules before those routes and
   checks them again as the routes arrive. A rule that changes later, also
   between two pages, uses normal FlowSpec delivery. The same applies to a
-  resync, which also withdraws the rules that are gone. With more rules, the
-  table or the resync goes out in one turn, counted `ineligible_shape`. If
+  resync, which also withdraws the rules that are gone: at most 1,024 more,
+  because a client that holds more than that is resynced in one turn. With more
+  rules, the table or the resync goes out in one turn, counted `ineligible_shape`. If
   the number passes 1,024 during the pages, they go on, but a paged group
   build ends and counts `first_group_build/source_changed`. The table then
   goes out in one turn if there are still too many rules. Otherwise the build
@@ -863,7 +864,8 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   Clients that join together are served in join order: the oldest one that
   can take rows gets the next page. One that stops reading is passed over
   until it reads again. Clients that owe other routes keep their turns.
-  A client that waits for its first page cannot fall behind the change log.
+  A client that waits for its first page cannot fall behind the change log,
+  unless a route change was already denied for it or blocked by its role.
   Raising or removing an outbound prefix limit during the join keeps the
   table paged. If the limit withheld routes, the scan starts over and skips
   unchanged paths the client already has. After a raise, the limit still
@@ -1352,7 +1354,7 @@ change can still send its own delta to a waiting ORR client whose writer has
 room. Explicit recovery retries the receivers affected by the
 operation. A policy replacement retries its affected peers before replying.
 A refresh retries the requester. An RT-Constrain change retries the
-receiver whose membership changed. An ORR change retries nobody at once: it
+receiver whose membership changed, if it was behind. An ORR change retries nobody at once: it
 marks the clients of each changed vantage dirty for the tick, which fires
 every 10 ms while such a client's writer has room. An unrelated dirty member
 waits for the tick, normally about one second after it went dirty. A full
@@ -1495,12 +1497,23 @@ membership does nothing. A changed one is applied in the same turn:
   filter, with no policy evaluation
   (`apply_rtc_membership_delta_to_grouped_member` in
   [`update_groups.rs`](../../crates/rib/src/manager/update_groups.rs)).
-  Its EVPN rows, which stay private, are restaged in the same turn. A
+  Its EVPN rows, which stay private, are compared in the same turn. A
   member that still owes a selection-release resync is also marked dirty,
-  since the delta cannot settle the families the release skipped.
-- Any other receiver is marked dirty and resynced as a whole peer
-  (`an_rt_constrain_change_mid_walk_resyncs_the_private_receiver` in
+  since the delta cannot settle the families the release skipped. The keys
+  that the member was sent are copied only when the send is refused.
+- Any other receiver has its VPN and EVPN rows, and no others, compared
+  with what it was sent. The difference goes out as ordinary updates
+  within the free credit, and the rest is owed by key
+  (`a_target_change_reads_and_sends_no_unicast_row` in
+  [`tests/rtc_change.rs`](../../crates/rib/src/manager/tests/rtc_change.rs)).
+- It is marked dirty and resynced as a whole peer instead while it is
+  behind, while a selection hold or its release is open, or while it gets
+  a table in pages (`settled_for_membership_change` in
+  [`outbound_owing.rs`](../../crates/rib/src/manager/outbound_owing.rs),
+  `an_rt_constrain_change_mid_walk_resyncs_the_private_receiver` in
   [`tests/owed_vpn_cursor.rs`](../../crates/rib/src/manager/tests/owed_vpn_cursor.rs)).
+- The first interest of a receiver with no VPN or EVPN rows yet starts
+  those tables in pages, from the size at which other first tables do.
 
 Not measured: a refresh, ORF or membership change at one million routes,
 for any shape.

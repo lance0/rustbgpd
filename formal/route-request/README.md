@@ -92,7 +92,7 @@ are relative to `crates/rib/src/manager/` unless they start with `crates/`.
 | Action | Rust path |
 |---|---|
 | `Open`, `Unlock` | `peer_lifecycle.rs` registers initial ORF and RT membership holds and sends the initial table. `update_groups.rs::handle_peer_family_sendable` preserves a held marker before regrouping. |
-| `Membership`, `Stage`, `Change` | `mod.rs::set_rt_membership` captures the old view. `update_groups.rs::apply_rtc_membership_delta_to_grouped_member` records keys leaving membership in `pending_extra_withdraws` for a dirty member. |
+| `Membership`, `Stage`, `Change` | `mod.rs::set_rt_membership` publishes the new membership. `update_groups.rs::apply_rtc_membership_delta_to_grouped_member` sends the difference. If the writer refuses it, the old view is captured under the old membership. Keys leaving membership of a dirty member are recorded in `pending_extra_withdraws`. |
 | `Complete`, `Expire`, `Release` | `mod.rs::rtc_membership_complete`, `expire_eor_holds`, `release_orf_eor_hold`; `eor_hold.rs::rt_membership_completed_while_deferred`; `selection_deferral.rs` rebuilds membership before `publish_rebuilt_rt_memberships`. |
 | `Defer`, `Touch`, `Request` | `distribution/mod.rs::handle_peer_orf_update`, `distribution/unicast.rs` and `route_refresh.rs::send_route_refresh_response_with_readiness`. The first response can supply the initial table instead of sending BoRR. |
 | `Plain`, `Release` | `selection_deferral.rs::finish_selection_marker_peer` settles the marker before `finish_selection_refresh`. See `tests/selection_deferral_orf_edges.rs::withheld_orf_family_refreshed_under_selection_keeps_its_refresh_markers`. |

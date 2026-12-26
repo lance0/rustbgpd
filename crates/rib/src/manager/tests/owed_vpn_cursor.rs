@@ -1136,6 +1136,14 @@ fn a_dirty_resync_inside_a_vpn_hold_loses_no_withdrawal() {
 /// receiver loop (which skips a receiver owed the family whole).
 #[test]
 fn a_dataset_swap_behind_a_vpn_cursor_withdraws_a_row_already_sent() {
+    // One generation is re-evaluated through the keys it changes, a skipped
+    // one through a full pass per group.
+    for skipped_generation in [false, true] {
+        dataset_swap_behind_a_vpn_cursor(skipped_generation);
+    }
+}
+
+fn dataset_swap_behind_a_vpn_cursor(skipped_generation: bool) {
     use rustbgpd_policy::datasets::{DatasetBindings, DatasetData, DatasetHandle, DatasetKind};
     use rustbgpd_policy::rpol::RpolFile;
     use rustbgpd_policy::sets::{PrefixSet, PrefixSetEntry, SetStore};
@@ -1200,6 +1208,9 @@ fn a_dataset_swap_behind_a_vpn_cursor_withdraws_a_row_already_sent() {
     let denied = [read, read ^ 1, unread, unread ^ 1];
     let kept: Vec<u32> = (0..ROWS).filter(|index| !denied.contains(index)).collect();
     let prior = handle.pin();
+    if skipped_generation {
+        assert!(handle.refresh(allowed(&[])).is_some());
+    }
     assert!(handle.refresh(allowed(&kept)).is_some());
     let (reply, mut result) = oneshot::channel();
     manager.handle_update(RibUpdate::ReevaluatePeerExportPolicies {
