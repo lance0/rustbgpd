@@ -12,3 +12,5 @@
   change. The daemon still stops when a neighbor runs a new policy and does not
   take the old one back, and when a reload or peer-group edit changes both
   policies of a neighbor and its session takes only the import policy.
+  A dataset reload now asks a busy session a second time to re-evaluate its
+  routes, within 2 seconds, before the reload fails.

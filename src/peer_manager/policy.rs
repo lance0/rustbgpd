@@ -7373,7 +7373,12 @@ impl PeerManager {
             if dependent.import
                 && *is_established
                 && let Err(failure) = self
-                    .soft_reset_in_reporting_delivery(dependent.peer.clone(), Vec::new(), true)
+                    .send_policy_refresh_with_retry(
+                        &dependent.peer,
+                        None,
+                        &mut window,
+                        operator_reads,
+                    )
                     .await
             {
                 let message = format!(

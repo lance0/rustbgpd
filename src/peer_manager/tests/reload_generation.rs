@@ -54,6 +54,10 @@ struct GenerationSessionCounters {
     answer_runtime_updates: AtomicU32,
     runtime_remove_private_as: Mutex<Option<rustbgpd_transport::RemovePrivateAs>>,
     route_refreshes: AtomicU32,
+    /// This many Route Refresh requests find the session in one long turn,
+    /// three times the wait for an answer. Requests queued behind one are
+    /// taken together with it.
+    long_turns: AtomicU32,
     on_refresh: Mutex<Option<import_repair::RefreshHook>>,
     on_down_read: Mutex<Option<import_repair::DownHook>>,
     down_reads: AtomicU32,
@@ -88,8 +92,10 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
     let counters = Arc::new(GenerationSessionCounters::default());
     let in_task = counters.clone();
     let task = tokio::spawn(async move {
+        let mut queued = 0;
         while let Some(command) = session_rx.recv().await {
             let command = crate::peer_manager::test_support::acknowledge_test_shutdown(command);
+            queued = usize::saturating_sub(queued, 1);
             match command {
                 PeerCommand::UpdateImportPolicy {
                     policy,
@@ -173,12 +179,24 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                     }
                 }
                 PeerCommand::SendRouteRefresh {
-                    afi, safi, reply, ..
+                    afi,
+                    safi,
+                    ticket,
+                    reply,
+                    ..
                 } => {
+                    if queued == 0 && in_task.long_turns.load(Ordering::SeqCst) > 0 {
+                        in_task.long_turns.fetch_sub(1, Ordering::SeqCst);
+                        tokio::time::sleep(PEER_LIFECYCLE_COMMAND_TIMEOUT * 3).await;
+                        queued = session_rx.len() + 1;
+                    }
                     in_task.refresh_families.lock().unwrap().push((afi, safi));
                     in_task.route_refreshes.fetch_add(1, Ordering::SeqCst);
                     if let Some(answer) = in_task.on_refresh.lock().unwrap().take() {
                         answer(reply);
+                        continue;
+                    }
+                    if !ticket.claim() {
                         continue;
                     }
                     let outcome = in_task
@@ -5100,11 +5118,15 @@ async fn dataset_generation_lost_import_ack_fences_with_required_debt() {
     let old_snapshot = Arc::downgrade(&reader);
     let mut harness = GenerationHarness::new(&prior);
     let peer = key("10.0.0.2".parse().unwrap());
+    // The request and its retry.
     harness.counters[&peer.address]
         .refresh_failures
         .lock()
         .unwrap()
-        .push_back(rustbgpd_transport::PeerCommandError::ReplyDropped);
+        .extend(std::iter::repeat_n(
+            rustbgpd_transport::PeerCommandError::ReplyDropped,
+            2,
+        ));
     let (candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
     let outcome = Box::pin(
         harness
