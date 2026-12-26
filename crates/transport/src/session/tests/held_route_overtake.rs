@@ -707,6 +707,7 @@ async fn unlock_ipv6_via_runtime_config(session: &mut PeerSession) {
             .handle_command(PeerCommand::UpdateRuntimeConfig {
                 refusable: true,
                 config: Box::new(update),
+                ticket: crate::CommandTicket::default(),
                 reply,
             })
             .await,

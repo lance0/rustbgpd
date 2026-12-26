@@ -1015,3 +1015,78 @@ async fn a_full_writer_is_refused_its_complete_feed_before_the_feed_is_built() {
         );
     }
 }
+
+/// A departure page that a full writer refuses makes the member dirty, and
+/// that captures its whole EVPN table. The page keeps its worker, so this
+/// table-sized walk must hand the worker over itself.
+#[test]
+fn a_refused_departure_page_hands_its_worker_over_for_the_evpn_capture() {
+    use super::lifecycle::{test_peer_up, test_session_routes_received};
+    let source = peer_v4(Ipv4Addr::new(198, 51, 100, 1));
+    let prefix = |n: u32| Ipv4Prefix::new(Ipv4Addr::from(0x0a01_0000 + n), 32);
+    let mut pass = OwnedPass::new(2, 512, false);
+    let member = pass.peers[0];
+    let manager = &mut pass.manager;
+    let (source_tx, _source_rx) = mpsc::channel(64);
+    manager.handle_update(test_peer_up(source, 1, source_tx));
+    manager.handle_update(test_session_routes_received(
+        source,
+        1,
+        (0..1_024)
+            .map(|n| make_route(prefix(n), Ipv4Addr::new(198, 51, 100, 1)))
+            .collect(),
+    ));
+    drain_route_chunks(manager);
+    for output in &mut pass.outputs {
+        while output.try_recv().is_ok() {}
+    }
+    assert!(!manager.dirty_peers.contains(&member));
+    // The member has rejection work in every page: each prefix was denied once.
+    manager.policy_filtered_routes.insert(
+        member,
+        (0..1_024)
+            .map(|n| {
+                let prefix = Prefix::V4(prefix(n));
+                let key = crate::manager::PolicyFilteredRouteKey {
+                    target_peer: member,
+                    source_peer: source,
+                    prefix,
+                    path_id: 0,
+                };
+                (prefix, crate::manager::PolicyFilteredBucket::One(key))
+            })
+            .collect(),
+    );
+    while manager.outbound_peers[&member]
+        .try_send(OutboundRouteUpdate::default())
+        .is_ok()
+    {}
+    let rows = Arc::new(AtomicUsize::new(0));
+    let kept = Arc::new(AtomicUsize::new(0));
+    manager.replacement_readiness_test_hook = Some(Arc::new({
+        let (rows, kept) = (rows.clone(), kept.clone());
+        move |seam| {
+            if seam == "capture_evpn" {
+                rows.fetch_add(1, Ordering::SeqCst);
+                if crate::manager::executor_handoffs().1 == 0 {
+                    kept.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+    }));
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: source,
+        session_id: 1,
+    });
+    assert!(manager.source_departure.is_some());
+    while manager.source_departure.is_some() {
+        manager.poll_source_departure_turn();
+    }
+    assert!(manager.dirty_peers.contains(&member));
+    assert!(rows.load(Ordering::SeqCst) >= 512, "{rows:?} rows");
+    assert_eq!(
+        kept.load(Ordering::SeqCst),
+        0,
+        "of {rows:?} capture steps ran without a handoff"
+    );
+}

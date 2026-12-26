@@ -17,7 +17,7 @@ use crate::PeerId;
 use crate::loc_rib::{REGISTRATION_PAGE_SIZE, registration_page_rows};
 use crate::manager::distribution::{ReleaseDistribution, ReleaseSelection};
 use crate::manager::outbound_owing::OwedFamily;
-use crate::manager::update_groups::admitted_recovery::{Key, SnapshotHandle};
+use crate::manager::update_groups::admitted_recovery::{AdmittedKeyView, Key, SnapshotHandle};
 use crate::outbound_credit::CHUNK_ROWS;
 
 // A release page goes out in one chunk.
@@ -352,6 +352,31 @@ impl RibManager {
             {
                 self.unicast_release.late_joins[index].insert(LateJoin::Ready(peer));
                 pending = true;
+            }
+        }
+        // Before the initial dump can take a pool of the whole group table,
+        // join the running list and the other family's list if still live.
+        // All bits start clear, including the pages sent before this session.
+        let ledger = &self.pending_group_admitted;
+        if pending
+            && self.grouped_unicast_only(peer)
+            && ledger
+                .get(&peer)
+                .is_some_and(AdmittedKeyView::takes_group_pool)
+        {
+            let lists = ledger.live_release_lists(self.unicast_release.key_lists);
+            // A table that goes out in this turn and has no list left needs the
+            // pool, or each client would note all of its keys.
+            let pool = [Afi::Ipv4, Afi::Ipv6].into_iter().any(|afi| {
+                !lists.contains(&Some(afi))
+                    && !self.initial_selection_deferred((afi, Safi::Unicast))
+                    && self.indexed_prefixes(afi) > REGISTRATION_PAGE_SIZE
+                    && self.peer_sendable_families[&peer].contains(&(afi, Safi::Unicast))
+            });
+            if !pool {
+                for afi in lists.into_iter().flatten() {
+                    self.join_release_key_list(&[peer], afi);
+                }
             }
         }
         pending

@@ -53,6 +53,7 @@ impl Fixture {
                 afi,
                 safi,
                 replay_retained: true,
+                ticket: crate::CommandTicket::default(),
                 reply,
             })
             .await;
