@@ -6985,9 +6985,16 @@ impl RibManager {
                     } else {
                         announced
                     };
+                    // As for unicast (`note_unusable_routes`): a route that
+                    // cannot be used is as good as withdrawn.
+                    let refusals = !self.peer_unexportable.is_empty();
+                    let unusable = (announced.iter())
+                        .filter(|route| refusals && !crate::srv6::vpn_eligible(route))
+                        .map(crate::route::VpnRibRoute::key);
                     let retired = withdrawn
                         .iter()
                         .cloned()
+                        .chain(unusable)
                         .map(ExactExportKey::Vpn)
                         .collect::<Vec<_>>();
                     self.handle_vpn_routes_received(peer, announced, withdrawn);
@@ -8494,9 +8501,9 @@ impl RibManager {
                         .peers(prefix)
                         .inspect(|_| checkpoint())
                         .any(|peer| {
-                            self.ribs
-                                .get(&peer)
-                                .is_some_and(|rib| rib.iter_prefix(prefix).next().is_some())
+                            self.ribs.get(&peer).is_some_and(|rib| {
+                                rib.iter_prefix(prefix).any(crate::srv6::unicast_eligible)
+                            })
                         })
             }
             // FlowSpec, BGP-LS and RT-Constrain have no per-NLRI index. No
@@ -8545,11 +8552,10 @@ impl RibManager {
             }
             ExactExportKey::Vpn(key) => {
                 self.loc_rib.get_vpn(&key.nlri_key).is_some()
-                    || self
-                        .ribs
-                        .values()
-                        .inspect(|_| checkpoint())
-                        .any(|rib| rib.iter_vpn_for_nlri(&key.nlri_key).next().is_some())
+                    || self.ribs.values().inspect(|_| checkpoint()).any(|rib| {
+                        rib.iter_vpn_for_nlri(&key.nlri_key)
+                            .any(crate::srv6::vpn_eligible)
+                    })
             }
             ExactExportKey::Labeled(key) => {
                 self.loc_rib.get_labeled(&key.prefix).is_some()
@@ -8664,7 +8670,7 @@ impl RibManager {
         let mut refused = Vec::new();
         for (&peer, rejected) in &self.peer_unexportable {
             checkpoint();
-            if lookups <= rejected.len() {
+            if lookups <= distribution::refusal_read_cost(rejected) {
                 for key in &withdrawn {
                     for path_id in 0..=highest(key) {
                         checkpoint();

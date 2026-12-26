@@ -694,8 +694,9 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   (RFC 8955, section 6, and RFC 9117) holds the rules before those routes and
   checks them again as the routes arrive. A rule that changes later, also
   between two pages, uses normal FlowSpec delivery. The same applies to a
-  resync, which also withdraws the rules that are gone. With more rules, the
-  table or the resync goes out in one turn, counted `ineligible_shape`. If
+  resync, which also withdraws the rules that are gone: at most 1,024 more,
+  because a client that holds more than that is resynced in one turn. With more
+  rules, the table or the resync goes out in one turn, counted `ineligible_shape`. If
   the number passes 1,024 during the pages, they go on, but a paged group
   build ends and counts `first_group_build/source_changed`. The table then
   goes out in one turn if there are still too many rules. Otherwise the build

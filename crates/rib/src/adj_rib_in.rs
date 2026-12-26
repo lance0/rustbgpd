@@ -1192,7 +1192,7 @@ impl AdjRibIn {
                 visit();
                 self.prefix_index.remove(prefix);
             }
-            return retired_prefixes.len() - start < budget;
+            return self.unicast_departed();
         }
         let mut candidates = 0usize;
         for _ in 0..budget {
