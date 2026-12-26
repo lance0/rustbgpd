@@ -317,8 +317,8 @@ impl RibManager {
                 manager.resolve_end_of_rib_with_readiness(peer, (afi, safi), resolution);
             });
             self.prune_stale_suppliers(peer);
+            self.prune_exact_export_rejections();
         }
-        self.prune_exact_export_rejections();
     }
 
     /// End-of-RIB stale resolution for one family under the changing-count
