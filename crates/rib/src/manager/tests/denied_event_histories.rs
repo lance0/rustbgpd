@@ -831,6 +831,8 @@ impl World {
         let excuses = &client.excuses[family];
         let what = if !client.may_be_denied.contains(&path) && opened <= applied {
             if applied < client.joined && client.denied_before.contains(&path) {
+                // This session was not told of it.
+                client.told.remove(&path);
                 SESSION_BEFORE
             } else if data_ahead
                 && client
