@@ -270,8 +270,10 @@ impl Row {
             ),
             Self::Refresh(index, failure) => (
                 match failure {
-                    RefreshFailure::SendFailed | RefreshFailure::Unsupported => Kind::Rejected,
-                    RefreshFailure::ReplyDropped | RefreshFailure::TimedOut => Kind::Ambiguous,
+                    RefreshFailure::ReplyDropped => Kind::Ambiguous,
+                    // A timed-out request was withdrawn: the session keeps
+                    // its routes, and the unwind asks again.
+                    _ => Kind::Rejected,
                 },
                 format!("dataset import refresh {}: ", DEPENDENTS[index]),
                 all(),
@@ -721,6 +723,8 @@ enum Failure {
     ExportRises,
     /// The peer's Route Refresh fails.
     Refresh,
+    /// The peer's session is too busy to take the Route Refresh in time.
+    RefreshTimesOut,
     /// A down peer is up at the final check.
     Rises,
     /// A session replacement fails after the dataset step returned `Ok`.
@@ -734,7 +738,7 @@ impl Failure {
             Self::ExportRises => {
                 "dataset dependent 10.0.3.2 established during down-peer export settlement"
             }
-            Self::Refresh => "dataset import refresh 10.0.2.5: ",
+            Self::Refresh | Self::RefreshTimesOut => "dataset import refresh 10.0.2.5: ",
             Self::Rises => "dataset dependent 10.0.3.1 established during refresh settlement",
             Self::AfterOk => "injected reconfigure failure for 10.0.4.1",
         }
@@ -992,6 +996,10 @@ impl RealRib {
             Failure::None => {}
             Failure::ExportRises => script(EXPORT_RISES),
             Failure::Rises => script(RISES),
+            Failure::RefreshTimesOut => self.fail_refresh(PeerCommandError::TimedOut {
+                operation: "send_route_refresh",
+                deadline: Duration::from_millis(500),
+            }),
             Failure::Refresh => self.fail_refresh(PeerCommandError::SendFailed(
                 "scripted writer rejection".to_string(),
             )),
@@ -1329,7 +1337,12 @@ async fn compensated(failure: Failure) {
 
 #[tokio::test(start_paused = true)]
 async fn real_rib_forward_rejection_then_unwind() {
-    for failure in [Failure::ExportRises, Failure::Refresh, Failure::Rises] {
+    for failure in [
+        Failure::ExportRises,
+        Failure::Refresh,
+        Failure::RefreshTimesOut,
+        Failure::Rises,
+    ] {
         Box::pin(compensated(failure)).await;
     }
 }
