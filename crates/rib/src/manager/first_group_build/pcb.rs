@@ -123,7 +123,10 @@ impl FirstGroupPcb {
         }
         loop {
             if self.active.is_none() {
-                if !self.selection.retire(&mut budget) || !self.commit.retire(&mut budget) {
+                if !self.selection.retire(&mut budget)
+                    || !self.commit.write_denials(group, &mut budget)
+                    || !self.commit.retire(&mut budget)
+                {
                     return false;
                 }
                 if self.page.is_empty() {
@@ -157,6 +160,7 @@ impl FirstGroupPcb {
                 continue;
             }
             // No input arrives within a poll, so a forced rank always completes.
+            // It is charged below, so that a second one waits for the next poll.
             let mut unbounded = usize::MAX;
             let spend = if self.forced {
                 &mut unbounded
@@ -177,6 +181,9 @@ impl FirstGroupPcb {
                     self.discard();
                     continue;
                 }
+                if let Some(prepared) = &mut self.prepared {
+                    self.commit.start(group, prefix, prepared);
+                }
             }
             let Some(prepared) = self.prepared.as_mut() else {
                 return false;
@@ -191,6 +198,9 @@ impl FirstGroupPcb {
                 self.prepared.take().expect("prepared prefix"),
             );
             self.active = None;
+            if self.forced {
+                budget = budget.saturating_sub(usize::MAX - unbounded);
+            }
         }
     }
 
@@ -211,6 +221,7 @@ impl FirstGroupPcb {
     pub(super) fn retire(&mut self, group: &mut GroupRibOut, mut budget: usize) -> bool {
         self.discard();
         self.selection.retire(&mut budget)
+            && self.commit.write_denials(group, &mut budget)
             && self.commit.retire(&mut budget)
             && group.retire_first_pcb_page(&mut self.commit, &mut budget, None)
     }
