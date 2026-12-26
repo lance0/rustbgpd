@@ -477,11 +477,12 @@ checks". `config diff` and `diff advertised` follow `diff`(1): 0 no
 differences, 1 differences, 2 an error. The versioned machine formats
 currently include `rbgp-json/2.0` (`-j --json-version 2` for `neighbor`, including
 `summary` and neighbor actions, and for `flowspec` listings), `rbgp-json/1.8`
-(`-j --json-version 1` elsewhere), `rbgp-rib/1.1` (explicit `--json-lines`
+(`-j --json-version 1` elsewhere), `rbgp-rib/1.2` (explicit `--json-lines`
 accepted-unicast listings), `rbgp-ribdiff/1`, and `rbgp-ribsnap/2`. Neighbor
 JSON reports `rib_status` and allows a null `prefixes_sent` in lists and
 detail; FlowSpec version 2 omits the legacy `components` field. The RIB JSON-lines header
-declares `format: "rbgp-rib"` and `format_version: "1.1"`; additive optional
+declares `format: "rbgp-rib"` and `format_version: "1.2"`. Version 1.2 covers
+the optional `route.lease` object, also present in some 1.1 streams. Additive optional
 fields increment the minor version, while incompatible types, meaning, or
 removal require a major version. Its header, route, and terminal count records
 have executable key/type floors. Ordinary `--json` arrays and bounded

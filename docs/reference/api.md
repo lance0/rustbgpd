@@ -2745,7 +2745,7 @@ The same contract backs `rbgp rib --limit N`,
 exact `total_count` plus whether the returned page is complete; it never
 follows a continuation into a potentially changing table on its own. When more
 routes match, human output prints `Next page token: <token>`, `--json` adds
-`next_page_token` to its envelope, and the `rbgp-rib/1.1` JSON-lines `end`
+`next_page_token` to its envelope, and the `rbgp-rib/1.2` JSON-lines `end`
 record carries the same field. Pass it back with `--page-token` and the same
 view, `--limit`, filters, and output mode for the next page. Human output walks
 the live table: a table change does not return `ABORTED`. A matching row present

@@ -251,7 +251,7 @@
         "optional_json_types": {}
       },
       {
-        "id": "rbgp-rib/1.1",
+        "id": "rbgp-rib/1.2",
         "command_paths": ["rib", "rib advertised", "rib received"],
         "source": "crates/cli/src/commands/rib.rs",
         "test": "json_lines_inventory_contract_pins_record_and_route_types",
@@ -264,8 +264,10 @@
           "route": {"required_json_types": {"route": "object", "type": "string"}, "optional_json_types": {}}
         },
         "nested_json_contracts": [
-          {"path": "route", "required_json_types": {"as_path": "array", "best": "boolean", "communities": "array", "extended_communities": "array", "large_communities": "array", "local_pref": "number", "med": ["null", "number"], "next_hop": "string", "origin": "string", "peer_address": "string", "prefix": "string", "received_at_epoch_seconds": "number"}, "optional_json_types": {"aggregator": "object", "aspa_state": "string", "atomic_aggregate": "boolean", "llgr_stale": "boolean", "local_pref_attr": "number", "path_id": "number", "stale": "boolean", "validation_state": "string"}},
-          {"path": "route.aggregator", "required_json_types": {"asn": "number", "router_id": "string"}, "optional_json_types": {}}
+          {"path": "route", "required_json_types": {"as_path": "array", "best": "boolean", "communities": "array", "extended_communities": "array", "large_communities": "array", "local_pref": "number", "med": ["null", "number"], "next_hop": "string", "origin": "string", "peer_address": "string", "prefix": "string", "received_at_epoch_seconds": "number"}, "optional_json_types": {"aggregator": "object", "aspa_state": "string", "atomic_aggregate": "boolean", "lease": "object", "llgr_stale": "boolean", "local_pref_attr": "number", "path_id": "number", "stale": "boolean", "validation_state": "string"}},
+          {"path": "route.aggregator", "required_json_types": {"asn": "number", "router_id": "string"}, "optional_json_types": {}},
+          {"path": "route.lease", "required_json_types": {"generation": ["null", "object"], "owner": "string", "remaining_ms": ["null", "number"]}, "optional_json_types": {}},
+          {"path": "route.lease.generation", "required_json_types": {"incarnation": "string", "sequence": "number"}, "optional_json_types": {}}
         ]
       },
       {
