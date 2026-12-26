@@ -686,18 +686,22 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   alongside unicast if the Loc-RIB holds at most 1,024 FlowSpec rules in both
   scopes together. It gets the rules in one update when its pages start, and
   its End-of-RIB for FlowSpec goes out with the one for unicast, as in a
-  one-turn table. If its writer has no room for the rules, they follow later
-  and that End-of-RIB waits for them. A receiver that validates rules against its unicast routes
-  (RFC 8955, section 6, and RFC 9117) holds the rules before those routes and
-  checks them again as the routes arrive. A rule that changes later, also
-  between two pages, uses normal FlowSpec delivery. The same applies to a
-  resync, which also withdraws the rules that are gone. With more rules, the
-  table or the resync goes out in one turn, counted `ineligible_shape`. If
-  the number passes 1,024 during the pages, they go on, but a paged group
-  build ends and counts `first_group_build/source_changed`. The table then
-  goes out in one turn if there are still too many rules. Otherwise the build
-  starts again, with the same limit of three restarts. Tests:
-  [`flowspec_client.rs`](../../crates/rib/src/manager/tests/first_group_build/flowspec_client.rs).
+  one-turn table. If its writer has no room for the rules, or for a rule that
+  changes later, that End-of-RIB waits for them. They go out before the next
+  page, at most 1,024 at a time, and pages and such rules then take turns, so
+  neither can hold the other back however long the routes go on changing. A
+  receiver that validates rules against its unicast routes (RFC 8955, section
+  6, and RFC 9117) holds the rules before those routes and checks them again as
+  the routes arrive. A rule that changes later, also between two pages, uses
+  normal FlowSpec delivery. The same applies to a resync, which also withdraws
+  the rules that are gone. With more rules, the table or the resync goes out in
+  one turn, counted `ineligible_shape`. If the number passes 1,024 during the
+  pages, they go on, unless something asks for the whole table again. A paged
+  group build ends then and counts `first_group_build/source_changed`. The
+  table then goes out in one turn if there are still too many rules. Otherwise
+  the build starts again, with the same limit of three restarts. Tests:
+  [`flowspec_client.rs`](../../crates/rib/src/manager/tests/first_group_build/flowspec_client.rs)
+  and [`owed_rules.rs`](../../crates/rib/src/manager/tests/first_group_build/owed_rules.rs).
   End-of-RIB follows the pass over the table and the changes that were
   queued when the pass ended. Changes behind those belong to later updates
   (RFC 4724, section 2), so a client whose writer is slower than the input

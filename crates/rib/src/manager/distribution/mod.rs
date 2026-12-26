@@ -15863,13 +15863,23 @@ impl RibManager {
                     let closing_rows = drain.as_deref().is_some_and(|drain| {
                         drain.close && drain.family.has_cursor() && !drain.family.is_unicast()
                     });
+                    // No page carries rules: what a full writer left owed of
+                    // them goes out between two pages.
+                    let owed_rules = drain
+                        .as_deref()
+                        .is_some_and(|drain| drain.family.is_flowspec());
                     // The close stopped this resync, so no page of it sends a later
                     // change. A clean member takes each one as any other member does.
                     let stopped = self.resync_stopped(peer)
                         && !self.dirty_peers.contains(&peer)
                         && !self.force_outbound_peers.contains(&peer);
                     let direct = change_event && !RELEASING && self.replay_takes_change(peer);
-                    if self.is_initial_member_replay(peer) && !closing_rows && !stopped && !direct {
+                    if self.is_initial_member_replay(peer)
+                        && !closing_rows
+                        && !owed_rules
+                        && !stopped
+                        && !direct
+                    {
                         // A source departure stages ordinary group deltas, and its
                         // Loc-RIB writes are already in the member's scan. Other
                         // release passes also admit rows missed during a hold.
