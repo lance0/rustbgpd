@@ -858,6 +858,76 @@ impl RibManager {
         })
     }
 
+    /// Stage the same selected rules as a dirty resync. The cohort shares
+    /// the current keys; each member alone knows its old-only withdrawals.
+    pub(super) fn reload_flowspec_batch(
+        &mut self,
+        peer: PeerId,
+        selected: &HashSet<FlowSpecKey>,
+        memo: &mut super::ExportMemo,
+    ) -> Option<OutboundCommitBatch<'static>> {
+        let readiness = self.replacement_readiness.clone();
+        let mut checkpoint = || super::super::replacement_readiness_checkpoint(&readiness, false);
+        let mut batch = self.stage_flowspec_batch(peer, selected, memo, &mut checkpoint);
+        for row in self.adj_ribs_out[&peer].iter_flowspec() {
+            checkpoint();
+            let key = row.selection_key();
+            if !selected.contains(&key) {
+                batch.flowspec_withdraw.push(key);
+            }
+        }
+        (!batch.flowspec_announce.is_empty() || !batch.flowspec_withdraw.is_empty())
+            .then_some(batch)
+    }
+
+    fn stage_flowspec_batch(
+        &mut self,
+        peer: PeerId,
+        keys: &HashSet<FlowSpecKey>,
+        memo: &mut super::ExportMemo,
+        checkpoint: &mut impl FnMut(),
+    ) -> OutboundCommitBatch<'static> {
+        let policy = self.export_policy_for(peer).map(PolicyChain::share);
+        let rib_out = self
+            .adj_ribs_out
+            .entry(peer)
+            .or_insert_with(|| AdjRibOut::with_hint(peer, self.loc_rib.len()));
+        let mut tally = NeighborPolicyStats::default();
+        let mut batch = OutboundCommitBatch::default();
+        Self::stage_flowspec_rules_with_checkpoint(
+            &self.loc_rib,
+            rib_out,
+            &self.peer_is_rr_client,
+            keys,
+            peer,
+            self.peer_asn.get(&peer).copied(),
+            self.peer_group.get(&peer).map(String::as_str),
+            self.peer_is_ebgp.get(&peer).copied().unwrap_or(true),
+            self.peer_interpret_rfc1997.contains(&peer),
+            self.peer_is_rr_client.get(&peer).copied().unwrap_or(false),
+            self.cluster_id,
+            self.peer_sendable_families.get(&peer),
+            self.peer_advertised_llgr_families.get(&peer),
+            policy.as_ref(),
+            &self.metrics,
+            &mut tally,
+            &peer.label(),
+            &mut batch.flowspec_announce,
+            &mut batch.flowspec_withdraw,
+            memo,
+            checkpoint,
+        );
+        Self::hold_learned_flowspec(
+            self.selection_deferral.as_ref(),
+            rib_out,
+            &mut batch.flowspec_announce,
+            &mut batch.flowspec_withdraw,
+            checkpoint,
+        );
+        crate::manager::add_export_tally(&mut self.export_policy_counters, peer, tally);
+        batch
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "FlowSpec family gating, checkpointed staging, and commit share the same receiver pass"
@@ -913,17 +983,14 @@ impl RibManager {
                 self.drop_gone_dirty_peer(peer);
                 continue;
             }
-            let sendable = self.peer_sendable_families.get(&peer).cloned();
-            let llgr = self.peer_advertised_llgr_families.get(&peer).cloned();
+            let sendable = self.peer_sendable_families.get(&peer);
             // Only a change in a FlowSpec family the peer negotiated can
             // reach it.
             let carried_to_peer: Vec<_> = carried
                 .iter()
                 .copied()
                 .filter(|owed| {
-                    sendable
-                        .as_ref()
-                        .is_some_and(|families| families.contains(&owed.afi_safis()[0]))
+                    sendable.is_some_and(|families| families.contains(&owed.afi_safis()[0]))
                 })
                 .collect();
             if carried_to_peer.is_empty() {
@@ -969,71 +1036,16 @@ impl RibManager {
                     ..OutboundCommitBatch::default()
                 }
             } else {
-                let target_is_ebgp = self.peer_is_ebgp.get(&peer).copied().unwrap_or(true);
-                let interpret_rfc1997 = self.peer_interpret_rfc1997.contains(&peer);
-                let target_is_rr_client =
-                    self.peer_is_rr_client.get(&peer).copied().unwrap_or(false);
-                let target_peer_asn = self.peer_asn.get(&peer).copied();
-                let target_peer_group = self.peer_group.get(&peer).map(String::as_str);
-                let export_pol = self
-                    .export_policy_for(peer)
-                    .map(rustbgpd_policy::PolicyChain::share);
-                let target_peer_label = peer.label();
-                let metrics = self.metrics.clone();
-
-                let loc_rib_len = self.loc_rib.len();
-                let rib_out = self
-                    .adj_ribs_out
-                    .entry(peer)
-                    .or_insert_with(|| crate::adj_rib_out::AdjRibOut::with_hint(peer, loc_rib_len));
-                let mut export_tally = crate::update::NeighborPolicyStats::default();
-                let policy_stats = &mut export_tally;
-
-                let mut fs_announce = Vec::new();
-                let mut fs_withdraw = Vec::new();
-                Self::stage_flowspec_rules_with_checkpoint(
-                    &self.loc_rib,
-                    rib_out,
-                    &self.peer_is_rr_client,
-                    changed_keys,
+                let batch = self.stage_flowspec_batch(
                     peer,
-                    target_peer_asn,
-                    target_peer_group,
-                    target_is_ebgp,
-                    interpret_rfc1997,
-                    target_is_rr_client,
-                    self.cluster_id,
-                    sendable.as_ref(),
-                    llgr.as_ref(),
-                    export_pol.as_ref(),
-                    &metrics,
-                    policy_stats,
-                    &target_peer_label,
-                    &mut fs_announce,
-                    &mut fs_withdraw,
+                    changed_keys,
                     &mut export_memo,
                     &mut checkpoint,
                 );
-                Self::hold_learned_flowspec(
-                    self.selection_deferral.as_ref(),
-                    rib_out,
-                    &mut fs_announce,
-                    &mut fs_withdraw,
-                    &mut checkpoint,
-                );
-                crate::manager::add_export_tally(
-                    &mut self.export_policy_counters,
-                    peer,
-                    export_tally,
-                );
-                if fs_announce.is_empty() && fs_withdraw.is_empty() {
+                if batch.flowspec_announce.is_empty() && batch.flowspec_withdraw.is_empty() {
                     continue;
                 }
-                OutboundCommitBatch {
-                    flowspec_announce: fs_announce,
-                    flowspec_withdraw: fs_withdraw,
-                    ..OutboundCommitBatch::default()
-                }
+                batch
             };
 
             // A refusal can mark the member dirty before it returns, so read

@@ -10599,11 +10599,11 @@ impl RibManager {
                     && members
                         .iter()
                         .any(|peer| self.peer_rs_control.contains_key(peer)));
-            // The shared delta re-exports unicast only; a mover with any
-            // other sendable family or private-family row takes the
-            // per-member path, which re-exports every family.
+            // Only a completed reload build can pair the shared unicast
+            // delta with a private FlowSpec operation.
             // A completed join may share the paged result only with the
             // same lag, writer and reservation checks as a ready member.
+            let paged = self.reload_destination_matches(destination);
             let mut counted_refusal = false;
             let unrecorded_mask = members
                 .iter()
@@ -10616,12 +10616,12 @@ impl RibManager {
                 .filter(|&peer| {
                     self.unrecorded_hold_mask(peer) & exposed != 0
                         && self.shared_capture_group(peer).is_some()
-                        && self.shared_policy_transition_member_ready(peer)
+                        && self.policy_transition_member_ready(peer, paged)
                 })
                 .collect();
             self.record_before_held_move(&unrecorded);
             members.retain(|&peer| {
-                if self.shared_policy_transition_member_ready(peer)
+                if self.policy_transition_member_ready(peer, paged)
                     && self.reload_session_member(peer, defer_retries.then_some(destination))
                 {
                     // Keep OLD authoritative until this member's paced
@@ -11615,6 +11615,27 @@ impl RibManager {
                     ));
                 }
             }
+            // Reserve both deliveries before changing membership. A full
+            // writer or live resync hands the whole member back on OLD.
+            let mut rules = None;
+            if paged_build
+                && result.is_ok()
+                && self.peer_sendable_families[&peer]
+                    .iter()
+                    .any(|family| super::EXEMPT_FLOWSPEC.contains(family))
+                && (self.loc_rib.flowspec_len() != 0
+                    || self
+                        .adj_ribs_out
+                        .get(&peer)
+                        .is_some_and(|rib| rib.flowspec_len() != 0))
+            {
+                match self.begin_outbound_operation(peer, 1) {
+                    Ok(mut op) => rules = Some(op.slot().expect("one reserved envelope")),
+                    Err(failure) => {
+                        result = Err((failure.paced_fallback_cause(), "no FlowSpec slot"));
+                    }
+                }
+            }
             let mut new_keys = Vec::new();
             if held && let Ok(envelopes) = &result {
                 // A member is handed back once its list is too long, and that
@@ -11681,7 +11702,7 @@ impl RibManager {
                         proof_refusals.insert(peer);
                         receipt.held_list_growth_refused += 1;
                     }
-                    prepared.insert(peer, envelopes);
+                    prepared.insert(peer, (envelopes, rules));
                     if held {
                         held_peers.insert(peer, (mask - 1, new_keys));
                     }
@@ -11848,9 +11869,11 @@ impl RibManager {
             .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
 
         let phase = std::time::Instant::now();
+        let mut selected = None;
+        let mut memo = ExportMemo::default();
         for &peer in members.iter() {
             self.replacement_checkpoint(false);
-            let Some(envelopes) = prepared.remove(&peer) else {
+            let Some((envelopes, rules)) = prepared.remove(&peer) else {
                 continue;
             };
             if let Some((slot, new_keys)) = held_peers.get(&peer) {
@@ -11867,8 +11890,37 @@ impl RibManager {
             } else {
                 self.clear_uncounted_admitted_receipt(peer, true);
             }
+            let rules = rules.and_then(|slot| {
+                let keys = selected.get_or_insert_with(|| {
+                    self.loc_rib
+                        .iter_flowspec()
+                        .map(|route| {
+                            self.replacement_checkpoint(false);
+                            route.selection_key()
+                        })
+                        .collect()
+                });
+                let mut batch = self.reload_flowspec_batch(peer, keys, &mut memo)?;
+                batch.slot = Some(slot);
+                batch.exact_export_snapshot = envelopes
+                    .first()
+                    .and_then(|(_, u)| u.exact_export_snapshot.clone());
+                Some(batch)
+            });
+            // Match transport's order for a mixed resync: all unicast
+            // before FlowSpec, with no other actor turn between them.
             for (permit, update) in envelopes {
                 permit.send(update);
+            }
+            if let Some(batch) = rules
+                && let Err(failure) = self.try_send_and_commit_outbound_update(peer, batch)
+            {
+                self.note_paced_fallback(
+                    PacedJob::AuthoritativeCohort,
+                    failure.paced_fallback_cause(),
+                    peer,
+                );
+                self.mark_outbound_dirty(peer);
             }
             receipt.emits_succeeded += 1;
             self.apply_batched_transition_counters(peer, &inventory);
@@ -11886,6 +11938,7 @@ impl RibManager {
             );
             self.refresh_outbound_gauges(peer);
         }
+        memo.retire_with(&mut || self.replacement_checkpoint(false));
         receipt.member_emit_state_us = receipt
             .member_emit_state_us
             .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));

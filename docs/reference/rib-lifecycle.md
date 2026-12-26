@@ -1538,9 +1538,21 @@ changed sessions to the RIB, which moves them by one of three paths.
   moves one group to a new destination and the Loc-RIB holds at least
   10,000 winners, the RIB can build the destination across several turns.
   The movers must use one ranking, single best or per-client best, and send
-  the same families:
-  IPv4 unicast, IPv6 unicast, or both. Both families share one scan and
-  one page budget. A possible selection hold rules out this build unless
+  the same unicast families: IPv4, IPv6, or both. They share one scan and
+  one page budget. Clients can also send FlowSpec or VPN FlowSpec if the
+  Loc-RIB and each client's advertised table each have at most 1,024 rules
+  across those families. The RIB checks that limit again at commit. It
+  evaluates the current rules under the new policy for each client and
+  queues them after the unicast changes in the same turn. If the writer
+  cannot take both, the client keeps its old policy until its own turn.
+  The commit turn evaluates every rule for every client, so its time grows
+  with clients times rules. As an indication, 64 clients with 1,024 rules
+  each (about 64,000 evaluations) took 100 ms with a policy of 100 community
+  statements on a busy machine. A second reload or a restore that arrives
+  before a client's session has taken the rules of the first one from its
+  queue moves that client on its own.
+  A hold on FlowSpec alone still keeps back learned rules. A possible
+  unicast selection hold rules out this build unless
   one unicast family is already waiting with no selected routes and the
   other is live. Any groupable export policy chain qualifies regardless of
   its number of policies, terms, sets, datasets or attribute actions. If a

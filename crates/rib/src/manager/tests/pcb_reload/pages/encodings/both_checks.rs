@@ -30,7 +30,7 @@ fn rich(tag: u32, salt: u32, rows: u16) -> PolicyChain {
     let mut chain = community_chain(tag).policies;
     let base = chain[0].policy.entries[0].clone();
     let mut entries = Vec::new();
-    if salt % 3 != 0 {
+    if !salt.is_multiple_of(3) {
         let mut deny = deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
         deny.prefix = None;
         if salt % 3 == 1 {
@@ -72,7 +72,7 @@ fn rich(tag: u32, salt: u32, rows: u16) -> PolicyChain {
 fn local(manager: &mut RibManager, model: &mut Model, salt: u32) {
     let i = u16::try_from(salt % u32::from(LOCAL_KEYS)).unwrap() * 9;
     let (reply, _result) = oneshot::channel();
-    if salt / 8 % 3 == 0 {
+    if (salt / 8).is_multiple_of(3) {
         manager.handle_update(RibUpdate::WithdrawInjected {
             prefix: path_key(i),
             path_id: 0,
@@ -86,7 +86,7 @@ fn local(manager: &mut RibManager, model: &mut Model, salt: u32) {
         route.prefix = path_key(i);
         route.peer = PeerId::LOCAL;
         route.origin_type = crate::route::RouteOrigin::Local;
-        if salt / 64 % 2 == 0 {
+        if (salt / 64).is_multiple_of(2) {
             AttrSet::edit(&mut route.attributes, |attrs| {
                 attrs.push(PathAttribute::Communities(vec![
                     rustbgpd_wire::COMMUNITY_BLACKHOLE,
@@ -132,7 +132,7 @@ fn fill(manager: &RibManager, n: u8, room: usize) -> Permits {
 fn history(case: u32) -> (Outcome, usize) {
     const ROWS: u16 = 64;
     let profile = Profile {
-        control: case % 3 == 0,
+        control: case.is_multiple_of(3),
         ..PER_CLIENT_BEST
     };
     let mut model = model(case, ROWS, profile, rich(OLD, hash([case, 1, 1]), ROWS));
@@ -164,7 +164,7 @@ fn history(case: u32) -> (Outcome, usize) {
             model.encoders.as_mut().unwrap().sent.clear();
             manager.advance_first_group_build();
             let salt = hash([case, round, step]);
-            if step == INPUT_PAGES && salt % 4 == 0 {
+            if step == INPUT_PAGES && salt.is_multiple_of(4) {
                 // Room for the shared rows and not for the client's own.
                 let n = 1 + u8::try_from(salt / 4 % 5).unwrap();
                 permits = fill(&manager, n, (salt / 32 % 3) as usize);
@@ -180,7 +180,7 @@ fn history(case: u32) -> (Outcome, usize) {
             if salt.is_multiple_of(7) {
                 model.encoders.as_ref().unwrap().change(salt / 8);
             }
-            if salt / 4 % 3 == 0 {
+            if (salt / 4).is_multiple_of(3) {
                 local(&mut manager, &mut model, salt / 16);
             } else {
                 for message in model.send(INPUT[salt as usize / 64 % 3], salt / 256) {
