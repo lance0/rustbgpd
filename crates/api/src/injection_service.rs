@@ -937,7 +937,13 @@ pub(crate) fn walk_invalidated(message: impl Into<String>) -> Status {
 
 /// `code` with a `google.rpc.ErrorInfo` detail naming `reason` in the
 /// `rustbgpd` domain.
+///
+/// The detail repeats the message for clients that show only the detail.
+/// Both travel in one header block, which many clients limit to 16 KiB, so
+/// the copy of a long message is cut: past the limit a client loses the code
+/// and the text as well.
 pub(crate) fn status_with_reason(code: tonic::Code, reason: &str, message: String) -> Status {
+    const MAX_COPIED_MESSAGE_BYTES: usize = 2_048;
     use prost::Message as _;
     let info = ErrorInfo {
         reason: reason.to_string(),
@@ -945,7 +951,7 @@ pub(crate) fn status_with_reason(code: tonic::Code, reason: &str, message: Strin
     };
     let details = RpcStatus {
         code: code as i32,
-        message: message.clone(),
+        message: message[..message.floor_char_boundary(MAX_COPIED_MESSAGE_BYTES)].to_string(),
         details: vec![prost_types::Any {
             type_url: "type.googleapis.com/google.rpc.ErrorInfo".to_string(),
             value: info.encode_to_vec(),

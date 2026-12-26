@@ -5918,7 +5918,7 @@ remote_asn = 65010
         .await
         .expect_err("wrong confirm_id must fail");
     assert!(
-        matches!(&err, ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)
+        matches!(&err, ConfigTransactionApplyError::Refused(ConfigErrorReason::Pending, message)
             if message.contains("confirmed config transaction id mismatch")),
         "{err:?}"
     );

@@ -2361,7 +2361,10 @@ impl ConfigTransactionController {
                 .refusal("no confirmed config transaction is pending".to_string()));
         };
         if pending.confirm_id != confirm_id {
-            return Err(ConfigErrorReason::InvalidRequest.refusal(format!(
+            // Not a request to correct: after a lost reply the named
+            // transaction can have ended and another one can have begun. A
+            // client must not take over the ID that is pending now.
+            return Err(ConfigErrorReason::Pending.refusal(format!(
                 "confirmed config transaction id mismatch: pending {:?}",
                 pending.confirm_id
             )));
@@ -2395,7 +2398,7 @@ impl ConfigTransactionController {
         if pending.confirm_id != confirm_id {
             let pending_id = pending.confirm_id.clone();
             state.pending = Some(pending);
-            return Err(ConfigErrorReason::InvalidRequest.refusal(format!(
+            return Err(ConfigErrorReason::Pending.refusal(format!(
                 "confirmed config transaction id mismatch: pending {pending_id:?}"
             )));
         }

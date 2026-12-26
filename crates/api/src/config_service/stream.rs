@@ -997,6 +997,80 @@ mod tests {
         server.abort();
     }
 
+    /// The detail repeats the message, and HTTP/2 clients bound the header
+    /// block that holds both (16 KiB in this one). A long diagnostic must
+    /// still arrive with its own code, text and reason.
+    #[tokio::test]
+    async fn a_long_diagnostic_keeps_its_code_text_and_reason() {
+        use prost::Message as _;
+
+        // A two-byte character crosses the 2,048-byte cut.
+        let long = format!(
+            "{}\u{e9}{}",
+            "n".repeat(2_047),
+            " peer 192.0.2.1 is not valid;".repeat(200)
+        );
+        for (text, copied) in [("short".to_string(), 5), (long, 2_047)] {
+            let refusal = text.clone();
+            let (peers, _requests) = mpsc::channel(1);
+            let apply: ConfigTransactionApplyFn = Arc::new(move |_, _| {
+                let refusal = refusal.clone();
+                Box::pin(async move { Err(ConfigErrorReason::InvalidRequest.refusal(refusal)) })
+            });
+            let service = ConfigService::new(AuthTier::OperatorOnly, peers).with_transaction_hooks(
+                Some(apply),
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = socket.local_addr().unwrap();
+            let server = tokio::spawn(
+                Server::builder()
+                    .add_service(ConfigServiceServer::new(service))
+                    .serve_with_incoming(TcpListenerStream::new(socket)),
+            );
+            let mut client = ConfigServiceClient::connect(format!("http://{address}"))
+                .await
+                .unwrap();
+            let status = client
+                .apply_config_transaction(proto::ApplyConfigTransactionRequest::default())
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+            assert!(status.message() == text, "the message must be complete");
+            let details = crate::injection_service::RpcStatus::decode(status.details()).unwrap();
+            assert_eq!(details.message, text[..copied]);
+            let info = crate::injection_service::ErrorInfo::decode(&*details.details[0].value);
+            assert_eq!(info.unwrap().reason, "CONFIG_INVALID_REQUEST");
+            server.abort();
+        }
+    }
+
+    /// The transport refuses a frame over its 4 MiB message limit before this
+    /// service sees the chunk. The client has to correct it all the same.
+    #[tokio::test]
+    async fn a_frame_too_large_to_decode_is_an_invalid_request() {
+        let directory = TempDir::new().unwrap();
+        let (peers, _requests) = mpsc::channel(1);
+        let state = state_at(directory.path(), limits(1024, 4096));
+        let mut listener = spawn_listener(state, peers, true).await;
+        let status = listener
+            .client
+            .stream_plan_config_transaction(tokio_stream::iter([
+                metadata(None),
+                chunk(vec![b'#'; 5 * 1024 * 1024]),
+            ]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            listed_reason(&status, tonic::Code::OutOfRange),
+            "CONFIG_INVALID_REQUEST"
+        );
+    }
+
     async fn spawn_listener(
         state: Arc<StreamPlanState>,
         peer_mgr_tx: mpsc::Sender<PeerManagerCommand>,

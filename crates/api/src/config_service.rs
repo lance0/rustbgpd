@@ -285,18 +285,18 @@ pub fn update_group_impact_to_proto(
     }
 }
 
-/// Map a peer-manager plan error to a gRPC status. A runtime snapshot-token
-/// mismatch is a stale-plan optimistic-concurrency failure
-/// (`FAILED_PRECONDITION`) — consistent with the apply path — not a malformed
-/// request. Candidate validation errors map to `INVALID_ARGUMENT`; internal
-/// plan failures map to `INTERNAL`.
+/// Give a config transaction status the reason its code stands for, unless the
+/// failing check already named one.
 pub(crate) fn transaction_status(status: Status) -> Status {
     use tonic::Code;
     if !status.details().is_empty() {
         return status;
     }
     match status.code() {
-        Code::InvalidArgument | Code::NotFound => ConfigErrorReason::InvalidRequest,
+        // `OutOfRange` is a stream frame over the transport's message limit.
+        Code::InvalidArgument | Code::NotFound | Code::OutOfRange => {
+            ConfigErrorReason::InvalidRequest
+        }
         Code::Unavailable | Code::DeadlineExceeded | Code::ResourceExhausted => {
             ConfigErrorReason::RetryLater
         }
@@ -308,6 +308,11 @@ pub(crate) fn transaction_status(status: Status) -> Status {
     .status(status)
 }
 
+/// Map a peer-manager plan error to a gRPC status. A runtime snapshot-token
+/// mismatch is a stale-plan optimistic-concurrency failure
+/// (`FAILED_PRECONDITION`) — consistent with the apply path — not a malformed
+/// request. Candidate validation errors map to `INVALID_ARGUMENT`; internal
+/// plan failures map to `INTERNAL`.
 fn plan_error_to_status(error: RuntimeConfigTransactionPlanError) -> Status {
     match error {
         RuntimeConfigTransactionPlanError::StaleSnapshot { .. } => {
