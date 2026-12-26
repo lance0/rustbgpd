@@ -17,6 +17,7 @@ use super::{
     GroupRibOut, NextHopAction, PagedEncodings, RejectedBatchedInventory, RuleClasses, SlotChange,
 };
 use crate::PeerId;
+use crate::adj_rib_in::AdjRibIn;
 use crate::adj_rib_out::BucketCursor;
 use crate::fast_hash::{FastSet, ShardedMap};
 use crate::loc_rib::registration_page_rows;
@@ -114,6 +115,13 @@ fn count_growth<T>(rows: &Vec<T>) {
     }
 }
 
+/// Room for what `rows` can grow to in one build. Input can add more than a
+/// quarter, but then the lists move once and have twice the room. The pages of
+/// a reservation that no row reaches use no memory.
+fn with_room(rows: usize) -> usize {
+    rows + rows / 4 + rows.min(registration_page_rows())
+}
+
 fn position(len: usize) -> u32 {
     u32::try_from(len).expect("one entry per slab slot at most")
 }
@@ -184,12 +192,14 @@ impl ReloadComparison {
     }
 
     /// Compare `prefix` in both tables, replacing what it contributed.
-    /// A path that both deny gets its number from the old one.
+    /// A path that both deny gets its number from the old one. `paths` counts
+    /// those of a source.
     fn compare(
         &mut self,
         old: &GroupRibOut,
         new: &mut GroupRibOut,
         prefix: &Prefix,
+        paths: impl Fn(PeerId) -> usize,
         checkpoint: impl Fn(),
     ) {
         checkpoint();
@@ -261,13 +271,12 @@ impl ReloadComparison {
                 rows.own = OwnRow::Announce;
                 rows.own_index = position(supplement.announce.len());
                 if supplement.announce.capacity() == 0 {
-                    let rows = [old, new].map(|table| {
-                        let counts = table.source_counts.get(&route.peer);
-                        counts.map_or(0, |counts| counts[0] + counts[1])
-                    });
-                    let most = rows[0].max(rows[1]);
-                    let spare = most.min(registration_page_rows());
-                    supplement.reserve_exact(most + spare);
+                    // Any of its paths can be the best one now. Only the old
+                    // table counts those of a source that is leaving.
+                    let held = old.source_counts.get(&route.peer);
+                    let held = held.map_or(0, |counts| counts[0] + counts[1]);
+                    let most = with_room(paths(route.peer).max(held));
+                    supplement.reserve_exact(most.min(self.most_rows));
                 }
                 #[cfg(test)]
                 count_growth(&supplement.announce);
@@ -394,7 +403,7 @@ impl RibManager {
         old.inventory_log = Some(ShardedMap::default());
         old.logs_denials = true;
         // Growing would move every row collected so far in one page.
-        let most_rows = self.loc_rib.len() + registration_page_rows();
+        let most_rows = with_room(self.loc_rib.len()).max(registration_page_rows());
         Some(Box::new(ReloadComparison {
             source,
             clients,
@@ -444,8 +453,9 @@ impl RibManager {
             comparison.validity = Validity::Unusable(PacedFallbackCause::GroupChanged);
             return;
         };
+        let paths = |peer| self.ribs.get(&peer).map_or(0, AdjRibIn::len);
         for prefix in prefixes.clone() {
-            comparison.compare(old, new, prefix, || {
+            comparison.compare(old, new, prefix, paths, || {
                 self.replacement_checkpoint_at("shared_inventory", false);
             });
         }
@@ -481,9 +491,10 @@ impl RibManager {
         // however many paths they have.
         let mut budget = registration_page_rows();
         let mut compared = Vec::new();
+        let paths = |peer| self.ribs.get(&peer).map_or(0, AdjRibIn::len);
         while let Some((key, _)) = comparison.cursor.next(&mut comparison.changed, &mut budget) {
             debug_assert_eq!(key.1, 0, "a shared table has one path per prefix");
-            comparison.compare(old, new, &key.0, || {
+            comparison.compare(old, new, &key.0, paths, || {
                 self.replacement_checkpoint_at("shared_inventory", false);
             });
             compared.push(key.0);
