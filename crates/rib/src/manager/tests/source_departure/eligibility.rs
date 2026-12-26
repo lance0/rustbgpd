@@ -192,6 +192,7 @@ fn check_mixed_source(
     update: RibUpdate,
     expected: ExactExportKey,
     winner: impl Fn(&RibManager) -> Option<PeerId>,
+    fallbacks: &[(&str, &str, f64)],
 ) {
     let mut manager = large_source();
     let (sender, mut receiver) = mpsc::channel(16);
@@ -216,10 +217,7 @@ fn check_mixed_source(
         manager.poll_source_departure_turn();
     }
     assert_eq!(winner(&manager), None, "stale winner for {expected:?}");
-    assert_paced_fallbacks(
-        &manager.metrics,
-        &[("source_departure", "ineligible_shape", 1.0)],
-    );
+    assert_paced_fallbacks(&manager.metrics, fallbacks);
     assert_eq!(non_unicast_wire(&mut receiver), (vec![], vec![expected]));
 }
 
@@ -240,6 +238,7 @@ async fn source_departure_with_flowspec_removes_the_selected_rule() {
         update,
         ExactExportKey::FlowSpec(key.clone()),
         |m| m.loc_rib.get_flowspec(&key).map(|r| r.peer),
+        &[],
     );
 }
 
@@ -252,9 +251,13 @@ async fn source_departure_with_evpn_removes_the_selected_imet() {
         unreachable!()
     };
     evpn_announced.push(route);
-    check_mixed_source(evpn_sendable(), update, ExactExportKey::Evpn(key), |m| {
-        m.loc_rib.get_evpn(&key).map(|r| r.peer)
-    });
+    check_mixed_source(
+        evpn_sendable(),
+        update,
+        ExactExportKey::Evpn(key),
+        |m| m.loc_rib.get_evpn(&key).map(|r| r.peer),
+        &[],
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -268,9 +271,13 @@ async fn source_departure_with_vpn_removes_the_selected_vpn_nlri() {
         announced: vec![route],
         withdrawn: vec![],
     };
-    check_mixed_source(vpn_sendable(), update, expected, |m| {
-        m.loc_rib.get_vpn(&key).map(|r| r.peer)
-    });
+    check_mixed_source(
+        vpn_sendable(),
+        update,
+        expected,
+        |m| m.loc_rib.get_vpn(&key).map(|r| r.peer),
+        &[],
+    );
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -278,7 +285,7 @@ enum Setting {
     Control,
     Limit,
     Conditional,
-    NonUnicast,
+    LinkState,
     FlowSpecValidation,
 }
 
@@ -294,7 +301,7 @@ fn alternate(manager: &mut RibManager, rows: u32) {
 
 fn apply_setting(manager: RibManager, setting: Setting) -> RibManager {
     match setting {
-        Setting::Control | Setting::NonUnicast => manager,
+        Setting::Control | Setting::LinkState => manager,
         Setting::Limit => {
             let mut manager = manager;
             let client = peer_v4(Ipv4Addr::from(0xc000_0202));
@@ -327,15 +334,13 @@ fn one_case(rows: u32, setting: Setting) -> (usize, BTreeSet<Prefix>, BTreeSet<P
     let mut client = join(&mut manager, 0, Shape::Grouped);
     seed(&mut manager, Shape::Grouped, rows);
     alternate(&mut manager, rows);
-    if matches!(setting, Setting::NonUnicast) {
-        let mut update = test_routes_received(peer_v4(SOURCE), vec![]);
-        if let RibUpdate::RoutesReceived {
-            flowspec_announced, ..
-        } = &mut update
-        {
-            flowspec_announced.push(make_flowspec_route(SOURCE));
-        }
-        manager.handle_update(update);
+    if matches!(setting, Setting::LinkState) {
+        manager.handle_update(RibUpdate::BgpLsRoutesReceived {
+            session_id: 0,
+            peer: peer_v4(SOURCE),
+            announced: crate::orr::fixtures::square_topology(SOURCE),
+            withdrawn: vec![],
+        });
         drain_route_chunks(&mut manager);
     }
     let mut manager = apply_setting(manager, setting);
@@ -384,7 +389,7 @@ async fn departure_reselection_turn_counts_one_client_limit() {
         for setting in [
             Setting::Limit,
             Setting::Conditional,
-            Setting::NonUnicast,
+            Setting::LinkState,
             Setting::FlowSpecValidation,
         ] {
             let case = one_case(rows, setting);

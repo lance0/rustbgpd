@@ -2816,28 +2816,34 @@ waits for has connected, the RIB has already selected a route of a unicast
 family that waits (such as an injected one), a unicast family waits only for a
 route refresh after a session collision, or a family other than IPv4 and IPv6
 unicast waits. It is counted instead of `ineligible_shape` if both apply.
-`ineligible_shape` covers other route families (including retained EVPN, VPN
-or labeled storage), configured conditional advertisements, and enabled RFC
-9117 FlowSpec validation. The last two read several prefixes together, and a
+`ineligible_shape` covers BGP-LS routes, more than 1,024 labeled, FlowSpec and
+RT-Constrain routes together (including retained labeled storage), configured
+conditional advertisements, and enabled RFC 9117 FlowSpec validation.
+Conditional advertisements and validation read several prefixes together, and a
 page-by-page view can show them a state that never existed as a whole. These
 causes count synchronous input selection. Receiver delivery can still run in
 pages. If the detached input was refused, its subsequent receiver delivery adds
 no second departure count. Deletion, failover, session replacement and GR entry
 count `ineligible_shape` when they synchronously remove routes, with the
-exceptions below. Cleanup of an empty peer adds zero.
+exceptions below. The EVPN and VPN routes of a session that ends leave in the
+same pages, and up to 1,024 labeled, FlowSpec and RT-Constrain routes in the turn
+before them. A table that stays in place, as at GR entry, still counts
+`ineligible_shape` if it holds routes that are not unicast. Cleanup of an empty
+peer adds zero.
 
 When the restart timer or the last long-lived stale time ends and the neighbor
-is still away, a table of more than 1,024 slots leaves in the same pages. An
-expiry that removes routes in one turn counts `selection_release` in the states
-above, and `ineligible_shape` otherwise.
+is still away, a table that is larger than one page leaves in the same pages,
+if all of its routes expire. An expiry that removes routes in one turn counts
+`selection_release` in the states above, and `ineligible_shape` otherwise.
 
 A departure that is not otherwise counted adds one `ineligible_shape` if its
 pages cannot look up the refused routes of clients with more than 1,024
 export refusals. Each of those clients then has all its refusals read in one
 turn. This happens while selection deferral holds a family, when the source
-had FlowSpec rules, or when the number of those clients times the highest
-path ID ever refused, plus one, exceeds 4,096. That highest path ID does not
-go down again until the daemon restarts. A restart that keeps every route
+had FlowSpec, labeled or RT-Constrain routes, or when the number of those
+clients times the highest path ID ever refused, plus one, exceeds 4,096. For a
+source with VPN routes, path IDs refused for VPN and labeled routes count too.
+That highest path ID does not go down again until the daemon restarts. A restart that keeps every route
 reads no refusals and adds zero.
 
 GR entry and GR-to-LLGR promotion of more than 1,024 physical unicast slots
@@ -2881,7 +2887,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `first_group_build` | A cold group's first table, including export-policy groups |
 | `per_client_best_build` | A per-client-best founder's first table |
 | `reload_build` | An export-policy reload's destination table |
-| `initial_replay` | A grouped member's initial table, or the unicast initial table of a client with Add-Path send |
+| `initial_replay` | A grouped member's initial table, or the unicast initial table of a client with Add-Path send or an ORR vantage |
 | `source_departure` | Withdrawals and replacements after a source session ends, marking and re-selection of the routes a restart keeps, and removal of the ones that did not come back |
 | `release_selection` | Best-path selection during IPv4 or IPv6 unicast release |
 | `release_fanout` | Delivery of rows released by RFC 4724 selection deferral |
@@ -2898,7 +2904,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `cause` | Meaning |
 |---------|---------|
 | `group_changed` | The member's group, or the group table the job builds, changed under it |
-| `already_dirty` | An existing dirty mark made the member restart its replay or hand it to resync. For a client with Add-Path send, a resync, for example after an export-policy change, started the pages of its initial table over, or sent the table in one turn if the client got an outbound prefix limit or a family that waits for its ORF meanwhile, holds more than 1,024 prefixes of a family that became sendable meanwhile, or has another family under a restart selection hold |
+| `already_dirty` | An existing dirty mark made the member restart its replay or hand it to resync. For a client with Add-Path send or an ORR vantage, a resync, for example after an export-policy change or, with ORR, a change of the BGP-LS topology, started the pages of its initial table over, or sent the table in one turn if the client got an outbound prefix limit or a family that waits for its ORF meanwhile, holds more than 1,024 prefixes of a family that became sendable meanwhile, or still owes a resync that a restart selection hold of another family keeps open |
 | `scan_repair_limit` | More rows changed behind the job's scan than its repair log holds (4,096) |
 | `cohort_lag` | A joiner fell 64 pages behind the Loc-RIB scan it shares with the other joiners of its group, and left that scan. Its writer stayed full while theirs drained, or many clients joined together while many routes changed |
 | `change_outside_scan` | A change reached the member outside its scan's repair scope |
@@ -2907,7 +2913,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `writer_unavailable` | The member's writer was full, closed or not registered |
 | `commit_refused` | A fail-closed commit gate refused the page; `bgp_outbound_commit_refusals_total` has the reason. For `initial_replay`, a page can also stop at a route that the client may have in an older form, because its address family waits again after a planned restart. A resync then sends the route; that counter does not count this stop |
 | `release_fanout` | A selection-release fan-out reached a replaying member |
-| `forced_resync` | An operator outbound refresh, a non-IMMEDIATE ORF reset, or a pre-End-of-RIB ORF IMMEDIATE change forced a resync of a replaying member or of a client with Add-Path send amid its initial table |
+| `forced_resync` | An operator outbound refresh, a non-IMMEDIATE ORF reset, or a pre-End-of-RIB ORF IMMEDIATE change forced a resync of a replaying member or of a client with Add-Path send or an ORR vantage amid its initial table |
 | `selection_release` | A family selection release, or a partial one, was pending. For `source_departure`, route selection still waits after a planned restart, as described above |
 | `ineligible_shape` | For `initial_replay`, the registration's shape is not paced (see the lifecycle matrix). For `reload_build`, the batch needs a one-turn build, for example because members come from different groups, take different policies or send different family sets. A group sending both IPv4 and IPv6 unicast can use the paged build. For `source_retirement`, a policy change frees the old table in one pass if it stages VPN routes, owns EVPN routes or holds OTC entries. On disconnect, including graceful restart, only a shared table that owns EVPN routes takes this fallback. Reflectors keep EVPN output private |
 | `ungrouped` | The member has no update group |
@@ -2916,11 +2922,11 @@ RIB checks competing paths for that prefix against the same tables.
 | `prefix_limit` | The member has an outbound prefix limit. For a paged initial table or resync under way, a limit that withheld routes from earlier pages was removed, so the pages started over |
 | `retained_proof` | The member's admitted-key proof is held while its initial table waits on selection deferral |
 | `orf_pending` | The member's initial table waits for its ORF ROUTE-REFRESH (RFC 5291) |
-| `proof_state` | A member’s proof could not start a replay or seal a complete feed. For `policy_inventory`, a retained export proof became invalid before reuse. |
+| `proof_state` | A member’s proof could not start a replay or seal a complete feed. For `policy_inventory`, a retained export proof became invalid before reuse. For `reload_build`, the pages found a route that could not be encoded, or a message too long for one of the clients, so the last step encoded the whole table again. A client for which a route is still too long is counted under `authoritative_cohort/exact_export` |
 | `proof_budget` | The replay's proof fits under neither recovery cap, for a joiner that shares another registration's one-turn send. A joiner that sends alone reports `peer_limit` or `daemon_limit` instead |
 | `policy_evaluation` | The export policy could not be evaluated privately, page by page (for example, a dataset that the new policy uses changed during the build, or evaluation hit more than one error) |
 | `source_changed` | The reload lost its last eligible original session, its source or destination changed, or its RPKI/ASPA snapshot changed. A client whose control communities setting changed during the build also counts here |
-| `lag` | A build or destination preparation exceeded its lag or rewind budget, or a clean cohort reached its precommit time limit. For `initial_replay` and `grouped_resync`, the replay rewound more than 8 times: churn overflowed its repair log, or policy moves, dirty marks, forced refreshes or releases arrived faster than its rescan could finish. For a client with Add-Path send, inserts moved the Loc-RIB's buckets under one pass over its initial table 64 times, and the table went out in one turn. For `release_selection`, a prefix finished over budget after the walk discarded eight partial selections |
+| `lag` | A build or destination preparation exceeded its lag or rewind budget, or a clean cohort reached its precommit time limit. For `initial_replay` and `grouped_resync`, the replay rewound more than 8 times: churn overflowed its repair log, or policy moves, dirty marks, forced refreshes or releases arrived faster than its rescan could finish. For a client with Add-Path send or an ORR vantage, its pages started over more than 8 times, or inserts moved the Loc-RIB's buckets under one pass over its initial table 64 times, and the table went out in one turn. For `release_selection`, a prefix finished over budget after the walk discarded eight partial selections |
 | `slot_busy` | Another paced build held the build slot. For `source_retirement`, the slot already held another table, so the old table was released inside the commit |
 | `clean_transition` | A clean policy transition occupied or took over the requested slot |
 | `owed_row_cap` | The receiver fell behind the owed-row list cap during the job and was evicted to a whole-table resync; `bgp_rib_outbound_owing_fallback_total` counts the same eviction |
@@ -2930,7 +2936,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `rs_control_member` | `authoritative_cohort` only: a route-server member held by selection deferral, holding an exact-export refusal, or named by more control-tagged routes than the shared turn may still look up could not take the shared move and took a whole-table resync alone. It counts once per member, not once per batch |
 | `dirty_proof_retired` | Dirty-row reconciliation discarded a completed export proof. More than 1,024 rows needed probing or the changed-row probe failed. Withdrawals alone require no new encoded lengths. |
 | `exact_export` | The cohort could not prove exact export of its announcements |
-| `small_departure` | A nonempty source departure took the synchronous path at or below 256 receiver-keys (affected unicast prefixes and FlowSpec keys times registered outbound peers) |
+| `small_departure` | A nonempty source departure took the synchronous path at or below 256 receiver-keys (affected unicast prefixes and FlowSpec keys times registered outbound peers), or its EVPN and VPN routes fit into one page each and it has at most 1,024 labeled and RT-Constrain routes |
 | `outbound_credit` | Outbound queue credit refused a page or a gated stream |
 | `probe_cache_cap` | A shared unicast exact-export probe could not be retained because the group's probe cache reached its cap — 8 wire profiles per payload variant (16 per group) for length-bearing entries in ordinary distribution and initial replay, or 128 per payload variant (256 per group) for folded-maximum entries in clean and authoritative transitions — so later siblings in that profile re-probe. When one cohort has many distinct export profiles (for example, distinct local addresses), each distinct profile runs one full pre-commit check, and exceeding the 60 s limit falls back with `lag` |
 

@@ -200,7 +200,8 @@ fn denied_paths_are_told_in_pages() {
                     assert!(work.steps.len() <= (total + 1024 + freed) / 830 + 2);
                     work.commit
                 });
-                assert!(all <= eight + eight / 10, "{eight} {all}");
+                // Each of the 24 further clients adds no more than this.
+                assert!(all <= eight + 24 * 64, "{eight} {all}");
             }
         }
     }
