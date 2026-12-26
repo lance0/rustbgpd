@@ -1454,15 +1454,19 @@ impl GroupRibOut {
     /// Commit one staged VPN delta into the group table's VPN maps,
     /// keeping the source counts, pre-policy RT attributes, and label residue
     /// in sync. The VPN sibling of [`Self::apply_delta`]; `path_id` fixed at 0.
-    fn apply_vpn_delta(&mut self, delta: &VpnGroupDelta) {
-        let rib_key = VpnRibRouteKey {
-            nlri_key: delta.key,
-            path_id: 0,
+    /// Return the displaced row for the members' prior visibility checks.
+    fn apply_vpn_delta(&mut self, delta: &VpnGroupDelta) -> Option<VpnRibRoute> {
+        let old = if let Some(route) = &delta.new {
+            self.table.insert_vpn_with(route.clone(), Clone::clone)
+        } else {
+            self.table.take_vpn(&VpnRibRouteKey {
+                nlri_key: delta.key,
+                path_id: 0,
+            })
         };
         let slot = Self::vpn_count_slot(&delta.key);
-        if let Some(old) = self.table.get_vpn(&rib_key) {
-            let old_peer = old.peer;
-            self.dec_source_slot(old_peer, slot);
+        if let Some(route) = &old {
+            self.dec_source_slot(route.peer, slot);
         }
         if let Some(route) = &delta.new {
             debug_assert_eq!(
@@ -1481,13 +1485,10 @@ impl GroupRibOut {
                     }
                 }
             }
-            self.table.insert_vpn(route.clone());
-        } else {
-            self.table.remove_vpn(&rib_key);
-            if !self.vpn_rt_passthrough {
-                self.vpn_source_attrs.remove(&delta.key);
-            }
+        } else if !self.vpn_rt_passthrough {
+            self.vpn_source_attrs.remove(&delta.key);
         }
+        old
     }
 
     /// The next-hop-override flag staged for a table entry.

@@ -2385,12 +2385,20 @@ impl AdjRibOut {
     ///
     /// Panics if a new route needs a slot beyond the slab's `u32` handle space.
     pub fn insert_vpn(&mut self, route: VpnRibRoute) {
+        self.insert_vpn_with(route, |_| ());
+    }
+
+    /// Capture the previous group projection in the insertion probe.
+    pub(crate) fn insert_vpn_with<T>(
+        &mut self,
+        route: VpnRibRoute,
+        previous: impl FnOnce(&VpnRibRoute) -> T,
+    ) -> Option<T> {
         let key = route.key();
-        if self
+        let old = self
             .vpn_routes
-            .insert_route(&mut self.vpn_bodies, &key, route, |_| ())
-            .is_none()
-        {
+            .insert_route(&mut self.vpn_bodies, &key, route, previous);
+        if old.is_none() {
             let v6 = key.afi_safi().0 == Afi::Ipv6;
             track(&mut self.second_family.vpn, v6, true, false);
             self.vpn_keys_changed(Some((key.clone(), true)));
@@ -2398,15 +2406,23 @@ impl AdjRibOut {
                 .get_or_default(key.nlri_key)
                 .push(key.path_id);
         }
+        old
     }
 
     /// Remove an advertised VPN route by key. Returns `true` if it existed.
     pub fn remove_vpn(&mut self, key: &VpnRibRouteKey) -> bool {
-        let Some(handle) = self.vpn_routes.remove_slot(&self.vpn_bodies, key) else {
-            return false;
-        };
-        let live = self.vpn_bodies.discard(handle);
-        debug_assert!(live, "VPN index names a live slot");
+        self.unlink_vpn(key)
+            .is_some_and(|handle| self.vpn_bodies.discard(handle))
+    }
+
+    /// Move the withdrawn row into the group delta instead of cloning it.
+    pub(crate) fn take_vpn(&mut self, key: &VpnRibRouteKey) -> Option<VpnRibRoute> {
+        let handle = self.unlink_vpn(key)?;
+        self.vpn_bodies.remove(handle)
+    }
+
+    fn unlink_vpn(&mut self, key: &VpnRibRouteKey) -> Option<u32> {
+        let handle = self.vpn_routes.remove_slot(&self.vpn_bodies, key)?;
         track(
             &mut self.second_family.vpn,
             key.afi_safi().0 == Afi::Ipv6,
@@ -2422,7 +2438,7 @@ impl AdjRibOut {
             ids.retain(|id| *id != key.path_id);
             false
         });
-        true
+        Some(handle)
     }
 
     /// Return all Add-Path path IDs currently advertised for a VPN RD+prefix

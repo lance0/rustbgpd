@@ -5007,12 +5007,14 @@ fn vpn_counts_and_family_synthesis_track_deltas() {
     assert!(view.contains_key(&vpn_key(1)));
 
     // Source flip key 1 OTHER1 → MEMBER keeps counts exact.
-    group.apply_vpn_delta(&vpn_announce_delta(1, MEMBER, Some(OTHER1)));
+    let displaced = group.apply_vpn_delta(&vpn_announce_delta(1, MEMBER, None));
+    assert_eq!(displaced.unwrap().peer, OTHER1);
     assert_eq!(group.vpn_advertised_count_for(MEMBER), 0);
     assert_eq!(group.vpn_advertised_count_for(OTHER1), 2);
 
     // Withdraw drops the entry; the immutable group Permit label remains.
-    group.apply_vpn_delta(&vpn_withdraw_delta(1, Some(MEMBER)));
+    let displaced = group.apply_vpn_delta(&vpn_withdraw_delta(1, None));
+    assert_eq!(displaced.unwrap().peer, MEMBER);
     assert_eq!(group.vpn_advertised_count_for(OTHER1), 1);
     assert_eq!(group.table.vpn_len(), 1);
     assert!(group.permit_policy_label.is_none());

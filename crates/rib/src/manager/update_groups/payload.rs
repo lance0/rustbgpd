@@ -2072,8 +2072,7 @@ pub(in crate::manager) struct VpnGroupDelta {
     /// extended communities; `None` when `new`'s extended communities equal
     /// the received Route Targets.
     pub(in crate::manager) new_source_attrs: Option<Arc<AttrSet>>,
-    /// Prior staged entry for the key, cloned before commit (one clone
-    /// per delta, total). `None` = the key was not previously staged.
+    /// Filled at commit with the displaced row, if previously staged.
     pub(in crate::manager) old: Option<VpnRibRoute>,
     /// Pre-policy source attributes for `old` when stored in
     /// `group.vpn_source_attrs` before commit; `None` when `old`'s extended

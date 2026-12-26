@@ -1175,18 +1175,16 @@ impl RibManager {
                         |attrs| attrs.extended_communities(),
                     );
                     if old_ecs != new_ecs {
-                        let existing_owned = existing.clone();
                         let new_src = new_source
                             .filter(|attrs| {
-                                attrs.extended_communities()
-                                    != existing_owned.extended_communities()
+                                attrs.extended_communities() != existing.extended_communities()
                             })
                             .map(Arc::clone);
                         out.deltas.push(VpnGroupDelta {
                             key: *key,
-                            new: Some(existing_owned.clone()),
+                            new: Some(existing.clone()),
                             new_source_attrs: new_src,
-                            old: Some(existing_owned),
+                            old: None,
                             old_source_attrs: old_source.map(Arc::clone),
                             post_policy_unchanged: true,
                             policy_label: label,
@@ -1194,10 +1192,8 @@ impl RibManager {
                     }
                     continue;
                 }
-                // Prior staged entry and pre-policy source attributes,
-                // captured before commit — one clone per delta, total
-                // (slice 2's Φ(old) / Φ(new) inputs).
-                let old = group.table.get_vpn(&rib_key).cloned();
+                // Commit supplies the displaced row. Capture its pre-policy
+                // attributes before the sparse source map changes.
                 let old_source_attrs = (!group.vpn_rt_passthrough)
                     .then(|| group.vpn_source_attrs.get(key).cloned())
                     .flatten();
@@ -1217,7 +1213,7 @@ impl RibManager {
                         key: *key,
                         new: Some(route),
                         new_source_attrs: new_src,
-                        old: old.clone(),
+                        old: None,
                         old_source_attrs: old_source_attrs.clone(),
                         post_policy_unchanged: false,
                         policy_label: label.clone(),
@@ -1229,7 +1225,7 @@ impl RibManager {
                         key: *key,
                         new: None,
                         new_source_attrs: None,
-                        old: old.clone(),
+                        old: None,
                         old_source_attrs: old_source_attrs.clone(),
                         post_policy_unchanged: false,
                         policy_label: None,
@@ -1261,9 +1257,9 @@ impl RibManager {
         }
         let dirty = self.with_staged_group(gid, |group, readiness, live| {
             let checkpoint = || checkpoint_with_summary_reader(readiness, None, false, live);
-            for delta in &out.deltas {
+            for delta in &mut out.deltas {
                 checkpoint();
-                group.apply_vpn_delta(delta);
+                delta.old = group.apply_vpn_delta(delta);
             }
             // Denial-residue transition scope: this pass's keys replace their
             // prior records (the `record_policy_filtered` shape).
