@@ -883,7 +883,7 @@ retain tonic's 4 MiB decode default.
 | `ConfirmConfigTransaction` | Confirm a pending confirmed transaction before its timer expires |
 | `AbortConfigTransaction` | Abort a pending confirmed transaction and roll back immediately |
 | `GetConfigTransactionStatus` | Return redacted confirmed-transaction lifecycle state |
-| `GetLastSighupReload` | Outside-v1, read-only latest process-local SIGHUP outcome, bounded typed effect receipt and names of fields observed to require a restart (`record.pending_restart_required_fields`); the adopted per-session `[policy.explain]` and `[policy.reject_retention]` values appear only on the reload that changes them (`rbgp config last-reload`); empty before the first settled reload; `started_monotonic_micros` stamps the reload's start on the daemon host's `CLOCK_MONOTONIC`, which `rbgp reload` uses to recognize the reload that followed its signal. A `complete` outcome also carries live RIB-side outbound `convergence` (`applied`, `converging` with pending peers and oldest age, or `converged` when no RIB outbound resync is pending; not confirmation that peers received the view) |
+| `GetLastSighupReload` | Outside-v1, read-only latest process-local SIGHUP outcome, bounded typed effect receipt and names of fields observed to require a restart (`record.pending_restart_required_fields`); changed `[policy.explain]` and `[policy.reject_retention]` values need no restart and appear as applied `policy.explain.sync` operations (`rbgp config last-reload`); empty before the first settled reload; `started_monotonic_micros` stamps the reload's start on the daemon host's `CLOCK_MONOTONIC`, which `rbgp reload` uses to recognize the reload that followed its signal. A `complete` outcome also carries live RIB-side outbound `convergence` (`applied`, `converging` with pending peers and oldest age, or `converged` when no RIB outbound resync is pending; not confirmation that peers received the view) |
 | `GetEffectiveConfig` | Return the effective running config as normalized TOML — defaults resolved, selected default-empty policy lists omitted, secrets redacted (`rbgp config effective`) |
 | `ListConfigHistory` | `sensitive_read`. List up to twenty config history rows, newest at index 0, with the timestamp, principal when recorded, normalized-TOML SHA-256, config-source SHA-256 over that digest and the accepted rpol/dataset roster, provenance status and one-line summary. Never returns config documents (`rbgp config history`). Payloads are `RECORDED`; snapshots above 10 MiB are `METADATA_ONLY` with `normalized_toml_bytes` and `metadata_only_reason`. Corrupt or duplicate-sequence rows are `UNREADABLE` with neither digests nor principal. Retired TOML files are ignored and retained. |
 | `PreviewConfigRollback` | Outside-v1 read-only rollback plan for a retained payload (`rbgp config diff --history N`). Requires index 1 or higher and the same source-provenance checks as rollback. Returns the unchanged redacted `ConfigTransactionPlanResponse`; missing, metadata-only, unreadable, and source-mismatched rows fail without mutation. Available at `sensitive_read` tier. |
@@ -920,7 +920,7 @@ omitted bytes or authorize use of commit-confirm cleanup residue.
 For a supported transaction with an independent mutation, the plan carries one canonical committed candidate
 through token, runtime stage, persistence, and accepted history. It may materialize omitted RFC 8212 presence
 (epoch-1 omission as epoch 1 plus explicit `false`; epoch-2 omission as epoch 2 plus explicit `true`)
-without changing effective policy. A candidate that differs only by that materialization is `NOOP`; partial or
+without changing effective policy. A candidate that differs only in how it writes the same effective values is `NOOP`;
 posture-changing candidates are rejected before mutation. FIB transactions stage the full tables-plus-posture snapshot;
 determinate failures attempt to restore both. Lost persistence acknowledgement remains ambiguous after attempted restore; rollback or post-durable finalization failure is also ambiguous.
 
@@ -985,7 +985,9 @@ state-changing apply future or restores the token.
   catalog-only `[policy]` / `[peer_groups]` changes with no effective impact on
   static neighbors or dynamic ranges, pure live policy-chain impact for
   static neighbors or accepted dynamic peers, and peer-group/session
-  reshape impact — static members and live dynamic sessions).
+  reshape impact — static members and live dynamic sessions, and
+  `[policy.explain]` / `[policy.reject_retention]`, which apply at each
+  neighbor's next session and combine with every family but `[[fib_tables]]`).
 - `unsupported_sections`: hot-reloadable sections v1 refuses until an atomic
   executor exists. Mixed policy/session effective impact and dynamic-range
   peer-group reassignments continue to report
@@ -1243,8 +1245,11 @@ a daemon that started without any tables requires a restart.
 
 Dynamic-neighbor transactions replace the complete `[[dynamic_neighbors]]` set
 from the candidate TOML. Static-neighbor transactions support add/delete/modify:
-modifies use the same delete/re-add session-reconfigure semantics as SIGHUP,
-then roll back on apply or persistence failure.
+a modify applies
+[some fields in place](reload-matrix.md#neighbor-fields-that-keep-the-session)
+and rebuilds the session for any other, then rolls back on apply or persistence
+failure. A plan that rebuilds a session lists `effective neighbor session
+reshape` in `supported_sections`.
 
 Catalog-only transactions can stage named policy definitions, policy
 `neighbor_sets`, peer groups, and global named policy-chain assignments before a
@@ -1265,8 +1270,8 @@ import chain requires Route Refresh, so every impacted Established peer must
 have negotiated the Route Refresh capability; otherwise the apply is rejected
 and rolled back without committing the candidate.
 
-Peer-group/session reshape transactions commit peer-group field edits or
-static-neighbor peer-group reassignments that rebuild existing sessions. The
+Peer-group/session reshape transactions commit peer-group field edits that
+rebuild existing sessions. The
 executor stages the candidate on disk and the snapshot, reconfigures affected
 static peers with the same delete/re-add semantics as SIGHUP, captures prior
 peer configs for rollback, publishes the staged candidate with an

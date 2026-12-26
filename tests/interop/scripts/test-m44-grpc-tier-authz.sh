@@ -184,9 +184,7 @@ main() {
 
     # Target the already configured peer. Authorization still classifies and
     # dispatches AddNeighbor as a mutating RPC, while the handler's typed
-    # AlreadyExists result proves the request has no runtime effect. That keeps
-    # this auth-only fixture valid with its deliberately read-only config bind:
-    # no successful mutation may reach the staged-write commit boundary.
+    # AlreadyExists result proves the request has no runtime effect.
     local add_neighbor='{"intent":{"config":{"address":"10.0.0.2","remote_asn":65002,"hold_time":90},"overrideMask":{"paths":[]}}}'
 
     # observer: sensitive_read allowed, mutating denied.

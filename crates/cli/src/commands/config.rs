@@ -1,6 +1,6 @@
 use crate::connection::{
     CONFIG_TRANSACTION_RPC_TIMEOUT, Connection, EFFECTIVE_CONFIG_RPC_TIMEOUT, LocalProcess,
-    config_transaction_rpc, mutation_budget, read_rpc, rpc_with_timeout,
+    TlsOptions, config_transaction_rpc, mutation_budget, read_rpc, rpc_with_timeout,
 };
 use crate::error::CliError;
 use crate::output::{self, outln};
@@ -20,6 +20,7 @@ use crate::proto::{
 };
 use prost::Message;
 use sha2::{Digest as _, Sha256};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 #[cfg(test)]
@@ -141,6 +142,7 @@ pub async fn preview_rollback(
 /// Returns the plan's exit code: 0 noop, 2 committable, 3 rejected.
 pub async fn plan(
     connection: Connection,
+    connection_options: &str,
     from_file: &str,
     expected_runtime_snapshot_token: Option<&str>,
     json: bool,
@@ -194,7 +196,7 @@ pub async fn plan(
         if let Some(line) = plan_token_human_line(plan_token.as_deref()) {
             outln!("{line}")?;
         }
-        if let Some(line) = next_apply_line(&resp, from_file) {
+        if let Some(line) = next_apply_line(&resp, connection_options, from_file) {
             outln!("{line}")?;
         }
     }
@@ -202,20 +204,57 @@ pub async fn plan(
 }
 
 /// The command that applies this plan, ready to copy.
-fn next_apply_line(resp: &ConfigTransactionPlanResponse, from_file: &str) -> Option<String> {
+fn next_apply_line(
+    resp: &ConfigTransactionPlanResponse,
+    connection_options: &str,
+    from_file: &str,
+) -> Option<String> {
     let committable = resp.status == ConfigTransactionPlanStatus::Committable as i32;
-    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+,:@%=".contains(c);
-    let file = if from_file.chars().all(plain) {
-        from_file.to_string()
-    } else {
-        format!("'{}'", from_file.replace('\'', r"'\''"))
-    };
     committable.then(|| {
         format!(
-            "next: rbgp config apply {file} --expected-runtime-snapshot-token {}",
+            "next: rbgp{connection_options} config apply {} --expected-runtime-snapshot-token {}",
+            shell_word(from_file),
             resp.runtime_snapshot_token
         )
     })
+}
+
+/// The options that reach the same daemon again, each after a space. `addr` is
+/// `None` where `rbgp` finds the daemon without it. Names files, never what
+/// they hold.
+pub(crate) fn connection_options(
+    addr: Option<&str>,
+    token_file: Option<&str>,
+    tls: &TlsOptions,
+) -> String {
+    let path = |path: &Option<PathBuf>| path.as_ref().map(|path| path.display().to_string());
+    [
+        ("-s", addr.map(str::to_owned)),
+        ("--token-file", token_file.map(str::to_owned)),
+        ("--tls-ca", path(&tls.tls_ca)),
+        ("--tls-cert", path(&tls.tls_cert)),
+        ("--tls-key", path(&tls.tls_key)),
+        ("--tls-server-name", tls.tls_server_name.clone()),
+    ]
+    .into_iter()
+    .filter_map(|(option, value)| Some(format!(" {option} {}", shell_word(&value?))))
+    .collect()
+}
+
+/// `value` as one shell word that is not read as an option. Only a file name
+/// can start with `-` here.
+fn shell_word(value: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+,:@%=".contains(c);
+    let value = if value.starts_with('-') {
+        format!("./{value}")
+    } else {
+        value.to_string()
+    };
+    if !value.is_empty() && value.chars().all(plain) {
+        value
+    } else {
+        format!("'{}'", value.replace('\'', r"'\''"))
+    }
 }
 
 fn plan_token_human_line(plan_token: Option<&str>) -> Option<String> {
@@ -982,6 +1021,16 @@ fn last_reload_human(
     }
     for effect in &record.unapplied {
         lines.push(format!("  unapplied {} {}", effect.bucket, effect.target));
+    }
+    let next_session: Vec<&str> = (record.applied.iter())
+        .filter(|effect| effect.bucket == "policy.explain.sync")
+        .map(|effect| effect.target.as_str())
+        .collect();
+    if !next_session.is_empty() {
+        lines.push(format!(
+            "{}: applies at each neighbor's next session; reset a neighbor to use it now.",
+            next_session.join(", ")
+        ));
     }
     if !record.pending_restart_required_fields.is_empty() {
         lines.push(format!(
@@ -1844,12 +1893,12 @@ mod tests {
         };
         let committable = plan(ConfigTransactionPlanStatus::Committable);
         assert_eq!(
-            next_apply_line(&committable, "/etc/rustbgpd/new.toml").unwrap(),
+            next_apply_line(&committable, "", "/etc/rustbgpd/new.toml").unwrap(),
             "next: rbgp config apply /etc/rustbgpd/new.toml \
              --expected-runtime-snapshot-token kv2:ab:1"
         );
         assert!(
-            next_apply_line(&committable, "my file's.toml")
+            next_apply_line(&committable, "", "my file's.toml")
                 .unwrap()
                 .contains(r"apply 'my file'\''s.toml' --expected")
         );
@@ -1857,8 +1906,35 @@ mod tests {
             ConfigTransactionPlanStatus::Noop,
             ConfigTransactionPlanStatus::Rejected,
         ] {
-            assert_eq!(next_apply_line(&plan(status), "new.toml"), None);
+            assert_eq!(next_apply_line(&plan(status), "", "new.toml"), None);
         }
+    }
+
+    #[test]
+    fn the_apply_command_names_the_same_daemon_and_file() {
+        let plan = ConfigTransactionPlanResponse {
+            status: ConfigTransactionPlanStatus::Committable as i32,
+            runtime_snapshot_token: "kv2:ab:1".to_string(),
+            ..Default::default()
+        };
+        let options = connection_options(
+            Some("https://192.0.2.1:50051"),
+            Some("-token"),
+            &TlsOptions {
+                tls_ca: Some("/etc/pki/my ca.pem".into()),
+                tls_cert: Some("client.pem".into()),
+                tls_key: Some("client.key".into()),
+                tls_server_name: Some("router.example".to_string()),
+            },
+        );
+        assert_eq!(
+            next_apply_line(&plan, &options, "-new.toml").unwrap(),
+            "next: rbgp -s https://192.0.2.1:50051 --token-file ./-token \
+             --tls-ca '/etc/pki/my ca.pem' --tls-cert client.pem --tls-key client.key \
+             --tls-server-name router.example config apply ./-new.toml \
+             --expected-runtime-snapshot-token kv2:ab:1"
+        );
+        assert_eq!(connection_options(None, None, &TlsOptions::default()), "");
     }
 
     #[test]
@@ -1891,6 +1967,20 @@ mod tests {
         assert!(rendered.contains("Applied operations: 1 (0 omitted)\nUnapplied operations: 1"));
         assert!(rendered.contains("  applied policy.add edge\n  unapplied neighbors.reconcile"));
         assert!(rendered.ends_with('\n'));
+        assert!(!rendered.contains("next session"));
+        let diagnostics = SighupReloadRecord {
+            applied: ["[policy.explain]", "[policy.reject_retention]"]
+                .map(|target| crate::proto::SighupReloadEffect {
+                    bucket: "policy.explain.sync".to_string(),
+                    target: target.to_string(),
+                })
+                .to_vec(),
+            ..Default::default()
+        };
+        assert!(last_reload_human(Some(&diagnostics), None).ends_with(
+            "\n[policy.explain], [policy.reject_retention]: applies at each neighbor's next \
+             session; reset a neighbor to use it now.\n"
+        ));
         assert_eq!(
             last_reload_human(None, None),
             "No SIGHUP reload has completed in this daemon process.\n"
@@ -2075,10 +2165,9 @@ mod tests {
             .store(true, Ordering::SeqCst);
         let connection = connect(&server.addr, None).await.unwrap();
         let plan_path = path.to_string_lossy().into_owned();
-        let plan_task =
-            tokio::spawn(
-                async move { plan(connection, &plan_path, Some("kv1:planned:1"), true).await },
-            );
+        let plan_task = tokio::spawn(async move {
+            plan(connection, "", &plan_path, Some("kv1:planned:1"), true).await
+        });
         server
             .state
             .config_stream_plan_metadata_seen
@@ -2397,9 +2486,15 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
         let server = spawn_mock_server(None).await;
         let connection = connect(&server.addr, None).await.unwrap();
 
-        let code = plan(connection, path.to_str().unwrap(), Some("kv1:old:1"), true)
-            .await
-            .unwrap();
+        let code = plan(
+            connection,
+            "",
+            path.to_str().unwrap(),
+            Some("kv1:old:1"),
+            true,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(code, 2, "committable plan → exit code 2");
         assert_eq!(server.state.config_plan_calls.load(Ordering::SeqCst), 1);
@@ -2421,6 +2516,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
 
         let err = plan(
             connection,
+            "",
             path.to_str().unwrap(),
             Some("plan-token-must-not-leak"),
             true,
@@ -2444,7 +2540,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
         server.state.config_plan_noop.store(true, Ordering::SeqCst);
         let connection = connect(&server.addr, None).await.unwrap();
 
-        let code = plan(connection, path.to_str().unwrap(), None, true)
+        let code = plan(connection, "", path.to_str().unwrap(), None, true)
             .await
             .unwrap();
 
@@ -2800,6 +2896,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
             let connection = connect(&server.addr, None).await.unwrap();
             let result = plan(
                 connection,
+                "",
                 path.to_str().unwrap(),
                 Some("kv1:planned:1"),
                 true,

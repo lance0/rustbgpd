@@ -857,9 +857,10 @@ example `hold_time`, `max_prefixes`, or ORF receive), run
 import or export chain is refused in a transaction: use SIGHUP, or change the
 policy, peer group or global chain that it uses. The transaction stages the
 candidate on disk first, so a config directory the daemon cannot write refuses
-the change before the peer is touched; it then reconfigures that peer using the
-same delete/re-add semantics as SIGHUP and rolls back if apply or publication
-fails.
+the change before the peer is touched. It then rebuilds that peer, which resets
+its session, unless it can apply
+[the changed fields in place](reload-matrix.md#neighbor-fields-that-keep-the-session),
+and rolls back if apply or publication fails.
 
 The live API returns redacted text / JSON diff buckets and never exports the
 daemon's full config snapshot. Transaction apply is intentionally narrower than
@@ -869,7 +870,10 @@ catalog-only policy/neighbor-set/peer-group/global-chain edits). It can also
 commit policy/neighbor-set/peer-group/global-chain edits that only move existing
 static neighbors' or accepted dynamic peers' resolved import/export policy
 chains; the executor re-applies those chains to live sessions and rolls them
-back if apply or persistence fails.
+back if apply or persistence fails. `[policy.explain]` and
+`[policy.reject_retention]` can go with any family except `[[fib_tables]]`, or
+alone; each neighbor uses them from its next session, so reset a neighbor to use
+them now.
 Because import-chain changes are re-evaluated with Route Refresh, every impacted
 Established peer must have negotiated Route Refresh, or keep all its routes
 under [`retain_pre_policy`](configuration.md#keep-pre-policy-routes-retain_pre_policy), or
@@ -891,6 +895,8 @@ effective-impact view:
   named policies, peer groups, global / per-neighbor policy chains, and
   the hot-applied `[global]` flags `honor_graceful_shutdown` and
   control-plane-only `honor_blackhole`. SIGHUP reconciles all of these.
+  `[policy.explain]` and `[policy.reject_retention]` are listed here too, and
+  apply at each neighbor's next session.
 - **Restart-required changes** — `[global]` ASN/router-id/cluster-id,
   `[global.telemetry.grpc_*]` listener config (including TLS / mTLS),
   `[rpki]`, `[bmp]`, `[mrt]`, unsupported EVPN shapes, and
@@ -1432,10 +1438,11 @@ RPKI cache and BMP collector lists share one field name, such as
 which list entries changed. If the EVPN coordinator rejects a change to an
 existing IP-VRF's VNI, VRF device, L3VXLAN device or table ID, the receipt
 names the changed identity fields. A reload of the same edited file reports
-the drift again. `[policy.explain]` and `[policy.reject_retention]` are the
-exception: the daemon adopts their new values on that reload, sessions
-established after it pick them up, and reloading the same file again lists
-neither section. Reverting the file and reloading clears the corresponding entries.
+the drift again. Reverting the file and reloading clears the corresponding
+entries. `[policy.explain]` and `[policy.reject_retention]` need no restart and
+are never in this list. A reload that changes them records
+`policy.explain.sync` with the section name as an applied operation, and the
+CLI adds that the setting applies at each neighbor's next session.
 An attempt that fails before it can compare the configuration has an empty
 list. Use the outcome and failing bucket to distinguish an early failure
 from a completed reload with no pending fields. The record's
@@ -5641,7 +5648,7 @@ call. `bgp_rejected_route_retention_evictions_total{peer}` counts genuine LRU
 displacements; warnings fire only on the first and power-of-two evictions per
 session. `[policy.reject_retention] enabled = false` disables retention
 entirely (the CLI then reports the disabled state, never an empty
-answer); both knobs are restart-required per peer.
+answer); both knobs apply at each peer's next session.
 
 ### Enable / disable a peer
 

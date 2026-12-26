@@ -25,11 +25,13 @@ topology:
       image: rustbgpd:dev
       cmd: sleep infinity
       binds:
-        - ../interop/configs/rustbgpd-soak-hot-reload.toml:/etc/rustbgpd/config.toml:ro
+        - ../interop/configs/rustbgpd-soak-hot-reload.toml:/etc/rustbgpd/config.initial.toml:ro
         - ../interop/scripts/start-rustbgpd.sh:/usr/local/bin/start-rustbgpd.sh:ro
       exec:
         - ip addr add 10.0.0.1/24 dev eth1
         - ip link set eth1 up
+        # An apply replaces config.toml, which fails on a mounted file.
+        - cp /etc/rustbgpd/config.initial.toml /etc/rustbgpd/config.toml
       env:
         RUST_LOG: info
 
