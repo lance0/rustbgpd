@@ -1457,13 +1457,19 @@ enum ValidationPass {
 
 /// Inbound Route Refresh for one validation-dependent peer (`families`
 /// empty = every negotiated family), bounded by the policy-update timeout.
+///
+/// Nothing repeats this request before the cache changes again, so a session
+/// too busy to answer in time must still send it later. The command's own
+/// deadline withdraws it; this wait ends first and leaves it queued.
 async fn refresh_validation_dependent(
     peer_key: &PeerKey,
     target: super::lifecycle::SoftResetTarget,
     families: Vec<(rustbgpd_wire::Afi, rustbgpd_wire::Safi)>,
     dependency: ImportValidationDependency,
 ) -> Result<(), String> {
-    match tokio::time::timeout(PEER_POLICY_UPDATE_TIMEOUT, target.send(families, None)).await {
+    let withdraw_at = tokio::time::Instant::now() + 2 * PEER_POLICY_UPDATE_TIMEOUT;
+    let request = target.send(families, Some(withdraw_at));
+    match tokio::time::timeout(PEER_POLICY_UPDATE_TIMEOUT, request).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(failure)) => {
             let error = failure.error;

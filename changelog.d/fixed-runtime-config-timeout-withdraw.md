@@ -1,11 +1,11 @@
 ### Fixed
 
-- Withdraw timed-out live neighbor setting updates (`UpdateRuntimeConfig`) and
-  `SendRouteRefresh` session commands via `CommandTicket` so a busy session
-  cannot apply a stale setting change or emit a late ROUTE-REFRESH after the
-  caller already timed out.
-  **Operator-visible:** a timed-out hot reload of live neighbor settings such
-  as `remove_private_as` or prefix limits now guarantees the session kept its
-  prior settings, avoids silent export-profile drift without a refresh, and
-  lets knob-only peer-group edits reject or roll back cleanly instead of
-  fencing as ambiguous.
+- A live change to a neighbor's settings, such as `remove_private_as` or a
+  prefix limit, no longer takes effect after it was reported as failed. A
+  session too busy to take the change within 500 ms kept it queued and applied
+  it later, while the daemon still showed the old setting.
+  **Operator-visible:** when a session does not take such a change in time, it
+  keeps its old settings. An edit that changes only settings is then rejected,
+  or undone on the neighbors that had already taken it, instead of ending in an
+  unknown state that stops the daemon. A `SoftResetIn` request that times out in
+  the queue no longer sends its ROUTE-REFRESH later; repeat the request.
