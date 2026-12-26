@@ -48,7 +48,7 @@ finishes the unit it is in, and one unit can be a whole table.
 | Route-server control, single best | Table build **paced**, with the first client's control index; initial table **paced** from 10,000 routes, also for each client of a rejoining cohort | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured |
 | BGP Role `route_server` or `provider` | As the same client without a role; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain. Role shape not measured |
 | BGP Role `route_server_client`, `customer` or `peer`, which can withhold a route | Table build and initial table together in **one turn**; not measured | As plain; not measured | Resync **one turn**; not measured | As plain; not measured | As plain if nothing is OTC-blocked; not measured | As plain; not measured | As plain. Role shape not measured |
-| Route-server per-client best | Cold policy-free eBGP unicast group build, with no role or with `route_server` or `provider`, and initial table **paced**; with export policy, initial table **one turn** | Window; per-client ranking not measured | Policy-free eBGP: as plain. With export policy: resync **one turn**. Not measured | One turn per request, never shared | A cohort's table is built in pages from 10,000 routes, then committed in **one turn**; other members **paced** by command | **paced** between batches, as plain; a crowded prefix alone | Selection **paced** above 1,024 unicast slots, otherwise one turn. Quiet delivery can use larger pages when all receivers are grouped |
+| Route-server per-client best | Cold eBGP unicast group build with a shared export policy or none, and with no role or with `route_server` or `provider`, and initial table **paced**; with a policy that reads the client's address, ASN or neighbor set, private and **one turn** | Window; per-client ranking not measured | eBGP, also with a shared export policy: as plain. Not measured | One turn per request, never shared | A cohort's table is built in pages from 10,000 routes, then committed in **one turn**; other members **paced** by command | **paced** between batches, as plain; a crowded prefix alone | Selection **paced** above 1,024 unicast slots, otherwise one turn. Quiet delivery can use larger pages when all receivers are grouped |
 | Kept private: ORF, ORR, conditional advertisement, peer-context policy, slow-peer isolation | Initial table **one turn** per receiver; not measured | Window; work grows with receivers | **paced** row cursor; fallback resync one turn | One turn per request | Members **paced** by command, a whole-table resync each; not measured | **paced** row cursor | Large fanout **paced**. Private single-best measured |
 | Add-Path send | Initial unicast table **paced** from 10,000 routes; with an outbound prefix limit, as kept private. Not measured | As kept private | As kept private; not measured with several paths | One turn per request | As kept private | As kept private; not measured with several paths | Large fanout uses narrow key pages. Not measured |
 | Dual-stack (IPv4 and IPv6 unicast) | As its row above; one table holds both families | As its row above | As above, per family | Per family | As its row above | Each family released separately | Selection as its row above; separate unicast pages per AFI |
@@ -190,8 +190,12 @@ best routes in the Loc-RIB and no restart hold.
    peers' updates can run between pages.
 3. **The client receives its initial table in pages.** The RIB skips
    the client's own routes and any routes its controls suppress. It sends
-   End-of-RIB for each family. A per-client-best session with export
-   policy still builds and receives its table in one turn. See
+   End-of-RIB for each family. A per-client-best session also gets its
+   table this way, with or without an export policy. A client whose policy
+   reads its own address, ASN or neighbor set shares no group table and
+   receives its table in one turn. For a per-client-best client with 400,000
+   IPv4 routes, that turn took about 1.4 seconds on a busy shared machine,
+   and other peers' updates wait for it. See
    [Session comes up](#session-comes-up) for other fallback cases.
 4. **From then on it is a group member.** A changed prefix is evaluated
    once for the group, not once per client.
@@ -348,7 +352,7 @@ flowchart TD
     J -->|"private"| V["Own table: Add-Path send in pages at 10,000+ routes, others one turn"]
     E --> F["First member: build group table"]
     E -->|"later member or queued joiner"| T
-    F --> N["Eligible single-best or policy-free per-client-best unicast: paced turns. Other shapes: in the replay turn"]
+    F --> N["Eligible single-best or per-client-best unicast: paced turns. Other shapes: in the replay turn"]
     N --> T["Replay group table: eligible at 10,000+ routes or when a sparse group spans more than one page"]
     T --> X["End-of-RIB per family"]
     V --> X
@@ -486,8 +490,18 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     turns and prepares the first member’s route-server control index as it
     goes. A change to a lower-ranked path can change a client’s export even
     when the Loc-RIB winner stays the same. Such changes queue a fresh ranking
-    before the group is published. The build ranks only about a dozen prefixes
-    per turn, so sustained input can overflow its repair log. After one
+    before the group is published. The build ranks about 128 candidate paths
+    per turn, which can be a dozen prefixes or part of one. An export policy
+    counts against the same budget: it runs once for each path that the
+    ranking reads until it has a winner and a runner-up, so a prefix whose
+    paths are all denied costs all of them. Recording and removing its denied
+    paths is spread over turns as well. When input changes a prefix that was
+    ranked, the policy runs again for its paths. Unlike the single-best build,
+    this one does not take the first run off the hit counters, so a policy
+    term can count a route more than once.
+    [Random histories](../../crates/rib/src/manager/tests/first_group_build/per_client_best_policy.rs)
+    compare these tables with a one-turn build. The build ranks few prefixes per
+    turn, so sustained input can overflow its repair log. After one
     overflow restart, a second overflow completes the member through the
     one-turn build and replay at a route-batch boundary even while input
     stays queued. A crowded prefix whose partial rank input discards twice is
@@ -583,8 +597,7 @@ if needed. Any other session keeps its own Adj-RIB-Out.
 - *One-turn build.* Every other grouped session takes `ensure_group_table`:
   a walk of the whole Loc-RIB that stages every family the group owns.
   That includes grouped sessions whose role can withhold routes
-  (`route_server_client`, `customer`, `peer`),
-  an export policy on a per-client-best session, and
+  (`route_server_client`, `customer`, `peer`) and
   any session that also negotiated VPN,
   EVPN or another non-unicast family. It runs inside the registration
   turn: `install_registration_state` reaches it through `join_group`, and
@@ -624,10 +637,9 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   420.284 ms (candidate) and 449.802 ms (parent) at 400,000 routes
   ([receipt](../perf/first-group-build-registration-2026-11.md),
   in-process harness). The paged replay for this shape is not timed.
-- Paged replay: a member of a single-best group, or of a per-client-best
-  group with no export policy, joining a table of at least 10,000 routes
-  receives it in pages of about 1,024 keys, with other peers' updates
-  between pages. Below that threshold, the same replay applies when an
+- Paged replay: a member of a single-best or per-client-best group joining
+  a table of at least 10,000 routes receives it in pages of about 1,024 keys,
+  with other peers' updates between pages. Below that threshold, the same replay applies when an
   existing group has vacant slots and more than 1,024 slots in total. A
   large withdrawal can leave such a group with very few live routes.
   A client joining an existing single-best group can also negotiate
@@ -671,7 +683,8 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   without a new best path, for example when an export policy hides a
   changed control community. Every such change during the join repairs that
   key from the member's current slot. Each page also counts the fallback
-  rows a per-client-best route-server client's slot searched, so a page of
+  rows a per-client-best route-server client's slot searched, and a
+  reconcile counts the denied paths it reads for the member, so a page of
   crowded prefixes spreads across turns. When the replay loses track of the
   member's changes (more than about 4,096 changed keys during the join, a
   change outside its scan, a selection release, or a forced outbound

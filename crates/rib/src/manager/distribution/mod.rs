@@ -11245,12 +11245,6 @@ impl RibManager {
         if let Some(new_denials) = inventory.new_denials {
             self.denials_compared(source, destination, new_denials);
         }
-        if paged_build {
-            let group = self.group_ribs.get_mut(&destination);
-            group
-                .expect("ensured destination")
-                .stop_private_denial_counts();
-        }
         // Controlled movers find their own corrections through the index.
         if inventory.fallback_changed {
             let readiness = &self.replacement_readiness;

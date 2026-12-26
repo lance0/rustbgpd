@@ -1158,7 +1158,7 @@ fn join(exchange: &mut Exchange, n: u8) {
 #[test]
 fn a_resync_beside_the_pages_counts_the_denials_of_the_group() {
     const ROUTES: u16 = 512;
-    let run = |removed: bool, drained: bool, refresh: bool| {
+    let run = |removed: bool, drained: bool, refresh: bool, one_turn: bool| {
         let deny: fn(u16, u8) -> bool = |_, s| s > 1;
         let mut exchange = installed(PER_CLIENT_BEST, 3, ROUTES, 2, deny, &community_chain(OLD));
         let client = exchange.members[2];
@@ -1172,6 +1172,7 @@ fn a_resync_beside_the_pages_counts_the_denials_of_the_group() {
         let manager = &mut exchange.manager;
         assert_eq!(manager.owes_denials(client), !drained);
         manager.initial_member_replays.min_routes = Some(1);
+        manager.initial_member_replays.resync_in_one_turn = one_turn;
         if removed {
             manager.handle_update(RibUpdate::SetPeerSessionExportPolicy {
                 peer: client,
@@ -1192,11 +1193,19 @@ fn a_resync_beside_the_pages_counts_the_denials_of_the_group() {
             assert!(manager.mark_outbound_dirty(client));
         }
         manager.resync_dirty_peers_bounded();
-        while manager.is_initial_member_replay(client) {
+        assert_ne!(manager.is_initial_member_replay(client), one_turn);
+        for turn in 0.. {
+            assert!(turn < 10_000, "the resync did not end");
+            exchange.read();
+            let manager = &mut exchange.manager;
+            if !manager.is_initial_member_replay(client) {
+                break;
+            }
             manager.advance_denial_scans();
             manager.wake_initial_member_replay();
             manager.advance_pending_initial_registration();
         }
+        let manager = &mut exchange.manager;
         while manager.advance_denial_scans() {}
         assert!(manager.dirty_peers.is_empty());
         let after = manager.export_policy_counters[&client].snapshot();
@@ -1218,12 +1227,12 @@ fn a_resync_beside_the_pages_counts_the_denials_of_the_group() {
         )
     };
     for refresh in [false, true] {
-        let expected = run(false, true, refresh);
+        let expected = run(false, true, refresh, true);
         assert_eq!((expected.0, expected.1, expected.3), (512, 512, 512));
         assert_eq!((expected.2.len(), expected.4.len()), (512, 512));
-        for (removed, drained) in [(false, false), (true, true), (true, false)] {
+        for (removed, drained) in [(false, true), (false, false), (true, true), (true, false)] {
             assert!(
-                run(removed, drained, refresh) == expected,
+                run(removed, drained, refresh, false) == expected,
                 "removed={removed} drained={drained} refresh={refresh}"
             );
         }

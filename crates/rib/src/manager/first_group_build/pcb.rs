@@ -123,7 +123,10 @@ impl FirstGroupPcb {
         }
         loop {
             if self.active.is_none() {
-                if !self.selection.retire(&mut budget) || !self.commit.retire(&mut budget) {
+                if !self.selection.retire(&mut budget)
+                    || !self.commit.write_denials(group, &mut budget)
+                    || !self.commit.retire(&mut budget)
+                {
                     return false;
                 }
                 if self.page.is_empty() {
@@ -177,6 +180,9 @@ impl FirstGroupPcb {
                     self.discard();
                     continue;
                 }
+                if let Some(prepared) = &mut self.prepared {
+                    self.commit.start(group, prefix, prepared);
+                }
             }
             let Some(prepared) = self.prepared.as_mut() else {
                 return false;
@@ -211,6 +217,7 @@ impl FirstGroupPcb {
     pub(super) fn retire(&mut self, group: &mut GroupRibOut, mut budget: usize) -> bool {
         self.discard();
         self.selection.retire(&mut budget)
+            && self.commit.write_denials(group, &mut budget)
             && self.commit.retire(&mut budget)
             && group.retire_first_pcb_page(&mut self.commit, &mut budget, None)
     }

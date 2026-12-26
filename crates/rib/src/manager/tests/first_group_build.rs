@@ -109,7 +109,7 @@ fn staged_keys(manager: &mut RibManager, expected: &Inventory) -> [[Prefix; 3]; 
 }
 
 fn finish(manager: &mut RibManager) {
-    for _ in 0..64 {
+    for _ in 0..4096 {
         if manager.pending_initial_registrations.is_empty() && manager.first_group_build.is_none() {
             while manager.advance_denial_scans() {}
             return;
@@ -3911,6 +3911,7 @@ mod larger_policy_reloads;
 mod member_replay_work;
 mod pcb_work;
 mod per_client_best_oracle;
+mod per_client_best_policy;
 mod policy_fallback;
 mod policy_oracle;
 mod policy_work;

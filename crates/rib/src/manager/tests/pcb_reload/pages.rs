@@ -350,6 +350,16 @@ fn walk_pending(manager: &mut RibManager, model: &mut Model, mut pending: Vec<Pe
         manager.advance_optional_destination_retirement();
     }
     finish_paced_replacements(manager, pending, &model.policy);
+    // A client that joined goes on with its first table.
+    for turn in 0.. {
+        assert!(turn < 10_000, "a first table did not end");
+        model.read();
+        if !clients.iter().any(|&n| manager.is_initial_member_replay(n)) {
+            break;
+        }
+        manager.wake_initial_member_replay();
+        manager.advance_pending_initial_registration();
+    }
     while manager.advance_denial_scans() {}
     model.read();
     assert!(manager.dirty_peers.is_empty());

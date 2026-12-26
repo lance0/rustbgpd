@@ -256,13 +256,7 @@ pub(in crate::manager) struct OptionalGroupRetirement {
     otc: BucketCursor,
     rs_index: BucketCursor,
     pending_tag: Option<((Prefix, u32), super::RsTargets)>,
-    pcb: Option<Box<PcbRetirement>>,
-}
-
-#[derive(Default)]
-struct PcbRetirement {
-    commit: super::FirstPcbCommit,
-    paths: Option<super::RetiringDenials>,
+    pcb: Option<Box<super::FirstPcbCommit>>,
 }
 
 impl OptionalGroupRetirement {
@@ -367,45 +361,20 @@ impl OptionalGroupRetirement {
             if crate::manager::distribution::otc_role_blocks(self.group.local_role)
                 && let PolicyRows::Sharded(map) = &mut self.group.rs_fallback
             {
-                while pcb.commit.retire(budget)
+                while pcb.retire(budget)
                     && let Some((_, list)) = self.otc.next(map, budget)
                 {
-                    pcb.commit.displaced = Some(list);
+                    pcb.displaced = Some(list);
                     checkpoint();
                 }
                 if !map.is_empty() {
                     return false;
                 }
             }
-            if !self.group.retire_first_pcb_page(
-                &mut pcb.commit,
-                budget,
-                self.rejected.as_deref_mut(),
-            ) {
-                return false;
-            }
-            if !self.finish_rejected(budget) {
-                return false;
-            }
-            let pcb = self.pcb.as_mut().expect("retiring per-client best");
-            debug_assert!(
-                self.group.source_counts.is_empty() && self.group.source_attrs.is_empty()
-            );
-            // Unlike a single-best denial, one denied prefix can have
-            // many paths. Charge those against the same page as winners.
-            loop {
-                if !crate::adj_rib_out::retire_owned_iter(&mut pcb.paths, budget, &mut || {}) {
-                    return false;
-                }
-                if *budget == 0 {
-                    return false;
-                }
-                let Some((_, paths)) = self.group.policy_filtered.pop_first() else {
-                    return true;
-                };
-                *budget -= 1;
-                pcb.paths = Some(paths.into_iter());
-            }
+            return self
+                .group
+                .retire_first_pcb_page(pcb, budget, self.rejected.as_deref_mut())
+                && self.finish_rejected(budget);
         }
         self.retire_single_best(budget, checkpoint)
     }
