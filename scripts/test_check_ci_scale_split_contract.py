@@ -663,6 +663,8 @@ class ScaleSplitContractTests(unittest.TestCase):
             ("--exclude rustbgpd-rib --no-run", "--no-run"),
             ("--exclude rustbgpd-rib --profile ci", "--exclude rustbgpd-rib"),
             ("--exclude rustbgpd-rib --profile ci", "--exclude rustbgpd-wire --profile ci"),
+            ("--exclude rustbgpd-rib --no-run", "--exclude rustbgpd-rib --no-run --exclude rustbgpd-fsm"),
+            ("--exclude rustbgpd-rib --profile ci", "--exclude rustbgpd-rib --profile ci --exclude rustbgpd-fsm"),
             ("part: [rib, rest]", "part: [rest]"),
             ("-p rustbgpd-rib --all-features --profile ci", "-p rustbgpd-rib --profile ci"),
             ("if: matrix.part == 'rib'", "if: matrix.part == 'none'"),
