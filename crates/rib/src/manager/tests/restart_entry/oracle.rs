@@ -63,7 +63,7 @@ thread_local! {
 }
 
 fn count_page_turn(manager: &RibManager) {
-    if manager.paging_retention() {
+    if manager.paging_source_input() {
         let [turns, waiting] = PAGE_TURNS.get();
         let behind = usize::from(manager.primary_backlog() > 0);
         PAGE_TURNS.set([turns + 1, waiting + behind]);
@@ -91,6 +91,11 @@ struct Side {
     limited: Option<Limited>,
     /// The session of the source that replays.
     replaying: u64,
+    /// The next session of the source, if it is away.
+    returning: u64,
+    bmp: Option<mpsc::Receiver<rustbgpd_bmp::BmpEvent>>,
+    /// The last state of each prefix that BMP was told.
+    monitored: BTreeMap<Prefix, String>,
 }
 
 #[derive(Clone, Copy)]
@@ -169,7 +174,10 @@ impl Side {
         let (tx, rx) = mpsc::channel(64);
         let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
         super::super::distribution_window::untimed_window(&mut manager);
-        manager.full_restart_entry = matches!(entry, Entry::Full);
+        if matches!(entry, Entry::Full) {
+            manager.full_restart_entry = true;
+            manager.retention_page_rows = usize::MAX;
+        }
         if let Entry::Paged(rows) = entry {
             manager.retention_page_rows = rows;
             manager.actor_turn_check = Some(count_page_turn);
@@ -183,6 +191,9 @@ impl Side {
             wires: BTreeMap::new(),
             limited: None,
             replaying: 2,
+            returning: 2,
+            bmp: None,
+            monitored: BTreeMap::new(),
         }
     }
 

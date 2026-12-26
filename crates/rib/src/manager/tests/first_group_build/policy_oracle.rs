@@ -79,11 +79,12 @@ fn check_replay(rx: &mut mpsc::Receiver<OutboundRouteUpdate>, expected: &Invento
 }
 
 fn check_installed(
-    manager: &RibManager,
+    manager: &mut RibManager,
     peer: PeerId,
     inventory: &Inventory,
     tag: u32,
 ) -> Inventory {
+    while manager.advance_denial_scans() {}
     let group = &manager.group_ribs[&manager.grouped_member_of(peer).unwrap()];
     let mut permits = Inventory::new();
     let mut denials = HashSet::new();
@@ -175,7 +176,7 @@ fn paced_and_synchronous_policy_builds_preserve_table_denials_and_counters() {
         }
         finish(&mut manager);
         for (peer, rx) in [(founder, &mut first), (second, &mut next)] {
-            let permits = check_installed(&manager, peer, &inventory, TAG);
+            let permits = check_installed(&mut manager, peer, &inventory, TAG);
             check_replay(rx, &permits, TAG);
         }
         assert_eq!(
@@ -244,7 +245,7 @@ fn policy_build_repairs_walked_routes_before_accounting_and_replay() {
     assert_eq!(work("first_group_repairs"), 10);
     assert_eq!(work("group_inverse_evals"), 8);
     assert_eq!(work("group_denials_removed"), 2);
-    let permitted = check_installed(&manager, founder, &inventory, TAG);
+    let permitted = check_installed(&mut manager, founder, &inventory, TAG);
     check_replay(&mut rx, &permitted, TAG);
 
     // A synchronous join after all edits evaluates each final route once.
@@ -262,7 +263,7 @@ fn policy_build_repairs_walked_routes_before_accounting_and_replay() {
     let (up, mut control_rx) = registration(founder, 1, TAG);
     control.handle_update(up);
     assert_eq!(
-        check_installed(&control, founder, &inventory, TAG),
+        check_installed(&mut control, founder, &inventory, TAG),
         permitted
     );
     check_replay(&mut control_rx, &permitted, TAG);
@@ -287,7 +288,7 @@ fn policy_change_on_waiting_session_discards_the_previous_policy_output() {
         export_policy: Some(policy(next_tag)),
     });
     finish(&mut manager);
-    let permitted = check_installed(&manager, peer, &inventory, next_tag);
+    let permitted = check_installed(&mut manager, peer, &inventory, next_tag);
     check_replay(&mut rx, &permitted, next_tag);
 }
 
@@ -445,7 +446,7 @@ fn installed_policy_replacement_wins_while_the_founder_retires_its_pages() {
     assert!(current.is_empty());
     finish(&mut manager);
     assert_eq!(manager.grouped_member_of(founder), Some(winning_gid));
-    let permits = check_installed(&manager, founder, &inventory, TAG);
+    let permits = check_installed(&mut manager, founder, &inventory, TAG);
     check_replay(&mut current, &permits, TAG);
     let installed = manager.export_policy_for(founder).unwrap().hit_counters();
     assert!(Arc::ptr_eq(installed, &committed_chain));

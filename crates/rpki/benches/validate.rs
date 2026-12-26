@@ -153,6 +153,37 @@ fn cases(fam: &str, n: usize) -> Vec<(&'static str, Prefix, u32)> {
     }
 }
 
+/// Random IPv4 /24 routes over the whole 800k table, so consecutive lookups
+/// are not all in the cache of one leaf. Mixes matching and wrong origins and
+/// a fifth of routes outside the table.
+fn random_v4_cases(n: usize) -> Vec<(Prefix, u32)> {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 32) as u32
+    };
+    (0..8_192)
+        .map(|index| {
+            let leaf = (next() as usize) % n;
+            let addr = if index % 5 == 0 {
+                Ipv4Addr::from(next())
+            } else {
+                v4_leaf(leaf)
+            };
+            let asn = if index % 3 == 0 {
+                1
+            } else if next() & 1 == 0 {
+                leaf_asn(leaf)
+            } else {
+                leaf_asn((next() as usize) % n)
+            };
+            (Prefix::V4(Ipv4Prefix::new(addr, 24)), asn)
+        })
+        .collect()
+}
+
 fn bench_validate(c: &mut Criterion) {
     let mut group = c.benchmark_group("validate");
     for &(fam, n) in SIZES {
@@ -166,6 +197,17 @@ fn bench_validate(c: &mut Criterion) {
                     b.iter(|| black_box(table.validate(black_box(p), black_box(*a))));
                 },
             );
+        }
+        if fam == "v4" && n == 800_000 {
+            let cases = random_v4_cases(n);
+            let mut next = 0usize;
+            group.bench_with_input(BenchmarkId::new(&label, "random"), &cases, |b, cases| {
+                b.iter(|| {
+                    let (prefix, asn) = &cases[next & (cases.len() - 1)];
+                    next = next.wrapping_add(1);
+                    black_box(table.validate(black_box(prefix), black_box(*asn)))
+                });
+            });
         }
     }
     group.finish();

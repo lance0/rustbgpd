@@ -1,4 +1,4 @@
-reviewed: 76405712a56004a0
+reviewed: c8b2f287bf4a5a10
 crates/rib/src/update.rs retention_phases 378b5693fcf188c6
 crates/rib/src/update.rs peer_stale_time 06cc68c9b051b60f
 crates/rib/src/manager/helpers.rs LlgrPeerConfig::promoted_families cccb4666818373ff
@@ -7,11 +7,11 @@ crates/rib/src/manager/graceful_restart.rs RibManager::handle_peer_graceful_rest
 crates/rib/src/manager/graceful_restart.rs RibManager::settle_ended_session_retention 33e99226da913e3e
 crates/rib/src/manager/graceful_restart.rs RibManager::arm_gr_timer b633fe78615923cb
 crates/rib/src/manager/graceful_restart.rs RibManager::arm_llgr_deadlines 95bcfadb0304ad4b
-crates/rib/src/manager/graceful_restart.rs RibManager::sweep_gr_stale e88410e2d597c4b4
+crates/rib/src/manager/graceful_restart.rs RibManager::sweep_gr_stale 256f67e957014a80
 crates/rib/src/manager/graceful_restart.rs RibManager::sweep_expired_llgr_stale 50814ce62131c609
 crates/rib/src/manager/graceful_restart.rs RibManager::start_paged_llgr_expiry 45048df25bc90c6b
 crates/rib/src/manager/graceful_restart.rs RibManager::llst_ends_gr_stale a16f0b4bbdddd229
-crates/rib/src/manager/graceful_restart.rs RibManager::sweep_llgr_stale 466f01d9ad363d2d
+crates/rib/src/manager/graceful_restart.rs RibManager::sweep_llgr_stale b7d42832a1a9fb5d
 crates/rib/src/manager/graceful_restart.rs RibManager::retire_expired_llst ec997ba6251dab79
 crates/rib/src/manager/graceful_restart.rs RibManager::remove_unlisted_llgr_paths be96be061850ca96
 crates/rib/src/manager/graceful_restart.rs RibManager::finish_llgr_expiry d5afe83d0d9f60a4

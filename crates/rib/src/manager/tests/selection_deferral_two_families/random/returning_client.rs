@@ -26,13 +26,6 @@ impl Client {
             let injected = update.announce.iter().filter(|row| row.peer == id(LOCAL));
             let keys = injected.map(|row| (row.prefix, row.path_id));
             self.kept.injected.extend(keys);
-            // The manager takes an End-of-RIB in the queue for delivered, and
-            // forgets what the client had kept.
-            // Open: a blackhole that such a client did keep stays with it until
-            // the hold ends. About 2 of 10,000 histories have one.
-            for (key, (_, exempt)) in &mut self.kept.stale {
-                *exempt &= !update.end_of_rib.contains(&BOTH[slot_of(&key.0)]);
-            }
         }
         for (key, row) in self.rows {
             let exempt = self.exempt.contains(&key);

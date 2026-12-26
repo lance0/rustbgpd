@@ -207,4 +207,7 @@ thread_local! {
     pub(crate) static VISITED_SLAB_SLOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Initialized route-body slots exposed to relocation by slab growth.
     pub(crate) static GROWING_SLAB_SLOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Same-size shard rebuilds triggered when tombstones exhaust growth room
+    /// below the doubling threshold.
+    pub(crate) static SAME_SIZE_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

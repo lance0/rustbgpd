@@ -56,8 +56,8 @@ pub(super) struct RetentionPages {
 
 /// The mark of a restart: what happens to a route that is GR-stale already.
 pub(super) struct RetentionMark {
-    /// The families that keep it (RFC 8538 N bit, RFC 9494 §4.2). RFC 4724
-    /// §4.2 deletes it in the others.
+    /// The families that keep it (RFC 8538 N bit, RFC 9494 §4.2), or have
+    /// none. RFC 4724 §4.2 deletes it in the others.
     keep_gr_stale: Vec<(Afi, Safi)>,
     /// File it under this supplier generation.
     inherit: Option<u32>,
@@ -642,8 +642,16 @@ impl RibManager {
         self.restart_release_selection(peer);
         if paged {
             self.stamp_received_write(peer);
+            // The mark deletes nothing from a family without GR-stale routes.
+            // Its pages then only set flags, and count no selection work.
+            let mut keep_gr_stale = keep_gr_stale.to_vec();
+            if let Some(rib) = self.ribs.get(&peer) {
+                let unicast = [Afi::Ipv4, Afi::Ipv6].map(|afi| (afi, Safi::Unicast));
+                let clean = |family: &_| rib.gr_stale_family_len(*family) == 0;
+                keep_gr_stale.extend(unicast.into_iter().filter(clean));
+            }
             let mark = RetentionMark {
-                keep_gr_stale: keep_gr_stale.to_vec(),
+                keep_gr_stale,
                 inherit,
             };
             self.start_paged_retention(peer, Some(mark), llgr_only.to_vec());
@@ -1112,7 +1120,7 @@ impl RibManager {
         not(test),
         expect(clippy::unused_self, reason = "tests shrink the page")
     )]
-    fn retention_page_rows(&self) -> usize {
+    pub(super) fn retention_page_rows(&self) -> usize {
         #[cfg(test)]
         return self.retention_page_rows;
         #[cfg(not(test))]
@@ -1397,9 +1405,10 @@ impl RibManager {
             return;
         }
 
+        let cause = self.one_turn_sweep_cause(peer);
         self.with_selection_readiness(|manager| {
             manager.retire_page_topology(page_topology);
-            manager.sweep_gr_stale_with_readiness(peer);
+            manager.sweep_gr_stale_with_readiness(peer, cause);
         });
 
         if llgr_retention_remains {
@@ -1412,6 +1421,13 @@ impl RibManager {
         self.prune_exact_export_rejections();
     }
 
+    /// Why a timer that ends sweeps the routes of `peer` in one turn.
+    fn one_turn_sweep_cause(&self, peer: PeerId) -> PacedFallbackCause {
+        (self.ribs.get(&peer))
+            .and_then(|rib| self.detached_input_refusal(rib))
+            .unwrap_or(PacedFallbackCause::IneligibleShape)
+    }
+
     /// GR timer expiry without LLGR: purge every GR-stale route of every
     /// family, then re-select, distribute and clean up, under the
     /// changing-count readiness owner the caller holds. Each family purge
@@ -1422,7 +1438,7 @@ impl RibManager {
         clippy::too_many_lines,
         reason = "family-scoped sweeps and recomputes across all seven route tables"
     )]
-    fn sweep_gr_stale_with_readiness(&mut self, peer: PeerId) {
+    fn sweep_gr_stale_with_readiness(&mut self, peer: PeerId, cause: PacedFallbackCause) {
         // Every tuple a GR-stale route can belong to, derived from the
         // wire crate's one family list: a family added there is swept
         // here without a hand-maintained copy to miss. Pinned equal to
@@ -1577,11 +1593,7 @@ impl RibManager {
             self.recompute_rtc_keys(&rtc_affected);
         }
         if had_any {
-            self.note_paced_fallback(
-                PacedJob::SourceDeparture,
-                PacedFallbackCause::IneligibleShape,
-                peer,
-            );
+            self.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);
             self.gc_attr_intern_with_checkpoint(&mut cleanup);
         }
         if had_rtc_swept {
@@ -2097,7 +2109,7 @@ impl RibManager {
         }
         let cause = (families.iter())
             .find_map(|&family| self.pages_live_expiry(peer, family)?.err())
-            .unwrap_or(PacedFallbackCause::IneligibleShape);
+            .unwrap_or_else(|| self.one_turn_sweep_cause(peer));
         self.with_selection_readiness(|manager| {
             manager.retire_page_topology(page_topology);
             let session = manager.current_session_id(peer);

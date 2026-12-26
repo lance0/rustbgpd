@@ -187,11 +187,10 @@ fn single_family_client_does_not_page_beside_the_live_other_family() {
     assert!(table.rows.is_empty());
 }
 
-/// A hold on a third family counts too for `sole_waiting_family`: IPv4 is
-/// released, but IPv6 and `FlowSpec` both wait. The lost IPv4 source must not
-/// go in pages as if only IPv6 did.
+/// IPv4 is released, but IPv6 and `FlowSpec` both wait. A hold on a family
+/// other than unicast keeps the loss of the IPv4 source in one step.
 #[test]
-fn flow_spec_hold_keeps_the_sole_waiting_family_unset() {
+fn a_flow_spec_hold_keeps_a_lost_source_in_one_step() {
     let (tx, rx) = mpsc::channel(64);
     let flow = Ipv4Addr::new(192, 0, 2, 4);
     let waiter = |address, family| SelectionDeferralWaiterConfig {
@@ -224,7 +223,11 @@ fn flow_spec_hold_keeps_the_sole_waiting_family_unset() {
     assert!(!state.may_hold_family(V4));
     assert!(state.selection_deferred(V6));
     assert!(state.selection_deferred((Afi::Ipv4, Safi::FlowSpec)));
-    assert_eq!(state.sole_waiting_family(), None);
+    assert!(
+        state
+            .unreleased_families()
+            .any(|family| family.1 == Safi::FlowSpec)
+    );
     m.handle_update(down(SOURCE));
     assert_paced_fallbacks_where(
         &m.metrics,

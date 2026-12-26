@@ -351,13 +351,13 @@ fn observe_inventory(
     }));
     work(manager);
     manager.replacement_readiness_test_hook = None;
-    let mut response = pending
-        .lock()
-        .unwrap()
-        .take()
-        .expect("inventory checkpoint");
-    assert_eq!(response.try_recv().unwrap(), Ok(2));
-    Arc::try_unwrap(visits).unwrap().into_inner().unwrap()
+    let last = pending.lock().unwrap().take();
+    let visits = Arc::try_unwrap(visits).unwrap().into_inner().unwrap();
+    assert_eq!(last.is_none(), visits.is_empty());
+    if let Some(mut response) = last {
+        assert_eq!(response.try_recv().unwrap(), Ok(2));
+    }
+    visits
 }
 
 fn inventory_writer_uses_candidate_bounds(writer: Writer) {
@@ -412,26 +412,20 @@ fn inventory_writer_uses_candidate_bounds(writer: Writer) {
                         reply,
                     });
                     assert_eq!(response.try_recv().unwrap(), Ok(vec![]));
+                    while manager.advance_denial_scans() {}
                 }
             },
         );
     let (inputs, rebuilds, allocations, retired) = match writer {
         Writer::Initial | Writer::Refresh => (16, 8, 12, 19),
         Writer::Distribution => (24, 12, 24, 30),
-        // The records of moved clients follow in pages of at most 1,024
-        // paths, which collect without stages of their own.
+        // Moved clients read their denials from the group's table, in pages.
         Writer::Transition => (0, 0, 0, 0),
     };
-    assert_eq!(
-        visits.get(INPUT).copied().unwrap_or_default(),
-        inputs,
-        "{writer:?}"
-    );
-    assert_eq!(
-        visits.get(REBUILD).copied().unwrap_or_default(),
-        rebuilds,
-        "{writer:?}"
-    );
+    for (unit, count) in [(INPUT, inputs), (REBUILD, rebuilds)] {
+        let visited = visits.get(unit).copied().unwrap_or_default();
+        assert_eq!(visited, count, "{writer:?}: {unit}");
+    }
     assert_eq!(
         visits.get(ALLOCATION).copied().unwrap_or_default(),
         allocations,
@@ -442,7 +436,12 @@ fn inventory_writer_uses_candidate_bounds(writer: Writer) {
         retired,
         "{writer:?}: retire every temporary key and allocation"
     );
-    assert!(visits[HISTORY] > 0, "{writer:?}: history");
+    let history = visits.get(HISTORY).copied().unwrap_or_default();
+    assert_eq!(
+        history == 0,
+        writer == Writer::Transition,
+        "{writer:?}: history"
+    );
     assert_candidate_tables(&manager);
     assert_denials_and_events(&manager, target(0));
     assert!(
@@ -627,7 +626,7 @@ fn policy_filtered_inventory_retry_preserves_event_edges_and_diagnostics() {
         "failed initial admission retires its snapshot under the owner"
     );
     assert!(manager.dirty_peers.contains(&target(0)));
-    assert!(!manager.policy_filtered_routes.contains_key(&target(0)));
+    assert!(manager.recorded_denials(target(0)).is_empty());
     assert_eq!(denial_events(&manager, target(0)).len(), 0);
     refresh(&mut manager, target(0));
     assert!(manager.pending_refresh[&target(0)].contains(&FAMILY));
@@ -739,9 +738,9 @@ fn policy_rejection_history_refresh_preserves_siblings_and_empty_cleanup() {
         retained_policy_rejection_keys(&manager, peer),
         HashSet::from([other_family])
     );
-    assert!(!manager.policy_filtered_routes[&peer].contains_key(&v4));
+    assert!(!manager.recorded_denials(peer).contains_key(&v4));
     manager.update_policy_filtered_routes_for_prefixes(peer, &HashSet::from([v6]), &HashSet::new());
-    assert!(!manager.policy_filtered_routes.contains_key(&peer));
+    assert!(manager.recorded_denials(peer).is_empty());
     assert_eq!(denial_events(&manager, peer).len(), 4);
     manager.update_policy_filtered_routes_for_prefixes(peer, &only_v4, &HashSet::from([sibling]));
     assert_eq!(
@@ -750,7 +749,7 @@ fn policy_rejection_history_refresh_preserves_siblings_and_empty_cleanup() {
     );
     assert_eq!(denial_events(&manager, peer).len(), 5);
     manager.clear_policy_filtered_routes_for_peer(peer);
-    assert!(!manager.policy_filtered_routes.contains_key(&peer));
+    assert!(manager.recorded_denials(peer).is_empty());
 }
 
 #[test]
@@ -775,7 +774,7 @@ fn policy_rejection_history_peer_down_services_interior_readiness() {
         visits.get(HISTORY_CLEANUP).copied().unwrap_or_default() > 1,
         "bucket and allocation cleanup must serve readiness under the history owner"
     );
-    assert!(!manager.policy_filtered_routes.contains_key(&target(0)));
+    assert!(manager.recorded_denials(target(0)).is_empty());
     assert_candidate_tables(&manager);
     assert_eq!(denial_events(&manager, target(0)).len(), 16);
 }

@@ -1,10 +1,12 @@
 //! Histories in which neighbors restart in the middle of a release: they keep
-//! their routes, return, send some again, and drop again before the end.
+//! their routes, return, send some again, and drop again before the end. Some
+//! drop for good, and some do not return before their restart time ends.
 //!
-//! Each runs twice, with restarts taken in small pages and by a manager that
-//! never pages one and selects every kept route again. Both end like a new
-//! manager that is given only the final routes, and like each other if they
-//! accepted the same limits.
+//! Each runs twice, with restarts and lost tables taken in small pages and by a
+//! manager that never pages one and selects every route again. Both end like a new
+//! manager that is given only the final routes, also in what BMP was told, and no
+//! client is sent more routes than its limit. Both end like each other if they
+//! accepted the same limits and the same restart times ended.
 
 use super::*;
 use std::cell::Cell;
@@ -13,6 +15,11 @@ thread_local! {
     /// Turns with pages of a restart left while a family's routes are held,
     /// and while a release is on its way.
     static PAGES: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
+    /// The same for pages of a source whose whole table leaves.
+    static LEAVING: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
+    /// When each neighbor's restart time ends for the manager.
+    static TIMES: Cell<[Option<tokio::time::Instant>; PEERS as usize + 1]> =
+        const { Cell::new([None; PEERS as usize + 1]) };
     /// Whether [`check_turn`] compares the flags of the best routes.
     static FLAGS: Cell<bool> = const { Cell::new(false) };
     static COMPARED: Cell<usize> = const { Cell::new(0) };
@@ -23,12 +30,19 @@ thread_local! {
 pub(super) fn check_turn(manager: &RibManager) {
     live_family::records_are_complete(manager);
     let releasing = manager.release_owns_selection();
-    if manager.paging_retention() {
-        let [held, released] = PAGES.get();
-        PAGES.set([
-            held + usize::from(manager.selection_deferred_any()),
-            released + usize::from(releasing),
-        ]);
+    TIMES.set(std::array::from_fn(|n| {
+        let peer = id(u8::try_from(n).unwrap());
+        manager.gr_stale_deadlines.get(&peer).copied()
+    }));
+    let leaving = !manager.paging_retention() && manager.paging_source_input();
+    for (paging, pages) in [(manager.paging_retention(), &PAGES), (leaving, &LEAVING)] {
+        if paging {
+            let [held, released] = pages.get();
+            pages.set([
+                held + usize::from(manager.selection_deferred_any()),
+                released + usize::from(releasing),
+            ]);
+        }
     }
     if !FLAGS.get()
         || releasing
@@ -96,6 +110,9 @@ impl World {
         let rows = self.input.get(&n).into_iter().flatten();
         self.stale.insert(n, rows.map(|(key, _)| *key).collect());
         self.restarting.insert(n, families.clone());
+        // Half of the restart times can end in the history.
+        let restart_time = [4_000, 5 + 5 * u16::from(n)][self.next(2)];
+        let ends = tokio::time::Instant::now() + Duration::from_secs(restart_time.into());
         self.clock += 1;
         for hold in &mut self.holds {
             hold.waiters.remove(&n);
@@ -104,8 +121,7 @@ impl World {
         self.send(RibUpdate::PeerGracefulRestart {
             peer: id(n),
             session_id,
-            // Neither time ends in a history.
-            restart_time: 4_000,
+            restart_time,
             stale_routes_time: 1_000_000,
             gr_families: families,
             peer_notification_gr: keep,
@@ -114,6 +130,43 @@ impl World {
             llgr_stale_time: 0,
         })
         .await;
+        self.meet_restart_time(n, Some(ends)).await;
+        self.restart_ends.insert(n, ends);
+    }
+
+    /// Wait until the manager has started or stopped the restart time of `n`,
+    /// as the time that then passes has no place in the message order.
+    pub(super) async fn meet_restart_time(&mut self, n: u8, ends: Option<tokio::time::Instant>) {
+        let soon = tokio::time::Instant::now() + Duration::from_mins(5);
+        let met = |ends: Option<tokio::time::Instant>| {
+            let time = TIMES.get()[usize::from(n)];
+            time.filter(|time| *time < soon) == ends.filter(|time| *time < soon)
+        };
+        for _ in 0..200_000 {
+            if met(ends) {
+                return;
+            }
+            self.poll().await;
+        }
+        panic!("{}: the restart time of {n}", self.context);
+    }
+
+    /// The kept routes of a neighbor leave when its restart time ends.
+    pub(super) fn end_restart_times(&mut self) {
+        let now = tokio::time::Instant::now();
+        let ended: Vec<_> = (self.restart_ends.iter())
+            .filter(|(_, ends)| **ends <= now)
+            .map(|(n, _)| *n)
+            .collect();
+        for n in ended {
+            self.log(|| format!("the restart time of {n} ends"));
+            self.restart_ends.remove(&n);
+            self.restarts_ended.push(n);
+            let gone = self.stale.remove(&n).unwrap_or_default();
+            self.expiring.extend(gone.iter().map(|key| key.0));
+            self.forget(n, gone.into_iter().collect());
+            self.clock += 1;
+        }
     }
 
     /// `n` restarts, or returns if it is away.
@@ -154,8 +207,13 @@ impl World {
                 for _ in 0..self.next(4) {
                     self.poll().await;
                 }
-                match self.next(5) {
+                match self.next(6) {
                     0 | 1 => self.restart_or_return().await,
+                    5 if self.next(4) == 0 => {
+                        let wait = 5 + self.next(20);
+                        self.advance(Duration::from_secs(wait.try_into().unwrap()))
+                            .await;
+                    }
                     2 => {
                         let n = 1 + u8::try_from(self.next(PEERS.into())).unwrap();
                         self.announce(n, 20).await;
@@ -171,6 +229,8 @@ impl World {
                 self.announce(n, 20).await;
             }
         }
+        // The short restart times end before the last tables are read.
+        self.advance(Duration::from_mins(1)).await;
     }
 }
 
@@ -182,7 +242,8 @@ async fn random_restarts_in_a_release_match_a_manager_that_never_pages() {
     let count = setting("HOLD_SEEDS", 60);
     FLAGS.set(true);
     let mut causes = BTreeMap::new();
-    let mut other_limits = 0;
+    let mut other_timing = 0;
+    let (mut limited_reads, mut monitored) = (0, 0);
     for seed in first..first + count {
         let limit = [None, None, None, Some(6_000)][usize::try_from(seed % 4).unwrap()];
         let mut ends = Vec::new();
@@ -195,30 +256,37 @@ async fn random_restarts_in_a_release_match_a_manager_that_never_pages() {
                 shape.local |= shape.blackholes;
                 shape.deny = pick(4) == 0;
                 let rows = 1 + pick(8);
+                shape.monitored = pick(4) == 0;
                 shape.restart_page = paged.then_some(rows);
             });
             world.restarts_in_a_release().await;
             world.finish().await;
             world.compare();
+            limited_reads += world.seen.limited_reads;
+            monitored += world.seen.monitored;
             if paged {
                 world.fallbacks(&mut causes);
             }
             let clients = world.clients.iter();
             let tables: Vec<_> = clients.map(|client| (client.n, client.table())).collect();
-            ends.push((world.limits_accepted.clone(), tables, world.stale.clone()));
+            let timing = (world.limits_accepted.clone(), world.restarts_ended.clone());
+            ends.push((timing, tables, world.stale.clone()));
         }
         // A limit is refused while its client holds more routes, which depends
-        // on how far the release is. The random steps after it then differ.
+        // on how far the release is. A restart time can end just before its
+        // neighbor is back, or just after, as a reload can wait for one tick
+        // more. The steps after it then differ.
         if ends[0].0 == ends[1].0 {
             assert!(ends[0] == ends[1], "seed {seed}: the two managers differ");
         } else {
-            other_limits += 1;
+            other_timing += 1;
         }
     }
     let [held, released] = PAGES.get();
     eprintln!(
-        "{count} seeds; turns with pages left [in a hold, in a release] {:?}; stale best routes \
-         compared {}; histories with other limits {other_limits}; fallbacks {causes:?}",
+        "{count} seeds; reads at a limit {limited_reads}; BMP rows {monitored}; turns with pages \
+         left [in a hold, in a release] {:?}; stale best routes \
+         compared {}; histories with other timing {other_timing}; fallbacks {causes:?}",
         [held, released],
         COMPARED.get()
     );
@@ -227,5 +295,15 @@ async fn random_restarts_in_a_release_match_a_manager_that_never_pages() {
         "{released}"
     );
     assert!(held > 0 && COMPARED.get() > 0);
-    assert!(other_limits <= 2 + count / 20, "{other_limits}");
+    assert!(limited_reads > 0 && monitored > 0);
+    assert!(
+        10 * other_timing <= count,
+        "{other_timing} are not compared"
+    );
+    let [held, released] = LEAVING.get();
+    eprintln!(
+        "turns with pages of a lost table left {:?}",
+        [held, released]
+    );
+    assert!(held > 0 && released > usize::try_from(count).unwrap());
 }

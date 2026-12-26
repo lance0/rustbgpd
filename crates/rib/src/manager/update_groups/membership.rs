@@ -1,3 +1,4 @@
+use super::super::denials_told::CarriedDenials;
 use super::super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use super::{
     AdjRibOut, ExactExportKey, FastMap, GroupMembership, GroupRibOut, HashSet, PolicyChain,
@@ -491,6 +492,7 @@ impl RibManager {
                     base.vpn.capacity(),
                 );
             }
+            let mut told = None;
             if let Some(gid) = prev_gid {
                 // A shared policy delta may be the sole record of a local
                 // route's pre-policy identity. Transfer admitted keys before
@@ -531,6 +533,11 @@ impl RibManager {
                         }
                     }
                 }
+                if let Some(new) = new_gid {
+                    told = self.carry_denials_told(peer, gid, new);
+                } else {
+                    self.record_told_denials(peer, gid);
+                }
                 self.leave_group(gid, peer);
             } else if previous.is_some() {
                 // Moving off the per-peer path: the unicast (and, for a
@@ -569,7 +576,7 @@ impl RibManager {
                 }
             }
             if let Some(gid) = new_gid {
-                self.join_group(gid, peer);
+                self.join_group(gid, peer, told);
             }
             match (baseline, new_gid) {
                 // A member leaving a group DIRTY has a baseline that is
@@ -758,7 +765,8 @@ impl RibManager {
     /// group-uniform staging inputs from the joining peer (all members
     /// are key-equal) and builds the shared table with one staging pass
     /// — the policy work every subsequent join replays for free.
-    pub(super) fn join_group(&mut self, gid: usize, peer: PeerId) {
+    /// `told` is what the peer brings from the group that it left.
+    fn join_group(&mut self, gid: usize, peer: PeerId, told: Option<CarriedDenials>) {
         // Every membership seam funnels through here (registration,
         // recompute, per-peer policy install): a join landing on the gid
         // of a mid-walk destination prestage must discard the prestage
@@ -768,7 +776,7 @@ impl RibManager {
         // group absent again, so the ordinary rebuild below runs.
         self.discard_destination_prestage_on_membership(gid);
         self.ensure_group_table(gid, peer);
-        self.install_group_member(gid, peer);
+        self.install_moved_member(gid, peer, told);
     }
 
     /// The staging profile installation will select for this waiting session.
@@ -1281,6 +1289,7 @@ impl RibManager {
             return Some(table);
         }
         table.evpn_table_stamp = self.next_evpn_table_stamp().unwrap_or(0);
+        self.denials_told.new_table(gid);
         self.group_ribs.insert(gid, table);
         None
     }
@@ -1346,6 +1355,7 @@ impl RibManager {
                 group.prepare_optional_retirement();
             }
             group.evpn_table_stamp = self.next_evpn_table_stamp().unwrap_or(0);
+            self.denials_told.new_table(gid);
             self.group_ribs.insert(gid, group);
             self.replacement_checkpoint(true);
             let mut prefixes = HashSet::with_capacity(self.loc_rib.len());
@@ -1436,7 +1446,7 @@ impl RibManager {
     /// recompute/fallback, rollback to a prior group, and the optimized clean
     /// transition commit. Ungrouped peers never pass through it and retain
     /// their independently installed chain.
-    pub(super) fn install_group_member(&mut self, gid: usize, peer: PeerId) {
+    pub(in crate::manager) fn install_group_member(&mut self, gid: usize, peer: PeerId) {
         #[cfg(test)]
         let _work = crate::manager::slice_timing::GroupBuildWork::start();
         // Grouped unicast state belongs to GroupRibOut. Install the private
@@ -1475,6 +1485,11 @@ impl RibManager {
         }
         if self.paced_policy_destination == Some(gid) {
             self.paced_policy_destination = None;
+        }
+        if let Some(group) = self.group_ribs.get_mut(&gid)
+            && group.members.is_empty()
+        {
+            group.install_denials(&mut self.denials_told);
         }
         let readiness = &self.replacement_readiness;
         let keys = self.peer_unexportable.get(&peer);
@@ -1526,5 +1541,6 @@ impl RibManager {
                 None,
             );
         }
+        self.start_denials_told(peer, gid);
     }
 }
