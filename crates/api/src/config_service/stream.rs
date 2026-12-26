@@ -291,7 +291,7 @@ impl StreamPlanState {
             || binding.candidate_length != candidate_length
         {
             return Err(Status::failed_precondition(
-                "plan_token does not match the runtime snapshot or candidate bytes",
+                "plan_token does not match the runtime snapshot or candidate bytes; plan again",
             ));
         }
         tokens.remove(index);
@@ -2557,10 +2557,11 @@ mod tests {
             )
             .unwrap();
         let token_text = token.to_string();
-        assert_eq!(
-            consume_error_code(state.consume_token(&token_text, "kv1:runtime:7", &digest, 8)),
-            tonic::Code::FailedPrecondition
-        );
+        let edited = state
+            .consume_token(&token_text, "kv1:runtime:7", &digest, 8)
+            .unwrap_err();
+        assert_eq!(edited.code(), tonic::Code::FailedPrecondition);
+        assert!(edited.message().ends_with("; plan again"));
         assert!(has_token(&state, token));
         tokio::time::advance(PLAN_TOKEN_TTL + Duration::from_secs(1)).await;
         assert_eq!(

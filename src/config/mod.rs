@@ -9,6 +9,7 @@ mod schema;
 pub(crate) mod source_provenance;
 pub(crate) use source_provenance::AcceptedConfigSnapshot;
 mod unnumbered;
+use unnumbered::interface_only_counts;
 #[cfg(test)]
 pub(crate) use unnumbered::interface_only_session_changes;
 pub(crate) use unnumbered::{BindTimeProjection, pin_reload_tcp_mss};
@@ -3532,6 +3533,9 @@ pub struct ConfigDiff {
     /// Interface-only neighbors the reload rebinds (bind-time settings
     /// changed), by label. Each is a session reset.
     pub interface_only_rebinds: Vec<String>,
+    /// Interface-only neighbors added, changed and removed by a direct edit.
+    #[serde(skip)]
+    interface_only_counts: [usize; 3],
     /// `[global.unnumbered]` changed: the RA discovery actor takes it only
     /// when it starts, so it stays restart-required.
     pub unnumbered_changed: bool,
@@ -3990,6 +3994,17 @@ impl ConfigDiff {
         entries.len()
     }
 
+    /// Static and interface-only neighbors that the candidate adds, changes
+    /// and removes. A peer-group edit does not count its members.
+    fn neighbor_counts(&self) -> [usize; 3] {
+        let [added, changed, removed] = self.interface_only_counts;
+        [
+            self.neighbors.added.len() + added,
+            self.neighbors.changed.len() + changed,
+            self.neighbors.removed.len() + removed,
+        ]
+    }
+
     /// Count the resets of a config transaction instead of a SIGHUP: it
     /// rebuilds every changed neighbor unless [`transaction_keeps_session`],
     /// and rebuilds or resets every inherited change that is not a pure
@@ -4007,9 +4022,7 @@ pub(crate) fn plan_summary_line(diff: &ConfigDiff) -> String {
     use std::fmt::Write as _;
 
     let mut counts = Vec::new();
-    let added = diff.neighbors.added.len();
-    let changed = diff.neighbors.changed.len();
-    let removed = diff.neighbors.removed.len();
+    let [added, changed, removed] = diff.neighbor_counts();
     if added > 0 {
         counts.push(format!("{added} to add"));
     }
@@ -5663,12 +5676,8 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
     let applied_counts = if suppressed {
         (0, 0, 0, 0)
     } else {
-        (
-            diff.neighbors.added.len(),
-            diff.neighbors.changed.len(),
-            diff.neighbors.removed.len(),
-            diff.session_reset_entries(),
-        )
+        let [added, changed, removed] = diff.neighbor_counts();
+        (added, changed, removed, diff.session_reset_entries())
     };
     let reload_applied = if suppressed {
         serde_json::json!({})
@@ -6501,6 +6510,7 @@ pub fn diff_config_with(
         tcp_mss_changed,
         interface_only_neighbors_changed: interface_only_neighbors_changed(old, &interface_new),
         interface_only_rebinds: interface_only_rebinds(old, &interface_new),
+        interface_only_counts: interface_only_counts(old, &interface_new),
         unnumbered_changed: unnumbered_settings_changed(old, new),
         bfd_changed,
         bfd_members_changed,

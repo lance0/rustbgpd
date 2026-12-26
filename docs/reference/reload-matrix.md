@@ -266,7 +266,9 @@ SIGHUP.
 
 A transaction refuses a direct edit of a neighbor's import or export policy or
 chain (`mixed transaction families`). Edit the policy definition instead, or use
-SIGHUP.
+SIGHUP. If the same edit also changes a setting that rebuilds the neighbor, such
+as `hold_time`, the transaction accepts both and the rebuilt neighbor takes the
+new chain.
 
 ### Which dynamic members are reset
 

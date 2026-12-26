@@ -8160,7 +8160,7 @@ async fn apply_commits_peer_session_reshape_after_persist_ack() {
         ]
     );
     assert_snapshot_matches_config(&snapshot_toml.lock().await, &candidate_toml);
-    assert!(response.human_text.contains("1 live session"));
+    assert!(response.human_text.contains("1 neighbor(s) reconfigured"));
     let peers = peers.lock().await;
     assert_eq!(peers.len(), 1);
     assert_eq!(peers[0].hold_time, Some(45));
@@ -8550,11 +8550,7 @@ async fn apply_commits_mixed_static_and_dynamic_peer_group_reshape_after_persist
     assert_eq!(bounce_calls.len(), 1, "{bounce_calls:?}");
     assert_eq!(bounce_calls[0].len(), 1);
     assert_eq!(bounce_calls[0][0].peer_group, "edge");
-    assert!(
-        response
-            .human_text
-            .contains("1 live session(s) reconfigured")
-    );
+    assert!(response.human_text.contains("1 neighbor(s) reconfigured"));
     assert!(
         response
             .human_text
@@ -8562,6 +8558,83 @@ async fn apply_commits_mixed_static_and_dynamic_peer_group_reshape_after_persist
         "{}",
         response.human_text
     );
+}
+
+/// The plan counts the reset of an interface-only neighbor, so the result
+/// counts the neighbor too, with either executor that can commit the edit.
+#[tokio::test]
+async fn apply_reports_a_reconfigured_interface_only_neighbor() {
+    let swp = |name: &str, extra: &str| {
+        format!(
+            "[[neighbors]]\ninterface = \"{name}\"\nremote_asn = \"external\"\n\
+             families = [\"ipv6_unicast\"]\n{extra}\n"
+        )
+    };
+    let deny = "[policy.definitions.deny-all]\ndefault_action = \"deny\"\n";
+    let chain = "import_policy_chain = [\"deny-all\"]";
+    let previous_toml = base_toml(&format!("{deny}{}{}", swp("swp1", ""), swp("swp2", "")));
+    let edit = |swp2: &str| {
+        let swp1 = swp("swp1", "hold_time = 60");
+        base_toml(&format!("{deny}{swp1}{}", swp("swp2", swp2)))
+    };
+    let reshape = [
+        TRANSACTION_INTERFACE_ONLY_SECTION,
+        TRANSACTION_SESSION_RESHAPE_SECTION,
+    ];
+    let live = [
+        TRANSACTION_INTERFACE_ONLY_SECTION,
+        TRANSACTION_POLICY_LIVE_IMPACT_SECTION,
+        TRANSACTION_SESSION_RESHAPE_SECTION,
+    ];
+    for (candidate_toml, sections) in [(edit(""), &reshape[..]), (edit(chain), &live[..])] {
+        let load = |toml: &str| Config::load_toml_with_diagnostics(toml, "test").unwrap();
+        let diff = crate::config::diff_config(&load(&previous_toml), &load(&candidate_toml));
+        let class = crate::config::classify_config_transaction_v1(&diff);
+        assert_eq!(class.supported_sections, sections);
+        assert!(class.is_committable(), "{class:?}");
+
+        let plan = plan(
+            RuntimeConfigTransactionStatus::Committable,
+            class.supported_sections,
+        );
+        let snapshot_toml = Arc::new(Mutex::new(previous_toml.clone()));
+        let internal_tx = spawn_typed_transaction_manager(snapshot_toml.clone(), plan.clone());
+        let (peer_tx, peer_rx) = mpsc::channel(8);
+        if sections.len() == 2 {
+            tokio::spawn(fake_snapshot_peer_manager_recording_bounces(
+                peer_rx,
+                plan,
+                snapshot_toml,
+                Arc::default(),
+                Arc::default(),
+            ));
+        } else {
+            tokio::spawn(fake_live_policy_peer_manager(
+                peer_rx,
+                plan,
+                snapshot_toml,
+                Arc::new(Mutex::new(VecDeque::from([Ok(())]))),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+            ));
+        }
+        let (config_tx, config_rx) = mpsc::channel(8);
+        spawn_accepting_persister(config_rx);
+        let response = apply_config_transaction_with_internal(
+            deps(None, peer_tx, Some(config_tx), Vec::new()),
+            proto::ApplyConfigTransactionRequest {
+                candidate_toml,
+                expected_runtime_snapshot_token: "kv1:old:1".to_string(),
+                ..Default::default()
+            },
+            internal_tx,
+        )
+        .await
+        .unwrap();
+        let text = response.human_text;
+        assert!(text.contains("\n1 neighbor(s) reconfigured.\n"), "{text}");
+    }
 }
 
 #[tokio::test]

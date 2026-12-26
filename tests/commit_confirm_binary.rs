@@ -576,8 +576,9 @@ fn streamed_confirmed_apply_above_eight_mib_aborts_to_previous_config() {
     let human_stdout = String::from_utf8(human_plan.stdout).unwrap();
     let exposed_token = human_stdout
         .lines()
-        .find_map(|line| line.strip_prefix("plan_token: "))
-        .expect("streamed plan human output must expose its single-use plan token");
+        .find_map(|line| line.strip_prefix("next: ")?.split_once(" --plan-token "))
+        .expect("the apply command of a streamed plan must carry its plan token")
+        .1;
     assert!(!exposed_token.is_empty());
     lab.apply_confirmed(&daemon, "stream-abort", "600");
     let plans = lab
