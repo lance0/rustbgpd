@@ -1663,9 +1663,9 @@ mod tests {
             let max_len = len + u8::try_from(next() % u32::from(129 - len)).expect("bounded");
             let asn = if i % 13 == 0 { 0 } else { 64_500 + next() % 50 };
             let addr = Ipv6Addr::from(
-                (0x2001_u128 << 112)
-                    | (u128::from(next()) << 80)
-                    | (u128::from(next()) << 48)
+                (u128::from(next()) << 96)
+                    | (u128::from(next()) << 64)
+                    | (u128::from(next()) << 32)
                     | u128::from(next()),
             );
             entries.push(v6_vrp(addr, len, max_len, asn));
@@ -1676,8 +1676,11 @@ mod tests {
         entries.push(v6_vrp(Ipv6Addr::UNSPECIFIED, 0, 128, 65001));
         entries.push(v6_vrp("2001:db8::1".parse().unwrap(), 128, 128, 65002));
         let table = VrpTable::new(entries);
-        assert!(table.v4_index.iter().any(|index| !index.starts.is_empty()));
-        assert!(table.v6_index.iter().any(|index| !index.starts.is_empty()));
+        // Several occupied slots, so lookups also start inside a bucket.
+        let split =
+            |index: &BucketIndex| index.starts.windows(2).filter(|w| w[0] < w[1]).count() > 2;
+        assert!(table.v4_index.iter().any(split));
+        assert!(table.v6_index.iter().any(split));
         let reference = unindexed_reference(&table);
         (table, reference)
     }
@@ -1736,6 +1739,49 @@ mod tests {
                     "v6 covering round {round} limit {limit}"
                 );
                 assert_eq!(got.omitted, want.omitted);
+            }
+        }
+    }
+
+    /// Every stored network is found, also at the edges of its slot, and its
+    /// neighbors give the same answer as a search of the whole bucket.
+    #[test]
+    fn indexed_lookup_finds_every_stored_network() {
+        let (table, reference) = indexed_fixture();
+        let check = |route: Prefix, origin| {
+            assert_eq!(
+                table.validate(&route, origin),
+                reference.validate(&route, origin),
+                "{route:?}"
+            );
+            let got = table.covering_vrps(&route, origin, 256);
+            assert_eq!(got, reference.covering_vrps(&route, origin, 256));
+            got.rows.len()
+        };
+        for &len in &table.v4_lengths {
+            for group in &table.v4[usize::from(len)] {
+                let origin = group.auths[0].origin_asn;
+                let size = 1_u32.checked_shl(32 - u32::from(len)).unwrap_or(0);
+                assert!(check(v4_prefix(group.network.into(), len), origin) > 0);
+                for near in [size, size.wrapping_neg()] {
+                    check(
+                        v4_prefix(group.network.wrapping_add(near).into(), len),
+                        origin,
+                    );
+                }
+            }
+        }
+        for &len in &table.v6_lengths {
+            for group in &table.v6[usize::from(len)] {
+                let origin = group.auths[0].origin_asn;
+                let size = 1_u128.checked_shl(128 - u32::from(len)).unwrap_or(0);
+                assert!(check(v6_prefix(group.network.into(), len), origin) > 0);
+                for near in [size, size.wrapping_neg()] {
+                    check(
+                        v6_prefix(group.network.wrapping_add(near).into(), len),
+                        origin,
+                    );
+                }
             }
         }
     }
