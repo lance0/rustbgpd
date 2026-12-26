@@ -1938,26 +1938,28 @@ before the old one has ended; or the restart timer ends after the source has
 returned.
 
 **During a selection hold or release.** The pages run beside the release of a
-family. They also run beside a unicast family that waits for a neighbor, if
-neither the source nor the Loc-RIB has a route of that family. This holds for
-every use of the pages: a restart, a restart timer or long-lived stale time
-that ends, the End-of-RIB below, and a source whose routes leave with its
-session. A page reads, for each of its prefixes, the paths of all sources and
-whether the family is held. Neither the release nor a timer runs between two
-pages, and what could end or start a hold, change a policy or a limit, or change
-one of the source's prefixes waits in queue order for the last page. So no page
-sees another hold than the first one did. A prefix that the release was still
-selecting is selected again.
+family. They also run beside a unicast family that waits for a neighbor, if the
+Loc-RIB has no route of that family. The source can have some, also on the same
+session as routes of a released family: they go through the same pages, which
+select and send nothing for them. This holds for every use of the pages: a
+restart, a restart timer or long-lived stale time that ends, the End-of-RIB
+below, and a source whose routes leave with its session. A page reads, for each
+of its prefixes, the paths of all sources and whether the family is held.
+Neither the release nor a timer runs between two pages, and what could end or
+start a hold, change a policy or a limit, or change one of the source's prefixes
+waits in queue order for the last page. So no page sees another hold than the
+first one did. A prefix that the release was still selecting is selected again.
 
-A source takes one step, counted as `selection_release`, when it has routes of a
-family that still waits, also if they came on one session with routes of a
-released family; when no awaited neighbor has connected yet; when a family other
-than IPv4 and IPv6 unicast is held; and when the release of a family is over
-except for a neighbor's refresh after a session collision, or still waits for a
-validation walk. In these states the same turn can release the family, or a
-page would only add prefixes to the hold's record. After a collision, a client
-at its outbound prefix limit also gets no withheld route until the refresh ends,
-so pages that withdraw first would leave it with fewer routes until then.
+A source takes one step, counted as `selection_release`, when it is the last
+neighbor that a family waits for and its session or, after a restart, its
+End-of-RIB ends the wait; when no awaited neighbor has connected yet; when the
+Loc-RIB has a route of a family that waits, such as an injected blackhole; when
+a family other than IPv4 and IPv6 unicast is held; and when the release of a
+family is over except for a neighbor's refresh after a session collision, or
+still waits for a validation walk. If the source was the last one, the same turn
+starts the release. After a collision, a client at its outbound prefix limit
+also gets no withheld route until the refresh ends, so pages that withdraw first
+would leave it with fewer routes until then.
 
 A restart that only sets flags needs none of these conditions. It does so if BMP
 Loc-RIB monitoring is off, each unicast family with routes enters the restart
@@ -2085,10 +2087,9 @@ their own session writers.
 
 In a selection hold after a planned restart, a teardown runs in pages under the
 conditions named under *During a selection hold or release* above. Losing the
-last neighbor that a family waits for still needs synchronous selection if the
-source has routes of that family. So do mixed-family sources (including retained
-VPN, labeled or EVPN storage), conditional advertisement and FlowSpec
-validation.
+last neighbor that a family waits for still needs synchronous selection. So do
+mixed-family sources (including retained VPN, labeled or EVPN storage),
+conditional advertisement and FlowSpec validation.
 During cleanup of 1,230,000 keys on a hosted VM,
 unicast readiness checkpoints were under 2 ms apart and in-process replies
 arrived within 50 ms. The corresponding VPN figures were under 10 ms and

@@ -2809,9 +2809,10 @@ than the limit while the pages run. Recovery fills the free slots,
 normally within about one second after the departure. A backlog or a slow
 reader can delay recovery. `slot_busy` means another departure owns the cursor.
 `selection_release` means that route selection still waits after a planned
-restart, and that a family of the source is among those that wait (also for a
-route refresh after a session collision), a family other than IPv4 and IPv6
-unicast waits, or no awaited neighbor has connected.
+restart, and that the source was the last neighbor that a family waited for,
+the RIB has already selected a route of a waiting family (such as an injected
+one), a family waits for a route refresh after a session collision, a family
+other than IPv4 and IPv6 unicast waits, or no awaited neighbor has connected.
 `ineligible_shape` covers other route families (including retained EVPN, VPN
 or labeled storage), configured conditional advertisements, and enabled RFC
 9117 FlowSpec validation. The last two read several prefixes together, and a
@@ -2848,10 +2849,10 @@ cannot use them. The same holds when a long-lived stale time ends while the
 neighbor replays such a table.
 
 All of these pages also run while a selection release is under way, which waits
-for them, and while the other unicast family still waits for a neighbor. A GR
-entry that only marks routes stale uses them during any selection hold. A table
-that cannot use its pages in that state takes one turn and counts
-`selection_release`. If it has changes to send, that turn grows with the
+for them, and while IPv4 or IPv6 unicast still waits for a neighbor, also if the
+source has routes of the family that waits. A GR entry that only marks routes
+stale uses them during any selection hold. A table that cannot use its pages in
+that state takes one turn and counts `selection_release`. If it has changes to send, that turn grows with the
 source's routes, the export policy statements and the number of update groups.
 While it runs, sessions stay up and `/readyz` stays 200, but updates from other
 neighbors wait. A turn over 200 ms logs `slow RIB actor turn` with `kind`

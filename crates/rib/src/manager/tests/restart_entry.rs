@@ -27,6 +27,32 @@ fn prefix(row: u32) -> Ipv4Prefix {
     Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000 + (row << 8)), 24)
 }
 
+/// The IPv6 prefix that a source with both families sends beside `prefix`.
+fn ipv6_of(prefix: Prefix) -> Prefix {
+    let Prefix::V4(prefix) = prefix else {
+        unreachable!()
+    };
+    let address = Ipv6Addr::from(0x2001_0db8 << 96 | u128::from(u32::from(prefix.addr)) << 64);
+    Prefix::V6(Ipv6Prefix::new(address, 64))
+}
+
+fn ipv6_route(route: &Route) -> Route {
+    let IpAddr::V4(next_hop) = route.next_hop else {
+        unreachable!()
+    };
+    Route {
+        prefix: ipv6_of(route.prefix),
+        next_hop: IpAddr::V6(next_hop.to_ipv6_mapped()),
+        ..route.clone()
+    }
+}
+
+fn with_ipv6(mut routes: Vec<Route>) -> Vec<Route> {
+    let twins: Vec<_> = routes.iter().map(ipv6_route).collect();
+    routes.extend(twins);
+    routes
+}
+
 fn client(index: u32) -> Ipv4Addr {
     Ipv4Addr::from(0xc000_0201 + index)
 }

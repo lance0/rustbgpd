@@ -96,6 +96,8 @@ struct Side {
     bmp: Option<mpsc::Receiver<rustbgpd_bmp::BmpEvent>>,
     /// The last state of each prefix that BMP was told.
     monitored: BTreeMap<Prefix, String>,
+    /// Every session has IPv6 too, and each route an IPv6 twin.
+    both: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -143,6 +145,67 @@ impl Session {
             replaces: None,
         }
     }
+}
+
+/// The same message for a session with both families.
+fn add_ipv6(update: &mut RibUpdate) {
+    let long_lived = |families: &mut Vec<rustbgpd_wire::LlgrFamily>| {
+        if let [ipv4] = families[..] {
+            families.push(rustbgpd_wire::LlgrFamily {
+                afi: Afi::Ipv6,
+                ..ipv4
+            });
+        }
+    };
+    let other = |families: &mut Vec<(Afi, Safi)>| {
+        if *families == [FAMILY] {
+            families.push((Afi::Ipv6, Safi::Unicast));
+        }
+    };
+    match update {
+        RibUpdate::RoutesReceived {
+            announced,
+            withdrawn,
+            ..
+        } => {
+            *announced = with_ipv6(std::mem::take(announced));
+            let twins: Vec<_> = (withdrawn.iter())
+                .map(|&(prefix, path)| (ipv6_of(prefix), path))
+                .collect();
+            withdrawn.extend(twins);
+        }
+        RibUpdate::PeerGracefulRestart {
+            gr_families,
+            peer_llgr_families,
+            ..
+        }
+        | RibUpdate::SetPeerGracefulRestartContext {
+            peer_gr_families: gr_families,
+            peer_llgr_families,
+            ..
+        } => {
+            other(gr_families);
+            long_lived(peer_llgr_families);
+        }
+        RibUpdate::PeerUp {
+            sendable_families,
+            negotiated_llgr_families,
+            add_path_send_families,
+            ..
+        } => {
+            other(sendable_families);
+            other(negotiated_llgr_families);
+            if let [(FAMILY, paths)] = add_path_send_families[..] {
+                add_path_send_families.push(((Afi::Ipv6, Safi::Unicast), paths));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn of_family<T>(table: &BTreeMap<(Prefix, u32), T>, ipv6: bool) -> usize {
+    let same = |(prefix, _): &&(Prefix, u32)| matches!(prefix, Prefix::V6(_)) == ipv6;
+    table.keys().filter(same).count()
 }
 
 /// The end of session `id`, with its routes kept.
@@ -194,10 +257,14 @@ impl Side {
             returning: 2,
             bmp: None,
             monitored: BTreeMap::new(),
+            both: false,
         }
     }
 
-    async fn send(&self, update: RibUpdate) {
+    async fn send(&self, mut update: RibUpdate) {
+        if self.both {
+            add_ipv6(&mut update);
+        }
         self.tx.send(update).await.unwrap();
     }
 
@@ -278,7 +345,12 @@ impl Side {
                     table.insert((route.prefix, route.path_id), row);
                     sent += 1;
                 }
-                assert!(table.len() <= limit, "{address} exceeds its limit");
+                for ipv6 in [false, true] {
+                    assert!(
+                        of_family(table, ipv6) <= limit,
+                        "{address} exceeds its limit"
+                    );
+                }
             }
         }
         sent
@@ -289,7 +361,14 @@ impl Side {
     /// routes its twin does.
     fn check_limited(&self, limited: Limited) {
         let [held, all] = [limited.address, limited.twin].map(|address| &self.wires[&address].1);
-        assert_eq!(held.len(), limited.limit.min(all.len()), "slots in use");
+        for ipv6 in [false, true] {
+            let all = of_family(all, ipv6);
+            assert_eq!(
+                of_family(held, ipv6),
+                limited.limit.min(all),
+                "slots in use, IPv6 {ipv6}"
+            );
+        }
         for (key, row) in held {
             assert_eq!(Some(row), all.get(key), "{key:?}");
         }

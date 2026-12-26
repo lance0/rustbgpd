@@ -9,6 +9,10 @@ use crate::manager::ROUTES_RECEIVED_CHUNK_SIZE as PAGE;
 /// in the turn that starts it.
 const OTHERS: u32 = 64;
 
+const IPV6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
+const BOTH: [(Afi, Safi); 2] = [FAMILY, IPV6];
+const IPV6_WAITER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 6);
+
 /// `clients` with a policy each, so each in a group of its own, and a release
 /// that has selected a few of `count` rows of the source.
 fn half_released(
@@ -35,9 +39,15 @@ fn join_groups(manager: &mut RibManager, clients: u32) -> Vec<mpsc::Receiver<Out
         .map(|index| {
             let (tx, rx) = mpsc::channel(4096);
             let mut up = peer_up(client(index), 1, Receives::Winner, tx);
-            let RibUpdate::PeerUp { export_policy, .. } = &mut up else {
+            let RibUpdate::PeerUp {
+                export_policy,
+                sendable_families,
+                ..
+            } = &mut up
+            else {
                 unreachable!()
             };
+            *sendable_families = BOTH.to_vec();
             *export_policy = Some(super::super::update_groups::community_chain(index));
             manager.handle_update(up);
             rx
@@ -131,39 +141,56 @@ enum Leaves {
     LongLivedEnds,
 }
 
-/// `[selected, staged]` by the pages in total and in their longest turn, for a
-/// source with `count` rows, `clients` groups and a second family that waits.
-#[expect(clippy::too_many_lines, reason = "one setup serves every way to leave")]
-async fn leave_in_pages(
-    leaves: Leaves,
-    releasing: bool,
-    count: u32,
-    clients: u32,
-) -> ([usize; 2], [usize; 2]) {
-    let source = peer_v4(SOURCE);
-    let ipv6 = (Afi::Ipv6, Safi::Unicast);
-    let ipv6_waiter = peer_v4(Ipv4Addr::new(203, 0, 113, 6));
-    let (_tx, rx) = mpsc::channel(16);
-    let waiter = |peer: PeerId, family| SelectionDeferralWaiterConfig {
-        peer: peer.into(),
+/// The families whose hold has not ended when the routes leave.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Waits {
+    /// IPv4 is in the middle of its release.
+    Ipv6Releasing,
+    Ipv6,
+    Both,
+}
+
+/// A manager that waits for a neighbor for each family. Only that of IPv6 is
+/// connected.
+fn manager_with_two_waiters() -> (mpsc::Sender<RibUpdate>, RibManager) {
+    let (tx, rx) = mpsc::channel(16);
+    let waiter = |address, family| SelectionDeferralWaiterConfig {
+        peer: peer_v4(address).into(),
         families: vec![family],
     };
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
         .with_selection_deferral(SelectionDeferralConfig {
             timeout: Duration::from_mins(20),
-            waiters: vec![waiter(peer_v4(WAITER), FAMILY), waiter(ipv6_waiter, ipv6)],
+            waiters: vec![waiter(WAITER, FAMILY), waiter(IPV6_WAITER, IPV6)],
         });
+    for message in receive_only_waiter(peer_v4(IPV6_WAITER), 1, &[IPV6]) {
+        manager.handle_update(message);
+    }
+    (tx, manager)
+}
+
+/// `[selected, staged]` by the pages in total and in their longest turn, for a
+/// source with `count` rows, `clients` groups and a family that waits. With
+/// `both`, the source has as many IPv6 rows on its session.
+#[expect(clippy::too_many_lines, reason = "one setup serves every way to leave")]
+async fn leave_in_pages(
+    leaves: Leaves,
+    waits: Waits,
+    both: bool,
+    count: u32,
+    clients: u32,
+) -> ([usize; 2], [usize; 2]) {
+    let source = peer_v4(SOURCE);
+    let (_tx, mut manager) = manager_with_two_waiters();
     let (bmp, _monitor) = mpsc::channel(65_536);
     if leaves == Leaves::Monitored {
         manager = manager.with_bmp_tx(bmp);
     }
-    for message in receive_only_waiter(ipv6_waiter, 1, &[ipv6]) {
-        manager.handle_update(message);
-    }
     let mut out = join_groups(&mut manager, clients);
     // Rows after the page that the release selects first.
     let source_rows = || (100..100 + count).map(|row| make_route(prefix(row), SOURCE));
-    announce(&mut manager, SOURCE, source_rows().collect());
+    let sent = |routes: Vec<Route>| if both { with_ipv6(routes) } else { routes };
+    announce(&mut manager, SOURCE, sent(source_rows().collect()));
     announce_others(&mut manager);
     let long_lived = matches!(leaves, Leaves::TurnsLongLived | Leaves::LongLivedEnds);
     let restarts = |session, restart_time| {
@@ -173,11 +200,18 @@ async fn leave_in_pages(
         }
         if let RibUpdate::PeerGracefulRestart {
             gr_families,
+            peer_llgr_families,
             restart_time: time,
             ..
         } = &mut end
         {
-            *gr_families = ipv4_sendable();
+            *gr_families = BOTH.to_vec();
+            if let [ipv4] = peer_llgr_families[..] {
+                peer_llgr_families.push(rustbgpd_wire::LlgrFamily {
+                    afi: Afi::Ipv6,
+                    ..ipv4
+                });
+            }
             *time = restart_time;
         }
         end
@@ -189,20 +223,23 @@ async fn leave_in_pages(
     if matches!(leaves, Leaves::EndOfRib | Leaves::SecondDrop) {
         manager.handle_update(registering_peer_up(source, 2));
         let half = source_rows().step_by(2).collect();
-        manager.handle_update(received(SOURCE, 2, half));
+        manager.handle_update(received(SOURCE, 2, sent(half)));
         drain_route_chunks(&mut manager);
     }
     if leaves == Leaves::LongLivedEnds {
         manager.sweep_gr_stale(source);
         drain_source_departure(&mut manager);
     }
-    if releasing {
-        release_half(&mut manager);
-    } else {
-        end_the_wait(&mut manager);
-        drain_unicast_release(&mut manager);
+    match waits {
+        Waits::Ipv6Releasing => release_half(&mut manager),
+        Waits::Ipv6 => {
+            end_the_wait(&mut manager);
+            drain_unicast_release(&mut manager);
+        }
+        Waits::Both => assert!(manager.selection_deferred(FAMILY)),
     }
-    assert!(manager.selection_deferred(ipv6));
+    let releasing = waits == Waits::Ipv6Releasing;
+    assert!(manager.selection_deferred(IPV6));
     assert_eq!(manager.unicast_release_in_progress(FAMILY.0), releasing);
     while out.iter_mut().any(|rx| rx.try_recv().is_ok()) {}
     manager.retention_page_rows = 4;
@@ -236,7 +273,10 @@ async fn leave_in_pages(
             manager.sweep_expired_llgr_stale(tokio::time::Instant::now());
         }
     })];
-    assert!(manager.source_departure.is_some(), "{leaves:?} is paged");
+    assert!(
+        manager.source_departure.is_some(),
+        "{leaves:?} {waits:?} both={both} is paged"
+    );
     while manager.source_departure.is_some() {
         turns.push(entry_work(|| manager.advance_source_departure()));
         while out.iter_mut().any(|rx| rx.try_recv().is_ok()) {}
@@ -244,13 +284,16 @@ async fn leave_in_pages(
     let sum = |index: usize| turns.iter().map(|work| work[index]).sum();
     let most = |index: usize| turns.iter().map(|work| work[index]).max().unwrap();
     assert_eq!(manager.unicast_release_in_progress(FAMILY.0), releasing);
-    assert!(manager.selection_deferred(ipv6));
+    assert!(manager.selection_deferred(IPV6));
+    assert_eq!(manager.selection_deferred(FAMILY), waits == Waits::Both);
+    assert_eq!(manager.loc_rib.family_lens().unicast[1], 0);
     assert_paced_fallbacks_where(&manager.metrics, |job| job == "source_departure", &[]);
     ([sum(0), sum(1)], [most(0), most(1)])
 }
 
 /// No turn grows with the rows of the source or with the groups, however its
-/// routes leave, in the middle of a release and after it.
+/// routes leave: in the middle of a release, after it, and before it. IPv6
+/// routes on the same session take more turns, but no longer ones.
 #[tokio::test(start_paused = true)]
 async fn routes_that_leave_in_a_hold_take_turns_of_one_size() {
     for leaves in [
@@ -263,18 +306,18 @@ async fn routes_that_leave_in_a_hold_take_turns_of_one_size() {
         Leaves::Deleted,
         Leaves::LongLivedEnds,
     ] {
-        for releasing in [true, false] {
+        for waits in [Waits::Ipv6Releasing, Waits::Ipv6, Waits::Both] {
             let mut measured = Vec::new();
-            for count in [32, 128] {
-                for clients in [8, 32] {
-                    let (total, peak) = leave_in_pages(leaves, releasing, count, clients).await;
-                    measured.push((count, clients, total, peak));
+            for both in [false, true] {
+                for (count, clients) in [(32, 8), (32, 32), (128, 8), (128, 32)] {
+                    let (total, peak) = leave_in_pages(leaves, waits, both, count, clients).await;
+                    measured.push((count, clients, both, total, peak));
                 }
             }
-            let (_, _, _, one) = measured[0];
+            let (.., one) = measured[0];
             assert!(
                 one != [0; 2] && measured.iter().all(|(.., peak)| *peak == one),
-                "{leaves:?} releasing={releasing} (rows, groups, [selected, staged] in all, \
+                "{leaves:?} {waits:?} (rows, groups, both families, [selected, staged] in all, \
                  most in one turn): {measured:?}"
             );
         }
@@ -360,8 +403,8 @@ async fn pages_that_only_set_flags_hold_as_many_rows_as_fit() {
     }
 }
 
-/// A source with routes of the family that waits, or whose hold has not
-/// started, takes one step, with its counted cause.
+/// A source that leaves before the hold has started takes one step, with its
+/// counted cause.
 #[tokio::test(start_paused = true)]
 async fn one_step_retirements_in_a_hold_are_counted() {
     #[derive(Debug, PartialEq)]
@@ -550,5 +593,150 @@ async fn a_small_release_waits_for_the_pages_of_a_shrunken_source() {
             ends.push((sent, winners));
         }
         assert_eq!(ends[0], ends[1]);
+    }
+}
+
+/// IPv6 waits, and the source that is back sends its IPv6 routes while the
+/// pages of its IPv4 End-of-RIB run. They wait for the last page, like every
+/// UPDATE of the source, and are sent once when IPv6 is released.
+#[tokio::test(start_paused = true)]
+async fn ipv6_routes_that_arrive_between_ipv4_pages_wait_for_the_last_one() {
+    const ROWS: u32 = 64;
+    let source = peer_v4(SOURCE);
+    let (tx, mut manager) = manager_with_two_waiters();
+    let mut out = join_groups(&mut manager, 2);
+    announce(&mut manager, SOURCE, rows(SOURCE, ROWS, 100));
+    manager.handle_update(restart(SOURCE, 1, 120, 360));
+    drain_source_departure(&mut manager);
+    manager.handle_update(registering_peer_up(source, 2));
+    let half = rows(SOURCE, ROWS / 2, 100);
+    manager.handle_update(received(SOURCE, 2, half.clone()));
+    drain_route_chunks(&mut manager);
+    end_the_wait(&mut manager);
+    drain_unicast_release(&mut manager);
+    while out.iter_mut().any(|rx| rx.try_recv().is_ok()) {}
+
+    manager.retention_page_rows = 4;
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: source,
+        session_id: 2,
+        afi: FAMILY.0,
+        safi: FAMILY.1,
+    });
+    let late: Vec<_> = half.iter().map(ipv6_route).collect();
+    tx.try_send(received(SOURCE, 2, late.clone())).unwrap();
+    let mut turns = 0;
+    while manager.source_departure.is_some() {
+        assert_eq!(manager.ribs[&source].unicast_lens()[1], 0);
+        manager.poll_source_departure_turn();
+        turns += 1;
+    }
+    assert!(turns > 8, "{turns}");
+    let update = manager.try_recv_primary().expect("still in the queue");
+    manager.handle_update(update);
+    drain_route_chunks(&mut manager);
+    assert_eq!(
+        manager.ribs[&source].unicast_lens(),
+        [ROWS as usize / 2, late.len()]
+    );
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: peer_v4(IPV6_WAITER),
+        session_id: 1,
+        afi: IPV6.0,
+        safi: IPV6.1,
+    });
+    drain_unicast_release(&mut manager);
+    for rx in &mut out {
+        let (mut sent, mut gone) = (Vec::new(), 0);
+        while let Ok(update) = rx.try_recv().map(delivered) {
+            sent.extend(update.announce.iter().map(|route| route.prefix));
+            gone += update.unicast_withdrawals().count();
+        }
+        sent.sort();
+        let want: Vec<_> = late.iter().map(|route| route.prefix).collect();
+        assert_eq!((sent, gone), (want, ROWS as usize / 2));
+    }
+}
+
+/// The hold's time is over when a source with both families is deleted: the
+/// timer has not run yet, or it has and the release has not had its first turn.
+/// The source's routes leave before the release selects any, so no client gets
+/// one, and all end as if the source had left in one step.
+#[tokio::test(start_paused = true)]
+async fn a_source_deleted_when_the_hold_time_is_over_is_never_sent() {
+    const ROWS: u32 = 64;
+    let source = peer_v4(SOURCE);
+    for (away, timer_ran) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut ends = Vec::new();
+        for paged in [false, true] {
+            let (_tx, mut manager) = manager_with_two_waiters();
+            let mut out = join_groups(&mut manager, 2);
+            manager.full_restart_entry = !paged;
+            manager.retention_page_rows = if paged { 4 } else { usize::MAX };
+            announce(&mut manager, SOURCE, with_ipv6(rows(SOURCE, ROWS, 200)));
+            // Another path for half of the prefixes, and prefixes of its own.
+            let others = (ROWS / 2..2 * ROWS).map(|row| make_route(prefix(row), OTHER));
+            announce(&mut manager, OTHER, with_ipv6(others.collect()));
+            if away {
+                let mut end = restart(SOURCE, 1, 1800, 3600);
+                if let RibUpdate::PeerGracefulRestart { gr_families, .. } = &mut end {
+                    *gr_families = BOTH.to_vec();
+                }
+                manager.handle_update(end);
+                drain_source_departure(&mut manager);
+            }
+            tokio::time::advance(Duration::from_mins(21)).await;
+            if timer_ran {
+                manager.expire_selection_deferral();
+                assert!(manager.unicast_release_in_progress(FAMILY.0));
+                assert!(manager.unicast_release_in_progress(IPV6.0));
+            }
+            assert!(manager.loc_rib.is_empty());
+            if !away {
+                // A deleted neighbor's session ends first.
+                manager.handle_update(RibUpdate::PeerDown {
+                    peer: source,
+                    session_id: 1,
+                });
+                assert_eq!(manager.paging_source_input(), paged);
+                drain_source_departure(&mut manager);
+            }
+            manager.handle_update(RibUpdate::PeerDeleted {
+                peer: source,
+                label: None,
+                keep_series: false,
+            });
+            assert_eq!(manager.paging_source_input(), paged && away);
+            drain_source_departure(&mut manager);
+            assert!(!manager.ribs.contains_key(&source));
+            if !timer_ran {
+                assert!(manager.loc_rib.is_empty() && out.iter().all(mpsc::Receiver::is_empty));
+                manager.expire_selection_deferral();
+            }
+            drain_unicast_release(&mut manager);
+            assert!(!manager.selection_deferral.as_ref().unwrap().may_hold());
+            let mut tables = Vec::new();
+            for rx in &mut out {
+                let (mut table, mut markers) = (BTreeSet::new(), Vec::new());
+                while let Ok(update) = rx.try_recv().map(delivered) {
+                    assert_eq!(update.unicast_withdrawals().count(), 0);
+                    for route in update.announce.iter() {
+                        assert_eq!(route.peer, peer_v4(OTHER));
+                        let family = crate::manager::helpers::prefix_family(&route.prefix);
+                        assert!(!markers.contains(&family), "End-of-RIB before a route");
+                        table.insert(seen(route));
+                    }
+                    markers.extend(update.end_of_rib.iter().copied());
+                }
+                markers.sort_by_key(|&(afi, _)| afi as u16);
+                assert_eq!(markers, BOTH);
+                assert_eq!(table.len(), 3 * ROWS as usize);
+                tables.push(table);
+            }
+            let mut winners: Vec<_> = manager.loc_rib.iter().map(seen).collect();
+            winners.sort();
+            ends.push((tables, winners));
+        }
+        assert!(ends[0] == ends[1], "away={away} timer_ran={timer_ran}");
     }
 }

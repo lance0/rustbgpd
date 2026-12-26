@@ -44,11 +44,11 @@ async fn an_exempt_held_route_keeps_source_loss_on_selection_release() {
     }
 }
 
-/// A second IPv6 waiter keeps the hold alive while a departing waiter still
-/// has held-family input. The loss takes the selection-release fallback,
-/// rather than paging the departing input beside the hold.
+/// A second IPv6 waiter keeps the hold alive when the first one leaves with its
+/// held routes. They go in pages, which send nothing, and the release after
+/// them has none of these routes.
 #[tokio::test(start_paused = true)]
-async fn departing_waiter_with_held_input_keeps_selection_release_fallback() {
+async fn a_departing_waiters_held_routes_leave_in_pages_beside_the_hold() {
     let (tx, rx) = mpsc::channel(64);
     let mut m = two_v6_waiters_manager(rx);
     for update in receive_only_waiter(peer_v4(V6_WAITER), 1, &[V6]) {
@@ -73,13 +73,18 @@ async fn departing_waiter_with_held_input_keeps_selection_release_fallback() {
     let mut tables = initial(&mut outputs);
     let metrics = m.metrics.clone();
     m.handle_update(down(V6_WAITER));
-    assert_paced_fallbacks_where(
-        &metrics,
-        |job| job == "source_departure",
-        &[("source_departure", "selection_release", 1.0)],
-    );
+    assert!(m.paging_source_input() && m.selection_deferred(V6));
+    drain_source_departure(&mut m);
+    assert_paced_fallbacks_where(&metrics, |job| job == "source_departure", &[]);
+    assert!(m.selection_deferred(V6) && !m.ribs.contains_key(&peer_v4(V6_WAITER)));
+    assert!(outputs.iter().all(Output::is_empty));
+    m.handle_update(end_of_rib(V6_SECOND, V6));
+    drain_unicast_release(&mut m);
+    let want = fresh(ROWS, None, false);
     for (table, rx) in tables.iter_mut().zip(&mut outputs) {
-        table.read(rx, true);
+        table.read(rx, false);
+        assert_eq!(table.rows, want.rows);
+        assert_eq!(table.markers, [V4, V6]);
     }
     drop(tx);
 }

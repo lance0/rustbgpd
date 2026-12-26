@@ -466,12 +466,18 @@ resolved.
   at the End-of-RIB of the source that is back, and with BMP Loc-RIB monitoring.
   One step remains when:
 
-  - the source has routes of a unicast family that still waits for a neighbor.
-    While a family waits, no paths are selected and nothing is sent for it, so
-    the step doesn't depend on the policy or on the groups. In a test with
-    400,000 routes it took 0.3 to 0.6 s with 1 group and with 10. A source
-    with IPv4 and IPv6 routes on one session also has the changes of the
-    released family in this step, and those do;
+  - the source is the last neighbor that a unicast family waits for, and its
+    session ends without Graceful Restart or with BMP Loc-RIB monitoring. Two
+    route reflectors with one upstream are like this. In a test with 300,000
+    IPv4 and 100,000 IPv6 routes on one session and 40 clients, a source that
+    dropped took 0.4 to 0.8 s with 1 group and with 10. With BMP Loc-RIB
+    monitoring it took up to 2 s with 1 group and up to 9 s with 10, unless
+    both families still waited (0.6 s). A source that restarted and came back
+    during the wait also takes one step if its own End-of-RIB ends the wait.
+    That step only removes the routes that it did not send again, and selects
+    nothing;
+  - the RIB has already selected a route of a family that still waits, for
+    example a blackhole route that was injected through the API;
   - no neighbor that a family waits for has connected yet;
   - two sessions of a neighbor that the family waits for collided, and the
     family now waits for that neighbor's route refresh;

@@ -1,5 +1,6 @@
 //! Every way in which a source's routes leave or change rank, beside a hold: in
-//! the middle of the release of their family, and after it while IPv6 waits.
+//! the middle of the release of IPv4, after it while IPv6 waits, and while both
+//! wait. The source has IPv4 routes, or both families on its session.
 
 use super::super::super::super::bmp::decode_pdu;
 use super::*;
@@ -24,12 +25,16 @@ pub(super) enum Step {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Phase {
     /// A client has the first rows of IPv4.
-    Releasing { ipv6_waits: bool },
+    Releasing {
+        ipv6_waits: bool,
+    },
     /// IPv4 is out.
     OtherWaits,
+    BothWait,
 }
 
-const PHASES: [Phase; 3] = [
+const PHASES: [Phase; 4] = [
+    Phase::BothWait,
     Phase::Releasing { ipv6_waits: false },
     Phase::Releasing { ipv6_waits: true },
     Phase::OtherWaits,
@@ -122,12 +127,29 @@ impl Side {
                 panic!("{event:?}");
             };
             let update = decode_pdu(&update_pdu);
-            for row in &update.withdrawn {
-                self.monitored.remove(&Prefix::V4(row.prefix));
+            let state = format!("{:?} {path_status:?}", update.attributes);
+            let mut gone: Vec<_> = (update.withdrawn.iter())
+                .map(|row| Prefix::V4(row.prefix))
+                .collect();
+            let mut told: Vec<_> = (update.announced.iter())
+                .map(|row| Prefix::V4(row.prefix))
+                .collect();
+            for attribute in &update.attributes {
+                match attribute {
+                    PathAttribute::MpReachNlri(reach) => {
+                        told.extend(reach.announced.iter().map(|row| row.prefix));
+                    }
+                    PathAttribute::MpUnreachNlri(unreach) => {
+                        gone.extend(unreach.withdrawn.iter().map(|row| row.prefix));
+                    }
+                    _ => {}
+                }
             }
-            for row in &update.announced {
-                let state = format!("{:?} {path_status:?}", update.attributes);
-                self.monitored.insert(Prefix::V4(row.prefix), state);
+            for prefix in gone {
+                self.monitored.remove(&prefix);
+            }
+            for prefix in told {
+                self.monitored.insert(prefix, state.clone());
             }
         }
         self.monitored.clone()
@@ -139,8 +161,10 @@ impl Side {
 async fn every_event(step: Step) {
     let ranks = [Receives::Winner, Receives::AddPath, Receives::ClientBest];
     let mut ranks = ranks.into_iter().cycle();
-    for phase in PHASES {
-        let job = Job::Held(step, phase);
+    let jobs = PHASES
+        .into_iter()
+        .flat_map(|phase| [false, true].map(|both| Job::Held { step, phase, both }));
+    for job in jobs {
         for event in step.events() {
             for turns in [0, 4, 9] {
                 let ranks = ranks.next().unwrap();
