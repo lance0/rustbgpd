@@ -1612,7 +1612,14 @@ impl RibManager {
         // afterwards without an inventory check, so a stale block at a prefix
         // no RIB holds is still cleared.
         let unicast_family = matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast));
-        let mut all_prefixes: HashSet<Prefix> = if !unicast_family {
+        // A capacity recovery offers only what the peer was not sent, until
+        // it finds a route more than the `room` that the maximum leaves.
+        let room = matches!(replay_kind, FamilyReplayKind::PrefixLimitRecovery)
+            .then(|| self.recovery_room(peer, afi))
+            .flatten();
+        let mut offered = 0;
+        let mut stopped = None;
+        let mut all_prefixes: HashSet<Prefix> = if !unicast_family || room.is_some() {
             HashSet::new()
         } else if let Some(group) = member_of.and_then(|gid| self.group_ribs.get(&gid)) {
             let mut scope = self.grouped_join_prefix_scope(peer, group, &mut || {
@@ -1664,7 +1671,9 @@ impl RibManager {
             }
             all_prefixes
         };
-        if let Some(blocked) = self.peer_otc_blocked.get(&peer) {
+        if room.is_none()
+            && let Some(blocked) = self.peer_otc_blocked.get(&peer)
+        {
             all_prefixes.extend(
                 blocked
                     .keys()
@@ -2104,7 +2113,14 @@ impl RibManager {
                 // captured source, scrub post-policy).
                 if cohort.is_none() {
                     let rs_control = rs_control_asn.zip(target_peer_asn);
-                    for staged in group.table.iter().inspect(|_| {
+                    let whole = room.is_none().then(|| group.table.iter());
+                    let unsent = room.map(|_| self.unsent_prefixes(peer, afi));
+                    let rows = (whole.into_iter().flatten().map(|row| ((0, 0), row))).chain(
+                        unsent.into_iter().flatten().filter_map(|(place, prefix)| {
+                            group.table.get(&prefix, 0).map(|row| (place, row))
+                        }),
+                    );
+                    for (place, staged) in rows.inspect(|_| {
                         super::replacement_readiness_checkpoint_at(
                             &self.replacement_readiness,
                             "refresh",
@@ -2128,6 +2144,7 @@ impl RibManager {
                         let (_, source_large_communities) =
                             group.source_control_for_route(entry.route, entry.source_attrs);
                         unicast.next_hop_override.push(entry.nh.cloned());
+                        offered += 1;
                         let mut route = entry.route.clone();
                         super::distribution::rs_control::rs_control_route_rewrite(
                             &mut route,
@@ -2135,6 +2152,10 @@ impl RibManager {
                             rs_control,
                         );
                         unicast.announce.push(route);
+                        if room.is_some_and(|room| offered > room) {
+                            stopped = Some(place);
+                            break;
+                        }
                     }
                 }
                 // A dirty member's admitted proof names the routes it may still
@@ -2179,7 +2200,9 @@ impl RibManager {
             }
             // Export counters for the replayed family, from the group's
             // staged residue (per-peer refresh re-eval parity).
-            self.apply_group_join_counters(peer, gid, Some(family));
+            if room.is_none() {
+                self.apply_group_join_counters(peer, gid, Some(family));
+            }
         } else {
             // Capacity recovery after the first scan is not a request to
             // resend. Diff Add-Path against the same sent slots as a page.
@@ -2193,8 +2216,13 @@ impl RibManager {
             // routes sharing an inbound attribute set still share the
             // post-modification attributes and AS_PATH match string.
             let mut export_memo = super::distribution::ExportMemo::default();
-            for prefix in &all_prefixes {
+            let mut read = Vec::new();
+            let unsent = room.map(|_| self.unsent_prefixes(peer, afi));
+            let whole = all_prefixes.iter().map(|prefix| ((0, 0), *prefix));
+            for (place, prefix) in whole.chain(unsent.into_iter().flatten()) {
                 super::replacement_readiness_checkpoint(&self.replacement_readiness, false);
+                let prefix = &prefix;
+                let rows = unicast.announce.len();
                 let prefix_family = prefix_family(prefix);
                 let prefix_send_max = if peer_add_path_send_families.contains(&prefix_family) {
                     peer_add_path_send_limits
@@ -2381,7 +2409,16 @@ impl RibManager {
                     unicast.policy_filtered.drain(..),
                     &self.replacement_readiness,
                 );
+                if let Some(room) = room {
+                    read.push(*prefix);
+                    offered += usize::from(unicast.announce.len() > rows);
+                    if offered > room {
+                        stopped = Some(place);
+                        break;
+                    }
+                }
             }
+            all_prefixes.extend(read);
             // Staging visits the prefixes the RIB still has. A dirty peer can
             // owe the withdrawal of any other, and its EoRR purges the route:
             // a later resync would withdraw a route the peer no longer holds
@@ -2565,7 +2602,8 @@ impl RibManager {
                 }),
                 |key| {
                     matches!(key, crate::update::ExactExportKey::Unicast(prefix, _)
-                        if prefix_family(prefix) == family)
+                        if prefix_family(prefix) == family
+                            && (room.is_none() || all_prefixes.contains(prefix)))
                 },
                 (unicast.announce.iter())
                     .map(|row| crate::update::ExactExportKey::Unicast(row.prefix, row.path_id)),
@@ -2674,6 +2712,7 @@ impl RibManager {
         // An admitted proof replaces the unicast prior at every commit read
         // (a refused proof falls back conservatively), so skip the clone.
         if !defer_grouped_refresh_prior
+            && room.is_none()
             && !matches!(replay_kind, FamilyReplayKind::SelectionRelease)
             && member_of.is_some()
             && !self.pending_group_admitted.contains_key(&peer)
@@ -2808,9 +2847,8 @@ impl RibManager {
                 peer,
                 OutboundCommitBatch {
                     local_sources: unicast.local_sources,
-                    complete: Some(
-                        [Afi::Ipv4, Afi::Ipv6].map(|afi| family == (afi, Safi::Unicast)),
-                    ),
+                    complete: (room.is_none())
+                        .then(|| [Afi::Ipv4, Afi::Ipv6].map(|afi| family == (afi, Safi::Unicast))),
                     otc_blocked: unicast.pcb_otc_blocked,
                     force_unicast_replay: !matches!(
                         replay_kind,
@@ -2879,6 +2917,9 @@ impl RibManager {
             );
             self.replacement_checkpoint(true);
             return FamilyReplayOutcome::Failed(failure.paced_fallback_cause());
+        }
+        if let Some(place) = stopped {
+            self.stop_limit_recovery(peer, afi, place);
         }
         if safi == Safi::Unicast
             && self.outbound_prefix_limits.contains_key(&peer)

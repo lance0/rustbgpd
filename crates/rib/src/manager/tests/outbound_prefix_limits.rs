@@ -8,6 +8,7 @@ mod clean_release;
 mod client_view;
 mod model_cases;
 mod recovery;
+mod unsent_recovery;
 
 use crate::PeerId;
 use crate::test_support::peer_v4;
@@ -1144,7 +1145,8 @@ fn staged_limit_uses_both_resolved_groups_on_registration_and_flap() {
                     ipv4_row(&manager, peer).limit,
                     Some(if commit { 1 } else { 3 })
                 );
-                assert_eq!(wire_prefixes(&mut rx).len(), if commit { 0 } else { 3 });
+                // One was sent already.
+                assert_eq!(wire_prefixes(&mut rx).len(), if commit { 0 } else { 2 });
             }
         }
     }
@@ -1453,7 +1455,7 @@ fn only_a_real_withheld_prefix_recovery_records_a_recovery_batch() {
     install(&mut manager, 2, limit_config(&[(peer, Some(3), None)], &[]));
     assert_eq!(manager.outbound_limit_recovery_for(peer), vec![Afi::Ipv4]);
     assert!(manager.drain_outbound_limit_recovery());
-    assert_eq!(wire_prefixes(&mut outbound_rx).len(), 3);
+    assert_eq!(wire_prefixes(&mut outbound_rx).len(), 1);
     assert_eq!(outbound_limit_actor_samples(&metrics)["apply"], 2);
     assert_eq!(outbound_limit_actor_samples(&metrics)["recovery"], 1);
 
@@ -1560,7 +1562,7 @@ fn recovery_ticks_slice_peers_in_order_and_keep_each_slice_truthful() {
             );
             assert_eq!(
                 wire_prefixes(&mut outbound[index]).len(),
-                if index == completed { 2 } else { 0 },
+                usize::from(index == completed),
                 "only this turn's peer may receive a replay"
             );
         }
@@ -1632,11 +1634,7 @@ fn backpressured_recovery_rotates_past_healthy_peers_and_retries() {
         for (receiver_index, receiver) in outbound.iter_mut().enumerate().skip(1) {
             assert_eq!(
                 wire_prefixes(receiver).len(),
-                if receiver_index == healthy_index {
-                    2
-                } else {
-                    0
-                },
+                usize::from(receiver_index == healthy_index),
                 "one turn may replay only healthy peer {healthy_index}"
             );
         }
@@ -1654,8 +1652,8 @@ fn backpressured_recovery_rotates_past_healthy_peers_and_retries() {
     );
     assert_eq!(
         wire_prefixes(&mut outbound[0]).len(),
-        2,
-        "the retry must commit its full truthful replay"
+        1,
+        "the retry must send the withheld prefix"
     );
     assert!(
         !manager.outbound_limit_recovery_pending(),
@@ -1745,13 +1743,13 @@ fn stale_recovery_head_is_skipped(closed_registration: bool) {
         manager.outbound_limit_recovery_for(PeerId::from_addr(peers[2])),
         vec![Afi::Ipv4]
     );
-    assert_eq!(wire_prefixes(&mut outbound[0]).len(), 2);
+    assert_eq!(wire_prefixes(&mut outbound[0]).len(), 1);
     assert_eq!(wire_prefixes(&mut outbound[1]), HashSet::new());
     assert_eq!(ipv4_row(&manager, PeerId::from_addr(peers[1])).usage, 2);
     assert_eq!(ipv4_row(&manager, PeerId::from_addr(peers[2])).usage, 1);
     assert!(manager.drain_outbound_limit_recovery());
     assert_eq!(wire_prefixes(&mut outbound[0]), HashSet::new());
-    assert_eq!(wire_prefixes(&mut outbound[1]).len(), 2);
+    assert_eq!(wire_prefixes(&mut outbound[1]).len(), 1);
     assert!(!manager.outbound_limit_recovery_pending());
     assert!(!manager.resync_tick_pending());
     // A send to the closed head would bump this counter in the same branch
@@ -1896,7 +1894,7 @@ fn ipv4_recovery_is_family_only_and_emits_no_refresh_or_eor_markers() {
             .all(|route| matches!(route.prefix, Prefix::V4(_))),
         "the IPv4 slice must not replay IPv6"
     );
-    assert_eq!(replay.announce.len(), 2);
+    assert_eq!(replay.announce.len(), 1);
     assert!(replay.end_of_rib.is_empty(), "recovery is not an EoR");
     assert!(
         replay.refresh_markers.is_empty(),
@@ -2060,15 +2058,8 @@ fn backpressured_recovery_stays_internal_and_retries_transactionally() {
         .try_recv()
         .map(delivered)
         .expect("capacity permits the family replay");
-    assert_eq!(replay.announce.len(), 2);
-    assert_eq!(
-        replay
-            .announce
-            .iter()
-            .map(|route| route.prefix)
-            .collect::<HashSet<_>>(),
-        HashSet::from([v4(41), v4(42)])
-    );
+    assert_eq!(replay.announce.len(), 1, "only the withheld prefix");
+    assert!([v4(41), v4(42)].contains(&replay.announce[0].prefix));
     assert_eq!(replay.end_of_rib.len(), 0);
     assert_eq!(replay.refresh_markers.len(), 0);
     assert!(
@@ -2081,7 +2072,7 @@ fn backpressured_recovery_stays_internal_and_retries_transactionally() {
         manager.export_policy_counters[&peer]
             .snapshot()
             .export_policy_routes_permitted,
-        exported + 2
+        exported + 1
     );
     assert_eq!(outbound_limit_actor_samples(&metrics)["recovery"], 1);
     assert!(!manager.resync_tick_pending());
@@ -2091,7 +2082,7 @@ fn backpressured_recovery_stays_internal_and_retries_transactionally() {
         manager.export_policy_counters[&peer]
             .snapshot()
             .export_policy_routes_permitted,
-        exported + 2
+        exported + 1
     );
 }
 
@@ -2477,7 +2468,7 @@ fn a_raise_schedules_one_family_scoped_recovery_and_activates_once() {
         "a raise re-derives only the family it raised"
     );
     while manager.resync_dirty_peers_bounded() {}
-    assert_eq!(wire_prefixes(&mut outbound_rx).len(), 3);
+    assert_eq!(wire_prefixes(&mut outbound_rx).len(), 1);
     let row = ipv4_row(&manager, peer);
     assert_eq!((row.usage, row.limit, row.headroom), (3, Some(3), Some(0)));
     assert!(
@@ -2846,11 +2837,11 @@ async fn a_raise_delivers_the_withheld_prefixes_on_a_quiescent_daemon() {
     for (index, receiver) in outbound.iter_mut().enumerate() {
         let recovered = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            wire_prefixes_until(receiver, 2),
+            wire_prefixes_until(receiver, 1),
         )
         .await;
         assert!(
-            recovered.is_ok_and(|advertised| advertised.len() == 2),
+            recovered.is_ok_and(|advertised| advertised.len() == 1),
             "peer {index} must recover without unrelated dirty-peer work"
         );
     }

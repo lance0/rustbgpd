@@ -11563,7 +11563,7 @@ async fn queued_refresh_preserves_member_prefix_limit_and_recovery() {
         super::super::route_refresh::FamilyReplayOutcome::Committed
     );
     let recovered = receivers[1].try_recv().map(delivered).unwrap();
-    assert_eq!(recovered.announce.len(), 2);
+    assert_eq!(recovered.announce.len(), 1);
     assert_eq!(recovered.refresh_markers, Vec::new());
     assert!(!manager.outbound_blocking(limited, Afi::Ipv4));
     assert_eq!(manager.grouped_advertised_routes(limited).unwrap().len(), 2);
