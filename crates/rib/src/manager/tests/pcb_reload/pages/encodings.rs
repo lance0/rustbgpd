@@ -331,7 +331,7 @@ fn history(case: u32) -> (Outcome, Vec<bool>) {
                 manager.first_group_build.is_some(),
                 "case {case} page {step}"
             );
-            if salt.is_multiple_of(8) {
+            if (salt / 4).is_multiple_of(2) {
                 model.encoders.as_ref().unwrap().change(salt / 8);
             }
             let input = model.send(INPUT[salt as usize / 64 % 3], salt / 256);
