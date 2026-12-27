@@ -123,7 +123,7 @@ const STATE_DIR_DISK_FAIL_BYTES: u64 = 100 * 1024 * 1024;
 
 pub(crate) struct DoctorOptions<'a> {
     /// Bundle output path. Defaults to `rustbgpd-doctor-<unix-seconds>.tar.gz`
-    /// under [`default_bundle_dir`].
+    /// in the first directory that can store the complete bundle.
     pub output: Option<&'a Path>,
     /// Daemon log file to tail into the bundle (the daemon itself logs to
     /// stdout/journald; only an operator-named file is ever read).
@@ -235,45 +235,7 @@ impl Bundle {
         Ok(())
     }
 
-    fn write_tar_gz(
-        &self,
-        output: Option<&Path>,
-        cwd: &Path,
-        state_dir: Option<&str>,
-        started_at: u64,
-    ) -> Result<PathBuf, CliError> {
-        let write_error = |path: &Path, error: std::io::Error| {
-            CliError::Argument(format!(
-                "cannot write support bundle to {}: {error}\n  \
-                 hint: pass --output <FILE> to write it somewhere writable",
-                path.display()
-            ))
-        };
-        let (path, file) = if let Some(path) = output {
-            let file = fs::File::create(path).map_err(|error| write_error(path, error))?;
-            (path.to_path_buf(), file)
-        } else {
-            let dir = default_bundle_dir(cwd, state_dir);
-            let mut path = dir.join(format!("rustbgpd-doctor-{started_at}.tar.gz"));
-            let mut suffix = 0_u64;
-            loop {
-                // Claim the name atomically, including when two runs finish together.
-                match fs::File::create_new(&path) {
-                    Ok(file) => break (path, file),
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                        suffix += 1;
-                        path.set_file_name(format!("rustbgpd-doctor-{started_at}-{suffix}.tar.gz"));
-                    }
-                    Err(error) => return Err(write_error(&path, error)),
-                }
-            }
-        };
-        let root = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.trim_end_matches(".tar.gz").trim_end_matches(".tgz"))
-            .filter(|n| !n.is_empty())
-            .map_or_else(|| format!("rustbgpd-doctor-{started_at}"), str::to_string);
+    fn write_tar_gz(&self, file: &mut fs::File, root: &str) -> std::io::Result<()> {
         let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
         let mut tar = tar::Builder::new(encoder);
         let mtime = now_unix_seconds();
@@ -284,8 +246,64 @@ impl Bundle {
             header.set_mtime(mtime);
             tar.append_data(&mut header, format!("{root}/{rel_path}"), bytes.as_slice())?;
         }
-        tar.into_inner()?.finish()?.flush()?;
+        tar.into_inner()?.finish()?.flush()
+    }
+
+    fn write_default(&self, dir: &Path, root: &str) -> std::io::Result<PathBuf> {
+        let mut name = root.to_string();
+        let mut suffix = 0_u64;
+        let (path, mut file) = loop {
+            let path = dir.join(format!("{name}.tar.gz"));
+            // Claim the name atomically, including when two runs finish together.
+            match fs::File::create_new(&path) {
+                Ok(file) => break (path, file),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    suffix += 1;
+                    name = format!("{root}-{suffix}");
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        // A full filesystem can allow creation but fail on the first write
+        // or the gzip trailer. Leave no partial archive behind.
+        self.write_tar_gz(&mut file, &name).inspect_err(|_| {
+            let _ = fs::remove_file(&path);
+        })?;
         Ok(path)
+    }
+
+    fn save(
+        &self,
+        output: Option<&Path>,
+        cwd: &Path,
+        state: &Path,
+        temp: &Path,
+        started_at: u64,
+    ) -> Result<PathBuf, CliError> {
+        let default_root = format!("rustbgpd-doctor-{started_at}");
+        let failed = |path: &Path, error: std::io::Error| {
+            CliError::Argument(format!(
+                "cannot write support bundle to {}: {error}\n  \
+                 hint: pass --output <FILE> to write it somewhere writable",
+                path.display()
+            ))
+        };
+        if let Some(path) = output {
+            let root = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.trim_end_matches(".tar.gz").trim_end_matches(".tgz"))
+                .filter(|n| !n.is_empty())
+                .unwrap_or(&default_root);
+            fs::File::create(path)
+                .and_then(|mut file| self.write_tar_gz(&mut file, root))
+                .map_err(|error| failed(path, error))?;
+            return Ok(path.to_path_buf());
+        }
+        self.write_default(cwd, &default_root)
+            .or_else(|_| self.write_default(state, &default_root))
+            .or_else(|_| self.write_default(temp, &default_root))
+            .map_err(|error| failed(&temp.join(format!("{default_root}.tar.gz")), error))
     }
 }
 
@@ -3944,26 +3962,6 @@ fn disk_free_bytes(path: &Path) -> Option<u64> {
     disk_free_bytes_result(nix::sys::statvfs::statvfs(path)).ok()
 }
 
-fn dir_writable(path: &Path) -> bool {
-    nix::unistd::access(path, nix::unistd::AccessFlags::W_OK).is_ok()
-}
-
-/// Directory a defaulted (no `--output`) bundle lands in: the working
-/// directory when it is writable — the historical behavior — else the
-/// daemon's runtime state dir, else the temp dir. The container image
-/// runs as a nonroot user with `/` as its working directory, so an
-/// unqualified `rbgp doctor` must not fail on an unwritable cwd right
-/// when someone is trying to file a report.
-fn default_bundle_dir(cwd: &Path, state_dir: Option<&str>) -> PathBuf {
-    [
-        cwd.to_path_buf(),
-        PathBuf::from(state_dir.unwrap_or(DEFAULT_STATE_DIR)),
-    ]
-    .into_iter()
-    .find(|dir| dir_writable(dir))
-    .unwrap_or_else(std::env::temp_dir)
-}
-
 fn human_bytes(bytes: u64) -> String {
     #[allow(
         clippy::cast_precision_loss,
@@ -6808,11 +6806,11 @@ async fn run_with_deadlines(
                    attach its report if appropriate.",
         },
     )?;
-    // Defaulted after the state dir is known, so the fallback can use it.
-    let bundle_path = bundle.write_tar_gz(
+    let bundle_path = bundle.save(
         opts.output,
         Path::new("."),
-        state_dir.as_deref(),
+        Path::new(state_dir.as_deref().unwrap_or(DEFAULT_STATE_DIR)),
+        &std::env::temp_dir(),
         started_at,
     )?;
 
@@ -11710,29 +11708,24 @@ paths = ["x"]
     }
 
     #[test]
-    fn default_bundle_dir_falls_back_past_an_unwritable_working_directory() {
-        let cwd = private_tempdir();
-        let state = private_tempdir();
-        assert_eq!(
-            default_bundle_dir(cwd.path(), Some(&state.path().display().to_string())),
-            cwd.path()
-        );
-
-        // access(W_OK) always succeeds for root, so the fallback rungs
-        // are only observable as an unprivileged user.
-        if !nix::unistd::geteuid().is_root() {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(cwd.path(), fs::Permissions::from_mode(0o555)).unwrap();
-            assert_eq!(
-                default_bundle_dir(cwd.path(), Some(&state.path().display().to_string())),
-                state.path()
-            );
-            assert_eq!(
-                default_bundle_dir(cwd.path(), Some("/nonexistent-state-dir")),
-                std::env::temp_dir()
-            );
-            fs::set_permissions(cwd.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    fn default_bundle_falls_back_when_a_directory_cannot_store_it() {
+        let dirs = [private_tempdir(), private_tempdir(), private_tempdir()];
+        let [cwd, state, temp] = dirs.each_ref().map(|dir| dir.path().join("dir"));
+        let bundle = Bundle {
+            files: vec![("manifest.json".into(), b"{}".to_vec())],
+        };
+        let save = |output: Option<&Path>| bundle.save(output, &cwd, &state, &temp, 1);
+        assert!(save(None).is_err());
+        // Each earlier choice works as soon as it exists.
+        for dir in [&temp, &state, &cwd] {
+            fs::create_dir(dir).unwrap();
+            let path = dir.join("rustbgpd-doctor-1.tar.gz");
+            assert_eq!(save(None).unwrap(), path);
+            assert_eq!(find(&extract_bundle(&path), "manifest.json"), "{}");
         }
+        // An explicit path has no fallback.
+        assert!(save(Some(&cwd.join("missing/bundle.tar.gz"))).is_err());
+        assert_eq!(fs::read_dir(&cwd).unwrap().count(), 1);
     }
 
     fn doctor_listener_test_ip() -> std::net::IpAddr {
@@ -12359,14 +12352,20 @@ paths = ["x"]
     #[test]
     fn same_second_bundles_keep_distinct_files_and_extraction_roots() {
         let dir = private_tempdir();
+        let dir_path = dir.path();
+        let save = |bundle: &Bundle, output: Option<&Path>| {
+            bundle
+                .save(output, dir_path, dir_path, dir_path, 42)
+                .unwrap()
+        };
         let mut bundle = Bundle { files: Vec::new() };
         bundle.add("probe", b"first".to_vec());
-        let first = bundle.write_tar_gz(None, dir.path(), None, 42).unwrap();
+        let first = save(&bundle, None);
         assert_eq!(first, dir.path().join("rustbgpd-doctor-42.tar.gz"));
         let occupied = dir.path().join("rustbgpd-doctor-42-1.tar.gz");
         fs::write(&occupied, "existing").unwrap();
         bundle.add("second", b"new".to_vec());
-        let second = bundle.write_tar_gz(None, dir.path(), None, 42).unwrap();
+        let second = save(&bundle, None);
         assert_eq!(second, dir.path().join("rustbgpd-doctor-42-2.tar.gz"));
         assert_eq!(extract_bundle(&first), [("probe".into(), "first".into())]);
         assert_eq!(fs::read_to_string(&occupied).unwrap(), "existing");
@@ -12378,9 +12377,7 @@ paths = ["x"]
             "new"
         );
 
-        let explicit = bundle
-            .write_tar_gz(Some(&occupied), dir.path(), None, 42)
-            .unwrap();
+        let explicit = save(&bundle, Some(&occupied));
         assert_eq!(explicit, occupied);
         assert_eq!(find(&extract_bundle(&explicit), "second"), "new");
     }

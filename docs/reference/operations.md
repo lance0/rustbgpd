@@ -5335,8 +5335,9 @@ working directory, `runtime_state_dir`, the temp directory — so the
 container image, whose working directory is not writable by its nonroot
 user, still produces one. The final path is printed on the last line
 (`bundle` in `--json`). If the default name is taken, doctor tries `-1`,
-`-2`, and so on before `.tar.gz`. `--output <FILE>` uses that exact path
-and overwrites an existing file.
+`-2`, and so on before `.tar.gz`. If a directory fills up while writing the
+bundle, it tries the next directory. `--output <FILE>` uses only that exact
+path and overwrites an existing file.
 
 For live inspection, `rbgp neighbor <address>` reports the effective protected
 transport and an explicit TCP-AO health state. Direct dynamic-prefix sessions
