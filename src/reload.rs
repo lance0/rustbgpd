@@ -7495,6 +7495,7 @@ local_vtep_ip = "10.0.0.1"
             let writer = self.clone();
             crate::test_support::capture_logs(
                 tracing_subscriber::fmt()
+                    .with_ansi(false)
                     .with_writer(move || writer.clone())
                     .finish(),
             )
