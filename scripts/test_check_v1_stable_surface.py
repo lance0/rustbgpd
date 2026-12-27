@@ -18,6 +18,42 @@ checker = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(checker)
 
 
+class OperatorNameTests(unittest.TestCase):
+    def test_missing_names_point_to_operator_pages_and_excluded_edges_do_not_count(self):
+        inventory = {
+            "grpc": {"explicitly_unstable_message_fields": ["Reply.preview"]},
+            "cli": {
+                "stable_command_paths": ["neighbor delete", "neighbor enable"],
+                "scoped_rr_only_command_paths": [],
+                "test_pinned_json_contracts": [],
+                "versioned_json_contracts": [{
+                    "id": "example",
+                    "nested_json_contracts": [{"optional_json_types": {"new_key": "string"}}],
+                }],
+            },
+            "metrics": {"stable_series": [{"name": "new_total"}], "scoped_rr_only_series": []},
+            "config": {"stable_fields": [{"fields": ["new_setting"]}]},
+        }
+        definitions = {
+            "Reply": "message Reply { Detail detail = 1; Preview preview = 2; }",
+            "Detail": "message Detail { int32 new_field = 1; }",
+            "Preview": "message Preview { int32 hidden = 1; }",
+        }
+        methods = {("Test", "NewRead")}
+        services = {"Test": [("NewRead", "Empty", "Reply", False, False)]}
+        text = "detail new_field_suffix rbgp neighbor <addr> enable; dynamic-neighbor delete"
+        args = inventory, services, definitions, methods
+        with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+            checker.check_operator_names(*args, text)
+        for diagnostic in ("api.md: NewRead, new_field", "operations.md: new_total",
+                           "configuration.md: new_setting", "README.md (example): new_key",
+                           "README.md: neighbor delete"):
+            self.assertIn(diagnostic, stderr.getvalue())
+        checker.check_operator_names(
+            *args, text + " NewRead new_field new_total new_setting new_key neighbor <addr> delete"
+        )
+
+
 class CapabilitySectionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

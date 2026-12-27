@@ -698,6 +698,12 @@ def _message_graph_digest(
     definitions_key: tuple[tuple[str, str], ...],
 ) -> str:
     definitions = dict(definitions_key)
+    selected = message_graph_names(rows, definitions)
+    canonical = "\n".join(f"{name}:{definitions[name]}" for name in sorted(selected))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def message_graph_names(rows, definitions: dict[str, str]) -> set[str]:
     pending = [type_name.rsplit(".", 1)[-1] for row in rows for type_name in row[1:3]]
     selected: set[str] = set()
     while pending:
@@ -709,8 +715,7 @@ def _message_graph_digest(
         for candidate in definitions:
             if candidate not in selected and candidate in words:
                 pending.append(candidate)
-    canonical = "\n".join(f"{name}:{definitions[name]}" for name in sorted(selected))
-    return hashlib.sha256(canonical.encode()).hexdigest()
+    return selected
 
 
 def signature_digest(rows: list[tuple[str, str, str, bool, bool]]) -> str:
@@ -913,6 +918,63 @@ def check_grpc(inventory: dict) -> None:
     missing_authz = sorted(stable_paths - authz_paths)
     if missing_authz:
         fail(f"stable gRPC methods disappeared from authorization inventory: {missing_authz}")
+    check_operator_names(inventory, services, definitions, stable_native, operator_text())
+
+
+def operator_text() -> str:
+    """Do not count machine inventories, test fixtures or release history as help."""
+    pages = [ROOT / path for path in (
+        "README.md", "SECURITY.md", "SUPPORT.md", "crates/cli/README.md", "docs/README.md",
+    )]
+    for directory in ("reference", "how-to", "tutorials", "explanation", "cookbook", "grafana"):
+        pages.extend((ROOT / "docs" / directory).rglob("*.md"))
+    for directory in ("examples", "labs", "integrations", "tools"):
+        pages.extend((ROOT / directory).rglob("*.md"))
+    return "\n".join(page.read_text() for page in pages)
+
+
+def check_operator_names(inventory, services, definitions, methods, text):
+    """Require a whole-name mention, not a separate page for every use of a name."""
+    words = set(re.findall(r"\w+", text))
+    missing = []
+
+    def require(page, names):
+        absent = sorted(set(names) - words)
+        if absent:
+            missing.append(f"{page}: {', '.join(absent)}")
+
+    # Drop excluded edges before walking: their message types need not be stable.
+    excluded = inventory["grpc"]["explicitly_unstable_message_fields"]
+    visible = {name: body for name, body in definitions.items() if f"{name}.*" not in excluded}
+    graph = carve_message_fields(visible, [p for p in excluded if not p.endswith(".*")], "docs")
+    rows = [row for service, entries in services.items() for row in entries
+            if (service, row[0]) in methods]
+    api = {method for _, method in methods}
+    for name in message_graph_names(rows, graph):
+        if graph[name].startswith("message "):
+            api.update(re.findall(r"\b(\w+)\s*=\s*\d+", graph[name]))
+    require("docs/reference/api.md", api)
+    keys = (key for item in inventory["config"]["stable_fields"] for key in item["fields"])
+    require("docs/reference/configuration.md", keys)
+    metrics = inventory["metrics"]
+    require("docs/reference/operations.md", (
+        item["name"] for item in metrics["stable_series"] + metrics["scoped_rr_only_series"]
+    ))
+    cli = inventory["cli"]
+    for contract in cli["versioned_json_contracts"] + cli["test_pinned_json_contracts"]:
+        shapes = [contract, *contract.get("nested_json_contracts", []),
+                  *contract.get("record_json_contracts", {}).values()]
+        require(f"crates/cli/README.md ({contract['id']})", (
+            key for shape in shapes for kind in ("required_json_types", "optional_json_types")
+            for key in shape.get(kind, {})
+        ))
+    # Commands such as `neighbor <addr> enable` take the address before the action.
+    commands = " " + re.sub(r"[^\w -]+", " ", text.replace("neighbor <addr> ", "neighbor ")) + " "
+    for path in cli["stable_command_paths"] + cli["scoped_rr_only_command_paths"]:
+        if f" {path} " not in commands:
+            missing.append(f"crates/cli/README.md: {path}")
+    if missing:
+        fail("stable names missing from operator docs; document in " + "; ".join(missing))
 
 
 METRIC_TYPES = {"Counter": "counter", "Gauge": "gauge", "Histogram": "histogram"}

@@ -678,6 +678,15 @@ rotation fields (`tcp_ao`, `tcp_ao_health`, the two generation fields,
 `tcp_ao_rotation_phase` and `tcp_ao_rotation_error`) follow the alpha TCP-AO
 lifecycle and are explicitly unstable.
 
+| `NeighborState` field | What it counts or reports |
+|---|---|
+| `messages_received`, `messages_sent` | Total OPEN, KEEPALIVE, UPDATE, NOTIFICATION and ROUTE-REFRESH messages in each direction. Sent counts frames admitted to the writer, except periodic KEEPALIVEs, which count write attempts. Neither is a delivery receipt. |
+| `updates_received`, `updates_sent` | UPDATE messages, not prefixes; includes End-of-RIB. Received counts decoded UPDATEs in Established, before route processing. A decoded UPDATE before Established counts toward `messages_received` only. Sent counts writer admission. |
+| `notifications_received`, `notifications_sent` | Decoded incoming and writer-admitted outgoing NOTIFICATION messages, regardless of error code or subcode. |
+| `role_negotiated` | True when the accepted OPEN and local configuration advertise compatible BGP Roles. This can already be true in OpenConfirm. False when either role or the session observation is missing. |
+
+The counters start at zero per neighbor, survive session replacement and reconfiguration, and reset on neighbor deletion or daemon restart. A stale managed row still reports the neighbor's counters. An unbound interface-only row reports its saved totals if any, otherwise zero. A `retention_only` row reports zero because the RIB has no message counters for it.
+
 `NeighborState.effective_distribution_mode` reports the live RIB selection
 surface. When multiple mechanisms apply, its primary-label precedence is
 `ADD_PATH` > `PER_CLIENT_BEST` > `ORR` > `SINGLE_BEST`. It is `UNKNOWN` when the
@@ -689,6 +698,25 @@ Compare membership with `update_group_comparison`
 (`rbgp neighbor ADDR --compare NEIGHBOR`). A peer eligible for both per-client-best
 and ORR reports `PER_CLIENT_BEST` because it is the primary label; that value
 does not mean its configured ORR vantage is inactive.
+
+In `UpdateGroupComparison`, `primary_membership` describes the requested neighbor and `comparison_membership` describes the neighbor selected by `compare_address` and `compare_interface`. Each comes from that peer's RIB membership, independently of the other peer's state. Without a comparison request, or if the RIB summary is unavailable in a partial response, the comparison message is absent.
+
+The protobuf enum names share the prefix `UPDATE_GROUP_COMPARISON_MEMBERSHIP_`:
+
+| Suffix | Meaning |
+|---|---|
+| `UNSPECIFIED` | Wire default (0); the daemon does not select it. |
+| `UNKNOWN` | No update-group membership entry for this peer. |
+| `GROUPED` | Assigned to a group; two `GROUPED` peers need not share the same group. |
+| `SLOW_PEER` | Isolated on the per-peer path because its transport is slow. |
+| `POLICY_PEER_CONTEXT` | The export policy needs peer-specific context. |
+| `ADD_PATH_SEND` | Negotiated Add-Path send requires per-target selection. |
+| `PER_CLIENT_BEST` | Per-client best is active and either no unicast family is sendable or VPNv4, VPNv6 or RT-Constrain is sendable. |
+| `ORR_VANTAGE` | The peer has an ORR vantage. |
+| `ORF_INSTALLED` | ORF-receive was negotiated or a per-peer filter is installed; negotiation alone suffices. |
+| `CONDITIONAL_ADVERTISEMENT` | Conditional advertisements attached to the peer need per-peer state. |
+
+When several private-path reasons apply, the daemon reports the first one in the order shown, starting with `SLOW_PEER`.
 
 `NeighborState.selection_deferral` is empty on a cold start. During a planned,
 marker-backed RFC 4724 restart it reports one row per frozen address-family
@@ -703,6 +731,13 @@ retained for the daemon lifetime with reason `all_eor`, `collision_refresh`,
 release. Only eligible sessions re-established since restart hold selection;
 a configured neighbor that stays down does not. See the
 [startup selection amendment](../adr/0141-injection-owner-lease.md#amendment-wait-for-re-established-gr-peers-2026-10-27).
+
+| `SelectionDeferralFamilyState` field | Meaning |
+|---|---|
+| `waiter_state` | This peer in this family: `not_in_roster`; `awaiting_session` (no session, or a session not yet classified); `awaiting_eor` (waiting for End-of-RIB); `awaiting_refresh` (waiting for a collision survivor's enhanced refresh to complete); `satisfied` (completion received); `excluded` (session need not satisfy this gate). Released rows keep the last state. |
+| `blocking_waiters` | Number of peers in this family with an unclassified session, an outstanding EoR, or an outstanding collision refresh. An `awaiting_session` peer counts only if `waiter_session_id` is present. Zero after release. |
+| `remaining_millis` | Whole milliseconds until the original startup deadline for an armed gate, rounded down and never negative; zero when dormant or released. Zero alone does not prove release. |
+| `release_reason` | Empty until release. `all_eor`: no blockers remain and at least one waiter was satisfied; `collision_refresh`: a completed collision refresh cleared the last blocker; `timer`: an armed gate reached its deadline; `all_excluded`: no waiter remained satisfied when blockers cleared, or the deadline passed without the gate arming. |
 
 `NeighborState.paths_limits` is sorted by numeric AFI then SAFI. Optional
 `effective_send_limit` is presence-aware: presence means active, with zero
@@ -761,6 +796,15 @@ is the negotiated send cadence and remains present as zero when negotiated
 hold time is zero. Both fields and the enclosing negotiated state are absent
 for down or stale responses; older daemons may send the enclosing state while
 omitting these two additive fields. Neither field is a live countdown.
+
+| `NegotiatedSessionState` field | Value while Established |
+|---|---|
+| `hold_time_seconds` | Smaller of the two OPEN Hold Times in seconds. If either proposes zero, the Hold Timer and periodic KEEPALIVEs are disabled. |
+| `remote_router_id` | The peer's nonzero BGP Identifier from OPEN, in dotted-decimal notation; not the connection address. |
+| `peer_route_refresh`, `peer_enhanced_route_refresh` | Whether the peer's OPEN advertised Route Refresh (RFC 2918) and Enhanced Route Refresh (RFC 7313), respectively. Checked independently; neither flag describes a refresh in progress. |
+| `peer_extended_message`, `outbound_max_message_bytes` | Whether the peer advertised Extended Messages (RFC 8654), and the resulting send ceiling: 65535 bytes if true, 4096 otherwise. This is not the receive limit. |
+
+`NegotiatedGracefulRestartState.peer_families` lists the families in the last GR capability in the peer's OPEN that were negotiated and that rustbgpd can retain. It is sorted by numeric AFI/SAFI; the forwarding-state bit does not filter it. Possible names are `ipv4_unicast`, `ipv6_unicast`, `ipv4_labeled_unicast`, `ipv6_labeled_unicast`, `ipv4_flowspec`, `ipv6_flowspec`, `l3vpn_ipv4_unicast`, `l3vpn_ipv6_unicast`, `l3vpn_ipv4_flowspec`, `l3vpn_ipv6_flowspec`, `l2vpn_evpn`, `linkstate`, `linkstate_vpn`, and `rtc`. If none qualify, the entire `graceful_restart` message is absent. Otherwise `peer_restart_time_seconds` is the peer's advertised 0–4095 seconds, before any local cap; zero is present. Both fields describe the peer's offer even when local GR help is disabled.
 
 `notification_graceful_restart` is the RFC 8538 result: both sides advertised
 notification support. It is independent of the families the neighbor itself
@@ -998,6 +1042,14 @@ neighbor `md5_password` and `tcp_ao.key` material are redacted in renderings.
 The corresponding `grpc_authz` request summaries never log `candidate_toml`
 content; they record only redacted metadata such as request body size and token
 presence.
+
+| `DiffRuntimeConfigResponse` field | When true |
+|---|---|
+| `has_reload_applied_changes` | SIGHUP would reconcile at least one classified change. False if validation of the candidate with startup-only settings pinned refuses the reload. No reload is performed by the diff. |
+| `has_restart_required_changes` | At least one classified change needs a daemon restart; other changes in the same diff may be reloadable. |
+| `has_actionable_changes` | Either the reload-applied or restart-required flag is true. This does not mean a config transaction can commit the candidate. |
+| `has_informational_changes` | A transaction plan makes the RFC 8212 `config_epoch` and `ebgp_requires_policy` settings explicit without changing their effective values. Always false for `DiffRuntimeConfig` itself. |
+| `has_any_changes` | The underlying runtime diff has a reload-applied, restart-required or informational change. This is not a comparison of TOML bytes and does not count a file-only transaction edit. |
 
 `rbgp config plan` and `apply` stream candidates by default. Plan prints
 its ephemeral plan token, when there is one, as part of the `next:` apply
@@ -2037,6 +2089,20 @@ Policy statements support the same match surface as TOML config:
 `match_rpki_validation`, `match_aspa_validation`, and
 `match_evpn_route_type`.
 
+**Policy chains, import decisions and term counts**
+
+| Response | Field | Meaning |
+|---|---|---|
+| `GlobalPolicyChains` | `import_policy_names`, `export_policy_names` | Names in configured order from `[policy].import_chain` and `[policy].export_chain`, respectively. An empty list means no global named assignment in that direction. |
+| `NeighborPolicyChains` | `import_policy_names`, `export_policy_names` | Names in the configured neighbor's own import and export chains, in order. Empty means no direct named assignment in that direction; inherited and inline policy are not listed. |
+| `ImportExplainMatch` | `evaluated_at_unix_ns` | Wall-clock time of the cached import evaluation, in nanoseconds since the Unix epoch. `WITHDRAWN` and `STALE` retain the original time. Zero without a recorded decision or if the clock value cannot be represented. |
+| `ImportExplainStatementStep` | `policy_index`, `policy_name` | Zero-based member position in the resolved import chain and its name (empty for an anonymous member). A deny stops the trace; later members have no steps. |
+| `ImportExplainStatementStep` | `statement_index` | Zero-based first matching TOML statement or deciding compiled `.rpol` term (including a term that fails closed). Ignore it when `default_action` is true: zero then denotes fallthrough, not the first term. |
+| `ImportExplainStatementStep` | `matched_conditions` | TOML: the matching conditions, `any` for an unconditional statement, and only the first matching alternative in a community list. `.rpol`: one `guard …` description of the deciding term, even on an evaluation error. Empty on fallthrough. |
+| `ImportExplainStatementStep` | `term_traces` | Human-readable `.rpol` walk in evaluation order, normally ending each term line with `[matched]` or `[not matched]`. Internal return-flag binds are omitted; loops, bindings and errors can add detail lines. The walk stops at a decision. Normally empty for TOML; a prepend-limit denial adds an error line for either language. |
+| `TestPolicyResponse` | `term_hits` | One row per compiled candidate term in order, including zeroes. Each row counts matching guards across evaluated routes in this request, including matches that continue; it does not count live traffic or just deciding terms. An unnamed term is `term N` (zero-based within its policy). Empty when `compiled` is false or there are no terms. |
+| `PolicyTermStat` | `policy_index` | Zero-based position of the policy in this installed chain, shared by all its term rows. Interpret it within the chain and generation reported by `GetPolicyStats`, not as a policy ID. |
+
 ### Explain an import decision
 
 Answer "why didn't this prefix come in?" (or "what did the chain do to it?")
@@ -2440,6 +2506,16 @@ six structure fields: locator block, locator node, function, argument,
 transposition length, and transposition offset. Reserved bytes, unknown TLVs,
 and ignored duplicate services remain available in `raw_value`.
 
+| Field | Meaning |
+|---|---|
+| `Srv6Service.tlv_type` | Advertised Service TLV type: `5` for L3, `6` for L2. Only the first of each appears; unknown types do not produce service rows. |
+| `Srv6SidStructure.locator_block_length`, `locator_node_length` | Widths in bits of the locator's block and node portions, respectively. |
+| `Srv6SidStructure.function_length`, `argument_length` | Widths in bits of the SID's Function and Argument, respectively. |
+| `Srv6SidStructure.transposition_length` | Number of SID bits carried in the NLRI label field. Zero means no transposition. |
+| `Srv6SidStructure.transposition_offset` | Starting bit of that slice in the SID, counting from zero at the most significant bit. |
+
+Each structure field preserves its advertised octet (0–255), even if the widths or offset do not fit a 128-bit SID. A zero width is not a missing field; if no structure was advertised, the `structures` list is empty.
+
 `rbgp --json rib vpn`, EVPN route lists and explain output, and EVPN event
 JSON expose an optional `prefix_sid` object with lowercase hex `raw_value`.
 Text output adds an advertised SID summary; `structure` lists the six fields
@@ -2555,8 +2631,18 @@ identity, and any export modifications that would be applied. A neighbor whose
 session is down returns `NOT_FOUND`, like an unknown one; `GetNeighborState`
 tells the two apart.
 
+`ExplainAdvertisedRouteResponse.route_peer_address` identifies the source of the path examined for export, not the target `peer_address`. It can name the requested Add-Path candidate or the peer-specific winner rather than the global best. Local origination uses `0.0.0.0`; a link-local source needs `route_peer_interface` as well. The field is empty if the trace stopped before recording a source, but a later denial keeps the source. An unresolved source handle renders as `peer#index.generation` rather than an IP address.
+
+The `ExplainModifications` lists report policy actions, not the route's final attributes or a before/after diff. Each list is empty if no action of that kind remains. A later policy addition cancels an earlier removal of the same community, and vice versa.
+
+| Add | Remove | Element |
+|---|---|---|
+| `communities_add` | `communities_remove` | Standard community as a `uint32`: `high16 × 65536 + low16`. |
+| `extended_communities_add` | `extended_communities_remove` | Raw eight-byte extended community as a `uint64`. Route targets and route origins each match by decoded administrator/value pair across encodings; other values match by raw bits. |
+| `large_communities_add` | `large_communities_remove` | Three decimal `uint32` values as `global_admin:local_data1:local_data2`. |
+
 In `ExplainModifications`, used by this response, `ExplainImportPolicy` and
-`TestPolicy`, `as_path_prepend` lists the ASNs the policy chain places in
+`ExplainEvpnRoute` export, `as_path_prepend` lists the ASNs the policy chain places in
 front of the `AS_PATH`, leftmost first, with computed operands resolved: a
 policy that prepends `2.5` three times and then `666.5` twice reports
 `[43646981, 43646981, 131077, 131077, 131077]`. It replaced the
@@ -2665,6 +2751,8 @@ unchanged. Unknown `peer_address` → `NOT_FOUND`. Import explain is available v
 `PolicyService.ExplainImportPolicy` (ADR-0073), including structured
 statement/term traces for matched policies.
 
+In `ExplainBestPath`, each `BestPathCandidate` compares the candidate to the selected path, not to the next candidate in the list. `vs_best_ordering` is `better`, `equal`, or `worse` from the candidate's point of view. `vs_best_detail` gives the decisive values candidate-first (for example, `local_pref 100 < 200`; an unknown ORR cost reads `unreachable`). Read `vs_best_reason` for the machine-readable step, not the wording of the detail. A retained `srv6_sid_invalid` candidate reports `worse` and a diagnostic instead of two values, even if there is no eligible best route.
+
 For an ASPA-invalid route accepted on import, `ExplainBestPath` and
 `LookupBestPath` report the first proven `NotProviderPlus` pair in
 `best_aspa_invalid_hop` (winner) or `candidates[].aspa_invalid_hop`.
@@ -2738,6 +2826,8 @@ filtered FIB status snapshot. The bounded family reads are described in
 with `ListFibRoutes`, `page_size = 0` returns the whole view (see
 [Paging FlowSpec listings](#paging-flowspec-listings)).
 `ListBlackholeDiscards` does not support pagination.
+
+On `ListRoutesRequest`, `community_filter` matches any listed standard community, encoded as an unsigned 32-bit value (`65001:100` is `65001 × 65536 + 100`). Zero matches community `0:0`; it does not disable the filter. `large_community_filter` matches any listed canonical `global_admin:local_data1:local_data2` string (three decimal `uint32` values, no signs, spaces or leading zeros except `0`). Malformed or noncanonical entries never match and do not cause an RPC error; a nonempty list with no valid entries matches no routes. An empty list disables its filter. If both lists are set, the route must match both; order and duplicates do not matter.
 
 Their shared `ListRoutesRequest` also accepts optional recorded-route
 predicates: typed `rpki_validation` (`VALID`, `INVALID`, or `NOT_FOUND`), typed
@@ -3254,6 +3344,16 @@ VPN also accepts an exact typed `rd_filter`, using the same
 [lossless RD grammar](#route-distinguisher-identity) as legacy EVPN reads,
 peer pages, explain, event filters and injection.
 
+| VPN result field | Meaning |
+|---|---|
+| `VpnRouteEntry.route_distinguisher` | All eight RD bytes from the VPN NLRI, in wire order, including the two-byte type. An all-zero RD is eight zero bytes, not an absent RD. |
+| `VpnRouteEntry.route_distinguisher_str` | The same RD as `ASN:value` or `IPv4:value`; unknown types and Type 2 RDs with ASN ≤ 65535 use `0x` plus 16 lowercase hex digits. The all-zero RD prints as `0:0`. Pass the string unchanged to `rd_filter`. |
+
+| RTC result field | Meaning |
+|---|---|
+| `RtcRouteEntry.is_default` | True only for the zero-length wildcard membership, whether learned or locally originated. A `/32` also covers every Route Target but is not the default: it includes an origin AS. |
+| `RtcRouteEntry.origin_as` | First 32 bits of a non-default membership NLRI, identifying the AS that originated the membership, not the Route Target administrator. Zero for the default, which carries no AS; a non-default NLRI can also carry AS 0. |
+
 RTC accepts `ADDRESS_FAMILY_UNSPECIFIED` (0) or
 `ADDRESS_FAMILY_IPV4_RT_CONSTRAIN` (12). It uses native membership fields
 rather than IP prefixes or RDs: optional `origin_as_filter` and exact full
@@ -3656,6 +3756,15 @@ As with EVPN, VPN, labeled-unicast, and RT-Constrain route listings, a
 non-empty peer filter must parse as an IP address and matches by address
 identity rather than display spelling.
 
+`BgpLsRouteEntry` uses the same encoding in best, received and advertised views:
+
+| Field | Value |
+|---|---|
+| `nlri_type`, `nlri_type_name` | Wire type (16-bit unsigned) and label: 1 `node`, 2 `link`, 3 `ipv4_topology_prefix`, 4 `ipv6_topology_prefix`. Every other wire value is preserved as `unknown_<decimal>`, including `unknown_0`. `unmodeled` is reserved for a wire-library variant the API does not yet name. |
+| `route_distinguisher` | First eight bytes of the VPN NLRI value, separate from `payload`. Empty for non-VPN routes; an all-zero VPN distinguisher is eight zero bytes, not empty. |
+| `raw_descriptor` | For types 1–4, the bytes after the one-byte Protocol-ID and eight-byte Identifier in `payload`, including TLV headers. Empty when there are no descriptor bytes or the type is unknown; the unknown payload remains available in `payload`. |
+| `bgp_ls_attribute` | Value bytes of path attribute 29, without the path attribute header. Empty if absent or zero-length. |
+
 ### List ORR topology nodes and links
 
 ```bash
@@ -3682,6 +3791,13 @@ A link token carries its Link NLRI bytes, so it can be larger than other
 family tokens. `rbgp topology nodes` and `rbgp topology links` walk every
 page and keep their JSON arrays. Both methods require `sensitive_read`.
 
+| Topology row | Field | Value |
+|---|---|---|
+| `TopologyNodeEntry` | `bgp_ls_id` | BGP-LS Identifier from node-descriptor sub-TLV 513 (four-byte unsigned integer), not the NLRI's eight-byte Identifier. Zero if missing, not four bytes, or advertised as zero. |
+| `TopologyNodeEntry` | `link_count` | Usable outgoing directed links, not distinct neighbors. Parallel Link NLRIs count separately; incoming-only or links without an IGP metric contribute zero. |
+| `TopologyLinkEntry` | `local_key`, `remote_key` | Source and destination `TopologyNodeEntry.key`, respectively. Each is lowercase hex of the Protocol-ID byte, eight-byte big-endian Identifier, and the raw **value** of the endpoint's Node Descriptors container (local TLV 256 or remote TLV 257). A listed link has both keys. |
+| `TopologyLinkEntry` | `local_router_id`, `remote_router_id` | IGP Router-ID sub-TLV 515 value at the respective endpoint, as lowercase hex, not a dotted address. Empty if missing or zero-length. Use the keys, not these display values, to join links to nodes. |
+
 The whole-graph `ListTopologyNodes` and `ListTopologyLinks` have been removed.
 `ListOrrStatus` stays unpaged: configured vantages bound its size. Its
 `vantages[].peers` lists each Established peer bound to the vantage, with a
@@ -3689,6 +3805,22 @@ link-local neighbor scoped as `fe80::1%eth0` and a numbered neighbor as its
 bare address ([scoped neighbor identity](#scoped-neighbor-identity)).
 `rbgp orr` prints the same strings in its `Peers` column and in `--json`
 output.
+
+`ListOrrStatusResponse` reads the vantage cache. With no peer bound to an ORR vantage, its totals and diagnostic counts are zero even if the on-demand topology pages contain rows.
+
+| Field | Value |
+|---|---|
+| `topology_nodes` | Distinct canonical node keys in the cached default-topology graph. Nodes can come from Node NLRIs, Link endpoints (even without a metric), and Prefix advertisers. |
+| `topology_links` | Usable directed Link NLRIs in that graph. Duplicate advertisements of one NLRI count once; distinct parallel links count separately. A link needs both endpoints and an IGP metric. |
+| `input_diagnostics` | Counts for the current graph build, not lifetime counters. Counts each eligible Adj-RIB-In input before deduplication; unknown NLRI types and families with deferred selection do not count. `default_with_ignored_flex_algo` is a subset of `included_default`. Present even when all counts are zero; older servers can omit the message. |
+
+| `OrrVantageStatusEntry` field | Value |
+|---|---|
+| `node_key` | Canonical `TopologyNodeEntry.key` for the node to which the vantage IP resolves; empty if unresolved. Exact link addresses take precedence over a covering prefix. |
+| `bgp_ls_id` | The resolved node's four-byte BGP-LS Identifier (sub-TLV 513). Zero if unresolved, missing, the wrong length, or advertised as zero. |
+| `reachable_nodes` | Distinct nodes reachable from the vantage along usable directed links, including the vantage node itself. Zero if unresolved; one for a resolved, isolated node. |
+
+The node and link totals, per-node link count, and per-vantage reachable count stop at `4294967295` rather than wrapping.
 
 ### List BLACKHOLE discard status
 
@@ -3831,6 +3963,19 @@ each payload (`RouteEvent`, `SessionEvent`, `NotificationEvent`,
 `BfdSessionEvent`) carry the same value. `ListRouteEvents` returns
 `RouteEvent` with the same field. The former decimal-string `timestamp`
 fields are removed, and their numbers and names are reserved.
+
+#### Event payload fields
+
+| Event field | Meaning |
+|---|---|
+| `BgpEvent.event_type` | The `BGP_EVENT_TYPE_*` value in the compatibility table below. The daemon does not emit `BGP_EVENT_TYPE_UNSPECIFIED`. |
+| `BgpEvent.stream_lag`, `StreamLagEvent.source_category` | `stream_lag` is present only on `BGP_EVENT_TYPE_STREAM_LAGGED`, instead of a data payload. `source_category` equals the envelope category: `EVENT_CATEGORY_ROUTE`, `EVENT_CATEGORY_SESSION`, `EVENT_CATEGORY_POLICY`, `EVENT_CATEGORY_DATAPLANE`, `EVENT_CATEGORY_EVPN`, or `EVENT_CATEGORY_BFD`. Both dataplane sources use `EVENT_CATEGORY_DATAPLANE`. The warning counts skipped events before filtering; BFD and per-route FIB also report bridge loss before the next surviving event. |
+| `RouteEvent.event_type` | Uses a different enum from the envelope: `ROUTE_EVENT_TYPE_ADDED` when a unicast prefix gains a best path, `ROUTE_EVENT_TYPE_WITHDRAWN` when it loses its last best path, `ROUTE_EVENT_TYPE_BEST_CHANGED` when a previous and current best both exist, or `ROUTE_EVENT_TYPE_POLICY_FILTERED` for an outbound policy denial. Never zero. |
+| `SessionEvent.event_type` | Same type as the envelope: the eight lifecycle types listed under `ListSessionEvents` below. Entering or leaving Established gives `BGP_EVENT_TYPE_SESSION_ESTABLISHED` or `BGP_EVENT_TYPE_SESSION_LOST`; a promotion snapshot gives `BGP_EVENT_TYPE_SESSION_STATE_CHANGED` even if the new primary is already Established. |
+| `NotificationEvent.event_type` | `BGP_EVENT_TYPE_NOTIFICATION_SENT` when the local writer accepts the frame (not confirmation of delivery), or `BGP_EVENT_TYPE_NOTIFICATION_RECEIVED` when the peer sends it. Live only. |
+| `SessionEvent.session_role`, `NotificationEvent.session_role` | `primary` for the managed session (including a candidate after promotion commits), `inbound_candidate` for a candidate before promotion. Lifecycle state changes and max-prefix warnings carry the role; peer added, removed, enabled and disabled events leave it empty. NOTIFICATION events always carry the source session's role. |
+| `PolicyEvent.event_type`, `PolicyEvent.target_type` | Always `BGP_EVENT_TYPE_POLICY_CHANGED`. `target_type` identifies the edited object: `policy`, `neighbor_set`, `peer_group`, `global_import_chain`, `global_export_chain`, `neighbor_import_chain`, `neighbor_export_chain`, or `neighbor_peer_group`. A neighbor-scoped target can be `interface NAME` without a peer address. |
+| `PolicyEvent.affected_peer_count` | A count of peers, not routes. Direct edits count the peers in the applied policy or peer-group update; a batch of policy definitions counts installed dependents separately for each definition. A reload generation repeats its policy-update count on every catalog event: it is not a per-object count and must not be summed. A peer-group edit can omit members reset by a purge or updated separately. Zero is a reported count, not an absent value; the wire count saturates at 4,294,967,295. |
 
 ### Watch unified events
 
@@ -5032,6 +5177,8 @@ their API shape only.
 | `DeleteGuardedFlowSpec(rule key, owner, admission_revision)` | Removes the rule only at its admission revision: `DELETED`, or `NOT_PRESENT` for an absent rule. Needs no window |
 | `RenewGuardedLease(owner, generation, lease_seconds, window)` | Sets the deadline to exactly `min(now + lease_seconds, window expiry)`, which may shorten it |
 
+`IssueMutationWindowResponse.window_remaining_ms` is the full lifetime at issuance: `window_seconds` × 1,000 (1,000–120,000 ms). The daemon starts the window on its monotonic clock; time spent delivering the reply is not deducted from this field.
+
 A guarded `rule` is an `AddFlowSpecRequest` and accepts the same component
 grammar, actions, communities and VPN scope as `AddFlowSpec`. A rule needs no
 destination component: for example, a source host with protocol, source ports
@@ -5680,6 +5827,8 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   localhost:50051 rustbgpd.v1.ControlService/GetMetrics
 ```
 
+`MetricsResponse.prometheus_text` contains one UTF-8 Prometheus text exposition of the daemon's registry, gathered for this call with the same renderer as HTTP `/metrics`. A render error fails the RPC rather than returning partial text.
+
 ### Graceful shutdown
 
 ```bash
@@ -5689,6 +5838,8 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 ```
 
 ### Trigger MRT dump
+
+On success, `TriggerMrtDumpResponse.file_path` names the published file on the daemon host, under its configured MRT output directory: `<prefix>.<YYYYMMDD>.<HHMMSS>.<nanoseconds>.mrt`, with `.gz` appended when compression is enabled. The timestamp is UTC with nine fractional digits. It is not a download URL. A failed RPC returns no path.
 
 `TriggerMrtDump` applies a 30-minute server-side timeout (`MRT_DUMP_TIMEOUT`)
 across both queueing into the MRT manager and awaiting dump completion. On

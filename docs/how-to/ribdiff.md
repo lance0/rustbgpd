@@ -522,4 +522,13 @@ paths and field-level deltas, and the normalization profile. The
 `ignored_attributes` command-level extension records `--ignore-attribute`
 choices for `diff advertised` and is empty for `diff snapshots`. Only
 `diff advertised` includes `live_source_notes` (the limitations listed above).
+
+| JSON field | Meaning |
+|---|---|
+| `incomparable_reasons` | Diagnostic strings, not reason codes. `[]` for `in_sync` or `divergent`; nonempty for `incomparable`, even if other peers yielded differences. Different snapshot generations are one reason. Live reasons include an ambiguous or missing peer, unknown or mismatched ASN, a requested family not negotiated, or two empty tables without negotiation data. Input or RPC errors may stop the command without a JSON report. |
+| `entries[].incumbent_paths` | Paths for this peer, family and NLRI in the incumbent snapshot (first file for `diff snapshots`); `[]` for `rustbgpd_only`. |
+| `entries[].rustbgpd_paths` | Paths for the same key in the live advertised view or the second snapshot (the CLI does not verify its producer); `[]` for `incumbent_only`. |
+
+Both path arrays group identical normalized `attrs`. Each group's `count` includes every occurrence; `path_ids` lists only observed IDs, sorted and local to that source. Missing IDs do not reduce `count`, and different IDs alone do not create a diff entry.
+
 Output is deterministic — byte-identical across runs over identical inputs.
