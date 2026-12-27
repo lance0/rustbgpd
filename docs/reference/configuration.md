@@ -5951,7 +5951,7 @@ monitor = ["rib_in_pre", "rib_out_post"]   # + RFC 8671 Adj-RIB-Out
 
 | Field                | Type   | Required | Default | Description                          |
 |----------------------|--------|----------|---------|--------------------------------------|
-| `address`            | string | yes      | --      | Numeric `IP:port` (bracket IPv6). Each collector needs a distinct address and port pair |
+| `address`            | string | yes      | --      | Numeric `IP:port` (bracket IPv6); DNS names are refused. Each collector needs a distinct address and port pair |
 | `reconnect_interval` | u64   | no       | 30      | Maximum retry delay in seconds. After a failed connection attempt, rustbgpd waits 1 second, then doubles the delay on each failure up to this limit |
 | `monitor`            | array  | no       | `["rib_in_pre"]` | Route-monitoring streams: `rib_in_pre` (RFC 7854 pre-policy Adj-RIB-In), `rib_out_post` (RFC 8671 post-policy Adj-RIB-Out), and/or `loc_rib` (RFC 9069 Loc-RIB instance with collector-connect table sync) |
 | `version`            | u8     | no       | 3       | BMP wire version framed for this collector: `3` (RFC 7854) or `4` (BMPv4 TLV framing, see below) |

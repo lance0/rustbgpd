@@ -627,7 +627,7 @@ pub struct BmpConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BmpCollector {
-    /// Collector endpoint as `host:port`.
+    /// Numeric collector `IP:port`. Bracket IPv6 addresses. DNS hostnames are not supported.
     pub address: String,
     /// Maximum retry delay in seconds. Default 30.
     #[serde(default = "default_bmp_reconnect")]

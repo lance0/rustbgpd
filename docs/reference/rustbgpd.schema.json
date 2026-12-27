@@ -353,7 +353,7 @@
       "type": "object",
       "properties": {
         "address": {
-          "description": "Collector endpoint as `host:port`.",
+          "description": "Numeric collector `IP:port`. Bracket IPv6 addresses. DNS hostnames are not supported.",
           "type": "string"
         },
         "monitor": {
