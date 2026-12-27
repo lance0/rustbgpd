@@ -509,6 +509,15 @@ mod tests {
     }
 
     #[test]
+    fn rfc_rule_shutdown_rejects_overlong_utf8() {
+        // U+002F must be encoded as 2f, not c0 af.
+        assert_eq!(
+            decode_shutdown_communication_strict(&[2, 0xc0, 0xaf]),
+            Err(ShutdownCommunicationError::InvalidUtf8)
+        );
+    }
+
+    #[test]
     fn shutdown_communication_invalid_utf8() {
         // Length 3 + 3 bytes of invalid UTF-8
         let data = [3, 0xff, 0xfe, 0xfd];

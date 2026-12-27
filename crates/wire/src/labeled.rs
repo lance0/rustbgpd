@@ -925,6 +925,26 @@ mod tests {
     }
 
     #[test]
+    fn rfc_rule_labeled_v6_announcement_address_limit_excludes_label() {
+        let ip: std::net::Ipv6Addr = "2001:db8::ff".parse().unwrap();
+        let mut buf = vec![152, 0, 6, 0x41];
+        buf.extend(ip.octets());
+        assert_eq!(
+            decode_labeled_nlri(&buf, LabeledAddressFamily::V6).unwrap(),
+            [LabeledNlri {
+                labels: vec![MplsLabelEntry::try_new(100, 0, true).unwrap()],
+                prefix: Prefix::V6(crate::Ipv6Prefix::new(ip, 128)),
+            }]
+        );
+        buf[0] = 153;
+        buf.push(0x80);
+        assert!(matches!(
+            decode_labeled_nlri(&buf, LabeledAddressFamily::V6),
+            Err(DecodeError::InvalidNetworkField { .. })
+        ));
+    }
+
+    #[test]
     fn decode_rejects_prefix_too_long_for_family() {
         let buf = vec![24 + 33, 0x00, 0x06, 0x41, 10, 0, 0, 0, 0];
         let err = decode_labeled_nlri(&buf, LabeledAddressFamily::V4).unwrap_err();

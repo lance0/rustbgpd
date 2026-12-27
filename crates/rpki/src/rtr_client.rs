@@ -2405,6 +2405,7 @@ mod tests {
     use crate::vrp_manager::CacheInventoryAttachment;
 
     mod rfc_fixes;
+    mod rfc_rules;
 
     fn test_config(
         server_addr: SocketAddr,

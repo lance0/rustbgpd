@@ -2314,6 +2314,76 @@ async fn peer_down_promotes_second_best() {
     handle.await.unwrap();
 }
 
+// Route-server mode has no local IGP resolver (ADR-0066). A covering
+// route disappearing must not erase the dependent path from Adj-RIB-In.
+#[tokio::test]
+async fn rfc_rule_received_path_survives_loss_of_next_hop_cover() {
+    let (tx, rx) = mpsc::channel(32);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+    let source = Ipv4Addr::new(10, 0, 0, 1);
+    let alternate = Ipv4Addr::new(10, 0, 0, 2);
+    for address in [source, alternate] {
+        tx.send(registering_peer_up(peer_v4(address), 0))
+            .await
+            .unwrap();
+    }
+    let dest = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let cover = Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24);
+    let mut input = make_route_with_lp(dest, source, 100);
+    let next_hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+    input.next_hop = next_hop;
+    let update = |address, announced, withdrawn| RibUpdate::RoutesReceived {
+        peer: peer_v4(address),
+        session_id: 0,
+        announced,
+        withdrawn,
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    };
+    let covering = || make_route_with_lp(cover, source, 100);
+    tx.send(update(source, vec![covering(), input], vec![]))
+        .await
+        .unwrap();
+    tx.send(update(
+        alternate,
+        vec![make_route_with_lp(dest, alternate, 200)],
+        vec![],
+    ))
+    .await
+    .unwrap();
+    tx.send(update(source, vec![], vec![(Prefix::V4(cover), 0)]))
+        .await
+        .unwrap();
+    let best = query_best_routes(&tx).await;
+    assert_eq!(best.len(), 1);
+    assert_eq!(best[0].peer, peer_v4(alternate));
+    let retained = query_received_routes(&tx, peer_v4(source)).await;
+    assert_eq!(retained.len(), 1);
+    assert_eq!(
+        (retained[0].prefix, retained[0].next_hop),
+        (Prefix::V4(dest), next_hop)
+    );
+
+    tx.send(update(source, vec![covering()], vec![]))
+        .await
+        .unwrap();
+    tx.send(update(alternate, vec![], vec![(Prefix::V4(dest), 0)]))
+        .await
+        .unwrap();
+    let best = query_best_routes(&tx).await;
+    let winner = best
+        .iter()
+        .find(|row| row.prefix == Prefix::V4(dest))
+        .unwrap();
+    assert_eq!((winner.peer, winner.next_hop), (peer_v4(source), next_hop));
+    drop(tx);
+    handle.await.unwrap();
+}
+
 #[tokio::test]
 async fn withdrawal_updates_best() {
     let (tx, rx) = mpsc::channel(64);

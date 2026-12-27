@@ -3,6 +3,103 @@ use super::*;
 // --- RPKI config tests ---
 
 #[test]
+fn rfc_rule_rov_retention_is_global_even_with_per_peer_pre_policy() {
+    let input = format!(
+        "{}\n{}",
+        rpki_limits_toml("local_revalidation = true"),
+        r#"
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+retain_pre_policy = true
+
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65003
+retain_pre_policy = false
+"#
+    );
+    let config = parse(&input).unwrap();
+    assert_eq!(config.neighbors.len(), 2);
+    for (neighbor, full) in config.neighbors.iter().zip([true, false]) {
+        let transport = config.resolve_neighbor(neighbor).unwrap().transport_config;
+        assert_eq!(transport.retain_pre_policy, full);
+        assert!(transport.local_revalidation);
+    }
+    let err = parse(&format!("{input}local_revalidation = false")).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("unknown field `local_revalidation`"),
+        "{err}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn rfc_rule_rtr_default_retries_before_first_success() {
+    use rustbgpd_rpki::{CacheInventoryAttachment, RtrClient, RtrClientConfig};
+    use tokio::time::{Duration, Instant, advance};
+
+    let config = parse(&rpki_toml("")).unwrap();
+    let cache = &config.rpki.as_ref().unwrap().cache_servers[0];
+    let server_addr = cache.address.parse().unwrap();
+    let (_attachment, updates, _queries) = CacheInventoryAttachment::new([server_addr]);
+    let (tx, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    let client = RtrClient::new(
+        RtrClientConfig {
+            server_addr,
+            refresh_interval: cache.refresh_interval,
+            retry_interval: cache.retry_interval,
+            expire_interval: cache.expire_interval,
+            max_expire_interval: cache.max_expire_interval,
+        },
+        updates,
+    )
+    .with_dialer(move |_| {
+        tx.send(Instant::now()).unwrap();
+        std::future::ready(Err(std::io::ErrorKind::ConnectionRefused.into()))
+    });
+    let start = Instant::now();
+    let handle = tokio::spawn(client.run());
+    tokio::task::yield_now().await;
+    assert_eq!(attempts.try_recv().unwrap(), start);
+    for elapsed in [600, 1200] {
+        advance(Duration::from_secs(599)).await;
+        tokio::task::yield_now().await;
+        assert!(attempts.is_empty());
+        advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            attempts.try_recv().unwrap() - start,
+            Duration::from_secs(elapsed)
+        );
+    }
+    handle.abort();
+}
+
+#[test]
+fn rfc_rule_rtr_cache_auth_accepts_full_printable_keys() {
+    let key = "0123456789abcdef".repeat(5);
+    let config = parse(&rpki_toml(&format!("md5_password = {key:?}"))).unwrap();
+    assert_eq!(
+        config.rpki.unwrap().cache_servers[0]
+            .md5_password
+            .as_deref(),
+        Some(key.as_str())
+    );
+    for algorithm in ["hmac(sha1)", "cmac(aes128)"] {
+        let config = parse(&rpki_toml(&format!(
+            "tcp_ao = {{ key = {key:?}, send_id = 1, recv_id = 2, algorithm = {algorithm:?} }}"
+        )))
+        .unwrap();
+        let cache = &config.rpki.as_ref().unwrap().cache_servers[0];
+        let ring = transport_tcp_ao_keyring(cache.tcp_ao.as_ref().unwrap());
+        let selected = ring.selected().unwrap();
+        assert_eq!(selected.key.as_ref(), key.as_str());
+        assert_eq!(selected.algorithm.linux_name(), algorithm);
+    }
+}
+
+#[test]
 fn rpki_single_cache_server_parses() {
     let toml_str = r#"
 [global]

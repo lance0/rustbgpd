@@ -919,6 +919,73 @@ async fn restart_state_and_non_gr_sessions_are_excluded_without_waiting_for_eor(
 }
 
 #[tokio::test(start_paused = true)]
+async fn rfc_rule_two_restart_tables_release_on_last_eor_or_remaining_window() {
+    for final_eor in [true, false] {
+        let (tx, rx) = mpsc::channel(32);
+        let remaining = Duration::from_secs(120 - 20);
+        let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+            .with_selection_deferral(config(remaining, &[peer(1), peer(2)]));
+        let handle = tokio::spawn(manager.run());
+        let mut receivers = Vec::new();
+        for n in [1, 2] {
+            let (out, receiver) = mpsc::channel(8);
+            receivers.push(receiver);
+            stage_gr_context(&tx, peer(n), u64::from(n)).await;
+            tx.send(peer_up(peer(n), u64::from(n), out)).await.unwrap();
+        }
+        assert_eq!(
+            query_state(&tx, peer(1)).await.selection_deferral[0].blocking_waiters,
+            2
+        );
+        let eor = |n| RibUpdate::EndOfRib {
+            peer: peer(n),
+            session_id: u64::from(n),
+            afi: FAMILY.0,
+            safi: FAMILY.1,
+        };
+        for n in [1, 2] {
+            tokio::time::advance(Duration::from_secs(45)).await;
+            tx.send(RibUpdate::RoutesReceived {
+                peer: peer(n),
+                session_id: u64::from(n),
+                announced: vec![make_indexed_route(u32::from(n), Ipv4Addr::new(10, 0, 0, n))],
+                withdrawn: vec![],
+                flowspec_announced: vec![],
+                flowspec_withdrawn: vec![],
+                evpn_announced: vec![],
+                evpn_withdrawn: vec![],
+                validated_with: None,
+            })
+            .await
+            .unwrap();
+            if n == 1 {
+                tx.send(eor(1)).await.unwrap();
+            }
+            assert!(query_best_routes(&tx).await.is_empty());
+        }
+        let reason = if final_eor {
+            tx.send(eor(2)).await.unwrap();
+            "all_eor"
+        } else {
+            tokio::time::advance(Duration::from_secs(9)).await;
+            assert!(query_best_routes(&tx).await.is_empty());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+            "timer"
+        };
+        let state = query_state(&tx, peer(2)).await;
+        assert_eq!(state.selection_deferral[0].release_reason, reason);
+        let selected = query_best_routes(&tx).await;
+        assert_eq!(selected.len(), 2);
+        for n in [1, 2] {
+            assert!(selected.iter().any(|row| row.peer == peer(n)));
+        }
+        drop(tx);
+        handle.await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn duplicate_address_roster_fails_closed_until_timer() {
     let a = peer(1);
     let (tx, rx) = mpsc::channel(16);

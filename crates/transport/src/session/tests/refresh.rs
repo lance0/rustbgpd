@@ -956,6 +956,30 @@ fn route_refresh_messages_received(session: &PeerSession) -> f64 {
         .sum()
 }
 
+#[tokio::test]
+async fn rfc_rule_refresh_ignores_unknown_and_unadvertised_families() {
+    let v4 = (Afi::Ipv4, Safi::Unicast);
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    install_enhanced_refresh_session(&mut session, vec![v4], false);
+    for afi in [2_u16, u16::MAX] {
+        buffer_plain_refreshes(&mut session, v4.0, v4.1, 1);
+        session.read_buf.buf[19..21].copy_from_slice(&afi.to_be_bytes());
+        session.process_read_buffer().await;
+        assert!(session.read_buf.buf.is_empty());
+        assert_eq!(session.fsm.state(), SessionState::Established);
+        assert!(
+            matches!(rib_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "AFI {afi} must not request a replay"
+        );
+    }
+
+    buffer_plain_refreshes(&mut session, v4.0, v4.1, 1);
+    session.process_read_buffer().await;
+    let requests = drain_refresh_requests(&mut rib_rx);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].0, v4);
+}
+
 /// A burst of duplicate plain ROUTE-REFRESH messages queues one replay per
 /// family until the RIB starts it; different families are never merged, and
 /// every message is still counted as received.

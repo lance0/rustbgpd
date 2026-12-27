@@ -1175,7 +1175,7 @@ async fn outbound_pacing_keeps_original_snapshot_across_config_publication() {
 }
 
 #[tokio::test]
-async fn outbound_pacing_mixed_family_markers_and_overrides_fit_one_slot() {
+async fn rfc_rule_outbound_pacing_mixed_family_markers_and_overrides_fit_one_slot() {
     let (mut session, _wire) = shared_group_member(65001).await;
     session.writer_join.take().unwrap().abort();
     let mut negotiated = session.negotiated.as_deref().unwrap().clone();
@@ -1186,6 +1186,10 @@ async fn outbound_pacing_mixed_family_markers_and_overrides_fit_one_slot() {
     let (bulk, mut receiver) = mpsc::channel(1);
     session.writer_bulk_tx = Some(bulk);
     let v4 = make_route(100);
+    let Prefix::V4(prefix) = v4.prefix else {
+        panic!("expected IPv4 route");
+    };
+    let key = Ipv4NlriEntry { prefix, path_id: 0 };
     let v6 = make_v6_unicast_route("2001:db8::1".parse().unwrap());
     let override_v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20));
     let override_v6 = IpAddr::V6("2001:db8::20".parse().unwrap());
@@ -1234,6 +1238,24 @@ async fn outbound_pacing_mixed_family_markers_and_overrides_fit_one_slot() {
             matches!(&messages[index], Message::RouteRefresh(message) if message.subtype() == expected)
         );
     }
+    // RFC 4271 §4.3: the input intentionally overlaps, but no individual
+    // UPDATE may carry the same IPv4 key on both sides.
+    let mut saw_withdrawal = false;
+    let mut saw_announcement = false;
+    for message in &messages {
+        if let Message::Update(update) = message {
+            let parsed = update.parse(true, false, &[]).unwrap();
+            saw_withdrawal |= parsed.withdrawn.contains(&key);
+            saw_announcement |= parsed.announced.contains(&key);
+            for withdrawn in &parsed.withdrawn {
+                assert!(
+                    !parsed.announced.contains(withdrawn),
+                    "overlap: {withdrawn:?}"
+                );
+            }
+        }
+    }
+    assert!(saw_withdrawal && saw_announcement);
     let Message::Update(v4) = &messages[5] else {
         panic!("IPv4 announcement")
     };

@@ -499,6 +499,109 @@ mod tests {
         assert_eq!(msg.nlri.len(), 3);
     }
     #[test]
+    fn rfc_rule_invalid_withdrawal_is_fatal_even_with_valid_announcement() {
+        for bad in [&[33, 192, 0, 2, 1, 0][..], &[24, 192, 0]] {
+            let mut body = BytesMut::new();
+            body.put_u16(u16::try_from(bad.len()).unwrap());
+            body.put_slice(bad);
+            body.put_u16(20);
+            body.put_slice(&[0x40, 1, 1, 0, 0x40, 2, 6, 2, 1, 0, 0, 0xfd, 0xea]);
+            body.put_slice(&[0x40, 3, 4, 10, 0, 0, 2]);
+            body.put_slice(&[24, 203, 0, 113]);
+            let len = body.len();
+            let msg = UpdateMessage::decode(&mut body, len).unwrap();
+            let error = msg.parse_revised(true, false, false, &[]).unwrap_err();
+            let (code, subcode, _) = error.to_notification();
+            assert_eq!((code.as_u8(), subcode), (3, 10));
+        }
+    }
+
+    #[test]
+    fn rfc_rule_ignore_unused_prefix_bits_in_both_ipv4_sections() {
+        for tail in [112, 119] {
+            let msg = UpdateMessage {
+                withdrawn_routes: Bytes::from(vec![21, 192, 0, tail]),
+                path_attributes: Bytes::new(),
+                nlri: Bytes::from(vec![21, 203, 0, tail]),
+            };
+            let parsed = msg.parse_revised(true, false, false, &[]).unwrap().update;
+            let key = |first| Ipv4NlriEntry {
+                path_id: 0,
+                prefix: Ipv4Prefix::new(std::net::Ipv4Addr::new(first, 0, 112, 0), 21),
+            };
+            assert_eq!(parsed.withdrawn, [key(192)]);
+            assert_eq!(parsed.announced, [key(203)]);
+        }
+    }
+
+    #[test]
+    fn rfc_rule_malformed_origin_and_as_segments_are_treat_as_withdraw() {
+        const MALFORMED: [&[u8]; 3] = [
+            &[0x40, 1, 2, 0, 0],
+            &[0x40, 2, 6, 5, 1, 0, 0, 0xfd, 0xea],
+            &[0x40, 2, 7, 2, 1, 0, 0, 0xfd, 0xea, 2],
+        ];
+        for attr in MALFORMED {
+            let msg = UpdateMessage {
+                withdrawn_routes: Bytes::new(),
+                path_attributes: Bytes::from_static(attr),
+                nlri: Bytes::from_static(&[24, 203, 0, 113]),
+            };
+            let parsed = msg.parse_revised(true, false, false, &[]).unwrap();
+            let [error] = parsed.malformed.as_slice() else {
+                panic!("expected one malformation for {attr:?}");
+            };
+            assert_eq!(error.type_code, attr[1]);
+            assert_eq!(error.disposition, crate::ErrorDisposition::TreatAsWithdraw);
+        }
+    }
+
+    #[test]
+    fn rfc_rule_legacy_aggregator_discard_preserves_announcement() {
+        let msg = UpdateMessage {
+            withdrawn_routes: Bytes::new(),
+            path_attributes: Bytes::from_static(&[
+                0x40, 1, 1, 0, 0x40, 2, 4, 2, 1, 0xfd, 0xea, 0x40, 3, 4, 10, 0, 0, 2, 0xc0, 7, 8,
+                0, 0, 0xfd, 0xea, 10, 0, 0, 2,
+            ]),
+            nlri: Bytes::from_static(&[24, 203, 0, 113]),
+        };
+        let parsed = msg.parse_revised(false, false, false, &[]).unwrap();
+        let [error] = parsed.malformed.as_slice() else {
+            panic!("only the eight-byte AGGREGATOR is malformed");
+        };
+        assert_eq!(error.type_code, 7);
+        assert_eq!(error.disposition, crate::ErrorDisposition::AttributeDiscard);
+        let update = parsed.update;
+        assert!(!update.attributes.iter().any(|a| a.type_code() == 7));
+        crate::validate::validate_update_attributes(&update.attributes, true, true, true).unwrap();
+        assert_eq!(
+            update.announced,
+            [Ipv4NlriEntry {
+                path_id: 0,
+                prefix: Ipv4Prefix::new(std::net::Ipv4Addr::new(203, 0, 113, 0), 24),
+            }]
+        );
+    }
+
+    #[test]
+    fn rfc_rule_unknown_extended_community_is_preserved() {
+        let msg = UpdateMessage {
+            withdrawn_routes: Bytes::new(),
+            path_attributes: Bytes::from_static(&[0xc0, 16, 8, 0x37, 0xad, 1, 2, 3, 4, 5, 6]),
+            nlri: Bytes::new(),
+        };
+        let parsed = msg.parse_revised(true, false, false, &[]).unwrap();
+        assert_eq!(parsed.malformed, []);
+        assert_eq!(
+            parsed.update.attributes,
+            [PathAttribute::ExtendedCommunities(vec![
+                crate::ExtendedCommunity::new(0x37ad_0102_0304_0506)
+            ])]
+        );
+    }
+
+    #[test]
     fn reject_withdrawn_overflow() {
         // withdrawn_len=100, but body is only 6 bytes
         let body: &[u8] = &[0, 100, 0, 0, 0, 0];

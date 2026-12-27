@@ -4308,6 +4308,80 @@ mod tests {
         assert_eq!(decoded.len(), 1);
         assert_eq!(attr, decoded[0]);
     }
+    #[test]
+    fn rfc_rule_bgpls_ipv6_next_hop_pair_has_one_rd_only_for_vpn() {
+        let global: Ipv6Addr = "2001:db8::7".parse().unwrap();
+        let local: Ipv6Addr = "fe80::9".parse().unwrap();
+        for safi in [Safi::BgpLs, Safi::BgpLsVpn] {
+            let vpn = safi == Safi::BgpLsVpn;
+            let route = bgpls_node(vpn.then_some([1; 8]));
+            let reach = |second: Ipv6Addr, extra_rd: bool| {
+                let mut value = (Afi::BgpLs as u16).to_be_bytes().to_vec();
+                value.push(safi as u8);
+                value.push(if extra_rd {
+                    48
+                } else if vpn {
+                    40
+                } else {
+                    32
+                });
+                if vpn {
+                    value.extend([0; 8]);
+                }
+                value.extend(global.octets());
+                if extra_rd {
+                    value.extend([0; 8]);
+                }
+                value.extend(second.octets());
+                value.push(0);
+                crate::bgpls::encode_bgpls_nlri(std::slice::from_ref(&route), &mut value).unwrap();
+                let mut attrs = valid_origin_bytes();
+                attrs.extend(valid_as_path_bytes());
+                attrs.extend(attr_bytes(attr_flags::OPTIONAL, 14, &value));
+                decode_path_attributes_revised(&attrs, true, false, &[])
+            };
+            for second in [local, global] {
+                let decoded = reach(second, false).unwrap();
+                assert_eq!(decoded.malformed, []);
+                let [.., PathAttribute::MpReachNlri(mp)] = decoded.attributes.as_slice() else {
+                    panic!("missing BGP-LS MP_REACH");
+                };
+                assert_eq!(mp.next_hop, IpAddr::V6(global));
+                assert_eq!(mp.link_local_next_hop, Some(second));
+                let verdict = crate::validate::validate_update_attributes(
+                    &decoded.attributes,
+                    true,
+                    false,
+                    true,
+                );
+                if second == local {
+                    verdict.unwrap();
+                } else {
+                    let error = verdict.unwrap_err();
+                    assert_eq!(error.subcode, update_subcode::INVALID_NEXT_HOP);
+                    assert_eq!(error.disposition, ErrorDisposition::TreatAsWithdraw);
+                }
+            }
+            if vpn {
+                assert!(reach(local, true).is_err(), "two RDs are not an LS VPN hop");
+            }
+        }
+    }
+
+    #[test]
+    fn rfc_rule_bgpls_attribute_order_is_not_descriptor_order() {
+        // Unknown TLV 65000 followed by 1024. Only NLRI descriptors require sorting.
+        let value = [0xfd, 0xe8, 0, 1, 7, 4, 0, 0, 1, 0x80];
+        let attrs = attr_bytes(attr_flags::OPTIONAL, 29, &value);
+        let decoded = decode_path_attributes_revised(&attrs, true, false, &[]).unwrap();
+        assert_eq!(decoded.malformed, []);
+        let [PathAttribute::Unknown(raw)] = decoded.attributes.as_slice() else {
+            panic!("missing BGP-LS attribute");
+        };
+        assert_eq!(raw.type_code, 29);
+        assert_eq!(raw.data.as_ref(), value);
+    }
+
     fn bgpls_test_payload() -> bytes::Bytes {
         bytes::Bytes::from_static(&[
             2, // IS-IS Level 2 protocol-id.
@@ -6809,6 +6883,33 @@ mod tests {
             }
         ));
     }
+    #[test]
+    fn rfc_rule_large_community_unallocated_global_administrator() {
+        // RFC 8092 §6. IANA as-numbers-2.csv, 2026-12-26 snapshot:
+        // 404381–4199999999 Unallocated, below the private-use block.
+        let value = [0x40, 0, 0, 0, 0, 0, 0, 42, 0, 0, 0, 7];
+        let wire = attr_bytes(0xc0, 32, &value);
+        let decoded = decode_path_attributes_revised(&wire, true, false, &[]).unwrap();
+        assert_eq!(decoded.malformed, []);
+        assert_eq!(
+            decoded.attributes,
+            [PathAttribute::LargeCommunities(vec![LargeCommunity::new(
+                1_073_741_824,
+                42,
+                7
+            )])]
+        );
+
+        let short = attr_bytes(0xc0, 32, &value[..11]);
+        let decoded = decode_path_attributes_revised(&short, true, false, &[]).unwrap();
+        assert_eq!(decoded.attributes, []);
+        let [error] = decoded.malformed.as_slice() else {
+            panic!("expected one malformed Large Communities attribute");
+        };
+        assert_eq!(error.type_code, 32);
+        assert_eq!(error.disposition, ErrorDisposition::TreatAsWithdraw);
+    }
+
     #[test]
     fn large_community_roundtrip() {
         let lcs = vec![
@@ -9598,6 +9699,24 @@ mod tests {
         assert_eq!(
             decode_path_attributes(&mapped_legacy, false, &[]).unwrap(),
             vec![mapped]
+        );
+    }
+
+    #[test]
+    fn rfc_rule_as_trans_uses_entire_as4_aggregator() {
+        // RFC 6793 §4.2.3: the AS_TRANS speaker and the actual aggregator
+        // have different addresses. Replacing just the ASN is not enough.
+        let mut wire = attr_bytes(0xc0, 7, &[0x5b, 0xa0, 192, 0, 2, 1]);
+        wire.extend(attr_bytes(0xc0, 18, &[0, 1, 0, 42, 192, 0, 2, 2]));
+        let decoded = decode_path_attributes_revised(&wire, false, false, &[]).unwrap();
+        assert_eq!(decoded.malformed, []);
+        assert_eq!(
+            decoded.attributes,
+            [PathAttribute::Aggregator(Aggregator {
+                asn: 65_578,
+                router_id: Ipv4Addr::new(192, 0, 2, 2),
+                partial: false,
+            })]
         );
     }
 

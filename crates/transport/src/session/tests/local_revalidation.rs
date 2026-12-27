@@ -235,6 +235,42 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn rfc_rule_rov_replay_starts_before_staged_prepend() {
+    let mut prepend = deny_invalid_statement(true);
+    prepend.action = PolicyAction::Permit;
+    prepend.match_rpki_validation = None;
+    prepend.modifications.as_path_prepend = vec![rustbgpd_policy::AsPathPrepend::asn(65003, 1)];
+    let chain = PolicyChain::new(vec![
+        Policy {
+            entries: vec![prepend],
+            default_action: PolicyAction::Deny,
+        },
+        Policy {
+            entries: vec![deny_invalid_statement(true)],
+            default_action: PolicyAction::Permit,
+        },
+    ]);
+    let mut f = fixture(vrps(vec![vrp(INVALID, 65099)]), chain).await;
+    f.announce(INVALID).await;
+    assert_eq!(f.rib_routes(), (vec![], vec![]));
+    assert_eq!(f.retained(INVALID), Some(false));
+
+    let added = vrp(INVALID, 65002);
+    f.revalidate(
+        vrps(vec![vrp(INVALID, 65099), added.clone()]),
+        changed_vrps(vec![added]),
+    )
+    .await;
+    let route = next_announced_route(&mut f);
+    assert_eq!(route.validation_state, rustbgpd_wire::RpkiValidation::Valid);
+    assert_eq!(
+        route.validation_as_path().unwrap().to_aspath_string(),
+        "65002"
+    );
+    assert_eq!(route.as_path().unwrap().to_aspath_string(), "65003 65002");
+}
+
+#[tokio::test]
 async fn vrp_added_admits_previously_invalid_route_without_route_refresh() {
     let mut f = fixture(vrps(vec![vrp(INVALID, 65099)]), deny_invalid(true)).await;
     f.announce(INVALID).await;

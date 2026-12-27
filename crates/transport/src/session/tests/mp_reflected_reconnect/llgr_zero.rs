@@ -14,6 +14,7 @@ enum Offer {
     Empty,
     Omitted,
     Positive,
+    GrThenLlgr,
     ZeroWithPositiveSibling,
     AllZero,
 }
@@ -53,7 +54,15 @@ async fn connect(
             restart_state: restarting,
             notification: false,
             restart_time: 120,
-            families: vec![],
+            families: if matches!(offer, Offer::GrThenLlgr) {
+                vec![rustbgpd_wire::GracefulRestartFamily {
+                    afi: family.0,
+                    safi: family.1,
+                    forwarding_preserved: restarting,
+                }]
+            } else {
+                vec![]
+            },
         });
     }
     let tuple = |(afi, safi), stale_time| LlgrFamily {
@@ -65,7 +74,7 @@ async fn connect(
     let other = if family == VPN { IP } else { VPN };
     let tuples = match offer {
         Offer::NoLlgr | Offer::Empty => vec![],
-        Offer::NoGr | Offer::Positive => vec![tuple(family, 600)],
+        Offer::NoGr | Offer::Positive | Offer::GrThenLlgr => vec![tuple(family, 600)],
         Offer::Omitted => vec![tuple(other, 600)],
         Offer::ZeroWithPositiveSibling => vec![tuple(family, 0), tuple(other, 600)],
         Offer::AllZero => vec![tuple(family, 0), tuple(other, 0)],
@@ -121,9 +130,150 @@ fn route(family: Family) -> UpdateMessage {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Change {
     Fresh,
+    Backup,
     Stale,
     Rewritten,
     Withdrawn,
+}
+
+#[tokio::test]
+async fn rfc_rule_zero_retention_still_sends_classic_and_mp_eor() {
+    let (tx, rx) = mpsc::channel(32);
+    let (_queries, qrx) = mpsc::channel(8);
+    let manager = rustbgpd_rib::RibManager::new(rx, qrx, None, Some(RR), BgpMetrics::new());
+    let actor = tokio::spawn(manager.run());
+    let (mut sink, mut wire) = connect(&tx, 3, 7, 65001, IP, Offer::AllZero).await;
+    let (reply, barrier) = oneshot::channel();
+    tx.send(RibUpdate::QueryLocRibCount { reply })
+        .await
+        .unwrap();
+    barrier.await.unwrap();
+    while let Ok(update) = sink.outbound_rx.try_recv() {
+        sink.send_route_update(update);
+    }
+    let mut markers = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while markers.len() < 2 {
+            if let Message::Update(msg) = read_single_bgp_message(&mut wire).await {
+                assert!(msg.nlri.is_empty() && msg.withdrawn_routes.is_empty());
+                markers.push(msg.path_attributes);
+            }
+        }
+    })
+    .await
+    .expect("both EoRs on an empty table");
+    assert!(markers.contains(&Bytes::new()));
+    let mp = markers.into_iter().find(|attrs| !attrs.is_empty()).unwrap();
+    let parsed = UpdateMessage {
+        withdrawn_routes: Bytes::new(),
+        path_attributes: mp,
+        nlri: Bytes::new(),
+    }
+    .parse(true, false, &[])
+    .unwrap();
+    assert!(
+        matches!(parsed.attributes.as_slice(), [PathAttribute::MpUnreachNlri(unreach)]
+        if (unreach.afi, unreach.safi) == VPN && unreach.vpn_withdrawn.is_empty())
+    );
+    actor.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn rfc_rule_import_no_llgr_survives_gr_then_withdraws_or_reselects() {
+    frozen_wire(Box::pin(no_llgr_promotion())).await;
+}
+
+async fn no_llgr_promotion() {
+    for backup in [false, true] {
+        let (tx, rx) = mpsc::channel(128);
+        let (_queries, qrx) = mpsc::channel(8);
+        let manager = rustbgpd_rib::RibManager::new(rx, qrx, None, Some(RR), BgpMetrics::new());
+        let actor = tokio::spawn(manager.run());
+        let mut sink = connect(&tx, 3, 7, 65001, IP, Offer::Positive).await;
+        let (mut source, _socket) = connect(&tx, 2, 1, 65001, IP, Offer::GrThenLlgr).await;
+        let mut permit = retention_statement(None, PolicyAction::Permit);
+        permit.modifications.communities_add = vec![rustbgpd_wire::COMMUNITY_NO_LLGR];
+        source.install_import_policy(Some(PolicyChain::new(vec![Policy {
+            entries: vec![permit],
+            default_action: PolicyAction::Deny,
+        }])));
+        source.process_update(route(IP)).await;
+        assert_eq!(changes(&tx, &mut sink, IP).await, [Change::Fresh]);
+
+        let (mut alternate, _remote) = connect(&tx, 4, 3, 65001, IP, Offer::Positive).await;
+        if backup {
+            let mut permit = retention_statement(None, PolicyAction::Permit);
+            permit.modifications.set_local_pref = Some(50);
+            alternate.install_import_policy(Some(PolicyChain::new(vec![Policy {
+                entries: vec![permit],
+                default_action: PolicyAction::Deny,
+            }])));
+            alternate.process_update(route(IP)).await;
+        }
+        source.drive_fsm(Event::TcpConnectionFails).await;
+        assert_eq!(changes(&tx, &mut sink, IP).await, []);
+        tokio::time::advance(Duration::from_secs(119)).await;
+        let (reply, result) = oneshot::channel();
+        tx.send(RibUpdate::QueryBestRoutes {
+            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            reply,
+        })
+        .await
+        .unwrap();
+        let best = result.await.unwrap();
+        assert_eq!(best.len(), 1);
+        assert!(best[0].is_stale && !best[0].is_llgr_stale);
+        assert!(
+            best[0]
+                .communities()
+                .contains(&rustbgpd_wire::COMMUNITY_NO_LLGR)
+        );
+        assert_eq!(changes(&tx, &mut sink, IP).await, []);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let expected = if backup {
+            Change::Backup
+        } else {
+            Change::Withdrawn
+        };
+        assert_eq!(timer_changes(&tx, &mut sink).await, [expected]);
+        actor.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rfc_rule_local_llst_caps_longer_peer_offer() {
+    frozen_wire(Box::pin(local_cap())).await;
+}
+
+async fn local_cap() {
+    let (tx, rx) = mpsc::channel(128);
+    let (_queries, qrx) = mpsc::channel(8);
+    let manager = rustbgpd_rib::RibManager::new(rx, qrx, None, Some(RR), BgpMetrics::new());
+    let actor = tokio::spawn(manager.run());
+    let mut sink = connect(&tx, 3, 7, 65001, IP, Offer::Positive).await;
+    let (mut source, _socket) = connect(&tx, 2, 1, 65001, IP, Offer::Positive).await;
+    source.config.llgr_stale_time = 30;
+    source.process_update(route(IP)).await;
+    assert_eq!(changes(&tx, &mut sink, IP).await, [Change::Fresh]);
+    source.drive_fsm(Event::TcpConnectionFails).await;
+    assert_eq!(changes(&tx, &mut sink, IP).await, [Change::Stale]);
+    tokio::time::advance(Duration::from_secs(29)).await;
+    assert_eq!(changes(&tx, &mut sink, IP).await, []);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(timer_changes(&tx, &mut sink).await, [Change::Withdrawn]);
+    actor.abort();
+}
+
+// An actor query can be selected before a simultaneously due timer.
+// Keep the clock at the deadline while waiting for the outbound change.
+async fn timer_changes(
+    tx: &mpsc::Sender<RibUpdate>,
+    sink: &mut (PeerSession, TcpStream),
+) -> Vec<Change> {
+    while sink.0.outbound_rx.is_empty() {
+        tokio::task::yield_now().await;
+    }
+    changes(tx, sink, IP).await
 }
 
 // OPEN, accepts other sources' stale routes, lists this family on rejoin.
@@ -208,6 +358,8 @@ async fn changes(
             .unwrap_or_default();
         let change = if withdrawn {
             Change::Withdrawn
+        } else if attrs.contains(&PathAttribute::LocalPref(50)) {
+            Change::Backup
         } else if !communities.contains(&COMMUNITY_LLGR_STALE) {
             Change::Fresh
         } else {
