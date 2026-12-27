@@ -143,10 +143,11 @@ class Lab:
                     raise
                 print('prepare refused during recovery; coordinated SIGTERM with Cease', flush=True)
             self.cmd('closing')
-        if hasattr(self, 'daemon') and self.daemon.poll() is None:
-            self.daemon.terminate()
+        codes = {}
+        if hasattr(self, 'daemon'):
+            self.daemon.terminate()  # no effect if it has already exited
             try:
-                code = self.daemon.wait(timeout=30)
+                codes['daemon'] = self.daemon.wait(timeout=30)
             except sp.TimeoutExpired:
                 self.daemon.kill()
                 self.daemon.wait()
@@ -155,9 +156,10 @@ class Lab:
                 if hasattr(self, 'engine') and self.engine.stdin:
                     with contextlib.suppress(BrokenPipeError):
                         self.engine.stdin.close()
-                    self.engine.wait(timeout=5)
-            if planned and code:
-                raise RuntimeError(f'restart exit {code}')
+                    codes['checker'] = self.engine.wait(timeout=5)
+            if planned and any(codes.values()):
+                raise RuntimeError(f'exit status {codes}')
+        return codes
 
     def status(self, peer, field=0):
         return int(self.cmd('status', peer).split()[field])
@@ -206,9 +208,12 @@ class Lab:
             self.cli('reload')
         else:
             with sp.Popen([self.args.cli, '--addr', 'unix://' + self.sock, 'reload']) as process:
-                self.cross(event, peer, end=abs(self.floor-floor), base=N-self.floor)
-                if process.wait(timeout=30):
-                    raise RuntimeError(f'{event} failed')
+                try:
+                    self.cross(event, peer, end=abs(self.floor-floor), base=N-self.floor)
+                    if process.wait(timeout=30):
+                        raise RuntimeError(f'{event} failed')
+                finally:
+                    process.kill()  # no effect if it has already exited
         self.wait('exact', floor)
         self.floor = floor
 
@@ -379,7 +384,9 @@ class Lab:
                 until(self.scrape)
             self.cmd('closing')
         finally:
-            self.stop()
+            codes = self.stop()
+        if any(codes.values()):
+            raise RuntimeError(f'exit status {codes}')
         for job in JOBS:
             print('pairs', job, {e: self.pairs[job, e] for e in EVENTS})
         print('PASS', self.args.histories, flush=True)

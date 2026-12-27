@@ -71,7 +71,13 @@ def replay(start, changes, seed):
     before = directory.copy()
     pending = []
     for op, path, image, anonymous in changes:
-        latest.update((v.inode, v) for v in image.values())
+        own = image[path].inode if path in image else None
+        for node in image.values():
+            # `upgrade` numbers only two files. Their history row is written
+            # and synced beside them, without an event: take it as synced.
+            if node.inode != own and latest.get(node.inode) != node:
+                stable[node.inode] = node
+            latest[node.inode] = node
         if anonymous:
             latest[anonymous.inode] = anonymous
         after = names(image)
@@ -82,9 +88,12 @@ def replay(start, changes, seed):
         before = after
         if op != 'sync':
             continue
-        if path in image and image[path].data is not None:
+        if anonymous:  # an unlinked file: its contents are safe, no name is
+            stable[anonymous.inode] = anonymous
+        elif path in image and image[path].data is not None:
             stable[image[path].inode] = image[path]
         else:
+            assert not path.name.endswith(' (deleted)'), path
             # The writers rename within one directory. Commit all changes
             # in that directory, not the contents of its children.
             for change in pending.copy():

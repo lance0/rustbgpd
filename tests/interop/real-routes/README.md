@@ -55,6 +55,9 @@ Each line compares rustbgpd with one reference. The two totals count
 `best` for ordinary export, `all` for Add-Path. The comparison ignores
 packing, path ID assignment, attribute order, community order and length
 encoding. It retains duplicate paths, Partial flags and opaque payloads.
+`different next hop` means that nothing else differs. Every peer has its own
+next hop, so code 3 or 14 in an attribute list usually means that the daemons
+selected paths from different peers.
 A difference is an observation, not a failed assertion. Check policy and
 selection before drawing conclusions. An Add-Path receiver sees eligible
 exports, not private rejected routes or paths withheld from all receivers.

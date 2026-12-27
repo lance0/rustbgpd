@@ -72,7 +72,7 @@ prometheus_addr = "127.0.0.1:0"
                         if op == 'delete' and result == b'+':
                             previous = self.changes[-1][2] if self.changes else self.initial
                             unlinked[str(path) + ' (deleted)'] = previous[path]
-                        if op == 'write' and str(path) in unlinked:
+                        if op in ('write', 'sync') and str(path) in unlinked:
                             node = unlinked[str(path)]
                             fd = handles[node.inode].fileno()
                             anonymous = node._replace(data=os.pread(fd, os.fstat(fd).st_size, 0))
