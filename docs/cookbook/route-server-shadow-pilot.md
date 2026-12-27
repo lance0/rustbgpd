@@ -29,7 +29,7 @@ express it at all. Decide this first:
 | Your provisioning source | How the shadow is provisioned | Where the receive-only posture lives |
 |---|---|---|
 | None — you author members and policy | The hand-written [shadow config](#the-shadow-config) below: `examples/route-server/config.toml` reshaped, `rustbgpd --check --strict` on every revision | `export_chain = ["shadow-receive-only"]`, a deny-all TOML policy |
-| arouteserver `general.yml`/`clients.yml` | The [IXP filter pipeline](ixp-filter-pipeline.md) render with a site-local overlay: `rs-config-render … --extra-rpol shadow-receive-only.rpol --merge-toml shadow-hooks.toml` → `--check --strict` → swap → SIGHUP ([below](#the-same-posture-from-arouteserver-data)) | The overlay's deny-all `.rpol` policy, which the renderer prepends to every member's export chain and attests in `render-receipt.json` |
+| arouteserver `general.yml`/`clients.yml` | The [IXP filter pipeline](ixp-filter-pipeline.md) render with a site-local overlay: `rs-config-render … --extra-rpol shadow-receive-only.rpol --merge-toml shadow-hooks.toml` → `--check --strict` → swap → SIGHUP ([below](#the-same-posture-from-arouteserver-data)) | The overlay's deny-all `.rpol` policy, which the renderer places before the generated transparent export on every member's chain (after any renderer-generated RPKI/ASPA export guard) and attests in `render-receipt.json` |
 | IXP Manager v7.4 | **Not from the IXP Manager path.** `rs-config-render --input-format ixp-manager-v2` refuses the site-local overlays, the Foil export has no receive-only knob, and the activation helper publishes only unmodified receipted candidates — so a candidate rendered from IXP Manager is always a production-posture, transparent route server. The pilot itself is the hand-written shadow (or the arouteserver overlay, if the site also runs arouteserver). What the IXP Manager path contributes to a pilot is a standing **render-and-check dry run** of your real member export ([below](#ixp-manager-sites-the-dry-run-that-is-also-evidence)) | The hand-written deny-all chain; the IXP Manager candidate is rendered, checked, and kept — never activated — during the pilot |
 
 Whichever mode, the shadow runs on its own host with the daemon shipped in
@@ -69,7 +69,8 @@ monitoring, teardown, data return — are identical.
   `shadow-receive-only` when `per_client_best = true`), and the member's own
   session shows zero received prefixes. In the arouteserver mode, additionally
   confirm the receipt: `render-receipt.json` → `site_local.final_neighbors[*].export_policy_chain`
-  begins with `shadow-receive-only` for every member.
+  contains `shadow-receive-only` before the generated base policy
+  (`rs-transparent-export`) for every member.
 
 The worst the shadow can do, by construction: hold a TCP session and
 send keepalives. It never originates, propagates, or withdraws a route
@@ -243,7 +244,8 @@ If the incumbent's member filters come from arouteserver, do not
 hand-author them for the shadow: render them. The
 [IXP filter pipeline](ixp-filter-pipeline.md) is unchanged except for two
 small site-local files, which the renderer validates, compiles, attests
-in the receipt, and places *before* the generated transparent export on
+in the receipt, and places *before* the generated transparent export (after
+any renderer-generated `rpki-invalid-export` or `rs-aspa-export` guard) on
 every member's chain. They are the shadow posture, verified exactly as
 shown (both files render against the checked-in M90 site context and the
 result passes `rustbgpd --check --strict`):
@@ -266,7 +268,7 @@ $ arouteserver template-context --output context.yml
 $ rs-config-render --context context.yml --out-dir candidate \
     --rtr-cache 127.0.0.1:3323 \
     --extra-rpol shadow-receive-only.rpol --merge-toml shadow-hooks.toml
-rendered 7 file(s) + receipt into candidate — gate with `rustbgpd --check --strict candidate/config.toml` before swapping
+rendered 13 file(s) + receipt into candidate — gate with `rustbgpd --check --strict candidate/config.toml` before swapping
 $ rustbgpd --check --strict candidate/config.toml
 config OK: candidate/config.toml
 $ grep export_policy_chain candidate/config.toml

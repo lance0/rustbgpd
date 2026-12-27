@@ -142,7 +142,7 @@ if cp rs2-adjout.bmp rs2-adjout-copy.bmp &&
    rbgp diff snapshot from-bmp rs2-adjout-copy.bmp > rs2.ndjson.tmp; then
     mv rs2.ndjson.tmp rs2.ndjson &&
         rbgp diff advertised --against rs2.ndjson --ignore-attribute unknown
-    echo $?   # 0 in sync, 1 divergent, 2 comparison refused (RS1's gRPC socket)
+    echo $?   # 0 in sync, 1 divergent, 2 refused (input or RS1's gRPC socket)
 else
     rm -f rs2.ndjson.tmp
     echo "Capture copy refused; no comparison performed" >&2

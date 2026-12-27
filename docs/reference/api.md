@@ -6,7 +6,7 @@ This reference documents rustbgpd's gRPC API.
 rustbgpd exposes twelve native `rustbgpd.v1` gRPC services (Global, Config,
 Neighbor, Policy, PeerGroup, Rib, BFD, RPKI, Event, Injection, Control, Evpn) plus the
 `gnmi.gNMI` OpenConfig service over one or more configured listeners. The
-gNMI surface is read-only telemetry (`Capabilities` / `Get` / `Subscribe`) plus an
+gNMI surface is telemetry (`Capabilities` / `Get` / `Subscribe`) plus an
 operator-tier `Set` subset — transaction-backed create/update/delete for static
 numbered BGP neighbors, peer-group catalog entries, dynamic-neighbor prefixes,
 and the commit-confirmed extension through ADR-0076. Unsupported `Set` paths
@@ -309,7 +309,7 @@ Operational collection, retention, query examples, and resource-abuse guardrails
 for `grpc_authz` logs and the related Prometheus metrics live in
 [`docs/reference/operations.md`](operations.md#grpc-authorization-audit-and-resource-guardrails).
 
-| Service | Read-only RPCs | Mutating RPCs rejected on `read_only` |
+| Service | Read-only RPCs | Mutating RPCs rejected on a `sensitive_read` ceiling |
 |---------|----------------|---------------------------------------|
 | `GlobalService` | `GetGlobal` | — |
 | `ConfigService` | `GetConfigTransactionStatus`, `GetLastSighupReload`, `GetEffectiveConfig`, `ListConfigHistory`, `PreviewConfigRollback` | `DiffRuntimeConfig`, `PlanConfigTransaction`, `StreamPlanConfigTransaction` (operator-only: they compare candidate TOML with the live config, including its secrets), `StreamApplyConfigTransaction`, `ApplyConfigTransaction` (pure `[[fib_tables]]`, pure `[[dynamic_neighbors]]`, static `[[neighbors]]` add/delete/modify, catalog-only policy/neighbor-set/peer-group/global-chain changes, pure live policy-chain impact for static neighbors and accepted dynamic peers, or peer-group/session reshape impact for static members and live dynamic sessions; mixed or unsupported candidates rejected without mutation), `ConfirmConfigTransaction`, `AbortConfigTransaction`, `RollbackConfigTransaction` |

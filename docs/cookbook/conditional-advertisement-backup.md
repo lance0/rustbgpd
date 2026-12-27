@@ -99,10 +99,12 @@ the upstreams, and the import chain must accept transit A's default route for
 the condition to see it. The conditional advertisement only filters, so transit B's
 export chain still applies to the backup route when it is announced.
 
-Validate, start, and inject the prefix:
+Save the configuration as `/etc/rustbgpd/config.toml`, validate, start the
+daemon, and inject the prefix:
 
 ```bash
-rustbgpd --check /etc/rustbgpd/config.toml
+sudo rustbgpd --check /etc/rustbgpd/config.toml
+sudo systemctl restart rustbgpd
 rbgp rib add 203.0.113.0/24 --next-hop 192.0.2.2
 ```
 

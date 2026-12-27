@@ -45,7 +45,7 @@ rbgp rib fib
 rbgp -j rib fib
 ip route show table 1000
 ip -6 route show table 1000
-curl -s localhost:9179/metrics | grep '^bgp_fib_'
+curl -s http://127.0.0.1:9179/metrics | grep '^bgp_fib_'
 ```
 
 A nonzero `bgp_fib_consecutive_planning_failures` means planning has failed

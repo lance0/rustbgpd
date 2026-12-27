@@ -55,7 +55,9 @@ The example expects these files on the Envoy host:
 - `/etc/envoy/certs/server.crt`
 - `/etc/envoy/certs/server.key`
 
-Remote operators need a client certificate and key signed by the same CA.
+Remote operators need a client certificate and key signed by the same CA. The
+client call below runs on the operator host with the CA certificate and the
+operator certificate and key installed under `/etc/controller/`.
 
 ## Running Envoy
 
@@ -78,9 +80,9 @@ not a socket directly in `/tmp`. See
 
 ```bash
 grpcurl \
-  -cacert ca.crt \
-  -cert client.crt \
-  -key client.key \
+  -cacert /etc/controller/ca.crt \
+  -cert /etc/controller/client.crt \
+  -key /etc/controller/client.key \
   -import-path . \
   -proto proto/rustbgpd.proto \
   localhost:50052 \
