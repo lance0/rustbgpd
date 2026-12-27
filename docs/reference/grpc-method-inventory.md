@@ -126,7 +126,7 @@ shape itself does not raise the tier.
 | `ListDynamicNeighbors` | `sensitive_read` | Topology disclosure for the dynamic-prefix accepted peers. |
 | `AddDynamicNeighbor` | `mutating` | Adds an accept-prefix range. Wider than `AddNeighbor` (multi-peer effective), but still per-prefix scope. A range that would inherit MD5, TTL security, TCP MSS, BFD or startup-pinned TCP-AO from its peer group is refused `FAILED_PRECONDITION`. |
 | `DeleteDynamicNeighbor` | `mutating` | Removes a prefix range; stops future accepts — established dynamic peers keep running and drain when they next return to Idle, and admin-disabled members are released at once. Deleting a range whose peer group carries `md5_password`, `ttl_security` (including `ttl_security_hops`), `tcp_mss` or TCP-AO, or whose range runs BFD, is rejected `FAILED_PRECONDITION`: the inbound listener or BFD inventory is updated only by startup or SIGHUP reload. |
-| `SetGracefulShutdown` | `operator_only` | Network-wide when `address` is empty; listed here because the proto puts it in `NeighborService`. |
+| `SetGracefulShutdown` | `operator_only` | Applies to all peers only when both `address` and `interface` are empty. |
 
 ### PolicyService (26 RPCs)
 

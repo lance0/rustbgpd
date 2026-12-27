@@ -584,7 +584,7 @@ service NeighborService {
   rpc DeleteDynamicNeighbor(DeleteDynamicNeighborRequest) returns (DeleteDynamicNeighborResponse);
   // RFC 8326 graceful-shutdown initiator: toggle attaching the
   // GRACEFUL_SHUTDOWN community (0xFFFF_0000) to outbound updates for
-  // one peer, or all peers when address is empty.
+  // one peer, or all peers when both address and interface are empty.
   rpc SetGracefulShutdown(SetGracefulShutdownRequest) returns (SetGracefulShutdownResponse);
 }
 
@@ -1430,8 +1430,9 @@ message ResetNeighborRequest {
 message ResetNeighborResponse {}
 
 message SetGracefulShutdownRequest {
-  // Per-peer toggle. Empty string means apply to every currently-managed peer.
+  // Leave both address and interface empty to select all managed peers.
   string address = 1;
+  // True attaches the community; false clears it.
   bool enabled = 2;
   string interface = 3;
 }
