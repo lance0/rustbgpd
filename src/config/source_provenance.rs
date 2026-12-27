@@ -308,7 +308,7 @@ pub(crate) struct AcceptedConfigSnapshot {
 }
 
 impl AcceptedConfigSnapshot {
-    pub(crate) fn load(path: &Path, prior: Option<&Self>) -> Result<Self, super::LoadFailure> {
+    pub(crate) fn load(path: &Path, prior: Option<&Self>) -> Result<Self, String> {
         Self::load_with_hook(path, prior, || {})
     }
 
@@ -334,7 +334,7 @@ impl AcceptedConfigSnapshot {
             || {},
             super::SourceRules::OnDisk,
             None,
-            super::ErrorText::Source,
+            false,
         )
         .map(Arc::new)
         .map_err(super::RetainedConfigLoadError::into_string)
@@ -354,7 +354,7 @@ impl AcceptedConfigSnapshot {
             || {},
             super::SourceRules::Api(None),
             None,
-            super::ErrorText::Source,
+            false,
         )
         .map(Arc::new)
         .map_err(super::RetainedConfigLoadError::into_string)
@@ -377,7 +377,7 @@ impl AcceptedConfigSnapshot {
             || {},
             super::SourceRules::Api(None),
             Some((expected_toml_sha256, expected_source_sha256)),
-            super::ErrorText::Summary,
+            true,
         )
         .map(Arc::new)
     }
@@ -399,7 +399,7 @@ impl AcceptedConfigSnapshot {
             || {},
             super::SourceRules::OnDisk,
             None,
-            super::ErrorText::Source,
+            false,
         )
         .map_err(super::RetainedConfigLoadError::into_string)?;
         snapshot.read_sha256 = Some(Sha256::digest(content.as_bytes()).into());
@@ -423,7 +423,7 @@ impl AcceptedConfigSnapshot {
             after_capture,
             super::SourceRules::OnDisk,
             None,
-            super::ErrorText::Source,
+            false,
         )
         .map(Arc::new)
         .map_err(super::RetainedConfigLoadError::into_string)
@@ -439,7 +439,7 @@ impl AcceptedConfigSnapshot {
         after_capture: impl FnOnce(),
         sources: super::SourceRules<'_>,
         expected_sources: Option<([u8; 32], [u8; 32])>,
-        error_text: super::ErrorText,
+        redacted_config_errors: bool,
     ) -> Result<Self, super::RetainedConfigLoadError> {
         let config_path = absolute_config_path(config_path)
             .map_err(super::RetainedConfigLoadError::ExternalSource)?;
@@ -454,7 +454,7 @@ impl AcceptedConfigSnapshot {
             None,
             None,
             sources,
-            error_text,
+            redacted_config_errors,
         ) {
             Ok(config) => config,
             Err(super::RetainedConfigLoadError::InvalidConfig(reason)) => {
@@ -522,7 +522,7 @@ impl AcceptedConfigSnapshot {
         path: &Path,
         prior: &Self,
         live_bindings: &rustbgpd_policy::datasets::DatasetBindings,
-    ) -> Result<Self, super::LoadFailure> {
+    ) -> Result<Self, String> {
         Self::load_captured(path, Some(prior), Some(live_bindings), || {}, || {})
     }
 
@@ -530,7 +530,7 @@ impl AcceptedConfigSnapshot {
         path: &Path,
         prior: Option<&Self>,
         after_capture: impl FnOnce(),
-    ) -> Result<Self, super::LoadFailure> {
+    ) -> Result<Self, String> {
         Self::load_captured(
             path,
             prior,
@@ -546,9 +546,7 @@ impl AcceptedConfigSnapshot {
         live_bindings: Option<&rustbgpd_policy::datasets::DatasetBindings>,
         after_read: impl FnOnce(),
         after_capture: impl FnOnce(),
-    ) -> Result<Self, super::LoadFailure> {
-        use super::LoadFailure;
-
+    ) -> Result<Self, String> {
         // Check the same open file on both sides of the read. A valid TOML
         // prefix can omit neighbors while an in-place save is in progress.
         // Leave ctime out: a rename over the path, a chmod or a
@@ -573,8 +571,7 @@ impl AcceptedConfigSnapshot {
                 let mtime = modified.duration_since(std::time::UNIX_EPOCH).ok();
                 Ok((bytes, mtime, target))
             })
-            .map_err(|error| format!("error: failed to read {}: {error}", path.display()))
-            .map_err(LoadFailure::plain)?;
+            .map_err(|error| format!("error: failed to read {}: {error}", path.display()))?;
         if let Some(prior_target) =
             prior.and_then(|snapshot| snapshot.config.source_file_target.as_ref())
         {
@@ -582,43 +579,20 @@ impl AcceptedConfigSnapshot {
         }
         let read_sha256 = Some(Sha256::digest(&bytes).into());
         let content = String::from_utf8(bytes)
-            .map_err(|error| format!("error: failed to read {}: {error}", path.display()))
-            .map_err(LoadFailure::plain)?;
+            .map_err(|error| format!("error: failed to read {}: {error}", path.display()))?;
         let file_path = absolute_config_path(path)?;
         let mut capture = SourceCapture::default();
-        let source_name = path.display().to_string();
-        let load = |capture: &mut SourceCapture, sources, error_text| {
-            Config::load_from_toml_source_classified(
-                &content,
-                &source_name,
-                file_path.parent(),
-                live_bindings,
-                DatasetBindMode::Stage,
-                Some(capture),
-                prior.map(|snapshot| &snapshot.manifest),
-                prior.map(|snapshot| &snapshot.config.policy.dataset_bindings),
-                sources,
-                error_text,
-            )
-            .map_err(super::RetainedConfigLoadError::into_string)
-        };
-        let mut config = load(
-            &mut capture,
+        let mut config = Config::load_from_toml_source_with_capture(
+            &content,
+            &path.display().to_string(),
+            file_path.parent(),
+            live_bindings,
+            DatasetBindMode::Stage,
+            Some(&mut capture),
+            prior.map(|snapshot| &snapshot.manifest),
+            prior.map(|snapshot| &snapshot.config.policy.dataset_bindings),
             super::SourceRules::OnDisk,
-            super::ErrorText::Source,
-        )
-        .map_err(|text| {
-            // The same load again, with the rules of an API answer: it quotes
-            // no file. It has no effect of its own (`DatasetBindMode::Stage`).
-            let located = load(
-                &mut SourceCapture::default(),
-                super::SourceRules::Api(None),
-                super::ErrorText::Located,
-            )
-            .err()
-            .unwrap_or_default();
-            LoadFailure { text, located }
-        })?;
+        )?;
         config.file_path = Some(file_path);
         config.source_file_target = Some(source_file_target);
         after_capture();

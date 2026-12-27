@@ -341,8 +341,6 @@ pub(crate) struct ReloadStepFailure {
 pub(crate) enum ReloadStepError {
     NotAccepted(String),
     Rejected(String),
-    /// The config file did not load.
-    NotLoaded(crate::config::LoadFailure),
     AcknowledgementLost,
 }
 
@@ -356,7 +354,6 @@ impl std::fmt::Display for ReloadStepError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotAccepted(error) | Self::Rejected(error) => formatter.write_str(error),
-            Self::NotLoaded(failure) => formatter.write_str(&failure.text),
             Self::AcknowledgementLost => formatter.write_str("acknowledgement lost"),
         }
     }
@@ -541,17 +538,12 @@ impl std::fmt::Display for SighupReloadError {
 }
 
 impl SighupReloadError {
-    pub(crate) fn preflight(
-        bucket: &'static str,
-        error: impl Into<crate::config::LoadFailure>,
-    ) -> Self {
-        let failure = error.into();
-        let error = if failure.located.is_empty() {
-            ReloadStepError::Rejected(failure.text)
-        } else {
-            ReloadStepError::NotLoaded(failure)
-        };
-        sighup_error(bucket, String::new(), error)
+    pub(crate) fn preflight(bucket: &'static str, error: impl Into<String>) -> Self {
+        sighup_error(
+            bucket,
+            String::new(),
+            ReloadStepError::Rejected(error.into()),
+        )
     }
 
     pub(crate) fn step(bucket: &'static str, error: ReloadStepError) -> Self {

@@ -914,8 +914,6 @@ match_local_pref_ge = 200
 match_local_pref_le = 200
 match_med_ge = 50
 match_med_le = 50
-match_local_pref_le = 200
-match_med_ge = 50
 set_local_pref = 250
 
 [[neighbors]]
@@ -942,12 +940,6 @@ peer_group = "rs-clients"
     assert_eq!(statement.match_local_pref_le, Some(200));
     assert_eq!(statement.match_med_ge, Some(50));
     assert_eq!(statement.match_med_le, Some(50));
-    assert_eq!(statement.match_local_pref_le, Some(200));
-    assert_eq!(statement.match_med_ge, Some(50));
-    assert!(
-        parse(&toml_str.replace("match_local_pref_le = 200", "match_local_pref_le = 199")).is_err()
-    );
-    assert!(parse(&toml_str.replace("match_med_ge = 50", "match_med_ge = 51")).is_err());
     assert_eq!(statement.modifications.set_local_pref, Some(250));
 
     for (bound, inverted) in [

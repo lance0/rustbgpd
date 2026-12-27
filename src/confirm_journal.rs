@@ -365,44 +365,9 @@ pub(crate) fn stage_atomic(path: &Path, bytes: &[u8]) -> io::Result<StagedWrite>
 }
 
 fn name_write_failure(path: &Path, error: &io::Error) -> io::Error {
-    let advice = if error.kind() == io::ErrorKind::PermissionDenied {
-        directory_advice(
-            path,
-            nix::unistd::geteuid().as_raw(),
-            nix::unistd::getegid().as_raw(),
-        )
-    } else {
-        String::new()
-    };
     io::Error::new(
         error.kind(),
-        format!("failed to write {}: {error}{advice}", path.display()),
-    )
-}
-
-/// The file is replaced by a rename, so its directory must be writable: an
-/// owner change of the file alone does not help.
-fn directory_advice(path: &Path, uid: u32, gid: u32) -> String {
-    // A rename lands next to the real file, not next to a symlink to it.
-    let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let directory = real.parent().unwrap_or(Path::new("."));
-    let owner = fs::metadata(directory).map(|metadata| metadata.uid());
-    // Another user's directory can be a shared one (`/usr/local/etc`): only
-    // one named after the daemon is safe to give to it.
-    let own = directory
-        .file_name()
-        .is_some_and(|name| name.to_string_lossy().contains("rustbgpd"));
-    let fix = match v3::shell_path(directory) {
-        Some(exact) if owner.is_ok_and(|owner| owner == uid) => {
-            format!("run `sudo chmod u+wx {exact}`")
-        }
-        Some(exact) if own => format!("run `sudo chown {uid}:{gid} {exact}`"),
-        _ => format!("move the file to a directory of its own that uid {uid} owns"),
-    };
-    format!(
-        "; the file is replaced through a rename, so uid {uid} (gid {gid}) must be able to write \
-         its directory {}, not only the file: {fix}",
-        directory.display()
+        format!("failed to write {}: {error}", path.display()),
     )
 }
 
@@ -631,56 +596,6 @@ mod tests {
              directory instead of the file"
         );
         assert!(!Path::new("/proc.tmp").exists());
-    }
-
-    /// Changing the owner of the file alone leaves the rename refused, so the
-    /// advice names the directory, and never a shared one.
-    #[test]
-    fn a_denied_write_names_the_directory_and_its_command() {
-        let denied = |path: &Path| {
-            name_write_failure(path, &io::Error::from_raw_os_error(libc::EACCES)).to_string()
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let real = dir.path().canonicalize().unwrap().join("it's rustbgpd");
-        fs::create_dir(&real).unwrap();
-        fs::write(real.join("config.toml"), "").unwrap();
-        let link = dir.path().join("config.toml");
-        symlink(real.join("config.toml"), &link).unwrap();
-        let exact = real.display().to_string().replace('\'', r"'\''");
-        let text = denied(&link);
-        assert!(text.starts_with(&format!("failed to write {}: ", link.display())));
-        // The directory belongs to this user, so only its mode can be wrong.
-        assert!(
-            text.ends_with(&format!("run `sudo chmod u+wx '{exact}'`")),
-            "{text}"
-        );
-        let other = nix::unistd::geteuid().as_raw() + 1;
-        let foreign = directory_advice(&link, other, 77);
-        assert!(
-            foreign.ends_with(&format!("run `sudo chown {other}:77 '{exact}'`")),
-            "{foreign}"
-        );
-        let shared = denied(Path::new("/etc/rustbgpd-absent.toml"));
-        assert!(!shared.contains("chown"), "{shared}");
-        assert!(shared.contains("a directory of its own"), "{shared}");
-        let full = name_write_failure(&link, &io::Error::from_raw_os_error(libc::ENOSPC));
-        assert!(!full.to_string().contains("directory"), "{full}");
-    }
-
-    /// The confirm check already gives no command for a directory of another
-    /// user, because it can be a shared one (`unsafe_directory`).
-    #[test]
-    fn a_denied_write_never_gives_away_a_shared_directory() {
-        let bad: Vec<_> = [
-            "/usr/local/etc/absent.toml",
-            "/var/lib/absent.toml",
-            "/usr/lib/absent.toml",
-        ]
-        .iter()
-        .map(|path| directory_advice(Path::new(path), 999, 999))
-        .filter(|advice| advice.contains("sudo chown"))
-        .collect();
-        assert!(bad.is_empty(), "{bad:#?}");
     }
 
     #[test]

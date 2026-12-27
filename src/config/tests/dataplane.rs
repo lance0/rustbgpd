@@ -81,9 +81,7 @@ fn fib_tables_require_a_nonzero_metric_on_load_reload_and_restore() {
     for result in [
         AcceptedConfigSnapshot::load(file.path(), None).map(drop),
         AcceptedConfigSnapshot::load_for_reload(file.path(), &prior, bindings).map(drop),
-        AcceptedConfigSnapshot::load_retained(&invalid, file.path())
-            .map(drop)
-            .map_err(Into::into),
+        AcceptedConfigSnapshot::load_retained(&invalid, file.path()).map(drop),
     ] {
         let error = result.expect_err("metric zero must not become an owned route key");
         assert!(
