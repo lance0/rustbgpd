@@ -36,6 +36,7 @@ use super::*;
 use crate::{
     EorGraceConfig, EorGracePeerConfig, SelectionDeferralConfig, SelectionDeferralWaiterConfig,
 };
+use rustbgpd_wire::COMMUNITY_BLACKHOLE;
 
 const MARKER: Duration = Duration::from_secs(120);
 const DEFAULT_SEEDS: u64 = 400;
@@ -170,6 +171,8 @@ struct World {
     /// Per family: each awaited neighbor, and whether it has a session.
     awaited: BTreeMap<Fam, BTreeMap<usize, bool>>,
     removed: BTreeSet<Loc>,
+    /// Deleted blackhole networks whose key a plain route took later.
+    followed: BTreeSet<Loc>,
     /// Seconds each client's replay grace window lasts, counted from `start`.
     grace: [u64; CLIENTS],
     times: (u16, u32),
@@ -468,6 +471,7 @@ impl World {
                 })
                 .collect(),
             removed: BTreeSet::new(),
+            followed: BTreeSet::new(),
             grace: setup.grace,
             times: setup.times,
         }
@@ -778,7 +782,12 @@ impl World {
                 {
                     continue;
                 }
-                if let Some(row) = has(&loc.key()) {
+                // A hold can keep back the deletion of the plain route.
+                let plain =
+                    |row: &(String, bool)| !row.0.contains(&COMMUNITY_BLACKHOLE.to_string());
+                if let Some(row) = has(&loc.key())
+                    && !(self.followed.contains(&loc) && plain(row))
+                {
                     return Err(format!(
                         "kept: client {index} keeps deleted {loc:?}: {row:?}"
                     ));
@@ -794,7 +803,7 @@ impl World {
         let communities = if plain {
             vec![]
         } else {
-            vec![rustbgpd_wire::COMMUNITY_BLACKHOLE]
+            vec![COMMUNITY_BLACKHOLE]
         };
         let attributes = AttrSet::new(vec![
             PathAttribute::Origin(Origin::Igp),
@@ -824,8 +833,12 @@ impl World {
                 .await
                 .expect("injected");
         }
+        self.followed.remove(&loc);
         if let Some(twin) = loc.twin() {
             self.locals.remove(&twin);
+            if self.removed.contains(&twin) {
+                self.followed.insert(twin);
+            }
         }
         self.removed.remove(&loc);
         self.locals.insert(loc);
@@ -1431,4 +1444,46 @@ fn refresh_in_a_hold_does_not_lose_a_later_withdrawal() {
             run(&setup, &events).unwrap();
         }
     }
+}
+
+/// A client may still hold a plain route that took the key of a deleted
+/// blackhole, but not the blackhole.
+#[tokio::test(start_paused = true)]
+async fn a_kept_blackhole_is_noticed_after_a_plain_route_at_its_key() {
+    let opts = Opts {
+        capacity: 4096,
+        families: 1,
+        helper: true,
+        restarting: false,
+        enhanced: false,
+        gr: 0,
+        llgr: false,
+        add_path: false,
+        client_best: false,
+        policy: 0,
+    };
+    let mut world = World::new(&Setup {
+        ibgp: false,
+        proof_limit: None,
+        page: 1024,
+        paced: None,
+        roster: [0; PEERS],
+        grace: [0; CLIENTS],
+        times: (60, 30),
+    });
+    let (network, plain) = (Loc::Net(1), Loc::Plain(1));
+    world.apply(&Event::ClientUp(0, opts)).await.unwrap();
+    let mut rows = Vec::new();
+    for loc in [network, plain] {
+        world.apply(&Event::Add(loc)).await.unwrap();
+        world.apply(&Event::Quiet).await.unwrap();
+        rows.push(world.clients[0].held[&loc.key()].clone());
+        world.apply(&Event::Remove(loc)).await.unwrap();
+        world.apply(&Event::Quiet).await.unwrap();
+    }
+    world.clients[0].held.insert(plain.key(), rows[1].clone());
+    world.locals_reached().unwrap();
+    world.clients[0].held.insert(network.key(), rows[0].clone());
+    let error = world.locals_reached().unwrap_err();
+    assert!(error.contains("keeps deleted Net(1)"), "{error}");
 }

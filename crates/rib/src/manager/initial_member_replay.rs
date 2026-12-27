@@ -248,7 +248,7 @@ const MAX_UNFINISHED_PAGES: usize = 8 * CATCH_UP_PAGES;
 
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "rewind, forced resync, sweep completion, the sweep's turn and denial completion are independent replay states"
+    reason = "rewind, forced resync, sweep completion, the sweep's turn, the page's turn and denial completion are independent replay states"
 )]
 struct Replay {
     gid: usize,
@@ -298,6 +298,9 @@ struct Replay {
     // Once R1 has visited every key, repair and sweep turns alternate, so a
     // change before every turn cannot hold R2 back.
     sweep_due: bool,
+    // Owed rules took the last turn, so a page has the next one. Rules that
+    // go on changing cannot hold the table back.
+    page_due: bool,
     // A grouped resync (dirty retry or direct force) owes no End-of-RIB
     // of its own and counts fallbacks separately from initial joins.
     resync: bool,
@@ -869,6 +872,7 @@ impl RibManager {
                 swept: None,
                 sweep_done: false,
                 sweep_due: false,
+                page_due: false,
                 resync: false,
                 dirty_since: None,
             },
@@ -1226,6 +1230,9 @@ impl RibManager {
         // Another owner may have marked the member dirty. When the member
         // could reconcile a resync in pages, the reconcile is that resync.
         let dirty = self.dirty_peers.contains(&peer);
+        // A rewind that sends the table again sends the rules beside its pages.
+        let resends =
+            dirty || cause == Cause::ForcedResync || self.force_outbound_peers.contains(&peer);
         let reconcilable = match cause {
             Cause::ScanRepairLimit
             | Cause::CohortLag
@@ -1235,11 +1242,10 @@ impl RibManager {
             // A removed outbound limit withheld rows from earlier pages.
             | Cause::PrefixLimit
             | Cause::AlreadyDirty => true,
-            Cause::ForcedResync => {
-                !self.peer_orf_filters.contains_key(&peer) && self.holds_few_rules(peer)
-            }
+            Cause::ForcedResync => !self.peer_orf_filters.contains_key(&peer),
             _ => false,
-        } && (!dirty || self.resync_reconcile_refusal(peer, Live).is_ok());
+        } && (!resends || self.few_rules_beside_pages(peer))
+            && (!dirty || self.resync_reconcile_refusal(peer, Live).is_ok());
         let mut cause = cause;
         if reconcilable
             && self
@@ -1437,7 +1443,7 @@ impl RibManager {
             return Err(None);
         }
         let cause = if !self.paced_shape(record)
-            || !self.holds_few_rules(peer)
+            || !self.few_rules_beside_pages(peer)
             || self
                 .peer_otc_blocked
                 .get(&peer)
@@ -1753,6 +1759,7 @@ impl RibManager {
                 swept: None,
                 sweep_done: false,
                 sweep_due: false,
+                page_due: false,
                 // R1 revisits every Loc-RIB key's denials; R3 pages through
                 // the history for denied routes that left while the member
                 // was dirty.
@@ -1775,12 +1782,23 @@ impl RibManager {
         super::slice_timing::record_work("grouped_resync_reconciles", 1);
     }
 
-    /// Whether the `FlowSpec` rules `peer` was sent, some of which can be gone
-    /// from the Loc-RIB, fit in the one update beside its pages.
-    fn holds_few_rules(&self, peer: PeerId) -> bool {
-        self.adj_ribs_out
-            .get(&peer)
-            .is_none_or(|sent| sent.flowspec_len() <= crate::loc_rib::REGISTRATION_PAGE_SIZE)
+    /// Whether the rules that `peer` was sent, some of which can be gone from
+    /// the Loc-RIB, and the rules there each fit in the one update beside its
+    /// pages. A client without `FlowSpec` gets no such update.
+    fn few_rules_beside_pages(&self, peer: PeerId) -> bool {
+        let sent = self.adj_ribs_out.get(&peer);
+        let few = |rules| rules <= crate::loc_rib::REGISTRATION_PAGE_SIZE;
+        !self.takes_rules(peer)
+            || (few(self.loc_rib.flowspec_len())
+                && sent.is_none_or(|sent| few(sent.flowspec_len())))
+    }
+
+    fn takes_rules(&self, peer: PeerId) -> bool {
+        let families = self.peer_sendable_families.get(&peer);
+        families.is_some_and(|families| {
+            let mut families = families.iter();
+            families.any(|f| matches!(f.1, Safi::FlowSpec | Safi::FlowSpecVpn))
+        })
     }
 
     /// The pages of a first table or a resync carry only unicast. Send
@@ -1789,15 +1807,7 @@ impl RibManager {
     /// Rules that its writer does not take become owed rows, and those hold
     /// the family's End-of-RIB.
     fn send_rules_beside_pages(&mut self, peer: PeerId) {
-        if !self
-            .peer_sendable_families
-            .get(&peer)
-            .is_some_and(|families| {
-                families
-                    .iter()
-                    .any(|f| matches!(f.1, Safi::FlowSpec | Safi::FlowSpecVpn))
-            })
-        {
+        if !self.takes_rules(peer) {
             return;
         }
         let sent = self.adj_ribs_out.get(&peer).into_iter();
@@ -1884,6 +1894,31 @@ impl RibManager {
                 .is_some_and(|tx| tx.same_channel(&job.sender))
     }
 
+    /// Send some of the rules that a full writer left owed: a table that goes
+    /// on changing would hold them back for good. The next free slot belongs
+    /// to a page. `true` ends the turn: no page fits behind the rules.
+    fn owed_rules_end_turn(
+        &mut self,
+        peer: PeerId,
+        operation: &mut Option<OutboundOperation>,
+    ) -> bool {
+        if self.initial_member_replays.members[&peer].page_due || self.owing(peer).is_none() {
+            return false;
+        }
+        free_unused_slot(operation);
+        let sent = self.owing_peer_step(peer);
+        let full = sent && self.outbound_channel_full(peer);
+        let replays = &mut self.initial_member_replays;
+        let Some(replay) = replays.members.get_mut(&peer) else {
+            return true;
+        };
+        replay.page_due = sent;
+        if full {
+            replays.blocked.push_back(peer);
+        }
+        full
+    }
+
     /// One turn of `peer`. A catch-up keeps the `operation` of its pages.
     fn advance_initial_member_replay(
         &mut self,
@@ -1915,6 +1950,10 @@ impl RibManager {
             }
             return;
         }
+        if self.owed_rules_end_turn(peer, operation) {
+            return;
+        }
+        let job = &self.initial_member_replays.members[&peer];
         let gid = job.gid;
         let rewind = job.rewind;
         // The rescan covers a running departure's changes: rewinding before
@@ -1962,21 +2001,20 @@ impl RibManager {
         }
         free_unused_slot(operation);
         let full = self.outbound_channel_full(peer);
-        if full || (operation.is_none() && self.outbound_operation_live(peer)) {
-            if full {
-                self.initial_member_replays
-                    .members
-                    .get_mut(&peer)
-                    .expect("live replay")
-                    .refresh_done = None;
-            }
+        let waits = full || (operation.is_none() && self.outbound_operation_live(peer));
+        let members = &mut self.initial_member_replays.members;
+        let replay = members.get_mut(&peer).expect("live replay");
+        if full {
+            replay.refresh_done = None;
+        }
+        if waits {
             self.initial_member_replays.blocked.push_back(peer);
             return;
         }
-        if matches!(
-            self.initial_member_replays.members[&peer].phase,
-            Phase::PrepareProof
-        ) && !self.prepare_initial_member_proof_page(peer, gid)
+        // Also a page of the walk below, which sends nothing.
+        replay.page_due = false;
+        if matches!(replay.phase, Phase::PrepareProof)
+            && !self.prepare_initial_member_proof_page(peer, gid)
         {
             return;
         }
@@ -2777,6 +2815,20 @@ impl RibManager {
     #[cfg(test)]
     pub(super) fn replay_table_read(&self, peer: PeerId) -> bool {
         self.is_initial_member_replay(peer) && self.replay_scan_view(peer).0
+    }
+
+    /// The peers and families whose pass over the first table has ended: what
+    /// changes from then on may follow the End-of-RIB.
+    #[cfg(test)]
+    pub(super) fn first_tables_ended(&self) -> HashSet<(PeerId, (Afi, Safi))> {
+        let replays = self.initial_member_replays.members.iter();
+        replays
+            .flat_map(|(&peer, replay)| {
+                let table = &replay.first_table;
+                let families = table.families.iter().chain(&table.complete);
+                families.map(move |&family| (peer, family))
+            })
+            .collect()
     }
 
     /// Queue a repair at `prefix` on the scan `peer` reads. `false` once
