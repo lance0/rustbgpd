@@ -1615,8 +1615,11 @@ impl OutboundRouteUpdate {
 /// TEST ONLY: outbound work still owed to one peer
 /// ([`RibUpdate::TestQueryPeerOutboundOwed`]).
 #[cfg(test)]
+#[expect(clippy::struct_excessive_bools, reason = "independent kinds of work")]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OutboundOwed {
+    /// The session waits for its turn to register and get its first table.
+    pub registering: bool,
     /// A dirty or forced resync is owed.
     pub resync: bool,
     /// Refresh responses deferred behind a live whole-table operation or a
@@ -4292,8 +4295,8 @@ pub enum RibUpdate {
         /// Our configured LLGR stale time (seconds). 0 = disabled.
         llgr_stale_time: u32,
     },
-    /// Query the Loc-RIB prefix count. During an incremental startup release
-    /// this is the last complete count captured before publication began.
+    /// Query the all-family Loc-RIB best-route count. During an incremental
+    /// startup release this is the last complete count before publication.
     QueryLocRibCount {
         /// Response channel.
         reply: oneshot::Sender<usize>,

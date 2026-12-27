@@ -164,7 +164,11 @@ nothing is pending, the mark stays until the next resync or until the client
 has room. Also left out are selection deferral, a pending ORF, sessions that
 come up between the check and the commit of an edit, and the undo of an edit,
 which is an edit in the other direction. The model checks the client's
-prefixes, not duplicate messages.
+prefixes, not duplicate messages. A resend here offers the whole table. If the
+RIB knows what the client was sent, it offers only the rest and stops after one
+prefix more than fit. If later checks refuse some of these and none is withheld,
+it offers the whole table next. The client ends with as many prefixes, and the
+mark is the same.
 
 ## What this model assumes about others
 

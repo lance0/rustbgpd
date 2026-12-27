@@ -1,4 +1,4 @@
-reviewed: 081a37eee664fe67
+reviewed: dd36d93ad2c2aedf
 src/peer_manager/inbound.rs PeerManager::dynamic_takeover_in_range fdede172047fae97
 src/peer_manager/inbound.rs PeerManager::resolve_collision 075597408edb20a1
 src/peer_manager/inbound.rs PeerManager::can_take_over_established_primary 8481078c7c2d133f
@@ -19,7 +19,7 @@ src/peer_manager/lifecycle.rs PeerManager::quiesce_retiring_session 5b07cf0f98bd
 crates/transport/src/session/commands.rs PeerSession::restart_negotiated e1647b9f44e2e307
 crates/transport/src/session/fsm.rs PeerSession::claim_collision_promotion 63a490f9b3be1f90
 crates/transport/src/session/fsm.rs PeerSession::hold_keepalive_for_collision_verdict 56c4e1b13067a3cb
-crates/transport/src/session/fsm.rs PeerSession::release_collision_hold b84d9cc677543a54
+crates/transport/src/session/fsm.rs PeerSession::release_collision_hold 36981c283b681236
 crates/transport/src/session/fsm.rs PeerSession::expire_collision_verdict_wait b8aac3ca5bc8cb47
 crates/transport/src/session/inbound.rs PeerSession::predecessor_tail 4859969d46eb13b7
 crates/transport/src/session/inbound.rs PeerSession::hand_off_rib_backlog e5e4e9f653d03917

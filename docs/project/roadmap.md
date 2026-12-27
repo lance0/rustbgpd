@@ -384,6 +384,13 @@ restart no longer stop the RIB for many seconds in most cases. Read the
 this version; it ships on its regression tests and CI. The release needs
 `rustbgpd-rpki` 0.12.3.
 
+v0.90.4 (2026-12-27) is a patch release. Config transactions keep sessions where the edit
+allows it, withdrawn FlowSpec rules reach slow clients in time, and more first
+tables, policy reloads and neighbor departures run in small steps. Two gRPC
+fields have new names. Read the [upgrade notes](../../CHANGELOG.md) before
+upgrading. No 24-hour soak receipt covers this version; it ships on its
+regression tests and CI.
+
 Under the [release checklist](release-checklist.md#flagship-operating-proof), a
 qualifying 24-hour management-load soak on the selected candidate is what a
 flagship operating claim requires; a release may ship without one when this

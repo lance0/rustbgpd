@@ -1,6 +1,8 @@
 use super::*;
 use std::sync::Mutex;
 
+mod repeated;
+
 const FAMILIES: [(Afi, Safi); 7] = [
     (Afi::Ipv4, Safi::Unicast),
     (Afi::Ipv4, Safi::FlowSpec),
@@ -119,6 +121,20 @@ fn snapshot_inventory_shape(manager: &RibManager, peer: PeerId) -> [(usize, usiz
     ]
 }
 
+/// As after more routes sent again than a window notes: the next `BoRR` reads
+/// the table.
+fn forget_resent(manager: &mut RibManager, peer: PeerId) {
+    macro_rules! forget {
+        ($($inventory:ident)*) => {$(
+            if let Some(stale) = manager.$inventory.get_mut(&peer) {
+                stale.resent.clear();
+            }
+        )*};
+    }
+    forget!(refresh_stale_routes refresh_stale_flowspec refresh_stale_evpn refresh_stale_bgpls);
+    forget!(refresh_stale_vpn refresh_stale_labeled refresh_stale_rtc);
+}
+
 fn snapshot_route_counts(rib: &AdjRibIn) -> [usize; 7] {
     [
         rib.len(),
@@ -231,6 +247,7 @@ fn borr_actual_caller_services_snapshot_and_retirement_readiness() {
                     }
                 }
             }));
+            forget_resent(&mut manager, peer);
             manager.handle_update(RibUpdate::BeginRouteRefresh {
                 peer,
                 session_id: 2,
@@ -293,6 +310,7 @@ fn borr_production_writers_bound_inventory_growth() {
             insert_snapshot_routes(rib, index, false, false);
         }
         inserted = count;
+        forget_resent(&mut manager, peer);
         for (afi, safi) in FAMILIES {
             manager.handle_update(RibUpdate::BeginRouteRefresh {
                 peer,

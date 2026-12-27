@@ -152,7 +152,7 @@ impl Walk {
         )
         .await?;
         if page.version != self.version {
-            return Err(Status::aborted(format!(
+            return Err(crate::injection_service::walk_invalidated(format!(
                 "the routes of neighbor {} or their validation states changed during \
                  ComparePolicy; retry the whole RPC from the beginning",
                 self.peer
@@ -218,11 +218,11 @@ pub(crate) fn dry_run_page(page: PrePolicyPage) -> rustbgpd_rib::RoutePage {
 
 /// Where the next page starts, bound to the store the page came from: after a
 /// session reset the same position belongs to another listing.
-fn encode_page_key(store: u64, key: &ImportDecisionKey) -> String {
+pub(crate) fn encode_page_key(store: u64, key: &ImportDecisionKey) -> String {
     format!("{store}@{}", encode_rejected_route_page_key(key))
 }
 
-fn decode_page_key(value: &str) -> Result<(u64, ImportDecisionKey), Status> {
+pub(crate) fn decode_page_key(value: &str) -> Result<(u64, ImportDecisionKey), Status> {
     let invalid = || Status::invalid_argument("invalid page_token");
     let (store, key) = value.split_once('@').ok_or_else(invalid)?;
     let store = store.parse().map_err(|_| invalid())?;
@@ -265,7 +265,7 @@ pub(crate) async fn list(
     let page = read_page(&reader(peer_mgr_tx, peer).await?, peer, afi, after, limit).await?;
     let store = page.version.store_instance();
     if listed.is_some_and(|listed| listed != store) {
-        return Err(Status::aborted(format!(
+        return Err(crate::injection_service::walk_invalidated(format!(
             "the session with neighbor {peer} or its retain_pre_policy setting restarted \
              during the listing; list again from the first page"
         )));

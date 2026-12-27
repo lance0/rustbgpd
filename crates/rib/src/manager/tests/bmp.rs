@@ -490,6 +490,269 @@ async fn vpn_best_change_emits_loc_rib_route_monitoring() {
     handle.await.unwrap();
 }
 
+fn monitored_bests() -> (RibManager, mpsc::Receiver<BmpEvent>, Route, VpnRibRoute) {
+    let (_tx, rx) = mpsc::channel(1);
+    let (bmp_tx, bmp_rx) = mpsc::channel(8);
+    let mut manager =
+        RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new()).with_bmp_tx(bmp_tx);
+    let peer = Ipv4Addr::new(192, 0, 2, 1);
+    manager.handle_update(registering_peer_up(peer_v4(peer), 0));
+    manager
+        .ribs
+        .insert(peer_v4(peer), AdjRibIn::new(peer_v4(peer)));
+    (
+        manager,
+        bmp_rx,
+        make_route_with_lp(Ipv4Prefix::new(Ipv4Addr::new(10, 1, 0, 0), 24), peer, 100),
+        make_vpn_rib_route(peer, 42, 1042, 100),
+    )
+}
+
+fn dump_bests(manager: &RibManager) -> Vec<(bytes::Bytes, SystemTime, Option<BmpPathStatus>)> {
+    let started_at = SystemTime::now();
+    let mut messages = Vec::new();
+    let mut cursor = None;
+    loop {
+        let (reply, mut rx) = oneshot::channel();
+        manager.handle_query_bmp_loc_rib_dump(cursor, started_at, reply);
+        let chunk = rx.try_recv().unwrap();
+        messages.extend(chunk.messages);
+        cursor = chunk.next;
+        if cursor.is_none() {
+            return messages;
+        }
+    }
+}
+
+#[tokio::test]
+async fn lost_loc_rib_withdrawal_fences_only_collectors_using_that_view() {
+    use rustbgpd_bmp::{
+        BmpControlEvent, BmpLocRibConfig, BmpManager, BmpMonitorFilter, BmpVersion,
+    };
+    use std::time::Duration;
+
+    let (manager, events, route, _) = monitored_bests();
+    let (control, commands) = mpsc::channel(2);
+    let (dump, _requests) = mpsc::channel(1);
+    let addr = "127.0.0.1:11019".parse().unwrap();
+    let loc = BmpMonitorFilter {
+        loc_rib: true,
+        ..Default::default()
+    };
+    let bmp = BmpManager::new(
+        events,
+        commands,
+        vec![
+            (addr, loc, BmpVersion::V3),
+            (addr, BmpMonitorFilter::default(), BmpVersion::V3),
+        ],
+        manager.metrics.clone(),
+    )
+    .with_loc_rib(
+        BmpLocRibConfig {
+            local_asn: 65001,
+            router_id: Ipv4Addr::LOCALHOST,
+            open_pdu: bytes::Bytes::from_static(&[0xab; 29]),
+        },
+        dump,
+    );
+    let manager = manager.with_bmp_loc_rib_loss(bmp.loc_rib_loss_signal());
+    let tx = manager.bmp_tx.as_ref().unwrap();
+    let task = tokio::spawn(bmp.run());
+    let connect = async |collector_id| {
+        let (sender, rx) = mpsc::channel(1);
+        let (bootstrap, reply) = oneshot::channel();
+        control
+            .send(BmpControlEvent::CollectorConnected {
+                collector_id,
+                collector_addr: addr,
+                sender,
+                bootstrap,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.await.unwrap().messages.len(),
+            usize::from(collector_id == 0)
+        );
+        rx
+    };
+    let mut monitored = connect(0).await;
+    let mut other = connect(1).await;
+
+    // Lose the change during bootstrap, without a subsequent route to trigger repair.
+    let _full = tx.reserve_many(tx.max_capacity()).await.unwrap();
+    manager.emit_bmp_loc_rib(
+        crate::bmp_sync::synthesize_unicast_withdraw(route.prefix),
+        None,
+        SystemTime::now(),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), monitored.recv())
+            .await
+            .expect("lost withdrawal left the Loc-RIB collector connected")
+            .is_none()
+    );
+    assert!(matches!(
+        other.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    task.abort();
+}
+
+#[test]
+fn unencodable_bests_withdraw_live_and_in_dump_before_eors() {
+    let (mut manager, mut events, mut route, mut vpn) = monitored_bests();
+    let prefix = route.prefix;
+    let key = vpn.nlri.key();
+    manager.process_announce_chunk(route.peer, vec![route.clone()], None);
+    manager.handle_vpn_routes_received(vpn.peer, vec![vpn.clone()], vec![]);
+    for _ in 0..2 {
+        assert!(matches!(
+            events.try_recv(),
+            Ok(BmpEvent::LocRibRouteMonitoring {
+                path_status: Some(_),
+                ..
+            })
+        ));
+    }
+
+    // AS4 /24: 65,531 bytes on input, 65,538 with policy-added LOCAL_PREF.
+    AttrSet::edit(&mut route.attributes, |attrs| {
+        attrs.retain(|a| !matches!(a, PathAttribute::LocalPref(_)));
+        attrs.push(PathAttribute::Communities((1..=16_370).collect()));
+    });
+    assert_eq!(
+        crate::bmp_sync::synthesize_unicast_announce(&route)
+            .unwrap()
+            .len(),
+        65_531
+    );
+    AttrSet::edit(&mut route.attributes, |attrs| {
+        attrs.push(PathAttribute::LocalPref(200));
+    });
+    vpn.attributes.clone_from(&route.attributes);
+    let warnings = Arc::default();
+    let _guard = CaptureSubscriber {
+        level: tracing::Level::WARN,
+        events: Arc::clone(&warnings),
+    }
+    .scoped();
+    manager.process_announce_chunk(route.peer, vec![route], None);
+    manager.handle_vpn_routes_received(vpn.peer, vec![vpn], vec![]);
+    let best = manager.loc_rib.get(&prefix).unwrap();
+    let vpn_best = manager.loc_rib.get_vpn(&key).unwrap();
+    assert_eq!(best.local_pref(), 200);
+    assert_eq!(vpn_best.local_pref_attr(), Some(200));
+    let expected = [
+        crate::bmp_sync::synthesize_unicast_withdraw(prefix).unwrap(),
+        crate::bmp_sync::synthesize_vpn_withdraw(&vpn_best.nlri).unwrap(),
+    ];
+    let dump = dump_bests(&manager);
+    for (index, withdrawal) in expected.iter().enumerate() {
+        let BmpEvent::LocRibRouteMonitoring {
+            update_pdu,
+            path_status,
+            ..
+        } = events
+            .try_recv()
+            .expect("failed replacement must withdraw the previous best")
+        else {
+            unreachable!()
+        };
+        assert_eq!(&update_pdu, withdrawal);
+        assert_eq!(path_status, None);
+        assert_eq!(&dump[index].0, withdrawal);
+        assert_eq!(dump[index].2, None);
+    }
+    assert_no_event(&mut events);
+    assert_eq!(dump.len(), 6);
+    for ((afi, safi), (pdu, _, status)) in crate::bmp_sync::LOC_RIB_FAMILIES
+        .into_iter()
+        .zip(&dump[2..])
+    {
+        assert_eq!(
+            pdu,
+            &crate::bmp_sync::synthesize_end_of_rib(afi, safi).unwrap()
+        );
+        assert_eq!(*status, None);
+    }
+    let drops = counter_metric_value(
+        &manager.metrics,
+        "bmp_loc_rib_source_drops_total",
+        &[("event", "route_monitoring"), ("reason", "encode_error")],
+    );
+    assert!(
+        (drops - 4.0).abs() < f64::EPSILON,
+        "one loss per failed live/dump announcement: {drops}"
+    );
+    assert_eq!(
+        warnings
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.0.contains_key("what") && event.0.contains_key("error"))
+            .count(),
+        4,
+        "one warning per failed synthesis"
+    );
+}
+
+#[test]
+fn loc_rib_peer_up_permits_extended_live_and_dump_pdus() {
+    use rustbgpd_bmp::{BmpLocRibConfig, BmpVersion, codec};
+    use rustbgpd_wire::{BgpHeader, Capability, ExtendedNextHopFamily, OpenMessage};
+
+    let (mut manager, mut events, mut route, mut vpn) = monitored_bests();
+    let next_hop = "2001:db8::1".parse().unwrap();
+    route.next_hop = next_hop;
+    vpn.next_hop = next_hop;
+    AttrSet::edit(&mut route.attributes, |attrs| {
+        attrs.push(PathAttribute::Communities((1..=1250).collect()));
+    });
+    manager.process_announce_chunk(route.peer, vec![route], None);
+    manager.handle_vpn_routes_received(vpn.peer, vec![vpn], vec![]);
+    let dump = dump_bests(&manager);
+    for (index, safi) in [Safi::Unicast, Safi::MplsVpn].into_iter().enumerate() {
+        let BmpEvent::LocRibRouteMonitoring { update_pdu, .. } = events.try_recv().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(update_pdu, dump[index].0);
+        assert!(decode_pdu(&update_pdu).attributes.iter().any(|attr| matches!(attr,
+            PathAttribute::MpReachNlri(mp) if mp.afi == Afi::Ipv4 && mp.safi == safi && mp.next_hop == next_hop)));
+    }
+    assert!(dump[0].0.len() > 4096);
+
+    let router_id = Ipv4Addr::new(192, 0, 2, 1);
+    let config = BmpLocRibConfig {
+        local_asn: 65001,
+        router_id,
+        open_pdu: crate::bmp_sync::loc_rib_open_pdu(65001, router_id),
+    };
+    let up = codec::encode_loc_rib_peer_up(&config, SystemTime::now(), BmpVersion::V3);
+    let mut opens = up.slice(6 + 42 + 20..);
+    for side in ["sent", "received"] {
+        let header = BgpHeader::decode(&mut opens, 4096).unwrap();
+        let open = OpenMessage::decode(&mut opens, usize::from(header.length) - 19).unwrap();
+        assert!(
+            open.capabilities.contains(&Capability::ExtendedMessage),
+            "{side} OPEN rejects a >4096-byte UPDATE"
+        );
+        for nlri_safi in [Safi::Unicast, Safi::MplsVpn] {
+            let family = ExtendedNextHopFamily {
+                nlri_afi: Afi::Ipv4,
+                nlri_safi,
+                next_hop_afi: Afi::Ipv6,
+            };
+            assert!(
+                open.capabilities.iter().any(|cap| matches!(cap,
+                Capability::ExtendedNextHop(families) if families.contains(&family))),
+                "{side} OPEN missing {family:?}"
+            );
+        }
+    }
+}
+
 /// The Loc-RIB dump streams every best (unicast + VPN) in chunks and
 /// closes with exactly one End-of-RIB per streamed family; dump-entry
 /// timestamps reflect route install time, not dump time.

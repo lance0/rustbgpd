@@ -52,7 +52,7 @@ async fn established_loss_carries_its_own_teardown_cause() {
             ..
         }) = lifecycle_rx.try_recv()
         {
-            if old == SessionState::Established {
+            if old == Some(SessionState::Established) {
                 lost.push(teardown_cause.expect("loss carries a cause"));
             } else {
                 assert_eq!(teardown_cause, None);
@@ -775,6 +775,8 @@ async fn wedged_session_with_backlog() -> (
     session.config.peer.send_hold_time = 0;
     session.test_install_stream(server);
     establish_test_session(&mut session, 65002).await;
+    // Bind at zero so only a writer drain can signal the first batch.
+    session.sample_outbound_queue_depth();
     let mut frame = vec![0u8; 4096];
     frame[..16].fill(0xff);
     frame[16..18].copy_from_slice(&4096u16.to_be_bytes());
@@ -857,14 +859,13 @@ async fn ordinary_closes_flush_queued_updates_then_end_with_the_notification() {
         let (mut session, cmd_tx, _rib_rx, mut peer) = wedged_session_with_backlog().await;
         let (metrics, label) = (session.metrics.clone(), session.peer_label.clone());
         let mut senders_dropped = session.writer_teardown_tx.as_ref().unwrap().subscribe();
+        session.sample_outbound_queue_depth();
+        assert!(metrics.peer_outbound_queue_depth(&label) > 0, "{path}");
         let session_task = tokio::spawn(async move { session.run().await });
         cmd_tx.send(command).await.unwrap();
         // The close is queued behind the backlog before the peer reads.
         assert!(senders_dropped.changed().await.is_err(), "{path}");
-        assert!(
-            metrics.peer_outbound_queue_depth(&label) > 0,
-            "{path}: the writer sampled its backlog before the close"
-        );
+        assert_eq!(metrics.peer_outbound_queue_depth(&label), 0, "{path}");
 
         let mut wire = Vec::new();
         tokio::time::timeout(Duration::from_secs(15), peer.read_to_end(&mut wire))
@@ -912,6 +913,8 @@ async fn ordinary_closes_flush_queued_updates_then_end_with_the_notification() {
 async fn stop_past_the_flush_budget_discards_the_backlog_and_clears_the_queue_gauge() {
     let (mut session, cmd_tx, _rib_rx, mut peer) = wedged_session_with_backlog().await;
     let (metrics, label) = (session.metrics.clone(), session.peer_label.clone());
+    session.sample_outbound_queue_depth();
+    assert!(metrics.peer_outbound_queue_depth(&label) > 0);
     let mut senders_dropped = session.writer_teardown_tx.as_ref().unwrap().subscribe();
     let session_task = tokio::spawn(async move { session.run().await });
     cmd_tx
@@ -919,7 +922,7 @@ async fn stop_past_the_flush_budget_discards_the_backlog_and_clears_the_queue_ga
         .await
         .unwrap();
     assert!(senders_dropped.changed().await.is_err());
-    assert!(metrics.peer_outbound_queue_depth(&label) > 0);
+    assert_eq!(metrics.peer_outbound_queue_depth(&label), 0);
     // Let the writer, parked in a bulk write, record the close.
     tokio::task::yield_now().await;
     tokio::time::advance(writer::CLOSE_FLUSH_BUDGET + Duration::from_millis(1)).await;
@@ -1396,7 +1399,7 @@ async fn admission_failure_during_the_close_drain_records_only_the_cease_8() {
             ..
         }) = lifecycle_rx.try_recv()
         {
-            if old == SessionState::Established {
+            if old == Some(SessionState::Established) {
                 losses.push(teardown_cause.unwrap_or_default());
             }
         }
@@ -1838,6 +1841,28 @@ async fn established_session_routes_keepalive_cadence_to_writer() {
     );
 }
 
+#[tokio::test]
+async fn send_hold_expiry_during_cease_keeps_both_loss_causes() {
+    let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    let (tx, mut lifecycle) = mpsc::channel(2);
+    session.session_lifecycle_tx = Some(tx);
+    session.trigger_outbound_saturation_teardown();
+    session
+        .handle_writer_exit(Ok(Err(super::writer::WriterExit::SendHoldExpired {
+            limit: Duration::from_secs(2),
+        })))
+        .await;
+    let SessionLifecycleNotification::StateChanged { teardown_cause, .. } =
+        lifecycle.try_recv().unwrap();
+    let cause = teardown_cause.unwrap();
+    assert!(cause.contains("outbound writer queue saturated"), "{cause}");
+    assert!(cause.contains("8/0"), "{cause}");
+    assert_eq!(session.last_error, "outbound writer queue saturated");
+}
+
 /// RFC 9687 §4.3 teardown semantics at the session layer: a writer
 /// exit of `SendHoldExpired` must (1) tear the session down to Idle
 /// through the TCP-failure path, (2) emit a BMP Peer Down with reason
@@ -1867,6 +1892,10 @@ async fn send_hold_expiry_tears_down_without_notification() {
         BmpEvent::PeerUp { .. }
     ));
 
+    let (tx, mut notifications) = mpsc::channel(1);
+    session.session_event_tx = Some(tx);
+    let (tx, mut lifecycle) = mpsc::channel(2);
+    session.session_lifecycle_tx = Some(tx);
     // The writer observed a wedged peer and exited with SendHoldExpired.
     session
         .handle_writer_exit(Ok(Err(super::writer::WriterExit::SendHoldExpired {
@@ -1894,6 +1923,14 @@ async fn send_hold_expiry_tears_down_without_notification() {
         "got {expirations}"
     );
     assert!(session.last_error.contains("send hold timer expired"));
+    assert!(notifications.try_recv().is_err());
+    let SessionLifecycleNotification::StateChanged {
+        old,
+        teardown_cause,
+        ..
+    } = lifecycle.try_recv().unwrap();
+    assert_eq!(old, Some(SessionState::Established));
+    assert!(teardown_cause.unwrap().contains("8/0"));
 
     // No NOTIFICATION follows the handshake: the teardown dropped the
     // writer senders, so the peer sees EOF as the very next event.

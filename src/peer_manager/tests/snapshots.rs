@@ -778,6 +778,12 @@ async fn a_stale_row_keeps_the_neighbor_lifetime_counters() {
     counters.record_otc_routes_blocked(6);
     counters.record_import_policy_routes(7, 8);
     record_exports(&mgr, &peer, 9, 10);
+    for _ in 0..2 {
+        mgr.metrics.record_message_received("192.0.2.9", "update");
+    }
+    for _ in 0..3 {
+        mgr.metrics.record_message_sent("192.0.2.9", "update");
+    }
 
     let expected = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
     assert_eq!(lifetime_counter_row(&mgr).await, (false, expected));
@@ -788,6 +794,10 @@ async fn a_stale_row_keeps_the_neighbor_lifetime_counters() {
     let single = mgr.get_peer_info(&peer).await.expect("neighbor row");
     assert!(single.stale);
     assert_eq!(single.flap_count, 1);
+    let [listed] = mgr.list_peers().await.try_into().unwrap();
+    for row in [single, listed] {
+        assert_eq!((row.messages_received, row.messages_sent), (2, 3));
+    }
 }
 
 /// The `(export_policy_routes_permitted, export_policy_routes_denied)` the

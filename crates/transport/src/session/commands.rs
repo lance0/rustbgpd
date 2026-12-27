@@ -1874,6 +1874,7 @@ impl PeerSession {
     ) {
         let (entries, has_more, total_count) = self.rejected_routes.snapshot_page(after, page_size);
         let _ = reply.send(super::rejected_routes::RejectedRoutesReply {
+            store_instance: self.rejected_routes.instance,
             enabled: self.reject_retention_enabled,
             capacity: self.rejected_routes.capacity(),
             evictions_since_reset: self.rejected_routes.evictions_since_reset(),
@@ -2777,6 +2778,7 @@ impl PeerSession {
                 self.session_telemetry_metric_lease
                     .activate(self.fsm.state());
                 self.sync_max_prefix_capacity_metrics();
+                self.sync_owned_retained_routes();
                 // Promotion is also the collision verdict for a candidate.
                 self.release_collision_hold().await;
                 let _ = reply.send(());
@@ -2898,16 +2900,10 @@ impl PeerSession {
             self.session_telemetry_metric_lease.latch_down_reason(
                 rustbgpd_telemetry::reason_labels::SessionDownReason::LocalNotification,
             );
-            self.emit_notification_event(SessionNotificationDirection::Sent, &notif, None);
-            let _ = self.enqueue_priority(&Message::Notification(notif));
-            self.config.neighbor_counters.record_notification_sent();
-            self.metrics.record_notification_sent(
-                &self.peer_label,
-                &NotificationCode::Cease.as_u8().to_string(),
-                &cease_subcode::CONNECTION_COLLISION_RESOLUTION.to_string(),
-            );
-            self.metrics
-                .record_message_sent(&self.peer_label, "notification");
+            let msg = Message::Notification(notif);
+            if self.enqueue_priority(&msg).is_ok() {
+                self.record_queued_notification(&msg, None);
+            }
         }
         // Clean up RIB if Established
         if self.fsm.state() == SessionState::Established {

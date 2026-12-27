@@ -1583,6 +1583,28 @@ impl LocRib {
         })
     }
 
+    /// The prefixes of the best routes with their places `(shard, bucket)`,
+    /// once around the table from `place`. A place from before the table
+    /// grew is only a worse start.
+    pub(crate) fn prefixes_around(
+        &self,
+        place: (usize, usize),
+    ) -> impl Iterator<Item = ((usize, usize), Prefix)> {
+        let shards = self.routes.shards();
+        (0..=shards.len()).flat_map(move |step| {
+            let at = (place.0 + step) % shards.len();
+            let buckets = shards[at].num_buckets();
+            let start = if step == 0 { place.1 } else { 0 };
+            let end = if step < shards.len() {
+                buckets
+            } else {
+                place.1.min(buckets)
+            };
+            let row = move |bucket| Some(((at, bucket), shards[at].get_bucket(bucket)?.0));
+            (start..end).filter_map(row)
+        })
+    }
+
     /// Every prefix with a unicast best route, each exactly once (the
     /// table's own keys).
     #[cfg(test)]
@@ -1688,10 +1710,21 @@ impl LocRib {
             .sum()
     }
 
-    /// Return the number of best routes.
+    /// Return the number of unicast best routes.
     #[must_use]
     pub fn len(&self) -> usize {
         self.routes.len()
+    }
+
+    /// Best routes across all families, including non-prefix keys.
+    pub(crate) fn total_best_routes(&self) -> usize {
+        self.len()
+            + self.flowspec_len()
+            + self.evpn_len()
+            + self.bgpls_len()
+            + self.vpn_len()
+            + self.labeled_len()
+            + self.rtc_len()
     }
 
     /// Make room for `prefixes` in a table that never had a row. Without it

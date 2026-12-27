@@ -193,7 +193,7 @@ pub struct SessionIdentity {
 /// Direction of a BGP NOTIFICATION observed by a peer session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionNotificationDirection {
-    /// rustbgpd sent the NOTIFICATION to the peer.
+    /// The writer accepted the NOTIFICATION, not proof of wire delivery.
     Sent,
     /// The peer sent the NOTIFICATION to rustbgpd.
     Received,
@@ -251,10 +251,12 @@ impl std::fmt::Display for SessionFailureCause {
 pub struct SessionNotificationEvent {
     /// Peer-manager scoped session generation.
     pub session_id: u64,
-    /// Role the session had when spawned.
+    /// Role at the time of the event, including a committed promotion.
     pub role: SessionRole,
     /// IP address of the remote peer.
     pub peer_addr: IpAddr,
+    /// Scope captured before the session can retire.
+    pub peer_interface: Option<String>,
     /// Whether the NOTIFICATION was sent or received.
     pub direction: SessionNotificationDirection,
     /// BGP NOTIFICATION error code.
@@ -652,18 +654,18 @@ pub fn session_notification_channel(
 /// than allowing observability traffic to grow the lossless collision channel.
 #[derive(Debug)]
 pub enum SessionLifecycleNotification {
-    /// BGP FSM state changed.
+    /// FSM transition (including re-entry), or a promotion snapshot.
     StateChanged {
         /// Peer-manager scoped session generation.
         session_id: u64,
-        /// Role the session had when spawned.
+        /// Role at the time of the event, including a committed promotion.
         role: SessionRole,
         /// IP address of the remote peer.
         peer_addr: IpAddr,
         /// Peer's ASN learned from OPEN negotiation, if available.
         peer_asn: Option<u32>,
-        /// Previous FSM state.
-        old: SessionState,
+        /// Previous FSM state, absent only for a promotion snapshot.
+        old: Option<SessionState>,
         /// New FSM state.
         new: SessionState,
         /// Bounded teardown cause captured when this transition left

@@ -538,6 +538,7 @@ where
                 record_l3_adoption_metrics(&metrics, report.l3_adoption_counters);
                 record_single_active_metrics(&metrics, report.single_active_counters);
                 record_foreign_state_metrics(&metrics, report.foreign_state_counters);
+                record_ip_vrf_filter_metrics(&metrics, &report);
                 record_remote_prefix_install_drop_metrics(
                     &metrics,
                     &mut last_ip_prefix_install_drop_counts,
@@ -611,6 +612,18 @@ where
         ip_vrfs_tx,
         remote_prefix_drop_counts_rx,
         l2_remote_route_drop_counts_rx,
+    }
+}
+
+/// Count each pass before broadcast: a later status snapshot cannot replace
+/// a missed delta. Keep the name from the same pass, even across VRF reuse.
+pub(super) fn record_ip_vrf_filter_metrics(metrics: &BgpMetrics, report: &DataplaneReport) {
+    if let Some(dump) = &report.ip_vrf_routes {
+        for ((vrf_id, reason), delta) in &dump.filter_counts {
+            if let Some(vrf) = report.ip_vrf_definitions.get_by_id(*vrf_id) {
+                metrics.add_evpn_ip_vrf_observed_routes_filtered(&vrf.name, reason.label(), *delta);
+            }
+        }
     }
 }
 
@@ -5122,6 +5135,73 @@ mod tests {
         .await
         .expect("the instance status must not wait for the periodic dump");
         assert_eq!(seen.instance_status[0].vni, vni(100));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn filtered_routes_count_once_when_status_reports_lag() {
+        use rustbgpd_evpn::ip_vrf::{IpVrfRouteDump, RouteFilterReason};
+        use tokio::sync::broadcast::error::TryRecvError;
+
+        let metrics = BgpMetrics::new();
+        let dp = InMemoryDataplane::new();
+        let kernel = dp.handle();
+        let (rib_tx, mut rib_rx) = mpsc::channel(8);
+        let _rib = tokio::spawn(async move {
+            while let Some(msg) = rib_rx.recv().await {
+                if let RibUpdate::QueryEvpnDataplaneRoutes {
+                    known_generation,
+                    reply,
+                } = msg
+                {
+                    reply_dataplane_query(known_generation, reply, 1, Vec::new());
+                }
+            }
+        });
+        let mut handle = spawn_with_dataplane(
+            SupervisorConfig::default(),
+            EvpnDataplaneTables {
+                instances: &Arc::new(EvpnInstanceTable::new()),
+                ip_vrfs: &Arc::new(ip_vrf_table_one("blue", 5000, 5000)),
+                managed_netdevs: &Arc::new(ManagedNetdevTable::new()),
+            },
+            rib_tx,
+            &metrics,
+            CancellationToken::new(),
+            dp,
+        );
+        let mut early = handle.svi_reports.take().unwrap();
+        let mut status = handle.status_reports.take().unwrap();
+        while early.recv().await.unwrap().intent_generation == 0 {}
+        while status.try_recv().is_ok() {}
+
+        // The first pass will be lost to the status reader. The last reaches
+        // it, and must not be counted a second time on receipt.
+        let key = (IpVrfId::new(5000).unwrap(), RouteFilterReason::Malformed);
+        for pass in 0..65 {
+            let mut dump = IpVrfRouteDump::default();
+            if pass == 0 || pass == 64 {
+                dump.filter_counts
+                    .insert(key, if pass == 0 { 1 } else { 2 });
+            }
+            kernel.set_ip_vrf_routes(dump);
+            early.recv().await.unwrap();
+        }
+        assert!(matches!(status.try_recv(), Err(TryRecvError::Lagged(1))));
+        let mut labels = crate::IpVrfMetricLabels::default();
+        while let Ok(report) = status.try_recv() {
+            crate::update_evpn_ip_vrf_route_metrics(&metrics, &mut labels, &report);
+        }
+        let text = gather_metrics_text(&metrics);
+        let filtered = text.lines().find(|line| {
+            line.starts_with("evpn_ip_vrf_observed_routes_filtered_total{")
+                && line.contains("vrf=\"blue\"")
+                && line.contains("reason=\"malformed\"")
+        });
+        assert_eq!(
+            filtered.and_then(|line| line.split_whitespace().next_back()),
+            Some("3")
+        );
+        handle.shutdown().await;
     }
 
     #[tokio::test]

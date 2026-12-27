@@ -1586,8 +1586,8 @@ fn transaction_plan_errors_map_without_string_matching() {
         current: "new".to_string(),
     });
     assert!(matches!(
-        stale,
-        ConfigTransactionApplyError::FailedPrecondition(ref message)
+        &stale,
+        ConfigTransactionApplyError::Refused(ConfigErrorReason::Replan, message)
             if message.contains("expected old, current new")
     ));
 
@@ -4129,8 +4129,8 @@ async fn oversized_v3_prior_is_a_precondition_failure_before_publication_or_muta
         .await
         .unwrap_err();
     assert!(matches!(
-        error,
-        ConfigTransactionApplyError::FailedPrecondition(ref message)
+        &error,
+        ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)
             if message.contains(&format!("{prior_bytes} bytes"))
                 && message.contains(&format!("limit of {limit} bytes"))
                 && message.contains("without confirmation")
@@ -5334,7 +5334,7 @@ async fn assert_ambiguous_apply_failure_wedges(
         .await
         .expect_err("a second confirmed apply must be rejected while wedged");
     assert!(
-        matches!(overlap_err, ConfigTransactionApplyError::FailedPrecondition(ref message)
+        matches!(&overlap_err, ConfigTransactionApplyError::Refused(ConfigErrorReason::OutcomeUnknown, message)
             if message.contains("ambiguous")),
         "{overlap_err:?}"
     );
@@ -5715,7 +5715,7 @@ remote_asn = 65010
         .expect_err("pending confirmed transaction must block mutations");
     assert!(matches!(
         gate_err,
-        ConfigTransactionApplyError::FailedPrecondition(_)
+        ConfigTransactionApplyError::Refused(ConfigErrorReason::Pending, _)
     ));
 
     let confirmed = controller
@@ -5750,7 +5750,16 @@ remote_asn = 65010
         .reject_if_pending("test mutation")
         .await
         .expect("confirmed transaction should release mutation gate");
-    drop(controller);
+    let repeated = controller
+        .confirm(proto::ConfirmConfigTransactionRequest {
+            confirm_id: "deploy-1".to_string(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        repeated,
+        ConfigTransactionApplyError::Refused(ConfigErrorReason::NoPending, _)
+    ));
     ack_task.abort();
 }
 
@@ -5909,7 +5918,7 @@ remote_asn = 65010
         .await
         .expect_err("wrong confirm_id must fail");
     assert!(
-        matches!(err, ConfigTransactionApplyError::FailedPrecondition(ref message)
+        matches!(&err, ConfigTransactionApplyError::Refused(ConfigErrorReason::Pending, message)
             if message.contains("confirmed config transaction id mismatch")),
         "{err:?}"
     );
@@ -5932,7 +5941,7 @@ remote_asn = 65010
         .expect_err("pending transaction must still gate mutations");
     assert!(matches!(
         gate_err,
-        ConfigTransactionApplyError::FailedPrecondition(_)
+        ConfigTransactionApplyError::Refused(ConfigErrorReason::Pending, _)
     ));
     ack_task.abort();
 }
@@ -5959,7 +5968,7 @@ remote_asn = 65010
         .await
         .expect_err("second confirmed apply must fail while pending");
     assert!(
-        matches!(err, ConfigTransactionApplyError::FailedPrecondition(ref message)
+        matches!(&err, ConfigTransactionApplyError::Refused(ConfigErrorReason::Pending, message)
             if message.contains("already awaiting confirmation")),
         "{err:?}"
     );
@@ -6108,7 +6117,7 @@ remote_asn = 65010
         .await
         .expect_err("a second confirmed apply must be rejected after a failed abort");
     assert!(
-        matches!(overlap_err, ConfigTransactionApplyError::FailedPrecondition(ref message)
+        matches!(&overlap_err, ConfigTransactionApplyError::Refused(ConfigErrorReason::Pending, message)
             if message.contains("awaiting confirmation")),
         "{overlap_err:?}"
     );
@@ -6767,7 +6776,7 @@ async fn real_token_confirm_window_after_session_drop(
     .await
     .expect_err("a caller's token from before the session drop must be stale");
     assert!(
-        matches!(&stale, ConfigTransactionApplyError::FailedPrecondition(message)
+        matches!(&stale, ConfigTransactionApplyError::Refused(ConfigErrorReason::Replan, message)
             if message.contains("runtime config snapshot changed")),
         "unexpected stale-token error: {stale:?}"
     );
@@ -12953,7 +12962,7 @@ async fn rollback_preview_rejects_invalid_missing_and_corrupt_rows() {
         Err(ConfigTransactionApplyError::InvalidArgument(_))
     ));
     assert!(matches!(controller.preview_rollback(9).await,
-        Err(ConfigTransactionApplyError::FailedPrecondition(message)) if message.contains("out of range")));
+        Err(ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)) if message.contains("out of range")));
     let previous = std::fs::read_dir(dir.path())
         .unwrap()
         .map(Result::unwrap)
@@ -12968,12 +12977,12 @@ async fn rollback_preview_rejects_invalid_missing_and_corrupt_rows() {
     std::fs::write(&previous, "corrupt private payload").unwrap();
     let error = controller.preview_rollback(1).await.unwrap_err();
     assert!(
-        matches!(error, ConfigTransactionApplyError::FailedPrecondition(ref message)
+        matches!(&error, ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)
         if message == "cannot roll back an unreadable config history entry")
     );
     std::fs::remove_file(previous).unwrap();
     assert!(matches!(controller.preview_rollback(1).await,
-        Err(ConfigTransactionApplyError::FailedPrecondition(message)) if message.contains("out of range")));
+        Err(ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)) if message.contains("out of range")));
     assert_snapshot_matches_config(&runtime.lock().await, &current);
     ack_task.abort();
 }
@@ -13014,6 +13023,229 @@ async fn rollback_preview_rejects_changed_external_source_like_rollback() {
     );
     assert_snapshot_matches_config(&runtime.lock().await, &current);
     ack_task.abort();
+}
+
+fn record_raw_v2_history(dir: &std::path::Path, raw_toml: &str) {
+    use sha2::Digest as _;
+    let manifest = crate::config_history::v2::Manifest {
+        toml_sha256: sha2::Sha256::digest(raw_toml.as_bytes()).into(),
+        rpol_units: Vec::new(),
+        datasets: Vec::new(),
+    };
+    crate::config_history::v2::record_v2(dir, raw_toml, manifest).unwrap();
+}
+
+#[tokio::test]
+async fn rollback_and_preview_report_validation_and_toml_reasons_without_leaking_secrets() {
+    // 1. Validation refusal (older history entry holds a setting combination
+    //    this release refuses, alongside an md5_password secret).
+    let dir = tempfile::tempdir().unwrap();
+    let refused_toml = format!(
+        "{}\n[[neighbors]]\naddress = \"192.0.2.10\"\nremote_asn = 65010\nmd5_password = \"history-secret-validation\"\ndiscard_path_attributes = [8]\n",
+        base_toml(""),
+    );
+    record_raw_v2_history(dir.path(), &refused_toml);
+    let current = dynamic_candidate_toml();
+    record_v2_history(dir.path(), &current);
+    let (controller, runtime, ack_task) = rollback_controller(dir.path(), None, current.clone());
+    let preview_error = controller.preview_rollback(1).await.unwrap_err();
+    let rollback_error = controller
+        .clone()
+        .rollback(proto::RollbackConfigTransactionRequest {
+            index: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(preview_error.to_string(), rollback_error.to_string());
+    let ConfigTransactionApplyError::FailedPrecondition(message) = preview_error else {
+        panic!("expected FailedPrecondition, got {preview_error:?}");
+    };
+    assert!(
+        message.contains("discard_path_attributes")
+            && message.contains("route_server_client = true")
+            && message.contains("nothing was changed"),
+        "expected validation setting, reason, and no-change note: {message}"
+    );
+    assert!(
+        !message.contains("declared external source is missing, unreadable, or changed"),
+        "must not blame external sources: {message}"
+    );
+    assert!(
+        !message.contains("history-secret-validation"),
+        "must not leak config secret: {message}"
+    );
+    assert_snapshot_matches_config(&runtime.lock().await, &current);
+    ack_task.abort();
+
+    // 2. TOML deserialization refusal (e.g. unknown/removed field) with a
+    //    secret on the neighboring line: must use toml_error_summary and leak
+    //    neither the secret nor source lines.
+    let dir2 = tempfile::tempdir().unwrap();
+    let bad_toml = format!(
+        "{}\n[[neighbors]]\naddress = \"192.0.2.11\"\nremote_asn = 65011\nmd5_password = \"history-secret-toml-line\"\nremoved_legacy_knob = \"secret-value-leak-check\"\n",
+        base_toml(""),
+    );
+    record_raw_v2_history(dir2.path(), &bad_toml);
+    record_v2_history(dir2.path(), &current);
+    let (controller2, runtime2, ack_task2) =
+        rollback_controller(dir2.path(), None, current.clone());
+    let preview_error = controller2.preview_rollback(1).await.unwrap_err();
+    let rollback_error = controller2
+        .clone()
+        .rollback(proto::RollbackConfigTransactionRequest {
+            index: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(preview_error.to_string(), rollback_error.to_string());
+    let ConfigTransactionApplyError::FailedPrecondition(message) = preview_error else {
+        panic!("expected FailedPrecondition, got {preview_error:?}");
+    };
+    assert!(
+        message.contains("removed_legacy_knob") && message.contains("nothing was changed"),
+        "expected TOML error summary and no-change note: {message}"
+    );
+    assert!(
+        !message.contains("history-secret-toml-line")
+            && !message.contains("secret-value-leak-check"),
+        "must not leak TOML source or secret values: {message}"
+    );
+    assert_snapshot_matches_config(&runtime2.lock().await, &current);
+    ack_task2.abort();
+}
+
+/// These entries name no policy or dataset file, so no refusal may blame one.
+#[tokio::test]
+async fn rollback_and_preview_blame_no_file_when_the_entry_names_none() {
+    let current = dynamic_candidate_toml();
+    for (extra, reason) in [
+        (
+            "[policy]\nrpol_max_graph_bytes = 1\n",
+            "rpol_max_graph_bytes = 1 out of range; expected 1048576..=4294967296",
+        ),
+        (
+            "[policy.datasets.members]\npath = \"/nonexistent/members\"\n",
+            "[policy.datasets.members] does not match any `dataset` declaration",
+        ),
+        // Valid, but not in the form in which this release records it.
+        ("", "this release would record this entry differently"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        record_raw_v2_history(dir.path(), &format!("{}\n{extra}", base_toml("")));
+        record_v2_history(dir.path(), &current);
+        let (controller, runtime, ack_task) =
+            rollback_controller(dir.path(), None, current.clone());
+        let preview = controller.preview_rollback(1).await.unwrap_err();
+        let rollback = controller
+            .clone()
+            .rollback(proto::RollbackConfigTransactionRequest {
+                index: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        for error in [preview, rollback] {
+            let ConfigTransactionApplyError::FailedPrecondition(message) = error else {
+                panic!("expected FailedPrecondition, got {error:?}");
+            };
+            assert!(message.contains(reason), "{message}");
+            assert!(message.ends_with("; nothing was changed"), "{message}");
+            assert!(!message.contains("external"), "{message}");
+        }
+        assert_snapshot_matches_config(&runtime.lock().await, &current);
+        ack_task.abort();
+    }
+}
+
+#[tokio::test]
+async fn rollback_and_preview_keep_external_source_error_for_missing_or_edited_rpol() {
+    let current = dynamic_candidate_toml();
+    // 1. Missing external file still gives today's exact message.
+    let dir3 = tempfile::tempdir().unwrap();
+    let source = dir3.path().join("missing.rpol");
+    let config_path = dir3.path().join("prior.toml");
+    std::fs::write(&source, "policy p { term rest { accept } }\n").unwrap();
+    std::fs::write(
+        &config_path,
+        base_toml(&format!(
+            "[policy]\nrpol_files = [{:?}]\n",
+            source.display().to_string()
+        )),
+    )
+    .unwrap();
+    let prior = AcceptedConfigSnapshot::load(&config_path, None).unwrap();
+    crate::config_history::record_accepted(dir3.path(), &prior).unwrap();
+    record_v2_history(dir3.path(), &current);
+    let (controller3, runtime3, ack_task3) =
+        rollback_controller(dir3.path(), None, current.clone());
+    std::fs::remove_file(&source).unwrap();
+    let preview_error = controller3.preview_rollback(1).await.unwrap_err();
+    let rollback_error = controller3
+        .clone()
+        .rollback(proto::RollbackConfigTransactionRequest {
+            index: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(preview_error.to_string(), rollback_error.to_string());
+    assert!(matches!(
+        preview_error,
+        ConfigTransactionApplyError::FailedPrecondition(message)
+            if message == "cannot restore retained external-source snapshot: a declared external source is missing, unreadable, or changed"
+    ));
+    assert_snapshot_matches_config(&runtime3.lock().await, &current);
+    ack_task3.abort();
+
+    // 4. Edited external .rpol that removes a referenced policy (so validate()
+    //    fails with UndefinedPolicy) still reports the external-source mismatch.
+    let dir4 = tempfile::tempdir().unwrap();
+    let source4 = dir4.path().join("edited.rpol");
+    let config_path4 = dir4.path().join("prior.toml");
+    std::fs::write(
+        &source4,
+        "policy p { term rest { accept } }
+",
+    )
+    .unwrap();
+    std::fs::write(
+        &config_path4,
+        base_toml(&format!(
+            "[policy]\nrpol_files = [{:?}]\nexport_chain = [\"p\"]\n",
+            source4.display().to_string()
+        )),
+    )
+    .unwrap();
+    let prior4 = AcceptedConfigSnapshot::load(&config_path4, None).unwrap();
+    crate::config_history::record_accepted(dir4.path(), &prior4).unwrap();
+    record_v2_history(dir4.path(), &current);
+    let (controller4, runtime4, ack_task4) =
+        rollback_controller(dir4.path(), None, current.clone());
+    std::fs::write(
+        &source4,
+        "policy renamed { term rest { accept } }
+",
+    )
+    .unwrap();
+    let preview_error = controller4.preview_rollback(1).await.unwrap_err();
+    let rollback_error = controller4
+        .clone()
+        .rollback(proto::RollbackConfigTransactionRequest {
+            index: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(preview_error.to_string(), rollback_error.to_string());
+    assert!(matches!(
+        preview_error,
+        ConfigTransactionApplyError::FailedPrecondition(message)
+            if message == "cannot restore retained external-source snapshot: a declared external source is missing, unreadable, or changed"
+    ));
+    assert_snapshot_matches_config(&runtime4.lock().await, &current);
+    ack_task4.abort();
 }
 
 #[tokio::test(start_paused = true)]
@@ -13178,7 +13410,7 @@ async fn rollback_beyond_history_errors_cleanly_without_mutation() {
         .await
         .expect_err("out-of-range rollback must fail");
     assert!(
-        matches!(err, ConfigTransactionApplyError::FailedPrecondition(ref message)
+        matches!(&err, ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)
             if message.contains("index 5 is out of range") && message.contains("1 retained entry")),
         "{err:?}"
     );
@@ -13398,8 +13630,8 @@ async fn history_redacts_unreadable_entry_metadata() {
         .await
         .expect_err("unreadable rollback must stop before the apply path");
     assert!(matches!(
-        error,
-        ConfigTransactionApplyError::FailedPrecondition(ref message)
+        &error,
+        ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)
             if message.contains("unreadable config history entry")
     ));
     assert_snapshot_matches_config(&snapshot_toml.lock().await, &current_toml);
@@ -13567,7 +13799,7 @@ async fn metadata_history_rollback_refuses_before_payload_planning_or_confirm_au
     let initial_roster = roster();
     let error = controller.preview_rollback(1).await.unwrap_err();
     assert!(
-        matches!(error, ConfigTransactionApplyError::FailedPrecondition(message)
+        matches!(error, ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)
         if message.contains("metadata-only"))
     );
     let list = controller.history().unwrap();
@@ -13602,7 +13834,7 @@ async fn metadata_history_rollback_refuses_before_payload_planning_or_confirm_au
             ));
         } else {
             assert!(
-                matches!(err, ConfigTransactionApplyError::FailedPrecondition(ref message)
+                matches!(&err, ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)
                 if message == "cannot roll back: selected config-history row is metadata-only because its normalized TOML exceeded the history payload limit"),
                 "{err:?}"
             );

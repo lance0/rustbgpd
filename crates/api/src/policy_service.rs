@@ -1016,6 +1016,7 @@ fn build_rejected_routes_page(
     )>,
     session_has_more: bool,
     session_total_count: u64,
+    store_instance: u64,
     paged: bool,
     scope: &str,
 ) -> (Vec<proto::RejectedRoute>, String, u64) {
@@ -1048,7 +1049,7 @@ fn build_rejected_routes_page(
             crate::list_page::encode_list_page_token(
                 "rejected_routes",
                 scope,
-                &encode_rejected_route_page_key(&key),
+                &crate::pre_policy::encode_page_key(store_instance, &key),
             )
         }
         _ => String::new(),
@@ -1759,12 +1760,13 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             &req.page_token,
             "rejected_routes",
             &scope,
-            decode_rejected_route_page_key,
+            crate::pre_policy::decode_page_key,
         )?;
         let (page_size, after) = match paging {
             None => (None, None),
             Some((limit, after)) => (Some(limit), after),
         };
+        let (listed, after) = after.unzip();
         let address = peer.address;
 
         let reply = peer_manager_read(&self.peer_mgr_tx, |reply| {
@@ -1796,10 +1798,16 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             )));
         };
 
+        if listed.is_some_and(|instance| instance != reply.store_instance) {
+            return Err(crate::injection_service::walk_invalidated(format!(
+                "rejected routes for neighbor {peer} reset during the listing; list again from the first page"
+            )));
+        }
         let (routes, next_page_token, total_count) = build_rejected_routes_page(
             reply.entries,
             reply.has_more,
             reply.total_count,
+            reply.store_instance,
             page_size.is_some(),
             &scope,
         );
@@ -2819,7 +2827,7 @@ async fn query_test_policy_page(
         RoutePageError::ResyncInProgress => Status::failed_precondition(
             "TestPolicy advertised routes are unavailable until outbound resynchronization completes",
         ),
-        RoutePageError::Invalidated => Status::aborted(
+        RoutePageError::Invalidated => crate::injection_service::walk_invalidated(
             "route table changed during TestPolicy; retry the whole RPC from the beginning",
         ),
         RoutePageError::GenerationExhausted => Status::unavailable(
@@ -4223,6 +4231,7 @@ mod tests {
     #[tokio::test]
     async fn list_rejected_routes_zero_evictions_is_present() {
         let response = list_rejected_routes_response(Some(RejectedRoutesReply {
+            store_instance: 1,
             enabled: true,
             capacity: 2,
             evictions_since_reset: 0,
@@ -4235,7 +4244,7 @@ mod tests {
         assert_eq!(response.evictions_since_reset, Some(0));
     }
 
-    fn spawn_paged_rejected_routes_service() -> PolicyService {
+    fn spawn_paged_rejected_routes_service(store_instance: u64) -> PolicyService {
         use rustbgpd_telemetry::reason_labels::ImportRejectReason;
         use rustbgpd_transport::{ImportDecisionKey, RejectedRouteEntry};
 
@@ -4302,6 +4311,7 @@ mod tests {
                         None => (iter.collect(), false),
                     };
                     let _ = reply.send(Some(SessionQueryOutcome::Reply(RejectedRoutesReply {
+                        store_instance,
                         enabled: true,
                         capacity: 1024,
                         evictions_since_reset: 0,
@@ -4316,8 +4326,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_rejected_routes_aborts_on_a_replacement_session() {
+        let first = spawn_paged_rejected_routes_service(1);
+        let replacement = spawn_paged_rejected_routes_service(2);
+        let mut request = proto::ListRejectedRoutesRequest {
+            peer_address: "10.0.0.2".into(),
+            page_size: 2,
+            page_token: String::new(),
+        };
+        request.page_token =
+            PolicyServiceRpc::list_rejected_routes(&first, Request::new(request.clone()))
+                .await
+                .unwrap()
+                .into_inner()
+                .next_page_token;
+        let error = PolicyServiceRpc::list_rejected_routes(&replacement, Request::new(request))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            crate::injection_service::error_info_reason(&error, tonic::Code::Aborted),
+            "WALK_INVALIDATED"
+        );
+    }
+
+    #[tokio::test]
     async fn list_rejected_routes_pages_deterministically_and_rejects_bad_tokens() {
-        let svc = spawn_paged_rejected_routes_service();
+        let svc = spawn_paged_rejected_routes_service(1);
 
         let mut seen = Vec::new();
         let mut token = String::new();
@@ -4470,6 +4504,7 @@ mod tests {
         assert_eq!(gate.aspa_validation, "");
         entry.set_aspa_invalid_hop(65010, 65002);
         let resp = list_rejected_routes_response(Some(RejectedRoutesReply {
+            store_instance: 1,
             enabled: true,
             capacity: 1024,
             evictions_since_reset: 3,

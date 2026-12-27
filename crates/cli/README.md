@@ -102,7 +102,8 @@ the affected bundle section incomplete. Its effective-config export has a
 separate 30-minute-and-30-second allowance for the server's supported large
 configuration operation and response transfer. This is a per-call limit, not
 a 30-second limit on the whole doctor command. `rbgp config effective` uses
-the same allowance.
+the same allowance. For `--pre-upgrade`, the timestamps bracket separate
+observations. A passing result does not prevent a new transaction.
 
 Runtime-only mutations wait up to 11 minutes: neighbor session controls,
 `gshut`, route injection, EVPN runtime controls and `shutdown`. Peer-manager
@@ -482,7 +483,8 @@ pager executable, it writes the same rendered bytes directly; other pager
 startup failures and unsuccessful exits are errors.
 
 `rib received <addr> --rejected` reads a bounded per-peer retention buffer, not
-a guaranteed complete history of rejected routes. Plain-text output reports
+a guaranteed complete history of rejected routes. If the session resets during
+a paged listing, run the command again to read the new session. Plain-text output reports
 incomplete or unknown completeness with these warnings (using three evictions
 as a concrete nonzero example):
 

@@ -1179,7 +1179,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `max_prefixes_linkstate` | u32 | no | -- | Maximum distinct accepted BGP-LS objects (AFI 16388/SAFI 71). Inherits from the peer group. In `block` mode set each negotiated family's limit separately; the aggregate is not allowed |
 | `max_prefixes_linkstate_vpn` | u32 | no | -- | Maximum distinct accepted BGP-LS VPN objects (AFI 16388/SAFI 72), including the route distinguisher in each key. Inherits from the peer group and is independent of `max_prefixes_linkstate` |
 | `max_prefix_action`    | string   | no       | `"shutdown"` | What a crossed max-prefix bound does. `"shutdown"`: Cease/1 teardown and latch (plus the optional `max_prefix_restart_seconds` timed restart). `"block"`: net-new prefixes beyond a full bound are withheld (never installed; the episode is counted once in `bgp_max_prefix_blocked_total`) while the session stays Established; a prefix already accepted still takes attribute changes and new Add-Path identities. Usage falling below the bound, removing the bound, or leaving `block` ends the episode and requests one route refresh so the peer replays what was withheld. Without negotiated route refresh, peer reannouncement or a session reset is required. With [`retain_pre_policy`](#keep-pre-policy-routes-retain_pre_policy) the session keeps the unicast routes an accepted-prefix bound withholds, and needs neither. `"warning"`: warn once per crossing at the bound and keep accepting. `block` applies to the per-family bounds (unicast and the non-unicast `max_prefixes_<family>` keys) and requires the aggregate `max_prefixes` to be unset; `block` and `warning` exclude `max_prefix_restart_seconds`. Inherits from the peer group (ADR-0108 amendment) |
-| `max_prefix_warning_percent` | u8 | no      | --      | Warning threshold as a percentage (1..=100) of every finite max-prefix bound, independent of `max_prefix_action`. Crossing it (usage ≥ percent of the bound) emits one warn log line, one `max_prefix_warning` session event, and one `bgp_max_prefix_warning_total` increment; the latch re-arms when usage falls back under the threshold. Never a teardown. Inherits from the peer group |
+| `max_prefix_warning_percent` | u8 | no      | --      | Warning threshold as a percentage (1..=100) of every finite max-prefix bound, independent of `max_prefix_action`. Crossing it (usage ≥ percent of the bound) emits one warn log line and increments `bgp_max_prefix_warning_total`. A queued `max_prefix_warning` session event can report several crossings of the same bound; the latch re-arms when usage falls back under the threshold. Never a teardown. Inherits from the peer group |
 | `max_prefixes_out_ipv4_unicast` | non-zero u32 | no | -- | Maximum distinct IPv4-unicast prefixes advertised **to** this peer (ADR-0113). Excess prefixes are withheld while the session stays Established; no NOTIFICATION is sent. Counts prefixes, not paths: every Add-Path identity for one NLRI shares a slot |
 | `max_prefixes_out_ipv6_unicast` | non-zero u32 | no | -- | IPv6-unicast sibling of `max_prefixes_out_ipv4_unicast` (ADR-0113) |
 | `max_prefix_restart_seconds` | non-zero u32 | no | unset | Opt in to one timed restart attempt after max-prefix teardown. Omit to retain the indefinite fail-closed latch until explicit enable; failure to deliver the timed session `Start` command consumes the attempt and stays latched off. A dynamic peer is removed instead of dialed (see [`[[dynamic_neighbors]]`](#dynamic_neighbors)) |
@@ -5169,8 +5169,8 @@ blocks locally) or against the daemon's live RIB read-only
 
 ### External policy datasets (`[policy.datasets]`)
 
-Each `dataset` declared in a loaded `.rpol` file binds to a snapshot
-file here:
+A `[policy.datasets.<name>]` entry binds a dataset to a snapshot file
+here:
 
 ```toml
 [policy.datasets.customers]
@@ -5183,8 +5183,14 @@ path = "/var/lib/rustbgpd/datasets/customers.list"
 
 - The dataset's **kind** lives in the `.rpol` declaration
   (`dataset asn-set customers`), not here — the config only maps
-  names to files. Every declared dataset needs an entry and every
-  entry needs a declaration; both directions are load errors.
+  names to files. Each `rpol_files` entry and its imports compile as one
+  unit. If the unit defines a policy, all its `dataset` declarations
+  count, even those in an imported file that defines no policy itself.
+  A unit with no policies contributes no declarations and needs no
+  bindings. For the collected declarations, every declared dataset
+  needs an entry and every entry needs a declaration; a declaration
+  without an entry, an entry without a declaration, and one name
+  declared with two kinds across those units are load errors.
 - Files are read at config load and re-read on every SIGHUP reload
   (the refresh trigger — there is no file watcher or dedicated RPC).
   Changed content swaps atomically (generation bump) and refreshes
@@ -5905,23 +5911,27 @@ BMP messages sent to collectors:
 | **Initiation** (Type 4) | On TCP connect to collector |
 | **Peer Up** (Type 3) | BGP session reaches Established (includes raw OPEN PDUs) |
 | **Peer Down** (Type 2) | BGP session leaves Established |
-| **Route Monitoring** (Type 0) | Inbound UPDATE received (pre-policy, raw PDU); with `rib_out_post`, also every outbound UPDATE (post-policy Adj-RIB-Out, RFC 8671); with `loc_rib`, every Loc-RIB best-path change plus the connect-time table dump (RFC 9069) |
+| **Route Monitoring** (Type 0) | Inbound UPDATE received (pre-policy, raw PDU); with `rib_out_post`, also UPDATEs admitted to the outbound writer (post-policy Adj-RIB-Out, RFC 8671); with `loc_rib`, every Loc-RIB best-path change plus the connect-time table dump (RFC 9069) |
 | **Stats Report** (Type 1) | Periodic per-peer export every 60s (exact pre-policy Adj-RIB-In counts: RFC 9972 type 19 per negotiated IPv4/IPv6-unicast family, plus the RFC 7854 type 7 and RFC 9972 type 18 total when no other family is negotiated, all omitted unless rejected-route retention is enabled with no eviction or max-prefix `Block` withholding since the session reset and unicast Add-Path receive is off; RFC 9972 post-policy Adj-RIB-In gauges: negotiated IPv4/IPv6-unicast types 21/23, omitted under effective unicast Add-Path receive, plus type 20 only when every negotiated family is IPv4/IPv6 unicast and effective unicast Add-Path receive is inactive (otherwise type 20 is omitted); exact retained policy-rejection type 22 per negotiated IPv4/IPv6-unicast family, omitted when retention is disabled or has evicted an entry; exact per-path RPKI Invalid/Valid/NotFound types 35/36/37 per negotiated IPv4/IPv6-unicast family, omitted until a VRP table is authoritative and emitted as zero rows for authoritative empty families; post-policy Adj-RIB-Out gauges type 15 + per-AFI/SAFI type 17; with `loc_rib`, Loc-RIB gauges type 8 + per-AFI/SAFI type 10) |
 | **Termination** (Type 5) | On coordinated daemon shutdown (and on client channel shutdown) |
 
-Route Monitoring messages carry the original raw BGP UPDATE PDU bytes
-(including the 19-byte BGP header), enabling collectors to decode the full
-UPDATE without loss.
+The Adj-RIB views carry the original BGP UPDATE bytes, including the
+19-byte header. The Loc-RIB view builds UPDATEs from selected routes.
 
 ### RFC 8671 Adj-RIB-Out monitoring
 
-With `monitor = ["rib_out_post"]` (combinable with `rib_in_pre`), every
-outbound UPDATE — announcements, withdraws, and End-of-RIB markers, across all
-address families — is mirrored to the collector byte-exact as transmitted,
-with the per-peer header O flag set (Adj-RIB-Out) and L flag set
-(post-policy). The peer address/AS/BGP-ID identify the remote peer receiving
-the routes; the timestamp is the advertise time. Pre-policy Adj-RIB-Out
-(O=1, L=0) is deliberately not implemented.
+With `monitor = ["rib_out_post"]` (combinable with `rib_in_pre`), the daemon
+copies each ordinary outbound UPDATE when the BGP writer accepts it into its queue.
+This includes announcements, withdrawals and End-of-RIB across all families.
+The copy has the exact queued bytes, not proof of a completed write: if the
+session closes with data pending, the collector can see an UPDATE or End-of-RIB
+that the peer never received. The terminal End-of-RIB of an explicit
+`replay-out` waits for the local write to finish. Neither signal confirms
+receipt by the peer.
+
+The per-peer header has O set (Adj-RIB-Out) and L set (post-policy). The
+address, AS and BGP ID identify the intended peer. The timestamp records
+queue admission. Pre-policy Adj-RIB-Out (O=1, L=0) is not implemented.
 
 Note: the rib-out stream is live-only. A collector that connects (or
 reconnects) mid-session receives Peer Up state replay but no synthesized
@@ -5938,9 +5948,10 @@ instance peer* (peer type 3): zero-filled peer address, Peer Distinguisher 0
 router-id, and a per-message timestamp equal to the route's Loc-RIB install
 time. Route Monitoring PDUs are synthesized from the RIB with 4-octet-ASN
 encoding and no Add-Path. The Peer Up for the emulated peer carries a
-fabricated OPEN (4-octet-ASN capability plus one MP capability per streamed
-family; the received OPEN is a byte-identical repeat) and the VRF/Table Name
-Information TLV with the value `global`; on daemon shutdown the peer goes
+fabricated OPEN with four-octet AS numbers, one MP capability per streamed
+family, Extended Message and IPv6 next hops for IPv4 unicast and VPNv4.
+The received OPEN repeats the same bytes. The VRF/Table Name Information
+TLV has the value `global`; on daemon shutdown the peer goes
 down with reason 6 and the TLV echoed. Periodic stats include type 8
 (Loc-RIB route total) and type 10 (per-AFI/SAFI counts).
 
@@ -5967,6 +5978,13 @@ releasing an incomplete snapshot. More than 8,192 live rows buffered behind
 bootstrap or an in-flight dump closes only that collector's TCP generation;
 the reconnect starts a fresh cursor-less dump, so an End-of-RIB cannot certify
 a view with a dropped live delta.
+
+If a best route cannot fit in a BGP UPDATE after import policy changes its
+attributes, the collector gets a withdrawal instead of keeping the old route.
+The daemon logs the encoding failure and increments
+`bmp_loc_rib_source_drops_total{event="route_monitoring",reason="encode_error"}`.
+The dump still ends with End-of-RIB. The route remains selected in the RIB,
+so its counts can exceed what the collector can decode.
 
 All Loc-RIB messages — including the emulated peer's Peer Up/Down and stats
 — go only to collectors that monitor `loc_rib`.
@@ -6183,10 +6201,15 @@ overhead.
 
 ### What one dump shows
 
-A dump covers the post-policy Adj-RIB-In for IPv4 and IPv6 unicast (with the
-RFC 8050 Add-Path subtypes when a neighbor sends several paths) and
+A dump covers the post-policy Adj-RIB-In for IPv4 and IPv6 unicast and
 L2VPN/EVPN. VPNv4/VPNv6, labeled unicast, FlowSpec, BGP-LS and RT-Constrain
 routes are not dumped.
+
+For each unicast prefix the dump uses an RFC 8050 Add-Path record if any
+path has a nonzero ID. In that record, a path with no ID is written with
+ID 0. Otherwise the record omits IDs, even for a peer that sent ID 0.
+The dump alone cannot distinguish those two cases or tell you whether a
+particular peer negotiated Add-Path.
 
 A dump is read from the live table in steps, with ordinary route processing
 between the steps, so it is not one instant of the whole table.
@@ -6212,8 +6235,9 @@ For every family:
   route announced, replaced or withdrawn while the dump runs appears at most
   once, in a form it really had (the old one or the new one), or not at all.
 - **The record timestamp is when the walk began.** Every route in the file
-  was read at or after it; the file name carries the time the file was
-  published.
+  was read at or after it. The final filename records when finalization
+  began, before compression finishes, the file is flushed and synced, and
+  the rename makes it visible.
 - **The peer table is frozen at the start.** The `PEER_INDEX_TABLE` is
   captured and written first, including retained GR/LLGR sources. Neighbors
   that join afterward contribute neither a peer entry nor routes. A captured
@@ -6240,9 +6264,10 @@ are sorted through temporary disk runs with at most eight bounded records
 in a merge. Compression buffers and the filesystem cache are also outside
 the chunk cap; it is not a limit on total process memory or dump file size.
 
-The dump is staged in the output directory as `.<dump file name>.tmp` for
-the whole walk, so it needs free space there for the full file, compressed
-when `compress = true`. EVPN rows also pass through unlinked sort runs on
+The temporary file uses the pattern `.<dump file name>.tmp` in the output
+directory. Its timestamp is sampled when staging starts, after the first RIB
+chunk arrives, independently of the final name. Allow space for the full file,
+compressed when `compress = true`. EVPN rows also pass through unlinked sort runs on
 the same filesystem: up to about the size of the uncompressed EVPN section,
 and about twice that while runs merge. Both are released when the dump
 publishes or fails.
@@ -7141,7 +7166,7 @@ backstop_seconds = 180         # default 180, 1..=3600
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `enabled` | bool | `false` | Let rustbgpd own the admin state of every bound segment's CE-facing members |
-| `uplinks` | string[] | `[]` | Underlay links. When set and every one lacks carrier (`IFF_LOWER_UP`; a missing link counts as down), the PE is core-isolated even with EVPN sessions up |
+| `uplinks` | string[] | `[]` | Underlay links, each a Linux interface name of 1..=15 bytes. When set and every one lacks carrier (`IFF_LOWER_UP`; a missing link counts as down), the PE is core-isolated even with EVPN sessions up |
 | `hold_after_sync_seconds` | u64 | `10` | How long EVPN must stay synced before a hold releases (`0..=3600`) |
 | `backstop_seconds` | u64 | `180` | When a hold releases even without EVPN sync, with a warning (`1..=3600`, at least `hold_after_sync_seconds`) |
 
@@ -7901,7 +7926,7 @@ quoting it:
 | `prometheus_addr` must be a valid `ip:port` | `invalid prometheus_addr` |
 | `grpc_tcp.address` must be a valid `ip:port` when `grpc_tcp` is enabled | `invalid gRPC config` |
 | `grpc_uds.path` must be absolute and must not contain `..` components when configured | `invalid gRPC config` |
-| `grpc_uds.mode` must be <= `0o777` | `invalid gRPC config` |
+| `grpc_uds.mode` must be <= `0o777` when `grpc_uds` is enabled | `invalid gRPC config` |
 | `grpc_*.max_tier` must be `read`, `sensitive_read`, `mutating`, or `operator_only` | TOML parse error |
 | `grpc_*.token_file` must exist, be readable, and contain a non-empty token when configured | `invalid gRPC config` |
 | `grpc_*.principal` must not be empty when configured | `invalid gRPC config` |

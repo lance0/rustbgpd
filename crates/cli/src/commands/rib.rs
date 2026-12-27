@@ -797,7 +797,12 @@ fn render_human_route_listing(listing: &RouteListing, show_age: bool) -> String 
         };
     };
 
-    let mut payload = if listing.routes.is_empty() {
+    let mut payload = if listing.routes.is_empty() && listing.continued {
+        format!(
+            "No further matching routes.\nTotal matching rows: {}\n",
+            listing.total_count
+        )
+    } else if listing.routes.is_empty() {
         "No matching routes.\n".to_string()
     } else {
         output::render_route_table_text(&listing.routes, show_age)
@@ -2236,8 +2241,8 @@ fn print_explain_candidates(resp: &ExplainBestPathResponse) -> Result<(), CliErr
     }
 
     outln!()?;
-    let peer_scoped = !resp.peer_address.is_empty();
-    if peer_scoped {
+    let show_path_ids = !resp.peer_address.is_empty() && resp.add_path_send_max > 0;
+    if show_path_ids {
         outln!(
             "{:<18} {:<18} {:<22} {:<26} {:<8} {:<10} Adv-PathID",
             "Peer",
@@ -2261,7 +2266,7 @@ fn print_explain_candidates(resp: &ExplainBestPathResponse) -> Result<(), CliErr
     }
     for c in &resp.candidates {
         let Some(r) = &c.route else { continue };
-        if peer_scoped {
+        if show_path_ids {
             let advert = if c.advertised_path_id == 0 {
                 "(filtered)".to_string()
             } else {
@@ -2524,7 +2529,11 @@ pub async fn vpn_page(
             response.page_version.as_ref(),
         ))?;
     } else {
-        print_vpn_routes(&response.routes, false)?;
+        if response.routes.is_empty() && response.total_count > 0 {
+            outln!("No further matching VPN routes.")?;
+        } else {
+            print_vpn_routes(&response.routes, false)?;
+        }
         print_family_page_footer(response.total_count, &response.next_page_token)?;
     }
     Ok(())
@@ -2562,7 +2571,11 @@ pub async fn labeled_page(
             response.page_version.as_ref(),
         ))?;
     } else {
-        print_labeled_routes(&response.routes, false)?;
+        if response.routes.is_empty() && response.total_count > 0 {
+            outln!("No further matching labeled routes.")?;
+        } else {
+            print_labeled_routes(&response.routes, false)?;
+        }
         print_family_page_footer(response.total_count, &response.next_page_token)?;
     }
     Ok(())
@@ -2597,7 +2610,11 @@ pub async fn rtc_page(
             response.page_version.as_ref(),
         ))?;
     } else {
-        print_rtc_routes(&response.routes, false)?;
+        if response.routes.is_empty() && response.total_count > 0 {
+            outln!("No further matching RTC routes.")?;
+        } else {
+            print_rtc_routes(&response.routes, false)?;
+        }
         print_family_page_footer(response.total_count, &response.next_page_token)?;
     }
     Ok(())
@@ -6390,6 +6407,23 @@ mod tests {
             serde_json::json!(["ipv6_unicast"])
         );
         assert_eq!(page["complete"], true);
+    }
+
+    #[test]
+    fn empty_continuation_reports_matches_before_cursor() {
+        let listing = RouteListing {
+            releasing_families: Some(vec![]),
+            routes: vec![],
+            total_count: 1,
+            next_page_token: String::new(),
+            continued: true,
+            limit: Some(1),
+        };
+        let text = render_human_route_listing(&listing, false);
+        assert!(
+            text.contains("No further") && text.contains("Total matching rows: 1"),
+            "{text}"
+        );
     }
 
     /// `--limit` + `--page-token` round trip: the first page prints the

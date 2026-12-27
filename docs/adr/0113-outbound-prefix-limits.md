@@ -264,6 +264,21 @@ Three rules keep that record right and short-lived:
   that a selection hold keeps. The latter also covers a member that left its
   group. With neither count, a maximum that is too low can still be accepted.
 
+#### 2026-12-26 amendment: a recovery offers only what the peer lacks
+
+A recovery used to offer the peer the whole family, even to fill one place. It
+now walks the Loc-RIB from the place where the last recovery stopped, skips the
+prefixes the peer was sent, and stops at the first route more than fit. Only
+that place is stored per peer and family, so there is still no list of withheld
+prefixes. If few prefixes are withheld, the walk can pass the whole table once,
+but it encodes and sends none of the others. It does not stop early by counts:
+a peer that is behind can still have prefixes that the Loc-RIB no longer has.
+
+The recovery still offers the whole family if the maximum was removed, or if
+what the peer was sent is not known in full. It also does so after later checks
+refused offered routes and none was withheld, because only then can it tell
+whether the blocking episode is over.
+
 ### Blocking episodes, lifecycle, and observability
 
 The first blocked net-new prefix starts a family-specific blocking episode and

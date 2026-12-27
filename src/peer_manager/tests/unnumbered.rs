@@ -2588,6 +2588,41 @@ async fn a_staged_transaction_defers_an_ra_binding() {
 // the RPCs all replace `current_config`; the owner reconciles its ports to it.
 // ---------------------------------------------------------------------------
 
+#[tokio::test]
+async fn stale_totals_follow_the_installed_session_during_owner_change() {
+    let mut mgr = test_peer_manager();
+    let mut config = make_config(IpAddr::V6(ll(2)), 65002);
+    config.interface = Some("swp1".into());
+    config.scope_id = Some(7);
+    mgr.add_peer_with_admin_state(config, false, false)
+        .await
+        .unwrap();
+    let peer = swp1_key(2);
+    let installed = mgr.peers[&peer].transport_config.peer_label();
+    // Reload publishes the new configuration before retiring the static peer.
+    mgr.current_config = config_with(&port_stanza("swp1", ""));
+    let latest = mgr.peer_metric_label(&peer);
+    assert_eq!(installed, "fe80::2%swp1");
+    assert_eq!(latest, "interface:swp1");
+    mgr.metrics.record_message_received(&installed, "update");
+    mgr.metrics.record_message_sent(&latest, "update");
+    mgr.peers[&peer].handle().abort_for_transport_safety();
+    let single = mgr.get_peer_info(&peer).await.unwrap();
+    let listed = mgr.list_peers().await;
+    mgr.operator_rx = Some(mpsc::channel(4).1);
+    let (reply, detached) = oneshot::channel();
+    assert!(mgr.detach_list_peers(reply).is_ok());
+    let detached = detached.await.unwrap();
+    for row in [
+        &single,
+        listed.iter().find(|r| r.address == peer.address).unwrap(),
+        detached.iter().find(|r| r.address == peer.address).unwrap(),
+    ] {
+        assert!(row.stale);
+        assert_eq!((row.messages_received, row.messages_sent), (1, 0));
+    }
+}
+
 /// An interface-only neighbor stanza (`remote_asn = "external"` unless
 /// `extra` sets it).
 fn port_stanza(name: &str, extra: &str) -> String {
@@ -3325,12 +3360,40 @@ async fn a_discovery_actor_that_fails_to_start_is_retried() {
     });
     h.reload(config_with(&port_stanza("swp1", ""))).await;
     assert!(launched.lock().unwrap().is_empty());
+    for name in [
+        "bgp_rfc8212_missing_import_policy",
+        "bgp_rfc8212_missing_export_policy",
+        "bgp_peer_info",
+    ] {
+        assert!(
+            sample(&h, name, &[("peer", "interface:swp1")]).is_some(),
+            "{name} missing during retry"
+        );
+    }
     // Mutation-red: with no deadline outside the actor nothing retries.
     assert!(h.mgr.unnumbered_retry_at().is_some(), "retry armed");
     h.mgr.unnumbered_retry_due();
     h.reconcile().await;
     assert_eq!(launched.lock().unwrap().len(), 1, "started on retry");
     assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn removal_before_discovery_retry_reaps_configured_metrics() {
+    let (mut h, _) = Harness::without_discovery(&[("swp1", 7, true)]);
+    h.mgr.unnumbered_runtime.spawn = Box::new(|_, _| Err("transient".to_string()));
+    let mut config = config_with(&port_stanza("swp1", ""));
+    config.global.ebgp_requires_policy = Some(true);
+    h.reload(config).await;
+    let peer = [("peer", "interface:swp1")];
+    assert_eq!(
+        sample(&h, "bgp_rfc8212_missing_import_policy", &peer),
+        Some(1.0)
+    );
+    h.reload(config_with("")).await;
+    assert_eq!(sample(&h, "bgp_rfc8212_missing_import_policy", &peer), None);
+    assert_eq!(sample(&h, "bgp_rfc8212_missing_export_policy", &peer), None);
+    assert_eq!(sample(&h, "bgp_peer_info", &peer), None);
 }
 
 /// A settings rebind keeps the address the session ran on, even when
@@ -5635,6 +5698,100 @@ fn sample(h: &Harness, family: &str, labels: &[(&str, &str)]) -> Option<f64> {
         })
         // A family is one type; the other reads 0.
         .map(|metric| metric.get_counter().get_value() + metric.get_gauge().get_value())
+}
+
+#[tokio::test]
+async fn unbound_peer_info_follows_description_without_rebinding() {
+    let mut h = harness_with(
+        &["swp1"],
+        &[("swp1", 7, true)],
+        "description = \"old\"\n",
+        "",
+        None,
+    );
+    let peer = ("peer", "interface:swp1");
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    h.bind("swp1", Some(endpoint(3, 7))).await;
+    h.links_changed(snapshot(true, &[("swp1", 7, false)]));
+    h.reconcile().await;
+    assert_eq!(
+        sample(&h, "bgp_peer_info", &[peer, ("description", "old")]),
+        Some(1.0)
+    );
+    h.reload(config_with(&port_stanza("swp1", "description = \"new\"\n")))
+        .await;
+    assert!(h.mgr.peers.is_empty());
+    assert_eq!(
+        sample(&h, "bgp_peer_info", &[peer, ("description", "new")]),
+        Some(1.0)
+    );
+    assert_eq!(
+        sample(&h, "bgp_peer_info", &[peer, ("description", "old")]),
+        None
+    );
+    assert_eq!(peer_values(&h, "bgp_peer_info"), ["interface:swp1"]);
+    assert_eq!(
+        peer_values(&h, "bgp_unnumbered_peer_address_info"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        sample(&h, "bgp_unnumbered_address_changes_total", &[peer]),
+        Some(1.0)
+    );
+    h.reload(config_with("")).await;
+    assert_eq!(peer_values(&h, "bgp_peer_info"), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn unbound_policy_gauges_follow_effective_policy_and_deletion() {
+    use rustbgpd_api::peer_types::Rfc8212PolicyStatus as Status;
+    let (mut h, _launcher) = Harness::without_discovery(&[("swp1", 7, true)]);
+    let gauges = |h: &Harness| {
+        [
+            "bgp_rfc8212_missing_import_policy",
+            "bgp_rfc8212_missing_export_policy",
+        ]
+        .map(|family| sample(h, family, &[("peer", "interface:swp1")]))
+    };
+    let mut config = config_with(&port_stanza("swp1", ""));
+    config.global.ebgp_requires_policy = Some(true);
+    h.reload(config).await;
+    let row = &h.mgr.unbound_interface_only_infos()[0];
+    assert_eq!(
+        (row.rfc8212_import_policy, row.rfc8212_export_policy),
+        (Status::Missing, Status::Missing)
+    );
+    assert_eq!(gauges(&h), [Some(1.0), Some(1.0)]);
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    assert!(h.mgr.peers.contains_key(&swp1_key(2)));
+    h.links_changed(snapshot(true, &[("swp1", 7, false)]));
+    h.reconcile().await;
+    assert!(h.mgr.peers.is_empty());
+    let mut config = config_with(&port_stanza(
+        "swp1",
+        "[policy]\nimport_chain = [\"allow\"]\n[policy.definitions.allow]\ndefault_action = \"permit\"\n",
+    ));
+    config.global.ebgp_requires_policy = Some(true);
+    h.reload(config).await;
+    assert_eq!(gauges(&h), [Some(0.0), Some(1.0)]);
+    h.reload(config_with("")).await;
+    assert_eq!(gauges(&h), [None, None]);
+}
+
+#[tokio::test]
+async fn unbound_peer_metrics_exist_before_first_discovery() {
+    let h = harness_with(&["swp1"], &[], "retain_pre_policy = true\n", "", None);
+    let peer = [("peer", "interface:swp1")];
+    assert_eq!(
+        sample(&h, "bgp_rfc8212_missing_import_policy", &peer),
+        Some(0.0)
+    );
+    assert_eq!(
+        sample(&h, "bgp_rfc8212_missing_export_policy", &peer),
+        Some(0.0)
+    );
+    assert_eq!(sample(&h, "bgp_peer_info", &peer), Some(1.0));
+    assert_eq!(sample(&h, "bgp_import_retained_routes", &peer), Some(0.0));
 }
 
 /// ADR-0142 metrics: an interface-only neighbor's series are labelled

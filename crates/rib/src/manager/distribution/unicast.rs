@@ -2009,7 +2009,7 @@ impl RibManager {
                 let family = prefix_family(&prefix);
                 if active_refresh.contains(&family)
                     && let Some(stale) = self.refresh_stale_routes.get_mut(&peer)
-                    && stale.remove(&(prefix, path_id)).is_some()
+                    && stale.remove(&(prefix, path_id))
                 {
                     *removed_stale_counts.entry(family).or_default() += 1;
                 }
@@ -2151,7 +2151,7 @@ impl RibManager {
                 let family = prefix_family(&prefix);
                 if active_refresh.contains(&family)
                     && let Some(stale) = self.refresh_stale_routes.get_mut(&peer)
-                    && stale.remove(&(prefix, path_id)).is_some()
+                    && stale.resent(family, &(prefix, path_id))
                 {
                     *removed_stale_counts.entry(family).or_default() += 1;
                 }

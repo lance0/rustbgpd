@@ -591,6 +591,127 @@ fn slow_peer_threshold_over_100_rejected() {
     ));
 }
 
+fn check_group_threshold(base: &str) {
+    let group = format!("{base}\n[peer_groups.slow]\nslow_peer_threshold_pct = ");
+    parse(&format!("{group}100")).unwrap();
+    assert!(matches!(
+        parse(&format!("{group}101")),
+        Err(ConfigError::InvalidSlowPeerThreshold { value: 101 })
+    ));
+}
+
+#[test]
+fn group_threshold_is_checked_when_all_members_override_it() {
+    check_group_threshold(&valid_toml().replace(
+        "remote_asn = 65002",
+        "remote_asn = 65002\npeer_group = 'slow'\nslow_peer_threshold_pct = 50",
+    ));
+}
+
+#[test]
+fn group_threshold_is_checked_for_dynamic_only_groups() {
+    check_group_threshold(&format!(
+        "{}\n[[dynamic_neighbors]]\nprefix = '192.0.2.0/24'\npeer_group = 'slow'",
+        valid_toml()
+    ));
+}
+
+#[test]
+fn slow_peer_isolation_requires_positive_effective_duration() {
+    let direct = valid_toml().replace(
+        "remote_asn = 65002",
+        "remote_asn = 65002\nslow_peer_isolation = true\nslow_peer_duration = 0",
+    );
+    let error = parse(&direct).unwrap_err().to_string();
+    assert!(
+        error.contains("10.0.0.2")
+            && error.contains("slow_peer_isolation")
+            && error.contains("slow_peer_duration"),
+        "{error}"
+    );
+
+    let inherited = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+prometheus_addr = "0.0.0.0:9179"
+log_format = "json"
+
+[peer_groups.slow]
+slow_peer_duration = 0
+slow_peer_isolation = true
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+peer_group = "slow"
+"#;
+    let error = parse(inherited).unwrap_err().to_string();
+    assert!(
+        error.contains("10.0.0.2")
+            && error.contains("slow_peer_isolation")
+            && error.contains("slow_peer_duration"),
+        "{error}"
+    );
+
+    let overridden = inherited.replace(
+        "peer_group = \"slow\"",
+        "peer_group = \"slow\"\nslow_peer_duration = 10",
+    );
+    parse(&overridden).expect("an explicit positive duration overrides group 0");
+
+    let disabled = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+prometheus_addr = "0.0.0.0:9179"
+log_format = "json"
+
+[peer_groups.slow]
+slow_peer_duration = 0
+slow_peer_isolation = true
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+peer_group = "slow"
+slow_peer_isolation = false
+"#;
+    parse(disabled).expect("isolation disabled needs no detection");
+
+    let dynamic = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+prometheus_addr = "0.0.0.0:9179"
+log_format = "json"
+
+[peer_groups.slow]
+slow_peer_duration = 0
+slow_peer_isolation = true
+
+[[dynamic_neighbors]]
+prefix = "192.0.2.0/24"
+peer_group = "slow"
+"#;
+    let error = parse(dynamic).unwrap_err().to_string();
+    assert!(
+        error.contains("192.0.2.0/24")
+            && error.contains("slow_peer_isolation")
+            && error.contains("slow_peer_duration"),
+        "{error}"
+    );
+}
+
 #[test]
 fn slow_peer_knobs_inherited_from_peer_group() {
     let toml_str = r#"
@@ -727,7 +848,7 @@ fn to_peer_configs_maps_correctly() {
     assert_eq!(transport.peer.remote_asn, 65002);
     assert_eq!(
         transport.remote_addr,
-        "10.0.0.2:179".parse::<SocketAddr>().unwrap()
+        SocketAddr::new("10.0.0.2".parse().unwrap(), DIAL_PORT)
     );
     assert_eq!(label, "peer-1");
 }
@@ -1503,8 +1624,25 @@ fn inbound_admission_defaults_off_and_validates_bounds() {
             "{rejected}: {error}"
         );
     }
-    // Bounds are enforced only when enabled — a disabled table with
-    // out-of-range values still parses (the limiter is never built).
+    // Prefix lengths are structural and remain checked while disabled.
+    for (rejected, needle) in [
+        ("v4_aggregation_len = 7", "v4_aggregation_len"),
+        ("v4_aggregation_len = 33", "v4_aggregation_len"),
+        ("v6_aggregation_len = 15", "v6_aggregation_len"),
+        ("v6_aggregation_len = 129", "v6_aggregation_len"),
+    ] {
+        let error = parse(&format!(
+            "{}\n[inbound_admission]\nenabled = false\n{rejected}\n",
+            valid_toml()
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("inbound_admission") && error.contains(needle),
+            "{rejected}: {error}"
+        );
+    }
+    // The non-structural limits are enforced only while the limiter is enabled.
     assert!(
         parse(&format!(
             "{}\n[inbound_admission]\nrate_per_minute = 0\n",

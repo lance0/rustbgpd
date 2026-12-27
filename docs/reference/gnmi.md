@@ -305,9 +305,10 @@ accepted.
   `CONNECT` / `ACTIVE` / `OPENSENT` / `OPENCONFIRM` / `ESTABLISHED`)
   followed by `sync_response`. With `updates_only`, it emits the sync
   without an initial peer snapshot; later events and heartbeats remain active.
-- **Live stream.** For every session-state transition on the live
-  session-event stream, the handler emits a single
-  `session-state` leaf `Update` with the new short-form state. An authoritative
+- **Live stream.** The handler emits a `session-state` leaf `Update` for each
+  reported transition of the primary session. Pending inbound connections
+  do not change this leaf. On promotion, the leaf follows the new primary
+  even if it is still waiting for an OPEN or KEEPALIVE. An authoritative
   peer removal emits that exact leaf in `Notification.delete`; the producer
   emits one removal per managed-peer lifecycle, and a later peer add or state
   transition makes the path present again. Exact deletes are idempotent: an

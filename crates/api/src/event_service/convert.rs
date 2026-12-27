@@ -291,16 +291,25 @@ pub(crate) fn stream_lag_bgp_event(
     source_category: proto::EventCategory,
     missed_count: u64,
 ) -> proto::BgpEvent {
+    lag_event(source_category, missed_count, "stream")
+}
+
+pub(super) fn lag_event(
+    source_category: proto::EventCategory,
+    missed_count: u64,
+    stage: &str,
+) -> proto::BgpEvent {
     let source = match source_category {
         proto::EventCategory::Route => "route",
         proto::EventCategory::Session => "session",
         proto::EventCategory::Policy => "policy",
+        proto::EventCategory::Dataplane if stage == "bridge" => "dataplane_route",
         proto::EventCategory::Dataplane => "dataplane",
         proto::EventCategory::Evpn => "evpn",
         proto::EventCategory::Bfd => "bfd",
         proto::EventCategory::Unspecified => "unknown",
     };
-    let summary = format!("{source} event stream lagged; missed {missed_count} event(s)");
+    let summary = format!("{source} event {stage} lagged; missed {missed_count} event(s)");
     let timestamp_unix_ms = rustbgpd_rib::event::unix_time_ms_now();
     proto::BgpEvent {
         timestamp_unix_ms,

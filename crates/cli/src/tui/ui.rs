@@ -204,7 +204,11 @@ fn draw_peer_table(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         let cfg = n.config.as_ref();
         let identity = neighbor_key(n).unwrap_or_default();
         let asn = cfg.map(crate::output::remote_asn_label).unwrap_or_default();
-        let state_label = neighbor_state_label(n);
+        let state_label = if !n.stale && n.retention_only == Some(true) {
+            Cell::from("Retained")
+        } else {
+            Cell::from(neighbor_state_label(n))
+        };
         let state_color = theme.state_color_with_stale(n.state, n.stale);
         let uptime = format_duration(n.uptime_seconds);
         let rx = format_number(n.prefixes_received);
@@ -224,7 +228,7 @@ fn draw_peer_table(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         Row::new(vec![
             Cell::from(identity),
             Cell::from(asn),
-            Cell::from(state_label).style(Style::default().fg(state_color)),
+            state_label.style(Style::default().fg(state_color)),
             Cell::from(uptime),
             Cell::from(rx),
             Cell::from(tx),
@@ -1490,6 +1494,28 @@ mod tests {
             Freshness::Fresh,
         ));
         assert!(rendered.contains("Idle (Crash)"), "{rendered}");
+    }
+
+    #[test]
+    fn peer_table_fits_retention_only_state() {
+        for (stale, expected) in [(false, "Retained"), (true, "Stale")] {
+            let rendered = rendered_snapshot(snapshot(
+                vec![NeighborState {
+                    config: Some(NeighborConfig {
+                        address: "198.51.100.2".into(),
+                        remote_asn: 65003,
+                        ..Default::default()
+                    }),
+                    state: crate::proto::SessionState::Idle as i32,
+                    retention_only: Some(true),
+                    stale,
+                    ..Default::default()
+                }],
+                Freshness::Fresh,
+            ));
+            assert!(rendered.contains(expected), "{rendered}");
+            assert!(!rendered.contains("Idle"), "{rendered}");
+        }
     }
 
     fn snapshot(neighbors: Vec<NeighborState>, freshness: Freshness) -> DataSnapshot {

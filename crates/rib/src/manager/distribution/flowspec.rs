@@ -49,16 +49,9 @@ impl RibManager {
                 }
                 if active_refresh.contains(&key.family())
                     && let Some(stale) = self.refresh_stale_flowspec.get_mut(&peer)
+                    && stale.remove(&route_key)
                 {
-                    stale.retain(|stale_key, ()| {
-                        let keep = stale_key.afi != key.afi
-                            || stale_key.rd != key.rd
-                            || stale_key.rule != key.rule;
-                        if !keep {
-                            *removed_stale_counts.entry(stale_key.family()).or_default() += 1;
-                        }
-                        keep
-                    });
+                    *removed_stale_counts.entry(key.family()).or_default() += 1;
                 }
             }
 
@@ -127,7 +120,7 @@ impl RibManager {
                 replaced += usize::from(rib.insert_flowspec(route));
                 if active_refresh.contains(&stale_key.family())
                     && let Some(stale) = self.refresh_stale_flowspec.get_mut(&peer)
-                    && stale.remove(&stale_key).is_some()
+                    && stale.resent(stale_key.family(), &stale_key)
                 {
                     *removed_stale_counts.entry(stale_key.family()).or_default() += 1;
                 }
@@ -814,6 +807,7 @@ impl RibManager {
                 .loc_rib
                 .recompute_flowspec(key.clone(), candidates.into_iter());
             if did_change {
+                self.selection_readiness_checkpoint();
                 changed_keys.insert(key.clone());
             }
         }

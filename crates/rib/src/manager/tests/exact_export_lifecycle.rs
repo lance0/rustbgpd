@@ -273,8 +273,8 @@ fn prune_probes_each_shared_identity_once() {
         assert_eq!(manager.peer_unexportable[target], live);
     }
     assert_eq!(
-        manager.test_exact_export_liveness_reads, 7,
-        "three live identities cost a probe and one announcer each, the dead one a probe"
+        manager.test_exact_export_liveness_reads, 10,
+        "three live identities cost a probe, one announcer and one path each, the dead one a probe"
     );
 }
 

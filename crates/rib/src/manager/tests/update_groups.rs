@@ -11563,7 +11563,7 @@ async fn queued_refresh_preserves_member_prefix_limit_and_recovery() {
         super::super::route_refresh::FamilyReplayOutcome::Committed
     );
     let recovered = receivers[1].try_recv().map(delivered).unwrap();
-    assert_eq!(recovered.announce.len(), 2);
+    assert_eq!(recovered.announce.len(), 1);
     assert_eq!(recovered.refresh_markers, Vec::new());
     assert!(!manager.outbound_blocking(limited, Afi::Ipv4));
     assert_eq!(manager.grouped_advertised_routes(limited).unwrap().len(), 2);
@@ -12938,14 +12938,14 @@ async fn assert_source_peer_down_readiness(recompute: bool) {
     for (stage, reply) in interior {
         assert_eq!(
             reply,
-            Ok(Ok(if recompute { 8 } else { 9 })),
+            Ok(Ok(if recompute { 20 } else { 21 })),
             "{stage} must service the completed canonical count inside the source teardown"
         );
     }
     if let Some(response) = second_prefix {
         assert_eq!(
             response.await.unwrap(),
-            Ok(7),
+            Ok(19),
             "the next completed prefix publishes the next count"
         );
     }
@@ -13294,7 +13294,7 @@ async fn peer_retirement_readiness(kind: PeerRetirement, outer_age: Option<Durat
     } else {
         source_peer
     };
-    let expected_count = if matches!(kind, PeerRetirement::Regroup) {
+    let expected_count = if matches!(kind, PeerRetirement::Regroup | PeerRetirement::PrivateEvpn) {
         128
     } else {
         usize::from(live_attrs.is_some())
@@ -13475,7 +13475,7 @@ async fn peer_retirement_readiness(kind: PeerRetirement, outer_age: Option<Durat
         assert!(!manager.dirty_peers.contains(&peer));
         assert!(!manager.pending_group_admitted.contains_record(peer));
     }
-    assert_eq!(manager.loc_rib.len(), expected_count);
+    assert_eq!(manager.loc_rib.total_best_routes(), expected_count);
     assert!(manager.pending_group_admitted.is_empty());
     assert_eq!(manager.pending_group_admitted.bytes(), empty_credit);
     if let Some(live) = live_attrs {
@@ -13695,9 +13695,9 @@ async fn vpn_export_retirement_readiness(stage: &'static str) {
     );
     let query = manager.query_rx.try_recv().unwrap();
     manager.handle_update(query);
-    assert_eq!(ordinary.await.unwrap(), 0);
+    assert_eq!(ordinary.await.unwrap(), 135);
     assert!(
-        matches!(interior_reply, Ok(Ok(0))),
+        matches!(interior_reply, Ok(Ok(135))),
         "dedicated readiness must complete inside {stage}: {interior_reply:?}"
     );
     let retired_values = if stage == "exact_probe_retirement" {
@@ -13890,9 +13890,9 @@ async fn vpn_group_stage_retirement_services_readiness() {
     ));
     let query = manager.query_rx.try_recv().unwrap();
     manager.handle_update(query);
-    assert_eq!(ordinary.await.unwrap(), 0);
+    assert_eq!(ordinary.await.unwrap(), 127);
     assert!(
-        matches!(interior_reply, Ok(Ok(0))),
+        matches!(interior_reply, Ok(Ok(127))),
         "dedicated readiness must complete inside VPN stage retirement: {interior_reply:?}"
     );
     assert!(
@@ -14224,6 +14224,7 @@ fn unicast_cleanup_fixture(grouped: bool) -> UnicastCleanupFixture {
 }
 
 struct ExportCleanupHold {
+    expected_count: usize,
     readiness:
         Result<Result<usize, crate::update::RibReadinessError>, oneshot::error::TryRecvError>,
     ordinary_held: bool,
@@ -14238,7 +14239,7 @@ impl ExportCleanupHold {
     fn assert_serviced(&self, stage: &str) {
         assert!(self.ordinary_held && self.mutation_held);
         assert!(
-            matches!(self.readiness, Ok(Ok(128))),
+            matches!(self.readiness, Ok(Ok(n)) if n == self.expected_count),
             "dedicated readiness must complete during {stage}: {:?}",
             self.readiness
         );
@@ -14258,6 +14259,9 @@ async fn hold_export_cleanup<T: Send + 'static>(
     operation: impl FnOnce(&mut RibManager) -> T + Send + 'static,
 ) -> (RibManager, T, ExportCleanupHold) {
     let session_id = manager.outbound_session_ids[&peer];
+    // The unicast fixture also selects a FlowSpec rule; the EVPN refusal
+    // fixture stages its EVPN route directly, outside the Loc-RIB.
+    let expected_count = 128 + manager.loc_rib.flowspec_len();
     let (tx, rx) = mpsc::channel(8);
     manager.rx = rx;
     let (query_tx, query_rx) = mpsc::channel(8);
@@ -14335,6 +14339,7 @@ async fn hold_export_cleanup<T: Send + 'static>(
         .unwrap()
         .unwrap();
     let mut held = ExportCleanupHold {
+        expected_count,
         readiness: readiness.try_recv(),
         ordinary_held: matches!(
             ordinary.try_recv(),
@@ -14354,7 +14359,7 @@ async fn hold_export_cleanup<T: Send + 'static>(
     assert!(manager.replacement_readiness.is_none());
     let query = manager.query_rx.try_recv().unwrap();
     manager.handle_update(query);
-    assert_eq!(ordinary.await.unwrap(), 128);
+    assert_eq!(ordinary.await.unwrap(), expected_count);
     let mutation = manager.rx.try_recv().unwrap();
     assert!(matches!(mutation, RibUpdate::PeerDown { .. }));
     held.mutation = Some(mutation);
@@ -16413,7 +16418,7 @@ fn replacement_readiness_services_each_family_commit_without_changing_loc_rib_co
                 if stage == "family_commit" {
                     let mut pending = pending.lock().unwrap();
                     if let Some(response) = pending.as_mut() {
-                        assert_eq!(response.try_recv().unwrap(), Ok(4));
+                        assert_eq!(response.try_recv().unwrap(), Ok(5));
                     }
                     *pending = Some(queue_replacement_readiness(&tx));
                     visits.fetch_add(1, Ordering::Relaxed);
@@ -16438,7 +16443,7 @@ fn replacement_readiness_services_each_family_commit_without_changing_loc_rib_co
                 .unwrap()
                 .try_recv()
                 .unwrap(),
-            Ok(4)
+            Ok(5)
         );
         let rib = &fleet.manager.adj_ribs_out[&peer];
         assert_eq!(
@@ -16453,6 +16458,7 @@ fn replacement_readiness_services_each_family_commit_without_changing_loc_rib_co
             retained.map(|count| count + if withdraw { 0 } else { 2 })
         );
         assert_eq!(fleet.manager.loc_rib.len(), 4);
+        assert_eq!(fleet.manager.loc_rib.rtc_len(), 1);
         assert!(outbound.try_recv().map(delivered).is_ok());
         assert!(
             outbound.try_recv().map(delivered).is_err(),

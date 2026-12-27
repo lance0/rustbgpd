@@ -882,6 +882,7 @@ impl RibManager {
                 self.loc_rib.recompute_labeled(*key, candidates.into_iter())
             };
             if changed {
+                self.selection_readiness_checkpoint();
                 changed_keys.insert(*key);
             }
         }

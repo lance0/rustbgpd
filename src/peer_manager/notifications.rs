@@ -1902,7 +1902,9 @@ impl PeerManager {
             debug!(peer = %peer_addr, session_id, ?role, "ignoring stale StateChanged lifecycle notification");
             return;
         }
-        self.note_unnumbered_session_state(&peer_key, *old, *new);
+        if let Some(old) = old {
+            self.note_unnumbered_session_state(&peer_key, *old, *new);
+        }
         self.publish_state_lifecycle_event(&peer_key, role, *old, *new, teardown_cause.as_deref());
     }
 

@@ -266,14 +266,8 @@ struct IpVrfMetricLabels {
     installed: BTreeSet<String>,
 }
 
-/// Publish the per-IP-VRF route series from one reconcile pass.
-///
-/// Labels come from `report.ip_vrf_status` (the live `(vrf_id, vrf_name)`
-/// pairs), never from startup config. A gauge whose IP-VRF is absent from
-/// this pass is removed, matching the managed-netdev and apply-failure
-/// gauges. The filtered counter is cumulative: an old VRF's label keeps its
-/// last value after a delete, and a re-add under a new name starts a new
-/// series rather than resetting the old one.
+/// Publish route gauges using this pass's IP-VRF definitions. Remove gauges
+/// for deleted VRFs; the forwarder counts filtered routes before broadcast.
 fn update_evpn_ip_vrf_route_metrics(
     metrics: &BgpMetrics,
     previous: &mut IpVrfMetricLabels,
@@ -291,11 +285,6 @@ fn update_evpn_ip_vrf_route_metrics(
                     i64::try_from(rows.len()).unwrap_or(i64::MAX),
                 );
                 previous.observed.insert(vrf.name.clone());
-            }
-        }
-        for ((vrf_id, reason), delta) in &dump.filter_counts {
-            if let Some(vrf) = definitions.get_by_id(*vrf_id) {
-                metrics.add_evpn_ip_vrf_observed_routes_filtered(&vrf.name, reason.label(), *delta);
             }
         }
     }
@@ -847,39 +836,9 @@ fn fib_runtime_event_to_bgp_event(
     }
 }
 
-// A bridge is one subscriber to the runtime ring. Count its loss once,
-// before fan-out, even when several WatchEvents clients need to resync.
-fn report_bridge_lag(
-    events: &broadcast::Sender<rustbgpd_api::proto::BgpEvent>,
-    metrics: &BgpMetrics,
-    source: &str,
-    category: rustbgpd_api::proto::EventCategory,
-    missed: u64,
-) {
-    use rustbgpd_api::proto;
-
-    metrics.record_event_stream_lagged("watch_events", source, missed);
-    let summary = format!("{source} event bridge lagged; missed {missed} event(s)");
-    let _ = events.send(proto::BgpEvent {
-        timestamp_unix_ms: rustbgpd_rib::event::unix_time_ms_now(),
-        category: category as i32,
-        event_type: proto::BgpEventType::StreamLagged as i32,
-        severity: proto::EventSeverity::Warning as i32,
-        summary: summary.clone(),
-        payload: Some(proto::bgp_event::Payload::StreamLag(
-            proto::StreamLagEvent {
-                source_category: category as i32,
-                missed_count: missed,
-                reason: summary,
-            },
-        )),
-        ..Default::default()
-    });
-}
-
 fn spawn_fib_dataplane_event_bridge(
     mut fib_events: broadcast::Receiver<fib_runtime::FibRuntimeEvent>,
-    bgp_events: broadcast::Sender<rustbgpd_api::proto::BgpEvent>,
+    bgp_events: rustbgpd_api::server::BridgeEvents,
     metrics: BgpMetrics,
 ) -> JoinHandle<()> {
     metrics.seed_event_stream_lagged("watch_events", "dataplane_route");
@@ -887,20 +846,15 @@ fn spawn_fib_dataplane_event_bridge(
         loop {
             match fib_events.recv().await {
                 Ok(event) => {
-                    let _ = bgp_events.send(fib_runtime_event_to_bgp_event(&event));
+                    bgp_events.publish(fib_runtime_event_to_bgp_event(&event));
                 }
                 Err(broadcast::error::RecvError::Lagged(missed)) => {
                     warn!(
                         missed,
                         "FIB dataplane event bridge lagged; dropping stale route events"
                     );
-                    report_bridge_lag(
-                        &bgp_events,
-                        &metrics,
-                        "dataplane_route",
-                        rustbgpd_api::proto::EventCategory::Dataplane,
-                        missed,
-                    );
+                    metrics.record_event_stream_lagged("watch_events", "dataplane_route", missed);
+                    bgp_events.record_gap(missed);
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
@@ -968,7 +922,7 @@ fn bfd_runtime_event_to_bgp_event(
 
 fn spawn_bfd_event_bridge(
     mut bfd_events: broadcast::Receiver<bfd_runtime::BfdRuntimeEvent>,
-    bgp_events: broadcast::Sender<rustbgpd_api::proto::BgpEvent>,
+    bgp_events: rustbgpd_api::server::BridgeEvents,
     metrics: BgpMetrics,
 ) -> JoinHandle<()> {
     metrics.seed_event_stream_lagged("watch_events", "bfd");
@@ -976,20 +930,15 @@ fn spawn_bfd_event_bridge(
         loop {
             match bfd_events.recv().await {
                 Ok(event) => {
-                    let _ = bgp_events.send(bfd_runtime_event_to_bgp_event(&event));
+                    bgp_events.publish(bfd_runtime_event_to_bgp_event(&event));
                 }
                 Err(broadcast::error::RecvError::Lagged(missed)) => {
                     warn!(
                         missed,
                         "BFD event bridge lagged; dropping stale session events"
                     );
-                    report_bridge_lag(
-                        &bgp_events,
-                        &metrics,
-                        "bfd",
-                        rustbgpd_api::proto::EventCategory::Bfd,
-                        missed,
-                    );
+                    metrics.record_event_stream_lagged("watch_events", "bfd", missed);
+                    bgp_events.record_gap(missed);
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
@@ -3489,7 +3438,7 @@ fn main() -> ExitCode {
         };
         let written = write_stdout(|writer| write!(writer, "{output}"));
         if written.is_ok() && !report.has_updates() {
-            eprintln!("error: {file}: no UPDATE from a configured neighbor");
+            eprintln!("error: {file}: no UPDATE with an evaluable address match");
             return ExitCode::from(2);
         }
         return stdout_exit(written);
@@ -5545,7 +5494,7 @@ async fn run<T>(
     // before the RIB manager so the RFC 9069 Loc-RIB tap and the
     // collector-connect table-dump forwarder can be wired into both.
     let mut bmp_runtime: Option<BmpRuntime> = None;
-    let mut bmp_loc_rib_tx: Option<mpsc::Sender<rustbgpd_bmp::BmpEvent>> = None;
+    let mut bmp_loc_rib_tx = None;
     let bmp_tx = if let Some(ref bmp_config) = config.bmp
         && !bmp_config.collectors.is_empty()
     {
@@ -5644,7 +5593,7 @@ async fn run<T>(
                 },
                 dump_tx,
             );
-            bmp_loc_rib_tx = Some(bmp_event_tx.clone());
+            bmp_loc_rib_tx = Some((bmp_event_tx.clone(), mgr.loc_rib_loss_signal()));
         }
         let manager_handle = tokio::spawn(mgr.run());
         bmp_runtime = Some(BmpRuntime {
@@ -5734,8 +5683,8 @@ async fn run<T>(
             exit_after_logs(1);
         }
     }
-    if let Some(tx) = bmp_loc_rib_tx {
-        rib_manager = rib_manager.with_bmp_tx(tx);
+    if let Some((tx, loss)) = bmp_loc_rib_tx {
+        rib_manager = rib_manager.with_bmp_tx(tx).with_bmp_loc_rib_loss(loss);
     }
     let mut rib_handle = tokio::spawn(rib_manager.run());
     // ADR-0141 lease expiry. It holds a RIB sender, so teardown cancels and
@@ -6569,12 +6518,7 @@ async fn run<T>(
                             &report.managed_netdevs,
                         );
                         evpn_managed_netdev_status_tx.send_replace(report.managed_netdevs);
-                        // Slice 6a/6c: observed, filtered and installed IP-VRF
-                        // series. Labels come from this pass's live status rows,
-                        // so a runtime add uses its operator name and a delete
-                        // removes the gauge rather than freezing it. The
-                        // `ip_vrf_routes = None` transient-failure branch keeps
-                        // the last-good observation gauges.
+                        // Keep the last good observation snapshot on a failed dump.
                         if let Some(dump) = report.ip_vrf_routes {
                             evpn_ip_vrf_routes_tx
                                 .send_replace(std::sync::Arc::new(dump.observations));
@@ -6728,8 +6672,7 @@ async fn run<T>(
     };
     let (fib_event_tx, fib_event_rx) =
         tokio::sync::broadcast::channel::<fib_runtime::FibRuntimeEvent>(fib_ring_capacity);
-    let (fib_bgp_event_tx, _) =
-        tokio::sync::broadcast::channel::<rustbgpd_api::proto::BgpEvent>(fib_ring_capacity);
+    let fib_bgp_event_tx = rustbgpd_api::server::BridgeEvents::new(fib_ring_capacity);
     let _fib_event_bridge_handle =
         spawn_fib_dataplane_event_bridge(fib_event_rx, fib_bgp_event_tx.clone(), metrics.clone());
     let fib_runtime_shutdown = tokio_util::sync::CancellationToken::new();
@@ -6783,8 +6726,7 @@ async fn run<T>(
     };
     let (bfd_event_tx, bfd_event_rx) =
         tokio::sync::broadcast::channel::<bfd_runtime::BfdRuntimeEvent>(bfd_ring_capacity);
-    let (bfd_bgp_event_tx, _) =
-        tokio::sync::broadcast::channel::<rustbgpd_api::proto::BgpEvent>(bfd_ring_capacity);
+    let bfd_bgp_event_tx = rustbgpd_api::server::BridgeEvents::new(bfd_ring_capacity);
     let _bfd_event_bridge =
         spawn_bfd_event_bridge(bfd_event_rx, bfd_bgp_event_tx.clone(), metrics.clone());
     // The desired-set receiver + state-change sender are the actor's ends of the
@@ -10214,6 +10156,7 @@ mod tests {
             &[(id, 3)],
             &[(id, malformed)],
         );
+        evpn_dataplane::record_ip_vrf_filter_metrics(&metrics, &add);
         update_evpn_ip_vrf_route_metrics(&metrics, &mut previous, &add);
         assert_eq!(
             ip_vrf_metric(&metrics, "evpn_ip_vrf_observed_routes", "blue", None, false),
@@ -10282,6 +10225,7 @@ mod tests {
             &[(id, 1)],
             &[(id, malformed)],
         );
+        evpn_dataplane::record_ip_vrf_filter_metrics(&metrics, &readd);
         update_evpn_ip_vrf_route_metrics(&metrics, &mut previous, &readd);
         assert_eq!(
             ip_vrf_metric(
@@ -10347,6 +10291,7 @@ mod tests {
             &[(id, 3)],
             &[(id, malformed)],
         );
+        evpn_dataplane::record_ip_vrf_filter_metrics(&metrics, &first);
         update_evpn_ip_vrf_route_metrics(&metrics, &mut previous, &first);
         assert_eq!(
             ip_vrf_metric(&metrics, "evpn_ip_vrf_observed_routes", "blue", None, false),
@@ -10362,6 +10307,7 @@ mod tests {
             &[(id, 4)],
             &[(id, malformed)],
         );
+        evpn_dataplane::record_ip_vrf_filter_metrics(&metrics, &unread);
         update_evpn_ip_vrf_route_metrics(&metrics, &mut previous, &unread);
         assert_eq!(
             ip_vrf_metric(&metrics, "evpn_ip_vrf_observed_routes", "blue", None, false),
@@ -12452,13 +12398,19 @@ mod tests {
         );
     }
 
-    fn assert_bridge_gap(
-        mut rx: broadcast::Receiver<rustbgpd_api::proto::BgpEvent>,
+    async fn assert_bridge_gap(
+        mut rx: impl tokio_stream::Stream<
+            Item = Result<
+                rustbgpd_api::proto::BgpEvent,
+                tokio_stream::wrappers::errors::BroadcastStreamRecvError,
+            >,
+        > + Unpin,
         category: rustbgpd_api::proto::EventCategory,
     ) {
         use rustbgpd_api::proto::{BgpEventType, bgp_event::Payload};
+        use tokio_stream::StreamExt;
 
-        let gap = rx.try_recv().unwrap();
+        let gap = rx.next().await.unwrap().unwrap();
         assert_eq!(gap.category, category as i32);
         assert_eq!(gap.event_type, BgpEventType::StreamLagged as i32);
         let Some(Payload::StreamLag(lag)) = gap.payload else {
@@ -12467,20 +12419,18 @@ mod tests {
         assert_eq!(lag.source_category, category as i32);
         assert_eq!(lag.missed_count, 1);
         for stamp in [2, 3] {
-            assert_eq!(rx.try_recv().unwrap().timestamp_unix_ms, stamp);
+            assert_eq!(rx.next().await.unwrap().unwrap().timestamp_unix_ms, stamp);
         }
-        assert!(matches!(
-            rx.try_recv(),
-            Err(broadcast::error::TryRecvError::Closed)
-        ));
+        assert!(rx.next().await.is_none());
     }
 
     #[tokio::test]
     async fn fib_bridge_gap_precedes_surviving_routes() {
         let (tx, rx) = broadcast::channel(2);
-        let (events, watcher) = broadcast::channel(8);
+        let events = rustbgpd_api::server::BridgeEvents::new(2);
+        let watcher = events.subscribe_with_gaps();
         let metrics = BgpMetrics::new();
-        let second = events.subscribe();
+        let second = events.subscribe_with_gaps();
         let bridge = spawn_fib_dataplane_event_bridge(rx, events, metrics.clone());
         for timestamp_unix_ms in 1..=3 {
             tx.send(fib_runtime::FibRuntimeEvent {
@@ -12502,17 +12452,18 @@ mod tests {
         }
         drop(tx);
         bridge.await.unwrap();
-        assert_bridge_gap(watcher, rustbgpd_api::proto::EventCategory::Dataplane);
-        assert_bridge_gap(second, rustbgpd_api::proto::EventCategory::Dataplane);
+        assert_bridge_gap(watcher, rustbgpd_api::proto::EventCategory::Dataplane).await;
+        assert_bridge_gap(second, rustbgpd_api::proto::EventCategory::Dataplane).await;
         assert_bridge_loss_counted_once(&metrics, "dataplane_route");
     }
 
     #[tokio::test]
     async fn bfd_bridge_gap_precedes_surviving_transitions() {
         let (tx, rx) = broadcast::channel(2);
-        let (events, watcher) = broadcast::channel(8);
+        let events = rustbgpd_api::server::BridgeEvents::new(2);
+        let watcher = events.subscribe_with_gaps();
         let metrics = BgpMetrics::new();
-        let second = events.subscribe();
+        let second = events.subscribe_with_gaps();
         let bridge = spawn_bfd_event_bridge(rx, events, metrics.clone());
         for timestamp_unix_ms in 1..=3 {
             tx.send(bfd_runtime::BfdRuntimeEvent {
@@ -12527,8 +12478,8 @@ mod tests {
         }
         drop(tx);
         bridge.await.unwrap();
-        assert_bridge_gap(watcher, rustbgpd_api::proto::EventCategory::Bfd);
-        assert_bridge_gap(second, rustbgpd_api::proto::EventCategory::Bfd);
+        assert_bridge_gap(watcher, rustbgpd_api::proto::EventCategory::Bfd).await;
+        assert_bridge_gap(second, rustbgpd_api::proto::EventCategory::Bfd).await;
         assert_bridge_loss_counted_once(&metrics, "bfd");
     }
 
@@ -15272,6 +15223,9 @@ peer_group = "slow"
     /// while strict `resolved_neighbors()` continues to reject it.
     #[test]
     fn resolved_neighbors_for_startup_defers_missing_link_local_interface() {
+        use crate::config::DIAL_PORT;
+        use std::net::SocketAddr;
+
         let config: Config = toml::from_str(
             r#"
 [global]
@@ -15298,7 +15252,7 @@ link_local_next_hop = true
         assert_eq!(startup.len(), 2);
         assert_eq!(
             startup[0].transport_config.remote_addr,
-            "127.0.0.2:179".parse().unwrap()
+            SocketAddr::new("127.0.0.2".parse().unwrap(), DIAL_PORT)
         );
         assert_eq!(
             startup[1].transport_config.peer_interface.as_deref(),
@@ -15307,7 +15261,7 @@ link_local_next_hop = true
         assert_eq!(startup[1].transport_config.peer_scope_id, None);
         assert_eq!(
             startup[1].transport_config.remote_addr,
-            "[fe80::1]:179".parse().unwrap()
+            SocketAddr::new("fe80::1".parse().unwrap(), DIAL_PORT)
         );
         assert!(startup[1].transport_config.peer.link_local_next_hop);
     }

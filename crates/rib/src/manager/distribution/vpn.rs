@@ -993,16 +993,11 @@ impl RibManager {
                 self.loc_rib.recompute_vpn(*key, candidates.into_iter())
             };
             if changed {
+                self.selection_readiness_checkpoint();
                 changed_keys.insert(*key);
                 if self.bmp_tx.is_some() {
                     let (pdu, path_status) = match self.loc_rib.get_vpn(key) {
-                        Some(best) => (
-                            crate::bmp_sync::synthesize_vpn_announce(best),
-                            // Status bits only: the VPN selection ladder
-                            // (`vpn_tiebreak`) has no with-reason variant,
-                            // and the Reason Code is optional.
-                            Some(crate::bmp_sync::vpn_path_status(best)),
-                        ),
+                        Some(best) => crate::bmp_sync::vpn_best(best, &self.metrics),
                         None => (
                             bmp_prev_nlri
                                 .as_ref()

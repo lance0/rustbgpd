@@ -1759,8 +1759,10 @@ paths: it always re-evaluates and distributes in one turn
   ([`tests/pcb_reload/denials.rs`](../../crates/rib/src/manager/tests/pcb_reload/denials.rs)).
   An occupied destination already has its table. A later batch of the same
   clients shares it, unless a dataset that either policy reads has changed
-  since the tables were last evaluated. An authoritative batch
-  adopts a prepared table handed over from a classified single-group clean
+  since the tables were last evaluated. While route selection of one of
+  their families is held, no table of a policy that reads a dataset is shared
+  this way: a changed dataset reaches the held rows in the release. An
+  authoritative batch adopts a prepared table handed over from a classified single-group clean
   fallback instead of rebuilding it, retiring an emptied source table in pages
   when the whole cohort moves together; the paced per-member walk also adopts
   that table when the batch hands all members back (for example, after
@@ -1932,8 +1934,19 @@ ordinary one-second interval, and does not hold back the others. If the
 family starts to wait again, the clients that are left get their routes
 after the next release. A route refresh that a client asked for during the
 release is answered from the same tick. So is one that waited for End-of-RIB
-in any family: sending the marker wakes the tick. Tests:
-[`tests/selection_deferral_two_families/late_joiners.rs`](../../crates/rib/src/manager/tests/selection_deferral_two_families/late_joiners.rs).
+in any family: sending the marker wakes the tick.
+
+A resend (`refresh-out`, a graceful shutdown toggle or an immediate ORF
+change) that arrives during a release waits for its end. If the family still
+waits for a neighbor's route refresh after a session collision, the ordinary
+resync tick sends it. Before that, the last turns of the release record what
+each waiting member of a group was sent, one member a turn, because that reads
+the group's table. If another restarting neighbor starts the hold again before
+the release is finished, the tick sends the resend without the routes that are
+held again. Tests:
+[`tests/selection_deferral_two_families/late_joiners.rs`](../../crates/rib/src/manager/tests/selection_deferral_two_families/late_joiners.rs)
+and
+[`tests/resend_at_release_end.rs`](../../crates/rib/src/manager/tests/resend_at_release_end.rs).
 
 Best-path selection normally spends at most 1,024 steps per call. If the
 walk discards eight partial selections across its prefixes, each subsequent

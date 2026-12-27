@@ -982,10 +982,11 @@ pub(crate) fn admin_down_detail(n: &proto::NeighborState) -> Option<&'static str
 
 /// The session state for human output, with `(Admin)`, `(PfxCt)` or
 /// `(Crash)` when the daemon holds the neighbor down, so it does not read as
-/// an Idle session the daemon will start. A stale row keeps its `Stale`.
+/// an Idle session the daemon will start. Mark a retained-only row as
+/// having no live session. A stale row keeps its `Stale`.
 pub(crate) fn neighbor_state_label(n: &proto::NeighborState) -> String {
     let state = format_state_with_stale(n.state, n.stale);
-    match admin_hold_suffix(n) {
+    match neighbor_state_suffix(n) {
         Some(suffix) => format!("{state} ({suffix})"),
         None => state.to_string(),
     }
@@ -994,15 +995,18 @@ pub(crate) fn neighbor_state_label(n: &proto::NeighborState) -> String {
 /// Colored variant of [`neighbor_state_label`].
 pub(crate) fn colored_neighbor_state(n: &proto::NeighborState) -> String {
     let state = colored_state_with_stale(n.state, n.stale);
-    match admin_hold_suffix(n) {
+    match neighbor_state_suffix(n) {
         Some(suffix) => format!("{state} ({suffix})"),
         None => state,
     }
 }
 
-fn admin_hold_suffix(n: &proto::NeighborState) -> Option<&'static str> {
+fn neighbor_state_suffix(n: &proto::NeighborState) -> Option<&'static str> {
     if n.stale {
         return None;
+    }
+    if n.retention_only == Some(true) {
+        return Some("retention only");
     }
     match proto::NeighborAdminState::try_from(n.admin_state) {
         Ok(
@@ -2728,12 +2732,15 @@ mod tests {
 
         let retention_only = proto::NeighborState {
             retention_only: Some(true),
+            state: proto::SessionState::Idle as i32,
             ..Default::default()
         };
         assert_eq!(
             neighbor_source_label(&retention_only),
             "retention only (no session or configuration)"
         );
+        assert!(neighbor_state_label(&retention_only).contains("retention only"));
+        assert!(colored_neighbor_state(&retention_only).contains("retention only"));
     }
 
     /// Pins the default table byte-for-byte: `--wide` must not change

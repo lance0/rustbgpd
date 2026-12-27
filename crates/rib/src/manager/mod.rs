@@ -51,9 +51,9 @@ mod pending_session;
 mod queries;
 mod replacement_summaries;
 use crate::PeerId;
-use crate::fast_hash::ShardedMap;
 use peer_lifecycle::{PeerUpRegistration, SessionTeardownDisposition};
 use pending_session::PendingSessionMap;
+use route_refresh::RefreshStale;
 mod private_departure;
 mod retained_suppliers;
 mod retention_deadlines;
@@ -1327,20 +1327,20 @@ pub struct RibManager {
     /// Per-peer/per-family deadlines for active enhanced route refresh windows.
     refresh_deadlines: graceful_restart::DeadlineMap<(PeerId, Afi, Safi)>,
     /// Unicast routes still awaiting replacement during an inbound refresh.
-    refresh_stale_routes: HashMap<PeerId, ShardedMap<(Prefix, u32), ()>>,
+    refresh_stale_routes: HashMap<PeerId, RefreshStale<(Prefix, u32)>>,
     /// `FlowSpec` routes still awaiting replacement during an inbound refresh.
-    refresh_stale_flowspec: HashMap<PeerId, ShardedMap<crate::route::FlowSpecRouteKey, ()>>,
+    refresh_stale_flowspec: HashMap<PeerId, RefreshStale<crate::route::FlowSpecRouteKey>>,
     /// EVPN routes still awaiting replacement during an inbound refresh.
-    refresh_stale_evpn: HashMap<PeerId, ShardedMap<rustbgpd_wire::EvpnRouteKey, ()>>,
+    refresh_stale_evpn: HashMap<PeerId, RefreshStale<rustbgpd_wire::EvpnRouteKey>>,
     /// BGP-LS routes still awaiting replacement during an inbound refresh.
-    refresh_stale_bgpls: HashMap<PeerId, ShardedMap<crate::route::BgpLsRouteKey, ()>>,
+    refresh_stale_bgpls: HashMap<PeerId, RefreshStale<crate::route::BgpLsRouteKey>>,
     /// VPNv4/VPNv6 routes still awaiting replacement during an inbound refresh.
-    refresh_stale_vpn: HashMap<PeerId, ShardedMap<crate::route::VpnRibRouteKey, ()>>,
+    refresh_stale_vpn: HashMap<PeerId, RefreshStale<crate::route::VpnRibRouteKey>>,
     /// Labeled-unicast route keys marked stale by an in-progress RFC 7313
     /// enhanced route refresh (the SAFI 4 sibling of `refresh_stale_vpn`).
-    refresh_stale_labeled: HashMap<PeerId, ShardedMap<crate::route::LabeledRibRouteKey, ()>>,
+    refresh_stale_labeled: HashMap<PeerId, RefreshStale<crate::route::LabeledRibRouteKey>>,
     /// RT-Constrain routes still awaiting replacement during an inbound refresh.
-    refresh_stale_rtc: HashMap<PeerId, ShardedMap<crate::route::RtcRibRouteKey, ()>>,
+    refresh_stale_rtc: HashMap<PeerId, RefreshStale<crate::route::RtcRibRouteKey>>,
     /// O(1) per-peer/per-family stale-entry counts for refresh observability.
     refresh_stale_counts: HashMap<(PeerId, Afi, Safi), usize>,
     /// Peers currently undergoing graceful restart, keyed by peer address.
@@ -1533,6 +1533,7 @@ pub struct RibManager {
     /// (no collector monitors `loc_rib`) costs one `is_some()` check
     /// per recompute.
     bmp_tx: Option<mpsc::Sender<rustbgpd_bmp::BmpEvent>>,
+    bmp_loc_rib_loss: Option<Arc<tokio::sync::Notify>>,
     metrics: BgpMetrics,
     rx: mpsc::Receiver<RibUpdate>,
     /// Priority channel for read-only queries (gRPC).
@@ -4123,6 +4124,7 @@ impl RibManager {
             evpn_route_event_history: VecDeque::new(),
             next_evpn_route_event_seq: 1,
             bmp_tx: None,
+            bmp_loc_rib_loss: None,
             metrics,
             rx,
             query_rx,
@@ -4293,7 +4295,7 @@ impl RibManager {
     }
 
     /// Selection retains exclusive actor ownership and its existing gate/EoR
-    /// order. Only its dedicated readiness lane can observe completed unicast
+    /// order. Only its dedicated readiness lane can observe completed route
     /// mutations; replacement owners continue to use their frozen count.
     fn with_selection_readiness<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
         with_executor_handoff(|| self.with_readiness_owner(std::time::Duration::ZERO, true, work))
@@ -4313,6 +4315,15 @@ impl RibManager {
         );
         let installed = self.begin_readiness_owner_kind(age, ReadinessOwnerKind::PeerTeardown);
         let result = work(self);
+        // An enclosing replacement freezes its count during selection. Once
+        // teardown finishes, its next checkpoint must see the completed view.
+        if !installed && let Some(owner) = &self.replacement_readiness {
+            owner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .count = self.completed_loc_rib_count();
+        }
         self.finish_readiness_owner(installed);
         result
     }
@@ -4588,6 +4599,13 @@ impl RibManager {
     #[must_use]
     pub fn with_bmp_tx(mut self, bmp_tx: mpsc::Sender<rustbgpd_bmp::BmpEvent>) -> Self {
         self.bmp_tx = Some(bmp_tx);
+        self
+    }
+
+    /// Pair the Loc-RIB tap with the manager's out-of-band resync signal.
+    #[must_use]
+    pub fn with_bmp_loc_rib_loss(mut self, loss: Arc<tokio::sync::Notify>) -> Self {
+        self.bmp_loc_rib_loss = Some(loss);
         self
     }
 
@@ -4880,6 +4898,9 @@ impl RibManager {
             };
             self.metrics
                 .record_bmp_loc_rib_source_drop("route_monitoring", reason);
+            if let Some(loss) = &self.bmp_loc_rib_loss {
+                loss.notify_one();
+            }
             warn!(error = %e, "BMP event channel full or closed, dropping Loc-RIB route monitoring");
         }
     }
@@ -5221,7 +5242,7 @@ impl RibManager {
 
     fn completed_loc_rib_count(&self) -> usize {
         self.release_readiness_count
-            .unwrap_or_else(|| self.loc_rib.len())
+            .unwrap_or_else(|| self.loc_rib.total_best_routes())
     }
 
     /// Compatibility boundary for snapshot reads. The page opt-in covers its
@@ -7652,6 +7673,7 @@ impl RibManager {
                     sort(families.into_iter().flatten().copied().collect())
                 };
                 let _ = reply.send(crate::update::OutboundOwed {
+                    registering: self.pending_initial_registrations.contains(&peer),
                     resync: self.dirty_peers.contains(&peer)
                         || self.force_outbound_peers.contains(&peer),
                     refresh: sorted(self.pending_refresh.get(&peer)),
@@ -8496,15 +8518,14 @@ impl RibManager {
             // source. Outside a hold a Loc-RIB row implies a live source.
             ExactExportKey::Unicast(prefix, _) => {
                 self.loc_rib.get(prefix).is_some()
-                    || self
-                        .unicast_prefix_peers
-                        .peers(prefix)
-                        .inspect(|_| checkpoint())
-                        .any(|peer| {
-                            self.ribs.get(&peer).is_some_and(|rib| {
-                                rib.iter_prefix(prefix).any(crate::srv6::unicast_eligible)
-                            })
+                    || self.unicast_prefix_peers.peers(prefix).any(|peer| {
+                        checkpoint();
+                        self.ribs.get(&peer).is_some_and(|rib| {
+                            rib.iter_prefix(prefix)
+                                .inspect(|_| checkpoint())
+                                .any(crate::srv6::unicast_eligible)
                         })
+                    })
             }
             // FlowSpec, BGP-LS and RT-Constrain have no per-NLRI index. No
             // session negotiates Add-Path for them, so a live identity is
@@ -8552,8 +8573,10 @@ impl RibManager {
             }
             ExactExportKey::Vpn(key) => {
                 self.loc_rib.get_vpn(&key.nlri_key).is_some()
-                    || self.ribs.values().inspect(|_| checkpoint()).any(|rib| {
+                    || self.ribs.values().any(|rib| {
+                        checkpoint();
                         rib.iter_vpn_for_nlri(&key.nlri_key)
+                            .inspect(|_| checkpoint())
                             .any(crate::srv6::vpn_eligible)
                     })
             }
@@ -8986,7 +9009,7 @@ impl RibManager {
                 }
                 if active_refresh.contains(&family)
                     && let Some(stale) = self.refresh_stale_bgpls.get_mut(&peer)
-                    && stale.remove(&key).is_some()
+                    && stale.remove(&key)
                 {
                     *removed_stale_counts.entry(family).or_default() += 1;
                 }
@@ -9016,7 +9039,7 @@ impl RibManager {
                 displaced += usize::from(rib.insert_bgpls(route));
                 if active_refresh.contains(&family)
                     && let Some(stale) = self.refresh_stale_bgpls.get_mut(&peer)
-                    && stale.remove(&key).is_some()
+                    && stale.resent(family, &key)
                 {
                     *removed_stale_counts.entry(family).or_default() += 1;
                 }
@@ -9074,7 +9097,7 @@ impl RibManager {
                 }
                 if active_refresh.contains(&family)
                     && let Some(stale) = self.refresh_stale_vpn.get_mut(&peer)
-                    && stale.remove(&key).is_some()
+                    && stale.remove(&key)
                 {
                     *removed_stale_counts.entry(family).or_default() += 1;
                 }
@@ -9099,7 +9122,7 @@ impl RibManager {
                 displaced += usize::from(rib.insert_vpn(route));
                 if active_refresh.contains(&family)
                     && let Some(stale) = self.refresh_stale_vpn.get_mut(&peer)
-                    && stale.remove(&key).is_some()
+                    && stale.resent(family, &key)
                 {
                     *removed_stale_counts.entry(family).or_default() += 1;
                 }
@@ -9161,7 +9184,7 @@ impl RibManager {
                 }
                 if active_refresh.contains(&family)
                     && let Some(stale) = self.refresh_stale_labeled.get_mut(&peer)
-                    && stale.remove(&key).is_some()
+                    && stale.remove(&key)
                 {
                     *removed_stale_counts.entry(family).or_default() += 1;
                 }
@@ -9186,7 +9209,7 @@ impl RibManager {
                 displaced += usize::from(rib.insert_labeled(route));
                 if active_refresh.contains(&family)
                     && let Some(stale) = self.refresh_stale_labeled.get_mut(&peer)
-                    && stale.remove(&key).is_some()
+                    && stale.resent(family, &key)
                 {
                     *removed_stale_counts.entry(family).or_default() += 1;
                 }
@@ -9243,7 +9266,7 @@ impl RibManager {
                 }
                 if active_refresh
                     && let Some(stale) = self.refresh_stale_rtc.get_mut(&peer)
-                    && stale.remove(&key).is_some()
+                    && stale.remove(&key)
                 {
                     removed_stale += 1;
                 }
@@ -9252,7 +9275,7 @@ impl RibManager {
                 let key = route.key();
                 if active_refresh
                     && let Some(stale) = self.refresh_stale_rtc.get_mut(&peer)
-                    && stale.remove(&key).is_some()
+                    && stale.resent((Afi::Ipv4, Safi::RtConstrain), &key)
                 {
                     removed_stale += 1;
                 }

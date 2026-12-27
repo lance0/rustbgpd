@@ -18,11 +18,11 @@ use crate::route::RouteOrigin;
 
 pub(super) const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
 pub(super) const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
-const CLUSTER_ID: Ipv4Addr = Ipv4Addr::new(10, 255, 0, 1);
+pub(super) const CLUSTER_ID: Ipv4Addr = Ipv4Addr::new(10, 255, 0, 1);
 pub(super) const ORR_FEED: Ipv4Addr = Ipv4Addr::new(10, 255, 0, 250);
 pub(super) const SRC_X: Ipv4Addr = Ipv4Addr::new(10, 255, 1, 1);
 pub(super) const SRC_Y: Ipv4Addr = Ipv4Addr::new(10, 255, 1, 2);
-const V6_WAITER: Ipv4Addr = Ipv4Addr::new(10, 255, 2, 1);
+pub(super) const V6_WAITER: Ipv4Addr = Ipv4Addr::new(10, 255, 2, 1);
 
 pub(super) struct PageSizeGuard {
     rows: usize,
@@ -45,7 +45,7 @@ impl Drop for PageSizeGuard {
     }
 }
 
-fn orr_nh_x() -> IpAddr {
+pub(super) fn orr_nh_x() -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(10, 0, X, A))
 }
 
@@ -901,7 +901,7 @@ impl Rng {
     }
 }
 
-const LATE_WAITER: Ipv4Addr = Ipv4Addr::new(10, 255, 2, 2);
+pub(super) const LATE_WAITER: Ipv4Addr = Ipv4Addr::new(10, 255, 2, 2);
 const FLAPPER: Ipv4Addr = Ipv4Addr::new(10, 255, 1, 3);
 const CLIENT: Ipv4Addr = Ipv4Addr::new(10, 210, 0, 1);
 const FRESH: Ipv4Addr = Ipv4Addr::new(10, 211, 0, 1);
@@ -925,6 +925,11 @@ fn family(prefix: &Prefix) -> (Afi, Safi) {
 }
 
 impl Reader {
+    /// The number of rows of `f` sent again as they were.
+    pub(super) fn resent(&self, f: (Afi, Safi)) -> usize {
+        self.repeats.iter().filter(|p| family(p) == f).count()
+    }
+
     pub(super) fn take(&mut self, update: &OutboundRouteUpdate, due: &dyn Fn((Afi, Safi), &Self)) {
         for key in update.withdraw.iter().chain(update.shared_withdraw.iter()) {
             self.rows.remove(key);
@@ -988,12 +993,22 @@ pub(super) fn install_limits(
     ipv4: u32,
     ipv6: u32,
 ) {
+    install_limits_of(manager, txn, &[peer], ipv4, ipv6);
+}
+
+pub(super) fn install_limits_of(
+    manager: &mut RibManager,
+    txn: u64,
+    peers: &[PeerId],
+    ipv4: u32,
+    ipv6: u32,
+) {
     let pair = crate::update::OutboundPrefixLimitPair {
         ipv4: std::num::NonZeroU32::new(ipv4),
         ipv6: std::num::NonZeroU32::new(ipv6),
     };
     let config = crate::update::OutboundPrefixLimitConfig {
-        neighbors: [(peer.addr().into(), pair)].into_iter().collect(),
+        neighbors: peers.iter().map(|p| (p.addr().into(), pair)).collect(),
         interfaces: HashMap::new(),
         groups: HashMap::new(),
     };
@@ -1190,7 +1205,7 @@ fn shape(seed: u64) -> Shape {
     }
 }
 
-fn waiter_up(manager: &mut RibManager, addr: Ipv4Addr, id: u64, f: (Afi, Safi)) {
+pub(super) fn waiter_up(manager: &mut RibManager, addr: Ipv4Addr, id: u64, f: (Afi, Safi)) {
     for update in receive_only_waiter(peer_v4(addr), id, &[f]) {
         manager.handle_update(update);
     }
@@ -1658,7 +1673,9 @@ fn history(seed: u64) {
             assert!(
                 sent.is_subset(&injected)
                     && (withheld.is_empty()
-                        || s.manager.peer_has_outbound_limit_recovery(client())),
+                        || s.manager
+                            .outbound_limit_recovery_for(client())
+                            .contains(&held.0)),
                 "seed {seed}: injected routes in the hold: {sent:?}, not {injected:?}; {}",
                 s.state()
             );
@@ -1725,36 +1742,62 @@ enum Client {
     InPages,
     OwnTable,
     Grouped,
+    /// It joined a group while IPv6 was being released, and gets the IPv6
+    /// table in pages beside the hold of IPv4.
+    GroupInPages,
 }
 
 /// Sends a client its routes again after `turns` of the release of IPv4, and
 /// lets another restarting neighbor hold IPv4 again if `again`. Returns
 /// whether the release was still running.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered history for every shape of the client"
+)]
 fn resend_during_a_release(shape: Client, turns: usize, again: bool) -> bool {
     const ROUTES: usize = 24;
     let case = format!("{shape:?}, {turns} turns, held again {again}");
-    let grouped = shape == Client::Grouped;
-    let in_pages = shape == Client::InPages;
+    let group_in_pages = shape == Client::GroupInPages;
+    let grouped = shape == Client::Grouped || group_in_pages;
+    let in_pages = shape == Client::InPages || group_in_pages;
     let (_tx, rx) = mpsc::channel(64);
     let metrics = BgpMetrics::new();
-    let waiters = [V6_WAITER, LATE_WAITER].map(|addr| SelectionDeferralWaiterConfig {
+    let waiter = |addr, family| SelectionDeferralWaiterConfig {
         peer: peer_v4(addr).into(),
-        families: vec![V4],
-    });
+        families: vec![family],
+    };
+    let mut waiters = vec![waiter(V6_WAITER, V4), waiter(LATE_WAITER, V4)];
+    if group_in_pages {
+        waiters.push(waiter(FLAPPER, V6));
+    }
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, Some(CLUSTER_ID), metrics)
         .with_selection_deferral(SelectionDeferralConfig {
             timeout: Duration::from_mins(5),
-            waiters: waiters.into(),
+            waiters,
         });
     manager.flush_poll_budget = Duration::ZERO;
     register_rr_source(&mut manager, SRC_X, 1);
     waiter_up(&mut manager, V6_WAITER, 1, V4);
+    if group_in_pages {
+        waiter_up(&mut manager, FLAPPER, 1, V6);
+    }
     let mut s = Session::new(manager, 64);
     let routes = (0..ROUTES)
         .flat_map(|i| [v4_prefix(i), v6_prefix(i)])
         .map(|prefix| ibgp_route(prefix, SRC_X, orr_nh_x(), 100, Vec::new()))
         .collect();
     s.change(SRC_X, 1, routes, Vec::new());
+    let _member = group_in_pages.then(|| {
+        let (tx, rx) = mpsc::channel(64);
+        let up = rr_client_peer_up(FRESH, 1, tx, vec![V4, V6], None, Vec::new(), None);
+        s.manager.handle_update(up);
+        s.manager.complete_outbound_registration(peer_v4(FRESH));
+        s.manager.handle_update(eor(FLAPPER, 1, V6));
+        for _ in 0..5 {
+            s.manager.advance_unicast_release();
+        }
+        rx
+    });
     let min_routes = if in_pages { 1 } else { usize::MAX };
     s.manager.initial_dump_defer_min_routes = min_routes;
     s.manager.initial_member_replays.min_routes = Some(min_routes);
@@ -1774,7 +1817,16 @@ fn resend_during_a_release(shape: Client, turns: usize, again: bool) -> bool {
         add_path,
         None,
     ));
-    if in_pages {
+    if group_in_pages {
+        s.manager.complete_outbound_registration(client());
+        drain_unicast_release(&mut s.manager);
+        let _ = s.manager.resync_dirty_peers(true);
+        assert!(
+            s.manager.is_initial_member_replay(client()),
+            "{case} {}",
+            s.state()
+        );
+    } else if in_pages {
         assert!(s.manager.loc_rib.first_table_open(client()), "{case}");
     } else {
         assert!(s.settle(100), "{case}: join");
@@ -1843,7 +1895,12 @@ fn resend_during_a_release(shape: Client, turns: usize, again: bool) -> bool {
 #[test]
 fn a_resend_during_a_release_does_not_wait_for_the_next_one() {
     let _guard = PageSizeGuard::set(4, 64);
-    for shape in [Client::InPages, Client::OwnTable, Client::Grouped] {
+    for shape in [
+        Client::InPages,
+        Client::OwnTable,
+        Client::Grouped,
+        Client::GroupInPages,
+    ] {
         for again in [true, false] {
             let turns = (0..1_000)
                 .take_while(|&turns| resend_during_a_release(shape, turns, again))

@@ -511,6 +511,18 @@ resolved.
 
 ## Resolved
 
+- **A resend during a restart release could wait until the end of the restart
+  window (affected: v0.84.0 to v0.90.4).** After a planned restart, a session
+  collision of a restarting neighbor can let rustbgpd send an address family
+  before the wait for that neighbor is over. A resend asked for in the last
+  steps of that, with `rbgp neighbor ADDRESS refresh-out`, by a graceful
+  shutdown toggle or by a client's prefix filter (ORF), waited until the
+  [restart window](configuration.md#planned-restart-window) ended. So did one
+  that was asked for before another restarting neighbor connected and stopped
+  those steps. A client with a table of its own (Add-Path send, ORR or an export
+  policy that reads the client) could also miss that family's routes for the
+  same time.
+
 - **Traffic to an EVPN Type 5 prefix with an ESI was lost at a Linux VTEP
   (affected: v0.40.0 to v0.90.1; now refused).** A rustbgpd VTEP installed
   such a prefix, for example from a sender with `overlay_index_mode = "esi"`,
@@ -1363,6 +1375,11 @@ resolved.
   `bmp_source_drops_total` for losses and `bmp_stream_diverged` for a pending
   Peer Up or reset. A lost route mirror **after** Peer Up triggers a synthetic
   Peer Down/Peer Up reset so collectors discard the incomplete live view.
+  A reset with reason 2 and FSM code 0 can therefore occur without a BGP
+  flap. If a session disappears before it can queue Peer Down, the BMP
+  manager sends that same Peer Down itself. Connections stay open.
+  A lost live Loc-RIB change does close the connections of `loc_rib`
+  collectors. One that also monitors an Adj-RIB view loses that view too.
   See [rebuilding the view](operations.md#bmp-collector-unreachable).
   The per-collector fan-out queue remains non-blocking
   (`bmp_collector_drops_total`); a full or closed queue automatically fences
@@ -1370,6 +1387,12 @@ resolved.
   Termination and retries after one second, which per RFC 7854 discards all
   state and replays Peer Up; a configured Loc-RIB view then gets a new
   EoR-closed dump. Alert on repeated resets through that counter.
+
+- **A backward clock step before a BMP reconnect can hide a Loc-RIB route.**
+  The dump excludes routes with an install time later than the start of the
+  connection. A route installed before the clock correction can therefore be
+  missing even after End-of-RIB. Once the clock has caught up, reconnect to
+  request another table dump. Clock recovery alone does not resend the route.
 
 - **RFC 8326 receiver gating is scoped to non-confederation topologies.**
   When `[global] honor_graceful_shutdown = true`, the implicit chain-

@@ -416,7 +416,7 @@ async fn offline_import_takes_an_early_refresh_as_a_live_session_does() {
         for harness in [&mut file, &mut middle] {
             for message in &messages {
                 let outcome = if message[18] == 5 {
-                    harness.refresh_marker(65002, message).await
+                    harness.refresh_marker(65002, true, message).await
                 } else {
                     harness.update(65002, true, false, message).await
                 };
@@ -550,7 +550,7 @@ async fn offline_import_does_not_depend_on_playback_speed() {
         ] {
             tokio::time::advance(delay).await;
             let outcome = if message[18] == 5 {
-                harness.refresh_marker(65002, &message).await
+                harness.refresh_marker(65002, true, &message).await
             } else {
                 harness.update(65002, true, false, &message).await
             };

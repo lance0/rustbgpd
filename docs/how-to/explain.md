@@ -95,7 +95,8 @@ eligibility. `--json` returns the same as `best_reason`,
 
 Scope the explanation to one peer with `--explain-peer <addr>`. For an
 Add-Path sender, candidates the peer would actually receive get their
-outbound path ID and filtered candidates remain at 0. For a peer with a
+outbound path ID and filtered candidates remain at 0. Without Add-Path send,
+a zero ID says nothing about filtering. For a peer with a
 resolved RFC 9107 ORR vantage, the command instead selects and compares the
 best route from that client's vantage and prints the effective `ORR vantage`:
 
@@ -203,7 +204,9 @@ a regrouped peer's baseline until the resync replaces it.
 
 `--rd <rd>` explains the VPNv4/VPNv6 (RD, prefix) ladder including the RFC 4684
 RT-Constrain membership gate; `--labeled` explains the RFC 8277
-labeled-unicast ladder. Rung-by-rung semantics:
+labeled-unicast ladder. If the peer negotiated Add-Path send for that family,
+the command returns an error instead of guessing which paths would pass.
+Rung-by-rung semantics:
 [OPERATIONS.md](../reference/operations.md#explain-an-export-decision-why-diddidnt-route-x-go-to-peer-y).
 
 When RFC 8212 enforcement (`[global] ebgp_requires_policy`) is on and this

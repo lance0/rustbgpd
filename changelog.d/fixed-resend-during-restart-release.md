@@ -9,5 +9,10 @@
   waited if it was asked for in the last steps of that, or if another restarting
   neighbor connected before it was finished. A client with a table of its own,
   such as one with Add-Path send, ORR or an export policy that reads the client,
-  could also miss the routes of that address family for the same time. The
-  resend now runs as soon as those steps end.
+  could also miss the routes of that address family for the same time.
+  **Operator-visible:** the resend now runs as soon as the address family is
+  sent. Clients are served one after another and keep the routes they have until
+  then. If 150 clients with 100,000 routes each wait for a resend, the last one
+  has it after about 26 seconds, and updates and probes are handled in between.
+  One long step is left: if another restarting neighbor connects while they
+  wait, the RIB is busy for about 7.6 seconds at that size.

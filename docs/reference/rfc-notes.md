@@ -2499,11 +2499,11 @@ or finite.
 
 ## RFC 8671 — BMP Adj-RIB-Out Monitoring
 
-- Post-policy Adj-RIB-Out Route Monitoring, tapped at the transport's
-  outbound byte funnel (`enqueue_bulk`): the BMP message wraps the exact
-  PDU sent on the wire, after transport stamping
-  (ORIGINATOR_ID/CLUSTER_LIST, GShut, LLGR §4.6) — byte-exact by
-  construction, test-pinned for VPN and EVPN.
+- The post-policy Adj-RIB-Out view copies the exact UPDATE after transport
+  stamping (ORIGINATOR_ID/CLUSTER_LIST, GShut, LLGR §4.6) when the writer
+  accepts it. Unlike the transmitted view in §5.1, this can include queued
+  UPDATEs and ordinary End-of-RIB markers that never reach the socket. An
+  explicit outbound replay waits for its terminal markers to be written.
 - O-flag 0x10 on Route Monitoring; L=post-policy under O=1; peer
   identity stays the remote peer's; PeerUp/Down/Stats remain O=0.
 - Stats types 15 and 17 (post-policy Adj-RIB-Out counts) from one
@@ -2518,7 +2518,10 @@ or finite.
   earlier updates. If the session ends first they see neither Peer Up
   nor Peer Down. Once Peer Up is queued, losing a route mirror to a full
   queue triggers a synthetic Peer Down (reason 2, FSM code 0) and Peer Up
-  before monitoring resumes. `bmp_source_drops_total` counts source losses;
+  before monitoring resumes. Those Peer Down bytes also describe a local
+  close without a NOTIFICATION. Discard the old view, but check BGP session
+  history before counting a flap: the BGP session can stay Established
+  throughout the repair. `bmp_source_drops_total` counts source losses;
   `bmp_stream_diverged` stays at 1 while Peer Up or a reset is pending.
 - See ADR-0097 (Decisions 1, 3 incl. the saturation amendment).
 
@@ -2531,8 +2534,9 @@ or finite.
   MP_REACH the same way the MRT exporter does.
 - Emulated instance peer per §5.2.1: peer type 3, peer flags forced to
   zero (its own registry — never V, even for v6), fabricated sent-OPEN
-  advertising exactly the streamed capability set, VRF/Table Name
-  `"global"`, Peer Down reason 6, stats types 8/10.
+  advertising MP for the streamed families, four-octet AS numbers, Extended
+  Message and IPv6 next hops for IPv4 unicast and VPNv4. It does not advertise
+  Multiple Labels. VRF/Table Name `"global"`, Peer Down reason 6, stats types 8/10.
 - V1 family scope: IPv4/IPv6 unicast + VPNv4/VPNv6; the fabricated OPEN
   only promises families that actually stream.
 - Collector-connect table sync: chunked non-blocking dump (256-message
@@ -2720,6 +2724,9 @@ or finite.
   (local close, no NOTIFICATION) with FSM event code 29
   (`SendHoldTimer_Expires`). `NotificationCode::SendHoldTimerExpired`
   (8) decodes/logs if a peer ever sends it to us.
+  If the writer reports expiry after the session has already ended, the
+  counter still advances. That late report does not change the recorded
+  cause or end a new session.
 - **Default (§6):** enabled by default at
   `max(480, 2 × configured hold_time)` seconds. §6 recommends
   max(8 min, 2 × *negotiated* hold time); the negotiated value is

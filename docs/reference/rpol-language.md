@@ -413,7 +413,10 @@ operator-maintained file instead of source text — the shape of
 "data the daemon doesn't have": bogon feeds, IX participant lists,
 customer origin sets, tag feeds produced by external automation. The
 declaration carries only the name and kind; the daemon config binds
-the name to a snapshot file:
+the name to a snapshot file. Each `rpol_files` entry and its imports
+form one compilation unit. A unit with at least one policy contributes
+all its declarations, including those in dataset-only imports. A unit
+with no policies contributes none and needs no `[policy.datasets]` entry:
 
 ```toml
 [policy]
@@ -1003,7 +1006,8 @@ expectation does not count an evaluation error as a pass.
 **Update-group note.** `peer.asn` as an operand (guard or computed
 `set` value) reads peer identity and keeps its peers out of shared
 update groups; arithmetic over route fields alone never disqualifies
-grouping.
+grouping. When an update group shares a failed export evaluation, the
+Prometheus error counter increases once, not once per group member.
 
 Migration example — BIRD's arithmetic filters are the natural
 comparison. A BIRD MED-dampening filter:

@@ -64,7 +64,7 @@ with an explicit release tag (`vMAJOR.MINOR.PATCH`):
 
 ```sh
 less packaging/install.sh
-sh packaging/install.sh --tag v0.90.3
+sh packaging/install.sh --tag v0.90.4
 ```
 
 Without a source checkout, fetch the published asset:
@@ -80,10 +80,10 @@ systemd units. `--download-only` writes the verified selected artifact and its
 manifest without installing either.
 
 ```sh
-sh packaging/install.sh --tag v0.90.3 --prefix /opt/rustbgpd-0.90.3
-/opt/rustbgpd-0.90.3/rbgp doctor
+sh packaging/install.sh --tag v0.90.4 --prefix /opt/rustbgpd-0.90.4
+/opt/rustbgpd-0.90.4/rbgp doctor
 
-sh packaging/install.sh --tag v0.90.3 --download-only ./rustbgpd-v0.90.3
+sh packaging/install.sh --tag v0.90.4 --download-only ./rustbgpd-v0.90.4
 ```
 
 #### Release candidates
@@ -195,7 +195,7 @@ subcommand name but not its flags. All three shells offer `--json-lines`,
 `--pager`, and `--json-version` only on command paths where those flags apply.
 
 To pin to a specific tag for reproducibility, swap `latest` for the
-version, e.g. `releases/download/v0.90.3/${TARBALL}`. SHA-256
+version, e.g. `releases/download/v0.90.4/${TARBALL}`. SHA-256
 checksums are published alongside each tarball as
 `checksums-${SUFFIX}.txt`.
 
@@ -929,8 +929,8 @@ docker compose down
 For your own deployment:
 
 - **Image name and command**: published GHCR version tags have **no leading
-  `v`**: use `ghcr.io/lance0/rustbgpd:0.90.3`, not
-  `ghcr.io/lance0/rustbgpd:v0.90.3`. The older `:0.68.0` image is
+  `v`**: use `ghcr.io/lance0/rustbgpd:0.90.4`, not
+  `ghcr.io/lance0/rustbgpd:v0.90.4`. The older `:0.68.0` image is
   amd64-only; it is not backfilled when a later release publishes multiple
   platforms. The production image runs as uid/gid 999 — pinned in the
   `Dockerfile` runtime stage (`useradd --uid 999 --gid 999` and
@@ -1048,7 +1048,7 @@ Use exactly one of these deployment paths:
      --entrypoint=/usr/bin/setpriv \
      --mount=type=bind,source=/etc/rustbgpd,target=/etc/rustbgpd,readonly \
      --mount=type=bind,source=/var/lib/rustbgpd,target=/var/lib/rustbgpd \
-     ghcr.io/lance0/rustbgpd:0.90.3 \
+     ghcr.io/lance0/rustbgpd:0.90.4 \
      --reuid=999 --regid=999 --clear-groups \
      --inh-caps=-all,+net_bind_service \
      --ambient-caps=-all,+net_bind_service \
@@ -1306,7 +1306,7 @@ sudo install -m 0644 examples/systemd/rustbgpd-container.service \
   /etc/systemd/system/rustbgpd-container.service
 sudo install -d -m 0755 /etc/default
 sudo tee /etc/default/rustbgpd-container >/dev/null <<'EOF'
-RUSTBGPD_IMAGE=ghcr.io/lance0/rustbgpd:0.90.3
+RUSTBGPD_IMAGE=ghcr.io/lance0/rustbgpd:0.90.4
 EOF
 sudo chown root:root /etc/default/rustbgpd-container
 sudo chmod 0644 /etc/default/rustbgpd-container
@@ -1351,7 +1351,7 @@ docker run --rm \
   --cap-add=NET_RAW \
   --entrypoint=/usr/bin/setpriv \
   --mount=type=bind,source=/etc/rustbgpd,target=/etc/rustbgpd,readonly \
-  ghcr.io/lance0/rustbgpd:0.90.3 \
+  ghcr.io/lance0/rustbgpd:0.90.4 \
   --reuid=999 --regid=999 --clear-groups \
   --inh-caps=-all,+net_bind_service,+net_raw \
   --ambient-caps=-all,+net_bind_service,+net_raw \
@@ -1936,7 +1936,37 @@ it. An upgrade over a running daemon leaves the old binary running, and the
 package says a restart is required; `rbgp health` reports the version of the
 running daemon, not the file on disk.
 
+When comparing reports across the upgrade from v0.90.4 or earlier:
+
+- Some metrics keep their name and labels but count differently. Export
+  `bgp_policy_eval_errors_total` includes failures that an update group
+  shares, so `BgpPolicyEvalErrors` can fire for an old policy fault. Peer
+  identity, retention and missing-policy gauges exist before the first
+  session. The CHANGELOG upgrade notes list the other series.
+- BMP collectors with `loc_rib` reconnect when the daemon loses a live
+  Loc-RIB change. This is not a BGP session flap.
+- `GetHealth.total_routes` now counts best routes across all families. The
+  old count included only unicast. Use the two unicast `bgp_rib_loc_prefixes`
+  series if you need the previous scope.
+- A sent NOTIFICATION event, `bgp_notifications_sent_total` and the
+  NOTIFICATION part of `bgp_messages_sent_total` now require the writer to
+  accept the frame. Failed queue attempts no longer count. This is not a
+  delivery receipt. Look for send-hold expiry on session loss instead.
+- Session and NOTIFICATION events use `primary` after promotion. An empty
+  `old_state` on a `session_state_changed` event marks a promotion snapshot.
+  gNMI ON_CHANGE ignores pending candidates.
+- For BFD and FIB, `missed_count` counts lost data events before filtering.
+  It can combine several gaps and includes events outside your filter.
+- Discard rejected-route pages and restart the walk on `ABORTED`. For a
+  VPN or labeled family with Add-Path send, single-path export explain
+  returns `FAILED_PRECONDITION`. List advertised paths instead.
+
 ### Upgrade
+
+When upgrading from v0.90.4 or earlier, a stale neighbor can now report nonzero
+lifetime message totals in text and JSON. Use `stale`, not a zero message
+count, to detect a missing session snapshot. Pass the address family only
+once on VPN, labeled and BGP-LS route listings.
 
 1. Read the target release's CHANGELOG section and verify the downloaded
    package against its release checksum. Config compatibility is not assumed
@@ -1992,11 +2022,14 @@ running daemon, not the file on disk.
    runtime-config settlement owner is still settling, when the file resolves
    to a different RFC 8212 epoch/posture than the live daemon runs, and
    whenever the evidence is unavailable or denied. It never confirms, aborts,
-   rewrites, or stops anything. A green result is an observation at one
-   instant (human output says `Pre-upgrade observation as of unix <t>`; JSON
-   carries `observed_at_unix_seconds`), not a fence: a transaction can still
-   start after it, which is why step 3 stops the daemon and then repeats these
-   checks. See
+   rewrites, or stops anything. The checks run at different times. A transaction
+   can start after its status check but before the last check finishes. JSON
+   now includes `observation_started_at_unix_seconds`; the existing
+   `observed_at_unix_seconds` marks the end of the checks, not an atomic
+   snapshot. A known panic report fails doctor (exit 2) even without an
+   attachment. An unknown inventory alone warns (exit 0). Check the bundle's
+   `sections.crashes` and `sections.session_events` for incomplete evidence.
+   Stop the daemon as in step 3 and repeat the offline checks. See
    [the check reference](../reference/operations.md#pre-upgrade-checks).
 
    When the installed release is v0.64.0 or earlier, also clear retired

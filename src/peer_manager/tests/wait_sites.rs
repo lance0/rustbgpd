@@ -4318,9 +4318,12 @@ async fn dropping_the_manager_aborts_detached_snapshots() {
 async fn session_replaced_mid_snapshot_reports_the_row_stale() {
     let (rib_tx, _rib_rx) = mpsc::channel(16);
     let (mut manager, _operator_tx, mut first, _second) = detach_fixture(rib_tx, 4, 16);
+    let label = manager.peer_metric_label(&key(DETACH_FIRST));
+    manager.metrics.record_message_sent(&label, "keepalive");
     first.hold.store(true, Ordering::SeqCst);
     let infos = admit_list_peers(&mut manager).await;
     // The predecessor session exits with the admitted query unanswered.
+    manager.metrics.record_message_sent(&label, "update");
     let (state_reply, resume) = held_state_query(&mut first).await;
     drop((state_reply, resume));
     drop(first);
@@ -4332,6 +4335,11 @@ async fn session_replaced_mid_snapshot_reports_the_row_stale() {
     assert!(
         row(&infos, DETACH_FIRST).stale,
         "the exited predecessor's row is unavailable"
+    );
+    assert_eq!(
+        row(&infos, DETACH_FIRST).messages_sent,
+        1,
+        "counter at admission"
     );
     assert_eq!(
         replacement.queued(),

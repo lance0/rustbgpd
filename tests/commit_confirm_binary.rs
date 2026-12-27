@@ -1223,15 +1223,214 @@ fn streamed_config_calls_name_an_unusable_plan_folder() {
     let candidate = lab.candidate_path.to_str().unwrap();
     let plan = ["--json", "config", "plan", candidate];
     let snapshot = "--expected-runtime-snapshot-token";
+    // Without a plan token, `config apply` would ask for a plan first.
     let apply = ["config", "apply", candidate, snapshot, "any"];
-    for args in [&plan[..], &apply[..]] {
+    let apply = [&apply[..], &["--plan-token", "any"]].concat();
+    for (args, call) in [(&plan[..], "planning"), (&apply[..], "apply")] {
         let output = rbgp(&lab.grpc_addr, args);
         assert!(!output.status.success(), "{output:?}");
-        named(&String::from_utf8_lossy(&output.stderr), args[1]);
+        let error = String::from_utf8_lossy(&output.stderr);
+        named(&error, call);
+        let refusal = format!("streamed config {call} storage is unavailable");
+        assert!(error.contains(&refusal), "{error}");
     }
     std::fs::remove_file(&folder).unwrap();
     rbgp_json(&lab.grpc_addr, &plan);
     assert!(folder.is_dir());
+}
+
+/// The reasons a program sees on the wire during one commit-confirm window.
+#[test]
+fn a_client_reads_the_reasons_of_a_confirm_window() {
+    use rustbgpd_api::proto;
+
+    const WINDOW: &str = "reasons";
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+    let daemon = lab.spawn("daemon.stderr.log");
+    let candidate_toml = std::fs::read_to_string(&lab.candidate_path).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let channel = runtime.block_on(async {
+        tonic::transport::Endpoint::from_shared(lab.grpc_addr.clone())
+            .unwrap()
+            .timeout(Duration::from_secs(30))
+            .connect()
+            .await
+            .unwrap()
+    });
+    let config = proto::config_service_client::ConfigServiceClient::new(channel.clone());
+    // One refused call. The reason is plain text inside the encoded detail.
+    // Its copy of the message must be equal: grpcio-status raises an error
+    // when the two differ.
+    let refused = |status: Result<(), tonic::Status>, reason: &str| {
+        let status = status.expect_err("the daemon must refuse this call");
+        let details = String::from_utf8_lossy(status.details()).into_owned();
+        assert!(details.contains(status.message()), "{status:?}");
+        assert!(details.contains(reason), "{status:?}");
+        assert!(details.contains("google.rpc.ErrorInfo"), "{status:?}");
+    };
+    let apply = |confirm_id: &str| {
+        let mut config = config.clone();
+        let request = proto::ApplyConfigTransactionRequest {
+            candidate_toml: candidate_toml.clone(),
+            expected_runtime_snapshot_token: "not-the-current-snapshot".to_string(),
+            confirm_id: confirm_id.to_string(),
+            confirm_timeout_seconds: 600,
+            ..Default::default()
+        };
+        runtime.block_on(async move { config.apply_config_transaction(request).await.map(drop) })
+    };
+    let confirm = |confirm_id: &str| {
+        let mut config = config.clone();
+        let request = proto::ConfirmConfigTransactionRequest {
+            confirm_id: confirm_id.to_string(),
+        };
+        runtime.block_on(async move { config.confirm_config_transaction(request).await.map(drop) })
+    };
+    let abort = |confirm_id: &str| {
+        let mut config = config.clone();
+        let request = proto::AbortConfigTransactionRequest {
+            confirm_id: confirm_id.to_string(),
+        };
+        runtime.block_on(async move { config.abort_config_transaction(request).await.map(drop) })
+    };
+
+    refused(confirm(WINDOW), "CONFIG_NO_PENDING_TRANSACTION");
+    refused(confirm(""), "CONFIG_INVALID_REQUEST");
+    refused(apply(WINDOW), "CONFIG_REPLAN_REQUIRED");
+    // A TOML error quotes its line and then names the cause. With a long line,
+    // both must reach a client that limits the size of the headers. The line
+    // can hold a password, so it must not reach the daemon's log.
+    let long_line = format!(
+        "x = [{} oops, \"middle-of-the-line\", {}]",
+        "\"192.0.2.0/24\", ".repeat(1_000),
+        "\"192.0.2.0/24\", ".repeat(1_000)
+    );
+    std::fs::write(&lab.candidate_path, &long_line).unwrap();
+    let output = rbgp(
+        &lab.grpc_addr,
+        &["config", "plan", lab.candidate_path.to_str().unwrap()],
+    );
+    std::fs::write(&lab.candidate_path, &candidate_toml).unwrap();
+    let printed = String::from_utf8_lossy(&output.stderr).into_owned();
+    let mut planner = config.clone();
+    let plan = runtime.block_on(async move {
+        planner
+            .plan_config_transaction(proto::PlanConfigTransactionRequest {
+                candidate_toml: long_line,
+                ..Default::default()
+            })
+            .await
+            .map(drop)
+    });
+    let status = plan.as_ref().unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+    for text in [&printed, status.message()] {
+        for part in [
+            "candidate runtime config:1:",
+            " ... [truncated] ... ",
+            "string values must be quoted",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        assert!(text.len() < 1_700 && !text.contains("middle-of-the-line"));
+    }
+    assert!(!daemon.stderr().contains("middle-of-the-line"));
+    refused(plan, "CONFIG_INVALID_REQUEST");
+
+    lab.apply_confirmed(&daemon, WINDOW, "600");
+    // A repeated apply after a lost reply, and an ID that has ended.
+    refused(apply(WINDOW), "CONFIG_TRANSACTION_PENDING");
+    refused(confirm("ended-before"), "CONFIG_TRANSACTION_PENDING");
+    refused(abort("ended-before"), "CONFIG_TRANSACTION_PENDING");
+    // The single-object calls are blocked too, but name no reason.
+    let mut neighbors = proto::neighbor_service_client::NeighborServiceClient::new(channel);
+    let add = runtime.block_on(async move {
+        neighbors
+            .add_neighbor(proto::AddNeighborRequest {
+                intent: Some(proto::NeighborCreateIntent {
+                    config: Some(proto::NeighborConfig {
+                        address: "198.51.100.7".to_string(),
+                        remote_asn: 65007,
+                        ..Default::default()
+                    }),
+                    override_mask: Some(Default::default()),
+                }),
+            })
+            .await
+            .unwrap_err()
+    });
+    let set = lab
+        .try_gnmi_set(Vec::new(), vec![peer_as("198.51.100.7", 65007)], None)
+        .unwrap_err();
+    for status in [add, set] {
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
+        assert!(status.message().contains("is blocked"), "{status:?}");
+        assert!(status.details().is_empty(), "{status:?}");
+    }
+
+    abort(WINDOW).expect("the owner's abort must succeed");
+    refused(abort(WINDOW), "CONFIG_NO_PENDING_TRANSACTION");
+}
+
+/// A rollback cannot take over an open confirm window, with or without a
+/// confirm ID of its own. The refusal names the open one and changes nothing.
+#[test]
+fn a_rollback_in_the_confirm_window_is_refused_and_changes_nothing() {
+    use rustbgpd_api::proto;
+
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+    let daemon = lab.spawn("daemon.stderr.log");
+    lab.history_with(1);
+    lab.apply_confirmed(&daemon, "open-window", "600");
+    let state = || {
+        let files = [
+            &lab.config_path,
+            &lab.locator_path,
+            &lab.metadata_path,
+            &lab.raw_path,
+        ];
+        (
+            lab.effective(),
+            lab.history_with(2),
+            files.map(|path| std::fs::read(path).unwrap()),
+        )
+    };
+    let before = state();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for confirm_id in ["", "another-window"] {
+        let status = runtime.block_on(async {
+            proto::config_service_client::ConfigServiceClient::connect(lab.grpc_addr.clone())
+                .await
+                .unwrap()
+                .rollback_config_transaction(proto::RollbackConfigTransactionRequest {
+                    index: 1,
+                    confirm_id: confirm_id.to_string(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+        });
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
+        assert!(status.message().contains("\"open-window\""), "{status:?}");
+        assert!(status.message().contains("awaiting confirmation"));
+        let details = String::from_utf8_lossy(status.details()).into_owned();
+        assert!(details.contains("CONFIG_TRANSACTION_PENDING"), "{status:?}");
+        assert_eq!(state(), before, "confirm ID {confirm_id:?}");
+    }
+    // The owner still undoes its own change.
+    let abort = rbgp_json(
+        &lab.grpc_addr,
+        &["--json", "config", "abort", "open-window"],
+    );
+    assert_eq!(abort["confirmation"]["status"], "aborted", "{abort}");
 }
 
 #[test]
@@ -1585,10 +1784,7 @@ fn a_new_config_that_names_a_missing_or_invalid_file_changes_nothing() {
             (&["--json", "config", "plan", candidate], token_error),
             (&apply, token_error),
             (&confirmed, token_error),
-            (
-                &["--json", "config", "rollback", "1"],
-                "missing, unreadable, or changed",
-            ),
+            (&["--json", "config", "rollback", "1"], token_error),
         ] {
             let output = rbgp(&lab.grpc_addr, args);
             assert!(!output.status.success(), "{args:?}: {output:?}");
@@ -2282,10 +2478,13 @@ fn doctor_pre_upgrade_stops_on_pending_confirmation_and_passes_after_settlement(
     let (code, report) = doctor("pre-upgrade-1.tar.gz");
     assert_eq!(code, Some(0), "green pre-upgrade run: {report}");
     assert_eq!(report["pre_upgrade"]["ok"], true, "{report}");
-    assert!(
-        report["pre_upgrade"]["observed_at_unix_seconds"].is_u64(),
-        "{report}"
-    );
+    let start = report["pre_upgrade"]["observation_started_at_unix_seconds"]
+        .as_u64()
+        .unwrap();
+    let end = report["pre_upgrade"]["observed_at_unix_seconds"]
+        .as_u64()
+        .unwrap();
+    assert!(start <= end, "{report}");
     for name in [
         "upgrade.transaction",
         "upgrade.settlement",
@@ -2294,8 +2493,8 @@ fn doctor_pre_upgrade_stops_on_pending_confirmation_and_passes_after_settlement(
         let (status, detail) = check(&report, name);
         assert_eq!(status, "ok", "{name}: {detail}");
         assert!(
-            detail.contains("as of unix"),
-            "{name} must be dated: {detail}"
+            detail.contains(&format!("from unix {start} through unix {end}")),
+            "{name} must identify its observation window: {detail}"
         );
     }
 
@@ -3436,4 +3635,151 @@ fn a_reload_refused_in_the_confirm_window_keeps_the_waiting_edits() {
     let output = rbgp(&lab.grpc_addr, &[apply.as_slice(), &token].concat());
     assert!(!output.status.success(), "{output:?}");
     lab.assert_edit_waits("after the refused apply");
+}
+
+/// Rolling back or previewing a retained config-history entry that validation
+/// now refuses must name the offending setting and validation reason, state
+/// that nothing was changed, keep `FAILED_PRECONDITION`, and omit secrets.
+#[test]
+fn actual_binary_rollback_and_preview_explain_refused_history_entry_without_leaking_secrets() {
+    use sha2::{Digest as _, Sha256};
+
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+    let daemon = lab.spawn("first.stderr.log");
+
+    // Apply a valid second config so config history has two retained v2 rows.
+    let applied = lab.apply_with(lab.candidate_path.to_str().unwrap(), &["--json"]);
+    assert!(applied.status.success(), "{applied:?}");
+    let _ = lab.history_with(2);
+    daemon.sigterm();
+
+    // Rewrite the older retained v2 history row (sequence 1) to hold a setting
+    // validation refuses alongside an md5_password secret, updating its
+    // envelope digests so it passes integrity checks and reaches validation.
+    let history_dir = lab.journal_path.parent().unwrap().join("config-history");
+    let older_path = std::fs::read_dir(&history_dir)
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .contains("-00000000000000000001-")
+        })
+        .expect("expected sequence 1 v2 history row")
+        .path();
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&older_path).unwrap()).unwrap();
+    let original_toml = envelope["normalized_toml"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .filter(|line| line.trim() != "neighbors = []")
+        .collect::<Vec<_>>()
+        .join("\n");
+    let refused_toml = format!(
+        "{original_toml}\n[[neighbors]]\naddress = \"192.0.2.77\"\nremote_asn = 65077\nmd5_password = \"binary-history-secret\"\ndiscard_path_attributes = [8]\n"
+    );
+    let toml_sha: [u8; 32] = Sha256::digest(refused_toml.as_bytes()).into();
+    let mut source_digest = Sha256::new();
+    source_digest.update(b"rustbgpd.config-source.v2\0");
+    source_digest.update((toml_sha.len() as u64).to_be_bytes());
+    source_digest.update(toml_sha);
+    source_digest.update(8u64.to_be_bytes());
+    source_digest.update(0u64.to_be_bytes());
+    source_digest.update(8u64.to_be_bytes());
+    source_digest.update(0u64.to_be_bytes());
+    let source_sha: [u8; 32] = source_digest.finalize().into();
+    let to_hex = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let toml_hex = to_hex(toml_sha);
+    let source_hex = to_hex(source_sha);
+    #[derive(serde::Serialize)]
+    struct CanonicalManifest {
+        toml_sha256: String,
+        rpol_units: Vec<serde_json::Value>,
+        datasets: Vec<serde_json::Value>,
+    }
+    #[derive(serde::Serialize)]
+    struct CanonicalEnvelope {
+        version: u64,
+        sequence: u64,
+        timestamp_unix_seconds: u64,
+        sha256: String,
+        source_sha256: String,
+        normalized_toml: String,
+        manifest: CanonicalManifest,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        principal: Option<String>,
+    }
+    let version = envelope["version"].as_u64().unwrap();
+    let sequence = envelope["sequence"].as_u64().unwrap();
+    let timestamp = envelope["timestamp_unix_seconds"].as_u64().unwrap();
+    let principal = envelope
+        .get("principal")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let canonical = CanonicalEnvelope {
+        version,
+        sequence,
+        timestamp_unix_seconds: timestamp,
+        sha256: toml_hex.clone(),
+        source_sha256: source_hex.clone(),
+        normalized_toml: refused_toml,
+        manifest: CanonicalManifest {
+            toml_sha256: toml_hex,
+            rpol_units: Vec::new(),
+            datasets: Vec::new(),
+        },
+        principal,
+    };
+    let mut bytes = serde_json::to_vec(&canonical).unwrap();
+    bytes.push(b'\n');
+    let rewritten_path = history_dir.join(format!(
+        "v{version}-{sequence:020}-{timestamp}-{source_hex}.json"
+    ));
+    std::fs::remove_file(&older_path).unwrap();
+    std::fs::write(&rewritten_path, bytes).unwrap();
+    std::fs::set_permissions(&rewritten_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let daemon = lab.spawn("second.stderr.log");
+    let before = std::fs::read_to_string(&lab.config_path).unwrap();
+
+    for (args, expected_exit) in [
+        (&["config", "diff", "--history", "1"][..], 2),
+        (&["config", "rollback", "1"][..], 1),
+    ] {
+        let output = rbgp(&lab.grpc_addr, args);
+        assert_eq!(
+            output.status.code(),
+            Some(expected_exit),
+            "{args:?}: {output:?}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.starts_with("Error: precondition failed:"),
+            "{args:?}: expected FAILED_PRECONDITION, got: {stderr}"
+        );
+        assert!(
+            stderr.contains("discard_path_attributes")
+                && stderr.contains("route_server_client = true")
+                && stderr.contains("nothing was changed"),
+            "{args:?}: expected setting, validation reason, and no-change note: {stderr}"
+        );
+        assert!(
+            !stderr.contains("external source is missing, unreadable, or changed"),
+            "{args:?}: must not blame external sources: {stderr}"
+        );
+        assert!(
+            !stderr.contains("binary-history-secret"),
+            "{args:?}: must not leak secret: {stderr}"
+        );
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(&lab.config_path).unwrap(),
+        before,
+        "refused rollback must not change the config file"
+    );
+    daemon.sigterm();
 }

@@ -228,7 +228,7 @@ struct Collector {
 }
 
 struct CachedPeerUp {
-    addr: std::net::IpAddr,
+    peer_info: crate::BmpPeerInfo,
     encoded: [Bytes; 2],
     epoch: Arc<crate::types::BmpPeerEpoch>,
 }
@@ -244,11 +244,12 @@ pub struct BmpManager {
     collectors: Vec<Collector>,
     /// Latest encoded `PeerUp` message per neighbor
     /// ([`BmpPeerInfo::neighbor`](crate::BmpPeerInfo::neighbor)), with its
-    /// address for replay order and one encoding per BMP version (indexed
-    /// by [`BmpVersion::idx`]).
+    /// identity for replay order and a lost Peer Down, and one encoding per
+    /// BMP version (indexed by [`BmpVersion::idx`]).
     peer_up_cache: std::collections::HashMap<u64, CachedPeerUp>,
     /// Coalesce lost Peer Downs without queuing another task per abort.
     abandoned: Arc<tokio::sync::Notify>,
+    loc_rib_loss: Arc<tokio::sync::Notify>,
     /// One metadata-only explicit replay per neighbor; generation enrollment is fixed.
     outbound_replays: std::collections::HashMap<u64, OutboundReplayEnrollment>,
     /// RFC 9069 Loc-RIB instance-peer identity. `None` = no collector
@@ -358,6 +359,7 @@ impl BmpManager {
             collectors,
             peer_up_cache: std::collections::HashMap::new(),
             abandoned: Arc::default(),
+            loc_rib_loss: Arc::default(),
             outbound_replays: std::collections::HashMap::new(),
             loc_rib: None,
             dump_tx: None,
@@ -383,6 +385,35 @@ impl BmpManager {
         self
     }
 
+    /// Notify this manager of a lost live Loc-RIB change even when its
+    /// event channel has no space and no later change is forthcoming.
+    #[must_use]
+    pub fn loc_rib_loss_signal(&self) -> Arc<tokio::sync::Notify> {
+        self.loc_rib_loss.clone()
+    }
+
+    async fn reset_loc_rib_collectors(&mut self) {
+        for id in 0..self.collectors.len() {
+            let collector = &self.collectors[id];
+            if collector.filter.loc_rib
+                && let Some(generation) = collector.phase.generation()
+            {
+                self.disconnect_current(id, generation);
+            }
+        }
+        // Do not replay an old announcement after a new dump which omits
+        // its lost withdrawal. Process just the FIFO prefix already queued
+        // before another bootstrap; ordinary peers still need their events.
+        for _ in 0..self.event_rx.len() {
+            let Ok(event) = self.event_rx.try_recv() else {
+                break;
+            };
+            if !matches!(event, BmpEvent::LocRibRouteMonitoring { .. }) {
+                self.handle_event(&event).await;
+            }
+        }
+    }
+
     /// Run the manager loop. Receives events, encodes, and fans out.
     /// Returns when both channels are closed or an explicit shutdown is
     /// requested.
@@ -392,7 +423,8 @@ impl BmpManager {
 
         while events_open || control_open {
             tokio::select! {
-                () = self.abandoned.notified() => self.evict_abandoned(),
+                () = self.abandoned.notified() => self.evict_abandoned().await,
+                () = self.loc_rib_loss.notified() => self.reset_loc_rib_collectors().await,
                 maybe_event = self.event_rx.recv(), if events_open => {
                     if let Some(event) = maybe_event {
                         self.handle_event(&event).await;
@@ -823,16 +855,29 @@ impl BmpManager {
             .is_some_and(|up| !up.epoch.abandoned())
     }
 
-    fn evict_abandoned(&mut self) {
-        self.peer_up_cache.retain(|peer, up| {
-            if !up.epoch.abandoned() {
-                return true;
-            }
-            if let Some((replay, _)) = self.outbound_replays.remove(peer) {
+    /// Send the Peer Down that an abandoned session could not queue. Its
+    /// later events are ignored and a successor's Peer Up comes after this,
+    /// so collectors keep their connections and the views of other peers,
+    /// which a reconnect would not rebuild.
+    async fn evict_abandoned(&mut self) {
+        let lost: Vec<_> = self
+            .peer_up_cache
+            .extract_if(|_, up| up.epoch.abandoned())
+            .collect();
+        for (peer, up) in lost {
+            if let Some((replay, _)) = self.outbound_replays.remove(&peer) {
                 replay.cancel();
             }
-            false
-        });
+            let down = BmpEvent::PeerDown {
+                peer_info: crate::BmpPeerInfo {
+                    timestamp: std::time::SystemTime::now(),
+                    ..up.peer_info
+                },
+                reason: crate::PeerDownReason::LocalNoNotification(0),
+            };
+            self.fan_out(|version| Self::encode_event(&down, version))
+                .await;
+        }
     }
 
     async fn handle_event(&mut self, event: &BmpEvent) {
@@ -848,6 +893,15 @@ impl BmpManager {
             BmpEvent::PeerUp {
                 peer_info, epoch, ..
             } => {
+                // A successor can beat the abandonment wake. Do not overwrite
+                // the only record that collectors still need a Peer Down.
+                if self
+                    .peer_up_cache
+                    .get(&peer_info.neighbor)
+                    .is_some_and(|up| up.epoch.abandoned())
+                {
+                    self.evict_abandoned().await;
+                }
                 if let Some((replay, _)) = self.outbound_replays.remove(&peer_info.neighbor) {
                     replay.cancel();
                 }
@@ -868,7 +922,7 @@ impl BmpManager {
                 self.peer_up_cache.insert(
                     peer_info.neighbor,
                     CachedPeerUp {
-                        addr: peer_info.peer_addr,
+                        peer_info: peer_info.clone(),
                         encoded,
                         epoch: Arc::clone(epoch),
                     },
@@ -922,7 +976,8 @@ impl BmpManager {
                 sender,
                 bootstrap,
             } => {
-                self.handle_collector_connected(collector_id, collector_addr, sender, bootstrap);
+                self.handle_collector_connected(collector_id, collector_addr, sender, bootstrap)
+                    .await;
                 false
             }
             BmpControlEvent::CollectorDisconnected {
@@ -1036,7 +1091,7 @@ impl BmpManager {
         }
     }
 
-    fn handle_collector_connected(
+    async fn handle_collector_connected(
         &mut self,
         collector_id: usize,
         collector_addr: SocketAddr,
@@ -1053,8 +1108,10 @@ impl BmpManager {
         }
 
         self.cancel_dump(collector_id);
-        // The connect control message can win the select over the wake.
-        self.evict_abandoned();
+        // The connect control message can win the select over the wake. The
+        // connection this one replaces needs no Peer Down.
+        self.collectors[collector_id].phase = CollectorPhase::Disconnected;
+        self.evict_abandoned().await;
         let collector = &mut self.collectors[collector_id];
         let generation = collector.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let addr_label = collector.addr.to_string();
@@ -1063,7 +1120,7 @@ impl BmpManager {
         // Stable ordering makes reconnect behavior deterministic without
         // retaining any history beyond the current Peer Up cache.
         let mut peers: Vec<_> = self.peer_up_cache.iter().collect();
-        peers.sort_unstable_by_key(|&(&neighbor, up)| (up.addr, neighbor));
+        peers.sort_unstable_by_key(|&(&neighbor, up)| (up.peer_info.peer_addr, neighbor));
         let mut messages = Vec::with_capacity(peers.len() + usize::from(collector.filter.loc_rib));
         messages.extend(
             peers
@@ -2607,7 +2664,9 @@ mod tests {
         .with_loc_rib(loc_rib_config(), dump_tx);
         let (bad_sender, _bad_receiver) = mpsc::channel(1);
         let (bad_bootstrap, _bad_bootstrap_rx) = tokio::sync::oneshot::channel();
-        manager.handle_collector_connected(0, collector_addr(1), bad_sender, bad_bootstrap);
+        manager
+            .handle_collector_connected(0, collector_addr(1), bad_sender, bad_bootstrap)
+            .await;
         assert!(!collector_series_exists(
             &metrics,
             "bmp_loc_rib_dump_live_buffer_depth",
@@ -2615,7 +2674,9 @@ mod tests {
         ));
         let (sender, _receiver) = mpsc::channel(4);
         let (bootstrap_tx, bootstrap_rx) = tokio::sync::oneshot::channel();
-        manager.handle_collector_connected(0, addr, sender, bootstrap_tx);
+        manager
+            .handle_collector_connected(0, addr, sender, bootstrap_tx)
+            .await;
         let generation = bootstrap_rx.await.unwrap().generation;
         assert_live_buffer_gauges(&metrics, addr, 0, 0);
 
@@ -2948,7 +3009,9 @@ mod tests {
             .try_send(Bytes::from_static(b"replacement prefill"))
             .unwrap();
         let (bootstrap_tx, bootstrap_rx) = tokio::sync::oneshot::channel();
-        manager.handle_collector_connected(0, addr, second_tx, bootstrap_tx);
+        manager
+            .handle_collector_connected(0, addr, second_tx, bootstrap_tx)
+            .await;
         let bootstrap = bootstrap_rx.await.unwrap();
         assert_eq!(bootstrap.messages.len(), 1, "failed PeerUp must be cached");
         manager.handle_bootstrap_complete(0, bootstrap.generation);
@@ -2970,7 +3033,9 @@ mod tests {
 
         let (third_tx, _third_rx) = mpsc::channel(1);
         let (bootstrap_tx, bootstrap_rx) = tokio::sync::oneshot::channel();
-        manager.handle_collector_connected(0, addr, third_tx, bootstrap_tx);
+        manager
+            .handle_collector_connected(0, addr, third_tx, bootstrap_tx)
+            .await;
         assert!(
             bootstrap_rx.await.unwrap().messages.is_empty(),
             "failed PeerDown must remove cache entry before reset"

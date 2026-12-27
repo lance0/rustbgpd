@@ -105,6 +105,83 @@ impl Service<Request<Body>> for SummaryService {
     }
 }
 
+/// Errors without a reason pass only this layer. It must shorten them in the
+/// headers and in the trailers that end a stream, and touch nothing else.
+#[tokio::test]
+async fn a_long_error_is_cut_in_headers_and_trailers() {
+    use hyper::body::{Body as HttpBody, Frame};
+
+    struct Trailers(Option<http::HeaderMap>);
+    impl HttpBody for Trailers {
+        type Data = bytes::Bytes;
+        type Error = Status;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            Poll::Ready(self.0.take().map(|trailers| Ok(Frame::trailers(trailers))))
+        }
+    }
+
+    for text in [
+        "short".to_string(),
+        "\u{20ac}".repeat(512),
+        format!("policy {} is unknown", "\u{20ac}".repeat(9_000)),
+    ] {
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        metadata.insert("kept", "yes".parse().unwrap());
+        let status = Status::with_details_and_metadata(
+            tonic::Code::NotFound,
+            text.clone(),
+            bytes::Bytes::from_static(b"opaque\xff"),
+            metadata,
+        );
+        for in_trailers in [false, true] {
+            let status = status.clone();
+            let inner = tower::service_fn(move |_: Request<Body>| {
+                let mut headers = status.clone().into_http::<Body>().into_parts().0.headers;
+                let mut response = Response::new(Body::empty());
+                if in_trailers {
+                    *response.body_mut() = Body::new(Trailers(Some(headers)));
+                } else {
+                    std::mem::swap(response.headers_mut(), &mut headers);
+                }
+                std::future::ready(Ok::<_, Infallible>(response))
+            });
+            let context = tier_test_context(
+                "tcp",
+                AuthTier::OperatorOnly,
+                GrpcAuthnKind::None,
+                "test",
+                PrincipalRole::Operator,
+            );
+            let mut service = GrpcAuthzLayer::new(context, BgpMetrics::new()).layer(inner);
+            let request = Request::builder()
+                .uri("/rustbgpd.v1.EventService/WatchEvents")
+                .body(Body::empty())
+                .unwrap();
+            let (head, mut body) = service.call(request).await.unwrap().into_parts();
+            let headers = if in_trailers {
+                std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_trailers()
+                    .unwrap()
+            } else {
+                head.headers
+            };
+            let received = Status::from_header_map(&headers).unwrap();
+            assert_eq!(received.code(), tonic::Code::NotFound);
+            assert_eq!(received.message(), cut_error_message(text.clone()));
+            assert!(received.message().len() <= 1_536);
+            assert_eq!(received.details(), b"opaque\xff");
+            assert_eq!(received.metadata().get("kept").unwrap(), "yes");
+        }
+    }
+}
+
 #[derive(Clone)]
 struct RoleCaptureService(Arc<Mutex<Option<PrincipalRole>>>);
 

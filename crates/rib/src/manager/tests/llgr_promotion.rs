@@ -231,13 +231,9 @@ fn run_timer_case(family: (Afi, Safi), excluded: u8, promote: bool) -> usize {
     if sibling(family).is_some() {
         announce_case(&mut manager, family, 100, true);
     }
-    let initial_count = manager.loc_rib.len();
+    let initial_count = manager.loc_rib.total_best_routes();
     let removed = if promote { 1 } else { 3 };
-    let final_count = if family.1 == Safi::Unicast {
-        initial_count - removed
-    } else {
-        initial_count
-    };
+    let final_count = initial_count - removed;
     let original_deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     manager
         .llgr_stale_deadlines
@@ -376,7 +372,7 @@ fn run_timer_case(family: (Afi, Safi), excluded: u8, promote: bool) -> usize {
             .all(|(_, count)| (final_count..=initial_count).contains(count))
     );
     assert_eq!(observations.last().unwrap().1, final_count);
-    assert_eq!(manager.loc_rib.len(), final_count);
+    assert_eq!(manager.loc_rib.total_best_routes(), final_count);
     if family.1 == Safi::Unicast {
         let counts: Vec<_> = observations
             .iter()
@@ -657,6 +653,10 @@ fn run_with_readiness_observations(
         let pending = Arc::clone(&pending);
         let observations = Arc::clone(&observations);
         move |stage| {
+            // These two only mark the ends of a unit; no query is answered.
+            if stage.ends_with("_before") || stage.ends_with("_after") {
+                return;
+            }
             if let Some((previous, mut reply)) = pending.lock().unwrap().take() {
                 let count = reply
                     .try_recv()
@@ -1051,7 +1051,7 @@ fn run_llgr_expiry_case_with_fresh(
         announce_fresh(&mut manager, family, index);
     }
     make_llgr_expiry_due(&mut manager, peer, family);
-    let initial_count = manager.loc_rib.len();
+    let initial_count = manager.loc_rib.total_best_routes();
 
     // Growth recorded during setup is not the expiry's.
     crate::orr::rebuild_growth::take();
@@ -1064,26 +1064,15 @@ fn run_llgr_expiry_case_with_fresh(
         0,
         "{family:?}: expiry purges the family"
     );
-    // Readiness serves the Loc-RIB count as each completed withdrawal
-    // publishes it: every unicast selection step drops exactly one prefix,
-    // other families leave the count alone, and the owner's final answer is
-    // the settled count.
-    let final_count = if family.1 == Safi::Unicast {
-        initial_count - usize::from(routes)
-    } else {
-        initial_count
-    };
+    // Every completed withdrawal drops one selected route in any family.
+    let final_count = initial_count - usize::from(routes);
     let selections: Vec<_> = observations
         .iter()
         .filter_map(|&(stage, count)| (stage == "selection_recompute").then_some(count))
         .collect();
-    let expected_selections: Vec<_> = if family.1 == Safi::Unicast {
-        (1..=usize::from(routes))
-            .map(|removed| initial_count - removed)
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let expected_selections: Vec<_> = (1..=usize::from(routes))
+        .map(|removed| initial_count - removed)
+        .collect();
     assert_eq!(
         selections, expected_selections,
         "{family:?}: every completed withdrawal publishes its exact count"
@@ -1114,12 +1103,11 @@ fn run_llgr_expiry_case_with_fresh(
             .llgr_stale_deadlines
             .contains_key(&(peer, family.0, family.1))
     );
-    let expected = if family.1 == Safi::Unicast {
-        initial_count - usize::from(routes)
-    } else {
-        initial_count
-    };
-    assert_eq!(manager.loc_rib.len(), expected, "{family:?}");
+    assert_eq!(
+        manager.loc_rib.total_best_routes(),
+        final_count,
+        "{family:?}"
+    );
     assert_eq!(
         manager.ribs[&peer].maintained_stale_route_counts(),
         manager.ribs[&peer].scanned_stale_route_counts()
@@ -1388,7 +1376,7 @@ fn withdraw_cases(manager: &mut RibManager, family: (Afi, Safi), indexes: std::o
 /// entry removes them all.
 /// Every answered readiness count must lie between the settled and the
 /// initial Loc-RIB count, end on the settled count, and step down by one
-/// per completed unicast withdrawal.
+/// per completed withdrawal.
 fn run_gr_walk_case(
     family: (Afi, Safi),
     walk: GrWalk,
@@ -1443,17 +1431,21 @@ fn run_gr_walk_case(
         assert!(manager.adj_ribs_out[&peer].is_empty_all_families());
         manager.adj_ribs_out.remove(&peer);
     }
-    let initial = manager.loc_rib.len();
+    let initial = manager.loc_rib.total_best_routes();
     crate::orr::rebuild_growth::take();
     let (answered, observations) =
         run_with_readiness_observations(&mut manager, readiness_tx, work);
-    let removed = if family.1 == Safi::Unicast && walk != GrWalk::Entry {
-        usize::from(routes)
-    } else {
+    let removed = if walk == GrWalk::Entry {
         0
+    } else {
+        usize::from(routes)
     };
     let settled = initial - removed;
-    assert_eq!(manager.loc_rib.len(), settled, "{walk:?} {family:?}");
+    assert_eq!(
+        manager.loc_rib.total_best_routes(),
+        settled,
+        "{walk:?} {family:?}"
+    );
     let selections: Vec<_> = observations
         .iter()
         .filter_map(|&(stage, count)| (stage == "selection_recompute").then_some(count))
@@ -2047,7 +2039,7 @@ const REFRESH_FINISHES: [RefreshFinish; 3] = [
 ];
 
 /// The finish's key-collection, withdrawal and intern-cleanup units.
-const REFRESH_FINISH_UNITS: [&str; 3] = ["eorr_inventory", "eorr_sweep", "eorr_intern_cleanup"];
+const REFRESH_FINISH_UNITS: [&str; 3] = ["eorr_inventory", "eorr_sweep", "peer_attribute_gc"];
 
 /// Open a refresh window over `routes` routes of `family`, re-advertise
 /// nothing, and close it through `finish`'s actual caller under the
@@ -2077,7 +2069,7 @@ fn run_refresh_finish_case(
         Some(&usize::from(routes)),
         "{finish:?} {family:?}: the window snapshots every route"
     );
-    let initial = manager.loc_rib.len();
+    let initial = manager.loc_rib.total_best_routes();
     let (answered, observations) =
         run_with_readiness_observations(&mut manager, readiness_tx, |manager| match finish {
             RefreshFinish::Eorr => manager.handle_update(RibUpdate::EndRouteRefresh {
@@ -2113,13 +2105,13 @@ fn run_refresh_finish_case(
         0,
         "{finish:?} {family:?}: every unreplaced route is withdrawn"
     );
-    let removed = if safi == Safi::Unicast {
-        usize::from(routes)
-    } else {
-        0
-    };
+    let removed = usize::from(routes);
     let settled = initial - removed;
-    assert_eq!(manager.loc_rib.len(), settled, "{finish:?} {family:?}");
+    assert_eq!(
+        manager.loc_rib.total_best_routes(),
+        settled,
+        "{finish:?} {family:?}"
+    );
     let selections: Vec<_> = observations
         .iter()
         .filter_map(|&(stage, count)| (stage == "selection_recompute").then_some(count))

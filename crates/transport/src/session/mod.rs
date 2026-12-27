@@ -119,6 +119,7 @@ struct SessionTelemetryMetricLease {
     /// `flap_count`; shared with the peer manager across session restarts.
     flap_counter: NeighborCounters,
     active: bool,
+    outbound: Option<(prometheus::IntGauge, prometheus::IntGauge)>,
     state: SessionState,
     established_epoch_open: bool,
     down_reason: Option<SessionDownReason>,
@@ -133,6 +134,7 @@ impl SessionTelemetryMetricLease {
         active: bool,
     ) -> Self {
         Self {
+            outbound: active.then(|| metrics.claim_outbound_gauges(&peer)),
             metrics,
             peer,
             interface,
@@ -167,7 +169,19 @@ impl SessionTelemetryMetricLease {
         self.publish();
     }
 
+    fn claim_outbound(&mut self) {
+        self.outbound
+            .get_or_insert_with(|| self.metrics.claim_outbound_gauges(&self.peer));
+    }
+
+    fn set_slow(&self, slow: bool) {
+        if let Some((flag, _)) = &self.outbound {
+            flag.set(i64::from(slow));
+        }
+    }
+
     fn activate(&mut self, state: SessionState) {
+        self.claim_outbound();
         self.active = true;
         self.state = state;
         self.established_epoch_open = state == SessionState::Established;
@@ -536,6 +550,8 @@ pub(crate) struct PeerSession {
     /// KEEPALIVE and further input wait in `OpenConfirm` for `PeerManager`'s
     /// verdict, so a collision loser never reaches Established.
     collision_hold: fsm::CollisionHold,
+    /// The current FSM state was successfully queued in the primary role.
+    primary_state_reported: bool,
     /// Bounds the `OpenConfirm` wait for a collision verdict that never comes.
     collision_verdict_timer: Option<Pin<Box<Sleep>>>,
     /// An unpromoted inbound candidate fell to Idle, so its accepted
@@ -917,7 +933,7 @@ pub(crate) struct PeerSession {
     /// ASPA state.
     validation_retention: Option<validation_retention::ValidationRetention>,
     /// `bgp_import_retained_routes` as this session last set it.
-    retained_routes_published: Option<usize>,
+    retained_routes_published: Option<prometheus::IntGauge>,
 }
 
 /// What the accepted-prefix limits allow on top while import policy runs over
@@ -1455,6 +1471,13 @@ struct AcceptedTransport {
 /// were bound for.
 impl Drop for PeerSession {
     fn drop(&mut self) {
+        if let Some(gauge) = &self.retained_routes_published {
+            gauge.set(0);
+        }
+        self.reset_slow_peer_state();
+        if let Some(bytes) = &self.writer_bytes {
+            bytes.retire();
+        }
         if let Some(connect_task) = self.connect_task.take() {
             connect_task.abort();
         }
@@ -1830,7 +1853,7 @@ impl PeerSession {
                         && let Err(error) = notify_tx.send_max_prefix_warning(
                             SessionNotification::MaxPrefixWarning {
                                 session_id: self.session_identity.id,
-                                role: self.session_identity.role,
+                                role: self.event_role(),
                                 peer_addr: self.peer_ip,
                                 family: scope.family_label(),
                                 stage: scope.stage(),
@@ -3254,6 +3277,7 @@ impl PeerSession {
             } else {
                 fsm::CollisionHold::Released
             },
+            primary_state_reported: false,
             collision_verdict_timer: None,
             collision_candidate_lost: false,
             inbound_gtsm_gate_pending,
@@ -3613,12 +3637,18 @@ impl PeerSession {
             peer = %self.peer_label,
             "BMP event channel full; Peer Down queued behind it without delaying the close"
         );
-        self.bmp_epoch = epoch;
+        self.bmp_epoch.clone_from(&epoch);
         let (metrics, peer) = (self.metrics.clone(), self.peer_label.clone());
         self.bmp_peer_down_handoff = Some(tokio::spawn(async move {
-            if tx.send(event).await.is_err() {
+            let Ok(permit) = tx.reserve().await else {
                 metrics.record_bmp_source_drop(&peer, "channel_closed");
                 debug!(peer = %peer, "BMP event channel closed");
+                return;
+            };
+            if let Some(epoch) = epoch {
+                epoch.send_down(permit, event);
+            } else {
+                permit.send(event);
             }
         }));
     }
@@ -3639,20 +3669,19 @@ impl PeerSession {
     /// send: delivered later, it could follow a successor's `PeerUp` and
     /// mark a live peer down. Counted as a full-channel drop.
     fn abandon_bmp_peer_down(&mut self) {
-        // On a multi-thread runtime the task can be mid-poll on another
-        // worker while `is_finished()` reads false. `Sender::send` has no
-        // await between the permit and the push, so that poll still delivers
-        // the Peer Down, which is then counted and warned here too: an
-        // accepted overcount. Order holds: the push precedes any successor's
-        // Peer Up, which first needs a TCP and OPEN exchange.
+        // Abort cannot interrupt a poll already running on another worker.
+        // The epoch decides whether that poll or the BMP manager sends the
+        // Peer Down.
         let Some(handoff) = self.bmp_peer_down_handoff.take() else {
             return;
         };
         let epoch = self.bmp_epoch.take();
         if !handoff.is_finished() {
             handoff.abort();
-            if let Some(epoch) = epoch {
-                epoch.abandon();
+            if let Some(epoch) = epoch
+                && !epoch.abandon()
+            {
+                return;
             }
             self.metrics
                 .record_bmp_source_drop(&self.peer_label, "channel_full");
@@ -3772,6 +3801,22 @@ impl PeerSession {
         }
     }
 
+    /// The writer accepted the frame. This does not imply a completed write.
+    fn record_queued_notification(&self, msg: &Message, shutdown_reason: Option<String>) {
+        let Message::Notification(notif) = msg else {
+            unreachable!("constructed as notification");
+        };
+        self.emit_notification_event(SessionNotificationDirection::Sent, notif, shutdown_reason);
+        self.config.neighbor_counters.record_notification_sent();
+        self.metrics.record_notification_sent(
+            &self.peer_label,
+            &notif.code.as_u8().to_string(),
+            &notif.subcode.to_string(),
+        );
+        self.metrics
+            .record_message_sent(&self.peer_label, "notification");
+    }
+
     pub(super) fn emit_notification_event(
         &self,
         direction: SessionNotificationDirection,
@@ -3784,8 +3829,9 @@ impl PeerSession {
 
         let event = SessionNotificationEvent {
             session_id: self.session_identity.id,
-            role: self.session_identity.role,
+            role: self.event_role(),
             peer_addr: self.peer_ip,
+            peer_interface: self.config.peer_interface.clone(),
             direction,
             code: notification.code.as_u8(),
             subcode: notification.subcode,
@@ -3836,7 +3882,7 @@ impl PeerSession {
     /// - counter `bgp_send_hold_expirations_total{peer}`;
     /// - BMP Peer Down reason 2 (local close, no NOTIFICATION) with FSM
     ///   event code 29 (`SendHoldTimer_Expires`, RFC 9687 §4.2);
-    /// - an operator event carrying BGP error code 8 / subcode 0
+    /// - a session-lost reason carrying BGP error code 8 / subcode 0
     ///   ("Send Hold Timer Expired", RFC 9687 §5) — the §4.3 required
     ///   error log in event-history form. No NOTIFICATION is put on the
     ///   wire: the socket is not draining and §4.3 only permits one when
@@ -3953,25 +3999,19 @@ impl PeerSession {
                 ));
                 self.session_telemetry_metric_lease
                     .latch_down_reason(SessionDownReason::LocalNoNotification);
-                if pending_outbound_cause.is_none() {
-                    self.record_transport_cause(format!(
-                        "send hold timer expired after {}s (RFC 9687)",
-                        limit.as_secs()
-                    ));
-                }
-                self.emit_notification_event(
-                    SessionNotificationDirection::Sent,
-                    &NotificationMessage {
-                        code: NotificationCode::SendHoldTimerExpired,
-                        subcode: 0,
-                        data: Bytes::new(),
-                    },
-                    Some(format!(
-                        "send hold timer ({}s) expired; session terminated locally without \
-                         sending a NOTIFICATION (RFC 9687 §4.3)",
-                        limit.as_secs()
-                    )),
+                let expiry = format!(
+                    "send hold timer expired after {}s (RFC 9687, 8/0)",
+                    limit.as_secs()
                 );
+                if let Some(first) = pending_outbound_cause {
+                    // Keep the Cease/8 root cause in last_error. The loss row
+                    // also reports why the writer closed without delivery.
+                    let cause = self.teardown_cause.get_or_insert_with(|| first.to_string());
+                    cause.push_str("; ");
+                    cause.push_str(&expiry);
+                } else {
+                    self.record_transport_cause(expiry);
+                }
             }
             Ok(Err(writer::WriterExit::TornDown)) => {
                 // Local hard teardown: the writer discarded the bulk backlog,

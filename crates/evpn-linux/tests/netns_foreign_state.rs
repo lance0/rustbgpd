@@ -3809,6 +3809,7 @@ fn setup_moved_topology(ns: &NetnsFixture) {
     for line in [
         "link add br2 type bridge vlan_filtering 1 vlan_default_pvid 0",
         "link set br2 up",
+        "link add marker type dummy",
     ] {
         ns.exec("ip", &line.split(' ').collect::<Vec<_>>());
     }
@@ -3851,6 +3852,14 @@ async fn l2_moved_instance_leaves_no_rows() {
         rows.lines()
             .any(|row| row.starts_with(mac) && row.contains("static"))
     };
+    let log = std::env::temp_dir().join(format!("{TEST}-{}", std::process::id()));
+    // The monitor has read every change before this one. Each `replace` of an
+    // entry on the unrelated device is a new event.
+    let monitor_read = |mac: &str| {
+        run("bridge", &["fdb", "replace", mac, "dev", "marker"]);
+        std::fs::read_to_string(&log).unwrap().contains(mac)
+    };
+    let (first, last) = (mac_str(guard_mac(0x62)), mac_str(guard_mac(0x63)));
     let cases: [(&str, Rows, Rows, bool, &[&str]); 9] = [
         ("deleted", VLAN_10, &[], false, &[]),
         ("deleted, MAC still wanted", VLAN_10, &[], true, &[]),
@@ -3910,19 +3919,21 @@ async fn l2_moved_instance_leaves_no_rows() {
             )
             .await;
             foreign(&other, "add");
-            let mut monitor = Command::new("bridge")
+            let mut monitor = tokio::process::Command::new("bridge")
                 .args(["monitor", "fdb"])
-                .stdout(std::process::Stdio::piped())
+                .stdout(std::fs::File::create_new(&log).unwrap())
+                .kill_on_drop(true)
                 .spawn()
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            after_refusal(&format!("{case}: silent monitor"), || monitor_read(&first)).await;
             filtering(to);
             let intent = moved_intent(2, &moved_instances(to), *wanted, group);
             actor.intent_tx.send(intent).unwrap();
             let _ = actor.refused(2, "fdb").await;
-            monitor.kill().unwrap();
-            let changes = monitor.wait_with_output().unwrap().stdout;
-            let changes = String::from_utf8_lossy(&changes);
+            after_refusal(&format!("{case}: slow monitor"), || monitor_read(&last)).await;
+            monitor.kill().await.unwrap();
+            let changes = std::fs::read_to_string(&log).unwrap();
+            std::fs::remove_file(&log).unwrap();
             assert!(changes.contains("Deleted "), "{case}: {changes}");
             // The flood row of a device with one VNI doesn't depend on the VLAN.
             let kept = to

@@ -657,7 +657,8 @@ These meanings are part of the inventoried RPC contract:
   on each row and list page. A missing sent count is not zero. A partial
   page excludes retention-only neighbors from its rows and total.
 - `GetHealth`: `healthy=true` means the core snapshot was obtained, not that
-  every session or the dataplane is healthy. `active_peers` counts
+  every session or the dataplane is healthy. `total_routes` counts selected
+  routes across all Loc-RIB families at the last complete view. `active_peers` counts
   configured peers whose session reports `Established`, from the state each
   session publishes on every FSM transition rather than a per-session query;
   a session that has ended is not counted. Core snapshot failure returns an
@@ -717,6 +718,12 @@ The canonical live-mutation path is:
 lifecycle. Mutation-specific RPCs may remain for focused automation, but they
 do not bypass validation, persistence, or the daemon's single-writer planning
 boundary.
+
+A service error of these RPCs carries one `google.rpc.ErrorInfo`
+(`domain: "rustbgpd"`). Its `reason` names what the client can do next, as
+listed in the [API reference](api.md#error-taxonomy). The reason is contract;
+the message text is not. Later releases can add reasons: a client handles one
+it does not know like an error without a reason.
 
 Unary `PlanConfigTransaction` / `ApplyConfigTransaction` is the permanent
 small-candidate path and remains in the frozen inventory. Streaming Plan/Apply,

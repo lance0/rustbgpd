@@ -364,6 +364,68 @@ async fn unsupported_only_evpn_mp_reach_keeps_treat_as_withdraw() {
     assert_eq!(session.fsm.state(), SessionState::Established);
     assert_single_malformed_disposition(&session, "treat_as_withdraw");
     assert!(rib_rx.try_recv().is_err(), "nothing announced or withdrawn");
+    assert_discard_count(&session, EVPN_DISCARDS);
+}
+
+const EVPN_DISCARDS: &[&str] = &[
+    "bgp_evpn_nlri_discarded_total",
+    "bgp_evpn_nlri_discarded_by_type_total",
+];
+
+fn assert_discard_count(session: &PeerSession, counters: &[&str]) {
+    for name in counters {
+        let rows = counter_samples(&session.metrics, name);
+        assert_eq!(rows.len(), 1, "{name}");
+        assert!((rows[0].1 - 1.0).abs() < f64::EPSILON, "{name}: {rows:?}");
+    }
+}
+
+#[tokio::test]
+async fn nlri_discard_counters_exclude_evpn_reset() {
+    check_discard_before_reset(
+        (Afi::L2Vpn, Safi::Evpn),
+        &[0x80, 15, 5, 0, 25, 70, 99, 0],
+        EVPN_DISCARDS,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn nlri_discard_counters_exclude_bgpls_reset() {
+    check_discard_before_reset(
+        (Afi::BgpLs, Safi::BgpLs),
+        // Node NLRI with descriptor TLVs out of order (515 before 256).
+        &[
+            0x80, 15, 26, 0x40, 4, 71, 0, 1, 0, 19, 3, 0, 0, 0, 0, 0, 0, 0, 7, 2, 3, 0, 1, 1, 1, 0,
+            0, 1, 1,
+        ],
+        &["bgp_bgpls_nlri_discarded_total"],
+    )
+    .await;
+}
+
+async fn check_discard_before_reset(family: (Afi, Safi), withdrawal: &[u8], counters: &[&str]) {
+    let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    let mut negotiated = session.negotiated.as_deref().unwrap().clone();
+    negotiated.negotiated_families.push(family);
+    session.negotiated = Some(Arc::new(negotiated));
+
+    session
+        .process_update(rfc7606_update(withdrawal.to_vec(), &[]))
+        .await;
+    assert_eq!(session.fsm.state(), SessionState::Established);
+    assert_discard_count(&session, counters);
+
+    // Invalid ORIGIN without reachable NLRI escalates to reset (§5.2).
+    let mut mixed = vec![0x40, 1, 1, 5];
+    mixed.extend_from_slice(withdrawal);
+    session.process_update(rfc7606_update(mixed, &[])).await;
+    assert_eq!(session.fsm.state(), SessionState::Idle);
+    assert_single_malformed_disposition(&session, "session_reset");
+    assert_discard_count(&session, counters);
 }
 
 /// RFC 9136 §3.2: a Type 5 with both a non-zero ESI and a non-zero GW IP
@@ -4189,6 +4251,47 @@ async fn malformed_causes_as_sets_do_not_hide_independent_errors() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn malformed_frame_counts_internal_update_lengths_but_not_bad_headers() {
+    for (marker, withdrawn, attributes) in [(0, 0, 1), (0xff, 0, 1), (0xff, 3, 0)] {
+        let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+        let (client, mut server) = connected_stream_pair().await;
+        session.test_install_stream(client);
+        establish_test_session(&mut session, 65002).await;
+        session.read_buf.buf.extend_from_slice(&[marker; 16]);
+        session
+            .read_buf
+            .buf
+            .extend_from_slice(&[0, 23, 2, 0, withdrawn, 0, attributes]);
+        session.process_read_buffer().await;
+        assert_eq!(session.fsm.state(), SessionState::Idle);
+        let notification = read_until_notification(&mut server).await;
+        assert_eq!(notification.subcode, 1);
+        assert!(
+            !counter_samples(&session.metrics, "bgp_messages_received_total")
+                .iter()
+                .any(|(labels, value)| labels["type"] == "update" && *value > 0.0)
+        );
+        if marker == 0 {
+            assert_eq!(notification.code, NotificationCode::MessageHeader);
+            assert_single_malformed_disposition(&session, "none");
+            assert_eq!(malformed_cause_rows(&session), Vec::new());
+        } else {
+            assert_eq!(notification.code, NotificationCode::UpdateMessage);
+            assert_single_malformed_disposition(&session, "session_reset");
+            assert_eq!(
+                malformed_cause_rows(&session),
+                vec![(
+                    "none".into(),
+                    "attribute_list".into(),
+                    "session_reset".into(),
+                    1.0
+                )]
+            );
         }
     }
 }

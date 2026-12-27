@@ -446,7 +446,7 @@ async fn prestage_publishes_unrelated_down_but_queues_another_reload_and_shutdow
             role: SessionRole::Primary,
             peer_addr: unrelated,
             peer_asn: None,
-            old: SessionState::Established,
+            old: Some(SessionState::Established),
             new: SessionState::Idle,
             teardown_cause: None,
         })
@@ -518,7 +518,7 @@ async fn prestage_timeout_charges_actual_wait_not_service_or_number_of_events() 
                     assert!(started.elapsed() < RIB_REPLY_TIMEOUT * 2, "servicing renewed the deadline");
                     lifecycle.try_send(SessionLifecycleNotification::StateChanged {
                         session_id, role: SessionRole::Primary, peer_addr: peer, peer_asn: None,
-                        old: SessionState::Established, new: SessionState::Idle, teardown_cause: None,
+                        old: Some(SessionState::Established), new: SessionState::Idle, teardown_cause: None,
                     }).unwrap();
                 }
             }

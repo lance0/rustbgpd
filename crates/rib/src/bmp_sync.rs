@@ -20,9 +20,9 @@ use std::net::{IpAddr, Ipv4Addr};
 use bytes::{Bytes, BytesMut};
 use rustbgpd_bmp::{BmpPathStatus, tlv as bmp_tlv};
 use rustbgpd_wire::{
-    Afi, Capability, EXTENDED_MAX_MESSAGE_LEN, Ipv4NlriEntry, Ipv4UnicastMode, MpReachNlri,
-    MpUnreachNlri, NlriEntry, OpenMessage, PathAttribute, Prefix, Safi, UpdateMessage, VpnNlri,
-    VpnNlriEntry,
+    Afi, Capability, EXTENDED_MAX_MESSAGE_LEN, ExtendedNextHopFamily, Ipv4NlriEntry,
+    Ipv4UnicastMode, MpReachNlri, MpUnreachNlri, NlriEntry, OpenMessage, PathAttribute, Prefix,
+    Safi, UpdateMessage, VpnNlri, VpnNlriEntry,
 };
 use tracing::warn;
 
@@ -150,7 +150,7 @@ fn encode_update(update: &UpdateMessage, what: &str) -> Option<Bytes> {
     match update.encode_with_limit(&mut buf, EXTENDED_MAX_MESSAGE_LEN) {
         Ok(()) => Some(buf.freeze()),
         Err(e) => {
-            warn!(error = %e, what, "failed to synthesize Loc-RIB BMP UPDATE, skipping");
+            warn!(error = %e, what, "failed to synthesize Loc-RIB BMP UPDATE");
             None
         }
     }
@@ -172,7 +172,7 @@ fn build_update(
     ) {
         Ok(update) => encode_update(&update, what),
         Err(e) => {
-            warn!(error = %e, what, "failed to synthesize Loc-RIB BMP UPDATE, skipping");
+            warn!(error = %e, what, "failed to synthesize Loc-RIB BMP UPDATE");
             None
         }
     }
@@ -212,7 +212,7 @@ fn build_announce_with_extra<'a>(
     ) {
         Ok(update) => encode_update(&update, what),
         Err(e) => {
-            warn!(error = %e, what, "failed to synthesize Loc-RIB BMP UPDATE, skipping");
+            warn!(error = %e, what, "failed to synthesize Loc-RIB BMP UPDATE");
             None
         }
     }
@@ -340,6 +340,32 @@ pub fn synthesize_vpn_withdraw(nlri: &VpnNlri) -> Option<Bytes> {
     )
 }
 
+/// Live and dump consumers must discard any previous winner when the new
+/// one cannot be represented. The encoder has already logged the failure.
+pub(crate) fn unicast_best(
+    route: &Route,
+    reason: Option<BestPathReason>,
+    metrics: &rustbgpd_telemetry::BgpMetrics,
+) -> (Option<Bytes>, Option<BmpPathStatus>) {
+    if let Some(pdu) = synthesize_unicast_announce(route) {
+        return (Some(pdu), Some(unicast_path_status(route, reason)));
+    }
+    metrics.record_bmp_loc_rib_source_drop("route_monitoring", "encode_error");
+    (synthesize_unicast_withdraw(route.prefix), None)
+}
+
+/// As for unicast, withdraw the RD+prefix without marking it as a best path.
+pub(crate) fn vpn_best(
+    route: &VpnRibRoute,
+    metrics: &rustbgpd_telemetry::BgpMetrics,
+) -> (Option<Bytes>, Option<BmpPathStatus>) {
+    if let Some(pdu) = synthesize_vpn_announce(route) {
+        return (Some(pdu), Some(vpn_path_status(route)));
+    }
+    metrics.record_bmp_loc_rib_source_drop("route_monitoring", "encode_error");
+    (synthesize_vpn_withdraw(&route.nlri), None)
+}
+
 /// Synthesize the RFC 4724 End-of-RIB marker for a family: the empty
 /// UPDATE for IPv4 unicast, an empty `MP_UNREACH_NLRI` otherwise.
 #[must_use]
@@ -359,25 +385,33 @@ pub fn synthesize_end_of_rib(afi: Afi, safi: Safi) -> Option<Bytes> {
 }
 
 /// Fabricate the RFC 9069 §5.2.1 OPEN PDU for the emulated Loc-RIB
-/// instance peer: 4-octet-ASN capability plus one MP capability per
-/// [`LOC_RIB_FAMILIES`] entry. Used verbatim as both the sent and the
-/// received OPEN of the Loc-RIB Peer Up.
+/// instance peer. Both OPENs advertise the streamed MP families, AS4,
+/// extended messages and IPv6 next hops for IPv4 unicast and `VPNv4`.
 ///
 /// # Panics
 ///
 /// Panics if the fabricated OPEN cannot be encoded — impossible by
-/// construction: the capability set is the compile-time
-/// [`LOC_RIB_FAMILIES`] constant plus one 4-octet-ASN capability, and
+/// construction: the capability set is fixed at compile time, and
 /// the `fabricated_open_optional_params_bounded` test pins the encoded
 /// optional-parameters size well under the RFC 4271 one-octet limit,
 /// so capability growth breaks CI, never a running daemon.
 #[must_use]
 pub fn loc_rib_open_pdu(local_asn: u32, router_id: Ipv4Addr) -> Bytes {
-    let mut capabilities: Vec<Capability> = LOC_RIB_FAMILIES
-        .iter()
-        .map(|&(afi, safi)| Capability::MultiProtocol { afi, safi })
-        .collect();
+    let mut capabilities = Vec::with_capacity(LOC_RIB_FAMILIES.len() + 3);
+    capabilities
+        .extend(LOC_RIB_FAMILIES.map(|(afi, safi)| Capability::MultiProtocol { afi, safi }));
     capabilities.push(Capability::FourOctetAs { asn: local_asn });
+    capabilities.push(Capability::ExtendedMessage);
+    capabilities.push(Capability::ExtendedNextHop(
+        [Safi::Unicast, Safi::MplsVpn]
+            .into_iter()
+            .map(|nlri_safi| ExtendedNextHopFamily {
+                nlri_afi: Afi::Ipv4,
+                nlri_safi,
+                next_hop_afi: Afi::Ipv6,
+            })
+            .collect(),
+    ));
     let open = OpenMessage {
         version: 4,
         my_as: u16::try_from(local_asn).unwrap_or(AS_TRANS),
@@ -886,9 +920,7 @@ mod tests {
     }
 
     /// LAN-193: the bounded-size proof behind `loc_rib_open_pdu`'s
-    /// infallible `expect`. The fabricated OPEN's capability set is the
-    /// compile-time `LOC_RIB_FAMILIES` constant plus the 4-octet-ASN
-    /// capability; its encoded optional-parameters block must stay
+    /// infallible `expect`. Its encoded optional-parameters block must stay
     /// comfortably under the RFC 4271 §4.2 one-octet length limit
     /// (255) even with maximal field values. Family growth that
     /// approaches the limit fails HERE, in CI — never as a runtime

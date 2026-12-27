@@ -666,7 +666,7 @@ async fn seeded_rib(name: &str, metrics: &BgpMetrics) -> mpsc::Sender<RibUpdate>
     }
     assert_eq!(
         barrier(&tx).await,
-        2 * usize::from(PREFIXES),
+        FAMILIES.len() * usize::from(PREFIXES),
         "FIXTURE [{name}]: wrong Loc-RIB size"
     );
     tx

@@ -608,7 +608,7 @@ impl RibManager {
             self.unicast_release
                 .jobs
                 .retain(|job| job.afi != family.0 || job.terminal.is_some());
-            self.wake_forced_resyncs(family);
+            while self.wake_forced_resync(family) {}
         }
     }
 
@@ -616,16 +616,28 @@ impl RibManager {
     /// Stage, and so did the peer's selected routes. No resync tick runs for a
     /// peer that is not dirty, and the next release can be as far away as the
     /// end of the hold.
-    fn wake_forced_resyncs(&mut self, family: (Afi, Safi)) {
+    ///
+    /// A group member that becomes dirty needs a record of what it was sent,
+    /// which reads the table of its group. One call makes one record. Returns
+    /// whether others can be left.
+    fn wake_forced_resync(&mut self, family: (Afi, Safi)) -> bool {
         let waiting: Vec<_> = self
             .force_outbound_peers
             .iter()
             .copied()
-            .filter(|&peer| !self.selection_partial_caught_up(peer))
+            .filter(|peer| {
+                !self.dirty_peers.contains(peer) && !self.selection_partial_caught_up(*peer)
+            })
             .collect();
         for peer in waiting {
+            let needs_record =
+                self.grouped_member_of(peer).is_some() && self.group_capture_fresh(peer);
             self.wake_unicast_release_resync(peer, family);
+            if needs_record && self.dirty_peers.contains(&peer) {
+                return true;
+            }
         }
+        false
     }
 
     pub(super) fn start_unicast_release(
@@ -691,7 +703,7 @@ impl RibManager {
             Phase::Markers
         } else {
             if !self.unicast_release_partial() {
-                self.release_readiness_count = Some(self.loc_rib.len());
+                self.release_readiness_count = Some(self.loc_rib.total_best_routes());
             }
             let opened = !self.owed_release_open(family);
             self.set_owed_release_open(family, true);
@@ -904,12 +916,15 @@ impl RibManager {
             }));
         }
         if let Phase::Walk(walk) = &mut job.phase {
-            if !self.poll_unicast_walk(job.afi, walk) {
-                if walk.distribution.is_some() {
-                    self.unicast_release.jobs.push_front(job);
-                } else {
-                    self.unicast_release.jobs.push_back(job);
-                }
+            let complete = self.poll_unicast_walk(job.afi, walk);
+            if !complete && walk.distribution.is_some() {
+                self.unicast_release.jobs.push_front(job);
+                return;
+            }
+            // No tick runs a waiting resync before it is woken. The walk stays
+            // complete while more turns wake the others.
+            if !complete || (job.terminal.is_none() && self.wake_forced_resync(family)) {
+                self.unicast_release.jobs.push_back(job);
                 return;
             }
             let readiness = &self.replacement_readiness;
@@ -938,7 +953,6 @@ impl RibManager {
                 self.stamp_release_edge(job.afi);
             }
             if job.terminal.is_none() {
-                self.wake_forced_resyncs(family);
                 return;
             }
         }

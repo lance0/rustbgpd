@@ -1548,6 +1548,7 @@ fn restoring_an_untouched_ungrouped_member_costs_no_resync() {
 
 const DATASET_OLD: u32 = 0xFC00_0001;
 const DATASET_NEW: u32 = 0xFC00_0011;
+const HOLD_WAITER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 
 /// Unicast members of one group whose next policy reads a dataset.
 struct DatasetPair {
@@ -1666,6 +1667,22 @@ impl DatasetPair {
             });
         response.try_recv().unwrap().unwrap();
     }
+
+    /// Hold `family` until its timer expires.
+    fn hold(mut self, family: (Afi, Safi)) -> Self {
+        let waiter = crate::SelectionDeferralWaiterConfig {
+            peer: peer_v4(HOLD_WAITER).into(),
+            families: vec![family],
+        };
+        let config = crate::SelectionDeferralConfig {
+            timeout: Duration::from_mins(2),
+            waiters: vec![waiter],
+        };
+        self.manager = self.manager.with_selection_deferral(config);
+        arm_selection_waiter(&mut self.manager, peer_v4(HOLD_WAITER), &[family]);
+        assert!(self.manager.selection_deferred(family));
+        self
+    }
 }
 
 /// A pair of more than one batch whose target chain reads a dataset builds
@@ -1720,6 +1737,66 @@ fn a_batch_shares_a_refreshed_table_only_after_its_reevaluation() {
             let count = pair.manager.grouped_advertised_count(member(at));
             assert_eq!(count, Some(rows), "member {at}, missed: {missed}");
         }
+    }
+}
+
+/// A table whose dataset is refreshed while best-path selection is held, or
+/// between two pages of the release, is shared again once the release is done:
+/// no later batch walks the table for each member. Until then its rows can be
+/// older, so no batch shares it. A hold of a family that the table does not
+/// have changes nothing.
+#[test]
+fn a_table_refreshed_in_a_hold_is_shared_after_the_release() {
+    const IPV4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
+    const IPV6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
+    const PAGE: usize = RESIDUAL_ROWS / 4;
+    crate::loc_rib::TEST_PAGE_ROWS.set(PAGE);
+    let measure = |size: usize, held: (Afi, Safi), pages: Option<usize>| {
+        let mut pair = DatasetPair::new(6 + size);
+        assert_eq!(pair.move_to_next(0..2), 0);
+        let mut pair = pair.hold(held);
+        if let Some(pages) = pages {
+            pair.manager.expire_selection_deferral();
+            // The first `pages` pages of rows go out under the old contents.
+            let staged = || {
+                let work = slice_timing::group_work();
+                work.get("group_staged_key").copied().unwrap_or(0)
+            };
+            let until = staged() + pages * PAGE;
+            while staged() < until || pair.manager.release_delivery_pending() {
+                pair.manager.advance_unicast_release();
+                assert!(pair.manager.unicast_release_in_progress(held.0));
+            }
+            assert!(pair.manager.unicast_release_in_progress(held.0));
+        }
+        let swap = pair.publish(true);
+        pair.reevaluate(Some(swap));
+        if held == IPV4 {
+            assert_eq!(pair.move_to_next(2..4), 2, "held: {pages:?}");
+            pair.manager.expire_selection_deferral();
+            assert_eq!(pair.move_to_next(4..6), 2, "in release: {pages:?}");
+            drain_unicast_release(&mut pair.manager);
+            drain_resync_ticks(&mut pair.manager);
+        }
+        let mut handed_back = 0;
+        let work = checkpoints_in(|| handed_back = pair.move_to_next(6..6 + size))[ALL];
+        let group = pair.manager.grouped_member_of(member(0));
+        // The other hold goes on, and the four clients before keep their policy.
+        for at in (0..6 + size).filter(|at| held == IPV4 || !(2..6).contains(at)) {
+            assert_eq!(pair.manager.grouped_member_of(member(at)), group);
+            let count = pair.manager.grouped_advertised_count(member(at));
+            assert_eq!(count, Some(RESIDUAL_ROWS - 1), "{held:?} {pages:?} {at}");
+        }
+        (work, handed_back)
+    };
+    for (held, pages) in [(IPV6, None), (IPV4, None), (IPV4, Some(0)), (IPV4, Some(2))] {
+        let (small, large) = (measure(SMALL, held, pages), measure(LARGE, held, pages));
+        // LOAD-BEARING: a resync of its own costs a member the whole table.
+        assert!(
+            large.0 - small.0 < (LARGE - SMALL) * RESIDUAL_ROWS / 4,
+            "{held:?} {pages:?}: each member walks the table: {small:?} -> {large:?}"
+        );
+        assert_eq!((small.1, large.1), (0, 0), "{held:?} {pages:?}");
     }
 }
 

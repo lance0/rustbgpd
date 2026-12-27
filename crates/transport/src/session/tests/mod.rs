@@ -308,14 +308,14 @@ async fn session_event_source_state_change_channel_full_records_one_drop() {
         role: SessionRole::Primary,
         peer_addr: "192.0.2.1".parse().unwrap(),
         peer_asn: None,
-        old: SessionState::Idle,
+        old: Some(SessionState::Idle),
         new: SessionState::Connect,
         teardown_cause: None,
     })
     .unwrap();
     let session = make_test_session_with_lifecycle(metrics.clone(), Some(tx));
 
-    session.try_send_lifecycle_state_changed(SessionState::Idle, SessionState::Connect, None);
+    session.try_send_lifecycle_state_changed(Some(SessionState::Idle), SessionState::Connect, None);
 
     assert_session_event_source_drop_value(&metrics, "state_change", "channel_full", 1.0);
     assert_session_event_source_drop_value(&metrics, "state_change", "channel_closed", 0.0);
@@ -328,7 +328,7 @@ async fn session_event_source_state_change_channel_closed_records_one_drop() {
     drop(rx);
     let session = make_test_session_with_lifecycle(metrics.clone(), Some(tx));
 
-    session.try_send_lifecycle_state_changed(SessionState::Idle, SessionState::Connect, None);
+    session.try_send_lifecycle_state_changed(Some(SessionState::Idle), SessionState::Connect, None);
 
     assert_session_event_source_drop_value(&metrics, "state_change", "channel_full", 0.0);
     assert_session_event_source_drop_value(&metrics, "state_change", "channel_closed", 1.0);
@@ -340,7 +340,7 @@ async fn session_event_source_state_change_success_delivers_exact_event_without_
     let (tx, mut rx) = mpsc::channel(1);
     let session = make_test_session_with_lifecycle(metrics.clone(), Some(tx));
 
-    session.try_send_lifecycle_state_changed(SessionState::Idle, SessionState::Connect, None);
+    session.try_send_lifecycle_state_changed(Some(SessionState::Idle), SessionState::Connect, None);
 
     let event = rx.recv().await.expect("StateChanged delivered");
     let SessionLifecycleNotification::StateChanged {
@@ -357,7 +357,7 @@ async fn session_event_source_state_change_success_delivers_exact_event_without_
     assert_eq!(role, SessionRole::Primary);
     assert_eq!(peer_addr, "10.0.0.2".parse::<IpAddr>().unwrap());
     assert_eq!(peer_asn, None);
-    assert_eq!(old, SessionState::Idle);
+    assert_eq!(old, Some(SessionState::Idle));
     assert_eq!(new, SessionState::Connect);
     assert_session_event_source_drop_value(&metrics, "state_change", "channel_full", 0.0);
     assert_session_event_source_drop_value(&metrics, "state_change", "channel_closed", 0.0);
@@ -368,7 +368,7 @@ fn absent_session_event_source_records_no_drop() {
     let metrics = BgpMetrics::new();
     let session = make_test_session_with_lifecycle(metrics.clone(), None);
 
-    session.try_send_lifecycle_state_changed(SessionState::Idle, SessionState::Connect, None);
+    session.try_send_lifecycle_state_changed(Some(SessionState::Idle), SessionState::Connect, None);
 
     assert_session_event_source_drop_value(&metrics, "state_change", "channel_full", 0.0);
     assert_session_event_source_drop_value(&metrics, "state_change", "channel_closed", 0.0);
@@ -388,6 +388,7 @@ fn session_event_source_notification_channel_full_records_one_drop() {
     let (tx, _rx) = mpsc::channel(1);
     tx.try_send(SessionNotificationEvent {
         session_id: 1,
+        peer_interface: None,
         role: SessionRole::Primary,
         peer_addr: "192.0.2.1".parse().unwrap(),
         direction: SessionNotificationDirection::Received,
@@ -431,7 +432,8 @@ fn session_event_source_notification_channel_closed_records_one_drop() {
 async fn session_event_source_notification_success_delivers_without_drop() {
     let metrics = BgpMetrics::new();
     let (tx, mut rx) = mpsc::channel(1);
-    let session = make_test_session_with_event_source(metrics.clone(), tx);
+    let mut session = make_test_session_with_event_source(metrics.clone(), tx);
+    session.config.peer_interface = Some("eth0".into());
 
     session.emit_notification_event(
         SessionNotificationDirection::Received,
@@ -439,7 +441,10 @@ async fn session_event_source_notification_success_delivers_without_drop() {
         None,
     );
 
-    assert!(rx.recv().await.is_some());
+    assert_eq!(
+        rx.recv().await.unwrap().peer_interface.as_deref(),
+        Some("eth0")
+    );
     assert_session_event_source_drop_value(&metrics, "notification", "channel_full", 0.0);
     assert_session_event_source_drop_value(&metrics, "notification", "channel_closed", 0.0);
 }

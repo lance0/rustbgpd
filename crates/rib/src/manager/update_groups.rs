@@ -93,10 +93,10 @@ pub(in crate::manager) use payload::vpn_stage_peak;
 pub(in crate::manager) use payload::{
     AdvEntry, BatchedMemberSupplement, BatchedTransitionInventory, CleanPolicyTransitionInventory,
     CleanPolicyTransitionInventoryBuilder, EvpnGroupDelta, EvpnGroupEntry, EvpnGroupInput,
-    EvpnGroupStageOutput, GroupDelta, GroupEvalAccumulator, GroupStageOutput, LaneDelta,
-    PagedEncodings, PerClientBestPrefixStage, PolicyTransitionGroupStart, PriorGroupSlots,
-    RsTagTransition, RunnerUp, SharedUnicastPayload, VpnGroupDelta, VpnGroupStageOutput,
-    VpnMemberStage, WithdrawnSlot, capture_source_attrs,
+    EvpnGroupStageOutput, GroupDelta, GroupEvalAccumulator, GroupEvalErrors, GroupStageOutput,
+    LaneDelta, PagedEncodings, PerClientBestPrefixStage, PolicyTransitionGroupStart,
+    PriorGroupSlots, RsTagTransition, RunnerUp, SharedUnicastPayload, VpnGroupDelta,
+    VpnGroupStageOutput, VpnMemberStage, WithdrawnSlot, capture_source_attrs,
     emit_evpn_group_deltas_for_member_with_checkpoint,
     emit_group_deltas_for_member_with_checkpoint, emit_lane_deltas_for_member_with_checkpoint,
     emit_pcb_rs_member_with_checkpoint, emit_rs_tag_transitions_with_checkpoint,
@@ -884,13 +884,16 @@ pub(in crate::manager) struct GroupRibOut {
     /// `inc_source`/`dec_source` hygiene). Always empty for plain
     /// groups.
     pub(in crate::manager) lane_counts: AddrMap<PeerId, [usize; 2]>,
+    /// A discarded preparation must not report its private evaluations.
+    pub(in crate::manager) pending_eval_errors: GroupEvalErrors,
     // Group-uniform staging inputs, snapshot at group creation from the
     // first member (all members are key-equal by construction; a key
     // change moves peers to a different group, so these never mutate).
     pub(in crate::manager) export_chain: Option<PolicyChain>,
     /// The dataset generations that every row has been evaluated under, in
     /// the order of the chain's slots. A publication leaves them behind until
-    /// the re-evaluation that follows it.
+    /// the re-evaluation that follows it. The rows of a held family can be
+    /// older until its release has evaluated them all.
     dataset_generations: Box<[u64]>,
     pub(in crate::manager) is_ebgp: bool,
     /// RFC 1997 `NO_EXPORT` egress enforcement — group-uniform (in the
@@ -1147,11 +1150,6 @@ impl GroupRibOut {
         }
         checkpoint();
     }
-    /// Whether no dataset of the chain has changed since the table was
-    /// last evaluated in full.
-    pub(in crate::manager) fn datasets_current(&self) -> bool {
-        self.dataset_generations == dataset_generations(self.export_chain.as_ref())
-    }
 
     #[expect(
         clippy::too_many_arguments,
@@ -1218,6 +1216,7 @@ impl GroupRibOut {
             rs_all: PolicyRows::default(),
             rs_count_adjust: AddrMap::default(),
             lane_counts: AddrMap::default(),
+            pending_eval_errors: GroupEvalErrors::default(),
             export_chain,
             dataset_generations,
             is_ebgp,
@@ -5204,20 +5203,28 @@ impl RibManager {
         let _ = reply.send(result);
     }
 
+    /// Whether every row of `group` stands for the published contents of the
+    /// datasets that its policy reads. The rows of a held family can wait for
+    /// the release, which evaluates each of them.
+    pub(in crate::manager) fn group_datasets_current(&self, group: &GroupRibOut) -> bool {
+        let mut families = group.sendable.iter();
+        group.dataset_generations == dataset_generations(group.export_chain.as_ref())
+            && (group.dataset_generations.is_empty()
+                || !families.any(|&family| self.initial_selection_deferred(family)))
+    }
+
     /// The dataset generations that the tables of `peers` stand for once a
     /// re-evaluation is done. One that is bounded to the routes `swaps` can
     /// change moves only a table that was current before those swaps. A full
-    /// one can pass over a table that reads no swapped dataset. A held
-    /// best-path selection keeps rows out of both.
+    /// one can pass over a table that reads no swapped dataset. Both leave out
+    /// the rows of a held family, which its release evaluates: see
+    /// [`Self::group_datasets_current`].
     fn dataset_generations_after(
         &self,
         peers: &[PeerId],
         swaps: Option<&[DatasetSwap]>,
         bounded: bool,
     ) -> Vec<(usize, Box<[u64]>)> {
-        if self.selection_deferred_any() || self.release_owns_selection() {
-            return Vec::new();
-        }
         let groups: BTreeSet<_> = (peers.iter())
             .filter_map(|peer| self.grouped_member_of(*peer))
             .collect();

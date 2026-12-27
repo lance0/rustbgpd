@@ -924,10 +924,12 @@ impl RibManager {
                     if installed_at > started_at {
                         continue;
                     }
-                    if let Some(pdu) = bmp_sync::synthesize_unicast_announce(route) {
-                        let status = bmp_sync::unicast_path_status(route, None);
-                        messages.push((pdu, installed_at, Some(status)));
-                    }
+                    let (Some(pdu), status) = bmp_sync::unicast_best(route, None, &self.metrics)
+                    else {
+                        // Even the withdrawal failed. Do not certify this dump.
+                        return;
+                    };
+                    messages.push((pdu, installed_at, status));
                 }
                 match keys.last() {
                     Some(&last) if keys.len() == BMP_DUMP_CHUNK_SIZE => Some(Cursor::Unicast(last)),
@@ -950,10 +952,10 @@ impl RibManager {
                     if installed_at > started_at {
                         continue;
                     }
-                    if let Some(pdu) = bmp_sync::synthesize_vpn_announce(route) {
-                        let status = bmp_sync::vpn_path_status(route);
-                        messages.push((pdu, installed_at, Some(status)));
-                    }
+                    let (Some(pdu), status) = bmp_sync::vpn_best(route, &self.metrics) else {
+                        return;
+                    };
+                    messages.push((pdu, installed_at, status));
                 }
                 match keys.last() {
                     Some(&last) if keys.len() == BMP_DUMP_CHUNK_SIZE => {
@@ -2594,6 +2596,20 @@ impl RibManager {
             )));
             return;
         }
+        if rd.is_some() || labeled {
+            let safi = if labeled {
+                Safi::LabeledUnicast
+            } else {
+                Safi::MplsVpn
+            };
+            if self.add_path_send_max_for_family(peer, (prefix_family(&prefix).0, safi)) > 0 {
+                let _ = reply.send(Err(ExplainAdvertisedRouteError::FailedPrecondition(
+                    "export explain does not support VPN or labeled unicast with Add-Path send"
+                        .to_string(),
+                )));
+                return;
+            }
+        }
         if let Some(source) = source {
             if self.add_path_send_max_for_prefix(peer, &prefix) == 0 {
                 let _ = reply.send(Err(ExplainAdvertisedRouteError::FailedPrecondition(
@@ -4133,12 +4149,6 @@ impl RibManager {
             .get(&peer)
             .and_then(|vantage| self.orr.spf.get(vantage))
             .map(|spf| (&self.orr.topology, spf));
-        let add_path_send_families = self
-            .peer_add_path_send_families
-            .get(&peer)
-            .cloned()
-            .unwrap_or_default();
-
         let vpn_grouped = self.vpn_grouped_member_of(peer);
         let empty_rib_out;
         let grouped_rib_out;
@@ -4175,8 +4185,8 @@ impl RibManager {
             sendable,
             llgr,
             orr_ctx,
-            add_path_send_limits: self.peer_add_path_send_limits.get(&peer),
-            add_path_send_families: &add_path_send_families,
+            add_path_send_limits: None,
+            add_path_send_families: &[],
             export_pol: self.export_policy_for(peer),
             force: false,
         };
@@ -4260,12 +4270,6 @@ impl RibManager {
             .get(&peer)
             .and_then(|vantage| self.orr.spf.get(vantage))
             .map(|spf| (&self.orr.topology, spf));
-        let add_path_send_families = self
-            .peer_add_path_send_families
-            .get(&peer)
-            .cloned()
-            .unwrap_or_default();
-
         let empty_rib_out;
         let rib_out = if let Some(out) = self.adj_ribs_out.get(&peer) {
             out
@@ -4285,8 +4289,8 @@ impl RibManager {
             sendable,
             llgr,
             orr_ctx,
-            add_path_send_limits: self.peer_add_path_send_limits.get(&peer),
-            add_path_send_families: &add_path_send_families,
+            add_path_send_limits: None,
+            add_path_send_families: &[],
             export_pol: self.export_policy_for(peer),
             force: false,
         };
@@ -4357,7 +4361,7 @@ impl RibManager {
         };
         use crate::manager::conditional_advertisement::ConditionalGate;
         use crate::manager::helpers::should_suppress_ibgp_inner;
-        use rustbgpd_policy::{PolicyAction, RouteContext, RouteType, evaluate_chain};
+        use rustbgpd_policy::{PolicyAction, PolicyResult, RouteContext, RouteType};
 
         // Mirrors `distribution::route_type`. Local copy because that
         // helper is private to the distribution module and lifting it
@@ -4664,14 +4668,11 @@ impl RibManager {
                     ) {
                         (Some(frame), Some(chain)) => {
                             frame
-                                .evaluate_with_attribution(
-                                    chain.compiled(),
-                                    &ctx,
-                                    Some(chain.hit_counters()),
-                                )
+                                .evaluate_with_attribution(chain.compiled(), &ctx, None)
                                 .0
                         }
-                        _ => evaluate_chain(export_pol, &ctx),
+                        (None, Some(chain)) => chain.compiled().evaluate(&ctx),
+                        (_, None) => PolicyResult::permit(),
                     };
                     if result.action != PolicyAction::Permit {
                         continue;

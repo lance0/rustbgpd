@@ -50,6 +50,7 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use lru::LruCache;
@@ -232,6 +233,8 @@ impl RejectedRouteEntry {
 /// The session's reply to a `ListRejectedRoutes` query.
 #[derive(Debug, Clone)]
 pub struct RejectedRoutesReply {
+    /// Process-local store identity. Changes on reset and replacement.
+    pub store_instance: u64,
     /// Whether this session retains rejected routes at all
     /// (`[policy.reject_retention] enabled`, snapshotted at session
     /// build). `false` means an empty listing is a configuration fact,
@@ -254,12 +257,15 @@ pub struct RejectedRoutesReply {
     pub total_count: u64,
 }
 
+static NEXT_STORE: AtomicU64 = AtomicU64::new(1);
+
 /// Bounded per-session LRU of rejected inbound routes.
 ///
 /// Not `Send`/`Sync` on its own — the session owns it and services
 /// queries on its command path, exactly like the import-decision cache.
 #[derive(Debug)]
 pub struct RejectedRouteStore {
+    pub(super) instance: u64,
     /// Built on first insert. `LruCache::new` eagerly reserves its hash
     /// index at `capacity`, so constructing it with the session would
     /// charge every peer even when the peer has no rejected routes.
@@ -282,6 +288,7 @@ impl RejectedRouteStore {
     pub fn with_capacity(cap: usize) -> Self {
         let cap = cap.max(1);
         Self {
+            instance: NEXT_STORE.fetch_add(1, Ordering::Relaxed),
             entries: None,
             capacity: cap,
             evictions_since_reset: 0,
@@ -374,10 +381,7 @@ impl RejectedRouteStore {
     /// Drop everything — session reset, same contract as
     /// [`super::import_decision_cache::ImportDecisionCache::clear`].
     pub fn clear(&mut self) {
-        self.entries = None;
-        self.evictions_since_reset = 0;
-        self.policy_rejects = [0; 2];
-        self.resident_rejects = [0; 2];
+        *self = Self::with_capacity(self.capacity);
     }
 
     /// Number of retained rejections (the gauge value).
