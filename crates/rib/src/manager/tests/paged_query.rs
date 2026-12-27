@@ -549,7 +549,8 @@ fn page_core_matches_full_sort_for_adversarial_order_filters_and_cursors() {
             for filtered in [false, true] {
                 let filter: Option<RouteQueryFilter> = filtered
                     .then(|| Box::new(|route: &Route| route.path_id != 1) as RouteQueryFilter);
-                let page = page_routes(routes.iter(), filter.as_ref(), after, page_size);
+                let page = page_routes(routes.iter(), filter.as_ref(), after, page_size, || false)
+                    .unwrap();
 
                 let mut authoritative: Vec<_> = routes
                     .iter()
@@ -920,6 +921,40 @@ async fn canceled_paged_query_skips_the_scan() {
 
     drop(tx);
     handle.await.unwrap();
+}
+
+#[test]
+fn dropped_reply_stops_a_filtered_page_mid_scan() {
+    for blocks in [8, 32] {
+        let (mut manager, _) = refresh_test_manager();
+        let source = Ipv4Addr::new(192, 0, 2, 1);
+        let peer = peer_v4(source);
+        let mut inbound = AdjRibIn::new(peer);
+        for n in 0..blocks * 256 {
+            let prefix = Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000_u32 + n), 32);
+            inbound.insert(make_route(prefix, source));
+        }
+        manager.ribs.insert(peer, inbound);
+        let (reply, receiver) = oneshot::channel();
+        let receiver = std::sync::Mutex::new(Some(receiver));
+        let visits = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&visits);
+        let predicate: RouteQueryFilter = Box::new(move |_| {
+            if count.fetch_add(1, Ordering::Relaxed) == 0 {
+                drop(receiver.lock().unwrap().take());
+            }
+            false
+        });
+        manager.handle_query_routes_page_versioned(
+            RouteQueryScope::Received { peer: Some(peer) },
+            Some(&predicate),
+            None,
+            None,
+            1,
+            reply,
+        );
+        assert!((1..=256).contains(&visits.load(Ordering::Relaxed)));
+    }
 }
 
 #[tokio::test]
