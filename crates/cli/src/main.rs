@@ -4762,9 +4762,12 @@ fn json_no_effect(command: &Command) -> Option<&'static str> {
     }
 }
 
-/// The commands that act on the daemon process. They are out of `run` because
-/// each arm there adds to its frame, which nearly fills the stack of a test
-/// thread in a debug build.
+// Each group of commands has a function of its own, which `run` boxes. In a
+// debug build the stack frame of an async function has room for the values of
+// all its arms at once, so one `match` over all commands nearly filled the
+// stack of a test thread.
+
+/// The commands that act on the daemon process.
 async fn run_control(
     command: Command,
     connection: connection::Connection,
@@ -4782,355 +4785,13 @@ async fn run_control(
     }
 }
 
-async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
-    validate_json_version(&cli)?;
-    validate_json_lines(&cli)?;
-    pager::validate_request(
-        cli.pager,
-        cli.json || cli.json_lines,
-        pager_supported(&cli.command),
-    )?;
-    let flowspec_v2 = cli.json_version.as_deref() == Some(JSON_VERSION_2);
-    if cli.json_version.is_some() {
-        output::enable_versioned_json(json_format_version(
-            &cli.command,
-            cli.json_version.as_deref(),
-        ));
-    }
-    if cli.json
-        && let Some(target) = json_no_effect(&cli.command)
-    {
-        rustbgpctl::report_err!("warning: --json has no effect on {target}");
-    }
-
-    // Shell completions don't need a gRPC connection.
-    if let Command::Completions { shell } = cli.command {
-        generate_completions(shell, binary_name, &mut std::io::stdout()).map_err(CliError::Io)?;
-        return Ok(());
-    }
-
-    // Neither does the man page.
-    if let Command::Man = cli.command {
-        generate_man(binary_name, &mut std::io::stdout()).map_err(CliError::Io)?;
-        return Ok(());
-    }
-
-    // `policy check` runs the .rpol frontend in-process — no daemon.
-    if let Command::Policy {
-        action:
-            PolicyAction::Check {
-                file,
-                roots,
-                list_deps,
-                coverage,
-                coverage_min,
-                coverage_matched_min,
-                max_graph_bytes,
-                deny_lints,
-                fail_on_empty,
-            },
-    } = &cli.command
-    {
-        use rustbgpd_policy::rpol::LintKind;
-
-        // Bare `--deny-lints` denies every lint; the parser already
-        // rejected unknown names.
-        let deny_lints: Vec<LintKind> = match deny_lints.as_deref() {
-            None => Vec::new(),
-            Some([]) => LintKind::ALL.to_vec(),
-            Some(names) => names
-                .iter()
-                .filter_map(|name| LintKind::from_label(name))
-                .collect(),
-        };
-        std::process::exit(commands::policy::check_local(
-            file,
-            &commands::policy::CheckOptions {
-                roots,
-                list_deps: *list_deps,
-                coverage: *coverage,
-                coverage_min: *coverage_min,
-                coverage_matched_min: *coverage_matched_min,
-                max_graph_bytes: *max_graph_bytes,
-                deny_lints: &deny_lints,
-                fail_on_empty: *fail_on_empty,
-                json: cli.json,
-            },
-        ));
-    }
-
-    // `config import` translates a foreign config in-process — no daemon.
-    if let Command::Config {
-        action:
-            ConfigAction::Import {
-                source,
-                format,
-                out,
-            },
-    } = &cli.command
-    {
-        std::process::exit(rustbgpctl::importer::run_import(
-            source,
-            format.as_deref(),
-            out.as_deref(),
-            cli.json,
-        ));
-    }
-
-    // `policy fmt` is also purely local — no daemon.
-    if let Command::Policy {
-        action: PolicyAction::Fmt { files, check },
-    } = &cli.command
-    {
-        std::process::exit(commands::policy::fmt_local(files, *check));
-    }
-
-    // `diff` owns its 0/1/2 exit-code contract (2 = any operational
-    // error, including an unreachable daemon), so it bypasses the generic
-    // connect-then-exit-1 path.
-    if let Command::Diff {
-        action:
-            DiffAction::Advertised {
-                peer,
-                against,
-                family,
-                max_routes,
-                max_input_bytes,
-                ignore_attribute,
-                detail,
-                deadline,
-            },
-    } = &cli.command
-    {
-        let opts = commands::diff::AdvertisedDiffOpts {
-            peers: peer.clone(),
-            against: PathBuf::from(against),
-            families: family.clone(),
-            max_routes: *max_routes,
-            max_input_bytes: *max_input_bytes,
-            ignore_attributes: ignore_attribute.clone(),
-            detail: *detail,
-            deadline_seconds: *deadline,
-            json: cli.json,
-        };
-        let code = match connect_with_tls(&cli.addr, cli.token_file.as_deref(), &cli.tls).await {
-            Ok(connection) => commands::diff::advertised(connection, &opts).await,
-            Err(e) => {
-                rustbgpctl::report_err!("Error: {e}");
-                commands::diff::EXIT_INCOMPARABLE
-            }
-        };
-        std::process::exit(code);
-    }
-
-    if let Command::Diff {
-        action:
-            DiffAction::Snapshots {
-                incumbent,
-                rustbgpd,
-                max_routes,
-                max_input_bytes,
-                detail,
-            },
-    } = &cli.command
-    {
-        std::process::exit(commands::diff::snapshots(
-            &commands::diff::SnapshotDiffOpts {
-                incumbent,
-                rustbgpd,
-                max_routes: *max_routes,
-                max_input_bytes: *max_input_bytes,
-                detail: *detail,
-                json: cli.json,
-            },
-        ));
-    }
-
-    // `diff snapshot from-mrt` is a pure offline adapter (no daemon
-    // connection); it owns its 0/2 exit-code contract.
-    if let Command::Diff {
-        action:
-            DiffAction::Snapshot {
-                action:
-                    SnapshotAction::FromMrt {
-                        file,
-                        view,
-                        peer,
-                        peer_asn,
-                        source,
-                        generation,
-                    },
-            },
-    } = &cli.command
-    {
-        let opts = rustbgpctl::ribsnap::FromMrtOpts {
-            file,
-            view,
-            peer,
-            peer_asn: *peer_asn,
-            source: source.as_deref(),
-            generation: *generation,
-        };
-        std::process::exit(rustbgpctl::ribsnap::from_mrt(&opts));
-    }
-
-    // `diff snapshot from-bmp` is likewise a pure offline adapter.
-    if let Command::Diff {
-        action:
-            DiffAction::Snapshot {
-                action:
-                    SnapshotAction::FromBmp {
-                        file,
-                        peer,
-                        source,
-                        generation,
-                    },
-            },
-    } = &cli.command
-    {
-        let opts = rustbgpctl::ribsnap_bmp::FromBmpOpts {
-            file,
-            peers: peer,
-            source: source.as_deref(),
-            generation: *generation,
-        };
-        std::process::exit(rustbgpctl::ribsnap_bmp::from_bmp(&opts));
-    }
-
-    // `doctor` must produce a bundle even when the daemon is down, so it
-    // handles the connect result itself instead of failing here; it also
-    // owns a detailed 0/1/2 exit-code contract.
-    if let Command::Doctor {
-        output,
-        log_file,
-        pre_upgrade,
-    } = &cli.command
-    {
-        let connection = connect_with_tls(&cli.addr, cli.token_file.as_deref(), &cli.tls).await;
-        let result = commands::doctor::run(
-            connection,
-            &commands::doctor::DoctorOptions {
-                output: output.as_deref(),
-                log_file: log_file.as_deref(),
-                daemon_address: &cli.addr,
-                token_file_configured: cli.token_file.is_some(),
-                json: cli.json,
-                pre_upgrade: pre_upgrade.as_deref(),
-            },
-        )
-        .await;
-        let code = flush_stdout_result(&mut std::io::stdout(), result)?;
-        std::process::exit(code);
-    }
-
-    validate_neighbor_compare_action(&cli.command)?;
-    validate_rib_count_action(&cli.command)?;
-    validate_rib_age_action(&cli.command)?;
-    validate_rib_route_view_action(&cli.command)?;
-    validate_local_command(&cli.command)?;
-    // Checked before connecting, outside the pure validator above: a
-    // redirected stdout would receive the TUI's escape codes, and keys are
-    // read from stdin.
-    if matches!(cli.command, Command::Top { .. }) {
-        use std::io::IsTerminal as _;
-        if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
-            return Err(CliError::Argument(
-                "rbgp top needs an interactive terminal on stdin and stdout".into(),
-            ));
-        }
-    }
-    if let Command::Evpn {
-        action: Some(EvpnAction::Explain { .. }),
-        route_type,
-        peer,
-        rd,
-    } = &cli.command
-        && (route_type.is_some() || peer.is_some() || rd.is_some())
-    {
-        return Err(CliError::Argument(
-            "EVPN list filters do not apply to explain; put exact key fields after the selector"
-                .into(),
-        ));
-    }
-    if let Command::Evpn {
-        action:
-            Some(EvpnAction::Explain {
-                route:
-                    EvpnExplainSelector::Imet {
-                        common,
-                        argument_rd: Some(_),
-                        ..
-                    },
-            }),
-        ..
-    } = &cli.command
-        && common.received_from.is_some()
-        && common.advertised_to.is_some()
-    {
-        return Err(CliError::Argument(
-            "SRv6 Argument inspection accepts only one of --received-from or --advertised-to"
-                .into(),
-        ));
-    }
-    if let Command::Events {
-        action:
-            Some(EventsAction::Watch {
-                categories,
-                event_types,
-                ..
-            }),
-        ..
-    } = &cli.command
-    {
-        commands::watch::validate_events_watch_filter(categories, event_types)?;
-    }
-    confirm_daemon_wide(&cli.command, &cli.addr)?;
-    // `reload --timeout` bounds the whole command, so its deadline starts
-    // before the connection is made and also bounds the connect.
-    let reload_deadline = match &cli.command {
-        Command::Reload { timeout } => {
-            let timeout = std::time::Duration::from_secs(*timeout);
-            Some((tokio::time::Instant::now() + timeout, timeout))
-        }
-        _ => None,
-    };
-    let connect = connect_with_tls(&cli.addr, cli.token_file.as_deref(), &cli.tls);
-    let connection = match reload_deadline {
-        Some((deadline, timeout)) => tokio::time::timeout_at(deadline, connect)
-            .await
-            .map_err(|_| commands::config::reload_timeout_error(timeout, false))??,
-        None => connect.await?,
-    };
+async fn run_config(
+    cli: Cli,
+    connection: connection::Connection,
+    first_rewrite: Option<commands::config::FirstRewrite>,
+) -> Result<(), CliError> {
     let json = cli.json;
-    let first_rewrite = (!json && may_rewrite_config(&cli.command))
-        .then(|| commands::config::FirstRewrite::before(&connection))
-        .flatten();
-
-    let result = match cli.command {
-        Command::Global => commands::global::run(connection, json).await,
-
-        Command::Bfd { action } => match action {
-            Some(BfdAction::Show { address }) => {
-                commands::bfd::show(connection, &address, json).await
-            }
-            None => commands::bfd::list(connection, json).await,
-        },
-
-        Command::Rpki { action } => match action {
-            RpkiAction::Caches => commands::rpki::caches(connection, json).await,
-            RpkiAction::Aspa { customer_asn } => {
-                commands::rpki::aspa(connection, customer_asn, json).await
-            }
-            RpkiAction::VerifyPath {
-                as_path,
-                neighbor_asn,
-                role,
-            } => commands::rpki::verify_path(connection, &as_path, neighbor_asn, role, json).await,
-            RpkiAction::Validate { prefix, origin_asn } => {
-                commands::rpki::validate(connection, &prefix, origin_asn, json).await
-            }
-        },
-
+    match cli.command {
         Command::Config { action } => match action {
             ConfigAction::Diff { candidate, history } => {
                 let code = if let Some(index) = history {
@@ -5230,7 +4891,13 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
             ConfigAction::Effective => commands::config::effective(connection, json).await,
             ConfigAction::Import { .. } => unreachable!("handled before connect"),
         },
+        _ => unreachable!("run sends only `config` commands"),
+    }
+}
 
+async fn run_neighbor(cli: Cli, connection: connection::Connection) -> Result<(), CliError> {
+    let json = cli.json;
+    match cli.command {
         Command::Neighbor {
             address,
             action,
@@ -5337,7 +5004,17 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
                 "neighbor address required for this action".into(),
             )),
         },
+        _ => unreachable!("run sends only `neighbor` commands"),
+    }
+}
 
+async fn run_rib(
+    cli: Cli,
+    connection: connection::Connection,
+    binary_name: &'static str,
+) -> Result<(), CliError> {
+    let json = cli.json;
+    match cli.command {
         Command::Rib {
             action,
             family,
@@ -5955,17 +5632,13 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
                 }
             }
         }
+        _ => unreachable!("run sends only `rib` commands"),
+    }
+}
 
-        Command::Topology { action } => match action {
-            TopologyAction::Nodes => commands::topology::nodes(connection, json).await,
-            TopologyAction::Links => commands::topology::links(connection, json).await,
-        },
-        Command::Orr => commands::orr::status(connection, json).await,
-        Command::Watch { address, family } => {
-            let family_val = resolve_family(&family)?;
-            commands::watch::run(connection, address, family_val, json).await
-        }
-
+async fn run_events(cli: Cli, connection: connection::Connection) -> Result<(), CliError> {
+    let json = cli.json;
+    match cli.command {
         Command::Events {
             action,
             address,
@@ -6083,7 +5756,13 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
                 commands::watch::history(connection, address, family_val, prefix, limit, json).await
             }
         },
+        _ => unreachable!("run sends only `events` commands"),
+    }
+}
 
+async fn run_evpn(cli: Cli, connection: connection::Connection) -> Result<(), CliError> {
+    let json = cli.json;
+    match cli.command {
         Command::Evpn {
             action,
             route_type,
@@ -6251,7 +5930,17 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
             },
             Some(EvpnAction::Diagnose) => commands::evpn::diagnose(connection, json).await,
         },
+        _ => unreachable!("run sends only `evpn` commands"),
+    }
+}
 
+async fn run_flowspec(
+    cli: Cli,
+    connection: connection::Connection,
+    flowspec_v2: bool,
+) -> Result<(), CliError> {
+    let json = cli.json;
+    match cli.command {
         Command::Flowspec { action, family } => {
             let family_val = resolve_family(&family)?;
             match action {
@@ -6328,23 +6017,13 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
                 }
             }
         }
+        _ => unreachable!("run sends only `flowspec` commands"),
+    }
+}
 
-        Command::Health { liveness } => commands::control::health(connection, json, liveness).await,
-        Command::Doctor { .. } => unreachable!("handled before connect"),
-        Command::Metrics => commands::control::metrics(connection).await,
-        command
-        @ (Command::Shutdown { .. } | Command::PrepareRestart { .. } | Command::MrtDump) => {
-            run_control(command, connection, json).await
-        }
-        Command::Reload { .. } => {
-            let (deadline, timeout) = reload_deadline.expect("set for reload above");
-            let result = commands::config::reload(connection, deadline, timeout, json).await;
-            std::process::exit(flush_stdout_result(&mut std::io::stdout(), result)?);
-        }
-        Command::Gshut {
-            neighbor, clear, ..
-        } => commands::neighbor::set_graceful_shutdown(connection, neighbor, !clear, json).await,
-        Command::Top { interval } => tui::run(connection, interval, cli.no_color).await,
+async fn run_policy(cli: Cli, connection: connection::Connection) -> Result<(), CliError> {
+    let json = cli.json;
+    match cli.command {
         Command::Policy { action } => match action {
             PolicyAction::Check { .. } | PolicyAction::Fmt { .. } => {
                 unreachable!("handled before connect")
@@ -6487,6 +6166,13 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
                 }
             },
         },
+        _ => unreachable!("run sends only `policy` commands"),
+    }
+}
+
+async fn run_neighbor_set(cli: Cli, connection: connection::Connection) -> Result<(), CliError> {
+    let json = cli.json;
+    match cli.command {
         Command::NeighborSet { action } => match action {
             NeighborSetAction::List => commands::neighbor_set::list(connection, json).await,
             NeighborSetAction::Get { name } => {
@@ -6499,6 +6185,13 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
                 commands::neighbor_set::delete(connection, &name, json).await
             }
         },
+        _ => unreachable!("run sends only `neighbor-set` commands"),
+    }
+}
+
+async fn run_peer_group(cli: Cli, connection: connection::Connection) -> Result<(), CliError> {
+    let json = cli.json;
+    match cli.command {
         Command::PeerGroup { action } => match action {
             PeerGroupAction::List => commands::peer_group::list(connection, json).await,
             PeerGroupAction::Get { name } => {
@@ -6517,6 +6210,16 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
                 commands::peer_group::detach(connection, &address, json).await
             }
         },
+        _ => unreachable!("run sends only `peer-group` commands"),
+    }
+}
+
+async fn run_dynamic_neighbor(
+    cli: Cli,
+    connection: connection::Connection,
+) -> Result<(), CliError> {
+    let json = cli.json;
+    match cli.command {
         Command::DynamicNeighbor { action } => match action {
             DynamicNeighborAction::List => commands::dynamic_neighbor::list(connection, json).await,
             DynamicNeighborAction::Add {
@@ -6539,6 +6242,13 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
                 commands::dynamic_neighbor::delete(connection, &prefix, json).await
             }
         },
+        _ => unreachable!("run sends only `dynamic-neighbor` commands"),
+    }
+}
+
+async fn run_fib_table(cli: Cli, connection: connection::Connection) -> Result<(), CliError> {
+    let json = cli.json;
+    match cli.command {
         Command::FibTable { action } => match action {
             FibTableAction::List => commands::fib_table::list(connection, json).await,
             FibTableAction::Set {
@@ -6573,6 +6283,404 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
                 commands::fib_table::delete(connection, &name, json).await
             }
         },
+        _ => unreachable!("run sends only `fib-table` commands"),
+    }
+}
+
+async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
+    validate_json_version(&cli)?;
+    validate_json_lines(&cli)?;
+    pager::validate_request(
+        cli.pager,
+        cli.json || cli.json_lines,
+        pager_supported(&cli.command),
+    )?;
+    let flowspec_v2 = cli.json_version.as_deref() == Some(JSON_VERSION_2);
+    if cli.json_version.is_some() {
+        output::enable_versioned_json(json_format_version(
+            &cli.command,
+            cli.json_version.as_deref(),
+        ));
+    }
+    if cli.json
+        && let Some(target) = json_no_effect(&cli.command)
+    {
+        rustbgpctl::report_err!("warning: --json has no effect on {target}");
+    }
+
+    // Shell completions don't need a gRPC connection.
+    if let Command::Completions { shell } = cli.command {
+        generate_completions(shell, binary_name, &mut std::io::stdout()).map_err(CliError::Io)?;
+        return Ok(());
+    }
+
+    // Neither does the man page.
+    if let Command::Man = cli.command {
+        generate_man(binary_name, &mut std::io::stdout()).map_err(CliError::Io)?;
+        return Ok(());
+    }
+
+    // `policy check` runs the .rpol frontend in-process — no daemon.
+    if let Command::Policy {
+        action:
+            PolicyAction::Check {
+                file,
+                roots,
+                list_deps,
+                coverage,
+                coverage_min,
+                coverage_matched_min,
+                max_graph_bytes,
+                deny_lints,
+                fail_on_empty,
+            },
+    } = &cli.command
+    {
+        use rustbgpd_policy::rpol::LintKind;
+
+        // Bare `--deny-lints` denies every lint; the parser already
+        // rejected unknown names.
+        let deny_lints: Vec<LintKind> = match deny_lints.as_deref() {
+            None => Vec::new(),
+            Some([]) => LintKind::ALL.to_vec(),
+            Some(names) => names
+                .iter()
+                .filter_map(|name| LintKind::from_label(name))
+                .collect(),
+        };
+        std::process::exit(commands::policy::check_local(
+            file,
+            &commands::policy::CheckOptions {
+                roots,
+                list_deps: *list_deps,
+                coverage: *coverage,
+                coverage_min: *coverage_min,
+                coverage_matched_min: *coverage_matched_min,
+                max_graph_bytes: *max_graph_bytes,
+                deny_lints: &deny_lints,
+                fail_on_empty: *fail_on_empty,
+                json: cli.json,
+            },
+        ));
+    }
+
+    // `config import` translates a foreign config in-process — no daemon.
+    if let Command::Config {
+        action:
+            ConfigAction::Import {
+                source,
+                format,
+                out,
+            },
+    } = &cli.command
+    {
+        std::process::exit(rustbgpctl::importer::run_import(
+            source,
+            format.as_deref(),
+            out.as_deref(),
+            cli.json,
+        ));
+    }
+
+    // `policy fmt` is also purely local — no daemon.
+    if let Command::Policy {
+        action: PolicyAction::Fmt { files, check },
+    } = &cli.command
+    {
+        std::process::exit(commands::policy::fmt_local(files, *check));
+    }
+
+    // `diff` owns its 0/1/2 exit-code contract (2 = any operational
+    // error, including an unreachable daemon), so it bypasses the generic
+    // connect-then-exit-1 path.
+    if let Command::Diff {
+        action:
+            DiffAction::Advertised {
+                peer,
+                against,
+                family,
+                max_routes,
+                max_input_bytes,
+                ignore_attribute,
+                detail,
+                deadline,
+            },
+    } = &cli.command
+    {
+        let opts = commands::diff::AdvertisedDiffOpts {
+            peers: peer.clone(),
+            against: PathBuf::from(against),
+            families: family.clone(),
+            max_routes: *max_routes,
+            max_input_bytes: *max_input_bytes,
+            ignore_attributes: ignore_attribute.clone(),
+            detail: *detail,
+            deadline_seconds: *deadline,
+            json: cli.json,
+        };
+        let code = match connect_with_tls(&cli.addr, cli.token_file.as_deref(), &cli.tls).await {
+            Ok(connection) => commands::diff::advertised(connection, &opts).await,
+            Err(e) => {
+                rustbgpctl::report_err!("Error: {e}");
+                commands::diff::EXIT_INCOMPARABLE
+            }
+        };
+        std::process::exit(code);
+    }
+
+    if let Command::Diff {
+        action:
+            DiffAction::Snapshots {
+                incumbent,
+                rustbgpd,
+                max_routes,
+                max_input_bytes,
+                detail,
+            },
+    } = &cli.command
+    {
+        std::process::exit(commands::diff::snapshots(
+            &commands::diff::SnapshotDiffOpts {
+                incumbent,
+                rustbgpd,
+                max_routes: *max_routes,
+                max_input_bytes: *max_input_bytes,
+                detail: *detail,
+                json: cli.json,
+            },
+        ));
+    }
+
+    // `diff snapshot from-mrt` is a pure offline adapter (no daemon
+    // connection); it owns its 0/2 exit-code contract.
+    if let Command::Diff {
+        action:
+            DiffAction::Snapshot {
+                action:
+                    SnapshotAction::FromMrt {
+                        file,
+                        view,
+                        peer,
+                        peer_asn,
+                        source,
+                        generation,
+                    },
+            },
+    } = &cli.command
+    {
+        let opts = rustbgpctl::ribsnap::FromMrtOpts {
+            file,
+            view,
+            peer,
+            peer_asn: *peer_asn,
+            source: source.as_deref(),
+            generation: *generation,
+        };
+        std::process::exit(rustbgpctl::ribsnap::from_mrt(&opts));
+    }
+
+    // `diff snapshot from-bmp` is likewise a pure offline adapter.
+    if let Command::Diff {
+        action:
+            DiffAction::Snapshot {
+                action:
+                    SnapshotAction::FromBmp {
+                        file,
+                        peer,
+                        source,
+                        generation,
+                    },
+            },
+    } = &cli.command
+    {
+        let opts = rustbgpctl::ribsnap_bmp::FromBmpOpts {
+            file,
+            peers: peer,
+            source: source.as_deref(),
+            generation: *generation,
+        };
+        std::process::exit(rustbgpctl::ribsnap_bmp::from_bmp(&opts));
+    }
+
+    // `doctor` must produce a bundle even when the daemon is down, so it
+    // handles the connect result itself instead of failing here; it also
+    // owns a detailed 0/1/2 exit-code contract.
+    if let Command::Doctor {
+        output,
+        log_file,
+        pre_upgrade,
+    } = &cli.command
+    {
+        let connection = connect_with_tls(&cli.addr, cli.token_file.as_deref(), &cli.tls).await;
+        let result = commands::doctor::run(
+            connection,
+            &commands::doctor::DoctorOptions {
+                output: output.as_deref(),
+                log_file: log_file.as_deref(),
+                daemon_address: &cli.addr,
+                token_file_configured: cli.token_file.is_some(),
+                json: cli.json,
+                pre_upgrade: pre_upgrade.as_deref(),
+            },
+        )
+        .await;
+        let code = flush_stdout_result(&mut std::io::stdout(), result)?;
+        std::process::exit(code);
+    }
+
+    validate_neighbor_compare_action(&cli.command)?;
+    validate_rib_count_action(&cli.command)?;
+    validate_rib_age_action(&cli.command)?;
+    validate_rib_route_view_action(&cli.command)?;
+    validate_local_command(&cli.command)?;
+    // Checked before connecting, outside the pure validator above: a
+    // redirected stdout would receive the TUI's escape codes, and keys are
+    // read from stdin.
+    if matches!(cli.command, Command::Top { .. }) {
+        use std::io::IsTerminal as _;
+        if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+            return Err(CliError::Argument(
+                "rbgp top needs an interactive terminal on stdin and stdout".into(),
+            ));
+        }
+    }
+    if let Command::Evpn {
+        action: Some(EvpnAction::Explain { .. }),
+        route_type,
+        peer,
+        rd,
+    } = &cli.command
+        && (route_type.is_some() || peer.is_some() || rd.is_some())
+    {
+        return Err(CliError::Argument(
+            "EVPN list filters do not apply to explain; put exact key fields after the selector"
+                .into(),
+        ));
+    }
+    if let Command::Evpn {
+        action:
+            Some(EvpnAction::Explain {
+                route:
+                    EvpnExplainSelector::Imet {
+                        common,
+                        argument_rd: Some(_),
+                        ..
+                    },
+            }),
+        ..
+    } = &cli.command
+        && common.received_from.is_some()
+        && common.advertised_to.is_some()
+    {
+        return Err(CliError::Argument(
+            "SRv6 Argument inspection accepts only one of --received-from or --advertised-to"
+                .into(),
+        ));
+    }
+    if let Command::Events {
+        action:
+            Some(EventsAction::Watch {
+                categories,
+                event_types,
+                ..
+            }),
+        ..
+    } = &cli.command
+    {
+        commands::watch::validate_events_watch_filter(categories, event_types)?;
+    }
+    confirm_daemon_wide(&cli.command, &cli.addr)?;
+    // `reload --timeout` bounds the whole command, so its deadline starts
+    // before the connection is made and also bounds the connect.
+    let reload_deadline = match &cli.command {
+        Command::Reload { timeout } => {
+            let timeout = std::time::Duration::from_secs(*timeout);
+            Some((tokio::time::Instant::now() + timeout, timeout))
+        }
+        _ => None,
+    };
+    let connect = connect_with_tls(&cli.addr, cli.token_file.as_deref(), &cli.tls);
+    let connection = match reload_deadline {
+        Some((deadline, timeout)) => tokio::time::timeout_at(deadline, connect)
+            .await
+            .map_err(|_| commands::config::reload_timeout_error(timeout, false))??,
+        None => connect.await?,
+    };
+    let json = cli.json;
+    let first_rewrite = (!json && may_rewrite_config(&cli.command))
+        .then(|| commands::config::FirstRewrite::before(&connection))
+        .flatten();
+
+    let result = match cli.command {
+        Command::Global => commands::global::run(connection, json).await,
+
+        Command::Bfd { action } => match action {
+            Some(BfdAction::Show { address }) => {
+                commands::bfd::show(connection, &address, json).await
+            }
+            None => commands::bfd::list(connection, json).await,
+        },
+
+        Command::Rpki { action } => match action {
+            RpkiAction::Caches => commands::rpki::caches(connection, json).await,
+            RpkiAction::Aspa { customer_asn } => {
+                commands::rpki::aspa(connection, customer_asn, json).await
+            }
+            RpkiAction::VerifyPath {
+                as_path,
+                neighbor_asn,
+                role,
+            } => commands::rpki::verify_path(connection, &as_path, neighbor_asn, role, json).await,
+            RpkiAction::Validate { prefix, origin_asn } => {
+                commands::rpki::validate(connection, &prefix, origin_asn, json).await
+            }
+        },
+
+        Command::Config { .. } => {
+            return Box::pin(run_config(cli, connection, first_rewrite)).await;
+        }
+
+        Command::Neighbor { .. } => Box::pin(run_neighbor(cli, connection)).await,
+
+        Command::Rib { .. } => Box::pin(run_rib(cli, connection, binary_name)).await,
+
+        Command::Topology { action } => match action {
+            TopologyAction::Nodes => commands::topology::nodes(connection, json).await,
+            TopologyAction::Links => commands::topology::links(connection, json).await,
+        },
+        Command::Orr => commands::orr::status(connection, json).await,
+        Command::Watch { address, family } => {
+            let family_val = resolve_family(&family)?;
+            commands::watch::run(connection, address, family_val, json).await
+        }
+
+        Command::Events { .. } => Box::pin(run_events(cli, connection)).await,
+
+        Command::Evpn { .. } => Box::pin(run_evpn(cli, connection)).await,
+
+        Command::Flowspec { .. } => Box::pin(run_flowspec(cli, connection, flowspec_v2)).await,
+
+        Command::Health { liveness } => commands::control::health(connection, json, liveness).await,
+        Command::Doctor { .. } => unreachable!("handled before connect"),
+        Command::Metrics => commands::control::metrics(connection).await,
+        command
+        @ (Command::Shutdown { .. } | Command::PrepareRestart { .. } | Command::MrtDump) => {
+            Box::pin(run_control(command, connection, json)).await
+        }
+        Command::Reload { .. } => {
+            let (deadline, timeout) = reload_deadline.expect("set for reload above");
+            let result = commands::config::reload(connection, deadline, timeout, json).await;
+            std::process::exit(flush_stdout_result(&mut std::io::stdout(), result)?);
+        }
+        Command::Gshut {
+            neighbor, clear, ..
+        } => commands::neighbor::set_graceful_shutdown(connection, neighbor, !clear, json).await,
+        Command::Top { interval } => tui::run(connection, interval, cli.no_color).await,
+        Command::Policy { .. } => Box::pin(run_policy(cli, connection)).await,
+        Command::NeighborSet { .. } => Box::pin(run_neighbor_set(cli, connection)).await,
+        Command::PeerGroup { .. } => Box::pin(run_peer_group(cli, connection)).await,
+        Command::DynamicNeighbor { .. } => Box::pin(run_dynamic_neighbor(cli, connection)).await,
+        Command::FibTable { .. } => Box::pin(run_fib_table(cli, connection)).await,
         Command::Completions { .. } => unreachable!("handled before connect"),
 
         Command::Man => unreachable!("handled before connect"),
@@ -10344,6 +10452,28 @@ printf '%s\n' "${COMPREPLY[@]}"
                 action: PolicyAction::Stats { .. }
             }
         ));
+    }
+
+    /// The command that needs the most stack runs with room to spare on a
+    /// smaller stack than the 2 MiB of a test thread. If this overflows, move
+    /// arms of `run` or of its command groups into functions of their own.
+    #[tokio::test]
+    async fn run_leaves_room_on_the_stack_of_a_test_thread() {
+        let server = spawn_mock_server(None).await;
+        let args = format!(
+            "rbgp --addr {} --json evpn explain smet --rd 65000:100 --source * --group * --originator-ip 192.0.2.9",
+            server.addr
+        );
+        // Parsing has large frames too, so it stays on this thread.
+        let cli = Cli::try_parse_from(args.split_whitespace()).unwrap();
+        let command = std::thread::Builder::new()
+            .stack_size(1536 * 1024)
+            .spawn(move || cli_runtime().unwrap().block_on(run(cli, BINARY_NAME)))
+            .unwrap();
+        // The mock server answers from this thread.
+        let result = tokio::task::spawn_blocking(|| command.join().unwrap()).await;
+        result.unwrap().unwrap();
+        assert!(server.state.last_explain_evpn.lock().await.is_some());
     }
 
     #[tokio::test]
