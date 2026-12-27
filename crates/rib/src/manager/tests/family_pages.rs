@@ -2222,3 +2222,26 @@ fn family_walk_continues_over_the_current_table() {
     assert_eq!(paths, [1, 2, 3, 4, 5, 6, 8, 9, 20]);
     assert_eq!(page.total, 9, "the current table: 0, 1, 3-6, 8, 9 and 20");
 }
+
+#[test]
+fn flowspec_pages_break_rule_ties_by_source_then_path_id() {
+    let (mut manager, _) = fixture();
+    let low = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
+    let high = peer_v4(Ipv4Addr::new(192, 0, 2, 2));
+    for (peer, ids) in [(high, [8, 1]), (low, [9, 3])] {
+        let rib = manager
+            .ribs
+            .entry(peer)
+            .or_insert_with(|| AdjRibIn::new(peer));
+        for id in ids {
+            let mut route = flowspec_rule(peer, 443);
+            route.path_id = id;
+            rib.insert_flowspec(route);
+        }
+    }
+    let scope = RouteQueryScope::Received { peer: None };
+    let walked = walk_flowspec(&mut manager, scope, 1);
+    let order: Vec<_> = walked.iter().map(|k| (k.3, k.4)).collect();
+    let expected = [(low, 3), (low, 9), (high, 1), (high, 8)];
+    assert_eq!(order, expected.map(|(peer, id)| (PageSource::of(peer), id)));
+}

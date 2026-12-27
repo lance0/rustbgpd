@@ -699,6 +699,15 @@ fn unsafe_pending_slot_refuses_before_real_binary_apply() {
 fn sigkill_in_confirm_window_boots_previous_config_and_saves_candidate_aside() {
     let temp = tempfile::tempdir().expect("failed to create temp dir");
     let lab = lab(temp.path());
+    use std::io::{Read as _, Write as _};
+
+    for path in [&lab.config_path, &lab.candidate_path] {
+        let config = std::fs::read_to_string(path).unwrap().replace(
+            "[global.telemetry]\n",
+            "[global.telemetry]\nprometheus_addr = \"127.0.0.1:0\"\n",
+        );
+        std::fs::write(path, config).unwrap();
+    }
 
     let daemon = lab.spawn("first.stderr.log");
     lab.apply_confirmed(&daemon, "kill-window", "600");
@@ -760,6 +769,32 @@ fn sigkill_in_confirm_window_boots_previous_config_and_saves_candidate_aside() {
         ranges.as_array().map(Vec::len),
         Some(0),
         "reverted daemon must not run the candidate's dynamic neighbors: {ranges}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let addr = loop {
+        if let Some(addr) = support::bound_metrics_addr(&daemon.stderr()) {
+            break addr;
+        }
+        daemon.assert_still_running();
+        assert!(Instant::now() < deadline, "no metrics listener: {stderr}");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .write_all(b"GET /metrics HTTP/1.0\r\nHost: metrics\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(
+        response.lines().any(|sample| matches!(
+            sample,
+            r#"bgp_config_transaction_lifecycle_total{operation="boot_revert",outcome="success"} 1"#
+                | r#"bgp_config_transaction_lifecycle_total{outcome="success",operation="boot_revert"} 1"#
+        )),
+        "reverted daemon did not expose one successful boot revert"
     );
     daemon.assert_still_running();
 }

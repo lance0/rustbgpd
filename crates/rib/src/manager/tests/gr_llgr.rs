@@ -4881,3 +4881,53 @@ async fn end_of_rib_from_the_registered_restarted_session_sweeps_stale_routes() 
             .is_empty()
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn gr_stale_gauge_sums_evpn_and_unicast_through_receipts_and_sweeps() {
+    use crate::manager::graceful_restart::StaleExpiry;
+
+    const FAMILY: (Afi, Safi) = (Afi::L2Vpn, Safi::Evpn);
+    let families = [V4_UNICAST, FAMILY];
+    let ip = Ipv4Addr::new(10, 0, 0, 1);
+    let source = peer_v4(ip);
+    let (_tx, mut manager) = direct_manager(None);
+    let _out = establish_peer(&mut manager, source);
+    announce_dual_stack(&mut manager, source);
+    let refreshed = make_evpn_imet(ip, 100);
+    let withdrawn = make_evpn_imet(ip, 200);
+    let withdrawn_key = withdrawn.key();
+    manager.handle_update(super::evpn::evpn_update(
+        ip,
+        vec![refreshed.clone(), withdrawn, make_evpn_imet(ip, 300)],
+        vec![],
+    ));
+    drain_route_chunks(&mut manager);
+    manager.handle_update(gr_with_llgr(
+        source,
+        5,
+        families.to_vec(),
+        families.to_vec(),
+        60,
+    ));
+    assert_eq!(gr_gauges(&manager, source), (1.0, 4.0));
+    tokio::time::advance(Duration::from_secs(6)).await;
+    manager.advance_stale_expiry(StaleExpiry::Gr(tokio::time::Instant::now()));
+    assert_eq!(gr_gauges(&manager, source), (1.0, 4.0));
+
+    let _new_out = reconnect_with_capabilities(&mut manager, source, &families, &families);
+    manager.handle_update(super::evpn::evpn_update(ip, vec![refreshed], vec![]));
+    drain_route_chunks(&mut manager);
+    assert_eq!(gr_gauges(&manager, source), (1.0, 3.0));
+    manager.handle_update(super::evpn::evpn_update(ip, vec![], vec![withdrawn_key]));
+    drain_route_chunks(&mut manager);
+    assert_eq!(gr_gauges(&manager, source), (1.0, 2.0));
+    for ((afi, safi), expected) in [(FAMILY, (1.0, 1.0)), (V4_UNICAST, (0.0, 0.0))] {
+        manager.handle_update(RibUpdate::EndOfRib {
+            session_id: 0,
+            peer: source,
+            afi,
+            safi,
+        });
+        assert_eq!(gr_gauges(&manager, source), expected);
+    }
+}

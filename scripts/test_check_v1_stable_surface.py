@@ -8,6 +8,7 @@ import json
 import re
 import shutil
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -961,8 +962,39 @@ class FlowspecControllerFixtureTests(unittest.TestCase):
         self.assertIn(expected, stderr.getvalue())
 
     def test_example_carries_only_flowspec_neighbor_families(self):
-        self.assertIn(b'families = ["ipv4_flowspec", "ipv6_flowspec"]', self.example)
-        self.assertNotIn(b"[flowspec]", self.example)
+        config = tomllib.loads(self.example.decode())
+        self.assertTrue(config["neighbors"])
+        for neighbor in config["neighbors"]:
+            families = neighbor["families"]
+            self.assertIsInstance(families, list)
+            self.assertTrue(families)
+            self.assertLessEqual(set(families), {"ipv4_flowspec", "ipv6_flowspec"})
+
+        inventory = checker.load_json(checker.INVENTORY_PATH)
+        fields = {row["definition"]: row["fields"] for row in inventory["config"]["stable_fields"]}
+        schema = checker.load_json(checker.SCHEMA_PATH)
+
+        def check_keys(value, shape):
+            if not isinstance(value, (dict, list)):
+                return
+            if "anyOf" in shape:
+                shape = next(item for item in shape["anyOf"] if item.get("type") != "null")
+            if "$ref" in shape:
+                name = shape["$ref"].split("/")[-1]
+                shape = checker.schema_definition(schema, name)
+                if isinstance(value, dict) and "properties" in shape:
+                    self.assertIn(name, fields)
+                    self.assertLessEqual(set(value), set(fields[name]), name)
+            if isinstance(value, list):
+                for item in value:
+                    check_keys(item, shape["items"])
+            else:
+                for key, child in value.items():
+                    prop = shape.get("properties", {}).get(key, shape.get("additionalProperties"))
+                    self.assertIsInstance(prop, dict, key)
+                    check_keys(child, prop)
+
+        check_keys(config, {"$ref": "#/$defs/Config"})
 
     def test_archived_example_passes(self):
         self.archive(self.example)
@@ -1034,6 +1066,18 @@ class CliExitCodeContractTests(unittest.TestCase):
 
     def test_live_contract_passes(self):
         checker.check_cli_exit_codes(self.inventory)
+
+    def test_rejected_plan_must_assert_exit_three_even_if_help_is_unchanged(self):
+        _, contract = self.contract()
+        with tempfile.TemporaryDirectory() as directory:
+            cli = Path(directory)
+            for path in ("tests/config_transaction_exit_codes.rs", "tests/argument_errors.rs"):
+                (cli / path).parent.mkdir(exist_ok=True)
+                source = (checker.ROOT / "crates/cli" / path).read_text()
+                (cli / path).write_text(source.replace("(Status::Rejected, 3,", "(Status::Rejected, 1,"))
+            with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+                checker.check_detailed_exit_tests(contract["command_exit_codes"], cli)
+            self.assertIn("config plan exit 3 lacks a live assertion", stderr.getvalue())
 
     def test_usage_code_must_match_the_cli(self):
         inventory, contract = self.contract()
@@ -1196,6 +1240,20 @@ class PreFreezeNamingTests(unittest.TestCase):
                     "uint64 admission_revision = 4;", "uint64 revision = 4;"
                 )
                 self.rejected(definitions, "InjectionService")
+
+    def test_unstable_config_roots_require_a_classification(self):
+        schema = checker.load_json(checker.SCHEMA_PATH)
+        for invalid in (None, "stable", "unsupported"):
+            with self.subTest(classification=invalid):
+                inventory = copy.deepcopy(self.inventory)
+                entry = inventory["config"]["explicitly_unstable_roots"][0]
+                if invalid is None:
+                    del entry["classification"]
+                else:
+                    entry["classification"] = invalid
+                with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+                    checker.check_config(inventory, schema)
+                self.assertIn("needs a valid classification", stderr.getvalue())
 
     def test_neighbor_interface_read_is_stable_and_configuring_it_stays_alpha(self):
         unstable = self.inventory["grpc"]["explicitly_unstable_message_fields"]

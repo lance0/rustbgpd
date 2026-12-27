@@ -613,6 +613,8 @@ def check_config(inventory: dict, schema: dict) -> None:
     require_sorted_unique(unstable_paths, "config.explicitly_unstable_roots")
     for entry in unstable:
         path = entry["path"]
+        if entry.get("classification") not in ("alpha", "experimental", "outside_v1"):
+            fail(f"explicitly unstable config path {path!r} needs a valid classification")
         definition, separator, field = path.partition(".")
         if not separator or field not in schema_definition(schema, definition).get("properties", {}):
             fail(f"explicitly unstable config path {path!r} does not exist")
@@ -2543,6 +2545,75 @@ def rust_str_const(source: str, name: str) -> str | None:
     return re.sub(r"\\\n\s*", "", match.group(1)).replace("\\n", "\n")
 
 
+def check_detailed_exit_tests(commands: dict, cli: Path) -> None:
+    """Link each non-usage outcome to a live assertion, not just CLI help."""
+    config = "tests/config_transaction_exit_codes.rs"
+    arguments = "tests/argument_errors.rs"
+    doctor = "src/commands/doctor.rs"
+    diff = "src/commands/diff.rs"
+    documents = "remaining_config_documents_preserve_plain_and_versioned_payloads"
+    failures = "detailed_command_failures_exit_one"
+    candidate = "candidate_diff_exit_codes_follow_diff1"
+    plan = "plan_exits_zero_noop_two_committable_three_rejected"
+    apply = "apply_exits_zero_committed_or_noop_and_three_rejected"
+    history = "history_preview_prints_redacted_plan_and_exits_zero_one_or_three"
+    sources = {}
+    covered = {command: set() for command in commands}
+
+    def require(command, code, path, name, *needles):
+        if path not in sources:
+            try:
+                sources[path] = (cli / path).read_text()
+            except OSError as error:
+                fail(f"cannot read exit-code evidence {path}: {error}")
+        region = named_rust_test_region(sources[path], name)
+        body = re.sub(r"\s+", "", region or "")
+        if not body or any(needle not in body for needle in needles):
+            fail(f"{command} exit {code} lacks a live assertion in {path}:{name}")
+        covered.setdefault(command, set()).add(code)
+
+    for action in ("abort", "confirm"):
+        require(f"config {action}", 0, config, documents,
+                f'["config","{action}",', "assert_eq!(plain.status.code(),Some(0)")
+    for action in ("abort", "confirm", "plan", "apply"):
+        require(f"config {action}", 1, arguments, failures,
+                f'["config","{action}",', "assert_eq!(output.status.code(),Some(1)")
+    for command, name, outcomes in (
+        ("config plan", plan, [(0, "Noop"), (2, "Committable"), (3, "Rejected")]),
+        ("config apply", apply, [(0, "Noop"), (3, "Rejected")]),
+        ("config diff", history, [(3, "Rejected")]),
+    ):
+        for code, status in outcomes:
+            require(command, code, config, name, f"(Status::{status},{code},",
+                    "assert_json_status(&output,code,label)")
+    receipt = re.search(r"fn assert_json_status\([^)]*\)\s*\{([^}]*)",
+                        strip_rust_comments(sources[config]))
+    if not receipt or "assert_eq!(output.status.code(),Some(code)," not in re.sub(
+        r"\s+", "", receipt.group(1)
+    ):
+        fail("assert_json_status must check the process exit code")
+    for code, flag in enumerate(("true", "false")):
+        require("config diff", code, config, candidate, f"({flag},{code})",
+                "assert_eq!(output.status.code(),Some(code)")
+    require("config diff", 2, config, candidate, "assert_eq!(output.status.code(),Some(2)")
+    require("doctor", 0, doctor, "doctor_bundle_exits_green_for_scoped_administratively_disabled_peer",
+            "assert_eq!(code,0,")
+    require("doctor", 1, arguments, failures, '["doctor","--output",',
+            "assert_eq!(output.status.code(),Some(1)")
+    require("doctor", 2, doctor, "doctor_against_down_daemon_still_produces_a_bundle",
+            "assert_eq!(code,2,")
+    for code, constant, name in (
+        (0, "EXIT_IN_SYNC", "in_sync_above_pagination_boundary_exits_zero"),
+        (1, "EXIT_DIVERGENT", "divergent_attribute_exits_one"),
+        (2, "EXIT_INCOMPARABLE", "zero_deadline_exits_two_before_starting_a_live_rpc"),
+    ):
+        require("diff advertised", code, diff, name, f"assert_eq!(code,{constant}")
+        if f"const {constant}: i32 = {code};" not in strip_rust_comments(sources[diff]):
+            fail(f"diff advertised {constant} must be {code}")
+    if covered != {command: set(codes) for command, codes in commands.items()}:
+        fail("cli.exit_code_contract does not match the tested non-usage outcomes")
+
+
 def check_cli_exit_codes(inventory: dict) -> None:
     """Pinned exit codes must match the rendered help, and usage errors stay distinct."""
     contract = inventory["cli"]["exit_code_contract"]
@@ -2603,6 +2674,7 @@ def check_cli_exit_codes(inventory: dict) -> None:
         words = ", ".join(f'"{word}"' for word in command.split())
         if f"[{words}" not in region:
             fail(f"{label} test does not exercise a usage error on {command!r}")
+    check_detailed_exit_tests(commands, ROOT / "crates/cli")
 
 
 def expect_checker_failure(action, expected: str, label: str) -> None:

@@ -6729,3 +6729,43 @@ async fn a_repeated_hold_withdraws_the_vantage_best_from_the_ordinary_best_sende
         assert_eq!(f.sent(client), Some(orr_nh_x()), "after {session_id}");
     }
 }
+
+#[tokio::test]
+async fn plain_rr_reflects_both_unicast_paths_only_to_add_path_client() {
+    let (tx, handle) = orr_rr_manager().await;
+    let (out_tx, mut multi) = mpsc::channel(64);
+    tx.send(super::orr_and_held_first_table::rr_client_peer_up(
+        Ipv4Addr::new(10, 0, 0, 3),
+        0,
+        out_tx,
+        ipv4_sendable(),
+        None,
+        add_path_limits([(Afi::Ipv4, Safi::Unicast)], 2),
+        None,
+    ))
+    .await
+    .unwrap();
+    drain_eor(&mut multi).await;
+    let mut single = orr_client_peer_up(&tx, peer_v4(Ipv4Addr::new(10, 0, 0, 4)), None).await;
+
+    announce_divergent_bests(&tx).await;
+    drop(tx);
+    handle.await.unwrap();
+
+    let prefix = Prefix::V4(orr_prefix());
+    let paths = drain_final_unicast(&mut multi);
+    assert_eq!(paths.len(), 2);
+    for hop in [orr_nh_x(), orr_nh_y()] {
+        assert!(
+            paths
+                .iter()
+                .any(|((p, _), r)| *p == prefix && r.next_hop == hop)
+        );
+    }
+    let paths = drain_final_unicast(&mut single);
+    assert_eq!(paths.len(), 1);
+    assert_eq!(
+        paths.get(&(prefix, 0)).map(|r| r.next_hop),
+        Some(orr_nh_x())
+    );
+}

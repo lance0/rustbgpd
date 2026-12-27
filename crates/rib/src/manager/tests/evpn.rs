@@ -5312,3 +5312,103 @@ fn evpn_remote_mac_query_sees_sticky_claim_sharing_local_key() {
         );
     }
 }
+
+fn restart_evpn_rows(n: u8) -> [EvpnRibRoute; 5] {
+    let ip = Ipv4Addr::new(10, 0, 0, 1);
+    let rd = RouteDistinguisher([0, 0, 0xfd, 0xe8, 0, 0, 0, n]);
+    let esi = EthernetSegmentIdentifier([3, 2, 0, 0, 0, 0, n, 0, 0, 1]);
+    let imet = make_evpn_imet(ip, u32::from(n));
+    let ead = EvpnRibRoute {
+        route: EvpnRoute::EadPerEvi(rustbgpd_wire::EvpnEadPerEvi {
+            rd,
+            esi,
+            ethernet_tag: EthernetTagId(100),
+            label: MplsLabel::new(100),
+        }),
+        ..imet.clone()
+    };
+    let es = EvpnRibRoute {
+        route: EvpnRoute::Es(rustbgpd_wire::EvpnEs {
+            rd,
+            esi,
+            originator_ip: IpAddr::V4(ip),
+        }),
+        ..imet.clone()
+    };
+    [ead, churn_route(n, false), imet, es, churn_route(n, true)]
+}
+
+#[tokio::test(start_paused = true)]
+async fn evpn_types_one_through_five_follow_restart_lifetimes() {
+    use crate::manager::graceful_restart::StaleExpiry;
+
+    const FAMILY: (Afi, Safi) = (Afi::L2Vpn, Safi::Evpn);
+    let ip = Ipv4Addr::new(10, 0, 0, 1);
+    let source = peer_v4(ip);
+    let kept = restart_evpn_rows(1);
+    let all: Vec<_> = kept.iter().cloned().chain(restart_evpn_rows(2)).collect();
+    let check = |manager: &RibManager, expected: &[EvpnRibRoute], gr, llgr| {
+        assert_eq!(manager.loc_rib.iter_evpn().count(), expected.len());
+        for original in expected {
+            let key = original.key();
+            let row = manager
+                .loc_rib
+                .get_evpn(&key)
+                .unwrap_or_else(|| panic!("missing {key:?}"));
+            assert_eq!((row.is_stale, row.is_llgr_stale), (gr, llgr), "{key:?}");
+            assert_eq!(
+                row.communities()
+                    .contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE),
+                llgr,
+                "{key:?}"
+            );
+        }
+    };
+    for (llgr_time, reconnect) in [(0, false), (0, true), (30, false), (30, true)] {
+        let (_tx, rx) = mpsc::channel(16);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, Some(ip), BgpMetrics::new());
+        manager.handle_update(registering_peer_up(source, 0));
+        manager.handle_update(evpn_update(ip, all.clone(), vec![]));
+        drain_route_chunks(&mut manager);
+        let llgr = llgr_time != 0;
+        manager.handle_update(gr_with_llgr(
+            source,
+            5,
+            vec![FAMILY],
+            if llgr { vec![FAMILY] } else { vec![] },
+            llgr_time,
+        ));
+        check(&manager, &all, true, false);
+        if llgr || !reconnect {
+            tokio::time::advance(Duration::from_secs(6)).await;
+            manager.advance_stale_expiry(StaleExpiry::Gr(tokio::time::Instant::now()));
+            if !llgr {
+                check(&manager, &[], false, false);
+                continue;
+            }
+            check(&manager, &all, false, true);
+        }
+        if reconnect {
+            manager.handle_update(registering_peer_up(source, 0));
+            manager.handle_update(evpn_update(ip, kept.to_vec(), vec![]));
+            drain_route_chunks(&mut manager);
+            // The unreplayed half is still stale until this family receives EoR.
+            assert_eq!(manager.loc_rib.iter_evpn().count(), all.len());
+            for old in &all[kept.len()..] {
+                let row = manager.loc_rib.get_evpn(&old.key()).unwrap();
+                assert!(row.is_stale || row.is_llgr_stale);
+            }
+            manager.handle_update(RibUpdate::EndOfRib {
+                session_id: 0,
+                peer: source,
+                afi: FAMILY.0,
+                safi: FAMILY.1,
+            });
+            check(&manager, &kept, false, false);
+        } else {
+            tokio::time::advance(Duration::from_secs(31)).await;
+            manager.advance_stale_expiry(StaleExpiry::Llgr(tokio::time::Instant::now()));
+            check(&manager, &[], false, false);
+        }
+    }
+}

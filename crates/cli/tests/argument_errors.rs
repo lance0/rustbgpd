@@ -503,3 +503,40 @@ fn removed_case_spellings_exit_usage_and_name_the_accepted_spelling() {
         assert!(error.contains(accepted), "{args:?}: {error}");
     }
 }
+
+#[test]
+fn detailed_command_failures_exit_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let candidate = dir.path().join("candidate.toml");
+    std::fs::write(
+        &candidate,
+        "[global]\nasn = 65001\nrouter_id = '192.0.2.1'\n",
+    )
+    .unwrap();
+    let path = candidate.to_str().unwrap();
+    // Transport errors for config; doctor can still report a down daemon,
+    // but writing its bundle to a directory must fail, not report red (2).
+    for args in [
+        &["config", "abort", "missing"][..],
+        &["config", "confirm", "missing"],
+        &["config", "plan", path],
+        &[
+            "config",
+            "apply",
+            path,
+            "--expected-runtime-snapshot-token",
+            "kv1:planned:1",
+        ],
+        &["doctor", "--output", dir.path().to_str().unwrap()],
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        let expected = if args[0] == "doctor" {
+            "cannot write support bundle"
+        } else {
+            "cannot reach rustbgpd"
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+    }
+}
