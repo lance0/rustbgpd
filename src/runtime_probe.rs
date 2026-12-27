@@ -106,7 +106,10 @@ mod tests {
         let metrics = BgpMetrics::new();
         let probe = RuntimeProbe::spawn(&metrics);
         let before = gather_metrics_text(&metrics);
-        assert_eq!(lateness_above_50ms(&before), 0.0);
+        // The probe's first tick is immediate, but on a busy host spawning it
+        // and scraping the registry can itself add a >50 ms sample. Compare
+        // the blocked-worker sample against whatever was present before.
+        let lateness_before = lateness_above_50ms(&before);
         let busy_before = worker_busy_seconds(&before);
 
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -118,8 +121,8 @@ mod tests {
 
         let after = gather_metrics_text(&metrics);
         assert!(
-            lateness_above_50ms(&after) >= 1.0,
-            "a 120 ms blocked worker must record a lateness sample above 50 ms"
+            lateness_above_50ms(&after) - lateness_before >= 1.0,
+            "a 120 ms blocked worker must add a lateness sample above 50 ms"
         );
         assert!(
             worker_busy_seconds(&after) - busy_before >= 0.1,

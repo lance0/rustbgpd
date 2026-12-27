@@ -1754,9 +1754,18 @@ async fn old_session_ending_before_the_reconnects_open_promotes_it() {
         installed == 1 && ret.stale_routes == 0
     })
     .await;
+    // The route alone ends the stale state. The End-of-RIB counts as an
+    // UPDATE once the session reads it.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while mgr.neighbor_counters[&key(MEMBER)].updates_received() < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the session reads the End-of-RIB");
     assert_eq!(mgr.dynamic_peer_count, 1);
     assert_eq!(mgr.neighbor_counters[&key(MEMBER)].flaps(), 1);
-    assert_eq!(mgr.neighbor_counters[&key(MEMBER)].updates_received(), 2);
+    assert_eq!(mgr.neighbor_counters[&key(MEMBER)].updates_received(), 3);
     rib_task.abort();
 }
 

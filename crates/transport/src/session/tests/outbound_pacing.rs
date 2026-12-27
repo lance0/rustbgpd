@@ -3172,10 +3172,18 @@ async fn a_paused_reader_holds_the_real_writer_at_its_budget_and_resumes_in_orde
         .count()
         < 2
     {
-        let message =
-            tokio::time::timeout(Duration::from_secs(30), read_single_bgp_message(&mut peer))
-                .await
-                .expect("delivery resumes once the peer reads");
+        let message = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let message = read_single_bgp_message(&mut peer).await;
+                // Keepalives are allowed between UPDATEs; on a slow host the
+                // 400,000-route stream can outlast a keepalive interval.
+                if !matches!(message, Message::Keepalive) {
+                    return message;
+                }
+            }
+        })
+        .await
+        .expect("delivery resumes once the peer reads");
         let Message::Update(message) = message else {
             panic!("non-UPDATE before the End-of-RIBs");
         };
