@@ -1,0 +1,57 @@
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+prometheus_addr = "127.0.0.1:9179"
+log_format = "json"
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65003
+
+[[neighbors]]
+interface = "eth1"
+remote_asn = "external"
+families = ["ipv4_unicast", "ipv6_unicast"]
+
+[[neighbors]]
+interface = "eth2"
+remote_asn = "internal"
+families = ["ipv4_unicast", "ipv6_unicast"]
+---
+config_epoch = 1
+
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+ebgp_requires_policy = false
+worker_threads = 0
+
+[global.telemetry]
+prometheus_addr = "127.0.0.1:9179"
+log_format = "json"
+
+[[neighbors]]
+interface = "eth2"
+remote_asn = "internal"
+families = ["ipv4_unicast", "ipv6_unicast"]
+
+[[neighbors]]
+interface = "eth1"
+remote_asn = "external"
+families = ["ipv4_unicast", "ipv6_unicast"]
+
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65003
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002

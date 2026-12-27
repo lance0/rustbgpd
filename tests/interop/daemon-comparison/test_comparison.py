@@ -4,7 +4,9 @@ import asyncio
 import io
 import json
 from pathlib import Path
+import socket
 import sys
+import threading
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -142,6 +144,32 @@ class KnownDifferences(unittest.TestCase):
         for ss in run.sessions.values():
             ss["x"].table.clear()
         self.assertEqual(step(run, change("c")), (1, 0))
+
+
+class ExactRead(unittest.TestCase):
+    def read(self, tail):
+        ours, theirs = socket.socketpair()
+
+        def finish():
+            theirs.sendall(tail)
+            theirs.shutdown(socket.SHUT_WR)
+
+        with ours, theirs:
+            ours.settimeout(5)
+            theirs.sendall(b"abc")
+            later = threading.Timer(0.05, finish)
+            later.start()
+            try:
+                return wire.exact(ours, 5)
+            finally:
+                later.join()
+
+    def test_a_message_in_two_parts_is_read_whole(self):
+        self.assertEqual(self.read(b"de"), b"abcde")
+
+    def test_a_connection_closed_inside_a_message_is_refused(self):
+        with self.assertRaises(EOFError):
+            self.read(b"d")
 
 
 class UnknownAttributes(unittest.TestCase):

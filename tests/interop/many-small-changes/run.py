@@ -28,6 +28,8 @@ from grpc_tools import protoc
 
 ROOT = Path(__file__).resolve().parents[3]
 GNMI = 'github.com/openconfig/gnmi/proto'
+# One failed history must not run far past --seconds; the failing seed is printed first.
+REDUCE_SECONDS = 900
 if not __debug__:
     sys.exit('enable assertions')
 with tempfile.TemporaryDirectory() as out:
@@ -207,8 +209,11 @@ def history(seed):
         it = itertools.count()
         return [[s for s in b if next(it) in indices] for b in batches]
 
+    deadline = time.monotonic() + REDUCE_SECONDS
     for size in range(len(steps)):
         for indices in itertools.combinations(range(len(steps)), size):
+            if time.monotonic() > deadline:
+                return dict(seed=seed, cause=cause, unreduced=steps)
             if attempt(subset(indices))[1] == cause:
                 return dict(seed=seed, cause=cause, minimal=[steps[i] for i in indices])
         # Don't enumerate a million subsets of a non-reproducing race.

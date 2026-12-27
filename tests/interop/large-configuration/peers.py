@@ -14,11 +14,9 @@ import wire
 
 
 def receive(sock):
-    head = sock.recv(19, socket.MSG_WAITALL)
-    if len(head) != 19:
-        raise EOFError(f"{sock.getsockname()} disconnected")
+    head = wire.exact(sock, 19)
     size = int.from_bytes(head[16:18], "big")
-    kind, payload = wire.parse_msg(head + sock.recv(size - 19, socket.MSG_WAITALL))
+    kind, payload = wire.parse_msg(head + wire.exact(sock, size - 19))
     if kind == 3:
         raise RuntimeError(f"{sock.getsockname()} received NOTIFICATION {payload[:2].hex()}")
     return kind

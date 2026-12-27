@@ -45,9 +45,8 @@ def eventually(probe, timeout=8):
 
 
 def read(s):
-    head = s.recv(19, socket.MSG_WAITALL)
-    assert len(head) == 19, head
-    return head[18], s.recv(int.from_bytes(head[16:18], 'big') - 19, socket.MSG_WAITALL)
+    head = wire.exact(s, 19)
+    return head[18], wire.exact(s, int.from_bytes(head[16:18], 'big') - 19)
 
 
 class Lab:
@@ -229,7 +228,7 @@ remote_asn = 65120
         # One validated End of Data, then disconnect until the cache expires.
         conn, _ = server.accept()
         with conn:
-            assert conn.recv(8, socket.MSG_WAITALL) == struct.pack('!BBHI', 2, 2, 0, 8)
+            assert wire.exact(conn, 8) == struct.pack('!BBHI', 2, 2, 0, 8)
             conn.sendall(struct.pack('!BBHI', 2, 3, 1, 8)
                          + struct.pack('!BBHIBBBxII', 2, 4, 0, 20, 1, 24, 24, 0xc0000200, 65000)
                          + struct.pack('!BBHIIIII', 2, 7, 1, 24, 1, 2, 1, 600))

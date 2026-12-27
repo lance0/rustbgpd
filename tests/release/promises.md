@@ -1,7 +1,7 @@
 # Candidate evidence for the v1 contract
 
 [The contract](../../docs/reference/v1-stable-contract.md) defines the scope.
-This table was reviewed for its text with `git hash-object` `a7b4035dabb54218fe710afdfb712c01fca2c78e`.
+This table was reviewed for its text with `git hash-object` `b5a059884357ed05b38cc2429e7c8883f3fa216f`.
 After a change there, review the rows and record the new hash.
 Each row names the tests the [candidate check](candidate.py) must see pass.
 The first word identifies the Cargo package and target or the Python module
@@ -72,7 +72,7 @@ outside the stable inventory does not add it to the contract.
 | 3.26 | `ListLeasedKeys` returns `ABORTED` (`WALK_INVALIDATED`) on page 2 after lease expiry (never an empty `OK` page). | `rustbgpd-rib:lib a_leased_key_walk_refuses_a_page_after_expiry_without_readd`<br>`rustbgpd-api:lib a_leased_key_token_from_a_previous_process_is_aborted` |
 | 3.27 | Unknown-outcome leased add retryable as same leased add | `rustbgpd-rib:lib late_expiry_of_an_old_generation_spares_a_retagged_key`<br>`rustbgpd-rib:lib an_add_queued_across_the_deadline_starts_a_new_generation`<br>`rustbgpd-rib:lib an_unchanged_flowspec_readd_does_constant_work_and_sends_nothing` |
 | 3.28 | `ListInjectionLeases` past deadline reports `lease_remaining_ms = 0` and is not renewable | `rustbgpd-api:lib remaining_zero_means_the_renewal_is_refused` |
-| 3.29 | `injection_owner`/`lease_generation`/`lease_remaining_ms` set together or not at all | `rustbgpd-api:lib route_rows_report_the_lease_captured_with_the_page`<br>`rustbgpd-api:lib leased_injection_renewal_and_read_back` |
+| 3.29 | `injection_owner`/`lease_generation`/`lease_remaining_ms` set together or not at all, on received and best route rows and local FlowSpec rows; other views leave them unset | `rustbgpd-api:lib route_rows_report_the_lease_captured_with_the_page`<br>`rustbgpd-api:lib leased_injection_renewal_and_read_back` |
 | 3.30 | Leased and guarded adds past the live-owner or 16,384-key per-owner cap change nothing: `RESOURCE_EXHAUSTED` with `LEASE_OWNER_LIMIT` or `LEASE_KEY_LIMIT` | `rustbgpd-rib:lib an_owner_holds_at_most_the_key_cap`<br>`rustbgpd-rib:lib scoped_flowspec_siblings_share_the_owner_key_cap`<br>`rustbgpd-rib:lib owner_cap_is_resource_exhausted`<br>`rustbgpd-api:lib guarded_add_reports_the_live_owner_limit`<br>`rustbgpd-api:lib key_limit_is_distinct_from_the_owner_limit` |
 | 3.31 | Guarded add/renew commits only inside live owner window; `WINDOW_NOT_LIVE` incl. stalled/queued | `rustbgpd-rib:lib a_guarded_add_stalled_past_its_window_starts_no_lease`<br>`rustbgpd-rib:lib only_a_live_window_of_the_same_owner_admits`<br>`rustbgpd-api:lib a_call_queued_past_the_client_deadline_commits_only_inside_its_window`<br>`rustbgpd-api:lib a_call_held_before_its_handler_past_its_window_is_refused`<br>`rustbgpd-api:lib an_expired_window_is_refused_and_a_live_one_caps_renewal` |
 | 3.32 | Guarded add deadline `max(current, min(now+lease, window))`; renew `min(now+lease, window)` | `rustbgpd-rib:lib the_window_caps_the_deadline`<br>`rustbgpd-rib:lib a_guarded_add_never_shortens_and_never_passes_its_window`<br>`rustbgpd-api:lib delayed_renewals_and_retries_never_outlive_the_latest_window`<br>`rustbgpd-rib:lib a_shortened_guarded_lease_expires_at_the_new_deadline`<br>`rustbgpd-api:lib an_expired_window_is_refused_and_a_live_one_caps_renewal` |
