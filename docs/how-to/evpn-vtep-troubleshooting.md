@@ -778,7 +778,6 @@ ready, the reason is reported in three places:
 | `netlink_error` | The kernel read failed or did not reply within one second |
 | `esi_collision` | The derived ESI matches another segment's ESI; explicit ESIs win |
 | `reconverge_failed` | Applying the change failed and is retried every two seconds. The runtime has not moved, so the previous ESI binding and its routes may still be originated; see the daemon log line `auto-lacp ESI change failed to re-converge` |
-| `unsupported` | The daemon was built for a platform other than Linux; `auto-lacp` reads the bond's LACP partner over Linux bonding netlink, so use an explicit hex `esi` there |
 
 For every reason except `reconverge_failed`, the segment originates nothing:
 the reason is reported only once the runtime has applied it. A failed apply

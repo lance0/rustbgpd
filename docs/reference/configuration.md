@@ -7205,7 +7205,7 @@ after the segment has been published and re-applied successfully.
 
 The same state is exported as the `evpn_es_auto_esi_state{interface, state}`
 gauge, a state set with one series per state: `ready` or one of the reason
-codes above (`unsupported` on a non-Linux build). The current state's series
+codes above. The current state's series
 is 1 and the others are 0, and the series are removed when the segment leaves
 the config. `rbgp doctor` reports each `auto-lacp` segment as
 `evpn.es.<interface>.auto_esi`, naming the reason while it is not ready, and

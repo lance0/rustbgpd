@@ -3464,9 +3464,6 @@ fn auto_lacp_not_ready_hint(reason: &str, interface: &str) -> String {
                                 the daemon log line \"auto-lacp ESI change failed to \
                                 re-converge\" for the error"
             .to_string(),
-        "unsupported" => "auto-lacp needs Linux bonding over netlink; use an explicit hex esi \
-                          on this platform"
-            .to_string(),
         _ => "see the daemon log".to_string(),
     }
 }
@@ -10230,7 +10227,6 @@ paths = ["x"]
                 "auto-lacp ESI change failed to re-converge",
                 false,
             ),
-            ("unsupported", "use an explicit hex esi", false),
         ] {
             let metrics =
                 format!("evpn_es_auto_esi_state{{interface=\"bond0\",state=\"{reason}\"}} 1\n");

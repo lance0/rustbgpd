@@ -678,11 +678,6 @@ pub enum KernelEvent {
     /// next dump will surface what changed; we don't carry deltas
     /// because the reconcile is level-triggered (ADR-0054 §6).
     KernelStateChanged,
-    /// Local MAC observation delivered through the event stream. Local
-    /// MAC origination consumes observations through
-    /// [`Dataplane::take_local_mac_rx`] instead; the reconcile actor
-    /// drops this variant.
-    LocalMacObservation(rustbgpd_evpn::LocalMacObservation),
 }
 
 /// Outcome of programming a remote MAC or Router MAC.
@@ -896,13 +891,12 @@ pub trait Dataplane: Send {
     /// `tokio::select!` loop on it independently of the reconcile
     /// actor's `next_event()` loop.
     ///
-    /// A dedicated channel is intentionally **not** routed through
-    /// [`KernelEvent::LocalMacObservation`] + the reconcile actor —
-    /// that path would couple the originator's channel layout to the
-    /// reconcile actor and force the actor to outlive the originator.
-    /// Splitting the upward observation flow at the trait boundary
-    /// keeps the two consumers independent (ADR-0054 §1's "narrow
-    /// interface" rule).
+    /// A dedicated channel is intentionally **not** routed through the
+    /// reconcile actor's [`KernelEvent`] stream — that path would couple
+    /// the originator's channel layout to the reconcile actor and force
+    /// the actor to outlive the originator. Splitting the upward
+    /// observation flow at the trait boundary keeps the two consumers
+    /// independent (ADR-0054 §1's "narrow" interface rule).
     ///
     /// Implementations that do not surface local MAC observations return
     /// `None`. The originator treats `None` as "no live observation feed

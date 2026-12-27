@@ -3434,6 +3434,19 @@ To check one peer's subscriptions, walk every `RECEIVED` page for that
 `source_peer_filter` omits the peer's nonwinning paths, which still count
 toward membership.
 
+Those five values — `ADDRESS_FAMILY_L3VPN_IPV4_UNICAST` (8),
+`ADDRESS_FAMILY_L3VPN_IPV6_UNICAST` (9),
+`ADDRESS_FAMILY_IPV4_LABELED_UNICAST` (10),
+`ADDRESS_FAMILY_IPV6_LABELED_UNICAST` (11) and
+`ADDRESS_FAMILY_IPV4_RT_CONSTRAIN` (12) — are request selectors only. No
+response carries them in a typed `AddressFamily` field: `VpnRouteEntry.afi_safi`
+and `LabeledRouteEntry.afi_safi` are strings, and `RtcRouteEntry` has no family
+field. Typed response values are the unicast families, the four FlowSpec
+families, `ADDRESS_FAMILY_BGP_LS`/`ADDRESS_FAMILY_BGP_LS_VPN`, and
+`ADDRESS_FAMILY_L2VPN_EVPN` on `BgpEvent` envelopes;
+`ADDRESS_FAMILY_UNSPECIFIED` appears on `BgpEvent` envelopes for categories
+without a family.
+
 VPN and labeled-unicast received and best rows can show multiple MPLS
 labels. The daemon exports only single-label routes. A multi-label
 replacement withdraws the previous advertisement even without RTC.
@@ -4045,6 +4058,7 @@ fields are removed, and their numbers and names are reserved.
 | Event field | Meaning |
 |---|---|
 | `BgpEvent.event_type` | The `BGP_EVENT_TYPE_*` value in the compatibility table below. The daemon does not emit `BGP_EVENT_TYPE_UNSPECIFIED`. |
+| `BgpEvent.severity` | `EVENT_SEVERITY_INFO`, or `EVENT_SEVERITY_WARNING` for the event rows marked `WARNING` below. `EVENT_SEVERITY_ERROR` is reserved and never returned; `EVENT_SEVERITY_UNSPECIFIED` is not emitted by a current daemon. |
 | `BgpEvent.stream_lag`, `StreamLagEvent.source_category` | `stream_lag` is present only on `BGP_EVENT_TYPE_STREAM_LAGGED`, instead of a data payload. `source_category` equals the envelope category: `EVENT_CATEGORY_ROUTE`, `EVENT_CATEGORY_SESSION`, `EVENT_CATEGORY_POLICY`, `EVENT_CATEGORY_DATAPLANE`, `EVENT_CATEGORY_EVPN`, or `EVENT_CATEGORY_BFD`. Both dataplane sources use `EVENT_CATEGORY_DATAPLANE`. The warning counts skipped events before filtering; BFD and per-route FIB also report bridge loss before the next surviving event. |
 | `RouteEvent.event_type` | Uses a different enum from the envelope: `ROUTE_EVENT_TYPE_ADDED` when a unicast prefix gains a best path, `ROUTE_EVENT_TYPE_WITHDRAWN` when it loses its last best path, `ROUTE_EVENT_TYPE_BEST_CHANGED` when a previous and current best both exist, or `ROUTE_EVENT_TYPE_POLICY_FILTERED` for an outbound policy denial. Never zero. |
 | `SessionEvent.event_type` | Same type as the envelope: the eight lifecycle types listed under `ListSessionEvents` below. Entering or leaving Established gives `BGP_EVENT_TYPE_SESSION_ESTABLISHED` or `BGP_EVENT_TYPE_SESSION_LOST`; a promotion snapshot gives `BGP_EVENT_TYPE_SESSION_STATE_CHANGED` even if the new primary is already Established. |
@@ -6113,6 +6127,12 @@ Or via CLI:
 rbgp evpn runtime           # human format
 rbgp evpn runtime --json    # JSON output
 ```
+
+`lifecycle` is `active` for the committed generation and `degraded` after a
+failed apply left the prior generation authoritative. `activating` and
+`deleting` are reserved for coordinator phases the daemon does not implement;
+it never returns them. `unknown` is the proto3 default and is not emitted by a
+current daemon.
 
 ### List local EVPN instances
 

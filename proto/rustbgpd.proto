@@ -22,6 +22,20 @@ import "google/protobuf/field_mask.proto";
 // is INVALID_ARGUMENT. The scope is part of page-token identity. Response
 // peer addresses stay bare IP literals beside a peer_interface field.
 
+// Typed response values: IPV4_UNICAST and IPV6_UNICAST (route events, unicast
+// listings, policy reads), IPV4_FLOWSPEC, IPV6_FLOWSPEC,
+// L3VPN_IPV4_FLOWSPEC, and L3VPN_IPV6_FLOWSPEC (FlowSpec rows), BGP_LS and
+// BGP_LS_VPN (BGP-LS rows), and L2VPN_EVPN (BgpEvent envelopes for EVPN route
+// events). UNSPECIFIED also appears on BgpEvent envelopes whose category has
+// no family.
+//
+// Request-only selectors: L3VPN_IPV4_UNICAST (8), L3VPN_IPV6_UNICAST (9),
+// IPV4_LABELED_UNICAST (10), IPV6_LABELED_UNICAST (11), and
+// IPV4_RT_CONSTRAIN (12) name a page or filter in ListVpnRibRoutesRequest,
+// ListLabeledRibRoutesRequest, and ListRtcRibRoutesRequest. The daemon never
+// returns them in a typed AddressFamily field: VpnRouteEntry and
+// LabeledRouteEntry report a string afi_safi, and RtcRouteEntry has no family
+// field.
 enum AddressFamily {
   ADDRESS_FAMILY_UNSPECIFIED = 0;
   ADDRESS_FAMILY_IPV4_UNICAST = 1;
@@ -3814,6 +3828,9 @@ enum BgpEventType {
   BGP_EVENT_TYPE_STREAM_LAGGED = 100;
 }
 
+// Severity of a BgpEvent. The daemon emits INFO and WARNING only;
+// EVENT_SEVERITY_ERROR is reserved and never returned, and
+// EVENT_SEVERITY_UNSPECIFIED is not emitted by a current daemon.
 enum EventSeverity {
   EVENT_SEVERITY_UNSPECIFIED = 0;
   EVENT_SEVERITY_INFO = 1;
@@ -4146,6 +4163,7 @@ message BgpEvent {
   EventCategory category = 2;
   // Kind of event carried by payload; BGP_EVENT_TYPE_UNSPECIFIED is not emitted.
   BgpEventType event_type = 3;
+  // INFO or WARNING; ERROR is reserved and never returned.
   EventSeverity severity = 4;
   string peer_address = 5;
   string previous_peer_address = 6;
@@ -6260,6 +6278,7 @@ message GetEvpnRuntimeRequest {}
 // actors have a converge plan.
 message EvpnRuntimeState {
   uint64 generation = 1;
+  // ACTIVE, or DEGRADED after a failed convergence.
   EvpnRuntimeLifecycle lifecycle = 2;
   EvpnRuntimeMutationState mutation_state = 3;
   uint32 evpn_instances_count = 4;
@@ -6270,11 +6289,17 @@ message EvpnRuntimeState {
 }
 
 // Pre-existing alpha EVPN value names; renaming them would break JSON clients.
+// The daemon reports ACTIVE for the committed generation and DEGRADED after a
+// failed convergence left the prior generation authoritative. ACTIVATING and
+// DELETING describe coordinator phases the daemon does not implement and are
+// never returned.
 // buf:lint:ignore ENUM_ZERO_VALUE_SUFFIX
 enum EvpnRuntimeLifecycle {
   EVPN_RUNTIME_LIFECYCLE_UNKNOWN = 0;
   EVPN_RUNTIME_LIFECYCLE_ACTIVE = 1;
+  // Reserved: no activation phase exists; never returned.
   EVPN_RUNTIME_LIFECYCLE_ACTIVATING = 2;
+  // Reserved: no drain/delete phase exists; never returned.
   EVPN_RUNTIME_LIFECYCLE_DELETING = 3;
   EVPN_RUNTIME_LIFECYCLE_DEGRADED = 4;
 }

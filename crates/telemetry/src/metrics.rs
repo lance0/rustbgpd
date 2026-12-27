@@ -688,7 +688,6 @@ pub const fn evpn_es_auto_esi_states() -> &'static [&'static str] {
         "netlink_error",
         "esi_collision",
         "reconverge_failed",
-        "unsupported",
     ]
 }
 
@@ -1052,13 +1051,12 @@ pub enum StaleSessionMessageKind {
     Eor,
     Refresh,
     Orf,
-    PolicyContext,
     SlowPeer,
     FamilySendable,
 }
 
 impl StaleSessionMessageKind {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 10] = [
         Self::Routes,
         Self::BgpLs,
         Self::Vpn,
@@ -1067,7 +1065,6 @@ impl StaleSessionMessageKind {
         Self::Eor,
         Self::Refresh,
         Self::Orf,
-        Self::PolicyContext,
         Self::SlowPeer,
         Self::FamilySendable,
     ];
@@ -1083,7 +1080,6 @@ impl StaleSessionMessageKind {
             Self::Eor => "eor",
             Self::Refresh => "refresh",
             Self::Orf => "orf",
-            Self::PolicyContext => "policy_context",
             Self::SlowPeer => "slow_peer",
             Self::FamilySendable => "family_sendable",
         }
@@ -2439,7 +2435,7 @@ impl BgpMetrics {
                  RoutesReceived envelope; separate BGP-LS, VPN, labeled-unicast, and \
                  RT-Constrain route-message variants; \
                  End-of-RIB; route-refresh begin/end/request; ORF updates; \
-                 policy context / PeerSlowState slow-peer updates; or a family \
+                 PeerSlowState slow-peer updates; or a family \
                  made sendable mid-session) discarded \
                  because their session is superseded or the peer has no \
                  registered session. Unregistered messages cannot change \
@@ -3626,8 +3622,8 @@ impl BgpMetrics {
                  are 0. state=ready means the segment originates under the RFC 7432 type 1 \
                  ESI derived from the bond's LACP partner; every other state is the \
                  not-ready reason (not_found, not_bond, not_lacp_mode, down, \
-                 no_active_aggregator, no_partner, netlink_error, esi_collision, \
-                 unsupported), for which the segment originates nothing, or \
+                 no_active_aggregator, no_partner, netlink_error, esi_collision), \
+                 for which the segment originates nothing, or \
                  reconverge_failed: applying the round failed and is retried, and the \
                  previous ESI binding and its routes may still be originated. \
                  interface is the configured bond name. Series are removed when the \
@@ -7225,7 +7221,7 @@ impl BgpMetrics {
     /// Record a session-scoped RIB message (the combined unicast / `FlowSpec` /
     /// EVPN routes envelope; separate BGP-LS, VPN, labeled-unicast, and
     /// RT-Constrain route variants; End-of-RIB; route-refresh
-    /// begin/end/request; ORF update; policy context update; or slow-peer state)
+    /// begin/end/request; ORF update; or slow-peer state)
     /// discarded because its session is superseded or the peer has no
     /// registered session. A deferred live session already owns ingress.
     ///
@@ -12806,12 +12802,6 @@ mod tests {
         assert_eq!(
             m.0.rib_stale_session_message_ignored
                 .with_label_values(&["10.0.0.1", "eor"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            m.0.rib_stale_session_message_ignored
-                .with_label_values(&["10.0.0.1", "policy_context"])
                 .get(),
             1
         );
