@@ -456,7 +456,7 @@ fn resolve_rpol_chain_ref(
 ) -> Result<rustbgpd_policy::NamedPolicy, ConfigError> {
     let (base, args) = rustbgpd_policy::rpol::parse_call_args(reference).map_err(|detail| {
         ConfigError::InvalidPolicyEntry {
-            reason: format!("invalid chain reference: {detail}"),
+            reason: format!("invalid chain reference {reference:?}: {detail:?}"),
         }
     })?;
     let Some(entry) = rpol.policies.get(base) else {

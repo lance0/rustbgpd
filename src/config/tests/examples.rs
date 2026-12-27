@@ -875,3 +875,111 @@ fn config_json_schema_committed_copy_is_fresh() {
          --dump-config-schema > docs/reference/rustbgpd.schema.json` (or rerun this test with BLESS=1)"
     );
 }
+
+/// Every key of the examples gets a secret in many forms, and every table a
+/// line that the schema does not have. The recorded load error holds no text of
+/// the file (except the path of a policy file, which locates the error); the
+/// log and `--check` hold none that can be a secret.
+#[test]
+fn a_load_error_shows_no_secret_of_the_config_file() {
+    const VALUES: &[&str] = &[
+        "\"S3CR3T\"",
+        "S3CR3T",
+        "[\"S3CR3T\"]",
+        "[\n  \"x\",\n  \"S3CR3T\"\n",
+        "[\n  \"x\"\n  \"S3CR3T==\"\n]",
+        "{ x = \"S3CR3T\" }",
+        "'a\"b\"S3CR3T'",
+        "\"S3CR3T",
+        "\"\"\"\nx\nS3CR3T==\\q\n\"\"\"",
+        "\"https://user:S3CR3T@192.0.2.9:1/x\"",
+        "1 S3CR3T",
+        "[\"x(S3CR3T\"]",
+        "[\"x\"] password [\"S3CR3T\"]",
+    ];
+    const LINES: &[&str] = &[
+        "token = \"S3CR3T\"",
+        "psk = \"S3CR3T\"",
+        "a.token = \"S3CR3T\"",
+        "token = { address = [ { name = \"S3CR3T\" } ] }",
+        "token = [\n\"x\"\n\"S3CR3T==\",\n]",
+        "token = \"\"\"\nS3CR3T==\\q\n\"\"\"",
+        "token: S3CR3T",
+        "- token S3CR3T",
+        "$token S3CR3T",
+        "\"token\" \"S3CR3T\"",
+        "address = \"192.0.2.77\" token = \"S3CR3T\"",
+        "address = \"192.0.2.77\" # S3CR3T\naddress = 1",
+        "[x] token = \"S3CR3T\"",
+        "[neighbors.token] v = \"S3CR3T\"",
+    ];
+    let mut examples = Vec::new();
+    collect_example_toml_files(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples"),
+        &mut examples,
+    );
+    let mut done = std::collections::BTreeSet::new();
+    let (mut leaks, mut errors) = (Vec::new(), 0);
+    for path in examples {
+        let source = materialize_shared_test_only_grpc_token(&fs::read_to_string(&path).unwrap())
+            + "\n[[neighbors]]\naddress = \"192.0.2.99\"\nremote_asn = 65099\n\
+               md5_password = \"x\"\n[neighbors.tcp_ao]\nkey = \"x\"\n";
+        let load = |text: &str, sources, error_text| {
+            Config::load_from_toml_source_classified(
+                text,
+                "config.toml",
+                path.parent(),
+                None,
+                DatasetBindMode::Stage,
+                None,
+                None,
+                None,
+                sources,
+                error_text,
+            )
+            .map_err(RetainedConfigLoadError::into_string)
+            .err()
+        };
+        let lines: Vec<&str> = source.lines().collect();
+        let mut table = "";
+        for (at, line) in lines.iter().enumerate() {
+            let key = line.split_once('=').map_or("", |(key, _)| key.trim());
+            let forms = if line.starts_with('[') {
+                table = line;
+                LINES
+            } else if key.is_empty() || key.starts_with('#') {
+                continue;
+            } else {
+                VALUES
+            };
+            if !done.insert(format!("{table} {key}")) {
+                continue;
+            }
+            for form in forms {
+                let new = if key.is_empty() {
+                    format!("{line}\n{form}")
+                } else {
+                    format!("{key} = {form}")
+                };
+                let mut text = lines.clone();
+                text[at] = &new;
+                let text = text.join("\n");
+                let Some(recorded) = load(&text, SourceRules::Api(None), ErrorText::Located) else {
+                    continue;
+                };
+                errors += 1;
+                let shown = load(&text, SourceRules::OnDisk, ErrorText::Source).unwrap();
+                let secret = key.is_empty()
+                    || matches!(key, "md5_password" | "key")
+                    || form.contains("password");
+                if (key != "rpol_files" && recorded.contains("S3CR3T"))
+                    || (secret && shown.contains("S3CR3T"))
+                {
+                    leaks.push(format!("{table} {new}\n{recorded}\n{shown}"));
+                }
+            }
+        }
+    }
+    assert!(errors > 1000, "{errors}");
+    assert!(leaks.is_empty(), "{}", leaks.join("\n\n"));
+}

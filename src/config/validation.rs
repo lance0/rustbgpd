@@ -4676,7 +4676,7 @@ fn validate_grpc_pem_file(
         return Err(ConfigError::InvalidGrpcConfig {
             reason: format!(
                 "{field_name} {path:?} contains no PEM block of expected kind ({kinds}) — \
-                 found: {}",
+                 found: {:?}",
                 begin_lines.first().copied().unwrap_or("<none>")
             ),
         });

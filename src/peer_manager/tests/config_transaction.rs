@@ -1,6 +1,35 @@
 use super::*;
 use rustbgpd_rib::PeerId;
 
+#[test]
+fn the_plan_text_says_in_plain_words_what_can_be_applied() {
+    use rustbgpd_api::peer_types::RuntimeConfigTransactionStatus as Status;
+
+    let sections = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let text = |status, now: &[&str], refused: &[&str], restart: &[&str]| {
+        super::super::reconcile::format_transaction_plan_text(
+            status,
+            &sections(now),
+            &sections(refused),
+            &sections(restart),
+        )
+    };
+    assert_eq!(text(Status::Noop, &[], &[], &[]), "No changes.\n");
+    assert!(
+        text(Status::Committable, &["[[neighbors]]"], &[], &[]).starts_with(
+            "This change can be applied.\n\
+             Changed sections that can be applied now:\n  - [[neighbors]]\n"
+        )
+    );
+    assert_eq!(
+        text(Status::Rejected, &[], &["[bmp]"], &["[global] asn"]),
+        "This change cannot be applied as one transaction.\n\
+         Refused:\n  - [bmp]\n\
+         Sections that need a daemon restart:\n  - [global] asn\n\
+         To change these, edit the daemon's config file and restart rustbgpd.\n"
+    );
+}
+
 #[tokio::test]
 async fn transaction_plan_retains_missing_interface_member() {
     assert!(nix::net::if_::if_nametoindex("rbgp-missing").is_err());
@@ -1073,7 +1102,7 @@ export_policy_chain = ["dataset-export"]
     assert!(
         fib.diff
             .human_text
-            .contains("Informational transaction materialization")
+            .contains("Also written to the config file, with unchanged values")
     );
     let diff_json: serde_json::Value = serde_json::from_str(&fib.diff.diff_json).unwrap();
     assert_eq!(diff_json["has_informational_changes"], true);
@@ -2002,7 +2031,7 @@ log_format = "json"
     assert!(
         plan.diff
             .human_text
-            .contains("Informational transaction materialization"),
+            .contains("Also written to the config file, with unchanged values"),
         "{}",
         plan.diff.human_text
     );

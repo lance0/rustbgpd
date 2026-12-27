@@ -1125,6 +1125,9 @@ pub struct PeerManager {
     /// link-local source, and at the dynamic neighbor limit: a scan or a
     /// misconfigured remote repeats each at will.
     unknown_peer_log: LogThrottle,
+    /// The same for connections from this host's own addresses, so that a
+    /// local probe cannot hold back the line about another peer.
+    own_host_log: LogThrottle,
     link_local_unmatched_log: LogThrottle,
     dynamic_limit_log: LogThrottle,
     /// Dead-lettered hot-apply / Route Refresh / `GShut` intent from dynamic
@@ -2473,6 +2476,7 @@ impl PeerManager {
             ),
             notification_backoff_log: LogThrottle::default(),
             unknown_peer_log: LogThrottle::default(),
+            own_host_log: LogThrottle::default(),
             link_local_unmatched_log: LogThrottle::default(),
             dynamic_limit_log: LogThrottle::default(),
             dead_lettered_pending: HashMap::new(),

@@ -22,6 +22,9 @@
 //! The runtime state directory rule lives here too, for the same reason: the
 //! daemon refuses to start on a directory that fails it, and `rbgp doctor`
 //! applies it as `state_dir.writable`.
+//!
+//! Messages quote the path: a token can stand where its path belongs, and the
+//! recorded load error hides quoted text.
 
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::Read as _;
@@ -105,7 +108,7 @@ pub fn assess(
 }
 
 fn assess_inner(
-    display_path: &Path,
+    path: &Path,
     inspect_path: &Path,
     label: &str,
     kind: CredentialKind,
@@ -113,22 +116,22 @@ fn assess_inner(
     daemon: Option<DaemonIdentity>,
     file: Option<&File>,
 ) -> Verdict {
-    let path = display_path.display();
+    let name = path.to_string_lossy();
     if !metadata.is_file() {
         return Verdict::Refuse(format!(
-            "{label} file {path} is not a regular file (after following symlinks)"
+            "{label} file {name:?} is not a regular file (after following symlinks)"
         ));
     }
     if metadata.len() > MAX_CREDENTIAL_FILE_BYTES {
         return Verdict::Refuse(format!(
-            "{label} file {path} is larger than {MAX_CREDENTIAL_FILE_BYTES} bytes"
+            "{label} file {name:?} is larger than {MAX_CREDENTIAL_FILE_BYTES} bytes"
         ));
     }
     let mode = metadata.mode() & 0o7777;
     let (uid, gid) = (metadata.uid(), metadata.gid());
     if mode & 0o002 != 0 {
         return Verdict::Refuse(format!(
-            "{label} file {path} is world-writable (mode {mode:04o}); any local user could replace it"
+            "{label} file {name:?} is world-writable (mode {mode:04o}); any local user could replace it"
         ));
     }
     if kind == CredentialKind::Public {
@@ -172,7 +175,7 @@ fn assess_inner(
         },
     );
     Verdict::Warn(format!(
-        "{label} file {path} (mode {mode:04o}, owner {uid}:{gid}) is {}; restrict it with \
+        "{label} file {name:?} (mode {mode:04o}, owner {uid}:{gid}) is {}; restrict it with \
          `chmod 600` owned by the daemon user, or mode 0640 owned by root:{group}",
         problems.join(" and ")
     ))
@@ -252,16 +255,17 @@ pub fn open_credential(
     kind: CredentialKind,
     daemon: DaemonIdentity,
 ) -> Result<(File, Option<String>), String> {
+    let name = path.to_string_lossy();
     // Non-blocking, so a FIFO planted at the path cannot stall the open;
     // regular-file reads ignore the flag.
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
         .open(path)
-        .map_err(|e| format!("failed to read {label} file {}: {e}", path.display()))?;
+        .map_err(|e| format!("failed to read {label} file {name:?}: {e}"))?;
     let metadata = file
         .metadata()
-        .map_err(|e| format!("failed to inspect {label} file {}: {e}", path.display()))?;
+        .map_err(|e| format!("failed to inspect {label} file {name:?}: {e}"))?;
     match assess_inner(
         path,
         path,
@@ -294,12 +298,13 @@ pub fn read_credential(
     bytes: &mut Vec<u8>,
 ) -> Result<Option<String>, String> {
     let (file, warning) = open_credential(path, label, kind, daemon)?;
+    let name = path.to_string_lossy();
     let len = file
         .metadata()
-        .map_err(|e| format!("failed to inspect {label} file {}: {e}", path.display()))?
+        .map_err(|e| format!("failed to inspect {label} file {name:?}: {e}"))?
         .len();
     read_reserved(file, len, bytes)
-        .map_err(|error| format!("failed to read {label} file {}: {error}", path.display()))?;
+        .map_err(|error| format!("failed to read {label} file {name:?}: {error}"))?;
     Ok(warning)
 }
 

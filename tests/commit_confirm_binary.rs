@@ -1340,7 +1340,7 @@ fn a_client_reads_the_reasons_of_a_confirm_window() {
     // both must reach a client that limits the size of the headers. The line
     // can hold a password, so it must not reach the daemon's log.
     let long_line = format!(
-        "x = [{} oops, \"middle-of-the-line\", {}]",
+        "families = [{} oops, \"middle-of-the-line\", {}]",
         "\"192.0.2.0/24\", ".repeat(1_000),
         "\"192.0.2.0/24\", ".repeat(1_000)
     );

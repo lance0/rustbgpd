@@ -137,9 +137,30 @@ async fn history_preview_prints_redacted_plan_and_exits_zero_one_or_three() {
         assert!(output.stderr.is_empty(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert!(stdout.starts_with(human_text), "{stdout}");
-        assert!(stdout.contains(&format!("Status: {label}")), "{stdout}");
+        assert!(!stdout.contains("Status:"), "{stdout}");
         assert!(stdout.contains("kv1:preview:1"), "{stdout}");
-        assert!(stdout.contains("[[neighbors]]"), "{stdout}");
+        // The daemon's text names the sections; the CLI does not repeat them.
+        assert!(!stdout.contains("[[neighbors]]"), "{stdout}");
+        server
+            .state
+            .config_rollback_preview_response
+            .lock()
+            .await
+            .diff = Some(proto::DiffRuntimeConfigResponse {
+            human_text: "~ [[neighbors]] 192.0.2.1: hold_time 90 -> 30\n".into(),
+            ..Default::default()
+        });
+        let output = run(&server.addr, &["config", "diff", "--history", "2"]).await;
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let diff = "~ [[neighbors]] 192.0.2.1: hold_time 90 -> 30\n";
+        if label == "committable" {
+            assert_eq!(stdout, format!("{diff}next: rbgp config rollback 2\n"));
+        } else {
+            assert!(
+                stdout.starts_with(&format!("{diff}{human_text}")),
+                "{stdout}"
+            );
+        }
         assert_eq!(
             server
                 .state
@@ -378,7 +399,11 @@ async fn rejected_human_receipts_print_unchanged_and_exit_three() {
         assert_eq!(output.status.code(), Some(3), "{args:?}: {output:?}");
         assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
-        assert!(stdout.contains("Status: rejected"), "{args:?}: {stdout}");
+        assert!(
+            stdout.contains("Runtime snapshot token: "),
+            "{args:?}: {stdout}"
+        );
+        assert!(!stdout.contains("Status:"), "{args:?}: {stdout}");
     }
 }
 

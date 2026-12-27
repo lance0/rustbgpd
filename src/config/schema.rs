@@ -2996,7 +2996,7 @@ impl PolicyConfig {
             for failure in &report.failures {
                 let _ = write!(
                     reason,
-                    "\n  test {} ... FAILED: {}",
+                    "\n  test {:?} ... FAILED: {:?}",
                     failure.name, failure.message
                 );
             }

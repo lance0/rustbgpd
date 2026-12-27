@@ -4081,7 +4081,7 @@ fn open_daemon_path(_proc_dir: &Path, path: &Path) -> std::io::Result<fs::File> 
 }
 
 /// A path to what `file` has open, for a call that takes a path.
-fn descriptor_path(file: &fs::File) -> PathBuf {
+pub(crate) fn descriptor_path(file: &fs::File) -> PathBuf {
     use std::os::fd::AsRawFd as _;
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
@@ -4143,6 +4143,162 @@ fn config_dir_disk_checks(
         "critically low — saved config changes cannot be written; free space or move the config file",
         "low — saved config changes are written here",
     )]
+}
+
+/// The daemon's user as the kernel checks a write: its effective ids and its
+/// other groups.
+struct DaemonWriter {
+    uid: u32,
+    gid: u32,
+    groups: Vec<u32>,
+}
+
+impl DaemonWriter {
+    fn from_status(status: &str) -> Option<Self> {
+        let identity = parse_proc_status_identity(status)?;
+        Some(Self {
+            uid: identity.uid,
+            gid: identity.gid,
+            groups: status
+                .lines()
+                .find_map(|line| line.strip_prefix("Groups:"))?
+                .split_whitespace()
+                .filter_map(|group| group.parse().ok())
+                .collect(),
+        })
+    }
+
+    /// The mode bits only: an ACL can allow more.
+    fn can_write(&self, owner: u32, group: u32, mode: u32) -> bool {
+        let shift = if self.uid == 0 {
+            return true;
+        } else if self.uid == owner {
+            6
+        } else if self.gid == group || self.groups.contains(&group) {
+            3
+        } else {
+            0
+        };
+        (mode >> shift) & 0o3 == 0o3
+    }
+}
+
+/// The directory of the real config file (a symlink counts where it points),
+/// opened through the daemon's filesystem view.
+fn open_config_directory(proc_dir: &Path, config_file: &Path) -> Option<(PathBuf, fs::File)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let file = open_daemon_path(proc_dir, config_file).ok()?;
+    let real = fs::read_link(descriptor_path(&file)).ok()?;
+    let parent = real.parent()?.to_path_buf();
+    let directory = open_daemon_path(proc_dir, &parent).ok()?;
+    let found = fs::metadata(descriptor_path(&directory).join(real.file_name()?)).ok()?;
+    let file = file.metadata().ok()?;
+    ((found.dev(), found.ino()) == (file.dev(), file.ino())).then_some((parent, directory))
+}
+
+/// `config_dir.writable`: the daemon replaces its config file through a
+/// rename, so a change by command needs a writable directory, and a confirmed
+/// apply also needs one that no other user can write. Never red: a config that
+/// only an operator edits is supported. A read-only mount is such a setup.
+fn config_dir_write_check(
+    directory: &Path,
+    (owner, group, mode): (u32, u32, u32),
+    read_only: bool,
+    daemon: &DaemonWriter,
+) -> Check {
+    let DaemonWriter { uid, gid, .. } = daemon;
+    let shown = directory.display();
+    let facts = format!("config directory {shown} (owner {owner}:{group}, mode {mode:04o})");
+    // Another user's directory can be a shared one (`/usr/local/etc`): only one
+    // named after the daemon is safe to give to it.
+    let named = directory
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().contains("rustbgpd"));
+    let fix = match directory.to_str() {
+        Some(exact) if (owner == *uid || named) && mode & 0o1000 == 0 => {
+            let exact = exact.replace('\'', r"'\''");
+            let chown = (owner != *uid).then(|| format!("sudo chown {uid}:{gid} '{exact}'"));
+            // The daemon as the owner needs these, and `--confirm-id` refuses
+            // the others.
+            let chmod = match (mode & 0o300 != 0o300, mode & 0o022 != 0) {
+                (true, true) => Some("u+wx,go-w"),
+                (true, false) => Some("u+wx"),
+                (false, true) => Some("go-w"),
+                (false, false) => None,
+            }
+            .map(|change| format!("sudo chmod {change} '{exact}'"));
+            let commands: Vec<_> = chown.into_iter().chain(chmod).collect();
+            format!("run `{}`", commands.join(" && "))
+        }
+        _ => {
+            "keep the config file in a directory of its own that the daemon's user owns".to_string()
+        }
+    };
+    let refused = "changes by command, such as `rbgp neighbor ADDRESS add`, are refused";
+    let on_purpose = "ignore this if you change the config only by editing the file";
+    let (status, detail) = if read_only {
+        // A supported setup, and never an accident of file modes.
+        (
+            CheckStatus::Ok,
+            format!(
+                "{facts} is mounted read-only for the daemon: only editing the file and \
+                 `rbgp reload` change the config, and {refused}"
+            ),
+        )
+    } else if !daemon.can_write(owner, group, mode) {
+        (
+            CheckStatus::Warn,
+            format!(
+                "the daemon (uid {uid}, gid {gid}) cannot write {facts}, so {refused}; {fix}; \
+                 {on_purpose}"
+            ),
+        )
+    } else if owner != *uid {
+        (
+            CheckStatus::Warn,
+            format!(
+                "`rbgp config apply --confirm-id` refuses {facts}, because it does not belong to \
+                 the daemon (uid {uid}); {fix}"
+            ),
+        )
+    } else if mode & 0o022 != 0 {
+        (
+            CheckStatus::Warn,
+            format!(
+                "`rbgp config apply --confirm-id` refuses {facts}, because other users can write \
+                 it; {fix}"
+            ),
+        )
+    } else {
+        (
+            CheckStatus::Ok,
+            format!("{facts} belongs to the daemon, and no other user can write it"),
+        )
+    };
+    Check {
+        name: "config_dir.writable".to_string(),
+        status,
+        detail,
+    }
+}
+
+/// The check for the connected local daemon. `None` where its user or its
+/// directory cannot be read.
+fn local_config_dir_write_check(process: LocalProcess, config_file: &Path) -> Option<Check> {
+    use nix::sys::statvfs::{FsFlags, fstatvfs};
+    use std::os::unix::fs::MetadataExt as _;
+
+    let daemon = DaemonWriter::from_status(&process.read_file("status")?)?;
+    let (path, directory) = open_config_directory(&process_directory(process.pid), config_file)?;
+    let metadata = directory.metadata().ok()?;
+    let read_only = fstatvfs(&directory).is_ok_and(|vfs| vfs.flags().contains(FsFlags::ST_RDONLY));
+    Some(config_dir_write_check(
+        &path,
+        (metadata.uid(), metadata.gid(), metadata.mode() & 0o7777),
+        read_only,
+        &daemon,
+    ))
 }
 
 /// A verified local daemon's runtime state dir as this process can read it.
@@ -4483,6 +4639,16 @@ fn process_config_path(pid: u32, path: &Path) -> PathBuf {
     } else {
         PathBuf::from(format!("/proc/{pid}/cwd")).join(path)
     }
+}
+
+/// The config file of the daemon behind a local Unix socket: the path that the
+/// daemon uses, and a handle to it for [`descriptor_path`]. `None` for a remote daemon, and where
+/// this user cannot look into the daemon's file tree.
+pub(crate) fn open_local_config(connection: &Connection) -> Option<(PathBuf, fs::File)> {
+    let process = connection.local_process()?;
+    let path = proc_cmdline_config_display_path(process)?;
+    let file = open_daemon_path(&process_directory(process.pid), &path).ok()?;
+    (connection.local_process() == Some(process)).then_some((path, file))
 }
 
 /// A connected UDS peer may identify its config; an unreachable local UDS
@@ -6372,6 +6538,14 @@ async fn run_with_deadlines(
                             .as_ref()
                             .map(|(_, source)| (PathBuf::from("/proc/self"), PathBuf::from(source)))
                     });
+                if let Some(connection) = local_connection.as_ref()
+                    && let Some(process) = connection.local_process()
+                    && let Some(config_file) = proc_cmdline_config_display_path(process)
+                    && let Some(check) = local_config_dir_write_check(process, &config_file)
+                    && connection.local_process() == Some(process)
+                {
+                    reporter.record(check.name, check.status, check.detail)?;
+                }
                 if let Some((proc_dir, config_file)) = config_for_disk {
                     for check in
                         config_dir_disk_checks(&proc_dir, &config_file, state_disk_dir.as_deref())
@@ -9274,6 +9448,114 @@ remote_asn = 65003
         .await
         .unwrap();
         fixture
+    }
+
+    #[test]
+    fn the_config_directory_check_follows_the_write_and_confirm_rules() {
+        let status = "Uid:\t999\t999\t999\t999\nGid:\t998\t998\t998\t998\nGroups:\t50 60 \n";
+        let daemon = DaemonWriter::from_status(status).unwrap();
+        assert_eq!((daemon.uid, daemon.gid), (999, 998));
+        assert_eq!(daemon.groups, [50, 60]);
+        let check = |path: &str, facts, read_only| {
+            let check = config_dir_write_check(Path::new(path), facts, read_only, &daemon);
+            assert_eq!(check.name, "config_dir.writable");
+            (check.status, check.detail)
+        };
+        let dir = "/etc/rustbgpd";
+        assert_eq!(check(dir, (999, 998, 0o755), false).0, CheckStatus::Ok);
+        for (facts, reason, command) in [
+            ((0, 0, 0o755), "cannot write", "sudo chown 999:998"),
+            ((999, 998, 0o555), "cannot write", "sudo chmod u+wx"),
+            ((0, 60, 0o755), "cannot write", "sudo chown 999:998"),
+            (
+                (0, 60, 0o775),
+                "--confirm-id` refuses",
+                "sudo chown 999:998 '/etc/rustbgpd' && sudo chmod go-w",
+            ),
+            (
+                (0, 0, 0o575),
+                "cannot write",
+                "sudo chown 999:998 '/etc/rustbgpd' && sudo chmod u+wx,go-w",
+            ),
+            (
+                (999, 998, 0o775),
+                "--confirm-id` refuses",
+                "sudo chmod go-w",
+            ),
+        ] {
+            let (status, detail) = check(dir, facts, false);
+            assert_eq!(status, CheckStatus::Warn, "{detail}");
+            assert!(detail.contains(reason), "{detail}");
+            assert!(
+                detail.contains(&format!("run `{command} '/etc/rustbgpd'`")),
+                "{detail}"
+            );
+        }
+        for facts in [(999, 998, 0o755), (0, 0, 0o755), (999, 998, 0o775)] {
+            let (status, detail) = check(dir, facts, true);
+            assert_eq!(status, CheckStatus::Ok, "{detail}");
+            assert!(detail.contains("read-only for the daemon"), "{detail}");
+        }
+        let quoted = check("/srv/it's/x", (999, 998, 0o775), false).1;
+        assert!(
+            quoted.contains(r"`sudo chmod go-w '/srv/it'\''s/x'`"),
+            "{quoted}"
+        );
+        // A shared directory never gets a command that gives it away.
+        for (_, detail) in [
+            check("/etc", (0, 0, 0o755), false),
+            check("/tmp/a", (0, 0, 0o1777), false),
+        ] {
+            assert!(!detail.contains("sudo"), "{detail}");
+        }
+    }
+
+    #[test]
+    fn the_config_directory_command_is_safe_to_paste() {
+        let user = DaemonWriter {
+            uid: 999,
+            gid: 999,
+            groups: vec![],
+        };
+        let root = DaemonWriter {
+            uid: 0,
+            gid: 0,
+            groups: vec![0],
+        };
+        let mut bad = Vec::new();
+        for (path, facts, daemon) in [
+            ("/usr/local/etc", (0, 0, 0o755), &user),
+            ("/var/lib", (0, 0, 0o755), &user),
+            ("/home/alice", (1000, 1000, 0o750), &user),
+            ("/home/alice", (1000, 1000, 0o750), &root),
+        ] {
+            let detail = config_dir_write_check(Path::new(path), facts, false, daemon).detail;
+            if detail.contains("sudo chown") {
+                bad.push(detail);
+            }
+        }
+        let detail =
+            config_dir_write_check(Path::new("/srv/it's/x"), (999, 999, 0o775), false, &user)
+                .detail;
+        if detail.contains("'/srv/it's/x'") {
+            bad.push(detail);
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_config_directory_is_that_of_the_real_file() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let real = root.join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("config.toml"), "").unwrap();
+        let link = root.join("config.toml");
+        std::os::unix::fs::symlink(real.join("config.toml"), &link).unwrap();
+        let own = Path::new("/proc/self");
+        assert_eq!(open_config_directory(own, &link).unwrap().0, real);
+        assert!(open_config_directory(own, &root.join("absent.toml")).is_none());
     }
 
     #[test]
