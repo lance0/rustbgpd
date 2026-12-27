@@ -215,6 +215,8 @@ async fn candidate_diff_exit_codes_follow_diff1() {
     // Other commands keep exit 1 for the same failures.
     let output = run(&absent, &["config", "plan", &path]).await;
     assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let abort = run(&absent, &["config", "abort", "missing-id"]).await;
+    assert_eq!(abort.status.code(), Some(1), "{abort:?}");
 }
 
 #[tokio::test]

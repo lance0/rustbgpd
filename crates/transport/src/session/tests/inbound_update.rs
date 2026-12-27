@@ -1347,6 +1347,14 @@ async fn internal_neighbor_reflection_loop_is_still_detected() {
             !matches!(rib_rx.try_recv(), Ok(RibUpdate::RoutesReceived { ref announced, .. }) if !announced.is_empty()),
             "a reflected route from an internal neighbor must still be dropped"
         );
+        let loop_total: f64 = counter_samples(&session.metrics, "bgp_rr_loop_detected_total")
+            .iter()
+            .map(|(_, value)| *value)
+            .sum();
+        assert_eq!(
+            loop_total, 1.0,
+            "an internal reflection loop (cluster_loop={cluster_loop}) must increment bgp_rr_loop_detected_total"
+        );
     }
 }
 

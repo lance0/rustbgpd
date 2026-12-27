@@ -5839,6 +5839,75 @@ mod tests {
         .unwrap();
     }
 
+    /// `BEST` family queries with an unknown `source_peer_filter` return an
+    /// empty `OK` page rather than `NOT_FOUND`, even when known-peer checks
+    /// are wired.
+    #[tokio::test]
+    async fn best_family_views_return_empty_ok_for_unknown_source_peer_filter() {
+        let managed: IpAddr = "192.0.2.1".parse().unwrap();
+        let retained: IpAddr = "192.0.2.2".parse().unwrap();
+        let svc = RibService::new(empty_peer_scoped_rib()).with_known_peer_queries(
+            crate::actor_read::mock_known_peer_queries(managed, retained),
+        );
+        let best = proto::FamilyRouteView::Best as i32;
+        let unknown = "192.0.2.99".to_string();
+
+        let vpn = svc
+            .list_vpn_rib_routes(Request::new(proto::ListVpnRibRoutesRequest {
+                view: best,
+                source_peer_filter: unknown.clone(),
+                ..Default::default()
+            }))
+            .await
+            .expect("VPN BEST unknown source must be empty OK")
+            .into_inner();
+        assert!(vpn.routes.is_empty() && vpn.total_count == 0);
+
+        let labeled = svc
+            .list_labeled_rib_routes(Request::new(proto::ListLabeledRibRoutesRequest {
+                view: best,
+                source_peer_filter: unknown.clone(),
+                ..Default::default()
+            }))
+            .await
+            .expect("labeled BEST unknown source must be empty OK")
+            .into_inner();
+        assert!(labeled.routes.is_empty() && labeled.total_count == 0);
+
+        let rtc = svc
+            .list_rtc_rib_routes(Request::new(proto::ListRtcRibRoutesRequest {
+                view: best,
+                source_peer_filter: unknown.clone(),
+                ..Default::default()
+            }))
+            .await
+            .expect("RTC BEST unknown source must be empty OK")
+            .into_inner();
+        assert!(rtc.routes.is_empty() && rtc.total_count == 0);
+
+        let bgpls = svc
+            .list_bgp_ls_rib_routes(Request::new(proto::ListBgpLsRibRoutesRequest {
+                view: best,
+                source_peer_filter: unknown.clone(),
+                ..Default::default()
+            }))
+            .await
+            .expect("BGP-LS BEST unknown source must be empty OK")
+            .into_inner();
+        assert!(bgpls.routes.is_empty() && bgpls.total_count == 0);
+
+        let evpn = svc
+            .list_best_evpn_routes(Request::new(proto::ListBestEvpnRoutesRequest {
+                route_type_filter: 2,
+                source_peer_filter: unknown,
+                ..Default::default()
+            }))
+            .await
+            .expect("EVPN BEST unknown source must be empty OK")
+            .into_inner();
+        assert!(evpn.routes.is_empty() && evpn.total_count == 0);
+    }
+
     /// A view with rows answers without consulting the known-peer lanes, so
     /// a populated listing is never delayed or failed by the check.
     #[tokio::test]
@@ -9569,6 +9638,43 @@ mod tests {
         });
         let err = svc.list_received_routes(req).await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn unicast_list_routes_rejects_labeled_unicast_across_all_views() {
+        let svc = make_service();
+        for family in [
+            proto::AddressFamily::Ipv4LabeledUnicast as i32,
+            proto::AddressFamily::Ipv6LabeledUnicast as i32,
+        ] {
+            let received_err = svc
+                .list_received_routes(Request::new(proto::ListRoutesRequest {
+                    afi_safi: family,
+                    ..list_routes_request()
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(received_err.code(), tonic::Code::InvalidArgument);
+
+            let best_err = svc
+                .list_best_routes(Request::new(proto::ListRoutesRequest {
+                    afi_safi: family,
+                    ..list_routes_request()
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(best_err.code(), tonic::Code::InvalidArgument);
+
+            let advertised_err = svc
+                .list_advertised_routes(Request::new(proto::ListRoutesRequest {
+                    afi_safi: family,
+                    neighbor_address: "192.0.2.1".into(),
+                    ..list_routes_request()
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(advertised_err.code(), tonic::Code::InvalidArgument);
+        }
     }
 
     #[test]

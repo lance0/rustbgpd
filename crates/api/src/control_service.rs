@@ -999,9 +999,17 @@ mod tests {
         let fence = DaemonGate::new();
         fence.mark_not_ready(DaemonNotReady::RecoveryFence);
         fence.begin_shutdown();
-        for (gate, expected) in [
-            (shutdown, DaemonNotReady::ShuttingDown),
-            (fence, DaemonNotReady::RecoveryFence),
+        for (gate, expected, expected_reason) in [
+            (
+                shutdown,
+                DaemonNotReady::ShuttingDown,
+                "DAEMON_SHUTTING_DOWN",
+            ),
+            (
+                fence,
+                DaemonNotReady::RecoveryFence,
+                "RUNTIME_CONFIG_RECOVERY_FENCE",
+            ),
         ] {
             let svc = make_service().with_gate(gate);
             let err = svc
@@ -1010,7 +1018,7 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.code(), tonic::Code::Unavailable, "{err:?}");
             assert_eq!(err.message(), expected.message());
-            assert_eq!(error_info_reason(&err).as_deref(), Some(expected.reason()));
+            assert_eq!(error_info_reason(&err).as_deref(), Some(expected_reason));
         }
 
         // An untripped gate leaves the core probe in charge.

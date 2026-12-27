@@ -2925,4 +2925,33 @@ log_format = "json"
         let error = decode_metadata(future(metadata).as_bytes()).unwrap_err();
         assert_eq!(error.to_string(), "metadata is not canonical v3");
     }
+
+    #[test]
+    fn future_version_locator_refuses_boot_leaving_artifacts_untouched() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let fixture = fixture();
+        let locator = fixture.launch.locator_path();
+        let locator_bytes = b"{\"version\":4,\"confirm_id\":\"future-pending\"}\n";
+        fs::write(&locator, locator_bytes).unwrap();
+        fs::set_permissions(&locator, fs::Permissions::from_mode(0o600)).unwrap();
+        let config_before = fs::read(&fixture.config).unwrap();
+        let metadata_before = fs::metadata(&locator).unwrap();
+
+        let Err(error) = fixture.launch.boot_revert_check() else {
+            panic!("future v4 locator must refuse boot");
+        };
+
+        assert!(
+            error.contains("version 4") || error.contains("canonical v3"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&locator).unwrap(), locator_bytes);
+        assert_eq!(fs::read(&fixture.config).unwrap(), config_before);
+        let metadata_after = fs::metadata(&locator).unwrap();
+        assert_eq!(
+            (metadata_before.dev(), metadata_before.ino()),
+            (metadata_after.dev(), metadata_after.ino())
+        );
+    }
 }

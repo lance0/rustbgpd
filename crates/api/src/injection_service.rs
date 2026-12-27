@@ -7022,6 +7022,78 @@ mod tests {
         }
     }
 
+    /// `TrafficAction` (`sample`, `terminal`) round-trips in both directions and
+    /// global 8-octet `extended_communities` preserve unknown values, reserved
+    /// bits, order, and duplicates through `AddFlowSpec` -> `ListFlowSpecRoutes`.
+    #[tokio::test]
+    async fn flowspec_traffic_action_and_global_raw_ecs_round_trip() {
+        let (rib_tx, rib_rx) = mpsc::channel(64);
+        let manager = rustbgpd_rib::RibManager::new(
+            rib_rx,
+            mpsc::channel(1).1,
+            None,
+            None,
+            rustbgpd_telemetry::BgpMetrics::new(),
+        );
+        let manager_task = tokio::spawn(manager.run());
+        let svc = InjectionService::new(
+            rib_tx.clone(),
+            AuthTier::OperatorOnly,
+            Arc::new(InjectionLeases::new()),
+        );
+        let rib = crate::rib_service::RibService::new(rib_tx.clone());
+
+        // Unknown non-action opaque extended community + raw marking with
+        // reserved bits (0x8009 with upper bits set) + duplicate to verify
+        // order, unknown values, reserved bits, and duplicates survive.
+        let unknown_ec: u64 = 0x030c_0000_1234_5678;
+        let reserved_marking_ec: u64 = 0x8009_0000_0000_00c0 | 0x2e;
+        let raw_extras = vec![unknown_ec, reserved_marking_ec, unknown_ec];
+
+        for (sample, terminal) in [(true, false), (false, true)] {
+            let actions = vec![proto::FlowSpecAction {
+                action: Some(proto::flow_spec_action::Action::TrafficAction(
+                    proto::FlowSpecTrafficAction { sample, terminal },
+                )),
+            }];
+            svc.add_flow_spec(Request::new(proto::AddFlowSpecRequest {
+                rd: String::new(),
+                route_targets: Vec::new(),
+                afi_safi: proto::AddressFamily::Ipv4Flowspec as i32,
+                components: flowspec_rule_components(),
+                actions: actions.clone(),
+                communities: vec![],
+                extended_communities: raw_extras.clone(),
+                ipv6_extended_communities: vec![],
+            }))
+            .await
+            .expect("add accepted");
+
+            let local = list_local_flowspec(&rib).await;
+            assert_eq!(local.received_routes.len(), 1, "{local:?}");
+            let route = local.received_routes[0].route.as_ref().unwrap();
+            let expected_actions = vec![
+                proto::FlowSpecAction {
+                    action: Some(proto::flow_spec_action::Action::TrafficMarking(
+                        proto::FlowSpecTrafficMarking { dscp: 46 },
+                    )),
+                },
+                actions[0].clone(),
+            ];
+            assert_eq!(route.actions, expected_actions);
+            let mut expected_raw = raw_extras.clone();
+            expected_raw.extend(
+                actions
+                    .iter()
+                    .map(|action| flowspec_action_to_ec(action).unwrap().unwrap().as_u64()),
+            );
+            assert_eq!(route.extended_communities, expected_raw);
+        }
+
+        drop((svc, rib, rib_tx));
+        manager_task.await.unwrap();
+    }
+
     fn redirect_ip_request(address: &str, copy: bool) -> proto::AddFlowSpecRequest {
         proto::AddFlowSpecRequest {
             afi_safi: proto::AddressFamily::Ipv4Flowspec as i32,

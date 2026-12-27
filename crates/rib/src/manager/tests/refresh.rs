@@ -1312,6 +1312,73 @@ fn peer_down_mid_refresh_zeroes_refresh_gauges() {
     assert_refresh_metrics(&metrics, "10.0.0.1", "ipv4_unicast", 0.0, 0.0);
 }
 
+#[test]
+fn evpn_route_refresh_updates_stale_entries_metric() {
+    let (_tx, rx) = mpsc::channel(8);
+    let metrics = BgpMetrics::new();
+    let mut manager = RibManager::new(
+        rx,
+        dummy_query_rx(),
+        None,
+        Some(Ipv4Addr::new(192, 0, 2, 254)),
+        metrics.clone(),
+    );
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+    let (outbound_tx, _outbound_rx) = mpsc::channel(8);
+    manager.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        session_id: 3,
+        peer,
+        peer_asn: 65000,
+        peer_router_id: Ipv4Addr::new(10, 0, 0, 1),
+        outbound_tx,
+        export_policy: None,
+        sendable_families: evpn_sendable(),
+        is_ebgp: false,
+        route_reflector_client: true,
+        orr_vantage: None,
+        add_path_send_families: vec![],
+        negotiated_orf_recv: Vec::new(),
+        negotiated_llgr_families: Vec::new(),
+    });
+    let route = super::evpn::make_evpn_macip(
+        Ipv4Addr::new(10, 0, 0, 1),
+        [0x02, 0x00, 0x00, 0x00, 0x00, 0x02],
+        None,
+        false,
+    );
+    manager.handle_update(RibUpdate::RoutesReceived {
+        session_id: 3,
+        peer,
+        announced: vec![],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![route],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+
+    manager.handle_update(RibUpdate::BeginRouteRefresh {
+        session_id: 3,
+        peer,
+        afi: Afi::L2Vpn,
+        safi: Safi::Evpn,
+    });
+    assert_refresh_metrics(&metrics, "10.0.0.1", "l2vpn_evpn", 1.0, 1.0);
+
+    manager.handle_update(RibUpdate::EndRouteRefresh {
+        session_id: 3,
+        peer,
+        afi: Afi::L2Vpn,
+        safi: Safi::Evpn,
+    });
+    assert_refresh_metrics(&metrics, "10.0.0.1", "l2vpn_evpn", 0.0, 0.0);
+}
+
 /// The RIB releases a request's coalescing flag when it dequeues it, before
 /// the replay, so the session queues a fresh request for any refresh that
 /// arrives afterwards. Stale-session requests release it too; otherwise a

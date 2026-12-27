@@ -2900,6 +2900,12 @@ async fn add_path_receive_max_shutdown_latches_with_path_count() {
         notif.data.is_empty(),
         "a path cap is not a prefix upper bound"
     );
+    assert!(
+        counter_samples(&session.metrics, "bgp_max_prefix_exceeded_total")
+            .iter()
+            .all(|(_, value)| *value == 0.0),
+        "per-prefix Add-Path receive cap must not increment bgp_max_prefix_exceeded_total"
+    );
 }
 
 /// The safety ceiling only overrides `"warning"`. A configured cap at or
