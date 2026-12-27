@@ -8515,9 +8515,8 @@ async fn run<T>(
     if let (Some(store), Some((duration, generation))) =
         (gr_restart_marker_store.as_ref(), written_marker)
     {
-        marker_renewed = renew_gr_restart_marker(store, duration, generation)
-            .await
-            .is_ok();
+        let renewed = renew_gr_restart_marker(store, duration, generation).await;
+        marker_renewed = renewed.is_ok();
     }
     // Without the marker the next start is not a restart to the neighbors, so
     // they must not keep routes for it.
