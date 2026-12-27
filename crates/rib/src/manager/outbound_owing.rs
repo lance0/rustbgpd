@@ -2744,6 +2744,17 @@ impl RibManager {
         .then_some(DrainScope::Exempt)
     }
 
+    /// Whether rows owed to `peer` can go out now, whatever hold another
+    /// family is in. No drain runs for a dirty peer, so one that owes these is
+    /// not caught up when a row kept back for the hold makes it dirty.
+    pub(super) fn owes_sendable_rows(&self, peer: PeerId) -> bool {
+        self.owing(peer).is_some_and(|owing| {
+            OwedFamily::ALL.iter().any(|&family| {
+                owing.owes(family) && self.owed_drain_scope(peer, owing, family).is_some()
+            })
+        })
+    }
+
     /// Whether `family` of `owing` is drainable now (`latch_free`: a whole
     /// family without a cursor needs `peer`'s operation latch).
     fn owed_family_drainable(
