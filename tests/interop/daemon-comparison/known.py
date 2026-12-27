@@ -1,0 +1,197 @@
+"""Recognize observed differences, not whole prefixes, roles or daemons."""
+
+from ipaddress import IPv4Address
+import json
+
+from histories import ROUTER, RT
+from lifecycle import LLGR_STALE
+import wire
+
+# Only listed labels affect --strict. Keep observations in tables.jsonl.
+KNOWN = {
+    "bird-recipient-hop": "RFC 4271 §5.1.3; RFC 4456 §10; RFC 7947 §2.2.1",
+    "bird3-nontransitive": "RFC 4271 §5; RFC 7606 §3(c)",
+    "rs-no-advertise": "RFC 1997 (NO_ADVERTISE); RFC 7947 §2.2.4",
+    "go-partial": "RFC 4271 §§5, 9",
+    "go-rs-nontransitive": "RFC 4271 §§5, 9",
+    "go-as-set": "RFC 9774 §3",
+    "go-nonclient-switch": "RFC 4456 §6; RFC 4271 §9.1.3",
+    "rtc-next-hop": "RFC 4684 §3.2(i)",
+    "rtc-default": "RFC 4684 §4",
+    "rtc-sender": "RFC 4684 §3.2(i)",
+    "frr-no-rtc": "RFC 4684 §§5–6",
+    "frr-type2": "RFC 7432 §15",
+    "rust-clear-f": "RFC 4724 §4.2; RFC 9494 §4.2",
+    "frr-llgr-originator": "RFC 4456 §8; RFC 9494 §4.6",
+    "go-denied-replacement": "RFC 4271 §9.2; RFC 7911 §5",
+}
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def session_difference(run, event, row):
+    daemon, _, family, key, expected, received = row
+    if daemon == "rust" and run.phase == "no-f":
+        # Only paths from before the loss, until their own family's EOR.
+        retained = [
+            attrs
+            for f, k, attrs in run.stale_paths(run.sessions["rust"])
+            if (f, k) == (family, key)
+        ]
+        if retained and received == sorted(expected + retained):
+            return "rust-clear-f"
+    if daemon == "frr" and run.role != "rs" and run.long_stale and event == ["expire", "a", "gr"]:
+        paths = [json.loads(p) for p in expected]
+        if paths and all(
+            p.get("oid") == run.settings["peers"]["a"] and LLGR_STALE in p.get("comm", ())
+            for p in paths
+        ):
+            if received == sorted(canonical(dict(p, oid="0.0.0.0")) for p in paths):
+                return "frr-llgr-originator"
+    if daemon == "go" and run.role == "add" and run.deny and event[0] == "change":
+        old = run.replaced.get((family, key))
+        if old and received == sorted([*expected, old]):
+            return "go-denied-replacement"
+    return None
+
+
+def _rtc(run, peer, key, ours, theirs):
+    addresses = run.settings["addresses"]
+    default = dict(origin=0, path=[], lp=100)
+    reflected = dict(default, oid=ROUTER, cluster=[ROUTER])
+    if theirs != dict(reflected, nh=addresses["go"]):
+        return None
+    if key == "*" and ours == dict(default, nh=addresses["rust"]):
+        return "rtc-default"
+    if key in ("65000|65000:1", "65000|65000:2"):
+        if ours == dict(reflected, nh=addresses["rust"]):
+            return "rtc-next-hop"
+        if not ours and peer == "y" and ("rtc", key, 0) in run.sessions["rust"][peer].sent:
+            return "rtc-sender"
+    return None
+
+
+def _frr_vpn(run, event, peer, family, key, ours, theirs):
+    if theirs.get("ext") != [RT]:
+        return None
+    # With no RTC on FRR, the uninterested peer receives the same path as x.
+    if not ours and (
+        peer == "z"
+        and event == ["join", "z"]
+        or peer == "y"
+        and event[:5] == ["change", "y", "rtc", [], [["65000|65000:1", 0]]]
+    ):
+        advertised = run.sessions["frr"]["x"].table.get((family, key, 0))
+        if advertised and json.loads(advertised) == theirs:
+            return "frr-no-rtc"
+    if not (
+        family == "evpn"
+        and key.startswith("2:")
+        and ours.get("ext") == [RT]
+        and ours.get("esi") == theirs.get("esi") == "0" * 20
+        and ours.get("labels") == theirs.get("labels")
+    ):
+        return None
+    # Check both complete candidates, including their encoded label and ESI.
+    candidates = []
+    for source in "abc":
+        session = run.sessions["rust"][source]
+        if not session.pump:
+            continue
+        for (f, nlri, pid), attrs in session.sent.items():
+            if f != family or not nlri.startswith("2:"):
+                continue
+            raw = wire.update(f, [(nlri, pid)], [], attrs, False)
+            ((_, route, _, values),) = wire.parse_update(raw[19:], False)
+            if key == route and values is not None:
+                candidates.append(dict(values, oid=session.local, cluster=[ROUTER]))
+    if (
+        ours in candidates
+        and theirs in candidates
+        and IPv4Address(theirs["nh"]) == min(IPv4Address(c["nh"]) for c in candidates)
+        and IPv4Address(theirs["nh"]) < IPv4Address(ours["nh"])
+    ):
+        return "frr-type2"
+    return None
+
+
+def table_difference(run, event, row):
+    daemon, peer, family, key, left, right = row
+    if len(left) > 1 or len(right) > 1:
+        return None
+    ours = json.loads(left[0]) if left else {}
+    theirs = json.loads(right[0]) if right else {}
+    if run.role == "vpn":
+        if daemon == "go" and family == "rtc":
+            return _rtc(run, peer, key, ours, theirs)
+        if daemon == "frr" and family in ("vpn", "evpn"):
+            return _frr_vpn(run, event, peer, family, key, ours, theirs)
+        return None
+
+    peers = run.settings["peers"]
+    rs = run.role == "rs"
+    identity = (family, key, int(run.role == "add"))
+    if daemon == "go" and run.role == "rr" and peer == "y" and not ours:
+        # The former client may have withdrawn or replaced the route. Match
+        # its last full advertisement, not merely a previously seen prefix.
+        winner = run.sessions["rust"]["x"].table.get(identity)
+        if (
+            winner
+            and winner == run.sessions["go"]["x"].table.get(identity)
+            and json.loads(winner).get("oid") == peers["c"]
+            and theirs.get("oid") in (peers["a"], peers["b"])
+            and right == [run.previous_y.get(identity)]
+        ):
+            return "go-nonclient-switch"
+    for source in "abc":
+        session = run.sessions["rust"][source]
+        attrs = session.sent.get(identity)
+        if not session.pump or not attrs:
+            continue
+        path = attrs if rs else dict(attrs, oid=peers[source], cluster=[ROUTER])
+        if family != "v4":
+            continue
+        if (
+            daemon in ("bird2", "bird3")
+            and source == "c"
+            and peer == "x"
+            and attrs["nh"] == peers[peer]
+            and ours == path
+            and not theirs
+        ):
+            return "bird-recipient-hop"
+        if (
+            rs
+            and source == "b"
+            and attrs.get("comm") == [0xFFFFFF02]
+            and not ours
+            and theirs == path
+        ):
+            return "rs-no-advertise"
+        if (
+            daemon == "go"
+            and source == "a"
+            and attrs.get("aset") == [64501, 64502]
+            and not ours
+            and theirs == path
+        ):
+            return "go-as-set"
+        if source != "b":
+            continue
+        if attrs.get("unknown") == [[0xC0, 241, "1100ff"]]:
+            if (
+                daemon == "go"
+                and theirs == path
+                and ours == dict(path, unknown=[[0xE0, 241, "1100ff"]])
+            ):
+                return "go-partial"
+        if attrs.get("unknown") == [[0x80, 242, "2233"]] and ours == {
+            k: v for k, v in path.items() if k != "unknown"
+        }:
+            if daemon == "bird3" and not theirs:
+                return "bird3-nontransitive"
+            if daemon == "go" and rs and theirs == path:
+                return "go-rs-nontransitive"
+    return None
