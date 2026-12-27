@@ -48,6 +48,8 @@ ROA_MAKES_INVALID_VALID = ("198.51.100.0", 24, 24, ANNOUNCER_AS)
 class RtrCache:
     """RTR cache (RFC 8210 PDUs) with Serial Notify and incremental updates."""
 
+    retry = 600
+
     def __init__(self, roas):
         self.lock = threading.Lock()
         self.tables = [set(roas)]
@@ -77,7 +79,7 @@ class RtrCache:
                 pdus = [self.prefix_pdu(version, False, roa) for roa in sorted(old - current)]
                 pdus += [self.prefix_pdu(version, True, roa) for roa in sorted(current - old)]
         stream.sendall(struct.pack("!BBHI", version, 3, 1, 8) + b"".join(pdus)
-                       + struct.pack("!BBHIIIII", version, 7, 1, 24, serial, 3600, 600, 7200))
+                       + struct.pack("!BBHIIIII", version, 7, 1, 24, serial, 3600, self.retry, 7200))
         if since is None:
             self.full_tables_served += 1
 

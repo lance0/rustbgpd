@@ -23,5 +23,8 @@ mounts=()
 for f in rustbgpd rs-config-render rbgp; do
     mounts+=(-v "$(realpath -e "$bin/$f"):/usr/local/bin/$f:ro")
 done
+if [[ " $* " == *" --features "* ]]; then
+    mounts+=(--cap-add NET_ADMIN)
+fi
 docker run --name "$lab-rs" "${common[@]}" "${mounts[@]}" --init -e TOKIO_WORKER_THREADS=2 \
     --ip "${v4}1" --ip6 "${v6}1" -v "$tmp:/bird:ro" python:3-slim python -u run.py "$@"

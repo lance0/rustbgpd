@@ -9,8 +9,8 @@ import struct
 from cases import server
 
 
-def aliases():
-    for n in range(11, 26):
+def aliases(numbers):
+    for n in numbers:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             addr = socket.inet_aton(server(4, n))
             req = struct.pack("16sH2x4s16x", f"eth0:{n}".encode(), socket.AF_INET, addr)
@@ -19,9 +19,6 @@ def aliases():
             addr = socket.inet_pton(socket.AF_INET6, server(6, n))
             req = struct.pack("16sII", addr, 64, socket.if_nametoindex("eth0"))
             fcntl.ioctl(sock, 0x8916, req)
-    os.setgroups([])
-    os.setgid(65534)
-    os.setuid(65534)
 
 
 async def copy(reader, writer):
@@ -31,10 +28,10 @@ async def copy(reader, writer):
 
 
 async def relay(reader, writer):
-    ip, port = (await reader.readline()).decode().split()
+    ip, port, destination = (await reader.readline()).decode().split()
     v = 6 if ':' in ip else 4
     try:
-        remote, tx = await aio.open_connection(server(v), int(port), local_addr=(ip, 0))
+        remote, tx = await aio.open_connection(server(v, int(destination)), int(port), local_addr=(ip, 0))
         try:
             tasks = [aio.create_task(copy(reader, tx)), aio.create_task(copy(remote, writer))]
             _, pending = await aio.wait(tasks, return_when=aio.FIRST_COMPLETED)
@@ -50,9 +47,13 @@ async def relay(reader, writer):
 
 
 async def main():
-    aliases()
+    aliases(range(11, 26))
+    os.setgroups([])
+    os.setgid(65534)
+    os.setuid(65534)
     listener = await aio.start_server(relay, server(4, 2), 9000)
     await listener.serve_forever()
 
 
-aio.run(main())
+if __name__ == '__main__':
+    aio.run(main())

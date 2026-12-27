@@ -86,25 +86,36 @@ async def exchange(root, seed, cache):
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--seed', type=int, default=0)
-    parser.add_argument('--count', type=int, default=10)
+    parser.add_argument('--count', type=int)
     parser.add_argument('--keep-going', action='store_true', help='report every failing seed')
+    parser.add_argument('--features', action='store_true', help='run the feature scenarios')
     args = parser.parse_args()
+    if args.count is None:
+        args.count = 33 if args.features else 10
     if args.count <= 0:
         parser.error('--count must be positive')
     os.umask(0o077)
     cache = Cache([])
+    replay = exchange
+    if args.features:
+        from features import replay
+        from members import aliases
+        aliases([3])
+        cache.retry = 1
     failed = []
     for seed in range(args.seed, args.seed + args.count):
         start = time.monotonic()
         with tempfile.TemporaryDirectory() as root:
             try:
-                changes = await exchange(Path(root), seed, cache)
+                changes = await replay(Path(root), seed, cache)
                 print('PASS', seed, *changes, f'{time.monotonic() - start:.1f}s')
             except Exception as error:
                 if not args.keep_going:
                     raise
                 failed.append(seed)
                 print(type(error).__name__, *error.args, sep='\n  ')
+                if getattr(error, 'stderr', None):
+                    print(error.stderr)
     print(f'{args.count - len(failed)} of {args.count} exchanges passed; failed seeds: {failed}')
     raise SystemExit(bool(failed))
 

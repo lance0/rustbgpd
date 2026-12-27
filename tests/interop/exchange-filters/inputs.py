@@ -21,7 +21,7 @@ CONTROLS = {
 
 
 def _sorted_prefixes(prefixes):
-    return sorted(prefixes, key=lambda p: (ip_network(p).network_address, ip_network(p).prefixlen))
+    return sorted(prefixes, key=lambda p: (ip_network(p).version, ip_network(p)))
 
 
 def _entry(cidr, longer):

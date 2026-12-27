@@ -32,6 +32,40 @@ the [best-path order](../../../docs/explanation/design.md) and
 [prefix limits](../../../docs/adr/0108-per-family-max-prefix-limits.md), not the
 generated policy.
 
-Not covered: Add-Path, white lists, ROAs as route objects, ASPA, UI filters,
-blackhole next-hop rewrite, graceful shutdown, RFC 8950 and both families in
-one ARouteServer context.
+## Feature exchanges
+
+```sh
+tests/interop/exchange-filters/run.sh --features
+```
+
+The default 33 short exchanges take about a minute. `--seed`, `--count`
+and `--keep-going` work as above. Each cycle of 11 seeds changes member
+ASNs and route inputs. Single-family cases alternate families by cycle.
+Each exchange must also catch a negative control: compare the same observed
+tables with its feature disabled in the reference.
+
+| Seed modulo 11 | Checks |
+|---|---|
+| 0 | Ten competing paths, export denial before ranking, send ceiling of eight, negotiated limit of two, rank swap and withdrawal |
+| 1 | Extra ASNs, prefixes and origin-bound routes, exact and longer matches, ROAs as route objects and maximum length changes |
+| 2 | [Upstream ASPA](../../../docs/reference/aspa-conformance.md), including Invalid paths allowed on import but not export, changing RTR v2 data |
+| 3 | IXP Manager advertise and receive actions by peer and prefix, overlapping prepends, deny and AS_IS |
+| 4 | Blackhole next-hop rewrite, member opt-out and per-neighbor suppression |
+| 5 | Member shutdown, `rbgp gshut` for one peer and all peers, then clear |
+| 6 | IPv4 over IPv6 with and without Extended Next Hop, foreign next hop and mixed transport refusal |
+| 7 | Both families in one context, two server addresses per family and two sessions of the same AS |
+| 8 | Disconnected cache, changed ROAs on return, ordinary stop and [prepared restart](../../../docs/reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors) with plain GR |
+| 9 | Cease at the prefix limit and timed readmission |
+| 10 | Lower a limit and allow a previously rejected route together, then free capacity by withdrawal |
+
+[Add-Path](../../../docs/reference/configuration.md) rank determines which
+routes fit, not packet order. Surviving sources must keep their IDs. BIRD
+sends all eligible paths in this comparison. The driver resets BIRD's
+blocked import limit with an explicit inbound reload and enables its
+disabled session explicitly. It expects automatic recovery from rustbgpd.
+
+The wire check rejects routes denied by both the previous and current
+rules. During [policy reload](../../../docs/reference/operations.md),
+a sender's old import tags can meet a receiver's new export policy or
+vice versa. The UI check allows those specific intermediate prepends,
+but requires the exact new path after convergence.
