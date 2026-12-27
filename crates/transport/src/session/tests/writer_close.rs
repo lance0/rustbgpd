@@ -169,6 +169,109 @@ async fn queue_gauge_aborted_actor_retires_before_late_writer_exit() {
     assert_eq!(metrics.peer_outbound_queue_depth(&peer), 0);
 }
 
+#[test]
+fn rfc_rule_stalled_writer_reports_send_hold_and_increments_retry_once() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let events = super::notification::capture_session_logs(|| {
+        runtime.block_on(async {
+            let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+            let (client, _peer) = connected_stream_pair().await;
+            session.test_install_stream(client);
+            establish_test_session(&mut session, 65002).await;
+            let before = session.fsm.connect_retry_counter();
+            let (tx, mut rx) = mpsc::channel(4);
+            session.session_event_tx = Some(tx);
+            let (tx, mut lifecycle) = mpsc::channel(4);
+            session.session_lifecycle_tx = Some(tx);
+            session.config.peer.send_hold_time = 2;
+            let polled = install_stalled_writer(&mut session).await;
+            session
+                .enqueue_bulk_encoded(Bytes::from_static(b"frame"), false)
+                .unwrap();
+            polled.await.unwrap();
+            let exit =
+                tokio::time::timeout(Duration::from_secs(3), session.writer_join.take().unwrap())
+                    .await
+                    .expect("send hold expiry");
+            assert!(matches!(
+                exit,
+                Ok(Err(writer::WriterExit::SendHoldExpired { .. }))
+            ));
+            session.handle_writer_exit(exit).await;
+            // Nothing was sent, so the loss names the error instead.
+            assert!(rx.try_recv().is_err());
+            let SessionLifecycleNotification::StateChanged { teardown_cause, .. } =
+                lifecycle.try_recv().unwrap();
+            assert!(teardown_cause.unwrap().contains("8/0"));
+            assert_eq!(session.fsm.state(), SessionState::Idle);
+            assert!(session.timers.connect_retry.is_none());
+            assert_eq!(session.fsm.connect_retry_counter(), before + 1);
+        });
+    });
+    assert!(
+        events.iter().any(|log| {
+            log.contains_key("send_hold_time")
+                && log
+                    .get("message")
+                    .is_some_and(|msg| msg.contains("send hold timer expired"))
+        }),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn rfc_rule_max_prefix_stop_increments_retry_once_without_rearming() {
+    let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+    let (client, mut remote) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    session.config.max_prefixes_ipv4 = Some(1);
+    session
+        .process_update(ipv4_announce(v4_prefix(1), 0, false))
+        .await;
+    assert_eq!(session.known_prefix_count(), 1);
+    let before = session.fsm.connect_retry_counter();
+    session
+        .process_update(ipv4_announce(v4_prefix(2), 0, false))
+        .await;
+    let cease = tokio::time::timeout(Duration::from_secs(3), read_until_notification(&mut remote))
+        .await
+        .expect("max-prefix Cease");
+    assert_eq!(cease.code, NotificationCode::Cease);
+    assert_eq!(cease.subcode, cease_subcode::MAX_PREFIXES);
+    assert_eq!(session.fsm.state(), SessionState::Idle);
+    assert!(session.timers.connect_retry.is_none());
+    assert_eq!(session.fsm.connect_retry_counter(), before + 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rfc_rule_dial_can_complete_just_inside_shortest_retry_window() {
+    let (stream, _remote) = connected_stream_pair().await;
+    let mut config = PeerConfig::new(65001, 65002, Ipv4Addr::new(10, 0, 0, 1));
+    config.connect_retry_secs = 5;
+    let mut session = make_test_session_with_peer_config(config);
+    session.drive_fsm(Event::ManualStart).await;
+    session.connect_task.take().unwrap().abort();
+    // Unit tests arm the unjittered delay. Exercise its shortest jitter window.
+    let timer = session.timers.connect_retry.as_mut().unwrap();
+    let now = tokio::time::Instant::now();
+    let base = timer.deadline() - now;
+    timer.as_mut().reset(now + base * 3 / 4);
+    tokio::select! {
+        biased;
+        () = timer => panic!("retry fired before the dial completed"),
+        () = tokio::time::sleep(Duration::from_millis(3749)) => {}
+    }
+    session.handle_connect_success(stream, None).await;
+    assert_eq!(session.fsm.state(), SessionState::OpenSent);
+    assert!(session.timers.connect_retry.is_none());
+    assert_eq!(session.fsm.connect_retry_counter(), 0);
+}
+
 /// A hold timer expiry with the send hold timer disabled (`send_hold_time =
 /// 0`) must still end the writer within the absolute close-write bound. The
 /// session queues its Hold Timer Expired NOTIFICATION, closes TCP, and retains

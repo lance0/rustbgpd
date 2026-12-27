@@ -15149,6 +15149,43 @@ peer_group = "plain"
         }
     }
 
+    #[test]
+    fn rfc_rule_plain_gr_defers_both_peers_for_remaining_marker_time() {
+        let (_dir, store) = marker_store();
+        let written = UNIX_EPOCH + Duration::from_hours(10);
+        write_test_marker(
+            &store,
+            Duration::from_secs(gr_retention_secs(120, 0)),
+            None,
+            MarkerFaultPoint::None,
+            written,
+            Ok(test_clock_sample(100_000)),
+        )
+        .unwrap();
+        let marker = store.read().unwrap().unwrap();
+        let resolution = resolve_gr_restart_marker(
+            &marker,
+            written + Duration::from_secs(20),
+            Ok(test_clock_sample(120_000)),
+            Some(gr_restart_window_secs(120, 0)),
+        )
+        .unwrap();
+        assert_eq!(resolution.remaining, Duration::from_secs(100));
+        let neighbors = ["10.0.0.1:179", "10.0.0.2:179"].map(|address| {
+            let mut neighbor = resolved_neighbor_with_mss(address, None);
+            neighbor.transport_config.peer.graceful_restart = true;
+            neighbor
+        });
+        let start = StdInstant::now();
+        let deadline = start + resolution.remaining;
+        let plan = planned_restart(&neighbors, &[], start.into(), deadline, &[]);
+        assert_eq!(plan.deferral.waiters.len(), 2);
+        assert!(
+            (deadline.saturating_duration_since(StdInstant::now())..=resolution.remaining)
+                .contains(&plan.deferral.timeout)
+        );
+    }
+
     /// `gr_restart_time = 10`, `llgr_stale_time = 120`: any stop under 130 s
     /// opens a window of at most 30 s, by either clock.
     #[test]

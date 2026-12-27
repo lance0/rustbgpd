@@ -646,19 +646,20 @@ async fn inbound_after_session_task_exit_takes_accept_path() {
 
 #[tokio::test]
 async fn collision_local_wins_drops_inbound_candidate() {
+    assert_local_initiator_survives(Ipv4Addr::new(10, 0, 0, 10), Ipv4Addr::new(10, 0, 0, 2)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rfc_rule_collision_uses_unsigned_identifier_in_network_octet_order() {
+    // Signed comparison and comparing the low octet first both reverse this pair.
+    assert_local_initiator_survives(Ipv4Addr::new(128, 0, 0, 1), Ipv4Addr::new(1, 0, 0, 254)).await;
+}
+
+async fn assert_local_initiator_survives(local: Ipv4Addr, remote: Ipv4Addr) {
     let (_cmd_tx, cmd_rx) = mpsc::channel(16);
     let (rib_tx, _rib_rx) = mpsc::channel(64);
     let metrics = BgpMetrics::new();
-    let mut mgr = PeerManager::new(
-        cmd_rx,
-        65001,
-        Ipv4Addr::new(10, 0, 0, 10),
-        None,
-        None,
-        metrics,
-        rib_tx,
-        None,
-    );
+    let mut mgr = PeerManager::new(cmd_rx, 65001, local, None, None, metrics, rib_tx, None);
     let peer_addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
     let primary = Arc::new(FakePeerCounters::default());
     let pending = Arc::new(FakePeerCounters::default());
@@ -669,7 +670,7 @@ async fn collision_local_wins_drops_inbound_candidate() {
         fake_peer_handle(
             peer_addr,
             SessionState::OpenConfirm,
-            Some(Ipv4Addr::new(10, 0, 0, 2)),
+            Some(remote),
             primary.clone(),
         ),
         false,
@@ -680,7 +681,7 @@ async fn collision_local_wins_drops_inbound_candidate() {
         fake_peer_handle(
             peer_addr,
             SessionState::OpenConfirm,
-            Some(Ipv4Addr::new(10, 0, 0, 2)),
+            Some(remote),
             pending.clone(),
         ),
         2,
@@ -690,7 +691,7 @@ async fn collision_local_wins_drops_inbound_candidate() {
         session_id: 2,
         role: rustbgpd_transport::SessionRole::InboundCandidate,
         peer_addr,
-        remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
+        remote_router_id: remote,
         peer_asn: 65002,
         graceful_restart: false,
     })

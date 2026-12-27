@@ -959,6 +959,45 @@ mod tests {
     }
 
     #[test]
+    fn rfc_rule_orf_reserved_header_and_prefix_padding_are_ignored() {
+        // RFC 5291 §4, RFC 5292 §3. A /13 consumes two octets even
+        // when the last three bits are nonzero. Sequence 20 follows it.
+        for (reserved, padding) in [(0, 0), (0x1f, 0), (0, 7), (0x1f, 7)] {
+            #[rustfmt::skip]
+            let wire = [
+                1, 64, 0, 19,
+                reserved, 0, 0, 0, 10, 0, 0, 13, 10, 16 | padding,
+                0x20, 0, 0, 0, 20, 0, 0, 8, 192,
+            ];
+            let decoded =
+                decode_route_refresh_orf(&mut wire.as_slice(), Some((Afi::Ipv4, Safi::Unicast)))
+                    .unwrap();
+            assert_eq!(
+                decoded.groups[0].entries,
+                OrfEntries::AddressPrefix(vec![
+                    ap(
+                        OrfAction::Add,
+                        OrfMatch::Permit,
+                        10,
+                        0,
+                        0,
+                        Some(v4([10, 16, 0, 0], 13))
+                    ),
+                    ap(
+                        OrfAction::Add,
+                        OrfMatch::Deny,
+                        20,
+                        0,
+                        0,
+                        Some(v4([192, 0, 0, 0], 8))
+                    ),
+                ]),
+                "reserved={reserved}, padding={padding}"
+            );
+        }
+    }
+
+    #[test]
     fn rr_orf_rfc5291_action_codes_decode_and_encode_literal_bytes() {
         // RFC 5291 §4 literal wire bytes:
         //   0x00 = ADD | PERMIT

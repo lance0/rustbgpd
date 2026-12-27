@@ -1501,6 +1501,43 @@ async fn established_old_session(
     (session, rib_rx)
 }
 
+#[tokio::test]
+async fn rfc_rule_rov_distinguishes_reconstructed_origin_from_low_word() {
+    use rustbgpd_rpki::{ValidationSnapshot, VrpEntry, VrpTable};
+    use rustbgpd_wire::{RpkiValidation, constants::AS_TRANS};
+
+    let (mut session, mut rx) = established_old_session(65002, None).await;
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let origin = (1 << 16) + 65003;
+    let (_tx, snapshot) = watch::channel(ValidationSnapshot {
+        vrp_table: Some(Arc::new(VrpTable::new(vec![VrpEntry {
+            prefix: IpAddr::V4(prefix.addr),
+            prefix_len: 24,
+            max_len: 24,
+            origin_asn: origin,
+        }]))),
+        aspa_table: None,
+    });
+    session.validation_rx = Some(snapshot);
+    for (wire_origin, as4, expected) in [
+        (AS_TRANS, Some([65002, origin]), RpkiValidation::Valid),
+        (65003, None, RpkiValidation::Invalid),
+    ] {
+        session
+            .process_update(old_speaker_update(
+                prefix,
+                &[65002, wire_origin],
+                as4.as_ref().map(<[_; 2]>::as_slice),
+            ))
+            .await;
+        let RibUpdate::RoutesReceived { announced, .. } = rx.try_recv().unwrap() else {
+            panic!("expected route update");
+        };
+        assert_eq!(announced.len(), 1);
+        assert_eq!(announced[0].validation_state, expected);
+    }
+}
+
 /// A 4-byte-ASN peer that turns off the 4-octet AS capability negotiates
 /// `AS_TRANS` (23456) and sends `AS_PATH [23456, 65003]` with
 /// `AS4_PATH [4200000001, 65003]`. The first-AS check must accept the

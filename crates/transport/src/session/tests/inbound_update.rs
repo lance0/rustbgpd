@@ -1184,6 +1184,71 @@ async fn external_ebgp_drops_origin_validation_state_before_policy_and_ibgp_expo
 }
 
 #[tokio::test]
+async fn rfc_rule_rov_neither_adopts_ibgp_tags_nor_synthesizes_them() {
+    use rustbgpd_rpki::{ValidationSnapshot, VrpEntry, VrpTable};
+    use rustbgpd_wire::RpkiValidation;
+
+    for (authorized, expected, conflicting) in [
+        (
+            65001,
+            RpkiValidation::Valid,
+            ExtendedCommunity::ORIGIN_VALIDATION_INVALID,
+        ),
+        (
+            65099,
+            RpkiValidation::Invalid,
+            ExtendedCommunity::ORIGIN_VALIDATION_VALID,
+        ),
+    ] {
+        let (_tx, snapshot) = tokio::sync::watch::channel(ValidationSnapshot {
+            vrp_table: Some(Arc::new(VrpTable::new(vec![VrpEntry {
+                prefix: "203.0.113.0".parse().unwrap(),
+                prefix_len: 24,
+                max_len: 24,
+                origin_asn: authorized,
+            }]))),
+            aspa_table: None,
+        });
+        let (mut ibgp, mut rx) = make_test_session_with_rib(65001, 65001);
+        ibgp.validation_rx = Some(snapshot.clone());
+        let tagged = receive_with_rr_attributes(
+            &mut ibgp,
+            &mut rx,
+            65001,
+            vec![PathAttribute::ExtendedCommunities(vec![conflicting])],
+        )
+        .await;
+        assert!(tagged.attributes.iter().any(has_origin_validation_state));
+        assert_eq!(tagged.validation_state, expected);
+
+        // Use an untagged input to distinguish synthesis from propagation.
+        let (mut source, mut rx) = make_test_session_with_rib(65001, 65001);
+        source.validation_rx = Some(snapshot);
+        let route = receive_with_rr_attributes(&mut source, &mut rx, 65001, vec![]).await;
+        assert_eq!(route.validation_state, expected);
+        let mut sink = make_test_session(65001, 65001);
+        let (client, mut wire) = connected_stream_pair().await;
+        sink.test_install_stream(client);
+        sink.negotiated = Some(Arc::new(negotiated_session(65001, false)));
+        let mut update = empty_outbound_update();
+        update.exact_export_snapshot = Some(sink.publish_export_profile());
+        update.announce = vec![route].into();
+        update.next_hop_override = vec![None].into();
+        sink.send_route_update(update);
+        let Message::Update(frame) =
+            tokio::time::timeout(Duration::from_secs(2), read_single_bgp_message(&mut wire))
+                .await
+                .unwrap()
+        else {
+            panic!("expected unicast UPDATE");
+        };
+        let parsed = frame.parse(true, false, &[]).unwrap();
+        assert_eq!(parsed.announced.len(), 1);
+        assert!(!parsed.attributes.iter().any(has_origin_validation_state));
+    }
+}
+
+#[tokio::test]
 async fn origin_validation_state_controls_keep_the_community() {
     for partial in [false, true] {
         let attr = if partial {

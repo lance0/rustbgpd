@@ -844,6 +844,20 @@ mod tests {
     }
 
     #[test]
+    fn rfc_rule_bgpls_equal_descriptor_types_compare_length_before_value() {
+        let short = [0xfd, 0xe8, 0, 1, 0xff].as_slice();
+        let long = [0xfd, 0xe8, 0, 2, 0, 1].as_slice();
+        for (first, second, accepted) in [(short, long, true), (long, short, false)] {
+            let mut link = vec![0, 2, 0, 20, 2, 0, 0, 0, 0, 0, 0, 0, 1];
+            link.extend_from_slice(first);
+            link.extend_from_slice(second);
+            let (routes, discarded) = decode_bgpls_nlri_counted(&link).unwrap();
+            assert_eq!(routes.len(), usize::from(accepted));
+            assert_eq!(discarded, u32::from(!accepted));
+        }
+    }
+
+    #[test]
     fn descriptor_tlv_order_error_disambiguates_equal_types() {
         let mut bytes = Vec::new();
         encode_bgpls_tlvs(

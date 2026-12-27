@@ -1831,7 +1831,7 @@ async fn received_link_local_companion_records_the_receiving_interface() {
 }
 
 /// `(type code, value)` for each attribute in an encoded path-attribute block.
-fn attribute_values(mut attrs: &[u8]) -> Vec<(u8, &[u8])> {
+pub(super) fn attribute_values(mut attrs: &[u8]) -> Vec<(u8, &[u8])> {
     let mut out = Vec::new();
     while let [flags, code, rest @ ..] = attrs {
         let (len, rest) = if flags & 0x10 == 0 {

@@ -502,6 +502,18 @@ mod tests {
     }
 
     #[test]
+    fn rfc_rule_zero_optional_length_precludes_extended_marker() {
+        // RFC 9072 §2: the trailing 255,0,0 cannot introduce an empty
+        // extended parameter list when the original length was zero.
+        let body = [4, 0xfd, 0xe9, 0, 90, 10, 0, 0, 1, 0, 255, 0, 0];
+        assert!(matches!(
+            OpenMessage::decode(&mut body.as_slice(), 13),
+            Err(DecodeError::MalformedField { message_type: "OPEN", detail })
+                if detail.contains("length 0 inconsistent")
+        ));
+    }
+
+    #[test]
     fn reject_inconsistent_opt_params_length() {
         let body: &[u8] = &[
             4, // version

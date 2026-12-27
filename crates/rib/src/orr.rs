@@ -2450,6 +2450,37 @@ mod tests {
     }
 
     #[test]
+    fn rfc_rule_orr_ignores_reserved_node_link_and_prefix_flags() {
+        // An isolated node makes exclusion observable even if a link could
+        // otherwise have supplied its endpoints without any Node NLRI.
+        for (node, link, prefix) in [(0, 0, 0), (1, 0, 0), (0, 0x3f, 0), (0, 0, 0x0f)] {
+            let flag = |ty, bits| BgpLsTlv::new(ty, Bytes::from(vec![bits]));
+            let node = rib_route(
+                PEER1,
+                node_nlri(B),
+                vec![bgp_ls_attribute(&[flag(1024, node)])],
+            );
+            let mut link_route = link_route(PEER1, A, X, None, &[]);
+            link_route.attributes = crate::attr_set::AttrSet::new(vec![bgp_ls_attribute(&[
+                flag(1094, link),
+                igp_metric_tlv(7),
+            ])]);
+            let address = Ipv4Addr::new(192, 0, 2, 7);
+            let mut reach = prefix_route(PEER1, X, address, 32, None);
+            reach.attributes = crate::attr_set::AttrSet::new(vec![bgp_ls_attribute(&[
+                flag(1152, prefix),
+                BgpLsTlv::new(BGP_LS_TLV_PREFIX_METRIC, Bytes::from_static(&[0, 0, 0, 5])),
+            ])]);
+            let routes = [node, link_route, reach];
+            let topo = OrrTopology::build(routes.iter());
+            assert!(topo.node_ix(&node_key(B)).is_some());
+            let spf = topo.spf(ix(&topo, A));
+            assert_eq!(spf.dist_to(ix(&topo, X)), Some(7));
+            assert_eq!(spf.cost_to(&topo, address.into()), Some(12));
+        }
+    }
+
+    #[test]
     fn topology_builds_nodes_from_link_endpoints_without_node_nlris() {
         let topo = square();
         assert_eq!(topo.node_count(), 4);

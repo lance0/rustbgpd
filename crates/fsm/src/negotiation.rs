@@ -1267,6 +1267,17 @@ mod tests {
     }
 
     #[test]
+    fn rfc_rule_mp_reserved_octet_does_not_change_negotiation() {
+        let mut cfg = test_config();
+        cfg.families = vec![(Afi::Ipv6, Safi::Unicast)];
+        let mut open = peer_open();
+        let tlv = [1, 4, 0, 2, 127, 1];
+        open.capabilities = vec![Capability::decode(&mut tlv.as_slice()).unwrap()];
+        let neg = validate_open(&open, &cfg).unwrap();
+        assert_eq!(neg.negotiated_families, cfg.families);
+    }
+
+    #[test]
     fn unmodeled_mp_sr_policy_only_is_a_family_mismatch() {
         assert_unmodeled_only_mp_is_a_family_mismatch([0, 1, 0, 73]);
     }
@@ -2207,6 +2218,25 @@ mod tests {
                 send_receive,
             }],
         }])
+    }
+
+    #[test]
+    fn rfc_rule_orf_receive_requires_peer_send_direction() {
+        let mut cfg = test_config();
+        cfg.prefix_orf_receive = true;
+        for (direction, receive) in [(1, false), (2, true), (3, true)] {
+            let tlv = [3, 7, 0, 1, 0, 1, 1, 64, direction];
+            let mut open = peer_open();
+            open.capabilities
+                .push(Capability::decode(&mut tlv.as_slice()).unwrap());
+            let neg = validate_open(&open, &cfg).unwrap();
+            assert_eq!(
+                neg.negotiated_orf_recv
+                    .contains(&(Afi::Ipv4, Safi::Unicast)),
+                receive,
+                "peer direction {direction}"
+            );
+        }
     }
 
     #[test]

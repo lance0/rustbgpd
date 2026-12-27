@@ -754,6 +754,45 @@ async fn empty_cluster_list_from_internal_neighbor_withdraws_without_reset() {
     assert_single_malformed_disposition(&session, "treat_as_withdraw");
 }
 
+#[tokio::test]
+async fn rfc_rule_confed_sequence_and_short_originator_withdraw_replacements() {
+    let mut confed = rfc7606_attr_bytes(&[]);
+    confed[7] = 3; // AS_CONFED_SEQUENCE, count one, four-octet ASN 65002
+    let short_originator = rfc7606_attr_bytes(&[0x80, 9, 3, 192, 0, 2]);
+    for (remote_as, replacement) in [(65002, confed), (65001, short_originator)] {
+        let (mut session, mut rib_rx) = make_test_session_with_rib(65001, remote_as);
+        let (socket, _peer) = connected_stream_pair().await;
+        session.test_install_stream(socket);
+        establish_test_session(&mut session, remote_as).await;
+        rfc7606_drain(&mut rib_rx);
+        let prefix = v4_prefix(1);
+        session
+            .process_update(rfc7606_update(rfc7606_attr_bytes(&[]), &[prefix]))
+            .await;
+        let RibUpdate::RoutesReceived { announced, .. } = rib_rx.try_recv().unwrap() else {
+            panic!("expected initial route");
+        };
+        assert_eq!(announced[0].prefix, Prefix::V4(prefix));
+
+        session
+            .process_update(rfc7606_update(replacement, &[prefix]))
+            .await;
+        let RibUpdate::RoutesReceived {
+            announced,
+            withdrawn,
+            ..
+        } = rib_rx.try_recv().unwrap()
+        else {
+            panic!("expected replacement withdrawal");
+        };
+        assert!(announced.is_empty());
+        assert_eq!(withdrawn, [(Prefix::V4(prefix), 0)]);
+        assert_eq!(session.known_prefix_count(), 0);
+        assert_eq!(session.fsm.state(), SessionState::Established);
+        assert_single_malformed_disposition(&session, "treat_as_withdraw");
+    }
+}
+
 /// RFC 7606 §7.4 + §2: a malformed MED treats the UPDATE as though its
 /// routes had been withdrawn — previously accepted routes for the same
 /// NLRI are removed — and the session stays Established. Load-bearing metric

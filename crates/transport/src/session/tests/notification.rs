@@ -1,7 +1,12 @@
 use super::*;
 
 type SessionLogFields = std::collections::BTreeMap<String, String>;
-type SessionLogBuckets = std::collections::HashMap<std::thread::ThreadId, Vec<SessionLogFields>>;
+type SessionLogBuckets = std::collections::HashMap<std::thread::ThreadId, SessionLogBucket>;
+
+struct SessionLogBucket {
+    attribute_debug: bool,
+    events: Vec<SessionLogFields>,
+}
 
 #[derive(Clone, Default)]
 struct SessionLogCapture {
@@ -36,7 +41,13 @@ impl tracing::Subscriber for SessionLogCapture {
                 .events
                 .lock()
                 .unwrap()
-                .contains_key(&std::thread::current().id())
+                .get(&std::thread::current().id())
+                .is_some_and(|bucket| {
+                    bucket.attribute_debug
+                        || *metadata.level() != tracing::Level::DEBUG
+                        || (metadata.fields().field("attr_type").is_none()
+                            && metadata.fields().field("discarded").is_none())
+                })
     }
 
     fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
@@ -73,13 +84,13 @@ impl tracing::Subscriber for SessionLogCapture {
             .0
             .insert("level".to_string(), event.metadata().level().to_string());
         event.record(&mut visitor);
-        if let Some(events) = self
+        if let Some(bucket) = self
             .events
             .lock()
             .unwrap()
             .get_mut(&std::thread::current().id())
         {
-            events.push(visitor.0);
+            bucket.events.push(visitor.0);
         }
     }
 
@@ -99,6 +110,14 @@ fn session_log_metadata(metadata: &tracing::Metadata<'_>) -> bool {
         || connect_failure_log_metadata(metadata)
         || writer_failure_log_metadata(metadata)
         || malformed_attribute_warn_metadata(metadata)
+        || (*metadata.level() == tracing::Level::DEBUG
+            && ["attr_type", "disposition", "error"]
+                .iter()
+                .all(|field| metadata.fields().field(field).is_some()))
+        || (*metadata.level() == tracing::Level::DEBUG
+            && ["peer", "family", "discarded"]
+                .iter()
+                .all(|field| metadata.fields().field(field).is_some()))
         || validation_warn_metadata(metadata)
         || downstream_malformed_warn_metadata(metadata)
         || (*metadata.level() == tracing::Level::WARN
@@ -107,6 +126,7 @@ fn session_log_metadata(metadata: &tracing::Metadata<'_>) -> bool {
                 "rustbgpd_transport::session"
                     | "rustbgpd_transport::session::inbound"
                     | "rustbgpd_transport::session::io"
+                    | "rustbgpd_transport::session::writer"
             ))
         || (*metadata.level() == tracing::Level::WARN
             && ["peer", "family", "route_type", "discarded"]
@@ -161,6 +181,13 @@ pub(super) fn capture_session_logs(action: impl FnOnce()) -> Vec<SessionLogField
 }
 
 pub(super) fn capture_session_logs_with_dumps(action: impl FnOnce()) -> Vec<SessionLogFields> {
+    capture_session_logs_with_attribute_debug(false, action)
+}
+
+pub(super) fn capture_session_logs_with_attribute_debug(
+    attribute_debug: bool,
+    action: impl FnOnce(),
+) -> Vec<SessionLogFields> {
     let capture = session_log_capture();
     let thread_id = std::thread::current().id();
     assert!(
@@ -168,7 +195,13 @@ pub(super) fn capture_session_logs_with_dumps(action: impl FnOnce()) -> Vec<Sess
             .events
             .lock()
             .unwrap()
-            .insert(thread_id, Vec::new())
+            .insert(
+                thread_id,
+                SessionLogBucket {
+                    attribute_debug,
+                    events: Vec::new()
+                }
+            )
             .is_none(),
         "session log capture bucket was already armed for this thread"
     );
@@ -181,6 +214,7 @@ pub(super) fn capture_session_logs_with_dumps(action: impl FnOnce()) -> Vec<Sess
         .unwrap()
         .remove(&thread_id)
         .expect("armed session log capture bucket")
+        .events
 }
 
 fn capture_notification_log(
@@ -258,6 +292,47 @@ fn bad_peer_as_log_and_last_error_name_sent_and_expected_as() {
                 .any(|event| event.values().any(|value| value.contains(token))),
             "log event must name {token}: {events:?}"
         );
+    }
+}
+
+#[tokio::test]
+async fn rfc_rule_unknown_open_parameter_is_not_an_unknown_capability() {
+    let Event::OpenReceived(mut open) = peer_open(65002) else {
+        unreachable!()
+    };
+    open.capabilities.push(Capability::Unknown {
+        code: 239,
+        data: Bytes::new(),
+    });
+    let mut frame = rustbgpd_wire::encode_message(&Message::Open(open)).unwrap();
+    for parameter in [2, 99] {
+        let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+        let (client, mut peer) = connected_stream_pair().await;
+        session.test_install_stream(client);
+        session.drive_fsm(Event::ManualStart).await;
+        assert_eq!(session.fsm.state(), SessionState::OpenSent);
+
+        // Same well-framed capability list, different enclosing parameter.
+        frame[29] = parameter;
+        session.read_buf.buf.extend_from_slice(&frame);
+        session.process_read_buffer().await;
+        if parameter == 2 {
+            assert_eq!(session.fsm.state(), SessionState::OpenConfirm);
+            session.drive_fsm(Event::KeepaliveReceived).await;
+            assert_eq!(session.fsm.state(), SessionState::Established);
+        } else {
+            assert_eq!(session.fsm.state(), SessionState::Idle);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let notification = read_until_notification(&mut peer).await;
+                assert_eq!(
+                    (notification.code, notification.subcode),
+                    (NotificationCode::OpenMessage, 4)
+                );
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0, "expected EOF");
+            })
+            .await
+            .expect("OPEN error must notify and close TCP");
+        }
     }
 }
 
@@ -2575,6 +2650,74 @@ fn evpn_discard_warnings_are_bounded_per_type_and_connection() {
     assert!(
         (counter_samples(&session.metrics, "bgp_evpn_nlri_discarded_total")[0].1 - 18.0).abs()
             < f64::EPSILON
+    );
+}
+
+#[test]
+fn rfc_rule_as4_discard_logs_each_type_and_reason() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    let _server = runtime.block_on(async {
+        let (client, server) = connected_stream_pair().await;
+        session.test_install_stream(client);
+        establish_test_session(&mut session, 65002).await;
+        server
+    });
+    rfc7606_drain(&mut rib_rx);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let mut check = |four_octet_as: bool, extra: &[u8], expected: &[(&str, &str)]| {
+        let mut negotiated = negotiated_session(65002, false);
+        negotiated.four_octet_as = four_octet_as;
+        install_test_negotiated_session(&mut session, negotiated);
+        let attrs = if four_octet_as {
+            rfc7606_attr_bytes(extra)
+        } else {
+            [
+                &[0x40, 1, 1, 0][..],
+                &[0x40, 2, 6, 2, 2, 0xfd, 0xea, 0x5b, 0xa0],
+                &[0x40, 3, 4, 10, 0, 0, 2],
+                extra,
+            ]
+            .concat()
+        };
+        let events = capture_session_logs_with_attribute_debug(true, || {
+            runtime.block_on(session.process_update(rfc7606_update(attrs, &[prefix])));
+        });
+        for &(kind, reason) in expected {
+            assert!(
+                events.iter().any(|event| {
+                    event["level"] == "DEBUG"
+                        && event.get("attr_type").is_some_and(|value| value == kind)
+                        && event["disposition"] == "attribute-discard"
+                        && event["error"].contains(reason)
+                }),
+                "missing {kind}: {reason} in {events:?}"
+            );
+        }
+    };
+    // RFC 6793 §6: a single UPDATE can need multiple diagnostics.
+    check(
+        true,
+        &[
+            0xc0, 17, 6, 2, 1, 0, 1, 0, 42, 0xc0, 18, 8, 0, 1, 0, 42, 192, 0, 2, 1,
+        ],
+        &[("17", "four-octet-AS peer"), ("18", "four-octet-AS peer")],
+    );
+    check(
+        false,
+        &[0xc0, 17, 12, 3, 1, 0, 0, 0xfd, 0xeb, 2, 1, 0, 1, 0, 42],
+        &[("17", "AS_CONFED_SEQUENCE removed")],
+    );
+    check(
+        false,
+        &[0xc0, 17, 4, 2, 1, 0, 1, 0xc0, 18, 7, 0, 1, 0, 42, 192, 0, 2],
+        &[
+            ("17", "AS4_PATH length 4"),
+            ("18", "AS4_AGGREGATOR length 7"),
+        ],
     );
 }
 

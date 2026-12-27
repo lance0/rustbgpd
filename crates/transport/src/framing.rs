@@ -189,6 +189,25 @@ mod tests {
     }
 
     #[test]
+    fn rfc_rule_complete_header_still_waits_for_the_last_body_octet() {
+        let mut rb = ReadBuffer::new();
+        let message = Message::Notification(NotificationMessage::new(
+            NotificationCode::Cease,
+            2,
+            Bytes::from_static(&[1, b'x']),
+        ));
+        let encoded = encode_message(&message).unwrap();
+        rb.buf.put_slice(&encoded[..HEADER_LEN]);
+        assert!(rb.try_decode().unwrap().is_none());
+        rb.buf.put_slice(&encoded[HEADER_LEN..encoded.len() - 1]);
+        assert!(rb.try_decode().unwrap().is_none());
+        rb.buf.put_u8(encoded[encoded.len() - 1]);
+        let (decoded, raw) = rb.try_decode().unwrap().unwrap();
+        assert_eq!(decoded, message);
+        assert_eq!(raw, encoded);
+    }
+
+    #[test]
     fn message_split_across_extends() {
         let mut rb = ReadBuffer::new();
         let encoded = encode_message(&Message::Keepalive).unwrap();

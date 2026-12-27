@@ -4297,6 +4297,66 @@ fn setup_defer_receiver_manager(
     (manager, out_rx)
 }
 
+#[test]
+fn rfc_rule_removing_last_orf_preserves_local_export_deny() {
+    let denied = Ipv4Prefix::new(Ipv4Addr::new(10, 53, 0, 0), 24);
+    let control = Ipv4Prefix::new(Ipv4Addr::new(10, 53, 1, 0), 24);
+    let source = Ipv4Addr::new(192, 0, 2, 1);
+    let target = peer_v4(Ipv4Addr::new(10, 10, 0, 1));
+    let routes = [denied, control].map(|prefix| {
+        (
+            1,
+            source,
+            65000,
+            defer_route(prefix, source, source, 200, false, 65000),
+        )
+    });
+
+    for removal in [
+        AddressPrefixOrf {
+            action: OrfAction::Remove,
+            ..orf_permit(10, 24, 24, denied)
+        },
+        orf_remove_all(),
+    ] {
+        let (mut manager, mut out) =
+            setup_defer_receiver_manager(DeferReceiverKind::SingleBest, target, &routes);
+        // Only the first prefix passes the peer's ORF. Local policy then
+        // withdraws it, so the two filters together permit neither route.
+        push_session_orf(
+            &mut manager,
+            target,
+            10,
+            WhenToRefresh::Immediate,
+            vec![vec![orf_permit(10, 24, 24, denied)]],
+        )
+        .unwrap();
+        let initial = drain_outbound(&mut out);
+        assert_eq!(initial.count(Prefix::V4(denied)), (1, 0));
+        assert_eq!(initial.count(Prefix::V4(control)), (0, 0));
+        manager
+            .replace_peer_export_policy_synchronously(
+                target,
+                Some(deny_prefixes_chain(&[Prefix::V4(denied)])),
+            )
+            .unwrap();
+        assert_eq!(drain_outbound(&mut out).count(Prefix::V4(denied)), (0, 1));
+
+        let action = removal.action;
+        push_session_orf(
+            &mut manager,
+            target,
+            10,
+            WhenToRefresh::Immediate,
+            vec![vec![removal]],
+        )
+        .unwrap();
+        let replay = drain_outbound(&mut out);
+        assert_eq!(replay.count(Prefix::V4(control)), (1, 0), "{action:?}");
+        assert_eq!(replay.count(Prefix::V4(denied)), (0, 0), "{action:?}");
+    }
+}
+
 fn installed_orf_permits(manager: &RibManager, peer: PeerId, prefix: &Prefix) -> bool {
     manager
         .peer_orf_filters

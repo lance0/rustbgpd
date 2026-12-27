@@ -9,6 +9,22 @@ use rustbgpd_wire::{
 type Family = (Afi, Safi);
 
 mod llgr_zero;
+mod rfc_intervals;
+
+// A paused runtime can jump to a keepalive or a deadline while waiting
+// for the OS to report loopback readiness. Keep the runtime runnable
+// during wire I/O, with a wall-clock guard for a missing frame.
+async fn frozen_wire<T>(work: impl Future<Output = T>) -> T {
+    let start = Instant::now();
+    tokio::select! {
+        result = work => result,
+        () = async {
+            while start.elapsed() < Duration::from_secs(3) {
+                tokio::task::yield_now().await;
+            }
+        } => panic!("wire delivery required advancing the paused clock"),
+    }
+}
 
 async fn register(
     tx: &mpsc::Sender<RibUpdate>,

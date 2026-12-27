@@ -1420,6 +1420,53 @@ mod tests {
     }
 
     #[test]
+    fn rfc_rule_gr_and_llgr_reserved_flags() {
+        for (forwarding_preserved, flag) in [(false, 0), (true, 0x80)] {
+            let gr = GracefulRestartFamily {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                forwarding_preserved,
+            };
+            let llgr = Capability::LongLivedGracefulRestart(vec![LlgrFamily {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                forwarding_preserved,
+                stale_time: 0x0001_0203,
+            }]);
+            let mut encoded = bytes::BytesMut::new();
+            Capability::GracefulRestart {
+                restart_state: true,
+                notification: true,
+                restart_time: 4095,
+                families: vec![gr],
+            }
+            .encode(&mut encoded)
+            .unwrap();
+            llgr.encode(&mut encoded).unwrap();
+            assert_eq!(
+                &encoded[..],
+                &[
+                    64, 6, 0xcf, 0xff, 0, 1, 1, flag, 71, 7, 0, 1, 1, flag, 1, 2, 3
+                ]
+            );
+
+            let dirty = flag | 0x7f;
+            let mut input = Bytes::from(vec![64, 6, 0x30, 120, 0, 1, 1, dirty]);
+            assert_eq!(
+                Capability::decode(&mut input).unwrap(),
+                Capability::GracefulRestart {
+                    restart_state: false,
+                    notification: false,
+                    restart_time: 120,
+                    families: vec![gr],
+                }
+            );
+            let mut input = Bytes::from(vec![71, 7, 0, 1, 1, dirty, 1, 2, 3]);
+            assert_eq!(Capability::decode(&mut input).unwrap(), llgr);
+        }
+    }
+
+    #[test]
     fn decode_graceful_restart_n_bit() {
         let mut data = bytes::BytesMut::new();
         data.put_u8(64);

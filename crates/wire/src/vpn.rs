@@ -1626,6 +1626,28 @@ mod tests {
     }
 
     #[test]
+    fn rfc_rule_vpnv6_announcement_address_limit_excludes_label_and_rd() {
+        let ip: Ipv6Addr = "2001:db8::ff".parse().unwrap();
+        let mut buf = vec![216, 0, 6, 0x41];
+        buf.extend_from_slice(&rd().0);
+        buf.extend(ip.octets());
+        assert_eq!(
+            decode_vpnv6_nlri(&buf).unwrap(),
+            [VpnNlri {
+                labels: vec![MplsLabelEntry::try_new(100, 0, true).unwrap()],
+                route_distinguisher: rd(),
+                prefix: VpnPrefix::v6(ip, 128).unwrap(),
+            }]
+        );
+        buf[0] = 217;
+        buf.push(0x80);
+        assert!(matches!(
+            decode_vpnv6_nlri(&buf),
+            Err(DecodeError::InvalidNetworkField { .. })
+        ));
+    }
+
+    #[test]
     fn decode_rejects_prefix_too_long_for_family() {
         let mut buf = vec![24 + 64 + 33, 0, 0x0C, 0x81];
         buf.extend_from_slice(&rd().0);

@@ -4606,6 +4606,79 @@ mod tests {
         assert!(write_alg_name(&mut alg_name, &"x".repeat(64)).is_err());
     }
 
+    #[tokio::test]
+    async fn rfc_rule_rtr_ao_full_key_and_rfc5926_profiles() {
+        let peer = IpAddr::from([127, 0, 0, 1]);
+        let secret = "0123456789abcdef".repeat(5);
+        let live = match probe_tcp_ao_support() {
+            TcpAoSupport::Supported => true,
+            TcpAoSupport::Unsupported => false,
+            TcpAoSupport::ProbeFailed(reason) => panic!("TCP-AO probe failed: {reason}"),
+        };
+        for (algorithm, name) in [
+            (TcpAoAlgorithm::HmacSha1, "hmac(sha1)"),
+            (TcpAoAlgorithm::CmacAes128, "cmac(aes128)"),
+        ] {
+            let config = TcpAoConfig {
+                key: secret.as_str().into(),
+                send_id: 1,
+                recv_id: 2,
+                algorithm,
+                preferred: false,
+                deprecated: false,
+            };
+            let active = tcp_ao_key_from_config(peer, 32, &config, TcpAoSocketRole::ActiveOpen);
+            let request = build_tcp_ao_add(&active).unwrap();
+            assert_eq!(request.keylen, 80);
+            assert_eq!(&request.key[..80], secret.as_bytes());
+            assert_eq!(&request.alg_name[..name.len()], name.as_bytes());
+            assert_eq!(request.alg_name[name.len()], 0);
+            if !live {
+                eprintln!("skipping live {name} dial: kernel does not support TCP-AO");
+                continue;
+            }
+
+            // Explicit peer parameters, not the configured dialer's kernel defaults.
+            let listener = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+            set_tcp_ao_key(
+                &listener,
+                &TcpAoKey {
+                    peer,
+                    prefix_len: 32,
+                    send_id: 2,
+                    recv_id: 1,
+                    algorithm,
+                    mac_len: 12,
+                    key: secret.as_bytes(),
+                    set_current: false,
+                    set_rnext: false,
+                    scope_id: 0,
+                },
+            )
+            .unwrap();
+            listener.bind(&SocketAddr::new(peer, 0).into()).unwrap();
+            listener.listen(1).unwrap();
+            let addr = listener.local_addr().unwrap().as_socket().unwrap();
+            let ring = crate::TcpAoKeyring(vec![config]);
+            let stream = crate::connect_authenticated(
+                addr,
+                None,
+                Some(&ring),
+                "rtr-test",
+                std::time::Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            let keys = get_tcp_ao_keys_with(|entries| query_tcp_ao_keys(&stream, entries)).unwrap();
+            assert_eq!(keys.len(), 1);
+            assert_eq!(keys[0].maclen, 12, "{name}");
+            assert_eq!(
+                decode_tcp_ao_key_state(&keys[0]).unwrap().algorithm,
+                algorithm
+            );
+        }
+    }
+
     #[test]
     fn tcp_ao_config_for_active_open_sets_current_and_rnext() {
         let config = TcpAoConfig {

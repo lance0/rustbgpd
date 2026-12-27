@@ -931,12 +931,7 @@ mod tests {
         assert_eq!(caps[0].send_receive, AddPathMode::Receive);
     }
 
-    #[test]
-    fn maximum_production_capability_set_uses_extended_open() {
-        use rustbgpd_wire::{
-            MAX_MESSAGE_LEN, Message, OpenMessage, decode_message, encode_message,
-        };
-
+    fn maximum_production_config() -> PeerConfig {
         let mut cfg = test_config();
         cfg.families = vec![
             (Afi::Ipv4, Safi::Unicast),
@@ -959,7 +954,58 @@ mod tests {
         cfg.paths_limit_receive_max = 8;
         cfg.prefix_orf_receive = true;
         cfg.local_role = Some(BgpRole::RouteServer);
+        cfg
+    }
 
+    #[test]
+    fn rfc_rule_production_open_capability_assignments() {
+        use rustbgpd_wire::{Message, OpenMessage, encode_message};
+
+        let mut cfg = maximum_production_config();
+        cfg.link_local_next_hop = true;
+        let encoded = encode_message(&Message::Open(OpenMessage {
+            version: 4,
+            my_as: cfg.open_my_as(),
+            hold_time: cfg.hold_time,
+            bgp_identifier: cfg.local_router_id,
+            capabilities: cfg.local_capabilities(),
+        }))
+        .unwrap();
+
+        // Walk the extended OPEN independently of the capability decoder.
+        assert_eq!(&encoded[28..30], &[255, 255]);
+        let mut params = &encoded[32..];
+        let mut codes = Vec::new();
+        while !params.is_empty() {
+            assert_eq!(params[0], 2);
+            let len = usize::from(u16::from_be_bytes([params[1], params[2]]));
+            let mut caps;
+            (caps, params) = params[3..].split_at(len);
+            while !caps.is_empty() {
+                let (code, len) = (caps[0], caps[1]);
+                let (value, rest) = caps[2..].split_at(usize::from(len));
+                // RFC 8810: no Experimental Use assignments on transmit.
+                assert!(!(239..=254).contains(&code), "experimental code {code}");
+                if code == 3 {
+                    // RFC 5291: IPv4 and IPv6 unicast, one receive-only type each.
+                    assert_eq!(value, [0, 1, 0, 1, 1, 64, 1, 0, 2, 0, 1, 1, 64, 1]);
+                }
+                codes.push((code, len));
+                caps = rest;
+            }
+        }
+        assert!(codes.contains(&(3, 14)));
+        assert!(codes.contains(&(2, 0)), "RFC 2918 Route Refresh");
+        assert!(codes.contains(&(70, 0)), "RFC 7313 Enhanced Route Refresh");
+    }
+
+    #[test]
+    fn maximum_production_capability_set_uses_extended_open() {
+        use rustbgpd_wire::{
+            MAX_MESSAGE_LEN, Message, OpenMessage, decode_message, encode_message,
+        };
+
+        let cfg = maximum_production_config();
         assert_eq!(
             cfg.extended_nexthop_capabilities(),
             vec![

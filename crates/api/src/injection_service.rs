@@ -3120,6 +3120,8 @@ mod tests {
     use rustbgpd_rib::PeerId;
     use rustbgpd_wire::flowspec::FlowSpecAction;
 
+    mod rfc_flowspec;
+
     fn make_service() -> InjectionService {
         let (tx, _rx) = mpsc::channel(16);
         InjectionService::new(tx, AuthTier::OperatorOnly, Arc::new(InjectionLeases::new()))
@@ -6999,6 +7001,25 @@ mod tests {
 
         drop((svc, rib, rib_tx));
         manager_task.await.unwrap();
+    }
+
+    #[test]
+    fn rfc_rule_injection_rejects_both_link_state_families() {
+        // The injection request with an explicit family selector must not
+        // turn an LS consumer into an originator (RFC 9552 §3).
+        use proto::AddressFamily::{BgpLs, BgpLsVpn, Ipv4Flowspec, L3vpnIpv4Flowspec};
+        for (control, family) in [(Ipv4Flowspec, BgpLs), (L3vpnIpv4Flowspec, BgpLsVpn)] {
+            let mut request = redirect_ip_request("192.0.2.7", false);
+            request.afi_safi = control as i32;
+            if control == L3vpnIpv4Flowspec {
+                request.rd = "65000:100".into();
+                request.route_targets = vec!["65000:1".into()];
+            }
+            build_injected_flowspec(request.clone()).unwrap();
+            request.afi_safi = family as i32;
+            let error = build_injected_flowspec(request).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        }
     }
 
     fn redirect_ip_request(address: &str, copy: bool) -> proto::AddFlowSpecRequest {

@@ -95,6 +95,34 @@ async fn md5_dial_completes_with_matching_key_and_never_without_it() {
     .await;
 }
 
+#[tokio::test]
+async fn rfc_rule_rtr_md5_uses_the_eightieth_byte() {
+    let listener = loopback_listener();
+    let mut password = "0123456789abcdef".repeat(5);
+    set_tcp_md5sig(&listener, "127.0.0.1:0".parse().unwrap(), &password).unwrap();
+    let addr = bind_listen(&listener);
+    let key = TransportAuthSecret::from(password.as_str());
+    let stream = connect_authenticated(addr, Some(&key), None, "rtr-test", HANDSHAKE)
+        .await
+        .unwrap();
+    let ready = tokio::net::TcpListener::from_std(listener.try_clone().unwrap().into()).unwrap();
+    let accepted = tokio::time::timeout(HANDSHAKE, ready.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    drop((stream, accepted, ready));
+
+    // A matching dial alone would also pass with both endpoints truncating.
+    password.replace_range(79.., "X");
+    let wrong = TransportAuthSecret::from(password);
+    assert_no_session(
+        &listener,
+        connect_authenticated(addr, Some(&wrong), None, "rtr-test", SHORT),
+        true,
+    )
+    .await;
+}
+
 #[test]
 fn preflight_reports_refused_md5_material_without_connecting() {
     let remote: SocketAddr = "127.0.0.1:3323".parse().unwrap();

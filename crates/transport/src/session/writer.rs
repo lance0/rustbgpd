@@ -1471,6 +1471,42 @@ mod tests {
         assert_eq!(metrics.peer_outbound_queue_depth("stalled-peer"), 0);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn rfc_rule_zero_send_hold_allows_drain_after_default_limit() {
+        let peer = rustbgpd_fsm::PeerConfig::new(65001, 65002, "10.0.0.1".parse().unwrap());
+        let mut config = crate::TransportConfig::new(peer, "10.0.0.2:179".parse().unwrap());
+        config.peer.send_hold_time = 0;
+        let (sink, mut reader) = tokio::io::duplex(1);
+        let mut writer = spawn_with(
+            Box::new(sink),
+            8,
+            BgpMetrics::new(),
+            "paused-peer".into(),
+            super::super::send_hold_duration(&config),
+        );
+        writer
+            .bulk_tx
+            .send(Bytes::from_static(b"abc"))
+            .await
+            .unwrap();
+        // With room for one byte, reading the first proves the writer is
+        // in flight and the third cannot yet have completed.
+        let mut bytes = [0; 3];
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut bytes[..1])
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(481), &mut writer.join)
+                .await
+                .is_err()
+        );
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut bytes[1..])
+            .await
+            .unwrap();
+        assert_eq!(&bytes, b"abc");
+        writer.completed.wait_for(|done| *done == 3).await.unwrap();
+    }
+
     #[tokio::test]
     async fn replay_watermark_excludes_priority_and_counts_flushed_bulk_bytes() {
         let (server, mut client) = tcp_pair().await;
