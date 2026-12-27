@@ -896,6 +896,8 @@ originator_ip = "10.0.0.100"
     );
     assert!(diff.has_reload_applied_changes());
     assert!(!diff.has_restart_required_changes());
+    let class = classify_config_transaction_v1(&diff);
+    assert!(class.restart_required_sections.is_empty(), "{class:?}");
     let json = config_diff_json_value(&diff);
     assert_eq!(json["evpn_runtime_change_class"], "reload_applied");
     assert_eq!(json["reload_applied"]["evpn_runtime_changed"], true);

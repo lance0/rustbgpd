@@ -511,14 +511,30 @@ async fn add_path_send_hint_names_the_peer_scoped_explain_command() {
     let target = PeerId::from_addr("192.0.2.90".parse().unwrap());
     let source = Ipv4Addr::new(198, 51, 100, 90);
     let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 125, 0), 24);
-    let _out_rx = add_path_explain_peer_up(&tx, target, 2, None).await;
+    // The single-best view still evaluates policy, even though Add-Path
+    // requires a separate per-source query to explain the advertised keys.
+    let mut modifying = statement(prefix, PolicyAction::Permit);
+    modifying.match_as_path = Some(rustbgpd_policy::AsPathRegex::new("_65200_").unwrap());
+    modifying.modifications.set_med = Some(750);
+    let chain = PolicyChain::new(vec![Policy {
+        entries: vec![modifying],
+        default_action: PolicyAction::Deny,
+    }]);
+    let _out_rx = add_path_explain_peer_up(&tx, target, 2, Some(chain)).await;
     tx.send(registering_peer_up(peer_v4(source), 0))
         .await
         .unwrap();
-    feed_routes(&tx, peer_v4(source), vec![make_route(prefix, source)]).await;
+    feed_routes(
+        &tx,
+        peer_v4(source),
+        vec![make_route_with_as_path(prefix, source, vec![65100, 65200])],
+    )
+    .await;
 
     let explain = query_explain_advertised_route(&tx, target, Prefix::V4(prefix)).await;
     assert_eq!(explain.decision, crate::update::ExplainDecision::Advertise);
+    assert_eq!(explain.modifications.set_med, Some(750));
+    assert!(explain.reasons.iter().any(|r| r.code == "policy_permitted"));
     let hint = explain
         .gates
         .iter()

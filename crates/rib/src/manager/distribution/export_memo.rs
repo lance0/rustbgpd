@@ -565,22 +565,30 @@ mod tests {
         );
         assert!(shard.get_bucket_entry(256).is_ok());
         let mut staging = PrestageBuffers {
+            prefixes: Vec::with_capacity(1),
             memo: ExportMemo {
                 entries: ShardedMap::One(shard),
                 ..Default::default()
             },
             ..Default::default()
         };
-        let mut budget = 256;
+        let mut budget = 0;
         assert!(!staging.retire_page(&mut budget));
+        assert!(staging.prefixes.capacity() > 0);
+        // One release for the prefix buffer, then 256 empty buckets.
+        let mut budget = 257;
+        assert!(!staging.retire_page(&mut budget));
+        assert_eq!(staging.prefixes.capacity(), 0);
         assert_eq!(budget, 0);
         assert_eq!(staging.memo.len(), 1, "holes must consume the first page");
         let mut budget = 101;
         assert!(!staging.retire_page(&mut budget));
         assert_eq!(budget, 0);
         assert_eq!(staging.entry.as_ref().unwrap().modified.len(), 100);
-        let mut budget = 104;
+        // The last 100 outcomes, the entry, the shard and the directory.
+        let mut budget = 103;
         assert!(staging.retire_page(&mut budget));
+        assert_eq!(budget, 0);
         assert_eq!(Arc::strong_count(&source), 1);
     }
 

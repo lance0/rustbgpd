@@ -449,12 +449,13 @@ fn gobgp_report_only_locates_unique_matches() {
 const BIRD_EXPRESSION_PUNCTUATION: &str = "\
 router id 192.0.2.2;
 
-define bogons = [
-\t0.0.0.0/8{8,32},\t# RFC 1122
+define bogons =
+[\t0.0.0.0/8{8,32},\t# RFC 1122
 \t10.0.0.0/8{8,32}\t# RFC 1918
 ];
 
-function prefix_len_is_valid (int pref_len_min; int pref_len_max)
+function prefix_len_is_valid
+(int pref_len_min; int pref_len_max)
 int set bogon_asns;
 {
 \treturn true;
@@ -465,6 +466,9 @@ int i;
 {
 \taccept;
 }
+
+include
+\"peers.conf\";
 
 protocol bgp member_alpha {
   local as 999;
@@ -493,7 +497,8 @@ fn bird_expression_punctuation_reports_one_entry_per_construct() {
                  bogon_asns"
                     .to_owned()
             ),
-            (Some(14), "filter channel_export_ipv4 int i".to_owned()),
+            (Some(15), "filter channel_export_ipv4 int i".to_owned()),
+            (Some(21), "include \"peers.conf\"".to_owned()),
         ],
     );
     // A filter/function header that arrived through the statement path is

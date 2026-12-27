@@ -607,3 +607,56 @@ async fn a_stop_taken_while_the_holds_are_released_is_not_listed() {
     }
     assert_eq!(listed, [(false, vec![]), (true, vec![])]);
 }
+
+/// A superseding stage whose gate reuses the private name of a frozen copy
+/// keeps both the original and the candidate decision.
+#[tokio::test]
+async fn superseding_stage_keeps_old_and_new_gates_when_a_config_name_matches_a_retiring_copy() {
+    let fixture = RsFixture::new();
+    let original = transaction_gate(&fixture, "backup");
+    let first = transaction_gate(&fixture, "core");
+    let second = {
+        let toml = fixture.base_toml().replacen(
+            "[peer_groups.members]\n",
+            "[policy.definitions.backup-routes]\ndefault_action = \"deny\"\n\n\
+             [policy.conditional_advertisements.\"backup (retiring)\"]\n\
+             advertise_policy = \"backup-routes\"\nadvertise_if = \"present\"\n\
+             condition_prefixes = [\"198.51.100.0/24\"]\n\n\
+             [peer_groups.members]\n\
+             conditional_advertisements = [\"backup (retiring)\"]\n",
+            1,
+        );
+        fixture.write_toml(&toml);
+        fixture.load()
+    };
+    let mut harness = GenerationHarness::new(&original);
+    let (_log, sets, relay) = relay_conditional_sets_to_real_rib(&mut harness);
+    let first_token = harness
+        .mgr
+        .stage_transaction_config(first, TransactionConfigScope::Full)
+        .await
+        .unwrap();
+    let second_token = harness
+        .mgr
+        .stage_transaction_config(second, TransactionConfigScope::Full)
+        .await
+        .unwrap();
+    let installed = sets
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("the superseding install");
+    assert_eq!(
+        attachment_semantics(&installed),
+        [
+            "10.0.0.2=present",
+            "10.0.0.2=absent retiring",
+            "2001:db8::3=present",
+            "2001:db8::3=absent retiring",
+        ]
+    );
+    drop((first_token, second_token));
+    harness.shutdown().await;
+    relay.abort();
+}

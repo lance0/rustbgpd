@@ -869,6 +869,10 @@ async fn export_as_path_regex_still_filters_through_distribution() {
     // route (the gate has to render the string and run the regex) while permitting
     // a non-matching one. A broken gate that skipped the string when needed would
     // run the regex against "" and wrongly permit the matching route.
+    assert_export_denies_65200(deny_as_path_65200()).await;
+}
+
+pub(super) fn deny_as_path_65200() -> rustbgpd_policy::PolicyChain {
     use rustbgpd_policy::{
         AsPathRegex, Policy, PolicyAction, PolicyChain, PolicyStatement, RouteModifications,
     };
@@ -893,12 +897,10 @@ async fn export_as_path_regex_still_filters_through_distribution() {
         match_next_hop: None,
         modifications: RouteModifications::default(),
     };
-    let export_policy = PolicyChain::new(vec![Policy {
+    PolicyChain::new(vec![Policy {
         entries: vec![deny_65200],
         default_action: PolicyAction::Permit,
-    }]);
-
-    assert_export_denies_65200(export_policy).await;
+    }])
 }
 
 #[tokio::test]

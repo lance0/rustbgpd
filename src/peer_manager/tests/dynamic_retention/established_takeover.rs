@@ -1285,6 +1285,70 @@ remote_asn = 0
     rib_task.abort();
 }
 
+/// A graceful takeover's dormant record remembers the retired supplier's
+/// installed import policy. Removing that policy from the next accept's
+/// configuration must end the supplier's retained routes: the comparison uses
+/// the retired chain, not an absent one that makes the removal look unchanged.
+#[tokio::test]
+async fn takeover_purges_retained_routes_when_the_supplier_import_policy_is_removed() {
+    let config = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+prometheus_addr = "0.0.0.0:9179"
+log_format = "json"
+
+[peer_groups.ix-members]
+import_policy_chain = ["filter"]
+
+[policy.definitions.filter]
+default_action = "permit"
+
+[[dynamic_neighbors]]
+prefix = "127.0.0.9/32"
+peer_group = "ix-members"
+remote_asn = 0
+"#;
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    mgr.replace_current_config(load_test_config(config));
+    mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&mgr.current_config);
+    let mut old = accept(&mut mgr).await;
+    establish_restarting(&mut mgr, &mut old).await;
+    let peer = mgr.peers[&key(MEMBER)]
+        .transport_config
+        .rib_peer
+        .get()
+        .unwrap();
+    announce_burst(&mut old, 1, 1).await;
+    until_retention(&rib_tx, peer, |installed, _| installed == 1).await;
+
+    let (new, successor) = start_takeover(&mut mgr, restarting_open(MEMBER_ASN)).await;
+    assert!(mgr.retained_dynamic[&key(MEMBER)].check_at.is_none());
+    until_retention(&rib_tx, peer, |_, retained| retained.stale_routes == 1).await;
+    drop(new);
+    wait_back_to_idle(&mut mgr, successor).await;
+    assert!(mgr.retained_dynamic[&key(MEMBER)].check_at.is_some());
+
+    let candidate = load_test_config(&config.replace("import_policy_chain = [\"filter\"]\n", ""));
+    let actions = crate::config::plan_reload_peer_actions(&mgr.current_config, &candidate).unwrap();
+    let outcome = Box::pin(mgr.apply_reload_generation(
+        candidate,
+        actions,
+        crate::config::PreparedDatasetGeneration::default(),
+    ))
+    .await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(retention(&rib_tx, peer).await.stale_routes, 0);
+    assert_eq!(loc_rib_count(&rib_tx).await, 0);
+    rib_task.abort();
+}
+
 /// A member's reconnect while Established spends an accept token like any
 /// other dynamic accept (ADR-0120), so it cannot start candidate sessions
 /// faster than the limiter admits.

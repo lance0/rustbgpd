@@ -3903,13 +3903,21 @@ fn frozen_ordinary_injection_reads_back_committed_during_selection_deferral() {
             // with and without a source (Add-Path takes one).
             let mut explanations = vec![source_less_explain(&mut manager, observer, prefix)];
             if add_path {
-                explanations.push(deferred_unicast_explain(
+                let source_explain = deferred_unicast_explain(
                     &mut manager,
                     observer,
                     prefix,
                     mode,
                     (LOCAL_PEER, 23),
-                ));
+                );
+                assert!(
+                    source_explain
+                        .gates
+                        .iter()
+                        .any(|step| step.code == "selection_deferred_frozen"),
+                    "{mode:?}: frozen source explain names the frozen gate: {source_explain:?}"
+                );
+                explanations.push(source_explain);
             }
             for explanation in explanations {
                 assert_eq!(

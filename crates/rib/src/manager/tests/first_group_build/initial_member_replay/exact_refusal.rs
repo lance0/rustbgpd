@@ -367,3 +367,51 @@ async fn restarting_pages_retires_more_than_a_page_of_absent_refusals() {
         "stale {stale}, new refusals {count}"
     );
 }
+
+// A logged change that exact export refuses already ended the key's trial
+// for this replay. The scan that later reaches it must not probe it again.
+#[tokio::test(start_paused = true)]
+async fn a_logged_exact_refusal_is_not_probed_again_by_the_scan() {
+    let (mut manager, tx, expected) = replay_fixture();
+    let peer = receiver(1);
+    let mut rx = member(&mut manager, peer, 64, false, false);
+    let first = first_page(&mut manager, &mut rx);
+    let seen: BTreeSet<_> = first.announce.iter().map(|row| row.prefix).collect();
+    let target = *expected
+        .keys()
+        .find(|prefix| !seen.contains(*prefix))
+        .expect("a prefix behind the first page");
+    let key = ExactExportKey::Unicast(target, 0);
+    let encoder = MockExactExportEncoder::accepting(1);
+    encoder.set_profile(2, [key.clone()]);
+    manager.peer_export_encoders.insert(peer, encoder.clone());
+    manager.handle_update(test_routes_received(
+        peer_v4(OTHER),
+        vec![route(target, OTHER, 400)],
+    ));
+    drain_route_chunks(&mut manager);
+    assert!(manager.is_initial_member_replay(peer));
+    assert!(manager.initial_member_replay_has_ordered_change(peer));
+    drop(first);
+
+    let mut last = false;
+    for _ in 0..1024 {
+        manager.wake_initial_member_replay();
+        manager.advance_pending_initial_registration();
+        while let Ok(page) = rx.try_recv() {
+            assert!(page.announce.iter().all(|row| row.prefix != target));
+            last |= !page.end_of_rib.is_empty();
+        }
+        if last {
+            break;
+        }
+    }
+    assert!(last, "no End-of-RIB");
+    let probes = encoder
+        .probed()
+        .iter()
+        .filter(|probed| **probed == key)
+        .count();
+    assert_eq!(probes, 1, "the scan probed the refused logged route again");
+    drop(tx);
+}

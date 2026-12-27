@@ -98,6 +98,43 @@ fn a_second_path_that_changes_between_pages_reaches_its_client() {
     }
 }
 
+/// A comparison that loses its old table with changed rows still unread must
+/// not hold the build: no page can compare those rows any more.
+#[test]
+fn a_comparison_whose_old_table_is_gone_retires_with_rows_pending() {
+    TEST_PAGE_ROWS.set(256);
+    let (mut exchange, _response) = reloading(3, 2048);
+    let old = exchange
+        .manager
+        .grouped_member_of(exchange.members[0])
+        .unwrap();
+    for source in 1..=3 {
+        send(&mut exchange, source, 0..600, 1);
+    }
+    let logged = exchange.manager.group_ribs[&old]
+        .inventory_log
+        .as_ref()
+        .map_or(0, crate::fast_hash::ShardedMap::len);
+    assert!(logged > 256, "{logged}");
+    // This turn moves the log into the comparison and compares one page,
+    // leaving the rest for later turns.
+    exchange.manager.advance_first_group_build();
+    assert!(exchange.manager.first_group_build.is_some());
+    for peer in exchange.members.clone() {
+        exchange.manager.handle_update(RibUpdate::PeerDown {
+            peer,
+            session_id: 0,
+        });
+    }
+    assert!(!exchange.manager.group_ribs.contains_key(&old));
+    let mut turns = 0;
+    while exchange.manager.first_group_build.is_some() {
+        turns += 1;
+        assert!(turns < 512, "the build never retired");
+        exchange.manager.advance_first_group_build();
+    }
+}
+
 /// Input keeps writing to the old table for as long as its clients stay on
 /// it. An abandoned build must not leave it a log that nobody reads.
 #[test]

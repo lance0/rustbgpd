@@ -3359,6 +3359,8 @@ mod tests {
 
     #[test]
     fn successful_commit_prunes_only_superseded_snapshots_and_crash_temps() {
+        // Exercise event fields too: successful cleanup has no first failure.
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry());
         let temp = tempfile::tempdir().unwrap();
         let dir = opened(&temp);
         let old = identity();

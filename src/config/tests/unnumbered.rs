@@ -647,27 +647,33 @@ fn a_fib_table_edit_is_not_an_interface_only_change() {
 fn an_interface_only_policy_edit_is_a_live_policy_impact() {
     let policies = "[policy.definitions.deny-all]\ndefault_action = \"deny\"\n";
     let old = parse(&with(&format!("{policies}{SWP1}"))).unwrap();
-    let new = parse(&with(&format!(
-        "{policies}{SWP1}import_policy_chain = [\"deny-all\"]\n"
-    )))
-    .unwrap();
-    let diff = diff_config(&old, &new);
-    // Mutation-red: impact planning walks addressed neighbors only.
-    let impact = diff
-        .effective_neighbor_impact
-        .iter()
-        .find(|impact| impact.interface_only.as_deref() == Some("swp1"))
-        .expect("interface-only impact");
-    assert!(impact.kind.is_policy_chain());
-    let class = classify_config_transaction_v1(&diff);
-    assert!(class.is_committable(), "{class:?}");
-    assert!(
-        class
-            .supported_sections
+    for (field, moved) in [
+        ("import_policy_chain", "import policy resolved differently"),
+        ("export_policy_chain", "export policy resolved differently"),
+    ] {
+        let new = parse(&with(&format!(
+            "{policies}{SWP1}{field} = [\"deny-all\"]\n"
+        )))
+        .unwrap();
+        let diff = diff_config(&old, &new);
+        // Mutation-red: impact planning walks addressed neighbors only.
+        let impact = diff
+            .effective_neighbor_impact
             .iter()
-            .any(|section| section == TRANSACTION_POLICY_LIVE_IMPACT_SECTION),
-        "{class:?}"
-    );
+            .find(|impact| impact.interface_only.as_deref() == Some("swp1"))
+            .expect("interface-only impact");
+        assert!(impact.kind.is_policy_chain());
+        assert_eq!(impact.reasons, [moved]);
+        let class = classify_config_transaction_v1(&diff);
+        assert!(class.is_committable(), "{field}: {class:?}");
+        assert!(
+            class
+                .supported_sections
+                .iter()
+                .any(|section| section == TRANSACTION_POLICY_LIVE_IMPACT_SECTION),
+            "{field}: {class:?}"
+        );
+    }
 }
 
 /// The interface-only section is registered before the guards that read

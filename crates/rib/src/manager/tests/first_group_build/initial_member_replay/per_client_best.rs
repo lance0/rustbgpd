@@ -1942,3 +1942,36 @@ fn a_full_writer_drains_ahead_of_the_marker_under_steady_changes() {
     }
     panic!("no End-of-RIB in {taken} messages");
 }
+
+// A direct row that a replay's change already sent settles that key's queued
+// repair, so the replay neither resends it nor holds it behind End-of-RIB.
+#[test]
+fn a_direct_row_settles_its_queued_repair() {
+    let mut run = Run::start(true, PCB);
+    while run.table.is_empty() {
+        run.turn();
+    }
+    assert!(run.replaying());
+    let peer = receiver(1);
+    let key = *run.table.keys().next().expect("the member has a row");
+    Change {
+        source: 0,
+        prefix: key,
+        pref: Some(400),
+        suppress: false,
+    }
+    .apply(&mut run.manager);
+    assert!(
+        run.manager.initial_member_replay_changes_pending(peer),
+        "the change did not queue a repair"
+    );
+    let update = OutboundRouteUpdate {
+        withdraw: vec![(key, 0)],
+        ..OutboundRouteUpdate::default()
+    };
+    run.manager.settle_direct_rows(peer, &update);
+    assert!(
+        !run.manager.initial_member_replay_changes_pending(peer),
+        "the direct row left its repair queued"
+    );
+}

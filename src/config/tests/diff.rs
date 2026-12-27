@@ -848,6 +848,10 @@ hold_time = 60
         json["restart_required"]["neighbor_tcp_ao_held"],
         serde_json::json!(held)
     );
+    assert_eq!(
+        super::classify_config_transaction_v1(&diff).restart_required_sections,
+        held
+    );
     assert_eq!(diff.peer_groups.added, ["other"]);
     for secret in ["prior-key", "other-password"] {
         assert!(!text.contains(secret) && !json.to_string().contains(secret));

@@ -1196,6 +1196,65 @@ fn late_armed_gate(
     (manager, outputs)
 }
 
+/// A dormant selection gate tracks both non-unicast peers that owe a marker.
+/// One peer's earlier grace window ends and sends its marker first; the
+/// later gate release must still send the remaining peer's marker.
+#[tokio::test(start_paused = true)]
+async fn selection_release_still_sends_a_peer_left_after_another_discharged() {
+    let (_tx, rx) = mpsc::channel(8);
+    let start = tokio::time::Instant::now();
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_selection_deferral(SelectionDeferralConfig {
+            timeout: Duration::from_mins(2),
+            waiters: vec![SelectionDeferralWaiterConfig {
+                peer: SOURCE.into(),
+                families: vec![FAMILY],
+            }],
+        })
+        .with_eor_grace(EorGraceConfig {
+            peers: vec![
+                EorGracePeerConfig {
+                    peer: TARGET.into(),
+                    deadline: start + WINDOW,
+                    families: vec![FAMILY],
+                },
+                EorGracePeerConfig {
+                    peer: OTHER.into(),
+                    deadline: start + WINDOW + WINDOW,
+                    families: vec![FAMILY],
+                },
+            ],
+            replay_owners: vec![],
+        });
+    let mut target = connect_with(&mut manager, TARGET, 2, vec![FAMILY]);
+    let mut other = connect_with(&mut manager, OTHER, 3, vec![FAMILY]);
+    assert_eq!(markers_of(&mut target, FAMILY), 0);
+    assert_eq!(markers_of(&mut other, FAMILY), 0);
+    assert!(manager.eor.owes(TARGET, FAMILY));
+    assert!(manager.eor.owes(OTHER, FAMILY));
+
+    // TARGET's earlier window ends while the gate is still dormant and
+    // OTHER's marker is still held, so TARGET discharges first.
+    manager.expire_eor_holds(start + WINDOW);
+    assert_eq!(markers_of(&mut target, FAMILY), 1);
+    assert!(!manager.eor.owes(TARGET, FAMILY));
+    assert_eq!(markers_of(&mut other, FAMILY), 0);
+    assert!(manager.eor.owes(OTHER, FAMILY));
+
+    // The waiter arms the gate while OTHER remains owed. End OTHER's grace
+    // under the gate, so only the gate keeps its marker.
+    std::mem::forget(connect_with(&mut manager, SOURCE, 1, vec![FAMILY]));
+    assert!(manager.selection_convergence_held(FAMILY));
+    manager.expire_eor_holds(start + WINDOW + WINDOW);
+    assert_eq!(markers_of(&mut other, FAMILY), 0);
+    assert!(manager.eor.owes(OTHER, FAMILY));
+
+    manager.expire_selection_deferral();
+    manager.service_marker_release_backlog(RESYNC_PEERS_PER_TICK);
+    assert_eq!(markers_of(&mut other, FAMILY), 1);
+    assert!(!manager.eor.owes(OTHER, FAMILY));
+}
+
 /// End-of-RIB markers for `family` among everything queued on `rx`.
 fn markers_of(rx: &mut mpsc::Receiver<OutboundRouteUpdate>, family: (Afi, Safi)) -> usize {
     std::iter::from_fn(|| rx.try_recv().ok())

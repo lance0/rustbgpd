@@ -418,6 +418,11 @@ fn run_timer_case(family: (Afi, Safi), excluded: u8, promote: bool) -> usize {
         orphans.iter().all(|attrs| attrs.upgrade().is_none()),
         "{family:?}: unreachable intern entries survived cleanup"
     );
+    // Recomputing the winner releases the Loc-RIB's last references.
+    // No further collection should be needed to reclaim them.
+    let live = manager.attr_intern.len();
+    manager.attr_intern.gc();
+    assert_eq!(manager.attr_intern.len(), live, "{family:?}");
     assert_eq!(manager.primary_backlog(), 1);
     assert!(matches!(
         summary.lock().unwrap().try_recv(),

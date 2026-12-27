@@ -1771,6 +1771,48 @@ async fn labeled_llgr_timer_sweeps_llgr_stale_routes() {
     handle.await.unwrap();
 }
 
+/// A single-family LLGR sweep that removes labeled routes reports the
+/// source-departure fallback even when the peer re-established during the
+/// retention window.
+#[tokio::test]
+async fn labeled_llgr_sweep_reports_source_departure_fallback() {
+    let (tx, rx) = mpsc::channel(64);
+    let metrics = BgpMetrics::new();
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, metrics.clone());
+    let source = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+
+    manager.handle_update(registering_peer_up(source, 0));
+    manager.handle_update(RibUpdate::LabeledRoutesReceived {
+        session_id: 0,
+        peer: source,
+        announced: vec![make_labeled_rib_route(
+            Ipv4Addr::new(10, 0, 0, 1),
+            31,
+            100,
+            100,
+        )],
+        withdrawn: vec![],
+    });
+
+    let family = vec![(Afi::Ipv4, Safi::LabeledUnicast)];
+    manager.handle_update(gr_with_llgr(source, 2, family.clone(), family.clone(), 4));
+    manager.sweep_gr_stale(source);
+    assert!(
+        manager.ribs[&source]
+            .iter_labeled()
+            .all(|route| route.is_llgr_stale)
+    );
+
+    // Re-establishing during LLGR makes expiry take the selective sweep
+    // rather than detaching the whole stale input.
+    manager.handle_update(registering_peer_up(source, 0));
+    manager.sweep_llgr_stale(source, &family);
+
+    assert_eq!(manager.ribs[&source].labeled_len(), 0);
+    assert_paced_fallbacks(&metrics, &[("source_departure", "ineligible_shape", 1.0)]);
+    drop(tx);
+}
+
 /// End-of-RIB during the LLGR phase sweeps what was not re-advertised and
 /// clears the LLGR flag on the survivor (RFC 9494 §4.2 via RFC 4724 §4.1).
 #[tokio::test]
