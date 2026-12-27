@@ -12,6 +12,8 @@ an out-of-range `top --interval` or an empty policy-chain list, keeps exit code
 `1`, as do connection and execution failures and a declined confirmation
 prompt. The diff commands, `rbgp diff ...` and `rbgp config diff`, follow
 `diff`(1) instead: 0 no differences, 1 differences, 2 any of those errors.
+`rbgp config diff --history N` also exits 3 if the daemon rejects the
+rollback plan. Read the printed receipt for the reason.
 Commands with detailed exit codes document them in `--help`; those codes
 apply after parsing.
 
@@ -88,14 +90,22 @@ rbgp top          # live terminal dashboard
 
 Lightweight one-shot reads have a 30-second deadline for the complete RPC
 response, including its body, on TCP and Unix sockets. Each automatically
-fetched RIB page gets its own deadline. Human and ordinary JSON listings write
-no routes to stdout if a later page fails; explicit `--json-lines` output retains
-emitted routes but omits the terminal end record. Timeout errors name the RPC
-and its budget. Config status and history are lightweight snapshots with the
-same limit. The CLI does not retry these reads automatically.
+fetched RIB page gets its own deadline. Config status and history use the
+same limit. Timeout errors name the RPC and its budget.
+
+If a later page fails, human and ordinary JSON listings of best, accepted
+or advertised unicast routes print no routes. `--json-lines` keeps the rows
+already printed but omits the end record. Human `rib received PEER --pre-policy`
+also streams rows and warns on stderr if the listing ends early with an error.
+Check the exit code before using the output.
 An unbounded human `rib`, `rib received`, or `rib advertised` listing prints a
 hint on stderr when a page reports more than 100,000 matching routes. Use
 `--json-lines` to stream routes as pages arrive or `--limit 1000` to fetch one page.
+
+The CLI does not retry failed unicast listing pages. FlowSpec listings can
+restart after a rule change. Doctor retries `GetHealth` once on `UNAVAILABLE`
+unless the daemon reports a shutdown or recovery fence. A healthy retry
+still leaves a warning.
 
 Doctor keeps successfully collected evidence when a read times out and marks
 the affected bundle section incomplete. Its effective-config export has a
@@ -141,6 +151,11 @@ commit or roll back, so check `rbgp config history` or `rbgp config status`
 before acting again. The commit-confirm window is a daemon-side auto-revert
 timer, not a client wait.
 
+In `rbgp --json config status`, `pending` with `timeout_seconds` and
+`deadline_unix_seconds` both zero means the daemon is still applying the
+change. Wait for the confirmation window and verify the change before
+confirming. The confirmation ID alone does not mean the change took effect.
+
 Advertised diff's aggregate deadline, TUI refresh limits and live watches
 retain their existing behavior.
 
@@ -176,9 +191,10 @@ rbgp config confirm deploy-123
 rbgp config abort deploy-123
 rbgp config effective                       # dump running post-defaults config (redacted TOML; -j for JSON; bounded to 384 MiB)
 rbgp config history                         # list retained config-history rows, newest first
+rbgp config diff --history 1                # preview rollback without applying it; exit 3 if the plan is rejected
 rbgp config last-reload                     # latest SIGHUP outcome, effect receipt and convergence (applied/converging/converged)
 rbgp reload [--timeout 600]                 # SIGHUP the local daemon, wait for that reload; exit 0 complete / 2 known_partial / 3 rejected or failed
-rbgp config rollback <n>                    # roll back to an eligible history row (1 = previous applied config; metadata-only rows for oversized configs are not eligible)
+rbgp config rollback <n>                    # restore history row n >= 1 (1 = the row before the newest; 0 is refused); metadata-only rows are ineligible
 
 # Translate a BIRD 2/3 / FRR / GoBGP config (local, no daemon; policy is
 # never translated — skipped constructs are reported with line numbers
@@ -339,7 +355,7 @@ rbgp rib received <addr> --as-path-contains 64496
 rbgp rib received <addr> --age
 rbgp rib received <addr> --count
 rbgp rib received <addr> --rejected         # retained rejected routes with reject reasons
-rbgp rib received <addr> --pre-policy       # every route import policy was given (needs retain_pre_policy)
+rbgp rib received <addr> --pre-policy       # retained input before import policy (needs retain_pre_policy)
 rbgp rib recv <addr>                        # alias
 rbgp rib advertised <addr>
 rbgp rib advertised <addr> --prefix 203.0.113.0/24 --longer
@@ -354,7 +370,7 @@ rbgp rib fib --limit 500 [--page-token <token>]   # one bounded page
 rbgp rib bgpls    # selected BGP-LS routes (RFC 9552), walking every bounded page
 rbgp rib vpn      # VPNv4/VPNv6 routes (RFC 4364/4659, SAFI 128), walking every bounded page
 rbgp rib labeled  # labeled-unicast routes (RFC 8277, SAFI 4), walking every bounded page
-rbgp rib rtc      # RT-Constrain membership NLRI (RFC 4684, SAFI 132), walking every bounded page
+rbgp rib rtc      # best RT-Constrain routes (RFC 4684, SAFI 132), walking every bounded page
 rbgp rib add <prefix> --next-hop <ip> [--origin <igp|egp|incomplete>] [--local-pref <n>] [--med <n>] [--as-path "<asn> <asn>..."] [--communities <c1,c2,...>] [--large-communities <c1,c2,...>] [--path-id <n>]   # --origin also accepts 0/1/2
 rbgp rib delete <prefix> [--path-id <n>] [--allow-missing] [--owner <name> | --override-owner]   # a leased (ADR-0141) route needs its owner, or the override
 rbgp diff snapshots <incumbent.ndjson> <rustbgpd.ndjson>   # offline BMP-to-BMP comparison, including RR attributes; exit 0/1/2
@@ -537,9 +553,12 @@ WARNING: rejected-route eviction count is unavailable from this daemon; listing 
 
 `rib received <addr> --pre-policy` lists the IPv4 and IPv6 unicast routes a
 neighbor's session keeps from before import policy, with `accepted` or
-`rejected` for each. It accepts `--family` and `--limit`. A closing line per
-family says that the listing is complete, or why it is not and the one command
-that completes it. See
+`rejected` for each. It accepts `--family` and `--limit`. Human output prints
+each page as it arrives. If a later page fails, the command exits 1 and warns
+on stderr that the listing is incomplete. Discard the rows and run it again.
+`--json` prints nothing on a page failure. On success, check the closing
+summary for retention gaps, a missing End-of-RIB or more rows beyond the
+limit. For a gap, it names the command or wait that completes the listing. See
 [the API reference](../../docs/reference/api.md#list-a-peers-pre-policy-routes).
 
 JSON output exposes `evictions_since_reset`: zero means no eviction has occurred
@@ -608,10 +627,12 @@ Human output walks the live table (the API's `live_paging`): routes changing
 during the walk do not stop it. A row present for the whole walk is printed
 once, a row removed mid-walk stops appearing, and a row added mid-walk appears
 only if it sorts after the rows already read. `--json` and `--json-lines` keep
-the fenced walk, so their `complete` still means one consistent table: if the
-table changes between pages, the command exits 1 naming the change and the way
-out (`--limit` or a narrower filter), and never labels a torn multi-page walk
-complete. A token from one output mode does not continue in the other. Against
+the fenced walk. For `rib received PEER`, the fence covers that peer's
+routes and relevant startup selection changes. Changes to another peer's
+routes alone do not invalidate the walk. Best and advertised listings use
+table-wide fences. If a change invalidates the walk (`ABORTED`), the command
+exits 1. Start again without `--page-token`, using `--limit` or a narrower
+filter. A token from a live walk cannot continue a fenced walk or vice versa. Against
 a daemon that predates live paging, human output is fenced too.
 
 Unicast JSON route rows expose `aggregator` as `{"asn":65551,"router_id":"192.0.2.9"}`
@@ -634,20 +655,24 @@ with configured and ready sources, the same value is a real uncovered-route
 verdict. Use `rbgp rpki caches` or `rbgp doctor` for validator readiness—the
 route field alone cannot prove it.
 
-The full unary listings (`rib blackholes`, `rib fib` without `--limit`,
-`flowspec`, `orr`) return the
-whole table in one response and decode up to a finite 64 MiB ceiling (roughly
-0.7-1.3 million rows). A response above the ceiling still fails closed,
-currently as `out of range`. The ceiling is client-side compatibility headroom
-only: it does not add pagination, reduce daemon snapshot work, make filters
-cheaper, guarantee arbitrary table sizes, or change third-party gRPC clients.
+`rbgp flowspec`, `flowspec received` and `flowspec advertised` request
+1,000 rows per page and print the listing only after the last page arrives.
+On `ABORTED`, the CLI discards all pages and starts again at page one, up
+to three walks in total. A busy table can cost nearly three full reads.
+A third `ABORTED` or any other page error ends the command without printing
+rules. Older daemons can return the whole listing in one response.
+
+The CLI can decode up to 64 MiB **per response** for FlowSpec, EVPN, VPN,
+labeled, RTC, BGP-LS, topology, pre-policy and rejected-route pages. The same limit
+applies to the single response for `rib blackholes`, `rib fib` without
+`--limit` and `orr`. A larger response fails with `out of range`.
 Full metrics snapshots use the same 64 MiB decode ceiling in `metrics`,
 `doctor`, `top`, and `evpn diagnose`. Doctor includes the complete snapshot
 in its diagnostic bundle and marks the system section partial if the metrics
 RPC fails, including when the snapshot exceeds that ceiling.
 
-Paginated unicast listings, streams, and other control RPCs keep tonic's 4 MiB
-default. `rib fib --limit N [--page-token T]` returns one bounded page instead.
+Best, accepted and advertised unicast pages keep tonic's 4 MiB default.
+`rib fib --limit N [--page-token T]` returns one bounded page.
 A `received`/`advertised` view, `--limit`, `--page-token`, `--prefix`
 (`vpn`, `labeled`), `--rd` (`vpn`), `--route-target` or `--origin-as` (`rtc`)
 prints one bounded `List*RibRoutes` page with its total and continuation
@@ -786,6 +811,9 @@ VPN and labeled `--prefix` filters use a canonical CIDR, match exactly by
 default, and include more specific routes with `--longer`. On best views,
 `--neighbor` filters the winning route's source; received and advertised views
 take their source or destination neighbor as a positional argument.
+To check a peer's RT subscriptions, use `rbgp rib rtc received PEER` and
+follow the continuation tokens. `rib rtc --neighbor PEER` omits subscriptions
+for which another peer won best path.
 These additions stay outside the current v1 inventory. See the
 [API reference](../../docs/reference/api.md#bounded-vpn-labeled-rtc-bgp-ls-and-evpn-best-pages)
 for filter semantics and errors.
@@ -820,8 +848,9 @@ rbgp evpn delete-ip-prefix ...
 
 The peer `received` and `advertised` views return one page (100 rows by default,
 maximum 1000) with a total and an opaque continuation token. Pass that token
-with the same peer and filters for the next page; restart without it after a
-table change aborts the query. JSON returns `view`, `neighbor`, `routes`,
+with the same peer and filters for the next page. The walk follows the live
+table. If an older daemon returns `ABORTED`, restart without a token.
+JSON returns `view`, `neighbor`, `routes`,
 `total_count`, `next_page_token`, and `page_version`.
 Best and peer pages accept the same `--mac`, `--esi`, and `--vni` filters.
 Peer queries require the daemon to acknowledge these filters and fail before

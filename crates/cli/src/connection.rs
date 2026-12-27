@@ -199,9 +199,9 @@ pub(crate) async fn rpc_with_timeout<T>(
     })?
 }
 
-/// Decode ceiling for full unary listing and metrics responses, replacing tonic's
-/// 4 MiB client default on the clients built by
-/// [`Connection::rib_listing_client`] and [`Connection::metrics_client`].
+/// Decode ceiling per listing response (including each page) or metrics snapshot,
+/// replacing tonic's 4 MiB default on [`Connection::rib_listing_client`],
+/// [`Connection::policy_listing_client`] and [`Connection::metrics_client`].
 ///
 /// Budget rationale: representative encoded listing rows are roughly
 /// 52-101 bytes (the widest current fixture, a VPN route entry, encodes
@@ -411,22 +411,16 @@ impl Connection {
         }
     }
 
-    /// A `RibService` client for the full unary listing RPCs (BGP-LS,
-    /// VPN, labeled, RTC, FlowSpec, EVPN, blackhole discards, unpaged
-    /// FIB, topology nodes/links, ORR status), with the decode ceiling
-    /// raised to [`LISTING_MAX_DECODE_BYTES`]. Other RIB clients keep
-    /// tonic's 4 MiB default.
+    /// A `RibService` client for large listings, including paged families,
+    /// with a per-response ceiling of [`LISTING_MAX_DECODE_BYTES`].
     pub(crate) fn rib_listing_client(
         &self,
     ) -> RibServiceClient<InterceptedService<Channel, AuthInterceptor>> {
         self.rib_client_with_decode_limit(LISTING_MAX_DECODE_BYTES)
     }
 
-    /// A `PolicyService` client for the full unary listing RPC
-    /// `ListConditionalAdvertisements`, whose response grows with the
-    /// configured definitions and attached neighbors. Same ceiling as
-    /// [`Self::rib_listing_client`]; other policy RPCs keep tonic's 4 MiB
-    /// default.
+    /// Use the same per-response ceiling as [`Self::rib_listing_client`] for
+    /// conditional advertisements, rejected routes and pre-policy pages.
     pub(crate) fn policy_listing_client(
         &self,
     ) -> PolicyServiceClient<InterceptedService<Channel, AuthInterceptor>> {
@@ -1728,7 +1722,7 @@ mod tests {
         );
     }
 
-    // Inventory fence over the full unary listing surfaces. Every listing
+    // Inventory fence over the bounded listing surfaces. Every listing
     // RPC invocation must be reachable only through the bounded
     // constructor: adding a new listing call on a raw generated client,
     // or reverting an inventoried command to one, changes a count and

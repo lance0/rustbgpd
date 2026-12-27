@@ -261,7 +261,7 @@ update-group gauges):
 | `bgp_update_group_members{group}` | ≈ fleet size in one group |
 | `bgp_update_group_fallback_peers` | 0 unless you expect fallbacks (table below) |
 | `bgp_update_group_regroups_total` | flat outside config/policy changes |
-| `bgp_rib_outbound_registered_peers` | = established client count |
+| `bgp_rib_outbound_registered_peers` | outbound registrations; expect the established peer count in steady state, including non-clients |
 | `bgp_session_state_transitions_total` | flat outside maintenance |
 
 ## Failure modes
@@ -269,10 +269,11 @@ update-group gauges):
 **A client is not grouped (`rbgp neighbor <address>` prints a reason, not
 `group:N`).** Grouping is purely an optimization — semantics are
 identical on the per-peer path — but at fleet scale you want to know
-why. The reasons ([full table](../reference/configuration.md#update-groups-automatic)):
+why. Each peer shows one reason. ORR clients, including dynamic clients
+using `peer_address`, use per-peer export rather than one group per client.
+The reasons ([full table](../reference/configuration.md#update-groups-automatic)):
 `policy_peer_context` (its export chain matches on peer
-address/ASN/group), `add_path_send`, `per_client_best` (only on sessions
-that also carry VPN or RT-Constrain), `orr_vantage`, `orf_installed`,
+address/ASN/group), `add_path_send`, `orr_vantage`, `orf_installed`,
 `conditional_advertisement`, and `slow_peer` (slow-peer isolation; the peer rejoins a group once its backlog
 clears). The first is the one you can usually fix: rewrite the chain so the
 peer-dependent match lives in a per-neighbor chain instead of a shared
@@ -296,8 +297,10 @@ Add-Path client checks `family` and `orf` before selecting its candidate (see
 reads n/a unless a
 [conditional advertisement](conditional-advertisement-backup.md) is attached
 to the peer.
-`rr_reflection` STOPs are the classic RR misconfigurations: non-client →
-non-client reflection, or the client's own cluster id in CLUSTER_LIST.
+For an `rr_reflection` STOP, check the client roles: the RR cannot
+reflect a non-client's iBGP route to another non-client. Each receiver
+checks its own cluster ID in CLUSTER_LIST on import. For a suspected
+loop, check `bgp_rr_loop_detected_total` on the receiving router.
 
 **Stale routes after a client restart.** Expected, and bounded: routes
 stay for the peer's advertised GR restart time, then carry

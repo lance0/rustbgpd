@@ -1971,8 +1971,7 @@ impl Config {
                     return Err(ConfigError::InvalidDynamicNeighbor {
                         reason: format!(
                             "dynamic_neighbors[{i}]: tcp_ao is mutually exclusive with \
-                             md5_password on peer group {:?}; dynamic authentication is direct \
-                             and never inherited",
+                             md5_password inherited from peer group {:?}; use a group without MD5",
                             dn.peer_group
                         ),
                     });

@@ -289,8 +289,9 @@ IXP member C (AS 64503) ──┘
 ```
 
 **Key features for IXPs:**
-- **Transparent mode** — preserves original NEXT_HOP, no AS prepend (members
-  peer directly via the exchange fabric)
+- **Transparent mode** preserves the original NEXT_HOP by default and omits
+  the route server's own ASN. Export policy and member control communities
+  can still request prepends.
 - **Add-Path send** — members see multiple candidates up to configured and
   negotiated limits, enabling their own best-path selection
 - **Per-client best-path** (`per_client_best`, RFC 7947 §2.3.2) — the

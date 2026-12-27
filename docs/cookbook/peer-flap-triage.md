@@ -14,10 +14,12 @@ to bottom; each step narrows the cause.
 rbgp neighbor --wide
 ```
 
-The `Flaps` column is the daemon-lifetime flap count; `State/PfxRcd`
+`Flaps`, `MsgRcvd` and `MsgSent` survive session reconfiguration but
+reset on neighbor deletion and re-add or daemon restart. `State/PfxRcd`
 shows a prefix count only when Established. An Established peer whose
-`MsgRcvd`/`MsgSent` counters have stopped moving is wedged, not
-flapping. In Prometheus terms the shipped alert pack
+message counters stay still for longer than its keepalive interval is
+stuck, not flapping. Check its negotiated timers first: with a hold time
+of 0, neither side sends keepalives. The shipped alert pack
 ([`examples/prometheus/rustbgpd-alerts.yml`](../../examples/prometheus/rustbgpd-alerts.yml))
 fires `BgpSessionFlapping` on
 `round(increase(bgp_session_flaps_total[15m])) > 5`; check the peer's
@@ -92,8 +94,8 @@ points at the transport or the peer.
 
 ## 4. Turn up logging for just this peer
 
-`log_level` is a live, hot-applied per-neighbor field — setting it does
-not touch the session:
+Set `log_level` to add detail for this peer without resetting its session.
+It cannot suppress messages enabled by `RUST_LOG`:
 
 ```toml
 [[neighbors]]
@@ -128,4 +130,4 @@ rbgp neighbor 10.0.0.2 disable --reason "flap triage $(date -u +%F)"
 Disabling keeps the neighbor's config, counters, and history; `enable`
 brings it back. A dynamic neighbor is removed on `enable`, with its counters,
 and returns when it connects again. For planned drains prefer `rbgp gshut --neighbor 10.0.0.2`
-(RFC 8326) so traffic moves before the session does.
+(RFC 8326). Verify traffic has moved before disabling the session.

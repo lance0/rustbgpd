@@ -12,15 +12,13 @@ rustbgpd is listed in the Implementation Status section of
 [draft-ietf-sidrops-aspa-verification-34](https://datatracker.ietf.org/doc/html/draft-ietf-sidrops-aspa-verification-34#section-9)
 (removed when the draft becomes an RFC).
 
-The one-line summary: rustbgpd implements the draft-34 validation
-procedures with role-aware direction selection and detailed
-diagnostics, keeps AS 0 in a merged provider set where §5.3 now
-removes it (no received-route verdict differs), and is deliberately
-**Partial on §5.7 mitigation/retention and §5.8 import-rejected route
-re-evaluation** — validation outcomes are surfaced for explicit
-operator policy and revalidated across admitted routes on every U-SPAS
-change; the daemon does not ship default rejection enforcement or
-lossless Adj-RIB-In retention.
+rustbgpd selects the draft-34 validation procedure by local BGP role.
+It keeps AS 0 in a merged provider set where §5.3 removes it (no
+received-route verdict differs). **§5.7 mitigation and §5.8 re-evaluation
+are partial.** Invalid routes remain eligible unless policy denies them.
+Rechecking rejected routes depends on retained input or peer replay.
+Rechecking admitted routes in the RIB depends on the
+[route source context limit](known-issues.md#limitations-by-design-not-bugs).
 
 ## Implemented revisions
 
@@ -91,9 +89,9 @@ column names the receipt to re-check against the new text.
 | 5 | §5.5 | Upstream validation (routes from customers, lateral peers, RS, RS-clients); step 2 exempts the neighbor-AS match only on an eBGP session where the receiving router acts as an RS-client | Implemented | Full procedure. Step 2 exempts the neighbor-AS check only when this receiving speaker has the local `route_server_client` Role; eBGP sessions with any other role, with no configured role, or with `route_server_client = true` (remote member) remain checked. Outcomes pinned by unit tests including role/roleless cases and an offline subset of the NIST-BRIO ASPA demo corpus (b7.1.2), and end-to-end against FRR with an RTR v2 cache. | `validation_context` and `verify_upstream_with_context_detailed` in `crates/rpki/src/aspa_verify.rs` · `aspa_first_as_mismatch` in `crates/transport/src/session/inbound.rs` · `aspa_validation_context_exempts_only_local_route_server_client_role`, `aspa_first_as_mismatch_enforced_without_configured_role`, `aspa_first_as_mismatch_exempts_local_route_server_client_role` in `crates/transport/src/session/tests/rpki_aspa.rs` · M27 row in [interop.md](../interop.md) |
 | 6 | §5.6 | Downstream validation (routes from providers) | Implemented | Selected when the local BGP Role is `customer`; §5.4 bounds evaluation with the downstream Invalid/Unknown/Valid inequalities. Proven end-to-end: downstream-Valid and downstream-Invalid verdicts asserted over gRPC in a containerlab topology. | `verify_downstream_detailed` in `crates/rpki/src/aspa_verify.rs` · M59 row in [interop.md](../interop.md) |
 | 7 | §5.7 | Mitigation, RECOMMENDED unless overridden by local operational requirements: Invalid SHOULD be ineligible for selection and MUST be kept in Adj-RIB-In for re-evaluation; Unknown SHOULD get the same preference as Valid | **Partial** | Valid and Unknown have equal preference. Invalid ranks below both but remains eligible unless policy denies it. Lossless Adj-RIB-In retention is not implemented. | [ADR-0148](../adr/0148-aspa-preference-parity.md) · `aspa_preference` in `crates/rib/src/best_path.rs` |
-| 8 | §5.8 | Route Re-evaluation: when the U-SPAS entry for a CAS is added, removed, or modified, MUST re-evaluate the AS_PATH of all affected routes (Valid, Invalid, or Unknown containing that CAS), apply the mitigation policy, and run the BGP decision process if needed | **Partial** | RTR v2 is the sole ASPA source (no local-file or static ASPA source; `[rpki]` config edits require restart). Full and incremental RTR updates, cache expiry (`Expired`), and fatal corrupt-data flush (`Disconnected { flush: true }`) publish `AspaTableUpdate`; transient disconnects (`flush: false`) retain data until replacement or expiry per RFC 8210. `RibManager::start_aspa_walk` re-evaluates every affected admitted IPv4 and IPv6 unicast route across all Add-Path `path_id`s, re-runs `recompute_best`, and re-evaluates export policy via `distribute_changes`. For ASPA-dependent import policies (including previously rejected routes), default mode requests inbound Route Refresh (`soft_reset_import_validation_dependents`), while opt-in `[rpki] local_revalidation` replays affected retained pre-policy IPv4, IPv6, and Add-Path routes locally up to 65,536 rejects per session (overflow or mid-session enable falls back to Route Refresh). Not implemented: lossless unbounded pre-policy retention; peers without Route Refresh do not re-send under default mode. | `VrpManager::stage` and `aspa_disconnect_retains_until_flush_or_expiry_and_emits_changed_customers` in `crates/rpki/src/vrp_manager.rs` · `start_aspa_walk` in `crates/rib/src/manager/vrp_validation.rs` · `aspa_delta_matches_full_rescan_on_deterministic_sequences` and `aspa_cache_update_revalidates_ipv6_add_path_and_reruns_selection` in `crates/rib/src/manager/tests/rpki.rs` · `soft_reset_import_validation_dependents` / `revalidate_import_validation_dependents` in `src/peer_manager/policy.rs` · `aspa_change_admits_and_withdraws_locally` and `aspa_change_revalidates_ipv6_and_add_path_locally` in `crates/transport/src/session/tests/local_revalidation.rs` · M84 row in [interop.md](../interop.md) |
+| 8 | §5.8 | Route Re-evaluation: when the U-SPAS entry for a CAS is added, removed, or modified, MUST re-evaluate the AS_PATH of all affected routes (Valid, Invalid, or Unknown containing that CAS), apply the mitigation policy, and run the BGP decision process if needed | **Partial** | RTR v2 is the sole ASPA source (`[rpki]` edits require restart). Full and incremental updates, expiry and fatal corrupt-data flush can change the merged table. Transient disconnects retain data until replacement or expiry. The RIB rechecks affected admitted IPv4 and IPv6 unicast paths, including Add-Path, with a [stored source context](#received-path-and-import-policy), then reruns selection and export as needed. Paths without a context keep their verdict. For ASPA-dependent import policies, default mode requests inbound Route Refresh. Opt-in `[rpki] local_revalidation` replays affected retained pre-policy routes locally up to 65,536 rejects per session (overflow or mid-session enable falls back to Route Refresh). Peers without Route Refresh cannot supply that replay on request. | `VrpManager::stage` and `aspa_disconnect_retains_until_flush_or_expiry_and_emits_changed_customers` in `crates/rpki/src/vrp_manager.rs` · `start_aspa_walk` in `crates/rib/src/manager/vrp_validation.rs` · `aspa_delta_matches_full_rescan_on_deterministic_sequences` and `aspa_cache_update_revalidates_ipv6_add_path_and_reruns_selection` in `crates/rib/src/manager/tests/rpki.rs` · `soft_reset_import_validation_dependents` / `revalidate_import_validation_dependents` in `src/peer_manager/policy.rs` · `aspa_change_admits_and_withdraws_locally` and `aspa_change_revalidates_ipv6_and_add_path_locally` in `crates/transport/src/session/tests/local_revalidation.rs` · M84 row in [interop.md](../interop.md) |
 | 9 | §6.2 | Apply only to {IPv4, unicast} and {IPv6, unicast}; MUST NOT other families by default; edge-ingress; not applicable on iBGP | Implemented | The family gate returns Unknown for any non-unicast family; iBGP-learned unicast routes are assigned Unknown before import policy and keep that state across cache revalidation. | `ValidationSnapshot::validate_aspa` in `crates/rpki/src/lib.rs` · `validate_route_aspa` in `crates/rib/src/manager/helpers.rs` · `crates/rib/src/manager/tests/rpki.rs` |
-| 10 | §6.3 | RFC 9234 BGP Roles RECOMMENDED when ASPA validation is deployed; they help select upstream vs downstream procedures | Implemented | Roles with the OPEN cross-check are implemented; the configured local Role selects the validation direction (`customer` → downstream, all others and roleless → upstream), and the role-selected context is stored per route so revalidation replays the same direction. | `direction_for_role` in `crates/rpki/src/aspa_verify.rs` · [ADR-0071](../adr/0071-bgp-roles-otc.md) · M59 row in [interop.md](../interop.md) |
+| 10 | §6.3 | RFC 9234 BGP Roles RECOMMENDED when ASPA validation is deployed; they help select upstream vs downstream procedures | Implemented | The configured local Role selects the validation direction (`customer` → downstream, all others and roleless → upstream). The OPEN cross-check applies. Revalidation uses the original direction when the RIB has the route's source context. | `direction_for_role` in `crates/rpki/src/aspa_verify.rs` · [ADR-0071](../adr/0071-bgp-roles-otc.md) · M59 row in [interop.md](../interop.md) |
 | 11 | §6.4 | Complex peering: when separate sessions can segregate the relationship, the algorithm MUST be chosen for each session. On a single unsegregated session, operators may choose per prefix or, if that is infeasible, MAY use downstream validation (noting that a neighbor's leak on a Customer or Peer prefix may go undetected) | **Partial** | Per-session selection is implemented — direction follows each peer's configured Role, so segregated complex relations (separate sessions per relationship) work as the draft describes. Per-prefix algorithm selection on a single unsegregated session is not implemented. | Per-peer `role` in [configuration.md](configuration.md) |
 | 12 | — (§6.6 until -28) | Causes of Invalid AS_PATH logged: a SHOULD until -28, whose section -29 removed | Implemented | The verifier retains the first proven Not Provider+ hop; first-AS failures log structured warnings; an ASPA cache refresh emits one bounded top-eight Invalid summary; per-route ASPA state and the invalid hop are retained in the rejected-routes store, queryable via `ListRejectedRoutes` / `rbgp rib received <peer> --rejected`. | `verify_detailed` in `crates/rpki/src/aspa_verify.rs` · `crates/transport/src/session/rejected_routes.rs` · rejection table in [operations.md](operations.md) |
 | 13 | Appendix B.2 (§8.4 until -29) | OTC complements ASPA: RECOMMENDED until -29, informative since -30 | Implemented | RFC 9234 Only-to-Customer attribute handling ships alongside Roles. | [ADR-0071](../adr/0071-bgp-roles-otc.md) |
@@ -106,9 +104,16 @@ AS4 reconstruction and before import policy. Import prepends do not change that
 validation input or exempt the route from the neighbor-AS prerequisite. Initial
 RIB insertion and full or incremental cache revalidation use the same received
 path and session relationship context. The session reports the cache snapshots
-it validated each batch against. The RIB keeps the session's verdict only for a
-snapshot it currently holds, and it re-validates the batch against its own
-table when a cache update has changed the snapshot since.
+it validated each batch against. If the RIB has a different snapshot, it
+rechecks the batch against its own table using the stored source context.
+
+The RIB can store 65,535 source contexts per process, including the default.
+If a new combination of neighbor ASN, local role and interface does not fit,
+the RIB keeps the session's ASPA verdict even when the snapshot changes.
+This limit is separate from the per-session reject limit. See
+[Known issues](known-issues.md#limitations-by-design-not-bugs) for the
+warning and recovery, `AspaContextTable::intern` in `crates/rib/src/route.rs`
+and `validate_route_aspa_detailed` in `crates/rib/src/manager/helpers.rs`.
 
 Only accepted unicast routes whose import policy changes AS_PATH retain a shared
 copy of the original path. Selection and export use the modified attributes;
@@ -131,18 +136,18 @@ algorithm or the explicit mitigation policy below.
 
 Implemented:
 
-- Validation runs at edge ingress; every eligible route carries its
-  ASPA state, and every ASPA dataset change revalidates admitted
-  routes (`start_aspa_walk` in
-  `crates/rib/src/manager/vrp_validation.rs`).
+- Validation runs at edge ingress. Cache changes trigger a RIB check of
+  affected admitted paths with stored source contexts, including GR and
+  LLGR paths (`start_aspa_walk` in `crates/rib/src/manager/vrp_validation.rs`).
+  This can change their rank while the peer is down, but does not replay
+  import policy for a disconnected peer.
 - Policy can act on the state in both import and export:
   `match_aspa_validation` in TOML policy and `route.aspa` in `.rpol`
   ([rpol-language.md](rpol-language.md)). One explicit deny statement
   makes Invalid ineligible.
-- Cache updates re-evaluate established peers whose import policy
-  depends on ASPA (`bgp_validation_import_refreshes_total` metric),
-  so previously denied routes are re-evaluated against the fresh
-  snapshot. By default this requests inbound Route Refresh
+- For established peers whose import policy depends on ASPA, cache
+  updates trigger import replay (`bgp_validation_import_refreshes_total`).
+  By default the daemon requests inbound Route Refresh
   (`soft_reset_import_validation_dependents` in
   `src/peer_manager/policy.rs`); with `[rpki] local_revalidation`
   it replays retained input locally for routes whose `AS_PATH`
@@ -214,8 +219,9 @@ means:
   looking-glass filtered view via reject-reason detail. Tag with
   communities or shift preference through policy next, and move to
   `match_aspa_validation = "invalid"` deny once ASPA object coverage
-  among your members is understood. Verdicts track cache updates
-  automatically in every mode.
+  among your members is understood. Check for the
+  `route source context table is full` warning and verify that peers can
+  replay routes when local retention is unavailable.
 - **An honest §5.7 boundary.** Default rejection enforcement and the
   retention contract behind it are explicitly not shipped; the go /
   no-go gates for activating them are recorded in

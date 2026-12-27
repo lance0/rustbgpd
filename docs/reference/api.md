@@ -332,7 +332,7 @@ The API uses gRPC status codes consistently across services:
 | `NOT_FOUND` | A named or targeted resource does not exist: peer, policy, neighbor set, peer group, IP-VRF, route-event target, or injected route. On `ExplainAdvertisedRoute`, a configured neighbor whose session is not Established also returns `NOT_FOUND` (`peer not registered for outbound updates`) | Fix the request. For a repeated delete, the object is already gone. For `ExplainAdvertisedRoute`, `GetNeighborState` tells an unknown neighbor from one that is down |
 | `ALREADY_EXISTS` | A create request targets an existing resource, such as duplicate neighbor creation or an exact-duplicate dynamic-neighbor range | The existing object can have other settings: read it before you treat the call as done |
 | `FAILED_PRECONDITION` | The request is valid but the daemon is not in a state where it can complete it, such as MRT export being disabled, a policy object still being referenced, a stale config-transaction token, no pending transaction to confirm, or a lease that is no longer live | The code alone is not enough. Where the error carries `google.rpc.ErrorInfo` (`domain: "rustbgpd"`), act on its `reason`; the [InjectionService](#injectionservice) rules explain each one. For a stale snapshot token, read the configuration again, build the candidate from it, plan and apply. Otherwise the message names what must change first; do not retry unchanged |
-| `ABORTED` | A paged listing or dry-run walk was invalidated between pages because the route table or route content, export policy or export state, dataset, peer session, or lease generation changed (or the daemon restarted). | Discard the rows and start again with an empty `page_token`. On a busy unicast table, `live_paging` avoids this |
+| `ABORTED` | A listing or policy dry run lost its consistency check, a later `PrepareRestart` or cancel superseded this call, or a config transaction needs recovery. | For `WALK_INVALIDATED` (the routes, policy, dataset, session or lease changed, or the daemon restarted), discard partial results and restart the walk. On unicast route lists, `live_paging` allows table changes. For `PrepareRestart`, check who changed the preparation. For `CONFIG_OUTCOME_UNKNOWN`, check status, history and running state before resubmitting. |
 | `RESOURCE_EXHAUSTED` | A bounded limit is reached: a streamed config plan or apply is busy (one operator waiter is allowed), a candidate chunk is over 1 MiB or the candidate is over 384 MiB or cannot be allocated, a gNMI render would exceed 65,536 leaf updates or 64 `Subscribe` streams are in use, all 64 `WatchEvents` streams are in use, both policy dry-run slots are in use, an all-path import-policy explain has more than 4,096 matches, or an injection lease or mutation-window cap is reached (64 live owners, 16,384 keys per owner, 64 live windows per owner, 4,096 total). The refused request changed nothing. | Make the request smaller, close unused streams, name a `path_id` for the explain, or wait for leases or windows to expire. Then retry with backoff |
 | `DEADLINE_EXCEEDED` | A bounded actor or session read, or the client's own deadline, expired; this does not mean the targeted runtime state is absent | Retry a read. After a change the outcome is unknown: read the state back first. `DisableNeighbor` with the trailing metadata `rustbgpd-neighbor-outcome: disabled` took effect; do not repeat it |
 | `UNAVAILABLE` | A required actor or session task exited, or a required actor, command channel, or persistence queue is unavailable, closed, or back-pressured; or the daemon is starting and has not registered its configured neighbors yet. Clients also report it when they cannot connect, including after a failed TLS handshake | Retry a read with backoff. After a change the outcome can be unknown: read the state back first. A TLS handshake that keeps failing needs a certificate fix. `GetHealth` with `ErrorInfo` reason `DAEMON_SHUTTING_DOWN` or `RUNTIME_CONFIG_RECOVERY_FENCE` stays so until the daemon restarts |
@@ -356,7 +356,7 @@ is not an RPC error.
 |---|---|
 | `CONFIG_REPLAN_REQUIRED` | Get the current snapshot and plan again. The snapshot, typed candidate or stream binding changed, or the plan token expired or was consumed. |
 | `CONFIG_INVALID_REQUEST` | Correct the request, candidate, confirmation settings or history selection. Do not drop confirmation automatically. |
-| `CONFIG_TRANSACTION_PENDING` | A transaction is applying or awaiting confirmation. Check its status. If it is yours, for example after a lost reply, confirm or abort it; otherwise wait for its owner. Confirm and abort return this reason when another ID is pending: do not take over that ID. |
+| `CONFIG_TRANSACTION_PENDING` | Check the transaction ID and deadline. While the deadline is zero, wait for apply to finish. If the transaction is yours and the confirmation window is open, confirm or abort it. Otherwise wait for its owner or rollback. Confirm and abort return this reason when another ID is pending: do not take over that ID. |
 | `CONFIG_NO_PENDING_TRANSACTION` | Stop retrying confirm or abort. Check status to find out how the transaction ended. This is not proof of confirmation. |
 | `CONFIG_RETRY_LATER` | Back off before retrying; the request left no lasting change. If it keeps failing, act as for `CONFIG_OPERATOR_REQUIRED`. A streamed apply consumes its token at handoff, so a retry may need a new plan. Check the compensation trailer below. |
 | `CONFIG_OPERATOR_REQUIRED` | Check the daemon, storage, external files and runtime preconditions before resubmitting. |
@@ -475,11 +475,16 @@ peer appears as `fe80::1%eth0` and a numbered peer as its bare address.
 
 Route rows and route events report the interface recorded when the route was
 learned or the event was recorded, not the current neighbor inventory. The
-record lives in a per-process table of session contexts; if that table ever
-fills (65,535 distinct neighbor ASN, role and interface combinations), the
-daemon logs a warning once and routes from sessions established afterwards
-report an empty `peer_interface` even for a link-local `peer_address`, so a
-scoped selector does not find them until the daemon restarts.
+daemon stores up to 65,535 session contexts per process, including the default.
+A context is a combination of neighbor ASN, local role and interface. The
+daemon reuses known combinations even when the table is full.
+
+On the first overflow the daemon logs `route source context table is full`.
+Routes from new combinations then report an empty `peer_interface`, so scoped
+selectors miss affected link-local routes. Affected eBGP unicast paths also
+keep their stored `aspa_state` when ASPA data changes. A stale verdict can
+affect best-path selection. Restart the daemon to clear the table and learn
+the routes again.
 Routes retained across a Graceful Restart and the history of a deleted
 neighbor keep the interface they had. A `BgpEvent` envelope's
 `peer_address`, `previous_peer_address` and `target_peer_address` are bare IP
@@ -694,6 +699,9 @@ peer has no active outbound registration; `UNSPECIFIED` remains the
 backward-compatible value returned by older servers. This field is independent
 of the diagnostic `update_group` label, which is explicitly unstable: its
 `group:N` identifier is process-local and its private-path reasons may change.
+It reports only one reason. For example, `policy_peer_context` takes
+precedence over `per_client_best`, and `add_path_send` over
+`conditional_advertisement`.
 Compare membership with `update_group_comparison`
 (`rbgp neighbor ADDR --compare NEIGHBOR`). A peer eligible for both per-client-best
 and ORR reports `PER_CLIENT_BEST` because it is the primary label; that value
@@ -1025,8 +1033,11 @@ omitted bytes or authorize use of commit-confirm cleanup residue.
 For a supported transaction with an independent mutation, the plan carries one canonical committed candidate
 through token, runtime stage, persistence, and accepted history. It may materialize omitted RFC 8212 presence
 (epoch-1 omission as epoch 1 plus explicit `false`; epoch-2 omission as epoch 2 plus explicit `true`)
-without changing effective policy. A candidate that differs only in how it writes the same effective values is `NOOP`;
-posture-changing candidates are rejected before mutation. FIB transactions stage the full tables-plus-posture snapshot;
+without changing effective policy. Changing only the spelling of that RFC 8212
+pair at the same effective values is `NOOP`. Changing the effective posture
+is rejected before mutation. Other settings can change inheritance: setting
+`hold_time = 90` on a neighbor that inherits 90 from its group counts as a
+neighbor edit. FIB transactions stage the full tables-plus-posture snapshot;
 determinate failures attempt to restore both. Lost persistence acknowledgement remains ambiguous after attempted restore; rollback or post-durable finalization failure is also ambiguous.
 
 Index 0 is not necessarily the running or currently persisted config. Payload rows
@@ -1271,7 +1282,7 @@ runtime mutation. Ordinary unconfirmed Apply remains available.
 |-------|---------|
 | `..._UNSPECIFIED` | Default zero value; not emitted in normal responses. |
 | `..._NONE` | No confirmed transaction is currently tracked. |
-| `..._PENDING` | Applied and awaiting confirmation before the timer expires. Also reported while an expired timer's rollback is still waiting for the runtime-config coordinator; `human_text` then names the missed deadline and the wait. |
+| `..._PENDING` | Applying, awaiting confirmation, or waiting for rollback after expiry. Check the ID and deadline before confirming. |
 | `..._CONFIRMED` | Made permanent by `ConfirmConfigTransaction`. |
 | `..._ABORTED` | Rolled back by `AbortConfigTransaction`. |
 | `..._AUTO_REVERTED` | Timer expired; the pre-commit snapshot was re-applied. |
@@ -1279,6 +1290,14 @@ runtime mutation. Ordinary unconfirmed Apply remains available.
 | `..._ABORT_FAILED` | Abort requested but the rollback re-apply failed; manual correction required. |
 
 (Each value is prefixed `CONFIG_TRANSACTION_CONFIRMATION_STATUS_` in the proto.)
+
+While apply is in progress, `confirm_id` is present, `timeout_seconds` and
+`deadline_unix_seconds` are zero, and `committed_sections` and
+`runtime_snapshot_token` are empty. Poll again. Confirm only your own change
+after commit and before the deadline. If rollback is still waiting for the
+runtime-config coordinator ten minutes after expiry, `human_text` reports
+the missed deadline and the wait.
+
 Confirmed lifecycle transitions are also exposed through the bounded Prometheus
 counter `bgp_config_transaction_lifecycle_total{operation, outcome}`:
 `confirm` and `boot_revert` (reversion at startup) count only `success`.
@@ -2232,7 +2251,9 @@ every neighbor that retains its input.
 Pages read live state. A route that changes between two pages is listed in its
 old or new form, or not at all. A page token belongs to one session: if the
 session or the setting restarts between two pages, the next one returns
-`ABORTED` and the listing has to start again. CLI: `rbgp rib received <peer> --pre-policy`.
+`ABORTED` and the listing has to start again. `rbgp rib received <peer> --pre-policy`
+prints human-readable rows a page at a time. Discard them if the command
+fails. `--json` waits for the walk to succeed before printing the listing.
 
 ### Create or replace a named policy
 
@@ -2648,6 +2669,8 @@ policy that prepends `2.5` three times and then `666.5` twice reports
 `[43646981, 43646981, 131077, 131077, 131077]`. It replaced the
 `as_path_prepend_asn` / `as_path_prepend_count` pair, whose field numbers and
 names are reserved, because one ASN and count cannot represent that sequence.
+Route-server control prepends are separate from the policy action. Use
+`ListAdvertisedRoutes` to see the resulting path.
 
 For an IPv4/IPv6 unicast peer with negotiated Add-Path send, set the optional
 presence-bearing `source` message to explain one exact Adj-RIB-In candidate:
@@ -2660,8 +2683,7 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 
 The echoed `source.path_id` remains the inbound Add-Path identity. The
 top-level response `path_id` is the independent outbound path ID rustbgpd
-would use after eligibility and export policy: a path keeps its ID while it
-is sent, and a new path takes the lowest free one. It is 0 for a
+would use after eligibility and export policy. It is 0 for a
 pre-selection/policy denial or a candidate beyond `add_path_send_max`. A
 later OTC or exact-wire denial retains the attempted non-zero ID, and the
 `adj_rib_out` rung compares the row at that exact ID.
@@ -2670,6 +2692,13 @@ distinguishes selection from the legacy winner-oriented query. Unknown source
 identity returns `NOT_FOUND`; a source selector without negotiated unicast
 Add-Path send returns `FAILED_PRECONDITION`. `source` is mutually exclusive
 with `rd` and `labeled`.
+
+Outbound IDs are neither ranks nor permanent source identities. A path
+normally keeps its ID across rank changes. To keep discard coverage, a new
+BLACKHOLE path can take the old BLACKHOLE ID even if the previous path stays
+in the set without BLACKHOLE. The daemon reuses IDs freed in the same update
+before filling older gaps. If ID 1 was vacant and path 2 is replaced, its
+replacement can get 2.
 
 **Restart flags in advertised views.** For unicast, VPN, labeled unicast,
 EVPN, FlowSpec (including VPN FlowSpec), RT-Constrain and BGP-LS, `stale`
@@ -2694,7 +2723,7 @@ For a flag they disagree on, or when no source path remains, the view keeps
 the value from the last committed advertisement.
 
 For unicast Add-Path, RPKI and ASPA verdicts follow the received path ID
-stored for each advertised rank. Single-best exports do not store that ID.
+stored for each outbound path ID. Single-best exports do not store the received ID.
 For per-client best and optimal route reflection clients, the listing uses
 the current value of each verdict that the source's paths for the prefix
 agree on, and the value recorded at advertisement for a verdict they disagree
@@ -2900,8 +2929,8 @@ Every `ListRoutesResponse`, including an empty or terminal page, carries a
 `page_version` message with an `epoch` and `generation`. The pair exposes the
 same process-local consistency fence used by continuation tokens. A client may
 compare the complete pair across Received and Best pages in one logical
-capture; a changed value means the entire capture must be discarded. A walk of
-one peer's received routes reports its first page's pair on every page, so it
+capture; a changed value means the entire capture must be discarded. A fenced
+walk of one peer's received routes reports its first page's pair on every page, so it
 matches a Best walk's pair only when no table change came between the two
 first pages. The
 values are opaque, may repeat after daemon restart, and are not a RIB snapshot
@@ -2970,6 +2999,9 @@ distinguish those deployment states; this route field cannot do so by itself.
 The `rpki_validation` request filter selects that recorded fact and therefore
 inherits the same distinction. `aspa_validation` likewise selects the recorded
 per-route ASPA fact rather than cache readiness.
+`aspa_state` can be stale after [session context exhaustion](#scoped-neighbor-identity).
+A received `path_id` of 0 can mean either no Add-Path or a peer-supplied
+ID of 0. Check the negotiated direction for that family.
 For single-best advertisements to per-client best or optimal route
 reflection clients, `Route.validation_state` and `Route.aspa_state` each
 retain the value recorded when the route was sent if the source's paths for
@@ -3361,6 +3393,14 @@ rather than IP prefixes or RDs: optional `origin_as_filter` and exact full
 or any string that `ListRtcRibRoutes` prints for a /96 membership (`RT:`/`RO:`
 text, `OV_*`, or `0x` plus 16 raw hexadecimal digits). Default and
 partial RTC memberships remain visible without that full-target filter.
+To check one peer's subscriptions, walk every `RECEIVED` page for that
+`neighbor_address` and check RTC negotiation separately. `BEST` with a
+`source_peer_filter` omits the peer's nonwinning paths, which still count
+toward membership.
+
+VPN and labeled-unicast received and best rows can show multiple MPLS
+labels. The daemon exports only single-label routes. A multi-label
+replacement withdraws the previous advertisement even without RTC.
 
 VPN and labeled-unicast `extended_communities` strings and the RTC
 `route_target` string use the lossless text form in
@@ -4142,16 +4182,15 @@ and `limit` filters. Valid `event_types` are the eight session lifecycle types:
 `BGP_EVENT_TYPE_PEER_DISABLED`, and `BGP_EVENT_TYPE_MAX_PREFIX_WARNING`. Empty
 `event_types` means all eight lifecycle types.
 
-The history is one ring for all peers. When it is full, the oldest repeated
-pre-Established `STATE_CHANGED` event is evicted first, so a down or flapping
-peer's connection retries do not push out another peer's `ESTABLISHED` or
-`LOST` record; with no such event left, the oldest event goes. The response
+The history is one ring for all peers. When it is full, the daemon evicts
+the oldest `STATE_CHANGED` event, even if it occurred only once. If none
+remain, it evicts the oldest event of any type. The response
 carries `evicted_total` (events lost since daemon start, all peers, also
 exported as `bgp_session_event_history_evicted_total`) and
 `oldest_retained_unix_ms` (the oldest retained event across all peers, before
 the request filter or limit). A nonzero `evicted_total` means rows were
-dropped: retry (`STATE_CHANGED`) rows can be missing at any time, while other
-event types are dropped only once no retry rows remain, oldest first, so those
+dropped: `STATE_CHANGED` rows can be missing at any time, while other
+event types are dropped only once no `STATE_CHANGED` rows remain, oldest first, so those
 newer than `oldest_retained_unix_ms` are retained. `rbgp events sessions`
 prints a note on stderr when `evicted_total` is nonzero.
 

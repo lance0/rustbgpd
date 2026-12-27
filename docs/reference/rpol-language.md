@@ -532,11 +532,13 @@ semantics:
   so a SIGHUP with nothing changed touches nothing).
 - **Changed datasets switch together** for each policy evaluation, including
   when a failed reload restores the prior contents. Import and export are
-  separate evaluations, as are different routes in one UPDATE. For one export,
-  each conditional advertisement attached to the neighbor and the export chain
-  are also evaluated separately. If the switch lands between them, a route that
-  both configurations hold back can be sent briefly; the refresh after the
-  reload withdraws it. Each changed dataset advances its generation and only
+  separate evaluations, as are different routes in one UPDATE. For one export
+  decision, all attached `advertise_policy` checks and the neighbor's export
+  chain read the same dataset contents. The `condition_policy` observation
+  that controls the gate is separate and normally follows `settle_time`.
+  A [combined reload](configuration.md#conditional-advertisements) can
+  apply the observation immediately.
+  Each changed dataset advances its generation and only
   peers that reference it need a refresh. On the export side, when every
   referencing receiver probes the dataset only with `route.prefix in` or
   `route.origin-as in` and sends only IPv4/IPv6 unicast and VPNv4/VPNv6,
@@ -801,7 +803,7 @@ group. Comparisons: `==`, `!=`, `>=`, `<=`.
 | `route.as-path contains 65001` | boundary-anchored ASN presence (sugar for `matches "_65001_"`) |
 | `route.as-path matches "^65010"` | Cisco/Quagga-style regex; `_` is a boundary anchor |
 | `route.as-path in transit-loops` | an as-path-set member matches the rendered path (one indexed `RegexSet` probe; see "AS-path regex sets") |
-| `route.origin-as == 64500` | origin AS — the last ASN of the rightmost non-empty `AS_SEQUENCE` (`==`/`!=` only) |
+| `route.origin-as == 64500` | origin AS, the last ASN of the rightmost non-empty `AS_SEQUENCE` |
 | `route.origin-as in customers` | asn-set membership (one hash probe, plus a binary search of the set's ranges) |
 | `peer.asn in customers` | evaluation-peer ASN against the same asn-sets |
 | `route.local-pref >= 200`, `route.med <= 50` | u32 comparisons; `==`/`!=` also allowed |
@@ -817,7 +819,7 @@ group. Comparisons: `==`, `!=`, `>=`, `<=`.
 | `route.family == ipv4-unicast` | typed AFI/SAFI route family (`==`/`!=` only); route-context-only, so it never disqualifies update-group sharing |
 | `peer.address == 192.0.2.1` | evaluation-peer address |
 | `peer.address in clients` | evaluation peer as a host prefix in a prefix-set; on export this prevents update-group sharing (`policy_peer_context`) |
-| `peer.asn == 65010` | evaluation-peer ASN (`==`/`!=` only) |
+| `peer.asn == 65010` | evaluation-peer ASN |
 | `peer.group == "leaf"` | evaluation-peer group name |
 | `apply(other-policy)` / `apply(p(42))` | policy-as-predicate (below) |
 
@@ -849,6 +851,12 @@ match when the corresponding attribute is absent. `route.origin-as` is
 absent on empty and `AS_SET`-only paths and then matches neither `==`
 nor `!=` nor `in` (`!(... in ...)` negates plainly, matching the
 prefix-set precedent).
+
+For `route.origin-as` and `peer.asn`, use `==`, `!=`, `>=` or `<=` with
+an integer literal or a `u32` parameter. For example, `peer.asn >= 64512 &&
+peer.asn <= 65534` matches the 16-bit private ASN range. To compare the two
+with each other, bind one first: `let origin = route.origin-as;`, then
+`peer.asn == origin`. Two ASNs compare only with `==` or `!=`.
 
 `route.as-path.first` and `route.as-path.unique-len` are u32 values. Both
 support arithmetic and asn-set membership. Neither reads staged prepends.
@@ -993,9 +1001,9 @@ Without the `no-origin` term the `AS_SET`-only route is accepted, because
 `exists route.local-pref` are the only way to tell an absent attribute from
 its default.
 
-**Actions fail closed (the evaluation-error contract).** A computed `set`
-value, a computed prepend operand or a community binding that cannot be
-computed denies the route: staged modifications are discarded,
+**Actions fail closed (the evaluation-error contract).** If an action needs
+a computed `set` value, prepend operand or community binding that has no
+value, the daemon denies the route and discards staged modifications.
 `bgp_policy_eval_errors_total{direction, kind}` and the chain's eval-error
 counter increment (the latter with the failing policy/term retained,
 surfaced by `rbgp policy stats`), a rate-limited WARN names the failing
@@ -1403,12 +1411,11 @@ are `u32` this slice, and the return type is spelled explicitly
 
 **Closed over nothing (normative).** A function body may not read
 `route.*`/`peer.*` fields — every input arrives as a parameter, so a
-function is a pure function of its arguments. This is what keeps the
-hot-path analyses call-site-local: `penalty(peer.asn, 10)` counts
-toward `requires_peer_context` because the *argument* reads peer
-identity; `penalty(route.as-path.len, 10)` never disqualifies
-update-group sharing, no matter what the body does. The compile error
-says to pass the field as an argument.
+function is a pure function of its arguments. A call such as
+`penalty(route.as-path.len, 10)` does not prevent update-group sharing.
+Use `peer.asn` in a policy guard if you need to select peers. It requires
+peer context and, like `route.origin-as`, has type `asn`, so you cannot
+pass it to a `u32` function.
 
 **No recursion.** The call graph must form a DAG — direct or mutual
 recursion is a compile error naming the cycle, exactly like `apply`.
@@ -1427,10 +1434,10 @@ Consequences:
 - **Evaluation is eager, like `let`.** Arguments and the body evaluate
   when the walk reaches the statement containing the call — even if a
   `&&` short-circuit would have skipped the value. A body's arithmetic
-  saturates and its divisors cannot be zero, so a call has no value only
-  when an argument has none (an absent `route.origin-as` or `peer.asn`),
-  like a `let`: a condition on it is false, and an action that needs it
-  denies the route on the uniform eval-error rail.
+  saturates and its divisors cannot be zero. A result that depends on a
+  missing argument, such as `penalty(route.as-path.first, 10)` on an
+  empty path, has no value. A condition on it is false, and an action
+  that needs it denies the route.
 - **Term identity survives.** The inlined binds become IR terms of the
   *calling* statement, named like any statement that lowers to several
   terms (`<term>[.<statement>].<k>`, the statement omitted in a
@@ -1441,9 +1448,10 @@ Consequences:
 - **Attribution names both sides.** A body's bindings render with the
   calling term's name and the qualified binding, e.g.
   `term compute.3: let share.each = share.total / max(share.parts, 1)`,
-  and an action that needs a call without a value fails closed on the
-  calling term, e.g.
-  `term compute.4: evaluation error: `route.origin-as` has no value for this route — fail closed => reject`.
+  and an action that needs a call without a value reports the evaluation
+  error on the calling term. For example, if `set med penalty(route.as-path.first, 10)`
+  in term `compute` fails on an empty path, the error is on `compute` and names
+  the missing `route.as-path.first`.
   Guards render calls source-level:
   `penalty(route.as-path.len, 10) >= route.med`.
 - **Budgets compound honestly.** The cost DP charges the fully-inlined
@@ -1693,13 +1701,14 @@ operation wins: `add community X; remove community X` leaves X absent and
 same attribute win. Prepends accumulate: each prepend places its copies in
 front of the path as it stands, so a later prepend's ASNs land to the left
 of an earlier one's, as RPL `prepend as-path` does, and a computed operand
-resolves where its prepend runs. Computed `set` values share their
-attribute's slot with the literal form: a later `set` of either form
-replaces an earlier one. A computed `set` value resolves
-when the matched term's action executes — constant expressions have
-already folded to literals at compile time, and expressions reading
-route/peer fields evaluate per route (an evaluation error denies the
-route; see "Value expressions").
+resolves where its prepend runs.
+
+For consecutive `set med` or `set local-pref` statements on the same
+attribute, only the last assignment needs a value. For example,
+`set med route.origin-as; set med 10; accept` sets MED to 10 even on
+an empty path. A later term cannot undo an evaluation error in an
+earlier one. To reject routes without an origin AS, test
+`!exists route.origin-as` before setting MED.
 
 The large-community wildcard is deliberately removal-only and accepts exactly
 one decimal `u32` global administrator followed by `:*:*`, with no spaces or

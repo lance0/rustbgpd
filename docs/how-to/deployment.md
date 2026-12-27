@@ -904,7 +904,7 @@ sudo systemctl reload rustbgpd       # SIGHUP → config reload
 sudo rbgp reload                     # SIGHUP, wait, print the outcome receipt
 sudo rbgp config last-reload         # outcome of the latest settled reload
 sudo rbgp config diff /etc/rustbgpd/config.toml  # installed file vs running config
-sudo rbgp prepare-restart && sudo systemctl restart rustbgpd  # restart; neighbors with graceful restart keep the routes
+sudo rbgp prepare-restart && sudo systemctl restart rustbgpd  # request route retention during restart
 sudo systemctl restart rustbgpd      # full restart (state drained)
 ```
 
@@ -1731,15 +1731,17 @@ scaling out.
    sudo systemctl reload rustbgpd
    ```
 
-6. **Restart cycle.** Confirm the FRR peer reconverges within the GR
-   timer (GR is on by default):
+6. **Restart cycle.** Check whether FRR will keep routes before restarting:
 
    ```sh
+   sudo rbgp prepare-restart
+   # The FRR peer's "Keeps routes" column must show a time, not "no".
+   # Restart within the time printed on the first line (5 minutes).
    sudo systemctl restart rustbgpd
-   # FRR should retain the routes during the restart window; rustbgpd
-   # advertises R=1 in the GR capability on the next OPEN. A neighbor without
-   # Notification GR needs `rbgp prepare-restart` first.
    ```
+
+   Check that FRR retains the routes during the restart window, that rustbgpd
+   advertises R=1 on its next OPEN and that the peer reconverges within the GR timer.
 
 7. **Observability sanity-check.** Read at least one Prometheus counter
    and one neighbor field:
@@ -2061,7 +2063,10 @@ once on VPN, labeled and BGP-LS route listings.
    installed release is v0.90.0 or earlier, which doesn't have the command. See
    [Planned restart](../reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors)
    and [Graceful shutdown](../reference/operations.md#graceful-shutdown-daemon-exit).
-   With GR enabled, the new process can advertise `R=1` while sessions rebuild.
+   Check the shutdown log for restart-marker errors. If the daemon cannot
+   renew the marker before closing sessions, it sends Cease to all neighbors,
+   including those with plain GR. With a valid marker and GR enabled, the new
+   process can advertise `R=1` while sessions rebuild.
    Families with configured kernel installers (FIB, blackhole discard, EVPN)
    still advertise `forwarding_preserved = false`, while control-plane-only
    families advertise F=1 under the [role rules](../reference/rfc-notes.md#3--graceful-restart-capability).
@@ -2227,7 +2232,7 @@ processes is unsupported even when their configuration files differ.
 
 | Path | Purpose | Survives restart |
 |---|---|---|
-| `gr-restart.toml` | Graceful Restart coordination marker. Written on clean shutdown, read on startup to set the R-bit in OPEN. | Yes |
+| `gr-restart.toml` | Graceful Restart coordination marker. With GR enabled, the daemon attempts to write it at shutdown. A valid, unexpired marker allows the next process to set the R-bit in OPEN. | Yes |
 | `warm-bundle-v1/` | Optional owner-private shutdown checkpoint (`manifest.json` plus a content-addressed MRT artifact). Published only when `warm_cache_checkpoint_on_shutdown = true`; not restored on startup. | Yes |
 | `<runtime_state_dir>/commit-confirm-journal.json` | Retired locator-free v1/v2 authority; secret-bearing normalized TOML. Its presence makes v0.65.0 and every later release refuse boot untouched. | Until recovery with rustbgpd v0.64.0 or operator-proven terminal deletion |
 | `<runtime_state_dir>/commit-confirm-v3-prior.toml` | Fixed v3 raw accepted prior; secret-bearing normalized TOML. Published first. | Until terminal cleanup; safe residue may remain |
@@ -2398,7 +2403,10 @@ documented in
 Environment=RUST_LOG=info,[peer{peer_addr=10.0.0.1}]=debug
 ```
 
-Per-peer verbosity also comes from `[[neighbors]] log_level = "debug"`.
+To increase verbosity for one neighbor, set `log_level = "debug"` in its
+`[[neighbors]]` entry. This adds to `RUST_LOG`: a peer setting of `"error"`
+cannot hide messages enabled by `RUST_LOG=info`. Start with a quiet global
+level if you need to limit the volume.
 
 When systemd connects the daemon's stdout to the journal (it sets
 `JOURNAL_STREAM` to stdout's device and inode), each line starts with its

@@ -111,7 +111,8 @@ $ rbgp evpn                          # selected EVPN best routes
 $ rbgp evpn --route-type 2           # MAC/IP advertisements only
 $ rbgp evpn --route-type 3           # IMET (BUM flooding) entries
 $ rbgp evpn --rd 65000:100           # one EVI's view
-$ rbgp evpn --neighbor 10.0.0.1      # what leaf-01 contributed
+$ rbgp evpn --neighbor 10.0.0.1      # best routes from leaf-01
+$ rbgp evpn received 10.0.0.1        # accepted routes, including non-winners
 ```
 
 Expected shape: one row per (RD, route-type, key) with the originating
@@ -194,12 +195,16 @@ shows the stopping gate. An FRR leaf missing `neighbor X activate` under
 `address-family l2vpn evpn` can establish a session while receiving no EVPN
 routes, as demonstrated by the M29 fixture.
 
-A third stop, *rt_membership*, applies when the destination leaf also
-negotiated `rtc`: it receives only EVPN routes with a Route Target inside the
-RT membership it advertised (Type 4 routes match on their ES-Import RT), and
-nothing until it advertises some. `rbgp rib rtc --neighbor <leaf>` lists the
-membership that leaf sent; the default (zero-length) membership restores the
-unfiltered feed.
+For an *rt_membership* stop, check `Negotiated Families` in
+`rbgp neighbor <leaf>`. If the leaf negotiated `rtc`, inspect
+`rbgp rib rtc received <leaf>` for accepted memberships. For both RTC
+and EVPN peer views, follow each next page with `--page-token TOKEN`.
+`rbgp rib rtc --neighbor <leaf>` shows only winners from that leaf;
+a losing path still counts toward membership.
+
+Empty membership blocks EVPN export. A matching Route Target passes
+the gate (including the ES-Import RT for Type 4). The default /0
+membership passes even routes without an RT. Other export checks still apply.
 
 **Vendor NOS quirks.** From the M82 SR Linux leg: SR Linux enforces
 one EVI per mac-vrf (bundle identity = shared RT + Ethernet Tag,

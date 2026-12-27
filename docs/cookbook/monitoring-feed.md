@@ -255,7 +255,7 @@ configured. Key series:
 | `bmp_collector_drops_total` | per-collector queue/dump failures; live fan-out Full/Closed automatically resets only that collector generation, replays cached Peer Up state, and rebuilds configured Loc-RIB state after the one-second reconnect |
 | `bmp_source_drops_total` | per-peer BMP events dropped at the source tap, including a periodic stats report omitted on session-state timeout or when no statistics are available for that tick |
 | `bmp_replay_attempts_total` | PeerUp-cache replays on collector reconnect |
-| `bgp_rib_outbound_registered_peers` | feed coverage: peers whose routes the views carry |
+| `bgp_rib_outbound_registered_peers` | peers registered for outbound updates, even with no routes or BMP tap. Check the collector for Peer Up and route messages to verify delivery. |
 
 ## Failure modes
 
@@ -266,7 +266,8 @@ signal to reopen the watch and then re-read state (or resubscribe without
 `updates_only`) before trusting later deltas.
 
 **A BMP collector shows nothing after a network blip.** The daemon
-redials with backoff capped by `reconnect_interval` and replays cached Peer Up
+waits one second after a failed dial, then doubles the delay up to
+`reconnect_interval`. On connection it replays cached Peer Up
 state. It performs a fresh EoR-closed table dump only for collectors with
 `monitor = ["loc_rib"]`. Adj-RIB-In and Adj-RIB-Out have no automatic
 reconnect dump. For a late outbound collector, follow the

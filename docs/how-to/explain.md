@@ -221,11 +221,13 @@ policy; both are refused at config load. See
 For a negotiated unicast Add-Path send peer, add the paired
 `--source-peer <addr> --source-path-id <id>` flags to answer the same question
 for one exact Adj-RIB-In candidate (including inbound ID 0). The source
-identity is echoed separately from the outbound `path_id`: RFC 7911 requires
-the re-advertiser to assign its own ID, so the latter is the compact eligible,
-policy-permitted rank. It stays 0 before ranking or beyond `send_max`; an OTC
-or exact-wire denial after ranking retains the attempted rank. Omit the flags
-for the legacy winner-oriented explanation.
+identity is echoed separately from the outbound `path_id`. The sender
+assigns that ID independently of the inbound ID. Don't sort by it: a path
+can keep its ID when its rank changes, and a replacement BLACKHOLE path
+can take the previous discard path's ID. A candidate stopped before ID
+assignment or beyond `send_max` shows 0. A later OTC or exact-wire denial
+keeps the attempted ID, so read the decision to see whether the path passed.
+Omit the flags to explain the winner.
 
 <a id="orr-why-two-clients-received-different-winners"></a>
 ### ORR client differences

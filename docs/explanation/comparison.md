@@ -66,7 +66,9 @@ rustbgpd-vs-GoBGP comparison, which records the primary-source verification.
 controller-feed slice has shipped, not a PE/MPLS dataplane role. VPNv4/VPNv6,
 RT-Constrain, and IPv4/IPv6 labeled-unicast are negotiated as typed families,
 stored with their native route identity, exposed through gRPC/CLI, and reflected
-to eligible negotiated peers with labels / route targets / next-hop preserved.
+to eligible negotiated peers. VPN and labeled-unicast reflection preserves the
+single label and next hop, plus the RD and Route Targets for VPN routes.
+rustbgpd withholds routes with more than one label from all peers.
 VRF import, MPLS label forwarding, CE-facing attachment circuits, and MPLS FIB
 programming remain out of scope. BGP-LS is also `Partial`: the receive/API slice
 negotiates `linkstate` / `linkstate_vpn`, stores opaque RFC 9552 objects,
