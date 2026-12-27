@@ -1,7 +1,7 @@
 # SRv6 L3VPN reflection with FRR
 
 M111 checks VPNv4 and VPNv6 SRv6 service advertisements from FRR 10.7.1 through
-a rustbgpd route reflector to a GoBGP 3.37.0 observer.
+a rustbgpd route reflector to a GoBGP 4.12.0 observer.
 
 The source allocates service SIDs beneath `2001:db8:111:1::/64`, with a
 40-bit block, 24-bit node and 16-bit function. Its function bits are transposed
@@ -47,9 +47,9 @@ The packet oracle independently reassembles both TCP sessions and checks:
 - Both VPN families, their route distinguisher and exact inner prefixes.
 - IPv6 VPN next hops, the L3 Service TLV, SID Information and SID Structure,
   endpoint behavior, and reconstructed transposed SID.
-- Byte-identical Prefix-SID values, VPN NLRI and next hops through reflection,
-  with only the expected reflector attributes and unknown-attribute Partial
-  flag change.
+- Exact Prefix-SID values, label values, RD, prefixes and global next hops.
+  The reflector drops a link-local companion across interfaces. Earlier
+  captures retained it. The oracle checks reflector attributes and Partial.
 - An announcement followed by a withdrawal for each family. Live queries
   additionally prove that withdrawing VPNv6 leaves VPNv4 present and both
   sessions remain Established after the final withdrawal.
@@ -83,4 +83,5 @@ python3 tests/interop/scripts/test_m111_typed_visibility.py
 Wire expectations follow [RFC 9252](https://www.rfc-editor.org/rfc/rfc9252.html),
 [RFC 8950](https://www.rfc-editor.org/rfc/rfc8950.html), and
 [RFC 8277](https://www.rfc-editor.org/rfc/rfc8277.html). Reserved label bits are
-preserved but ignored when interpreting the advertised label field.
+ignored on receipt. The reflector clears them on transmission. The oracle
+also accepts older captures that preserve those bits unchanged.

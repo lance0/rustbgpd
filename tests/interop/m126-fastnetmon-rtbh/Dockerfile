@@ -15,9 +15,9 @@
 ARG BASE=rustbgpd:dev
 FROM ${BASE}
 
-ARG FNM_VERSION=1.2.9
-ARG FNM_URL=https://storage.googleapis.com/community_packages/1.2.9/debian/12/fastnetmon_1.2.9_amd64.deb
-ARG FNM_SHA256=108585308b91b8478a06741dbae179164467cc5ca5e0e45143ac5ed70c032448
+ARG FNM_VERSION=1.2.10
+ARG FNM_URL=https://storage.googleapis.com/community_packages/1.2.10/debian/12/fastnetmon_1.2.10_amd64.deb
+ARG FNM_SHA256=1fff8cfae46b32d3d1b69c256356d8d4960c6e5d78dbeba1c01e25c384cb6022
 
 RUN set -eux; \
     timeout -k 10 300 apt-get update; \

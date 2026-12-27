@@ -66,7 +66,7 @@ services:
     stop_grace_period: 32m
 
   frr:
-    image: quay.io/frrouting/frr:10.3.1
+    image: quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2
     volumes:
       - ./frr-daemons:/etc/frr/daemons:ro
       - ./frr.conf:/etc/frr/frr.conf:ro

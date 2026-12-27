@@ -1,4 +1,4 @@
-"""BIRD 2.19.3 and 3.3.3 unicast comparison configurations."""
+"""BIRD 2.20.1 and 3.4.1 unicast comparison configurations."""
 
 _RS_AS = {"a": 65101, "b": 65101, "c": 65103, "x": 65104, "y": 65105, "z": 65106}
 

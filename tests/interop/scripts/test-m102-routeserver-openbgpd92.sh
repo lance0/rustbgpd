@@ -7,8 +7,8 @@ TOPO=m102-routeserver-openbgpd92
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 INTEROP_TEST_OPERATOR_AUTH=1; export INTEROP_TEST_OPERATOR_AUTH
 OPENBGPD="clab-${TOPO}-openbgpd"; FRR="clab-${TOPO}-frr"
-OPENBGPD_IMAGE="openbgpd/openbgpd@sha256:8f4b44f25796beaecb72ab7f099a3914961ac444a9de094ffca6a4614e741412"
-FRR_IMAGE="quay.io/frrouting/frr@sha256:f90d26a9fd5c14fc5795a73b4254ac88bc3186c45bbeb220a225fb6182de812c"
+OPENBGPD_IMAGE="openbgpd/openbgpd@sha256:376cbae443397809c6325e23b4292ed7cd22a297db6bc52136b4e2f74da09e9b"
+FRR_IMAGE="quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2"
 CAPTURE_IMAGE=bmpsink:m102
 CAPTURE_CONTAINER=m102-raw-capture
 CAPTURE_VOLUME=m102-raw-capture-data
@@ -511,8 +511,8 @@ preflight_identities_and_configs() {
     docker exec "$OPENBGPD" bgpd -n -f /etc/bgpd.conf >/dev/null 2>&1 || die "OpenBGPD config rejected"
     configured=$(docker inspect -f '{{.Config.Image}}' "$FRR"); local_id=$(docker image inspect -f '{{.Id}}' "$FRR_IMAGE"); container_id=$(docker inspect -f '{{.Image}}' "$FRR")
     [ "$configured" = "$FRR_IMAGE" ] && [ "$container_id" = "$local_id" ] || die "FRR identity drift"
-    [ "$(docker exec "$FRR" /usr/lib/frr/bgpd --version 2>&1 | sed -n 1p)" = 'bgpd version 10.3.1_git' ] || die "FRR runtime drift"
-    docker exec "$FRR" /usr/lib/frr/bgpd -C -f /etc/frr/frr.conf >/dev/null 2>&1 || die "FRR config rejected"
+    [ "$(docker exec "$FRR" /usr/lib/frr/bgpd --version 2>&1 | sed -n 1p)" = 'bgpd version 10.7.1_git' ] || die "FRR runtime drift"
+    frr_config_check "$FRR" || die "FRR config rejected"
     docker exec "$RUSTBGPD" rustbgpd --check --strict /etc/rustbgpd/config.toml >/dev/null 2>&1 || die "rustbgpd config rejected"
 }
 

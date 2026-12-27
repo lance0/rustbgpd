@@ -244,8 +244,6 @@ class Run:
     def forget(self):
         self.current = {}
         self.explained = {}  # the event at which each known difference appeared
-        self.previous_y = {}
-        self.replaced = {}
 
     def configure(self, s):
         """Specialized histories can change the local OPEN before connecting."""
@@ -336,11 +334,6 @@ class Run:
 
     async def step_event(self, event):
         kind, peer, *args = event
-        if self.role == "rr" and "go" in self.sessions:
-            # The last advertisement counts for as long as GoBGP keeps the route.
-            sent, held = (self.sessions[d]["y"].table for d in ("rust", "go"))
-            kept = {k: v for k, v in self.previous_y.items() if k in held}
-            self.previous_y = kept | sent
         sessions = self.select(peer)
         if kind == "change":
             for s in sessions:

@@ -41,7 +41,7 @@
 #
 # Prerequisites:
 #   - docker build --target dev -t rustbgpd:dev .
-#   - docker build --build-arg GOBGP_VERSION=4.6.0 --build-arg GOBGP_SHA256=6d4491a85dfbaaab8d18bd6855be6b67a117a5a9670eea3ee9f7dddaf50e869c -t gobgp:bgpls -f tests/interop/Dockerfile.gobgp-v47 tests/interop
+#   - docker build --build-arg GOBGP_VERSION=4.12.0 --build-arg GOBGP_SHA256=d8c13378acab82f2c962b1dc865b431f0c3f111cd027099f3b8da3f0a5ec6e8c -t gobgp:bgpls -f tests/interop/Dockerfile.gobgp-v47 tests/interop
 #   - containerlab deployed:
 #       containerlab deploy -t tests/interop/m78-multicluster-orr-gobgp.clab.yml
 
@@ -88,7 +88,7 @@ RID_B="2.2.2.2"
 RID_X="9.9.9.1"
 RID_Y="9.9.9.2"
 
-# GoBGP v4.6.0 `gobgp global rib add -a ls link` descriptor arguments for
+# GoBGP v4.12.0 `gobgp global rib add -a ls link` descriptor arguments for
 # one directed link. $1=local rid, $2=remote rid, $3=ipv4-interface-address
 # (local side), $4=ipv4-neighbor-address (remote side), $5=IGP metric
 # (TLV 1095 in the BGP-LS Attribute).

@@ -26,7 +26,7 @@ def main():
     (out/'token').write_bytes((tree/'tests/fixtures/grpc-test-only-operator.token').read_bytes())
     prefix = 'evpn-peer-sync-frr-' + uuid.uuid4().hex[:8]
     containers = []
-    frr_image = 'quay.io/frrouting/frr:10.7.1'
+    frr_image = 'quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2'
     metadata = {'frr_image':frr_image, 'daemon_sha256':hashlib.file_digest(args.daemon.open('rb'),'sha256').hexdigest(),
                 'cli_sha256':hashlib.file_digest(args.cli.open('rb'),'sha256').hexdigest(),
                 'harness_commit':run('git','-C',str(tree),'rev-parse','HEAD'), 'kernel':run('uname','-r')}

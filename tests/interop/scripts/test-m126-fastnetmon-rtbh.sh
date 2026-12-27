@@ -553,7 +553,7 @@ absent_at=""
 fresh=""
 withdrawn=""
 # Poll every second through the bridge's replay and past the release. A ban
-# may vanish only through an explicit withdrawal UPDATE: FastNetMon 1.2.9
+# may vanish only through an explicit withdrawal UPDATE: FastNetMon 1.2.10
 # lifts an IPv6 ban after ban_time even while the attack continues
 # ("unban_only_if_attack_finished" is IPv4-only) and bans it again later. An
 # absence with no new withdrawal logged since the last poll that saw the ban

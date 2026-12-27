@@ -1,7 +1,7 @@
 # Global-table SRv6 reflection with FRR
 
 M125 exercises RFC 9252 §5 global IPv4 and IPv6 service advertisements from
-FRR 10.7.1 through a rustbgpd route reflector to a GoBGP 3.37.0 observer.
+FRR 10.7.1 through a rustbgpd route reflector to a GoBGP 4.12.0 observer.
 The source uses the default routing table, with no VPN Route Distinguisher,
 Route Target, MPLS label or customer VRF. This complements M111's VPN and
 M112's EVPN service proofs.

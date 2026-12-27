@@ -1,4 +1,4 @@
-"""BIRD 2.19.3 and 3.3.3 config cases for import-behavior comparisons.
+"""BIRD 2.20.1 and 3.4.1 config cases for import-behavior comparisons.
 
 Sources: BIRD 2.19.3 User's Guide (https://bird.nic.cz/doc/bird-2.19.3.html)
 and BIRD 3.3.2 User's Guide (https://bird.nic.cz/doc/bird-3.3.2.html); forms

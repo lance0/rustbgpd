@@ -137,7 +137,7 @@ run_soak() {
         RUSTBGPD_HOST_LOCK="$stubs/host.lock" RUN_DIR_OVERRIDE="$stubs/soak-run" \
         bash tests/soak/run-soak-inject-churn.sh 2>&1 | cat >"$stubs/stderr"
 }
-frr="$lab-frr|quay.io/frrouting/frr:10.3.1|sha256:frr"
+frr="$lab-frr|quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2|sha256:frr"
 
 status=0
 run_soak "$dev $frr" "sha256:dev=$tree_id" || status=$?

@@ -2,7 +2,7 @@
 
 import json
 
-IMAGE = 'gobgp:v4.11.0-m104'
+IMAGE = 'gobgp:v4.12.0-m104'
 
 
 def start(l):

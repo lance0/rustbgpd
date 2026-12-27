@@ -95,8 +95,8 @@ configure_rust_network() {
 
 preflight_receivers() {
     local rust_image='ghcr.io/lance0/rustbgpd@sha256:cc6207fe950ee15f6793ca0119d531067c7b358b6c6193b0fda929495714c9da'
-    local open_image='openbgpd/openbgpd@sha256:b2e94bd1538102a89cff96867993eabb6dbb27720de4ab7b588860880e3e3bf9'
-    local frr_image='quay.io/frrouting/frr@sha256:f90d26a9fd5c14fc5795a73b4254ac88bc3186c45bbeb220a225fb6182de812c'
+    local open_image='openbgpd/openbgpd@sha256:376cbae443397809c6325e23b4292ed7cd22a297db6bc52136b4e2f74da09e9b'
+    local frr_image='quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2'
     check "rustbgpd image is exact v0.67.0" configured_image_is_local "$RUSTBGPD" "$rust_image"
     check "rustbgpd runtime is exact v0.67.0" test \
         "$(docker exec "$RUSTBGPD" rustbgpd --version 2>&1)" = "rustbgpd 0.67.0"
@@ -107,12 +107,12 @@ preflight_receivers() {
     check "BIRD runtime is exact 2.19.2" test \
         "$(docker exec "$BIRD" bird --version 2>&1)" = "BIRD version 2.19.2"
     check "OpenBGPD image is exact" configured_image_is_local "$OPENBGPD" "$open_image"
-    check "OpenBGPD runtime is exact 9.2" test \
-        "$(docker exec "$OPENBGPD" bgpd -V 2>&1)" = "OpenBGPD 9.2"
+    check "OpenBGPD runtime is exact 9.3" test \
+        "$(docker exec "$OPENBGPD" bgpd -V 2>&1)" = "OpenBGPD 9.3"
     check "FRR image is exact" configured_image_is_local "$FRR" "$frr_image"
-    check "FRR runtime is exact 10.3.1" test \
+    check "FRR runtime is exact 10.7.1" test \
         "$(docker exec "$FRR" /usr/lib/frr/bgpd --version 2>&1 | sed -n 1p)" \
-        = "bgpd version 10.3.1_git"
+        = "bgpd version 10.7.1_git"
     check "raw fixture image is exact" configured_image_is_local "$RAW" bmpsink:m100
     check "switch fixture image is exact" configured_image_is_local "$SWITCH" bmpsink:m100
     check "raw fixture exact-hex self-test" docker exec "$RAW" \
@@ -126,8 +126,7 @@ preflight_receivers() {
         docker exec "$BIRD" bird -p -c /etc/bird/bird.conf
     check "OpenBGPD accepts the M100 receiver config" \
         docker exec "$OPENBGPD" bgpd -n -f /etc/bgpd.conf
-    check "FRR accepts the M100 receiver config" \
-        docker exec "$FRR" /usr/lib/frr/bgpd -C -f /etc/frr/frr.conf
+    check "FRR accepts the M100 receiver config" frr_config_check "$FRR"
 }
 
 start_daemons() {

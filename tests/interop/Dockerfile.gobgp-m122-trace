@@ -1,9 +1,9 @@
-# GoBGP 4.11.0 source plus M122-only connection FSM instrumentation.
+# GoBGP 4.12.0 source plus M122-only connection FSM instrumentation.
 # These are instrumented binaries, not official GoBGP release artifacts.
 FROM golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS builder
 ARG TARGETARCH
-ARG GOBGP_SOURCE_VERSION=53ceb78fe284018ce83a92f3039198f0a86dc823
-ARG GOBGP_SOURCE_SHA256=9706526b6fb76b8d6c4de379755819bed41be312e155f59e85baf55f9f3259a8
+ARG GOBGP_SOURCE_VERSION=e78a9d035be175006bd7da28a1af13464f8ee3a1
+ARG GOBGP_SOURCE_SHA256=58595f85f55f64e861292fb4b41ff6cf8edbee573c4e7da2ee4d1023b7475282
 WORKDIR /src
 COPY gobgp-source-archive/ /tmp/gobgp-source-archive/
 COPY patches/m122-gobgp-fsm-trace.patch /tmp/m122-gobgp-fsm-trace.patch
@@ -24,8 +24,8 @@ RUN go test -tags=netgo ./pkg/server -run '^TestM122ConnectionTrace$' -count=1
 RUN set -eux; \
     go build -trimpath -tags=netgo -ldflags='-s -w -X github.com/osrg/gobgp/v4/internal/pkg/version.IDENTIFIER=m122-fsm-trace' -o /usr/local/bin/gobgp ./cmd/gobgp; \
     go build -trimpath -tags=netgo -ldflags='-s -w -X github.com/osrg/gobgp/v4/internal/pkg/version.IDENTIFIER=m122-fsm-trace' -o /usr/local/bin/gobgpd ./cmd/gobgpd; \
-    test "$(gobgp --version)" = 'gobgp version 4.11.0-m122-fsm-trace'; \
-    test "$(gobgpd --version)" = 'gobgpd version 4.11.0-m122-fsm-trace'; \
+    test "$(gobgp --version)" = 'gobgp version 4.12.0-m122-fsm-trace'; \
+    test "$(gobgpd --version)" = 'gobgpd version 4.12.0-m122-fsm-trace'; \
     mkdir -p /usr/local/share/gobgp-m122; \
     printf '%s\n' "${GOBGP_SOURCE_VERSION}" > /usr/local/share/gobgp-m122/source-commit; \
     sha256sum /tmp/m122-gobgp-fsm-trace.patch | cut -d' ' -f1 > /usr/local/share/gobgp-m122/patch-sha256; \

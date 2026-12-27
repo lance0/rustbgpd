@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-readonly GRPCURL_VERSION="1.9.1"
+readonly GRPCURL_VERSION="1.9.4"
 GRPCURL_SHA256="$("$(dirname -- "${BASH_SOURCE[0]}")/archive-pin.sh" "grpcurl_${GRPCURL_VERSION}_linux_x86_64.tar.gz")"
 readonly GRPCURL_SHA256
 readonly GRPCURL_ASSET="grpcurl_${GRPCURL_VERSION}_linux_x86_64.tar.gz"
@@ -132,11 +132,11 @@ self_test() (
     repo_root=$(git rev-parse --show-toplevel)
     fixture_dir=$(mktemp -d)
     trap 'rm -rf -- "$fixture_dir"' EXIT
-    [[ "$GRPCURL_VERSION" == "1.9.1" ]] \
+    [[ "$GRPCURL_VERSION" == "1.9.4" ]] \
         || fail_self_test "version pin drifted"
-    [[ "$GRPCURL_ASSET" == "grpcurl_1.9.1_linux_x86_64.tar.gz" ]] \
+    [[ "$GRPCURL_ASSET" == "grpcurl_1.9.4_linux_x86_64.tar.gz" ]] \
         || fail_self_test "archive name drifted"
-    [[ "$GRPCURL_URL" == "https://github.com/fullstorydev/grpcurl/releases/download/v1.9.1/grpcurl_1.9.1_linux_x86_64.tar.gz" ]] \
+    [[ "$GRPCURL_URL" == "https://github.com/fullstorydev/grpcurl/releases/download/v1.9.4/grpcurl_1.9.4_linux_x86_64.tar.gz" ]] \
         || fail_self_test "release URL drifted"
     [[ "$GRPCURL_ATTEMPTS" -eq 3 ]] \
         || fail_self_test "retry bound drifted"
@@ -145,7 +145,7 @@ self_test() (
     mkdir -p "$source_dir"
     cat >"$source_dir/grpcurl" <<'EOF'
 #!/usr/bin/env sh
-printf '%s\n' 'grpcurl v1.9.1' >&2
+printf '%s\n' 'grpcurl v1.9.4' >&2
 EOF
     chmod +x "$source_dir/grpcurl"
     # The extra gzip member makes the full fixture distinct while its prefix

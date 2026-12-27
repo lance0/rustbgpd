@@ -280,7 +280,7 @@ class BundleIrbOracleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             oracle.kernel_neighbor(good["kernel-neighbors.json"], alternate)
         with self.assertRaises(ValueError):
-            oracle.kernel_fdb(good["fdb.txt"], alternate)
+            oracle.kernel_fdb(good["fdb.txt"], alternate, IRB_MACS)
         for row in good["routes.json"]:
             if row["route_type"] == 5 and row["peer_address"] == "10.0.119.2":
                 row["extended_communities"][2] = int("0603021122334455", 16)
@@ -860,7 +860,17 @@ class BundleIrbOracleTests(unittest.TestCase):
                     "\n".join(line for line in good.splitlines() if "vxlan10010 " not in line),
                     good + "\n00:00:00:00:00:00 dev l3vxlan50120 dst 192.0.2.2 self permanent"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                oracle.kernel_fdb(bad, REMOTE_MAC)
+                oracle.kernel_fdb(bad, REMOTE_MAC, IRB_MACS)
+
+    def test_managed_irb_mac_requires_both_rows_on_the_advertised_member(self):
+        text = snapshot()["fdb.txt"]
+        mac = IRB_MACS[10]
+        master = f"\n{mac} dev vxlan10010 vlan 10 extern_learn master brbundle"
+        tunnel = f"\n{mac} dev vxlan10010 dst 192.0.2.2 self extern_learn permanent"
+        oracle.kernel_fdb(text + master + tunnel, REMOTE_MAC, IRB_MACS)
+        for extra in (master, tunnel, master + tunnel.replace("192.0.2.2", "192.0.2.3")):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                oracle.kernel_fdb(text + extra, REMOTE_MAC, IRB_MACS)
 
     def test_state_rejects_unrelated_extra_managed_l2_mac(self):
         for tag in (10, 20):
@@ -890,7 +900,7 @@ class BundleIrbOracleTests(unittest.TestCase):
         text = snapshot()["fdb.txt"] + (
             "\n02:de:ad:01:20:99 dev vxlan10010 master brbundle"
             "\n02:aa:bb:01:19:01 dev access20 vlan 20 master brbundle permanent")
-        oracle.kernel_fdb(text, REMOTE_MAC)
+        oracle.kernel_fdb(text, REMOTE_MAC, IRB_MACS)
 
     def test_member_identity_and_ip_vrf_status_cannot_substitute_for_proof(self):
         good = snapshot()
@@ -1062,6 +1072,17 @@ class BundleIrbOracleTests(unittest.TestCase):
                     default["next-hop"][0]["tunnel"] = []
                 with self.assertRaises((ValueError, KeyError, TypeError)):
                     oracle.vendor_l3_fib(observation["srl-tenant.json"], observation["srl-default-fib.json"])
+
+    def test_underlay_can_omit_empty_encapsulation_but_cannot_select_a_vni(self):
+        observation = vendor_snapshot()
+        tenant = observation["srl-tenant.json"]
+        underlay = observation["srl-default-fib.json"]
+        hop = underlay["network-instance"][0]["route-table"]["next-hop"][0]
+        encap = hop.pop("vxlan-encapsulation")
+        oracle.vendor_l3_fib(tenant, underlay)
+        hop["vxlan-encapsulation"] = dict(encap, vni=50120)
+        with self.assertRaisesRegex(ValueError, "terminal tunnel identity"):
+            oracle.vendor_l3_fib(tenant, underlay)
 
     def test_vendor_optional_flags_preserve_required_route_programming(self):
         observation = vendor_snapshot()

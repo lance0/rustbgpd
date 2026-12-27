@@ -1,11 +1,11 @@
-// Minimal read-only binary ListPath schema, matching GoBGP v3.37.0:
-// https://github.com/osrg/gobgp/blob/v3.37.0/api/gobgp.proto
-// Deliberately omits unused fields. enable_only_binary avoids typed Any
-// conversion, whose reverse L2 Service conversion is missing in this pin.
+// Minimal read-only binary ListPath schema, matching GoBGP v4.12.0:
+// https://github.com/osrg/gobgp/blob/v4.12.0/proto/api/gobgp.proto
+// Deliberately omits unused fields. enable_only_binary returns the stored
+// NLRI and path attributes without the CLI's typed conversion.
 syntax = "proto3";
-package apipb;
+package api;
 
-service GobgpApi {
+service GoBgpService {
   rpc ListPath(ListPathRequest) returns (stream ListPathResponse);
 }
 message Family {

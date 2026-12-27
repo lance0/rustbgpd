@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M74 interop test — VPNv4 route reflection against GoBGP v3.
+# M74 interop test — VPNv4 route reflection against GoBGP v4.
 #
 # ADR-0077 §9 release gate. Validates:
 #   1. VPNv4 (SAFI 128) iBGP sessions establish to both RR clients with the

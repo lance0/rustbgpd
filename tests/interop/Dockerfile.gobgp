@@ -1,9 +1,9 @@
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS gobgp-release
 
 ARG TARGETARCH
-ENV GOBGP_VERSION=3.37.0
-ARG GOBGP_AMD64_SHA256=e20b2a155fe14450b9fe37e5c1a1d1bfe101eb479645f5bbea860a8fde30e522
-ARG GOBGP_ARM64_SHA256=0aaa2da6e4dcaaf57e3d0e64eae14946292b0a5894d80ef3b7ebde3bf52beb29
+ENV GOBGP_VERSION=4.12.0
+ARG GOBGP_AMD64_SHA256=d8c13378acab82f2c962b1dc865b431f0c3f111cd027099f3b8da3f0a5ec6e8c
+ARG GOBGP_ARM64_SHA256=f9709506edff175f91afada711b680fafb24cb44717b5fd384ff905c5eddaa81
 
 RUN timeout -k 10 300 apt-get update && timeout -k 10 300 apt-get install -y --no-install-recommends \
     ca-certificates \

@@ -12,8 +12,8 @@ from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import wire  # noqa: E402
-from histories import RT  # noqa: E402
-from known import canonical  # noqa: E402
+from histories import ROUTER, RT  # noqa: E402
+from known import canonical, table_difference  # noqa: E402
 from lifecycle import TAG  # noqa: E402
 from sessions import SessionRun  # noqa: E402
 from speaker import Run  # noqa: E402
@@ -76,18 +76,15 @@ class KnownDifferences(unittest.TestCase):
             s.table.clear()
         self.assertEqual(step(run, ["recover", "a", "none", "no-f"]), (3, 0))
 
-    def test_denied_replacement_is_known_until_the_source_withdraws_it(self):
+    def test_retained_add_path_export_after_denial_is_unexplained(self):
         run = start(SessionRun, "add", "go", "reload")
         run.change(change("a", 1, med=1))
         old = canonical(run.routes["a"]["v4", KEY, 1])
         run.deny = True
         run.sessions["go"]["x"].table["v4", KEY, 1] = old
-        self.assertEqual(step(run, change("a", 1, comm=[TAG])), (1, 1))
-        self.assertEqual(step(run, change("b", 1, key="10.1.2.0/24")), (0, 0))
-        self.assertEqual(step(run, change("a", 1, med=2, comm=[TAG])), (0, 0))
-        self.assertEqual(step(run, change("a", 1)), (1, 0))
+        self.assertEqual(step(run, change("a", 1, comm=[TAG])), (1, 0))
 
-    def test_denied_reannouncement_cannot_revive_a_withdrawn_replacement(self):
+    def test_denied_reannouncement_after_withdrawal_is_unexplained(self):
         run = start(SessionRun, "add", "go", "reload")
         run.deny = True
         run.change(change("a", 1, med=1))
@@ -95,7 +92,7 @@ class KnownDifferences(unittest.TestCase):
         table = run.sessions["go"]["x"].table
         old = table[route] = canonical(run.routes["a"][route])
         denied = change("a", 1, comm=[TAG])
-        self.assertEqual(step(run, denied), (1, 1))
+        self.assertEqual(step(run, denied), (1, 0))
         table.clear()
         self.assertEqual(step(run, change("a", 1)), (0, 0))
         table[route] = old
@@ -130,7 +127,7 @@ class KnownDifferences(unittest.TestCase):
         self.assertEqual(step(run, change("a", key="10.1.2.0/24")), (0, 0))
         self.assertEqual(step(run, change("b")), (1, 0))
 
-    def test_former_client_path_stays_known_while_the_nonclient_wins(self):
+    def test_former_client_path_after_nonclient_wins_is_unexplained(self):
         run = start(Run, "rr", "go")
         path = {p: canonical(dict(oid=PEERS[p], med=1)) for p in "ac"}
         for ss in run.sessions.values():
@@ -139,11 +136,25 @@ class KnownDifferences(unittest.TestCase):
         for ss in run.sessions.values():
             ss["x"].table["v4", KEY, 0] = path["c"]
         run.settle.side_effect = lambda _: run.sessions["rust"]["y"].table.clear()
-        self.assertEqual(step(run, change("c", med=1)), (1, 1))
-        self.assertEqual(step(run, change("b", key="10.1.3.0/24")), (0, 0))
-        for ss in run.sessions.values():
-            ss["x"].table.clear()
-        self.assertEqual(step(run, change("c")), (1, 0))
+        self.assertEqual(step(run, change("c", med=1)), (1, 0))
+
+    def test_partial_bit_difference_is_explained_only_for_route_server(self):
+        for role, reflected in (("rr", True), ("rs", False)):
+            with self.subTest(role=role):
+                run = start(Run, role, "go")
+                attrs = dict(
+                    nh=PEERS["b"], path=[65101, 64496], origin=0, lp=100,
+                    unknown=[[0xC0, 241, "1100ff"]],
+                )
+                run.sessions["rust"]["b"].sent["v4", KEY, 0] = attrs
+                path = dict(attrs, oid=PEERS["b"], cluster=[ROUTER]) if reflected else attrs
+                row = (
+                    "go", "y", "v4", KEY,
+                    [canonical(dict(path, unknown=[[0xE0, 241, "1100ff"]]))],
+                    [canonical(path)],
+                )
+                expected = None if reflected else "go-partial"
+                self.assertEqual(table_difference(run, ["change", "b"], row), expected)
 
 
 class ExactRead(unittest.TestCase):

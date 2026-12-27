@@ -10,7 +10,7 @@ inputs:
   version:
     description: "Exact GoBGP release version"
     required: false
-    default: "3.37.0"
+    default: "4.12.0"
 outputs:
   sha256:
     description: "Canonical archive SHA-256"

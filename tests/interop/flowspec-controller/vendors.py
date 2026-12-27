@@ -13,8 +13,8 @@ from uuid import uuid4
 sys.path.append(str(Path(__file__).resolve().parents[1] / 'scripts'))
 from qualify_vpn_flowspec_gobgp import FAMILIES, expected_gobgp
 
-FRR = 'quay.io/frrouting/frr:10.7.1'
-GOBGP = os.getenv('GOBGP_IMAGE', 'gobgp:v4.11.0-m104')
+FRR = 'quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2'
+GOBGP = os.getenv('GOBGP_IMAGE', 'gobgp:v4.12.0-m104')
 
 
 def docker(*args):

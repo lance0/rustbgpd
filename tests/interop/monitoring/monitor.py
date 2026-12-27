@@ -203,7 +203,8 @@ scrape_configs:
     password = secrets.token_hex(16)
     auth = "Basic " + base64.b64encode(f"admin:{password}".encode()).decode()
     launch(7, "-e", f"GF_SECURITY_ADMIN_PASSWORD={password}", "-e", "GF_PLUGINS_PREINSTALL_DISABLED=true",
-           "grafana/grafana:13.4.0")
+           "grafana/grafana:13.4.1@"
+           "sha256:5733544633c2af3000acf7cb689848aaa9a87f8562d15e3f27b3f0f1341263a7")
     frr = f"""router bgp 65004
  bgp router-id {ip(4)}
  no bgp ebgp-requires-policy
@@ -217,7 +218,7 @@ scrape_configs:
   network 192.0.2.0/24
  exit-address-family
 """
-    launch(4, "-v", config("bgpd.conf", frr), "quay.io/frrouting/frr:10.7.1",
+    launch(4, "-v", config("bgpd.conf", frr), "quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2",
            "/usr/lib/frr/bgpd", "-S", "-Z", "-n", "-f", "/bgpd.conf")
     bird_conf = f"""router id {ip(5)};
 protocol device {{}}
@@ -241,7 +242,7 @@ protocol static excess {{ disabled; ipv4;
             for i in range(1_000_000):
                 table.write(f"route 10.{i >> 16}.{(i >> 8) & 255}.{i & 255}/32 blackhole;\n")
             table.write("}\n")
-    bird = launch(5, "-v", bird_mount, "bird:v2.19.3-m104", "bird", "-d", "-c", "/bird.conf")
+    bird = launch(5, "-v", bird_mount, "bird:v2.20.1-m104", "bird", "-d", "-c", "/bird.conf")
     launch(6, "-v", config("prometheus.yml", scrape), "-v", config("alerts.yml", rules),
            PROMETHEUS, "--config.file=/prometheus.yml")
     nodes = {}

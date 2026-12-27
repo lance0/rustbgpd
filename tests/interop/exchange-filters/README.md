@@ -3,7 +3,7 @@
 Do members of a rendered route server receive exactly the routes that the
 documentation promises, also after changes? Each random exchange compares
 rustbgpd, a Python reference and handwritten BIRD 2 filters. From the repository
-root, with Docker, `python:3-slim` and `bird:v2.19.3-m104`
+root, with Docker, `python:3-slim` and `bird:v2.20.1-m104`
 ([build](../m104-arouteserver-current-rs-differential/README.md)):
 
 ```sh

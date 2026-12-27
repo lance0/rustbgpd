@@ -3,7 +3,7 @@
 Run from the repository root on Linux with Python 3.11+, Docker, TCP MD5
 support and an unused private /24. Build `rbgp` and `rustbgpd` for Linux.
 Have the images in [daemon-comparison](../daemon-comparison/compare.py)
-locally: FRR 10.7.1, BIRD 2.19.3 and 3.3.3, GoBGP 4.11.0, Ubuntu 24.04
+locally: FRR 10.7.1, BIRD 2.20.1 and 3.4.1, GoBGP 4.12.0, Ubuntu 24.04
 and Python 3.12 slim. The driver never pulls images.
 
 ```sh

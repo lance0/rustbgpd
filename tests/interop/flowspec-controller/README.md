@@ -31,7 +31,7 @@ log and UPDATEs. Set `dir` to that directory and remove steps from a copy of
 `steps.json` to reduce a failure. Concurrent calls can finish in either order.
 
 `--vendors` runs a separate destination-prefix and rate history with the
-same checks and live router RIB reads. Load `quay.io/frrouting/frr:10.7.1`
-and [build the GoBGP 4.11.0 image](../m104-arouteserver-current-rs-differential/README.md)
+same checks and live router RIB reads. Load `quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2`
+and [build the GoBGP 4.12.0 image](../m104-arouteserver-current-rs-differential/README.md)
 or set `GOBGP_IMAGE` to its local tag. The containers use a temporary Docker
 bridge. No forwarding or installation check runs.

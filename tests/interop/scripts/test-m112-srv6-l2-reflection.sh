@@ -142,12 +142,11 @@ rr_state() {
 
 observer_state() {
     local phase=$1
-    # GLOBAL table and only-binary output bypass GoBGP's typed L2 reverse
-    # conversion. jq -s preserves a successful empty server stream as [].
+    # jq -s preserves a successful empty server stream as [].
     grpcurl -plaintext -max-time 5 -import-path tests/interop/configs \
         -proto gobgp-m112-listpath.proto \
-        -d '{"table_type":0,"family":{"afi":25,"safi":70},"enable_only_binary":true}' \
-        "$SINK_ADDR" apipb.GobgpApi/ListPath \
+        -d '{"table_type":1,"family":{"afi":25,"safi":70},"enable_only_binary":true}' \
+        "$SINK_ADDR" api.GoBgpService/ListPath \
         | jq -s . >"$ARTIFACT_DIR/observer-current.json" \
         && python3 "$SCRIPT_DIR/m112_capture_oracle.py" observer "$ARTIFACT_DIR/observer-current.json" \
             --phase "$phase" >"$ARTIFACT_DIR/observer-current-check.json" 2>"$ARTIFACT_DIR/observer-current-error.log"
@@ -218,7 +217,7 @@ main() {
     docker exec "$RUSTBGPD" rustbgpd --check --strict /etc/rustbgpd/config.toml
     docker exec "$SINK" gobgpd -d -f /config/gobgp.toml
     docker exec "$SINK" gobgpd --version >"$ARTIFACT_DIR/gobgp-version.txt"
-    grep -qx 'gobgpd version 3\.37\.0' "$ARTIFACT_DIR/gobgp-version.txt"
+    grep -qx 'gobgpd version 4\.12\.0' "$ARTIFACT_DIR/gobgp-version.txt"
     docker exec "$RUSTBGPD" rustbgpd --version >"$ARTIFACT_DIR/rustbgpd-version.txt"
     SINK_ADDR="$(resolve_ip "$SINK"):50051"
     start_capture

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M123: RFC 9785 Don't-Preempt between rustbgpd and SR Linux 25.10.1 on one
+# M123: RFC 9785 Don't-Preempt between rustbgpd and SR Linux 26.7.2 on one
 # all-active ES behind a real LACP CE. Each phase snapshots both PEs' state
 # into $OUT/<phase> and m123_dont_preempt_oracle.py compares it.
 set -euo pipefail
@@ -83,11 +83,11 @@ trap finish EXIT
 for node in "$VTEP" "$CE"; do
     "$SCRIPT_DIR/../../../scripts/source-id.sh" --check "$(docker inspect -f '{{.Image}}' "$node")"
 done
-expected_srl='ghcr.io/nokia/srlinux:25.10.1@sha256:bc8112667b5a87bee5039ade65b504ac2ef35511210d0675db6c7b0754e8cc4c'
+expected_srl='ghcr.io/nokia/srlinux:26.7.2@sha256:0096fe3ebcafabb7253492e2060425fe027a168e0e066766d1e85efbb0b48be8'
 test "$(docker inspect -f '{{.Image}}' "$SRL")" = "$(docker image inspect -f '{{.Id}}' "$expected_srl")"
 srl 'show version' > "$OUT/srl-version.txt"
-grep -Fx 'Software Version     : v25.10.1' "$OUT/srl-version.txt"
-grep -Fx 'Build Number         : 399-g90c1dbe35ef' "$OUT/srl-version.txt"
+grep -Fx 'Software Version     : v26.7.2' "$OUT/srl-version.txt"
+grep -Fx 'Build Number         : 519-g94fbd638fa8' "$OUT/srl-version.txt"
 resolve_grpc_addr
 
 # A phase whose SR Linux role-change stamp pins a later phase first waits for

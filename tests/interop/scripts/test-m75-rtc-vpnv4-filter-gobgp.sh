@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # M75 interop test — RT-Constrain (RFC 4684) VPNv4 and EVPN reflection filtering
-# against GoBGP v3.
+# against GoBGP v4.
 #
 # Validates:
 #   1. iBGP sessions establish to all three RR clients; SAFI 128 negotiated
@@ -33,8 +33,7 @@
 # initially receives only blue, sink2 receives both tenants, and the sink's
 # red route appears/disappears with red RTC membership.
 #
-# iBGP-only on purpose: GoBGP's eBGP RTC handling is broken upstream
-# (gobgp #2427).
+# All three peers are iBGP clients of the reflector.
 #
 # Prerequisites:
 #   - docker build --target dev -t rustbgpd:dev .
@@ -204,21 +203,8 @@ assert_family_absent() {
 # self-originated default RTC NLRI: GoBGP must ACCEPT it into adj-in. A
 # malformed default (no empty AS_PATH) is treated-as-withdraw instead
 # (gobgpd.log: "well-known mandatory attributes are not present. type : 2").
-wait_default_rtc_accepted() {
-    local container=${1:?} rr=${2:?} label=${3:?}
-    log "Waiting for $label to accept the RR's default RTC NLRI into adj-in..."
-    for i in $(seq 1 30); do
-        if gobgp "$container" neighbor "$rr" adj-in -a rtc | grep -i "default" >/dev/null; then
-            ok "$label accepted the RR's default RTC NLRI (attempt $i)"
-            return 0
-        fi
-        sleep 2
-    done
-    fail "$label never accepted the RR's default RTC NLRI (AS_PATH regression? check gobgpd.log for 'treated as withdraw')"
-    gobgp "$container" neighbor "$rr" adj-in -a rtc || true
-    docker exec "$container" sh -c 'grep "treated as withdraw" /tmp/gobgpd.log' >&2 || true
-    return 1
-}
+# shellcheck source=tests/interop/scripts/gobgp-rtc.sh
+source "$SCRIPT_DIR/gobgp-rtc.sh"
 
 rustbgpd_rd_count() {
     local rd=${1:?}
@@ -423,7 +409,7 @@ test_rtc_reflection() {
     # to its session address.
     for i in $(seq 1 30); do
         if gobgp "$GOBGP_SRC" global rib -a rtc -j | jq -e \
-            --arg key "65001:$SINK_EXTRA_RT" --arg rr "$RR_ADDR" '
+            --arg key "65001:$SINK_EXTRA_RT/96" --arg rr "$RR_ADDR" '
             .[$key] | length == 1 and (.[0].attrs
                 | any(.type == 9 and .value == $rr)
                   and any(.type == 14 and .nexthop == $rr))' >/dev/null; then
@@ -479,12 +465,8 @@ test_evpn_filtering() {
     fi
 }
 
-# Widen/narrow drive the sink's red membership via `global rib add/del -a
-# rtc` rather than `vrf add/del red`: GoBGP 3.37.0 SEGFAULTs in
-# table.(*Table).deleteRTCPathsByVrf on `vrf del` while the RR's default
-# RTC NLRI sits in its table (upstream bug, nil RouteTarget on the default).
-# The wire-level RR behavior under test — SAFI-132 announce/withdraw driving
-# delta VPN UPDATEs — is identical either way.
+# A VRF uses the local AS. Inject the /96 directly to test a different
+# origin AS, then exercise VRF-derived membership separately.
 test_widen_without_reset() {
     log "Test 6: widening sink's membership (add RTC $RED_RT) delivers red with zero flaps"
     local flap_before
@@ -512,6 +494,18 @@ test_narrow_withdraws() {
         fail "sink lost the blue route alongside the red withdraw"
     fi
     assert_no_flap "$flap_before" "narrow"
+}
+
+test_vrf_membership() {
+    local flap_before
+    flap_before=$(sink_flap_count)
+    gobgp "$GOBGP_SINK" vrf add red rd "$RED_RD" rt both "$RED_RT"
+    wait_vpnv4_key "$GOBGP_SINK" "${RED_RD}:${RED_PREFIX}" "sink after VRF add"
+    gobgp "$GOBGP_SINK" vrf del red
+    wait_vpnv4_key_gone "$GOBGP_SINK" "${RED_RD}:${RED_PREFIX}" "sink after VRF delete"
+    wait_vpnv4_key "$GOBGP_SINK" "${BLUE_RD}:${BLUE_PREFIX}" "sink after VRF delete"
+    wait_default_rtc_accepted "$GOBGP_SINK" "10.0.1.1" "sink after VRF delete"
+    assert_no_flap "$flap_before" "VRF add/delete"
 }
 
 # The default RTC NLRI matches every RT: injecting it re-delivers red;
@@ -615,6 +609,7 @@ main() {
     test_evpn_filtering
     test_widen_without_reset
     test_narrow_withdraws
+    test_vrf_membership
     test_default_rtc_injection
     test_no_dataplane_install
     test_no_update_storm

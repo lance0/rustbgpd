@@ -4,7 +4,7 @@ inputs:
   version:
     description: "Exact GoBGP source commit"
     required: false
-    default: "53ceb78fe284018ce83a92f3039198f0a86dc823"
+    default: "e78a9d035be175006bd7da28a1af13464f8ee3a1"
 outputs:
   sha256:
     description: "Canonical source archive SHA-256"

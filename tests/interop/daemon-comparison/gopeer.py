@@ -1,4 +1,4 @@
-"""GoBGP v4.11.0 foreground daemon and TOML configuration."""
+"""GoBGP v4.12.0 foreground daemon and TOML configuration."""
 
 _ROUTER_ID = "10.254.0.1"
 _RS_AS = {"a": 65101, "b": 65101, "c": 65103, "x": 65104, "y": 65105, "z": 65106}

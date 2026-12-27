@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Owned-container VPN FlowSpec receipt; no installation or traffic claim.
 
-Provide an already-built daemon and the checksum-pinned GoBGP 4.11.0 release
+Provide an already-built daemon and the checksum-pinned GoBGP 4.12.0 release
 binaries. Pre-pull ubuntu:24.04 and nicolaka/netshoot:v0.14; no image is built.
 Run from the candidate repository with --binary, --binary-sha256, --source-id,
 --gobgp-dir and a new --output directory. Containers and their network are
 removed on exit. The nonzero-offset comparator probe is a separate verdict:
-GoBGP 4.11.0 does not implement RFC 8956's shortened pattern encoding.
+GoBGP 4.12.0 does not implement RFC 8956's shortened pattern encoding.
 Container CPU affinity follows the invoking process (use taskset when needed).
 Exit zero requires the core checks and both offset captures to complete; read
 the separate FAIL comparator verdict before making a support claim.
@@ -35,8 +35,8 @@ FAMILIES = {
 }
 ENUMS = {number: "ADDRESS_FAMILY_" + family[3].upper() for number, family in FAMILIES.items()}
 GOBGP_HASHES = {
-    "gobgp": "f2a64916729cb019a6b1b8e1ff83cbf2653d93eae1c5ece498e586bf26afab93",
-    "gobgpd": "58127efa0ff1aaeadfbb802c771b18134c401c8c16229b6d3d2ab30935f288b2",
+    "gobgp": "5b7f14a7c4f70ccb77f2e253ee95e002f30f2c94aa819b3251b9d34be618792c",
+    "gobgpd": "cb0cf8fcc7876f3194f5e20af976276581f8e2fad32b33e83039235b03efd898",
 }
 RUNTIME = "ubuntu@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852"
 CAPTURE = (
@@ -383,8 +383,8 @@ class Lab:
                 "candidate_dirty": bool(
                     self.command("git", "-C", str(self.root), "status", "--porcelain").strip()
                 ),
-                "gobgp_version": "4.11.0",
-                "gobgp_source": "53ceb78fe284018ce83a92f3039198f0a86dc823",
+                "gobgp_version": "4.12.0",
+                "gobgp_source": "e78a9d035be175006bd7da28a1af13464f8ee3a1",
                 "gobgp_binaries": GOBGP_HASHES,
                 "images": images,
             },
@@ -478,7 +478,7 @@ class Lab:
                 for binary in GOBGP_HASHES:
                     need(
                         self.docker(name, f"/gobgp/{binary}", "--version").strip()
-                        == f"{binary} version 4.11.0",
+                        == f"{binary} version 4.12.0",
                         f"{binary} runtime version differs",
                     )
                 self.ready(name, ["/gobgp/gobgp", "global"])
@@ -823,7 +823,7 @@ connect-retry = 1
             check_gobgp(peer, [desired], 14, self.addresses["daemon"])
             verdict = {"result": "PASS", "reason": "GoBGP decoded the complete RFC offset rule"}
         except (ValueError, KeyError) as error:
-            verdict = {"result": "FAIL", "reason": f"GoBGP 4.11.0 nonzero-offset decode: {error}"}
+            verdict = {"result": "FAIL", "reason": f"GoBGP 4.12.0 nonzero-offset decode: {error}"}
         self.save("offset-verdict.json", verdict)
         self.docker(
             self.nodes["peer"],
@@ -865,10 +865,10 @@ connect-retry = 1
             "vendor-offset-verdict.json",
             {
                 "result": "FAIL",
-                "reason": "GoBGP 4.11.0 emits 13 pattern octets; RFC 8956 requires 5 for length 104 offset 64",
+                "reason": "GoBGP 4.12.0 emits 13 pattern octets; RFC 8956 requires 5 for length 104 offset 64",
                 "expected_nlri": expected_nlri(dict(desired, rd="64500:902")).hex(),
                 "observed_nlri": vendor_bytes,
-                "source": "https://github.com/osrg/gobgp/blob/53ceb78fe284018ce83a92f3039198f0a86dc823/pkg/packet/bgp/bgp.go",
+                "source": "https://github.com/osrg/gobgp/blob/e78a9d035be175006bd7da28a1af13464f8ee3a1/pkg/packet/bgp/bgp.go",
                 "standard": "https://www.rfc-editor.org/rfc/rfc8956.html#section-3.8.1",
             },
         )

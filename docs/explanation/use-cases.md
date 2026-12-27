@@ -98,8 +98,9 @@ Edge routers (Juniper MX, Arista 7xxx, Cisco ASR)
 Traffic dropped at line rate
 ```
 
-**FastNetMon cut-over:** FastNetMon Community ≥ 1.2.10 has a native rustbgpd
-action; older FastNetMon releases use `rustbgpd-gobgp-bridge`. Either path uses
+FastNetMon Community 1.2.10 can use a native rustbgpd action when built with
+`ENABLE_RUSTBGPD_SUPPORT`. The official Debian 12 package and older releases
+use `rustbgpd-gobgp-bridge`. Either path uses
 the injection API; injected routes remain process-local and must be re-injected
 after a rustbgpd restart unless your controller reconciles them.
 

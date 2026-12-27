@@ -27,11 +27,11 @@
 #
 # First-AS relaxation per stack (RFC 7947 §2.2.2.1 client-side
 # requirement):
-#   FRR 10.7.0:  per-neighbor `no neighbor X enforce-first-as`
+#   FRR 10.7.1:  per-neighbor `no neighbor X enforce-first-as`
 #                (global `no bgp enforce-first-as` alone is
 #                insufficient — the M19 finding)
-#   BIRD 2.19.3: `enforce first as off` (also the default)
-#   GoBGP 4.11.0: no first-AS enforcement exists; nothing to disable
+#   BIRD 2.20.1: `enforce first as off` (also the default)
+#   GoBGP 4.12.0: no first-AS enforcement exists; nothing to disable
 #
 # Cross-subnet static routes make the preserved BGP NEXT_HOPs
 # resolvable for this control-plane receipt. M83 sends no data-plane
@@ -39,9 +39,9 @@
 #
 # Usage:
 #   docker build --target dev -t rustbgpd:dev .
-#   docker build -t bird:v2.19.3-m83 -f tests/interop/Dockerfile.bird2 tests/interop
-#   docker build --build-arg TARGETARCH=amd64 --build-arg GOBGP_VERSION=4.11.0 --build-arg GOBGP_SHA256=b45eefb6f8cb662740efa99631f14bac23c9ea8cca158843293a3ecb5cbc72b6 -t gobgp:v4.11.0-m83 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
-#   docker pull quay.io/frrouting/frr@sha256:a0ed0e4f8727631c8303dd9a4e8199b47464a17a5253135a2c622286aeaec46b
+#   docker build -t bird:v2.20.1-m83 -f tests/interop/Dockerfile.bird2 tests/interop
+#   docker build --build-arg TARGETARCH=amd64 --build-arg GOBGP_VERSION=4.12.0 --build-arg GOBGP_SHA256=d8c13378acab82f2c962b1dc865b431f0c3f111cd027099f3b8da3f0a5ec6e8c -t gobgp:v4.12.0-m83 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
+#   docker pull quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2
 #   containerlab deploy -t tests/interop/m83-routeserver-multistack.clab.yml
 #   bash tests/interop/scripts/test-m83-routeserver-multistack.sh
 #   containerlab destroy -t tests/interop/m83-routeserver-multistack.clab.yml
@@ -72,7 +72,7 @@ topology:
 
     bird:
       kind: linux
-      image: bird:v2.19.3-m83
+      image: bird:v2.20.1-m83
       cmd: sleep infinity
       binds:
         - ./configs/bird-m83.conf:/etc/bird/bird.conf:ro
@@ -85,7 +85,7 @@ topology:
 
     gobgp:
       kind: linux
-      image: gobgp:v4.11.0-m83
+      image: gobgp:v4.12.0-m83
       cmd: sleep infinity
       binds:
         - ./configs/gobgp-m83.toml:/config/gobgp.toml:ro
@@ -97,8 +97,8 @@ topology:
 
     frr:
       kind: linux
-      # quay.io/frrouting/frr:10.7.0, linux/amd64 manifest pinned for the receipt.
-      image: quay.io/frrouting/frr@sha256:a0ed0e4f8727631c8303dd9a4e8199b47464a17a5253135a2c622286aeaec46b
+      # quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2, linux/amd64 manifest pinned for the receipt.
+      image: quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2
       binds:
         - ./configs/frr-daemons:/etc/frr/daemons:ro
         - ./configs/frr-bgpd-m83.conf:/etc/frr/frr.conf:ro

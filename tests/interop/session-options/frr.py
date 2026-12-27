@@ -3,7 +3,7 @@
 import json
 from shlex import quote
 
-IMAGE = 'quay.io/frrouting/frr:10.7.1'
+IMAGE = 'quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2'
 
 
 def router(l):

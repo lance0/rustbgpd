@@ -61,7 +61,7 @@ topology:
 
     frr:
       kind: linux
-      image: quay.io/frrouting/frr:10.7.1
+      image: quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2
       binds:
         - ./configs/frr-daemons:/etc/frr/daemons:ro
         - ./configs/frr-bgpd-m84.conf:/etc/frr/frr.conf:ro
@@ -71,8 +71,8 @@ topology:
 
     routinator:
       kind: linux
-      # Routinator 0.15.2 (digest resolved from :latest on 2026-08-14)
-      image: nlnetlabs/routinator@sha256:bc57d6e973c3f34fec03ef6fec09e17e405f56f084bf2252a8d54bd2ff3ca597
+      # Routinator 0.16.2
+      image: nlnetlabs/routinator@sha256:425f5a6fce8e57960b89d28b7a8387b0677f789823922687686042f7ae369961
       binds:
         - ./configs/routinator-m84-slurm.json:/data/slurm.json:ro
       # Offline + deterministic: no TALs, data comes from the SLURM

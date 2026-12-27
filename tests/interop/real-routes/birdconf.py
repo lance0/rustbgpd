@@ -1,4 +1,4 @@
-"""BIRD 2.19.3 configuration for real-route replay."""
+"""BIRD 2.20.1 configuration for real-route replay."""
 
 from archive import DAEMON_AS, RECEIVERS, address
 

@@ -23,7 +23,7 @@ topology:
 
     exa-source:
       kind: linux
-      image: ghcr.io/exa-networks/exabgp@sha256:5554ac053766e66ca3b99eb6b66e83e32113913729a184dcbaf0cc4abd2f4244
+      image: ghcr.io/exa-networks/exabgp@sha256:0b15f2422da6a4345580e905ebd64691bad18a6effab13f4d3aa76ebbb6bc28a
       entrypoint: sleep
       cmd: infinity
       binds:
@@ -38,7 +38,7 @@ topology:
       kind: linux
       # This node runs only the independent bounded relay below; the image is
       # reused for its pinned Python runtime and iproute2 installation.
-      image: ghcr.io/exa-networks/exabgp@sha256:5554ac053766e66ca3b99eb6b66e83e32113913729a184dcbaf0cc4abd2f4244
+      image: ghcr.io/exa-networks/exabgp@sha256:0b15f2422da6a4345580e905ebd64691bad18a6effab13f4d3aa76ebbb6bc28a
       entrypoint: sleep
       cmd: infinity
       binds:
@@ -53,7 +53,7 @@ topology:
       kind: linux
       # Reuse the pinned Python runtime image, but not ExaBGP's BGP stack: the
       # receiving speaker and decoder are the independent script bound below.
-      image: ghcr.io/exa-networks/exabgp@sha256:5554ac053766e66ca3b99eb6b66e83e32113913729a184dcbaf0cc4abd2f4244
+      image: ghcr.io/exa-networks/exabgp@sha256:0b15f2422da6a4345580e905ebd64691bad18a6effab13f4d3aa76ebbb6bc28a
       entrypoint: sleep
       cmd: infinity
       binds:

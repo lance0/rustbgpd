@@ -1,4 +1,4 @@
-# Local vendor import and datapath qualification; SR Linux is pinned to 25.10.1.
+# Local vendor import and datapath qualification; SR Linux is pinned to 26.7.2.
 name: m119-evpn-bundle-vtep-srlinux
 
 topology:
@@ -23,7 +23,7 @@ topology:
 
     srl:
       kind: nokia_srlinux
-      image: ghcr.io/nokia/srlinux:25.10.1@sha256:bc8112667b5a87bee5039ade65b504ac2ef35511210d0675db6c7b0754e8cc4c
+      image: ghcr.io/nokia/srlinux:26.7.2@sha256:0096fe3ebcafabb7253492e2060425fe027a168e0e066766d1e85efbb0b48be8
       startup-config: ./configs/srl-m119-bundle.cli
 
     client:

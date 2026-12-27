@@ -26,10 +26,10 @@ source "$SCRIPT_DIR/test-lib.sh"
 BIRD="clab-${TOPO}-bird"
 FRR="clab-${TOPO}-frr"
 BIRD_IMAGE="bird:m101"
-FRR_IMAGE="quay.io/frrouting/frr@sha256:f90d26a9fd5c14fc5795a73b4254ac88bc3186c45bbeb220a225fb6182de812c"
+FRR_IMAGE="quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2"
 BIRD_SOURCE_VERSION=$("$SCRIPT_DIR/../../../.github/scripts/archive-pin.sh" --bird3-version)
 BIRD_VERSION="BIRD version ${BIRD_SOURCE_VERSION}"
-FRR_VERSION="bgpd version 10.3.1_git"
+FRR_VERSION="bgpd version 10.7.1_git"
 BIRD_ADDR="10.101.1.2"
 FRR_ADDR="10.101.2.2"
 RS_FRR_ADDR="10.101.2.1"
@@ -140,8 +140,8 @@ preflight_identities_and_configs() {
         echo "ERROR: BIRD ${BIRD_SOURCE_VERSION} rejected the M101 configuration" >&2
         return 1
     }
-    docker exec "$FRR" /usr/lib/frr/bgpd -C -f /etc/frr/frr.conf >/dev/null 2>&1 || {
-        echo "ERROR: FRR 10.3.1 rejected the M101 configuration" >&2
+    frr_config_check "$FRR" || {
+        echo "ERROR: FRR 10.7.1 rejected the M101 configuration" >&2
         return 1
     }
     log "Both exact sleeping peer images and configurations passed preflight"
@@ -381,9 +381,9 @@ assert_initial_sessions() {
         fail "BIRD ${BIRD_SOURCE_VERSION} member session is not Established"
     fi
     if frr_established; then
-        ok "FRR 10.3.1 control-member session is Established"
+        ok "FRR 10.7.1 control-member session is Established"
     else
-        fail "FRR 10.3.1 control-member session is not Established"
+        fail "FRR 10.7.1 control-member session is not Established"
     fi
     BIRD_STATE_BEFORE=$(rs_neighbor_state "$BIRD_ADDR")
     FRR_STATE_BEFORE=$(rs_neighbor_state "$FRR_ADDR")

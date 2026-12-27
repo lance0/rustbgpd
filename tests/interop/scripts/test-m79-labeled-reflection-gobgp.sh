@@ -43,25 +43,18 @@
 #   7. Nothing is installed into any dataplane: no MPLS routes and no
 #      kernel routes derived from the labeled family on the RR.
 #
-# GoBGP CLI syntax note (v4.6.0): the labeled family takes the label
+# GoBGP CLI syntax note (v4.12.0): the labeled family takes the label
 # POSITIONALLY — `gobgp global rib add -a ipv4-labeled <prefix> <label>
 # nexthop <ip>` (no `label` keyword, unlike vpnv4); multi-label stacks are
 # slash-separated (`801/802`); the config-file family name is the
 # double-L "ipv4-labelled-unicast".
 #
-# GoBGP quirk (v4.6.0, upstream): a LABEL-ONLY change to an existing
-# labeled-unicast path is never put on the wire — GoBGP's own table and
-# adj-out views show the new label, but no UPDATE is sent (the peer's
-# updates_received counter stays flat), because the update-suppression
-# compare keys on prefix + path attributes and the label stack is neither.
-# The relabel test therefore changes a COMMUNITY alongside the label to
-# force the UPDATE out; the assertion target (rustbgpd replaces the
-# (prefix, path_id) row in place — new label, exactly one path end to end,
-# no withdraw churn, no flap) is rustbgpd behavior and unaffected.
+# The relabel changes only the label. The prefix and path ID still identify
+# one route, so the new label must reach the client without a withdrawal.
 #
 # Prerequisites:
 #   - docker build --target dev -t rustbgpd:dev .
-#   - docker build --build-arg GOBGP_VERSION=4.6.0 --build-arg GOBGP_SHA256=6d4491a85dfbaaab8d18bd6855be6b67a117a5a9670eea3ee9f7dddaf50e869c -t gobgp:bgpls -f tests/interop/Dockerfile.gobgp-v47 tests/interop
+#   - docker build --build-arg GOBGP_VERSION=4.12.0 --build-arg GOBGP_SHA256=d8c13378acab82f2c962b1dc865b431f0c3f111cd027099f3b8da3f0a5ec6e8c -t gobgp:bgpls -f tests/interop/Dockerfile.gobgp-v47 tests/interop
 #   - containerlab deployed:
 #       containerlab deploy -t tests/interop/m79-labeled-reflection-gobgp.clab.yml
 
@@ -462,11 +455,8 @@ test_relabel_implicit_replace() {
     local client_flaps
     client_flaps=$(flap_count "$CLIENT_ADDR")
 
-    # The community change rides along to defeat GoBGP's label-blind
-    # update suppression (see the header quirk note) — a label-only
-    # re-add never reaches the wire.
     gobgp "$GOBGP_PE" global rib add -a ipv4-labeled "$V4_PREFIX_A" "$LABEL_A2" \
-        community "65001:850" nexthop "$PE_ADDR"
+        nexthop "$PE_ADDR"
 
     wait_labeled_row ipv4_labeled_unicast "$V4_PREFIX_A" "[$LABEL_A2]" "$PE_ADDR" fresh "relabel"
     if [ "$(labeled_prefix_count "$V4_PREFIX_A")" -eq 1 ]; then

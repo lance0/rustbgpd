@@ -38,7 +38,7 @@
 #
 # Prerequisites:
 #   - docker build --target dev -t rustbgpd:dev .
-#   - docker build -t bird:2-bookworm -f tests/interop/Dockerfile.bird tests/interop
+#   - docker build -t bird:v2.20.1-m87 -f tests/interop/Dockerfile.bird2 tests/interop
 #   - docker build -t gobgp:interop -f tests/interop/Dockerfile.gobgp tests/interop
 #   - containerlab deploy -t tests/interop/m90-differential.clab.yml
 #   - grpcurl + jq installed on the host; cargo (builds rs-config-render)
@@ -63,9 +63,7 @@ RS_ADDR="192.0.2.9"
 # (arouteserver 1.23.2). Refresh with `docker pull` + `docker inspect
 # --format '{{index .RepoDigests 0}}'`, or override via M90_ARS_IMAGE.
 ARS_IMAGE="${M90_ARS_IMAGE:-pierky/arouteserver@sha256:ba0e9c0b541c63acf0765a08fd2e09c2bba9dc64af1f5bbdce7819e8d1c34d66}"
-# BIRD 2 target for arouteserver's renderer. Debian bookworm's bird2
-# package (the bird:2-bookworm image) is BIRD 2.0.12; 2.0.11 is the
-# nearest version `arouteserver bird --help` offers.
+# Keep the renderer target used for the original site; the runtime is BIRD 2.20.1.
 BIRD_TARGET_VERSION="${M90_BIRD_TARGET_VERSION:-2.0.11}"
 
 # ---------------------------------------------------------------------------

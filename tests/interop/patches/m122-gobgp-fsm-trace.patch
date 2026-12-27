@@ -1,6 +1,8 @@
+diff --git a/pkg/server/fsm.go b/pkg/server/fsm.go
+index a984671..3a4d318 100644
 --- a/pkg/server/fsm.go
 +++ b/pkg/server/fsm.go
-@@ -276,6 +276,7 @@
+@@ -279,6 +279,7 @@ func (s *adminStateRaw) CompareAndSwap(old, new adminState) bool {
  }
  
  func initializeConn(fsm *fsm, conn net.Conn) {
@@ -8,7 +10,7 @@
  	if err := setPeerConnTTL(fsm, conn); err != nil {
  		fsm.logger.Warn("cannot set TTL",
  			slog.String("State", fsm.state.String()),
-@@ -355,7 +356,7 @@
+@@ -358,7 +359,7 @@ func (ocm *outgoingConnManager) run(ch chan<- outgoingConn, delay time.Duration)
  			if ocm.ctx.Err() != nil {
  				// right after connectLoop() returns a connection, the context may be canceled.
  				if conn != nil {
@@ -17,7 +19,7 @@
  				}
  				return
  			}
-@@ -365,7 +366,7 @@
+@@ -368,7 +369,7 @@ func (ocm *outgoingConnManager) run(ch chan<- outgoingConn, delay time.Duration)
  			// after it sent its OPEN: the peer may keep this connection
  			// when it resolves a collision.
  			if !ocm.state.CompareAndSwap(bgp.BGP_FSM_CONNECT, bgp.BGP_FSM_OPENSENT) {
@@ -26,7 +28,7 @@
  				return
  			}
  
-@@ -379,7 +380,7 @@
+@@ -382,7 +383,7 @@ func (ocm *outgoingConnManager) run(ch chan<- outgoingConn, delay time.Duration)
  
  			conn.SetWriteDeadline(time.Now().Add(time.Second))
  			if _, err := conn.Write(b); err != nil {
@@ -35,7 +37,7 @@
  				ocm.state.Store(bgp.BGP_FSM_CONNECT)
  				continue
  			}
-@@ -408,13 +409,13 @@
+@@ -411,13 +412,13 @@ func (ocm *outgoingConnManager) run(ch chan<- outgoingConn, delay time.Duration)
  				if notif := ocm.notif.Load(); notif != nil {
  					_ = fsm.sendNotification(conn, notif)
  				} else {
@@ -45,13 +47,13 @@
  				return
  			case reason := <-reasonCh:
  				holdTimer.Stop()
- 				fsm.logger.Debug("outgoing connection IO error", slog.String("reason", reason.String()))
+ 				debuglog.Log(fsm.logger, "outgoing connection IO error", slog.Any("reason", debuglog.Lazy(reason)))
 -				conn.Close()
 +				m122Close(conn)
  				wg.Wait()
  				ocm.state.Store(bgp.BGP_FSM_CONNECT)
  				continue
-@@ -426,7 +427,7 @@
+@@ -429,7 +430,7 @@ func (ocm *outgoingConnManager) run(ch chan<- outgoingConn, delay time.Duration)
  					if notif != nil {
  						_ = fsm.sendNotification(conn, notif)
  					} else {
@@ -60,7 +62,7 @@
  					}
  					ocm.state.Store(bgp.BGP_FSM_CONNECT)
  					continue
-@@ -470,7 +471,7 @@
+@@ -473,7 +474,7 @@ func (ocm *outgoingConnManager) stop(notif *bgp.BGPMessage) {
  			if notif != nil {
  				_ = ocm.fsm.sendNotification(c.conn, notif)
  			} else {
@@ -69,7 +71,7 @@
  			}
  		default:
  			return
-@@ -970,6 +971,9 @@
+@@ -973,6 +974,9 @@ func (fsm *fsm) grNegotiated() gr.Negotiated {
  
  func (fsm *fsm) sendNotification(conn net.Conn, msg *bgp.BGPMessage) error {
  	body := msg.Body.(*bgp.BGPNotification)
@@ -79,7 +81,7 @@
  	if body.ErrorCode == bgp.BGP_ERROR_CEASE && (body.ErrorSubcode == bgp.BGP_ERROR_SUB_ADMINISTRATIVE_SHUTDOWN || body.ErrorSubcode == bgp.BGP_ERROR_SUB_ADMINISTRATIVE_RESET) {
  		communication, rest := decodeAdministrativeCommunication(body.Data)
  		fsm.logger.Info("sent notification",
-@@ -991,7 +995,7 @@
+@@ -994,7 +998,7 @@ func (fsm *fsm) sendNotification(conn net.Conn, msg *bgp.BGPMessage) error {
  	if err == nil {
  		fsm.bgpMessageStateUpdate(bgp.BGP_MSG_NOTIFICATION, false)
  	}
@@ -88,25 +90,30 @@
  	return err
  }
  
-@@ -1102,7 +1106,7 @@
- 			if !ok {
- 				break
+@@ -1117,11 +1121,11 @@ func (h *fsmHandler) idle(ctx context.Context) (bgp.FSMState, *fsmStateReason) {
+ 				default:
+ 					// Another connection from the peer is queued.
+ 					// active() takes that one.
+-					conn.Close()
++					m122Close(conn)
+ 				}
+ 				return bgp.BGP_FSM_ACTIVE, newfsmStateReason(fsmNewConnection, nil, nil)
  			}
 -			conn.Close()
 +			m122Close(conn)
  			fsm.logger.Warn("Closed an accepted connection", slog.String("State", fsm.state.String()))
  		case <-idleHoldTimer.C:
  			if fsm.adminState.Load() == adminStateUp {
-@@ -1213,7 +1217,7 @@
+@@ -1248,7 +1252,7 @@ func (h *fsmHandler) connectLoop(ctx context.Context, delay time.Duration) net.C
  			case <-ctx.Done():
- 				fsm.logger.Debug("stop connect loop")
+ 				debuglog.Log(fsm.logger, "stop connect loop")
  				if conn != nil {
 -					conn.Close()
 +					m122Close(conn)
  				}
  				return nil
  			default:
-@@ -1268,7 +1272,7 @@
+@@ -1303,7 +1307,7 @@ func (h *fsmHandler) active(ctx context.Context) (bgp.FSMState, *fsmStateReason)
  			b, _ := bgp.NewBGPKeepAliveMessage().Serialize()
  			result.conn.SetWriteDeadline(time.Now().Add(time.Second))
  			if _, err := result.conn.Write(b); err != nil {
@@ -115,7 +122,7 @@
  				fsm.logger.Warn("failed to send keepalive on outgoing connection", slog.String("Error", err.Error()))
  				// the manager was stopped, restart it
  				fsm.outgoingConnMgr = newOutGoingConnManager(ctx, fsm, connectRetryDelay(minConnectRetryInterval))
-@@ -1793,13 +1797,13 @@
+@@ -1828,13 +1832,13 @@ func (h *fsmHandler) opensent(ctx context.Context) (bgp.FSMState, *fsmStateReaso
  	for {
  		select {
  		case <-ctx.Done():
@@ -131,7 +138,7 @@
  			fsm.logger.Warn("Closed an accepted connection", slog.String("State", fsm.state.String()))
  		case e := <-recvChan:
  			nextState, reason, notif := fsm.handleOpen(e)
-@@ -1807,7 +1811,7 @@
+@@ -1842,7 +1846,7 @@ func (h *fsmHandler) opensent(ctx context.Context) (bgp.FSMState, *fsmStateReaso
  				if notif != nil {
  					_ = fsm.sendNotification(fsm.conn, notif)
  				} else {
@@ -140,7 +147,7 @@
  				}
  				return nextState, reason
  			}
-@@ -1830,7 +1834,7 @@
+@@ -1865,7 +1869,7 @@ func (h *fsmHandler) opensent(ctx context.Context) (bgp.FSMState, *fsmStateReaso
  			b, _ := bgp.NewBGPKeepAliveMessage().Serialize()
  			fsm.conn.SetWriteDeadline(time.Now().Add(time.Second))
  			if _, err := fsm.conn.Write(b); err != nil {
@@ -149,7 +156,7 @@
  				return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmWriteFailed, nil, nil)
  			}
  			// Stop trying to connect, unless the manager has moved to
-@@ -1876,14 +1880,14 @@
+@@ -1911,14 +1915,14 @@ func (h *fsmHandler) opensent(ctx context.Context) (bgp.FSMState, *fsmStateReaso
  			b, _ := bgp.NewBGPKeepAliveMessage().Serialize()
  			fsm.conn.SetWriteDeadline(time.Now().Add(time.Second))
  			if _, err := fsm.conn.Write(b); err != nil {
@@ -166,7 +173,7 @@
  			return bgp.BGP_FSM_IDLE, &err
  		case <-holdTimer.C:
  			m := bgp.NewBGPNotificationMessage(bgp.BGP_ERROR_HOLD_TIMER_EXPIRED, 0, nil)
-@@ -1899,7 +1903,7 @@
+@@ -1934,7 +1938,7 @@ func (h *fsmHandler) opensent(ctx context.Context) (bgp.FSMState, *fsmStateReaso
  			if err == nil {
  				switch stateOp.State {
  				case adminStateDown:
@@ -175,7 +182,7 @@
  					return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmAdminDown, nil, nil)
  				case adminStateUp:
  					h.fsm.logger.Error("code logic bug",
-@@ -1960,13 +1964,13 @@
+@@ -1995,13 +1999,13 @@ func (h *fsmHandler) openconfirm(ctx context.Context) (bgp.FSMState, *fsmStateRe
  	for {
  		select {
  		case <-ctx.Done():
@@ -191,7 +198,7 @@
  			fsm.logger.Warn("Closed an accepted connection", slog.String("State", fsm.state.String()))
  		case result := <-fsm.outgoingConnCh:
  			// The peer's OPEN arrived on our own connection while the
-@@ -1997,7 +2001,7 @@
+@@ -2032,7 +2036,7 @@ func (h *fsmHandler) openconfirm(ctx context.Context) (bgp.FSMState, *fsmStateRe
  			b, _ := bgp.NewBGPKeepAliveMessage().Serialize()
  			fsm.conn.SetWriteDeadline(time.Now().Add(time.Second))
  			if _, err := fsm.conn.Write(b); err != nil {
@@ -200,7 +207,7 @@
  				fsm.logger.Warn("failed to send keepalive on outgoing connection", slog.String("Error", err.Error()))
  				return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmWriteFailed, nil, nil)
  			}
-@@ -2013,7 +2017,7 @@
+@@ -2048,7 +2052,7 @@ func (h *fsmHandler) openconfirm(ctx context.Context) (bgp.FSMState, *fsmStateRe
  			b, _ := m.Serialize()
  			fsm.conn.SetWriteDeadline(time.Now().Add(time.Second))
  			if _, err := fsm.conn.Write(b); err != nil {
@@ -209,7 +216,7 @@
  				return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmWriteFailed, nil, nil)
  			}
  			fsm.bgpMessageStateUpdate(m.Header.Type, false)
-@@ -2022,6 +2026,7 @@
+@@ -2057,6 +2061,7 @@ func (h *fsmHandler) openconfirm(ctx context.Context) (bgp.FSMState, *fsmStateRe
  			case *bgp.BGPMessage:
  				switch m.Header.Type {
  				case bgp.BGP_MSG_KEEPALIVE:
@@ -217,7 +224,7 @@
  					return bgp.BGP_FSM_ESTABLISHED, newfsmStateReason(fsmOpenMsgNegotiated, nil, nil)
  				case bgp.BGP_MSG_NOTIFICATION:
  					// RFC 4271 8.2.2, OpenConfirm state: "If the local
-@@ -2036,11 +2041,11 @@
+@@ -2071,11 +2076,11 @@ func (h *fsmHandler) openconfirm(ctx context.Context) (bgp.FSMState, *fsmStateRe
  					// a NOTIFICATION.
  					body := m.Body.(*bgp.BGPNotification)
  					fsm.logRecvNotification(body)
@@ -231,7 +238,7 @@
  				return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmInvalidMsg, nil, nil)
  			case *bgp.MessageError:
  				n := bgp.NewBGPNotificationMessage(m.TypeCode, m.SubTypeCode, m.Data)
-@@ -2052,7 +2057,7 @@
+@@ -2087,7 +2092,7 @@ func (h *fsmHandler) openconfirm(ctx context.Context) (bgp.FSMState, *fsmStateRe
  					slog.Any("Data", e.MsgData))
  			}
  		case err := <-reasonCh:
@@ -240,7 +247,7 @@
  			return bgp.BGP_FSM_IDLE, &err
  		case <-holdTimer.C:
  			m := bgp.NewBGPNotificationMessage(bgp.BGP_ERROR_HOLD_TIMER_EXPIRED, 0, nil)
-@@ -2068,7 +2073,7 @@
+@@ -2103,7 +2108,7 @@ func (h *fsmHandler) openconfirm(ctx context.Context) (bgp.FSMState, *fsmStateRe
  			if err == nil {
  				switch stateOp.State {
  				case adminStateDown:
@@ -249,7 +256,7 @@
  					return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmAdminDown, nil, nil)
  				case adminStateUp:
  					fsm.logger.Error("code logic bug",
-@@ -2111,7 +2116,7 @@
+@@ -2168,7 +2173,7 @@ func (h *fsmHandler) sendMessageloop(ctx context.Context, conn net.Conn, stateRe
  				slog.Any("Data", err))
  
  			nonblockSendChannel(stateReasonCh, *newfsmStateReason(fsmWriteFailed, nil, nil))
@@ -258,7 +265,7 @@
  			return fmt.Errorf("closed")
  		}
  		fsm.bgpMessageStateUpdate(m.Header.Type, false)
-@@ -2343,7 +2348,7 @@
+@@ -2400,7 +2405,7 @@ func (h *fsmHandler) established(ctx context.Context) (bgp.FSMState, *fsmStateRe
  				m, _ = fsm.sendEstablishedNotification(m)
  			default:
  				// fsm.sendNotification closes the connection.
@@ -267,7 +274,7 @@
  			}
  			return -1, newfsmStateReason(fsmDeConfigured, notificationBody(m), nil)
  		case m := <-fsm.notification:
-@@ -2355,7 +2360,7 @@
+@@ -2412,7 +2417,7 @@ func (h *fsmHandler) established(ctx context.Context) (bgp.FSMState, *fsmStateRe
  			}
  			n := fsm.grNegotiated()
  			if !n.HasFamilies() {
@@ -276,10 +283,10 @@
  				fsm.logger.Warn("Closed an accepted connection", slog.String("State", fsm.state.String()))
  				break
  			}
-@@ -2385,18 +2390,18 @@
- 			// finite-state-machine modifications and connection-reset
+@@ -2443,18 +2448,18 @@ func (h *fsmHandler) established(ctx context.Context) (bgp.FSMState, *fsmStateRe
  			// logic introduced by GR." We read this as: the families in
- 			// the Long-Lived Graceful Restart Capability count too.
+ 			// the Long-Lived Graceful Restart Capability with a nonzero
+ 			// Long-Lived Stale Time count too.
 -			fsm.conn.Close()
 +			m122Close(fsm.conn)
  			// active() takes the connection. idle() would close it.
@@ -298,7 +305,7 @@
  			// if recv goroutine hit an error and sent to
  			// stateReasonCh, then tx goroutine might take
  			// long until it exits because it waits for
-@@ -2547,11 +2552,11 @@
+@@ -2604,11 +2609,11 @@ func (h *fsmHandler) loop(ctx context.Context, wg *sync.WaitGroup, oldState bgp.
  
  	select {
  	case conn := <-fsm.connCh:
@@ -312,6 +319,9 @@
  	}
  	close(fsm.connCh)
  	cleanInfiniteChannel(fsm.outgoingCh)
+diff --git a/pkg/server/m122_fsm_trace.go b/pkg/server/m122_fsm_trace.go
+new file mode 100644
+index 0000000..9a8d59b
 --- /dev/null
 +++ b/pkg/server/m122_fsm_trace.go
 @@ -0,0 +1,68 @@
@@ -383,6 +393,9 @@
 +	}
 +	return err
 +}
+diff --git a/pkg/server/m122_fsm_trace_test.go b/pkg/server/m122_fsm_trace_test.go
+new file mode 100644
+index 0000000..99f0fc4
 --- /dev/null
 +++ b/pkg/server/m122_fsm_trace_test.go
 @@ -0,0 +1,97 @@

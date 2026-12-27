@@ -2,12 +2,12 @@
 
 Run from the repository root on Linux with Docker, Python 3.11+ and PyYAML.
 The host must be able to reach containers on a private Docker bridge. The
-lab publishes no ports. It uses `prom/prometheus:v3.15.0`,
-`grafana/grafana:13.4.0`, `quay.io/frrouting/frr:10.7.1`, `ubuntu:26.04`
+lab publishes no ports. It uses `prom/prometheus:v3.17.0`,
+`grafana/grafana:13.4.1`, `quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2`, `ubuntu:26.04`
 and the local BIRD image:
 
 ```sh
-docker build -t bird:v2.19.3-m104 -f tests/interop/Dockerfile.bird2 tests/interop
+docker build -t bird:v2.20.1-m104 -f tests/interop/Dockerfile.bird2 tests/interop
 cargo build --locked --bin rustbgpd --bin rbgp
 python3 tests/interop/monitoring/monitor.py
 ```

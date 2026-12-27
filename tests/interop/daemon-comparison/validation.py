@@ -175,7 +175,7 @@ class Cache:
         self.epoch, self.serial = 1, 1
         self.vrps = set()
         self.aspas = {}
-        self.retired = {}
+
         self.delta = []
         self.server = None
 
@@ -194,7 +194,7 @@ class Cache:
                 self.delta.append(("vrp", *key, announce))
         else:
             _, customer, providers = row
-            self.retired.pop(customer, None)
+
             if self.aspas.get(customer, []) != providers:
                 if providers:
                     self.aspas[customer] = providers
@@ -307,8 +307,7 @@ class Cache:
         await self.stop()
         self.epoch = (self.epoch + 1) & 0xFFFF
         self.serial = 1
-        # For diagnosis only: providers absent from the replacement image.
-        self.retired, self.aspas = self.aspas, {}
+        self.aspas.clear()
         self.vrps.clear()
         self.delta = []
         for row in rows:

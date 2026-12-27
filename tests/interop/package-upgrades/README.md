@@ -10,7 +10,7 @@ for v in 0.90.4 0.89.1 0.88.0; do
   gh release download "v$v" -D "$assets/$v" -p '*amd64.deb' -p '*x86_64.rpm' -p '*linux-amd64*'
   (cd "$assets/$v" && sha256sum -c checksums-linux-amd64.txt) || exit 1
 done
-docker build -f tests/interop/Dockerfile.bird2 -t bird:v2.19.3-m104 tests/interop
+docker build -f tests/interop/Dockerfile.bird2 -t bird:v2.20.1-m104 tests/interop
 bash "$lab/image.sh"
 bash "$lab/run.sh" "$assets" debian12 0.89.1 0.90.4
 ```

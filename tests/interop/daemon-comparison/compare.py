@@ -35,10 +35,10 @@ from roles import MODULES, lab
 HERE = Path(__file__).resolve().parent
 IMAGES = {
     "rust": ("ubuntu:24.04", rustpeer),
-    "frr": ("quay.io/frrouting/frr:10.7.1", frr),
-    "bird3": ("bird:v3.3.3-m101", bird),
-    "bird2": ("bird:v2.19.3-m104", bird),
-    "go": ("gobgp:v4.11.0-m122", gopeer),
+    "frr": ("quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2", frr),
+    "bird3": ("bird:v3.4.1-m101", bird),
+    "bird2": ("bird:v2.20.1-m104", bird),
+    "go": ("gobgp:v4.12.0-m122", gopeer),
 }
 
 

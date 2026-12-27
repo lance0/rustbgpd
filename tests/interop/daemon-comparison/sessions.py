@@ -61,13 +61,6 @@ class SessionRun(Run):
             route = (f, key, pid)
             if peer == "a":
                 self.stale.pop(route, None)
-            if add:
-                if values is not None and self.deny and TAG in values.get("comm", ()):
-                    old = self.routes[peer].get(route)
-                    if old and TAG not in old.get("comm", ()):
-                        self.replaced[peer, *route] = canonical(old)
-                else:
-                    self.replaced.pop((peer, *route), None)
             if values is None:
                 self.routes[peer].pop(route, None)
             else:

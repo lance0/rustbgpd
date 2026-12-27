@@ -1,4 +1,4 @@
-"""GoBGP v4.11.0 configuration for real-route replay."""
+"""GoBGP v4.12.0 configuration for real-route replay."""
 
 from archive import DAEMON_AS, RECEIVERS, address
 

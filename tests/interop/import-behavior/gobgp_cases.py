@@ -1,5 +1,5 @@
-"""GoBGP 4.11.0 TOML generator: 25 meaningful features x 6 layout/timer/family variants.
-Forms from osrg/gobgp v4.11.0 docs/sources (configuration, route-reflector,
+"""GoBGP 4.12.0 TOML generator: 25 meaningful features x 6 layout/timer/family variants.
+Forms from osrg/gobgp v4.12.0 docs/sources (configuration, route-reflector,
 route-server, peer-group, add-paths, graceful-restart, ebgp-multihop,
 ttl-security, dynamic-neighbor, rpki, policy) and pkg/config/oc/bgp_configs.go."""
 

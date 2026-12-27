@@ -8,8 +8,8 @@ replace its evidence. It reuses M90's site inputs, GoBGP member configs, and
 |---|---|
 | ARouteServer (1.23.2 leg) | Python package 1.23.2; Docker schema-2 manifest `sha256:ba0e9c0b541c63acf0765a08fd2e09c2bba9dc64af1f5bbdce7819e8d1c34d66`; image config `sha256:4a08ef740f00a119f5897b0f834da9ff172a282c93d47fdff636c3b50c9aec93`; upstream `v1.23.2` commit `85f24252564822556bd93cb9eba1f73d1e8268ea` |
 | ARouteServer (1.27.0 leg) | Python package 1.27.0; Docker schema-2 manifest `sha256:1e65330ac82821004912d0fce2e2fcbe93ffd4ebbe100028c139c24e8c9142d8`; image config `sha256:f50b6ada96a9b5022201727ea6b6a4d54297bd180cb5b62f367730930065ef8c` |
-| BIRD | 2.19.3 source archive SHA-256 `853ea9e9adc36ea5277c3883c5ceddf06460fc496743dbdbff191975e1f55ebd`, staged by the shared producer before image build; ARouteServer target 2.16; exact runtime version plus `bird -p` before daemon start |
-| GoBGP | 4.11.0 release archive SHA-256 `b45eefb6f8cb662740efa99631f14bac23c9ea8cca158843293a3ecb5cbc72b6`; `gobgp` binary SHA-256 `f2a64916729cb019a6b1b8e1ff83cbf2653d93eae1c5ece498e586bf26afab93`; `gobgpd` binary SHA-256 `58127efa0ff1aaeadfbb802c771b18134c401c8c16229b6d3d2ab30935f288b2` |
+| BIRD | 2.20.1 source archive SHA-256 `553dca02a9b324e3787b1d71334896d7f4afe00dad4c758c401a532bb3e86be2`, staged by the shared producer before image build; ARouteServer target 2.16; exact runtime version plus `bird -p` before daemon start |
+| GoBGP | 4.12.0 release archive SHA-256 `d8c13378acab82f2c962b1dc865b431f0c3f111cd027099f3b8da3f0a5ec6e8c`; `gobgp` binary SHA-256 `5b7f14a7c4f70ccb77f2e253ee95e002f30f2c94aa819b3251b9d34be618792c`; `gobgpd` binary SHA-256 `cb0cf8fcc7876f3194f5e20af976276581f8e2fad32b33e83039235b03efd898` |
 | rustbgpd | Source contains the post-M103 boundary `350eb813b7a2a71ccfae2084d033253e96419cea`; the driver requires the exact checked-out SHA and records the same-run local `rustbgpd:dev` image ID |
 | RTR v2 server (ASPA leg) | In-repo `scripts/rtr-v2-server.py` with `site-aspa/rtr-records.json`, run inside the pinned ARouteServer 1.27.0 image on the containerlab management network; serves RTR v2 ASPA PDU type 11 with 3 ASPA records; no accept timeout, stopped by `containerlab destroy` (M27 labs are stopped the same way; M59 keeps its separate server) |
 
@@ -54,7 +54,7 @@ The proof is green only when all four checks pass in the same checkout:
    12-file tree, and runs strict config plus four policy checks.
 2. The M104 live differential finishes exactly 74 passed / 0 failed. It checks
    every runtime/image/config identity before daemon start, renders BIRD for
-   target 2.16, requires BIRD 2.19.3 `bird -p`, renders the current rustbgpd
+   target 2.16, requires BIRD 2.20.1 `bird -p`, renders the current rustbgpd
    tree, drives all 11 routes, checks both verdicts, exact rustbgpd
    policy/term attribution and BIRD cause communities for every rejection,
    and requires all six sessions to survive.
@@ -114,21 +114,21 @@ Stage the exact BIRD archive and build the three images with the hosted pins:
 ```bash
 work=$(mktemp -d)
 .github/scripts/install-bird3.sh \
-  --version 2.19.3 \
-  --sha256 853ea9e9adc36ea5277c3883c5ceddf06460fc496743dbdbff191975e1f55ebd \
-  --prepare-archive "$work/bird-2.19.3.tar.gz"
+  --version 2.20.1 \
+  --sha256 553dca02a9b324e3787b1d71334896d7f4afe00dad4c758c401a532bb3e86be2 \
+  --prepare-archive "$work/bird-2.20.1.tar.gz"
 .github/scripts/install-bird3.sh \
-  --version 2.19.3 \
-  --sha256 853ea9e9adc36ea5277c3883c5ceddf06460fc496743dbdbff191975e1f55ebd \
-  --stage-archive "$work/bird-2.19.3.tar.gz" tests/interop/bird3-archive
+  --version 2.20.1 \
+  --sha256 553dca02a9b324e3787b1d71334896d7f4afe00dad4c758c401a532bb3e86be2 \
+  --stage-archive "$work/bird-2.20.1.tar.gz" tests/interop/bird3-archive
 
 docker build --target dev -t rustbgpd:dev .
-docker build -t bird:v2.19.3-m104 \
+docker build -t bird:v2.20.1-m104 \
   -f tests/interop/Dockerfile.bird2 tests/interop
 docker build --build-arg TARGETARCH=amd64 \
-  --build-arg GOBGP_VERSION=4.11.0 \
-  --build-arg GOBGP_SHA256=b45eefb6f8cb662740efa99631f14bac23c9ea8cca158843293a3ecb5cbc72b6 \
-  -t gobgp:v4.11.0-m104 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
+  --build-arg GOBGP_VERSION=4.12.0 \
+  --build-arg GOBGP_SHA256=d8c13378acab82f2c962b1dc865b431f0c3f111cd027099f3b8da3f0a5ec6e8c \
+  -t gobgp:v4.12.0-m104 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
 docker pull \
   pierky/arouteserver@sha256:ba0e9c0b541c63acf0765a08fd2e09c2bba9dc64af1f5bbdce7819e8d1c34d66
 docker pull \

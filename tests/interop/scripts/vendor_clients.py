@@ -24,7 +24,7 @@ V6 = f'2001:db8:{NET}::'
 PREFIX = '198.51.100.0/24'
 BASE = (ROOT / 'configs' / f'rustbgpd-{LAB}.toml').read_text()
 BIN = Path(os.getenv('CLIENT_BIN', ROOT.parents[1] / 'target/debug')).resolve()
-SRL = os.getenv('SRL_IMAGE', 'ghcr.io/nokia/srlinux@sha256:bc8112667b5a87bee5039ade65b504ac2ef35511210d0675db6c7b0754e8cc4c')
+SRL = os.getenv('SRL_IMAGE', 'ghcr.io/nokia/srlinux@sha256:0096fe3ebcafabb7253492e2060425fe027a168e0e066766d1e85efbb0b48be8')
 EVO = os.getenv('EVO_IMAGE', 'cjunosevolved:25.2R1.8-EVO')
 TOOLS = 'nicolaka/netshoot:v0.14'
 
@@ -446,7 +446,7 @@ def cleanup():
 def main():
     global out
     run('docker', 'info', '--format', '{{.ServerVersion}}')
-    for image in (SRL, EVO, TOOLS, 'quay.io/frrouting/frr:10.7.1', 'python:3.12-slim'):
+    for image in (SRL, EVO, TOOLS, 'quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2', 'python:3.12-slim'):
         if subprocess.run(['docker', 'image', 'inspect', image], stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL).returncode:
             print('SKIP: missing local image:', image)

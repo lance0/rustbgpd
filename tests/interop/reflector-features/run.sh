@@ -15,7 +15,7 @@ p = sys.argv[1]
 print(bird.render('rr', p+'.250', {'a': p+'.11', 'x': p+'.12'}, major=2))
 PY
 docker run --name "$lab-bird" -d --network "$lab" --ip "$prefix.250" \
-    -v "$tmp/bird.conf:/bird.conf:ro" bird:v2.19.3-m104 bird -d -c /bird.conf >/dev/null
+    -v "$tmp/bird.conf:/bird.conf:ro" bird:v2.20.1-m104 bird -d -c /bird.conf >/dev/null
 common=(--network "$lab" --cap-add NET_ADMIN -v "$PWD/tests:/tests:ro" -w /tests/interop/reflector-features
     -e LANE="$lane" -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONPATH=../daemon-comparison)
 for hop in 42 43; do
