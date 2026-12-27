@@ -16,18 +16,20 @@ from histories import ASNS, ROUTER, history, transport6
 from known import KNOWN, canonical, table_difference
 
 
-def aliases(peers):
-    # The six independent TCP endpoints share only this container's private link.
+def aliases(peers, *, ipv6=transport6):
+    # Independent TCP endpoints share only this container's private link.
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         for i, ip in enumerate(peers.values()):
             request = struct.pack(
                 "16sH2x4s16x", f"eth0:{i}".encode(), socket.AF_INET, socket.inet_aton(ip)
             )
             fcntl.ioctl(sock, 0x8916, request)  # SIOCSIFADDR
-    with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock:
-        for ip in peers.values():
-            addr = socket.inet_pton(socket.AF_INET6, transport6(ip))
-            fcntl.ioctl(sock, 0x8916, struct.pack("16sII", addr, 64, socket.if_nametoindex("eth0")))
+    if ipv6:
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock:
+            for ip in peers.values():
+                addr = socket.inet_pton(socket.AF_INET6, ipv6(ip))
+                request = struct.pack("16sII", addr, 64, socket.if_nametoindex("eth0"))
+                fcntl.ioctl(sock, 0x8916, request)
     os.setgroups([])
     os.setgid(65534)
     os.setuid(65534)

@@ -64,6 +64,7 @@ fn bird3_golden_translation_and_operational_guidance() {
             .find(|skip| skip.line == Some(line) && skip.stanza.ends_with(stanza))
             .unwrap_or_else(|| panic!("missing line {line} {stanza:?}"));
         assert!(skip.guidance.contains("operational state"));
+        assert_eq!(skip.guidance.contains("retain_pre_policy"), line == 14);
         assert!(!skip.guidance.contains(".rpol"));
     }
 }
@@ -99,6 +100,41 @@ fn bird_empty_channels_and_rr_client_on_are_recognized() {
     assert!(skip.guidance.contains("route_reflector_client = true"));
     assert!(skip.guidance.contains("by hand"));
     assert!(skip.guidance.contains("iBGP only"));
+}
+
+#[test]
+fn skipped_peer_roles_and_dynamic_ranges_identify_the_target_settings() {
+    let frr = "router bgp 65000\n\
+               bgp router-id 192.0.2.10\n\
+               neighbor DYN peer-group\n\
+               neighbor DYN remote-as 65150\n\
+               bgp listen range 192.0.2.0/25 peer-group DYN\n\
+               neighbor 192.0.2.200 remote-as 65000\n\
+               address-family ipv4 unicast\n\
+               neighbor 192.0.2.200 route-reflector-client\n\
+               exit-address-family\n";
+    let go = "[global.config]\nas = 65000\nrouter-id = \"192.0.2.10\"\n\
+              [[neighbors]]\n[neighbors.config]\nneighbor-address = \"192.0.2.200\"\npeer-as = 65000\n\
+              [neighbors.route-reflector.config]\nroute-reflector-client = true\n\
+              route-reflector-cluster-id = \"192.0.2.99\"\n\
+              [[peer-groups]]\n[peer-groups.config]\npeer-group-name = \"DYN\"\npeer-as = 65150\n\
+              [[dynamic-neighbors]]\n[dynamic-neighbors.config]\nprefix = \"192.0.2.0/25\"\npeer-group = \"DYN\"\n";
+    for (format, source, range_line) in [(SourceFormat::Frr, frr, 5), (SourceFormat::Gobgp, go, 15)]
+    {
+        let report = import_source(format, "roles", source).unwrap().report;
+        let guidance = |line| {
+            &report
+                .skipped
+                .iter()
+                .find(|s| s.line == Some(line))
+                .unwrap()
+                .guidance
+        };
+        assert!(guidance(8).contains("route_reflector_client"));
+        assert!(guidance(8).contains("cluster_id"));
+        assert!(guidance(range_line).contains("remote_asn"));
+        assert!(guidance(range_line).contains("wildcard"));
+    }
 }
 
 #[test]
@@ -425,6 +461,39 @@ router bgp 64500
  exit-address-family
 !
 ";
+
+#[test]
+fn clean_import_still_explains_open_capability_changes() {
+    for (format, source) in [
+        (SourceFormat::Frr, CLEAN_FRR),
+        (
+            SourceFormat::Bird,
+            "router id 192.0.2.10;\n\
+             protocol bgp p { local as 65000; neighbor 192.0.2.1 as 65000; ipv4; }",
+        ),
+        (
+            SourceFormat::Gobgp,
+            "[global.config]\nas = 65000\nrouter-id = \"192.0.2.10\"\n\
+             [[neighbors]]\n[neighbors.config]\nneighbor-address = \"192.0.2.1\"\npeer-as = 65000",
+        ),
+    ] {
+        let report = import_source(format, "source", source)
+            .expect("translates")
+            .report;
+        assert_eq!(report.exit_code, 0);
+        let text = report.render_text();
+        assert!(text.contains("graceful restart (120s)"), "{text}");
+        assert!(text.contains("enhanced route refresh"), "{text}");
+        assert!(
+            text.contains("long-lived graceful restart or Add-Path"),
+            "{text}"
+        );
+        assert_eq!(
+            text.contains("receive = true in [neighbors.add_path]"),
+            format == SourceFormat::Frr
+        );
+    }
+}
 
 #[test]
 fn exit_0_clean_full_translation() {
@@ -1959,6 +2028,27 @@ afi-safi-name = "ipv6-unicast"
 }
 
 #[test]
+fn bird_keepalive_without_hold_requires_review_after_inheritance() {
+    for (template, member) in [("keepalive time 1;", ""), ("", "keepalive time 1;")] {
+        let source = format!(
+            "router id 192.0.2.10;\n\
+             template bgp base {{ local as 65000; {template} ipv4; }}\n\
+             protocol bgp first from base {{ neighbor 192.0.2.1 as 65000; {member} }}\n\
+             protocol bgp second from base {{ neighbor 192.0.2.2 as 65000; hold time 3; }}\n"
+        );
+        let report = import_source(SourceFormat::Bird, "timers.conf", &source)
+            .expect("translates")
+            .report;
+        assert_eq!(report.exit_code, 2);
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        let warning = &report.warnings[0];
+        assert!(warning.contains("192.0.2.1 (line 3)"), "{warning}");
+        assert!(warning.contains("keepalive time 1"), "{warning}");
+        assert!(warning.contains("hold_time/3"), "{warning}");
+    }
+}
+
+#[test]
 fn bird_keepalive_in_child_template_warns_against_inherited_hold_time() {
     let source = "router id 192.0.2.10;\n\
                   template bgp hold_tpl {\n\
@@ -2386,6 +2476,37 @@ fn frr_member_bare_maximum_prefix_inherits_group_warning_only() {
         imported.report.warnings
     );
     assert_eq!(imported.report.exit_code, 0);
+}
+
+#[test]
+fn frr_restart_does_not_override_group_warning_only() {
+    let source = "router bgp 65000\n\
+                  bgp router-id 192.0.2.1\n\
+                  neighbor G peer-group\n\
+                  neighbor G remote-as 65000\n\
+                  neighbor 192.0.2.2 peer-group G\n\
+                  address-family ipv4 unicast\n\
+                   neighbor G maximum-prefix 2 warning-only\n\
+                   neighbor 192.0.2.2 maximum-prefix 3 restart 5\n\
+                  exit-address-family\n";
+    for (config, action) in [
+        (source.to_owned(), "warning"),
+        (source.replace(" warning-only", ""), "shutdown"),
+    ] {
+        let imported = import_source(SourceFormat::Frr, "limits.conf", &config).unwrap();
+        let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+        let neighbor = &doc["neighbors"][0];
+        assert_eq!(neighbor["max_prefixes_ipv4_unicast"].as_integer(), Some(3));
+        let effective = neighbor
+            .get("max_prefix_action")
+            .or_else(|| doc["peer_groups"]["G"].get("max_prefix_action"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or("shutdown");
+        assert_eq!(effective, action);
+        assert!(imported.report.warnings.iter().any(|warning| {
+            warning.contains("restart 5") && warning.contains(&format!("`{action}` action"))
+        }));
+    }
 }
 
 #[test]
@@ -3397,6 +3518,72 @@ fn bird_neighbor_and_local_dropped_port_options_warn() {
 }
 
 #[test]
+fn frr_router_level_maximum_prefix_uses_the_ipv4_counter() {
+    let base = "router bgp 65000\n\
+                bgp router-id 192.0.2.10\n\
+                neighbor 192.0.2.1 remote-as 64501\n";
+    let import = |lines: &str| {
+        let result = import_source(SourceFormat::Frr, "limits.conf", &format!("{base}{lines}"))
+            .expect("translates");
+        assert_eq!(result.report.exit_code, 0, "{:?}", result.report);
+        toml::from_str::<toml::Value>(&result.config_toml).unwrap()
+    };
+    let limit = "neighbor 192.0.2.1 maximum-prefix 50000\n";
+    let root = import(limit);
+    assert_eq!(
+        root,
+        import(&format!("address-family ipv4 unicast\n{limit}"))
+    );
+    let peer = &root["neighbors"][0];
+    assert_eq!(peer["max_prefixes_ipv4_unicast"].as_integer(), Some(50000));
+    assert!(peer.get("max_prefixes_ipv6_unicast").is_none());
+    let both = import(&format!(
+        "{limit}address-family ipv6 unicast\n\
+         neighbor 192.0.2.1 activate\n\
+         neighbor 192.0.2.1 maximum-prefix 100\n\
+         exit-address-family\n\
+         neighbor 192.0.2.1 maximum-prefix 200\n"
+    ));
+    let peer = &both["neighbors"][0];
+    assert_eq!(peer["max_prefixes_ipv4_unicast"].as_integer(), Some(200));
+    assert_eq!(peer["max_prefixes_ipv6_unicast"].as_integer(), Some(100));
+}
+
+#[test]
+fn frr_route_server_requires_transparency_and_separate_role_settings() {
+    for (mode, strict) in [(" strict-mode", true), ("", false)] {
+        let source = format!(
+            "router bgp 65000\n\
+             bgp router-id 192.0.2.10\n\
+             neighbor 192.0.2.1 remote-as 64501\n\
+             neighbor 192.0.2.1 route-server-client\n\
+             neighbor 192.0.2.1 local-role rs-server{mode}\n\
+             neighbor 192.0.2.1 maximum-prefix 50000\n"
+        );
+        let report = import_source(SourceFormat::Frr, "rs.conf", &source)
+            .unwrap()
+            .report;
+        assert_eq!(report.exit_code, 2);
+        let skips = report.skipped;
+        assert_eq!(skips.len(), 2);
+        assert_eq!(skips[0].line, Some(4));
+        assert!(skips[0].guidance.contains("route_server_client = true"));
+        assert_eq!(skips[1].line, Some(5));
+        assert!(skips[1].guidance.contains("role = \"route_server\""));
+        assert!(
+            skips[1]
+                .guidance
+                .contains(&format!("strict_role = {strict}"))
+        );
+        assert!(
+            skips
+                .iter()
+                .all(|s| s.guidance.contains("before enabling exports"))
+        );
+    }
+}
+
+#[test]
 fn frr_maximum_prefix_warning_only_and_trailing_options() {
     let source = "router bgp 65500\n\
                   bgp router-id 192.0.2.10\n\
@@ -3519,6 +3706,28 @@ import-policy-list = ["p1"]
         .find(|s| s.stanza.contains("apply-policy"))
         .expect("apply-policy skip");
     assert!(policy_skip.guidance.contains(".rpol"), "{policy_skip:?}");
+}
+
+#[test]
+fn bird_no_channel_warns_only_when_not_inherited() {
+    let source = "router id 192.0.2.10;\n\
+                  template bgp base { local as 65000; }\n\
+                  protocol bgp idle from base { neighbor 192.0.2.1 as 65000; }\n\
+                  protocol bgp active from base { neighbor 192.0.2.2 as 65000; ipv4; }";
+    let report = import_source(SourceFormat::Bird, "channels.conf", source)
+        .unwrap()
+        .report;
+    assert_eq!(report.exit_code, 2);
+    assert_eq!(report.warnings.len(), 1);
+    let warning = &report.warnings[0];
+    assert!(warning.contains("protocol idle (line 3)"), "{warning}");
+    assert!(warning.contains("cannot establish"), "{warning}");
+    assert!(warning.contains("default families"), "{warning}");
+    let inherited = source.replace("local as 65000;", "local as 65000; ipv4;");
+    let report = import_source(SourceFormat::Bird, "channels.conf", &inherited)
+        .unwrap()
+        .report;
+    assert_eq!(report.exit_code, 0);
 }
 
 #[test]
@@ -4301,6 +4510,97 @@ fn bird_define_symbols_without_spaces_or_quoted_do_not_leak_values() {
 }
 
 #[test]
+fn gobgp_zero_hold_uses_default_even_over_group_timer() {
+    for (group, member, expected_group, expected_member) in
+        [(45, 0, 45, 90), (0, 30, 90, 30), (45, 30, 45, 30)]
+    {
+        let config = format!(
+            r#"[global.config]
+as = 65000
+router-id = "192.0.2.10"
+[[peer-groups]]
+[peer-groups.config]
+peer-group-name = "G"
+peer-as = 65000
+[peer-groups.timers.config]
+hold-time = {group}
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.1"
+peer-group = "G"
+[neighbors.timers.config]
+hold-time = {member}
+"#
+        );
+        let imported = import_source(SourceFormat::Gobgp, "timers.toml", &config).unwrap();
+        let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+        assert_eq!(
+            doc["neighbors"][0]["hold_time"].as_integer(),
+            Some(expected_member)
+        );
+        assert_eq!(
+            doc["peer_groups"]["G"]["hold_time"].as_integer(),
+            Some(expected_group)
+        );
+        assert_eq!(
+            imported.report.exit_code,
+            if member == 0 || group == 0 { 2 } else { 0 }
+        );
+        if member == 0 {
+            assert!(imported.report.warnings.iter().any(|warning| {
+                warning.contains("192.0.2.1")
+                    && warning.contains("hold_time = 90")
+                    && warning.contains("disables")
+            }));
+        }
+    }
+}
+
+#[test]
+fn gobgp_replacing_a_family_without_its_group_limit_requires_review() {
+    for (family, other) in [("ipv4", "ipv6"), ("ipv6", "ipv4")] {
+        let base = format!(
+            r#"[global.config]
+as = 65000
+router-id = "192.0.2.10"
+[[peer-groups]]
+[peer-groups.config]
+peer-group-name = "members"
+peer-as = 65000
+[[peer-groups.afi-safis]]
+[peer-groups.afi-safis.config]
+afi-safi-name = "{family}-unicast"
+[peer-groups.afi-safis.prefix-limit.config]
+max-prefixes = 2
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.1"
+peer-group = "members"
+"#
+        );
+        let entry = format!(
+            "[[neighbors.afi-safis]]\n[neighbors.afi-safis.config]\nafi-safi-name = \"{family}-unicast\"\n"
+        );
+        let import = |extra: &str| {
+            import_source(SourceFormat::Gobgp, "group.toml", &format!("{base}{extra}"))
+                .expect("translates")
+                .report
+        };
+        let report = import(&entry);
+        assert_eq!(report.exit_code, 2);
+        assert_eq!(report.warnings.len(), 1);
+        let warning = &report.warnings[0];
+        for detail in ["192.0.2.1", family, "unlimited", "members", "shut"] {
+            assert!(warning.contains(detail), "{warning}");
+        }
+        assert_eq!(import("").exit_code, 0);
+        assert_eq!(import(&entry.replace(family, other)).exit_code, 0);
+        let own = format!("{entry}[neighbors.afi-safis.prefix-limit.config]\nmax-prefixes = 3");
+        assert_eq!(import(&own).exit_code, 0);
+    }
+}
+
+#[test]
 fn gobgp_unlimited_member_warns_only_when_group_limits_same_family() {
     let source = r#"
 [global.config]
@@ -4442,6 +4742,7 @@ fn integer_hold_division_accepts_keepalive_33_and_rejects_mismatch() {
                      template bgp hold_tpl {\n\
                        local as 65001;\n\
                        hold time 100;\n\
+                       ipv4 { import all; export all; };\n\
                      }\n\
                      protocol bgp p from hold_tpl {\n\
                        neighbor 192.0.2.2 as 65002;\n\

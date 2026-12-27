@@ -534,13 +534,17 @@ fn channel_stmt(model: &mut Model, stack: &mut [Frame], ipv6: bool, line: usize,
              rustbgpd advertises the best export-policy-allowed candidate and ignores \
              `per_client_best` on families using Add-Path — set it by hand if intended",
         ),
-        [direction @ ("import" | "export"), "table", "on"] => skip(
+        ["import", "table", "on"] => skip(
             model,
             line,
             &format!("{acc_scope}: {text}"),
-            format!(
-                "BIRD retained {direction} table is operational state; no rustbgpd policy translation is needed"
-            ),
+            super::RETAIN_GUIDANCE,
+        ),
+        ["export", "table", "on"] => skip(
+            model,
+            line,
+            &format!("{acc_scope}: {text}"),
+            "BIRD retained export table is operational state; no policy translation is needed",
         ),
         ["import", "limit", value, rest @ ..] => {
             if let Ok(limit) = value.parse::<u32>() {

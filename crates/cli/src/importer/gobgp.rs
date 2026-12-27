@@ -83,9 +83,9 @@ pub fn parse(input: &str) -> Result<Model, ImportError> {
             "dynamic-neighbors" => skip_key(
                 &mut model,
                 input,
+                "[[dynamic-neighbors]]",
                 key,
-                key,
-                "declare via rustbgpd [[dynamic_neighbors]] by hand",
+                super::DYNAMIC_GUIDANCE,
             ),
             _ => skip_key(&mut model, input, key, key, GENERIC_GUIDANCE),
         }
@@ -343,6 +343,17 @@ fn session(
                 &format!("{label}: apply-policy"),
                 RPOL_GUIDANCE,
             ),
+            role @ ("route-reflector" | "route-server") => skip_key(
+                model,
+                source,
+                &format!("[{header}.{role}"),
+                &format!("{label}: {role}"),
+                if role == "route-reflector" {
+                    super::RR_GUIDANCE
+                } else {
+                    super::RS_GUIDANCE
+                },
+            ),
             other => skip_key(
                 model,
                 source,
@@ -487,6 +498,15 @@ fn timers(model: &mut Model, source: &str, label: &str, value: &toml::Value, s: 
                 "hold-time" => {
                     s.hold_time =
                         u16_field(model, &format!("{label}: timers.config.hold-time"), tval);
+                    if s.hold_time == Some(0) {
+                        // An explicit zero also overrides a nonzero group hold.
+                        s.hold_time = Some(90);
+                        model.warnings.push(format!(
+                            "{label}: timers.config.hold-time = 0 offers 90 seconds in GoBGP \
+                             4.11.0; emitted hold_time = 90. Verify the source OPEN before \
+                             cutover: hold_time = 0 disables BGP timers in rustbgpd"
+                        ));
+                    }
                 }
                 "keepalive-interval" => {}
                 other => skip_key(

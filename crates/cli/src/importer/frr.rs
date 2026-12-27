@@ -515,7 +515,15 @@ fn bgp_line(model: &mut Model, line: usize, text: &str, af: Option<&Af>, state: 
             state.default_ipv4 = true;
             return;
         }
-        // Behavior-neutral for rustbgpd: it has no eBGP policy gate.
+        ["bgp", "listen", "range", ..] => {
+            skip(model, line, text.to_owned(), super::DYNAMIC_GUIDANCE);
+            return;
+        }
+        ["bgp", "cluster-id", ..] => {
+            skip(model, line, text.to_owned(), super::RR_GUIDANCE);
+            return;
+        }
+        // The report already explains the importer's eBGP policy gate.
         ["no", "bgp", "ebgp-requires-policy"] => return,
         ["timers", "bgp", keepalive, hold] => {
             if let Ok(hold) = hold.parse::<u16>() {
@@ -841,6 +849,15 @@ fn neighbor_line(
                 skip(model, line, text.to_owned(), GENERIC_GUIDANCE);
             }
         }
+        ["route-reflector-client"] => skip(model, line, text.to_owned(), super::RR_GUIDANCE),
+        ["route-server-client"] => skip(model, line, text.to_owned(), RS_CLIENT),
+        ["local-role", "rs-server", "strict-mode"] => {
+            skip(model, line, text.to_owned(), RS_STRICT);
+        }
+        ["local-role", "rs-server"] => skip(model, line, text.to_owned(), RS_ROLE),
+        ["soft-reconfiguration", "inbound"] => {
+            skip(model, line, text.to_owned(), super::RETAIN_GUIDANCE);
+        }
         ["maximum-prefix", ..] => {
             apply_maximum_prefix(model, state, line, text, &peer, af, &attr[1..]);
         }
@@ -853,6 +870,13 @@ fn neighbor_line(
         _ => skip(model, line, text.to_owned(), GENERIC_GUIDANCE),
     }
 }
+
+const RS_CLIENT: &str = "set route_server_client = true on the server's neighbor entry before \
+    enabling exports; this applies across families and does not negotiate a BGP Role";
+const RS_STRICT: &str = "set role = \"route_server\" and strict_role = true before enabling \
+    exports; otherwise a peer without a Role can establish";
+const RS_ROLE: &str = "set role = \"route_server\" before enabling exports; keep strict_role \
+    = false to allow peers without a Role";
 
 /// Translate `neighbor <peer> maximum-prefix <limit> [rest...]` for v4/v6 AFs.
 fn apply_maximum_prefix(
@@ -868,7 +892,9 @@ fn apply_maximum_prefix(
         skip(model, line, text.to_owned(), GENERIC_GUIDANCE);
         return;
     };
-    let (Some(Af::V4 | Af::V6), Ok(limit)) = (af, limit.parse::<u32>()) else {
+    // FRR writes the router-level form back under `address-family ipv4
+    // unicast`. This selects the counter, not the peer's active families.
+    let (None | Some(Af::V4 | Af::V6), Ok(limit)) = (af, limit.parse::<u32>()) else {
         skip(model, line, text.to_owned(), GENERIC_GUIDANCE);
         return;
     };
@@ -881,7 +907,6 @@ fn apply_maximum_prefix(
         ["warning-only"] => (Some(MaxPrefixAction::Warning), None),
         other => {
             let has_warning_only = other.contains(&"warning-only");
-            let has_restart = other.contains(&"restart");
             let dropped_vec: Vec<&str> = other
                 .iter()
                 .copied()
@@ -892,13 +917,9 @@ fn apply_maximum_prefix(
             } else {
                 dropped_vec.join(" ")
             };
-            let action = if has_warning_only {
-                Some(MaxPrefixAction::Warning)
-            } else if has_restart {
-                Some(MaxPrefixAction::Shutdown)
-            } else {
-                None
-            };
+            // `restart` sets a retry interval, not a cancellation of the
+            // group's `warning-only` flag. Resolve that flag per family.
+            let action = has_warning_only.then_some(MaxPrefixAction::Warning);
             (action, Some(LimitNote::FrrExtraOptions { line, dropped }))
         }
     };
