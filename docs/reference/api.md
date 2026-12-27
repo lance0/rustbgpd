@@ -4939,8 +4939,9 @@ The contract is that of the unicast batch, with the FlowSpec key validation:
   `found = false`, no rows and `error` set: `code` is `invalid_key` and
   `message` begins with `keys[i]:`.
 - A request names 1 to 1000 keys. An empty list, more than 1000 keys, or a
-  parsed key named twice returns `INVALID_ARGUMENT` naming the offending
-  index (`keys[i]`) before any rule is read. Two parsed keys are the same
+  parsed key named twice returns `INVALID_ARGUMENT` before any rule is read.
+  Only the duplicate-key error names the offending index (`keys[i]`).
+  Two parsed keys are the same
   when they name the same family, RD and components. Malformed keys are
   never duplicates, even of each other: each is reported at its own index.
 - `page_size` counts entries: each peer row is one, and so is a key listed
@@ -5113,8 +5114,13 @@ issued for: another owner's token returns `INVALID_ARGUMENT`. Adding or deleting
 change the generation, so it does not abort a walk. Errors are always gRPC
 statuses, never an empty `OK` page.
 
-A controller that restarts while the daemon keeps running finds its previous
-process's keys under its owner, still renewed by nobody:
+For a `guarded:` owner, use the prefix only for reads. To remove a listed
+rule, call `DeleteGuardedFlowSpec` with the bare owner and the listed
+`admission_revision`. Use [guarded mutations](#guarded-flowspec-mutations)
+for adds and renewals too.
+
+For ordinary leases, a controller that restarts while the daemon keeps
+running can reconcile its previous process's keys as follows:
 
 1. List its owner's keys page by page, restarting the walk on `ABORTED`.
 2. Re-add each key it still wants with a leased add; this joins the owner's
@@ -5581,7 +5587,10 @@ A small-ASN AS4 RT reads back as `0.ASN:value` to preserve its encoding.
 Both families use the existing FlowSpec actions; API acceptance does not
 establish a receiver's support for an action or combination.
 
-Rows return scope RTs both typed and raw. Re-inject each RT in **one**
+Rows return scope RTs both typed and raw. VPN injection sorts scope RTs by
+their eight encoded bytes and places them after the other extended communities.
+It preserves duplicate raw RTs and the relative order of non-RT communities.
+Re-inject each RT in **one**
 representation: retain `route_targets` and remove their raw twins, or leave
 `route_targets` empty and retain the raw values. With distinct scope RTs,
 an otherwise identical payload is `UNCHANGED` in either representation.
