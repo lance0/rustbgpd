@@ -125,7 +125,7 @@ impl Move {
 
 impl RibManager {
     // Never intern a prospective key or change isolation during lookahead.
-    fn slow_rejoin_key(&self, peer: PeerId) -> Option<super::GroupKey> {
+    pub(in crate::manager) fn slow_rejoin_key(&self, peer: PeerId) -> Option<super::GroupKey> {
         let input = self.installed_group_classifier_input(peer, self.export_policy_for(peer));
         self.group_key_without_chain_id(peer, input, true)
     }

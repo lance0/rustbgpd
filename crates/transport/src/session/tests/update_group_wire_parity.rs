@@ -475,6 +475,15 @@ impl Run {
             .map(|&(afi, safi)| Capability::MultiProtocol { afi, safi })
             .collect();
         capabilities.push(Capability::FourOctetAs { asn: remote_asn });
+        if config.peer.add_path_send {
+            let family = |&(afi, safi): &(Afi, Safi)| rustbgpd_wire::AddPathFamily {
+                afi,
+                safi,
+                send_receive: rustbgpd_wire::AddPathMode::Receive,
+            };
+            let families = config.peer.families.iter().map(family).collect();
+            capabilities.push(Capability::AddPath(families));
+        }
         if let Some(enhanced) = refresh {
             capabilities.push(Capability::RouteRefresh);
             if enhanced {
@@ -1171,6 +1180,7 @@ async fn wire_parity_trace_detects_attribute_and_eor_perturbations() {
 
 mod forced_hold;
 mod initial_replay;
+mod joined_pages;
 mod private_departure;
 mod refresh_jobs;
 mod release_window;

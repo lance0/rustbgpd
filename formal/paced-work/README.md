@@ -39,8 +39,12 @@ The second first-group column has a policy writer ordering the affected peer.
 | Ordinary advertised-route read | C | C | C | Q | C | Q |
 | Readiness | C | C | C | C | C | C |
 
-Replay is that of a grouped client. The private first table of an Add-Path
-client also starts over when a limit that withheld a route is raised.
+Replay models a grouped unicast client. The first table of a reflector
+client with VPN uses the same event owners. Its private RT-Constrain
+table, when negotiated, precedes VPN, and both precede unicast catch-up.
+If the scan must stop, a one-turn resync takes over
+instead of the model's unicast rewind. The private first table of an
+Add-Path client also starts over when a limit that withheld a route is raised.
 
 A redirect keeps the writer; a flap ends its obligation. `DirtyAge` compares
 successive ages (clean, new, older, saturated). A scan restart doesn't count
@@ -131,8 +135,11 @@ not perpetual replacement, closed writers or starvation by other actor lanes.
   during the burst. Two steps per key fit and finish; four per key need
   not. `FairShare` counts actual borrowed turns and requires at least
   that many normal turns before borrowing again after exhaustion.
-* **Reload:** the same four-page suffix with zero or one ordinary input page per poll,
-  or a selection release larger than the repair log.
+* **Reload:** a shared destination table. The
+  [private reload model](../private-reload/README.md) covers clients without
+  an update group. Here the build has the same four-page suffix with zero or
+  one ordinary input page per poll, or a selection release larger than the
+  repair log.
   Closing discovery seals intake (empty residual frontier here); 64 behind
   turns cause counted retirement and fallback. An overflow starts the scan
   over with no behind turns. With the original source still available,

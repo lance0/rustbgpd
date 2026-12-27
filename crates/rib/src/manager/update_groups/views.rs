@@ -627,7 +627,9 @@ impl RibManager {
     /// subsequent evaluations even when the receiver is waiting for a page.
     pub(in crate::manager) fn start_initial_replay_policy(&mut self, peer: PeerId, gid: usize) {
         let group = &self.group_ribs[&gid];
-        let held = self.held_unicast();
+        // A hold of a family that `peer` did not negotiate changes no count.
+        let [v4, v6, _, _] = self.selection_receiver_held_families(peer);
+        let held = [v4, v6];
         // A chain has one permit label, so a substituted lane slot carries
         // the same one as the winner.
         let permits = self.plain_replay_permits(group, peer, None, held);
@@ -666,6 +668,23 @@ impl RibManager {
                         .and_then(|denials| denials.get(&(PeerId::LOCAL, route.path_id)))
                 {
                     bump_counter_row(&mut rows, denial.label.as_ref(), PolicyAction::Deny);
+                }
+            }
+        }
+        if group.stages_vpn() {
+            let filter = self.rtc_export_filter_ref(peer, self.peer_sendable_families.get(&peer));
+            let permits = group.vpn_advertised_count_for(peer);
+            if permits != 0 {
+                rows.push((
+                    group.permit_policy_label.as_deref().map(str::to_owned),
+                    PolicyAction::Permit,
+                    permits as u64,
+                ));
+            }
+            for (source, label, rts) in group.vpn_policy_denied.values() {
+                self.replacement_checkpoint(false);
+                if *source != peer && rt_passes(filter, rts) {
+                    bump_counter_row(&mut rows, label.as_ref(), PolicyAction::Deny);
                 }
             }
         }

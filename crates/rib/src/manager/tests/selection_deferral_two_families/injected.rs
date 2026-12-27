@@ -860,7 +860,7 @@ async fn most_work_in_one_turn(clients: u8, early: u16) -> [(usize, usize); 2] {
         _old = Some(rx);
     }
     let mut manager = live_beside_injected(rx, before, early.into());
-    // One message in each turn. Otherwise a turn takes messages for 25 ms, and
+    // One message in each turn. Otherwise a turn takes messages for 20 ms, and
     // the count depends on the speed of the build.
     manager.flush_poll_budget = Duration::ZERO;
     let mut readers = Vec::new();
@@ -1009,7 +1009,7 @@ async fn the_second_familys_release_sends_each_early_route_once() {
             Joiner::Limited,
         ] {
             for during in [false, true] {
-                release_in_turn(first, joiner, during).await;
+                Box::pin(release_in_turn(first, joiner, during)).await;
             }
         }
     }

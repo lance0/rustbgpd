@@ -4,8 +4,9 @@
 //!
 //! The second set of histories has clients whose first tables go out in pages,
 //! each in its own way: one with a policy of its own, with and without VPN and
-//! EVPN, a second reflector, and one with `FlowSpec`. Some routes can't be sent
-//! to some of them, clients are marked slow, and three families are held.
+//! EVPN, a second reflector, one with `FlowSpec`, and a reflector client that
+//! shares its unicast and VPN tables. Some routes can't be sent to some of
+//! them, clients are marked slow, and three families are held.
 
 use super::evpn::make_evpn_macip;
 use super::exportability::{MockExactExportEncoder, ReusableExactExportEncoder};
@@ -58,6 +59,8 @@ enum Kind {
     /// An iBGP neighbor that is not a client.
     Reflector,
     Flow,
+    /// A reflector client with only unicast, VPN and RT-Constrain.
+    Mixed,
 }
 
 impl Kind {
@@ -67,6 +70,7 @@ impl Kind {
             Self::OwnVpn => vec![EVPN, V4, V6],
             Self::OwnAll => vec![EVPN, V4, V6, UNICAST],
             Self::Reflector | Self::Flow => vec![UNICAST, RULE],
+            Self::Mixed => vec![UNICAST, V4, V6, RTC],
             Self::Rtc => FAMILIES.to_vec(),
             // RT-Constrain is last.
             _ => FAMILIES[..6].to_vec(),
@@ -84,7 +88,7 @@ const PAGED_KINDS: [Kind; 9] = [
     Kind::Reflector,
     Kind::Flow,
     Kind::Rtc,
-    Kind::Rtc,
+    Kind::Mixed,
     Kind::OwnVpn,
     Kind::Vantage,
     Kind::Plain,
@@ -112,7 +116,10 @@ const KINDS: [Kind; 9] = [
 const SOURCE_CLIENT: usize = 8;
 
 fn chain(kind: Kind, version: u32) -> Option<PolicyChain> {
-    let open = matches!(kind, Kind::Plain | Kind::Reflector | Kind::Flow);
+    let open = matches!(
+        kind,
+        Kind::Plain | Kind::Reflector | Kind::Flow | Kind::Mixed
+    );
     if (open && version == 0) || kind == Kind::Vantage {
         return None;
     }
@@ -277,8 +284,8 @@ thread_local! {
     /// Turns inside a departure that changed those rows.
     static MIDWAY: Cell<usize> = const { Cell::new(0) };
     /// Turns inside a departure with a first table of each kind open: private
-    /// unicast, private VPN or EVPN, and grouped.
-    static OPEN: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
+    /// unicast, private VPN or EVPN, grouped, and grouped with VPN.
+    static OPEN: Cell<[usize; 4]> = const { Cell::new([0; 4]) };
 }
 
 fn count_midway(manager: &RibManager) {
@@ -306,6 +313,9 @@ fn count_midway(manager: &RibManager) {
             manager.first_group_build.is_some()
                 || clients().any(|peer| manager.is_initial_member_replay(peer)),
         );
+        open[3] += usize::from(clients().any(|peer| {
+            manager.is_initial_member_replay(peer) && manager.vpn_grouped_member_of(peer).is_some()
+        }));
         OPEN.set(open);
     }
 }
@@ -430,7 +440,7 @@ impl Side {
         })
         .await;
         let vantage = kind == Kind::Vantage;
-        let internal = vantage || kind == Kind::Reflector;
+        let internal = vantage || matches!(kind, Kind::Reflector | Kind::Mixed);
         self.send(RibUpdate::PeerUp {
             supersedes: None,
             peer,
@@ -441,7 +451,7 @@ impl Side {
             export_policy: chain(kind, policy),
             sendable_families,
             is_ebgp: !internal,
-            route_reflector_client: vantage,
+            route_reflector_client: vantage || kind == Kind::Mixed,
             orr_vantage: vantage.then(|| IpAddr::V4(Ipv4Addr::new(10, 0, B, X))),
             per_client_best: false,
             interpret_rfc1997: true,
@@ -1393,7 +1403,7 @@ async fn departures_amid_paged_first_tables_end_as_a_new_rib() {
     let _guard = PageSizeGuard::set(4, 16);
     let first = setting("DEPARTURE_FIRST", 0);
     let seeds = setting("DEPARTURE_SEEDS", 6);
-    OPEN.set([0; 3]);
+    OPEN.set([0; 4]);
     for seed in first..first + seeds {
         check(seed, true).await;
     }

@@ -75,7 +75,7 @@ impl ExactExportSnapshot for HeldEncoder {
                     .recv_timeout(Duration::from_secs(3))
                     .expect("test releases held probe");
                 if call == 0 {
-                    // Cross the production 25ms service interval before the
+                    // Cross the production 20 ms service interval before the
                     // next probe. This bounds fixture timing, not an RPC budget.
                     std::thread::sleep(Duration::from_millis(30));
                 }

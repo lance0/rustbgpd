@@ -166,6 +166,10 @@ check-kept-routes:
 check-outbound-limits:
     bash formal/outbound-limits/check.sh
 
+# Check marker order and convergence during a paged private policy reload.
+check-private-reload:
+    bash formal/private-reload/check.sh
+
 # Name the formal models whose listed Rust functions changed since their last review.
 check-model-functions *args:
     python3 -m unittest scripts/test_check_model_functions.py
@@ -266,7 +270,7 @@ test-integration:
     cargo test --locked --workspace --exclude rustbgpd --test '*'
     cargo test --locked -p rustbgpd --tests
 
-# The RIB actor bounds a poll by a 25 ms wall-clock budget, so on a fast host
+# The RIB actor bounds a poll by a 20 ms wall-clock budget, so on a fast host
 # its unit tests rarely see a paced resync or a yield between updates, and a
 # barrier that only holds there passes until a loaded host reorders it. This
 # runs the update-group, oracle, outbound-commit, outbound-credit, owed-key and

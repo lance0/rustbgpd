@@ -2736,6 +2736,47 @@ fn closing_admits_private_vpn_and_evpn_moves_only() {
     assert!(evpn_move.closing_admissible(evpn), "a private EVPN move");
 }
 
+/// An envelope withdraws before it announces. A page that withdraws a row
+/// the held pages announce follows them; the other way round it joins.
+#[test]
+fn a_joined_page_keeps_the_order_of_a_key() {
+    use crate::outbound_credit::join;
+    let credit = Arc::new(crate::OutboundCredit::default());
+    let snapshot: Arc<dyn crate::update::ExactExportSnapshot> =
+        Arc::new(crate::manager::PermissiveTestExactExport);
+    let page = |announce: &[u32], withdraw: &[u32]| {
+        let prefix = |n: &u32| Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000 + (n << 8)), 24);
+        let rows: Vec<_> = (announce.iter())
+            .map(|n| make_route(prefix(n), Ipv4Addr::new(10, 0, 0, 1)))
+            .collect();
+        OutboundRouteUpdate {
+            exact_export_snapshot: Some(Arc::clone(&snapshot)),
+            next_hop_override: vec![None; rows.len()].into(),
+            announce: rows.into(),
+            withdraw: withdraw
+                .iter()
+                .map(|n| (Prefix::V4(prefix(n)), 0))
+                .collect(),
+            ..OutboundRouteUpdate::default()
+        }
+    };
+    let mut held = page(&[1, 2], &[3]);
+    assert!(join(&mut held, &mut page(&[3], &[4]), &credit, 8));
+    assert_eq!((held.announce.len(), held.withdraw.len()), (3, 2));
+    assert_eq!(held.next_hop_override.len(), 3);
+    assert_eq!(credit.rows(), 5);
+    let mut later = page(&[5], &[2]);
+    assert!(!join(&mut held, &mut later, &credit, 8), "2 was announced");
+    assert!(
+        !join(&mut held, &mut page(&[5, 6, 7, 8], &[]), &credit, 8),
+        "too many rows"
+    );
+    assert_eq!((later.announce.len(), later.withdraw.len()), (1, 1));
+    assert_eq!((held.announce.len(), credit.rows()), (3, 5));
+    drop(held);
+    assert_eq!(credit.rows(), 0);
+}
+
 /// An ordinary envelope is cut into pieces only above `CHUNK_ROWS` rows and
 /// only when it carries no marker, request, replay terminal, shared group
 /// payload, source exclusion or shared withdrawal, and its next-hop

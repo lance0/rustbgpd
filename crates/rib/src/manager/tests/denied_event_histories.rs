@@ -249,7 +249,7 @@ struct Client {
     /// It does not read.
     full: bool,
     /// Since it was last checked at rest, its session began, it did not read, its
-    /// channel was full or it was sent its table again.
+    /// channel was full or it was sent its table again, also by a reload in pages.
     behind: bool,
     wire: BTreeMap<(Prefix, u32), u8>,
     /// What its policy denies of the last input, and what it may deny: a reload
@@ -1264,6 +1264,8 @@ impl World {
             let client = self.clients.get_mut(&n).unwrap();
             let old = std::mem::replace(&mut client.rule, rule);
             client.old_rules.push(old);
+            // The reload of a client that never has a group goes out in pages.
+            client.behind |= client.kind == Kind::AddPath;
         }
         self.changed();
     }

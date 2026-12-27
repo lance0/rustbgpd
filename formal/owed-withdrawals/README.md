@@ -103,6 +103,8 @@ writer refuses admission; the model does not simulate TCP, message sizes,
 queue order within a batch, or the memory allocator.
 
 The whole-family step compares both keys at once instead of walking a cursor.
+The [private reload model](../private-reload/README.md) walks that cursor
+alongside discovery and checks when the RIB can report convergence.
 A dirty move keeps candidate keys instead of optimizing equal announcements.
 The build starts after one discovery page and checks its contents before
 switching policy. The model omits multi-member commit planning, cancellation,

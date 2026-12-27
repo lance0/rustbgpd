@@ -1001,6 +1001,15 @@ impl RibManager {
         self
     }
 
+    /// Let a paced turn run for up to `budget`, so that a loaded host does
+    /// not change how many pages it reads.
+    #[must_use]
+    pub fn with_bench_poll_budget(mut self, budget: std::time::Duration) -> Self {
+        self.flush_poll_budget = budget;
+        self.service_interval = budget;
+        self
+    }
+
     /// Observe actual ownership, simultaneous dirty membership and existing
     /// provenance charge. Settled primary-record metadata may remain charged;
     /// consumers must retain that baseline and sample peer peaks while active.

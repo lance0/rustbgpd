@@ -1436,7 +1436,13 @@ impl RibManager {
         // documented ADR carve-out (counters are aggregates,
         // never compared by the oracle).
         self.apply_group_policy_counters(peer, &stage.evals);
+        // The first VPN turn reads the current table. Until then the writer
+        // has no prior, even when another member just lost a route.
         let member_filter = self.member_rt_filter(peer);
+        let preparing = self.preparing_initial_replay(peer);
+        if preparing && member_filter.is_none() {
+            return;
+        }
         // A dirty member with a full channel or a pending release
         // resync skips this delta. Keep its recovery bookkeeping
         // without building a send: no emission, count delta or
@@ -1506,7 +1512,8 @@ impl RibManager {
         }
         // Share only the complete announce view. Source exclusions,
         // RTC filtering and recovery keep their per-member payloads.
-        let shared_announce = (!self.dirty_peers.contains(&peer)
+        let shared_announce = (!preparing
+            && !self.dirty_peers.contains(&peer)
             && !self.outbound_channel_full(peer)
             && stage.deltas.iter().all(|delta| {
                 self.replacement_checkpoint_at("selection_vpn", false);
@@ -1542,15 +1549,19 @@ impl RibManager {
                 peer,
                 member_filter.as_ref(),
                 &mut |route| {
-                    if shared_announce.is_none() {
+                    if !preparing && shared_announce.is_none() {
                         vpn_announce.push(route.clone());
                     }
                 },
-                &mut vpn_withdraw,
+                &mut |key| {
+                    if !preparing {
+                        vpn_withdraw.push(key);
+                    }
+                },
                 &mut || self.replacement_checkpoint(false),
             );
         let vpn_announce = shared_announce.unwrap_or_else(|| vpn_announce.into());
-        if vpn_announce.is_empty() && vpn_withdraw.is_empty() {
+        if !preparing && vpn_announce.is_empty() && vpn_withdraw.is_empty() {
             return;
         }
         // Optimistic per-member count maintenance (RTC groups
@@ -1558,6 +1569,9 @@ impl RibManager {
         // the resync recompute restores exactness.
         if let Some(group) = self.group_ribs.get_mut(&gid) {
             group.apply_vpn_member_count_delta(peer, count_delta);
+        }
+        if preparing {
+            return;
         }
         if self
             .try_send_and_commit_outbound_update(

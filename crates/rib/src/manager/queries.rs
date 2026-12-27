@@ -3032,6 +3032,7 @@ impl RibManager {
         }
         let resyncing = (self.dirty_peers.contains(&peer)
             && !self.selection_partial_caught_up(peer))
+            || self.private_reload_since(peer).is_some()
             || self.outbound_channel_gone(peer);
         let source = crate::update::RouteSourceIdentity {
             peer: LOCAL_PEER,
@@ -5274,7 +5275,9 @@ impl RibManager {
         peer: PeerId,
         initial_proof: Option<bool>,
     ) -> crate::update::OutboundResyncState {
-        let reconciling = self.resync_reconcile_since(peer);
+        let reconciling = self
+            .resync_reconcile_since(peer)
+            .or_else(|| self.private_reload_since(peer));
         let pending = self.dirty_peers.contains(&peer) || reconciling.is_some();
         crate::update::OutboundResyncState {
             pending,

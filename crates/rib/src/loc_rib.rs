@@ -95,17 +95,20 @@ struct RegistrationScans {
     members: BTreeMap<PeerId, RegistrationScan>,
     // One circular scan per join cohort, shared by every member riding it.
     cohorts: BTreeMap<u32, RegistrationScan>,
-    // The first tables of private clients.
+    // The first tables and policy reloads of private clients.
     first_tables: BTreeMap<PeerId, FirstTable>,
     // Private VPNv4, VPNv6 and EVPN use distinct AFIs. The shared owed
     // logs carry changes while each family reads its initial buckets.
     vpn_tables: BTreeMap<(PeerId, u16), RegistrationScan>,
 }
 
-/// The first table of a private client. The owed-row log records the changes
-/// behind its scan, so the scan keeps no repairs.
+/// The first table of a private client, or its whole table again after an
+/// export-policy change. The owed-row log records the changes behind its
+/// scan, so the scan keeps no repairs.
 #[derive(Default)]
 struct FirstTable {
+    /// Whether this is a policy reload, of a client that has its table.
+    reload: bool,
     /// Its place in join order.
     place: u64,
     restarts: u16,
@@ -1255,9 +1258,9 @@ impl LocRib {
         }
     }
 
-    /// Scan the table for `peer`'s first table, behind every client already
-    /// scanning.
-    pub(crate) fn start_first_table_scan(&mut self, peer: PeerId) {
+    /// Scan the table for `peer`'s first table, or for its policy reload,
+    /// behind every client already scanning.
+    pub(crate) fn start_first_table_scan(&mut self, peer: PeerId, reload: bool) {
         let place = self.first_tables().map(|(place, _)| place + 1).max();
         self.registration_scans
             .get_or_insert_with(Box::default)
@@ -1265,6 +1268,7 @@ impl LocRib {
             .insert(
                 peer,
                 FirstTable {
+                    reload,
                     place: place.unwrap_or(0),
                     ..FirstTable::default()
                 },
@@ -1282,6 +1286,12 @@ impl LocRib {
 
     fn first_table(&self, peer: PeerId) -> Option<&FirstTable> {
         self.registration_scans.as_ref()?.first_tables.get(&peer)
+    }
+
+    /// Whether the open scan of `peer` is a policy reload's, not the one of its
+    /// first table.
+    pub(crate) fn private_reload_open(&self, peer: PeerId) -> bool {
+        self.first_table(peer).is_some_and(|table| table.reload)
     }
 
     /// Whether `peer`'s first table is not fully read.

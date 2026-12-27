@@ -1,7 +1,7 @@
 //! An Add-Path client's first table is sent in pages: no step of the drain
 //! reads more than one page of prefixes, however large the table and however
 //! many clients join together. In production an actor poll runs steps until
-//! about 25 ms are spent. These tests set that budget to zero, so that a poll
+//! about 20 ms are spent. These tests set that budget to zero, so that a poll
 //! is one step.
 
 mod limit_changes;
@@ -171,16 +171,16 @@ async fn an_add_path_first_table_reads_one_page_per_step() {
 
 /// What a client's session holds and what was refused toward it.
 #[derive(Debug, PartialEq, Eq)]
-struct Records {
+pub(super) struct Records {
     held: BTreeSet<(Prefix, u32, PeerId)>,
-    denied: BTreeSet<(Prefix, PeerId, u32)>,
-    otc_blocked: BTreeSet<(Prefix, u32)>,
+    pub(super) denied: BTreeSet<(Prefix, PeerId, u32)>,
+    pub(super) otc_blocked: BTreeSet<(Prefix, u32)>,
     otc_unsent: usize,
     unexportable: usize,
     otc_reported: BTreeMap<(Prefix, u32), usize>,
 }
 
-fn records(manager: &RibManager, peer: PeerId, sent: &[OutboundRouteUpdate]) -> Records {
+pub(super) fn records(manager: &RibManager, peer: PeerId, sent: &[OutboundRouteUpdate]) -> Records {
     let mut otc_reported = BTreeMap::new();
     for route in sent.iter().flat_map(|update| &update.otc_blocked) {
         *otc_reported
@@ -1936,6 +1936,78 @@ fn refused_changes_of_another_family_leave_the_pages_their_turn() {
         });
         assert_eq!(client.markers, [other, V6, V4]);
         assert_paced_fallbacks(&client.manager.metrics, &[]);
+    }
+}
+
+/// The export policy changes between the pages of a first table. The client
+/// counts as pending for as long as it holds a route that the policy denies.
+#[test]
+fn a_policy_change_amid_a_first_table_is_pending_until_the_client_is_clean() {
+    for paced in [false, true] {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut manager = seeded(rx, 8 * REGISTRATION_PAGE_SIZE);
+        let peer = peer_v4(Ipv4Addr::new(10, 0, 1, 1));
+        let (outbound_tx, mut output) = mpsc::channel(8192);
+        manager.handle_update(add_path_peer_up(1, LIMIT, outbound_tx));
+        let mut held: HashSet<(Prefix, u32)> = HashSet::new();
+        let mut read = || {
+            while let Ok(update) = output.try_recv() {
+                for key in update.withdraw.iter().chain(update.shared_withdraw.iter()) {
+                    held.remove(key);
+                }
+                let sent = update.announce.iter();
+                held.extend(sent.map(|route| (route.prefix, route.path_id)));
+            }
+            held.len()
+        };
+        for _ in 0..4 {
+            manager.drain_owing_bounded(std::time::Instant::now());
+        }
+        assert!(manager.loc_rib.first_table_open(peer) && read() != 0);
+        let export_policy = Some(rustbgpd_policy::PolicyChain::new(vec![
+            rustbgpd_policy::Policy {
+                entries: Vec::new(),
+                default_action: rustbgpd_policy::PolicyAction::Deny,
+            },
+        ]));
+        if paced {
+            let (reply, mut result) = oneshot::channel();
+            manager.handle_update(RibUpdate::ApplyPacedExportPolicies {
+                replacements: vec![crate::update::PeerExportPolicyReplacement {
+                    original_registration: None,
+                    peer,
+                    export_policy,
+                }],
+                cost: None,
+                reply,
+            });
+            assert!(result.try_recv().unwrap().is_ok());
+        } else {
+            let (reply, mut result) = oneshot::channel();
+            manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+                peer,
+                expected_registration: None,
+                export_policy,
+                reply,
+            });
+            assert!(result.try_recv().unwrap().is_ok());
+        }
+        let mut steps = 0;
+        loop {
+            let left = read();
+            if left == 0 {
+                break;
+            }
+            assert!(steps < 1000, "paced {paced}: {left} denied paths stay");
+            assert!(
+                manager.outbound_convergence().pending_peers == 1
+                    && manager.neighbor_rib_snapshot(peer).outbound_resync.pending,
+                "paced {paced}: converged with {left} denied paths at step {steps}"
+            );
+            let _ = manager.resync_dirty_peers(true);
+            steps += 1;
+        }
+        assert!(steps > 1, "the change went out in one step");
     }
 }
 

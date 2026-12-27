@@ -13,6 +13,7 @@ use super::selection_deferral_denied_blackhole::reload_together;
 use super::*;
 use crate::update::DatasetSwap;
 
+mod mixed_first_tables;
 mod private_pages;
 mod random;
 

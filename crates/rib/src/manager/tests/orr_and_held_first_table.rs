@@ -49,7 +49,7 @@ pub(super) fn orr_nh_x() -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(10, 0, X, A))
 }
 
-fn orr_nh_y() -> IpAddr {
+pub(super) fn orr_nh_y() -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(10, 0, Y, A))
 }
 
@@ -57,7 +57,7 @@ pub(super) fn orr_vantage_b() -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(10, 0, B, X))
 }
 
-fn flipped_square_topology(peer: Ipv4Addr) -> Vec<BgpLsRibRoute> {
+pub(super) fn flipped_square_topology(peer: Ipv4Addr) -> Vec<BgpLsRibRoute> {
     [(A, X, 1), (A, Y, 10), (B, X, 1), (B, Y, 10)]
         .into_iter()
         .map(|(local, remote, cost)| {
@@ -913,7 +913,7 @@ pub(super) struct Reader {
     rows: BTreeMap<(Prefix, u32), Row>,
     pub(super) markers: HashMap<(Afi, Safi), usize>,
     /// Rows received although held as they were.
-    repeats: Vec<Prefix>,
+    pub(super) repeats: Vec<Prefix>,
 }
 
 fn family(prefix: &Prefix) -> (Afi, Safi) {
@@ -1241,11 +1241,17 @@ fn oracle_policy(kind: usize) -> Option<rustbgpd_policy::PolicyChain> {
     }
 }
 
+/// Let one step read pages until `credit` rows are queued.
+pub(super) fn join_pages(manager: &mut RibManager, credit: usize) {
+    manager.flush_poll_budget = Duration::from_mins(1);
+    manager.outbound_row_credit_override = Some(credit);
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one random history with every event, and its checks"
 )]
-fn history(seed: u64) {
+fn history(seed: u64, joined: bool) {
     let shape = shape(seed);
     let mut rng = Rng::new(seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
     let capacity = [1, 2, 3, 64][rng.next(4)];
@@ -1296,6 +1302,9 @@ fn history(seed: u64) {
         }
     };
     let mut s = Session::new(manager, capacity);
+    if joined {
+        join_pages(&mut s.manager, 4 + usize::try_from(seed % 5).unwrap() * 6);
+    }
     for source in [SRC_X, SRC_Y, FLAPPER] {
         let mut routes = Vec::new();
         for i in 0..24 {
@@ -1720,10 +1729,15 @@ fn random_histories_match_a_one_turn_join() {
     // A limit withholds an injected route until the hold ends.
     const WITHHELD: [u64; 4] = [8986, 12463, 31385, 33277];
     let _guard = PageSizeGuard::set(4, 16);
+    let both = |seed| {
+        for joined in [false, true] {
+            history(seed, joined);
+        }
+    };
     let first = setting("HOLD_FIRST", 0);
     match setting("HOLD_SEEDS", 0) {
-        0 => (0..200).chain(WITHHELD).for_each(history),
-        count => (first..first + count).for_each(history),
+        0 => (0..200).chain(WITHHELD).for_each(both),
+        count => (first..first + count).for_each(both),
     }
 }
 
@@ -1733,7 +1747,8 @@ fn random_histories_match_a_one_turn_join() {
 #[test]
 fn history_38075_settles_in_the_hold() {
     let _guard = PageSizeGuard::set(4, 16);
-    history(38_075);
+    history(38_075, false);
+    history(38_075, true);
 }
 
 /// How the client of [`resend_during_a_release`] gets its table.

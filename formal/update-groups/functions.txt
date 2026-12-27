@@ -1,6 +1,6 @@
-reviewed: 7c8cbe7299e91960
+reviewed: a3d2919576346dc6
 crates/rib/src/manager/update_groups.rs dataset_generations fce48dca358ce403
-crates/rib/src/manager/update_groups.rs RibManager::handle_reevaluate_peer_export_policies 17c425d5aa57491f
+crates/rib/src/manager/update_groups.rs RibManager::handle_reevaluate_peer_export_policies 27fe0d78f6d37026
 crates/rib/src/manager/update_groups.rs RibManager::group_datasets_current 023a877c1bf94886
 crates/rib/src/manager/update_groups.rs RibManager::dataset_generations_after 42545d7eae9bf371
 crates/rib/src/manager/update_groups.rs RibManager::dataset_reevaluation_targets 5a8a5527f433fff2
@@ -11,7 +11,7 @@ crates/rib/src/manager/update_groups.rs RibManager::group_recovery_fallback 9bcd
 crates/rib/src/manager/update_groups.rs RibManager::seed_dirty_private_join_proof c601708888ab6c0f
 crates/rib/src/manager/update_groups.rs RibManager::private_table_is_actual_old df735765bc70c266
 crates/rib/src/manager/update_groups.rs RibManager::defer_unsent_outbound_pass ef186e4a6a702804
-crates/rib/src/manager/update_groups.rs RibManager::clear_grouped_member_synced 02331575f06db0e0
+crates/rib/src/manager/update_groups.rs RibManager::clear_grouped_member_synced e5d3aa0878cdc8f7
 crates/rib/src/manager/update_groups.rs RibManager::leave_group_keeping_table cf2f3b509a1119a0
 crates/rib/src/manager/update_groups/membership.rs RibManager::regroup_baseline_is_actual cd5657f975988a3f
 crates/rib/src/manager/update_groups/membership.rs RibManager::recompute_update_group_inner f08b6bbf3e463753
@@ -22,7 +22,7 @@ crates/rib/src/manager/update_groups/policy_transition.rs RibManager::batched_tr
 crates/rib/src/manager/update_groups/policy_transition.rs BatchedRowRule::row 05476d9d69017e84
 crates/rib/src/manager/initial_member_replay.rs RibManager::complete_initial_member_replay bbcf158735b85e72
 crates/rib/src/manager/initial_member_replay.rs RibManager::settle_first_table 92366d32fc7ac7b3
-crates/rib/src/manager/initial_member_replay.rs RibManager::recover_initial_member_replay e1ece80ff3aee9f4
+crates/rib/src/manager/initial_member_replay.rs RibManager::recover_initial_member_replay 7406b90424753cfb
 crates/rib/src/manager/initial_member_replay.rs RibManager::note_replay_release 286ba8ce35f54fcb
 crates/rib/src/manager/initial_member_replay.rs Replay::coalesce_rewind e08c02c41a68ef72
 crates/rib/src/manager/initial_member_replay.rs Replay::note_changed_rows c8c8e9a5d7f1e932
@@ -55,7 +55,7 @@ crates/rib/src/manager/distribution/held_policy.rs RibManager::owe_recorded_with
 crates/rib/src/manager/distribution/held_policy.rs RibManager::enroll_held_policy_move b33ac075362fee00
 crates/rib/src/manager/distribution/held_policy.rs RibManager::filter_held_policy_release c57cf2d59a61a034
 crates/rib/src/manager/distribution/held_policy.rs RibManager::advance_held_policy_page 5995d1d574e09619
-crates/rib/src/manager/distribution/mod.rs RibManager::try_send_and_commit_outbound_update_with_group_prior_and_otc_scope 9845c7e733dfa85a
+crates/rib/src/manager/distribution/mod.rs RibManager::try_send_and_commit_outbound_update_with_group_prior_and_otc_scope c586dc3d81c87363
 crates/rib/src/manager/distribution/mod.rs RibManager::clean_policy_member_refusal 82ffba747c778f03
 crates/rib/src/manager/distribution/mod.rs RibManager::complete_held_admission a54ea5e9ff9c3da5
 crates/rib/src/manager/update_groups/policy_transition.rs RibManager::clean_policy_transition_destination 8bb1b9e5859c975b
