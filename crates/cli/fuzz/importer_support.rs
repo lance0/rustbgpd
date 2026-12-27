@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
-use rustbgpctl::importer::{SourceFormat, detect_format, import_source};
+use rustbgpctl::importer::{RemoteAsn, SourceFormat, detect_format, import_source};
 use rustbgpd::config::Config;
 
 const MAX_INPUT: usize = 65_536;
@@ -386,8 +386,18 @@ fn check_model_properties(
                 address.and_then(canonical_neighbor_ip) == parsed_address
             });
             let number = |field: &str| emitted?.get(field)?.as_integer();
-            if let Some(asn) = neighbor.remote_asn {
-                assert_eq!(number("remote_asn"), Some(asn.into()), "{neighbor:?}");
+            match neighbor.remote_asn {
+                Some(RemoteAsn::Number(asn)) => {
+                    assert_eq!(number("remote_asn"), Some(asn.into()), "{neighbor:?}");
+                }
+                Some(RemoteAsn::External) => assert_eq!(
+                    emitted
+                        .and_then(|emitted| emitted.get("remote_asn"))
+                        .and_then(toml::Value::as_str),
+                    Some("external"),
+                    "{neighbor:?}"
+                ),
+                None => {}
             }
             for (field, value, words) in [
                 ("hold_time", neighbor.hold_time.map(u32::from), "hold time "),

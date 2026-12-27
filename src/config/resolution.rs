@@ -1698,7 +1698,7 @@ impl Config {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "bench-internals"))]
     pub fn resolved_neighbors(&self) -> Result<Vec<ResolvedNeighbor>, ConfigError> {
         self.resolved_neighbors_with_scope(LinkLocalScopeMode::Strict)
     }
