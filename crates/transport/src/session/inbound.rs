@@ -4010,7 +4010,8 @@ impl PeerSession {
         // A denied announcement replaces any prior accepted path under the
         // same wire identity; retire it after explicit withdrawals below.
         let mut denied_unicast: Vec<(Prefix, u32)> = Vec::new();
-        let mut invalid_unicast = Vec::new();
+        // With the next hop, and whether that hop is the reason.
+        let mut invalid_unicast: Vec<((Prefix, u32), IpAddr, bool)> = Vec::new();
         let mut multicast = None;
         let mut import_local_addr = LazyLocalAddr::default();
         let mut announced: Vec<Route> = if !ipv4_body_eligible
@@ -4028,7 +4029,7 @@ impl PeerSession {
                         if !self_body {
                             multicast.get_or_insert(prefix);
                         }
-                        invalid_unicast.push((prefix, entry.path_id));
+                        invalid_unicast.push(((prefix, entry.path_id), body_next_hop, self_body));
                         return None;
                     }
                     let rpki_state = validation
@@ -4234,11 +4235,14 @@ impl PeerSession {
                         }
                         continue;
                     }
-                    if self_mp.is_some() {
+                    if let Some(hop) = self_mp {
                         if !otc_drop_unicast_announcements && !ownership_drop_unicast_announcements
                         {
-                            invalid_unicast
-                                .extend(mp.announced.iter().map(|e| (e.prefix, e.path_id)));
+                            invalid_unicast.extend(
+                                mp.announced
+                                    .iter()
+                                    .map(|e| ((e.prefix, e.path_id), hop, true)),
+                            );
                         }
                         denied_mp.reject(mp);
                         continue;
@@ -4695,7 +4699,11 @@ impl PeerSession {
                     for entry in &mp.announced {
                         if multicast_destination(entry.prefix) {
                             multicast.get_or_insert(entry.prefix);
-                            invalid_unicast.push((entry.prefix, entry.path_id));
+                            invalid_unicast.push((
+                                (entry.prefix, entry.path_id),
+                                mp.next_hop,
+                                false,
+                            ));
                             continue;
                         }
                         let mp_rpki_state = validation
@@ -4971,7 +4979,7 @@ impl PeerSession {
                 .iter()
                 .chain(&otc_rejected_unicast)
                 .chain(&ownership_rejected_unicast)
-                .chain(&invalid_unicast)
+                .chain(invalid_unicast.iter().map(|(key, ..)| key))
                 .copied()
                 .collect()
         } else {
@@ -4982,7 +4990,7 @@ impl PeerSession {
             otc_rejected_unicast
                 .iter()
                 .chain(&ownership_rejected_unicast)
-                .chain(&invalid_unicast)
+                .chain(invalid_unicast.iter().map(|(key, ..)| key))
                 .chain(&denied_unicast)
                 .map(|&(prefix, _)| prefix)
                 .chain(announced.iter().map(|route| route.prefix)),
@@ -4993,7 +5001,7 @@ impl PeerSession {
             ownership_rejected_unicast
                 .retain(|&(prefix, path_id)| admission.permits(self, prefix, path_id, false));
             invalid_unicast
-                .retain(|&(prefix, path_id)| admission.permits(self, prefix, path_id, false));
+                .retain(|&((prefix, path_id), ..)| admission.permits(self, prefix, path_id, false));
             denied_unicast
                 .retain(|&(prefix, path_id)| admission.permits(self, prefix, path_id, false));
             announced.retain(|route| admission.permits(self, route.prefix, route.path_id, true));
@@ -5035,7 +5043,7 @@ impl PeerSession {
             otc_rejected_unicast
                 .iter()
                 .chain(&ownership_rejected_unicast)
-                .chain(&invalid_unicast)
+                .chain(invalid_unicast.iter().map(|(key, ..)| key))
                 .copied(),
         );
         if explain_enabled {
@@ -5064,20 +5072,21 @@ impl PeerSession {
             if gate_withheld {
                 otc_rejected_unicast.retain(|&(prefix, _)| self.admitted_reject(prefix));
                 ownership_rejected_unicast.retain(|&(prefix, _)| self.admitted_reject(prefix));
-                invalid_unicast.retain(|&(prefix, _)| self.admitted_reject(prefix));
+                invalid_unicast.retain(|&((prefix, _), ..)| self.admitted_reject(prefix));
             }
             if !invalid_unicast.is_empty() {
                 let proto = reject_proto
                     .get_or_insert_with(|| self.build_rejected_route_prototype(reject_proto_attrs));
                 let mut entry = proto.clone();
                 entry.reason = ImportRejectReason::TreatAsWithdraw;
-                for &(prefix, path_id) in &invalid_unicast {
-                    let detail = if multicast_destination(prefix) {
-                        "multicast_destination"
-                    } else {
+                for &((prefix, path_id), next_hop, local_hop) in &invalid_unicast {
+                    let detail = if local_hop {
                         "local_next_hop"
+                    } else {
+                        "multicast_destination"
                     };
                     entry.detail = Some(detail.to_owned());
+                    entry.next_hop = Some(next_hop);
                     self.retain_rejected_route(prefix, path_id, entry.clone());
                 }
             }

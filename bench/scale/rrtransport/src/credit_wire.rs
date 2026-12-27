@@ -977,7 +977,7 @@ mod tests {
         assert_eq!(early.routes_after_eor, 1);
         assert_eq!(state(&[&row, &marker, &marker]).eors, 2);
         assert!(!state(&[&announcement(&clean, 8), &marker]).exact());
-        for (offset, replacement) in [(4, 2), (9, 17), (9, 3), (9, 0), (6, 47), (10, 203)] {
+        for (offset, replacement) in [(4, 2), (9, 17), (9, 0), (6, 47), (10, 203)] {
             let mut changed = clean;
             changed[offset] = replacement;
             assert!(
@@ -985,6 +985,10 @@ mod tests {
                 "{changed:?}"
             );
         }
+        // RFC 8277: the three bits between label and S bit are ignored.
+        let mut reserved = clean;
+        reserved[9] = 3;
+        assert!(state(&[&row, &announcement(&reserved, 7), &marker]).exact());
         // The expected MP row and MED still decode alongside an invalid NEXT_HOP.
         let mut invalid = mp_update(14, 1, 4, &clean, Some(7));
         invalid.path_attributes = [
