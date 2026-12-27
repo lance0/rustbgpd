@@ -332,13 +332,11 @@ fn refusals_in_a_growing_table_match_the_live_routes() {
 }
 
 /// Every refusal comes from the writer: `live` refused routes that stay, and
-/// `gone` that are withdrawn while the log still has their refused form. The
-/// pages start over; `between` runs after each later turn.
-fn restart_with(
-    live: usize,
-    gone: usize,
-    mut between: impl FnMut(&mut World, usize),
-) -> [usize; 3] {
+/// `gone` that are withdrawn while the log still has their refused form. More
+/// than one page of `gone` leaves no refusal here. The pages start over while
+/// all of `gone` are refused; `between` runs after each later turn. Returns the
+/// refusals of gone routes at the end.
+fn restart_with(live: usize, gone: usize, mut between: impl FnMut(&mut World, usize)) -> usize {
     let client = Client {
         kind: Kind::Grouped,
         policy: 0,
@@ -362,7 +360,7 @@ fn restart_with(
         w.m.wake_initial_member_replay();
         w.m.advance_pending_initial_registration();
     };
-    for _ in 0..live / 4 + 8 {
+    for _ in 0..live / 4 + 10 {
         turn(&mut w);
     }
     assert!(w.m.is_initial_member_replay(peer(0)));
@@ -382,12 +380,17 @@ fn restart_with(
             break;
         }
     }
+    assert_eq!(before, gone, "refusals of gone routes at the restart");
     w.m.handle_update(RibUpdate::RefreshPeerOutbound {
         peer: peer(0),
         reply: oneshot::channel().0,
         done: None,
     });
     let total = refused(&w, 0, &FAMILIES).len();
+    assert!(
+        total > crate::loc_rib::registration_page_rows(),
+        "refusals fit one page"
+    );
     for n in 0..400 {
         w.paused[0] = false;
         w.read();
@@ -396,14 +399,14 @@ fn restart_with(
         between(&mut w, n);
     }
     assert!(w.settle());
-    [before, total, stale(&w)]
+    stale(&w)
 }
 
 #[test]
 fn a_restart_ends_refusals_that_the_writer_made() {
     let _guard = PageSizeGuard::set(4, 16);
     let mut wrong = Vec::new();
-    for (live, gone) in [(0, 12), (12, 1), (12, 12), (40, 3), (40, 30)] {
+    for (live, gone) in [(12, 1), (12, 4), (40, 3), (40, 4)] {
         let quiet = restart_with(live, gone, |_, _| {});
         // Live refusals end, last in the set or not, while pages read it.
         let shrinking = restart_with(live, gone, |w, n| {
@@ -416,7 +419,10 @@ fn a_restart_ends_refusals_that_the_writer_made() {
                 w.route(SRC_X, 1, v4_prefix(k), None);
             }
         });
-        if [quiet, shrinking, withdrawing].iter().any(|r| r[2] != 0) {
+        if [quiet, shrinking, withdrawing]
+            .iter()
+            .any(|left| *left != 0)
+        {
             wrong.push((live, gone));
         }
     }
