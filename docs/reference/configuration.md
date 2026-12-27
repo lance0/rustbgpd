@@ -7424,7 +7424,9 @@ the transition once per state change rather than every pass.
 - `vrf_device` and `l3vxlan_device` are non-blank.
 - `table_id` is `> 0` and does not collide with any `[[fib_tables]]`
   `table_id`: both would install routes into the same kernel table
-  under conflicting ownership.
+  under conflicting ownership. To give a running FIB table to an IP-VRF
+  without a restart, move or remove the `[[fib_tables]]` entry in one reload
+  and add the IP-VRF in the next one.
 - `overlay_index_mode` is `"interface_less"` (default), `"gateway_ip"`, or
   `"esi"`. `"gateway_ip"` is rejected at load unless at least one
   `[[evpn_instances]]` links to this IP-VRF via `ip_vrf` — the GW-IP

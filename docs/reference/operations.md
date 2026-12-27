@@ -5678,7 +5678,7 @@ and RPKI/ASPA validation states at rejection time:
 | `next_hop_ownership` | Strict-peer next-hop ownership gate, RFC 7948 §4.8 / ADR-0107 (detail: e.g. `foreign_next_hop`; the next-hop column shows the violating value). |
 | `as_path_loop` | Our ASN in the received AS_PATH (RFC 4271 §9.1.2). |
 | `rr_loop` | Reflection loop, RFC 4456 §8 (detail: `originator_id` or `cluster_list`). |
-| `treat_as_withdraw` | RFC 7606: a malformed attribute forced the whole UPDATE's routes to be handled as withdrawn. RFC 4271 §6.3: with detail `local_next_hop`, the next hop is this router's own address; with `multicast_destination`, the prefix is multicast. Either rejects only the affected paths. |
+| `treat_as_withdraw` | RFC 7606: a malformed attribute forced the whole UPDATE's routes to be handled as withdrawn. RFC 4271 §6.3: with detail `local_next_hop`, the next hop is this router's own address; with `multicast_destination`, the prefix is multicast. Either rejects only the affected paths, and the next-hop column shows their next hop (for `local_next_hop`, the local address itself, which can be the IPv6 link-local companion). |
 
 Retention is per-session and self-maintaining: an identity that is
 later **accepted** or **explicitly withdrawn** drops out (the listing
