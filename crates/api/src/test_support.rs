@@ -160,7 +160,7 @@ pub(crate) fn negotiated_session(
         bmp_peer_up_pending: false,
         local_address: None,
         import_next_hop_self: rustbgpd_transport::PrePolicyNextHopSelf {
-            ipv4: self_ipv4.parse().unwrap(),
+            ipv4: Some(self_ipv4.parse().unwrap()),
             ipv6: self_ipv6.map(|address| address.parse().unwrap()),
         },
         hold_time: 90,

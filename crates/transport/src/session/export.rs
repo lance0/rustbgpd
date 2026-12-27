@@ -1196,7 +1196,7 @@ impl SessionExportProfile {
         // RFC 4659 §3.2.1: a VPNv6 next hop is an RD-prefixed IPv6 address.
         // Refuse rather than encode a 12-octet RD + IPv4 one.
         if afi == Afi::Ipv6 && route.next_hop.is_ipv4() {
-            return Err(ExportProbeError::MissingIpv6NextHop);
+            return Err(ExportProbeError::RouteWithoutIpv6NextHop);
         }
         let link_local_next_hop = self.link_local_companion_on_its_link(
             route.link_local_next_hop,
@@ -1240,7 +1240,7 @@ impl SessionExportProfile {
         // RFC 8277 / RFC 2545 §3: a labeled-IPv6 next hop is 16 or 32
         // octets. Refuse rather than encode a 4-octet one.
         if afi == Afi::Ipv6 && route.next_hop.is_ipv4() {
-            return Err(ExportProbeError::MissingIpv6NextHop);
+            return Err(ExportProbeError::RouteWithoutIpv6NextHop);
         }
         // RFC 8950 §5: an IPv6 next hop on labeled IPv4 (AFI 1 / SAFI 4)
         // needs the recipient's <1,4,2> Extended Next Hop support.
@@ -1440,23 +1440,17 @@ impl SessionExportProfile {
                 );
                 let next_hop = match next_hop_override {
                     Some(rustbgpd_policy::NextHopAction::Specific(addr)) => *addr,
-                    _ if self.is_ebgp() && !self.route_server_client => {
+                    _ if force_self || (self.is_ebgp() && !self.route_server_client) => {
                         IpAddr::V6(usable_local.ok_or(ExportProbeError::MissingIpv6NextHop)?)
                     }
-                    _ if force_self => usable_local.map_or(route.next_hop, IpAddr::V6),
                     _ => route.next_hop,
                 };
                 // RFC 2545 §3: an IPv6 MP_REACH next hop is 16 or 32 octets.
-                // Refuse rather than encode a 4-octet one, or an unspecified
-                // one when next-hop self found no local IPv6 address.
+                // Refuse rather than encode a 4-octet or an unspecified one.
                 if next_hop.is_ipv4() || next_hop.is_unspecified() {
-                    return Err(ExportProbeError::MissingIpv6NextHop);
+                    return Err(ExportProbeError::RouteWithoutIpv6NextHop);
                 }
-                self.check_link_local_export(
-                    next_hop,
-                    route,
-                    rewritten && (!force_self || usable_local.is_some()),
-                )?;
+                self.check_link_local_export(next_hop, route, rewritten)?;
                 // RFC 4760 §3: no NEXT_HOP beside MP_REACH-only NLRI, even if
                 // one is stored.
                 Ok(PreparedUnicastCandidate::Mp {
@@ -2339,7 +2333,10 @@ pub(super) struct MpAttrCache<'a>(
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ExportProbeError {
     Encode(EncodeError),
+    /// The route needs our own IPv6 next hop and the session has none.
     MissingIpv6NextHop,
+    /// The IPv6 route itself has no IPv6 next hop to pass through.
+    RouteWithoutIpv6NextHop,
     /// An IPv4 route needs our own IPv4 next hop on an IPv6 session
     /// without Extended Next Hop, which has no local IPv4 address.
     MissingIpv4NextHop,
@@ -2363,6 +2360,9 @@ impl std::fmt::Display for ExportProbeError {
         match self {
             Self::Encode(error) => error.fmt(formatter),
             Self::MissingIpv6NextHop => formatter.write_str("no usable local IPv6 next-hop"),
+            Self::RouteWithoutIpv6NextHop => {
+                formatter.write_str("the IPv6 route has no IPv6 next hop")
+            }
             Self::MissingIpv4NextHop => formatter.write_str(
                 "no local IPv4 address for the next hop on IPv6 transport without Extended Next Hop",
             ),
@@ -2698,7 +2698,10 @@ fn exact_export_result(
             ExportProbeError::Encode(_) | ExportProbeError::UnmodeledEvpnRouteType => {
                 ExactExportErrorCode::Encoding
             }
-            ExportProbeError::MissingIpv6NextHop => ExactExportErrorCode::MissingIpv6NextHop,
+            ExportProbeError::MissingIpv6NextHop => {
+                return ExactExportError::no_local_ipv6(error);
+            }
+            ExportProbeError::RouteWithoutIpv6NextHop => ExactExportErrorCode::MissingIpv6NextHop,
             ExportProbeError::LinkLocalNextHopScope => {
                 return ExactExportError::link_local_scope(error);
             }
@@ -3394,21 +3397,29 @@ mod tests {
     }
 
     #[test]
-    fn only_scope_refusals_get_the_link_local_session_warning() {
-        let key = rustbgpd_rib::ExactExportKey::Unicast(
-            Prefix::V6(Ipv6Prefix::new("2001:db8::".parse().unwrap(), 64)),
-            0,
-        );
-        for error in [
-            ExportProbeError::MissingIpv6NextHop,
-            ExportProbeError::LinkLocalNextHopScope,
+    fn only_session_wide_ipv6_refusals_get_a_session_warning() {
+        for (error, advice) in [
+            (
+                ExportProbeError::MissingIpv6NextHop,
+                Some("local_ipv6_nexthop"),
+            ),
+            (
+                ExportProbeError::LinkLocalNextHopScope,
+                Some("original link"),
+            ),
+            (ExportProbeError::RouteWithoutIpv6NextHop, None),
         ] {
-            let scope = error == ExportProbeError::LinkLocalNextHopScope;
             let detail = error.to_string();
             let refusal = exact_export_result(Err(error)).unwrap_err();
             assert_eq!(refusal.code(), ExactExportErrorCode::MissingIpv6NextHop);
             assert_eq!(refusal.detail(), detail);
-            assert_eq!(refusal.session_advice(&key).is_some(), scope);
+            let action = refusal.session_advice();
+            assert_eq!(action.is_some(), advice.is_some());
+            assert!(
+                action
+                    .unwrap_or_default()
+                    .contains(advice.unwrap_or_default())
+            );
         }
     }
 

@@ -3789,6 +3789,7 @@ async fn rewritten_self_and_absent_next_hops_keep_exact_bytes() {
     // Route-server client: next-hop self, and sources without a NEXT_HOP.
     let (mut session, _wire) = unicast_forms_session().await;
     session.test_set_export_local_addr(Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))));
+    session.config.local_ipv6_nexthop = Some(a6.parse().unwrap());
     let profile = session.publish_export_profile();
     let sent = |next_hop| unicast_form_attrs(&[65002], next_hop, Some(7));
     let (mp4, mp6) = (

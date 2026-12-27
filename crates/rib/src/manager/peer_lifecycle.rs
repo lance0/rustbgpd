@@ -3062,7 +3062,7 @@ impl RibManager {
             session_id,
             next_hop_warned: previous_session
                 .filter(|record| record.outbound_tx.same_channel(&outbound_tx))
-                .map_or(0, |record| record.next_hop_warned),
+                .map_or_else(Vec::new, |record| record.next_hop_warned.clone()),
             registration_wait_since: None,
             registration_policy_fallback: false,
             registration_overflows: 0,

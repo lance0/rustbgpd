@@ -5751,8 +5751,13 @@ impl RibManager {
 
     // The outbound owner need not be the newest session while a replacement
     // waits for registration. A profile generation is not a new connection.
-    pub(super) fn first_next_hop_refusal(&mut self, peer: PeerId, family: &str) -> bool {
-        const { assert!(rustbgpd_wire::CONFIGURED_FAMILIES.len() <= u16::BITS as usize) }
+    // Each cause has its own fixed remedy, so the list stays short.
+    pub(super) fn first_next_hop_refusal(
+        &mut self,
+        peer: PeerId,
+        family: &'static str,
+        remedy: &'static str,
+    ) -> bool {
         let Some(record) = self.outbound_session_ids.get(&peer).and_then(|id| {
             self.live_sessions
                 .get_mut(&peer)?
@@ -5761,16 +5766,10 @@ impl RibManager {
         }) else {
             return true;
         };
-        let Some(slot) = rustbgpd_wire::CONFIGURED_FAMILIES
-            .iter()
-            .position(|&(label, _, _)| label == family)
-        else {
-            // An unrecognized label can still warn without a session bit.
-            return true;
-        };
-        let bit = 1 << slot;
-        let first = record.next_hop_warned & bit == 0;
-        record.next_hop_warned |= bit;
+        let first = !record.next_hop_warned.contains(&(family, remedy));
+        if first {
+            record.next_hop_warned.push((family, remedy));
+        }
         first
     }
 
@@ -8291,9 +8290,9 @@ impl RibManager {
                 );
                 // Missing local IPv4 warns at establishment. Other next-hop
                 // mismatches become apparent only at the first refused route.
-                let advice = error.session_advice(&key);
+                let advice = error.session_advice();
                 if let Some(action) = advice
-                    && self.first_next_hop_refusal(peer, key.family_label())
+                    && self.first_next_hop_refusal(peer, key.family_label(), action)
                 {
                     warn!(%peer, family = key.family_label(), reason = error.code().as_str(),
                         detail = error.detail(), action,

@@ -2347,8 +2347,12 @@ impl PeerSession {
                 }
                 Err(error) => {
                     debug_assert!(
-                        !matches!(&error, ExportProbeError::MissingIpv6NextHop),
-                        "RIB sent IPv6 route to eBGP peer with no valid IPv6 next-hop"
+                        !matches!(
+                            &error,
+                            ExportProbeError::MissingIpv6NextHop
+                                | ExportProbeError::RouteWithoutIpv6NextHop
+                        ),
+                        "RIB sent an IPv6 route with no valid IPv6 next-hop for this peer"
                     );
                     self.fail_committed_export(format_args!(
                         "IPv6 unicast {}: {error}",
@@ -4034,7 +4038,7 @@ mod tests {
 
     #[test]
     #[cfg(debug_assertions)]
-    #[should_panic(expected = "RIB sent IPv6 route to eBGP peer with no valid IPv6 next-hop")]
+    #[should_panic(expected = "RIB sent an IPv6 route with no valid IPv6 next-hop for this peer")]
     fn ipv6_ebgp_without_local_next_hop_trips_debug_contract() {
         let mut session = make_test_session();
         session.config.peer.families = vec![(Afi::Ipv6, Safi::Unicast)];

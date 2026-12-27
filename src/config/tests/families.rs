@@ -1026,6 +1026,85 @@ fn ebgp_ipv6_unicast_over_ipv4_without_next_hop_raises_an_advisory() {
     }
 }
 
+/// A session that keeps the received next hop needs an IPv6 address only for
+/// export next-hop self on IPv6 routes.
+#[test]
+fn ipv6_next_hop_self_over_ipv4_without_an_address_raises_an_advisory() {
+    let advisory = |remote: &str, entry: &str| {
+        let toml = v6_over_v4_toml(
+            &format!(
+                "address = \"192.0.2.1\"\n{remote}\n\
+                 families = [\"ipv4_unicast\", \"ipv6_unicast\"]\n\n\
+                 [[neighbors.export_policy]]\naction = \"permit\"\n{entry}"
+            ),
+            "",
+        );
+        v6_next_hop_advisory(&parse(&toml).unwrap())
+    };
+    let any_route = "match_as_path = \".*\"";
+    let next_hop_self = "set_next_hop = \"self\"";
+    for remote in [
+        "remote_asn = 65001",
+        "remote_asn = 65002\nroute_server_client = true",
+    ] {
+        for matches in [any_route, "prefix = \"2001:db8::/32\""] {
+            let text = advisory(remote, &format!("{matches}\n{next_hop_self}")).expect(remote);
+            assert!(text.contains("Neighbors: 192.0.2.1."), "{text}");
+            assert!(text.contains("missing_ipv6_next_hop"), "{text}");
+        }
+        for clean in [
+            any_route.to_string(),
+            format!("prefix = \"192.0.2.0/24\"\n{next_hop_self}"),
+            format!("{any_route}\nset_next_hop = \"2001:db8::1\""),
+            format!("match_next_hop = \"192.0.2.9\"\n{next_hop_self}"),
+            format!("match_evpn_route_type = 5\n{next_hop_self}"),
+        ] {
+            assert_eq!(advisory(remote, &clean), None, "{remote} / {clean}");
+        }
+        // An earlier entry that decides every IPv6 route leaves none to rewrite.
+        let next = format!(
+            "[[neighbors.export_policy]]\naction = \"permit\"\n{any_route}\n{next_hop_self}"
+        );
+        for (first, warns) in [
+            ("prefix = \"::/0\"\nge = 0", false),
+            ("prefix = \"::/0\"\nle = 128", false),
+            // Only the default route, and only some of the routes.
+            ("prefix = \"::/0\"", true),
+            ("prefix = \"::/0\"\nle = 48", true),
+            ("prefix = \"2000::/3\"\nle = 128", true),
+            ("prefix = \"::/0\"\nle = 128\nmatch_med_ge = 10", true),
+        ] {
+            let text = advisory(remote, &format!("{first}\n\n{next}"));
+            assert_eq!(text.is_some(), warns, "{remote} / {first}");
+        }
+        let entry = format!("{any_route}\n{next_hop_self}");
+        let addressed = format!("{remote}\nlocal_ipv6_nexthop = \"2001:db8::1\"");
+        assert_eq!(advisory(&addressed, &entry), None, "{addressed}");
+    }
+}
+
+/// A policy that denies every IPv6 route ends the chain. One that permits them
+/// all hands them to the next policy.
+#[test]
+fn ipv6_next_hop_self_advisory_follows_the_chain() {
+    for (action, warns) in [("deny", false), ("permit", true)] {
+        let toml = v6_over_v4_toml(
+            &format!(
+                "address = \"192.0.2.1\"\nremote_asn = 65001\n\
+                 families = [\"ipv4_unicast\", \"ipv6_unicast\"]\n\
+                 export_policy_chain = [\"ipv6\", \"to-self\"]\n\n\
+                 [[policy.definitions.ipv6.statements]]\naction = \"{action}\"\n\
+                 prefix = \"::/0\"\nle = 128\n\n\
+                 [[policy.definitions.to-self.statements]]\naction = \"permit\"\n\
+                 match_as_path = \".*\"\nset_next_hop = \"self\""
+            ),
+            "",
+        );
+        let text = v6_next_hop_advisory(&parse(&toml).unwrap());
+        assert_eq!(text.is_some(), warns, "{action}");
+    }
+}
+
 /// A link-local neighbor whose interface is absent on the host running
 /// `--check` must not hide the advisory for the other neighbors.
 #[test]

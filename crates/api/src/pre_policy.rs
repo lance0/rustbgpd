@@ -405,7 +405,7 @@ mod tests {
             peer_asn: Some(65_002),
             peer_group: None,
             next_hop_self: rustbgpd_transport::PrePolicyNextHopSelf {
-                ipv4: "198.51.100.1".parse().unwrap(),
+                ipv4: Some("198.51.100.1".parse().unwrap()),
                 ipv6: None,
             },
             chain: None,

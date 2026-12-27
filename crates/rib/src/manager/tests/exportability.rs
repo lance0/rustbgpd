@@ -633,7 +633,7 @@ fn refused_rows(
 }
 
 #[tokio::test]
-async fn next_hop_refusal_warns_once_per_session_and_family() {
+async fn next_hop_refusal_warns_once_per_session_family_and_cause() {
     let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
     let mut manager = test_manager();
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -647,18 +647,22 @@ async fn next_hop_refusal_warns_once_per_session_and_family() {
         ExactExportErrorCode::Ipv4RequiresExtendedNextHop,
         "requires Extended Next Hop",
     );
-    let no_local = ExactExportError::new(
-        ExactExportErrorCode::MissingIpv6NextHop,
-        "no usable local IPv6 next-hop",
-    );
+    let no_local = ExactExportError::no_local_ipv6("no usable local IPv6 next-hop");
     let scoped = ExactExportError::link_local_scope(
         "link-local next hop cannot be advertised outside its interface scope",
     );
-    // The third session has the same reason label in both families.
-    for (session_id, v4, action) in [
-        (1, &enhe, "negotiate Extended Next Hop"),
-        (2, &enhe, "negotiate Extended Next Hop"),
-        (3, &no_local, "local_ipv6_nexthop"),
+    let (negotiate, set_local, global) = (
+        "negotiate Extended Next Hop",
+        "local_ipv6_nexthop",
+        "global IPv6 next hop",
+    );
+    // The third session has the same reason label in both families. The
+    // fourth has no IPv6 address for next-hop self over a whole IPv6 table.
+    for (session_id, v4, action, v6, remedy) in [
+        (1, &enhe, negotiate, &scoped, global),
+        (2, &enhe, negotiate, &scoped, global),
+        (3, &no_local, set_local, &scoped, global),
+        (4, &enhe, negotiate, &no_local, set_local),
     ] {
         let encoder = MockExactExportEncoder::accepting(7);
         manager.handle_update(RibUpdate::SetPeerExportEncoder {
@@ -676,9 +680,6 @@ async fn next_hop_refusal_warns_once_per_session_and_family() {
         }
         manager.handle_update(up);
         assert!(events.lock().unwrap().is_empty());
-        for _ in 0..2 {
-            assert!(manager.first_next_hop_refusal(peer, "unknown_family"));
-        }
         let rejected = |manager: &RibManager| {
             counter_metric_value(
                 &manager.metrics,
@@ -702,16 +703,25 @@ async fn next_hop_refusal_warns_once_per_session_and_family() {
         encoder.set_profile(8, []);
         send(&mut manager, v4, Afi::Ipv4, 10_000..10_002);
         let next = events.lock().unwrap().len();
-        send(&mut manager, &scoped, Afi::Ipv6, 0..10_000);
+        send(&mut manager, v6, Afi::Ipv6, 0..10_000);
+        // Another cause in the same family has its own warning.
+        let (other, other_remedy) = if v6 == &scoped {
+            (&no_local, set_local)
+        } else {
+            (&scoped, global)
+        };
+        send(&mut manager, other, Afi::Ipv6, 10_000..20_000);
+        send(&mut manager, v6, Afi::Ipv6, 20_000..20_002);
         let warnings = std::mem::take(&mut *events.lock().unwrap());
         assert_eq!(
             (first, next - first, warnings.len() - next),
-            (1, 0, 1),
+            (1, 0, 2),
             "session {session_id}"
         );
         for (event, (family, reason, remedy)) in warnings.iter().zip([
             ("ipv4_unicast", v4.code(), action),
-            ("ipv6_unicast", scoped.code(), "global IPv6 next hop"),
+            ("ipv6_unicast", v6.code(), remedy),
+            ("ipv6_unicast", other.code(), other_remedy),
         ]) {
             assert_eq!(event.0["peer"], peer.to_string());
             assert_eq!(event.0["family"], family);

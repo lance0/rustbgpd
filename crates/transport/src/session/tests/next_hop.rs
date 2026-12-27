@@ -896,59 +896,17 @@ async fn scoped_peer_does_not_send_ipv6_unicast_with_link_local_primary_next_hop
     let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65001);
     configure_scoped_link_local_peer(&mut session);
     session.config.local_ipv6_nexthop = Some("fe80::1".parse().unwrap());
-    let (client, mut server) = connected_stream_pair().await;
-    session.test_install_stream(client);
     let mut negotiated = negotiated_session(65001, false);
     negotiated.negotiated_families = vec![(Afi::Ipv6, Safi::Unicast)];
     session.negotiated = Some(Arc::new(negotiated));
-    let route_next_hop = "2001:db8::2".parse().unwrap();
-    let update = OutboundRouteUpdate {
-        announce_rules: Arc::default(),
-        announce_rule_exclusion: None,
-        credit: None,
-        latch: None,
-        shared_withdraw: SharedWithdrawals::default(),
-        exempt_announce: 0,
-        replay: None,
-        exact_export_snapshot: Some(session.publish_export_profile()),
-        announce_source_exclusion: None,
-        otc_blocked: vec![],
-        announce: vec![make_v6_unicast_route(route_next_hop)].into(),
-        withdraw: vec![],
-        end_of_rib: vec![],
-        refresh_markers: vec![],
-        next_hop_override: vec![Some(rustbgpd_policy::NextHopAction::Self_)].into(),
-        flowspec_announce: vec![],
-        flowspec_withdraw: vec![],
-        evpn_announce: vec![].into(),
-        evpn_withdraw: vec![],
-        bgpls_announce: vec![],
-        bgpls_withdraw: vec![],
-        vpn_announce: vec![].into(),
-        labeled_announce: vec![],
-        rtc_announce: vec![],
-        vpn_withdraw: vec![],
-        labeled_withdraw: vec![],
-        rtc_withdraw: vec![],
-        request_refresh_all_negotiated: false,
-        shared_group_encode: None,
-    };
-    session.send_route_update(update);
-    let Message::Update(msg) = read_single_bgp_message(&mut server).await else {
-        panic!("expected UPDATE");
-    };
-    let parsed = msg.parse(true, false, &[]).unwrap();
-    let mp = parsed
-        .attributes
-        .iter()
-        .find_map(|a| match a {
-            PathAttribute::MpReachNlri(mp) => Some(mp),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(mp.next_hop, IpAddr::V6(route_next_hop));
+    let route = make_v6_unicast_route("2001:db8::2".parse().unwrap());
     assert_eq!(
-        mp.link_local_next_hop, None,
+        prepared_next_hop(
+            session
+                .publish_export_profile()
+                .prepare_unicast_candidate(&route, Some(&rustbgpd_policy::NextHopAction::Self_))
+        ),
+        Err(ExportProbeError::MissingIpv6NextHop),
         "IPv6 unicast must not reuse the IPv4 ENHE scoped link-local relaxation"
     );
 }
@@ -3454,19 +3412,19 @@ async fn ipv6_route_with_an_ipv4_next_hop_is_refused_at_export() {
     let set_ipv4 =
         rustbgpd_policy::NextHopAction::Specific(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)));
     for (remote_asn, next_hop_override, expected) in [
-        (65001, None, Err(ExportProbeError::MissingIpv6NextHop)),
+        (65001, None, Err(ExportProbeError::RouteWithoutIpv6NextHop)),
         // eBGP rewrites the next hop to the local IPv6 address.
         (65002, None, Ok(local_ipv6)),
         // Policy evaluation drops this override; the guard still holds.
         (
             65001,
             Some(&set_ipv4),
-            Err(ExportProbeError::MissingIpv6NextHop),
+            Err(ExportProbeError::RouteWithoutIpv6NextHop),
         ),
         (
             65002,
             Some(&set_ipv4),
-            Err(ExportProbeError::MissingIpv6NextHop),
+            Err(ExportProbeError::RouteWithoutIpv6NextHop),
         ),
     ] {
         let (mut session, _rib_rx) = make_test_session_with_rib(65001, remote_asn);
@@ -4192,7 +4150,7 @@ async fn ipv6_labeled_and_vpn_routes_with_an_ipv4_next_hop_are_refused_at_export
     let v6 = Prefix::V6(Ipv6Prefix::new("2001:db8:1::".parse().unwrap(), 48));
     let vpn4 = VpnPrefix::v4(Ipv4Addr::new(10, 0, 2, 0), 24).unwrap();
     let vpn6 = VpnPrefix::v6("2001:db8:2::".parse().unwrap(), 48).unwrap();
-    let refused = || Some(ExportProbeError::MissingIpv6NextHop);
+    let refused = || Some(ExportProbeError::RouteWithoutIpv6NextHop);
     for (route, expected) in [
         (labeled_route_with(v6, ipv4), refused()),
         (labeled_route_with(v6, ipv6), None),
@@ -5828,7 +5786,7 @@ async fn learned_unspecified_next_hop_is_never_rewritten_to_self() {
             assert!(
                 matches!(
                     profile.prepare_unicast_candidate(&v6, None),
-                    Err(export::ExportProbeError::MissingIpv6NextHop)
+                    Err(export::ExportProbeError::RouteWithoutIpv6NextHop)
                 ),
                 "{case}: a learned `::` is refused, never rewritten to {local_v6}"
             );
@@ -6370,4 +6328,153 @@ async fn import_next_hop_self_ipv6_over_ipv4_preserves_rfc2545_and_resolves_once
         assert_eq!(announced.len(), 5);
         assert!(announced.iter().all(|route| route.next_hop == expected_nh));
     }
+}
+
+/// Import `next-hop self` on an IPv4 route over IPv6 transport takes the local
+/// IPv6 address only with Extended Next Hop. Without it the route keeps its
+/// received next hop and stays exportable to peers without RFC 8950.
+#[tokio::test]
+async fn import_next_hop_self_on_ipv6_transport_keeps_an_ipv4_next_hop() {
+    let received = Ipv4Addr::new(192, 0, 2, 10);
+    for extended_nexthop in [false, true] {
+        let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+        let (client, _server) = connected_ipv6_stream_pair().await;
+        let local = client.local_addr().unwrap().ip();
+        session.test_install_stream(client);
+        session.negotiated = Some(Arc::new(negotiated_session(65002, extended_nexthop)));
+        session.install_import_policy(Some(set_next_hop_import(
+            rustbgpd_policy::NextHopAction::Self_,
+        )));
+        let entry = Ipv4NlriEntry {
+            path_id: 0,
+            prefix: Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24),
+        };
+        let attrs = [
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![65002])],
+            }),
+            PathAttribute::NextHop(received),
+        ];
+        session
+            .process_update(UpdateMessage::build(
+                &[entry],
+                &[],
+                &attrs,
+                true,
+                false,
+                Ipv4UnicastMode::Body,
+            ))
+            .await;
+        let RibUpdate::RoutesReceived { announced, .. } = rib_rx.try_recv().unwrap() else {
+            panic!("expected RoutesReceived");
+        };
+        let own = extended_nexthop.then_some(local);
+        assert_eq!(
+            announced[0].next_hop,
+            own.unwrap_or(IpAddr::V4(received)),
+            "extended next hop {extended_nexthop}"
+        );
+        // Dry runs read the same rule.
+        assert_eq!(session.pre_policy_next_hop_self().ipv4, own);
+
+        let (mut passthrough, _rib_rx) = make_test_session_with_rib(65001, 65001);
+        passthrough.negotiated = Some(Arc::new(negotiated_session(65001, false)));
+        let exported = passthrough
+            .publish_export_profile()
+            .prepare_unicast_candidate(&announced[0], None);
+        assert_eq!(exported.is_ok(), !extended_nexthop);
+    }
+}
+
+/// The MP form of an IPv4 route follows the same rule, and Extended Next Hop
+/// for another IPv4 family does not count.
+#[tokio::test]
+async fn import_next_hop_self_on_mp_encoded_ipv4_needs_extended_next_hop() {
+    let received = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+    for family in [None, Some(Safi::LabeledUnicast), Some(Safi::Unicast)] {
+        let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+        let (client, _server) = connected_ipv6_stream_pair().await;
+        let local = client.local_addr().unwrap().ip();
+        session.test_install_stream(client);
+        let mut negotiated = negotiated_session(65002, false);
+        if let Some(safi) = family {
+            negotiated
+                .extended_nexthop_families
+                .insert((Afi::Ipv4, safi), Afi::Ipv6);
+        }
+        session.negotiated = Some(Arc::new(negotiated));
+        session.install_import_policy(Some(set_next_hop_import(
+            rustbgpd_policy::NextHopAction::Self_,
+        )));
+        let attrs = [
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![65002])],
+            }),
+            PathAttribute::MpReachNlri(Box::new(MpReachNlri {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                link_local_next_hop: None,
+                flowspec_announced: vec![],
+                evpn_announced: vec![],
+                bgpls_announced: vec![],
+                labeled_announced: vec![],
+                vpn_announced: vec![],
+                rtc_announced: vec![],
+                vpn_flowspec_announced: vec![],
+                next_hop: received,
+                announced: vec![NlriEntry {
+                    path_id: 0,
+                    prefix: Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24)),
+                }],
+            })),
+        ];
+        session
+            .process_update(UpdateMessage::build(
+                &[],
+                &[],
+                &attrs,
+                true,
+                false,
+                Ipv4UnicastMode::Body,
+            ))
+            .await;
+        let RibUpdate::RoutesReceived { announced, .. } = rib_rx.try_recv().unwrap() else {
+            panic!("expected RoutesReceived");
+        };
+        let own = (family == Some(Safi::Unicast)).then_some(local);
+        assert_eq!(announced[0].next_hop, own.unwrap_or(received), "{family:?}");
+        assert_eq!(session.pre_policy_next_hop_self().ipv4, own, "{family:?}");
+    }
+}
+
+/// Export `next-hop self` on a session without an IPv6 address of its own must
+/// refuse an IPv6 route, as the IPv4 rule and injected self routes do, and not
+/// send the received next hop as if the policy set none.
+#[tokio::test]
+async fn export_next_hop_self_without_local_ipv6_refuses_a_learned_ipv6_route() {
+    let received = "2001:db8:ffff::2".parse().unwrap();
+    let mut sent = Vec::new();
+    for (remote_asn, route_server_client) in [(65001, false), (65002, true)] {
+        let (mut session, _rib_rx) = make_test_session_with_rib(65001, remote_asn);
+        session.config.route_server_client = route_server_client;
+        let (client, _server) = connected_stream_pair().await;
+        session.test_install_stream(client);
+        let mut negotiated = negotiated_session(remote_asn, false);
+        negotiated.negotiated_families = vec![(Afi::Ipv6, Safi::Unicast)];
+        session.negotiated = Some(Arc::new(negotiated));
+        let profile = session.publish_export_profile();
+        sent.push(prepared_next_hop(profile.prepare_unicast_candidate(
+            &make_v6_unicast_route(received),
+            Some(&rustbgpd_policy::NextHopAction::Self_),
+        )));
+    }
+    assert_eq!(
+        sent,
+        [
+            Err(ExportProbeError::MissingIpv6NextHop),
+            Err(ExportProbeError::MissingIpv6NextHop)
+        ]
+    );
 }
