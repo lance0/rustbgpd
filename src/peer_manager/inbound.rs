@@ -1291,6 +1291,11 @@ impl PeerManager {
     /// (`candidate_open`), whatever the identifiers: the neighbor has most
     /// likely lost the older one. The primary's OPEN then decides nothing.
     ///
+    /// The same applies to a connection that we opened once our OPEN there has
+    /// gone unanswered for 5 s (`PeerSessionState::open_unanswered`): §6.8
+    /// requires the comparison with `OpenConfirm` only, and nothing shows that
+    /// the neighbor still has that connection.
+    ///
     /// RFC 4724 §4.2 makes one exception: when the primary negotiated
     /// Graceful Restart and `graceful_restart` says the OPEN carries the
     /// capability and is the candidate's own, from a connection accepted
@@ -1519,14 +1524,14 @@ impl PeerManager {
             SessionState::OpenSent | SessionState::OpenConfirm
                 if primary
                     .as_ref()
-                    .is_some_and(|state| state.connection_accepted) =>
+                    .is_some_and(|state| state.connection_accepted || state.open_unanswered) =>
             {
                 if candidate_open {
                     info!(
                         peer = %peer_addr,
                         primary_state = primary_state.as_str(),
                         rule = "newer_neighbor_connection",
-                        "collision: the neighbor opened both connections, promoting the newer one"
+                        "collision: the neighbor opened the older connection too or never answered on it, promoting the newer one"
                     );
                     self.promote_pending_inbound(
                         peer_key,

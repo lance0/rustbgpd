@@ -10,7 +10,7 @@ One neighbor address can have a session that is up, a second connection that wan
 
 - the peer manager, one step for each time it waits: resolve a collision, send the candidate the current settings, claim it, end the primary, pass on what the old session left, release the candidate
 - a restarting neighbor that connects again while its old session still looks Established
-- a neighbor that connects again while its previous connection has not got past the OPEN exchange
+- a neighbor that connects again while its previous connection has not got past the OPEN exchange, whichever side opened that one
 - an inbound connection that finds the session Idle or gone
 - a neighbor accepted from a range, which is removed when its session ends, is never dialed, and learns its AS number from an OPEN
 - each session's messages to the RIB, also while the RIB's mailbox is full and after the session has ended
@@ -24,7 +24,7 @@ It starts with an Established session whose routes are in the RIB.
 | `OneSpeaks` | Only the neighbor's primary session is ever Established, so at most one connection speaks for the neighbor. |
 | `KeepsEstablished` | A session that is Established is not closed as the loser of a collision (RFC 4271 §6.8). |
 | `KeepsPrimary` | The primary is not ended for a candidate whose connection was already gone when the manager claimed it. |
-| `TakesNewer` | A newer connection from the neighbor is not refused for an older one from the neighbor that is not Established: not with its own OPEN, and not at accept while the older one is a candidate without an OPEN. Beside an Established session such a candidate stays. |
+| `TakesNewer` | A newer connection from the neighbor is not refused for an older one from the neighbor that is not Established: not with its own OPEN, and not at accept while the older one is a candidate without an OPEN. Nor is it refused with its own OPEN for a connection that we opened and that the neighbor has not answered in time. Beside an Established session such a candidate stays. |
 | `WaitsForOpen` | A connection from the neighbor that is still exchanging OPENs is not ended for a newer one that has not sent its own. |
 | `Retained` | A takeover does not lose routes that the end of the old session should retain, including those it had received but not yet delivered. |
 | `NoReturn` | The registration never goes back to a session that another one replaced. |
@@ -43,7 +43,7 @@ All but `Settles` are invariants. The fields `dumped`, `barred`, `early`, `hollo
 | Rule | Source |
 |---|---|
 | `OneSpeaks`, `KeepsEstablished` | RFC 4271 §6.8 |
-| `TakesNewer`, `WaitsForOpen` | Our own reading, in the [RFC notes](../../docs/reference/rfc-notes.md#68--bgp-identifier-collision). RFC 4271 §6.8 compares identifiers only between one connection from each side and does not say which of two from the same side stays |
+| `TakesNewer`, `WaitsForOpen` | Our own reading, in the [RFC notes](../../docs/reference/rfc-notes.md#68--bgp-identifier-collision). RFC 4271 §6.8 compares identifiers only between one connection from each side and does not say which of two from the same side stays. It leaves OpenSent out of the required comparison |
 | `Retained` | RFC 4724 §4.2 |
 | A restarting neighbor takes over once its OPEN lists Graceful Restart | Our own [RFC notes](../../docs/reference/rfc-notes.md#42--procedures-for-the-receiving-speaker) only. By RFC 4724 §4.2 and §5 the new TCP connection alone ends the old session. Waiting for the OPEN keeps a stray connection from doing that |
 | `OwnAs` | Our own documentation only: a range member has the AS number [of its OPEN](../../docs/reference/configuration.md#dynamic_neighbors), and an OPEN from another AS is [a new speaker](../../docs/reference/operations.md#graceful-restart) |
@@ -54,17 +54,17 @@ All but `Settles` are invariants. The fields `dumped`, `barred`, `early`, `hollo
 
 | Run | Events | Distinct states |
 |---|---|---|
-| `configured-neighbor` | 3, of every kind | 642,391 |
+| `configured-neighbor` | 3, of every kind | 652,230 |
 | `range-member` | 4, of every kind | 449,588 |
-| `full-mailbox` | 4: arriving and lost connections, a full RIB mailbox | 3,436,015 |
-| `late-answers` | 4: arriving and lost connections, answers that come too late | 1,851,885 |
+| `full-mailbox` | 4: arriving and lost connections, a full RIB mailbox | 3,604,245 |
+| `late-answers` | 4: arriving and lost connections, answers that come too late | 1,911,183 |
 | `configured-neighbor-settles`, `range-member-settles` | as the first two, for `Settles` | the same |
 
-Connecting, OPEN and KEEPALIVE are not events: the neighbor may do them at any time or never. The work that follows an event is not bounded. Up to five sessions exist in one trace, and a settings change happens at most once. The recipe fails if any action is never taken. Two more runs passed: a range member through 5 events of every kind (5,672,374 states), and a configured neighbor through 4 of arriving connections, disable, enable, settings changes and crashes (5,067,410).
+Connecting, OPEN and KEEPALIVE are not events: the neighbor may do them at any time or never. The work that follows an event is not bounded. Up to five sessions exist in one trace, and a settings change happens at most once. The recipe fails if any action is never taken. Two more runs passed: a range member through 5 events of every kind (5,672,374 states), and a configured neighbor through 4 of arriving connections, disable, enable, settings changes and crashes (5,067,498).
 
 ## Seeded defects
 
-Each run removes one or two rules through `Dropped` and must fail with the named property alone. The first fifteen were shipped bugs, or are the code before a fix:
+Each run removes one or two rules through `Dropped` and must fail with the named property alone. The first sixteen were shipped bugs, or are the code before a fix:
 
 | Rule removed | Violates |
 |---|---|
@@ -81,6 +81,7 @@ Each run removes one or two rules through `Dropped` and must fail with the named
 | A range member's session is taken over only under the settings it runs | `TakesEdit` |
 | Identifiers do not choose between two connections that the neighbor opened | `TakesNewer`, and `WaitsForOpen` for a range member |
 | A candidate without an OPEN gives way when the neighbor connects again | `TakesNewer` |
+| A connection that we opened and that the neighbor does not answer gives way to the neighbor's own | `TakesNewer` |
 | Enabling a disabled range member removes it, since nothing dials it | `Recovers` |
 | A session read as Idle ends at the manager's question, also while its own messages wait for a full RIB mailbox | `KeepsEstablished` |
 | Waiting notices are handled before a session is replaced | `TakesEdit` |
@@ -101,7 +102,7 @@ TLC checks the model, not the Rust code. This table was made by hand from readin
 | `Recheck`, `Replace`, `Begin` | the Idle arm of `handle_inbound`, `replace_with_inbound` |
 | `Notice`, `Handle` | `handle_one_session_notification`, `handle_session_task_exit`, `replace_unstoppable_primary` |
 | `Drain` | `drain_ready_session_notifications` |
-| `Resolve`, `Back`, `Promote` | `resolve_collision`, `promote_pending_inbound_unless_backoff` |
+| `Resolve`, `Back`, `Promote` | `resolve_collision`, `promote_pending_inbound_unless_backoff`; `open_unanswered` for `late` |
 | `Sync` | `sync_promotion_candidate` |
 | `Take` | `claim_pending_inbound`, `claim_collision_promotion_timeout` |
 | `EndPrimary` | `retire_primary_for_promotion`, `promote_pending_inbound_handle` |
@@ -128,7 +129,7 @@ Manager functions are in `src/peer_manager`, session functions in `crates/transp
 
 ## What the model leaves out
 
-- Real time. The manager's calls wait up to 500 ms, a candidate for its verdict 10 s; the model lets each end early at any point.
+- Real time. The manager's calls wait up to 500 ms, a candidate for its verdict 10 s; the model lets each end early at any point. Our own connection keeps its claim for 5 s without an answer; in the model that time may be over at any point.
 - What decides a collision between one connection from each side. The comparison of BGP Identifiers and AS numbers is one unknown that stays the same; the [session model](../fsm/README.md) covers the exchange itself.
 - Families, End-of-RIB per family and long-lived retention: see the [graceful restart model](../gr/README.md). The neighbor here has one table, announced once for each session.
 - Which AS number gets which RIB identity. A range member that comes back with another AS number may lose its old routes in either way.

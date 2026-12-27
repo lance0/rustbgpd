@@ -110,6 +110,11 @@ pub(super) const HEALTHY_ESTABLISHED: Duration = Duration::from_secs(300);
 /// which would otherwise block every later inbound connection from the peer.
 pub(super) const COLLISION_VERDICT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a connection that we opened keeps its claim against the peer's own
+/// connection without the peer's OPEN. The answer to our OPEN takes one round
+/// trip, or about 3 s more when TCP has to send a segment three times.
+const OPEN_ANSWER_WAIT: Duration = Duration::from_secs(5);
+
 /// RFC 4271 §6.8 decides a collision when the OPEN arrives, before the
 /// KEEPALIVE that leads to Established. An inbound candidate runs as its own
 /// task and asks `PeerManager` for that decision, so it holds its KEEPALIVE
@@ -272,6 +277,16 @@ impl PeerSession {
             "inbound collision candidate received no verdict; closing it"
         );
         self.drive_fsm(Event::HoldTimerExpires).await;
+    }
+
+    /// Whether our OPEN has gone without the peer's for [`OPEN_ANSWER_WAIT`].
+    /// The hold timer runs since the OPEN was sent (RFC 4271 §8.2.2).
+    pub(super) fn open_unanswered(&self) -> bool {
+        self.fsm.state() == SessionState::OpenSent
+            && self
+                .timers
+                .hold_running_for()
+                .is_some_and(|waited| waited >= OPEN_ANSWER_WAIT)
     }
 
     /// Classify once, before the actions run. The outer NOTIFICATION still

@@ -13,7 +13,7 @@ Establishment requires sending and receiving both OPEN and KEEPALIVE. The model 
 Both slots can progress until the candidate accepts an OPEN. It then holds its first KEEPALIVE and periodic timer and stops reading until the next step decides ownership:
 
 - Idle, Connect or Active primary: retire the primary and promote the candidate.
-- OpenSent or OpenConfirm primary: keep the connection initiated by the higher identifier.
+- OpenSent or OpenConfirm primary: keep the connection initiated by the higher identifier. An OpenSent primary can also lose because the peer did not answer in time.
 - Established primary: keep the primary.
 
 Promotion releases the held actions. The inbound winner owns the session until disconnect. The model treats the verdict as atomic and omits manager scheduling, query timeouts, equal identifiers, graceful-restart takeover and transport writes.
@@ -48,4 +48,4 @@ The model follows the crate on TCP failure (Event 18). In Connect and Active, Ru
 | `notify`, `badUpdate`, `decode`, other unexpected input | `handle_open_sent`, `handle_open_confirm`, `handle_established`, `enter_idle_unexpected_event`, `enter_idle_decode_error` |
 | Release to `Idle` | `transition_to`, `enter_idle_with_notification`, `enter_idle_silent` |
 | `Pending`, `Promote` | [Transport](../../crates/transport/src/session/fsm.rs): `hold_keepalive_for_collision_verdict`, `release_collision_hold`; [peer manager](../../src/peer_manager/inbound.rs): `claim_pending_inbound`, `finish_inbound_promotion` |
-| `Collision`, `Resolve` ([§6.8](https://www.rfc-editor.org/rfc/rfc4271#section-6.8)) | [Peer manager](../../src/peer_manager/inbound.rs): `resolve_collision`, `resolve_by_primary_state`; [transport](../../crates/transport/src/session/commands.rs): `collision_dump` |
+| `Collision`, `Resolve` ([§6.8](https://www.rfc-editor.org/rfc/rfc4271#section-6.8)) | [Peer manager](../../src/peer_manager/inbound.rs): `resolve_collision`, `resolve_by_primary_state`; transport: [`open_unanswered`](../../crates/transport/src/session/fsm.rs), [`collision_dump`](../../crates/transport/src/session/commands.rs) |
