@@ -42,7 +42,9 @@ accept() {
 # TLC 1.7.4 returns 12 for an invariant and 13 for a property of steps.
 reject() {
     local status=0 want=12 said="Error: Invariant $2 is violated." log=$work/$1/log
-    if [[ $2 == WorkEnds || $2 == NothingBeforeRelease ]]; then want=13 said="Error: Action property $2 is violated."; fi
+    if [[ $2 == WorkEnds || $2 == NothingBeforeRelease || $2 == SharedTableCurrent ]]; then
+        want=13 said="Error: Action property $2 is violated."
+    fi
     run_tlc "$1" "/^INVARIANT\|^PROPERTY/{/ $2\$/!d};${4-};s/Dropped = {}/Dropped = {$3}/" || status=$?
     if [[ $status != "$want" ]] || ! grep -Fxq "$said" "$log"; then
         cat "$log"
@@ -62,6 +64,12 @@ again="$hold;$(events '"hold", "again", "sessions", "pages"')"
 late="$hold;$(events '"hold", "late", "sessions", "together", "clean"')"
 injected="$hold;$(events '"hold", "inject", "sessions", "pages"')"
 prepared="$hold;$(events '"hold", "sessions", "pages", "clean"')"
+dataset='s/Sources = .*/Sources = {}/;s/Plain = .*/Plain = {}/;s/Tagged = .*/Tagged = {"p", "q"}/'
+dataset+=";s/Budget = .*/Budget = 4/;s/Lossy = .*/Lossy = FALSE/;$(events '"hold", "alone", "together", "dataset"')"
+dataset+=';s/^CHECK_DEADLOCK/PROPERTY SharedTableCurrent\nCHECK_DEADLOCK/'
+
+start accept dataset-share "$dataset" MoveAlone Hold Dataset Release MoveTogether ShareAfterDataset
+start reject stale-share SharedTableCurrent '"share-current-table"' "$dataset"
 
 heap=4g start accept hold "$hold" Hold ChangeHeld Release Sweep Marker JoinInHold JoinInPagesInHold ResyncInHold ResyncUnrecorded \
     PageAfterRelease ChangeBesidePages MoveTogetherInHold MoveAlone GiveUp

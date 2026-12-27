@@ -1,10 +1,10 @@
 # Paced RIB work
 
-`just check-paced-work` runs TLC on the RIB's event ordering and completion
-rules. A lone per-client-best build finishes if its outstanding repairs fit
-one priority burst. Above that budget the actor bounds the pause, not the
-time to finish. The check distinguishes access to a turn from completion
-under endless changes. This is an optional local check.
+`just check-paced-work` runs TLC on the RIB's event ordering, completion and
+repeated refresh-start rules. A lone per-client-best build finishes if its
+outstanding repairs fit one priority burst. Above that budget the actor bounds
+the pause, not the time to finish. The check distinguishes access to a turn
+from completion under endless changes. This is an optional local check.
 
 Run from the repository root with Bash, GNU coreutils and Java (tested with
 OpenJDK 21). The script downloads TLA+ tools 1.7.4 and verifies the pinned
@@ -50,9 +50,38 @@ mutates temporary copies: restart age on redirect, remove the replay refresh
 rule, omit fallback accounting. Each must fail its own invariant with TLC
 exit 12. These checks cover the model, not the Rust metrics registry.
 
+## Repeated refresh starts
+
+`Focus = "refresh"` isolates one peer's refreshed family from the completion
+runs. Three routes (`A`, `B`, `C`) stand for the live set; `ResentLimit` is 2,
+scaled from the 1,024-route production bound. A BoRR opens a window and marks
+the live routes stale. An announcement adds the route to the live set, clears
+its stale mark, and notes it in the window's resent list while that list is
+below the limit. Withdrawals clear both live and stale state but leave the
+resent list alone; the repeated BoRR filters its keys through the live set.
+One more announcement than the limit drops the list, so the next repeated BoRR
+reads the live table again. With a recorded list, a repeated BoRR keeps the
+old stale keys and adds only the keys in the list that are still live; stale
+routes from the first BoRR are not dropped. EoRR removes stale routes from the
+live set, closes the window and clears the list.
+
+`RefreshExact` requires that in an open window the stale set is exactly the live
+routes that the peer has not sent since the last BoRR, so right after any BoRR
+it equals the live set. A repeated BoRR with a recorded list must not take the
+whole-table branch. The second clause models the original fault: reading the whole table
+again on every repeated marker. One control forces this scan. Another trusts
+the empty list after overflow and misses routes the peer sent again. A third
+leaves the stale mark on a route that was sent again, which the EoRR would
+then remove.
+
+The isolated run leaves out several families sharing one stale inventory,
+GR/LLGR stale exclusions, the seven route-key types, attribute cleanup,
+readiness checkpoints, metrics, deadlines, session replacement and Add-Path.
+
 ## Completion under input
 
-[Progress](Progress.tla) checks `Completes` separately for each job. `Input`
+[Progress](Progress.tla) checks `Completes` separately for each completion
+focus; the refresh focus is a safety run with no completion bound. `Input`
 and `Serve` alternate under weak fairness. The producer never stops being
 scheduled, even after completion. Nothing forces a quiet interval, a
 particular key, a successful page or a finish. There is no trace cutoff or
@@ -137,10 +166,16 @@ Handing off a reload on its first overflow must violate `Recorded`.
 
 ## Where the rules come from
 
-Only our documentation specifies `DirtyAge`, `FallbackRecorded`, `Recorded`, `FairShare` and the completion bounds; the scaled schedules are internal checks.
-BGP does not say how an implementation divides its work. The
-[RIB lifecycle](../../docs/reference/rib-lifecycle.md) and the list of
+Only our documentation specifies `DirtyAge`, `FallbackRecorded`, `Recorded`,
+`FairShare` and the completion bounds; the scaled schedules are
+internal checks. RFC 7313 section 4 and
+[ADR-0038](../../docs/adr/0038-enhanced-route-refresh.md) define the refresh
+window's replacement semantics. BGP does not say how an implementation divides
+its work or remembers routes sent in an open window. The
+[RIB lifecycle](../../docs/reference/rib-lifecycle.md), the list of
 [paced-job fallbacks](../../docs/reference/operations.md#paced-job-fallbacks)
+and the enhanced route refresh notes in
+[rfc-notes](../../docs/reference/rfc-notes.md#rfc-7313--enhanced-route-refresh)
 describe the behavior for operators.
 
 ## What the actor did under finite input
@@ -199,3 +234,4 @@ and bounds when the corresponding owner changes.
 | `RankInput`, `RankPoll` | `first_group_build/pcb.rs`: `FirstGroupPcb::advance`, `discard`, `finish_turn`; `first_group_build.rs`: `pcb_burst_due`; `../loc_rib.rs`: `registration_candidate_queued` |
 | `ReloadInput`, `ReloadPoll` | `first_group_build.rs`: `first_group_outrun`, `advance_first_group_page`, `commit_authoritative_reload`; `update_groups/reload_comparison.rs`: `walked`, `reload_comparison_settled` |
 | Departure `Poll`, `Finish` | `source_departure.rs`: `classify`, `poll_source_departure_unit`, `advance_departure_retirement_page` |
+| Refresh `Borr`, `Withdraw`, `Announce`, `End` | `route_refresh.rs`: `RefreshStale::begin`, `remove`, `resent`, `add`, `take_refresh_stale`; `RibManager::begin_route_refresh_with_readiness`; `distribution/unicast.rs`: `process_withdraw_chunk`, `process_announce_chunk`; `distribution/flowspec.rs`: `process_flowspec_withdraw_chunk`, `process_flowspec_announce_chunk`; `distribution/evpn.rs`: `ingest_evpn_withdraw_chunk`, `ingest_evpn_announce_chunk`; `mod.rs`: `handle_bgpls_routes_received`, `handle_vpn_routes_received`, `handle_labeled_routes_received`, `handle_rtc_routes_received` |

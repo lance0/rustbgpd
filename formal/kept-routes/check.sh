@@ -35,7 +35,7 @@ for focus in steady steady-families; do job shape "$focus" "$(lasts Live Reaches
 job shape stop-plain "$(lasts Live Ends)"
 job shape stop-steady "$(lasts LiveTime Expires)"
 # The other long ones go first.
-for focus in local families stop-dataset stop-dataset-first stop-validation stop-paths-marked marked switch-marked \
+for focus in local families busy busy-refresh stop-dataset stop-dataset-first stop-validation stop-paths-marked marked switch-marked \
     stop-edit-marked stop-edit stop-marked stop-switch stop-switch-paths stop block-marked stop-reads stop-dataset-paths stop-forgets \
     validation validation-timeout switch block block-plain block-set block-paths block-warning block-return block-stop block-queue siblings siblings-marked received \
     stop-time stop-paths stop-plain stop-set stop-restart; do
@@ -68,6 +68,9 @@ done
 for goal in see_refresh see_parked see_sweep see_partial see_retained; do
     job fault "$goal" marked Unreached
 done
+job fault see_busy busy Unreached
+job fault see_debt busy Unreached
+job fault see_debt busy-refresh Unreached
 job fault see_late switch Unreached
 job fault see_withheld block-marked Unreached
 job fault see_short received Unreached
@@ -84,6 +87,10 @@ job fault see_reads stop-reads Unreached
 job fault lost-replay local Exact
 job fault one-refusal families Exact
 job fault lost-tail validation-timeout Exact
+job fault busy-drop busy Exact
+job fault busy-many busy OneDebt
+job fault clear-late busy Exact
+job fault keep-debt busy FreshDebt
 job fault late-off marked SettingApplied
 job fault revived marked Bounded
 job fault capped local NoneBack

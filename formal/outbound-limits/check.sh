@@ -18,6 +18,12 @@ for paged in FALSE TRUE; do
     check_model 120s 2
 done
 
+echo "Outbound limits: partial recovery"
+scan='s/^INIT Init/INIT RecoveryInit/;s/^NEXT Next/NEXT RecoveryNext/;s/^INVARIANT Served/INVARIANT ScanEnds/'
+sed "$scan" "$model.cfg" >"$work/$module.cfg"
+check_model
+reject no-whole Settled "$scan;"'s/Omit = "none"/Omit = "no-whole"/'
+
 # control NAME INVARIANT [PAGED]: the model without one rule.
 control() {
     reject "$1" "$2" "/^CONSTANT /{s/Omit = .*/Omit = \"$1\"/;s/Paged = .*/Paged = ${3:-FALSE}/;}"

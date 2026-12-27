@@ -37,16 +37,23 @@ Groups == {"g", "h"}
 No == "-"
 Outside == {"x1", "x2"}     \* two versions of a route from somebody else
 Injected == "i"             \* a route of our own that a hold lets pass
-\* The prefixes stand for two address families. On q, h denies x1. It changes
-\* every other route of a tagged prefix, and leaves the rest as it is.
+\* The prefixes stand for two address families. At generation 0, on q, h denies
+\* x1. It changes every other route of a tagged prefix, and leaves the rest as
+\* it is. A dataset publication (generation 1) makes h deny every tagged route.
 Changed(r) == r \o "h"
-Export(g, p, r) ==
+Export(gen, g, p, r) ==
     IF g = "h" /\ p \in Tagged /\ r # No
-    THEN IF p = "q" /\ r = "x1" THEN No ELSE Changed(r) ELSE r
+    THEN IF gen = 1 THEN No
+         ELSE IF p = "q" /\ r = "x1" THEN No ELSE Changed(r)
+    ELSE r
 Passes(row) == row \in {Injected, Changed(Injected)}
 Src(row) == IF \E c \in Clients : row \in {c, Changed(c)}
             THEN CHOOSE c \in Clients : row \in {c, Changed(c)} ELSE "x"
-Rows(g, best) == [p \in Prefixes |-> Export(g, p, best[p])]
+Rows(gen, g, best) == [p \in Prefixes |-> Export(gen, g, p, best[p])]
+\* In this run every batch crosses between g and h. Only h reads the
+\* dataset. Publication and the live-family pass are atomic, so the table
+\* stamp matches even when the hold has left a row unevaluated.
+DatasetRun == "dataset" \in Events
 Blank == [p \in Prefixes |-> No]
 Keys(rows) == {p \in Prefixes : rows[p] # No}
 \* How a row reaches a client. Two rows can differ only in a next hop that the
@@ -124,11 +131,11 @@ Live(S) == Prefixes \ S.held
 Open(S) == Live(S) \cup {p \in S.held : Passes(S.best[p])}
 \* What a client should hold: what it was exported when a clean move froze the
 \* table, otherwise what is exported now.
-Want(S, c) == View(c, IF S.cl[c].home = "solo" THEN Rows(S.cl[c].policy, S.best)
+Want(S, c) == View(c, IF S.cl[c].home = "solo" THEN Rows(S.gen, S.cl[c].policy, S.best)
                       ELSE S.tab[S.cl[c].home])
 \* A group that starts now builds its table. A held family is not selected yet,
 \* so it is missing.
-Table(S, g) == IF Members(S, g) = {} THEN Only(Rows(g, S.best), Open(S)) ELSE S.tab[g]
+Table(S, g) == IF Members(S, g) = {} THEN Only(Rows(S.gen, g, S.best), Open(S)) ELSE S.tab[g]
 \* A record lasts until its client is owed nothing, no family is held and no
 \* End-of-RIB waits.
 Retire(S) == [S EXCEPT !.cl = [c \in Clients |->
@@ -203,7 +210,7 @@ ToMember(S, c, t0, t1, lose) ==
 ToSolo(S, c, best) ==
     LET k == S.cl[c]
         n == S.net[c]
-        new == View(c, Rows(k.policy, best))
+        new == View(c, Rows(S.gen, k.policy, best))
     IN CASE k.dirty \/ k.own = new -> [cl |-> k, net |-> n]
          [] ~k.dirty /\ k.own # new /\ Room(n) ->
               [cl |-> [k EXCEPT !.own = new], net |-> Put(c, n, Diff(k.own, new), new, TRUE)]
@@ -214,7 +221,7 @@ ToSolo(S, c, best) ==
 Pass(state, best, homes, lose) == LET Passed(S) ==
     LET kept == {p \in S.held : S.best[p] = best[p]}
         table == [g \in Groups |-> IF g \in homes /\ Members(S, g) # {}
-                                   THEN Over(Only(Rows(g, best), Prefixes \ kept), Only(S.tab[g], kept))
+                                   THEN Over(Only(Rows(S.gen, g, best), Prefixes \ kept), Only(S.tab[g], kept))
                                    ELSE S.tab[g]]
         to == [c \in Clients |->
                  IF ~S.cl[c].on \/ S.cl[c].home \notin homes
@@ -258,6 +265,16 @@ Hold(p) ==
                 THEN [@[c] EXCEPT !.proof = Record(s.cl[c], Keys(Want(s, c)), lose)]
                 ELSE [@[c] EXCEPT !.ahead = @ \ {p}]]]
     /\ Seen("Hold")
+
+\* A dataset publication changes policy h's export of every tagged prefix.
+\* Re-evaluation updates the live families, while a held family's rows stay at
+\* the earlier generation until its release. Solo tables are left out.
+Dataset ==
+    /\ s.gen = 0 /\ s.held # {} /\ Members(s, "h") # {}
+    /\ \E p \in s.held : s.tab["h"][p] # No
+    /\ \E lose \in Losses :
+        s' = Pass([s EXCEPT !.gen = 1], s.best, Everywhere, lose)
+    /\ Seen("Dataset")
 
 \* A route changes meanwhile. Nothing is selected.
 ChangeHeld(p, r) ==
@@ -312,7 +329,7 @@ Release(p) ==
     /\ \E lose \in Losses :
        LET best == [s.best EXCEPT ![p] = s.next[p]]
            table == [g \in Groups |-> IF Members(s, g) = {} THEN s.tab[g]
-                                      ELSE [s.tab[g] EXCEPT ![p] = Export(g, p, best[p])]]
+                                      ELSE [s.tab[g] EXCEPT ![p] = Export(s.gen, g, p, best[p])]]
            to == [c \in Clients |-> IF ~s.cl[c].on THEN [cl |-> s.cl[c], net |-> s.net[c]]
                     ELSE Freed(c, p, s.tab[s.cl[c].home], table[s.cl[c].home], lose)]
        IN s' = Tidy([s EXCEPT !.held = @ \ {p}, !.may = @ \ {p}, !.best = best,
@@ -599,12 +616,13 @@ InUse(c) == /\ s.late # {} /\ s.held \cup s.cl[c].waits = {} /\ s.cl[c].proof.k 
 MoveTogether(who, from, to) ==
     /\ who # {} /\ who \subseteq Members(s, from) /\ ~s.move.on
     /\ \A c \in who : s.cl[c].replay = "off" /\ ~InUse(c)
+    /\ (DatasetRun /\ Rule("share-current-table") /\ Members(s, to) # {} => s.held = {})
     /\ \E lose \in Losses, tight \in IF s.held = {} THEN {FALSE} ELSE Losses :
        LET old == s.tab[from]
            new == Table(s, to)
            m == Diff(old, new)
            later(c) == s.held \cup s.cl[c].waits
-           exposed == s.held \cap (Keys(new) \cup Keys(Rows(to, s.best))) # {}
+           exposed == s.held \cap (Keys(new) \cup Keys(Rows(s.gen, to, s.best))) # {}
            \* The client, with the record that it may get now.
            was(c) == IF exposed /\ s.cl[c].proof.k = "none" /\ ~tight
                      THEN [s.cl[c] EXCEPT !.proof = Proof(Keys(View(c, old)))] ELSE s.cl[c]
@@ -638,6 +656,8 @@ MoveTogether(who, from, to) ==
             !.net = [c \in Clients |-> IF c \in who /\ ~lag(c)
                         THEN Put(c, @[c], sent(c), View(c, new), TRUE) ELSE @[c]]])
     /\ Seen(IF s.held = {} THEN "MoveTogether" ELSE "MoveTogetherInHold")
+    /\ (IF s.gen = 1 /\ s.held = {} /\ to = "h" /\ Members(s, to) # {}
+        THEN Seen("ShareAfterDataset") ELSE TRUE)
 
 \* A clean move compares the two tables first and commits later. A client gets
 \* only the rows that reach it in a new form. Clients that write routes alike
@@ -704,10 +724,11 @@ Steady(best, policy, may) == [best |-> best, move |-> NoMove,
     late |-> {},        \* released families whose End-of-RIB waits
     next |-> best,      \* what selection would choose now
     tomb |-> [g \in Groups |-> {}],
-    tab |-> [g \in Groups |-> IF g = "g" /\ Start # {} THEN Rows(g, best) ELSE Blank],
+    gen |-> 0,
+    tab |-> [g \in Groups |-> IF g = "g" /\ Start # {} THEN Rows(0, g, best) ELSE Blank],
     cl |-> [c \in Clients |-> IF c \in Start THEN Fresh("g") ELSE Down(policy)],
     net |-> [c \in Clients |-> [q |-> <<>>, stale |-> {}, wrong |-> {},
-        has |-> IF c \in Start THEN View(c, Rows("g", best)) ELSE Blank,
+        has |-> IF c \in Start THEN View(c, Rows(0, "g", best)) ELSE Blank,
         eors |-> [p \in Prefixes |-> IF c \in Start THEN 1 ELSE 0]]]]
 \* With a hold, the clients that are down have either policy. With "again", both
 \* families have been released once.
@@ -729,8 +750,9 @@ Protocol ==
     \/ \E who \in SUBSET Clients : Commit(who)
     \/ Refuse
 Event ==
-    \/ \E p \in Prefixes, r \in {No} \cup Outside \cup Sources : Change(p, r) \/ ChangeHeld(p, r)
+    \/ ~DatasetRun /\ \E p \in Prefixes, r \in {No} \cup Outside \cup Sources : Change(p, r) \/ ChangeHeld(p, r)
     \/ "hold" \in Events /\ \E p \in Prefixes : Hold(p)
+    \/ "dataset" \in Events /\ Dataset
     \/ "inject" \in Events /\ \E p \in Prefixes : Inject(p)
     \/ \E c \in Clients :
         \/ "sessions" \in Events /\ (Leave(c) \/ Join(c))
@@ -760,10 +782,21 @@ HoldsItsView == \A c \in Clients : Quiet(c) =>
        /\ Only(got.has, here \ got.stale) = Only(Want(s, c), here)
        /\ got.stale \cap here \subseteq s.cl[c].eor
 \* The table of a group is up to date, except while a clean move is prepared. For
-\* a held family it has the row from before the hold, or none.
+\* a held family it has the row from before the hold or the previous dataset
+\* generation, or none.
 TableIsCurrent == ~s.move.on => \A g \in Groups : Members(s, g) # {} =>
-    \A p \in Prefixes : LET row == Export(g, p, s.best[p]) IN
-        IF p \in s.held THEN s.tab[g][p] \in {No, row} ELSE s.tab[g][p] = row /\ s.next[p] = s.best[p]
+    \A p \in Prefixes : LET row == Export(s.gen, g, p, s.best[p])
+                            old == Export(0, g, p, s.best[p])
+                        IN IF p \in s.held THEN s.tab[g][p] \in {No, row, old}
+                           ELSE s.tab[g][p] = row /\ s.next[p] = s.best[p]
+\* Check the actual rows used for the comparison, not the admission guard.
+\* A move alone always marks the member dirty. A batch delivering directly
+\* between occupied groups compares both tables, even when h is the source.
+SharedTableCurrent ==
+    [][ (s.gen = 1 /\ Members(s, "g") # {} /\ Members(s, "h") # {}
+         /\ \E c \in Clients : s.cl[c].home # s'.cl[c].home /\ ~s'.cl[c].dirty)
+        => s.tab["h"] = Rows(s.gen, "h", s.best)
+    ]_vars
 \* No route and no End-of-RIB of a held family is sent before the release, except
 \* for an injected route.
 NothingBeforeRelease == [][\A c \in Clients : LET q == s'.net[c].q IN

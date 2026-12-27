@@ -16,7 +16,7 @@ Default == [fams |-> <<1, 1>>, pfx |-> <<1, 2, 3, 4>>, rule |-> "all", on |-> FA
             acts |-> <<"none", "none">>, caps |-> <<2, 1>>, agg |-> FALSE,
             paths |-> 9, rcap |-> 9, swaps |-> {}, slow |-> FALSE, reads |-> {1, 2},
             budget |-> [in |-> 0, pol |-> 0, val |-> 0, ds |-> 0, win |-> 0, late |-> 0,
-                        down |-> 0, set |-> 0, cap |-> 0, old |-> 0]]
+                        down |-> 0, set |-> 0, cap |-> 0, old |-> 0, busy |-> 0]]
 Block == <<"block", "block">>
 Stop == <<"stop", "stop">>
 Shape == CASE Focus = "local" ->
@@ -30,6 +30,15 @@ Shape == CASE Focus = "local" ->
            [] Focus = "families" ->
                 [Default EXCEPT !.fams = <<1, 1, 2>>, !.ceiling = 1,
                    !.budget = [@ EXCEPT !.in = 2, !.pol = 2, !.val = 2]]
+           \* A validation pass finds a session in a turn. The session keeps the
+           \* change in its one owed request and drops an old debt on reconnect.
+           [] Focus = "busy" ->
+                [Default EXCEPT !.rule = "validation", !.routes = {"a"}, !.fams = <<1, 2>>,
+                   !.budget = [@ EXCEPT !.val = 2, !.busy = 1, !.down = 1]]
+           \* The same without retained input, so the owed request asks the peer.
+           [] Focus = "busy-refresh" ->
+                [Default EXCEPT !.refresh = "plain", !.routes = {"a"}, !.fams = <<1, 2>>,
+                   !.budget = [@ EXCEPT !.val = 2, !.busy = 1, !.down = 1, !.set = 1]]
            [] Focus = "validation-timeout" ->
                 [Default EXCEPT !.fams = <<1, 2>>, !.routes = {"a"}, !.refresh = "plain",
                    !.budget = [@ EXCEPT !.set = 1, !.val = 1]]
@@ -701,12 +710,20 @@ Down(x, keep) ==
                                   THEN [y.rib[k] EXCEPT !.m = "gr"] ELSE Gone],
           !.debt = [f \in Families |-> "no"], !.told = {}, !.stay = {},
           !.blocked = FALSE, !.al = NoAl, !.jud = [f \in Families |-> "now"], !.wait = {}, !.unrun = {},
-          !.rec = {}, !.late = FALSE, !.age = 0, !.chg = FALSE, !.walked = 1, !.base = 0]
+          !.rec = {}, !.late = FALSE, !.age = 0, !.chg = FALSE, !.walked = 1, !.base = 0,
+          !.busy = "free"]
 
 Use(x, b) == [x EXCEPT !.left[b] = IF @ < 0 THEN @ ELSE @ - 1]
 Can(b) == s.left[b] # 0
 Runs == s.up /\ s.stop = None
 Reads == Runs /\ s.held = <<>>
+\* A session in the middle of a turn does not take a validation command.
+BusyRun == Focus \in {"busy", "busy-refresh"}
+Occupy == Runs /\ s.busy = "free" /\ Can("busy") /\
+    s' = [Use(s, "busy") EXCEPT !.busy = "turn"]
+Release == Runs /\ s.busy # "free" /\
+    s' = [s EXCEPT !.busy = "free",
+             !.owing = IF Fault = "clear-late" /\ s.busy = "retry" THEN <<>> ELSE @]
 
 Announce == Reads /\ Can("in") /\ \E k \in Keys, r \in Shape.routes :
     s' = Settle(Evaluate([Use(s, "in") EXCEPT !.adj[k] = r, !.owe = @ \ {k}], k, r, TRUE))
@@ -741,7 +758,9 @@ EndOfRib == Reads /\ ~s.eor /\
 Admit == s.held # <<>> /\ s' = Settle(Admitted(s))
 Lose == Runs /\ Can("down") /\ \E keep \in {TRUE, Shape.restart} :
     s' = Down(Use(s, "down"), keep)
-Return == ~s.up /\ s' = [s EXCEPT !.up = TRUE, !.eor = ~Shape.restart]
+Return == ~s.up /\ s' = [s EXCEPT !.up = TRUE, !.eor = ~Shape.restart,
+            !.epoch = IF BusyRun THEN @ + 1 ELSE @,
+            !.owing = IF Fault = "keep-debt" THEN @ ELSE <<>>]
 
 \* One run-loop turn, advance_retention: a page of the sweep, or a chunk of
 \* re-evaluation. They alternate. Nothing is replayed while input is parked.
@@ -817,8 +836,20 @@ Tell(x, fly) ==
              ELSE IF ~here THEN Unjudge(y)
              ELSE IF Fault = "stale-table" \/ data = "old" THEN y
              ELSE [told EXCEPT !.wait = y.wait, !.unrun = y.unrun]
-    IN IF here THEN HoldQueued(Enqueue(z, [fams |-> fly.fams, full |-> fly.full]))
+    IN IF x.busy # "free"
+       THEN [y EXCEPT !.owing =
+              IF Fault = "busy-drop" THEN @
+              ELSE IF Fault = "busy-many" THEN Append(@, x.epoch)
+              ELSE IF @ = <<>> THEN <<x.epoch>> ELSE @]
+       ELSE IF here THEN HoldQueued(Enqueue(z, [fams |-> fly.fams, full |-> fly.full]))
        ELSE [z EXCEPT !.mgr = Manage(IF Focus = "validation-timeout" THEN "waiting" ELSE "data", 0)]
+\* Take the notification before serving it. A later timeout can now leave
+\* another notification before this service turn returns to the loop.
+SettleOwed ==
+    /\ Runs /\ s.busy = "free" /\ s.owing # <<>> /\ s.held = <<>> /\ s.mgr = Idle
+    /\ LET x == [s EXCEPT !.owing = <<>>]
+           full == [fams |-> Families, full |-> TRUE, new |-> TRUE]
+       IN s' = [Settle(Tell(x, full)) EXCEPT !.busy = "retry"]
 Request ==
     /\ s.mgr # Idle /\ s.stop = None
     /\ LET f == Head(s.mgr.todo)
@@ -921,6 +952,7 @@ Expire == Runs /\ s.al.on /\ ~s.al.exp /\ s.al.left = 0 /\
 Next == \/ Relimit \/ Tick \/ Expire \/ Announce \/ Resend \/ Withdraw \/ Unsafe
         \/ Borr \/ Eorr \/ Late \/ Answer \/ EndOfRib \/ Admit \/ Lose \/ Return \/ Turn
         \/ Change \/ Request \/ Validate \/ Deliver \/ Contents \/ Set
+        \/ Occupy \/ Release \/ SettleOwed
 
 \* A session that has received some table under policy 1, all of it kept.
 Table(adj) ==
@@ -935,7 +967,8 @@ Table(adj) ==
      sweep |-> FALSE, walked |-> 1, held |-> <<>>, debt |-> [f \in Families |-> "no"],
      blocked |-> FALSE, al |-> NoAl, jud |-> [f \in Families |-> "now"], wait |-> {}, unrun |-> {},
      rec |-> {}, late |-> FALSE, age |-> 0, chg |-> FALSE, base |-> 0, stop |-> None, told |-> {}, stay |-> {}, fly |-> NoFly,
-     mgr |-> Idle, due |-> Quiet, left |-> Shape.budget]
+     mgr |-> Idle, due |-> Quiet, left |-> Shape.budget,
+     busy |-> "free", owing |-> <<>>, epoch |-> 0]
 Init == \E adj \in [Keys -> {None} \cup Shape.routes] :
     LET x == Table(adj)
         has == {k \in Keys : adj[k] # None}
@@ -954,6 +987,7 @@ Init == \E adj \in [Keys -> {None} \cup Shape.routes] :
 \* Nothing is on its way: no command, request, window, marker or turn.
 Settled == /\ s.up /\ s.eor /\ s.stop = None /\ s.mgr = Idle /\ s.due = Quiet
            /\ s.asked = {} /\ s.owe = {} /\ s.win = {} /\ s.held = <<>> /\ ~Work(s)
+           /\ s.busy = "free" /\ s.owing = <<>>
 \* The accepted routes are what the current policy and data make of the
 \* neighbor's routes. There are exceptions, and the daemon reports them:
 \* a change of data on a session with neither input nor Route Refresh
@@ -983,6 +1017,10 @@ RestartCurrent == ~s.up => \A k \in Keys : s.rib[k] = Gone \/ s.rib[k].p = s.pol
 Bounded == IF All(s) THEN Local \/ \A f \in Families : Cardinality(Held(s, f)) <= Ceiling
            ELSE Cardinality(Refused(s)) <= Shape.rejects
 ShortQueue == Len(s.pend) <= 2
+OneDebt == /\ Len(s.owing) <= 1
+           /\ Runs /\ s.busy = "free" /\ s.owing # <<>> /\ s.held = <<>> /\ s.mgr = Idle
+              => ENABLED SettleOwed
+FreshDebt == \A i \in DOMAIN s.owing : s.owing[i] = s.epoch
 SettingApplied == All(s) /\ ~s.retain /\ s.has => Work(s) \/ s.stop # None
 \* A limit never stops a session whose accepted routes fit the limit that
 \* came with the current policy, nor one whose kept paths all have room.
@@ -1052,7 +1090,9 @@ Goals == [
     see_capped |-> Holds(s) /\ Out(s, "cap") # {},
     see_short |-> s.cov[1] = "short" /\ Work(s),
     see_late |-> s.cov[1] = "late" /\ ~All(s) /\ Pending(s),
-    see_withheld |-> \E k \in Keys : s.kept[k].m = "wait" /\ s.kept[k].v = "with"]
+    see_withheld |-> \E k \in Keys : s.kept[k].m = "wait" /\ s.kept[k].v = "with",
+    see_busy |-> s.busy = "turn",
+    see_debt |-> s.busy = "retry" /\ s.owing # <<>>]
 Unreached == Fault \in DOMAIN Goals => ~Goals[Fault]
 
 \* A policy change reaches every route although input and validation changes

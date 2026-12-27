@@ -18,6 +18,10 @@ is open), a record of what a client that fell behind was sent, and candidate
 withdrawals. That record can be refused for lack of room.
 When the record is available, each admitted withdrawal removes a key and
 each admitted announcement adds one. `Exact` compares the result with `wire`.
+A recovery offers either the whole table or, when the client's admitted set is
+known and no resync is due, only the prefixes it lacks, stopping after one
+prefix more than fits. Later checks can refuse some of that partial scan's
+offers; if the limit withheld none, the next recovery must scan the whole table.
 
 - `Served`: while work is pending and the client reads, the daemon can always
   take a step of its own. No work waits for a table change or an operator.
@@ -33,6 +37,9 @@ each admitted announcement adds one. `Exact` compares the result with `wire`.
   also ends the blocking episode, even if the table exactly fits the limit.
 - `Honest`: with nothing pending, a client that lacks a prefix of the table is
   marked as blocking.
+- `ScanEnds`: if the partial scan leaves a recovery queued, the whole pass
+  can finish without another route change. `Settled` checks the resulting
+  occupancy against all eligible prefixes, including those never offered.
 - `Exact`: usage and the advertised list show what the client was sent. Two
   exceptions: during a rebuild usage is reported as unknown, and a client that
   fell behind without a limit shows its group's table.
@@ -41,13 +48,9 @@ each admitted announcement adds one. `Exact` compares the result with `wire`.
   checked against its group's count, a split one against nothing.
 
 TLC explores every reachable state, twice: once with resyncs in one turn, once
-with resyncs in pages where the code allows them. This is a safety check: it
-does not show that the pending work ends, or when.
-
-| Resync | Distinct states |
-|---|---|
-| In one turn | 49,133 |
-| In pages | 89,409 |
+with resyncs in pages where the code allows them. The check prints the distinct
+state count for each run. This is a safety check: it does not show that the
+pending work ends, or when.
 
 ## The strict rule fails
 
@@ -102,11 +105,11 @@ which. It can't see a rule that is wrong in both. A history can't express:
 
 ## Where the rules come from
 
-Only our documentation defines `Settled`, `Within`, `NoGrowth`, `Marked`, `Honest`, `Exact` and `Checked`.
+Only our documentation defines `Settled`, `Within`, `NoGrowth`, `Marked`, `Honest`, `ScanEnds`, `Exact` and `Checked`.
 
 | Rule | Source |
 |---|---|
-| `Settled`, `Within`, `NoGrowth`, `Marked`, `Honest`, `Exact`, `Checked` | Our own documentation only: `max_prefixes_out_ipv4_unicast` and `max_prefixes_out_ipv6_unicast` in the [configuration reference](../../docs/reference/configuration.md#neighbors), and [ADR-0113](../../docs/adr/0113-outbound-prefix-limits.md#reload-and-transaction-semantics) |
+| `Settled`, `Within`, `NoGrowth`, `Marked`, `Honest`, `ScanEnds`, `Exact`, `Checked` | Our own documentation only: `max_prefixes_out_ipv4_unicast` and `max_prefixes_out_ipv6_unicast` in the [configuration reference](../../docs/reference/configuration.md#neighbors), and [ADR-0113](../../docs/adr/0113-outbound-prefix-limits.md#reload-and-transaction-semantics) |
 | `NothingLost` | RFC 4271 §9.1.3: a route that is no longer advertised is withdrawn |
 | `Served` | Internal consistency; no outside source |
 
@@ -132,6 +135,10 @@ Each breaks one rule. TLC must exit with 12 and name the invariant.
 | `headroom`: room that opens under a limit is not used | `Settled` |
 | `serve`: the daemon never catches up by itself | `Served` |
 | `no-rewind`: the pages of a resync do not start over when a limit that withheld a prefix is removed | `Settled` |
+| `no-whole`: complete a stopped partial recovery after later checks refused offers and the limit withheld nothing | `Settled` |
+
+With one slot free, both of the first two offers can fail the final export
+check. `no-whole` then leaves a third, eligible prefix waiting indefinitely.
 
 ## Action map
 
@@ -147,7 +154,7 @@ Paths start at `crates/rib/src/manager/`. The mapping is manual.
 | `Headroom` | `outbound_prefix_limits.rs` `recover_outbound_limit_headroom` |
 | `Eligible`, `StartPages` | `initial_member_replay.rs` `resync_reconcile_refusal`, `enroll_grouped_reconcile` |
 | `Page`, `EndPages` | `initial_member_replay.rs` `send_initial_member_page`, `sweep_initial_member_page`, `commit_initial_member_batch`, `complete_initial_member_replay`; `initial_member_replay/changes.rs` `record_initial_replay_changes` |
-| `Recover`, `Waits` | `outbound_prefix_limits.rs` `drain_outbound_limit_recovery`, `outbound_limit_recovery_ready`, `lift_for_limit_recovery`, `complete_outbound_limit_recovery`; `route_refresh.rs` `send_route_refresh_response_with_readiness` |
+| `Recover`, `Waits`, `Partial`, `RecoveryNext` | `outbound_prefix_limits.rs` `drain_outbound_limit_recovery`, `outbound_limit_recovery_ready`, `lift_for_limit_recovery`, `complete_outbound_limit_recovery`, `recovery_room`, `unsent_prefixes`, `stop_limit_recovery`; `route_refresh.rs` `send_route_refresh_response_with_readiness` |
 | `Split` | `update_groups.rs` `handle_peer_slow_state`; `update_groups/membership.rs` `recompute_update_group_inner` |
 | `Edit` | `outbound_prefix_limits.rs` `prepare_outbound_prefix_limits`, `tightened_outbound_limit`, `install_prepared_limits` |
 | `Install`, `Unneeded` | `outbound_prefix_limits.rs` `install_outbound_limit`, `grouped_admitted_from_proof`, `outbound_limit_recovery_unneeded`; `initial_member_replay.rs` `recover_initial_member_replay` |
@@ -167,11 +174,12 @@ nothing is pending, the mark stays until the next resync or until the client
 has room. Also left out are selection deferral, a pending ORF, sessions that
 come up between the check and the commit of an edit, and the undo of an edit,
 which is an edit in the other direction. The model checks the client's
-prefixes, not duplicate messages. A resend here offers the whole table. If the
-RIB knows what the client was sent, it offers only the rest and stops after one
-prefix more than fit. If later checks refuse some of these and none is withheld,
-it offers the whole table next. The client ends with as many prefixes, and the
-mark is the same.
+prefixes, not duplicate messages. The general runs and Rust replay histories
+treat recovery as one whole pass. `RecoveryInit` isolates a client with a
+known sent set and free space. It varies which of four candidates pass the
+last check and the order of offers. No route or limit changes between the
+partial pass and its retry. The model does not track the cursor between
+successive recoveries.
 
 ## What this model assumes about others
 

@@ -16,6 +16,7 @@ Two prefixes, two policies and two or three clients. The policies agree on one p
 - Several clients of a group move together: at once, or after a preparation during which routes change. A prepared move may be refused or canceled, or commit only some of its clients.
 - In a run of its own, the two prefixes are two address families, and each may be held once, as after our own restart. Clients keep what they have of a held family. Its routes change meanwhile, clients join or change their group, and the other family goes on, for a new client in pages too. If the held family has no route yet, a run of its own prepares moves of the other one. The release selects the family and sends what is owed, and there may be no room left for it in the record of a client. In another run, a released family is held again, as when another of its neighbors reconnects before its End-of-RIB. In a third, End-of-RIB of the released family waits a while after its routes, as it goes out to a few clients at a time, and prepared moves happen too.
 - In one more run with a hold, injected routes that pass it come and go in the held family, and clients that join meanwhile get them too. The release may choose another route instead.
+- In a run with a hold and a dataset change, policy `h` changes its export of every tagged prefix. Its live family is evaluated and sent at once, while the held family's rows keep the earlier generation until the release. A table whose policy reads a dataset is not shared again while a family is held or while any of its rows is from the earlier generation. After the release has updated the rows, a later batch can share the table again.
 
 | Property | Meaning |
 |---|---|
@@ -23,7 +24,8 @@ Two prefixes, two policies and two or three clients. The policies agree on one p
 | `NoOwnRoute` | A client is never sent its own route. |
 | `WithdrawsWhatWasSent` | If the RIB has a record of what a client was sent, it withdraws nothing else. |
 | `OneEndOfRib` | Each session gets End-of-RIB once, and only when the client holds the whole table. During a table in pages, a route that changed after the pages had visited every prefix may still be the older one. |
-| `TableIsCurrent` | A group's table is up to date, except while a move is prepared. |
+| `TableIsCurrent` | Outside a prepared move, each live family has current rows. A held family may still have the previous generation. |
+| `SharedTableCurrent` | When a batch delivers directly between occupied groups after a dataset change, the compared rows must match a fresh export under the new generation. |
 | `NothingBeforeRelease` | No route and no End-of-RIB of a held family is sent before its release, except for an injected route. |
 | `NothingStuck` | While something is owed or unread, some step can go on. |
 | `ReleasedArrives` | Unless a move is prepared, live families match for connected clients without an old record, or some send or read is enabled. This does not order two releases. |
@@ -42,9 +44,11 @@ Two prefixes, two policies and two or three clients. The policies agree on one p
 | `hold-late`: End-of-RIB waits after the release; route and session changes and shared moves only | 2 | 4 | 2,772,303 |
 | `hold-injected`: route and session changes, pages and injected routes that pass the hold only | 2 | 4 | 3,238,038 |
 
-An event is a route change, a session change, a move, giving up the pages, the start of a hold, or an injected route that comes or goes in it. The release is not an event: it can come at any time. The events are bounded; the work that follows them is not. The recipe fails if any action is never taken.
+`dataset-share` allows four events for two clients. A move populates the second group. A hold and a dataset change leave a stale row in that group's table. TLC must reach a batch that reuses that table after release. Routes stay fixed and records always fit.
 
-The recipe then removes one rule at a time through `Dropped`. TLC must report the named property and exit with status 12, or 13 for `WorkEnds` and `NothingBeforeRelease`, so a parse error, a timeout or another violation fails the run. The first thirteen were faults in the code:
+An event is a route change, a session change, a move, giving up the pages, the start of a hold, an injected route that comes or goes in it, or a dataset change under a hold. The release is not an event: it can come at any time. The events are bounded; the work that follows them is not. The recipe fails if any action is never taken.
+
+The recipe then removes one rule at a time through `Dropped`. TLC must report the named property and exit with status 12, or 13 for `WorkEnds`, `SharedTableCurrent` and `NothingBeforeRelease`, so a parse error, a timeout or another violation fails the run. The first thirteen were faults in the code:
 
 | Rule removed | Violates |
 |---|---|
@@ -79,6 +83,7 @@ The recipe then removes one rule at a time through `Dropped`. TLC must report th
 | It also waits for the changes that were queued then | `OneEndOfRib` |
 | A client without a record is resynced too | `NothingStuck` |
 | A resync settles what was owed | `WorkEnds` |
+| A shared move waits while selection holds back rows of a dataset-dependent table | `SharedTableCurrent` |
 
 ## Where the rules come from
 
@@ -93,6 +98,7 @@ Only our documentation requires `WithdrawsWhatWasSent`, the general `NoOwnRoute`
 | `NoOwnRoute` | Our [group export rule](../../docs/reference/rib-lifecycle.md). RFC 4271 §9.2 limits redistribution between internal peers; it does not specify the general source filter |
 | The pages of a first table pass over a route that a release has sent | Our own documentation only: [Session comes up](../../docs/reference/rib-lifecycle.md#session-comes-up) |
 | `ReleasedArrives` | Internal progress check. RFC 4724 §4.1 specifies selection deferral, not progress of the sender |
+| `SharedTableCurrent` | Our own documentation only: [RIB lifecycle](../../docs/reference/rib-lifecycle.md#policy-or-config-change) says a dataset-reading table is not shared while a family is held, and [operations](../../docs/reference/operations.md#paced-job-fallbacks) lists the ineligible shape until reevaluation and release |
 | `TableIsCurrent`, `NothingStuck`, `WorkEnds` | Internal consistency; no outside source |
 
 The rules for the hold were taken from these texts, not from the code. RFC 4724, section 4.1, has a restarting speaker defer route selection for an address family until it has End-of-RIB from its peers or a timer expires, and only then advertise its routes and End-of-RIB. It does not wait for peers that restart too or lack Graceful Restart. For a held family, `HoldsItsView` and `OneEndOfRib` apply from the release on, as soon as nothing of it is owed.
@@ -113,7 +119,8 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `Repair`, `Page`, `Complete`, `Finish`, `GiveUp` | `reconcile_grouped_resync`; `send_initial_member_page`, `sweep_initial_member_page`, `record_initial_replay_changes`; `settle_first_table`; `complete_initial_member_replay`; `recover_initial_member_replay` |
 | `Move`, `MoveAlone` | `recompute_update_group_inner`, `regroup_baseline_is_actual`, `seed_dirty_private_join_proof`; `handle_peer_slow_state`; the per-member part of an export policy change |
 | `Redirect` | `move_blocked_policy_member` |
-| `MoveTogether` | `apply_batched_group_transition`, `batched_transition_inventory`; for a reload built in pages `finish_reload_comparison` in `update_groups/reload_comparison.rs`, with `compare`, `forget`, `advance_reload_comparison` and `reload_comparison_settled` |
+| `MoveTogether` | `apply_batched_group_transition`, `batched_transition_inventory`, and `group_datasets_current` in `apply_batched_group_transition` for an occupied dataset-reading destination; for a reload built in pages `finish_reload_comparison` in `update_groups/reload_comparison.rs`, with `compare`, `forget`, `advance_reload_comparison` and `reload_comparison_settled` |
+| `Dataset` | `handle_reevaluate_peer_export_policies`, `dataset_generations_after`, `reevaluate_full_pass_by_group` and `reevaluate_peer_export_policies_synchronously` |
 | `Clean`, `PrepareInHold` | `clean_policy_member_refusal`, `complete_held_admission`, `clean_policy_transition_destination` |
 | `Prepare`, `Change` while prepared | `begin_clean_policy_transition`, `advance_clean_policy_transition` up to `Validate`; `admit_clean_transition_seam` |
 | `Needs` | `ActionProof::compare` against the old group's table, `ActionProof::delivery` for the client's own routes, `reuse_maximum_proof` for clients that write routes alike |
@@ -147,7 +154,7 @@ A reload that builds its table in pages also compares the two tables in pages. I
 - The paged preparation that `slow_handoff.rs` makes before a slow client moves. Here that client moves at once.
 - Groups with per-client best paths, route server control communities, OTC, ORF, conditional advertisement and routes that do not fit into a message. Outbound prefix limits have a [model of their own](../outbound-limits/README.md).
 - A prepared move that is refused because its clients need two different sets of rows. `Refuse` can happen for any reason.
-- Dataset generations. `group_datasets_current` rules out sharing a table that depends on a dataset while a family it can send is held. The model checks the policy each client sees, not when the RIB can share that table again.
+- Datasets beyond one publication for policy `h`, dataset changes without a hold, or while a clean move is prepared or a client has a table of its own. The model checks the generation of rows already evaluated, not how a policy reads a dataset. It does not model a group's generation counters separately from its rows.
 - A forced resend to a settled client. `try_paged_refresh` in [initial_member_replay.rs](../../crates/rib/src/manager/initial_member_replay.rs) captures what the client already received and resends in pages without a new initial End-of-RIB. This is neither `Join` nor an answer to a peer's ROUTE-REFRESH. `OneEndOfRib` does not check this path.
 - A withdrawal hidden by route-server controls while the key remains in the shared table. `assemble_group_resync` in [update_groups/views.rs](../../crates/rib/src/manager/update_groups/views.rs) can owe that withdrawal without a tombstone.
 - Protocol route refresh and shutdown. At close, `stop_resyncs` prevents further resync pages and `flush_reconcile_withdrawals` compares the client's admitted keys with its current routes.

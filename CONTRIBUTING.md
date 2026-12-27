@@ -146,7 +146,10 @@ The recipes intentionally expose their direct commands:
   against strict arrival order, including restart pages and End-of-RIB.
   This optional local check requires Java.
 - `just check-paced-work` checks the [paced RIB model](formal/paced-work/README.md)
-  with TLC, including completion under sustained input. It requires Java.
+  with TLC, including completion under sustained input. A repeated
+  Begin-of-Route-Refresh must mark exactly the live keys stale even if the
+  list of resent keys overflowed. This checks key membership, not packet
+  decoding. It requires Java.
 - `just check-reload-model` checks the [reload generation model](formal/reload/README.md)
   with TLC. It is also optional, requires Java and takes about two minutes.
 - `just check-fib-ownership` checks two
@@ -173,7 +176,10 @@ The recipes intentionally expose their direct commands:
   also optional, requires Java and takes about a minute.
 - `just check-update-groups` checks the [update group model](formal/update-groups/README.md)
   with TLC: what each client has been sent when it falls behind, reconnects or
-  changes groups. It is also optional, requires Java and takes about a minute.
+  changes groups. After a dataset change during a hold, clients can share
+  the table again only once its exposed rows reflect the current generation.
+  This checks which rows clients see, not how policy computes them. It is
+  optional and requires Java.
 - `just check-owed-withdrawals` checks the
   [withdrawal model](formal/owed-withdrawals/README.md) with TLC: what a slow
   client keeps through a refresh, policy change or move between groups.
@@ -183,8 +189,10 @@ The recipes intentionally expose their direct commands:
   that complete a table. It is optional, requires Java and takes about a minute.
 - `just check-restart-hold` checks the
   [planned restart model](formal/restart-hold/README.md) with TLC: what slow
-  and returning clients keep while selection or End-of-RIB waits. It is
-  optional, requires Java and takes about a minute.
+  and returning clients keep while selection or End-of-RIB waits. Release
+  must wake even a caught-up client with a late resend request. A new hold
+  must preserve work another family can send. This checks scheduling, not
+  socket delivery. It is optional and requires Java.
 - `just check-eor-wait` checks the [End-of-RIB model](formal/eor-wait/README.md)
   with TLC: startup neighbors, reloads and refresh answers while another
   family waits. This optional check requires Java.
@@ -194,12 +202,17 @@ The recipes intentionally expose their direct commands:
   optional, requires Java and takes a little more than a minute.
 - `just check-kept-routes` checks the [kept route model](formal/kept-routes/README.md)
   with TLC: a neighbor's routes run through a new policy or new RPKI data while
-  updates, refreshes and disconnects arrive. It is optional, requires Java and
-  takes about four minutes.
+  updates, refreshes and disconnects arrive. Busy retries must coalesce,
+  changes during service must survive, and reconnect must clear old work.
+  This checks retry ownership, not validation results. It is optional and
+  requires Java.
 - `just check-outbound-limits` checks the
   [outbound limit model](formal/outbound-limits/README.md) with TLC: a client
-  whose prefix limit changes while it is behind. It is optional, requires Java
-  and takes about half a minute.
+  whose prefix limit changes while it is behind. If later checks reject
+  offers from a partial scan and the limit withheld none, recovery must
+  scan the whole family for eligible prefixes that still fit. This checks the
+  recovery decision, not individual policy rules. It is optional and
+  requires Java.
 - `just check-model-functions` names the models whose listed functions changed
   since somebody last compared the two. `formal/<model>/functions.txt` holds
   each function with a digest of its text at that review. If you change such a

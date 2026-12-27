@@ -61,7 +61,7 @@ reject DirtyAge 's/^Redirect(n) == .*/Redirect(n) == 1/'
 reject Classified 's/^      \[\] j = "replay" -> {"refresh"}/      [] j = "replay" -> {}/'
 reject FallbackRecorded 's/Note(\(\[s EXCEPT !\.phase = "whole".*\]\),why)/\1/'
 cp "$src/PacedWork.tla" .
-for job in first replay clients pcb large access reload departure; do
+for job in first replay clients pcb large access reload refresh departure; do
     cp Progress.cfg "$job.cfg"
     echo "CONSTANT Focus = \"$job\"" >>"$job.cfg"
     case "$job" in
@@ -88,4 +88,8 @@ cycle_without no-catch-up-replay replay 's/^Owed(c) == .*/Owed(c) == FALSE/'
 cycle_without no-catch-up-first first 's/^Owed(c) == .*/Owed(c) == FALSE/'
 reject FairShare 's/pcb.burst = 1 -> Burst/pcb.burst = 1 -> 1/' Progress
 reject Recorded 's/ELSE Write(job,work,n)/ELSE IF n = 5 THEN Whole(work,"scan_repair_limit") ELSE Write(job,work,n)/' Progress reload
+reject RefreshExact 's/LET recorded == .*/LET recorded == FALSE/' Progress refresh
+reject RefreshExact 's/LET recorded == .*/LET recorded == refresh.open/' Progress refresh
+# A route the peer sent again keeps its stale mark, so the EoRR removes it.
+reject RefreshExact '/^RefreshAnnounce ==/,/^RefreshEnd ==/s/!.stale = .*/!.stale = refresh.stale,/' Progress refresh
 exit "$failed"
