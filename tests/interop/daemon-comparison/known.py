@@ -4,7 +4,7 @@ from ipaddress import IPv4Address
 import json
 
 from histories import ROUTER, RT
-from lifecycle import LLGR_STALE
+from lifecycle import LLGR_STALE, TAG
 import wire
 
 # Only listed labels affect --strict. Keep observations in tables.jsonl.
@@ -51,9 +51,12 @@ def session_difference(run, event, row):
             if received == sorted(canonical(dict(p, oid="0.0.0.0")) for p in paths):
                 return "frr-llgr-originator"
     if daemon == "go" and run.role == "add" and run.deny and event[0] == "change":
-        old = run.replaced.get((family, key))
-        if old and received == sorted([*expected, old]):
-            return "go-denied-replacement"
+        # Only while the denied replacement is still the source's route.
+        for (peer, *route), old in run.replaced.items():
+            held = run.routes[peer].get(tuple(route), {})
+            if route[:2] == [family, key] and TAG in held.get("comm", ()):
+                if received == sorted([*expected, old]):
+                    return "go-denied-replacement"
     return None
 
 

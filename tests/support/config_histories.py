@@ -1776,7 +1776,9 @@ class History:
                 defn.pop(key, None)
             else:
                 defn[key] = copy.deepcopy(value)
-            m["peer_groups"][name] = defn
+            # The call replaces what it carries. File-only settings stay.
+            carried = [*PROTO_GROUP_FIELDS, "add_path"]
+            m["peer_groups"][name] = {k: v for k, v in old.items() if k not in carried} | defn
             if not self.valid(m):
                 return False
             allowed = self.diff_allowed(m)

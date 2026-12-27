@@ -812,6 +812,8 @@ jobs:
           shellcheck -x bench/scale/rpki-cell/run-rpki-cell.sh
           python3 -m unittest -v bench/scale/rpki-cell/test_rpki_cell.py
           python3 -m unittest -v bench/evpn-load/test_fanout.py
+          python3 -m unittest -v tests/interop/daemon-comparison/test_comparison.py
+          python3 -m unittest -v tests/support/test_config_histories.py
           shellcheck -x bench/scale/reloadstall/run-converged-rejoin.sh
           python3 -m unittest discover -s bench/scale/reloadstall -p 'test_*.py' -v
           python3 -m unittest -v tests/soak/test_intern_churn_analyzers.py
