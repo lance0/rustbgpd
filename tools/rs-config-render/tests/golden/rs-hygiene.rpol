@@ -10,6 +10,7 @@
 asn-set rs-invalid-asns { 0, 23456, 64496..65551, 4200000000..4294967295 }
 asn-set rs-transit-free-asns { 174, 3356 }
 prefix-set rs-v6-not-global-unicast {
+    ::/0 le 2,
     ::/3 le 128,
     4000::/2 le 128,
     8000::/1 le 128,
@@ -87,6 +88,10 @@ test overlong-as-path-is-rejected {
 }
 test v6-outside-global-unicast-is-rejected {
     route { prefix 4000::/16 }
+    expect rs-hygiene == reject
+}
+test v6-shorter-than-global-unicast-is-rejected {
+    route { prefix ::/2 }
     expect rs-hygiene == reject
 }
 test v4-default-route-is-rejected {
