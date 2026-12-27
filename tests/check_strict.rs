@@ -987,7 +987,10 @@ fn check_runs_rpol_tests_with_and_without_the_knob() {
             } else {
                 assert_eq!(output.status.code(), Some(1), "{context}");
                 assert!(stderr.contains("edge.rpol"), "{context}");
-                assert!(stderr.contains("test edge-in-drops-loopback"), "{context}");
+                assert!(
+                    stderr.contains("test \"edge-in-drops-loopback\""),
+                    "{context}"
+                );
                 assert!(stderr.contains("expected reject, got accept"), "{context}");
             }
         }
