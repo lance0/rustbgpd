@@ -1030,9 +1030,16 @@ mod tests {
 
     #[test]
     fn lower_med_wins() {
-        let a = with_med(base_route(Ipv4Addr::new(1, 0, 0, 1)), 50);
-        let b = with_med(base_route(Ipv4Addr::new(1, 0, 0, 2)), 100);
-        assert_eq!(best_path_cmp(&a, &b), Ordering::Less);
+        // MED must beat the router ID even across different neighboring ASes.
+        for other_asn in [64496, 64497] {
+            let a = with_as_path(base_route(Ipv4Addr::new(192, 0, 2, 2)), vec![64496]);
+            let b = with_as_path(base_route(Ipv4Addr::new(192, 0, 2, 1)), vec![other_asn]);
+            assert_eq!(best_path_cmp(&a, &b), Ordering::Greater);
+            assert_eq!(
+                best_path_cmp(&with_med(a, 10), &with_med(b, 20)),
+                Ordering::Less
+            );
+        }
     }
 
     #[test]

@@ -104,6 +104,62 @@ async fn policy_filtered_accepts_prefix_and_family_for_the_denied_peer() {
 }
 
 #[tokio::test]
+async fn policy_filtered_summary_scopes_the_target_in_history_and_live_output() {
+    let server = test_support::spawn_mock_server(None).await;
+    let filtered = |id| proto::RouteEvent {
+        event_type: proto::RouteEventType::PolicyFiltered as i32,
+        peer_address: "fe80::1".into(),
+        peer_interface: "eth0".into(),
+        target_peer_address: "fe80::1".into(),
+        target_peer_interface: "eth1".into(),
+        reason: "policy_denied".into(),
+        ..added(id)
+    };
+    *server.state.route_events_after_watch.lock().await = vec![filtered(41)];
+    let live = proto::BgpEvent {
+        category: EventCategory::Route as i32,
+        event_type: BgpEventType::RoutePolicyFiltered as i32,
+        peer_address: "fe80::1".into(),
+        target_peer_address: "fe80::1".into(),
+        summary: "route policy filtered 192.0.2.42/32 target=fe80::1 reason=policy_denied".into(),
+        payload: Some(Payload::Route(filtered(42))),
+        ..Default::default()
+    };
+    *server.state.watch_events_response.lock().await = vec![live.clone()];
+    let out = watch(&server, "--type policy_filtered --backfill 1").await;
+    assert!(out.status.success(), "{out:?}");
+    let rows: Vec<_> = serde_json::Deserializer::from_slice(&out.stdout)
+        .into_iter::<serde_json::Value>()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(rows.len(), 2);
+    for (row, id) in rows.iter().zip([41, 42]) {
+        assert_eq!(row["peer_address"], "fe80::1%eth0");
+        assert_eq!(row["target_peer_address"], "fe80::1%eth1");
+        assert_eq!(
+            row["summary"],
+            format!(
+                "route policy filtered 192.0.2.{id}/32 target=fe80::1%eth1 reason=policy_denied"
+            )
+        );
+    }
+    *server.state.watch_events_response.lock().await = vec![live];
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_rbgp"))
+        .args(["--addr", &server.addr, "events", "watch"])
+        .env_remove("RUSTBGPD_TOKEN_FILE")
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("peer=fe80::1%eth0"), "{text}");
+    assert!(
+        text.contains("target=fe80::1%eth1 reason=policy_denied"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
 async fn bfd_watch_accepts_a_neighbor_with_or_without_a_type() {
     let server = test_support::spawn_mock_server(None).await;
     for kind in ["", "--type bfd_down"] {

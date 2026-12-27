@@ -783,6 +783,61 @@ fn rbgp_reload_exit_code_follows_the_settled_outcome() {
 }
 
 #[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs debug SIGHUP fault injection")]
+fn last_reload_reports_lost_runtime_snapshot_before_classification() {
+    let fixture = Fixture::start_with_env(
+        false,
+        &[("RUSTBGPD_TEST_SIGHUP_ACK_LOSS", "runtime_snapshot")],
+    );
+    fixture.write(&with_neighbors(&fixture.base, &[FIRST_NEIGHBOR]));
+    let reload = rbgp(&fixture.grpc_addr, &["reload"]);
+    assert_eq!(reload.status.code(), Some(3), "{reload:?}");
+
+    let last = rbgp(&fixture.grpc_addr, &["--json", "config", "last-reload"]);
+    assert!(last.status.success(), "{last:?}");
+    let body: serde_json::Value = serde_json::from_slice(&last.stdout).unwrap();
+    let record = &body["record"];
+    assert_eq!(record["outcome"], "rejected_no_effect");
+    assert_eq!(record["reason_code"], "acknowledgement_lost");
+    assert_eq!(record["failure_bucket"], "runtime_snapshot.preflight");
+    assert_eq!(record["failure_target"], "[config]");
+    assert_eq!(record.get("route"), Some(&serde_json::Value::Null));
+    assert_eq!(record["applied_count"], 0);
+    assert_eq!(record["unapplied_count"], 0);
+    assert!(!neighbor_exists(&fixture.grpc_addr, FIRST_NEIGHBOR));
+}
+
+#[test]
+fn graceful_shutdown_intent_ends_at_daemon_restart() {
+    let mut fixture =
+        Fixture::start_configured(false, &[], |base| with_neighbors(&base, &[FIRST_NEIGHBOR]));
+    let intent = |addr: &str| {
+        let peer = rbgp(addr, &["--json", "neighbor", FIRST_NEIGHBOR]);
+        assert!(peer.status.success(), "{peer:?}");
+        let body: serde_json::Value = serde_json::from_slice(&peer.stdout).unwrap();
+        body["graceful_shutdown_advertise_intent"]
+            .as_bool()
+            .expect("neighbor intent")
+    };
+    let set = rbgp(
+        &fixture.grpc_addr,
+        &["gshut", "--neighbor", FIRST_NEIGHBOR, "--yes"],
+    );
+    assert!(set.status.success(), "{set:?}");
+    assert!(intent(&fixture.grpc_addr));
+
+    fixture.daemon.signal(Signal::SIGTERM);
+    assert!(fixture.daemon.wait_for_exit().success());
+    fixture.daemon = Daemon::spawn(
+        &fixture.config_path,
+        fixture.dir.path().join("restarted.log"),
+        false,
+    );
+    fixture.serve();
+    assert!(!intent(&fixture.grpc_addr));
+}
+
+#[test]
 fn last_reload_reports_restart_drift_for_each_settled_attempt() {
     let fixture = Fixture::start(false);
     let changed = format!(

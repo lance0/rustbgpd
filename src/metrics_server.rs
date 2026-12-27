@@ -802,24 +802,7 @@ pub(crate) mod tests {
         String::from_utf8_lossy(&buf).into_owned()
     }
 
-    fn capture_json_log() -> (tempfile::NamedTempFile, tracing::subscriber::DefaultGuard) {
-        let log = tempfile::NamedTempFile::new().unwrap();
-        let writer = log.reopen().unwrap();
-        let subscriber = tracing_subscriber::fmt()
-            .json()
-            .with_writer(move || writer.try_clone().unwrap())
-            .finish();
-        let guard = crate::test_support::capture_logs(subscriber);
-        (log, guard)
-    }
-
-    fn json_log_rows(log: &tempfile::NamedTempFile) -> Vec<serde_json::Value> {
-        std::fs::read_to_string(log.path())
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
-    }
+    use crate::test_support::{capture_json_log, json_log_rows};
 
     #[tokio::test]
     async fn rebind_logs_when_the_address_is_still_bound() {
