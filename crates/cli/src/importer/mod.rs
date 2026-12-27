@@ -83,6 +83,7 @@ pub struct Skip {
 #[derive(Debug, Default)]
 pub struct Model {
     pub local_asn: Option<u32>,
+    pub multipath_relax: bool,
     pub router_id: Option<String>,
     pub groups: Vec<Group>,
     pub neighbors: Vec<Neighbor>,
@@ -144,6 +145,23 @@ pub enum FamilySource {
     UnsupportedOnly,
 }
 
+/// A static peer can require a specific AS or accept any non-local AS.
+/// Neither an unresolved AS nor numeric zero means external.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteAsn {
+    Number(u32),
+    External,
+}
+
+impl std::fmt::Display for RemoteAsn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Number(asn) => write!(f, "{asn}"),
+            Self::External => f.write_str("\"external\""),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Group {
     pub name: String,
@@ -152,7 +170,8 @@ pub struct Group {
     /// Group-level remote AS (FRR peer-groups, `GoBGP` peer-groups).
     /// rustbgpd has no group-level `remote_asn`, so this is resolved
     /// down onto member neighbors at emit time.
-    pub remote_asn: Option<u32>,
+    pub remote_asn: Option<RemoteAsn>,
+    pub graceful_restart: Option<bool>,
     pub hold_time: Option<u16>,
     pub keepalive: Option<u32>,
     pub families: Vec<String>,
@@ -176,7 +195,8 @@ pub struct Neighbor {
     pub address: String,
     /// 1-based source line the neighbor was declared on (0 = unknown).
     pub source_line: usize,
-    pub remote_asn: Option<u32>,
+    pub remote_asn: Option<RemoteAsn>,
+    pub graceful_restart: Option<bool>,
     pub description: Option<String>,
     pub peer_group: Option<String>,
     pub hold_time: Option<u16>,
@@ -462,6 +482,23 @@ pub fn import_source(
     result
 }
 
+fn refusal(reason: String, model: Model) -> ImportError {
+    let mut items = vec![reason];
+    items.extend(model.warnings);
+    // A skipped BGP instance or neighbor can be the reason there is no
+    // output. Keep the guidance, not arbitrary source text or policy bodies.
+    for skip in model.skips {
+        if skip.guidance == GENERIC_GUIDANCE || skip.guidance == RPOL_GUIDANCE {
+            continue;
+        }
+        items.push(match skip.line {
+            Some(line) => format!("line {line}: {}", skip.guidance),
+            None => skip.guidance,
+        });
+    }
+    ImportError::Empty(items)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "ordered validation keeps neighbor inheritance, refusal, and report emission together"
@@ -472,14 +509,18 @@ fn finish(
     mut model: Model,
 ) -> Result<Imported, ImportError> {
     let Some(local_asn) = model.local_asn else {
-        let mut items = vec![format!(
-            "no local AS found in the {} source (router bgp / local as / global.config.as)",
-            format.name()
-        )];
-        // Frontend warnings (an out-of-range `as`, for one) explain *why*
-        // there is no local AS; a refusal must not swallow them.
-        items.append(&mut model.warnings);
-        return Err(ImportError::Empty(items));
+        let expected = match format {
+            SourceFormat::Bird => "`local as N` with a decimal AS number",
+            SourceFormat::Frr => "`router bgp N` with a decimal AS number, not ASDOT",
+            SourceFormat::Gobgp => "an integer `as` in top-level `[global.config]`",
+        };
+        return Err(refusal(
+            format!(
+                "no local AS found in the {} source; expected {expected}",
+                format.name()
+            ),
+            model,
+        ));
     };
     if local_asn == 0 {
         model.warnings.push(
@@ -615,7 +656,7 @@ fn finish(
                 neighbor.address
             ));
         }
-        if neighbor.remote_asn == Some(0) {
+        if neighbor.remote_asn == Some(RemoteAsn::Number(0)) {
             model.warnings.push(format!(
                 "neighbor {}: remote AS 0 is reserved; emitted verbatim — `rustbgpd \
                  --check` rejects this config until a non-zero remote_asn is configured",
@@ -696,12 +737,13 @@ fn finish(
         neighbors.push(neighbor);
     }
     if neighbors.is_empty() {
-        let mut items = vec![format!(
-            "no translatable neighbors found in the {} source",
-            format.name()
-        )];
-        items.append(&mut model.warnings);
-        return Err(ImportError::Empty(items));
+        return Err(refusal(
+            format!(
+                "no translatable neighbors found in the {} source",
+                format.name()
+            ),
+            model,
+        ));
     }
     let mut seen_group_names = std::collections::HashSet::new();
     for group in &mut model.groups {
@@ -831,7 +873,7 @@ fn finish(
         local_asn,
         &router_id,
         router_id_placeholder,
-        &model.groups,
+        &model,
         &neighbors,
     );
     let mut report = Report {
@@ -908,6 +950,7 @@ fn resolve_one_group_chain(
     visiting[idx] = false;
 
     let parent_remote_asn = groups[parent_idx].remote_asn;
+    let parent_restart = groups[parent_idx].graceful_restart;
     let parent_hold = groups[parent_idx].hold_time;
     let parent_keepalive = groups[parent_idx].keepalive;
     let parent_families = groups[parent_idx].families.clone();
@@ -919,6 +962,7 @@ fn resolve_one_group_chain(
     let parent_admin_reason = groups[parent_idx].admin_down_reason.clone();
 
     let child = &mut groups[idx];
+    child.graceful_restart = child.graceful_restart.or(parent_restart);
     if child.remote_asn.is_none() {
         child.remote_asn = parent_remote_asn;
     }
@@ -1379,13 +1423,31 @@ const EBGP_REQUIRES_POLICY_BLOCK: &str = "\
 ebgp_requires_policy = true
 ";
 
+fn write_timers(out: &mut String, hold: Option<u16>, restart: Option<bool>) {
+    if let Some(hold) = hold {
+        let _ = writeln!(out, "hold_time = {hold}");
+    }
+    if let Some(restart) = restart {
+        let _ = writeln!(out, "graceful_restart = {restart}");
+    }
+}
+
+fn write_limits(out: &mut String, ipv4: Option<&FamilyLimit>, ipv6: Option<&FamilyLimit>) {
+    if let Some(limit) = ipv4 {
+        let _ = writeln!(out, "max_prefixes_ipv4_unicast = {}", limit.limit);
+    }
+    if let Some(limit) = ipv6 {
+        let _ = writeln!(out, "max_prefixes_ipv6_unicast = {}", limit.limit);
+    }
+}
+
 fn emit_toml(
     format: SourceFormat,
     source_path: &str,
     local_asn: u32,
     router_id: &str,
     router_id_placeholder: bool,
-    groups: &[Group],
+    model: &Model,
     neighbors: &[Neighbor],
 ) -> String {
     // Label with the basename only: config headers must not leak
@@ -1407,6 +1469,9 @@ fn emit_toml(
     }
     let _ = writeln!(out, "router_id = \"{}\"", toml_escape(router_id));
     out.push_str("listen_port = 179\n");
+    if model.multipath_relax {
+        out.push_str("multipath_relax = true\n");
+    }
     out.push_str(EBGP_REQUIRES_POLICY_BLOCK);
     out.push_str(
         "\n# Local management surface (`rbgp` over UDS, file-permission gated) —\n\
@@ -1418,25 +1483,22 @@ fn emit_toml(
          [security.grpc.roles]\noperator = \"operator\"\n",
     );
 
-    for group in groups {
+    for group in &model.groups {
         let _ = write!(out, "\n[peer_groups.\"{}\"]\n", toml_escape(&group.name));
         write_admin_down(
             &mut out,
             group.admin_down,
             group.admin_down_reason.as_deref(),
         );
-        if let Some(hold) = group.hold_time {
-            let _ = writeln!(out, "hold_time = {hold}");
-        }
+        write_timers(&mut out, group.hold_time, group.graceful_restart);
         if !group.omit_families {
             write_families(&mut out, &group.families);
         }
-        if let Some(limit) = &group.ipv4_limit {
-            let _ = writeln!(out, "max_prefixes_ipv4_unicast = {}", limit.limit);
-        }
-        if let Some(limit) = &group.ipv6_limit {
-            let _ = writeln!(out, "max_prefixes_ipv6_unicast = {}", limit.limit);
-        }
+        write_limits(
+            &mut out,
+            group.ipv4_limit.as_ref(),
+            group.ipv6_limit.as_ref(),
+        );
         write_max_prefix_action(&mut out, group.max_prefix_action, None, false);
         if group.auth_present {
             out.push_str(AUTH_COMMENT);
@@ -1461,23 +1523,20 @@ fn emit_toml(
             neighbor.admin_down,
             neighbor.admin_down_reason.as_deref(),
         );
-        if let Some(hold) = neighbor.hold_time {
-            let _ = writeln!(out, "hold_time = {hold}");
-        }
+        write_timers(&mut out, neighbor.hold_time, neighbor.graceful_restart);
         let group_ref = neighbor
             .peer_group
             .as_ref()
-            .and_then(|name| groups.iter().find(|g| &g.name == name));
+            .and_then(|name| model.groups.iter().find(|g| &g.name == name));
         write_families(&mut out, &neighbor.families);
         if neighbor_omits_ipv4(neighbor, group_ref) {
             out.push_str("disable_ipv4_unicast = true\n");
         }
-        if let Some(limit) = &neighbor.ipv4_limit {
-            let _ = writeln!(out, "max_prefixes_ipv4_unicast = {}", limit.limit);
-        }
-        if let Some(limit) = &neighbor.ipv6_limit {
-            let _ = writeln!(out, "max_prefixes_ipv6_unicast = {}", limit.limit);
-        }
+        write_limits(
+            &mut out,
+            neighbor.ipv4_limit.as_ref(),
+            neighbor.ipv6_limit.as_ref(),
+        );
         let inherited_action = group_ref.and_then(|group| group.max_prefix_action);
         write_max_prefix_action(
             &mut out,

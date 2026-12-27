@@ -7,6 +7,9 @@
 //! `import filter { ... }`, `export where ...`) is reported for `.rpol`
 //! hand-translation, never guessed at.
 
+use std::collections::HashMap;
+use std::net::IpAddr;
+
 use super::{
     FamilyLimit, FamilySource, GENERIC_GUIDANCE, Group, LimitNote, MaxPrefixAction, Model,
     Neighbor, RPOL_GUIDANCE, Skip,
@@ -186,6 +189,7 @@ struct BgpAcc {
     from: Option<String>,
     address: Option<String>,
     remote_asn: Option<u32>,
+    graceful_restart: Option<bool>,
     description: Option<String>,
     hold_time: Option<u16>,
     keepalive: Option<u16>,
@@ -225,10 +229,45 @@ fn ctx(stack: &[Frame]) -> Ctx {
     }
 }
 
+// Only earlier, unambiguous scalar definitions are usable in structural
+// fields. Never expand arbitrary text, expressions or strings into the report.
+#[derive(Default)]
+struct Constants(HashMap<String, Option<String>>);
+
+impl Constants {
+    fn record(&mut self, text: &str) {
+        let Some((name, value)) = text.strip_prefix("define").and_then(|s| s.split_once('='))
+        else {
+            return;
+        };
+        let name = name.trim();
+        if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return;
+        }
+        let value = value.trim();
+        let literal = value.parse::<IpAddr>().is_ok()
+            || (value.bytes().all(|b| b.is_ascii_digit()) && value.parse::<u32>().is_ok());
+        self.0
+            .entry(name.to_owned())
+            .and_modify(|entry| *entry = None)
+            .or_insert_with(|| literal.then(|| value.to_owned()));
+    }
+
+    fn resolve<'a>(&'a self, token: &'a str) -> &'a str {
+        self.0
+            .get(token)
+            .and_then(Option::as_deref)
+            .unwrap_or(token)
+    }
+}
+
 #[must_use]
 pub fn parse(input: &str) -> Model {
     let mut model = Model::default();
     let mut stack: Vec<Frame> = Vec::new();
+    let mut constants = Constants::default();
 
     for event in scan(input) {
         match event {
@@ -270,12 +309,12 @@ pub fn parse(input: &str) -> Model {
                     continue;
                 }
                 match ctx(&stack) {
-                    Ctx::Top => top_stmt(&mut model, line, &text),
+                    Ctx::Top => top_stmt(&mut model, &mut constants, line, &text),
                     Ctx::Bgp => {
                         let Some(Frame::Bgp(acc)) = stack.last_mut() else {
                             unreachable!("ctx said Bgp");
                         };
-                        bgp_stmt(&mut model, acc, line, &text);
+                        bgp_stmt(&mut model, acc, &constants, line, &text);
                     }
                     Ctx::Channel(ipv6) => channel_stmt(&mut model, &mut stack, ipv6, line, &text),
                     Ctx::Ignore => {}
@@ -350,9 +389,9 @@ fn top_open(model: &mut Model, line: usize, header: &str) -> Frame {
     }
 }
 
-fn top_stmt(model: &mut Model, line: usize, text: &str) {
+fn top_stmt(model: &mut Model, constants: &mut Constants, line: usize, text: &str) {
     if let Some(rest) = text.strip_prefix("router id ") {
-        model.router_id = Some(rest.trim().to_owned());
+        model.router_id = Some(constants.resolve(rest.trim()).to_owned());
         return;
     }
     let first = text.split_whitespace().next().unwrap_or("");
@@ -363,12 +402,16 @@ fn top_stmt(model: &mut Model, line: usize, text: &str) {
         // name; it is still the filter to hand-translate, not an unknown
         // structural stanza.
         "filter" | "function" => skip(model, line, text, RPOL_GUIDANCE),
-        "define" => skip(
-            model,
-            line,
-            &redacted_define_stanza(text),
-            "constant used by filters; hand-translate alongside its filter to .rpol",
-        ),
+        "define" => {
+            constants.record(text);
+            skip(
+                model,
+                line,
+                &redacted_define_stanza(text),
+                "only literal AS numbers and IP addresses are resolved in BGP settings; \
+                 translate filter constants to .rpol by hand",
+            );
+        }
         _ => skip(model, line, text, GENERIC_GUIDANCE),
     }
 }
@@ -417,17 +460,32 @@ fn scope(acc: &BgpAcc) -> String {
     )
 }
 
-fn bgp_stmt(model: &mut Model, acc: &mut BgpAcc, line: usize, text: &str) {
+fn bgp_guidance(words: &[&str]) -> &'static str {
+    match words {
+        ["neighbor", "as", _] | ["neighbor", _] => {
+            "combine the address and AS in each protocol: `neighbor <ip> as <asn>`"
+        }
+        ["passive", ..] => "rustbgpd attempts outbound connections as well as accepting them",
+        ["direct", ..] => "rustbgpd does not require a directly connected peer",
+        ["multihop", ..] => {
+            "rustbgpd permits multihop; the outbound hop limit is not translated to GTSM"
+        }
+        ["connect", "retry", ..] => "rustbgpd uses its own connection retry backoff",
+        _ => GENERIC_GUIDANCE,
+    }
+}
+
+fn bgp_stmt(model: &mut Model, acc: &mut BgpAcc, constants: &Constants, line: usize, text: &str) {
     let words: Vec<&str> = text.split_whitespace().collect();
     match words.as_slice() {
         ["ipv4"] => acc.families.push("ipv4_unicast".to_owned()),
         ["ipv6"] => acc.families.push("ipv6_unicast".to_owned()),
         // `local [ip] [port N] as N;`
         ["local", rest @ ..] if rest.len() >= 2 && rest[rest.len() - 2] == "as" => {
-            if let Ok(asn) = rest[rest.len() - 1].parse::<u32>() {
+            if let Ok(asn) = constants.resolve(rest[rest.len() - 1]).parse::<u32>() {
                 let mut opts = &rest[..rest.len() - 2];
                 if let Some((first, tail)) = opts.split_first()
-                    && first.parse::<std::net::IpAddr>().is_ok()
+                    && constants.resolve(first).parse::<IpAddr>().is_ok()
                 {
                     model.warnings.push(format!(
                         "{}: line {line}: local source/bind address {first} is not translated \
@@ -457,10 +515,10 @@ fn bgp_stmt(model: &mut Model, acc: &mut BgpAcc, line: usize, text: &str) {
             "dynamic neighbor range: declare via rustbgpd [[dynamic_neighbors]] by hand",
         ),
         ["neighbor", rest @ ..] if rest.len() >= 3 && rest[rest.len() - 2] == "as" => {
-            if let Ok(asn) = rest[rest.len() - 1].parse::<u32>() {
+            if let Ok(asn) = constants.resolve(rest[rest.len() - 1]).parse::<u32>() {
                 let opts = &rest[1..rest.len() - 2];
                 warn_untranslated_port_opts(model, &scope(acc), line, "neighbor", opts);
-                acc.address = Some(rest[0].to_owned());
+                acc.address = Some(constants.resolve(rest[0]).to_owned());
                 acc.remote_asn = Some(asn);
                 acc.line = line;
                 return;
@@ -479,6 +537,10 @@ fn bgp_stmt(model: &mut Model, acc: &mut BgpAcc, line: usize, text: &str) {
             Err(_) => skip(model, line, text, GENERIC_GUIDANCE),
         },
         ["password", ..] => acc.auth_present = true,
+        ["graceful", "restart"] | ["graceful", "restart", "on" | "yes" | "true"] => {
+            acc.graceful_restart = Some(true);
+        }
+        ["graceful", "restart", "off" | "no" | "false"] => acc.graceful_restart = Some(false),
         // BIRD switch syntax: a bare `disabled` means yes.
         ["disabled"] | ["disabled", "yes" | "on" | "true"] => acc.admin_down = Some(true),
         ["disabled", "no" | "off" | "false"] => acc.admin_down = Some(false),
@@ -505,7 +567,7 @@ fn bgp_stmt(model: &mut Model, acc: &mut BgpAcc, line: usize, text: &str) {
                 model,
                 line,
                 &format!("{}: {text}", scope(acc)),
-                GENERIC_GUIDANCE,
+                bgp_guidance(&words),
             );
         }
     }
@@ -623,7 +685,8 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
         model.groups.push(Group {
             name: acc.name,
             parent_group: acc.from,
-            remote_asn: acc.remote_asn,
+            remote_asn: acc.remote_asn.map(super::RemoteAsn::Number),
+            graceful_restart: acc.graceful_restart,
             hold_time: acc.hold_time,
             keepalive: acc.keepalive.map(u32::from),
             families: acc.families,
@@ -650,7 +713,8 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
     model.neighbors.push(Neighbor {
         address,
         source_line: acc.line,
-        remote_asn: acc.remote_asn,
+        remote_asn: acc.remote_asn.map(super::RemoteAsn::Number),
+        graceful_restart: acc.graceful_restart,
         description: acc.description,
         peer_group: acc.from,
         hold_time: acc.hold_time,

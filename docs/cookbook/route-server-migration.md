@@ -23,7 +23,7 @@ traffic.
 #    needs review, with source line numbers where available (exit 0 only
 #    when neither exists; 1 = error: unreadable, unrecognized or
 #    unparseable source, or the output could not be written; 2 = translated
-#    but needs review; 3 = nothing).
+#    but needs review; 3 = no usable local AS or neighbors, nothing written).
 rbgp config import bird.conf --out config.toml
 
 # 2. Hand-translate the reported policy stanzas to .rpol
@@ -50,6 +50,37 @@ filters, FRR route-maps/prefix-lists, and GoBGP policy-definitions are
 deliberately not translated — a wrong mechanical policy translation would
 be worse than the honest list; the sections below are the hand-translation
 map for exactly those stanzas.
+
+Compare the reported neighbor count with your source. A file can translate
+even if some sessions do not. For example, an unsupported VRF or address
+family appears as a single skipped header, not a list of every line inside it.
+
+- **FRR:** `remote-as external` becomes `remote_asn = "external"` on the
+  static neighbor, including members of a peer group. This accepts any
+  non-local AS, not just the one currently connected. Use a number to pin
+  the peer. Write AS numbers in decimal, not dotted notation. The importer
+  does not create dynamic ranges or separate BGP instances for VRFs.
+- **BIRD:** the importer resolves earlier `define` statements with simple
+  names and literal decimal AS numbers or IP addresses in `router id`,
+  `local ... as` and `neighbor ... as`. It does not evaluate expressions
+  or expand filters. Combine a template's `neighbor as N` and each member's
+  address into `neighbor ADDRESS as N` before importing. Explicit
+  `graceful restart on` and `off` carry over; review helper-only mode,
+  restart timers and long-lived restart separately.
+- **GoBGP:** use TOML with `[global.config]` and `[[neighbors]]` at the
+  top level. A `[bgp.*]` wrapper is not recognized. Write `peer-as` as
+  an integer, not a quoted string. Translate `defined-sets`,
+  `policy-definitions` and `apply-policy` together, including the default
+  action. An omitted iBGP import filter can admit routes you used to reject.
+
+Check the source address before bringing up a session. FRR `update-source`,
+BIRD `local ADDRESS` and GoBGP `transport.config.local-address` are
+per-peer settings. `[global].listen_addresses` also binds inbound listeners
+and needs those addresses at startup. It is not a per-peer replacement.
+BIRD `passive` does not carry over: rustbgpd also dials out. It does not
+enforce `direct` or copy a `multihop` TTL to an inbound GTSM check.
+FRR `timers connect` and BIRD `connect retry time` do not set the hold
+timer. rustbgpd uses its own retry backoff.
 
 Check prefix limits before enabling an imported peer. BIRD's `block`
 action stays blocked until the limit is reset, whereas rustbgpd's `block`
@@ -232,6 +263,16 @@ Notes:
   member. After the fix on the member, run `rbgp neighbor <member> refresh-out`
   on the route server: the routes that FRR dropped do not come back by
   themselves.
+- For `network` and `redistribute`, arrange route injection and withdrawal.
+  `rbgp rib add` originates a route without requiring a matching kernel
+  route. Export policy cannot originate one. GoBGP Zebra integration and
+  BIRD static or kernel protocols also need a separate migration plan.
+- Check each `next-hop-self` attachment. Ordinary eBGP rewrites the next
+  hop by default. For iBGP, use `set next-hop self` in the appropriate
+  export policy and check the advertised next hop.
+- `bgp bestpath as-path multipath-relax` becomes `[global]`'s
+  `multipath_relax = true`. It does not enable ECMP by itself. Configure
+  the path count in `[[fib_tables]]` if you install multiple paths.
 - FRR route-maps map naturally to TOML policy definitions for simple match/set
   chains, or to `.rpol` for reusable hygiene logic. The M80 receipt proves
   route-for-route parity between `.rpol` and FRR route-maps for the core

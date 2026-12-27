@@ -80,6 +80,13 @@ pub fn parse(input: &str) -> Result<Model, ImportError> {
             "policy-definitions" | "defined-sets" => {
                 skip_key(&mut model, input, key, key, RPOL_GUIDANCE);
             }
+            "bgp" if val.get("global").is_some() => skip_key(
+                &mut model,
+                input,
+                "[bgp.global.config]",
+                key,
+                "the [bgp.*] wrapper is not supported; use top-level [global.config] and [[neighbors]]",
+            ),
             "dynamic-neighbors" => skip_key(
                 &mut model,
                 input,
@@ -793,7 +800,8 @@ fn neighbor(model: &mut Model, source: &str, idx: usize, value: &toml::Value) {
     model.neighbors.push(Neighbor {
         source_line: line_of(source, &address).unwrap_or(0),
         address,
-        remote_asn: s.remote_asn,
+        remote_asn: s.remote_asn.map(super::RemoteAsn::Number),
+        graceful_restart: None,
         description: s.description,
         peer_group: s.peer_group,
         hold_time: s.hold_time,
@@ -854,7 +862,8 @@ fn peer_group(model: &mut Model, source: &str, value: &toml::Value) {
     model.groups.push(Group {
         name,
         parent_group: None,
-        remote_asn: s.remote_asn,
+        remote_asn: s.remote_asn.map(super::RemoteAsn::Number),
+        graceful_restart: None,
         hold_time: s.hold_time,
         keepalive: s.keepalive,
         families: s.families,
