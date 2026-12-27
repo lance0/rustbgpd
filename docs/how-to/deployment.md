@@ -1950,6 +1950,10 @@ running daemon, not the file on disk.
 
 When comparing reports across the upgrade from v0.90.4 or earlier:
 
+- Use the candidate `rbgp doctor` for config freshness. Clients from
+  v0.80 and v0.81 cannot read the fractional timestamp in `config-last-persist`
+  from v0.82.0 onward. They can warn about a change the daemon itself saved.
+
 - Some metrics keep their name and labels but count differently. Export
   `bgp_policy_eval_errors_total` includes failures that an update group
   shares, so `BgpPolicyEvalErrors` can fire for an old policy fault. Peer
@@ -2059,7 +2063,12 @@ once on VPN, labeled and BGP-LS route listings.
    in the boot config for each neighbor that must stay down, then repeat
    the preflight checks. Reapply any required drains after startup.
 
-   Prepare the restart, stop the running daemon cleanly, and confirm it is down:
+   Check the **running daemon** version, especially if you have already
+   replaced the package. `prepare-restart` requires both daemon and CLI
+   v0.90.1 or later. A newer CLI cannot prepare an older daemon. For
+   v0.90.0 or earlier, drain traffic first and use
+   `sudo systemctl stop rustbgpd` alone. Otherwise, prepare the restart
+   and confirm the stop:
 
    ```sh
    sudo rbgp prepare-restart &&
@@ -2072,8 +2081,7 @@ once on VPN, labeled and BGP-LS route listings.
    harmless for neighbors that already keep routes or cannot keep them, while a
    stop without it costs seconds of traffic with a neighbor that has plain
    graceful restart. Leave out `rbgp prepare-restart` when the host is staying
-   down rather than restarting within the printed deadline, and when the
-   installed release is v0.90.0 or earlier, which doesn't have the command. See
+   down rather than restarting within the printed deadline. See
    [Planned restart](../reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors)
    and [Graceful shutdown](../reference/operations.md#graceful-shutdown-daemon-exit).
    Check the shutdown log for restart-marker errors. If the daemon cannot
@@ -2213,6 +2221,12 @@ If either release rejects the config, use a saved v0.64.0 config and reconcile
 later changes. Run the v0.64.0 binary's `--check --strict` on the rollback
 file before installing it.
 
+When rolling back to v0.80.0 or v0.80.1, drain traffic first if any
+Graceful Restart neighbor will stay down, including one with `admin_down`.
+With a valid restart marker those releases can defer route selection until
+the restart window expires, even for sessions that have come back up.
+From v0.81.0 only neighbors that re-establish can hold selection.
+
 For the package rollback, prepare the **running** daemon as in upgrade
 step 3. A plain Graceful Restart neighbor drops routes on an unprepared
 stop. Use the running release's CLI even when the rollback target lacks
@@ -2330,9 +2344,10 @@ removed. That note is withdrawn: they are removed before the v1 freeze, after
 four minor releases but before 90 days, and the removal waives the 90-day half
 of that notice. Plain CLI JSON arrays keep their shape; `rbgp` already builds
 them from the bounded pages, in the pages' key order. Use `rbgp` v0.83.0 or
-later against this daemon: older binaries call the removed methods and get
-`UNIMPLEMENTED` for `rbgp evpn`, `rbgp rib vpn|labeled|rtc|bgpls` and
-`rbgp topology`.
+later against this daemon. In v0.80.0 through v0.82.0, `rbgp evpn`,
+`rbgp evpn diagnose` and `rbgp rib vpn|labeled|rtc` call removed methods
+and get `UNIMPLEMENTED`. Contrary to the v0.86.0 upgrade note, those clients
+already use bounded reads for `rbgp rib bgpls` and `rbgp topology nodes|links`.
 
 Follow `next_page_token` until it is empty. A continuation walks the live
 table, not a snapshot: a table change between pages does not abort it.
