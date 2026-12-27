@@ -102,11 +102,13 @@ impl OrfFilterSet {
     /// rejects the entire batch and preserves the previously installed filter.
     pub(crate) fn apply(&mut self, entries: &[AddressPrefixOrf]) -> Result<(), OrfApplyError> {
         // RFC 5291 §6 malformed-field reset takes precedence over capacity.
-        if entries.iter().any(|entry| {
-            entry.action == OrfAction::Add
-                && entry
-                    .prefix
-                    .is_none_or(|prefix| !valid_lengths(&prefix, entry.min_len, entry.max_len))
+        if entries.iter().any(|entry| match entry.prefix {
+            Some(prefix) => {
+                entry.action != OrfAction::RemoveAll
+                    && !valid_lengths(&prefix, entry.min_len, entry.max_len)
+            }
+            // Wire REMOVE carries a prefix; internal sequence-only deletes do not.
+            None => entry.action == OrfAction::Add,
         }) {
             self.clear();
             return Err(OrfApplyError::Malformed);
@@ -329,8 +331,8 @@ fn family_max(prefix: &Prefix) -> u8 {
     }
 }
 
-/// Validate the min/max length window of an ADD entry against its prefix
-/// (RFC 5292 §4). `0` means unspecified.
+/// Validate the min/max length window of ADD and REMOVE entries against
+/// their prefix (RFC 5292 §2). `0` means unspecified.
 fn valid_lengths(prefix: &Prefix, min_len: u8, max_len: u8) -> bool {
     let fam_max = family_max(prefix);
     if min_len > fam_max || max_len > fam_max {
@@ -738,6 +740,31 @@ mod tests {
             !f.permits(&v4([10, 0, 0, 0], 8)),
             "deny replaced permit at seq 1"
         );
+    }
+
+    mod rfc_remove {
+        use super::*;
+
+        #[test]
+        fn rfc_fix_invalid_remove_lengths_reset_the_entire_list() {
+            let ten = v4([10, 0, 0, 0], 8);
+            let other = v4([192, 168, 0, 0], 16);
+            for (min, max) in [(0, 33), (33, 0), (24, 16)] {
+                let mut filter = OrfFilterSet::default();
+                filter
+                    .apply(&[
+                        add(1, OrfMatch::Permit, 0, 0, ten),
+                        add(2, OrfMatch::Deny, 0, 0, other),
+                    ])
+                    .unwrap();
+                let remove = AddressPrefixOrf {
+                    action: OrfAction::Remove,
+                    ..add(1, OrfMatch::Permit, min, max, ten)
+                };
+                assert_eq!(filter.apply(&[remove]), Err(OrfApplyError::Malformed));
+                assert!(filter.permits(&other), "sequence 2 survived {min}..{max}");
+            }
+        }
     }
 
     #[test]

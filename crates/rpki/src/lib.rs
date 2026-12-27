@@ -36,14 +36,15 @@
 //!   disconnect, reconnect, version fallback, and Cache Reset. They are
 //!   dropped when a full replacement completes, when the expire
 //!   interval passes without a fresh End of Data, or at once after a
-//!   corrupt Prefix PDU or a fatal Error Report from the cache.
+//!   corrupt Prefix PDU, a conflicting session ID in an unsolicited or
+//!   duplicate response, or a fatal Error Report from the cache.
 //! - **ASPA (v2)** — 8210bis replacement semantics: an announce replaces
 //!   the customer ASN's entire provider set; a withdraw (empty provider
 //!   set on the wire) removes the customer ASN.
 //! - **Transaction bounds** — each transaction is bounded by a wall-clock
 //!   deadline and record/byte budgets, so a broken or malicious cache
 //!   cannot wedge the client or exhaust memory.
-//! - **Transport** — connections are plain TCP by default. An embedding
+//! - **Transport** — connections use TCP with keepalives. An embedding
 //!   daemon can open them through its own dialer
 //!   ([`RtrClient::with_dialer`]) to install TCP MD5 or TCP-AO before
 //!   connect. RTR over TLS or SSH is not implemented.

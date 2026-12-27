@@ -25,7 +25,7 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
 | Route reflection | RFC 4456, RFC 9107 (ORR, ADR-0095) | Per-client best paths via BGP-LS-sourced SPF |
 | Route server (IXP) | RFC 7947 (ADR-0039/0101), RFC 8195 | Transparent redistribution, §2.3.2 per-client best-path, member-set control communities (per-target announce/prepend steering, scrubbed on egress) |
 | Graceful restart | RFC 4724 (GR helper), RFC 9494 (LLGR) | Stale retention across all RR families; ordinary GR keeps normal best-path rank, LLGR-stale and received `LLGR_STALE` are least preferred; role-derived forwarding-state bits |
-| VPN / MPLS families (RR / controller-feed only, ADR-0077) | RFC 4364/4659 VPNv4/v6 (SAFI 128), RFC 4684 RT-Constrain (SAFI 132), RFC 8277 labeled-unicast (SAFI 4), RFC 9552 BGP-LS (SAFI 71/72) | RD/label/next-hop/RT preserved verbatim (a received IPv6 link-local next hop only toward its own link; for BGP-LS only the global IPv6 next hop is kept, displayed and sent); routes with more than one label are not reflected (no RFC 8277 Multiple Labels Capability); no VRF import, no MPLS FIB, no local BGP-LS production |
+| VPN / MPLS families (RR / controller-feed only, ADR-0077) | RFC 4364/4659 VPNv4/v6 (SAFI 128), RFC 4684 RT-Constrain (SAFI 132), RFC 8277 labeled-unicast (SAFI 4), RFC 9552 BGP-LS (SAFI 71/72) | RD, label value, next hop and RT preserved (reserved label bits ignored on input and sent as zero; a received IPv6 link-local next hop only toward its own link; for BGP-LS only the global IPv6 next hop is kept, displayed and sent); routes with more than one label are not reflected (no RFC 8277 Multiple Labels Capability); no VRF import, no MPLS FIB, no local BGP-LS production |
 | EVPN (Types 1–5 reflection scoped RR-only v1; Type 6 and Linux/VXLAN VTEP alpha) | RFC 7432, RFC 9135/9136 (symmetric IRB), RFC 9012/8365 (VXLAN encap), RFC 9251 (SMET relay) | Route types 1–6; Type 6 SMET relay only; RR + VTEP + multi-homing building blocks; RFC 9721 §5.1/§6.2 local-move cascade (partial) |
 | Origin / path security | RFC 6811 + RFC 8210 (RPKI/RTR), RFC 9324 (opt-in), ASPA, RFC 9234 (Roles + OTC, ADR-0071) | Origin validation, AS-path verification, leak prevention; local VRP/ASPA re-evaluation without Route Refresh when `[rpki] local_revalidation` is set |
 | Transport security | RFC 5925 (TCP-AO), TCP MD5, RFC 5082 (GTSM) | TCP-AO: static-neighbor and direct dynamic-prefix keyrings on Linux; add-only successor installation, observation-gated successor selection/deprecation, then deprecated unselected-MKT deletion on separate SIGHUP generations; RPKI cache (RTR) sockets take the same MD5 or TCP-AO material |
@@ -260,6 +260,14 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
 
 ## Inbound filtered-replacement semantics
 
+- A received next hop equal to the session's local address or a configured
+  local next hop withdraws the affected paths. This check does not enumerate
+  interfaces, apply to local injection, or reject a session whose endpoints
+  have the same address. In a mixed UPDATE, this local-address check applies
+  separately to the classic and multiprotocol next hops.
+- An IPv4 or IPv6 multicast prefix in unicast NLRI withdraws only that
+  destination and path ID. Valid prefixes in the same UPDATE still apply.
+
 - Import-policy denial of a replacement retires the exact previously accepted
   FlowSpec `(AFI, rule)`, EVPN route key, VPN `(RD + prefix, path_id)`,
   labeled-unicast `(prefix, path_id)`, RTC `(NLRI, path_id)`, or BGP-LS
@@ -282,6 +290,9 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   any Node Descriptor.” This includes unknown types. An out-of-order,
   duplicate or truncated sub-TLV discards that NLRI only, not the session
   or the other NLRIs (§8.2.2). Attribute 29 has separate ordering rules.
+- If only the Partial bit is wrong on a correctly framed BGP-LS Attribute
+  (29), rustbgpd discards the attribute, not the reachability. It sends
+  Attribute 29 only with BGP-LS routes.
 - If several nodes claim the same interface or neighbor address, ORR picks
   the lowest canonical node key, independent of arrival order. For a one-byte
   IS-IS metric, ORR ignores the two high bits (§5.3.2.4).
@@ -960,7 +971,7 @@ Interpretation decisions:
   flag conflicts on *recognized* attributes, but resetting the session for a
   tunneled unknown attribute is exactly the amplification §1 warns about;
   FRR makes the same call.
-- Flag conflicts (§3 (c)) are treat-as-withdraw for every attribute,
+- Optional/Transitive flag conflicts (§3 (c)) are treat-as-withdraw,
   including ATOMIC_AGGREGATE and AGGREGATOR — their §7.6/§7.7
   attribute-discard covers length malformations only. On MP_REACH_NLRI /
   MP_UNREACH_NLRI a flag conflict stays session-reset (§5.3 lists
@@ -1661,8 +1672,10 @@ queued when it is first seen due itself, so it fires within two backlogs.
 
 ### End-of-RIB Detection
 
-- IPv4: empty UPDATE (no NLRI, no withdrawn, no attributes)
-- IPv6: UPDATE with only empty `MP_UNREACH_NLRI`
+- Classic IPv4: a 23-octet UPDATE with no withdrawals, path attributes or
+  NLRI on the wire. An attribute ignored during decoding still counts.
+- Multiprotocol: an empty `MP_UNREACH_NLRI` for the family, with no other
+  decoded attributes or classic routes. Local replay never signals completion.
 
 ### End-of-RIB Sending
 
@@ -2272,7 +2285,8 @@ or finite.
   §5.10) are decoded with their framing checked and then ignored, because
   BGPsec path validation is not implemented; caches such as StayRTR send them
   by default whenever their data holds BGPsec router keys.
-- RTR cache sockets take the same transport authentication as BGP neighbors:
+- RTR cache sockets use TCP keepalives and take the same transport
+  authentication as BGP neighbors:
   TCP MD5 (RFC 2385, `md5_password`) or a TCP-AO keyring (RFC 5925, `tcp_ao`)
   per `[[rpki.cache_servers]]`, mutually exclusive, installed before connect
   and preflighted against the kernel at startup so a refused key is a startup
@@ -2286,6 +2300,9 @@ or finite.
   in-transaction Cache Reset or serial-regression restart are dropped on PDU
   boundaries until the replacement Cache Response arrives). Validated data is
   retained through reconnect/Cache Reset until replaced or expired.
+  If the data expires while the connection waits for admission, the first
+  query requests a full table. After No Data, retries continue with Reset
+  Queries until a new table arrives.
   Transactions are bounded by deadline and record/byte budgets. The expire
   interval (§6) is enforced at all times, including during an in-flight query
   and a hung connect.
@@ -2334,7 +2351,9 @@ or finite.
   Flushing on one malformed PDU would instead remove origin validation for
   every route that cache alone covers, and for all routes when it is the only
   cache, until the cache sends a clean table. Fatal evidence about the data
-  itself still flushes: an invalid Prefix PDU (code 0), and a fatal Error
+  itself still flushes: an invalid Prefix PDU (code 0), a conflicting
+  session ID in an unsolicited Cache Response or End of Data or a duplicate
+  Cache Response, and a fatal Error
   Report the cache sends, Cache Shutdown (code 13) included. A received code
   0 is handled as a Cache Reset, because StayRTR reports a restarted session
   that way.
@@ -2441,8 +2460,9 @@ or finite.
   and negative zero also appear as positive zero there; positive rates,
   including positive infinity, are preserved. API injection refuses a rate
   below zero or NaN, typed or in a raw `0x8006` or `0x800c` community, with
-  `INVALID_ARGUMENT` before mutation. Raw extended-community storage and
-  reflection are unchanged.
+  `INVALID_ARGUMENT` before mutation. Policy additions of negative or NaN
+  byte or packet rates are also rejected. Received raw extended communities are
+  still stored and reflected unchanged.
 - NH length = 0 in MP_REACH_NLRI for FlowSpec.
 - An IPv6 destination component with a non-zero offset (RFC 8956 §3.1)
   carries no destination prefix for policy, RPKI, or validation purposes:

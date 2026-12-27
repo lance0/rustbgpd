@@ -199,11 +199,10 @@ pub fn encode_labeled_nlri(
 /// Per RFC 8277 §2.4 a withdrawn labeled-unicast NLRI carries a single
 /// 3-octet compatibility field in the label position — but `GoBGP` (and any
 /// stack without a dedicated withdraw encoder) echoes the announced
-/// BOS-terminated label stack instead, so the label position is dispatched
-/// per the shared `split_withdraw_label_field` dispatch in `crate::vpn`: an exact compatibility
-/// value (0x800000 or 0x000000) is one field, anything else is S-bit-walked
-/// like announce mode. Labels are ignored either way; decoded entries have
-/// an empty `labels` vec.
+/// BOS-terminated label stack instead. Ignoring reserved bits, 0x800000 and
+/// 0x000000 denote one field; other values are S-bit-walked like announce
+/// mode. Labels are ignored either way; decoded entries have an empty
+/// `labels` vec.
 ///
 /// # Errors
 ///

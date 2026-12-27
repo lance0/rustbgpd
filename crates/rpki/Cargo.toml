@@ -17,6 +17,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 [dependencies]
 rustbgpd-wire.workspace = true
 smallvec.workspace = true
+socket2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

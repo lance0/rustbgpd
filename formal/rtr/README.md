@@ -20,7 +20,7 @@ The rules come from RFC 8210 and draft-ietf-sidrops-8210bis-31, which defines ve
 | ASPA records exist only in version 2. | §5.12 of the draft |
 | A cache that still answers keeps its data, and a slow manager or a lost update does not change the result (`AnsweringCacheKeepsData`, `NoNeedlessGap`, `Settles`). | Internal consistency; no outside source |
 
-The daemon departs from the draft's flush rule in two documented ways, and the model follows it. It handles a received error 0 like a Cache Reset, because StayRTR sends that error after a restart. It keeps the last complete table after a fatal error that it finds itself, except in a Prefix PDU. The [RFC notes](../../docs/reference/rfc-notes.md#rfc-6811--rpki-origin-validation--rfc-8210--rtr) have the reasons.
+The daemon departs from the draft's flush rule in two documented ways, and the model follows it. It handles a received error 0 like a Cache Reset, because StayRTR sends that error after a restart. It keeps the last complete table after a fatal error that it finds itself, except for a corrupt Prefix PDU or a conflicting session ID in an unsolicited or duplicate response. The [RFC notes](../../docs/reference/rfc-notes.md#rfc-6811--rpki-origin-validation--rfc-8210--rtr) have the reasons.
 
 Two rules are only in our own documentation, the [conformance table](../../docs/reference/aspa-conformance.md#aspa-transport-over-rtr-v2-draft-ietf-sidrops-8210bis-31). The draft lowers the version only after error 4. A connection that closes, or a query that gets no answer, before the cache accepts version 2 counts as a refusal too, unless version 2 data is held. After a fallback the client asks for version 2 again on a new connection, at the first refresh after an hour. Section 7 of the draft permits a new negotiation that way but sets no time.
 
@@ -35,15 +35,15 @@ A cache has a session, a serial and a table for each pair of them. It speaks ver
 | `NoNeedlessGap` | Data is removed without a replacement only when it expires or after a fatal error. A cache restart is neither. |
 | `WholeTables` | The manager holds exactly one table that the cache had: never a part of one, a mix of two, or ASPA records from a version 1 session. |
 | `EpochMatches` | A Serial Query continues from exactly what the manager holds. So after a fallback, ASPA records from version 2 stay until the first version 1 End of Data or until they expire, and no longer. |
-| `FatalFlushes` | After a wrong-length Prefix PDU or a fatal Error Report, the serial state is gone and the manager drops that cache's records. |
+| `FatalFlushes` | After a wrong-length Prefix PDU, a conflicting unsolicited or duplicate response, or a fatal Error Report, the client clears the serial state and the manager drops that cache's records. |
 | `Union` | The published records are the union of what the caches hold. A record that two caches have survives the loss of one, and a dead cache's own records go. |
 | `Settles` | Once events stop, the manager holds the cache's latest table, by session and serial, at the best version the cache speaks, and keeps it. |
 
-TLC explores one cache through two events (2,477,589 distinct states), and two caches with a common record through one event (1,319,466), or through two if the manager keeps up (312,024). `Settles` covers one cache through two events with a prompt manager (134,052). The recipe fails if any action is never taken. There is no trace-length cutoff.
+TLC explores one cache through two events, and two caches with a common record through one event, or through two if the manager keeps up. `Settles` covers one cache through two events with a prompt manager. The recipe prints the distinct state counts and fails if any action is never taken. There is no trace-length cutoff.
 
 Time runs in ticks: refresh 2, retry 1, transaction deadline 1, version 2 probe 3, expire 9, or 4 with two caches. The order of the first four matches the defaults. The refresh and retry timers start once the last message to the manager is in its queue, as in the client; expiry and the probe do not wait for a slow manager. Nine ticks are enough for a refresh, an unanswered probe and the retries that two events can cost.
 
-The recipe then removes one rule at a time through `Dropped`. TLC must report the named property and exit with status 12, or 13 for `Settles`, so a parse error, a timeout or another violation fails the run. The first seven were shipped bugs:
+The recipe then removes one rule at a time through `Dropped`. TLC must report the named property and exit with status 12, or 13 for `Settles`, so a parse error, a timeout or another violation fails the run. The first eight were shipped bugs:
 
 | Rule removed | Violates |
 |---|---|
@@ -54,6 +54,7 @@ The recipe then removes one rule at a time through `Dropped`. TLC must report th
 | A wrong-length Prefix PDU flushes the cache's data | `FatalFlushes` |
 | Error 0 keeps the data | `NoNeedlessGap` |
 | A version 1 session probes version 2 again | `Settles` |
+| A conflicting unsolicited or duplicate response flushes the cache's data | `FatalFlushes` |
 | Error 0 voids the serial state | `AnsweringCacheKeepsData` |
 | A fatal Error Report flushes the cache's data | `FatalFlushes` |
 | Data also expires while the cache is unreachable | `NothingExpired` |
@@ -69,10 +70,10 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 
 | Model | Implementation |
 |---|---|
-| `Dial` | `prepare_fresh_connection_attempt`, `take_resync_request`, `v2_reprobe_due`, `dial`; the start of `connect_and_run` and `run_v1_fallback_session` |
+| `Dial` | `prepare_fresh_connection_attempt`, `take_resync_request`, `v2_reprobe_due`, `dial`; the start of `connect_and_run` and `run_v1_fallback_session`, then the expiry check in `run_session` and `flush_data` |
 | `Fetch`, `Query`, `Ask` | `run_session`, `current_query_kind`, `build_query_pdu`, `send_query` |
-| `Receive` in phase `fetch`, `StartOver` | `fetch_until_end_of_data`; `next_pdu` for wrong lengths and early notifies |
-| `Receive` in phase `wait`, `Requery` | `handle_idle_pdus`, `wait_for_next_query`; the loop in `run_session` |
+| `Receive` in phase `fetch`, `StartOver` | `fetch_until_end_of_data`; `next_pdu` for wrong lengths, early notifies and conflicting duplicate responses |
+| `Receive` in phase `wait`, `Requery` | `handle_idle_pdus`, `next_pdu` for conflicting unsolicited responses, `wait_for_next_query`; the loop in `run_session` |
 | `Commit` | `commit_end_of_data` and the update sent after it |
 | `Refused`, `SelectV1` | `should_fallback_to_v1`, `run_v1_fallback_session`, `select_v1_until_reprobe` |
 | `End`, `Fatal` | `end_session`, `RtrError::disposition` |

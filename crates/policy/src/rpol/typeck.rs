@@ -1777,6 +1777,7 @@ impl<'a> Checker<'a> {
                 }
             }
             ActionStmt::Community {
+                add,
                 kind,
                 arg: CommunityArg::Lit(lit),
                 ..
@@ -1796,6 +1797,16 @@ impl<'a> Checker<'a> {
                         )
                         .with_note(format!("use `add/remove {lit_word}` for this literal")),
                     );
+                } else if *add
+                    && let super::ast::CommunityLit::ExtRaw(raw) = lit.node
+                    && let Some(label) = invalid_flowspec_rate(raw)
+                {
+                    self.push_diag(Diagnostic::coded(
+                        DiagnosticCode::Typecheck,
+                        lit.span,
+                        format!("{label} must be 0 (discard) or positive"),
+                        "a negative or NaN rate would discard all matching traffic",
+                    ));
                 }
             }
             ActionStmt::Community {
@@ -5499,6 +5510,19 @@ fn membership_param(field: Field) -> Option<ParamType> {
         Field::OriginAs | Field::PeerAsn | Field::PathScalar(_) => Some(ParamType::AsnSet),
         _ => None,
     }
+}
+
+/// Check raw bits before the RFC 8955 §7.1/§7.2 receive decoder maps
+/// negative rates to zero. Only locally added actions originate a rate.
+fn invalid_flowspec_rate(raw: u64) -> Option<&'static str> {
+    let [kind, subtype, _, _, a, b, c, d] = raw.to_be_bytes();
+    let label = match (kind, subtype) {
+        (0x80, 0x06) => "traffic-rate-bytes",
+        (0x80, 0x0c) => "traffic-rate-packets",
+        _ => return None,
+    };
+    let rate = f32::from_be_bytes([a, b, c, d]);
+    (rate.is_nan() || rate < 0.0).then_some(label)
 }
 
 /// The community attribute a kind-specific community field reads

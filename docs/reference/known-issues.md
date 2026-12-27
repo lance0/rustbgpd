@@ -1662,8 +1662,9 @@ resolved.
   rewriting, and the §6 End-of-RIB hold for VPN and EVPN, capped at
   60 seconds; §3.2(ii) non-client attribute-swap, eBGP RTC subtleties,
   and Add-Path remain deferred — see the ADR-0077 amendment). IPv4/IPv6 labeled-unicast
-  (AFI 1/2, SAFI 4) per RFC 8277 is implemented RR-only — the label and next-hop are preserved
-  verbatim, no label allocation, rewrite, or MPLS FIB install; a
+  (AFI 1/2, SAFI 4) per RFC 8277 is implemented RR-only — the label value
+  and next hop are preserved, reserved label bits are cleared, and there
+  is no label allocation, rewrite, or MPLS FIB install; a
   multi-label stack is stored but withheld from every peer, since
   rustbgpd does not advertise the Multiple Labels Capability
   ([RFC notes](rfc-notes.md#rfc-8277--label-stacks-on-labeled-unicast-and-vpn-routes)); Add-Path

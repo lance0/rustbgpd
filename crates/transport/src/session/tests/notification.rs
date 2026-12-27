@@ -90,6 +90,7 @@ impl tracing::Subscriber for SessionLogCapture {
 
 fn session_log_metadata(metadata: &tracing::Metadata<'_>) -> bool {
     metadata.target() == "authoritative_batch_phase"
+        || metadata.fields().field("update_message_hex").is_some()
         || (*metadata.level() == tracing::Level::INFO
             && ["peer", "afi", "safi", "reason"]
                 .iter()
@@ -154,6 +155,12 @@ fn writer_failure_log_metadata(metadata: &tracing::Metadata<'_>) -> bool {
 }
 
 pub(super) fn capture_session_logs(action: impl FnOnce()) -> Vec<SessionLogFields> {
+    let mut events = capture_session_logs_with_dumps(action);
+    events.retain(|event| !event.contains_key("update_message_hex"));
+    events
+}
+
+pub(super) fn capture_session_logs_with_dumps(action: impl FnOnce()) -> Vec<SessionLogFields> {
     let capture = session_log_capture();
     let thread_id = std::thread::current().id();
     assert!(

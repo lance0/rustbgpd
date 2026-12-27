@@ -72,6 +72,7 @@ start reject silent-probe AnsweringCacheKeepsData '"rearm-after-probe", "silence
 start reject silent-first-query Settles '"silence-refuses"' "$settles"
 start reject late-manager NothingExpired '"manager-checks-expiry"'
 start reject wrong-length FatalFlushes '"flush-wrong-length"'
+start reject conflicting-response FatalFlushes '"flush-conflict"'
 start reject flush-on-error-0 NoNeedlessGap '"retain-on-error-0"'
 start reject stuck-at-version-1 Settles '"hourly-probe"' "$settles"
 

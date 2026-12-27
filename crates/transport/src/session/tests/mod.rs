@@ -2505,6 +2505,7 @@ mod refresh;
 mod refresh_protocol;
 mod reject_retention;
 mod rfc7606;
+mod rfc_fixes;
 mod rib_park;
 mod rpki_aspa;
 mod rtc_bgpls;

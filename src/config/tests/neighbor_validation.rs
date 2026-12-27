@@ -1331,6 +1331,34 @@ discard_path_attributes = []
 }
 
 #[test]
+fn rfc_fix_honor_blackhole_requires_effective_communities() {
+    let discard = "route_server_client = true\ndiscard_path_attributes = [4, 8]";
+    let direct = format!("{}\n{discard}", valid_toml());
+    let inherited = format!(
+        "{}\npeer_group = \"rs\"\n[peer_groups.rs]\n{discard}",
+        valid_toml()
+    );
+    let dynamic = dynamic_modes_toml(discard, 0);
+    let enable = |source: &str| source.replace("[global]", "[global]\nhonor_blackhole = true");
+    for source in [&direct, &inherited, &dynamic] {
+        parse(source).expect("discard is allowed without BLACKHOLE handling");
+        let error = parse(&enable(source)).unwrap_err().to_string();
+        assert!(
+            error.contains("honor_blackhole") && error.contains("discard_path_attributes"),
+            "{error}"
+        );
+    }
+
+    for override_codes in ["[]", "[4]"] {
+        let cleared = enable(&inherited).replace(
+            "[peer_groups.rs]",
+            &format!("discard_path_attributes = {override_codes}\n[peer_groups.rs]"),
+        );
+        parse(&cleared).expect("the neighbor overrides its group's discard list");
+    }
+}
+
+#[test]
 fn discard_attributes_require_route_server_client_and_reject_protected_codes() {
     let missing_role = format!(
         r#"

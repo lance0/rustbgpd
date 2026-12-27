@@ -6572,6 +6572,29 @@ policy p {
     }
 
     #[tokio::test]
+    async fn rfc_fix_test_policy_refuses_negative_flowspec_rate_additions() {
+        let svc = test_policy_service(Vec::new());
+        for kind in ["8006", "800c"] {
+            let response = PolicyServiceRpc::test_policy(
+                &svc,
+                Request::new(proto::TestPolicyRequest {
+                    rpol_source: format!(
+                        "policy p {{ term t {{ add ext-community 0x{kind}0000bf800000; accept }} }}"
+                    ),
+                    policy: "p".into(),
+                    direction: "export".into(),
+                    ..test_policy_request()
+                }),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert!(!response.compiled);
+            assert!(response.diagnostics.contains("traffic-rate"));
+        }
+    }
+
+    #[tokio::test]
     async fn test_policy_compile_diagnostics_come_back_in_response() {
         let svc = test_policy_service(Vec::new());
         let resp = PolicyServiceRpc::test_policy(

@@ -1,6 +1,98 @@
 use super::*;
 use rustbgpd_rib::AttrSet;
 
+#[cfg(test)]
+mod rfc_fix_bgpls {
+    use super::*;
+    use rustbgpd_wire::constants::{attr_flags, attr_type};
+
+    const METRIC: &[u8] = &[0x04, 0x47, 0, 1, 7];
+
+    #[tokio::test]
+    async fn rfc_fix_partial_only_keeps_bgpls_replacement() {
+        let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+        let mut negotiated = negotiated_session(65002, false);
+        negotiated.negotiated_families = vec![(Afi::BgpLs, Safi::BgpLs)];
+        install_test_negotiated_session(&mut session, negotiated);
+        enter_test_fsm_established(&mut session);
+
+        let route = make_bgpls_route(0xcc);
+        let mut attrs = route.attributes.to_vec();
+        attrs.push(PathAttribute::MpReachNlri(Box::new(
+            rustbgpd_wire::MpReachNlri {
+                afi: Afi::BgpLs,
+                safi: Safi::BgpLs,
+                next_hop: route.next_hop,
+                link_local_next_hop: None,
+                announced: vec![],
+                flowspec_announced: vec![],
+                evpn_announced: vec![],
+                bgpls_announced: vec![route.nlri.clone()],
+                labeled_announced: vec![],
+                vpn_announced: vec![],
+                rtc_announced: vec![],
+                vpn_flowspec_announced: vec![],
+            },
+        )));
+        for partial in [false, true] {
+            let mut update =
+                UpdateMessage::build(&[], &[], &attrs, true, false, Ipv4UnicastMode::Body);
+            let mut raw = update.path_attributes.to_vec();
+            let flags = attr_flags::OPTIONAL | if partial { attr_flags::PARTIAL } else { 0 };
+            raw.extend([flags, attr_type::BGP_LS, 5]);
+            raw.extend_from_slice(METRIC);
+            update.path_attributes = raw.into();
+            session.process_update(update).await;
+            let RibUpdate::BgpLsRoutesReceived {
+                announced,
+                withdrawn,
+                ..
+            } = rib_rx.try_recv().unwrap()
+            else {
+                panic!("expected BGP-LS replacement");
+            };
+            assert_eq!(withdrawn, []);
+            let [replacement] = announced.as_slice() else {
+                panic!("expected one announcement");
+            };
+            assert_eq!(replacement.key(), route.key());
+            assert_eq!(
+                replacement
+                    .attributes
+                    .iter()
+                    .any(|a| a.type_code() == attr_type::BGP_LS),
+                !partial
+            );
+            assert_eq!(session.fsm.state(), SessionState::Established);
+        }
+    }
+
+    #[tokio::test]
+    async fn rfc_fix_bgpls_attribute_only_on_link_state_projection() {
+        let (session, _rib_rx) = make_test_session_with_rib(65001, 65001);
+        let profile = session.publish_export_profile();
+        let mut unicast = make_route(100);
+        let metric = PathAttribute::Unknown(rustbgpd_wire::RawAttribute {
+            flags: attr_flags::OPTIONAL,
+            type_code: attr_type::BGP_LS,
+            data: Bytes::from_static(METRIC),
+        });
+        AttrSet::edit(&mut unicast.attributes, |attrs| attrs.push(metric.clone()));
+        let mut vpn = make_vpn_rib_route(17);
+        let mut ls = make_bgpls_route(0xcc);
+        vpn.attributes = Arc::clone(&unicast.attributes);
+        ls.attributes = Arc::clone(&unicast.attributes);
+        for attrs in [
+            profile.prepare_unicast_attributes(&unicast, None, None),
+            profile.prepare_vpn_attributes(&vpn),
+        ] {
+            assert!(attrs.iter().all(|a| a.type_code() != attr_type::BGP_LS));
+            assert!(attrs.contains(&PathAttribute::Origin(Origin::Igp)));
+        }
+        assert!(profile.prepare_bgpls_attributes(&ls).contains(&metric));
+    }
+}
+
 #[tokio::test]
 async fn send_route_update_emits_bgpls_reach_and_unreach() {
     let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);

@@ -37,6 +37,8 @@ pub(super) enum InboundWarningClass {
     UnnegotiatedMpReach,
     ScopedIpv4Body,
     UnnegotiatedIpv4Body,
+    SelfNextHop,
+    MulticastDestination,
     ForeignNextHop,
     UnverifiedLinkLocalCompanion,
     UnscopedLinkLocal,
@@ -246,6 +248,14 @@ fn remove_reannounced_withdrawals(parsed: &mut ParsedUpdate) {
     }
 }
 
+// A covering aggregate (e.g. 224.0.0.0/3) is not wholly multicast.
+fn multicast_destination(prefix: Prefix) -> bool {
+    match prefix {
+        Prefix::V4(p) => p.len >= 4 && p.addr.is_multicast(),
+        Prefix::V6(p) => p.len >= 8 && p.addr.is_multicast(),
+    }
+}
+
 /// Announced NLRI of every family one `MP_REACH_NLRI` carries.
 pub(super) fn mp_reach_announced_count(mp: &rustbgpd_wire::MpReachNlri) -> usize {
     mp.announced.len()
@@ -265,6 +275,48 @@ fn bgpls_family_from_safi(safi: Safi) -> Option<BgpLsFamily> {
         _ => None,
     }
 }
+
+/// Non-unicast keys with IP next hops. A self hop and a whole-UPDATE
+/// rejection must withdraw exactly the same identities for these families.
+#[derive(Default)]
+struct RejectedMp {
+    evpn: Vec<EvpnRouteKey>,
+    bgpls: Vec<BgpLsRouteKey>,
+    vpn: Vec<VpnRibRouteKey>,
+    labeled: Vec<LabeledRibRouteKey>,
+    rtc: Vec<RtcRibRouteKey>,
+}
+
+impl RejectedMp {
+    fn reject(&mut self, mp: &rustbgpd_wire::MpReachNlri) {
+        self.evpn
+            .extend(mp.evpn_announced.iter().map(EvpnRoute::key));
+        if let Some(family) = bgpls_family_from_safi(mp.safi) {
+            self.bgpls
+                .extend(mp.bgpls_announced.iter().map(|n| BgpLsRouteKey {
+                    family,
+                    nlri: n.key(),
+                    path_id: 0,
+                }));
+        }
+        self.vpn
+            .extend(mp.vpn_announced.iter().map(|e| VpnRibRouteKey {
+                nlri_key: e.nlri.key(),
+                path_id: e.path_id,
+            }));
+        self.labeled
+            .extend(mp.labeled_announced.iter().map(|e| LabeledRibRouteKey {
+                prefix: e.nlri.key(),
+                path_id: e.path_id,
+            }));
+        self.rtc.extend(
+            mp.rtc_announced
+                .iter()
+                .map(|&nlri| RtcRibRouteKey { nlri, path_id: 0 }),
+        );
+    }
+}
+
 /// The inner IP prefix of a VPN NLRI as an ordinary [`Prefix`], for honest
 /// import-policy prefix matching (ADR-0077) — unlike BGP-LS, a VPN route has
 /// a real prefix.
@@ -2535,15 +2587,11 @@ impl PeerSession {
         let mut loop_fs_withdrawn: Vec<FlowSpecKey> = Vec::new();
         let mut loop_fs_rejected: Vec<FlowSpecKey> = Vec::new();
         let mut loop_evpn_withdrawn: Vec<EvpnRouteKey> = Vec::new();
-        let mut loop_evpn_rejected: Vec<EvpnRouteKey> = Vec::new();
+        let mut rejected_mp = RejectedMp::default();
         let mut loop_bgpls_withdrawn: Vec<BgpLsRouteKey> = Vec::new();
-        let mut loop_bgpls_rejected: Vec<BgpLsRouteKey> = Vec::new();
         let mut loop_l3vpn_withdrawn: Vec<VpnRibRouteKey> = Vec::new();
-        let mut loop_l3vpn_rejected: Vec<VpnRibRouteKey> = Vec::new();
         let mut loop_labeled_withdrawn: Vec<LabeledRibRouteKey> = Vec::new();
-        let mut loop_labeled_rejected: Vec<LabeledRibRouteKey> = Vec::new();
         let mut loop_rtc_withdrawn: Vec<RtcRibRouteKey> = Vec::new();
-        let mut loop_rtc_rejected: Vec<RtcRibRouteKey> = Vec::new();
         for attr in &parsed.attributes {
             if let PathAttribute::MpUnreachNlri(mp) = attr {
                 let family = (mp.afi, mp.safi);
@@ -2593,51 +2641,6 @@ impl PeerSession {
                 }
             }
             if let PathAttribute::MpReachNlri(mp) = attr
-                && let Some(bgpls_family) = bgpls_family_from_safi(mp.safi)
-                && self.negotiated_families().contains(&(mp.afi, mp.safi))
-            {
-                loop_bgpls_rejected.extend(mp.bgpls_announced.iter().map(|nlri| BgpLsRouteKey {
-                    family: bgpls_family,
-                    nlri: nlri.key(),
-                    path_id: 0,
-                }));
-            }
-            if let PathAttribute::MpReachNlri(mp) = attr
-                && mp.safi == Safi::MplsVpn
-                && self.negotiated_families().contains(&(mp.afi, mp.safi))
-            {
-                loop_l3vpn_rejected.extend(mp.vpn_announced.iter().map(|entry| VpnRibRouteKey {
-                    nlri_key: entry.nlri.key(),
-                    path_id: entry.path_id,
-                }));
-            }
-            if let PathAttribute::MpReachNlri(mp) = attr
-                && mp.safi == Safi::LabeledUnicast
-                && self.negotiated_families().contains(&(mp.afi, mp.safi))
-            {
-                loop_labeled_rejected.extend(mp.labeled_announced.iter().map(|entry| {
-                    LabeledRibRouteKey {
-                        prefix: entry.nlri.key(),
-                        path_id: entry.path_id,
-                    }
-                }));
-            }
-            if let PathAttribute::MpReachNlri(mp) = attr
-                && mp.safi == Safi::RtConstrain
-                && self.negotiated_families().contains(&(mp.afi, mp.safi))
-            {
-                loop_rtc_rejected.extend(mp.rtc_announced.iter().map(|nlri| RtcRibRouteKey {
-                    nlri: *nlri,
-                    path_id: 0,
-                }));
-            }
-            // FlowSpec and EVPN announcements get the same rejected→withdraw
-            // conversion as the other MP families: RFC 7606 §2 requires the
-            // UPDATE's routes to be treated as withdrawn, so a previously
-            // accepted route re-announced here must leave the RIB. The
-            // family-specific announced vectors are only populated for their
-            // own SAFI, so the negotiated-family check is the only guard.
-            if let PathAttribute::MpReachNlri(mp) = attr
                 && self.negotiated_families().contains(&(mp.afi, mp.safi))
             {
                 loop_fs_rejected.extend(mp.flowspec_announced.iter().cloned().map(|rule| {
@@ -2647,7 +2650,7 @@ impl PeerSession {
                         rule,
                     }
                 }));
-                loop_evpn_rejected.extend(mp.evpn_announced.iter().map(EvpnRoute::key));
+                rejected_mp.reject(mp);
             }
         }
         let original_unicast_withdrawals = loop_withdrawn.len();
@@ -2738,7 +2741,7 @@ impl PeerSession {
         }
         self.withdraw_rejected(
             &mut loop_evpn_withdrawn,
-            loop_evpn_rejected,
+            rejected_mp.evpn,
             |_| (Afi::L2Vpn, Safi::Evpn),
             |s, k| s.known_evpn.remove(k),
         );
@@ -2747,7 +2750,7 @@ impl PeerSession {
         }
         self.withdraw_rejected(
             &mut loop_bgpls_withdrawn,
-            loop_bgpls_rejected,
+            rejected_mp.bgpls,
             |k| k.family.to_afi_safi(),
             Self::forget_bgpls,
         );
@@ -2756,7 +2759,7 @@ impl PeerSession {
         }
         self.withdraw_rejected(
             &mut loop_l3vpn_withdrawn,
-            loop_l3vpn_rejected,
+            rejected_mp.vpn,
             VpnRibRouteKey::afi_safi,
             Self::forget_vpn,
         );
@@ -2765,7 +2768,7 @@ impl PeerSession {
         }
         self.withdraw_rejected(
             &mut loop_labeled_withdrawn,
-            loop_labeled_rejected,
+            rejected_mp.labeled,
             LabeledRibRouteKey::afi_safi,
             Self::forget_labeled,
         );
@@ -2774,7 +2777,7 @@ impl PeerSession {
         }
         self.withdraw_rejected(
             &mut loop_rtc_withdrawn,
-            loop_rtc_rejected,
+            rejected_mp.rtc,
             |_| (Afi::Ipv4, Safi::RtConstrain),
             |s, k| s.known_rtc.remove(k),
         );
@@ -2900,6 +2903,50 @@ impl PeerSession {
         }
         self.drive_fsm(Event::UpdateReceived).await;
     }
+    /// Fatal decoding yields no parse. Each classic field has independent
+    /// framing, as does a complete MP attribute other than the failed one.
+    /// Never guess a boundary inside malformed data.
+    fn recover_nlri_for_dump(
+        &self,
+        update: &rustbgpd_wire::UpdateMessage,
+        failed: Option<u8>,
+    ) -> String {
+        use rustbgpd_wire::constants::attr_type;
+        let add_path = self
+            .add_path_receive_families
+            .contains(&(Afi::Ipv4, Safi::Unicast));
+        let decode = |bytes: &[u8]| {
+            if add_path {
+                rustbgpd_wire::nlri::decode_nlri_addpath(bytes).unwrap_or_default()
+            } else {
+                rustbgpd_wire::nlri::decode_nlri(bytes)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|prefix| rustbgpd_wire::Ipv4NlriEntry { path_id: 0, prefix })
+                    .collect()
+            }
+        };
+        let mut attributes = Vec::new();
+        for code in [attr_type::MP_REACH_NLRI, attr_type::MP_UNREACH_NLRI] {
+            if failed != Some(code)
+                && let Some(raw) = raw_path_attribute(&update.path_attributes, code)
+                && let Ok(decoded) = rustbgpd_wire::attribute::decode_path_attributes(
+                    raw,
+                    self.negotiated.as_ref().is_some_and(|n| n.four_octet_as),
+                    &self.add_path_receive_families,
+                )
+            {
+                attributes.extend(decoded);
+            }
+        }
+        involved_nlri(&ParsedUpdate {
+            withdrawn: decode(&update.withdrawn_routes),
+            attributes,
+            announced: decode(&update.nlri),
+            bgpls_nlri_discarded: 0,
+        })
+    }
+
     /// RFC 7606 §6 debugging facility: capture the entire malformed
     /// UPDATE message and list the NLRI involved, for offline analysis.
     /// DEBUG-only by design: a hostile peer can trigger this once per
@@ -2910,11 +2957,11 @@ impl PeerSession {
     fn debug_dump_malformed_update(
         &self,
         update: &rustbgpd_wire::UpdateMessage,
-        parsed: &ParsedUpdate,
+        nlri: impl FnOnce() -> String,
     ) {
         debug!(
             peer = %self.peer_label,
-            nlri_involved = %involved_nlri(parsed),
+            nlri_involved = %nlri(),
             update_message_hex = %full_update_hex(update),
             "malformed UPDATE captured in full (RFC 7606 §6 debugging facility)"
         );
@@ -2983,6 +3030,9 @@ impl PeerSession {
             Ok(r) => r,
             Err(e) => {
                 warn!(peer = %self.peer_label, error = %e, "UPDATE decode error");
+                self.debug_dump_malformed_update(&update, || {
+                    self.recover_nlri_for_dump(&update, e.type_code)
+                });
                 // parse_revised reserves Err for session-reset-class
                 // malformations (RFC 7606 §3 (j), §5.3).
                 record_malformed_update(
@@ -3069,7 +3119,7 @@ impl PeerSession {
         if !malformed.is_empty()
             && let Some(update) = update
         {
-            self.debug_dump_malformed_update(update, &parsed);
+            self.debug_dump_malformed_update(update, || involved_nlri(&parsed));
         }
         // Keep the established OTC-specific diagnostic in addition to the
         // generic RFC 7606 malformed-update disposition. The codec omits the
@@ -3171,7 +3221,7 @@ impl PeerSession {
                 deferred.validation = Some((type_code, update_err.subcode, update_err.disposition));
             }
             if let Some(update) = update {
-                self.debug_dump_malformed_update(update, &parsed);
+                self.debug_dump_malformed_update(update, || involved_nlri(&parsed));
             }
             if update_err.disposition == ErrorDisposition::SessionReset {
                 self.log_malformed_update(
@@ -3362,11 +3412,102 @@ impl PeerSession {
             .await;
             return;
         }
-        // Weaker than treat-as-withdraw: the only remaining non-clean
-        // disposition is attribute-discard — the offending attributes were
-        // dropped and the UPDATE proceeds without them.
+        // AS_PATH loop detection (RFC 4271 §9.1.2): discard all
+        // announcements if our local ASN appears in the AS_PATH.
+        // Withdrawals are still processed normally.
+        let as_path_loop = parsed.attributes.iter().any(|a| {
+            if let PathAttribute::AsPath(as_path) = a {
+                as_path.contains_asn(self.config.peer.local_asn)
+            } else {
+                false
+            }
+        });
+        // Route reflector loop detection (RFC 4456 §8):
+        // - ORIGINATOR_ID matching our own router-id → loop
+        // - Our cluster_id already in CLUSTER_LIST → loop
+        //
+        // ORIGINATOR_ID must be checked even when we are not operating as an
+        // RR ourselves: a non-RR speaker can still receive reflected routes
+        // from some other RR in the AS.
+        //
+        // Internal neighbors only. RFC 7606 §7.9/§7.10 discard both
+        // attributes when they arrive from an external neighbor (the
+        // normalization below), so they must not decide anything first:
+        // otherwise an external peer's route is dropped as a reflection loop
+        // merely because it carries our router ID or cluster ID. The check is
+        // gated rather than moved after the normalization because for an
+        // internal neighbor it deliberately sees the wire attributes even when
+        // the operator's `discard_path_attributes` lists them.
+        let originator_loop = !is_ebgp
+            && parsed.attributes.iter().any(|a| {
+                matches!(a, PathAttribute::OriginatorId(id) if *id == self.config.peer.local_router_id)
+            });
+        let cluster_loop = !is_ebgp
+            && self.config.cluster_id.is_some_and(|cluster_id| {
+                parsed.attributes.iter().any(
+                    |a| matches!(a, PathAttribute::ClusterList(ids) if ids.contains(&cluster_id)),
+                )
+            });
+        // RFC 4271 §6.3 / RFC 4760 §3. The body and MP_REACH can
+        // have different next hops. Reject only the affected announcements.
+        let body_next_hop = self.body_next_hop(&parsed.attributes);
+        let is_local = |hop: IpAddr| {
+            !hop.is_unspecified()
+                && self.connection.is_some_and(|c| {
+                    let local = c.local.ip().to_canonical();
+                    local != c.remote.ip().to_canonical()
+                        && (hop.to_canonical() == local
+                            || Some(hop) == self.config.local_address
+                            || Some(hop) == self.config.local_ipv6_nexthop.map(IpAddr::V6))
+                })
+        };
+        let self_body = has_body_nlri && self.ipv4_body_eligible() && is_local(body_next_hop);
+        let self_mp = if has_mp_reach_attr {
+            parsed.attributes.iter().find_map(|attr| {
+                let PathAttribute::MpReachNlri(mp) = attr else {
+                    return None;
+                };
+                if !self.negotiated_families().contains(&(mp.afi, mp.safi))
+                    || mp_reach_announced_count(mp) == 0
+                {
+                    return None;
+                }
+                [Some(mp.next_hop), mp.link_local_next_hop.map(IpAddr::V6)]
+                    .into_iter()
+                    .flatten()
+                    .find(|&hop| is_local(hop))
+            })
+        } else {
+            None
+        };
+        // A reflector may return our own route with our own next hop. The loop
+        // checks below withdraw it; that is not a malformed UPDATE.
+        if from_wire
+            && !(as_path_loop || originator_loop || cluster_loop)
+            && let Some(next_hop) = self_mp.or(self_body.then_some(body_next_hop))
+        {
+            use rustbgpd_wire::constants::attr_type;
+            if self.inbound_warning_due(InboundWarningClass::SelfNextHop).1 == 1 {
+                warn!(peer = %self.peer_label, %next_hop, "local next hop; treating affected routes as withdrawn");
+            }
+            if self_body {
+                causes.push((
+                    Some(attr_type::NEXT_HOP),
+                    MalformedUpdateReason::InvalidNextHop,
+                ));
+            }
+            if self_mp.is_some() {
+                causes.push((
+                    Some(attr_type::MP_REACH_NLRI),
+                    MalformedUpdateReason::InvalidNextHop,
+                ));
+            }
+            disposition = Some(ErrorDisposition::TreatAsWithdraw);
+        }
         if let Some(applied) = disposition {
-            self.log_malformed_update(applied, &deferred, &malformed, coalesced_duplicates);
+            if !malformed.is_empty() || deferred.validation.is_some() {
+                self.log_malformed_update(applied, &deferred, &malformed, coalesced_duplicates);
+            }
             record_malformed_update(
                 &self.metrics,
                 &self.peer_label,
@@ -3384,7 +3525,11 @@ impl PeerSession {
             // classic empty UPDATE. When ignored, still drive `UpdateReceived`
             // so the hold timer resets just like an unnegotiated MP EoR.
             if parsed.attributes.is_empty() {
-                if self.ipv4_unicast_negotiated() {
+                // An ignored optional non-transitive attribute can leave the
+                // parsed list empty. Only an empty wire UPDATE is a marker.
+                if update.is_some_and(|wire| wire.path_attributes.is_empty())
+                    && self.ipv4_unicast_negotiated()
+                {
                     info!(peer = %self.peer_label, family = "ipv4_unicast", "received End-of-RIB");
                     self.received_eor_families
                         .insert((Afi::Ipv4, Safi::Unicast));
@@ -3451,7 +3596,6 @@ impl PeerSession {
             }
         }
         // 4. Build routes from body NLRI (IPv4) and MP-BGP NLRI
-        let body_next_hop = self.body_next_hop(&parsed.attributes);
         let now = Instant::now();
         let route_origin = if is_ebgp {
             rustbgpd_rib::RouteOrigin::Ebgp
@@ -3519,16 +3663,6 @@ impl PeerSession {
                 );
             }
         }
-        // AS_PATH loop detection (RFC 4271 §9.1.2): discard all
-        // announcements if our local ASN appears in the AS_PATH.
-        // Withdrawals are still processed normally.
-        let as_path_loop = parsed.attributes.iter().any(|a| {
-            if let PathAttribute::AsPath(as_path) = a {
-                as_path.contains_asn(self.config.peer.local_asn)
-            } else {
-                false
-            }
-        });
         if as_path_loop {
             // Count every discarded announcement: eligible body NLRI plus
             // negotiated MP_REACH_NLRI families.
@@ -3568,32 +3702,6 @@ impl PeerSession {
             .await;
             return;
         }
-        // Route reflector loop detection (RFC 4456 §8):
-        // - ORIGINATOR_ID matching our own router-id → loop
-        // - Our cluster_id already in CLUSTER_LIST → loop
-        //
-        // ORIGINATOR_ID must be checked even when we are not operating as an
-        // RR ourselves: a non-RR speaker can still receive reflected routes
-        // from some other RR in the AS.
-        //
-        // Internal neighbors only. RFC 7606 §7.9/§7.10 discard both
-        // attributes when they arrive from an external neighbor (the
-        // normalization below), so they must not decide anything first:
-        // otherwise an external peer's route is dropped as a reflection loop
-        // merely because it carries our router ID or cluster ID. The check is
-        // gated rather than moved after the normalization because for an
-        // internal neighbor it deliberately sees the wire attributes even when
-        // the operator's `discard_path_attributes` lists them.
-        let originator_loop = !is_ebgp
-            && parsed.attributes.iter().any(|a| {
-                matches!(a, PathAttribute::OriginatorId(id) if *id == self.config.peer.local_router_id)
-            });
-        let cluster_loop = !is_ebgp
-            && self.config.cluster_id.is_some_and(|cluster_id| {
-                parsed.attributes.iter().any(
-                    |a| matches!(a, PathAttribute::ClusterList(ids) if ids.contains(&cluster_id)),
-                )
-            });
         if originator_loop || cluster_loop {
             let reason = if originator_loop {
                 RrLoopReason::OriginatorId
@@ -3902,6 +4010,8 @@ impl PeerSession {
         // A denied announcement replaces any prior accepted path under the
         // same wire identity; retire it after explicit withdrawals below.
         let mut denied_unicast: Vec<(Prefix, u32)> = Vec::new();
+        let mut invalid_unicast = Vec::new();
+        let mut multicast = None;
         let mut import_local_addr = LazyLocalAddr::default();
         let mut announced: Vec<Route> = if !ipv4_body_eligible
             || otc_drop_unicast_announcements
@@ -3914,6 +4024,13 @@ impl PeerSession {
                 .iter()
                 .filter_map(|entry| {
                     let prefix = Prefix::V4(entry.prefix);
+                    if self_body || multicast_destination(prefix) {
+                        if !self_body {
+                            multicast.get_or_insert(prefix);
+                        }
+                        invalid_unicast.push((prefix, entry.path_id));
+                        return None;
+                    }
                     let rpki_state = validation
                         .as_ref()
                         .map_or(rustbgpd_wire::RpkiValidation::NotFound, |v| {
@@ -4085,19 +4202,15 @@ impl PeerSession {
         let mut denied_flowspec: Vec<FlowSpecKey> = Vec::new();
         let mut evpn_announced: Vec<EvpnRibRoute> = Vec::new();
         let mut evpn_withdrawn: Vec<EvpnRouteKey> = Vec::new();
-        let mut policy_denied_evpn: Vec<EvpnRouteKey> = Vec::new();
+        let mut denied_mp = RejectedMp::default();
         let mut bgpls_announced: Vec<BgpLsRibRoute> = Vec::new();
         let mut bgpls_withdrawn: Vec<BgpLsRouteKey> = Vec::new();
-        let mut denied_bgpls: Vec<BgpLsRouteKey> = Vec::new();
         let mut vpn_announced: Vec<VpnRibRoute> = Vec::new();
         let mut vpn_withdrawn: Vec<VpnRibRouteKey> = Vec::new();
-        let mut denied_vpn: Vec<VpnRibRouteKey> = Vec::new();
         let mut labeled_announced: Vec<LabeledRibRoute> = Vec::new();
         let mut labeled_withdrawn: Vec<LabeledRibRouteKey> = Vec::new();
-        let mut denied_labeled: Vec<LabeledRibRouteKey> = Vec::new();
         let mut rtc_announced: Vec<RtcRibRoute> = Vec::new();
         let mut rtc_withdrawn: Vec<RtcRibRouteKey> = Vec::new();
-        let mut denied_rtc: Vec<RtcRibRouteKey> = Vec::new();
         let mp_iter = if retention_active {
             retained_source.as_slice()
         } else {
@@ -4119,6 +4232,15 @@ impl PeerSession {
                                 "Ignoring MP_REACH_NLRI for non-negotiated family"
                             );
                         }
+                        continue;
+                    }
+                    if self_mp.is_some() {
+                        if !otc_drop_unicast_announcements && !ownership_drop_unicast_announcements
+                        {
+                            invalid_unicast
+                                .extend(mp.announced.iter().map(|e| (e.prefix, e.path_id)));
+                        }
+                        denied_mp.reject(mp);
                         continue;
                     }
                     // ASPA state for this MP_REACH family. Per draft v27 §6.2,
@@ -4277,7 +4399,7 @@ impl PeerSession {
                                     is_llgr_stale: false,
                                 });
                             } else {
-                                policy_denied_evpn.push(route.key());
+                                denied_mp.evpn.push(route.key());
                             }
                         }
                         continue;
@@ -4342,7 +4464,7 @@ impl PeerSession {
                                     path_id: 0,
                                 });
                             } else {
-                                denied_bgpls.push(BgpLsRouteKey {
+                                denied_mp.bgpls.push(BgpLsRouteKey {
                                     family: bgpls_family,
                                     nlri: nlri.key(),
                                     path_id: 0,
@@ -4417,7 +4539,7 @@ impl PeerSession {
                                     path_id: entry.path_id,
                                 });
                             } else {
-                                denied_vpn.push(VpnRibRouteKey {
+                                denied_mp.vpn.push(VpnRibRouteKey {
                                     nlri_key: entry.nlri.key(),
                                     path_id: entry.path_id,
                                 });
@@ -4492,7 +4614,7 @@ impl PeerSession {
                                     path_id: entry.path_id,
                                 });
                             } else {
-                                denied_labeled.push(LabeledRibRouteKey {
+                                denied_mp.labeled.push(LabeledRibRouteKey {
                                     prefix: entry.nlri.key(),
                                     path_id: entry.path_id,
                                 });
@@ -4558,7 +4680,7 @@ impl PeerSession {
                                     path_id: 0,
                                 });
                             } else {
-                                denied_rtc.push(RtcRibRouteKey {
+                                denied_mp.rtc.push(RtcRibRouteKey {
                                     nlri: *nlri,
                                     path_id: 0,
                                 });
@@ -4571,6 +4693,11 @@ impl PeerSession {
                     }
                     // Unicast routes
                     for entry in &mp.announced {
+                        if multicast_destination(entry.prefix) {
+                            multicast.get_or_insert(entry.prefix);
+                            invalid_unicast.push((entry.prefix, entry.path_id));
+                            continue;
+                        }
                         let mp_rpki_state = validation
                             .as_ref()
                             .map_or(rustbgpd_wire::RpkiValidation::NotFound, |v| {
@@ -4768,6 +4895,14 @@ impl PeerSession {
                 _ => {}
             }
         }
+        if let Some(prefix) = multicast
+            && from_wire
+            && let (true, warning_updates) =
+                self.inbound_warning_due(InboundWarningClass::MulticastDestination)
+        {
+            warn!(peer = %self.peer_label, %prefix, warning_updates,
+                "ignoring multicast destination in unicast NLRI");
+        }
         // The peer sends these again itself. Until then only a refusal counts.
         let awaited = if replay_received_at.is_some() {
             self.take_awaited(&mut announced, &mut retention_evaluated)
@@ -4836,6 +4971,7 @@ impl PeerSession {
                 .iter()
                 .chain(&otc_rejected_unicast)
                 .chain(&ownership_rejected_unicast)
+                .chain(&invalid_unicast)
                 .copied()
                 .collect()
         } else {
@@ -4846,6 +4982,7 @@ impl PeerSession {
             otc_rejected_unicast
                 .iter()
                 .chain(&ownership_rejected_unicast)
+                .chain(&invalid_unicast)
                 .chain(&denied_unicast)
                 .map(|&(prefix, _)| prefix)
                 .chain(announced.iter().map(|route| route.prefix)),
@@ -4854,6 +4991,8 @@ impl PeerSession {
             otc_rejected_unicast
                 .retain(|&(prefix, path_id)| admission.permits(self, prefix, path_id, false));
             ownership_rejected_unicast
+                .retain(|&(prefix, path_id)| admission.permits(self, prefix, path_id, false));
+            invalid_unicast
                 .retain(|&(prefix, path_id)| admission.permits(self, prefix, path_id, false));
             denied_unicast
                 .retain(|&(prefix, path_id)| admission.permits(self, prefix, path_id, false));
@@ -4896,6 +5035,7 @@ impl PeerSession {
             otc_rejected_unicast
                 .iter()
                 .chain(&ownership_rejected_unicast)
+                .chain(&invalid_unicast)
                 .copied(),
         );
         if explain_enabled {
@@ -4924,6 +5064,22 @@ impl PeerSession {
             if gate_withheld {
                 otc_rejected_unicast.retain(|&(prefix, _)| self.admitted_reject(prefix));
                 ownership_rejected_unicast.retain(|&(prefix, _)| self.admitted_reject(prefix));
+                invalid_unicast.retain(|&(prefix, _)| self.admitted_reject(prefix));
+            }
+            if !invalid_unicast.is_empty() {
+                let proto = reject_proto
+                    .get_or_insert_with(|| self.build_rejected_route_prototype(reject_proto_attrs));
+                let mut entry = proto.clone();
+                entry.reason = ImportRejectReason::TreatAsWithdraw;
+                for &(prefix, path_id) in &invalid_unicast {
+                    let detail = if multicast_destination(prefix) {
+                        "multicast_destination"
+                    } else {
+                        "local_next_hop"
+                    };
+                    entry.detail = Some(detail.to_owned());
+                    self.retain_rejected_route(prefix, path_id, entry.clone());
+                }
             }
             if let OtcIngressAction::DropUnicastAnnouncements(otc_reason) = otc_action
                 && !otc_rejected_unicast.is_empty()
@@ -5075,7 +5231,7 @@ impl PeerSession {
         }
         self.withdraw_rejected(
             &mut evpn_withdrawn,
-            policy_denied_evpn,
+            denied_mp.evpn,
             |_| (Afi::L2Vpn, Safi::Evpn),
             |s, k| s.known_evpn.remove(k),
         );
@@ -5088,7 +5244,7 @@ impl PeerSession {
         }
         self.withdraw_rejected(
             &mut bgpls_withdrawn,
-            denied_bgpls,
+            denied_mp.bgpls,
             |k| k.family.to_afi_safi(),
             Self::forget_bgpls,
         );
@@ -5101,7 +5257,7 @@ impl PeerSession {
         }
         self.withdraw_rejected(
             &mut vpn_withdrawn,
-            denied_vpn,
+            denied_mp.vpn,
             VpnRibRouteKey::afi_safi,
             Self::forget_vpn,
         );
@@ -5125,7 +5281,7 @@ impl PeerSession {
         }
         self.withdraw_rejected(
             &mut labeled_withdrawn,
-            denied_labeled,
+            denied_mp.labeled,
             LabeledRibRouteKey::afi_safi,
             Self::forget_labeled,
         );
@@ -5147,7 +5303,7 @@ impl PeerSession {
         }
         self.withdraw_rejected(
             &mut rtc_withdrawn,
-            denied_rtc,
+            denied_mp.rtc,
             |_| (Afi::Ipv4, Safi::RtConstrain),
             |s, k| s.known_rtc.remove(k),
         );
