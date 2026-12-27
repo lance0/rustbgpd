@@ -3469,13 +3469,19 @@ fn auto_lacp_not_ready_hint(reason: &str, interface: &str) -> String {
 }
 
 /// One bounded TCP connect, immediately dropped on success.
-async fn probe_tcp(addr: String) -> Result<(), String> {
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(PROBE_TIMEOUT_SECS),
-        tokio::net::TcpStream::connect(addr.as_str()),
-    )
-    .await
-    {
+async fn probe_tcp(addr: &str) -> Result<(), String> {
+    let connect = async {
+        // SocketAddr parses numeric scopes only. Give the resolver a bare
+        // host with its interface name, not the brackets used for display.
+        if let Some((host, port)) = addr.strip_prefix('[').and_then(|s| s.split_once("]:"))
+            && host.contains('%')
+            && let Ok(port) = port.parse::<u16>()
+        {
+            return tokio::net::TcpStream::connect((host, port)).await;
+        }
+        tokio::net::TcpStream::connect(addr).await
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(PROBE_TIMEOUT_SECS), connect).await {
         Ok(Ok(_stream)) => Ok(()),
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err(format!("timed out after {PROBE_TIMEOUT_SECS}s")),
@@ -3505,7 +3511,7 @@ async fn run_probe(spec: ProbeSpec) -> Check {
     let vantage = spec
         .cli_vantage
         .then_some(" from the rbgp CLI network vantage");
-    match probe_tcp(spec.addr.clone()).await {
+    match probe_tcp(&spec.addr).await {
         Ok(()) => Check {
             name: spec.name,
             status: CheckStatus::Ok,
@@ -3652,7 +3658,9 @@ async fn listener_reachability_check(
         }
     }
     for host in hosts {
-        let ip = host.parse::<IpAddr>().ok();
+        // The zone selects the outgoing link, not the daemon's wildcard family.
+        let bare = super::neighbor::bare_ip_rpc_address(&host);
+        let ip = bare.parse::<IpAddr>().ok();
         let mut probe_port = port;
         if !bound.is_empty()
             && let Some(ip) = ip
@@ -3683,10 +3691,11 @@ async fn listener_reachability_check(
                 }
             };
         }
-        let addr = ip.map_or_else(
-            || format!("{host}:{probe_port}"),
-            |ip| SocketAddr::new(ip, probe_port).to_string(),
-        );
+        let addr = match ip {
+            Some(_) if bare != host => format!("[{host}]:{probe_port}"),
+            Some(ip) => SocketAddr::new(ip, probe_port).to_string(),
+            None => format!("{host}:{probe_port}"),
+        };
         if !local && ip.is_some_and(|ip| ip.is_loopback()) {
             checks.push(Check {
                 name: "bgp.listener".to_string(),
@@ -11819,6 +11828,41 @@ paths = ["x"]
         assert!(split.detail.contains("skipped TCP probe"));
         assert!(split.detail.contains(&v4.to_string()));
         assert!(split.detail.contains(&other.to_string()));
+    }
+
+    #[tokio::test]
+    async fn listener_scoped_management_probes_ipv6_wildcard_port_with_zone() {
+        let document = toml::from_str("[global]\nlisten_port = 0").unwrap();
+        let check = listener_reachability_check(
+            &document,
+            "https://[fe80::1%no-such-test-interface]:50051",
+            0,
+            &[
+                "0.0.0.0:31001".parse().unwrap(),
+                "[::]:31002".parse().unwrap(),
+            ],
+        )
+        .await;
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(
+            check
+                .detail
+                .contains("[fe80::1%no-such-test-interface]:31002 unreachable"),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_resolves_a_named_ipv6_zone() {
+        // Loopback has no link-local route, so the connect fails, but only
+        // after the interface name resolved.
+        let unknown = probe_tcp("[fe80::1%no-such-test-interface]:9")
+            .await
+            .unwrap_err();
+        assert!(unknown.contains("lookup"), "{unknown}");
+        let known = probe_tcp("[fe80::1%lo]:9").await.unwrap_err();
+        assert!(!known.contains("lookup"), "{known}");
     }
 
     #[tokio::test]

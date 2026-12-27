@@ -377,6 +377,9 @@ sudo $EDITOR /etc/rustbgpd/config.toml   # set ASN, router_id, neighbors
 sudo systemctl enable --now rustbgpd
 ```
 
+On an [IPv6-only host](#run-on-an-ipv6-only-host), also change the
+starter config's IPv4 metrics address before enabling the service.
+
 The kernel-dataplane capability drop-in ships as documentation at
 `/usr/share/doc/rustbgpd/examples/rustbgpd-dataplane.conf`; copy it
 into `/etc/systemd/system/rustbgpd.service.d/` only for deployments
@@ -1772,6 +1775,42 @@ scaling out.
 If all seven steps work end-to-end, your install is sound. Scale from
 there: add more peers, add policy chains, wire BMP / gNMI / MRT
 according to your needs.
+
+## Run on an IPv6-only host
+
+Set `[global].router_id` even if the host has no IPv4 addresses. Choose a
+stable, nonzero 32-bit identifier unique within the AS and write it as a
+dotted quad, for example `192.0.2.17`. It need not belong to an interface.
+A [route reflector](../reference/configuration.md#route-reflector-rfc-4456)
+also uses dotted quads for `cluster_id` and `ORIGINATOR_ID`. A reflector
+with clients at startup defaults to its own router ID for the cluster ID.
+For unicast and EVPN reflection, it preserves an existing originator ID
+or supplies the originating peer's BGP identifier. You don't configure
+an originator address.
+
+Use bare IPv6 addresses for neighbors and brackets for socket addresses,
+for example `prometheus_addr = "[::1]:9179"`. The package starter file
+uses `127.0.0.1:9179`. Without IPv4 loopback that bind fails and the
+daemon exits. `rustbgpd --check --strict config.toml` validates the
+address syntax but doesn't bind it. Update the scrape target too. For a
+remote scraper, use the daemon's private IPv6 address instead of loopback.
+
+The default local `rbgp` socket needs neither IP family. For remote
+access use an endpoint such as `https://[2001:db8::17]:50051` with
+[client credentials](../../crates/cli/README.md#connection-and-authentication).
+For a link-local endpoint such as `https://[fe80::17%eth0]:50051`, name
+the interface on the client and pass `--tls-server-name` with the
+certificate's DNS name or bare IP address, without the zone.
+
+IPv6 transport doesn't restrict the routes a session carries. To exchange
+IPv4 routes with IPv6 next hops (RFC 8950), enable both `ipv4_unicast`
+and `ipv6_unicast` on the neighbor or peer group. The peer must also
+negotiate extended next hop. To exclude IPv4 unicast, configure
+`ipv6_unicast` and set
+[`disable_ipv4_unicast = true`](../reference/configuration.md#ipv6-only-peering-disable_ipv4_unicast)
+on the neighbor or peer group.
+For link-local peers, keep the default BGP listeners and specify the
+interface on the neighbor, not in `listen_addresses`.
 
 ## Config validation workflow
 

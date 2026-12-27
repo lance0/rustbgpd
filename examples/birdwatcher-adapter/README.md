@@ -110,8 +110,12 @@ it stays empty only until the daemon reports a positive timestamp.
 The full-table response unions canonical `(prefix, peer, path_id)` identities,
 marks the installed winner `primary`, and sorts each prefix winner-first. It
 returns 403 before truncation and sanitized 502 on missing/changing versions,
-duplicates, conflicts, or any incomplete walk. Table names and IPv4/IPv6
-family are inferred from one live alias snapshot; this is not VRF discovery.
+duplicates, conflicts, or any incomplete walk. Without protocol aliases,
+`master` includes both unicast families, including IPv4 routes carried over
+IPv6 sessions. With aliases configured, the adapter infers each table's
+families from its peers' transport addresses in one live alias snapshot.
+An IPv6-only alias table therefore omits IPv4 routes. Use the per-peer
+views to see both families in that case. This is not VRF discovery.
 
 Every received-route view that joins `ListReceivedRoutes` with
 `ListBestRoutes` requires one matching `RoutePageVersion` across every page of
@@ -341,8 +345,8 @@ main table on every `routes_store_refresh_interval` and answers global
 prefix lookups from that store. The view serves every retained reject of
 every peer aliased to the table, rendered exactly as the peer's own filtered
 view (the alias as `from_protocol`, the ARouteServer presentation when
-configured, the synthesized reason community), scoped to the family the
-table's peers infer, in peer order. The envelope is the per-peer one
+configured, the synthesized reason community), in peer order, using the
+same family scope as the accepted table. The envelope is the per-peer one
 aggregated over the table's live sessions: `retention.capacity` and
 `api.max_routes` are the summed capacities (the most rows the view can
 hold), `evictions_since_reset` is the summed loss and `may_be_incomplete`

@@ -5262,6 +5262,11 @@ management through a Unix socket, `localhost`, or a loopback IP. These probes
 assume that connection reaches a daemon in the CLI's network namespace;
 forwarded management sockets do not prove that shared vantage.
 
+For a remote link-local management address, doctor keeps the interface
+zone when probing the BGP listener. If `listen_port = 0` assigns different
+ports to the two wildcard listeners, an IPv6 literal selects the IPv6
+port. For a hostname, doctor reports the ambiguity and skips that probe.
+
 From a remote CLI, listener connections are reachability observations; a
 failure cannot distinguish a failed bind from routing or filtering. Explicit
 daemon loopback addresses cannot be checked remotely. Run doctor on the

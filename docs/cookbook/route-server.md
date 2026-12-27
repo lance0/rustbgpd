@@ -493,6 +493,8 @@ set arouteserver's `rfc8950` and the renderer emits
 `families = ["ipv4_unicast", "ipv6_unicast"]` on each IPv6 session — the
 daemon negotiates the extended next hop — with `strict_peer` accepting an
 IPv4 route only when its IPv6 next hop is that session's own address.
+A global next hop accompanied by a link-local address fails this check
+even if the global address matches (`unverified_link_local_companion`).
 Transparent export hands that IPv6 next hop on verbatim, so the shape holds
 only while every member is an RFC 8950 IPv6 session; the renderer refuses it
 as soon as an IPv4-session member exists, because that member would need
