@@ -305,7 +305,7 @@ write_run_json() {
     {
         echo "{"
         printf '  "run_id": "%s",\n' "$RUN_ID"
-        printf '  "git_head": "%s",\n' "$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+        printf '  "git_head": "%s",\n' "${SOURCE_COMMIT:-unknown}"
         printf '  "peers": %d,\n' "$SOAK_PEERS"
         printf '  "routes_per_peer": %d,\n' "$SOAK_ROUTES_PER_PEER"
         printf '  "total_prefixes": %d,\n' "$TOTAL_PREFIXES"
@@ -348,9 +348,10 @@ main() {
     log "  output:           $RUN_DIR"
 
     log "building daemon + rbgp (--release) and reloadstall (--profile scale), locked"
-    (cd "$REPO_ROOT" && cargo build --release --locked -p rustbgpd -p rustbgpctl) \
+    SOURCE_COMMIT="$(soak_source_commit)"
+    (cd "$REPO_ROOT" && cargo build --release --locked --target-dir target -p rustbgpd -p rustbgpctl) \
         >"$RUN_DIR/build-root.log" 2>&1
-    (cd "$REPO_ROOT" && cargo build --profile scale --locked -p reloadstall) \
+    (cd "$REPO_ROOT" && cargo build --profile scale --locked --target-dir target -p reloadstall) \
         >"$RUN_DIR/build-reloadstall.log" 2>&1
     DAEMON="$REPO_ROOT/target/release/rustbgpd"
     RBGP="$REPO_ROOT/target/release/rbgp"
