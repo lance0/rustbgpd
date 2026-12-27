@@ -1755,14 +1755,13 @@ impl RibManager {
         let limits = self.outbound_prefix_limits.get(&peer)?;
         let family = limits.family(afi)?;
         let grouped = self.grouped_member_of(peer).is_some();
+        // While a set is rebuilt, or kept after the peer left its group, a
+        // resync is due. A forced resync or a selection hold leaves the peer
+        // dirty or with a record.
         let whole = family.removed
-            || family.rebuilding
             || family.recover_whole
-            || (!grouped && limits.grouped_len(afi) != 0)
             || self.dirty_peers.contains(&peer)
-            || self.force_outbound_peers.contains(&peer)
-            || self.pending_group_admitted.contains_record(peer)
-            || self.selection_resync_held(peer);
+            || self.pending_group_admitted.contains_record(peer);
         let used = self.outbound_family_usage(peer, afi, grouped);
         (!whole).then_some((family.limit?.get() as usize).saturating_sub(used))
     }
