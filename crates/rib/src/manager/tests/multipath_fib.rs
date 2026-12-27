@@ -2588,6 +2588,21 @@ fn same_peer_add_path_survivors_keep_keys_across_withdrawal_and_rank_swap() {
             manager.adj_ribs_out[&target].received_export_source(&Prefix::V4(prefix), 2),
             9
         );
+
+        // Slot 1 is free, but replacing the survivor in one pass reuses
+        // slot 2 rather than withdrawing it and announcing on slot 1.
+        let next = make_key_stability_path(prefix, source_ip, 11, 11, 100, &[]);
+        let next_hop = next.next_hop;
+        let mut replace = test_routes_received(source, vec![next]);
+        if let RibUpdate::RoutesReceived { withdrawn, .. } = &mut replace {
+            withdrawn.push((Prefix::V4(prefix), 9));
+        }
+        manager.handle_update(replace);
+        drain_route_chunks(&mut manager);
+        let update = out_rx.try_recv().unwrap();
+        assert_eq!(update.unicast_withdrawals().count(), 0);
+        assert_eq!(update.announce[0].next_hop, next_hop);
+        assert_eq!(update.announce[0].path_id, 2);
     }
 
     // (b) Two paths swap rank: both keep their keys (only changed path announces).

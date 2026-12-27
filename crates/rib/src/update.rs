@@ -455,6 +455,25 @@ mod update_group_classifier_tests {
     }
 
     #[test]
+    fn overlapping_fallbacks_report_the_first_applicable_reason() {
+        let mut value = input();
+        value.policy_requires_peer_context = true;
+        value.per_client_best = true;
+        assert_eq!(
+            classify_update_group(value),
+            UpdateGroupClassification::PolicyPeerContext
+        );
+
+        let mut value = input();
+        value.add_path_send = true;
+        value.conditional_advertisement = true;
+        assert_eq!(
+            classify_update_group(value),
+            UpdateGroupClassification::AddPathSend
+        );
+    }
+
+    #[test]
     fn classifier_golden_groupability_scenarios() {
         let cases: Vec<(&str, UpdateGroupClassifierInput, Option<&str>)> = vec![
             ("uniform", input(), None),

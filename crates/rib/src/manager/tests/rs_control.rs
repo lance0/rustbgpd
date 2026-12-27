@@ -495,6 +495,95 @@ async fn prepend_toward_target_asn_only() {
     handle.await.unwrap();
 }
 
+#[tokio::test]
+async fn control_prepend_repeats_member_not_export_policy_asn() {
+    for (per_client_best, add_path) in [(false, false), (true, false), (false, true)] {
+        for force_ungrouped in [false, true] {
+            let (tx, rx) = mpsc::channel(64);
+            let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+            manager.test_force_ungrouped = force_ungrouped;
+            let handle = tokio::spawn(manager.run());
+            let policy = modifying_export_chain(rustbgpd_policy::RouteModifications {
+                as_path_prepend: vec![rustbgpd_policy::AsPathPrepend::asn(64496, 1)],
+                ..Default::default()
+            });
+            let member = Ipv4Addr::new(198, 51, 100, 42);
+            let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 121, 0), 24);
+            let route = |target| {
+                tagged(
+                    make_route_with_as_path(prefix, member, vec![65010, 64510]),
+                    vec![],
+                    vec![large(102, target)],
+                )
+            };
+            tx.send(registering_peer_up(peer_v4(member), 0))
+                .await
+                .unwrap();
+            announce_unicast(&tx, peer_v4(member), vec![route(65001)]).await;
+            let client = peer_v4(Ipv4Addr::new(192, 0, 2, 221));
+            let mut outbound = rs_client_up_full(
+                &tx,
+                client,
+                65001,
+                RS_AS,
+                per_client_best,
+                Some(policy),
+                add_path,
+            )
+            .await;
+            let initial = drain_until_eor(&mut outbound, (Afi::Ipv4, Safi::Unicast)).await;
+            let group = query_update_group_label(&tx, client).await;
+            assert_eq!(
+                group.starts_with("group:"),
+                !force_ungrouped && !add_path,
+                "{group}"
+            );
+            let expected = [65010, 65010, 64496, 65010, 64510];
+            let wire = initial
+                .iter()
+                .flat_map(|update| update.announce.iter())
+                .next()
+                .unwrap();
+            assert_eq!(sequence_asns(wire), expected);
+            assert_eq!(wire.large_communities(), &[]);
+            for (target, path) in [(65002, &[64496, 65010, 64510][..]), (65001, &expected[..])] {
+                announce_unicast(&tx, peer_v4(member), vec![route(target)]).await;
+                let update = fixture_update(outbound.recv()).await;
+                assert_eq!(sequence_asns(&update.announce[0]), path);
+                let listed = collect_advertised_routes(&tx, client).await;
+                assert_eq!(listed.len(), 1);
+                assert_eq!(sequence_asns(&listed[0]), path);
+                let explain = if add_path {
+                    let source = crate::update::RouteSourceIdentity {
+                        peer: peer_v4(member),
+                        path_id: 0,
+                    };
+                    query_explain_advertised_source(&tx, client, Prefix::V4(prefix), source)
+                        .await
+                        .unwrap()
+                } else {
+                    query_explain_advertised_route(&tx, client, Prefix::V4(prefix)).await
+                };
+                assert!(explain.already_advertised, "{explain:?}");
+                assert_eq!(explain.modifications.prepended_asns(), [64496]);
+                let control = explain
+                    .gates
+                    .iter()
+                    .find(|gate| gate.code == "rs_control_prepend");
+                assert_eq!(control.is_some(), target == 65001);
+                if let Some(step) = control {
+                    assert!(
+                        step.detail.contains("65010 65010 64496 65010 64510"),
+                        "{step:?}"
+                    );
+                }
+            }
+            drop(tx);
+            handle.await.unwrap();
+        }
+    }
+}
+
 async fn explain_filtered_best(
     community: u32,
     sibling: Option<Vec<u32>>,
@@ -1318,7 +1407,16 @@ async fn rs_client_up_with_policy(
     per_client_best: bool,
     export_policy: Option<rustbgpd_policy::PolicyChain>,
 ) -> mpsc::Receiver<OutboundRouteUpdate> {
-    rs_client_up_full(tx, peer, peer_asn, RS_AS, per_client_best, export_policy).await
+    rs_client_up_full(
+        tx,
+        peer,
+        peer_asn,
+        RS_AS,
+        per_client_best,
+        export_policy,
+        false,
+    )
+    .await
 }
 
 /// [`rs_client_up_with_policy`] under a chosen route-server ASN.
@@ -1329,6 +1427,7 @@ async fn rs_client_up_full(
     rs_asn: u32,
     per_client_best: bool,
     export_policy: Option<rustbgpd_policy::PolicyChain>,
+    add_path: bool,
 ) -> mpsc::Receiver<OutboundRouteUpdate> {
     tx.send(RibUpdate::SetPeerRsControl {
         peer,
@@ -1352,7 +1451,11 @@ async fn rs_client_up_full(
         orr_vantage: None,
         per_client_best,
         interpret_rfc1997: false,
-        add_path_send_families: vec![],
+        add_path_send_families: if add_path {
+            add_path_limits(ipv4_sendable(), 2)
+        } else {
+            vec![]
+        },
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -1724,7 +1827,7 @@ async fn grouped_counts_follow_every_control_form() {
             (client_e, 65005, RS_AS),
             (client_j, 65007, 65100),
         ] {
-            let mut rx = rs_client_up_full(&tx, client, asn, rs_asn, true, None).await;
+            let mut rx = rs_client_up_full(&tx, client, asn, rs_asn, true, None, false).await;
             drain_eor(&mut rx).await;
             client_rxs.push(rx);
         }
@@ -1848,7 +1951,7 @@ async fn grouped_counts_follow_every_control_form() {
         .await;
         let _ = query_best_routes(&tx).await;
         // G (AS65004) joins after every route: its correction is seeded.
-        let mut g_rx = rs_client_up_full(&tx, client_g, 65004, RS_AS, true, None).await;
+        let mut g_rx = rs_client_up_full(&tx, client_g, 65004, RS_AS, true, None, false).await;
         let _ = query_best_routes(&tx).await;
         while g_rx.try_recv().is_ok() {}
         let counts = client_counts(&tx, &metrics, &[client_d, client_e, client_j, client_g]).await;
@@ -1897,7 +2000,7 @@ async fn grouped_counts_seed_when_routes_precede_the_first_rs_client() {
         let _ = query_best_routes(&tx).await;
         while o_rx.try_recv().is_ok() {}
         let client_d = PeerId::from_addr("192.0.2.236".parse().unwrap());
-        let mut d_rx = rs_client_up_full(&tx, client_d, 65004, RS_AS, false, None).await;
+        let mut d_rx = rs_client_up_full(&tx, client_d, 65004, RS_AS, false, None, false).await;
         let _ = query_best_routes(&tx).await;
         while d_rx.try_recv().is_ok() {}
         reports.push(client_counts(&tx, &metrics, &[client_d]).await);

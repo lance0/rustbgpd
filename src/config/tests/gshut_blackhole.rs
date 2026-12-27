@@ -314,6 +314,26 @@ fn blackhole_discard_limit_diff_marks_restart_required() {
 }
 
 #[test]
+fn discard_limit_change_does_not_hide_live_honor_neighbor_conflict() {
+    let old = parse(valid_toml()).unwrap();
+    let candidate = valid_toml()
+        .replace(
+            "listen_port = 179",
+            "listen_port = 179\nhonor_blackhole = true\nblackhole_discard_max_active = 10",
+        )
+        .replace("hold_time = 90", "hold_time = 60");
+    let new = parse(&candidate).unwrap();
+    let diff = super::diff_config(&old, &new);
+    assert!(diff.blackhole_fib_discard_changed);
+    assert!(
+        matches!(diff.sighup_route, super::SighupReloadRoute::Rejected { .. }),
+        "{:?}",
+        diff.sighup_route
+    );
+    assert!(diff.honor_blackhole_changed);
+}
+
+#[test]
 fn blackhole_honor_change_with_fib_discard_marks_fib_restart_only() {
     let old_toml = valid_toml().replace(
         "listen_port = 179\n",
