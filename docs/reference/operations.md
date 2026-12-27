@@ -673,8 +673,12 @@ parent; only that durable locator absence is terminal. Confirm performs no
 restore and starts by unlinking and syncing the locator. Exact metadata
 removal, raw-prior removal, and pending-directory `fsync` follow all terminal
 paths; failure there is a warning and locator-free residue cannot re-arm the
-transaction. A later confirmed apply removes only verified residue at those
-two fixed v3 names.
+transaction. A later confirmed apply removes residue at those two fixed v3
+names before it writes its own journal. A pair must match: the metadata must
+name the raw prior by length, digest, device, and inode. A raw prior without
+metadata is removed if it is a regular file with mode `0600` that the daemon
+owns; its content is not read, so the policy files it lists may be gone. If a
+check fails, the apply is refused and the files stay.
 
 Production reads and writes v3 only. Retired authority makes v0.65.0 and every
 later release refuse boot untouched. Finish before upgrading past v0.64.0,

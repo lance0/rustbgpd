@@ -21,7 +21,7 @@ use std::sync::Condvar;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::config::{AcceptedConfigSnapshot, Config, persisted_config_document_bounded};
+use crate::config::AcceptedConfigSnapshot;
 use crate::config_history;
 use crate::config_history::v2::{self as history_v2, LosslessPath, Manifest};
 
@@ -1354,19 +1354,9 @@ fn cleanup_locator_absent_residue_pinned(pending: &Arc<Directory>) -> io::Result
             pending.file.sync_all()
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let (bytes, raw_identity) = match raw.read_bounded(MAX_RAW_BYTES) {
-                Ok(found) => found,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(error) => return Err(error),
-            };
-            let raw_toml = std::str::from_utf8(&bytes).map_err(invalid)?;
-            let mut config =
-                Config::load_toml_with_diagnostics(raw_toml, "v3 raw residue").map_err(invalid)?;
-            let normalized = persisted_config_document_bounded(&mut config).map_err(invalid)?;
-            if normalized.as_bytes() != bytes {
-                return Err(invalid("raw residue is not normalized TOML"));
-            }
-            raw.remove_matching(raw_identity)?;
+            // Nothing names this prior, and nobody will restore it. The policy
+            // files that it lists may be gone, so it is not loaded.
+            remove_named_safe(&pending.file, OsStr::new(RAW_FILE_NAME))?;
             pending.file.sync_all()
         }
         Err(error) => Err(error),
@@ -1744,6 +1734,7 @@ mod history_digest {
 
 #[cfg(test)]
 mod tests {
+    use crate::config::Config;
     use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -2758,6 +2749,159 @@ log_format = "json"
                 assert!(revert.notice.backup_suffix.is_none(), "{case}");
             }
         }
+    }
+
+    /// A prior and a later config whose policy files have different names. The
+    /// file that the prior names is gone, as after a rename.
+    fn priors_around_a_renamed_policy_file(
+        fixture: &Fixture,
+    ) -> (AcceptedConfigSnapshot, AcceptedConfigSnapshot) {
+        let accept = |name: &str| {
+            let rpol = fixture.config.with_file_name(name);
+            fs::write(&rpol, "policy members { term all { accept } }\n").unwrap();
+            let config = format!(
+                "{}\n[policy]\nrpol_files = [{rpol:?}]\n",
+                config_toml(64_512, &fixture.state)
+            );
+            fs::write(&fixture.config, config).unwrap();
+            AcceptedConfigSnapshot::load(&fixture.config, None).unwrap()
+        };
+        let priors = (accept("old.rpol"), accept("new.rpol"));
+        fs::remove_file(fixture.config.with_file_name("old.rpol")).unwrap();
+        priors
+    }
+
+    /// The next start finds nothing to undo, and the next confirmed apply
+    /// writes its journal and leaves no other file.
+    fn assert_next_apply_works(fixture: &Fixture, prior: &AcceptedConfigSnapshot, case: &str) {
+        assert!(
+            fixture.launch.boot_revert_check().unwrap().is_none(),
+            "{case}"
+        );
+        if let Err(error) = fixture.launch.publish(&fixture.state, "next", 9, prior) {
+            panic!("{case}: {}", error.error);
+        }
+        let mut names: Vec<_> = fs::read_dir(&fixture.state)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, [METADATA_FILE_NAME, RAW_FILE_NAME], "{case}");
+    }
+
+    /// Stop at `at` as a killed process does: nothing is cleaned up.
+    fn killed<S: PartialEq>(at: S) -> impl FnMut(S) -> io::Result<()> {
+        move |step| {
+            assert!(step != at, "killed");
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_kill_around_each_publication_rename_leaves_the_next_apply_working() {
+        for at in [
+            PublishStep::RawRename,
+            PublishStep::RawDirectorySync,
+            PublishStep::MetadataRename,
+            PublishStep::MetadataDirectorySync,
+            PublishStep::LocatorRename,
+        ] {
+            let fixture = fixture();
+            let (old, new) = priors_around_a_renamed_policy_file(&fixture);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fixture
+                    .launch
+                    .publish_with(&fixture.state, "killed", 9, &old, killed(at))
+            }))
+            .unwrap_err();
+            assert_next_apply_works(&fixture, &new, &format!("{at:?}"));
+        }
+    }
+
+    /// The locator is in place, so the next start restores the prior. It then
+    /// removes the journal, and can be killed there too.
+    #[test]
+    fn a_kill_after_the_locator_rename_and_in_the_boot_restore_leaves_the_next_apply_working() {
+        for at in [
+            BootStep::LocatorDirectorySync,
+            BootStep::MetadataUnlink,
+            BootStep::RawUnlink,
+            BootStep::PendingDirectorySync,
+        ] {
+            let fixture = fixture();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fixture.launch.publish_with(
+                    &fixture.state,
+                    "killed",
+                    9,
+                    &fixture.prior,
+                    killed(PublishStep::LocatorDirectorySync),
+                )
+            }))
+            .unwrap_err();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fixture.launch.boot_revert_check_io_with(killed(at))
+            }))
+            .map(|_| ())
+            .unwrap_err();
+            assert_next_apply_works(&fixture, &fixture.prior, &format!("{at:?}"));
+        }
+    }
+
+    /// A finished transaction renames both files before it removes them.
+    #[test]
+    fn a_kill_around_each_terminal_rename_leaves_the_next_apply_working() {
+        for done in 0..=4 {
+            let fixture = fixture();
+            let (old, new) = priors_around_a_renamed_policy_file(&fixture);
+            let files = fixture
+                .launch
+                .publish(&fixture.state, "killed", 9, &old)
+                .unwrap();
+            files.remove_locator_authority().unwrap();
+            let steps: [&dyn Fn(); 4] = [
+                &|| drop(files.metadata.rename_to(METADATA_TOMBSTONE_NAME).unwrap()),
+                &|| drop(files.raw.rename_to(RAW_TOMBSTONE_NAME).unwrap()),
+                &|| fs::remove_file(fixture.state.join(METADATA_TOMBSTONE_NAME)).unwrap(),
+                &|| fs::remove_file(fixture.state.join(RAW_TOMBSTONE_NAME)).unwrap(),
+            ];
+            for step in &steps[..done] {
+                step();
+            }
+            assert_next_apply_works(&fixture, &new, &format!("after {done} steps"));
+        }
+    }
+
+    /// A lone prior goes without being read, so its file checks are all that
+    /// protects another file at its name.
+    #[test]
+    fn a_lone_prior_that_is_not_the_daemons_private_file_blocks_publication() {
+        let elsewhere = tempfile::NamedTempFile::new().unwrap();
+        for case in ["link", "directory", "fifo", "mode"] {
+            let fixture = fixture();
+            let raw = fixture.raw.as_path();
+            match case {
+                "link" => std::os::unix::fs::symlink(elsewhere.path(), raw).unwrap(),
+                "directory" => fs::create_dir(raw).unwrap(),
+                "fifo" => {
+                    let mode = nix::sys::stat::Mode::from_bits_truncate(0o600);
+                    nix::unistd::mkfifo(raw, mode).unwrap();
+                }
+                _ => {
+                    fs::write(raw, "secret").unwrap();
+                    fs::set_permissions(raw, fs::Permissions::from_mode(0o640)).unwrap();
+                }
+            }
+            let error = fixture
+                .launch
+                .publish(&fixture.state, "next", 9, &fixture.prior)
+                .unwrap_err();
+            assert!(!error.authority_retained(), "{case}");
+            assert!(fs::symlink_metadata(&fixture.raw).is_ok(), "{case}");
+            assert!(!fixture.metadata.exists(), "{case}");
+            assert!(!fixture.launch.locator_path().exists(), "{case}");
+        }
+        assert!(elsewhere.path().exists());
     }
 
     /// The digest of the config that an undo wrote does not cover its policy

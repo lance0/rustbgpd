@@ -641,7 +641,7 @@ fn production_persisted_document_roster_uses_only_the_bounded_writer() {
         (
             "confirm_journal_v3",
             include_str!("../../confirm_journal/v3.rs"),
-            2,
+            0,
         ),
         (
             "peer_manager_reconcile",
