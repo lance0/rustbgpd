@@ -7504,7 +7504,8 @@ the transition once per state change rather than every pass.
   `table_id`: both would install routes into the same kernel table
   under conflicting ownership. To give a running FIB table to an IP-VRF
   without a restart, move or remove the `[[fib_tables]]` entry in one reload
-  and add the IP-VRF in the next one.
+  and add the IP-VRF in the next one. The first IP-VRF of a daemon that started
+  without one needs a restart.
 - `overlay_index_mode` is `"interface_less"` (default), `"gateway_ip"`, or
   `"esi"`. `"gateway_ip"` is rejected at load unless at least one
   `[[evpn_instances]]` links to this IP-VRF via `ip_vrf` — the GW-IP
