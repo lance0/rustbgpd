@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Callable
 
 
-CRATES_IO = "https://crates.io/api/v1/crates"
+CRATES_IO_INDEX = "https://index.crates.io"
 USER_AGENT = "rustbgpd-semver-contract/1.0 (https://github.com/lance0/rustbgpd)"
 FIRST_PUBLISH = {("rustbgpd-rpki", "0.1.0")}
 SUPPORT_PATHS = (
@@ -42,47 +42,82 @@ class Package:
     directory: str
 
 
-def _normal_release(payload: object, name: str) -> bool:
-    if not isinstance(payload, dict):
-        raise ContractError(f"crates.io returned a non-object for {name}")
-    crate = payload.get("crate")
-    versions = payload.get("versions")
-    if not isinstance(crate, dict) or crate.get("id") != name:
-        raise ContractError(f"crates.io identity mismatch for {name}")
-    if not isinstance(versions, list):
-        raise ContractError(f"crates.io omitted the version inventory for {name}")
-    return any(
-        isinstance(version, dict)
-        and isinstance(version.get("num"), str)
-        and NORMAL_VERSION.fullmatch(version["num"])
-        and version.get("yanked") is False
-        for version in versions
-    )
+def _index_prefix(name: str) -> str:
+    return "1" if len(name) == 1 else "2" if len(name) == 2 else f"3/{name[0]}" if len(name) == 3 else f"{name[:2]}/{name[2:4]}"
+
+
+def _normal_release(entries: list[object], name: str) -> bool:
+    normal = False
+    for line_number, entry in enumerate(entries, 1):
+        if not isinstance(entry, dict):
+            raise ContractError(
+                f"crates.io sparse index entry {line_number} for {name} is not an object"
+            )
+        if entry.get("name") != name:
+            raise ContractError(
+                f"crates.io sparse index name mismatch for {name}: "
+                f"got {entry.get('name')!r}"
+            )
+        vers = entry.get("vers")
+        if not isinstance(vers, str) or not vers:
+            raise ContractError(
+                f"crates.io sparse index entry {line_number} for {name} has "
+                f"a missing or non-string vers"
+            )
+        yanked = entry.get("yanked")
+        if not isinstance(yanked, bool):
+            raise ContractError(
+                f"crates.io sparse index entry {line_number} for {name} has "
+                f"a missing or non-boolean yanked"
+            )
+        if yanked is False and NORMAL_VERSION.fullmatch(vers):
+            normal = True
+    return normal
 
 
 def registry_state(name: str) -> RegistryState:
+    index_name = name.lower()
     request = urllib.request.Request(
-        f"{CRATES_IO}/{name}",
+        f"{CRATES_IO_INDEX}/{_index_prefix(index_name)}/{index_name}",
         headers={"Accept": "application/json", "User-Agent": USER_AGENT},
     )
     try:
         with urllib.request.urlopen(request, timeout=15) as response:
             if response.status != 200:
                 raise ContractError(
-                    f"crates.io returned HTTP {response.status} for {name}"
+                    f"crates.io sparse index returned HTTP {response.status} for {name}"
                 )
             try:
-                payload = json.load(response)
-            except (UnicodeDecodeError, json.JSONDecodeError) as error:
-                raise ContractError(f"invalid crates.io JSON for {name}") from error
+                body = response.read().decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise ContractError(
+                    f"invalid UTF-8 in crates.io sparse index for {name}"
+                ) from error
     except urllib.error.HTTPError as error:
         if error.code == 404:
             return RegistryState.ABSENT
-        raise ContractError(f"crates.io returned HTTP {error.code} for {name}") from error
-    except urllib.error.URLError as error:
-        raise ContractError(f"cannot query crates.io for {name}: {error.reason}") from error
+        raise ContractError(
+            f"crates.io sparse index returned HTTP {error.code} for {name}"
+        ) from error
+    except (urllib.error.URLError, OSError) as error:
+        reason = getattr(error, "reason", error)
+        raise ContractError(
+            f"cannot query crates.io sparse index for {name}: {reason}"
+        ) from error
 
-    if _normal_release(payload, name):
+    lines = [line for line in body.splitlines() if line.strip()]
+    if not lines:
+        raise ContractError(f"crates.io sparse index is empty for {name}")
+    entries: list[object] = []
+    for line_number, line in enumerate(lines, 1):
+        try:
+            entries.append(json.loads(line))
+        except json.JSONDecodeError as error:
+            raise ContractError(
+                f"invalid JSON on line {line_number} of the crates.io sparse "
+                f"index for {name}"
+            ) from error
+    if _normal_release(entries, name):
         return RegistryState.NORMAL_RELEASE
     return RegistryState.CLAIMED_WITHOUT_NORMAL_RELEASE
 

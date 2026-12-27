@@ -36,9 +36,17 @@ on:
 class FakeResponse:
     """Minimal context-managed response used by the registry tests."""
 
-    def __init__(self, payload: dict[str, object]) -> None:
-        self.status = 200
-        self.body = io.BytesIO(json.dumps(payload).encode())
+    def __init__(self, payload: object, status: int = 200) -> None:
+        self.status = status
+        if isinstance(payload, list):
+            text = "".join(json.dumps(entry) + "\n" for entry in payload)
+        elif isinstance(payload, bytes):
+            text = payload.decode("utf-8")
+        elif isinstance(payload, str):
+            text = payload
+        else:
+            text = json.dumps(payload)
+        self.body = io.BytesIO(text.encode())
 
     def read(self, *args: object) -> bytes:
         return self.body.read(*args)
@@ -232,27 +240,131 @@ class PublishableCrateContractTests(unittest.TestCase):
     @patch("scripts.check_semver_publishable_crates.urllib.request.urlopen")
     def test_registry_normal_release_is_accepted(self, urlopen) -> None:
         urlopen.return_value = FakeResponse(
-            {
-                "crate": {"id": "rustbgpd-rpki"},
-                "versions": [{"num": "0.1.0", "yanked": False}],
-            }
+            [{"name": "rustbgpd-rpki", "vers": "0.1.0", "yanked": False}]
         )
         self.assertIs(
             registry_state("rustbgpd-rpki"), RegistryState.NORMAL_RELEASE
+        )
+        self.assertEqual(
+            urlopen.call_args.args[0].full_url,
+            "https://index.crates.io/ru/st/rustbgpd-rpki",
         )
 
     @patch("scripts.check_semver_publishable_crates.urllib.request.urlopen")
     def test_registry_404_is_the_only_absent_response(self, urlopen) -> None:
         urlopen.side_effect = urllib.error.HTTPError(
-            "https://crates.io", 404, "not found", {}, None
+            "https://index.crates.io", 404, "not found", {}, None
         )
         self.assertIs(registry_state("rustbgpd-rpki"), RegistryState.ABSENT)
+
+    @patch("scripts.check_semver_publishable_crates.urllib.request.urlopen")
+    def test_registry_non_200_status_fails_closed(self, urlopen) -> None:
+        urlopen.side_effect = urllib.error.HTTPError(
+            "https://index.crates.io", 500, "error", {}, None
+        )
+        with self.assertRaisesRegex(
+            ContractError, "sparse index returned HTTP 500 for rustbgpd-rpki"
+        ):
+            registry_state("rustbgpd-rpki")
+        urlopen.side_effect = None
+        urlopen.return_value = FakeResponse([], status=503)
+        with self.assertRaisesRegex(
+            ContractError, "sparse index returned HTTP 503 for rustbgpd-rpki"
+        ):
+            registry_state("rustbgpd-rpki")
 
     @patch("scripts.check_semver_publishable_crates.urllib.request.urlopen")
     def test_registry_network_failure_fails_closed(self, urlopen) -> None:
         urlopen.side_effect = urllib.error.URLError("offline")
         with self.assertRaisesRegex(ContractError, "cannot query crates.io"):
             registry_state("rustbgpd-rpki")
+
+    @patch("scripts.check_semver_publishable_crates.urllib.request.urlopen")
+    def test_registry_invalid_json_line_fails_closed(self, urlopen) -> None:
+        urlopen.return_value = FakeResponse(
+            '{"name":"rustbgpd-rpki","vers":"0.1.0","yanked":false}\nnot-json\n'
+        )
+        with self.assertRaisesRegex(ContractError, "invalid JSON on line 2"):
+            registry_state("rustbgpd-rpki")
+
+    @patch("scripts.check_semver_publishable_crates.urllib.request.urlopen")
+    def test_registry_empty_file_fails_closed(self, urlopen) -> None:
+        for payload in ("", "\n\n"):
+            with self.subTest(payload=payload):
+                urlopen.return_value = FakeResponse(payload)
+                with self.assertRaisesRegex(ContractError, "sparse index is empty"):
+                    registry_state("rustbgpd-rpki")
+
+    @patch("scripts.check_semver_publishable_crates.urllib.request.urlopen")
+    def test_registry_wrong_name_fails_closed(self, urlopen) -> None:
+        urlopen.return_value = FakeResponse(
+            [{"name": "other", "vers": "0.1.0", "yanked": False}]
+        )
+        with self.assertRaisesRegex(ContractError, "name mismatch"):
+            registry_state("rustbgpd-rpki")
+
+    @patch("scripts.check_semver_publishable_crates.urllib.request.urlopen")
+    def test_registry_missing_vers_fails_closed(self, urlopen) -> None:
+        urlopen.return_value = FakeResponse(
+            [{"name": "rustbgpd-rpki", "yanked": False}]
+        )
+        with self.assertRaisesRegex(ContractError, "missing or non-string vers"):
+            registry_state("rustbgpd-rpki")
+
+    @patch("scripts.check_semver_publishable_crates.urllib.request.urlopen")
+    def test_registry_non_string_vers_fails_closed(self, urlopen) -> None:
+        urlopen.return_value = FakeResponse(
+            [{"name": "rustbgpd-rpki", "vers": 1, "yanked": False}]
+        )
+        with self.assertRaisesRegex(ContractError, "missing or non-string vers"):
+            registry_state("rustbgpd-rpki")
+
+    @patch("scripts.check_semver_publishable_crates.urllib.request.urlopen")
+    def test_registry_missing_yanked_fails_closed(self, urlopen) -> None:
+        urlopen.return_value = FakeResponse(
+            [{"name": "rustbgpd-rpki", "vers": "0.1.0"}]
+        )
+        with self.assertRaisesRegex(ContractError, "missing or non-boolean yanked"):
+            registry_state("rustbgpd-rpki")
+
+    @patch("scripts.check_semver_publishable_crates.urllib.request.urlopen")
+    def test_registry_non_boolean_yanked_fails_closed(self, urlopen) -> None:
+        urlopen.return_value = FakeResponse(
+            [{"name": "rustbgpd-rpki", "vers": "0.1.0", "yanked": 0}]
+        )
+        with self.assertRaisesRegex(ContractError, "missing or non-boolean yanked"):
+            registry_state("rustbgpd-rpki")
+
+    @patch("scripts.check_semver_publishable_crates.urllib.request.urlopen")
+    def test_registry_only_yanked_or_prerelease_stays_claimed(self, urlopen) -> None:
+        for entries in (
+            [{"name": "rustbgpd-rpki", "vers": "0.1.0", "yanked": True}],
+            [{"name": "rustbgpd-rpki", "vers": "0.1.0-rc.1", "yanked": False}],
+        ):
+            with self.subTest(entries=entries):
+                urlopen.return_value = FakeResponse(entries)
+                self.assertIs(
+                    registry_state("rustbgpd-rpki"),
+                    RegistryState.CLAIMED_WITHOUT_NORMAL_RELEASE,
+                )
+
+    @patch("scripts.check_semver_publishable_crates.urllib.request.urlopen")
+    def test_registry_sparse_index_paths(self, urlopen) -> None:
+        for name, path in (
+            ("a", "1/a"),
+            ("ab", "2/ab"),
+            ("abc", "3/a/abc"),
+            ("abcd", "ab/cd/abcd"),
+        ):
+            with self.subTest(name=name):
+                urlopen.return_value = FakeResponse(
+                    [{"name": name, "vers": "0.1.0", "yanked": False}]
+                )
+                registry_state(name)
+                self.assertEqual(
+                    urlopen.call_args.args[0].full_url,
+                    f"https://index.crates.io/{path}",
+                )
 
 
 if __name__ == "__main__":
