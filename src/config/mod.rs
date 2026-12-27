@@ -6505,7 +6505,8 @@ pub fn diff_config_with(
     pin_bfd_startup_only_runtime(&mut reload_new, old);
     let managed_svd_binding_changes = managed_svd_binding_changes(old, new);
     let evpn_runtime_change_class = if managed_svd_binding_changes.is_empty() {
-        classify_evpn_runtime_change(old, new)
+        // With the pinned ASN, from which a reload derives route targets.
+        classify_evpn_runtime_change(old, &reload_new)
     } else {
         EvpnRuntimeChangeClass::RestartRequired
     };
@@ -7197,13 +7198,24 @@ pub(crate) fn pinned_config_error(error: &ConfigError) -> String {
 
 /// Why a reload cannot give a kernel table of the running `[[fib_tables]]` to
 /// an IP-VRF. It changes EVPN first and the FIB near its end, so both would
-/// write to the table, and they would stay so if a step in between fails.
+/// write to the table, and they would stay so if a step in between fails. An
+/// IP-VRF that already runs on the table does not wait for the FIB.
 pub(crate) fn fib_table_handoff_error(new: &Config, running: &Config) -> Option<String> {
     new.evpn_ip_vrfs.iter().find_map(|vrf| {
         let table = (running.fib_tables.iter()).find(|table| table.table_id == vrf.table_id)?;
+        let runs = |row: &EvpnIpVrfConfig| row.name == vrf.name && row.table_id == vrf.table_id;
+        if running.evpn_ip_vrfs.iter().any(runs) {
+            return None;
+        }
+        let first = if running.evpn_ip_vrfs.is_empty() {
+            ". If the daemon started without an IP-VRF, the first one needs a restart: change \
+             both with a restart"
+        } else {
+            ""
+        };
         Some(format!(
             "evpn_ip_vrfs[{}]: the running [[fib_tables]] entry {:?} still uses table_id {}. \
-             Move or remove that entry in one reload and add the IP-VRF in the next one",
+             Move or remove that entry in one reload and add the IP-VRF in the next one{first}",
             vrf.name, table.name, vrf.table_id
         ))
     })
