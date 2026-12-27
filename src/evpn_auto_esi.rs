@@ -416,12 +416,11 @@ mod tests {
             LacpPartnerError::NoPartner,
             LacpPartnerError::Io(std::io::Error::other("x")),
         ];
-        let reasons = errors.iter().map(listed).chain([
-            "esi_collision",
-            "reconverge_failed",
-            "unsupported",
-            "ready",
-        ]);
+        let reasons =
+            errors
+                .iter()
+                .map(listed)
+                .chain(["esi_collision", "reconverge_failed", "ready"]);
         for reason in reasons {
             assert!(states.contains(&reason), "{reason} is not a gauge state");
         }
@@ -432,7 +431,7 @@ mod tests {
         let results = read_bonds(BTreeSet::from(["rbgp-absent0".to_string()])).await;
         assert!(matches!(
             results.get("rbgp-absent0"),
-            Some(Err(("not_found" | "unsupported", _)))
+            Some(Err(("not_found", _)))
         ));
     }
 }

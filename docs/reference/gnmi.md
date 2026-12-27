@@ -60,6 +60,20 @@ are `sensitive_read`; `Set` is `operator_only`.
 | `Subscribe` | Supports `ONCE`, `POLL`, `STREAM SAMPLE`, and `STREAM ON_CHANGE` (the last is scoped to the neighbor session-state leaf — see below). Each snapshot, poll, sample tick, and heartbeat renders the paths that select the same data once and has the same 65,536-update bound as `Get`, counted against the roster at that render; an `ON_CHANGE` path costs one update per neighbor. A subscription over the bound gets `RESOURCE_EXHAUSTED` before any update or `sync_response` (`ONCE` as the RPC status); a stream whose roster grows past it ends with `RESOURCE_EXHAUSTED` at the next render instead of skipping ticks, because gNMI has no non-terminal error notification. Larger renders run on the blocking pool and share `Get`'s render slots. A `SAMPLE` path with `suppress_redundant` or `heartbeat_interval` filters its own copy of the shared render, so one such render can transiently hold up to 16 times the bound. Each open stream's outbound queue admits a new render while queued output is below 1 MiB of encoded protobuf bytes and the 16-message channel has space, bounding queued output to just under 1 MiB plus one full render; once queued bytes reach 1 MiB or the channel is full, further `SAMPLE`, `POLL`, and `ON_CHANGE` heartbeat renders pause before rendering and missed periodic ticks coalesce into one fresh render once the client drains. At most 64 `Subscribe` streams are open at once per listener; one opened beyond that fails immediately with `RESOURCE_EXHAUSTED` (`gNMI Subscribe stream limit reached; try again later`). The slot is taken when the handler starts, before the first request frame; a first frame that does not arrive within the same one-minute idle deadline as streamed config transactions fails with `DEADLINE_EXCEEDED` and releases it. A stream frees its slot when it ends or the client disconnects. |
 | `Set` | Operator-only. Supports the static-neighbor, peer-group, and dynamic-neighbor-prefix config subsets below through ADR-0076 transactions; unsupported paths return `UNIMPLEMENTED`, malformed values return `INVALID_ARGUMENT`, and transaction precondition failures return `FAILED_PRECONDITION`. Lower-tier callers receive `PERMISSION_DENIED` before the handler runs. |
 
+The gNMI specification does not require a target to refuse these request
+options, so the daemon accepts and ignores them:
+
+- `CapabilityRequest.extension`, `GetRequest.extension`, and
+  `SubscribeRequest.extension` (including later `POLL` frames). Only
+  `SetRequest.extension` is interpreted: the commit-confirmed extension is
+  supported and other Set extensions return `UNIMPLEMENTED`.
+- `GetRequest.use_models` and `SubscriptionList.use_models`. The daemon serves
+  its fixed model set advertised by `Capabilities` and does not filter by the
+  requested model list.
+- `SubscriptionList.qos`. Responses use the connection's default DSCP marking.
+- `SubscriptionList.allow_aggregation`. The daemon never aggregates updates;
+  each update carries one leaf.
+
 Neighbor snapshots for `Get`, subscription bootstrap, periodic sampling, and
 heartbeat reconciliation use the peer manager's operator-read lane on TLS and
 Unix listeners and for dial-out subscriptions. They report the same live

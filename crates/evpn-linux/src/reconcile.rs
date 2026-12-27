@@ -1965,18 +1965,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         Some(KernelEvent::KernelStateChanged) => {
                             self.coalesce_and_reconcile().await;
                         }
-                        Some(KernelEvent::LocalMacObservation(_)) => {
-                            // Routed via `take_local_mac_rx` directly
-                            // to the daemon's local-MAC originator
-                            // task; the reconcile actor doesn't act on
-                            // it. If an alternate `Dataplane` impl
-                            // ever surfaces a `LocalMacObservation`
-                            // here (the trait permits it), silently
-                            // drop — re-running `coalesce_and_reconcile`
-                            // wouldn't help, and waking would conflict
-                            // with the originator task's own watch
-                            // channel.
-                        }
                         None => {
                             // Implementation closed its event stream
                             // (`LinuxDataplane`'s notify task exited

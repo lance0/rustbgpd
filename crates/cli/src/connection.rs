@@ -796,7 +796,13 @@ mod tests {
     }
 
     impl LocalProcess {
+        /// Waits until the arguments of a child that was just started can be
+        /// read. `/proc/<pid>/cmdline` is still empty right after `spawn`.
         pub(crate) fn capture_for_test(pid: u32) -> Option<Self> {
+            let cmdline = format!("/proc/{pid}/cmdline");
+            while fs::read(&cmdline).is_ok_and(|arguments| arguments.is_empty()) {
+                std::thread::yield_now();
+            }
             Self::capture(pid)
         }
     }

@@ -13,4 +13,7 @@ readme = "README.md"
 
 [dependencies]
 tokio-rustls.workspace = true
+# Direct dependency so building this crate alone still activates the rustls
+# features selected in the workspace dependency table; code uses the
+# tokio-rustls re-export.
 rustls.workspace = true

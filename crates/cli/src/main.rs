@@ -365,7 +365,11 @@ struct Cli {
     json: bool,
 
     /// Wrap supported JSON documents in a versioned envelope (requires --json;
-    /// major 2 for neighbor, summary, and flowspec; 1 elsewhere)
+    /// works on global, neighbor/summary, bfd, rpki, rib, topology, orr,
+    /// flowspec, evpn, health, reload, shutdown, gshut, neighbor-set,
+    /// peer-group, dynamic-neighbor, fib-table, config (except diff/import),
+    /// and policy (except check/fmt); major 2 for neighbor, summary, and
+    /// flowspec; 1 elsewhere)
     #[arg(long, global = true, value_parser = ["1", "2"], value_name = "MAJOR")]
     json_version: Option<String>,
 
@@ -3232,6 +3236,63 @@ fn validate_rib_route_view_action(command: &Command) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Reject parent route filters on `rib add` and `rib delete` before connecting.
+///
+/// Those actions read only their own fields. The other route-view parent
+/// options (`--count`, `--age`, `--limit`, `--page-token`) already have
+/// dedicated validators; `--explain` keeps its existing refusal.
+fn validate_rib_add_delete_route_filters(
+    command: &Command,
+    binary_name: &str,
+) -> Result<(), CliError> {
+    let Command::Rib {
+        action: Some(action @ (RibAction::Add { .. } | RibAction::Delete { .. })),
+        family,
+        prefix,
+        longer,
+        explain,
+        explain_peer,
+        origin_asn,
+        community,
+        large_community,
+        rpki_state,
+        aspa_state,
+        as_path_contains,
+        ..
+    } = command
+    else {
+        return Ok(());
+    };
+    if *explain || explain_peer.is_some() {
+        return Err(CliError::Argument(
+            "--explain is only valid for the default best-routes view (rib --prefix X --explain)"
+                .into(),
+        ));
+    }
+    let command_name = match action {
+        RibAction::Add { .. } => "add",
+        RibAction::Delete { .. } => "delete",
+        _ => unreachable!(),
+    };
+    reject_rib_status_filters(
+        binary_name,
+        command_name,
+        RibStatusFilterArgs {
+            family,
+            prefix,
+            longer: *longer,
+            explain: false,
+            explain_peer: &None,
+            origin_asn: *origin_asn,
+            community,
+            large_community,
+            rpki_state,
+            aspa_state,
+            as_path_contains: *as_path_contains,
+        },
+    )
+}
+
 fn validate_rib_count_action(command: &Command) -> Result<(), CliError> {
     let Command::Rib { action, count, .. } = command else {
         return Ok(());
@@ -4213,6 +4274,30 @@ fn validate_neighbor_compare_action(command: &Command) -> Result<(), CliError> {
     }
 }
 
+fn evpn_action_name(action: &EvpnAction) -> &'static str {
+    match action {
+        EvpnAction::Best(_) => "best",
+        EvpnAction::Received(_) => "received",
+        EvpnAction::Advertised(_) => "advertised",
+        EvpnAction::Explain { .. } => "explain",
+        EvpnAction::AddMacIp { .. } => "add-mac-ip",
+        EvpnAction::AddImet { .. } => "add-imet",
+        EvpnAction::AddIpPrefix { .. } => "add-ip-prefix",
+        EvpnAction::DeleteMacIp { .. } => "delete-mac-ip",
+        EvpnAction::DeleteImet { .. } => "delete-imet",
+        EvpnAction::DeleteIpPrefix { .. } => "delete-ip-prefix",
+        EvpnAction::ClearDuplicateMac { .. } => "clear-duplicate-mac",
+        EvpnAction::DuplicateMacQuarantines => "duplicate-mac-quarantines",
+        EvpnAction::Es { .. } => "es",
+        EvpnAction::Runtime => "runtime",
+        EvpnAction::Instances => "instances",
+        EvpnAction::Nexthops => "nexthops",
+        EvpnAction::ManagedNetdevs => "managed-netdevs",
+        EvpnAction::Vrfs { .. } => "vrfs",
+        EvpnAction::Diagnose => "diagnose",
+    }
+}
+
 fn validate_local_command(command: &Command) -> Result<(), CliError> {
     match command {
         Command::Evpn {
@@ -4249,6 +4334,20 @@ fn validate_local_command(command: &Command) -> Result<(), CliError> {
             }
             Ok(())
         }
+        Command::Evpn {
+            action: Some(action),
+            route_type,
+            peer,
+            rd,
+        } if !matches!(action, EvpnAction::Explain { .. }) => {
+            if route_type.is_some() || peer.is_some() || rd.is_some() {
+                return Err(CliError::Argument(format!(
+                    "EVPN list filters do not apply to `evpn {}`; put its own options after the subcommand",
+                    evpn_action_name(action)
+                )));
+            }
+            Ok(())
+        }
         Command::Top { interval } if !(1..=60).contains(interval) => Err(CliError::Argument(
             "interval must be between 1 and 60 seconds".into(),
         )),
@@ -4280,6 +4379,30 @@ fn validate_local_command(command: &Command) -> Result<(), CliError> {
         } if direction == "export" => Err(CliError::Argument(
             commands::policy::EXPLAIN_EXPORT_PATH_ID_ERROR.into(),
         )),
+        Command::Flowspec {
+            action: Some(FlowspecAction::Add { .. } | FlowspecAction::Delete { .. }),
+            family: Some(_),
+            ..
+        } => Err(CliError::Argument(
+            "put --family after flowspec add or delete; the parent --family applies only to listings"
+                .into(),
+        )),
+        Command::Flowspec {
+            action: Some(
+                FlowspecAction::Received {
+                    family: view_family,
+                    ..
+                }
+                | FlowspecAction::Advertised {
+                    family: view_family,
+                    ..
+                },
+            ),
+            family: parent_family @ Some(_),
+            ..
+        } if view_family.is_some() => {
+            reject_duplicate_route_view_option("--family", parent_family, view_family)
+        }
         // Every `--family` the connected handlers resolve through
         // `parse_family`, in resolution order, so a typo fails before the
         // transport is dialed. Views that forward the family string to the
@@ -6532,6 +6655,7 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
     validate_rib_count_action(&cli.command)?;
     validate_rib_age_action(&cli.command)?;
     validate_rib_route_view_action(&cli.command)?;
+    validate_rib_add_delete_route_filters(&cli.command, binary_name)?;
     validate_local_command(&cli.command)?;
     // Checked before connecting, outside the pure validator above: a
     // redirected stdout would receive the TUI's escape codes, and keys are
@@ -10443,6 +10567,59 @@ printf '%s\n' "${COMPREPLY[@]}"
     }
 
     #[test]
+    fn test_parse_diff_advertised_bounds_and_detail() {
+        let cli = Cli::try_parse_from([
+            "rbgp",
+            "diff",
+            "advertised",
+            "--neighbor",
+            "192.0.2.1",
+            "--against",
+            "incumbent.ndjson",
+            "--max-routes",
+            "7",
+            "--max-input-bytes",
+            "9",
+            "--detail",
+            "3",
+            "--deadline",
+            "5",
+        ])
+        .unwrap();
+        let Command::Diff {
+            action:
+                DiffAction::Advertised {
+                    max_routes,
+                    max_input_bytes,
+                    detail,
+                    deadline,
+                    ..
+                },
+        } = cli.command
+        else {
+            panic!("expected Diff Advertised command");
+        };
+        assert_eq!(max_routes, 7);
+        assert_eq!(max_input_bytes, 9);
+        assert_eq!(detail, 3);
+        assert_eq!(deadline, 5);
+    }
+
+    #[test]
+    fn test_parse_prepare_restart_cancel() {
+        let cli = Cli::try_parse_from(["rbgp", "prepare-restart"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::PrepareRestart { cancel: false }
+        ));
+        let cli = Cli::try_parse_from(["rbgp", "prepare-restart", "--cancel"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::PrepareRestart { cancel: true }
+        ));
+    }
+
+    #[test]
     fn test_parse_policy_counters_alias() {
         let cli =
             Cli::try_parse_from(["rbgp", "policy", "counters", "--direction", "both"]).unwrap();
@@ -11739,6 +11916,247 @@ printf '%s\n' "${COMPREPLY[@]}"
     }
 
     #[test]
+    fn rib_add_delete_reject_parent_route_filters() {
+        let filters: &[&[&str]] = &[
+            &["--family", "ipv4_unicast"],
+            &["--prefix", "203.0.113.0/24"],
+            &["--prefix", "203.0.113.0/24", "--longer"],
+            &["--origin-asn", "65000"],
+            &["--community", "65000:100"],
+            &["--large-community", "65000:1:2"],
+            &["--rpki-state", "valid"],
+            &["--aspa-state", "valid"],
+            &["--as-path-contains", "65000"],
+        ];
+        for (action, tail) in [
+            ("add", &["203.0.113.0/24", "--next-hop", "192.0.2.1"][..]),
+            ("delete", &["203.0.113.0/24"][..]),
+        ] {
+            for filter in filters {
+                let mut args = vec!["rbgp", "rib"];
+                args.extend_from_slice(filter);
+                args.push(action);
+                args.extend_from_slice(tail);
+                let cli = Cli::try_parse_from(&args).unwrap();
+                let error = validate_rib_add_delete_route_filters(&cli.command, BINARY_NAME)
+                    .unwrap_err()
+                    .to_string();
+                assert_eq!(
+                    error,
+                    format!(
+                        "rib {action} does not support route filters; use `{BINARY_NAME} rib {action}`"
+                    ),
+                    "{args:?}"
+                );
+            }
+        }
+        let cli = Cli::try_parse_from([
+            "rbgp",
+            "rib",
+            "add",
+            "203.0.113.0/24",
+            "--next-hop",
+            "192.0.2.1",
+        ])
+        .unwrap();
+        validate_rib_add_delete_route_filters(&cli.command, BINARY_NAME).unwrap();
+        let cli = Cli::try_parse_from(["rbgp", "rib", "delete", "203.0.113.0/24"]).unwrap();
+        validate_rib_add_delete_route_filters(&cli.command, BINARY_NAME).unwrap();
+        let cli = Cli::try_parse_from([
+            "rbgp",
+            "rib",
+            "--prefix",
+            "203.0.113.0/24",
+            "--explain",
+            "add",
+            "203.0.113.0/24",
+            "--next-hop",
+            "192.0.2.1",
+        ])
+        .unwrap();
+        let error = validate_rib_add_delete_route_filters(&cli.command, BINARY_NAME)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("--explain is only valid"), "{error}");
+    }
+
+    #[test]
+    fn flowspec_and_evpn_reject_ignored_parent_options() {
+        for (args, expected) in [
+            (
+                vec![
+                    "rbgp",
+                    "flowspec",
+                    "--family",
+                    "ipv4_flowspec",
+                    "add",
+                    "--family",
+                    "ipv4_flowspec",
+                ],
+                "put --family after flowspec add or delete; the parent --family applies only to listings",
+            ),
+            (
+                vec![
+                    "rbgp",
+                    "flowspec",
+                    "--family",
+                    "ipv4_flowspec",
+                    "delete",
+                    "--family",
+                    "ipv4_flowspec",
+                ],
+                "put --family after flowspec add or delete; the parent --family applies only to listings",
+            ),
+            (
+                vec![
+                    "rbgp",
+                    "flowspec",
+                    "--family",
+                    "ipv4_flowspec",
+                    "received",
+                    "192.0.2.1",
+                    "--family",
+                    "ipv4_flowspec",
+                ],
+                "--family may be specified either before or after the route view, not both",
+            ),
+            (
+                vec![
+                    "rbgp",
+                    "flowspec",
+                    "--family",
+                    "ipv4_flowspec",
+                    "advertised",
+                    "192.0.2.1",
+                    "--family",
+                    "ipv4_flowspec",
+                ],
+                "--family may be specified either before or after the route view, not both",
+            ),
+        ] {
+            let cli = Cli::try_parse_from(&args)
+                .unwrap_or_else(|error| panic!("parse failed for {args:?}: {error}"));
+            let error = validate_local_command(&cli.command)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{args:?}: {error}");
+        }
+        for args in [
+            vec!["rbgp", "evpn", "--route-type", "2", "runtime"],
+            vec!["rbgp", "evpn", "--neighbor", "192.0.2.1", "instances"],
+            vec!["rbgp", "evpn", "--rd", "65000:100", "nexthops"],
+            vec!["rbgp", "evpn", "--neighbor", "192.0.2.1", "managed-netdevs"],
+            vec!["rbgp", "evpn", "--route-type", "2", "vrfs"],
+            vec!["rbgp", "evpn", "--neighbor", "192.0.2.1", "diagnose"],
+            vec![
+                "rbgp",
+                "evpn",
+                "--route-type",
+                "2",
+                "duplicate-mac-quarantines",
+            ],
+            vec!["rbgp", "evpn", "--neighbor", "192.0.2.1", "es", "list"],
+            vec![
+                "rbgp",
+                "evpn",
+                "--route-type",
+                "2",
+                "clear-duplicate-mac",
+                "--vni",
+                "100",
+                "--mac",
+                "00:11:22:33:44:55",
+            ],
+            vec![
+                "rbgp",
+                "evpn",
+                "--neighbor",
+                "192.0.2.1",
+                "add-mac-ip",
+                "--rd",
+                "65000:100",
+                "--mac",
+                "00:11:22:33:44:55",
+                "--label",
+                "100",
+                "--next-hop",
+                "192.0.2.1",
+            ],
+            vec![
+                "rbgp",
+                "evpn",
+                "--neighbor",
+                "192.0.2.1",
+                "add-imet",
+                "--rd",
+                "65000:100",
+                "--ip",
+                "192.0.2.1",
+                "--next-hop",
+                "192.0.2.1",
+            ],
+            vec![
+                "rbgp",
+                "evpn",
+                "--neighbor",
+                "192.0.2.1",
+                "add-ip-prefix",
+                "--rd",
+                "65000:100",
+                "--prefix",
+                "10.0.0.0/24",
+                "--label",
+                "200",
+                "--next-hop",
+                "192.0.2.1",
+            ],
+            vec![
+                "rbgp",
+                "evpn",
+                "--neighbor",
+                "192.0.2.1",
+                "delete-mac-ip",
+                "--rd",
+                "65000:100",
+                "--mac",
+                "00:11:22:33:44:55",
+            ],
+            vec![
+                "rbgp",
+                "evpn",
+                "--neighbor",
+                "192.0.2.1",
+                "delete-imet",
+                "--rd",
+                "65000:100",
+                "--ip",
+                "192.0.2.1",
+            ],
+            vec![
+                "rbgp",
+                "evpn",
+                "--neighbor",
+                "192.0.2.1",
+                "delete-ip-prefix",
+                "--rd",
+                "65000:100",
+                "--prefix",
+                "10.0.0.0/24",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(&args)
+                .unwrap_or_else(|error| panic!("parse failed for {args:?}: {error}"));
+            let error = validate_local_command(&cli.command)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("EVPN list filters do not apply to `evpn "),
+                "{args:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn local_command_validation_accepts_boundaries() {
         for args in [
             "rbgp top --interval 1",
@@ -11863,8 +12281,32 @@ printf '%s\n' "${COMPREPLY[@]}"
                 "unknown address family: bogus",
             ),
             (
-                "flowspec --family ipv4_flowspec delete --family bogus",
+                "flowspec delete --family bogus",
                 "unknown address family: bogus",
+            ),
+            (
+                "rib --family ipv4_unicast add 203.0.113.0/24 --next-hop 192.0.2.1",
+                "rib add does not support route filters; use `rbgp rib add`",
+            ),
+            (
+                "rib --prefix 203.0.113.0/24 delete 203.0.113.0/24",
+                "rib delete does not support route filters; use `rbgp rib delete`",
+            ),
+            (
+                "rib --prefix 203.0.113.0/24 --explain add 203.0.113.0/24 --next-hop 192.0.2.1",
+                "--explain is only valid for the default best-routes view (rib --prefix X --explain)",
+            ),
+            (
+                "flowspec --family ipv4_flowspec add --family ipv4_flowspec",
+                "put --family after flowspec add or delete; the parent --family applies only to listings",
+            ),
+            (
+                "flowspec --family ipv4_flowspec received 192.0.2.1 --family ipv4_flowspec",
+                "--family may be specified either before or after the route view, not both",
+            ),
+            (
+                "evpn --neighbor 192.0.2.1 runtime",
+                "EVPN list filters do not apply to `evpn runtime`; put its own options after the subcommand",
             ),
             (
                 "rib --family bogus advertised 192.0.2.1",
