@@ -264,7 +264,8 @@ SOAKS = {
     "soak-rr-flagship": {"peers": 1000, "routes_per_peer": 100, "warmup_sec": 300, "sample_interval_sec": 30},
     "soak-evpn-rr": {"peers": 150, "type2_per_client": 200, "type5_per_client": 50, "warmup_sec": 300,
                      "sample_interval_sec": 30, "epoch_sec": 60, "shift2_per_epoch": 20, "shift5_per_epoch": 5,
-                     "converge_cap_sec": 60, "reestablish_cap_sec": 120, **MANAGEMENT},
+                     "converge_cap_sec": 60, "reestablish_cap_sec": 120, "churn_sec": 30,
+                     "flap_every": 1, "reload_every": 1, **MANAGEMENT},
     "soak-hot-reload": {"gap_sec": 20, "round_limit_sec": 580, "sample_interval_sec": 60, "driver_args": ""},
 }
 PACKAGE = "release-install-contract.yml"

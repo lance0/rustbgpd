@@ -13158,7 +13158,7 @@ remote_asn = 65030
                     panic!("a failing in-language test must refuse the candidate");
                 };
                 assert!(error.contains("edge.rpol"), "{error}");
-                assert!(error.contains("test edge-in-drops-loopback"), "{error}");
+                assert!(error.contains("test \"edge-in-drops-loopback\""), "{error}");
                 assert!(error.contains("expected reject, got accept"), "{error}");
             } else {
                 let (returned, generations) = run(current).await;

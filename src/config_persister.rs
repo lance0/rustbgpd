@@ -1927,7 +1927,9 @@ log_format = "json"
                 .status()
                 .unwrap();
             assert_eq!(status.success(), reloads, "jq: {jq}");
-            assert!(!at("etc").join("config.toml.undo").exists(), "jq: {jq}");
+            // After a failed step the restored copy stays for the operator.
+            let copy = at("etc").join("config.toml.undo");
+            assert_eq!(copy.exists(), !reloads, "jq: {jq}");
             let file = std::fs::read_to_string(at("etc").join("config.toml")).unwrap();
             assert_eq!(file, if reloads { "accepted\n" } else { "edit\n" });
             assert_eq!(at("reloaded").exists(), reloads, "jq: {jq}");
