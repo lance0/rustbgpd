@@ -2105,8 +2105,8 @@ a positive count means the listing may be incomplete, while absent means the
 older serving daemon cannot answer. CLI:
 `rbgp rib received <peer> --rejected`.
 
-Pages walk a live store, not a snapshot. On `ABORTED`, discard the earlier
-pages and restart without a token. A new session has its own rejections and
+Pages walk a live store, not a snapshot. On `ABORTED` with the reason
+`WALK_INVALIDATED`, discard the earlier pages and restart without a token. A new session has its own rejections and
 eviction count.
 
 ### List a peer's pre-policy routes

@@ -12,7 +12,8 @@
   It reports the current state of a connection that became the primary one.
   In BFD and FIB watches, `missed_count` also includes events that were lost
   before your filter applied.
-- Handle two new gRPC errors. `ListRejectedRoutes` returns `ABORTED` for a
-  page token from before a session reset: discard the pages and restart.
+- Handle two new gRPC errors. `ListRejectedRoutes` returns `ABORTED` with
+  the reason `WALK_INVALIDATED` for a page token from before a session
+  reset: discard the pages and restart.
   `ExplainAdvertisedRoute` returns `FAILED_PRECONDITION`, and `rbgp` exits
   with 1, for a VPN or labeled unicast family with Add-Path send.
