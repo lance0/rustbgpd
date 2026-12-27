@@ -166,6 +166,9 @@ async fn peer_up_registers_orr_vantage_and_teardown_clears() {
     assert!(
         (gauge_metric_value(&metrics, "bgp_orr_topology_nodes", &[]) - 4.0).abs() < f64::EPSILON
     );
+    assert!(
+        (gauge_metric_value(&metrics, "bgp_orr_topology_links", &[]) - 4.0).abs() < f64::EPSILON
+    );
     let input_family = metrics
         .registry()
         .gather()
@@ -222,6 +225,7 @@ async fn peer_up_registers_orr_vantage_and_teardown_clears() {
         crate::orr::OrrInputDiagnostics::default()
     );
     assert!(gauge_metric_value(&metrics, "bgp_orr_topology_nodes", &[]).abs() < f64::EPSILON);
+    assert!(gauge_metric_value(&metrics, "bgp_orr_topology_links", &[]).abs() < f64::EPSILON);
     for classification in classifications {
         assert!(
             gauge_metric_value(

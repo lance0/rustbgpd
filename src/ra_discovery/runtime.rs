@@ -1209,6 +1209,62 @@ mod tests {
         assert_ne!(actor.pending_rs["x"].generation, first);
     }
 
+    #[tokio::test]
+    async fn drop_and_socket_open_failure_export_their_metrics() {
+        let metrics = rustbgpd_telemetry::BgpMetrics::new();
+        let (mut actor, _) = flaky_actor(u32::MAX, false);
+        actor.counters = Arc::new(super::Counters {
+            metrics: Some(metrics.clone()),
+            ..Default::default()
+        });
+        let t0 = Instant::now();
+        actor.handle(Input::Command(Command::Start("x".into())), t0);
+        actor.handle(link(LinkState::Unknown), t0);
+        let packet = Received {
+            ifindex: 9,
+            generation: 1,
+            source: "fe80::1".parse().unwrap(),
+            hop_limit: Some(1),
+            payload: vec![134, 0],
+        };
+        actor.handle(Input::Packet(packet), t0);
+        let gather = |name: &str| {
+            metrics
+                .registry()
+                .gather()
+                .into_iter()
+                .find(|family| family.name() == name)
+                .map(|family| {
+                    family
+                        .get_metric()
+                        .iter()
+                        .map(|metric| {
+                            (
+                                metric
+                                    .get_label()
+                                    .iter()
+                                    .map(|label| {
+                                        (label.name().to_owned(), label.value().to_owned())
+                                    })
+                                    .collect::<Vec<_>>(),
+                                metric.get_counter().get_value(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            gather("bgp_unnumbered_ra_socket_open_failures_total"),
+            vec![(Vec::new(), 1.0)]
+        );
+        let dropped = gather("bgp_unnumbered_ra_dropped_total");
+        assert_eq!(
+            dropped,
+            vec![(vec![("reason".to_string(), "hop_limit".to_string())], 1.0)]
+        );
+    }
+
     #[test]
     fn open_backoff_doubles_to_a_one_minute_cap() {
         let secs: Vec<u64> = (1..=8).map(|n| open_backoff(n).as_secs()).collect();
@@ -1484,5 +1540,86 @@ mod tests {
         assert_eq!(recv().await, Some(counted("fe80::4", 2)));
         drop(sender);
         assert_eq!(recv().await, None);
+    }
+
+    /// The actor logs a refused socket open and a learned candidate address
+    /// with the interface identity an operator needs to place them.
+    #[tokio::test]
+    async fn actor_logs_socket_open_failure_and_learned_address() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let writer = log.reopen().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        let _guard = crate::test_support::capture_logs(subscriber);
+
+        let run_once = |source: &str| {
+            let opener = |_: &str, _: u32| Err(std::io::Error::other("transient"));
+            let (mut actor, _events, _received) =
+                Actor::new(DiscoveryConfig::default(), 1, Box::new(opener));
+            let now = Instant::now();
+            actor.engine.start("x");
+            actor.engine.on_link(
+                &LinkEvent {
+                    ifindex: 9,
+                    name: "x".into(),
+                    state: LinkState::Up,
+                },
+                now,
+            );
+            actor.open_sockets(now);
+            let generation = actor.engine.bound_interfaces().next().unwrap().2;
+            actor
+                .engine
+                .on_router_advertisement(
+                    9,
+                    generation,
+                    source.parse().unwrap(),
+                    900,
+                    now,
+                    |_, _| Some(false),
+                )
+                .unwrap();
+            actor.flush(now);
+        };
+
+        run_once("fe80::1");
+        // A sibling test may have cached these callsites interest-never before
+        // this subscriber existed; warm them, then rebuild while ours is installed.
+        tracing::callsite::rebuild_interest_cache();
+        let start = json_log_len(&log);
+        run_once("fe80::2");
+
+        let rows = json_log_rows(&log, start);
+        let open_failures: Vec<_> = rows
+            .iter()
+            .filter(|row| row["fields"]["message"] == "cannot open RA socket")
+            .collect();
+        assert_eq!(open_failures.len(), 1, "{rows:?}");
+        assert_eq!(open_failures[0]["level"], "WARN");
+        assert_eq!(open_failures[0]["fields"]["interface"], "x");
+        assert_eq!(open_failures[0]["fields"]["ifindex"], 9);
+        assert_eq!(open_failures[0]["fields"]["error"], "transient");
+        let learned: Vec<_> = rows
+            .iter()
+            .filter(|row| row["fields"]["message"] == "unnumbered: peer address learned")
+            .collect();
+        assert_eq!(learned.len(), 1, "{rows:?}");
+        assert_eq!(learned[0]["level"], "INFO");
+        assert_eq!(learned[0]["fields"]["interface"], "x");
+        assert_eq!(learned[0]["fields"]["address"], "fe80::2");
+    }
+
+    fn json_log_len(log: &tempfile::NamedTempFile) -> usize {
+        usize::try_from(std::fs::metadata(log.path()).unwrap().len()).unwrap()
+    }
+
+    fn json_log_rows(log: &tempfile::NamedTempFile, since: usize) -> Vec<serde_json::Value> {
+        let bytes = std::fs::read(log.path()).unwrap();
+        String::from_utf8_lossy(&bytes[since..])
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect()
     }
 }

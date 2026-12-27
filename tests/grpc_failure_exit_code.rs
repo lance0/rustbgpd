@@ -4044,3 +4044,31 @@ fn unknown_gr_marker_version_cold_starts_with_restart_state_clear() {
     });
     assert_eq!(restart, Some(false), "{open:?}");
 }
+
+#[test]
+fn non_loopback_grpc_listener_warns_with_its_address() {
+    let dir = private_tempdir();
+    let config_path = write_config(dir.path(), 0, 0);
+    let config = std::fs::read_to_string(&config_path)
+        .unwrap()
+        .replace("127.0.0.1:0", "0.0.0.0:0");
+    std::fs::write(&config_path, config).unwrap();
+    let mut daemon = spawn_daemon(dir.path(), &config_path);
+    daemon.wait_for_log_line("gRPC TCP listener bound to a non-loopback address");
+    let logs = daemon.logs();
+    let warning = logs
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|event| {
+            event["fields"]["message"]
+                == "gRPC TCP listener bound to a non-loopback address with bearer authentication but no transport encryption; prefer native mTLS or a proxy with mTLS for remote access"
+        })
+        .unwrap_or_else(|| panic!("missing non-loopback gRPC warning\n{logs}"));
+    assert_eq!(warning["level"], "WARN");
+    assert!(
+        warning["fields"]["addr"]
+            .as_str()
+            .is_some_and(|addr| addr.starts_with("0.0.0.0:")),
+        "{warning}"
+    );
+}

@@ -292,6 +292,10 @@ mod tests {
         }
         let report = String::from_utf8(rx.recv().unwrap()).unwrap();
         assert!(report.contains(" WARN "), "{report}");
+        assert!(
+            report.contains("log lines were dropped because the log output could not be written"),
+            "{report}"
+        );
         assert!(report.ends_with("dropped=2\n"), "{report}");
         queue.flush(Instant::now() + Duration::from_secs(60));
         let state = queue.lock();

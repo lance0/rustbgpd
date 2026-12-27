@@ -214,8 +214,74 @@ fn report_startup(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
     use tokio::sync::mpsc;
+
+    #[derive(Debug, Default)]
+    struct CapturedFields(Vec<(String, String)>);
+
+    impl tracing::field::Visit for CapturedFields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push((field.name().to_owned(), format!("{value:?}")));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.push((field.name().to_owned(), value.to_owned()));
+        }
+    }
+
+    struct LogCapture(Arc<Mutex<Vec<CapturedFields>>>);
+
+    impl LogCapture {
+        fn scoped(self) -> tracing::dispatcher::DefaultGuard {
+            static SECOND: std::sync::LazyLock<tracing::Dispatch> =
+                std::sync::LazyLock::new(|| {
+                    tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
+                });
+            std::sync::LazyLock::force(&SECOND);
+            let guard = tracing::subscriber::set_default(self);
+            tracing::callsite::rebuild_interest_cache();
+            guard
+        }
+    }
+
+    impl tracing::Subscriber for LogCapture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = CapturedFields::default();
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn shutdown_warning_count(events: &[CapturedFields]) -> usize {
+        events
+            .iter()
+            .filter(|fields| {
+                fields.0.iter().any(|(field, value)| {
+                    field == "message"
+                        && value == "gRPC server not restarted: the daemon is shutting down"
+                })
+            })
+            .count()
+    }
 
     #[test]
     fn restart_backoff_doubles_to_the_cap_and_resets_after_a_stable_run() {
@@ -517,6 +583,8 @@ mod tests {
         let mut h = harness();
         let first = h.runs.recv().await.unwrap();
         first.run.started.send(Ok(())).unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let _guard = LogCapture(Arc::clone(&captured)).scoped();
         let before = Instant::now();
         h.gate.begin_shutdown();
         drop(first.end);
@@ -524,6 +592,7 @@ mod tests {
         assert_eq!(before.elapsed(), Duration::ZERO);
         assert_eq!(grpc_crashes(&h.metrics), 1);
         assert!(h.runs.recv().await.is_none(), "no run during shutdown");
+        assert_eq!(shutdown_warning_count(&captured.lock().unwrap()), 1);
     }
 
     /// Shutdown that begins during a backoff cancels the restart it was
@@ -535,9 +604,12 @@ mod tests {
         first.run.started.send(Ok(())).unwrap();
         drop(first.end);
         in_backoff_after(&h.metrics, 1).await;
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let _guard = LogCapture(Arc::clone(&captured)).scoped();
         h.gate.begin_shutdown();
         ended(h.supervisor).await;
         assert!(h.runs.recv().await.is_none(), "no run during shutdown");
+        assert_eq!(shutdown_warning_count(&captured.lock().unwrap()), 1);
         drop(h.stop);
     }
 }

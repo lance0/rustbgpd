@@ -1,3 +1,4 @@
+use super::notification::capture_session_logs;
 use super::*;
 
 /// Mutant: selecting Add-Path accounting from `path_id != 0`, or treating
@@ -954,30 +955,49 @@ async fn runtime_lowering_aggregate_limit_keeps_next_update_semantics() {
 
 /// Regression pin: with only the legacy aggregate configured, behavior is
 /// unchanged — teardown at the same point, empty NOTIFICATION data.
-#[tokio::test]
-async fn aggregate_max_prefix_alone_behaves_as_before() {
-    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
-    let (client, mut server) = connected_stream_pair().await;
-    session.test_install_stream(client);
-    establish_test_session(&mut session, 65002).await;
-    while rib_rx.try_recv().is_ok() {}
-    session.config.max_prefixes = Some(2);
-    install_dual_stack_session(&mut session, false);
-
-    session
-        .process_update(ipv4_announce(v4_prefix(1), 0, false))
-        .await;
-    session.process_update(ipv6_announce(v6_prefix(1), 0)).await;
+#[test]
+fn aggregate_max_prefix_alone_behaves_as_before() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (mut session, mut server) = runtime.block_on(async {
+        let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+        let (client, server) = connected_stream_pair().await;
+        session.test_install_stream(client);
+        establish_test_session(&mut session, 65002).await;
+        while rib_rx.try_recv().is_ok() {}
+        session.config.max_prefixes = Some(2);
+        install_dual_stack_session(&mut session, false);
+        session
+            .process_update(ipv4_announce(v4_prefix(1), 0, false))
+            .await;
+        session.process_update(ipv6_announce(v6_prefix(1), 0)).await;
+        (session, server)
+    });
     assert!(session.read_half.is_some(), "at the aggregate bound: alive");
-    session.process_update(ipv6_announce(v6_prefix(2), 0)).await;
+    let events = capture_session_logs(|| {
+        runtime.block_on(session.process_update(ipv6_announce(v6_prefix(2), 0)));
+    });
     assert!(
         session.read_half.is_none(),
         "aggregate counts across families exactly as before"
     );
-    let notif = read_until_notification(&mut server).await;
+    let notif = runtime.block_on(read_until_notification(&mut server));
     assert_eq!(notif.code, NotificationCode::Cease);
     assert_eq!(notif.subcode, cease_subcode::MAX_PREFIXES);
     assert!(notif.data.is_empty(), "aggregate Cease/1 data stays empty");
+
+    let exceeded: Vec<_> = events
+        .iter()
+        .filter(|event| event.get("message").map(String::as_str) == Some("max prefix exceeded"))
+        .collect();
+    assert_eq!(exceeded.len(), 1, "{events:?}");
+    let event = exceeded[0];
+    assert_eq!(event.get("level").map(String::as_str), Some("WARN"));
+    assert_eq!(event.get("peer").map(String::as_str), Some("10.0.0.2"));
+    assert_eq!(event.get("count").map(String::as_str), Some("3"));
+    assert_eq!(event.get("max").map(String::as_str), Some("2"));
 }
 
 /// Regression: max-prefix enforcement must count EVPN keys (and `FlowSpec`

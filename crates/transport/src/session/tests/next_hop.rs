@@ -2548,6 +2548,46 @@ impl tracing::Subscriber for SuppressionWarnCapture {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
+struct InfoLogCapture(Arc<std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>>>);
+
+impl tracing::Subscriber for InfoLogCapture {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::INFO
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Visitor(std::collections::BTreeMap<String, String>);
+        impl tracing::field::Visit for Visitor {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0
+                    .insert(field.name().to_string(), format!("{value:?}"));
+            }
+
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.insert(field.name().to_string(), value.to_string());
+            }
+        }
+        let mut fields = Visitor(std::collections::BTreeMap::new());
+        fields
+            .0
+            .insert("level".to_string(), event.metadata().level().to_string());
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(fields.0);
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 /// Establish an eBGP session over IPv4 transport with `ipv6_unicast`
 /// negotiated; return its `PeerUp` sendable families.
 async fn establish_v6_over_v4(
@@ -2948,6 +2988,33 @@ async fn hot_applied_ipv6_next_hop_unlocks_withheld_family_without_reset() {
         !hot_apply_local_ipv6_nexthop(&mut session, Some("2001:db8:0:2::1".parse().unwrap())).await
     );
     assert_eq!(drain_family_sendable(&mut rib_rx), vec![]);
+}
+
+#[tokio::test]
+async fn hot_applied_ipv6_next_hop_unlock_logs_exporting_ipv6_unicast() {
+    let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _subscriber = tracing::subscriber::set_default(InfoLogCapture(Arc::clone(&logs)));
+    tracing::callsite::rebuild_interest_cache();
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    establish_v6_over_v4(&mut session, &mut rib_rx).await;
+    logs.lock().unwrap().clear();
+    assert!(hot_apply_local_ipv6_nexthop(&mut session, Some("2001:db8::1".parse().unwrap())).await);
+    let events = std::mem::take(&mut *logs.lock().unwrap());
+    let unlocks: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.get("message").map(String::as_str)
+                == Some("local_ipv6_nexthop now provides an IPv6 next hop: exporting IPv6 unicast")
+        })
+        .collect();
+    assert_eq!(unlocks.len(), 1, "{events:?}");
+    let event = unlocks[0];
+    assert_eq!(event.get("level").map(String::as_str), Some("INFO"));
+    assert_eq!(event.get("peer").map(String::as_str), Some("10.0.0.2"));
+    assert_eq!(
+        event.get("family").map(String::as_str),
+        Some("ipv6_unicast")
+    );
 }
 
 #[tokio::test]

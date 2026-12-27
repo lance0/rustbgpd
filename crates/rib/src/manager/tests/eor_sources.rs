@@ -413,9 +413,19 @@ async fn source_that_flaps_after_the_limit_is_not_waited_for() {
         down(&mut manager, X, 1);
         drop(capture);
         let events = captured.lock().unwrap();
-        let neighbors = |event: &CapturedFields| event.0.get("neighbors").cloned();
-        let logged: Vec<_> = events.iter().filter_map(neighbors).collect();
-        assert_eq!(logged, named, "{events:?}");
+        let message = "planned restart: End-of-RIB no longer waits for these Graceful Restart neighbors; when End-of-RIB reaches a helper, it removes the routes it still holds stale from before the restart";
+        let logged: Vec<_> = events
+            .iter()
+            .filter(|event| event.0.get("message").is_some_and(|m| m == message))
+            .collect();
+        if named.is_empty() {
+            assert!(logged.is_empty(), "{events:?}");
+        } else {
+            assert_eq!(logged.len(), 1, "{events:?}");
+            assert_eq!(logged[0].0["neighbors"], named.join(","));
+            assert_eq!(logged[0].0["count"], named.len().to_string());
+            assert!(logged[0].1.contains("count"));
+        }
         assert_eq!(eors(&mut manager, &mut helper), sent);
     }
 }
@@ -474,7 +484,29 @@ async fn startup_waits_for_negotiated_tables_not_peer_restart_families() {
 /// The missing local next hop stops export to X, not import from X.
 #[tokio::test(start_paused = true)]
 async fn withheld_family_waits_for_the_current_helper_only_session() {
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let capture = CaptureSubscriber {
+        level: tracing::Level::INFO,
+        events: Arc::clone(&captured),
+    }
+    .scoped();
+    tracing::callsite::rebuild_interest_cache();
     let mut manager = planned(vec![source(X, &[V6])]);
+    drop(capture);
+    {
+        let events = captured.lock().unwrap();
+        let message = "planned restart: End-of-RIB toward Graceful Restart helpers waits for the configured Graceful Restart neighbors to return";
+        let logged: Vec<_> = events
+            .iter()
+            .filter(|event| event.0.get("message").is_some_and(|m| m == message))
+            .collect();
+        assert_eq!(logged.len(), 1, "{events:?}");
+        assert_eq!(
+            logged[0].0["return_limit_secs"],
+            LIMIT.as_secs().to_string()
+        );
+        assert!(logged[0].1.contains("return_limit_secs"));
+    }
     let mut helper = up(&mut manager, HELPER, 1, open(&[V6]));
     manager.handle_update(RibUpdate::SetPeerWithheldFamilies {
         peer: X,

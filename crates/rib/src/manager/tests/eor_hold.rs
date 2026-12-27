@@ -1907,7 +1907,27 @@ fn the_tick_sends_an_unsettled_marker_and_reports_it() {
     manager.eor.allow_unsettled = true;
     manager.owe_eor(TARGET, V4);
     assert!(manager.resync_tick_pending());
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let capture = CaptureSubscriber {
+        level: tracing::Level::WARN,
+        events: Arc::clone(&captured),
+    }
+    .scoped();
+    tracing::callsite::rebuild_interest_cache();
     manager.resync_dirty_peers_bounded();
+    drop(capture);
+    {
+        let events = captured.lock().unwrap();
+        let message =
+            "End-of-RIB left to the resync tick: the release of its last hold did not send it";
+        let logged: Vec<_> = events
+            .iter()
+            .filter(|event| event.0.get("message").is_some_and(|m| m == message))
+            .collect();
+        assert_eq!(logged.len(), 1, "{events:?}");
+        assert_eq!(logged[0].0["peer"], TARGET.to_string());
+        assert_eq!(logged[0].0["families"], "[(Ipv4, Unicast)]");
+    }
     assert_eq!(output.try_recv().unwrap().end_of_rib, [V4]);
     assert_eq!(manager.eor.unsettled_tick_finds, 1);
     assert!(!manager.eor.owes(TARGET, V4));

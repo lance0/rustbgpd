@@ -297,6 +297,30 @@ fn swp1_key(last: u16) -> PeerKey {
     PeerKey::new(IpAddr::V6(ll(last)), Some("swp1".into()))
 }
 
+/// Install a JSON subscriber on this thread, returning the file it writes
+/// and the guard that keeps the subscriber installed.
+fn capture_json_logs() -> (tempfile::NamedTempFile, tracing::subscriber::DefaultGuard) {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let writer = log.reopen().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(move || writer.try_clone().unwrap())
+        .finish();
+    (log, crate::test_support::capture_logs(subscriber))
+}
+
+fn json_log_len(log: &tempfile::NamedTempFile) -> usize {
+    usize::try_from(std::fs::metadata(log.path()).unwrap().len()).unwrap()
+}
+
+fn json_log_rows(log: &tempfile::NamedTempFile, since: usize) -> Vec<serde_json::Value> {
+    let bytes = std::fs::read(log.path()).unwrap();
+    String::from_utf8_lossy(&bytes[since..])
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect()
+}
+
 #[tokio::test]
 async fn sequential_group_delete_preserves_a_bound_port_and_refuses_its_group() {
     use crate::policy_admin::CatalogKind;
@@ -5887,14 +5911,24 @@ async fn an_interface_only_neighbors_series_follow_the_interface_across_endpoint
 /// Mutation-red: counting a record once ignores its held returns.
 #[tokio::test]
 async fn second_routers_on_the_link_are_counted_for_the_neighbor() {
-    let mut h = harness(&["swp1"], &[("swp1", 7, true)]);
-    h.bind("swp1", Some(endpoint(2, 7))).await;
-    h.mgr.handle_discovery_event(DiscoveryEvent::Conflict {
+    let (log, _guard) = capture_json_logs();
+    let conflict = || DiscoveryEvent::Conflict {
         interface: "swp1".into(),
         bound: ll(2),
         other: ll(9),
         count: 100_000,
-    });
+    };
+    let mut warm = harness(&["swp1"], &[("swp1", 7, true)]);
+    warm.bind("swp1", Some(endpoint(2, 7))).await;
+    warm.mgr.handle_discovery_event(conflict());
+    // A sibling test may have cached the callsite interest-never before this
+    // subscriber existed; warm it, then rebuild while ours is installed.
+    tracing::callsite::rebuild_interest_cache();
+    let start = json_log_len(&log);
+
+    let mut h = harness(&["swp1"], &[("swp1", 7, true)]);
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    h.mgr.handle_discovery_event(conflict());
     let _client = inbound(&mut h, 9, 7).await;
     assert_eq!(
         sample(
@@ -5904,6 +5938,22 @@ async fn second_routers_on_the_link_are_counted_for_the_neighbor() {
         ),
         Some(100_001.0)
     );
+
+    let rows = json_log_rows(&log, start);
+    let warnings: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row["fields"]["message"]
+                == "unnumbered: a second router advertises on an interface-only link"
+        })
+        .collect();
+    assert_eq!(warnings.len(), 1, "{rows:?}");
+    assert_eq!(warnings[0]["level"], "WARN");
+    assert_eq!(warnings[0]["fields"]["interface"], "swp1");
+    assert_eq!(warnings[0]["fields"]["bound"], "fe80::2");
+    assert_eq!(warnings[0]["fields"]["other"], "fe80::9");
+    assert_eq!(warnings[0]["fields"]["conflicts"], 100_000);
+    assert_eq!(warnings[0]["fields"]["reason"], "multiple_routers_on_link");
 }
 
 /// The presence events of an interface-only neighbor's endpoints carry why
@@ -5911,6 +5961,15 @@ async fn second_routers_on_the_link_are_counted_for_the_neighbor() {
 /// removed.
 #[tokio::test]
 async fn endpoint_presence_events_carry_the_reason() {
+    let (log, _guard) = capture_json_logs();
+    let mut warm = harness(&["swp1"], &[("swp1", 7, true)]);
+    warm.bind("swp1", Some(endpoint(2, 7))).await;
+    warm.bind("swp1", Some(endpoint(3, 7))).await;
+    // A sibling test may have cached these callsites interest-never before
+    // this subscriber existed; warm them, then rebuild while ours is installed.
+    tracing::callsite::rebuild_interest_cache();
+    let start = json_log_len(&log);
+
     let mut h = harness(&["swp1"], &[("swp1", 7, true)]);
     h.bind("swp1", Some(endpoint(2, 7))).await;
     h.bind("swp1", Some(endpoint(3, 7))).await;
@@ -5945,6 +6004,29 @@ async fn endpoint_presence_events_carry_the_reason() {
             "peer fe80::3%swp1 removed: interface_removed",
         ]
     );
+
+    let rows = json_log_rows(&log, start);
+    let changed: Vec<_> = rows
+        .iter()
+        .filter(|row| row["fields"]["message"] == "unnumbered: peer address changed")
+        .collect();
+    assert_eq!(changed.len(), 1, "{rows:?}");
+    assert_eq!(changed[0]["level"], "INFO");
+    assert_eq!(changed[0]["fields"]["interface"], "swp1");
+    assert_eq!(changed[0]["fields"]["previous"], "fe80::2");
+    assert_eq!(changed[0]["fields"]["address"], "fe80::3");
+    let ending: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row["fields"]["message"] == "unnumbered: ending the bound session"
+                && row["fields"]["reason"] == "peer_address_changed"
+        })
+        .collect();
+    assert_eq!(ending.len(), 1, "{rows:?}");
+    assert_eq!(ending[0]["level"], "INFO");
+    assert_eq!(ending[0]["fields"]["interface"], "swp1");
+    assert_eq!(ending[0]["fields"]["peer"], "fe80::2%swp1");
+    assert_eq!(ending[0]["fields"]["reason"], "peer_address_changed");
 }
 
 /// A failed start of an interface-only neighbor's replacement endpoint

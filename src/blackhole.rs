@@ -5286,6 +5286,10 @@ pub(super) mod tests {
         )
         .await;
         assert_eq!(fib.install_calls, vec![prefix]);
+        assert_eq!(
+            plain_counter_value(&metrics, "bgp_blackhole_discard_installed_total"),
+            1.0
+        );
 
         fib.foreign.insert(prefix);
         let statuses = reconcile_for_test_with_adoption(
@@ -5317,6 +5321,10 @@ pub(super) mod tests {
         assert!(owned.is_empty());
         assert!(fib.receipt.as_ref().unwrap().is_empty());
         assert_eq!(statuses.len(), 0);
+        assert_eq!(
+            plain_counter_value(&metrics, "bgp_blackhole_discard_withdrawn_total"),
+            1.0
+        );
     }
 
     /// After a restart, a receipt-backed marker row beside a foreign

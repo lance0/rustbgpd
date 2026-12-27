@@ -1664,3 +1664,75 @@ async fn only_dynamic_restarts_wait_for_a_staged_transaction() {
     mgr.config_snapshot_staged = false;
     assert_eq!(mgr.max_prefix_restart_wake(), after(10));
 }
+
+/// The timed latch logs the peer, the breach error, and the countdown once.
+/// Mutation-red: dropping the INFO row leaves no record of the automatic
+/// restart an operator must see.
+#[tokio::test]
+async fn scheduled_max_prefix_latch_logs_peer_error_and_seconds() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let writer = log.reopen().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(move || writer.try_clone().unwrap())
+        .finish();
+    let _guard = crate::test_support::capture_logs(subscriber);
+
+    let mut measured = Vec::new();
+    for attempt in 0..2 {
+        let start = usize::try_from(std::fs::metadata(log.path()).unwrap().len()).unwrap();
+        let mut mgr = test_peer_manager();
+        let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 75));
+        insert_test_managed_peer(
+            &mut mgr,
+            addr,
+            fake_peer_handle(
+                addr,
+                SessionState::Established,
+                None,
+                Arc::new(FakePeerCounters::default()),
+            ),
+            false,
+        );
+        mgr.peers
+            .get_mut(&key(addr))
+            .unwrap()
+            .max_prefix_restart_seconds = Some(30);
+        mgr.handle_session_notification(SessionNotification::MaxPrefixExceeded {
+            session_id: 1,
+            role: rustbgpd_transport::SessionRole::Primary,
+            peer_addr: addr,
+            count: 501,
+            bound: 500,
+            family: Some((Afi::Ipv4, Safi::Unicast)),
+            received: false,
+            path_limit: false,
+        })
+        .await;
+        if attempt == 0 {
+            // A sibling test may have cached this callsite interest-never
+            // before this subscriber existed; warm it, then rebuild while
+            // our subscriber is installed.
+            tracing::callsite::rebuild_interest_cache();
+        } else {
+            let bytes = std::fs::read(log.path()).unwrap();
+            measured = String::from_utf8_lossy(&bytes[start..])
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect();
+        }
+    }
+    let message = "peer latched disabled after max-prefix breach; one automatic restart scheduled";
+    let rows: Vec<_> = measured
+        .iter()
+        .filter(|row| row["fields"]["message"] == message)
+        .collect();
+    assert_eq!(rows.len(), 1, "{measured:?}");
+    assert_eq!(rows[0]["level"], "INFO");
+    assert_eq!(rows[0]["fields"]["peer"], "10.0.0.75");
+    assert_eq!(
+        rows[0]["fields"]["error"],
+        "max-prefix limit exceeded for Ipv4/Unicast: 501 accepted, bound 500"
+    );
+    assert_eq!(rows[0]["fields"]["seconds"], 30);
+}
