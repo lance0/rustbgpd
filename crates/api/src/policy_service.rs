@@ -1799,7 +1799,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         };
 
         if listed.is_some_and(|instance| instance != reply.store_instance) {
-            return Err(Status::aborted(format!(
+            return Err(crate::injection_service::walk_invalidated(format!(
                 "rejected routes for neighbor {peer} reset during the listing; list again from the first page"
             )));
         }
@@ -4343,7 +4343,10 @@ mod tests {
         let error = PolicyServiceRpc::list_rejected_routes(&replacement, Request::new(request))
             .await
             .unwrap_err();
-        assert_eq!(error.code(), tonic::Code::Aborted);
+        assert_eq!(
+            crate::injection_service::error_info_reason(&error, tonic::Code::Aborted),
+            "WALK_INVALIDATED"
+        );
     }
 
     #[tokio::test]
