@@ -14,15 +14,13 @@ pub const RENDER_DEADLINE: Duration = Duration::from_secs(5);
 /// Gather and encode the whole registry as Prometheus text.
 ///
 /// The render scales with peer count (tens of milliseconds and several MiB
-/// at 1000 peers), so it runs on the blocking pool rather than stalling an
-/// async worker and every task queued behind it. One render per metrics
-/// instance runs at a time ([`BgpMetrics::render_slot`]); later callers wait
-/// for the slot instead of each occupying a blocking-pool thread.
+/// at 1000 peers), so it runs off the async workers. Only the caller with
+/// the registry's [`BgpMetrics::render_slot`] starts a thread.
 ///
 /// # Errors
 ///
-/// Returns an error if encoding fails, the output is not UTF-8, or the
-/// blocking render task panics. Returns [`std::io::ErrorKind::TimedOut`] when
+/// Returns an error if the renderer cannot start, encoding fails, the output
+/// is not UTF-8, or the renderer panics. Returns [`std::io::ErrorKind::TimedOut`] when
 /// the slot wait and render together exceed [`RENDER_DEADLINE`].
 pub async fn render_text(metrics: &BgpMetrics) -> std::io::Result<String> {
     let metrics = metrics.clone();
@@ -33,21 +31,20 @@ pub async fn render_text(metrics: &BgpMetrics) -> std::io::Result<String> {
             .acquire_owned()
             .await
             .map_err(std::io::Error::other)?;
-        tokio::task::spawn_blocking(move || {
-            // The permit moves with the render, so a dropped or timed-out
-            // caller does not release the slot while the render still runs.
-            let _permit = permit;
-            metrics.publish_render_window_maxima();
-            let families = metrics.registry().gather();
-            let mut buf = Vec::new();
-            TextEncoder::new()
-                .encode(&families, &mut buf)
-                .map_err(std::io::Error::other)?;
-            String::from_utf8(buf)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-        })
-        .await
-        .map_err(std::io::Error::other)?
+        // spawn_blocking can enqueue the permit and then panic if the OS
+        // refuses the first worker. No later scrape can get the slot to
+        // start another worker. A failed thread spawn drops the closure.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("metrics-render".into())
+            .spawn(move || {
+                // A caller timeout must not release the slot during gather.
+                let result = encode(&metrics);
+                drop(permit);
+                let _ = tx.send(result);
+            })
+            .map_err(|e| std::io::Error::other(format!("cannot start metrics renderer: {e}")))?;
+        rx.await.map_err(std::io::Error::other)?
     };
     tokio::time::timeout(RENDER_DEADLINE, render)
         .await
@@ -57,6 +54,16 @@ pub async fn render_text(metrics: &BgpMetrics) -> std::io::Result<String> {
                 "metrics render deadline exceeded",
             )
         })?
+}
+
+fn encode(metrics: &BgpMetrics) -> std::io::Result<String> {
+    metrics.publish_render_window_maxima();
+    let families = metrics.registry().gather();
+    let mut buf = Vec::new();
+    TextEncoder::new()
+        .encode(&families, &mut buf)
+        .map_err(std::io::Error::other)?;
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 #[cfg(test)]
@@ -92,8 +99,7 @@ mod tests {
         }
     }
 
-    /// Blocking tasks inhibit paused-clock auto-advance, so only the explicit
-    /// `advance` below expires a deadline.
+    /// Wait for the collector to enter before expiring the first caller.
     #[tokio::test(start_paused = true)]
     async fn timed_out_render_keeps_the_render_slot() {
         let metrics = BgpMetrics::new();
@@ -136,6 +142,10 @@ mod tests {
             metrics.render_slot().try_acquire().is_err(),
             "a timed-out render released the render slot while still running"
         );
+        // The renderer is an OS thread, not a Tokio blocking task. Once the
+        // first deadline has fired, don't let paused time jump past the
+        // second caller's deadline while the renderer is running.
+        tokio::time::resume();
         let second = tokio::spawn({
             let metrics = metrics.clone();
             async move { render_text(&metrics).await }
