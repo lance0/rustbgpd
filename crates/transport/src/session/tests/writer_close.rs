@@ -25,8 +25,148 @@ async fn install_stalled_writer(session: &mut PeerSession) -> tokio::sync::onesh
     session.writer_keepalive_tx = Some(handle.keepalive_tx);
     session.writer_teardown_tx = Some(handle.teardown_tx);
     session.writer_close_started = Some(handle.close_started);
+    session.sample_outbound_queue_depth();
     session.writer_join = Some(handle.join);
     polled
+}
+
+async fn backlogged_primary(metrics: &BgpMetrics, id: u64) -> PeerSession {
+    let (mut session, _rib_rx) =
+        make_test_session_with_metrics_and_identity(metrics.clone(), SessionIdentity::primary(id));
+    let (client, _peer) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    let polled = install_stalled_writer(&mut session).await;
+    let frame = Bytes::from_static(b"frame");
+    session.enqueue_bulk_encoded(frame.clone(), false).unwrap();
+    polled.await.unwrap();
+    for _ in 0..2 {
+        session.enqueue_bulk_encoded(frame.clone(), false).unwrap();
+    }
+    session.sample_outbound_queue_depth();
+    session
+}
+
+fn flag_slow(session: &mut PeerSession) {
+    session.config.slow_peer_duration = 1;
+    session.config.slow_peer_threshold_pct = 1;
+    session.slow_peer_backlog_since =
+        Some(Instant::now().checked_sub(Duration::from_secs(2)).unwrap());
+    // Exceed 1% of the default frame capacity while the writer stays blocked.
+    for _ in 0..64 {
+        session
+            .enqueue_bulk_encoded(Bytes::from_static(b"frame"), false)
+            .unwrap();
+    }
+    session.evaluate_slow_peer();
+    assert!(session.slow_peer);
+    assert_eq!(session.metrics.peer_slow(&session.peer_label), 1);
+}
+
+#[tokio::test]
+async fn slow_gauge_clears_on_actor_abort_but_not_candidate_loss() {
+    let metrics = BgpMetrics::new();
+    let mut primary = backlogged_primary(&metrics, 1).await;
+    let peer = primary.peer_label.clone();
+    flag_slow(&mut primary);
+    let (candidate, _) = make_test_session_with_metrics_and_identity(
+        metrics.clone(),
+        SessionIdentity::inbound_candidate(2),
+    );
+    drop(candidate);
+    assert_eq!(metrics.peer_slow(&peer), 1);
+
+    let actor = tokio::spawn(async move { primary.run().await });
+    actor.abort();
+    assert!(actor.await.unwrap_err().is_cancelled());
+    assert_eq!(metrics.peer_slow(&peer), 0, "aborted owner still flagged");
+    let mut replacement = backlogged_primary(&metrics, 3).await;
+    replacement.evaluate_slow_peer();
+    assert_eq!(metrics.peer_slow(&peer), 0);
+}
+
+#[tokio::test]
+async fn slow_gauge_late_owner_cannot_clear_replacement_or_restore_deleted_peer() {
+    let metrics = BgpMetrics::new();
+    let mut old = backlogged_primary(&metrics, 1).await;
+    flag_slow(&mut old);
+    let mut replacement = backlogged_primary(&metrics, 2).await;
+    let peer = replacement.peer_label.clone();
+    assert_eq!(metrics.peer_slow(&peer), 0, "new owner inherited old flag");
+    flag_slow(&mut replacement);
+    drop(old);
+    assert_eq!(metrics.peer_slow(&peer), 1);
+    metrics.reap_peer_series(&peer);
+    drop(replacement);
+    assert!(
+        !metrics
+            .registry()
+            .gather()
+            .iter()
+            .any(|f| f.name() == "bgp_peer_slow")
+    );
+}
+
+#[tokio::test]
+async fn queue_gauge_losing_writer_leaves_primary_backlog_alone() {
+    let metrics = BgpMetrics::new();
+    let primary = backlogged_primary(&metrics, 1).await;
+    let peer = &primary.peer_label;
+    assert_eq!(metrics.peer_outbound_queue_depth(peer), 2);
+    let (mut candidate, _) = make_test_session_with_metrics_and_identity(
+        metrics.clone(),
+        SessionIdentity::inbound_candidate(2),
+    );
+    let (client, _peer) = connected_stream_pair().await;
+    candidate.test_install_stream(client);
+    candidate.close_tcp();
+    candidate.join_closed_writer().await;
+    assert_eq!(
+        metrics.peer_outbound_queue_depth(peer),
+        2,
+        "loser erased primary backlog"
+    );
+}
+
+#[tokio::test]
+async fn queue_gauge_aborted_writer_cannot_recreate_deleted_series() {
+    let metrics = BgpMetrics::new();
+    let mut old = backlogged_primary(&metrics, 1).await;
+    let join = old.writer_join.take().unwrap();
+    let peer = old.peer_label.clone();
+    join.abort();
+    drop(old);
+    metrics.reap_peer_series(&peer);
+    assert!(join.await.unwrap_err().is_cancelled());
+    assert!(
+        !metrics
+            .registry()
+            .gather()
+            .iter()
+            .any(|f| f.name() == "bgp_peer_outbound_queue_depth"),
+        "late writer restored the deleted series"
+    );
+}
+
+#[tokio::test]
+async fn queue_gauge_aborted_actor_retires_before_late_writer_exit() {
+    let metrics = BgpMetrics::new();
+    let mut old = backlogged_primary(&metrics, 1).await;
+    let join = old.writer_join.take().unwrap();
+    let peer = old.peer_label.clone();
+    let _senders = (old.writer_bulk_tx.take(), old.writer_priority_tx.take());
+    drop(old);
+    assert_eq!(
+        metrics.peer_outbound_queue_depth(&peer),
+        0,
+        "actor left its backlog behind"
+    );
+    let mut replacement = backlogged_primary(&metrics, 2).await;
+    join.abort();
+    assert!(join.await.unwrap_err().is_cancelled());
+    assert_eq!(metrics.peer_outbound_queue_depth(&peer), 2);
+    replacement.handle_tcp_disconnect();
+    assert_eq!(metrics.peer_outbound_queue_depth(&peer), 0);
 }
 
 /// A hold timer expiry with the send hold timer disabled (`send_hold_time =

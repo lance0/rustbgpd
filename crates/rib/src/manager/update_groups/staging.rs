@@ -860,6 +860,9 @@ impl RibManager {
         let number = if staged.members.is_empty() {
             0
         } else {
+            out.evals
+                .errors
+                .publish(&self.metrics, || self.replacement_checkpoint(false));
             self.denials_told.next_number()
         };
         let mut newly_denied = Vec::new();
@@ -872,6 +875,7 @@ impl RibManager {
                     live,
                 );
             };
+            group.pending_eval_errors.absorb(&mut out.evals.errors);
             // Keys whose rs-control count correction this commit may move.
             let founder_index = group.rs_index_proof == Some(super::RsIndexProof::Founder);
             let rs_touched: Vec<(Prefix, u32)> = if group.has_rs_members() || founder_index {
@@ -1244,6 +1248,11 @@ impl RibManager {
                     });
                 }
             }
+            if !group.members.is_empty() {
+                out.evals
+                    .errors
+                    .publish(&self.metrics, || self.replacement_checkpoint(false));
+            }
             if let Some(export) = export {
                 export.retire(&mut || self.replacement_checkpoint(false));
             }
@@ -1268,6 +1277,7 @@ impl RibManager {
             self.adjust_staged_rejections(gid, None, &rejected_keys, in_scope, false);
         }
         let dirty = self.with_staged_group(gid, |group, readiness, live| {
+            group.pending_eval_errors.absorb(&mut out.evals.errors);
             let checkpoint = || checkpoint_with_summary_reader(readiness, None, false, live);
             for delta in &mut out.deltas {
                 checkpoint();

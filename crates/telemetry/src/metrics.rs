@@ -496,7 +496,7 @@ impl RpkiCacheEndOfDataAgeCollector {
             accepted_at,
             desc: Desc::new(
                 "bgp_rpki_cache_end_of_data_age_seconds".to_string(),
-                "Seconds since this cache's last accepted RTR End of Data, computed at scrape time from the daemon's monotonic clock; present only while the cache has a retained contribution (removed on flush or expiry). Compare with bgp_rpki_cache_effective_expire_seconds for the time left before expiry".to_string(),
+                "Seconds since this cache's last accepted RTR End of Data, computed at scrape time from the daemon's monotonic clock; present only while the cache has a retained contribution (removed on flush or expiry). The client effective expire may refer to a newer transaction during resync".to_string(),
                 vec!["cache".to_string()],
                 std::collections::HashMap::new(),
             )
@@ -519,7 +519,7 @@ impl Collector for RpkiCacheEndOfDataAgeCollector {
         let ages = IntGaugeVec::new(
             Opts::new(
                 "bgp_rpki_cache_end_of_data_age_seconds",
-                "Seconds since this cache's last accepted RTR End of Data, computed at scrape time from the daemon's monotonic clock; present only while the cache has a retained contribution (removed on flush or expiry). Compare with bgp_rpki_cache_effective_expire_seconds for the time left before expiry",
+                "Seconds since this cache's last accepted RTR End of Data, computed at scrape time from the daemon's monotonic clock; present only while the cache has a retained contribution (removed on flush or expiry). The client effective expire may refer to a newer transaction during resync",
             ),
             &["cache"],
         )
@@ -2389,10 +2389,8 @@ impl BgpMetrics {
         let send_hold_expirations = PeerCounterVec::new(
             Opts::new(
                 "bgp_send_hold_expirations_total",
-                "Sessions torn down because the RFC 9687 send hold timer expired: the peer \
-                 stopped draining its TCP socket, so our outbound BGP data could not be \
-                 written within the configured SendHoldTime. Terminated locally without a \
-                 NOTIFICATION.",
+                "RFC 9687 send-hold expirations reported by the writer, including those \
+                 reported after the session ended for another reason.",
             ),
             &["peer"],
         )
@@ -3424,7 +3422,8 @@ impl BgpMetrics {
                 "Policy evaluation errors (ADR-0103 Decision 4 fail-closed rail) \
                  by direction and error kind (the closed EvalErrorKind label set: \
                  absent-operand, absent-prepend-operand, fuel-exhausted, ...). \
-                 Direction import or export counts a denied route; condition \
+                 Import and export count each failed evaluation once, even when \
+                 an update group shares the result across clients. Condition \
                  counts a conditional-advertisement condition_policy candidate \
                  (ADR-0137) that is neither a match nor a miss. Per-chain counts \
                  and the failing policy/term are on `rbgp policy stats`, not labels.",
@@ -3986,6 +3985,9 @@ impl BgpMetrics {
                     .inc_by(0);
             }
         }
+        bmp_loc_rib_source_drops
+            .with_label_values(&["route_monitoring", "encode_error"])
+            .inc_by(0);
 
         let bmp_collector_drops = IntCounterVec::new(
             Opts::new(
@@ -5621,6 +5623,12 @@ impl BgpMetrics {
         // a peer that was never installed.
         let _ = self.0.send_hold_expirations.remove_label_values(&[peer]);
         let _ = self.0.max_prefix_exceeded.remove_label_values(&[peer]);
+        self.0.session_flaps.reap_peer(peer);
+        self.0.session_established.reap_peer(peer);
+        self.0.bmp_source_drops.reap_peer(peer);
+        // A provisional primary may already have claimed its writer gauges.
+        self.0.peer_slow.reap_peer(peer);
+        self.0.peer_outbound_queue_depth.reap_peer(peer);
         {
             let mut identities = self
                 .0
@@ -6117,6 +6125,21 @@ impl BgpMetrics {
             .set(count);
     }
 
+    /// Start a new owner's slow flag and queue depth. Detach the old
+    /// children so neither its session nor its writer can update these
+    /// samples or recreate them after peer removal.
+    #[must_use]
+    pub fn claim_outbound_gauges(&self, peer: &str) -> (IntGauge, IntGauge) {
+        let claim = |family: &PeerGaugeVec| {
+            family.reap_peer(peer);
+            family.with_label_values(&[peer])
+        };
+        (
+            claim(&self.0.peer_slow),
+            claim(&self.0.peer_outbound_queue_depth),
+        )
+    }
+
     /// Set the coalesced-frame backlog buffered for a peer's outbound
     /// writer. Sampled at batch granularity — once per enqueue batch and
     /// once per writer drain pass — never per BGP message.
@@ -6207,6 +6230,12 @@ impl BgpMetrics {
             .set(i64::try_from(count).unwrap_or(i64::MAX));
     }
 
+    /// Detach any previous holder so its final reset cannot touch the new session.
+    #[must_use]
+    pub fn claim_import_retained_routes(&self, peer: &str) -> IntGauge {
+        self.0.import_retained_routes.reap_peer(peer);
+        self.0.import_retained_routes.with_label_values(&[peer])
+    }
     /// Set how many pre-policy routes a session keeps
     /// (`bgp_import_retained_routes`), or drop the series when it keeps none
     /// because the setting is off.
@@ -6900,8 +6929,7 @@ impl BgpMetrics {
             .inc();
     }
 
-    /// Record a session teardown caused by an RFC 9687 send-hold-timer
-    /// expiry (peer stopped draining its TCP socket).
+    /// Count a writer's send-hold expiry even if its session already ended.
     pub fn record_send_hold_expiration(&self, peer: &str) {
         self.0
             .send_hold_expirations
@@ -8140,10 +8168,15 @@ impl BgpMetrics {
     ///
     /// Error path only — the evaluator's hot path never reaches this.
     pub fn record_policy_eval_error(&self, direction: &str, kind: &str) {
+        self.record_policy_eval_errors(direction, kind, 1);
+    }
+
+    /// Publish a batch of failed evaluations, not the number of recipients.
+    pub fn record_policy_eval_errors(&self, direction: &str, kind: &str, count: u64) {
         self.0
             .policy_eval_errors
             .with_label_values(&[direction, kind])
-            .inc();
+            .inc_by(count);
     }
 
     /// Set whether an inbound Enhanced Route Refresh window is active.
@@ -8424,6 +8457,17 @@ impl BgpMetrics {
             .evpn_df_role
             .with_label_values(&[esi, vni.as_str(), "nondf"])
             .set(i64::from(!is_df));
+    }
+
+    /// Remove both current roles for a departed member, keeping its transition counter.
+    pub fn remove_evpn_df_role(&self, esi: &str, vni: u32) {
+        let vni = vni.to_string();
+        for role in ["df", "nondf"] {
+            let _ = self
+                .0
+                .evpn_df_role
+                .remove_label_values(&[esi, vni.as_str(), role]);
+        }
     }
 
     /// Set the single-active AC-gate state gauge for one ESI: the
@@ -10003,6 +10047,25 @@ mod tests {
     }
 
     #[test]
+    fn failed_start_leaves_no_seeded_counter_behind() {
+        let m = BgpMetrics::new();
+        for peer in ["fe80::1%eth0", "fe80::1%eth1"] {
+            m.seed_per_peer_alert_counters(peer);
+            m.seed_bmp_peer_source_drops(peer);
+        }
+        m.reap_peer_identity_series("fe80::1%eth0", "eth0");
+        let text = gather_text(&m);
+        assert!(!text.contains("fe80::1%eth0"), "{text}");
+        for family in [
+            "bgp_session_flaps_total",
+            "bgp_session_established_total",
+            "bmp_source_drops_total",
+        ] {
+            assert!(text.contains(&format!("{family}{{peer=\"fe80::1%eth1\"")));
+        }
+    }
+
+    #[test]
     fn peer_info_publication_does_not_scan_existing_peers() {
         let m = BgpMetrics::new();
         for index in 1..=32 {
@@ -10467,6 +10530,7 @@ mod tests {
         let before = gather_text(&m);
         for line in [
             r#"bmp_loc_rib_source_drops_total{event="route_monitoring",reason="channel_full"} 0"#,
+            r#"bmp_loc_rib_source_drops_total{event="route_monitoring",reason="encode_error"} 0"#,
             r#"bgp_policy_eval_errors_total{direction="export",kind="absent-operand"} 0"#,
             r#"bgp_blackhole_discard_rejected_total{reason="active_limit_exceeded"} 0"#,
             r#"bgp_blackhole_discard_rejected_total{reason="install_rate_limited"} 0"#,

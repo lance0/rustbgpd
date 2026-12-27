@@ -119,6 +119,7 @@ struct SessionTelemetryMetricLease {
     /// `flap_count`; shared with the peer manager across session restarts.
     flap_counter: NeighborCounters,
     active: bool,
+    outbound: Option<(prometheus::IntGauge, prometheus::IntGauge)>,
     state: SessionState,
     established_epoch_open: bool,
     down_reason: Option<SessionDownReason>,
@@ -133,6 +134,7 @@ impl SessionTelemetryMetricLease {
         active: bool,
     ) -> Self {
         Self {
+            outbound: active.then(|| metrics.claim_outbound_gauges(&peer)),
             metrics,
             peer,
             interface,
@@ -167,7 +169,19 @@ impl SessionTelemetryMetricLease {
         self.publish();
     }
 
+    fn claim_outbound(&mut self) {
+        self.outbound
+            .get_or_insert_with(|| self.metrics.claim_outbound_gauges(&self.peer));
+    }
+
+    fn set_slow(&self, slow: bool) {
+        if let Some((flag, _)) = &self.outbound {
+            flag.set(i64::from(slow));
+        }
+    }
+
     fn activate(&mut self, state: SessionState) {
+        self.claim_outbound();
         self.active = true;
         self.state = state;
         self.established_epoch_open = state == SessionState::Established;
@@ -917,7 +931,7 @@ pub(crate) struct PeerSession {
     /// ASPA state.
     validation_retention: Option<validation_retention::ValidationRetention>,
     /// `bgp_import_retained_routes` as this session last set it.
-    retained_routes_published: Option<usize>,
+    retained_routes_published: Option<prometheus::IntGauge>,
 }
 
 /// What the accepted-prefix limits allow on top while import policy runs over
@@ -1455,6 +1469,13 @@ struct AcceptedTransport {
 /// were bound for.
 impl Drop for PeerSession {
     fn drop(&mut self) {
+        if let Some(gauge) = &self.retained_routes_published {
+            gauge.set(0);
+        }
+        self.reset_slow_peer_state();
+        if let Some(bytes) = &self.writer_bytes {
+            bytes.retire();
+        }
         if let Some(connect_task) = self.connect_task.take() {
             connect_task.abort();
         }

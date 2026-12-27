@@ -703,6 +703,15 @@ fn check3_eval_errors_during_paged_reload_match_one_step() {
             fold_full(&mut rx, &mut wire);
 
             let hits = manager.export_policy_for(peer).unwrap().hit_counters();
+            assert_eq!(
+                counter_metric_value(
+                    &manager.metrics,
+                    "bgp_policy_eval_errors_total",
+                    &[("direction", "export"), ("kind", "absent-operand")],
+                ),
+                f64::from(u32::try_from(hits.eval_errors()).unwrap()),
+                "{case:?}, paced={paced}"
+            );
             let fb_after = fallback_counts(&manager.metrics);
             let fb_delta: Vec<_> = fb_after
                 .into_iter()

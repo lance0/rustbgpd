@@ -775,6 +775,8 @@ async fn wedged_session_with_backlog() -> (
     session.config.peer.send_hold_time = 0;
     session.test_install_stream(server);
     establish_test_session(&mut session, 65002).await;
+    // Bind at zero so only a writer drain can signal the first batch.
+    session.sample_outbound_queue_depth();
     let mut frame = vec![0u8; 4096];
     frame[..16].fill(0xff);
     frame[16..18].copy_from_slice(&4096u16.to_be_bytes());
@@ -857,14 +859,13 @@ async fn ordinary_closes_flush_queued_updates_then_end_with_the_notification() {
         let (mut session, cmd_tx, _rib_rx, mut peer) = wedged_session_with_backlog().await;
         let (metrics, label) = (session.metrics.clone(), session.peer_label.clone());
         let mut senders_dropped = session.writer_teardown_tx.as_ref().unwrap().subscribe();
+        session.sample_outbound_queue_depth();
+        assert!(metrics.peer_outbound_queue_depth(&label) > 0, "{path}");
         let session_task = tokio::spawn(async move { session.run().await });
         cmd_tx.send(command).await.unwrap();
         // The close is queued behind the backlog before the peer reads.
         assert!(senders_dropped.changed().await.is_err(), "{path}");
-        assert!(
-            metrics.peer_outbound_queue_depth(&label) > 0,
-            "{path}: the writer sampled its backlog before the close"
-        );
+        assert_eq!(metrics.peer_outbound_queue_depth(&label), 0, "{path}");
 
         let mut wire = Vec::new();
         tokio::time::timeout(Duration::from_secs(15), peer.read_to_end(&mut wire))
@@ -912,6 +913,8 @@ async fn ordinary_closes_flush_queued_updates_then_end_with_the_notification() {
 async fn stop_past_the_flush_budget_discards_the_backlog_and_clears_the_queue_gauge() {
     let (mut session, cmd_tx, _rib_rx, mut peer) = wedged_session_with_backlog().await;
     let (metrics, label) = (session.metrics.clone(), session.peer_label.clone());
+    session.sample_outbound_queue_depth();
+    assert!(metrics.peer_outbound_queue_depth(&label) > 0);
     let mut senders_dropped = session.writer_teardown_tx.as_ref().unwrap().subscribe();
     let session_task = tokio::spawn(async move { session.run().await });
     cmd_tx
@@ -919,7 +922,7 @@ async fn stop_past_the_flush_budget_discards_the_backlog_and_clears_the_queue_ga
         .await
         .unwrap();
     assert!(senders_dropped.changed().await.is_err());
-    assert!(metrics.peer_outbound_queue_depth(&label) > 0);
+    assert_eq!(metrics.peer_outbound_queue_depth(&label), 0);
     // Let the writer, parked in a bulk write, record the close.
     tokio::task::yield_now().await;
     tokio::time::advance(writer::CLOSE_FLUSH_BUDGET + Duration::from_millis(1)).await;

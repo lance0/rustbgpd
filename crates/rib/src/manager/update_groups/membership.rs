@@ -1485,6 +1485,12 @@ impl RibManager {
         if let Some(group) = self.group_ribs.get_mut(&gid)
             && group.members.is_empty()
         {
+            group.pending_eval_errors.publish(&self.metrics, || {
+                crate::manager::replacement_readiness_checkpoint(
+                    &self.replacement_readiness,
+                    false,
+                );
+            });
             group.install_denials(&mut self.denials_told);
         }
         let readiness = &self.replacement_readiness;

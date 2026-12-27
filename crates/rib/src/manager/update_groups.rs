@@ -93,10 +93,10 @@ pub(in crate::manager) use payload::vpn_stage_peak;
 pub(in crate::manager) use payload::{
     AdvEntry, BatchedMemberSupplement, BatchedTransitionInventory, CleanPolicyTransitionInventory,
     CleanPolicyTransitionInventoryBuilder, EvpnGroupDelta, EvpnGroupEntry, EvpnGroupInput,
-    EvpnGroupStageOutput, GroupDelta, GroupEvalAccumulator, GroupStageOutput, LaneDelta,
-    PagedEncodings, PerClientBestPrefixStage, PolicyTransitionGroupStart, PriorGroupSlots,
-    RsTagTransition, RunnerUp, SharedUnicastPayload, VpnGroupDelta, VpnGroupStageOutput,
-    VpnMemberStage, WithdrawnSlot, capture_source_attrs,
+    EvpnGroupStageOutput, GroupDelta, GroupEvalAccumulator, GroupEvalErrors, GroupStageOutput,
+    LaneDelta, PagedEncodings, PerClientBestPrefixStage, PolicyTransitionGroupStart,
+    PriorGroupSlots, RsTagTransition, RunnerUp, SharedUnicastPayload, VpnGroupDelta,
+    VpnGroupStageOutput, VpnMemberStage, WithdrawnSlot, capture_source_attrs,
     emit_evpn_group_deltas_for_member_with_checkpoint,
     emit_group_deltas_for_member_with_checkpoint, emit_lane_deltas_for_member_with_checkpoint,
     emit_pcb_rs_member_with_checkpoint, emit_rs_tag_transitions_with_checkpoint,
@@ -884,6 +884,8 @@ pub(in crate::manager) struct GroupRibOut {
     /// `inc_source`/`dec_source` hygiene). Always empty for plain
     /// groups.
     pub(in crate::manager) lane_counts: AddrMap<PeerId, [usize; 2]>,
+    /// A discarded preparation must not report its private evaluations.
+    pub(in crate::manager) pending_eval_errors: GroupEvalErrors,
     // Group-uniform staging inputs, snapshot at group creation from the
     // first member (all members are key-equal by construction; a key
     // change moves peers to a different group, so these never mutate).
@@ -1214,6 +1216,7 @@ impl GroupRibOut {
             rs_all: PolicyRows::default(),
             rs_count_adjust: AddrMap::default(),
             lane_counts: AddrMap::default(),
+            pending_eval_errors: GroupEvalErrors::default(),
             export_chain,
             dataset_generations,
             is_ebgp,

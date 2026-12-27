@@ -1418,6 +1418,38 @@ impl BatchedTransitionCounters {
     }
 }
 
+/// A failed walk belongs to the chain, not to each client that replays
+/// its verdict. Keep only the bounded kind counts until the group is owned.
+#[derive(Default)]
+pub(in crate::manager) struct GroupEvalErrors(smallvec::SmallVec<[(&'static str, u64); 1]>);
+
+impl GroupEvalErrors {
+    fn add(&mut self, kind: &'static str, count: u64) {
+        if let Some((_, total)) = self.0.iter_mut().find(|(label, _)| *label == kind) {
+            *total += count;
+        } else {
+            self.0.push((kind, count));
+        }
+    }
+
+    pub(in crate::manager) fn absorb(&mut self, other: &mut Self) {
+        for (kind, count) in other.0.drain(..) {
+            self.add(kind, count);
+        }
+    }
+
+    pub(in crate::manager) fn publish(
+        &mut self,
+        metrics: &rustbgpd_telemetry::BgpMetrics,
+        mut checkpoint: impl FnMut(),
+    ) {
+        for (kind, count) in self.0.drain(..) {
+            checkpoint();
+            metrics.record_policy_eval_errors("export", kind, count);
+        }
+    }
+}
+
 /// Export-policy verdicts of one shared staging pass, aggregated by
 /// (decision attribution, action) with a per-source-peer breakdown so each
 /// member can be bumped by `totals − own-sourced` — exactly what the
@@ -1426,6 +1458,7 @@ impl BatchedTransitionCounters {
 /// prometheus lookups (design §6).
 #[derive(Default)]
 pub(in crate::manager) struct GroupEvalAccumulator {
+    pub(in crate::manager) errors: GroupEvalErrors,
     pub(super) totals: Vec<(Option<PolicyLabel>, PolicyAction, u64)>,
     pub(super) per_source: AddrMap<PeerId, Vec<(Option<PolicyLabel>, PolicyAction, u64)>>,
     /// Verdict (and source peer) of the most recent evaluation, consumed
@@ -1513,6 +1546,9 @@ impl GroupEvalAccumulator {
 
     /// Record one chain evaluation for the route sourced by `source`.
     pub(in crate::manager) fn record(&mut self, evaluation: &PolicyEvaluation, source: PeerId) {
+        if let Some(error) = &evaluation.eval_error {
+            self.errors.add(error.kind.label(), 1);
+        }
         bump_eval_row(
             &mut self.totals,
             evaluation.matched_policy.as_ref(),

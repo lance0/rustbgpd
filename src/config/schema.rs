@@ -1671,9 +1671,9 @@ define_neighbor_and_peer_group_configs! {
         max_prefix_warning_percent: Option<u8> {
             neighbor {
                 /// Warning threshold as a percentage (1..=100) of every finite
-                /// max-prefix bound. Crossing it emits one warning log line,
-                /// one session event, and one counter increment per crossing,
-                /// re-armed when usage falls back under; never a teardown.
+                /// max-prefix bound. Each crossing logs a warning and increments
+                /// the counter. A queued event can report several crossings.
+                /// Falling below the threshold re-arms it. Never a teardown.
                 /// Unset warns only at the bound under `max_prefix_action =
                 /// "warning"`.
                 #[schemars(range(min = 1, max = 100))]

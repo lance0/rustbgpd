@@ -209,6 +209,17 @@ async fn claim(candidate: &mut PeerSession) -> bool {
 #[tokio::test]
 async fn committed_candidate_completes_promotion_without_activation() {
     let (mut candidate, mut rib_rx, mut remote) = candidate_waiting_for_verdict().await;
+    candidate.set_retain_pre_policy(true);
+    let metrics = candidate.metrics.clone();
+    let retained = || {
+        metrics
+            .registry()
+            .gather()
+            .into_iter()
+            .find(|family| family.name() == "bgp_import_retained_routes")
+            .map(|family| family.get_metric()[0].get_gauge().get_value())
+    };
+    assert_eq!(retained(), None);
     assert!(claim(&mut candidate).await);
     assert!(candidate.collision_verdict_pending(), "still holding");
     assert_eq!(candidate.fsm.state(), SessionState::OpenConfirm);
@@ -231,6 +242,15 @@ async fn committed_candidate_completes_promotion_without_activation() {
         recv_peer_up_after_export_context(&mut rib_rx).await,
         RibUpdate::PeerUp { session_id: 2, .. }
     ));
+    candidate.publish_retained_routes();
+    assert_eq!(retained(), Some(0.0));
+    candidate
+        .process_update(ipv4_announce(v4_prefix(1), 0, false))
+        .await;
+    candidate.publish_retained_routes();
+    assert_eq!(retained(), Some(1.0));
+    drop(candidate);
+    assert_eq!(retained(), Some(0.0));
 }
 
 /// A candidate that already fell to Idle refuses the claim, so the manager

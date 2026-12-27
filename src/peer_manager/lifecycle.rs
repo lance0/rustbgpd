@@ -4483,12 +4483,18 @@ impl PeerManager {
         // Leaving it for the next endpoint keeps the neighbor's series; only
         // removing its stanza ends them.
         let owner = self.unnumbered_owner_of(peer).map(str::to_owned);
-        let keep_series = owner.as_deref().is_some_and(|interface| {
+        let retained = owner.as_deref().and_then(|name| {
             self.current_config
                 .neighbors
-                .interface_only_on(interface)
-                .is_some()
+                .interface_only_on(name)
+                .map(|neighbor| (name, neighbor))
         });
+        let keep_series = retained.is_some();
+        if let Some((name, neighbor)) = retained
+            && !self.config_snapshot_staged
+        {
+            self.publish_unbound_metrics(name, neighbor);
+        }
         let peer_label = owner
             .as_deref()
             .map_or_else(|| peer.label(), rustbgpd_telemetry::interface_peer_label);

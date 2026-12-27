@@ -999,6 +999,36 @@ impl ImportAttrMemo {
 }
 
 impl PeerSession {
+    /// The complete frame failed before `parse_revised` could see it.
+    pub(super) fn record_update_length_reset(&self, error: &rustbgpd_wire::DecodeError) {
+        record_malformed_update(
+            &self.metrics,
+            &self.peer_label,
+            &[(None, malformed_decode_reason(error))],
+            MalformedUpdateDisposition::SessionReset,
+        );
+    }
+
+    fn record_recoverable_nlri_discards(
+        &mut self,
+        evpn_discarded: rustbgpd_wire::EvpnNlriDiscardObservations,
+        bgpls_discarded: u32,
+    ) {
+        for (route_type, discarded) in evpn_discarded {
+            self.record_evpn_discard(route_type, discarded);
+        }
+        if bgpls_discarded > 0 {
+            debug!(
+                peer = %self.peer_label,
+                family = "bgp_ls",
+                discarded = bgpls_discarded,
+                "discarded malformed BGP-LS NLRIs with noncanonical descriptors"
+            );
+            self.metrics
+                .record_bgpls_nlri_discarded(&self.peer_label, u64::from(bgpls_discarded));
+        }
+    }
+
     /// Keep every discard observable without warning on every UPDATE.
     pub(super) fn record_evpn_discard(&mut self, route_type: u8, discarded: u32) {
         self.metrics.record_evpn_nlri_discarded_by_type(
@@ -3035,9 +3065,6 @@ impl PeerSession {
                             })
                     });
         }
-        for (route_type, discarded) in evpn_discarded {
-            self.record_evpn_discard(route_type, discarded);
-        }
         let coalesced_duplicates = revised.coalesced_duplicates;
         if !malformed.is_empty()
             && let Some(update) = update
@@ -3067,22 +3094,6 @@ impl PeerSession {
         // RFC 7606 §3 (h): when multiple attribute errors exist, the approach
         // with the strongest action wins.
         let mut disposition = malformed.iter().map(|m| m.disposition).max();
-        // Observe recoverable BGP-LS NLRI discards (RFC 9552 fault management,
-        // PR #616): known NLRIs with noncanonical descriptors are dropped
-        // while the session survives. Fatal framing errors take the Err arm
-        // above, so this counter never conflates the two.
-        if parsed.bgpls_nlri_discarded > 0 {
-            debug!(
-                peer = %self.peer_label,
-                family = "bgp_ls",
-                discarded = parsed.bgpls_nlri_discarded,
-                "discarded malformed BGP-LS NLRIs with noncanonical descriptors"
-            );
-            self.metrics.record_bgpls_nlri_discarded(
-                &self.peer_label,
-                u64::from(parsed.bgpls_nlri_discarded),
-            );
-        }
         // 2. Semantic validation. Two distinct MP_REACH_NLRI facts feed
         // two different consumers and must not be conflated: the
         // attribute validator keys mandatory-attribute rules off
@@ -3254,6 +3265,7 @@ impl PeerSession {
                 }
                 return;
             }
+            self.record_recoverable_nlri_discards(evpn_discarded, parsed.bgpls_nlri_discarded);
             let (warn, malformed_updates) = self.log_malformed_update(
                 ErrorDisposition::TreatAsWithdraw,
                 &deferred,
@@ -3288,6 +3300,7 @@ impl PeerSession {
             .await;
             return;
         }
+        self.record_recoverable_nlri_discards(evpn_discarded, parsed.bgpls_nlri_discarded);
         self.normalize_scoped_link_local_next_hops(&mut parsed);
         // draft-ietf-sidrops-aspa-verification-34 §5.1: rustbgpd applies the
         // RFC 4271 §6.3 first-AS check before ASPA verification and treats a

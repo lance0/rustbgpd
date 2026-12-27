@@ -95,7 +95,9 @@ The recipe edits temporary copies of the model and checks only the named invaria
 
 ## Action map
 
-Functions are in `src/evpn_segment.rs` unless noted.
+Functions are in `src/evpn_segment.rs` unless noted. The model tracks election
+roles, not metric samples. A drained member reports non-DF but holds no
+elected role. Removing the member deletes its samples.
 
 | Model | Implementation |
 |---|---|
@@ -105,7 +107,7 @@ Functions are in `src/evpn_segment.rs` unless noted.
 | `Current`, `Continue` | `segment_intent_is_current` and the early return after each reply |
 | `Boot` | `segment_loop` up to `initial_startup` |
 | `Adopt` | `refresh_segment_dependencies`, `apply_runtime_snapshot`, and the binding branch of `segment_loop` |
-| `Withdraw`, `Withdrawn` | `drain_segment_state` |
+| `Withdraw`, `Withdrawn` | `drain_segment_state` and `withdraw_segment_routes` |
 | `Prepare` | `prepare_segment_startup` |
 | `StartTurn` | `startup_segment_state` |
 | `Elect`, `Unsent`, `Type4Acked`, `EadAcked` | `originate_owed` |

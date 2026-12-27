@@ -133,6 +133,75 @@ pub(super) fn route_without_origin_as(prefix: Prefix, local_pref: u32) -> Route 
     no_origin_as
 }
 
+fn export_errors(manager: &RibManager) -> f64 {
+    counter_metric_value(
+        &manager.metrics,
+        "bgp_policy_eval_errors_total",
+        &[("direction", "export"), ("kind", "absent-operand")],
+    )
+}
+
+fn shared_export_failure(per_client: bool) {
+    let (mut manager, _tx, _) = fixture(0);
+    let chain = rpol_chain(
+        "policy p { term t { set med route.origin-as; accept } }",
+        &rustbgpd_policy::datasets::DatasetBindings::new(),
+    );
+    let mut clients = [1, 2].map(|n| {
+        let (tx, rx) = mpsc::channel(8);
+        let mut up = test_peer_up(receiver(n), 1, tx);
+        let RibUpdate::PeerUp {
+            export_policy,
+            per_client_best,
+            ..
+        } = &mut up
+        else {
+            unreachable!()
+        };
+        *export_policy = Some(chain.clone());
+        *per_client_best = per_client;
+        manager.handle_update(up);
+        rx
+    });
+    finish(&mut manager);
+    let gid = manager.grouped_member_of(receiver(1)).unwrap();
+    assert_eq!(manager.grouped_member_of(receiver(2)), Some(gid));
+    let prefix = prefixes(1)[0];
+    let mut input = route(prefix, SOURCE, 100);
+    input.origin_type = crate::route::RouteOrigin::Ibgp;
+    input.attributes = AttrSet::new(vec![PathAttribute::AsPath(AsPath { segments: vec![] })]);
+    manager.handle_update(test_routes_received(peer_v4(SOURCE), vec![input]));
+    drain_route_chunks(&mut manager);
+    for rx in &mut clients {
+        assert!(std::iter::from_fn(|| rx.try_recv().ok()).all(|u| u.announce.is_empty()));
+    }
+    let hits = manager
+        .export_policy_for(receiver(1))
+        .unwrap()
+        .hit_counters()
+        .clone();
+    assert_eq!(hits.eval_errors(), 1);
+    assert_eq!(export_errors(&manager), 1.0);
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_explain_advertised_route(receiver(2), prefix, None, false, None, reply);
+    assert_eq!(
+        response.try_recv().unwrap().unwrap().decision,
+        crate::update::ExplainDecision::Deny
+    );
+    assert_eq!(hits.eval_errors(), 1);
+    assert_eq!(export_errors(&manager), 1.0);
+}
+
+#[test]
+fn grouped_export_failure_counts_once() {
+    shared_export_failure(false);
+}
+
+#[test]
+fn grouped_per_client_export_failure_counts_once() {
+    shared_export_failure(true);
+}
+
 #[test]
 fn policy_founder_discards_superseded_evaluation_error() {
     let (mut manager, _tx, inventory) = fixture(1200);
@@ -166,6 +235,7 @@ fn policy_founder_discards_superseded_evaluation_error() {
     assert_eq!(hits.evals(), inventory.len() as u64);
     assert_eq!(hits.eval_errors(), 0);
     assert!(hits.last_error().is_none());
+    assert_eq!(export_errors(&manager), 0.0);
 }
 
 #[test]
@@ -279,6 +349,7 @@ fn policy_founder_uses_authoritative_order_for_multiple_errors() {
     assert_eq!(hits.evals(), inventory.len() as u64);
     assert_eq!(hits.eval_errors(), 2);
     assert!(hits.last_error().is_some());
+    assert_eq!(export_errors(&manager), 2.0);
     assert_eq!(
         retained_policy_rejection_keys(&manager, receiver(1)).len(),
         2

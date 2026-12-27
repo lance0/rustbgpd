@@ -1006,7 +1006,8 @@ expectation does not count an evaluation error as a pass.
 **Update-group note.** `peer.asn` as an operand (guard or computed
 `set` value) reads peer identity and keeps its peers out of shared
 update groups; arithmetic over route fields alone never disqualifies
-grouping.
+grouping. When an update group shares a failed export evaluation, the
+Prometheus error counter increases once, not once per group member.
 
 Migration example — BIRD's arithmetic filters are the natural
 comparison. A BIRD MED-dampening filter:

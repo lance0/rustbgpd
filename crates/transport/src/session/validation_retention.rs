@@ -1553,24 +1553,42 @@ impl PeerSession {
         (replaying, self.retention_sweeping())
     }
 
-    /// Bring `bgp_import_retained_routes` up to date. A setting that is off
-    /// has no series, and a session yet to be Established leaves the one of
-    /// the session it may replace alone.
+    /// An ordinary turn before the first establishment must not claim the
+    /// label of a session this actor may replace.
     pub(super) fn publish_retained_routes(&mut self) {
-        let count = self
-            .validation_retention
-            .as_ref()
-            .filter(|_| self.config.retain_pre_policy)
-            .map(|store| store.held(Afi::Ipv4) + store.held(Afi::Ipv6));
-        if count == self.retained_routes_published
-            || self.retained_routes_published.is_none()
-                && self.fsm.state() != SessionState::Established
+        if self.retained_routes_published.is_some()
+            || (self.config.retain_pre_policy && self.fsm.state() == SessionState::Established)
+        {
+            self.sync_owned_retained_routes();
+        }
+    }
+
+    /// The manager's ownership handoff and a live setting change also
+    /// publish the empty store before the first connection. Collision
+    /// candidates receive setting changes too, but do not own the gauge.
+    pub(super) fn sync_owned_retained_routes(&mut self) {
+        if !self.session_telemetry_metric_lease.active
+            && !self.established.registration().promotion_committed()
         {
             return;
         }
-        self.metrics
-            .set_import_retained_routes(&self.peer_label, count);
-        self.retained_routes_published = count;
+        if self.config.retain_pre_policy {
+            let count = self
+                .validation_retention
+                .as_ref()
+                .map_or(0, |store| store.held(Afi::Ipv4) + store.held(Afi::Ipv6));
+            let gauge = self
+                .retained_routes_published
+                .get_or_insert_with(|| self.metrics.claim_import_retained_routes(&self.peer_label));
+            let count = i64::try_from(count).unwrap_or(i64::MAX);
+            if gauge.get() != count {
+                gauge.set(count);
+            }
+        } else {
+            self.retained_routes_published = None;
+            self.metrics
+                .set_import_retained_routes(&self.peer_label, None);
+        }
     }
 
     /// Whether the run loop has a refresh sweep to advance. It sends nothing,
@@ -2308,6 +2326,7 @@ impl PeerSession {
             return;
         }
         self.apply_configured_retention();
+        self.sync_owned_retained_routes();
         if let Some(store) = self.validation_retention.as_mut().filter(|_| retain) {
             // The RPKI rule may have kept the store, but readers see the
             // setting start over.

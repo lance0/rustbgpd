@@ -339,6 +339,8 @@ pub(crate) struct UnnumberedRuntime {
     /// The discovery actor could not be started, or a listener GTSM change
     /// failed: try again then.
     spawn_retry_at: Option<tokio::time::Instant>,
+    /// Configured metric owners before discovery can create their ports.
+    awaiting_discovery: Vec<String>,
     /// GTSM at the BGP listener. Kept here, not on [`Unnumbered`], so
     /// discovery started by a reload or transaction has it too.
     gtsm: Option<LearnedGtsmUpdate>,
@@ -411,6 +413,7 @@ impl Default for UnnumberedRuntime {
         Self {
             config_due: false,
             spawn_retry_at: None,
+            awaiting_discovery: Vec::new(),
             gtsm: None,
             gtsm_outbound_raised: false,
             gtsm_selectors: BTreeSet::new(),
@@ -705,6 +708,7 @@ impl PeerManager {
     pub(crate) fn with_unnumbered(mut self, mut unnumbered: Unnumbered) -> Self {
         for neighbor in self.current_config.neighbors.interface_only() {
             if let Some(interface) = neighbor.interface.clone() {
+                self.publish_unbound_metrics(&interface, neighbor);
                 unnumbered.discovery.start(&interface);
                 unnumbered.ports.insert(interface, Port::default());
             }
@@ -1225,6 +1229,43 @@ impl PeerManager {
             .get(interface)?
             .bound
             .clone()
+    }
+
+    /// With no endpoint, use the configured identity and the same explicit
+    /// policy presence as the neighbor listing. Never label a peer with the
+    /// placeholder address used to resolve unbound session settings.
+    pub(super) fn publish_unbound_metrics(&self, name: &str, neighbor: &crate::config::Neighbor) {
+        use rustbgpd_api::peer_types::Rfc8212PolicyStatus;
+
+        let config = &self.current_config;
+        let Ok((import, export)) = config.explicit_policy_presence(neighbor) else {
+            return;
+        };
+        let asn = neighbor.remote_asn.resolve(config.global.asn);
+        let enforced =
+            config.rfc8212_posture().policy_effective && config.rfc8212_external_asn(asn);
+        let missing = |present| {
+            super::snapshot::rfc8212_presence_status(enforced, present)
+                == Rfc8212PolicyStatus::Missing
+        };
+        let label = rustbgpd_telemetry::interface_peer_label(name);
+        self.metrics
+            .set_rfc8212_missing_policy(&label, missing(import), missing(export));
+        self.metrics.set_peer_info(
+            &label,
+            name,
+            asn,
+            neighbor.description.as_deref().unwrap_or(&label),
+            neighbor.peer_group.as_deref().unwrap_or(""),
+        );
+        let retain = neighbor.retain_pre_policy.or_else(|| {
+            config
+                .peer_groups
+                .get(neighbor.peer_group.as_deref()?)?
+                .retain_pre_policy
+        });
+        self.metrics
+            .set_import_retained_routes(&label, retain.unwrap_or(false).then_some(0));
     }
 
     /// One row per interface-only neighbor with no bound peer, for neighbor
@@ -1804,6 +1845,25 @@ impl PeerManager {
         .await;
     }
 
+    /// Start discovery or schedule another attempt while ports remain configured.
+    fn start_unnumbered_discovery(&mut self) -> bool {
+        let config = crate::unnumbered_discovery_config(&self.current_config);
+        match (self.unnumbered_runtime.spawn)(config, self.metrics.clone()) {
+            Ok((discovery, events)) => {
+                info!("unnumbered: starting Router Advertisement discovery");
+                self.unnumbered = Some(Box::new(Unnumbered::new(discovery, events)));
+                true
+            }
+            Err(error) => {
+                error!(%error, "unnumbered: could not start discovery for an added interface-only neighbor; retrying");
+                self.unnumbered_runtime
+                    .spawn_retry_at
+                    .get_or_insert_with(|| tokio::time::Instant::now() + RECONCILE_RETRY);
+                false
+            }
+        }
+    }
+
     /// Add, remove and rebind ports against `current_config`.
     async fn sync_unnumbered_ports(&mut self) {
         if self.limit_trial.is_none() {
@@ -1817,21 +1877,22 @@ impl PeerManager {
         if crate::interface_only_gtsm(&self.current_config) {
             self.raise_gtsm_outbound_v6();
         }
-        let configured: BTreeMap<String, Option<BindTimeProjection>> = self
+        let configured: BTreeMap<_, _> = self
             .current_config
             .neighbors
             .interface_only()
             .iter()
-            .filter_map(|neighbor| {
+            .enumerate()
+            .filter_map(|(index, neighbor)| {
                 Some((
                     neighbor.interface.clone()?,
-                    self.current_config.bind_time_settings(neighbor),
+                    (index, self.current_config.bind_time_settings(neighbor)),
                 ))
             })
             .collect();
         // A deleted port's state follows edits as a port's does, also while
         // it waits for discovery to start.
-        for (name, settings) in &configured {
+        for (name, (_, settings)) in &configured {
             if let Some(settings) = settings
                 && let Some(deleted) = self.unnumbered_runtime.trial_deleted.get_mut(name)
                 && let Some(mut held) = deleted.held.take()
@@ -1848,7 +1909,7 @@ impl PeerManager {
             .map(|unnumbered| unnumbered.ports.keys().cloned().collect())
             .unwrap_or_default();
         for name in &existing {
-            let Some(settings) = configured.get(name) else {
+            let Some((index, settings)) = configured.get(name) else {
                 self.remove_port(name).await;
                 continue;
             };
@@ -1861,42 +1922,44 @@ impl PeerManager {
                 self.rebind_reconfigured_port(name, settings.as_ref()).await;
             }
             self.restore_trial_deleted_port(name);
-            self.sync_bound_description(name);
+            self.sync_interface_metrics(name, *index);
             if let Some(settings) = settings {
                 self.sync_interface_restart_policy(name, settings.1.is_some(), settings.2);
             }
         }
         self.remove_stale_gtsm_selectors();
-        let added: Vec<&String> = configured
-            .keys()
-            .filter(|name| !existing.contains(name))
+        let added: Vec<_> = configured
+            .iter()
+            .filter_map(|(name, (index, _))| (!existing.contains(name)).then_some((name, *index)))
             .collect();
-        if !added.is_empty() && self.unnumbered.is_none() {
-            let config = crate::unnumbered_discovery_config(&self.current_config);
-            match (self.unnumbered_runtime.spawn)(config, self.metrics.clone()) {
-                Ok((discovery, events)) => {
-                    info!("unnumbered: starting Router Advertisement discovery");
-                    self.unnumbered = Some(Box::new(Unnumbered::new(discovery, events)));
-                }
-                Err(error) => {
-                    error!(%error, "unnumbered: could not start discovery for an added interface-only neighbor; retrying");
-                    // Retried until it starts or the neighbors are removed.
-                    self.unnumbered_runtime
-                        .spawn_retry_at
-                        .get_or_insert_with(|| tokio::time::Instant::now() + RECONCILE_RETRY);
-                    return;
-                }
+        for name in self.unnumbered_runtime.awaiting_discovery.drain(..) {
+            if !configured.contains_key(&name) {
+                let label = rustbgpd_telemetry::interface_peer_label(&name);
+                self.metrics.reap_peer_identity_series(&label, &name);
+                self.metrics.reap_peer_series(&label);
             }
         }
+        for &(name, index) in &added {
+            self.publish_unbound_metrics(
+                name,
+                &self.current_config.neighbors.interface_only()[index],
+            );
+        }
+        if !added.is_empty() && self.unnumbered.is_none() && !self.start_unnumbered_discovery() {
+            self.unnumbered_runtime
+                .awaiting_discovery
+                .extend(added.into_iter().map(|(name, _)| name.clone()));
+            return;
+        }
         if let Some(unnumbered) = self.unnumbered.as_mut() {
-            for name in &added {
+            for (name, _) in &added {
                 info!(interface = %name, "unnumbered: interface-only neighbor added");
                 unnumbered.discovery.start(name);
                 unnumbered.ports.insert((*name).clone(), Port::default());
             }
             unnumbered.reconcile_due = true;
         }
-        for name in added {
+        for (name, _) in added {
             self.restore_trial_deleted_port(name);
         }
         self.feed_unnumbered_links();
@@ -1930,12 +1993,12 @@ impl PeerManager {
         port.graceful_shutdown = deleted.graceful_shutdown;
     }
 
-    /// A label needs no rebind.
-    fn sync_bound_description(&mut self, name: &str) {
-        let Some(key) = self.port_mut(name).bound.clone() else {
-            return;
-        };
-        let Some(record) = self.current_config.neighbor_record(&key) else {
+    /// A label needs no rebind. A bound session owns its installed policy gauges.
+    fn sync_interface_metrics(&mut self, name: &str, index: usize) {
+        let bound = self.port_mut(name).bound.clone();
+        let record = &self.current_config.neighbors.interface_only()[index];
+        let Some(key) = bound else {
+            self.publish_unbound_metrics(name, record);
             return;
         };
         let description = (record.description.clone()).unwrap_or_else(|| key.address.to_string());

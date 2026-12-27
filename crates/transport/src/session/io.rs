@@ -357,12 +357,15 @@ impl PeerSession {
     /// climbing backlog here. Both `max_capacity` and `capacity` are cheap
     /// atomic reads. No-op while disconnected.
     pub(super) fn sample_outbound_queue_depth(&mut self) {
-        if let Some(tx) = &self.writer_bulk_tx {
-            let depth = tx.max_capacity().saturating_sub(tx.capacity());
-            self.metrics.set_peer_outbound_queue_depth(
-                &self.peer_label,
-                i64::try_from(depth).unwrap_or(i64::MAX),
-            );
+        if let (Some(tx), Some((_, depth))) = (
+            &self.writer_bulk_tx,
+            &self.session_telemetry_metric_lease.outbound,
+        ) {
+            if let Some(bytes) = &self.writer_bytes {
+                bytes.sample_depth(tx, depth);
+            } else {
+                depth.set(i64::try_from(tx.max_capacity() - tx.capacity()).unwrap_or(i64::MAX));
+            }
         }
         if let Some(bytes) = &self.writer_bytes {
             bytes.publish();
@@ -419,7 +422,7 @@ impl PeerSession {
                     >= std::time::Duration::from_secs(u64::from(self.config.slow_peer_duration))
             {
                 self.slow_peer = true;
-                self.metrics.set_peer_slow(&self.peer_label, true);
+                self.session_telemetry_metric_lease.set_slow(true);
                 warn!(
                     peer = %self.peer_label,
                     depth,
@@ -434,7 +437,7 @@ impl PeerSession {
             self.slow_peer_backlog_since = None;
             if self.slow_peer {
                 self.slow_peer = false;
-                self.metrics.set_peer_slow(&self.peer_label, false);
+                self.session_telemetry_metric_lease.set_slow(false);
                 warn!(
                     peer = %self.peer_label,
                     depth,
@@ -485,7 +488,7 @@ impl PeerSession {
         self.slow_peer_isolation_sent = false;
         if self.slow_peer {
             self.slow_peer = false;
-            self.metrics.set_peer_slow(&self.peer_label, false);
+            self.session_telemetry_metric_lease.set_slow(false);
         }
     }
 
@@ -1334,6 +1337,11 @@ impl PeerSession {
                         error = %e,
                         "decode error"
                     );
+                    if established
+                        && matches!(e, rustbgpd_wire::DecodeError::UpdateLengthMismatch { .. })
+                    {
+                        self.record_update_length_reset(&e);
+                    }
                     self.drive_fsm(Event::DecodeError(e)).await;
                     break;
                 }

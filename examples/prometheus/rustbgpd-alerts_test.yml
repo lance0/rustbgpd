@@ -1353,15 +1353,14 @@ tests:
               cache: "192.0.2.10:3323"
               instance: "edge1:9179"
             exp_annotations:
-              summary: "RPKI cache 192.0.2.10:3323 retained data expires in 28m 40s"
+              summary: "RPKI cache 192.0.2.10:3323 estimated time to expiry: 28m 40s"
               description: >-
                 rustbgpd on edge1:9179 has had no new RTR End of Data
                 from cache 192.0.2.10:3323 for over three quarters of its
-                effective expire (bgp_rpki_cache_effective_expire_seconds); the
-                retained contribution stops counting for validation in
-                28m 40s unless the cache delivers a fresh
-                End of Data. Run rbgp rpki caches for its session state and age,
-                and check the cache and the path to it.
+                latest client interval (bgp_rpki_cache_effective_expire_seconds).
+                During resync the retained data can have a different deadline.
+                Run rbgp rpki caches for its session state and age, and check the
+                cache and the path to it.
       - eval_time: 14m
         alertname: RpkiCacheDataNearExpiry
         exp_alerts: []
@@ -1401,8 +1400,8 @@ tests:
                 rustbgpd on edge1:9179 has had no RTR session to cache
                 192.0.2.10:3323 for 15 minutes. While this cache's
                 bgp_rpki_cache_end_of_data_ready is 1, its last accepted
-                contribution is still used for validation until the effective
-                expire (bgp_rpki_cache_effective_expire_seconds) passes; at 0 it
+                contribution is still used for validation until its original
+                deadline unless replaced or flushed first. At 0 it
                 was flushed or expired and no longer contributes. Run rbgp rpki
                 caches for its state and age, and check the cache and the path to it.
           - exp_labels:
@@ -1415,8 +1414,8 @@ tests:
                 rustbgpd on edge1:9179 has had no RTR session to cache
                 192.0.2.12:3323 for 15 minutes. While this cache's
                 bgp_rpki_cache_end_of_data_ready is 1, its last accepted
-                contribution is still used for validation until the effective
-                expire (bgp_rpki_cache_effective_expire_seconds) passes; at 0 it
+                contribution is still used for validation until its original
+                deadline unless replaced or flushed first. At 0 it
                 was flushed or expired and no longer contributes. Run rbgp rpki
                 caches for its state and age, and check the cache and the path to it.
       - eval_time: 16m
@@ -2435,10 +2434,9 @@ tests:
               description: >-
                 bgp_send_hold_expirations_total for peer 192.0.2.50 on
                 edge1:9179 increased by 1 in the last 10 minutes. The RFC 9687
-                send-hold timer expired because the peer stopped draining its
-                TCP socket, so rustbgpd tore down the session without a
-                NOTIFICATION; inspect the writer and peer before allowing the
-                session to recover.
+                send-hold timer expired while writing to the peer. Check the writer
+                and peer, then check the session history: the writer can report an
+                expiry after the session has ended for another reason.
           - exp_labels:
               severity: critical
               peer: 192.0.2.51
@@ -2448,10 +2446,9 @@ tests:
               description: >-
                 bgp_send_hold_expirations_total for peer 192.0.2.51 on
                 edge1:9179 increased by 1 in the last 10 minutes. The RFC 9687
-                send-hold timer expired because the peer stopped draining its
-                TCP socket, so rustbgpd tore down the session without a
-                NOTIFICATION; inspect the writer and peer before allowing the
-                session to recover.
+                send-hold timer expired while writing to the peer. Check the writer
+                and peer, then check the session history: the writer can report an
+                expiry after the session has ended for another reason.
           - exp_labels:
               severity: critical
               peer: 192.0.2.52
@@ -2461,10 +2458,9 @@ tests:
               description: >-
                 bgp_send_hold_expirations_total for peer 192.0.2.52 on
                 edge1:9179 increased by 1 in the last 10 minutes. The RFC 9687
-                send-hold timer expired because the peer stopped draining its
-                TCP socket, so rustbgpd tore down the session without a
-                NOTIFICATION; inspect the writer and peer before allowing the
-                session to recover.
+                send-hold timer expired while writing to the peer. Check the writer
+                and peer, then check the session history: the writer can report an
+                expiry after the session has ended for another reason.
       - eval_time: 21m
         alertname: BgpSendHoldExpired
         exp_alerts: []
@@ -3087,10 +3083,9 @@ tests:
                 rustbgpd on rs1:9179 has waited 15 minutes for a
                 full table from cache 192.0.2.11:3323 after a recovered VRP
                 manager panic. Until its expire, validation uses that cache's
-                last applied data, unrefreshed
-                (bgp_rpki_cache_end_of_data_age_seconds against
-                bgp_rpki_cache_effective_expire_seconds); after it the cache
-                contributes nothing. Check
+                last applied data. Its deadline can differ from the latest
+                client interval, so the near-expiry alert can miss expiry.
+                Check
                 bgp_rpki_task_restarts_total{task="vrp_manager"} for repeated
                 panics, and run rbgp rpki caches for the cache's session state.
       - eval_time: 32m
