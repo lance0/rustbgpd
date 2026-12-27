@@ -11,8 +11,8 @@ codec claim.
 
 - Registry: [IANA BGP Path Attributes](https://www.iana.org/assignments/bgp-parameters/bgp-parameters.xhtml#bgp-parameters-2)
 - CSV: `https://www.iana.org/assignments/bgp-parameters/bgp-parameters-2.csv`
-- Registry snapshot: 2026-09-22 (live-verified 2026-09-22)
-- SHA-256: `b04771e1948af2e2682bae76ecff9b957c7c4ccc93e32b31efcec086281005a0`
+- Registry snapshot: 2026-12-27 (live-verified 2026-12-27)
+- SHA-256: `69fe892ca4f21b70383111a49da15aeea2c7fc97b417c57958e1516d37c0ed51`
 - Normative anchors: [RFC 4271 §§4.3, 5](https://www.rfc-editor.org/rfc/rfc4271), [RFC 7606 §§2, 3, 5.2, 7.1-7.10, 7.16](https://www.rfc-editor.org/rfc/rfc7606), [RFC 9012 §§2, 11, 13](https://www.rfc-editor.org/rfc/rfc9012), [RFC 6368 §5](https://www.rfc-editor.org/rfc/rfc6368), [RFC 9234 §5](https://www.rfc-editor.org/rfc/rfc9234), [RFC 7311](https://www.rfc-editor.org/rfc/rfc7311), [RFC 9552](https://www.rfc-editor.org/rfc/rfc9552), and [RFC 8669 §3](https://www.rfc-editor.org/rfc/rfc8669).
 
 Manual live comparison (never run by normal CI): download the CSV with
@@ -42,11 +42,11 @@ octet from 0 through 255 to appear exactly once with no blank cell.
 | 9 | ORIGINATOR_ID | optional non-transitive; flags `0x80`; RFC 7606 §7.9 | typed round-trip; from an external neighbor attribute-discard when well formed, on a length error, or with only Partial set, before the route is stored and selected, and the reflection-loop check does not act on it; a wrong Optional/Transitive flag class is treat-as-withdraw from any neighbor; malformed from iBGP is treat-as-withdraw | core matrix below |
 | 10 | CLUSTER_LIST | optional non-transitive; flags `0x80`; value is a non-empty multiple of four octets; RFC 4456 §8 / RFC 7606 §7.10 | typed round-trip; from an external neighbor attribute-discard when well formed, on a length error, or with only Partial set, before the route is stored and selected, and the reflection-loop check does not act on it; a wrong Optional/Transitive flag class is treat-as-withdraw from any neighbor; malformed from iBGP is treat-as-withdraw | core matrix below |
 | 11 | DPA (deprecated) | pending follow-up audit | pending follow-up audit | IANA CSV digest above |
-| 12 | ADVERTISER (historic) (deprecated) | pending follow-up audit | pending follow-up audit | IANA CSV digest above |
+| 12 | ADVERTISER  (historic) (deprecated) | pending follow-up audit | pending follow-up audit | IANA CSV digest above |
 | 13 | RCID_PATH / CLUSTER_ID (Historic) (deprecated) | pending follow-up audit | pending follow-up audit | IANA CSV digest above |
 | 14 | MP_REACH_NLRI | optional non-transitive; flags `0x80`; RFC 4760 §3; RFC 7606 §§5.3, 7.11 | typed per-family decode/encode; structural, flag, or embedded-NLRI failure and duplicate attributes are session-reset | wire framing matrix and transport reset proof |
 | 15 | MP_UNREACH_NLRI | optional non-transitive; flags `0x80`; RFC 4760 §4; RFC 7606 §§5.3, 7.11 | typed per-family decode/encode; structural, flag, or embedded-NLRI failure and duplicate attributes are session-reset; empty NLRI is MP End-of-RIB only for a negotiated family other than IPv4 unicast | wire framing matrix and transport reset proof |
-| 16 | EXTENDED COMMUNITIES | optional transitive; flags `0xc0`; values are eight-octet communities; RFC 4360 / RFC 7606 §7.14 | typed canonical + Partial round-trip; Extended Length and reserved low bits canonicalize; malformed length is treat-as-withdraw | typed-Partial matrix |
+| 16 | EXTENDED COMMUNITIES | optional transitive; flags `0xc0`; values are eight-octet communities; RFC 4360 / draft-ietf-idr-rfc4360-bis-09 / RFC 7606 §7.14 | typed canonical + Partial round-trip; Extended Length and reserved low bits canonicalize; malformed length is treat-as-withdraw | typed-Partial matrix |
 | 17 | AS4_PATH | optional transitive; flags `0xc0`; RFC 6793 §§3, 4.2.3, 6; RFC 7607 §2; RFC 9774 §3 | from a two-octet-AS peer, merged into AS_PATH and then removed, or ignored when it counts more ASNs than AS_PATH; from a four-octet-AS peer, attribute-discard; a duplicate, a malformed length or segment, or AS 0 is attribute-discard; AS_CONFED_SEQUENCE segments are dropped; AS_SET, AS_CONFED_SET or a wrong flag class is treat-as-withdraw | `legacy_as4_reconstruction_count_guard_matrix`, `malformed_as4_path_strict_framing_matrix` and `revised_rfc9774_prohibits_set_segments_in_as_path_and_as4_path` in `crates/wire/src/attribute.rs` |
 | 18 | AS4_AGGREGATOR | optional transitive; flags `0xc0`; RFC 6793 §§3, 4.2.3, 6; RFC 7607 §2 | from a two-octet-AS peer, becomes AGGREGATOR and is then removed; ignored together with AS4_PATH when AGGREGATOR carries an ASN other than AS_TRANS; from a four-octet-AS peer, attribute-discard; a duplicate, a length other than 8, or AS 0 is attribute-discard; a wrong flag class is treat-as-withdraw | `malformed_as4_compatibility_values_are_attribute_discard` and `rfc7607_as4_aggregator_zero_is_discarded` in `crates/wire/src/attribute.rs` |
 | 19 | SAFI Specific Attribute (SSA) (deprecated) | pending follow-up audit | pending follow-up audit | IANA CSV digest above |
@@ -64,12 +64,12 @@ octet from 0 through 255 to appear exactly once with no blank cell.
 | 31 | Deprecated | pending follow-up audit | pending follow-up audit | IANA CSV digest above |
 | 32 | LARGE_COMMUNITY | optional transitive; flags `0xc0`; values are twelve-octet communities; RFC 8092 §6 | typed canonical + Partial round-trip; duplicate values normalize first-seen; malformed length is treat-as-withdraw | typed-Partial matrix |
 | 33 | BGPsec_Path | optional non-transitive; flags `0x80`; RFC 8205 | payload semantics unsupported; correct class ignored; wrong class is treat-as-withdraw | assigned-class matrix below |
-| 34 | BGP Community Container Attribute (temporary assignment in the live IANA registry) | optional transitive; flags `0xc0`; draft-ietf-idr-wide-bgp-communities-11 (work in progress) | opaque retention with Partial on egress; bounded container, Type 1 subtype, atom, and prefix framing; wrong class, malformed framing, or a duplicate attribute is treat-as-withdraw | Community Container framing matrix below; this is not a stable standards-support claim |
+| 34 | BGP Community Container Attribute (TEMPORARY - registered 2017-07-28, extension registered 2024-08-22, expires 2025-07-28) | optional transitive; flags `0xc0`; draft-ietf-idr-wide-bgp-communities-11 (temporary assignment expired 2025-07-28) | opaque retention with Partial on egress; bounded container, Type 1 subtype, atom, and prefix framing; wrong class, malformed framing, or a duplicate attribute is treat-as-withdraw | Community Container framing matrix below; this is not a stable standards-support claim |
 | 35 | Only to Customer (OTC) | optional transitive; flags `0xc0`; exactly one four-octet ASN; RFC 9234 §5 | typed ASN + Partial round-trip; Extended Length and reserved low bits canonicalize; wrong class or length is treat-as-withdraw | OTC codec and transport matrices |
 | 36 | BGP Domain Path (D-PATH) | optional transitive; flags `0xc0`; RFC 10039 §§4, 11 restrict supporting speakers to IPVPN (SAFI 128) and EVPN (SAFI 70) | framing-only opaque transit on all families; malformed framing is treat-as-withdraw; no interworking semantics | assigned framing matrix and D-PATH boundary below |
 | 37 | SFP attribute | optional transitive; flags `0xc0`; RFC 9015 §3.2.1 | opaque retention with TLV, Hop, and Hop sub-TLV framing; malformed is treat-as-withdraw | assigned framing matrix below |
 | 38 | BFD Discriminator | optional transitive; flags `0xc0`; RFC 9026 §3.1.6 | opaque retention with base and Source-IP TLV framing; malformed is attribute-discard | assigned framing matrix below |
-| 39 | Next Hop Dependent Characteristic (NHC) | optional transitive; flags `0xc0`; draft-ietf-idr-nhc-07 §§1.2, 2.2 (work in progress) | framing-only opaque transit, including across next-hop rewrites; malformed or empty characteristics is attribute-discard; no NHC semantics | assigned framing matrix; NHC boundary below |
+| 39 | Next Hop-Dependent Characteristic (NHC) | optional transitive; flags `0xc0`; RFC 10093 §§1.2, 2.2, 2.4 | framing-only opaque transit, including across next-hop rewrites; malformed or empty characteristics is attribute-discard; no NHC semantics | assigned framing matrix; NHC boundary below |
 | 40 | BGP Prefix-SID | optional transitive; flags `0xc0`; RFC 8669 §§3, 6 | opaque retention with complete TLV framing and known-length checks; generic malformed is attribute-discard, recognized SRv6 Service malformation is treat-as-withdraw | assigned framing matrix below |
 | 41 | BIER | optional transitive; flags `0xc0`; RFC 9793 §§3-4 | opaque retention with exact TLV/sub-TLV length-boundary framing; boundary failure is attribute-discard | assigned framing matrix below |
 | 42 | Edge Metadata Path Attribute (TEMPORARY - registered 2025-04-23, extension registered 2026-04-03, expires 2027-04-23) | optional non-transitive; flags `0x80`; draft-ietf-idr-5g-edge-service-metadata-27 | payload unsupported; correct class ignored and never emitted; every class or Partial conflict is treat-as-withdraw | assigned framing matrix below |
@@ -110,15 +110,18 @@ with Partial set. Import and export next-hop rewrites leave that opaque payload
 unchanged; rustbgpd does not construct characteristics, compare the encoded
 next hop with the route's next hop, or rebuild the NHC header.
 
-[draft-ietf-idr-nhc-07 §1.2](https://datatracker.ietf.org/doc/html/draft-ietf-idr-nhc-07#section-1.2)
+[RFC 10093 §1.2](https://www.rfc-editor.org/rfc/rfc10093.html#section-1.2)
 limits requirements for supporting speakers to implementations that support and
 enable the specification.
-[§2.2](https://datatracker.ietf.org/doc/html/draft-ietf-idr-nhc-07#section-2.2)
-explicitly describes unsupported speakers propagating opaque NHC without
-updating it. A supporting receiver applies the encoded-next-hop comparison in
-[§2.3](https://datatracker.ietf.org/doc/html/draft-ietf-idr-nhc-07#section-2.3)
-before using it. Framing validation is not NHC semantic support. This is an
-Internet-Draft, not a published RFC. The existing
+[§2.2](https://www.rfc-editor.org/rfc/rfc10093.html#section-2.2)
+requires a supporting speaker that changes the next hop not to propagate NHC
+unchanged, and forbids sending NHC with NLRI that has no next hop such as
+FlowSpec; a supporting receiver applies the encoded-next-hop comparison in
+[§2.3](https://www.rfc-editor.org/rfc/rfc10093.html#section-2.3) before using
+it. [§2.4](https://www.rfc-editor.org/rfc/rfc10093.html#section-2.4) requires
+attribute discard for malformed NHC lengths and does not treat unknown
+characteristic codes as errors. Framing validation is not NHC semantic
+support. RFC 10093 is a published Standards Track RFC. The existing
 `assigned_opaque_attributes_reach_rib_while_edge_metadata_is_absent` test checks
 NHC payload retention and Partial on unicast re-advertisement.
 

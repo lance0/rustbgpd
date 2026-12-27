@@ -816,22 +816,25 @@ matches FRR, BIRD, and most production implementations. Setting it on a value
 rustbgpd did parse and validate would be a false claim, which is why the
 recognized types carry the received bit through rather than OR one in.
 
-### NHC opaque transit
+### RFC 10093: NHC opaque transit
 
-NHC (39) is framing-validated opaque data, with unsupported payload semantics.
-Import and export next-hop rewrites preserve its payload; rustbgpd neither
-constructs NHC characteristics nor rebuilds the next-hop header.
-[draft-ietf-idr-nhc-07 §1.2](https://datatracker.ietf.org/doc/html/draft-ietf-idr-nhc-07#section-1.2)
-limits supporting-speaker requirements to implementations supporting and
-enabling the specification, and
-[§2.2](https://datatracker.ietf.org/doc/html/draft-ietf-idr-nhc-07#section-2.2)
-explicitly permits opaque propagation through unsupported speakers without
-updating NHC. A supporting receiver must compare the encoded next hop before
-using the characteristics ([§2.3](https://datatracker.ietf.org/doc/html/draft-ietf-idr-nhc-07#section-2.3)).
-The rewrite requirement therefore does not require NHC removal under rustbgpd's
-current support boundary. This remains an Internet-Draft, not a
-published RFC. The [registry boundary](path-attribute-registry.md#nhc-boundary)
-records framing/error handling and the existing transport retention evidence.
+RFC 10093 defines path attribute 39, Next Hop-Dependent Characteristics.
+rustbgpd checks its framing and otherwise treats it as opaque data:
+
+- **Malformed lengths** are attribute-discard (§2.4). Unknown characteristic
+  codes are not an error.
+- **Next hop unchanged**, as on a route reflector or transparent route server:
+  the attribute is passed on unchanged with the Partial bit set (§2.2).
+- **Next hop changed**, for example by `set_next_hop = "self"`: the attribute is
+  still passed on unchanged. A speaker that supports NHC must not do that (§2.2)
+  and must compare the encoded next hop on receipt (§2.3). Those rules apply
+  only to speakers that support and enable the specification (§1.2). A
+  supporting receiver behind rustbgpd discards such an attribute through that
+  comparison.
+
+rustbgpd does not create, compare or interpret characteristics, and has no
+BGPID handling. The [registry boundary](path-attribute-registry.md#nhc-boundary)
+lists the framing rules and the retention test.
 
 ### Cease Subcode 8 (Out of Resources)
 
