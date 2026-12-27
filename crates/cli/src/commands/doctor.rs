@@ -5167,6 +5167,7 @@ fn upgrade_transaction_check(
         ));
     };
     let id = confirmation.confirm_id.as_str();
+    let argument = super::config::name_argument(id);
     let label = confirmation_status_label(confirmation.status);
     let human = confirmation.human_text.trim();
     let never_mutates = "this check never confirms, aborts, or rewrites anything";
@@ -5191,15 +5192,15 @@ fn upgrade_transaction_check(
             CheckStatus::Fail,
             format!(
                 "confirmed transaction {id} is still applying: {human} Wait for the apply to \
-                 finish, then confirm it (`rbgp config confirm {id}`) or abort it (`rbgp \
-                 config abort {id}`) before the coordinated stop; {never_mutates}"
+                 finish, then confirm it (`rbgp config confirm {argument}`) or abort it (`rbgp \
+                 config abort {argument}`) before the coordinated stop; {never_mutates}"
             ),
         ),
         Confirmation::Pending => (
             CheckStatus::Fail,
             format!(
                 "confirmed transaction {id} is pending until unix {}: {human} Confirm it (`rbgp \
-                 config confirm {id}`) or abort it (`rbgp config abort {id}`) before the \
+                 config confirm {argument}`) or abort it (`rbgp config abort {argument}`) before the \
                  coordinated stop; {never_mutates}",
                 confirmation.deadline_unix_seconds
             ),
@@ -5207,8 +5208,8 @@ fn upgrade_transaction_check(
         Confirmation::AbortFailed | Confirmation::AutoRevertFailed => (
             CheckStatus::Fail,
             format!(
-                "confirmed transaction {id} is {label}: {human} Retry `rbgp config abort {id}`, \
-                 confirm with `rbgp config confirm {id}`, or restart rustbgpd to boot-revert, \
+                "confirmed transaction {id} is {label}: {human} Retry `rbgp config abort {argument}`, \
+                 confirm with `rbgp config confirm {argument}`, or restart rustbgpd to boot-revert, \
                  then rerun this check"
             ),
         ),
@@ -5396,12 +5397,12 @@ impl PreUpgradeSummary {
                 "next: coordinated stop, verify the service is inactive, then repeat the \
                  candidate `rustbgpd --check --strict {}` and any offline authority checks \
                  before install",
-                self.candidate_config
+                super::config::shell_word(&self.candidate_config)
             )
         } else {
             format!(
                 "next: resolve the FAIL checks above, then rerun `rbgp doctor --pre-upgrade {}`",
-                self.candidate_config
+                super::config::shell_word(&self.candidate_config)
             )
         };
         format!(

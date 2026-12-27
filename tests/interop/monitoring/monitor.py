@@ -290,12 +290,17 @@ max_prefixes = {2000000 if args.full_table else 2}
         return {r["metric"]["instance"]: float(r["value"][1]) for r in rows} == {
             instances[0]: 1000002 if args.full_table else 2, instances[1]: 1}
 
+    def scraped():
+        up = query(prom, 'up{job="rustbgpd"} == 1')
+        return len(up) == len(instances) and not query(prom, 'ALERTS{alertname="RustbgpdDown"}')
+
     def healthy(restarted=False):
         groups = api(prom + "/api/v1/rules")["data"]["groups"]
         loaded = [r for group in groups for r in group["rules"]]
         if len(loaded) != len(CONSUMERS["rule_expressions"](source)) or any(r["health"] != "ok" for r in loaded):
             raise AssertionError([(r["name"], r.get("lastError")) for r in loaded if r["health"] != "ok"])
-        fired = query(prom, 'max_over_time(ALERTS{alertstate="firing"}[1h])')
+        elapsed = max(1, int(time.time() - baseline))
+        fired = query(prom, f'max_over_time(ALERTS{{alertstate="firing"}}[{elapsed}s])')
         actual = {(r["metric"]["alertname"], r["metric"]["instance"]) for r in fired}
         expected = {("RustbgpdRestarted", instances[1])} if restarted else set()
         if actual != expected:
@@ -317,7 +322,12 @@ max_prefixes = {2000000 if args.full_table else 2}
         until(name + " resolution", lambda: not query(prom, f'ALERTS{{alertname="{name}"}}'))
         print(name, "resolved")
 
+    # Prometheus starts before the daemons and can report them down until then.
+    baseline = 0.0
+
     try:
+        until("both targets", scraped)
+        baseline = time.time()
         until("first tables", converged, 600 if args.full_table else 60)
         print("Initial convergence", instances)
         if not args.full_table:

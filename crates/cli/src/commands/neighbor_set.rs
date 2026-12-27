@@ -155,7 +155,10 @@ pub async fn set(
     mutation_rpc(
         "SetNeighborSet",
         SETTLED_MUTATION_RPC_TIMEOUT,
-        &format!("`rbgp neighbor-set get {name}`"),
+        &format!(
+            "`rbgp neighbor-set get {}`",
+            super::config::name_argument(name)
+        ),
         client.set_neighbor_set(SetNeighborSetRequest {
             name: name.to_string(),
             definition: Some(definition.into()),
@@ -176,7 +179,10 @@ pub async fn delete(connection: Connection, name: &str, json: bool) -> Result<()
     mutation_rpc(
         "DeleteNeighborSet",
         SETTLED_MUTATION_RPC_TIMEOUT,
-        &format!("`rbgp neighbor-set get {name}`"),
+        &format!(
+            "`rbgp neighbor-set get {}`",
+            super::config::name_argument(name)
+        ),
         client.delete_neighbor_set(DeleteNeighborSetRequest {
             name: name.to_string(),
         }),

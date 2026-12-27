@@ -334,15 +334,25 @@ pub(crate) fn connection_options(
 
 /// `value` as one shell word that is not read as an option. Only a file name
 /// can start with `-` here.
-fn shell_word(value: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+,:@%=".contains(c);
-    let value = if value.starts_with('-') {
-        format!("./{value}")
+pub(crate) fn shell_word(value: &str) -> String {
+    if value.starts_with('-') {
+        shell_quote(&format!("./{value}"))
     } else {
-        value.to_string()
-    };
+        shell_quote(value)
+    }
+}
+
+/// `name` as the last argument of a printed command. `--` keeps a name that
+/// starts with `-` from being read as an option.
+pub(crate) fn name_argument(name: &str) -> String {
+    let end_of_options = if name.starts_with('-') { "-- " } else { "" };
+    format!("{end_of_options}{}", shell_quote(name))
+}
+
+fn shell_quote(value: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+,:@%=".contains(c);
     if !value.is_empty() && value.chars().all(plain) {
-        value
+        value.to_string()
     } else {
         format!("'{}'", value.replace('\'', r"'\''"))
     }
@@ -731,7 +741,7 @@ fn confirm_window_footer(confirmation: Option<&ConfigTransactionConfirmation>) -
     if confirmation.status != pending || confirmation.confirm_id.is_empty() {
         return None;
     }
-    let id = &confirmation.confirm_id;
+    let id = name_argument(&confirmation.confirm_id);
     Some(format!(
         "confirm within the window or the change auto-reverts: rbgp config confirm {id} (roll back now: rbgp config abort {id})"
     ))
@@ -3488,6 +3498,18 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
             "{err:?}"
         );
         assert_eq!(server.state.config_status_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_printed_name_is_one_argument_and_not_an_option() {
+        for (name, argument) in [
+            ("edge-out", "edge-out"),
+            ("-h", "-- -h"),
+            ("-it's one", r"-- '-it'\''s one'"),
+            ("two words", "'two words'"),
+        ] {
+            assert_eq!(name_argument(name), argument);
+        }
     }
 
     #[test]
