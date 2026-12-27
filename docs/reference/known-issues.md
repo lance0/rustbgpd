@@ -528,6 +528,50 @@ resolved.
   client holds, use `rbgp rib advertised ADDRESS`, with `--prefix` for a single
   route.
 
+- **An injected route also goes to the client that is its next hop.** When you
+  inject an IPv4 or IPv6 unicast route (`rbgp rib add`, `AddPath`) whose next
+  hop is the address of an iBGP peer or a route-server client, that client gets
+  the route too, with its own address as next hop.
+  [RFC 4271 §5.1.3](rfc-notes.md#513--next_hop-attribute) forbids this. FRR,
+  GoBGP 4 and BIRD with `gateway direct` treat such a route as withdrawn. A
+  client that looks up next hops recursively, as BIRD does by default on iBGP
+  sessions, can keep it as unreachable. It then drops traffic for the prefix,
+  even if it has a less specific route that works. **What to do:** withhold the
+  route from that client, before you inject it, in one of these ways:
+
+  - **Export policy of that client only.** Deny local routes with its address
+    as next hop:
+
+    ```toml
+    [policy.definitions.not-to-itself]
+    [[policy.definitions.not-to-itself.statements]]
+    action = "deny"
+    match_route_type = "local"
+    match_next_hop = "192.0.2.22"
+
+    [[neighbors]]
+    address = "192.0.2.22"
+    remote_asn = 65001
+    route_reflector_client = true
+    export_policy_chain = ["not-to-itself", "shared-export"]
+    ```
+
+    A neighbor's chain replaces the chain of its peer group and the global one,
+    so repeat the policies it had (`shared-export` here). The client gets an
+    update group of its own; the others stay together and keep their shared
+    policy reload. Don't put `route.next-hop == peer.address` into a policy that
+    many clients share: it takes all of them out of their update groups, and
+    every policy reload then works through each client separately.
+  - **Control community, for route-server clients.** Add `0:ASN`, or the large
+    community `RS:0:ASN`, to the injected route, where `ASN` is the AS of that
+    client and `RS` that of the route server. The clients stay in one update
+    group. The route is then withheld from every client in that AS. This needs
+    [`rs_control_communities`](configuration.md#route-server-control-communities-rfc-7947-232--rfc-8195-rs_control_communities),
+    which is on by default for route-server clients.
+
+  A copy that the client already has is withdrawn. Unless the client uses
+  Add-Path or per-client best, it gets no other path for the prefix instead.
+
 - **A policy edit or reload on a busy session can still fail-stop the daemon
   in two cases.** When a session does not take a policy change within 500 ms,
   rustbgpd normally withdraws the change, keeps the prior policy, and rejects
