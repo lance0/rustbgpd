@@ -35,6 +35,7 @@ rustbgpd then reference, or **expected then received** with `--sessions`.
 `[]` means no route. `gone` means agreement returned. Path IDs apply within one
 session. The comparison preserves duplicates but ignores packing and order.
 `known` maps zero-based `new` indexes to [labels and RFC sections](known.py).
+A known difference that outlives its condition appears in `new` again.
 `--strict` fails on any unlisted difference or `violations` entry, even if it
 clears later. Other runs collect evidence. `frames.gz` keeps differing or
 interrupted histories. Replay with the same seed and `--only 1,2` or `--events`

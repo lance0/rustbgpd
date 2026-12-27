@@ -234,7 +234,13 @@ class Run:
         }
         self.last_rx = 0
         self.seed = self.step = 0
+        self.forget()
+
+    def forget(self):
         self.current = {}
+        self.explained = {}  # the event at which each known difference appeared
+        self.previous_y = {}
+        self.replaced = {}
 
     def raw(self, direction, s, frame):
         self.rawlog.write(
@@ -242,6 +248,23 @@ class Run:
         )
 
     difference = table_difference
+
+    def update(self, diffs, event):
+        """Report changed differences and known ones whose condition has ended."""
+        new = {
+            k: [*k, *v]
+            for k, v in sorted(diffs.items())
+            if self.current.get(k) != v
+            or k in self.explained
+            and self.difference(self.explained[k], [*k, *v]) not in KNOWN
+        }
+        gone = sorted(self.current.keys() - diffs.keys())
+        self.explained = {k: e for k, e in self.explained.items() if k in diffs and k not in new}
+        for k, row in new.items():
+            if self.difference(event, row) in KNOWN:
+                self.explained[k] = event
+        self.current = diffs
+        return dict(new=list(new.values()), gone=gone, active=len(diffs))
 
     def record(self, **fields):
         if fields.get("new"):
@@ -304,7 +327,10 @@ class Run:
     async def step_event(self, event):
         kind, peer, *args = event
         if self.role == "rr" and "go" in self.sessions:
-            self.previous_y = self.sessions["rust"]["y"].table.copy()
+            # The last advertisement counts for as long as GoBGP keeps the route.
+            sent, held = (self.sessions[d]["y"].table for d in ("rust", "go"))
+            kept = {k: v for k, v in self.previous_y.items() if k in held}
+            self.previous_y = kept | sent
         sessions = self.select(peer)
         if kind == "change":
             for s in sessions:
@@ -325,12 +351,7 @@ class Run:
             # Keep a separate convergence interval before declaring a difference.
             await self.settle(0.6)
             diffs = self.compare()
-        new = [
-            [*key, *value] for key, value in sorted(diffs.items()) if self.current.get(key) != value
-        ]
-        gone = sorted(self.current.keys() - diffs.keys())
-        self.current = diffs
-        self.record(event=event, new=new, gone=gone, active=len(diffs))
+        self.record(event=event, **self.update(diffs, event))
 
     async def reset(self):
         # A previous history may have exposed a missing withdrawal. Start
@@ -338,7 +359,7 @@ class Run:
         await aio.gather(*(s.close() for s in self.select("abcxyz")))
         for s in self.select("abcxyz"):
             s.sent.clear()
-        self.current = {}
+        self.forget()
         await aio.sleep(1.1)
         await aio.gather(*(s.connect() for s in self.select("abcxy")))
         await self.settle(0.4)

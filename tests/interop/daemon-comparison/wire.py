@@ -438,7 +438,8 @@ def _read_attrs(reader):
         _need(code not in seen, f"duplicate attribute {code}")
         seen.add(code)
         if code not in _FLAGS:
-            attrs.setdefault("unknown", []).append([flags, code, value.hex()])
+            # Extended Length only describes how the sender packed the length.
+            attrs.setdefault("unknown", []).append([flags & ~0x10, code, value.hex()])
             continue
         expected = _FLAGS[code]
         _need(
