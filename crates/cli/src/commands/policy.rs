@@ -2052,7 +2052,7 @@ pub async fn set(
     mutation_rpc(
         "SetPolicy",
         SETTLED_MUTATION_RPC_TIMEOUT,
-        &format!("`rbgp policy get {name}`"),
+        &format!("`rbgp policy get {}`", super::config::name_argument(name)),
         client.set_policy(SetPolicyRequest {
             name: name.to_string(),
             definition: Some(definition.into()),
@@ -2068,7 +2068,7 @@ pub async fn delete(connection: Connection, name: &str, json: bool) -> Result<()
     mutation_rpc(
         "DeletePolicy",
         SETTLED_MUTATION_RPC_TIMEOUT,
-        &format!("`rbgp policy get {name}`"),
+        &format!("`rbgp policy get {}`", super::config::name_argument(name)),
         client.delete_policy(DeletePolicyRequest {
             name: name.to_string(),
         }),

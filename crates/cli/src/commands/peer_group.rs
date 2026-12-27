@@ -322,7 +322,10 @@ pub async fn set(
     mutation_rpc(
         "SetPeerGroup",
         SETTLED_MUTATION_RPC_TIMEOUT,
-        &format!("`rbgp peer-group get {name}`"),
+        &format!(
+            "`rbgp peer-group get {}`",
+            super::config::name_argument(name)
+        ),
         client.set_peer_group(SetPeerGroupRequest {
             name: name.to_string(),
             definition: Some(definition.into()),
@@ -343,7 +346,10 @@ pub async fn delete(connection: Connection, name: &str, json: bool) -> Result<()
     mutation_rpc(
         "DeletePeerGroup",
         SETTLED_MUTATION_RPC_TIMEOUT,
-        &format!("`rbgp peer-group get {name}`"),
+        &format!(
+            "`rbgp peer-group get {}`",
+            super::config::name_argument(name)
+        ),
         client.delete_peer_group(DeletePeerGroupRequest {
             name: name.to_string(),
         }),
