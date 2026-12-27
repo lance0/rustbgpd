@@ -118,7 +118,7 @@ READYZ_CONSECUTIVE_LIMIT = 3
 REESTABLISH_GRACE_SEC = 60
 # The engine polls for the teardown, so its clock starts a little late. Older
 # receipts have only whole-second log stamps, which can read 1 s short.
-HOLDDOWN_SLACK_SEC = 1
+TRIP_SLACK_SEC = 1
 MANAGEMENT_OPERATIONS = (
     "metrics", "neighbor", "policy_stats", "rib_prefix", "doctor",
 )
@@ -907,15 +907,18 @@ def parse_cycles(lines: list[str]) -> dict:
     }
 
 
-def check_trip(n: int, trip: dict, meta: dict) -> list[str]:
+def check_trip(n: int, trip: dict, meta: dict, start: float, end: float) -> list[str]:
     """Evidence-chain defects for one trip cycle (empty = clean)."""
     defects = []
     if "live_rounds" in meta and "copied" in trip:
         defects.append("missing the engine's own time")
-    for key in ("announce_over", "torn_down", "reestablished", "reannounced",
-                "complete"):
+    events = ("announce_over", "torn_down", "reestablished", "reannounced", "complete")
+    for key in events:
         if key not in trip:
             defects.append(f"missing {key}")
+    times = [start, *(trip[key] for key in events if key in trip), end]
+    if any(b < a - TRIP_SLACK_SEC for a, b in zip(times, times[1:])):
+        defects.append("events out of order or outside the measured run")
     if trip.get("exceeded_total") != n:
         defects.append(
             f"exceeded_total={trip.get('exceeded_total')} expected {n}"
@@ -931,7 +934,7 @@ def check_trip(n: int, trip: dict, meta: dict) -> list[str]:
         bound = meta["trip_restart_seconds"] + REESTABLISH_GRACE_SEC
         if held > bound:
             defects.append(f"re-establish took {held:.0f}s > {bound}s bound")
-        if held < meta["trip_restart_seconds"] - HOLDDOWN_SLACK_SEC:
+        if held < meta["trip_restart_seconds"] - TRIP_SLACK_SEC:
             defects.append(f"re-established after {held:.1f}s, before the hold-down ended")
     if "usage" in trip:
         if trip["usage"] != meta["routes_per_peer"]:
@@ -987,8 +990,10 @@ def analyze(rows: list[dict[str, str]], cycles: dict, meta: dict,
     issued = len(cycles["reload_issued"])
     complete = len(cycles["reload_complete"])
 
+    # The last sample can precede the end by an interval; two fail as a gap.
+    end = stamps[-1] + 2 * grace
     trip_defects = {
-        n: check_trip(n, trips.get(n, {}), meta)
+        n: check_trip(n, trips.get(n, {}), meta, stamps[0], end)
         for n in range(1, planned_trips + 1)
     }
     trip_defects = {n: d for n, d in trip_defects.items() if d}

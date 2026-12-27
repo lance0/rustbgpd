@@ -717,10 +717,12 @@ class RsFlagshipAnalyzerContracts(unittest.TestCase):
         meta = smoke_meta(peers=16, total_prefixes=800, live_rounds=4)
         rows = smoke_rows()
 
-        def trip_defects(held, *, timed=True):
+        def trip_defects(held, *, timed=True, **shift):
             down = (int(T0.timestamp()) + 60) * 1_000_000
             times = {"announce_over": down - 1, "torn_down": down,
                      "reestablished": down + held * 1_000_000, "reannounced": down + held * 1_000_000 + 1}
+            for event, seconds in shift.items():
+                times[event] += seconds * 1_000_000
             engine = [f"trip 1 {event} wall_us={int(wall)} after_s=0.050" for event, wall in times.items()]
             with tempfile.TemporaryDirectory() as run_dir:
                 # The runner itself copies the engine's lines, all of them late.
@@ -741,6 +743,13 @@ class RsFlagshipAnalyzerContracts(unittest.TestCase):
         self.assertEqual(trip_defects(19.95), [])
         self.assertIn("before the hold-down ended", trip_defects(18.9)[0])
         self.assertIn("missing the engine's own time", trip_defects(20, timed=False)[0])
+        # A log stamp has whole seconds, so the runner's `complete` can read a second early.
+        self.assertEqual(trip_defects(20, reannounced=5.9), [])
+        events = ("announce_over", "torn_down", "reestablished", "reannounced")
+        for shift in (dict.fromkeys(events, 86_400), dict.fromkeys(events, -86_400),
+                      {"announce_over": 2}, {"reannounced": -2}, {"reannounced": 7}):
+            with self.subTest(shift=shift):
+                self.assertEqual(len(trip_defects(20, **shift)), 1)
 
     def test_reestablish_over_bound_fails(self):
         cycles = []

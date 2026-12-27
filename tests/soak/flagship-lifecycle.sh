@@ -28,10 +28,13 @@ flagship_identity_matches() {
 # Call this just before the build. A later read can name a commit that was
 # checked out during the run, and a plain SHA hides local changes. Git's own
 # mark leaves out untracked files, but Cargo or a glob can still use them. Only
-# this run's directory is excused; the default ones are ignored by Git.
+# this run's directory is excused; the default ones are ignored by Git. It may be
+# relative. REPO_ROOT keeps symlinks, so this name keeps them too.
 soak_source_commit() {
-    local commit untracked run_dir=${RUN_DIR:-}
+    local commit untracked run_dir=${RUN_DIR:-$REPO_ROOT}
     local -a paths=(.)
+    [[ $run_dir == /* ]] || run_dir=$PWD/$run_dir
+    run_dir=$(realpath -ms -- "$run_dir")
     commit=$(git -C "$REPO_ROOT" describe --always --dirty --abbrev=40 --exclude='*' 2>/dev/null) || commit=unknown
     [[ $run_dir != "$REPO_ROOT"/* ]] || paths+=(":(exclude,literal)${run_dir#"$REPO_ROOT"/}")
     untracked=$(git -C "$REPO_ROOT" ls-files --others --exclude-standard -- "${paths[@]}" 2>/dev/null) || commit=unknown

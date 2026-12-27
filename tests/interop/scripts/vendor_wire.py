@@ -23,7 +23,11 @@ def controls(pcap, junos, disconnect) -> Iterator[dict]:
         # and may follow a gap. New TCP streams still get full validation.
         if src == junos and direction and next(iter(direction.values()))[0] < disconnect <= float(stamp):
             continue
-        direction.setdefault(int(seq), (float(stamp), bool(md5), ao, bytes.fromhex(payload.replace(':', ''))))
+        data = bytes.fromhex(payload.replace(':', ''))
+        *first, held = direction.get(int(seq), (float(stamp), bool(md5), ao, b''))
+        need(data.startswith(held) or held.startswith(data), 'conflicting TCP retransmission')
+        # A longer copy can complete a message; its time stays that of the first.
+        direction[int(seq)] = (*first, max(held, data, key=len))
     for (stream, src, dst), parts in streams.items():
         offsets = sorted(parts)
         pos = offsets[0]
