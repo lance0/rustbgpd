@@ -7,7 +7,11 @@
 
 A check is a `formal/<model>/check*.sh` or `check*.py`, so a new model needs no
 entry here. A failure does not stop the others. The exit status is 0 only if
-each selected check passed. The table also goes to $GITHUB_STEP_SUMMARY.
+each selected check passed. A check passes only when it exits 0 and its output
+shows that it did work: a TLC run with a positive state count, a Cargo test
+summary with a positive passed count, a replay with checked cases and no
+difference, or a Kani harness verdict. A check that exits 0 silently, runs no
+tests, or is never selected fails. The table also goes to $GITHUB_STEP_SUMMARY.
 """
 
 from __future__ import annotations
@@ -24,6 +28,20 @@ from pathlib import Path
 # `code` replays cases through the Rust code or proves it, so it needs Cargo.
 # The other groups need only Java.
 GROUPS = ("code", "tlc-1", "tlc-2", "tlc-3")
+
+# The evidence each kind of check prints for work it finished. A check that
+# exits 0 without one of these ran nothing and is a failure.
+TLC_STATES = re.compile(r"(\d[\d,]*) distinct states")
+PROOF = re.compile(
+    r"^test result: ok\. [1-9]\d* passed;|^checked [1-9]\d* cases, differed 0$"
+    r"|^.+: proved, \d+ covers, [\d.]+s$"
+)
+
+
+def shows_work(line: str) -> bool:
+    """TLC reports states, Lean replays cases in Rust, Kani reports proofs."""
+    found = TLC_STATES.search(line)
+    return bool((found and int(found[1].replace(",", ""))) or PROOF.search(line))
 
 
 def find_checks(repo: Path) -> dict[str, tuple[str, Path]]:
@@ -65,18 +83,20 @@ def run(repo: Path, path: Path, limit: str) -> tuple[str, int]:
     cleanup = threading.Thread(target=end_session, args=(process.pid,))
     cleanup.start()
     states = 0
+    worked = False
     try:
         for line in process.stdout:
             print(line, end="", flush=True)
-            found = re.search(r"([\d,]+) distinct states", line)
-            states += int(found[1].replace(",", "")) if found else 0
+            if found := TLC_STATES.search(line):
+                states += int(found[1].replace(",", ""))
+            worked = worked or states > 0 or shows_work(line)
         cleanup.join()
     except BaseException:  # Ctrl-C does not reach the new session
         process.terminate()
         raise
     status = process.wait()
     if status == 0:
-        return "passed", states
+        return ("passed" if worked else "**FAILED** (ran nothing)"), states
     return (f"**over {limit}**" if status in (124, 137) else f"**FAILED** (exit {status})"), states
 
 
@@ -108,8 +128,10 @@ def main() -> int:
         shown = f"{states:,}" if states else "-"
         rows.append(f"| {name} | {result} | {seconds // 60}:{seconds % 60:02} | {shown} |")
     title = f"### Formal models{f' ({args.group})' if args.group else ''}\n\n"
-    table = title + ("\n".join(["| Model | Result | Time | Distinct states |", "|---|---|--:|--:|", *rows])
-                     if rows else "None of the requested models is in this group.") + "\n"
+    if not rows:
+        failed = True
+        rows.append("| - | **FAILED** (no checks selected) | - | - |")
+    table = title + "\n".join(["| Model | Result | Time | Distinct states |", "|---|---|--:|--:|", *rows]) + "\n"
     print(table)
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a", encoding="utf-8") as file:

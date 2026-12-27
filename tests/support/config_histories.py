@@ -962,6 +962,8 @@ class History:
         if ARGS.also:
             kinds = [x for kind in kinds for x in (kind, ARGS.also)]
         self.steps = [(i, kind) for i, kind in enumerate(kinds) if only is None or i in only]
+        if not self.steps:
+            raise ValueError(f"seed {seed}: no operations selected")
         # What the operator has set at runtime.
         self.disabled, self.enabled, self.drained = set(), set(), set()
         self.need_restart = self.reset_all = self.reset_dynamic = self.fault = False
@@ -2703,6 +2705,8 @@ def main():
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("-v", "--verbose", action="store_true")
     ARGS = parser.parse_args()
+    if ARGS.count < 1:
+        parser.error("--count must be positive")
     os.umask(0o077)
     Path(ARGS.work).mkdir(mode=0o700, parents=True, exist_ok=True)
     Path(ARGS.work).chmod(0o700)  # the daemon refuses a socket below a folder that others can write
@@ -2724,7 +2728,7 @@ def main():
                     print("  * " + finding, flush=True)
     for key, value in sorted(total.items()):
         print(f"{value:6} {key}")
-    print(f"{ARGS.count} histories, {bad} with findings, {seconds / max(1, ARGS.count):.1f} s each")
+    print(f"{ARGS.count} histories, {bad} with findings, {seconds / ARGS.count:.1f} s each")
     sys.exit(bool(bad))
 
 

@@ -434,7 +434,7 @@ write_run_json() {
     {
         echo "{"
         printf '  "run_id": "%s",\n' "$RUN_ID"
-        printf '  "git_head": "%s",\n' "$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+        printf '  "git_head": "%s",\n' "${SOURCE_COMMIT:-unknown}"
         printf '  "peers": %d,\n' "$SOAK_CLIENTS"
         printf '  "type2_per_client": %d,\n' "$SOAK_TYPE2"
         printf '  "type5_per_client": %d,\n' "$SOAK_TYPE5"
@@ -500,9 +500,10 @@ main() {
     log "  output:  $RUN_DIR"
 
     log "building daemon + rbgp + evpn-rr-soak (--release), locked"
-    (cd "$REPO_ROOT" && cargo build --release --locked -p rustbgpd -p rustbgpctl) \
+    SOURCE_COMMIT="$(soak_source_commit)"
+    (cd "$REPO_ROOT" && cargo build --release --locked --target-dir target -p rustbgpd -p rustbgpctl) \
         >"$RUN_DIR/build-root.log" 2>&1
-    (cd "$REPO_ROOT" && cargo build --release --locked -p rustbgpd-evpn-load --bin evpn-rr-soak) \
+    (cd "$REPO_ROOT" && cargo build --release --locked --target-dir target -p rustbgpd-evpn-load --bin evpn-rr-soak) \
         >"$RUN_DIR/build-driver.log" 2>&1
     DAEMON="$REPO_ROOT/target/release/rustbgpd"
     RBGP="$REPO_ROOT/target/release/rbgp"
