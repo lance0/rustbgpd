@@ -66,9 +66,8 @@
 //!
 //! `AF_INET` / `AF_INET6`:
 //!
-//! 1. Drop if `NTF_EXT_LEARNED` — kernel echo of routes we ourselves
-//!    will program in a future slice (today there's no programmer for
-//!    these, but the guard keeps the contract consistent with the
+//! 1. Drop if `NTF_EXT_LEARNED` — kernel echo of the L3 neighbour rows
+//!    we program (the guard keeps the contract consistent with the
 //!    `AF_BRIDGE` path).
 //! 2. On `RTM_NEWNEIGH`: valid NUD bits (`REACHABLE`/`STALE`/`PERMANENT`/
 //!    `NOARP`) emit `IpAdded { vni, mac, ip }`; `NUD_FAILED` emits

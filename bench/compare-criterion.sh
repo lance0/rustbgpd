@@ -26,9 +26,10 @@ Options:
   --out-dir PATH          Output directory (default: target/bench-compare)
   --fanout-gate-out PATH  After the run, require the exact pinned fanout gate
                           matrix and write a sanitized fail-closed receipt to
-                          this new path. This mode requires transport/fanout,
-                          bench-internals, two attempts on CPU 5, taskset, and
-                          the performance governor.
+                          this new path. This mode requires the fanout bench
+                          in rustbgpd-transport with feature bench-internals,
+                          two attempts on CPU 5, taskset, and the performance
+                          governor.
   --allow-dirty           Allow a dirty worktree; refs still resolve to commits
   --no-taskset            Run without taskset pinning
   --require-performance   Fail if the selected CPU is not using performance governor
@@ -330,7 +331,7 @@ if [[ -n $fanout_gate_out ]]; then
     && $regression_max_stddev_pct == 10 \
     && $verdict_min_attempts == 3 \
     && $harness_enabled == 0 ]] || {
-    echo "error: --fanout-gate-out requires rustbgpd-transport/fanout, filter distribute_fanout, feature bench-internals, two attempts on CPU 5, taskset, --require-performance, and the default generic verdict settings" >&2
+    echo "error: --fanout-gate-out requires the rustbgpd-transport fanout bench, filter distribute_fanout, feature bench-internals, two attempts on CPU 5, taskset, --require-performance, and the default generic verdict settings" >&2
     echo "       fixed-harness overlays are not permitted in exact fanout gate mode" >&2
     exit 2
   }

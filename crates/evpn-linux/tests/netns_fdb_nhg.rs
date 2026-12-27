@@ -69,14 +69,6 @@ impl NetnsFixture {
         run("ip", &["netns", "add", &name]);
         Self { name }
     }
-
-    #[allow(dead_code)] // helper kept for future test additions
-    fn exec(&self, cmd: &str, args: &[&str]) -> String {
-        let mut full = vec!["netns", "exec", self.name.as_str(), cmd];
-        full.extend(args);
-        let out = run("ip", &full);
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    }
 }
 
 impl Drop for NetnsFixture {

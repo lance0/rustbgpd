@@ -201,10 +201,9 @@ pub struct EvpnDataplaneHandle {
     pub(crate) supervisor_progress: watch::Receiver<WorkerProgressState>,
     pub(crate) reconciler_progress: watch::Receiver<WorkerProgressState>,
     /// Upward `LocalMacObservation` receiver, taken once from the
-    /// dataplane at construction time. Phase E moves this into the
-    /// originator actor; if the daemon never spawns the originator
-    /// (e.g., during testing) it can drop the receiver and observations
-    /// will fall on the floor.
+    /// dataplane at construction time and handed to the originator actor.
+    /// If the daemon never spawns the originator (e.g., during testing),
+    /// it can drop the receiver and observations will fall on the floor.
     pub local_mac_rx: Option<mpsc::Receiver<LocalMacObservation>>,
     /// Handle that compares the originator's local hosts with the kernel,
     /// taken once from the dataplane like `local_mac_rx`.
@@ -254,10 +253,7 @@ pub struct EvpnDataplaneHandle {
 /// Bundles the independently watched config surfaces so helper
 /// signatures stay stable as ADR-managed surfaces are added.
 #[derive(Clone, Copy)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "test dataplane injection table")
-)]
+#[cfg(test)]
 pub struct EvpnDataplaneTables<'a> {
     pub instances: &'a Arc<EvpnInstanceTable>,
     pub ip_vrfs: &'a Arc<IpVrfTable>,
@@ -314,13 +310,7 @@ impl EvpnDataplaneHandle {
     /// ADR-0063 runtime commits publish complete snapshots rather than
     /// mutating the startup table in place. Returns `false` if the
     /// dataplane supervisor has already exited.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "ADR-0063 coordinator wiring will call this command; this slice adds the actor command surface first"
-        )
-    )]
+    #[cfg(test)]
     #[must_use]
     pub fn replace_evpn_instances(&self, instances: Arc<EvpnInstanceTable>) -> bool {
         self.runtime_control().replace_evpn_instances(instances)
@@ -450,10 +440,7 @@ pub async fn spawn_with_quarantine(
 /// receive a handle with `local_mac_rx = None`; tests that need
 /// observations should call `take_local_mac_rx` themselves before
 /// passing the dataplane in.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "test dataplane injection entrypoint")
-)]
+#[cfg(test)]
 pub fn spawn_with_dataplane<D>(
     config: SupervisorConfig,
     tables: EvpnDataplaneTables<'_>,

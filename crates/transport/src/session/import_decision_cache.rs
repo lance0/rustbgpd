@@ -599,9 +599,7 @@ impl ImportDecisionCache {
     }
 
     /// Number of entries currently held — distinct keys, regardless of
-    /// outcome. Withdrawn tombstones count. Test-only for now; promote
-    /// to `pub` when a cache-occupancy metric or `PR2` consumer needs
-    /// it.
+    /// outcome. Withdrawn tombstones count.
     #[cfg(test)]
     fn len(&self) -> usize {
         self.entries.as_ref().map_or(0, LruCache::len)

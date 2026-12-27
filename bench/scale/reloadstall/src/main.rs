@@ -203,11 +203,6 @@
 //!   `reloadN_quiesce`, `tripN`, `final_quiesce`), and fails if a sample never
 //!   arrives. See `update_wait.rs` for the definition.
 
-// Event.other and Ctx.n_peers are recorded for the observation/context
-// model but not read by the percentile analysis; keep them so the
-// recorded data shape matches what produced the receipt.
-#![allow(dead_code)]
-
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -993,6 +988,10 @@ struct Event {
     /// announced NLRI in the base table space (20.0.0.0 onward, one first-octet per 65536 prefixes)
     base_ann: u32,
     /// everything else delivered in this UPDATE (churn announces + withdraws)
+    #[allow(
+        dead_code,
+        reason = "recorded for the observation/context model but not read by the percentile analysis; kept so the recorded data shape matches what produced the receipt"
+    )]
     other: u32,
     /// `FAMILY_V4` / `FAMILY_V6` bits carried by this UPDATE.
     families: u8,

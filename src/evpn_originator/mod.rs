@@ -238,13 +238,7 @@ impl EvpnOriginatorHandle {
     /// old-RD routes then re-originates the preserved local MAC/IP state
     /// under the new instance fields, before accepting the new table for
     /// future local observations and RIB-event replay.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "ADR-0063 coordinator wiring will call this command; this slice adds the actor command surface first"
-        )
-    )]
+    #[cfg(test)]
     #[must_use]
     pub fn replace_runtime_model(
         &self,

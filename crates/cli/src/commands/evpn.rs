@@ -1179,7 +1179,7 @@ pub async fn runtime(connection: Connection, json: bool) -> Result<(), CliError>
     Ok(())
 }
 
-/// List local EVPN instances (Phase 2 VTEP foundation).
+/// List local EVPN instances.
 ///
 /// Read-only. Surfaces the daemon's resolved `EvpnInstanceTable` —
 /// the same data the operator put in `[[evpn_instances]]` blocks,

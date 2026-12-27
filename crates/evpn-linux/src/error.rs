@@ -13,14 +13,14 @@ use rustbgpd_evpn::{EvpnInstanceId, MacAddress};
 #[derive(Debug, thiserror::Error)]
 pub enum DataplaneError {
     /// Underlying I/O / netlink transport failure. Retried with
-    /// exponential backoff (Phase 3).
+    /// exponential backoff.
     #[error("kernel I/O error: {0}")]
     Io(#[from] std::io::Error),
 
     /// The kernel rejected an operation as malformed — the wrong
     /// arguments were passed, or a flag isn't supported. Not retried;
     /// surfaced to the operator as a configuration / kernel-version
-    /// problem (Phase 4 detects this via `EINVAL`).
+    /// problem.
     #[error("kernel rejected operation: {0}")]
     InvalidArgument(String),
 

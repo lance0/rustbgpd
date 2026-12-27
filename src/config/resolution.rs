@@ -1698,10 +1698,7 @@ impl Config {
         })
     }
 
-    #[allow(
-        dead_code,
-        reason = "exported by the library crate for integration tests while the binary target uses resolved_neighbors_for_startup"
-    )]
+    #[cfg(test)]
     pub fn resolved_neighbors(&self) -> Result<Vec<ResolvedNeighbor>, ConfigError> {
         self.resolved_neighbors_with_scope(LinkLocalScopeMode::Strict)
     }

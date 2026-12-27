@@ -3,10 +3,9 @@
 //!
 //! Two implementations exist:
 //!
-//! - [`crate::InMemoryDataplane`] (Phase 2) — the test fake. All
-//!   platforms.
-//! - `LinuxDataplane` (Phase 4, behind `cfg(target_os = "linux")`) —
-//!   the real netlink impl.
+//! - [`crate::InMemoryDataplane`] — the test fake. All platforms.
+//! - `LinuxDataplane` (behind `cfg(target_os = "linux")`) — the real
+//!   netlink impl.
 //!
 //! The actor is generic over `D: Dataplane`, so the same `tokio::select!`
 //! loop drives both impls. Diff-loop unit tests live in `src/diff.rs`
@@ -31,7 +30,6 @@ use std::net::IpAddr;
 
 use rustbgpd_evpn::ip_vrf::{IpVrfRouteDump, IpVrfStatus, IpVrfTable};
 use rustbgpd_evpn::{EvpnInstanceId, EvpnInstanceTable, IpVrfId, LocalMacObservation, MacAddress};
-#[cfg_attr(not(test), allow(unused_imports))]
 use tokio::sync::mpsc;
 
 use crate::error::{DataplaneError, ProbeError};
@@ -673,18 +671,17 @@ pub(crate) fn bridge_row_blocks_self<'a>(
 }
 
 /// Kernel-side notifications the actor consumes through
-/// [`Dataplane::next_event`]. Phase 2 only emits a small subset; Phase 4
-/// extends with the full `RTNLGRP_LINK` / `RTNLGRP_NEIGH` event set.
+/// [`Dataplane::next_event`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KernelEvent {
     /// Some FDB or link state changed — wake the reconcile loop. The
     /// next dump will surface what changed; we don't carry deltas
     /// because the reconcile is level-triggered (ADR-0054 §6).
     KernelStateChanged,
-    /// Local MAC observation flowing upward to the domain layer.
-    /// Phase 2 doesn't act on these; the reconcile actor forwards
-    /// them through [`crate::Dataplane::next_event`] verbatim and the
-    /// daemon will route them in Phase 5.
+    /// Local MAC observation delivered through the event stream. Local
+    /// MAC origination consumes observations through
+    /// [`Dataplane::take_local_mac_rx`] instead; the reconcile actor
+    /// drops this variant.
     LocalMacObservation(rustbgpd_evpn::LocalMacObservation),
 }
 
@@ -907,11 +904,9 @@ pub trait Dataplane: Send {
     /// keeps the two consumers independent (ADR-0054 §1's "narrow
     /// interface" rule).
     ///
-    /// Implementations that do not surface local MAC observations
-    /// (e.g., `LinuxDataplane` until `RTNLGRP_NEIGH` subscription
-    /// lands in Phase D-real) return `None`. The originator treats
-    /// `None` as "no live observation feed available" and stays
-    /// quiescent.
+    /// Implementations that do not surface local MAC observations return
+    /// `None`. The originator treats `None` as "no live observation feed
+    /// available" and stays quiescent.
     fn take_local_mac_rx(&mut self) -> Option<mpsc::Receiver<LocalMacObservation>> {
         // Default impl returns None — implementations override only
         // when they actually surface observations. This keeps the
