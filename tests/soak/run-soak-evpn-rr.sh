@@ -1,32 +1,22 @@
 #!/usr/bin/env bash
 # Soak: EVPN route reflector — N real iBGP route-reflector-client sessions
-# (l2vpn_evpn only) against a bare-host rustbgpd, driven by
-# bench/evpn-load's `evpn-rr-soak` driver.
-#
-# Every epoch (EPOCH_SEC) each client replaces SOAK_SHIFT2 of its
-# SOAK_TYPE2 Type 2 (MAC/IP) routes and SOAK_SHIFT5 of its SOAK_TYPE5 Type 5
-# (IP prefix) routes, spread across CHURN_SEC; every FLAP_EVERY epochs one
-# client (never client 0) sends Cease/Administrative Reset, reconnects and
-# re-announces; every RELOAD_EVERY epochs the driver swaps the live config to
-# the next description generation (a hot neighbor update on every client)
-# and sends SIGHUP to the daemon PID, verifying one `complete` outcome.
-# After each epoch the driver waits until every client's reflected view is
-# exactly every other client's current windows. The management-plane load
-# reads metrics, neighbors, doctor and the paged EVPN peer views of client 0.
+# against one bare-host daemon. Each round checks Type 1–5 reflection,
+# mobility, changing RT interest, VPNv4, slow and returning readers, both
+# refresh modes, export policy and rollback, GR and LLGR. A separate pair
+# of unicast peers measures the delay of an unrelated update throughout.
 #
 # Precommitted gates: docs/soaks/soak-acceptance-gates.md (scenario 12).
 # Analyzer: tests/soak/analyze-soak-evpn-rr.py.
 #
 # Usage:
 #   bash tests/soak/run-soak-evpn-rr.sh                      # 24 h default
-#   SOAK_CLIENTS=12 SOAK_TYPE2=40 SOAK_TYPE5=10 SOAK_SHIFT2=8 SOAK_SHIFT5=2 \
-#   SOAK_SECONDS=300 EPOCH_SEC=20 CHURN_SEC=8 FLAP_EVERY=2 RELOAD_EVERY=3 \
-#   WARMUP_SEC=30 SAMPLE_INTERVAL=10 MANAGEMENT_CLI_INTERVAL_SEC=2 \
+#   SOAK_SECONDS=600 WARMUP_SEC=30 SAMPLE_INTERVAL=10 \
 #   MANAGEMENT_DOCTOR_INTERVAL_SEC=60 METRICS_SNAPSHOT_EVERY=3 \
 #   bash tests/soak/run-soak-evpn-rr.sh                      # smoke
 #
 # Output: tests/soak/runs/soak-evpn-rr-<UTC>/
 #   - samples.csv      one row per SAMPLE_INTERVAL
+#   - probe.jsonl      unrelated update and readiness waits
 #   - soak.log         runner stdout/stderr
 #   - cycles.log       epoch, flap, reload and receipt lines + abort records
 #   - rustbgpd.log     daemon JSON logs
@@ -53,8 +43,6 @@ CHURN_SEC="${CHURN_SEC:-30}"
 CONVERGE_CAP_SEC="${CONVERGE_CAP_SEC:-60}"
 INITIAL_CAP_SEC="${INITIAL_CAP_SEC:-900}"
 REESTABLISH_CAP_SEC="${REESTABLISH_CAP_SEC:-120}"
-FLAP_EVERY="${FLAP_EVERY:-5}"
-RELOAD_EVERY="${RELOAD_EVERY:-30}"
 SAMPLE_INTERVAL="${SAMPLE_INTERVAL:-30}"
 WARMUP_SEC="${WARMUP_SEC:-300}"
 LISTEN_PORT="${LISTEN_PORT:-1790}"
@@ -70,8 +58,8 @@ MANAGEMENT_TIMEOUT_SEC="${MANAGEMENT_TIMEOUT_SEC:-5}"
 METRICS_SNAPSHOT_EVERY="${METRICS_SNAPSHOT_EVERY:-10}"
 
 for knob in SOAK_CLIENTS SOAK_TYPE2 SOAK_TYPE5 SOAK_SHIFT2 SOAK_SHIFT5 SOAK_SECONDS \
-    EPOCH_SEC CHURN_SEC CONVERGE_CAP_SEC INITIAL_CAP_SEC REESTABLISH_CAP_SEC FLAP_EVERY \
-    RELOAD_EVERY SAMPLE_INTERVAL WARMUP_SEC METRICS_SNAPSHOT_EVERY; do
+    EPOCH_SEC CHURN_SEC CONVERGE_CAP_SEC INITIAL_CAP_SEC REESTABLISH_CAP_SEC \
+    SAMPLE_INTERVAL WARMUP_SEC METRICS_SNAPSHOT_EVERY; do
     if [[ ! ${!knob} =~ ^[1-9][0-9]{0,8}$ ]]; then
         echo "$knob must be a positive decimal integer" >&2
         exit 2
@@ -80,11 +68,11 @@ done
 
 # --- Derived ---
 EPOCHS=$((SOAK_SECONDS / EPOCH_SEC))
-PLANNED_FLAPS=$((EPOCHS / FLAP_EVERY))
-PLANNED_RELOADS=$((EPOCHS / RELOAD_EVERY))
+PLANNED_FLAPS=$((4 * EPOCHS))
+PLANNED_RELOADS=$((2 * EPOCHS))
 EXPECTED_PER_CLIENT=$(((SOAK_CLIENTS - 1) * (SOAK_TYPE2 + SOAK_TYPE5)))
-if ((SOAK_CLIENTS < 3)); then
-    echo "SOAK_CLIENTS must be at least 3 (client 0 never flaps)" >&2
+if ((SOAK_CLIENTS < 12)); then
+    echo "SOAK_CLIENTS must be at least 12 for the reflector roles" >&2
     exit 2
 fi
 if ((SOAK_SHIFT2 > SOAK_TYPE2 || SOAK_SHIFT5 > SOAK_TYPE5)); then
@@ -99,8 +87,8 @@ if ((CHURN_SEC >= EPOCH_SEC)); then
     echo "CHURN_SEC must be shorter than EPOCH_SEC" >&2
     exit 2
 fi
-if ((PLANNED_FLAPS < 1 || PLANNED_RELOADS < 1)); then
-    echo "shape yields no flaps or no reloads (epochs=$EPOCHS flaps=$PLANNED_FLAPS reloads=$PLANNED_RELOADS)" >&2
+if ((EPOCHS < 3 || CHURN_SEC < 2 || (SOAK_SHIFT2 == SOAK_TYPE2 && SOAK_SHIFT5 == SOAK_TYPE5))); then
+    echo "need three rounds, two seconds of churn and at least one unchanged route per source" >&2
     exit 2
 fi
 OVERALL_CAP_SEC="${OVERALL_CAP_SEC:-$((INITIAL_CAP_SEC + EPOCHS * (EPOCH_SEC + CONVERGE_CAP_SEC) + PLANNED_FLAPS * REESTABLISH_CAP_SEC + PLANNED_RELOADS * 120 + 3600))}"
@@ -157,6 +145,7 @@ terminate() {
 }
 
 H_PID=""
+PROBE_PID=""
 MANAGEMENT_LOAD_PID=""
 DAEMON_PID=""
 SCEN=""
@@ -217,6 +206,7 @@ cleanup() {
     trap '' INT TERM
     set +e
     stop_management_load
+    terminate "$PROBE_PID"
     terminate "$H_PID"
     H_PID=""
     terminate "$DAEMON_PID"
@@ -294,7 +284,7 @@ handle_line() {
     local line=$1
     if [[ $line =~ ^reload\ [0-9]+\ (issued|complete)$ || $line == evpn_epoch\ * ||
         $line == evpn_flap\ * || $line == evpn_receipt\ * ||
-        $line == evpn_session_lost\ * ]]; then
+        $line == evpn_session_lost\ * || $line == evpn_step\ * ]]; then
         cycle_log "$line"
     elif [[ $line == FAIL:* ]]; then
         abort "driver: ${line#FAIL: }"
@@ -322,7 +312,11 @@ sample_row() {
     # The driver holds the sessions; once it exits a sample would record the
     # harness's own teardown as daemon un-health.
     pid_running "$H_PID" || return 0
-    local readyz code seconds ms
+    local readyz code seconds ms livez live_code live_seconds live_ms
+    livez=$(curl -sS -o /dev/null --max-time 5 -w '%{http_code} %{time_total}' \
+        "http://127.0.0.1:${METRICS_PORT}/livez" 2>/dev/null) || livez="000 0"
+    read -r live_code live_seconds <<<"$livez"
+    live_ms=$(awk -v t="$live_seconds" 'BEGIN { printf "%.1f", t * 1000 }')
     readyz=$(curl -sS -o /dev/null --max-time 5 -w '%{http_code} %{time_total}' \
         "http://127.0.0.1:${METRICS_PORT}/readyz" 2>/dev/null) || readyz="000 0"
     read -r code seconds <<<"$readyz"
@@ -351,10 +345,14 @@ sample_row() {
     registration_wait=$(prom_get bgp_rib_outbound_registration_pending_oldest_seconds) || :
     # 0.0 when the build exports no jemalloc metrics; the analyzer refuses it.
     allocated_mb=$(prom_get jemalloc_allocated_bytes | awk '{ printf "%.1f", $1 / 1048576 }') || :
-    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+    local log_drops refresh_stale
+    log_drops=$(prom_get bgp_log_lines_dropped_total)
+    refresh_stale=$(prom_sum bgp_route_refresh_stale_entries)
+    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
         "$timestamp" "$elapsed" "$rss_mb" "$intern_size" "$established" \
         "$flaps" "$messages_sent" "$max_prefix" "$code" "$ms" \
-        "$registration_wait" "$allocated_mb" >>"$SAMPLES_CSV"
+        "$registration_wait" "$allocated_mb" "$live_code" "$live_ms" \
+        "$log_drops" "$refresh_stale" >>"$SAMPLES_CSV"
     if ((SAMPLE_ROWS % METRICS_SNAPSHOT_EVERY == 0)); then
         prom_snapshot "$timestamp" "$elapsed" || cycle_log "metrics snapshot append failed"
     fi
@@ -371,12 +369,22 @@ start_management_load() {
     if [[ -e $MANAGEMENT_LOAD_JSONL || -e $MANAGEMENT_LOAD_LOG ]]; then
         abort "management-plane evidence path already exists"
     fi
+    python3 -u "$SOAK_SCRIPT_DIR/hot_reload_soak.py" --run-dir "$RUN_DIR" \
+        --probe "$LISTEN_PORT" --metrics "127.0.0.1:$METRICS_PORT" >"$RUN_DIR/probe.log" 2>&1 &
+    PROBE_PID=$!
+    local deadline=$((SECONDS + 60))
+    until grep -q '"seen": true' "$RUN_DIR/probe.jsonl" 2>/dev/null; do
+        if ! pid_running "$PROBE_PID" || ((SECONDS >= deadline)); then
+            abort "unrelated probe did not receive its first update"
+        fi
+        sleep 0.1
+    done
     python3 "$SOAK_SCRIPT_DIR/management_plane_load.py" \
         --output "$MANAGEMENT_LOAD_JSONL" \
         --metrics-url "http://127.0.0.1:${METRICS_PORT}/metrics" \
         --rbgp "$RBGP" \
         --socket "unix://$SCEN/grpc.sock" \
-        --peers "$SOAK_CLIENTS" \
+        --peers "$((SOAK_CLIENTS + 2))" \
         --evpn-peer "$EVPN_PEER" \
         --metrics-interval "$MANAGEMENT_METRICS_INTERVAL_SEC" \
         --cli-interval "$MANAGEMENT_CLI_INTERVAL_SEC" \
@@ -414,6 +422,12 @@ release_driver() {
     ((SAMPLE_ROWS > rows)) || abort "final sample was not recorded before releasing the driver"
     MEASURED_END_MONOTONIC=$(monotonic_now)
     stop_management_load || abort "management-plane load did not terminate cleanly"
+    if [[ -n $PROBE_PID ]]; then
+        if ! kill -TERM "$PROBE_PID" || ! wait "$PROBE_PID"; then
+            abort "unrelated probe did not terminate cleanly"
+        fi
+        PROBE_PID=""
+    fi
     pid_running "$H_PID" || abort "driver exited while draining management-plane load"
     ENGINE_FINISH_RELEASE_MONOTONIC=$(monotonic_now)
     write_run_json
@@ -447,8 +461,7 @@ write_run_json() {
         printf '  "converge_cap_sec": %d,\n' "$CONVERGE_CAP_SEC"
         printf '  "reestablish_cap_sec": %d,\n' "$REESTABLISH_CAP_SEC"
         printf '  "planned_epochs": %d,\n' "$EPOCHS"
-        printf '  "flap_every": %d,\n' "$FLAP_EVERY"
-        printf '  "reload_every": %d,\n' "$RELOAD_EVERY"
+        printf '  "reflector_version": 1,\n  "flap_every": 1,\n  "reload_every": 1,\n'
         printf '  "planned_flaps": %d,\n' "$PLANNED_FLAPS"
         printf '  "planned_reloads": %d,\n' "$PLANNED_RELOADS"
         printf '  "sample_interval_sec": %d,\n' "$SAMPLE_INTERVAL"
@@ -473,6 +486,10 @@ write_run_json() {
 }
 
 main() {
+    if [[ -e $RUN_JSON || -e $RUN_DIR/probe.jsonl || -e $RUN_DIR/verdict.json ]]; then
+        echo "error: $RUN_DIR holds an older run" >&2
+        exit 2
+    fi
     mkdir -p "$RUN_DIR"
     trap cleanup EXIT
     trap 'RUN_INTERRUPTED=1; exit 130' INT
@@ -496,27 +513,29 @@ main() {
     log "EVPN route-reflector soak starting"
     log "  shape:   ${SOAK_CLIENTS} EVPN RR clients x (${SOAK_TYPE2} Type 2 + ${SOAK_TYPE5} Type 5); ${EXPECTED_PER_CLIENT} reflected routes per client"
     log "  churn:   ${EPOCHS} epochs x ${EPOCH_SEC}s; ${SOAK_SHIFT2}+${SOAK_SHIFT5} routes replaced per client per epoch over ${CHURN_SEC}s"
-    log "  faults:  ${PLANNED_FLAPS} client flaps (every ${FLAP_EVERY} epochs), ${PLANNED_RELOADS} SIGHUP reloads (every ${RELOAD_EVERY} epochs)"
+    log "  events:  ${PLANNED_FLAPS} client flaps, ${PLANNED_RELOADS} SIGHUP reloads, ${EPOCHS} confirm expiries"
     log "  output:  $RUN_DIR"
 
-    log "building daemon + rbgp + evpn-rr-soak (--release), locked"
-    SOURCE_COMMIT="$(soak_source_commit)"
-    (cd "$REPO_ROOT" && cargo build --release --locked --target-dir target -p rustbgpd -p rustbgpctl) \
-        >"$RUN_DIR/build-root.log" 2>&1
-    (cd "$REPO_ROOT" && cargo build --release --locked --target-dir target -p rustbgpd-evpn-load --bin evpn-rr-soak) \
-        >"$RUN_DIR/build-driver.log" 2>&1
-    DAEMON="$REPO_ROOT/target/release/rustbgpd"
-    RBGP="$REPO_ROOT/target/release/rbgp"
-    DRIVER="$REPO_ROOT/target/release/evpn-rr-soak"
+    # Only this script's own build names a commit; prebuilt binaries stay unknown.
+    SOURCE_COMMIT=unknown
+    if [[ -z ${SOAK_BIN_DIR:-} ]]; then
+        log "building daemon + rbgp + evpn-rr-soak (--release), locked"
+        SOURCE_COMMIT="$(soak_source_commit)"
+        (cd "$REPO_ROOT" && cargo build --release --locked --target-dir target \
+            -p rustbgpd -p rustbgpctl -p rustbgpd-evpn-load \
+            --bin rustbgpd --bin rbgp --bin evpn-rr-soak) >"$RUN_DIR/build.log" 2>&1
+        SOAK_BIN_DIR="$REPO_ROOT/target/release"
+    fi
+    DAEMON="$SOAK_BIN_DIR/rustbgpd"
+    RBGP="$SOAK_BIN_DIR/rbgp"
+    DRIVER="$SOAK_BIN_DIR/evpn-rr-soak"
     sha256sum "$DAEMON" "$RBGP" "$DRIVER" >"$RUN_DIR/binaries.sha256"
 
     # Fresh scenario per run; /tmp keeps the gRPC UDS under the SUN_LEN cap.
     SCEN="$(mktemp -d /tmp/evrr.XXXXXX)"
-    GEN_IBGP_RR_ASN=$IBGP_ASN GEN_EVPN=1 \
-        python3 "$REPO_ROOT/bench/scale/reloadstall/gen-scenario.py" \
-        "$SOAK_CLIENTS" "$SCEN" "$LISTEN_PORT" >"$RUN_DIR/generator.log"
+    python3 "$SOAK_SCRIPT_DIR/evpn_rr_config.py" "$SOAK_CLIENTS" "$SCEN" "$LISTEN_PORT" "$IBGP_ASN" >"$RUN_DIR/generator.log"
     mkdir -p "$RUN_DIR/scenario"
-    cp "$SCEN/config-gen-a.toml" "$SCEN/config-gen-b.toml" "$RUN_DIR/scenario/"
+    cp "$SCEN"/config-gen-*.toml "$RUN_DIR/scenario/"
     "$DAEMON" --check "$SCEN/config-gen-a.toml" >"$RUN_DIR/daemon-check.log" 2>&1
     "$DAEMON" --check "$SCEN/config-gen-b.toml" >>"$RUN_DIR/daemon-check.log" 2>&1
 
@@ -539,13 +558,15 @@ main() {
     ((ready == 1)) || abort "daemon did not become ready within 120s"
     log "daemon ready"
 
+    local -a faults=()
+    if [[ -n ${PLANT:-} ]]; then faults=(--plant "$PLANT"); fi
     "$DRIVER" --daemon "127.0.0.1:${LISTEN_PORT}" --clients "$SOAK_CLIENTS" --asn "$IBGP_ASN" \
         --type2 "$SOAK_TYPE2" --type5 "$SOAK_TYPE5" \
         --shift2 "$SOAK_SHIFT2" --shift5 "$SOAK_SHIFT5" \
         --epochs "$EPOCHS" --epoch-secs "$EPOCH_SEC" --churn-secs "$CHURN_SEC" \
         --converge-cap-secs "$CONVERGE_CAP_SEC" --initial-cap-secs "$INITIAL_CAP_SEC" \
         --reestablish-cap-secs "$REESTABLISH_CAP_SEC" \
-        --flap-every "$FLAP_EVERY" --reload-every "$RELOAD_EVERY" \
+        --flap-every 1 --reload-every 1 --rbgp "$RBGP" --final-inventory "${faults[@]}" \
         --daemon-pid "$DAEMON_PID" --config-live "$SCEN/config.toml" \
         --config-gens "$SCEN/config-gen-b.toml" "$SCEN/config-gen-a.toml" \
         --metrics "127.0.0.1:${METRICS_PORT}" \
@@ -556,7 +577,7 @@ main() {
 
     local converge_deadline=$(($(date +%s) + INITIAL_CAP_SEC + 60))
     until grep -q '^converged (initial)' "$DRIVER_LOG" 2>/dev/null; do
-        pid_running "$H_PID" || abort "driver exited before initial convergence"
+        pid_running "$H_PID" || { process_log; abort "driver exited before initial convergence"; }
         (($(date +%s) < converge_deadline)) || abort "initial convergence exceeded ${INITIAL_CAP_SEC}s"
         sleep 1
     done
@@ -566,7 +587,7 @@ main() {
     write_run_json
     log "sampling starts (interval=${SAMPLE_INTERVAL}s warmup=${WARMUP_SEC}s)"
 
-    echo "timestamp,elapsed_sec,rss_mb,intern_size,established,flaps_total,msgs_sent_total,max_prefix_exceeded_total,readyz_code,readyz_ms,registration_pending_oldest_sec,allocated_mb" >"$SAMPLES_CSV"
+    echo "timestamp,elapsed_sec,rss_mb,intern_size,established,flaps_total,msgs_sent_total,max_prefix_exceeded_total,readyz_code,readyz_ms,registration_pending_oldest_sec,allocated_mb,livez_code,livez_ms,log_drops,refresh_stale" >"$SAMPLES_CSV"
     local start_epoch now next_sample overall_deadline
     start_epoch=$(date +%s)
     SAMPLE_START_EPOCH=$start_epoch
@@ -577,6 +598,7 @@ main() {
         now=$(date +%s)
         pid_running "$H_PID" || { process_log; abort "driver exited before final evidence acknowledgement"; }
         pid_running "$MANAGEMENT_LOAD_PID" || abort "management-plane load exited before driver"
+        if [[ -n $PROBE_PID ]]; then pid_running "$PROBE_PID" || abort "unrelated probe exited before driver"; fi
         pid_running "$DAEMON_PID" || abort "daemon died mid-soak"
         process_log
         if [[ -f $RUN_DIR/engine-finish/ready ]]; then

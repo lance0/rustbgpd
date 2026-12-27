@@ -13,6 +13,8 @@ record names that file plus the red checks that decided the verdict.
 ``--evpn-peer`` selects the EVPN route-reflector operation set: the unicast
 ``policy_stats`` and ``rib_prefix`` reads are replaced by the paged EVPN peer
 views (``rbgp evpn received|advertised <peer>``) for that never-flapped client.
+Each view rotates through Types 1–5. A successful received read also checks
+one ``evpn best --neighbor <peer>`` page with the same filter.
 """
 
 from __future__ import annotations
@@ -36,8 +38,12 @@ from typing import BinaryIO, Callable, Optional
 
 OPERATIONS = ("metrics", "neighbor", "policy_stats", "rib_prefix", "doctor")
 EVPN_OPERATIONS = ("metrics", "neighbor", "evpn_received", "evpn_advertised", "doctor")
-# The EVPN soak originates only Type 2 and Type 5 routes.
-EVPN_ROUTE_TYPES = (2, 5)
+EVPN_ROUTE_TYPES = (1, 2, 3, 4, 5)
+EVPN_VIEWS = {
+    "evpn_received": "received",
+    "evpn_advertised": "advertised",
+    "evpn_best": "best",
+}
 
 # `rbgp doctor` exits 2 when it wrote a bundle but at least one check is red;
 # that is a report, not a CLI failure, so its JSON is still validated.
@@ -131,13 +137,15 @@ def validate_metrics(status: int, payload: Optional[bytes], byte_count: int) -> 
     return "ok"
 
 
-def validate_evpn_view(operation: str, value: object, peer: str) -> str:
-    """One page of a peer EVPN view: received rows come from `peer`, advertised
-    rows never do (a reflector does not send a client its own routes)."""
-    received = operation == "evpn_received"
+def validate_evpn_view(
+    operation: str, value: object, peer: str, route_type: Optional[int],
+) -> str:
+    """Received and source-filtered best rows come from `peer`; advertised rows never do."""
+    if type(route_type) is not int or route_type not in EVPN_ROUTE_TYPES:
+        return "route"
     if (
         not isinstance(value, dict)
-        or value.get("view") != ("received" if received else "advertised")
+        or value.get("view") != EVPN_VIEWS[operation]
         or value.get("neighbor") != peer
         or not isinstance(value.get("routes"), list)
         or isinstance(value.get("total_count"), bool)
@@ -145,13 +153,22 @@ def validate_evpn_view(operation: str, value: object, peer: str) -> str:
     ):
         return "schema"
     routes = value["routes"]
-    if not routes or value["total_count"] < len(routes):
+    if not routes:
+        # Only the ordinary Type 2 and 5 windows persist between injections.
+        if route_type in (2, 5) or value["total_count"] != 0 or value.get("next_page_token") != "":
+            return "route"
+        return "ok"
+    if value["total_count"] < len(routes):
         return "route"
+    from_peer = operation != "evpn_advertised"
     for row in routes:
         if (
             not isinstance(row, dict)
-            or row.get("route_type") not in EVPN_ROUTE_TYPES
-            or (row.get("peer_address") == peer) != received
+            or type(row.get("route_type")) is not int
+            or row["route_type"] != route_type
+            or not isinstance(row.get("peer_address"), str)
+            or not row["peer_address"]
+            or (row["peer_address"] == peer) != from_peer
         ):
             return "route"
     return "ok"
@@ -167,6 +184,8 @@ def validate_cli_json(
     peer_count: int,
     route_prefix: str,
     static_roster: Optional[frozenset[str]] = None,
+    *,
+    route_type: Optional[int] = None,
 ) -> str:
     """`route_prefix` is the EVPN peer address for the EVPN view operations."""
     if payload is None:
@@ -209,8 +228,8 @@ def validate_cli_json(
         if len(value) != 1 or not isinstance(value[0], dict):
             return "route"
         return "ok" if value[0].get("prefix") == route_prefix else "route"
-    if operation in ("evpn_received", "evpn_advertised"):
-        return validate_evpn_view(operation, value, route_prefix)
+    if operation in EVPN_VIEWS:
+        return validate_evpn_view(operation, value, route_prefix, route_type)
     if operation == "doctor":
         return validate_doctor(value)
     raise ValueError(f"unsupported CLI operation: {operation}")
@@ -302,6 +321,8 @@ def run_cli_command(
     peer_count: int,
     route_prefix: str,
     static_roster: Optional[frozenset[str]] = None,
+    *,
+    route_type: Optional[int] = None,
 ) -> ProbeResult:
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
         # A blocking wait() stamps the exit when waitpid returns. A timed
@@ -338,7 +359,10 @@ def run_cli_command(
         if returncode != 0 and not reported:
             result = "cli_exit"
         else:
-            result = validate_cli_json(operation, payload, peer_count, route_prefix, static_roster)
+            result = validate_cli_json(
+                operation, payload, peer_count, route_prefix, static_roster,
+                route_type=route_type,
+            )
         excerpt = None if result == "ok" else _stderr_excerpt(stderr)
         doctor_output, failed_checks = None, ()
         if operation == "doctor" and returncode != 0:
@@ -368,9 +392,10 @@ def cli_commands(
         commands["policy_stats"] = [*base, "policy", "stats", "--direction", "both"]
         commands["rib_prefix"] = [*base, "rib", "--prefix", route_prefix]
     else:
-        # One default-size page each: bounded work, the paged peer views.
+        # The worker appends the same --route-type it passes to validation.
         commands["evpn_received"] = [*base, "evpn", "received", evpn_peer]
         commands["evpn_advertised"] = [*base, "evpn", "advertised", evpn_peer]
+        commands["evpn_best"] = [*base, "evpn", "best", "--neighbor", evpn_peer]
     return commands
 
 
@@ -492,17 +517,55 @@ class ManagementPlaneLoad:
             f.write(report)
         return name
 
-    def _probe(self, operation: str) -> ProbeResult:
+    def _probe(self, operation: str, route_type: Optional[int] = None) -> ProbeResult:
         if operation == "metrics":
             return probe_metrics(self.metrics_url, self.timeout_seconds)
+        argv = self.commands[operation]
+        if operation in EVPN_VIEWS:
+            argv = [*argv, "--route-type", str(route_type)]
         return run_cli_command(
-            self.commands[operation],
-            operation,
-            self.timeout_seconds,
-            self.peer_count,
-            self.subject,
-            self.static_roster,
+            argv, operation, self.timeout_seconds, self.peer_count, self.subject,
+            self.static_roster, route_type=route_type,
         )
+
+    def _probe_record(self, operation: str, route_type: Optional[int] = None) -> dict:
+        started = time.monotonic()
+        result = self._probe(operation) if route_type is None else self._probe(operation, route_type)
+        completed = time.monotonic()
+        if result.child_monotonic is not None:
+            started, completed = result.child_monotonic
+        record = {
+            "started_monotonic": round(started, 6),
+            "completed_monotonic": round(completed, 6),
+            "duration_ms": round((completed - started) * 1000, 3),
+            "exit": result.exit_code,
+            "result": result.result,
+            "bytes": result.byte_count,
+            "sha256": result.sha256,
+        }
+        if route_type is not None:
+            record["route_type"] = route_type
+        if result.stderr_excerpt is not None:
+            record["stderr_excerpt"] = result.stderr_excerpt
+        if result.doctor_output is not None:
+            with self.counter_lock:
+                attempt = self.counts[operation]["completed"] + 1
+            record["doctor_output"] = self._save_doctor_output(attempt, result.doctor_output)
+        if result.failed_checks:
+            record["failed_checks"] = list(result.failed_checks)
+        return record
+
+    def _evpn_record(self, operation: str, attempt: int) -> dict:
+        route_type = EVPN_ROUTE_TYPES[attempt % len(EVPN_ROUTE_TYPES)]
+        record = self._probe_record(operation, route_type)
+        if operation == "evpn_received" and record["result"] == "ok" and not self.stop.is_set():
+            # Keep the peer read's own timing and digest. The analyzer gates
+            # the parent result, so a failed best read must fail it too.
+            best = self._probe_record("evpn_best", route_type)
+            record["best"] = best
+            if best["result"] != "ok":
+                record["result"] = "best_" + best["result"]
+        return record
 
     def request_stop(self) -> None:
         with self.counter_lock:
@@ -513,6 +576,7 @@ class ManagementPlaneLoad:
     def _worker(self, operation: str) -> None:
         interval = self.intervals[operation]
         due = self.started_monotonic + self.phase_offsets[operation]
+        attempt = 0
         try:
             while not self.stop.is_set():
                 delay = due - time.monotonic()
@@ -521,34 +585,15 @@ class ManagementPlaneLoad:
                 if self.stop.is_set():
                     break
                 self._mark(operation, "scheduled")
-                started = time.monotonic()
-                result = self._probe(operation)
-                completed = time.monotonic()
-                if result.child_monotonic is not None:
-                    started, completed = result.child_monotonic
+                if operation in EVPN_VIEWS:
+                    record = self._evpn_record(operation, attempt)
+                    attempt += 1
+                else:
+                    record = self._probe_record(operation)
                 self._mark(operation, "completed")
-                record = {
-                    "record": "operation",
-                    "scheduled_monotonic": round(due, 6),
-                    "started_monotonic": round(started, 6),
-                    "completed_monotonic": round(completed, 6),
-                    "operation": operation,
-                    "duration_ms": round((completed - started) * 1000, 3),
-                    "exit": result.exit_code,
-                    "result": result.result,
-                    "bytes": result.byte_count,
-                    "sha256": result.sha256,
-                }
-                if result.stderr_excerpt is not None:
-                    record["stderr_excerpt"] = result.stderr_excerpt
-                if result.doctor_output is not None:
-                    with self.counter_lock:
-                        attempt = self.counts[operation]["completed"]
-                    record["doctor_output"] = self._save_doctor_output(
-                        attempt, result.doctor_output
-                    )
-                if result.failed_checks:
-                    record["failed_checks"] = list(result.failed_checks)
+                record["record"] = "operation"
+                record["scheduled_monotonic"] = round(due, 6)
+                record["operation"] = operation
                 self.sink.write(record)
                 due += interval
                 if self.stop.is_set():

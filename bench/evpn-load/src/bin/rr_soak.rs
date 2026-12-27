@@ -1,6 +1,8 @@
 //! evpn-rr-soak — long-running EVPN route-reflector soak driver.
 //!
-//! Dials N iBGP route-reflector-client sessions (EVPN only) into a running
+//! The reflector soak (`--rbgp`) adds policy, mobility, refresh, mixed
+//! families and restart checkpoints to the scale driver's sliding windows.
+//! Dials N iBGP route-reflector-client sessions into a running
 //! rustbgpd and holds them for a fixed number of epochs. Each client
 //! originates a sliding window of Type 2 (MAC/IP) and Type 5 (IP prefix)
 //! routes. Every epoch:
@@ -50,8 +52,20 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::mpsc;
 
+#[path = "../fixtures.rs"]
+mod fixtures;
+#[path = "../inventory.rs"]
+mod inventory;
 #[path = "../qualification.rs"]
 mod qualification;
+#[path = "../reflector.rs"]
+mod reflector;
+#[path = "../refresh.rs"]
+mod refresh;
+#[path = "../secondary.rs"]
+mod secondary;
+#[path = "../transaction.rs"]
+mod transaction;
 
 /// Routes per UPDATE; a Type 2 MAC/IP NLRI is 37 bytes, so 40 fit 4096.
 const BATCH: usize = 40;
@@ -141,6 +155,12 @@ struct Args {
     /// Hold time advertised in OPEN.
     #[arg(long, default_value_t = 90)]
     hold_time: u16,
+    /// Run the full reflector scenario with this operator CLI.
+    #[arg(long, conflicts_with = "qualification_control_dir")]
+    rbgp: Option<PathBuf>,
+    /// Corrupt a received table or end the run early, to prove the gates.
+    #[arg(long, requires = "rbgp", value_enum)]
+    plant: Option<reflector::Fault>,
     /// Controlled recovery protocol on stdin; retain raw receiver UPDATEs here.
     #[arg(long)]
     qualification_control_dir: Option<PathBuf>,
@@ -222,6 +242,17 @@ fn validate(args: &Args) -> anyhow::Result<()> {
         args.hold_time == 0 || args.hold_time >= 3,
         "--hold-time must be 0 or at least 3"
     );
+    if args.rbgp.is_some() {
+        anyhow::ensure!(
+            args.clients >= 12
+                && args.churn_secs >= 2
+                && args.epochs >= 3
+                && (args.shift2 < args.type2 || args.shift5 < args.type5)
+                && args.reload_every == 1
+                && args.flap_every == 1,
+            "reflector rounds need 12 clients, 3 epochs, 2s churn, stable routes and both events each epoch"
+        );
+    }
     if args.qualification_control_dir.is_some() {
         anyhow::ensure!(
             args.epochs == 0 && args.reload_every == 0 && args.flap_every == 0,
@@ -416,6 +447,7 @@ struct View {
     capture: Option<qualification::WireCapture>,
     qualification_communities: Option<Vec<u16>>,
     eors: u64,
+    tracking: Option<inventory::Tracking>,
     /// The primary-lane probe's bits, and how many of their announcements
     /// and withdrawals this receiver has applied. While the probe runs these
     /// bits are outside the inventory the convergence checks compare.
@@ -435,6 +467,7 @@ impl View {
             capture: None,
             qualification_communities: None,
             eors: 0,
+            tracking: None,
             watched: Vec::new(),
             watched_events: 0,
         }
@@ -563,8 +596,21 @@ fn fail(message: &str) -> ! {
     std::process::exit(1)
 }
 
-async fn dial(args: &Args, i: u32) -> anyhow::Result<rustbgpd_evpn_load::PeerHandle> {
+async fn dial(
+    args: &Args,
+    i: u32,
+    returning: bool,
+) -> anyhow::Result<rustbgpd_evpn_load::PeerHandle> {
     let socket = TcpSocket::new_v4()?;
+    if args.rbgp.is_some() && matches!(i, 9 | 10) {
+        socket.set_recv_buffer_size(16384)?;
+        // Loopback's 64 KB segments let the daemon's socket take over 1 MB
+        // for a client that reads nothing, so its writer would never wait.
+        // They also exceed this window: when the client reads again, the
+        // kernel can hold the data back for many seconds, until its next
+        // zero-window probe, which looks like a stall of the daemon.
+        socket2::SockRef::from(&socket).set_tcp_mss(536)?;
+    }
     if args.qualification_control_dir.is_some() {
         socket.set_recv_buffer_size(4096)?;
         anyhow::ensure!(
@@ -583,6 +629,9 @@ async fn dial(args: &Args, i: u32) -> anyhow::Result<rustbgpd_evpn_load::PeerHan
         families: vec![(Afi::L2Vpn, Safi::Evpn)],
         extended_message: false,
     };
+    if args.rbgp.is_some() {
+        return reflector::open(stream, cfg, i, returning).await;
+    }
     Ok(establish_stream(stream, cfg).await?)
 }
 
@@ -593,13 +642,24 @@ async fn connect(
     lost: &Arc<AtomicBool>,
     cap: Duration,
 ) -> anyhow::Result<()> {
+    connect_with_table(args, shape, client, lost, cap, None).await
+}
+
+async fn connect_with_table(
+    args: &Args,
+    shape: Shape,
+    client: &mut Client,
+    lost: &Arc<AtomicBool>,
+    cap: Duration,
+    initial: Option<Vec<u64>>,
+) -> anyhow::Result<()> {
     client.settle().await?;
     // One deadline bounds the whole loop, including a single dial whose
     // TCP connect or OPEN wait never completes.
     let mut last_error = String::from("no attempt completed");
     let attempts = async {
         loop {
-            match dial(args, client.index).await {
+            match dial(args, client.index, initial.is_some()).await {
                 Ok(handle) => break handle,
                 Err(error) => {
                     tracing::debug!(client = client.index, %error, "dial retry");
@@ -617,6 +677,11 @@ async fn connect(
         );
     };
     let mut view = View::new(shape);
+    if args.rbgp.is_some() {
+        let mut tracking = inventory::Tracking::new(initial);
+        tracking.drop_table = client.index == 11 && args.plant == Some(reflector::Fault::Missing);
+        view.tracking = Some(tracking);
+    }
     if let Some(directory) = &args.qualification_control_dir {
         match qualification::WireCapture::new(directory, client.index) {
             Ok(capture) => {
@@ -673,6 +738,14 @@ fn spawn_client_consumer(
     tokio::spawn(async move {
         while let Some(message) = rx.recv().await {
             let Message::Update(update) = message else {
+                if matches!(message, Message::RouteRefresh(_)) {
+                    let mut view = task_view.lock().unwrap();
+                    if let Some(t) = &mut view.tracking
+                        && let Err(e) = t.refresh.marker(&message)
+                    {
+                        t.error.get_or_insert_with(|| e.to_string());
+                    }
+                }
                 continue;
             };
             let parsed = update.parse(true, false, &[]);
@@ -690,6 +763,16 @@ fn spawn_client_consumer(
                 view.parse_errors += 1;
                 continue;
             };
+            if let Some(mut tracking) = view.tracking.take() {
+                if let Err(e) = tracking.receive(&mut view, me, shape, &parsed.attributes) {
+                    tracking.error.get_or_insert_with(|| e.to_string());
+                }
+                if !parsed.withdrawn.is_empty() || !parsed.announced.is_empty() {
+                    view.invalid += 1;
+                }
+                view.tracking = Some(tracking);
+                continue;
+            }
             let community = qualification_community(&parsed.attributes);
             for attr in &parsed.attributes {
                 match attr {
@@ -795,7 +878,10 @@ struct Check {
 }
 
 fn check(shape: Shape, clients: &[Client]) -> Check {
-    let expected = shape.expected();
+    check_state(shape, clients, &inventory::State::default())
+}
+
+fn check_state(shape: Shape, clients: &[Client], state: &inventory::State) -> Check {
     let mut out = Check {
         wall_us: wall_us(),
         receivers: 0,
@@ -806,15 +892,8 @@ fn check(shape: Shape, clients: &[Client]) -> Check {
         parse_errors: 0,
         self_reflected: 0,
     };
-    let windows: Vec<(Vec<u32>, Vec<u32>)> = clients
-        .iter()
-        .map(|c| {
-            (
-                shape.window2(c.shifts).collect(),
-                shape.window5(c.shifts).collect(),
-            )
-        })
-        .collect();
+    let windows: Vec<(Vec<u32>, Vec<u32>)> =
+        clients.iter().map(|c| state.window(shape, c)).collect();
     for client in clients {
         let view = client
             .view
@@ -832,7 +911,13 @@ fn check(shape: Shape, clients: &[Client]) -> Check {
         out.invalid += view.invalid;
         out.parse_errors += view.parse_errors;
         out.self_reflected += view.self_reflected;
-        if live != expected {
+        let expected = state.expected(shape, client.index);
+        if live != expected
+            || view
+                .tracking
+                .as_ref()
+                .is_some_and(|t| !t.exact(client.index, state))
+        {
             out.exact = false;
         }
         // Equal count plus every expected bit set is set equality.
@@ -877,6 +962,12 @@ async fn converge(
     loop {
         if lost.load(Ordering::SeqCst) {
             anyhow::bail!("a client session was lost unexpectedly");
+        }
+        if clients
+            .first()
+            .is_some_and(|c| c.view.lock().unwrap().tracking.is_some())
+        {
+            reflector::healthy(clients, lost)?;
         }
         let result = check(shape, clients);
         let ok = converged(&result, shape);
@@ -1143,8 +1234,12 @@ async fn run_driver(
     if args.qualification_control_dir.is_some() {
         return qualification::run(args, shape, clients, lost).await;
     }
-    for client in clients.iter_mut() {
-        announce_window(shape, client).await?;
+    if args.rbgp.is_some() {
+        reflector::initialize(args, shape, clients, lost).await?;
+    } else {
+        for client in clients.iter_mut() {
+            announce_window(shape, client).await?;
+        }
     }
     let (ok, result, _) = converge(shape, clients, lost, initial_cap).await?;
     if !ok {
@@ -1184,6 +1279,13 @@ async fn run_driver(
     for n in 1..=args.epochs {
         let t0 = (schedule + epoch * (n - 1)).max(Instant::now());
         tokio::time::sleep_until(t0.into()).await;
+        if args.rbgp.is_some() {
+            reflector::round(args, shape, clients, lost, n).await?;
+            flaps += 4;
+            reloads += 2;
+            converged_epochs += 1;
+            continue;
+        }
         let reload = (args.reload_every > 0 && n % args.reload_every == 0).then(|| {
             reloads += 1;
             reloads
@@ -1269,6 +1371,7 @@ async fn run_driver(
         anyhow::bail!("a client session was lost unexpectedly");
     }
     let terminal = check(shape, clients);
+    anyhow::ensure!(converged(&terminal, shape), "inexact terminal inventory");
     println!(
         "evpn_receipt clients={} expected={} epochs={} converged_epochs={converged_epochs} \
          flaps={flaps} reloads={reloads} receivers={} min_live={} max_live={} invalid={} \
@@ -1392,6 +1495,34 @@ mod tests {
         assert_eq!(result.max_live, s.expected());
         assert_eq!(result.invalid, 1);
         assert!(!converged(&result, s));
+    }
+
+    /// Routes that come back before the next table check were still lost.
+    #[test]
+    fn only_routes_that_the_step_removes_may_be_withdrawn() {
+        let s = shape();
+        let withdrawal = |idx| {
+            let message = updates(1, &[type2_route(1, idx)], true).remove(0);
+            let Message::Update(update) = message else {
+                unreachable!("updates builds UPDATE messages")
+            };
+            update.parse(true, false, &[]).unwrap().attributes
+        };
+        let mut view = View::new(s);
+        let mut tracking = inventory::Tracking::new(None);
+        for idx in [3, 4] {
+            view.apply(0, s, &type2_route(1, idx), true);
+        }
+        tracking.leaving = Arc::new([s.block() + 3].into());
+        tracking
+            .receive(&mut view, 0, s, &withdrawal(3))
+            .expect("the step removes this route");
+        let error = tracking
+            .receive(&mut view, 0, s, &withdrawal(4))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("must stay"), "{error}");
+        assert_eq!(view.live, 1);
     }
 
     #[test]
