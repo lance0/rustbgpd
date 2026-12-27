@@ -2074,6 +2074,12 @@ during evaluation, so the assertion states the **resolved** ASN:
 `absent-prepend-operand` evaluation error, which a test pins with
 `expect ... == error absent-prepend-operand`).
 
+A `reject` discards pending writes without resolving missing operands:
+`prepend as origin 2; reject` rejects an empty path, but inserting
+`remove community *` before `reject` forces the pending prepend to run
+and report `absent-prepend-operand`. When two operands are missing in
+the same group of writes, the order of error reporting is unspecified.
+
 **Errors are not verdicts.** An evaluation error (an action that needs
 a value it cannot compute, or budget exhaustion — the ADR-0103 Decision 4
 fail-closed rail; a condition never fails) FAILS an `accept` *or* `reject` expectation, with
