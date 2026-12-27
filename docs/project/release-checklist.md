@@ -11,12 +11,11 @@ pushing a version tag.
 
 From a clean checkout with release tags, run
 `python3 tests/release/candidate.py --commit "$(git rev-parse HEAD)" --out ../candidate`.
-Use Python 3.11+, Docker, just, gh, grpcurl, the [comparison images](../../tests/interop/daemon-comparison/README.md),
-the five old GHCR images and the [formal tools](../../.github/scripts/install-formal-tools.sh).
-Add `--list` for the package and soak commands. After those runs, repeat with
-`--only manual` to check their receipts. The candidate is good only when the last
-line says that all checks passed and the exit status is 0. Keep `summary.json` and
-the logs.
+Prepare the [runner dependencies and lab images](../../tests/release/README.md)
+and the [formal tools](../../.github/scripts/install-formal-tools.sh) first.
+Use `--list` for the package and soak commands. After those runs, repeat with
+`--only manual` and the **same `--out`** to check their receipts. Require
+`N of N checks passed` and exit 0. Keep `summary.json` and each run's logs.
 
 ## Automated (CI)
 
@@ -57,7 +56,7 @@ applicable to the release diff actually ran before tagging.
       is green. It runs unfiltered on every pull request and main-branch push,
       covering metric consumers and metric release notes, public tracker-ID and
       artifact-home-path hygiene, whole-tree Markdown claims against the code,
-      site ingest sources, freshness of the generated capability, leg and lab
+      the v1 stable surface, site ingest sources, freshness of the generated capability, leg and lab
       indexes, SIGHUP architecture route coverage, pinned IXP
       Manager docs, release-checklist source paths, and
       performance receipt provenance and freshness. Its `markdown-pinned-tests`
@@ -439,15 +438,15 @@ Walk the [README demo](../../README.md#try-it-locally) from a clean clone and co
 
 Walk the [host quickstart](../tutorials/quickstart.md) and confirm:
 
-- the minimal config validates with `--check`
+- the minimal config validates with `--check --strict`
 - the daemon creates the UDS socket under `/tmp/rustbgpd`
 - `rbgp health`, `global`, and `neighbor` succeed with `RUSTBGPD_ADDR`
 - no undocumented prerequisite or manual workaround is needed
 
 ### UDS default smoke
 
-Verify the daemon creates the gRPC socket at the configured
-`runtime_state_dir`:
+With the minimal example still running, verify that the implicit gRPC
+socket is under its configured `runtime_state_dir`:
 
 ```bash
 ls -la /tmp/rustbgpd/grpc.sock   # should exist after daemon start
@@ -542,7 +541,7 @@ confirm both audit surfaces move:
 ./target/release/rbgp -s "unix://$AUTH_DIR/grpc.sock" \
   --token-file "$AUTH_DIR/token" health
 
-# Logs should include target="grpc_authz" with path, tier, result, authn,
+# JSON logs should include "target":"grpc_authz" with path, tier, result, authn,
 # max_tier, and principal fields.
 
 # Metrics should expose bounded-label decision counters, with no method path or
@@ -573,6 +572,9 @@ path and residual-risk claims against the source paths named in its
 for that review.
 
 ### Interop smoke (requires Docker + containerlab)
+
+Run from the repository root with `grpcurl`, `jq`, Python 3 and `curl`
+available. Keep the test operator token in `tests/fixtures/` for the labs.
 
 The following source-to-proof map is a release contract, not a summary of the
 hosted workflow. `scripts/check_release_checklist_paths.py` validates both the
@@ -820,11 +822,12 @@ container is fine):
 # Inject a Type 2 route via gRPC, list it back, withdraw it
 RR_ADDR=$(docker inspect clab-m30-evpn-type2-frr-rustbgpd \
   --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}'):50051
-./target/release/rbgp -s "$RR_ADDR" evpn add-mac-ip \
+rr_cli=(./target/release/rbgp -s "$RR_ADDR" --token-file tests/fixtures/grpc-test-only-operator.token)
+"${rr_cli[@]}" evpn add-mac-ip \
   --rd 65000:100 --mac 02:00:00:aa:bb:cc \
   --label 100 --next-hop 10.0.0.1
-./target/release/rbgp -s "$RR_ADDR" evpn --route-type 2
-./target/release/rbgp -s "$RR_ADDR" evpn delete-mac-ip \
+"${rr_cli[@]}" evpn --route-type 2
+"${rr_cli[@]}" evpn delete-mac-ip \
   --rd 65000:100 --mac 02:00:00:aa:bb:cc
 ```
 
@@ -939,8 +942,9 @@ Before rolling any versions:
    [Bumping Dependencies](../../CONTRIBUTING.md#bumping-dependencies).
 7. Wait for every applicable gate to pass on that exact final `main` SHA,
    including the `ci.yml` and `interop.yml` push runs and the stable-surface
-   and metric release-note checks. The tag-triggered publication workflows do
-   not run those Python checks. Tag only after those main-push lanes are green.
+   and metric release-note checks. `release.yml` repeats the stable-surface
+   check on tags, but neither publication workflow checks metric release notes.
+   Tag only after those main-push lanes are green.
    - Merge nothing else into `main` until the tag is cut. `ci.yml` and
      `interop.yml` set `cancel-in-progress: true` per ref, so the next push to
      `main` cancels the release commit's unfinished runs and that commit loses
@@ -971,9 +975,10 @@ Before rolling any versions:
    artifacts, and GitHub Release) and **Container Image** (`container.yml`,
    including native amd64 + arm64 runtime verification and the GHCR manifest
    push). Both are fail-closed: each gates publication on a
-   `verify-tag-version` job (tag `vX.Y.Z` must equal the workspace
-   `[workspace.package]` version) and a `test` job (`cargo test --workspace` on
-   the tagged commit). If you tagged a commit without the version bump, the tag
+   `verify-tag-version` job (the tag must match `[workspace.package]` version)
+   and a `test` matrix (three workspace nextest shards, the allocation test
+   binary and workspace doc tests). `release.yml` also checks the shipped
+   build features. If you tagged a commit without the version bump, the tag
    build fails and publishes nothing — fix the bump, delete the tag, and
    re-tag.
 10. **Verify container image published to GHCR** via `docker/metadata-action`'s

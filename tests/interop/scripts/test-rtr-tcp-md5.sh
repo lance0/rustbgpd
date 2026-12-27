@@ -48,6 +48,7 @@ write_config() { # $1 = daemon md5_password
 asn = 65001
 router_id = "10.0.0.1"
 listen_port = $BGP_PORT
+runtime_state_dir = "$WORK/state"
 
 [global.telemetry]
 prometheus_addr = "127.0.0.1:$METRICS_PORT"

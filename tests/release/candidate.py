@@ -24,6 +24,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import uuid
 
 HERE = Path(__file__).resolve().parent
 SHOWS_WORK = runpy.run_path(str(HERE.parents[1] / "scripts/run-formal-models.py"))["shows_work"]
@@ -56,7 +57,13 @@ def run(log, argv, *, seconds=865, cwd=None, env=None, prefix=PREFIX):
             try:
                 status = proc.wait(timeout=seconds)
             except BaseException as exc:
-                # Some model scripts create additional process groups.
+                # Let Python finally blocks and shell EXIT traps remove owned
+                # containers first. Model scripts can start more process groups.
+                subprocess.run(["pkill", "-INT", "-s", str(proc.pid)], check=False)
+                try:
+                    proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    pass
                 subprocess.run(["pkill", "-KILL", "-s", str(proc.pid)], check=False)
                 if isinstance(exc, subprocess.TimeoutExpired):
                     raise ValueError(f"timeout after {seconds}s: {log.name}") from exc
@@ -196,15 +203,25 @@ def image(ref, images):
     return item
 
 
-def upgrade(root, folder, version, images):
+@contextmanager
+def release_binaries(version, images):
     ref = f"ghcr.io/lance0/rustbgpd:{version}"
     item = image(ref, images)
     tag = output("git", "rev-parse", f"refs/tags/v{version}^{{commit}}")
     if item["Config"]["Labels"]["org.opencontainers.image.revision"] != tag:
         raise ValueError(f"{ref} does not match v{version}")
-    with socket_work(root, f"v{version}") as work:
-        old = work.parent
-        container = output("docker", "create", item["Id"])
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        old = Path(tmp)
+        # A timed-out client can leave a created container without returning
+        # its ID. Never infer ownership from an image tag or creation time.
+        owner = f"rustbgpd.release-check={uuid.uuid4()}"
+        try:
+            container = output("docker", "create", "--label", owner, item["Id"])
+        except subprocess.TimeoutExpired:
+            ids = output("docker", "ps", "-aq", "--no-trunc", "--filter", f"label={owner}").split()
+            if ids:
+                output("docker", "rm", "-v", *ids)
+            raise
         try:
             for binary in ("rustbgpd", "rbgp"):
                 output("docker", "cp", f"{container}:/usr/local/bin/{binary}", str(old))
@@ -212,10 +229,24 @@ def upgrade(root, folder, version, images):
                     raise ValueError(f"{ref} contains {found}")
         finally:
             output("docker", "rm", "-v", container)
+        yield old
+
+
+def upgrade(root, folder, version, images):
+    with release_binaries(version, images) as old, socket_work(root, f"v{version}") as work:
         text = run(root / f"upgrade-{version}.log", [*PY, HERE / "upgrade.py", "--old", old,
                                                     "--bin", folder, "--work", work])
     require(text, "^PASS old -> candidate -> old$", "round trip")
     return f"v{version} -> candidate -> v{version}"
+
+
+def upgrade_history(root, folder, images):
+    with (release_binaries(OLD[0], images) as old, release_binaries(OLD[-1], images) as middle,
+          socket_work(root, "upgrade-history") as work):
+        text = run(root / "upgrade-history.log", [*PY, HERE / "upgrade_history.py", "--old", old,
+                   "--middle", middle, "--bin", folder, "--work", work, "--seed", "1"])
+    require(text, r"^PASS seed=1 rows=[1-9]\d*$", "staged upgrade and rollback")
+    return f"jump and staged via v{OLD[-1]} from v{OLD[0]}"
 
 
 def comparison_images():
@@ -233,26 +264,119 @@ def compare(root, binary, role, mode, images):
         if role != "vpn" or not peer.startswith("bird"):
             image(ref, images)
     image("python:3.12-slim", images)
-    path = root / name
-    args = [*PY, COMPARE, role, path, "--binary", binary, "--strict"]
+    args = [*PY, COMPARE, role, "--binary", binary, "--strict"]
     if session:
         # Clear F, returning peer, policy reload and LLGR respectively.
-        seed = {"rr": 52003, "rs": 52006, "add": 52008, "vpn": 52005}[role]
+        seed = {"rr": 52003, "rs": 52006, "add": 52008, "vpn": 52005}.get(role, 52000)
         args.extend(["--sessions", "--seed", str(seed)])
-    try:
-        text = run(root / f"{name}.log", args, seconds=480)
-    finally:
-        # On timeout the driver's finally blocks cannot remove Docker resources.
-        if (path / "network").exists():
-            network = (path / "network").read_text().strip()
-            if re.fullmatch(r"bgp-diff-[0-9a-f]{10}", network):
-                ids = output("docker", "ps", "-aq", "--filter", f"network={network}").split()
-                if ids:
-                    output("docker", "rm", "-f", *ids)
-                if output("docker", "network", "ls", "-q", "--filter", f"name=^{network}$"):
-                    output("docker", "network", "rm", network)
+    with comparison_work(root, name) as path:
+        text = run(root / f"{name}.log", [*args, path], seconds=480)
     require(text, r"^lane 0: 1 histories complete, \d+ known, 0 unexpected differences$", name)
     return "1 history, no unexpected differences"
+
+
+@contextmanager
+def comparison_work(root, name):
+    # The session driver binds <lane>/control under its output directory.
+    with socket_work(root, name) as path:
+        comparison = path / "comparison" if name == "clear-f" else path
+        try:
+            yield path
+        finally:
+            # Forced termination can bypass the driver's own cleanup.
+            marker = comparison / "network"
+            if marker.exists():
+                network = marker.read_text().strip()
+                if re.fullmatch(r"bgp-diff-[0-9a-f]{10}", network):
+                    ids = output("docker", "ps", "-aq", "--filter", f"network={network}").split()
+                    if ids:
+                        output("docker", "rm", "-f", *ids)
+                    if output("docker", "network", "ls", "-q", "--filter", f"name=^{network}$"):
+                        output("docker", "network", "rm", network)
+            for control in comparison.glob("*/control"):
+                if control.is_socket():
+                    control.unlink()
+
+
+# Each driver must both exit successfully and report work. These run serially:
+# some need fixed subnets, and several observe restart and expiry deadlines.
+INTEROP = Path("tests/interop")
+LABS = {
+    "write-recovery": (["bash", HERE / "write-recovery.sh"], r"^\w+ points [1-9]\d* trials [1-9]\d* failures 0$"),
+    "rrtransport": (["cargo", "run", "--locked", "-p", "rrtransport", "--", "smoke"],
+                    r"rrtransport smoke: sessions=2 groups=1 injected=100 "),
+    "clear-f": ([*PY, COMPARE.with_name("check_clear_f.py")],
+                r"^Both observers retained A-D at loss and removed it on reconnect before EOR\.$"),
+    "operators-at-once": ([*PY, INTEROP / "operators-at-once/run.py", "--count", "32", "--jobs", "2"],
+                          r"^PASS histories=32 "),
+    "flowspec-controller": ([*PY, INTEROP / "flowspec-controller/run.py", "--count", "10"],
+                            r"^PASS seed=9 steps=[1-9]\d* "),
+    "policy-reference": ([*PY, INTEROP / "policy-reference/run.py", "--bin", "target/debug"],
+                         r"^BMP, MRT, rejected routes, events, counters and explanations agree$"),
+    "documented-limits": (["bash", INTEROP / "documented-limits/run.sh"], r"^\w+\.py case_\w+$"),
+    "reload-matrix": (["bash", INTEROP / "reload-matrix/run.sh"], r"^MATRIX [1-9]\d* settings$"),
+    "reflector-features": (["bash", INTEROP / "reflector-features/run.sh", "--count", "1"],
+                           r"^PASS; controls rejected: .+"),
+    "exchange-filters": (["bash", INTEROP / "exchange-filters/run.sh", "--count", "10"],
+                         r"^10 of 10 exchanges passed; failed seeds: \[\]$"),
+    "exchange-features": (["bash", INTEROP / "exchange-filters/run.sh", "--features", "--count", "22"],
+                          r"^22 of 22 exchanges passed; failed seeds: \[\]$"),
+    "session-options": ([*PY, INTEROP / "session-options/run.py", "--all"], r"^11 histories [1-9]\d* steps "),
+    "monitoring": ([*PY, INTEROP / "monitoring/monitor.py", "--faults"],
+                   r"^Replayed [1-9]\d* alerts with original holds and series expiry$"),
+    "host-and-network-trouble": (["bash", INTEROP / "host-and-network-trouble/run.sh"], r"^PASS 27$"),
+    "rtr-md5": (["bash", INTEROP / "scripts/test-rtr-tcp-md5.sh"], r"^RTR TCP MD5 receipt: all cases passed$"),
+    "library-crates": ([*PY, INTEROP / "library-crates/run.py"], r"^test result: ok\. [1-9]\d* passed;"),
+}
+BIRD_LAB = ("python:3-slim", "bird:v2.19.3-m104")
+LAB_IMAGES = {
+    "clear-f": ("ubuntu:24.04", "python:3.12-slim"),
+    "write-recovery": ("python:3.12-slim",),
+    "policy-reference": ("python:3.12-slim",),
+    "documented-limits": ("python:3.12-slim",),
+    "reload-matrix": ("python:3.12-slim",),
+    "monitoring": ("prom/prometheus:v3.15.0", "grafana/grafana:13.4.0", "ubuntu:26.04",
+                   "quay.io/frrouting/frr:10.7.1", "bird:v2.19.3-m104"),
+    "session-options": ("gobgp:v4.11.0-m104", "bird:v3.3.3-m101", "quay.io/frrouting/frr:10.7.1"),
+    "reflector-features": BIRD_LAB,
+    "exchange-filters": BIRD_LAB,
+    "exchange-features": BIRD_LAB,
+}
+
+
+def lab(root, name, folder, images):
+    for ref in LAB_IMAGES.get(name, ()):
+        image(ref, images)
+    with tempfile.TemporaryDirectory() as tmp:
+        env = tool_environment(tmp, "cargo", CARGO)
+        env.update(BIN=str(folder), BIN_DIR=str(folder), PROFILE="debug",
+                   RUSTBGPD_BIN=str(folder / "rustbgpd"), PYTHONDONTWRITEBYTECODE="1")
+        if name.startswith("exchange-"):
+            run(root / f"{name}-build.log", ["cargo", "build", "--locked", "-p", "rs-config-render"])
+        command, marker = LABS[name]
+        log = root / f"{name}.log"
+        if name == "documented-limits":
+            # The key-cap case must fill 16,384 leases before the first expires.
+            run(root / f"{name}-build.log",
+                ["cargo", "build", "--locked", "--profile", "ci", "-p", "rustbgpd", "-p", "rustbgpctl",
+                 "--bin", "rustbgpd", "--bin", "rbgp"], seconds=1800)
+            env["BIN"] = str(folder.with_name("ci"))
+        if name == "clear-f":
+            with comparison_work(root, name) as path:
+                text = run(log, [*command, path, "--binary", folder / "rustbgpd"], env=env, seconds=480)
+        else:
+            text = run(log, command, env=env, seconds=1800)
+    require(text, marker, name)
+    if name == "documented-limits":
+        cases = {f"{path.name} {case}" for path in (INTEROP / name).glob("*.py")
+                 for case in re.findall(r"^def (case_\w+)\(", path.read_text(), re.M)}
+        if set(re.findall(marker, text, re.M)) != cases:
+            raise ValueError("incomplete documented limits")
+    if name == "write-recovery" and len(set(re.findall(marker, text, re.M))) != 20:
+        raise ValueError("incomplete write recovery scenarios")
+    if name == "library-crates" and len(re.findall(r"^Testing:", text, re.M)) != 8:
+        raise ValueError("incomplete feature matrix")
+    return "completed"
 
 
 # The analyzers take these from run.json, so a lighter run would pass its gates.
@@ -408,10 +532,11 @@ def main():
     manual = manual_commands(args.commit, out)
     upgrades = {f"upgrade-{v}": v for v in OLD}
     comparisons = {f"{mode}-{role}": (role, mode) for mode in ("tables", "sessions")
-                   for role in ("rr", "rs", "add", "vpn")}
-    groups = {"models": ["check-model-functions", *recipes], "manual": list(manual), "upgrades": list(upgrades),
+                   for role in ("rr", "rs", "add", "vpn", "rpki-rs", "rpki-rr", "pcb", "orr", "mp", "evpn")}
+    groups = {"models": ["check-model-functions", *recipes], "manual": list(manual),
+              "upgrades": [*upgrades, "upgrade-history"],
               **{mode: [key for key, (_, m) in comparisons.items() if m == mode] for mode in ("tables", "sessions")}}
-    groups["labs"] = ["histories", *upgrades, *comparisons]
+    groups["labs"] = ["histories", *groups["upgrades"], *comparisons, *LABS]
     labs = ["contract", *groups["labs"]]
     names = ["build", *labs, *groups["models"], *manual]
     summary = out / "summary.json"
@@ -431,13 +556,17 @@ def main():
     selected = groups.get(args.only, [args.only]) if args.only else names
     if not set(selected) <= set(names):
         parser.error("unknown check; use --list")
+    if not args.list and set(selected).intersection(labs) and (not __debug__ or os.getenv("PYTHONOPTIMIZE")):
+        parser.error("lab assertions require normal Python execution; unset PYTHONOPTIMIZE and remove -O")
     if set(selected).intersection(labs) and "build" not in selected:
         selected = ["build", *selected]
     if args.list:
         if set(selected).intersection(comparisons):
             print("Comparison images:", *(ref for ref, _ in comparison_images().values()), "python:3.12-slim")
-        if set(selected).intersection(upgrades):
+        if set(selected).intersection(upgrades) or "upgrade-history" in selected:
             print("Release images:", *(f"ghcr.io/lance0/rustbgpd:{v}" for v in OLD))
+        for ref in sorted({ref for name in selected for ref in LAB_IMAGES.get(name, ())}):
+            print("Lab image:", ref)
         incomplete = False
         for name in selected:
             if name in manual:
@@ -503,6 +632,10 @@ def main():
                     record(name, contract, root, tests, count, binaries)
                 elif name == "histories":
                     record(name, histories, root, binary.parent)
+                elif name == "upgrade-history":
+                    record(name, upgrade_history, root, binary.parent, images)
+                elif name in LABS:
+                    record(name, lab, root, name, binary.parent, images)
                 elif name in upgrades:
                     record(name, upgrade, root, binary.parent, upgrades[name], images)
                 else:
@@ -523,6 +656,17 @@ def main():
         for name in selected:
             rows[name].update(result="FAIL", reason=f"checkout changed during the run: {exc}")
     save()
+    shutil.copyfile(summary, root / "summary.json")
+    print(f"\n{'Check':36} {'Result':8} {'Seconds':>8}  Logs / next step")
+    for name, row in rows.items():
+        detail = row.get("logs", "")
+        if row["result"] != "PASS":
+            detail += "  " + row["reason"]
+        print(f"{name:36} {row['result']:8} {row['seconds']:8.2f}  {detail}")
+    if any(row["result"] == "FAIL" for row in rows.values()):
+        print("Inspect the failed logs, then repeat with --only failed using the same --out.")
+    if any(row["result"] == "NOT RUN" for row in rows.values()):
+        print("Use --list for outstanding commands; recheck external receipts with --only manual.")
     passed = sum(row["result"] == "PASS" for row in rows.values())
     print(f"{passed} of {len(rows)} checks passed for {args.commit}: {summary}")
     return int(passed != len(rows))
