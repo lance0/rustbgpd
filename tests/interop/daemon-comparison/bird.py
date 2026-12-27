@@ -4,7 +4,7 @@ _RS_AS = {"a": 65101, "b": 65101, "c": 65103, "x": 65104, "y": 65105, "z": 65106
 
 
 def render(role, addr, peers, *, major=3, sessions=False, deny=False) -> str:
-    if role not in ("rr", "rs", "add"):
+    if role not in ("rr", "rs", "add", "mp"):
         raise ValueError(f"unsupported BIRD role: {role}")
 
     parts = ["log stderr all;\nrouter id 10.254.0.1;\n"]
@@ -12,13 +12,19 @@ def render(role, addr, peers, *, major=3, sessions=False, deny=False) -> str:
         parts.append("graceful restart wait 3;\n")
     if major == 3:
         # BIRD 3 otherwise batches table exports for up to 3 s during refresh.
-        for family in (4, 6):
-            parts.append(f"""ipv{family} table master{family} {{
+        tables = ["ipv4 table master4", "ipv6 table master6"]
+        if role == "mp":
+            tables.append("vpn6 table vpntab6")
+        for table in tables:
+            parts.append(f"""{table} {{
   export settle time 1 ms 1 ms;
   route refresh export settle time 1 ms 1 ms;
 }};
 """)
 
+    if major == 2 and role == "mp":
+        parts.append("vpn6 table vpntab6;\n")
+    mpls = " mpls" if role == "mp" else ""
     restart = "graceful restart off;"
     if sessions:
         # Advertise both families and cap the timers received from each peer.
@@ -52,20 +58,30 @@ template bgp session_base {{
   med metric on;
   igp metric off;
   prefer older off;
-  ipv4 {{
+  ipv4{mpls} {{
     import all;
     export {export};
     next hop keep on;{add_paths}
   }};
-  ipv6 {{
+  ipv6{mpls} {{
     gateway recursive;
     igp table nexthops6;
     import all;
     export {export};
     next hop keep on;{add_paths}
   }};
-}}
 """)
+    if role == "mp":
+        parts.append(f"""  vpn6 mpls {{
+    table vpntab6;
+    gateway recursive;
+    igp table nexthops6;
+    import all;
+    export {export};
+    next hop keep on;
+  }};
+""")
+    parts.append("}\n")
     for name, peer in peers.items():
         asn = _RS_AS[name] if role == "rs" else 65000
         parts.append(
@@ -74,7 +90,7 @@ template bgp session_base {{
         if role == "rs":
             # Like the other transparent servers, leave NO_EXPORT to members.
             parts.append("  rs client;\n  interpret communities off;\n")
-        elif name not in ("c", "y"):
+        elif role == "mp" or name not in ("c", "y"):
             parts.append("  rr client;\n  rr cluster id 10.254.0.1;\n")
         parts.append("}\n")
     return "".join(parts)

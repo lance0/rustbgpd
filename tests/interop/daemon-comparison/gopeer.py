@@ -7,6 +7,8 @@ _RS_AS = {"a": 65101, "b": 65101, "c": 65103, "x": 65104, "y": 65105, "z": 65106
 def render(role, addr, peers, *, sessions=False, deny=False) -> str:
     if role == "vpn":
         families = ("l3vpn-ipv4-unicast", "rtc", "l2vpn-evpn")
+    elif role == "mp":
+        families = ("ipv4-labelled-unicast", "ipv6-labelled-unicast", "l3vpn-ipv6-unicast", "ls")
     elif role in ("rr", "rs", "add"):
         families = ("ipv4-unicast", "ipv6-unicast")
     else:
@@ -107,7 +109,7 @@ def render(role, addr, peers, *, sessions=False, deny=False) -> str:
             )
         if role == "rs":
             lines.extend(("[neighbors.route-server.config]", "route-server-client = true"))
-        elif role == "vpn" or name not in ("c", "y"):
+        elif role in ("vpn", "mp") or name not in ("c", "y"):
             lines.extend(
                 (
                     "[neighbors.route-reflector.config]",

@@ -21,18 +21,26 @@ SCENARIOS = (
 )
 
 
+def evpn_communities(kind, i):
+    if kind == 4:
+        # RFC 7432 §7.6: high six octets of the type-3 ESI value.
+        return [f"06020200000000{i:02x}"]
+    if kind == 1 and i & 2:
+        return [RT, f"0601000000{(2000 + i) << 4:06x}"]  # all-active ESI label
+    return [RT]
+
+
 def session_history(role, seed, peers):
     r = Random(seed)
-    vpn = role == "vpn"
+    vpn = role in ("vpn", "evpn")
     add = role == "add"
     families = ("vpn", "evpn") if vpn else ("v4", "v6")
-    scenario = SCENARIOS[seed % len(SCENARIOS)]
     tag = r.randrange(1, 224)
-    events = []
 
     def change(peer, family, index, *, remove=False, pid=1, community=None):
         if family == "evpn":
-            key = f"{(2, 3, 5)[index % 3]}:{index}"
+            kind = (4, 1)[index % 2] if role == "evpn" else (2, 3, 5)[index % 3]
+            key = f"{kind}:{index}"
         elif family == "v6":
             key = f"2001:db8:{tag:x}:{index:x}::/64"
         else:
@@ -51,7 +59,9 @@ def session_history(role, seed, peers):
             attrs["lp"] = r.choice((90, 100, 110))
         if vpn:
             attrs["ext"] = [RT]
-            if family == "evpn" and index % 3 == 1:
+            if family == "evpn" and role == "evpn":
+                attrs["ext"] = evpn_communities(kind, index)
+            elif family == "evpn" and index % 3 == 1:
                 tunnel = (
                     bytes([0, 6])
                     + ((1000 + index) << 4).to_bytes(3, "big")
@@ -59,6 +69,14 @@ def session_history(role, seed, peers):
                 )
                 attrs["unknown"] = [[192, 22, tunnel.hex()]]
         return ["change", peer, family, route, [], attrs]
+
+    return session_events(r, seed, families, change, add=add)
+
+
+def session_events(r, seed, families, change, *, add=False):
+    """Exercise one session scenario over the supplied families and route factory."""
+    scenario = SCENARIOS[seed % len(SCENARIOS)]
+    events = []
 
     def churn():
         i = r.randrange(40, 53)
@@ -85,7 +103,10 @@ def session_history(role, seed, peers):
         events.append(["overlap", observer, f, change("b", f, 7)])
     if add and scenario in ("return", "pause", "reload", "restart"):
         events.append(change("a", "v4", 3, pid=2, remove=True))
-    for _ in range(r.randrange(2, 11)):
+    # Leave room for both observers' seven-event return sequences, or a
+    # loss, recovery and one replacement/EOR pair per negotiated family.
+    reserve = max(14, 2 + 2 * len(families))
+    for _ in range(min(r.randrange(2, 11), 60 - len(events) - reserve)):
         churn()
     if scenario in ("return", "pause"):
         for observer in "xy":
@@ -126,10 +147,9 @@ def session_history(role, seed, peers):
         subset = ("all", "some", "none")[seed // 10 % 3]
         events.append(["recover", "a", subset, scenario])
         if scenario in ("late", "no-f"):
-            events.append(change("b", families[1], 7))
-            events.append(["eor", "a", families[1]])
-            events.append(change("b", families[0], 7))
-            events.append(["eor", "a", families[0]])
+            for f in reversed(families):
+                events.append(change("b", f, 7))
+                events.append(["eor", "a", f])
         elif scenario == "one":
             events.append(["eor", "a", r.choice(families)])
     while len(events) < 60:

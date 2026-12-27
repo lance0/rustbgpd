@@ -21,7 +21,13 @@ KNOWN = {
     "rtc-sender": "RFC 4684 §3.2(i)",
     "frr-no-rtc": "RFC 4684 §§5–6",
     "frr-type2": "RFC 7432 §15",
-    "frr-llgr-originator": "RFC 4456 §8; RFC 9494 §4.6",
+    "frr-llgr-originator": "FRR 10.7.1; RFC 4456 §8; RFC 9494 §4.6",
+    "frr-labeled-gr": "FRR 10.7.1; RFC 4724 §4.2; RFC 9494 §4.2",
+    "bird3-secondary-refresh": "BIRD 3.3.3; RFC 2918 §4; RFC 7947 §2.3.2",
+    "bird3-secondary-withdraw": "BIRD 3.3.3; RFC 2918 §4; RFC 7313 §4.2",
+    "bird3-secondary-reload": "BIRD 3.3.3; RFC 4271 §9.1.3; RFC 7947 §2.3.2",
+    "frr-prior-rov": "FRR 10.7.1; RFC 6811 §4",
+    "bird2-retired-aspa": "BIRD 2.19.3; RFC 8210 §5.4; draft-ietf-sidrops-8210bis-30 §§5.4, 5.12",
     "go-denied-replacement": "RFC 4271 §9.2; RFC 7911 §5",
 }
 
@@ -30,8 +36,63 @@ def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
+def duplicate_replays(fields):
+    # A refresh withdrawal also fails the replay check. Only recognize
+    # duplicates when every missed path is in a known withdrawal row.
+    withdrawals = {
+        tuple(row[:4])
+        for i, row in enumerate(fields["new"])
+        if fields["known"].get(i, "").startswith("bird3-secondary-withdraw:")
+    }
+    return [
+        i for i, (daemon, peer, family, kind, missed) in enumerate(fields["violations"])
+        if kind == "replay" and missed and all(
+            f == family and pid == 0 and (daemon, peer, family, key) in withdrawals
+            for f, key, pid in missed
+        )
+    ]
+
+
 def session_difference(run, event, row):
-    daemon, _, family, key, expected, received = row
+    daemon, peer, family, key, expected, received = row
+    if run.role in ("rpki-rs", "rpki-rr"):
+        if daemon == "frr" and family == "v4" and event[0] in ("vrp", "cache-restart", "join", "up"):
+            old = run.expected(run.sessions[daemon], peer, at_import=True)
+            if old.get((family, key), []) == received:
+                return "frr-prior-rov"
+        if daemon == "bird2" and len(expected) == 1 and not received:
+            attrs = json.loads(expected[0])
+            if "oid" not in attrs:
+                path = attrs["path"]
+                for provider, customer in zip(path, path[1:]):
+                    previous = run.cache.retired.get(customer)
+                    if previous and provider != customer and provider not in previous:
+                        return "bird2-retired-aspa"
+    if run.role == "pcb" and daemon == "bird3" and expected:
+        if event == ["refresh", peer, family]:
+            if not received and (family, key, 0) not in run.sessions[daemon][peer].seen:
+                return "bird3-secondary-withdraw"
+            if run.secondary_replay(peer, family, key, received):
+                return "bird3-secondary-refresh"
+        if event[0] in ("policy", "change") and (family, key, 0) in run.reload_keys:
+            if run.secondary_replay(peer, family, key, received):
+                return "bird3-secondary-reload"
+            if not received and (
+                event[0] == "policy"
+                or event[2] == family and ([key, 0] in event[3] or [key, 0] in event[4])
+            ):
+                return "bird3-secondary-reload"
+    if (
+        daemon == "frr" and run.role == "mp" and family in ("lu4", "lu6")
+        and (event == ["down", "a"] or run.long_stale and event == ["expire", "a", "gr"])
+        and expected and not received
+    ):
+        retained = [
+            path for f, k, path in run.stale_paths(run.sessions["frr"])
+            if (f, k) == (family, key)
+        ]
+        if expected == sorted(retained):
+            return "frr-labeled-gr"
     if daemon == "frr" and run.role != "rs" and run.long_stale and event == ["expire", "a", "gr"]:
         paths = [json.loads(p) for p in expected]
         if paths and all(
@@ -76,6 +137,9 @@ def _frr_vpn(run, event, peer, family, key, ours, theirs):
         or peer == "y"
         and event[:5] == ["change", "y", "rtc", [], [["65000|65000:1", 0]]]
     ):
+        sent = run.sessions["rust"][peer].sent
+        if ("rtc", "*", 0) in sent or ("rtc", "65000|65000:1", 0) in sent:
+            return None
         advertised = run.sessions["frr"]["x"].table.get((family, key, 0))
         if advertised and json.loads(advertised) == theirs:
             return "frr-no-rtc"

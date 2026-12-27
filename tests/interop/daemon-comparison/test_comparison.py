@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import wire  # noqa: E402
+from histories import RT  # noqa: E402
 from known import canonical  # noqa: E402
 from lifecycle import TAG  # noqa: E402
 from sessions import SessionRun  # noqa: E402
@@ -61,7 +62,7 @@ def change(peer, pid=0, *, key=KEY, **attrs):
 
 
 class KnownDifferences(unittest.TestCase):
-    def test_paths_kept_after_cleared_forwarding_are_reported(self):
+    def test_kept_paths_fail_at_reconnect_with_forwarding_clear(self):
         run = start(SessionRun, "rr", "frr", "no-f")
         run.change(change("a", med=1))
         kept = canonical(run.routes["a"]["v4", KEY, 0])
@@ -83,6 +84,41 @@ class KnownDifferences(unittest.TestCase):
         self.assertEqual(step(run, change("b", 1, key="10.1.2.0/24")), (0, 0))
         self.assertEqual(step(run, change("a", 1, med=2, comm=[TAG])), (0, 0))
         self.assertEqual(step(run, change("a", 1)), (1, 0))
+
+    def test_denied_reannouncement_cannot_revive_a_withdrawn_replacement(self):
+        run = start(SessionRun, "add", "go", "reload")
+        run.deny = True
+        run.change(change("a", 1, med=1))
+        route = ("v4", KEY, 1)
+        table = run.sessions["go"]["x"].table
+        old = table[route] = canonical(run.routes["a"][route])
+        denied = change("a", 1, comm=[TAG])
+        self.assertEqual(step(run, denied), (1, 1))
+        table.clear()
+        self.assertEqual(step(run, change("a", 1)), (0, 0))
+        table[route] = old
+        self.assertEqual(step(run, denied), (1, 0))
+
+    def test_frr_extra_path_is_unexplained_after_rtc_resubscription(self):
+        for peer, subscription in (("y", "65000|65000:1"), ("z", "*")):
+            with self.subTest(peer=peer):
+                run = start(Run, "vpn", "frr")
+                route = ("vpn", f"65000:1|100|{KEY}", 0)
+                path = canonical(dict(ext=[RT], nh=PEERS["a"]))
+                for s in run.select("x"):
+                    s.table[route] = path
+                subscribe = ["change", peer, "rtc", [[subscription, 0]], [],
+                             dict(nh=PEERS[peer], path=[], origin=0, lp=100)]
+                if peer == "y":
+                    self.assertEqual(step(run, subscribe), (0, 0))
+                    event = ["change", peer, "rtc", [], [[subscription, 0]], {}]
+                else:
+                    run.sessions["rust"][peer].connect = AsyncMock()
+                    run.sessions["frr"][peer].connect = AsyncMock()
+                    event = ["join", peer]
+                run.sessions["frr"][peer].table[route] = path
+                self.assertEqual(step(run, event), (1, 1))
+                self.assertEqual(step(run, subscribe), (1, 0))
 
     def test_reference_route_is_reported_again_after_its_source_withdraws(self):
         run = start(Run, "rs", "frr")

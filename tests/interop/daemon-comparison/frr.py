@@ -4,6 +4,8 @@ _RS_ASNS = {"a": 65101, "b": 65101, "c": 65103, "x": 65104, "y": 65105, "z": 651
 
 
 def _families(role):
+    if role == "mp":
+        return ("ipv4 labeled-unicast", "ipv6 labeled-unicast", "ipv6 vpn")
     if role == "vpn":
         return ("ipv4 vpn", "l2vpn evpn")
     if role in ("rr", "rs", "add"):
@@ -81,7 +83,7 @@ def render(role, addr, peers, *, sessions=False, deny=False) -> str:
             lines.append(f"{neighbor} activate")
             if role == "rs":
                 lines.append(f"{neighbor} route-server-client")
-            elif role == "vpn" or name not in ("c", "y"):
+            elif role in ("vpn", "mp") or name not in ("c", "y"):
                 lines.append(f"{neighbor} route-reflector-client")
             if role == "add":
                 lines.append(f"{neighbor} addpath-tx-all-paths")

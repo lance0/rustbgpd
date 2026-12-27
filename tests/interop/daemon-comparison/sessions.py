@@ -28,6 +28,10 @@ class SessionRun(Run):
     difference = session_difference
 
     async def connect(self, s, *, restarting=False, preserve=True, replay=True):
+        if not self.settings.get("sessions", True):
+            await s.connect(replay=replay)
+            self.record(open=[s.daemon, s.name, False, False, s.caps], at=time.monotonic())
+            return
         # y returns without GR; x requests enhanced refresh, y plain.
         gr = s.name != "y" or self.scenario != "return"
         llgr = self.scenario == "llgr"
@@ -57,21 +61,28 @@ class SessionRun(Run):
             route = (f, key, pid)
             if peer == "a":
                 self.stale.pop(route, None)
-            if values is None:
-                self.routes[peer].pop(route, None)
-            else:
-                if self.role != "rs":
-                    values = dict(values, oid=self.settings["peers"][peer], cluster=[ROUTER])
-                if add and self.deny and TAG in values.get("comm", ()):
+            if add:
+                if values is not None and self.deny and TAG in values.get("comm", ()):
                     old = self.routes[peer].get(route)
                     if old and TAG not in old.get("comm", ()):
                         self.replaced[peer, *route] = canonical(old)
+                else:
+                    self.replaced.pop((peer, *route), None)
+            if values is None:
+                self.routes[peer].pop(route, None)
+            else:
+                if self.role not in ("rs", "pcb", "rpki-rs"):
+                    values = dict(values, oid=self.settings["peers"][peer], cluster=[ROUTER])
                 self.routes[peer][route] = values
 
     def stale_paths(self, ss):
         if ss["a"].caps["restart"] is None:
             return
         for (f, k, _), attrs in self.stale.items():
+            # a advertised all its families. A helper-only receiver can
+            # advertise an empty GR family list of its own (RFC 4724 §3).
+            if f not in ss["a"].families:
+                continue
             if self.long_stale:
                 if f not in ss["a"].caps["llgr"] or NO_LLGR in attrs.get("comm", ()):
                     continue
@@ -86,6 +97,8 @@ class SessionRun(Run):
             if name == "y" and source == "c" and self.role in ("rr", "add"):
                 continue
             for (f, k, _), attrs in routes.items():
+                if f not in ss[name].families:
+                    continue
                 comm = attrs.get("comm", ())
                 if self.deny and TAG in comm:
                     continue
@@ -252,13 +265,15 @@ class SessionRun(Run):
             minimum = 0.65 if "frr" in self.sessions else 0.3
             f = args[0]
             for s in self.select(peer):
+                if f not in s.families:
+                    continue
                 s.seen.clear()
                 s.markers.clear()
                 refresh.append((s, f, {k for k in s.table if k[0] == f}))
                 s.send(wire.refresh(f))
             if kind == "overlap":
                 self.change(args[1])
-                for s in self.select(peer):
+                for s, _, _ in refresh:
                     s.send(wire.refresh(f))
         elif kind == "pause":
             self.paused = peer
@@ -284,6 +299,9 @@ class SessionRun(Run):
             raise ValueError(kind)
         await self.sample(event, minimum, refresh=refresh)
 
+    def history(self, seed):
+        return session_history(self.role, seed, self.settings["peers"])
+
     async def run(self):
         only = self.settings["only"]
         indexes = set(map(int, only.split(","))) if only else None
@@ -295,9 +313,10 @@ class SessionRun(Run):
             self.long_stale = self.deny = False
             self.phase = self.paused = None
             self.scenario = SCENARIOS[seed % len(SCENARIOS)]
-            events = self.settings["events"] or session_history(
-                self.role, seed, self.settings["peers"]
-            )
+            events = self.history(seed)
+            if len(events) != 60:
+                raise ValueError(f"{self.role}: generated {len(events)} events instead of 60")
+            events = self.settings["events"] or events
             self.record(begin=events, scenario=self.scenario)
             await self.connect_all("abcxy")
             await self.settle(0.5)

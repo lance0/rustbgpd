@@ -32,7 +32,12 @@ llgr_stale_time = 6
 """
     else:
         common += "graceful_restart = false\n"
-    if role == "vpn":
+    if role == "mp":
+        common += (
+            'families = ["ipv4_labeled_unicast", "ipv6_labeled_unicast", '
+            '"l3vpn_ipv6_unicast", "linkstate", "linkstate_vpn"]\ndisable_ipv4_unicast = true'
+        )
+    elif role == "vpn":
         common += (
             'families = ["l3vpn_ipv4_unicast", "rtc", "l2vpn_evpn"]\ndisable_ipv4_unicast = true'
         )
@@ -63,7 +68,7 @@ action = "deny"''')
         sections.append(f"[peer_groups.members]\n{common}")
     else:
         sections.append(f"[peer_groups.clients]\n{common}\nroute_reflector_client = true")
-        if role != "vpn":
+        if role not in ("vpn", "mp"):
             sections.append(f"[peer_groups.nonclients]\n{common}")
 
     # Only static neighbors join the planned restart roster.
@@ -71,7 +76,7 @@ action = "deny"''')
         if role == "rs":
             group, asn = "members", _RS_ASNS[name]
         else:
-            group = "nonclients" if role != "vpn" and name in ("c", "y") else "clients"
+            group = "nonclients" if role not in ("vpn", "mp") and name in ("c", "y") else "clients"
             asn = 65000
         identity = (
             f'[[neighbors]]\naddress = "{ip}"'
