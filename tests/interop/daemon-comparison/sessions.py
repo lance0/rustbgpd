@@ -48,7 +48,6 @@ class SessionRun(Run):
 
     def change(self, event):
         _, peer, family, ann, withdraw, attrs = event
-        self.replaced = {}
         for s in self.select(peer):
             s.change(family, ann, withdraw, attrs)
         # Decode the input once for canonical label, RD and EVPN identities.
@@ -66,7 +65,7 @@ class SessionRun(Run):
                 if add and self.deny and TAG in values.get("comm", ()):
                     old = self.routes[peer].get(route)
                     if old and TAG not in old.get("comm", ()):
-                        self.replaced[f, key] = canonical(old)
+                        self.replaced[peer, *route] = canonical(old)
                 self.routes[peer][route] = values
 
     def stale_paths(self, ss):
@@ -161,18 +160,8 @@ class SessionRun(Run):
             at=time.monotonic(),
             violations=violations,
             markers={s.daemon: s.markers for s, _, _ in refresh} if refresh else {},
-            # An unchanged extra path after its family EOR is a new failure,
-            # even if retention before that EOR was a known difference.
-            new=[
-                [*k, *v]
-                for k, v in sorted(diffs.items())
-                if self.current.get(k) != v
-                or (self.phase == "no-f" and event[0] == "eor" and k[2] == event[2])
-            ],
-            gone=sorted(self.current.keys() - diffs.keys()),
-            active=len(diffs),
+            **self.update(diffs, event),
         )
-        self.current = diffs
 
     async def recover(self, subset, scenario):
         self.phase = scenario
@@ -248,9 +237,7 @@ class SessionRun(Run):
             elapsed = {"gr": 3, "llgr": 9}[args[0]]
             await aio.sleep(max(0, self.lost + elapsed + 0.5 - time.monotonic()))
             self.long_stale = self.scenario == "llgr" and args[0] == "gr"
-            if self.long_stale:
-                self.phase = "llgr"
-            else:
+            if not self.long_stale:
                 self.stale.clear()
         elif kind == "recover":
             await self.recover(*args)
@@ -302,7 +289,7 @@ class SessionRun(Run):
         indexes = set(map(int, only.split(","))) if only else None
         for seed in self.settings["seeds"]:
             self.seed, self.step = seed, 0
-            self.current = {}
+            self.forget()
             self.routes = {p: {} for p in "abc"}
             self.stale = {}
             self.long_stale = self.deny = False
