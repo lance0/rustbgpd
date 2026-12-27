@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""Planted faults for the hot-reload soak: each one must turn its own gate red."""
+
+import csv
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+ANALYZER = HERE / "analyze-soak-hot-reload.py"
+sys.path.insert(0, str(HERE))
+import hot_reload_soak as soak  # noqa: E402
+
+START, SECONDS, ROUNDS = 1_700_000_000, 14400, 16
+KINDS, FLIPPING = soak.KINDS, [o for o in soak.OPERATIONS if o not in ("dataset", "refused")]
+METRICS = """\
+bgp_rib_actor_work_duration_seconds_count{work_unit="source_departure_input"} 40
+bgp_rib_actor_work_duration_seconds_count{work_unit="source_departure_private"} 90
+bgp_rib_paced_fallback_total{cause="ineligible_shape",job="authoritative_cohort"} 900
+bgp_rib_paced_fallback_total{cause="lag",job="initial_replay"} 2
+bgp_log_lines_dropped_total 0
+"""
+
+
+def log_line(level, message, t):
+    stamp = f"{soak.time.strftime('%Y-%m-%dT%H:%M:%S', soak.time.gmtime(t))}Z"
+    return json.dumps({"timestamp": stamp, "level": level, "target": "rustbgpd", "fields": {"message": message}}) + "\n"
+
+
+class Run:
+    """A clean run; a test changes one thing in it."""
+
+    def __init__(self):
+        rows = dict.fromkeys(KINDS, 1000)
+        self.meta = {"soak_seconds": SECONDS, "sample_interval_sec": 60, "round_limit_sec": 900}
+        self.events = [{"t": START, "event": "start", "clients": soak.CLIENTS, "slice_rows": rows}]
+        self.log = log_line("INFO", "daemon started", START)
+        self.metrics = METRICS
+        for number in range(1, ROUNDS + 1):
+            self.round(number, START + (number - 1) * SECONDS / ROUNDS)
+        self.events.append({"t": START + SECONDS, "event": "end", "seconds": SECONDS + 5, "exit_code": 0})
+        self.probe = [
+            {"t": t, "event": what, "start": t, "seconds": 0.02}
+            for t in range(START, START + SECONDS, 10) for what in ("wait", "readyz")
+        ]
+        self.samples = [
+            {"elapsed_sec": s, "rss_mb": 300, "allocated_mb": 100 + s % 7}
+            for s in range(60, SECONDS + 60, 60)
+        ]
+
+    def round(self, number, start):
+        for i, op in enumerate(soak.OPERATIONS):
+            t = start + 20 * i
+            event = {"t": t + 19, "event": "op", "op": op, "start": t, "end": t + 5, "announced": [], "done": ["flip"]}
+            directions = ["deny" if number % 2 else "permit"]
+            event["flips"] = {k: directions for k in KINDS} if op in FLIPPING else {}
+            if op == "dataset":
+                event["flips"] = {"dataset": directions}
+            event["moved"] = {k: [900, 900] for k in KINDS}
+            if op == "refused":
+                event["door"] = "sighup"
+                self.log += log_line("ERROR", "SIGHUP reload rejected without runtime effect", int(t) + 1)
+            self.events.append(event)
+        for kind in [*KINDS, "source"]:
+            self.events.append({"t": start, "event": "client", "kind": kind, "what": "return", "tables": [{"u": [1, 2], "v": [1, 2], "e": [1, 2]}]})
+            self.events.append({"t": start, "event": "client", "kind": kind, "what": "slow", "unread": [9000]})
+        clients = {a: [k, 100, 100] for a, k in soak.CLIENTS.items()}
+        self.events.append({"t": start, "event": "quiet", "round": number, "seconds": 8, "equal": True, "clients": clients, "fewest_prefixes": 12500})
+        self.events.append({"t": start, "event": "round", "round": number})
+
+    def ops(self, name):
+        return [e for e in self.events if e["event"] == "op" and e["op"] == name]
+
+    def verdict(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "run.json").write_text(json.dumps(self.meta))
+            (root / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in self.events))
+            (root / "probe.jsonl").write_text("".join(json.dumps(e) + "\n" for e in self.probe))
+            (root / "rustbgpd.log").write_text(self.log)
+            (root / "metrics.prom").write_text(self.metrics)
+            with (root / "samples.csv").open("w", newline="") as f:
+                writer = csv.DictWriter(f, [*self.samples[0]])
+                writer.writeheader()
+                writer.writerows(self.samples)
+            p = subprocess.run([sys.executable, str(ANALYZER), folder], capture_output=True, text=True, check=False)
+            return p.returncode, json.loads(p.stdout) if p.stdout else p.stderr
+
+
+class HotReloadAnalyzer(unittest.TestCase):
+    def fails(self, run, *gates):
+        code, result = run.verdict()
+        self.assertEqual(code, 1, result)
+        self.assertEqual({k for k, g in result["gates"].items() if not g["pass"]}, {*gates})
+        return result
+
+    def test_clean_run_passes(self):
+        code, result = Run().verdict()
+        self.assertEqual(code, 0, result)
+        self.assertIsNotNone(result["gates"]["allocated_late_slope_per_hour"]["value"])
+
+    def test_wrong_route(self):
+        run = Run()
+        next(e for e in run.events if e["event"] == "quiet")["equal"] = False
+        run.events.append({"t": START, "event": "finding", "gate": "routes", "text": "127.0.0.31: 1 of 9 rows differ"})
+        self.fails(run, "quiet_points", "findings_routes")
+
+    def test_quiet_point_without_a_client_or_too_late(self):
+        run = Run()
+        next(e for e in run.events if e["event"] == "quiet")["clients"].pop("127.0.0.92")
+        self.fails(run, "quiet_points")
+        run = Run()
+        next(e for e in run.events if e["event"] == "quiet")["seconds"] = 61
+        self.fails(run, "quiet_points")
+
+    def test_both_daemons_wrong_in_the_same_way(self):
+        for rows in ([99, 100], [0, 0]):
+            run = Run()
+            next(e for e in run.events if e["event"] == "quiet")["clients"]["127.0.0.92"] = ["ownvpn", *rows]
+            self.fails(run, "quiet_points")
+
+    def test_session_loss(self):
+        run, loss = Run(), {"event": "loss", "peer": "127.0.0.52", "notification": None}
+        op = run.ops("apply")[3]
+        run.events.append({**loss, "t": op["start"] + 2, "since": op["start"] + 2})
+        self.fails(run, "session_losses")
+        op["announced"] = ["127.0.0.51"]  # another peer
+        self.fails(run, "session_losses")
+        op["announced"] = ["127.0.0.52"]
+        self.assertEqual(run.verdict()[0], 0)
+        run.probe.append({**loss, "peer": "127.0.0.102", "t": START, "since": START})
+        self.fails(run, "session_losses")
+
+    def test_missing_operation(self):
+        for name in soak.OPERATIONS:
+            with self.subTest(name=name):
+                run = Run()
+                gone = run.ops(name)
+                run.events = [e for e in run.events if e not in gone]
+                if name == "refused":  # its log lines have no operation then
+                    self.fails(run, "operations", "daemon_log")
+                else:
+                    self.fails(run, "operations", *(["policy_changes"] if name in FLIPPING else []))
+
+    def test_policy_change_without_moved_rows(self):
+        run = Run()
+        for op in run.ops("abort"):
+            op["moved"]["ownvpn"] = [499, 499]
+        result = self.fails(run, "policy_changes")
+        self.assertIn(["abort ownvpn deny", 0], result["gates"]["policy_changes"]["value"]["rarest"])
+
+    def test_missing_client_events_and_pages(self):
+        run = Run()
+        run.events = [e for e in run.events if not (e["event"] == "client" and e["kind"] == "evpn" and e["what"] == "slow")]
+        self.fails(run, "clients_slow")
+        run = Run()
+        run.events = [e for e in run.events if not (e["event"] == "client" and e["kind"] == "source")]
+        self.fails(run, "clients_return")
+        run = Run()
+        for e in run.events:
+            if e.get("kind") == "own":
+                e["tables"] = [{"u": [1, 0]}]
+        self.fails(run, "paged_work")
+        run = Run()
+        next(e for e in run.events if e["event"] == "quiet")["fewest_prefixes"] = 9999
+        self.fails(run, "paged_work")
+        run = Run()
+        run.metrics = run.metrics.replace('initial_replay"} 2', 'initial_replay"} 200')
+        self.fails(run, "paged_fallbacks")
+
+    def test_memory_growth(self):
+        run = Run()
+        for row in run.samples:
+            row["allocated_mb"] += 11 * row["elapsed_sec"] / 3600
+        self.fails(run, "allocated_late_slope_per_hour")
+
+    def test_early_stop(self):
+        run = Run()
+        run.events.pop()
+        self.fails(run, "complete")
+        run = Run()
+        run.events[-1]["seconds"] = SECONDS - 100
+        self.fails(run, "complete")
+        run = Run()  # the driver died in the first half
+        half = START + SECONDS / 2
+        run.events = [e for e in run.events if e["t"] < half]
+        run.samples = run.samples[: len(run.samples) // 2]
+        run.log = "".join(x for x in run.log.splitlines(True) if soak.time.strftime("%Y-%m-%dT%H:%M", soak.time.gmtime(half)) > x[15:31])
+        self.fails(run, "complete", "rounds")
+
+    def test_records_that_stop_or_pause(self):
+        for what, gate in (("wait", "unrelated_client"), ("readyz", "readyz")):
+            for first, last in ((SECONDS / 2, SECONDS), (3000, 3130)):
+                run = Run()
+                run.probe = [p for p in run.probe if p["event"] != what or not first <= p["t"] - START < last]
+                self.fails(run, gate)
+            run = Run()  # a stall of the host
+            run.probe = [p for p in run.probe if not 3000 <= p["t"] - START < 3100]
+            self.assertEqual(run.verdict()[0], 0)
+        for first, last in ((95, 101), (50, 52)):
+            run = Run()
+            run.samples = [s for s in run.samples if not first <= 100 * s["elapsed_sec"] / SECONDS < last]
+            self.fails(run, "complete")
+
+    def test_waits(self):
+        for what, gate in (("wait", "unrelated_client"), ("readyz", "readyz")):
+            run = Run()
+            op = run.ops("sighup")[0]
+            run.probe.append({"t": START, "event": what, "start": op["start"] + 1, "seconds": 1.2})
+            result = self.fails(run, gate)
+            self.assertEqual(result["gates"][gate]["longest"][0]["during"], ["sighup ['flip']"])
+        run = Run()
+        run.probe = [p for p in run.probe if p["event"] == "wait"]
+        self.fails(run, "readyz")
+
+    def test_daemon_errors(self):
+        run = Run()
+        run.log += log_line("ERROR", "something else", START + 41)
+        self.fails(run, "daemon_log")
+        run = Run()  # the expected message, but no refused reload at that time
+        run.log += log_line("ERROR", "SIGHUP reload rejected without runtime effect", START + 1)
+        self.fails(run, "daemon_log")
+        run = Run()  # a refused reload that the daemon did not report
+        run.log = run.log.replace("ERROR", "INFO", 1)
+        self.fails(run, "daemon_log")
+        for dropped in ("bgp_log_lines_dropped_total 7", ""):
+            run = Run()
+            run.metrics = run.metrics.replace("bgp_log_lines_dropped_total 0", dropped)
+            self.fails(run, "daemon_log")
+
+    def test_unusable_input(self):
+        for spoil in (lambda r: r.meta.pop("round_limit_sec"), lambda r: r.samples[3].update(allocated_mb=0)):
+            run = Run()
+            spoil(run)
+            self.assertEqual(run.verdict()[0], 2)
+
+
+class Driver(unittest.TestCase):
+    """The codec and the config of the driver, without a daemon."""
+
+    def test_every_route_has_a_key_of_its_own(self):
+        for family, count in soak.ROWS.items():
+            nlris = [soak.route_nlri(family, i) for i in range(count)]
+            keys = [key for key, _ in soak.split(family, b"".join(nlris), False)]
+            self.assertEqual(len({*keys}), count)
+        with_id = b"\0\0\0\7" + soak.route_nlri(soak.UNICAST, 3)
+        self.assertEqual(soak.split(soak.UNICAST, with_id, True), [(b"u" + with_id, b"")])
+
+    def test_flips(self):
+        m = soak.base_model()
+        other = soak.copy.deepcopy(m)
+        denied = soak.denied_slices(m, "vpn")
+        soak.set_policy(other, "vpn", {*sorted(denied)[1:], "65400:105"}, ["65400:901"])
+        self.assertEqual(soak.flips(m, other), {"vpn": ["deny", "permit"]})
+        self.assertEqual(soak.mark_of(other, "vpn"), ["65400:901"])
+        self.assertEqual(soak.flips(m, m), {})
+
+    def test_expected_rows(self):
+        m, routes = soak.base_model(), [(soak.VPN, soak.route_nlri(soak.VPN, i)) for i in range(5000)]
+        routes += [(soak.UNICAST, soak.route_nlri(soak.UNICAST, i)) for i in range(10000)]
+        for kind in ("own", "dataset", "vpn", "ownvpn"):
+            soak.set_policy(m, kind, {"65400:103"}, None)
+        rows = soak.expected_rows(m, {0, 1, 2}, routes)
+        self.assertEqual([rows[k] for k in ("own", "dataset", "vpn", "ownvpn", "evpn")], [9000, 675, 13500, 4500, 0])
+
+    def test_restarted(self):
+        m = soak.base_model()
+        other = soak.copy.deepcopy(m)
+        other["neighbors"]["127.0.0.31"]["description"] = "client 7"
+        self.assertEqual(soak.restarted(m, other), set())
+        other["neighbors"]["127.0.0.32"]["hold_time"] = 60
+        del other["neighbors"][soak.SPARE]
+        self.assertEqual(soak.restarted(m, other), {"127.0.0.32", soak.SPARE})
+
+    def test_a_thread_that_ends_early_is_a_finding(self):
+        driver, found = object.__new__(soak.Soak), []
+        driver.find = lambda gate, text: found.append((gate, text))
+        driver.work(lambda: 1 / 0)
+        self.assertEqual(found[0][0], "driver")
+        self.assertIn("ZeroDivisionError", found[0][1])
+
+    def test_analyzer_knows_the_kinds_and_operations(self):
+        spec = importlib.util.spec_from_file_location("hot_reload_analyzer", ANALYZER)
+        analyzer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(analyzer)
+        self.assertEqual(analyzer.KINDS, {*soak.KINDS})
+        self.assertEqual(analyzer.OPERATIONS, {*soak.OPERATIONS})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -33,9 +33,14 @@ def reject_constant(value):
     raise ValueError(f"invalid JSON constant {value}")
 
 
-def analyze_daemon_log(run_dir):
-    """Fail closed; retain counts and bounded diagnostics, not multi-GB logs."""
+def analyze_daemon_log(run_dir, planned_error=None):
+    """Fail closed; retain counts and bounded diagnostics, not multi-GB logs.
+
+    `planned_error(message, unix_time)` says whether the scenario itself caused
+    an ERROR record; such a record is counted apart. Without it none is accepted.
+    """
     warnings = Counter()
+    planned = Counter()
     records = errors = defects = 0
     examples = []
     banner = []
@@ -103,8 +108,10 @@ def analyze_daemon_log(run_dir):
                     sighup_settlements.append(stamp.timestamp())
                 if level == "WARN":
                     warnings[fields["message"]] += 1
+                elif level == "ERROR" and planned_error and planned_error(
+                        fields["message"], stamp.timestamp()):
+                    planned[fields["message"]] += 1
                 elif level == "ERROR":
-                    # No scenario-justified ERROR exceptions have been established.
                     errors += 1
                     if len(examples) < 20:
                         examples.append(f"line {number}: {record['target']}: {fields}")
@@ -117,6 +124,7 @@ def analyze_daemon_log(run_dir):
     return {
         "value": {"records": records, "errors": errors, "defects": defects,
                   "warnings_by_message": dict(sorted(warnings.items())),
+                  **({"planned_errors": dict(planned)} if planned_error else {}),
                   "first_administrative_shutdown_unix": first_administrative_shutdown,
                   "sighup_settlements_unix": sorted(sighup_settlements),
                   "examples": examples},

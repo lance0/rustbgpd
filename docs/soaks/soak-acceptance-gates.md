@@ -64,7 +64,9 @@ Rerun from scratch.
 ## Primary multi-day scenarios
 
 The three fail-closed harnesses below are the pre-designed
-failure-injecting set for multi-day windows. Analyzer bounds were
+failure-injecting set for multi-day windows. Scenarios 1 and 3 run in a
+container lab and share the rules in this introduction; scenario 2 is a
+bare-host run with its own rules. The bounds of scenarios 1 and 3 were
 calibrated on the archived 24 h receipts under `docs/soaks/` (RSS
 plateaus of 20–30 MB with slopes ≤ 0.2 MB/h on clean builds), so the
 1.0 MB/h fail line has an order-of-magnitude margin over observed-clean
@@ -78,14 +80,14 @@ to < 0.2 MB/h at terminal); a short run's red slope gate is a
 small-window artifact, not leak evidence — exactly as a short run's
 green slope would not be clean evidence.
 
-All three analyzers require `run.json` with positive integer `soak_seconds`
+Both analyzers require `run.json` with positive integer `soak_seconds`
 and scenario interval, plus nonnegative integer `warmup_sec`. Cycle floors
 round up to whole cycles and use the configured window, not the last observed
-sample. GR-restart and hot-reload warm up before that window; inject-churn
+sample. GR-restart warms up before that window; inject-churn
 subtracts its in-window warmup, which must be shorter than the window.
 Missing or malformed metadata is an input error.
 
-All three also require a nonempty, valid `rustbgpd.log`. Any daemon `ERROR`
+Both also require a nonempty, valid `rustbgpd.log`. Any daemon `ERROR`
 record or malformed log fails the verdict. `WARN` records are counted by
 message and retained for review, using the same parser as the flagship soaks.
 Older archived verdicts retain their original analyzer revision and result;
@@ -111,22 +113,77 @@ intern GC. Analyzer: `analyze-soak-gr-restart.py`.
 | Re-establish latency | ≤ 60 s after peer returns | harness `wait_established 60` (fail-closed), `cycles.log` | Checked every cycle. |
 | Zero crash | no daemon restart | `bgp_messages_sent_total` monotone across samples (abort criterion) | Counter advances with every keepalive/update. |
 
-### 2. Hot-reload (config live-apply churn) — `run-soak-hot-reload.sh`
+### 2. Hot-reload (reloads, transactions and undo) — `run-soak-hot-reload.sh`
 
-Injection: transactional config churn — `rbgp config plan` →
-`config apply` with a mutated candidate every `APPLY_INTERVAL_SEC`.
+One bare-host daemon runs for the whole window with real loopback BGP
+sessions. After each round of operations a fresh daemon starts from the
+saved config file, and every client must hold the same routes with the same
+attributes from both. This scenario replaced a container lab that edited one
+neighbor's description every two minutes. Driver: `hot_reload_soak.py`.
 Analyzer: `analyze-soak-hot-reload.py`.
 
-| Gate | Precommitted bound | Evidence | Refreshes under scenario via |
-|------|--------------------|----------|------------------------------|
-| Intern-table slope | < 1.0 entries/h | `bgp_rib_attr_intern_global_size` → CSV `intern_size` | Config-apply rebuild paths touch attribute interning; the gauge is sampled every 30 s regardless. |
-| RSS slope (post-warmup) | < 1.0 MB/h | VmRSS → CSV `rss_mb` | Every plan/apply allocates a candidate world. |
-| Peak RSS | < 512 MB | CSV `rss_mb` max | Same. |
-| Apply accounting exact | cycles == ok + fail, fail == 0, ok ≥ 1 | CSV `apply_cycles`, `apply_ok`, `apply_fail` | Incremented per apply attempt; a swallowed failure breaks the equality (fail-closed). |
-| Apply cycles completed | ≥ 0.9 × (duration ÷ `APPLY_INTERVAL_SEC`) | CSV `apply_cycles` | Analyzer-enforced window floor (at least one), same stall rationale as scenario 1; 0.9× (tighter than scenario 1) because an apply cycle is seconds of work against a 120 s interval. |
-| Session-flap budget | flap delta == 0 across the whole run | `rbgp neighbor -j` `flap_count` → CSV `flap_count` (backed by `bgp_session_flaps_total`) | Sampled every interval; a live-apply that bounces the session moves it immediately. |
-| Session uptime | nondecreasing | CSV `uptime_seconds` | Resets on any reconnect — catches a flap that lands between flap-count samples. |
-| Session established at end | Final CSV `bgp_established` == 1 | CSV `bgp_established` | Scraped from FRR every sample. |
+**Shape.** Four sources announce 30,000 unicast prefixes (10,000 of them
+twice), and one source each 15,000 VPNv4 routes, 15,000 EVPN routes (Type 2
+and Type 5) and 1,000 FlowSpec rules. A table goes out in pages from 10,000
+routes, a source leaves in pages above 1,024 routes, and the unicast table of
+a FlowSpec client goes out in pages up to 1,024 rules. Checked clients:
+
+| Kind | Clients | What it adds |
+|------|---------|--------------|
+| shared table | 3, and one that operations delete and add | route-server clients in one update group |
+| own policy | 2 | an export policy that reads the peer, so a unicast table of its own |
+| Add-Path | 2 | up to four paths per prefix |
+| dataset policy | 2 | an `.rpol` export policy with an external dataset |
+| unicast with VPNv4 | 2 | reflector clients with a shared VPN table |
+| VPNv4 with own policy | 2 | a VPN table of its own |
+| unicast with FlowSpec | 2 | rules next to a paged unicast table |
+| EVPN | 2 | reflector clients |
+
+**Load.** A round deals every operation once and four more, in random order
+from a seed: SIGHUP reload, `config apply`, confirm, abort, confirm timeout,
+rollback to history, dataset refresh and refused edit. Four of five
+candidates change the export policy of every kind of client: about half of
+them deny one more tenth of the routes and the others permit one again, and
+the next candidate of the same operation does the opposite. The rest are
+descriptions, hold times, neighbor sets, added communities, import policy, another update
+group and a deleted neighbor. Pauses are about `GAP_SEC` (default 20 s) and
+sometimes zero, so that an operation meets the jobs of the one before it.
+Meanwhile about 20 routes change each second, and in each round clients of
+each kind leave and return, one client of each kind stops reading for at
+least the length of a pause, and one source leaves and returns.
+
+| Gate | Precommitted bound | Reason |
+|------|--------------------|--------|
+| Quiet points | no route or attribute differs for any client; equal within 60 s after the load stops; every client has exactly the number of prefixes that the config lets through | A wrong route is never acceptable. The driver counts the prefixes itself, because both daemons run the same build and can be wrong in the same way. The 10-minute calibration run on a busy host needed 4 to 6 s, most of it for the fresh daemon and its sessions; ten times that is stuck, not slow. |
+| Saved and running config | after every operation, both are what its answer said; settings in use equal those of a fresh daemon at each quiet point | The answer is all that an operator sees. The driver stops at the first wrong one, because later steps build on it. |
+| Session losses | 0 outside an operation that announced a reset of that peer and that adds, deletes or changes the hold time of it, with 5 s for the close to arrive; 0 on the unrelated pair | A plan names the sessions it resets. No other edit of this soak needs a reset, so a plan that names more does not excuse a loss. |
+| One daemon | one start, exit code 0 at the end of the full window, at least 90 % of the samples, and no gap between them over 120 s or three intervals | A restart would hide a leak and a lost state. Samples that end early would hide the last hours. |
+| Daemon log | no malformed record and no `ERROR`, except exactly one `SIGHUP reload rejected without runtime effect` within the span of each refused reload; `bgp_log_lines_dropped_total` is 0 | The daemon must report a refused reload. No other message is planned. A dropped line could be an `ERROR`; the queue of 8 MiB holds minutes of this log. `WARN` is counted. |
+| `/readyz` | longest time without a 200 at most 1 s, asked five times a second | One second is the default timeout of a Kubernetes probe. |
+| Unrelated client | longest wait for one route change at most 1 s, 99th percentile at most 250 ms | One second is the keepalive interval of the shortest legal hold time (3 s). The percentile is the bound of the other soaks for `/readyz`; the calibration run had 92 ms, with a longest wait of 130 ms. |
+| Allocated memory | slope below 10 MB/h over the final 25 %, evaluated when that window is at least 1 h | The bound of scenarios 10 to 12. Route changes add attribute sets for the first hours until every version of a route has been drawn, so a short run says nothing about growth. Allocated bytes do not move with free pages that the allocator keeps, so RSS is only reported. The slope does not see growth that ended before the last quarter; the verdict reports the median of each quarter for that. |
+| Rounds | at least the window divided by `20 * GAP_SEC + 180` s (149 in 24 h) | The operations and pauses of a round take about six minutes at the default; the bound is three fifths of that pace. The long constant is for short pauses, where slow clients decide the length. |
+| Operations | each of the eight at least once per completed round | An empty run must not pass. |
+| Export-policy changes | for each kind of client, permit to deny and deny to permit at least once per round; each combination of operation (SIGHUP, apply, confirm, abort, timeout, rollback), kind and direction at least once in eight rounds | A change counts only if at least half of the rows it covers moved on the wire. A round changes each kind about nine times, so the bound leaves room for changes that a new operation overtakes. |
+| Clients that leave and return | each kind and a source once per round | As above. |
+| Clients that read slowly | each kind in half of the rounds | It counts only when at least 4,096 bytes wait in the receive buffer of the client, so that the daemon had something to send. |
+| Paged work | tables of returning clients go out in pages for each kind that has a paged path, in a quarter of the rounds; both kinds of source departure pages; at least 10,000 prefixes in each of these tables at every quiet point | While a client gets its table, the routes in it keep changing. A prefix that arrives twice before End-of-RIB proves pages: a table sent in one turn leaves no room for the second version. A small table or a fast join can miss it, so not every return counts. |
+| Paged fallbacks | whole tables sent in one turn in at most 10 % of operations and returns | From `bgp_rib_paced_fallback_total`, for the jobs that build, replay or retire a table. `ineligible_shape` is a shape that has no paged path, and the shortcut jobs fall back to pages; both are reported only. |
+
+`/readyz` and the unrelated client also need a record at least every 120 s from
+the first operation to the end. A probe that stopped fails the run, and a host
+that stood still for half a minute does not count as one.
+
+The verdict lists the ten longest waits of the unrelated client and of
+`/readyz` with the operations that ran at the time, and `samples.csv` has the
+major page faults of the daemon and the time that the whole host waited for
+disk and memory. The run folder of 24 h
+stays below 3 GB, and the driver stops the run above it.
+
+**Not covered:** unicast with VPNv4 checks correctness, not pages, for its VPN
+routes, because a shared VPN table goes out in one turn. IPv6, ORF, optimal
+route reflection, conditional advertisements, dynamic neighbors, restarts of
+the daemon and gRPC or gNMI edits are left to the config-history test.
 
 ### 3. Inject-churn (gRPC route injection) — `run-soak-inject-churn.sh`
 
@@ -141,7 +198,7 @@ Injection: sustained `InjectionService` AddPath/DeletePath churn
 | Peak RSS | < 512 MB | CSV `rss_mb` max | Same. |
 | Churn cycles completed | ≥ 0.5 × ((duration − warmup) ÷ `CHURN_INTERVAL_SEC`) | CSV `churn_cycles` | Analyzer-enforced window floor (at least one). 0.5× of nominal because each batch is 2 × `CHURN_BATCH` sequential `docker exec` RPCs whose wall time rides on top of the 5 s interval; the receipt must state the achieved cadence. At defaults a 72 h run must show ≥ 25 908 cycles. |
 | Final consumer convergence | FRR route count == live target, exactly, within 30 s of churn end | FRR `show bgp ipv4 unicast` → CSV `frr_route_count` vs `live_target` | The consumer count tracks every add/delete batch; an off-by-anything at terminal means a lost announce or withdraw. |
-| Session-flap budget | flap delta == 0 | CSV `flap_count` / `uptime_seconds` (as scenario 2) | Sampled every interval. |
+| Session-flap budget | flap delta == 0 | CSV `flap_count` / `uptime_seconds` from `rbgp neighbor -j` | Sampled every interval. |
 | Session established at end | Final CSV `bgp_established` == 1 | CSV `bgp_established` | Every sample. |
 | Injection RPC failures | 0 (fail-closed) | harness exit path + `churn.log` | Every `rbgp rib` call is checked; a failed RPC aborts the run. |
 
@@ -582,7 +639,8 @@ scripts), mapped to the daemon guarantee it tests.
 | Injection | Mechanism | Scenario(s) | Guarantee under test |
 |-----------|-----------|-------------|----------------------|
 | Peer daemon restart (session loss + GR) | `killall -9 bgpd` in FRR container (watchfrr restarts it, harness-supervised) | 1 | GR state machine: stale-mark, EoR, stale-clear, intern GC; bounded re-establish |
-| Transactional config churn | `rbgp config plan`/`apply` cycles | 2 | Live-apply atomicity; zero session impact; no candidate-world leak |
+| Reloads, transactions and undo | SIGHUP, `rbgp config apply`, confirm, abort, confirm timeout, rollback, dataset refresh and refused edits in random order | 2 | The state equals that of a fresh start with the same file; no unannounced session loss; no leak |
+| Client and source sessions that leave, and slow readers | TCP close and reconnect; a client that stops reading | 2 | Paged tables, departures and recovery stay correct while policies change |
 | Controller route churn | gRPC AddPath/DeletePath | 3 | Injection path RIB + intern stability; exact announce/withdraw delivery |
 | Route churn at scale (50 k) | tester bulk advertise + sustained churn | 4 | RIB/intern/label-set stability at scale |
 | Kernel FDB churn (learn/age) | `bridge fdb add/del` | 5, 8 | Local-MAC observation → Type 2 ledger balance; retained-state plateau |
@@ -612,9 +670,8 @@ coverage:
    transactional apply. The signal-driven reload path is unsoaked.~~
    **Closed by scenario 10**, which drives real SIGHUP policy-file
    reloads every 30 minutes at the 1000-peer flagship shape, each
-   verified by the engine's completion barriers. (Config-file reload of
-   *neighbor* shape via SIGHUP remains uncovered — scenario 10 reloads
-   the policy file only.)
+   verified by the engine's completion barriers. Scenario 2 reloads
+   neighbor edits as well.
 3. **Listener kill.** No scenario kills or wedges the gRPC listener or
    the Prometheus exporter mid-soak; listener-death behavior (audit
    continuity, reconnect handling) is untested at duration.
@@ -622,7 +679,8 @@ coverage:
    all — cache restart, serial desync, or mass VRP withdrawal under
    load are uncovered.
 5. **Rapid peer flap storm.** The fastest failure cadence in the suite
-   is one event per 90 s (scenario 6). Sub-minute repeated flaps
+   is one event per 90 s (scenario 6), apart from the single clients that
+   leave and return in scenario 2. Sub-minute repeated flaps
    (session re-establishment and pending-withdrawal pressure; rustbgpd
    implements no route flap dampening, see
    [ADR-0138](../adr/0138-route-flap-dampening.md)) have bench coverage

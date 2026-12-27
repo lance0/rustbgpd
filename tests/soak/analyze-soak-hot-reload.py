@@ -1,17 +1,9 @@
 #!/usr/bin/env python3
-"""Post-hoc analyzer for the config live-apply (hot-reload) soak.
+"""Post-hoc analyzer for the hot-reload soak: reloads, transactions and undo.
 
-Reads samples.csv, run.json and rustbgpd.log from the matching runner
-and emits a JSON verdict against the soak-specific gates:
-
-  - RSS slope (steady state, MB/hour) < 1.0
-  - intern table size (bgp_rib_attr_intern_global_size) slope per hour < 1.0
-  - peak RSS < 512 MB
-  - session established in the final CSV sample (no flap from live-apply)
-  - apply cycles meet 90% of the configured window cadence (at least one)
-  - zero apply failures and exact apply accounting
-  - unchanged flap count and nondecreasing session uptime
-  - valid daemon log with no ERROR records
+Reads run.json, events.jsonl, probe.jsonl, samples.csv, metrics.prom and
+rustbgpd.log of one run and prints a JSON verdict. Scenario 2 of
+docs/soaks/soak-acceptance-gates.md gives the reason for each limit.
 
 Stdlib only. Exit code 0 on pass, 1 on any gate failure, 2 on
 harness/input error.
@@ -21,212 +13,251 @@ from __future__ import annotations
 
 import argparse
 import csv
+import importlib.util
 import json
-import math
+import re
 import sys
-from typing import Optional
+from collections import Counter
+from pathlib import Path
 
-from flagship_daemon_log import analyze_daemon_log, unique_members
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from flagship_daemon_log import analyze_daemon_log, unique_members  # noqa: E402
 
-REQUIRED = {
-    "elapsed_sec", "rss_mb", "intern_size", "bgp_established",
-    "apply_cycles", "apply_ok", "apply_fail", "flap_count", "uptime_seconds",
-}
-COUNTERS = {
-    "intern_size", "apply_cycles", "apply_ok", "apply_fail",
-    "flap_count", "uptime_seconds",
-}
+spec = importlib.util.spec_from_file_location("evpn_rr", HERE / "analyze-soak-evpn-rr.py")
+evpn_rr = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(evpn_rr)
 
-
-def safe_float(value: str | None) -> Optional[float]:
-    if value is None or value in ("", "NaN", "nan"):
-        return None
-    try:
-        parsed = float(value)
-    except ValueError:
-        return None
-    return parsed if math.isfinite(parsed) else None
-
-
-def safe_int(value: str | None) -> Optional[int]:
-    f = safe_float(value)
-    return int(f) if f is not None else None
-
-
-def linreg(xs: list[float], ys: list[float]) -> float:
-    if len(xs) < 2:
-        return float("nan")
-    mx = sum(xs) / len(xs)
-    my = sum(ys) / len(ys)
-    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-    den = sum((x - mx) ** 2 for x in xs)
-    if den == 0:
-        return float("nan")
-    return num / den
+QUIET_LIMIT_SEC = 60.0
+READYZ_LIMIT_SEC = 1.0
+WAIT_LIMIT_SEC = 1.0
+WAIT_P99_LIMIT_SEC = 0.25
+FALLBACK_SHARE_LIMIT = 0.10
+LOSS_MARGIN_SEC = 5.0
+GAP_LIMIT_SEC = 120.0  # a probe that stopped, not a host that was busy
+REFUSED_RELOAD = "SIGHUP reload rejected without runtime effect"
+MIN_SLOPE_SECONDS = 3600.0
+OPERATIONS = {"sighup", "apply", "confirm", "abort", "timeout", "rollback", "dataset", "refused"}
+FLIPPING = OPERATIONS - {"dataset", "refused"}
+# Jobs whose fallback is a whole table in one turn. The other jobs try a shortcut first, and their fallback is normal.
+PAGED_JOBS = r'job="(first_group_build|initial_replay|per_client_best_build|reload_build|source_departure|source_retirement)"'
+KINDS = {"shared", "own", "addpath", "dataset", "vpn", "ownvpn", "flowspec", "evpn"}
+# The kinds whose first table goes out in pages, and the family of that table.
+PAGED = {"shared": "u", "own": "u", "addpath": "u", "dataset": "u", "flowspec": "u", "ownvpn": "v", "evpn": "e"}
 
 
-def analyze(rows: list[dict[str, str]], minimum_cycles: int) -> dict:
-    rss_pts: list[tuple[float, float]] = []
-    intern_pts: list[tuple[float, float]] = []
-    established_final: list[str] = []
-    max_cycles = 0
-    final_ok = 0
-    final_fail = 0
-    first_flaps = first_uptime = final_flaps = final_uptime = 0
+def gate(value, passed, **rest) -> dict:
+    return {"value": value, **rest, "pass": bool(passed)}
 
-    for row in rows:
-        e = safe_float(row.get("elapsed_sec"))
-        r = safe_float(row.get("rss_mb"))
-        i = safe_float(row.get("intern_size"))
-        if e is not None and r is not None:
-            rss_pts.append((e, r))
-        if e is not None and i is not None:
-            intern_pts.append((e, i))
-        c = safe_int(row.get("apply_cycles"))
-        if c is not None:
-            max_cycles = max(max_cycles, c)
-        ok = safe_int(row.get("apply_ok"))
-        fail = safe_int(row.get("apply_fail"))
-        if ok is not None:
-            final_ok = ok
-        if fail is not None:
-            final_fail = fail
-        established_final.append(row.get("bgp_established", ""))
-        flaps = safe_int(row.get("flap_count"))
-        uptime = safe_int(row.get("uptime_seconds"))
-        if not rss_pts or len(established_final) == 1:
-            first_flaps, first_uptime = flaps, uptime
-        final_flaps, final_uptime = flaps, uptime
 
-    rss_slope = (
-        linreg([e / 3600 for e, _ in rss_pts], [r for _, r in rss_pts])
-        if rss_pts
-        else float("nan")
+def read_lines(path: Path) -> list[dict]:
+    return [json.loads(line, object_pairs_hook=unique_members) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def percentile(values: list[float], share: float) -> float:
+    return sorted(values)[min(len(values) - 1, int(share * len(values)))]
+
+
+def during(ops: list[dict], start: float, end: float) -> list[str]:
+    """The operations that ran in a span of time."""
+    return [f"{o['op']} {o['done']}" for o in ops if o["start"] <= end and o["end"] >= start]
+
+
+def longest_gap(times: list[float], start: float, end: float) -> float:
+    """The longest part of a span without a record."""
+    points = [start, *sorted(times), end]
+    return round(max(b - a for a, b in zip(points, points[1:])), 1)
+
+
+def waits(rows: list[dict], ops: list[dict], ends: list[dict], limit: float, p99_limit: float | None = None) -> dict:
+    seconds = [r["seconds"] for r in rows]
+    if not seconds or not ops:
+        return gate(None, False, limit=limit)
+    # A run without an end fails the gate `complete`.
+    gap = longest_gap([r["t"] for r in rows], ops[0]["start"], ends[0]["t"] if ends else rows[-1]["t"])
+    longest = [
+        {"start": r["start"], "seconds": r["seconds"], "during": during(ops, r["start"], r["start"] + r["seconds"])}
+        for r in sorted(rows, key=lambda r: -r["seconds"])[:10]
+    ]
+    p99 = percentile(seconds, 0.99)
+    good = max(seconds) <= limit and (p99_limit is None or p99 <= p99_limit) and all(r.get("seen", True) for r in rows)
+    return gate(max(seconds), good and gap <= GAP_LIMIT_SEC, limit=limit, p99=p99, p99_limit=p99_limit, count=len(rows),
+                longest_gap=gap, gap_limit=GAP_LIMIT_SEC, longest=longest)
+
+
+def session_losses(events: list[dict], probe: list[dict], ops: list[dict]) -> dict:
+    """Each loss that the router did not start needs an operation that announced it."""
+    losses = [e for e in events + probe if e["event"] == "loss"]
+    unexplained = [
+        loss for loss in losses
+        if not any(
+            loss["peer"] in o["announced"] and o["start"] <= loss["t"] and loss["since"] <= o["end"] + LOSS_MARGIN_SEC
+            for o in ops
+        )
+    ]
+    return gate(len(unexplained), not unexplained, limit=0, announced=len(losses) - len(unexplained), examples=unexplained[:10])
+
+
+class PlannedErrors:
+    """The one ERROR record that a refused reload must log, and nothing else."""
+
+    def __init__(self, ops: list[dict]):
+        self.open = [(o["start"], o["end"]) for o in ops if o.get("door") == "sighup"]
+
+    def __call__(self, message: str, stamp: float) -> bool:
+        for span in self.open:
+            if message == REFUSED_RELOAD and span[0] <= stamp <= span[1]:
+                self.open.remove(span)
+                return True
+        return False
+
+
+def policy_changes(ops: list[dict], slice_rows: dict) -> Counter:
+    """(operation, kind of client, direction) of each export-policy change that moved rows on the wire."""
+    out: Counter = Counter()
+    for o in ops:
+        for kind, directions in o.get("flips", {}).items():
+            for direction in directions:
+                if o["moved"][kind][direction == "deny"] >= slice_rows[kind] / 2:
+                    out[o["op"], kind, direction] += 1
+    return out
+
+
+def counters(text: str, name: str) -> dict:
+    return {labels: float(value) for labels, value in re.findall(rf"^{name}{{(.*)}} (\S+)$", text, re.M)}
+
+
+def analyze(run: Path, meta: dict, events: list[dict], probe: list[dict], rows: list[dict], metrics: str) -> dict:
+    by: dict[str, list[dict]] = {}
+    for e in events:
+        by.setdefault(e["event"], []).append(e)
+    start, ops, quiet, rounds = (by.get(k, []) for k in ("start", "op", "quiet", "round"))
+    clients = by.get("client", [])
+    gates = {}
+
+    end = by.get("end", [])
+    wanted_samples = int(0.9 * meta["soak_seconds"] / meta["sample_interval_sec"])
+    gap = longest_gap([float(r["elapsed_sec"]) for r in rows], 0, meta["soak_seconds"])
+    gap_limit = max(GAP_LIMIT_SEC, 3 * meta["sample_interval_sec"])
+    gates["complete"] = gate(
+        {"starts": len(start), "ends": len(end), "aborts": [e["why"] for e in by.get("abort", [])], "samples": len(rows),
+         "longest_sample_gap": gap, "seconds": end[0]["seconds"] if end else None, "exit_code": end[0]["exit_code"] if end else None},
+        len(start) == len(end) == 1 and not by.get("abort") and end[0]["exit_code"] == 0
+        and end[0]["seconds"] >= meta["soak_seconds"] and len(rows) >= wanted_samples > 0 and gap <= gap_limit,
+        limit=f"one start, an end after {meta['soak_seconds']} s with exit code 0, {wanted_samples} samples, no gap over {gap_limit} s",
     )
-    intern_slope = (
-        linreg([e / 3600 for e, _ in intern_pts], [i for _, i in intern_pts])
-        if intern_pts
-        else float("nan")
+    found = by.get("finding", [])
+    for name in ("routes", "config", "sessions", "daemon", "driver", "evidence"):
+        mine = [f["text"] for f in found if f["gate"] == name]
+        gates[f"findings_{name}"] = gate(len(mine), not mine, limit=0, examples=mine[:5])
+
+    slowest = max((q["seconds"] for q in quiet), default=None)
+    unchecked = [q["round"] for q in quiet if not start or not start[0]["clients"].keys() <= q["clients"].keys()]
+    # Both daemons can be wrong in the same way.
+    rows_wrong = [{"round": q["round"], "client": a, "rows": n, "expected": want}
+                  for q in quiet for a, (_, n, want) in q["clients"].items() if n != want or not n]
+    gates["quiet_points"] = gate(
+        {"count": len(quiet), "different": [q["round"] for q in quiet if not q["equal"]], "unchecked": unchecked,
+         "unexpected_rows": rows_wrong[:10], "slowest": slowest},
+        quiet and all(q["equal"] for q in quiet) and not unchecked and not rows_wrong and slowest <= QUIET_LIMIT_SEC and len(quiet) >= len(rounds),
+        limit=f"equal within {QUIET_LIMIT_SEC} s, every client with the rows that the config lets through",
     )
-    peak_rss = max((r for _, r in rss_pts), default=float("nan"))
+    gates["session_losses"] = session_losses(events, probe, ops)
+    gates["readyz"] = waits([p for p in probe if p["event"] == "readyz"], ops, end, READYZ_LIMIT_SEC)
+    gates["unrelated_client"] = waits([p for p in probe if p["event"] == "wait"], ops, end, WAIT_LIMIT_SEC, WAIT_P99_LIMIT_SEC)
+    gates["allocated_late_slope_per_hour"] = evpn_rr.allocated_slope_gate(rows, MIN_SLOPE_SECONDS)
+    planned = PlannedErrors(ops)
+    log = gates["daemon_log"] = analyze_daemon_log(run, planned)
+    lost = re.search(r"^bgp_log_lines_dropped_total (\S+)$", metrics, re.M)
+    log["value"].update(refused_reloads_without_error=planned.open, dropped_lines=float(lost[1]) if lost else None)
+    log["pass"] = log["pass"] and not planned.open and log["value"]["dropped_lines"] == 0
 
-    final_established = bool(established_final) and established_final[-1] == "1"
+    # What the run did.
+    least = max(1, int(meta["soak_seconds"] / meta["round_limit_sec"]))
+    gates["rounds"] = gate(len(rounds), len(rounds) >= least, limit=least)
+    done = Counter(o["op"] for o in ops if not o.get("skipped"))
+    gates["operations"] = gate(dict(done), all(done[k] >= max(1, len(rounds)) for k in OPERATIONS - {"rollback"})
+                               and done["rollback"] >= max(1, len(rounds) - 1), limit="each at least once in a round")
+    returned = Counter(c["kind"] for c in clients if c["what"] == "return")
+    slow = Counter(c["kind"] for c in clients if c["what"] == "slow" and max(c["unread"], default=0) >= 4096)
+    gates["clients_return"] = gate(dict(returned), all(returned[k] >= max(1, len(rounds)) for k in KINDS | {"source"}),
+                                   limit="each kind at least once in a round")
+    gates["clients_slow"] = gate(dict(slow), all(slow[k] >= max(1, len(rounds) // 2) for k in KINDS),
+                                 limit="each kind with 4,096 unread bytes at least in every second round")
+    changes = policy_changes(ops, start[0]["slice_rows"] if start else {})
+    cells = {f"{o} {k} {d}": changes[o, k, d] for o in sorted(FLIPPING) for k in sorted(KINDS) for d in ("deny", "permit")}
+    by_kind = {f"{k} {d}": sum(n for (_, a, b), n in changes.items() if (a, b) == (k, d)) for k in sorted(KINDS) for d in ("deny", "permit")}
+    each = len(rounds) // 8
+    gates["policy_changes"] = gate(
+        {"by_kind": by_kind, "rarest": sorted(cells.items(), key=lambda x: x[1])[:8]},
+        min(by_kind.values()) >= max(1, len(rounds)) and min(cells.values()) >= each,
+        limit=f"each direction for each kind once in a round; each operation, kind and direction {each} times",
+    )
 
-    total_applies = final_ok + final_fail
-    gates = {
-        "intern_slope_per_hour": {
-            "value": intern_slope if not math.isnan(intern_slope) else None,
-            "limit": 1.0,
-            "pass": (not math.isnan(intern_slope)) and intern_slope < 1.0,
-        },
-        "rss_slope_per_hour": {
-            "value": rss_slope if not math.isnan(rss_slope) else None,
-            "limit": 1.0,
-            "pass": (not math.isnan(rss_slope)) and rss_slope < 1.0,
-        },
-        "peak_rss_mb": {
-            "value": peak_rss if not math.isnan(peak_rss) else None,
-            "limit": 512.0,
-            "pass": (not math.isnan(peak_rss)) and peak_rss < 512.0,
-        },
-        "apply_cycles": {
-            "value": max_cycles,
-            "limit": minimum_cycles,
-            "pass": max_cycles >= minimum_cycles and max_cycles == total_applies,
-        },
-        "final_session_established": {
-            "value": final_established,
-            "pass": final_established,
-        },
-        "apply_failures": {
-            "value": final_fail,
-            "limit": 0,
-            "pass": final_ok >= 1 and final_fail == 0,
-        },
-        "session_continuity": {
-            "value": {"flap_delta": final_flaps - first_flaps,
-                      "uptime_delta": final_uptime - first_uptime},
-            "pass": final_flaps == first_flaps and final_uptime >= first_uptime,
-        },
-    }
+    # Paged work. A changed row can follow its old version before End-of-RIB only if the table went out in parts.
+    paged = Counter()
+    for c in clients:
+        for table in c.get("tables", []):
+            if table.get(PAGED.get(c["kind"]), [0, 0])[1]:
+                paged[c["kind"]] += 1
+    work = counters(metrics, "bgp_rib_actor_work_duration_seconds_count")
+    departures = {k: sum(v for labels, v in work.items() if k in labels) for k in ("source_departure_input", "source_departure_private")}
+    prefixes = min((e["fewest_prefixes"] for e in quiet), default=0)  # not in the samples: a source may be away
+    gates["paged_work"] = gate(
+        {"returns_in_pages": dict(paged), **departures, "fewest_prefixes": prefixes},
+        all(paged[k] >= max(1, len(rounds) // 4) for k in PAGED) and all(departures.values()) and prefixes >= 10000,
+        limit="each paged kind of client in every fourth round, both kinds of departure pages, 10,000 prefixes at quiet points",
+    )
+    fallbacks = {k: v for k, v in counters(metrics, "bgp_rib_paced_fallback_total").items() if v}
+    late = sum(v for k, v in fallbacks.items() if 'cause="ineligible_shape"' not in k and re.search(PAGED_JOBS, k))
+    share = late / max(1, len(ops) + sum(returned.values()))
+    gates["paged_fallbacks"] = gate(round(share, 4), "bgp_rib_paced_fallback_total" in metrics and share <= FALLBACK_SHARE_LIMIT,
+                                    limit=FALLBACK_SHARE_LIMIT, by_cause=fallbacks)
 
-    all_pass = all(g["pass"] for g in gates.values())
+    rss = [(float(r["elapsed_sec"]) / 3600, float(r["rss_mb"])) for r in rows]
+    late = [p for p in rss if p[0] >= 0.75 * rss[-1][0]] if rss else []
+    quarters: list[list[float]] = [[], [], [], []]
+    for r in rows:
+        quarters[min(3, int(4 * float(r["elapsed_sec"]) / float(rows[-1]["elapsed_sec"])))].append(float(r["allocated_mb"]))
     return {
-        "verdict": "pass" if all_pass else "fail",
-        "apply_cycles": max_cycles,
-        "apply_ok": final_ok,
-        "apply_fail": final_fail,
-        "intern_slope_per_hour": intern_slope if not math.isnan(intern_slope) else None,
-        "rss_slope_per_hour": rss_slope if not math.isnan(rss_slope) else None,
-        "peak_rss_mb": peak_rss if not math.isnan(peak_rss) else None,
-        "samples": len(rows),
+        "verdict": "pass" if all(g["pass"] for g in gates.values()) else "fail",
+        "rounds": len(rounds),
+        "operations": len(ops),
+        "peak_rss_mb": max((mb for _, mb in rss), default=None),
+        "rss_late_slope_per_hour": evpn_rr.rs.linreg(*zip(*late)) if len(late) > 1 else None,
+        # The slope gate sees the last quarter only.
+        "allocated_mb_median_by_quarter": [percentile(q, 0.5) if q else None for q in quarters],
+        "reported_only": ["peak_rss_mb", "rss_late_slope_per_hour", "allocated_mb_median_by_quarter"],
         "gates": gates,
     }
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Analyze hot-reload soak")
-    parser.add_argument("run_dir",
-                        help="Soak run directory containing samples.csv, run.json and rustbgpd.log")
+    parser = argparse.ArgumentParser(description="Analyze the hot-reload soak")
+    parser.add_argument("run_dir")
     parser.add_argument("--output", help="Write verdict JSON to this path")
     args = parser.parse_args()
-
-    csv_path = f"{args.run_dir}/samples.csv"
+    run = Path(args.run_dir)
     try:
-        with open(csv_path, newline="") as f:
-            reader = csv.DictReader(f)
-            missing = REQUIRED - set(reader.fieldnames or [])
-            if missing:
-                print(f"error: missing required columns: {', '.join(sorted(missing))}", file=sys.stderr)
-                return 2
-            rows = list(reader)
-    except OSError as e:
-        print(f"error reading {csv_path}: {e}", file=sys.stderr)
+        meta = json.loads((run / "run.json").read_text(encoding="utf-8"), object_pairs_hook=unique_members)
+        for key in ("soak_seconds", "sample_interval_sec", "round_limit_sec"):
+            if type(meta.get(key)) is not int or meta[key] <= 0:
+                raise ValueError(f"run.json has no positive integer {key}")
+        events, probe = read_lines(run / "events.jsonl"), read_lines(run / "probe.jsonl")
+        with (run / "samples.csv").open(newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        if not rows or not all(float(r["allocated_mb"]) > 0 and float(r["rss_mb"]) > 0 for r in rows):
+            raise ValueError("samples.csv has no rows or a row without memory values")
+        if any(float(a["elapsed_sec"]) >= float(b["elapsed_sec"]) for a, b in zip(rows, rows[1:])):
+            raise ValueError("sample times must increase")
+        result = analyze(run, meta, events, probe, rows, (run / "metrics.prom").read_text(encoding="utf-8"))
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        print(f"error: {run}: {e!r}", file=sys.stderr)
         return 2
-
-    if not rows:
-        print("error: samples.csv is empty", file=sys.stderr)
-        return 2
-    for line, row in enumerate(rows, 2):
-        for column in REQUIRED - {"bgp_established"}:
-            value = safe_float(row.get(column))
-            if value is None:
-                print(f"error: row {line}: invalid {column}", file=sys.stderr)
-                return 2
-            if column in COUNTERS and (value < 0 or not value.is_integer()):
-                print(f"error: row {line}: invalid counter {column}", file=sys.stderr)
-                return 2
-        if row["bgp_established"] not in {"0", "1"}:
-            print(f"error: row {line}: invalid bgp_established", file=sys.stderr)
-            return 2
-
-    try:
-        with open(f"{args.run_dir}/run.json", encoding="utf-8") as stream:
-            meta = json.load(stream, object_pairs_hook=unique_members)
-        if not isinstance(meta, dict):
-            raise ValueError("run.json must be an object")
-        for key in ("soak_seconds", "apply_interval_sec", "warmup_sec"):
-            value = meta.get(key)
-            minimum = 0 if key == "warmup_sec" else 1
-            if type(value) is not int or value < minimum:
-                raise ValueError(f"run.json has invalid {key}")
-        # These runners complete warmup before starting the measured window.
-        active_seconds = meta["soak_seconds"]
-    except (OSError, ValueError) as exc:
-        print(f"error reading run metadata: {exc}", file=sys.stderr)
-        return 2
-    # Integer ceiling preserves the documented fractional window floor.
-    denominator = 10 * meta["apply_interval_sec"]
-    minimum_cycles = max(1, (9 * active_seconds + denominator - 1) // denominator)
-
-    result = analyze(rows, minimum_cycles)
-    result["gates"]["daemon_log"] = analyze_daemon_log(args.run_dir)
-    result["verdict"] = "pass" if all(g["pass"] for g in result["gates"].values()) else "fail"
-    out = json.dumps(result, indent=2)
+    out = json.dumps(result, indent=2, allow_nan=False)
     print(out)
     if args.output:
-        with open(args.output, "w") as f:
-            f.write(out)
+        Path(args.output).write_text(out + "\n", encoding="utf-8")
     return 0 if result["verdict"] == "pass" else 1
 
 
