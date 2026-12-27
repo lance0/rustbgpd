@@ -1,4 +1,4 @@
-reviewed: 26f66b03dde4c956
+reviewed: 8c9830476985bd12
 src/peer_manager/bfd.rs PeerManager::retry_bfd_commands_of 49abfae2d5fedbf3
 src/peer_manager/bfd.rs PeerManager::bfd_start_admitted 0228fdf671cc6b2a
 src/peer_manager/bfd.rs PeerManager::abort_bfd_reload f8cf8726f797a680
@@ -31,7 +31,7 @@ src/peer_manager/lifecycle/transaction_limits.rs PeerManager::restored_trial_pee
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::settle_restored_timers 132f6b5229f37d25
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::settle_trial_limits 804fd271e07851ce
 src/peer_manager/notifications.rs PeerManager::latch_crashed_peer ac5ff28ff00030a7
-src/peer_manager/notifications.rs PeerManager::handle_session_task_exit 71eba5023cd70261
+src/peer_manager/notifications.rs PeerManager::handle_session_task_exit bbb3b3a75b11c2d4
 src/peer_manager/policy.rs ChangedImport::still_owns d37342e880b4d156
 src/peer_manager/policy.rs PeerManager::adopt_policies_of_held_task_exit b4c34631b1e4f4f0
 src/peer_manager/mod.rs PeerManager::rolling_back_import_of 475875d45e210019

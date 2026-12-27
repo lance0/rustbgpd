@@ -1481,6 +1481,20 @@ struct AcceptedTransport {
 /// were bound for.
 impl Drop for PeerSession {
     fn drop(&mut self) {
+        // A task that crashed or was aborted never left Established: report
+        // the loss here, as the metric lease counts its flap.
+        if self.session_telemetry_metric_lease.state == SessionState::Established {
+            let cause = if std::thread::panicking() {
+                "session task crashed"
+            } else {
+                "session task aborted before it reported its end"
+            };
+            self.try_send_lifecycle_state_changed(
+                Some(SessionState::Established),
+                SessionState::Idle,
+                Some(cause.to_owned()),
+            );
+        }
         if let Some(gauge) = &self.retained_routes_published {
             gauge.set(0);
         }

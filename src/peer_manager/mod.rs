@@ -900,10 +900,6 @@ pub struct PeerManager {
     /// barrier still belongs to the peer; entries are removed only after the
     /// actor is gone and the lossless notification lane has been drained.
     retiring_sessions: HashMap<u64, PeerKey>,
-    /// Registered sessions whose establishment is published and whose loss is
-    /// not yet. One still here when its task has ended crashed or was aborted
-    /// ([`Self::publish_unreported_loss`]).
-    established_sessions: HashSet<u64>,
     /// Reverse lookup from transport session id to configured peer identity.
     /// Session lifecycle notifications are keyed by session id, and scoped
     /// link-local peers can share the same address on different interfaces.
@@ -2413,7 +2409,6 @@ impl PeerManager {
             next_max_prefix_restart_deadline: None,
             next_max_prefix_latch_generation: 1,
             retiring_sessions: HashMap::new(),
-            established_sessions: HashSet::new(),
             session_index: HashMap::new(),
             evpn_recovery_retry_at: None,
             evpn_recovery_retry_cursor: 0,
@@ -2549,13 +2544,9 @@ impl PeerManager {
         self.session_index.insert(session_id, peer.clone());
     }
 
-    /// Forget an ended session. Every ended session comes through here, so an
-    /// Established one that reported neither its loss nor a crash was aborted.
+    /// Forget an ended session, once the transitions it reported are published.
     pub(super) fn unregister_session(&mut self, session_id: u64) {
-        self.publish_unreported_loss(
-            session_id,
-            "session task aborted before it reported its end",
-        );
+        self.drain_ready_session_lifecycle_notifications();
         if let Some(key) = self.session_index.remove(&session_id)
             && let Some((_, slot)) = self.peers.recovery_session_mut(&key, session_id)
         {
