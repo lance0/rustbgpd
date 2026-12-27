@@ -723,6 +723,10 @@ async fn next_hop_refusal_warns_once_per_session_family_and_cause() {
             ("ipv6_unicast", v6.code(), remedy),
             ("ipv6_unicast", other.code(), other_remedy),
         ]) {
+            assert_eq!(
+                event.0["message"],
+                "session cannot export routes with this next hop"
+            );
             assert_eq!(event.0["peer"], peer.to_string());
             assert_eq!(event.0["family"], family);
             assert_eq!(event.0["reason"], reason.as_str());
@@ -800,8 +804,55 @@ fn individual_export_errors_still_warn_per_route() {
         );
         let warnings = std::mem::take(&mut *events.lock().unwrap());
         assert_eq!(warnings.len(), 2);
+        for warning in &warnings {
+            assert_eq!(
+                warning.0["message"],
+                "route rejected before Adj-RIB-Out commit because its exact wire form is unexportable"
+            );
+            assert_eq!(warning.0["reason"], code.as_str());
+            assert_eq!(warning.0["peer"], peer.to_string());
+            assert_eq!(warning.0["profile_generation"], "1");
+        }
         assert_ne!(warnings[0].0["identity"], warnings[1].0["identity"]);
     }
+}
+
+#[test]
+fn advised_next_hop_rejection_logs_debug_with_exact_message() {
+    let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
+    let mut manager = test_manager();
+    let encoder = MockExactExportEncoder::accepting(1);
+    let _rx = register_exact_target(&mut manager, peer, encoder.clone());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let _guard = CaptureSubscriber {
+        level: tracing::Level::DEBUG,
+        events: events.clone(),
+    }
+    .scoped();
+    tracing::callsite::rebuild_interest_cache();
+    let code = ExactExportErrorCode::Ipv4RequiresExtendedNextHop;
+    refused_rows(
+        &mut manager,
+        peer,
+        &encoder,
+        ExactExportError::new(code, "requires Extended Next Hop"),
+        Afi::Ipv4,
+        0..1,
+    );
+    let events = events.lock().unwrap();
+    let message =
+        "route rejected before Adj-RIB-Out commit because its exact wire form is unexportable";
+    let rejected: Vec<_> = events
+        .iter()
+        .filter(|event| event.0.get("message").is_some_and(|m| m == message))
+        .collect();
+    assert_eq!(rejected.len(), 1, "{events:?}");
+    let fields = &rejected[0].0;
+    assert_eq!(fields["peer"], peer.to_string());
+    assert_eq!(fields["reason"], code.as_str());
+    assert_eq!(fields["detail"], "requires Extended Next Hop");
+    assert_eq!(fields["profile_generation"], "1");
+    assert!(fields.contains_key("identity"));
 }
 
 #[test]

@@ -104,6 +104,66 @@ pub(super) fn set(tx: &watch::Sender<Arc<LinkSnapshot>>, snapshot: LinkSnapshot)
     tx.send_replace(Arc::new(snapshot));
 }
 
+#[derive(Clone, Default)]
+struct FailoverLogCapture {
+    events: Arc<std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>>>,
+}
+
+impl FailoverLogCapture {
+    fn events(&self) -> Vec<std::collections::BTreeMap<String, String>> {
+        std::mem::take(&mut *self.events.lock().unwrap())
+    }
+}
+
+impl tracing::Subscriber for FailoverLogCapture {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::WARN
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Visitor(std::collections::BTreeMap<String, String>);
+        impl tracing::field::Visit for Visitor {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0
+                    .insert(field.name().to_string(), format!("{value:?}"));
+            }
+
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.insert(field.name().to_string(), value.to_string());
+            }
+
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                self.0.insert(field.name().to_string(), value.to_string());
+            }
+        }
+
+        let mut fields = Visitor(std::collections::BTreeMap::new());
+        fields
+            .0
+            .insert("level".to_string(), event.metadata().level().to_string());
+        event.record(&mut fields);
+        if fields
+            .0
+            .get("message")
+            .is_some_and(|message| message.starts_with("fast external failover:"))
+        {
+            self.events.lock().unwrap().push(fields.0);
+        }
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 #[tokio::test]
 async fn each_down_cause_in_the_current_state_tears_down() {
     let removed = LinkSnapshot {
@@ -162,6 +222,95 @@ async fn each_down_cause_in_the_current_state_tears_down() {
             "{cause:?}: fast external failover must not send a NOTIFICATION; saw types {types:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn interface_down_close_warn_names_peer_interface_reason_and_state() {
+    let capture = FailoverLogCapture::default();
+    let _subscriber = tracing::subscriber::set_default(capture.clone());
+    tracing::callsite::rebuild_interest_cache();
+    let removed = LinkSnapshot {
+        valid: true,
+        ..LinkSnapshot::default()
+    };
+    for (cause, snapshot, ifname, reason) in [
+        (
+            LinkDownCause::CarrierLost,
+            iface(1, true, false, &["127.0.0.1"]),
+            "test1",
+            "carrier lost",
+        ),
+        (
+            LinkDownCause::AdminDown,
+            iface(1, false, false, &["127.0.0.1"]),
+            "test1",
+            "administratively down",
+        ),
+        (
+            LinkDownCause::InterfaceRemoved,
+            removed,
+            "ifindex1",
+            "removed",
+        ),
+        (
+            LinkDownCause::AddressRemoved,
+            iface(1, true, true, &[]),
+            "test1",
+            "local address removed",
+        ),
+    ] {
+        let (mut session, _server, _rib_rx, tx) = established_gr_session(healthy()).await;
+        set(&tx, snapshot);
+        check(&mut session).await;
+        let events = capture.events();
+        assert_eq!(events.len(), 1, "{cause:?}: {events:?}");
+        let event = &events[0];
+        assert_eq!(event.get("level").map(String::as_str), Some("WARN"));
+        assert_eq!(
+            event.get("message").map(String::as_str),
+            Some("fast external failover: interface down, closing session without NOTIFICATION")
+        );
+        assert_eq!(event.get("peer").map(String::as_str), Some("10.0.0.2"));
+        assert_eq!(event.get("interface").map(String::as_str), Some(ifname));
+        assert_eq!(event.get("ifindex").map(String::as_str), Some("1"));
+        assert_eq!(event.get("reason").map(String::as_str), Some(reason));
+        assert_eq!(event.get("state").map(String::as_str), Some("established"));
+    }
+}
+
+#[tokio::test]
+async fn retained_purge_warn_names_peer_interface_and_reason() {
+    let capture = FailoverLogCapture::default();
+    let _subscriber = tracing::subscriber::set_default(capture.clone());
+    tracing::callsite::rebuild_interest_cache();
+    let (mut session, _server, mut rib_rx, tx) = established_gr_session(healthy()).await;
+    session.handle_tcp_disconnect();
+    session.drive_fsm(Event::TcpConnectionFails).await;
+    assert!(matches!(
+        rib_rx.try_recv(),
+        Ok(RibUpdate::PeerGracefulRestart { .. })
+    ));
+    set(&tx, iface(1, true, true, &[]));
+    check(&mut session).await;
+    assert!(matches!(rib_rx.try_recv(), Ok(RibUpdate::PeerDown { .. })));
+    let events = capture.events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_eq!(event.get("level").map(String::as_str), Some("WARN"));
+    assert_eq!(
+        event.get("message").map(String::as_str),
+        Some(
+            "fast external failover: interface down, purging routes retained from the lost connection"
+        )
+    );
+    assert_eq!(event.get("peer").map(String::as_str), Some("10.0.0.2"));
+    assert_eq!(event.get("interface").map(String::as_str), Some("test1"));
+    assert_eq!(event.get("ifindex").map(String::as_str), Some("1"));
+    assert_eq!(
+        event.get("reason").map(String::as_str),
+        Some("local address removed")
+    );
+    assert!(!event.contains_key("state"), "{event:?}");
 }
 
 #[tokio::test]

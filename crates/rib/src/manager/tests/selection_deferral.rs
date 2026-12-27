@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::{
     drain_resync_ticks, drain_route_chunks, drain_unicast_release, dummy_query_rx,
-    make_bgpls_route, make_evpn_imet, make_flowspec_route, make_indexed_route,
+    gauge_metric_value, make_bgpls_route, make_evpn_imet, make_flowspec_route, make_indexed_route,
     make_labeled_rib_route, make_route_with_lp, make_rtc_rib_route, make_vpn_rib_route,
     query_best_routes,
 };
@@ -271,6 +271,23 @@ async fn reestablished_missing_eor_holds_until_original_startup_bound() {
     assert!(held.selection_deferral[0].active);
     assert_eq!(held.selection_deferral[0].blocking_waiters, 2);
     assert_eq!(held.selection_deferral[0].remaining_millis, 1000);
+    let family = rustbgpd_wire::family_label(FAMILY.0, FAMILY.1).unwrap();
+    assert_eq!(
+        gauge_metric_value(
+            &metrics,
+            "bgp_selection_deferral_active",
+            &[("family", family)]
+        ),
+        1.0
+    );
+    assert_eq!(
+        gauge_metric_value(
+            &metrics,
+            "bgp_selection_deferral_waiters",
+            &[("family", family)]
+        ),
+        2.0
+    );
     tx.send(RibUpdate::EndOfRib {
         peer: a,
         session_id: 11,
@@ -283,6 +300,14 @@ async fn reestablished_missing_eor_holds_until_original_startup_bound() {
         query_state(&tx, b).await.selection_deferral[0].blocking_waiters,
         1
     );
+    assert_eq!(
+        gauge_metric_value(
+            &metrics,
+            "bgp_selection_deferral_waiters",
+            &[("family", family)]
+        ),
+        1.0
+    );
     assert!(a_rx.try_recv().is_err());
     tokio::time::advance(Duration::from_millis(999)).await;
     assert!(query_state(&tx, b).await.selection_deferral[0].active);
@@ -291,6 +316,22 @@ async fn reestablished_missing_eor_holds_until_original_startup_bound() {
     let ended = query_state(&tx, b).await;
     assert!(!ended.selection_deferral[0].active);
     assert_eq!(ended.selection_deferral[0].release_reason, "timer");
+    assert_eq!(
+        gauge_metric_value(
+            &metrics,
+            "bgp_selection_deferral_active",
+            &[("family", family)]
+        ),
+        0.0
+    );
+    assert_eq!(
+        gauge_metric_value(
+            &metrics,
+            "bgp_selection_deferral_waiters",
+            &[("family", family)]
+        ),
+        0.0
+    );
     for receiver in [&mut a_rx, &mut b_rx] {
         assert_eq!(receiver.try_recv().unwrap().end_of_rib, vec![FAMILY]);
         assert!(receiver.try_recv().is_err());

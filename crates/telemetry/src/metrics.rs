@@ -10395,6 +10395,27 @@ mod tests {
     }
 
     #[test]
+    fn rpki_cache_effective_expire_is_registered_and_label_scoped() {
+        let m = BgpMetrics::new();
+        m.set_rpki_cache_effective_expire_seconds("192.0.2.10:3323", 1800);
+        m.set_rpki_cache_effective_expire_seconds("192.0.2.11:3323", 7200);
+        let text = gather_text(&m);
+        assert!(text.contains(
+            "# HELP bgp_rpki_cache_effective_expire_seconds Effective RTR expire interval per cache: the cache-advertised End of Data expire after the RFC 8210 two-day maximum and the configured max_expire_interval ceiling",
+        ));
+        assert!(
+            text.contains(
+                "bgp_rpki_cache_effective_expire_seconds{cache=\"192.0.2.10:3323\"} 1800"
+            )
+        );
+        assert!(
+            text.contains(
+                "bgp_rpki_cache_effective_expire_seconds{cache=\"192.0.2.11:3323\"} 7200"
+            )
+        );
+    }
+
+    #[test]
     fn rpki_cache_connectivity_is_registered_and_distinct_from_readiness() {
         let m = BgpMetrics::new();
         m.set_rpki_cache_connected("192.0.2.10:3323", false);

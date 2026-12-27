@@ -11880,9 +11880,19 @@ remote_asn = 65030
                 RuntimeConfigFenceReason::KnownDivergence,
             ),
         ] {
+            let log = CapturedLog::default();
+            let _guard = log.capture();
             let (outcome, _tags, calls) =
                 drive_generation(baseline_toml(), &candidate, reply).await;
             assert_eq!(calls.len(), 1);
+            let text = log.text();
+            let message = "reload generation left runtime state uncertain; fencing";
+            if reason == RuntimeConfigFenceReason::KnownDivergence {
+                assert!(text.contains(message), "{text}");
+                assert!(text.contains("error=restore failed"), "{text}");
+            } else {
+                assert!(!text.contains(message), "{text}");
+            }
             match outcome {
                 SighupReloadOutcome::RecoveryFenced {
                     error: SighupReloadError::Failed(failure),
@@ -14584,6 +14594,8 @@ md5_password = "k3"
         progress.record_applied("listener_auth.apply", "[neighbors]");
         progress.listener_applied = Some((handle.clone(), applied, inventory.clone()));
         let desired = AcceptedConfigSnapshot::from_config_for_test(config.clone());
+        let log = CapturedLog::default();
+        let _guard = log.capture();
         let outcome = acknowledge_partial(
             &progress,
             config,
@@ -14596,6 +14608,16 @@ md5_password = "k3"
         )
         .await;
         drop(listener);
+        let text = log.text();
+        assert!(
+            text.contains(
+                "config reload stopped at this step; settling the acknowledged partial runtime authority before another reload may begin"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("bucket=\"policy.rpol.sync\""), "{text}");
+        assert!(text.contains("target= "), "{text}");
+        assert!(text.contains("error=injected"), "{text}");
         assert!(
             matches!(outcome, SighupReloadOutcome::Acknowledged(_)),
             "the step failure still settles as known-partial"
@@ -17836,12 +17858,25 @@ peer_group = "secure"
             "{baseline}\n[policy.definitions.block-private]\ndefault_action = \"deny\"\n\n[[neighbors]]\naddress = \"10.0.0.99\"\nremote_asn = 65099\nhold_time = 90\n",
             baseline = baseline_toml()
         );
+        let log = CapturedLog::default();
+        let _guard = log.capture();
         let (outcome, tags, calls) = drive_generation(
             baseline_toml(),
             &new_toml,
             GenerationReply::FullyCompensated("add 10.0.0.99: simulated failure"),
         )
         .await;
+        let text = log.text();
+        assert!(
+            text.contains(
+                "reload generation failed; the peer manager restored the prior generation and the candidate file is left for correction"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("error=add 10.0.0.99: simulated failure"),
+            "{text}"
+        );
         assert!(
             matches!(
                 &outcome,

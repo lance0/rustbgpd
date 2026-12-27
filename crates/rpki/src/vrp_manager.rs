@@ -1406,6 +1406,73 @@ mod tests {
 
     use super::*;
 
+    #[derive(Debug, Default)]
+    struct CapturedFields(Vec<(String, String)>);
+
+    impl tracing::field::Visit for CapturedFields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push((field.name().to_owned(), format!("{value:?}")));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.push((field.name().to_owned(), value.to_owned()));
+        }
+    }
+
+    struct LogCapture(Arc<Mutex<Vec<CapturedFields>>>);
+
+    impl LogCapture {
+        fn scoped(self) -> tracing::dispatcher::DefaultGuard {
+            static SECOND: std::sync::LazyLock<tracing::Dispatch> =
+                std::sync::LazyLock::new(|| {
+                    tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
+                });
+            std::sync::LazyLock::force(&SECOND);
+            let guard = tracing::subscriber::set_default(self);
+            tracing::callsite::rebuild_interest_cache();
+            guard
+        }
+    }
+
+    impl tracing::Subscriber for LogCapture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = CapturedFields::default();
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn field_value<'a>(fields: &'a CapturedFields, name: &str) -> Option<&'a str> {
+        fields
+            .0
+            .iter()
+            .find(|(field, _)| field == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn event_with_message<'a>(events: &'a [CapturedFields], message: &str) -> &'a CapturedFields {
+        events
+            .iter()
+            .find(|fields| field_value(fields, "message") == Some(message))
+            .unwrap_or_else(|| panic!("missing log event {message:?}: {events:?}"))
+    }
+
     /// An expiry no test reaches unless it means to.
     fn far_expiry() -> TokioInstant {
         TokioInstant::now() + Duration::from_secs(7200)
@@ -3093,8 +3160,19 @@ mod tests {
 
         // The delta after the lost one, and another cache's full table,
         // leave the cache pending.
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let _guard = LogCapture(Arc::clone(&captured)).scoped();
         let next = f.delta(server1(), 4, 9);
         f.mgr.receive(next).await;
+        {
+            let events = captured.lock().unwrap();
+            let dropped = event_with_message(
+                &events,
+                "serial delta dropped: cache is awaiting resynchronization",
+            );
+            assert_eq!(field_value(dropped, "server"), Some("10.0.0.1:3323"));
+            assert_eq!(field_value(dropped, "serial"), Some("101"));
+        }
         assert_eq!(f.state(), before);
         let other = f.full(server2(), &[2, 9], 120);
         f.mgr.receive(other).await;
@@ -3238,6 +3316,8 @@ mod tests {
         // The other cache is not pending: its own client expires it.
         let updates = f.updates.clone();
         let mut rib_rx = f.rib_rx;
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let _guard = LogCapture(Arc::clone(&captured)).scoped();
         let manager = tokio::spawn(f.mgr.run());
 
         // Bounded, so a manager that never drops the data fails the test.
@@ -3246,6 +3326,14 @@ mod tests {
             .expect("the held data was never dropped")
             .unwrap();
         assert_eq!(start.elapsed(), Duration::from_secs(120));
+        {
+            let events = captured.lock().unwrap();
+            let expired = event_with_message(
+                &events,
+                "data held for a cache awaiting resynchronization reached its expiry",
+            );
+            assert_eq!(field_value(expired, "server"), Some("10.0.0.1:3323"));
+        }
         assert!(!covers(&update.table, 1) && covers(&update.table, 2));
         // Nothing else leaves on the manager's clock.
         tokio::time::sleep(Duration::from_secs(5000)).await;

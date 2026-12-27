@@ -802,6 +802,64 @@ pub(crate) mod tests {
         String::from_utf8_lossy(&buf).into_owned()
     }
 
+    fn capture_json_log() -> (tempfile::NamedTempFile, tracing::subscriber::DefaultGuard) {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let writer = log.reopen().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        let guard = crate::test_support::capture_logs(subscriber);
+        (log, guard)
+    }
+
+    fn json_log_rows(log: &tempfile::NamedTempFile) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(log.path())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn rebind_logs_when_the_address_is_still_bound() {
+        let held = MetricsListener::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let addr = held.addr;
+        let (log, _guard) = capture_json_log();
+        assert!(rebind(addr).await.is_none());
+        let rows = json_log_rows(&log);
+        let row = rows
+            .iter()
+            .find(|row| {
+                row["fields"]["message"] == "metrics/readiness listener could not be bound again"
+            })
+            .expect("a failed rebind must be logged");
+        assert!(
+            row["fields"]["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty()),
+            "{row}"
+        );
+    }
+
+    #[test]
+    fn dropping_a_panicked_server_thread_logs_the_panic() {
+        let (log, _guard) = capture_json_log();
+        let server = MetricsServerThread {
+            stop: None,
+            thread: Some(std::thread::spawn(|| panic!("injected server panic"))),
+        };
+        drop(server);
+        let rows = json_log_rows(&log);
+        assert!(
+            rows.iter()
+                .any(|row| row["fields"]["message"] == "metrics/readiness thread panicked"),
+            "a panicked server thread must be logged"
+        );
+    }
+
     #[tokio::test]
     async fn get_metrics_returns_200() {
         let addr = start_server(unused_probe()).await;
@@ -1049,6 +1107,7 @@ pub(crate) mod tests {
             .unwrap();
         let addr = listener.addr;
         let fault = listener.try_clone().unwrap();
+        let (log, _guard) = capture_json_log();
         let metrics = BgpMetrics::new();
         let gate = DaemonGate::new();
         let (_stop, stop_rx) = oneshot::channel();
@@ -1069,6 +1128,15 @@ pub(crate) mod tests {
         supervisor.await.unwrap();
         assert_eq!(before.elapsed(), Duration::ZERO);
         assert_eq!(metrics_server_crashes(&metrics), 1);
+        let rows = json_log_rows(&log);
+        assert!(
+            rows.iter().any(|row| {
+                row["fields"]["message"]
+                    == "metrics/readiness server not restarted: the daemon is shutting down"
+                    && row["fields"]["addr"].as_str() == Some(addr.to_string().as_str())
+            }),
+            "the refused restart must be logged with its address"
+        );
     }
 
     /// A daemon that is already shutting down does not start the server.
@@ -1084,9 +1152,11 @@ pub(crate) mod tests {
         let listener = MetricsListener::bind("127.0.0.1:0".parse().unwrap())
             .await
             .unwrap();
+        let addr = listener.addr;
         let gate = DaemonGate::new();
         gate.begin_shutdown();
         let (_stop, stop_rx) = oneshot::channel();
+        let (log, _guard) = capture_json_log();
         supervise_with_runtime(
             counted_failed_start,
             listener,
@@ -1098,6 +1168,15 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(STARTS.load(Ordering::SeqCst), 0);
+        let rows = json_log_rows(&log);
+        assert!(
+            rows.iter().any(|row| {
+                row["fields"]["message"]
+                    == "metrics/readiness server not restarted: the daemon is shutting down"
+                    && row["fields"]["addr"].as_str() == Some(addr.to_string().as_str())
+            }),
+            "the skipped start must be logged with its address"
+        );
     }
 
     /// Shutdown that begins during a backoff cancels the restart it was
