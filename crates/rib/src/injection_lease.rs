@@ -1037,6 +1037,37 @@ mod tests {
         table.list(Some(&guarded_owner(owner)))[0].remaining
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn old_windows_and_generations_stay_expired_after_long_uptime() {
+        let table = InjectionLeases::new();
+        let owner = guarded_owner("ctl");
+        let (old_window, _) = table.issue_window("ctl", 30).unwrap();
+        let old = guarded_tag(&table, "ctl", 30, old_window).unwrap();
+        let near_end = u64::MAX - 1;
+        {
+            let mut state = table.lock();
+            state.next_window = near_end;
+            state.next_sequence = near_end;
+        }
+        tokio::time::advance(Duration::from_hours(5_000 * 24)).await;
+        assert_eq!(table.live_generation(&owner), (None, near_end));
+        let (window, _) = table.issue_window("ctl", 30).unwrap();
+        let new = guarded_tag(&table, "ctl", 30, window).unwrap();
+        assert_eq!(window.sequence, near_end);
+        assert_eq!(new.generation.sequence, near_end);
+        assert_eq!(
+            table.live_generation(&owner),
+            (Some(new.generation), u64::MAX)
+        );
+        assert_eq!(table.renew(&owner, old.generation, 60), None);
+        assert_eq!(
+            guarded_tag(&table, "ctl", 60, old_window),
+            Err(LeaseRejection::WindowNotLive)
+        );
+        assert_eq!(remaining(&table, "ctl"), Duration::from_secs(30));
+        assert_eq!(guarded_tag(&table, "ctl", 30, window).unwrap(), new);
+    }
+
     /// The window cap refuses a 65th live window for one owner and a
     /// 4,097th in the table. A refusal changes nothing, so an issued window
     /// still admits, and expired windows free their slots.

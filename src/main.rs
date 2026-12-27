@@ -3965,28 +3965,28 @@ fn write_panic_report_in(
         timestamp_unix_seconds: now.as_secs(),
     };
     let body = toml::to_string(&report).map_err(std::io::Error::other)?;
-    // Zero-padded seconds + millisecond: lexicographic order is
-    // chronological. The pid and a per-process sequence make the name
-    // unique when threads, or processes sharing the directory, panic in the
-    // same millisecond.
-    let path = crash_dir.join(format!(
+    // The pid and a per-process sequence distinguish reports with the
+    // same wall-clock millisecond.
+    let name = format!(
         "panic-{:010}-{:03}-{}-{}.toml",
         now.as_secs(),
         now.subsec_millis(),
         std::process::id(),
         SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-    ));
+    );
+    let path = crash_dir.join(&name);
     // Staged under `<name>.toml.tmp` and renamed into place, so a process
     // that dies mid-write leaves no empty or truncated report; the prune
     // below and `rbgp doctor` only read `*.toml`.
     confirm_journal::write_state_at(directory, &path, body.as_bytes(), true)
         .map_err(std::io::Error::other)?;
-    prune_panic_reports(directory);
+    prune_panic_reports(directory, &name);
     Ok(())
 }
 
-/// Remove the oldest `panic-*.toml` reports beyond [`PANIC_REPORTS_KEPT`].
-fn prune_panic_reports(directory: &File) {
+/// Reserve one slot for the report just written. After a backward clock
+/// step it can sort before every previous report.
+fn prune_panic_reports(directory: &File, published: &str) {
     let Ok(mut entries) = nix::dir::Dir::openat(
         directory,
         ".",
@@ -3998,18 +3998,20 @@ fn prune_panic_reports(directory: &File) {
     let mut names: Vec<String> = entries
         .iter()
         .flatten()
-        .filter_map(|entry| entry.file_name().to_str().ok().map(str::to_owned))
-        .filter(|name| {
-            name.starts_with("panic-")
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str().ok()?;
+            (name != published
+                && name.starts_with("panic-")
                 && Path::new(name)
                     .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("toml")))
+            .then(|| name.to_owned())
         })
         .collect();
     names.sort();
     for oldest in names
         .iter()
-        .take(names.len().saturating_sub(PANIC_REPORTS_KEPT))
+        .take(names.len().saturating_sub(PANIC_REPORTS_KEPT - 1))
     {
         let _ = nix::unistd::unlinkat(
             directory,
@@ -13439,6 +13441,27 @@ mod tests {
         // The oldest seeded reports were removed first.
         assert!(!names.contains(&"panic-0000000000-000.toml".to_string()));
         assert!(!names.contains(&"panic-0000000001-000.toml".to_string()));
+    }
+
+    #[test]
+    fn panic_report_survives_a_backward_clock_step_with_full_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        for seconds in 1..=PANIC_REPORTS_KEPT {
+            write_panic_report_at(
+                dir.path(),
+                Duration::from_secs(seconds as u64),
+                "before",
+                "a",
+                "main",
+            )
+            .unwrap();
+        }
+        write_panic_report_at(dir.path(), Duration::ZERO, "after", "b", "main").unwrap();
+
+        let reports = read_panic_reports(dir.path());
+        assert_eq!(reports.len(), PANIC_REPORTS_KEPT);
+        assert_eq!(reports[0].1["message"].as_str(), Some("after"));
+        assert_eq!(reports[1].1["timestamp_unix_seconds"].as_integer(), Some(2));
     }
 
     /// The panic hook's report decision: a panic repeating at the location

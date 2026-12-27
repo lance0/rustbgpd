@@ -1297,7 +1297,7 @@ runtime mutation. Ordinary unconfirmed Apply remains available.
 | `status` | `ConfigTransactionConfirmationStatus` | Lifecycle state (see below). |
 | `confirm_id` | string | The operator-supplied handle for the transaction. |
 | `timeout_seconds` | uint32 | Effective confirm timeout applied (echoed). |
-| `deadline_unix_seconds` | uint64 | Absolute live auto-revert deadline, minted after Apply commits and retained in the last terminal lifecycle record. Pre-commit durable authority carries a separate informational deadline derived at publication because boot recovery is unconditional. |
+| `deadline_unix_seconds` | uint64 | Wall-clock estimate of the auto-revert deadline at commit, retained in the last terminal lifecycle record. A clock step does not update this field or change the running monotonic timer. Pre-commit durable authority carries a separate informational deadline derived at publication because boot recovery is unconditional. |
 | `committed_sections` | repeated string | Sections the confirmed apply committed. |
 | `runtime_snapshot_token` | string | Post-commit token for the pending change. |
 | `human_text` | string | Redacted human-readable summary. |
@@ -2472,7 +2472,9 @@ only with `live_paging`
 
 The three unicast route-listing RPCs return raw ordered
 `extended_communities`, the ASPA verification string in `aspa_state`, and
-`received_at_epoch_seconds` on every `Route` (`0` means unknown). MED is
+`received_at_epoch_seconds` on every `Route` (`0` means unknown). The daemon
+subtracts the monotonic route age from its current wall clock at query time.
+A clock correction can change this timestamp without a route update. MED is
 reported only by the optional `med_attr`: it is set when the route carries a
 MULTI_EXIT_DISC attribute, including an explicit `0`, and absent when it
 carries none. The bare `med` scalar (field 8), which reported an absent MED as

@@ -560,9 +560,10 @@ commits. Check the ID and deadline before confirming:
   `rbgp --json config status` shows the confirm ID, zero `timeout_seconds`
   and `deadline_unix_seconds`, no committed sections and an empty runtime
   snapshot token.
-- After commit, verify the change and confirm before the reported deadline.
-  If the deadline has passed, `pending` can mean automatic rollback is
-  waiting for the coordinator. Check status again for the outcome.
+- After commit, verify the change and confirm within `timeout_seconds`.
+  The reported deadline assumes the wall clock hasn't stepped since commit.
+  After the timer expires, `pending` can mean automatic rollback is waiting
+  for the coordinator. Check status again for the outcome.
 
 The terminal outcomes are `confirmed`, `aborted` and `auto_reverted` (the
 timer expired and the daemon restored the pre-commit snapshot).
@@ -1688,7 +1689,7 @@ chain, etc.).
 | Retired commit-confirm journal | `<runtime_state_dir>/commit-confirm-journal.json` | Pending commit from v0.64.0 or earlier; never written now, and the daemon refuses to start while it exists | Delete only after proving that the old commit is finished and the current config is the intended one |
 | Config last-persist marker | `<runtime_state_dir>/config-last-persist` | Modification time of the config file when the daemon last read or wrote it; only `rbgp doctor` reads it | `rbgp doctor` compares with the daemon's start time and can report the daemon's own write as an outside change, until the next start, reload or config write |
 | Config history | `<runtime_state_dir>/config-history/` | Up to 20 accepted configs for `rbgp config history` and rollback, mode `0600`; can hold secrets. A config over 10 MiB keeps metadata only | Loses the history and rollback targets; the current config is unchanged |
-| Panic reports | `<runtime_state_dir>/crash/panic-*.toml` | Panic message, location, thread, version and time; newest 10 kept; `rbgp doctor` collects them | Loses crash diagnostics only |
+| Panic reports | `<runtime_state_dir>/crash/panic-*.toml` | Panic message, location, thread, version and time; last write plus up to nine others by filename; `rbgp doctor` collects them | Loses crash diagnostics only |
 | MRT dump files | `[mrt] output_dir` | On periodic timer or `TriggerMrtDump` | Loses those dumps only |
 | gRPC UDS socket | `<runtime_state_dir>/grpc.sock` | Daemon lifetime | While running: clients cannot connect until the daemon restarts. Recreated on start |
 
@@ -1955,6 +1956,24 @@ standby, upgrade, then swap.
 ---
 
 ## Failure modes
+
+### Clock changes and pauses
+
+A wall-clock correction doesn't change a running daemon's hold, keepalive,
+GR, LLGR, commit-confirm, injection lease or RPKI expiry timers. On Linux
+these timers count time while the process is stopped, but not while the
+host is suspended. After a long pause several timers may be due at once.
+Don't rely on their order. Check `rbgp neighbor` and `rbgp config status`
+on resume. A neighbor can time out the session while this host sleeps.
+The [planned-restart marker](configuration.md#planned-restart-window)
+uses a separate clock that includes suspend when available.
+
+Keep the daemon, clients and monitoring hosts synchronized. A step can put
+log entries and event timestamps out of order. Use route event IDs within
+one daemon run. Check certificate validity against the corrected clock if
+new TLS connections fail. MRT retention sorts by filename timestamp and
+protects the dump just written. After a backward step, older dumps with
+later timestamps can outlast subsequent dumps.
 
 ### gRPC server dies unexpectedly
 
@@ -5478,8 +5497,9 @@ reports how many lines fit.
 
 Crash reports: a daemon panic writes a small TOML report (panic message,
 source location, thread, version — never environment variables or argv)
-to `<runtime_state_dir>/crash/panic-<ts>-<pid>-<n>.toml`, keeping the 10
-most recent. A panic at the same source location as the report the daemon
+to `<runtime_state_dir>/crash/panic-<ts>-<pid>-<n>.toml`. Each write keeps
+that report and up to nine others with the highest filenames, even if the
+clock went backward. A panic at the same source location as the report the daemon
 wrote last writes no new report, so a recovered panic that repeats (an RTR
 client restarting on every retry) cannot push older reports out; it is still
 logged and counted every time. Each report is written to a temporary file and renamed into
@@ -6288,7 +6308,8 @@ It also works on `rbgp rib advertised PEER --age`, where it remains the
 original RIB receive age rather than the advertisement age. Unknown timestamps
 render as `-`; future timestamps (for example, from CLI/daemon clock skew)
 clamp to `00:00:00`. A remote CLI compares the daemon-supplied epoch timestamp
-with the CLI host's clock. The default human table is unchanged. JSON always
+with the CLI host's clock. If the daemon clock is an hour behind the CLI,
+even a new route can look an hour old. The default human table is unchanged. JSON always
 returns the raw `received_at_epoch_seconds` value and is identical with or
 without `--age`.
 
