@@ -234,8 +234,11 @@ resolved.
     after the last step. A receiver that is sent every Add-Path path of a
     key takes one key per step. A private VPN receiver that falls
     behind uses unicast's fallback; a group member that shares VPN is
-    resynced as a whole peer in one turn. A receiver whose RT-Constrain
-    membership changes is still resynced as a whole peer. The evidence is
+    resynced as a whole peer in one turn. When a receiver's RT-Constrain
+    membership changes, rustbgpd compares and sends only VPN and EVPN routes
+    (using a membership-delta walk for a VPN group member); only a receiver
+    that is behind, waiting for a restart to finish, or still receiving a table
+    in pages is resynced as a whole peer. The evidence is
     work counts and wire content in unit-level tests; no timed run has
     been made.
   - FlowSpec recovery now uses [charged cursor steps](rib-lifecycle.md#receiver-falls-behind)
@@ -268,8 +271,7 @@ resolved.
   until another session outside the 700 received it or a newer one.
   On this path, new prefixes can make in-memory hash tables grow. Growing
   the index of announcing peers moves all its entries in one step. The
-  selected-route table, and an update group's export-policy denial table
-  when it is hashed, move about 1/16 of their entries per step once split,
+  selected-route table moves about 1/16 of its entries per step once split,
   so those steps also grow with the table. This growth has not been proven
   to explain the whole wait.
   There is no known workaround. These results do not cover other client
@@ -313,9 +315,15 @@ resolved.
   hardware or versions.
 
 - **A burst of peers negotiating unicast and FlowSpec can delay other
-  updates during initial replay if the RIB holds FlowSpec rules.** With
-  no rules, eligible clients joining an existing single-best group now
-  [receive unicast in pages](rib-lifecycle.md). The earlier
+  updates during initial replay if the RIB holds FlowSpec rules.** Eligible
+  single-best group clients now [receive unicast in pages](rib-lifecycle.md)
+  for first tables and resynchronizations when the RIB (and, on resync, the
+  client's sent table) holds at most 1,024 FlowSpec rules, with the FlowSpec
+  rules sent in one update when the pages start; above 1,024 rules, replay
+  takes one step and `bgp_rib_paced_fallback_total` counts `ineligible_shape`.
+  Private clients (Add-Path, ORR, or own export policy) also receive unicast
+  in pages. If one connects while route updates are queued and the RIB holds
+  FlowSpec rules, its first table waits for a gap in the queue. The earlier
   [99–107 ms wait](../perf/rib-pacing-waits-2026-12.md#unicast-and-flowspec-join)
   for an unrelated UPDATE on `bdc880276` was for 32 joiners, 10,000 IPv4
   routes and no rules. It does not measure the paged path.
@@ -508,6 +516,27 @@ resolved.
   then. Until the changes slow down, it stays
   one of at most 64 clients that get their first table in pages. A client that
   waits for End-of-RIB, for example after its own restart, uses its own timer.
+
+- **`rbgp config last-reload` can report `converged` too early.** This happens
+  when an export policy or a dataset changes while a client that rustbgpd serves
+  outside the update groups still gets a first table of 10,000 routes or more.
+  Such clients use Add-Path, `orr_vantage`, `conditional_advertisements`,
+  `slow_peer_isolation` or a policy that reads the client. `rbgp neighbor
+  ADDRESS` then shows no `Outbound Resync: pending` either. The client can still
+  hold routes that the new policy denies; they are withdrawn with the rest of
+  its first table. Confirmed on v0.90.0, v0.90.3 and v0.90.4. To see what such a
+  client holds, use `rbgp rib advertised ADDRESS`, with `--prefix` for a single
+  route.
+
+- **A policy edit or reload on a busy session can still fail-stop the daemon
+  in two cases.** When a session does not take a policy change within 500 ms,
+  rustbgpd normally withdraws the change, keeps the prior policy, and rejects
+  the edit or reload so the operator can retry. The daemon still fail-stops if
+  a neighbor had already switched to the new policy and then fails to take the
+  old one back during rollback, or if a peer-group edit or sequential reload
+  changes both import and export policy on a neighbor whose session accepts
+  only the import policy before timing out. To avoid the second case, change
+  the import policy and the export policy in separate edits.
 
 ## Resolved
 
@@ -946,15 +975,6 @@ resolved.
   `rbgp neighbor ADDRESS` no longer shows `usage=unknown` before you raise the
   limit.
 
-- **An outbound prefix limit can show as blocking although no route is
-  withheld.** If a client is exactly at `max_prefixes_out_*` and the withheld
-  route goes away, `bgp_outbound_prefix_blocking` stays 1, `rbgp neighbor
-  ADDRESS` still shows the family as blocking, `rbgp doctor` fails with "is
-  intentionally withholding routes" (exit code 2), and the
-  `BgpOutboundPrefixBlocking` alert stays on. The client has every route. It ends
-  when the client loses a route or the limit is raised; in versions after
-  v0.90.0, `rbgp neighbor ADDRESS refresh-out` ends it too.
-
 - **With EVPN Type 5 routes from two PEs for one prefix, the kernel route could
   point to the wrong PE (fixed in v0.90.1).** This affects a VTEP with
   `[[evpn_ip_vrfs]]` when both PEs use their own RD, in v0.90.0, v0.89.1 and
@@ -1310,6 +1330,15 @@ resolved.
   checked against it, so rustbgpd can refuse a limit that the client does not
   exceed.
 
+- **An outbound prefix limit can show as blocking although no route is
+  withheld.** If a client is exactly at `max_prefixes_out_*` and the withheld
+  route goes away, `bgp_outbound_prefix_blocking` stays 1, `rbgp neighbor
+  ADDRESS` still shows the family as blocking, `rbgp doctor` fails with "is
+  intentionally withholding routes" (exit code 2), and the
+  `BgpOutboundPrefixBlocking` alert stays on. The client has every route. It ends
+  when the client loses a route or the limit is raised; in versions after
+  v0.90.0, `rbgp neighbor ADDRESS refresh-out` ends it too.
+
 - **Required-family enforcement is local.** `required_families` lets rustbgpd
   require selected AFI/SAFIs from a peer's OPEN, but BGP has no symmetric
   standard capability that makes the remote implementation enforce rustbgpd's
@@ -1496,7 +1525,8 @@ resolved.
 - **SIGHUP rollback covers only the generation route.** A candidate
   whose changes are static or interface-only `[[neighbors]]`,
   `[peer_groups]`, BFD member attachments, inline policy, conditional
-  advertisements, `.rpol` content, `[policy.datasets]` contents or
+  advertisements, `[policy.route_flap_dampening]`, `.rpol` content,
+  `[policy.datasets]` contents or
   bindings, or outbound prefix maxima settles as one runtime generation: a later failure restores the prior
   config, policies, datasets, and sessions and rejects the reload with no
   partial result (a restore that cannot be proven recovery-fences the
@@ -1514,9 +1544,22 @@ resolved.
   effect. So is a TCP-AO or listener MD5/GTSM candidate that also changes
   dataset contents or bindings, a BFD attachment, a config-file-only
   peer-group field, a conditional advertisement, an interface-only neighbor or
-  `[policy.route_flap_dampening]`, or that changes both policy and export
-  settings, even on different peers. See
+  `[policy.route_flap_dampening]`, or that changes policy alongside export
+  settings (even on different peers), import policy alongside inbound prefix
+  limits or `max_prefix_action` (even on different peers), or import policy
+  alongside inbound route checks (`discard_path_attributes`,
+  `accept_origin_validation_state`, or `next_hop_ownership`) on an affected
+  peer or peer group. One edit of the same neighbor or peer group may change
+  its import policy and these checks together. See
   [SIGHUP reload routes](reload-matrix.md#sighup-reload-routes).
+- **First `[[fib_tables]]` entry and derived `cluster_id` route reflection
+  require a restart.** Adding the first `[[fib_tables]]` entry to a daemon
+  started without one requires a restart. Likewise, enabling route reflection
+  at runtime by adding the first `route_reflector_client` without an explicit
+  `[global].cluster_id` fails runtime RPC/transaction edits with
+  `FAILED_PRECONDITION` and reports `[global].cluster_id (derived)` as
+  restart-required on SIGHUP; set `[global].cluster_id` before starting or
+  restart the daemon.
 - **Injected routes support multiple paths via path_id.** `InjectionService`
   supports multiple injected routes per prefix using explicit `path_id`.
   Path ID 0 is the default path.
@@ -1579,6 +1622,30 @@ resolved.
   These local receipts do not establish hosted vendor qualification or scale
   results. EVPN VTEP behavior remains alpha. See
   [ADR-0092](../adr/0092-evpn-vlan-aware-bundle-service.md).
+- **EVPN L3 write timeout pauses all EVPN L3 programming.** Each kernel reply
+  to an EVPN L3 or nexthop write waits at most 2 seconds. An unanswered L3
+  route, neighbor, or Router MAC write holds all EVPN L3 changes (L2 continues)
+  until the write's state is settled, and after two dump intervals the optional
+  `/dp-readyz` probe returns HTTP 503. Check the daemon log for
+  `L3 write unanswered; holding all L3 changes` and verify kernel netlink
+  health.
+- **EVPN port-wide BUM flooding conflicts on shared VLAN-aware trunks.**
+  Linux enables or suppresses BUM flooding on a whole bridge port rather than
+  per VLAN. If two EVPN services on one trunk need different actions, the port
+  stays flooded (so the CE can receive duplicate BUM frames) and
+  `rbgp evpn instances` marks the service that should not flood `not-ready`
+  with a reason starting with `BUM:`. On a suppressed port named as an
+  Ethernet Segment `interface`, non-EVPN VLANs (such as VLAN 1) also lose
+  flooded frames. Separate conflicting services or non-EVPN VLANs onto
+  different bridge ports.
+- **EVPN Type 5 VTEP dataplane limits.** Type 5 routes carrying an ESI overlay
+  index (RFC 9136 §4.3) are not imported into `[[evpn_ip_vrfs]]` (dropped as
+  `unsupported_esi_overlay_index`, still reflected in the RIB). Multiple Type 5
+  routes for one prefix with different Route Distinguishers install only one
+  next hop (no cross-RD ECMP). A Type 5 Router MAC moving to another single
+  VTEP waits while another program holds a foreign neighbor entry naming that
+  MAC (up to the 500 s adoption reap deferral after restart); remove the
+  foreign neighbor entry to clear the wait.
 - **Family scope is still limited.** MP-BGP supports AFI/SAFI negotiation,
   but rustbgpd currently implements IPv4/IPv6 unicast (AFI 1/2, SAFI 1),
   IPv4/IPv6 FlowSpec (AFI 1/2, SAFI 133), L2VPN/EVPN (AFI 25, SAFI
@@ -1687,8 +1754,11 @@ resolved.
   instead of returning an error when the timestamp exceeds the 32-bit
   range. Correct per RFC 6396 wire format (field is 4 bytes) but will
   lose precision after 2106.
-- **FlowSpec `encode_numeric_ops()` overwrites `end_of_list` flag.**
-  The encoder computes `end_of_list` from position (last element gets
-  `true`), silently discarding the original flag on round-trip. This is
-  safe for all normal use but means a decode→encode cycle is not
-  perfectly lossless for malformed inputs with incorrect flags.
+- **FlowSpec `encode_numeric_ops()` and `encode_bitmask_ops()` compute
+  `end_of_list` from position and clear the first operator's `and_bit`.**
+  Both encoders set `end_of_list` only on the last element (discarding
+  non-canonical `end_of_list` flags on caller-constructed structs) and clear
+  `and_bit` on index 0 per RFC 8955 §4.2.1.1 (which the decoders also clear
+  on decode). This is safe for all normal use, but a decode→encode cycle
+  normalizes a non-canonical leading `and_bit` rather than preserving it
+  verbatim.
