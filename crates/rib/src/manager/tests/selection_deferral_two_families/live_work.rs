@@ -295,7 +295,7 @@ async fn policy_change_keeps_the_other_table_behind_its_marker_gate() {
 // Exercise the record kept for writers already connected at hold activation.
 fn recorded_clients() -> (RibManager, mpsc::Sender<RibUpdate>, Vec<Output>) {
     let (mut m, tx, outputs) = setup(CLIENTS, 32);
-    m.retain_selection_group_admission(&[V6].into());
+    m.retain_selection_group_admission(&[V6].into(), &crate::fast_hash::FastMap::default());
     for i in 0..CLIENTS {
         let peer = peer_v4(client(i));
         assert_eq!(m.initial_group_admitted(peer).unwrap().len(), 32);

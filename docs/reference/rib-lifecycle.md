@@ -813,7 +813,12 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   writer's pace; one that falls 64 pages behind the newest, or whose scan
   overflows its 4,096 changed keys, leaves the shared scan and rescans on
   its own in pages (the reconcile above), so a stalled peer does not hold
-  the others back. Waiters start in
+  the others back. A client that keeps reading, but whose queue of 4,096
+  messages is full again in every turn while routes keep changing, can stay
+  in its pages without a limit. It gets its routes and End-of-RIB, late but
+  correct. A ROUTE-REFRESH that it sends is not answered until the pages
+  end. It also keeps one of the 64 slots, so 64 such clients at once
+  would make later joiners wait. Waiters start in
   arrival order: behind one waiting for budget, no later joiner starts even
   if its smaller table would fit. A joiner does not wait when no paged join
   is in progress, when its table would not fit even after every paged join
@@ -1947,7 +1952,16 @@ resync tick sends it. Before that, the last turns of the release record what
 each waiting member of a group was sent, one member a turn, because that reads
 the group's table. If another restarting neighbor starts the hold again before
 the release is finished, the tick sends the resend without the routes that are
-held again. Tests:
+held again.
+
+A hold that begins while clients are connected, also after a finished
+release, records what every member of a group was sent. It does so in the one
+turn that starts the hold, because the routes may change in the next.
+Members of a group share the walks of its table. A member still has its own
+walk if it has an outbound prefix limit, takes VPN routes, has routes that its
+encoder refused, or gets its own best path while a BGP Role can withhold
+routes. That turn therefore still grows with the number of such members times
+the size of the table. Tests:
 [`tests/selection_deferral_two_families/late_joiners.rs`](../../crates/rib/src/manager/tests/selection_deferral_two_families/late_joiners.rs)
 and
 [`tests/resend_at_release_end.rs`](../../crates/rib/src/manager/tests/resend_at_release_end.rs).

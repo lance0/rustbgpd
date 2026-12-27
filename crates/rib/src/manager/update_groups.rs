@@ -3578,6 +3578,22 @@ impl RibManager {
         &mut self,
         peers: &[PeerId],
     ) -> Vec<PeerId> {
+        self.capture_group_admitted_keys_batch_inner(peers, true)
+    }
+
+    /// The same for [`Self::capture_group_admitted_keys_for_send`].
+    pub(in crate::manager) fn capture_group_admitted_keys_batch_for_send(
+        &mut self,
+        peers: &[PeerId],
+    ) -> Vec<PeerId> {
+        self.capture_group_admitted_keys_batch_inner(peers, false)
+    }
+
+    fn capture_group_admitted_keys_batch_inner(
+        &mut self,
+        peers: &[PeerId],
+        mark_dirty_on_refusal: bool,
+    ) -> Vec<PeerId> {
         let mut captured = Vec::new();
         let mut cohorts: Vec<(usize, Vec<PeerId>)> = Vec::new();
         let mut cohort_of: HashMap<usize, usize> = HashMap::new();
@@ -3591,7 +3607,7 @@ impl RibManager {
                     cohorts[cohort].1.push(peer);
                 }
                 None => {
-                    if self.capture_group_admitted_keys(peer) {
+                    if self.capture_group_admitted_keys_inner(peer, mark_dirty_on_refusal) {
                         captured.push(peer);
                     }
                 }
@@ -3605,7 +3621,11 @@ impl RibManager {
                     && !self.group_ribs[&gid].per_client_best;
                 if super::with_executor_handoff(|| {
                     self.with_replacement_readiness(|manager| {
-                        manager.capture_group_admitted_keys_with_readiness(peer, true, plain)
+                        manager.capture_group_admitted_keys_with_readiness(
+                            peer,
+                            mark_dirty_on_refusal,
+                            plain,
+                        )
                     })
                 }) {
                     captured.push(peer);
@@ -3614,7 +3634,11 @@ impl RibManager {
             }
             let served = super::with_executor_handoff(|| {
                 self.with_replacement_readiness(|manager| {
-                    manager.capture_group_cohort_with_readiness(gid, &members)
+                    manager.capture_group_cohort_with_readiness(
+                        gid,
+                        &members,
+                        mark_dirty_on_refusal,
+                    )
                 })
             });
             captured.extend(served);
@@ -3686,6 +3710,7 @@ impl RibManager {
         &mut self,
         gid: usize,
         members: &[PeerId],
+        mark_dirty_on_refusal: bool,
     ) -> Vec<PeerId> {
         use admitted_recovery::Key;
         let mut checkpoint = self.group_capture_checkpoint();
@@ -3695,7 +3720,9 @@ impl RibManager {
                 ledger.begin_capture_with_checkpoint(peer, &mut |force| checkpoint(force, live))
             }) {
                 Ok(_) => begun.push(peer),
-                Err(error) => self.record_group_recovery_refusal(peer, error, true),
+                Err(error) => {
+                    self.record_group_recovery_refusal(peer, error, mark_dirty_on_refusal);
+                }
             }
         }
         #[cfg(feature = "bench-internals")]
@@ -3813,7 +3840,9 @@ impl RibManager {
         else {
             return begun
                 .into_iter()
-                .filter(|&peer| self.capture_begun_group_admitted_keys(peer, true, false))
+                .filter(|&peer| {
+                    self.capture_begun_group_admitted_keys(peer, mark_dirty_on_refusal, false)
+                })
                 .collect();
         };
         #[cfg(test)]
@@ -3824,13 +3853,13 @@ impl RibManager {
         }
         let mut captured = Vec::with_capacity(begun.len());
         for (peer, error) in capture.failed {
-            self.record_group_recovery_refusal(peer, error, true);
+            self.record_group_recovery_refusal(peer, error, mark_dirty_on_refusal);
         }
         for peer in capture.shared {
             if let Err(error) = self.with_summary_recovery_ledger(None, |ledger, _, _, live| {
                 ledger.seal_capture_with_checkpoint(peer, &mut |force| checkpoint(force, live))
             }) {
-                self.record_group_recovery_refusal(peer, error, true);
+                self.record_group_recovery_refusal(peer, error, mark_dirty_on_refusal);
                 continue;
             }
             #[cfg(test)]
@@ -3862,7 +3891,7 @@ impl RibManager {
         }
         self.refresh_group_recovery_gauges();
         for peer in capture.individual {
-            if self.capture_begun_group_admitted_keys(peer, true, false) {
+            if self.capture_begun_group_admitted_keys(peer, mark_dirty_on_refusal, false) {
                 captured.push(peer);
             }
         }
@@ -4299,34 +4328,42 @@ impl RibManager {
     /// Seed once at the exceptional initial replay. Ordinary sends never
     /// walk the proof universe.
     pub(super) fn seed_initial_group_admitted_counts(&mut self, peer: PeerId) {
-        if self.initial_group_admitted(peer).is_none() {
-            return;
+        let counts = self.count_initial_group_admitted(peer, |force| {
+            self.replacement_checkpoint(force);
+        });
+        if let Some(counts) = counts {
+            self.set_initial_group_admitted_counts(peer, counts);
         }
+    }
+
+    /// The counts of a client's record, from a walk of all its keys.
+    fn count_initial_group_admitted(
+        &self,
+        peer: PeerId,
+        checkpoint: impl FnMut(bool),
+    ) -> Option<[usize; 8]> {
         let mut counts = [0; 8];
         let mut previous_prefix = None;
-        if let Some(admitted) = self.initial_group_admitted(peer) {
-            for key in admitted.iter_with_checkpoint(|force| self.replacement_checkpoint(force)) {
-                let (slot, host) = match key {
-                    ExactExportKey::Unicast(prefix, _) => {
-                        let slot = usize::from(matches!(prefix, Prefix::V6(_)));
-                        if previous_prefix != Some(prefix) {
-                            counts[4 + slot] += 1;
-                            previous_prefix = Some(prefix);
-                        }
-                        (slot, is_unicast_host(&prefix))
+        let admitted = self.initial_group_admitted(peer)?;
+        for key in admitted.iter_with_checkpoint(checkpoint) {
+            let (slot, host) = match key {
+                ExactExportKey::Unicast(prefix, _) => {
+                    let slot = usize::from(matches!(prefix, Prefix::V6(_)));
+                    if previous_prefix != Some(prefix) {
+                        counts[4 + slot] += 1;
+                        previous_prefix = Some(prefix);
                     }
-                    ExactExportKey::Vpn(key) => {
-                        (2 + usize::from(key.afi_safi().0 == Afi::Ipv6), false)
-                    }
-                    _ => continue,
-                };
-                counts[slot] += 1;
-                if host {
-                    counts[6 + slot] += 1;
+                    (slot, is_unicast_host(&prefix))
                 }
+                ExactExportKey::Vpn(key) => (2 + usize::from(key.afi_safi().0 == Afi::Ipv6), false),
+                _ => continue,
+            };
+            counts[slot] += 1;
+            if host {
+                counts[6 + slot] += 1;
             }
         }
-        self.set_initial_group_admitted_counts(peer, counts);
+        Some(counts)
     }
 
     pub(super) fn set_initial_group_admitted_counts(&mut self, peer: PeerId, counts: [usize; 8]) {
@@ -4688,7 +4725,14 @@ impl RibManager {
     }
 
     /// Capture actual admission before dormant-to-active staging can dirty it.
-    pub(super) fn retain_selection_group_admission(&mut self, newly_held: &HashSet<(Afi, Safi)>) {
+    ///
+    /// `woken` has the counts of clean clients that the start of the hold has
+    /// marked dirty since.
+    pub(super) fn retain_selection_group_admission(
+        &mut self,
+        newly_held: &HashSet<(Afi, Safi)>,
+        woken: &FastMap<PeerId, [usize; 8]>,
+    ) {
         let peers: Vec<_> = self
             .outbound_peers
             .keys()
@@ -4710,8 +4754,11 @@ impl RibManager {
             .collect();
         let mut visits = self.frozen_group_local_visit_budget(newly_held);
         // No table or membership changes can interleave with this hook.
-        // Build a summary only on a refused capture, never on a send.
+        // Host routes are counted in one read for each group, never on a send.
         let mut host_counts = FastMap::default();
+        // Members of one group share a walk of its table.
+        let (mut live, mut others) = (Vec::new(), Vec::new());
+        let mut before = Vec::with_capacity(peers.len());
         for peer in peers {
             self.replacement_checkpoint(false);
             // A writer already dirty here may have missed a replacement before
@@ -4742,7 +4789,8 @@ impl RibManager {
             // desired group state may advance after this activation hook.
             let previous = self
                 .initial_group_admitted_counts(peer)
-                .or_else(|| self.clean_admitted_counts(peer));
+                .or_else(|| self.clean_admitted_counts(peer))
+                .or_else(|| woken.get(&peer).copied());
             // Taking a snapshot does not miss a send. Keep a clean dual-stack
             // writer on the delta path for its live family. A real refusal to
             // enqueue still marks it dirty and retains its recovery duties.
@@ -4753,10 +4801,16 @@ impl RibManager {
                 && !self.pending_regroup_baseline.contains_key(&peer)
                 && !self.pending_extra_withdraws.contains_key(&peer)
             {
-                self.capture_group_admitted_keys_for_send(peer);
+                live.push(peer);
             } else {
-                self.capture_group_admitted_keys(peer);
+                others.push(peer);
             }
+            before.push((peer, previous));
+        }
+        self.capture_group_admitted_keys_batch_for_send(&live);
+        self.capture_group_admitted_keys_batch(&others);
+        for (peer, previous) in before {
+            self.replacement_checkpoint(false);
             self.capture_frozen_group_locals(peer, &mut visits);
             #[cfg(test)]
             if self.grouped_member_of(peer).is_some()
@@ -4768,16 +4822,21 @@ impl RibManager {
                 self.assert_local_sources_match_group(peer);
             }
             self.retain_record_for_held_families(peer);
-            if self.initial_group_admitted(peer).is_some() {
-                self.seed_initial_group_admitted_counts(peer);
-            } else if let Some(mut previous) = previous {
-                // No Complete proof: use the unchanged pre-capture projection.
+            // The counts from before the capture describe the same rows, so
+            // the record of a client is walked only if there are none.
+            if let Some(mut previous) = previous {
                 if (previous[6] == usize::MAX || previous[7] == usize::MAX)
                     && let Some(hosts) = self.refused_group_hosts(peer, &mut host_counts)
                 {
                     previous[6..].copy_from_slice(&hosts);
                 }
+                #[cfg(test)]
+                if let Some(counts) = self.count_initial_group_admitted(peer, |_| {}) {
+                    assert_eq!(previous, counts, "{peer}: counts of the record");
+                }
                 self.set_initial_group_admitted_counts(peer, previous);
+            } else {
+                self.seed_initial_group_admitted_counts(peer);
             }
         }
         self.refresh_group_residue_gauge();
@@ -4787,9 +4846,8 @@ impl RibManager {
     /// table. `None` for a writer that missed a send or a move, and for one
     /// whose admission is retained: a hold may have left out rows that its
     /// group has, so only its own counts describe it. A grouped member's host
-    /// counts stay unknown: a successful capture seeds them from the proof,
-    /// and a recount walks the table.
-    fn clean_admitted_counts(&self, peer: PeerId) -> Option<[usize; 8]> {
+    /// counts stay unknown: a recount walks the table.
+    pub(super) fn clean_admitted_counts(&self, peer: PeerId) -> Option<[usize; 8]> {
         if self.dirty_peers.contains(&peer)
             || self.pending_regroup_baseline.contains_key(&peer)
             || self.retain_initial_group_admitted(peer)

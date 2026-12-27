@@ -1415,7 +1415,7 @@ async fn a_guard_keeps_seam_intake_closed() {
             manager.selection_deferral = deferred_unicast_manager().1.selection_deferral.take();
             // As a hold does when it starts.
             let held = HashSet::from([(Afi::Ipv4, Safi::Unicast)]);
-            manager.retain_selection_group_admission(&held);
+            manager.retain_selection_group_admission(&held, &crate::fast_hash::FastMap::default());
             assert!(
                 manager
                     .selection_deferral
