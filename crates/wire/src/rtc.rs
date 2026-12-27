@@ -142,6 +142,9 @@ impl fmt::Display for RtcNlri {
 /// # Errors
 ///
 /// Returns [`DecodeError::InvalidNetworkField`] for any malformed entry.
+/// For an invalid prefix length, the error data contains only the offending
+/// length octet. A truncated or noncanonical value includes the available
+/// bytes of that entry, not the rest of the NLRI list.
 pub fn decode_rtc_nlri(mut buf: &[u8]) -> Result<Vec<RtcNlri>, DecodeError> {
     let mut entries = Vec::new();
 

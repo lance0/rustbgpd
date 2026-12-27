@@ -173,13 +173,13 @@ pub enum RtrDecodeError {
     /// Unsupported RTR protocol version.
     #[error("invalid RTR version {0}")]
     InvalidVersion(u8),
-    /// Unrecognized PDU type code.
+    /// PDU type not recognized in this version, including ASPA on v1.
     #[error("unknown RTR PDU type {0}")]
     InvalidType(u8),
-    /// PDU length field does not match the expected size.
+    /// Invalid PDU or nested field length, including Router Key framing.
     #[error("invalid PDU length")]
     InvalidLength,
-    /// Prefix length or max-length out of range.
+    /// Prefix length or max-length out of range, or nonzero host bits on v2.
     #[error("invalid prefix")]
     InvalidPrefix,
     /// Error report text is not valid UTF-8.

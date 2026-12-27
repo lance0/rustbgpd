@@ -25,9 +25,10 @@ use crate::config::{PeerConfig, graceful_restart_preserves_family};
 ///
 /// Returns a [`NotificationMessage`] when the OPEN fails validation:
 /// unsupported version, unacceptable hold time, bad BGP identifier,
-/// peer ASN mismatch, or an empty negotiated family intersection
-/// (reachable only with `disable_ipv4_unicast`; OPEN error /
-/// Unsupported Capability, matching FRR).
+/// peer ASN mismatch, malformed per-family capability (subcode 0),
+/// or role mismatch (subcode 11). Missing required families or no common
+/// family produce Unsupported Capability (subcode 7), with the missing
+/// or locally offered multiprotocol capabilities in the data field.
 #[expect(
     clippy::too_many_lines,
     reason = "OPEN validation keeps negotiation logic together for protocol correctness"

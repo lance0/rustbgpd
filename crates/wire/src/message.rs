@@ -54,15 +54,15 @@ impl std::fmt::Display for Message {
 /// Decode a complete BGP message from a buffer.
 ///
 /// The buffer must contain exactly one complete message (header + body).
-/// The caller (transport framing layer) is responsible for length-delimited
-/// framing — use [`peek_message_length`](crate::header::peek_message_length)
-/// to determine when a complete message is available.
+/// [`peek_message_length`](crate::header::peek_message_length) reports
+/// the declared length as soon as the header is available. Wait for that
+/// many bytes, then split off the frame before calling this function.
 ///
 /// `max_message_len` is the negotiated maximum: 4096 normally, or 65535
 /// when Extended Messages (RFC 8654) has been negotiated. OPEN and KEEPALIVE
 /// are excluded from the extension and remain capped at 4096.
 ///
-/// Advances the buffer past the consumed bytes on success.
+/// Decoding can advance the buffer even on error.
 ///
 /// # Errors
 ///

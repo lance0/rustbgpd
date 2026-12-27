@@ -7,6 +7,31 @@ use rustbgpd_wire::{DecodeError, ErrorDisposition, PathAttribute};
 
 const DOC: &str = include_str!("../../../docs/reference/path-attribute-registry.md");
 
+// The fuzz workspace is not part of the published crate.
+#[test]
+fn fuzz_seed_atomic_aggregate_with_aggregator_decodes_clean() {
+    use rustbgpd_wire::{Ipv4Prefix, UpdateMessage, attribute::Aggregator};
+    use std::net::Ipv4Addr;
+
+    let body = include_bytes!("../fuzz/seeds/decode_update/atomic_aggregate_with_aggregator");
+    let mut buf = bytes::Bytes::from_static(body);
+    let msg = UpdateMessage::decode(&mut buf, body.len()).unwrap();
+    let parsed = msg.parse_revised(true, false, false, &[]).unwrap();
+    assert!(parsed.malformed.is_empty(), "{:?}", parsed.malformed);
+    let attrs = &parsed.update.attributes;
+    assert!(attrs.contains(&PathAttribute::AtomicAggregate));
+    assert!(attrs.contains(&PathAttribute::Aggregator(Aggregator {
+        asn: 65001,
+        router_id: Ipv4Addr::new(192, 0, 2, 1),
+        partial: false,
+    })));
+    assert_eq!(parsed.update.announced.len(), 1);
+    assert_eq!(
+        parsed.update.announced[0].prefix,
+        Ipv4Prefix::new(Ipv4Addr::new(20, 1, 0, 0), 16)
+    );
+}
+
 fn section(start: &str, end: &str) -> &'static str {
     DOC.split_once(start)
         .unwrap_or_else(|| panic!("missing {start}"))

@@ -21,7 +21,7 @@ pub enum DecodeError {
     InvalidMarker,
 
     /// Message length field is outside the valid range.
-    #[error("invalid message length {length} (must be 19..=4096)")]
+    #[error("invalid message length {length}")]
     InvalidLength {
         /// The invalid length value from the wire.
         length: u16,
@@ -71,7 +71,8 @@ pub enum DecodeError {
     /// An optional parameter in OPEN is malformed.
     #[error("malformed optional parameter at offset {offset}: {detail}")]
     MalformedOptionalParameter {
-        /// Byte offset within the optional parameters.
+        /// Start of the enclosing parameter TLV within the optional parameters.
+        /// Zero for a standalone capability.
         offset: usize,
         /// Human-readable description of the error.
         detail: String,

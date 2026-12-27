@@ -7,15 +7,17 @@
 //!
 //! - [`OpenMessage`] — BGP OPEN with capability negotiation
 //! - [`NotificationMessage`] — BGP NOTIFICATION with error codes
-//! - [`UpdateMessage`] — BGP UPDATE (wire-level framing, raw bytes in M0)
+//! - [`UpdateMessage`] — BGP UPDATE framing; use [`UpdateMessage::parse`] for routes and attributes
 //! - `Keepalive` — represented as [`Message::Keepalive`] unit variant
+//! - [`RouteRefreshMessage`] — BGP ROUTE-REFRESH with optional ORF entries
 //!
 //! # Entry Points
 //!
 //! - [`decode_message`] — decode a complete BGP message from bytes
 //! - [`encode_message`] — encode a BGP message to bytes
-//! - [`peek_message_length`] — check if a
-//!   complete message is available (for transport framing)
+//! - [`encode_message_with_limit`] — encode with a directional size ceiling
+//! - [`peek_message_length`] — read the declared frame length from a header;
+//!   wait for that many bytes before decoding
 //! - `BgpCodec` — optional `tokio_util::codec` adapter, available with the
 //!   `tokio-codec` feature
 //!
@@ -23,7 +25,8 @@
 //!
 //! - Message size is 4096 bytes by default (RFC 4271 §4.1), or up to 65535
 //!   bytes for eligible message types after RFC 8654 negotiation
-//! - No panics on malformed input — all paths return `Result`
+//! - [`decode_message`] returns errors for malformed frames. For unchecked
+//!   local attributes use [`UpdateMessage::try_build`], not [`UpdateMessage::build`].
 //! - No `unsafe` code
 //!
 //! # Enum exhaustiveness

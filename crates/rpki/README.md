@@ -34,8 +34,10 @@ newer. Release-by-release crate changes are recorded in the
   through `RtrClient::with_record_limits`. The defaults are
   `DEFAULT_MAX_CACHE_RECORDS` (4000000) and `DEFAULT_MAX_TOTAL_RECORDS`
   (10000000). A transaction that would exceed a cap is refused while it is
-  decoded, with `RtrError::RecordLimit`. The cache's last accepted data is
-  kept, and the next query is a Reset Query. Data queued for or held by
+  decoded. `RtrClient::run` handles `RtrError::RecordLimit` internally.
+  Use `with_record_limit_observer` to learn which cap was exceeded.
+  The client keeps the cache's last accepted data and sends a Reset Query
+  next. Data queued for or held by
   `VrpManager` stays charged until the manager replaces or removes it.
   Starting with `0.3.1`, `RtrClient::new` bounds the configured timers to RFC
   8210 §6 and logs a warning when it changes one: a zero `refresh_interval` or
@@ -67,7 +69,7 @@ statements. In the daemon, `rustbgpd-rib` consumes these validation results in
 best-path selection and `rustbgpd-policy` exposes validation match conditions;
 those are workspace integrations, not capabilities supplied by this package.
 
-The crate's direct dependency set is `rustbgpd-wire`, `smallvec`, `thiserror`,
+The crate's direct dependency set is `rustbgpd-wire`, `smallvec`, `socket2`, `thiserror`,
 `tokio`, `tracing`, and `rustc-hash`. Table construction and validation are
 synchronous. `RtrClient` and `VrpManager` require a Tokio runtime.
 
@@ -112,7 +114,7 @@ assert!(covering.rows[0].authorizes);
 assert_eq!(covering.omitted, 0);
 ```
 
-The same public-API walkthrough is kept compiling as an in-tree example:
+Run the same example from the repository root:
 
 ```sh
 cargo run -p rustbgpd-rpki --example origin_validation

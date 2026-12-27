@@ -2227,7 +2227,11 @@ fn offending_pdu_bytes(parse_buf: &[u8]) -> Vec<u8> {
     parse_buf[..take].to_vec()
 }
 
-/// Errors from the RTR client.
+/// Diagnostics for individual RTR connection attempts.
+///
+/// [`RtrClient::run`] handles these failures internally and reconnects;
+/// it does not return an `RtrError`. To observe record limit refusals,
+/// use [`RtrClient::with_record_limit_observer`].
 ///
 /// # Exhaustiveness
 ///

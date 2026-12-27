@@ -68,8 +68,9 @@ publication candidates and the gates that would apply.
 ### 2.1 What you get
 
 The wire crate is a pure codec: encode/decode of BGP messages to/from `bytes`
-buffers. No `unsafe`, no panics on malformed input (all paths return `Result`),
-no async runtime, no sockets. Its default build has two external dependencies:
+buffers. It has no `unsafe` code, async runtime, or sockets. Malformed frames
+produce decode errors. For unchecked local attributes, use `try_build`:
+`build` panics if encoding fails. The default build has two external dependencies:
 `bytes` and `thiserror`. The optional `tokio-codec` feature adds Tokio-util's
 framing traits and support dependencies, but does not enable Tokio runtime,
 network, or I/O-util features; the embedder still owns the socket and runtime.
@@ -79,7 +80,9 @@ Public surface (re-exported at crate root — `crates/wire/src/lib.rs`):
 - **Entry points:** `decode_message(&mut Bytes, max_message_len: u16) -> Result<Message, DecodeError>`,
   `encode_message(&Message) -> Result<BytesMut, EncodeError>`,
   `peek_message_length(&[u8], max_message_len: u16) -> Result<Option<u16>, DecodeError>`
-  (transport framing: `Ok(None)` means "header not yet buffered").
+  (`Ok(None)` means the header is incomplete). `Ok(Some(n))` gives the
+  declared length, not a complete frame. Wait for at least `n` bytes and
+  split off exactly that many. A decode error can consume part of the frame.
 - **Optional Tokio framing:** the default-off `tokio-codec` feature exports
   `BgpCodec` and `BgpCodecError`, with independent inbound/outbound ceilings
   for directional Extended Message negotiation.
@@ -89,9 +92,10 @@ Public surface (re-exported at crate root — `crates/wire/src/lib.rs`):
   GR/LLGR, ORF, BGP Roles, Extended Messages, ...).
 - **`UpdateMessage`** — raw wire framing + `parse()` → `ParsedUpdate`
   (decoded NLRI + `Vec<PathAttribute>`).
-- **`PathAttribute`** — typed variants + `Unknown` pass-through (`AsPath`,
-  `Aggregator`, `AtomicAggregate`, `NextHop`, `Communities`, `MpReachNlri`, `LargeCommunities`,
-  `PmsiTunnel`, `OnlyToCustomer`, ...).
+- **`PathAttribute`** — typed variants such as `AsPath`, `NextHop` and
+  `Communities`. Encoding `Unknown` applies propagation rules: unrecognized
+  optional non-transitive attributes are omitted, and raw optional transitive
+  attributes acquire the Partial bit.
 - **`Prefix`** (`V4(Ipv4Prefix)` / `V6(Ipv6Prefix)`), `NlriEntry`, Add-Path IDs.
 - **`Afi` / `Safi`** — IANA address-family identifiers. The
   `CONFIGURED_FAMILIES`, `parse_family`, and `family_label` helpers expose the
@@ -244,29 +248,62 @@ fn start_session() -> Result<Session, Box<dyn std::error::Error>> {
         match action {
             Action::InitiateTcpConnection => { /* embedder opens a TCP socket */ }
             Action::StartTimer(_timer, _secs) => { /* embedder arms a tokio timer */ }
-            Action::SendOpen(open) => {
-                let _bytes = encode_message(&Message::Open(open))?;
-                // embedder writes the bytes to the TCP stream
-            }
-            // `Action` is `#[non_exhaustive]`: ignore what you do not drive.
+            // This walkthrough shows only the actions on a successful dial.
             _ => {}
         }
     }
 
-    // 4. On peer OPEN received: feed Event::OpenReceived(open) -> the FSM validates and
-    //    emits SendKeepalive. On KEEPALIVE in OpenConfirm: -> Established.
-    //    The embedder maps Action::SendKeepalive to Message::Keepalive.
-    assert_eq!(sm.state(), SessionState::Connect); // until TCP confirms
+    assert_eq!(sm.state(), SessionState::Connect);
+
+    // 4. Simulate a successful dial. In production wait for connect() to succeed.
+    for action in sm.handle_event(Event::TcpConnectionConfirmed) {
+        match action {
+            Action::SendOpen(open) => {
+                let bytes = encode_message(&Message::Open(open))?;
+                // Write these bytes to the connected stream.
+                assert_eq!(bytes[18], 1); // OPEN
+            }
+            Action::StopTimer(_timer) => { /* cancel the retry timer */ }
+            Action::StartTimer(_timer, _secs) => { /* arm the hold timer */ }
+            _ => {}
+        }
+    }
+    assert_eq!(sm.state(), SessionState::OpenSent);
     Ok(sm)
 }
 ```
 
-The FSM does not touch the network. It is `Session::handle_event(&mut self, Event) -> Vec<Action>`.
-This makes it trivially testable and lets a sidecar plug in any transport
-(TCP, TLS, a Unix socket for tests, a virtual link in a simulator).
+For an accepted socket use `TcpConnectionAcknowledged` instead of
+`TcpConnectionConfirmed`. Report a failed dial with `TcpConnectionFails`.
+Only after entering `OpenSent` should you pass in `OpenReceived(open)`.
+Write `Message::Keepalive` for `Action::SendKeepalive`; a peer
+`KeepaliveReceived` in `OpenConfirm` completes establishment. Execute each
+event's actions in order, including timer changes, notifications and closes.
+After a return to `Idle`, issue another `ManualStart` if you want to retry.
+The default OPEN advertises Extended Messages, so allow them on receive.
+For transmission, use the peer's `peer_extended_message` setting. OPEN and
+KEEPALIVE never use the extended limit.
 
-The in-tree [`examples/peer-loop`](../../examples/peer-loop/README.md) binary is
-this consumer end to end: its rustbgpd dependencies are `rustbgpd-wire` and
+The embedding application owns the following work:
+
+- **Collision:** keep the candidate connections separate until you select
+  the survivor under RFC 4271 §6.8. Close the losing socket without sending
+  its failure to the surviving session.
+- **Refresh:** inspect the subtype before passing `RouteRefreshReceived`
+  to the FSM. The event carries the family but not the subtype. For a valid
+  request, replay the routes you export for that family. When enhanced
+  refresh is negotiated, bracket the replay with BoRR and EoRR. Neither
+  marker is a replay request.
+- **Graceful restart:** enabling `PeerConfig::graceful_restart` does not
+  set the local Restart State or Forwarding State bits. To help a restarting
+  peer, save the negotiated state before teardown. Mark eligible routes
+  stale and start the restart timer. On reconnect, drop stale routes for
+  families missing from `peer_gr_families` or lacking `forwarding_preserved`.
+  Remove any remaining stale routes at that family's End-of-RIB or when
+  retention expires. The FSM does not store routes.
+
+The in-tree [`examples/peer-loop`](../../examples/peer-loop/README.md) binary
+shows the active dial path. Its rustbgpd dependencies are `rustbgpd-wire` and
 `rustbgpd-fsm`. It dials one peer, drives the FSM to Established, handles the
 required socket, timer, and session actions, and prints successfully parsed
 UPDATEs. Its loopback tests assert Established, one UPDATE round-trip, and the
@@ -302,11 +339,19 @@ let route = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24));
 assert_eq!(table.validate(&route, 64_496), RpkiValidation::Valid);
 ```
 
-`RtrClient` and `VrpManager` are the asynchronous layer. They require a Tokio
-runtime and are connected through a `CacheInventoryAttachment`, whose update
-handle each `RtrClient::new` takes; RTR transport is plain TCP,
-not TLS or SSH. The crate README carries the complete runtime, protocol, and
-public-module boundary.
+To receive records over RTR, use a Tokio runtime with I/O and timers enabled.
+RTR uses plain TCP, not TLS or SSH.
+
+1. Call `CacheInventoryAttachment::new` with the cache socket addresses.
+   It returns the attachment, an update handle, and an inventory query handle.
+2. Create bounded `tokio::sync::mpsc` channels for VRP and ASPA updates.
+   Construct `VrpManager::new(attachment, vrp_tx).with_aspa_tx(aspa_tx)`.
+   Without `with_aspa_tx`, the manager does not publish ASPA snapshots.
+3. Spawn `manager.run()` and, for each cache, spawn
+   `RtrClient::new(config, update_handle.clone()).run()` with that cache's
+   `RtrClientConfig`. Drain both receivers independently so a full channel
+   cannot block publication. Use the query handle's `list()` for per-cache
+   status, not as a substitute for the validation tables.
 
 ### 3.5 What a "prefixd-class" consumer links
 
@@ -388,7 +433,7 @@ pairing.
 
 3. **`rustbgpd-rpki`.** Why it is independent:
    - Its direct dependencies are `rustbgpd-wire`, `tokio`, `tracing`,
-     `smallvec`, `thiserror`, and `rustc-hash`; it has no `rib`/`policy` edge.
+     `smallvec`, `socket2`, `thiserror`, and `rustc-hash`; it has no `rib`/`policy` edge.
    - Synchronous `VrpTable` / `AspaTable` validation can be embedded without a
      runtime. `RtrClient` and `VrpManager` are the explicitly Tokio-coupled
      acquisition layer.
