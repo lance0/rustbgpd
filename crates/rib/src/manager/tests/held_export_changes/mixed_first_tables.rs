@@ -691,11 +691,12 @@ impl History {
                     "  policy {policy}, waiting {:?}",
                     self.m.pending_initial_registrations
                 ));
-                self.reload(&peers, &chain);
+                // First, since a waiting client can get its table in the reload.
                 for reader in &mut self.readers {
                     reader.policy = policy;
                     reader.strict |= policy != 0;
                 }
+                self.reload(&peers, &chain);
             }
             10..=13 => self.reconnect(at),
             14 if !self.waiting.is_empty() && self.rng.next(2) == 0 => self.start_hold(),
@@ -783,6 +784,16 @@ impl History {
         let peer = peer_v4(self.readers[at].addr);
         if self.rng.next(4) == 0 {
             self.log.push(format!("  client {at} too late"));
+            if self.m.selection_deferred(RTC) {
+                // What it asked for in the hold is not applied before the
+                // release, and this End-of-RIB does not wait for that.
+                let applied = &self.m.peer_rt_membership[&peer].0;
+                let addr = self.readers[at].addr;
+                self.readers[at].early.retain(|&n| match n {
+                    0 => applied.has_default,
+                    _ => (applied.exact).contains(&target(addr, n).nlri.route_target_bits),
+                });
+            }
             self.m.release_eor_hold(
                 peer,
                 crate::manager::eor_hold::EorHold::RtMembership,

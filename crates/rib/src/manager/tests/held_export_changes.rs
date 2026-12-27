@@ -509,6 +509,62 @@ fn end_wait(case: &mut Case) {
     case.settle();
 }
 
+/// A client asks for a route target while RT-Constrain is held, and never sends
+/// that End-of-RIB. At the cap its VPN End-of-RIB comes without the route, which
+/// follows the release. A client that did send it gets the route first.
+#[test]
+fn a_route_target_asked_for_in_a_hold_is_served_after_the_cap() {
+    let vpn = (Afi::Ipv4, Safi::MplsVpn);
+    for grouped in [true, false] {
+        let (_tx, rx) = mpsc::channel(1);
+        let cluster = Some(Ipv4Addr::new(10, 0, 0, 254));
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, cluster, BgpMetrics::new())
+            .with_selection_deferral(crate::SelectionDeferralConfig {
+                timeout: Duration::from_hours(1),
+                waiters: vec![crate::SelectionDeferralWaiterConfig {
+                    peer: peer_v4(WAITER).into(),
+                    families: vec![RTC],
+                }],
+            });
+        manager.test_force_ungrouped = !grouped;
+        let mut case = Case {
+            manager,
+            family: vpn,
+            held: vec![RTC],
+            sendable: vec![vpn, RTC],
+            clients: vec![],
+            others: vec![],
+        };
+        let source = case.up(SOURCE, 1, true, None);
+        case.others.push(source);
+        send_rows(&mut case.manager, vpn, 100);
+        case.hold(LEDGER);
+        for last in 0..2 {
+            let client = case.up(Ipv4Addr::new(10, 0, 1, last), 1, true, None);
+            case.interest(client.peer, ROWS[0].1, None);
+            case.clients.push(client);
+        }
+        case.end_of_rib(case.clients[1].peer, RTC);
+        case.settle();
+        // The number of routes at each VPN End-of-RIB, and now.
+        let seen = |case: &Case| {
+            [0, 1].map(|at: usize| {
+                let client = &case.clients[at];
+                let ended = client.ended.iter().filter(|(family, _)| *family == vpn);
+                let ended: Vec<_> = ended.map(|(_, table)| table.len()).collect();
+                (ended, client.table.len())
+            })
+        };
+        assert_eq!(seen(&case), [(vec![], 0), (vec![], 0)], "{grouped}");
+        let cap = tokio::time::Instant::now() + crate::manager::RTC_EOR_HOLD_CAP;
+        case.manager.expire_eor_holds(cap);
+        case.settle();
+        assert_eq!(seen(&case), [(vec![0], 0), (vec![], 0)], "{grouped}");
+        case.release();
+        assert_eq!(seen(&case), [(vec![0], 1), (vec![1], 1)], "{grouped}");
+    }
+}
+
 /// `clients` clients that already have the source's rows of `family`. Without
 /// space for a record they also use IPv6 unicast, which is never held.
 fn case(
