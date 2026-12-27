@@ -11,6 +11,486 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.90.4] — 2026-12-27
+
+### Highlights
+
+- **`rbgp config apply` is easier to trust.** It accepts your own config file again
+  and again, no longer resets a session for edits that can be applied in place, and
+  says before you apply how many sessions will reset. A plan token now also covers
+  edits that wait for a restart.
+- **VPN routes that a client gave up leave after a planned restart.** A client could
+  keep routes of a Route Target that it had dropped while the VPN family still waited.
+- **Withdrawn FlowSpec rules reach slow clients in time.** A client that reads slowly
+  while it gets its first table could keep a withdrawn rule in effect for as long as
+  other routes went on changing.
+- **Policy reloads that read datasets are fast for a second large group too.** When one
+  reload changed two groups, only the first 100 clients of the smaller one shared the
+  new table; every other client cost a whole-table step.
+- **More first tables and departures in small steps.** This covers FlowSpec next to
+  unicast, clients with their own export policy, ORR and per-client best paths,
+  VPN and EVPN tables, reflectors that are not clients, and VPN and EVPN neighbors
+  that leave. Other neighbors are served in between.
+- **VPN and EVPN routes take 28 to 38% less memory** in a test with two sources.
+- **Config errors are easier to handle.** API clients get a machine-readable reason
+  for a refused transaction, and a very long error now arrives with its status code
+  instead of as a broken connection.
+- **Check your config before you upgrade.** A few values that never made sense are now
+  refused. Run `rustbgpd --check` with the new version first.
+- **Regenerate gRPC clients.** Two fields have new names and one now has presence. See
+  the upgrade notes.
+
+### Added
+
+- Errors that `ConfigService` returns for a config transaction carry a
+  machine-readable `google.rpc.ErrorInfo` reason. Clients can distinguish a
+  stale plan, a request to correct, another pending transaction, a transaction
+  that is no longer pending and an unknown outcome. A request refused before it
+  reaches the service, for example for its role, has no reason.
+  Invalidated paged walks return `WALK_INVALIDATED`. See the
+  [API reference](docs/reference/api.md).
+- **Release candidates can be installed for testing.** `install.sh --tag` now
+  accepts a candidate tag such as `vX.Y.Z-rc.N`, and the image is published under
+  its full version only. Without `--tag`, the installer keeps using the latest
+  stable release, and `releases/latest`, `:latest` and `:X.Y` never point to a
+  candidate. `rbgp doctor` treats a candidate newer than 0.50.0 like a release
+  when it checks a session's outbound registration. See
+  [Release candidates](docs/how-to/deployment.md#release-candidates).
+
+### Changed
+
+- Go clients can generate stubs from `proto/rustbgpd.proto` without `-M`
+  options: the file names its Go package.
+- A confirmed apply that is refused because of an unsafe directory names the
+  directory, its mode and its owner, and says how to fix it.
+- The error for a dynamic range with an unknown peer group names the range,
+  and the error for a blank neighbor-set name names the table.
+- The Python example client prints the `google.rpc.ErrorInfo` reason of a
+  failed call. Install its `requirements.txt` again.
+- **Operator-visible:** a neighbor or dynamic range with
+  `slow_peer_isolation = true` and an effective `slow_peer_duration = 0` is
+  refused, since isolation could never start. Before an upgrade, set a duration
+  above 0 or turn isolation off.
+- `v4_aggregation_len` and `v6_aggregation_len` in `[inbound_admission]` are
+  checked with `enabled = false` too. Use 8–32 for IPv4 and 16–128 for IPv6.
+- Every peer group's `slow_peer_threshold_pct` must be 1–100, even if the
+  group is unused, serves only dynamic ranges or all its neighbors override
+  the value. Remove an invalid setting or correct it before upgrading.
+- The config JSON Schema now includes more numeric limits, including BFD
+  intervals, Graceful Restart timers and FIB path counts. Use `rustbgpd
+  --check` for limits that depend on other settings.
+- Common first-use errors now say what to do next. A missing config file is
+  reported as such, also when its directory does not exist, with the command
+  that prints a starter config. `rbgp` without permission on the daemon's
+  socket names `sudo`. A reload that could not read the config names
+  `rustbgpd --check`. `rbgp rib --explain` for a prefix without a path names
+  `rbgp rib received PEER --rejected`. `rustbgpd --check` run by another user
+  says that the gRPC socket directory was not checked, not that it is unsafe.
+  **Operator-visible:** a plan that can be applied ends with a `next:` line
+  that holds the complete `rbgp config apply` command, with the connection
+  options of the plan and its plan token, so it applies the file only as it was
+  planned. The separate `plan_token:` line is gone. Exit codes and JSON output
+  are unchanged.
+- A client that negotiated FlowSpec next to IPv4 or IPv6 unicast now gets its
+  unicast table in pages, for its first table and for a resynchronization,
+  while the RIB has at most 1,024 FlowSpec rules. The rules go out in one
+  update when the pages start. The RIB used to do this only for a client that
+  joined an existing group while there was no rule at all, and other neighbors'
+  updates waited for the rest. With more rules, the table still goes out in
+  one step, and `bgp_rib_paced_fallback_total` counts `ineligible_shape`.
+- Policy reloads and restores can now build unicast exports in pages for
+  clients that also receive FlowSpec or VPN FlowSpec. The RIB applies the
+  new policy to up to 1,024 selected rules per client in the last step.
+  The time of that step grows with clients times rules: as an indication,
+  64 clients with 1,024 rules each took 100 ms with a policy of 100
+  community statements on a busy machine. Larger rule tables keep the
+  per-client reload path, and so does a client that has not yet taken the
+  rules of the previous reload from its queue.
+- The `.deb` and `.rpm` packages install the route-server and route-reflector
+  starter files under `/usr/share/rustbgpd/examples/`. Minimal container
+  images leave out `/usr/share/doc`, where they were before.
+  **Operator-visible:** the old paths under
+  `/usr/share/doc/rustbgpd/examples/` are now links to the new ones.
+- `install.sh --tag` accepts a version without the leading `v`, as image tags
+  have it, for example `--tag 0.90.3`.
+- A client with an `orr_vantage`, and a client with Add-Path send or an
+  `orr_vantage` that joins after a planned restart while only one of its IPv4
+  and IPv6 unicast families still waits, now gets its first table in small
+  steps from 10,000 routes, as other Add-Path clients do. Before, the whole
+  table went out in one step, and other neighbors and `rbgp` waited for it:
+  about 1.2 s with 400,000 IPv4 routes in a test. The steps of these
+  tables, and those of Add-Path clients, are also smaller now when prefixes
+  have many paths. The routes and their order before End-of-RIB are as before.
+  A client with an outbound prefix limit still gets its table in one step. See
+  [RIB lifecycle](docs/reference/rib-lifecycle.md#session-comes-up).
+- A client that keeps its own IPv4 or IPv6 unicast table, because its export
+  policy reads the client (its address, ASN, peer group or neighbor set) or
+  because it has conditional advertisements, now gets its first table in pages
+  from 10,000 routes, as Add-Path and ORR clients do. So does a client that
+  slow-peer isolation keeps out of its update group. Before, the whole table
+  went out in one step. With 400,000 routes that step took 1.0 s, or 1.4 s with
+  `per_client_best`, and the updates of every other neighbor waited for it. Now
+  they wait about 50 ms, also when several such clients join together, and the
+  table of one client is complete about a third sooner. A client with an
+  outbound prefix limit, or one whose table waits for its outbound route filter,
+  still gets it in one step. See
+  [RIB lifecycle](docs/reference/rib-lifecycle.md#session-comes-up).
+- A client that is marked slow, or no longer slow, during such a first table
+  keeps its pages if it still has its own table. Before, the rest of the table
+  went out in one step.
+- A route-server client with `per_client_best = true` and an export policy
+  now gets its first table in pages, as a client without a policy does. The
+  RIB used to rank the whole table and evaluate the policy in one step, and
+  other neighbors' updates waited for it. The same applies when such a client
+  is resynchronized. A page is limited by the number of candidate paths that
+  the policy checks, so prefixes with many denied paths take more pages, not
+  longer ones.
+  **Operator-visible:** if input changes a prefix while the first table is
+  being built, the policy runs again for its paths. The hit counters of
+  `rbgp policy stats` count each run, so a term can count a route more than
+  once.
+- A route server with per-client best paths now also encodes the routes of a
+  policy reload while it builds the new table in pages. The last step only
+  compares the longest message with each client's limit and sends the routes
+  without copying them, except for a client that a selection hold or a refused
+  route sets apart, so it blocks other RIB work for less time. If that message
+  does not fit a client, the last step encodes the whole table once more, or
+  twice if it fits the first client but not a later one, and adds one
+  `bgp_rib_paced_fallback_total{job="reload_build",cause="proof_state"}`.
+- `rbgp rib --json-lines` now declares `rbgp-rib/1.2` to identify support
+  for the optional `route.lease` object. Readers that check the exact header
+  version should accept 1.2. Some 1.1 streams already include lease data.
+- A route reflector now sends its table to another reflector in pages. This
+  covers an iBGP neighbor that is not a route-reflector client and negotiated
+  IPv4 or IPv6 unicast, alone or with FlowSpec, for its first table and for a
+  resynchronization. The RIB used to build and send the whole table in one
+  step, and other neighbors' updates waited for it.
+  **Operator-visible:** if a neighbor with retained routes becomes a client,
+  or stops being one, while the first table is being built, the build starts
+  again and `bgp_rib_paced_fallback_total` counts
+  `first_group_build/source_changed`. A policy change of such a neighbor still
+  takes one step.
+- The v1 inventory now leaves `multipath_relax` with the alpha kernel route
+  writer. The setting still works as before. The API and monitoring guides
+  clarify neighbor overrides, max-prefix counts and session-state queries.
+  `rbgp --help` identifies exit 3 for `config diff` as a rejected history plan.
+- Refined the `rbgp` Unix-socket permission-denied hint to explain that the
+  socket belongs to the daemon's user and to run `rbgp` with `sudo` or as
+  that user, updated package upgrade notices in `postinstall.sh` to run
+  `rustbgpd --check --strict` as the unit's user, and added consistent `sudo`
+  prefixes to the systemd operational checks in
+  [deployment.md](docs/how-to/deployment.md).
+- The RIB uses less memory for VPNv4, VPNv6 and EVPN routes. This covers the
+  VPN routes received without Add-Path or with path ID zero, the best VPN and
+  EVPN routes, and the VPN routes sent to clients and update groups. In a test
+  with two sources and no clients, received and best VPNv4 routes took 273
+  instead of 437 bytes per received path, and EVPN routes 256 instead of 358.
+  Adding routes to the best and sent tables took 0.55 to 0.84 of the time in
+  tests with 100,000 to 150,000 routes. When such a table grows, its routes stay
+  in place, so the pause took 0.10 to 0.42 of the time. Removing routes costs
+  more: taking all VPN routes out of a table of sent routes took 8 to 11%
+  longer, and replacing or removing the best EVPN routes of a neighbor that
+  leaves 2 to 4% longer.
+- A client with its own table of VPN or EVPN routes gets a first table of at
+  least 10,000 routes in pages, so other neighbors are served in between. With
+  RT-Constrain, the daemon does not read this table until the client asks for a
+  Route Target. Some clients still get it in one step: VPN clients in an update
+  group, clients with VPN Add-Path or an outbound prefix limit, and clients that
+  are owed other routes at that moment.
+
+### Removed
+
+- The proto messages `ErrorDetail`, `BgpProtocolError`, `ResourceLimitError`
+  and `ConfigError`, which no RPC ever used. Remove references to them from
+  your code when you generate stubs again. Errors that need a machine-readable
+  reason carry `google.rpc.ErrorInfo`.
+
+### Fixed
+
+- Seeded zero baselines for the counters behind `BgpEventStreamLagged`,
+  `BmpSourceDrops`, `BmpLocRibSourceDrops`, `BmpCollectorDrops`,
+  `BmpControlEventDrops`, `BgpPolicyEvalErrors`,
+  `BgpBlackholeDiscardAdmissionLimited`, `BgpSessionFlapping`, and
+  `BgpPolicyTransitionActorPollExceededReadinessBudget` so each alert sees the
+  first event on a fresh daemon, neighbor, collector, or watcher.
+- Emitted the `SIGHUP settled with an authoritative partial runtime receipt`
+  warning during graceful shutdown drain when an in-flight sequential reload
+  completes with a known-partial receipt.
+- Updated Prometheus alerts, Grafana dashboards, and log troubleshooting docs:
+  `BgpSessionFlapping` rounds its 15-minute estimate so five flaps do not page,
+  `BgpPolicyTransitionActorPollExceededReadinessBudget` no longer fires if all
+  polls in its window were fast, Adj-RIB Overview panels are
+  renamed from prefixes to paths, multi-instance Overview legends include
+  `{{instance}}`, EVPN zero-valued binary counts display `0` instead of no
+  data, and log docs match actual emitted lines and timing.
+- `rbgp doctor` no longer reports an edited config file after the daemon started
+  within a confirmation window and put the previous file back. It took the
+  daemon's own write for an edit by somebody else.
+- Connection-collision notifications (Cease/7) now count toward
+  `bgp_messages_sent_total{type="notification"}` and neighbor message totals,
+  as well as `bgp_notifications_sent_total`.
+- `rbgp config apply` no longer resets a BGP session when it changes only a
+  static neighbor's `description`, `admin_down_reason`, `log_level`,
+  `gr_eor_grace_time`, `gr_peer_restart_time_max`, `gr_stale_routes_time`,
+  `local_ipv6_nexthop` or `remove_private_as`. The edit is applied in place, as
+  SIGHUP does, and so is its undo when a confirmed transaction is aborted or
+  times out. `log_level` is saved and takes effect at the next SIGHUP or restart.
+  A `description` edit of an interface-only neighbor also keeps the
+  session, on SIGHUP and in a transaction.
+  **Operator-visible:** other direct neighbor edits, such as a prefix limit,
+  still reset the session in a transaction. The plan now names that: its
+  supported sections include `effective neighbor session reshape`, as for a
+  peer-group edit, and `rbgp config plan` prints how many sessions will reset.
+  See
+  [the reload matrix](docs/reference/reload-matrix.md#neighbor-fields-that-keep-the-session).
+- `rbgp config apply` accepts your own configuration file again and again. The
+  first apply writes `config_epoch` and `[global] ebgp_requires_policy` into the
+  daemon's file, and every later apply of a file that leaves them out, such as
+  the starter files, was refused with `Restart-required sections: config_epoch`.
+  An aborted or expired change had the same effect. Now only the
+  [effective values](docs/reference/configuration.md#config_epoch) count, in
+  transactions, reloads and diffs. A file that really changes one of them is
+  refused as before, and the refusal says what to do.
+  **Operator-visible:** a reload of a file that leaves these values out no longer
+  logs an `ERROR` or lists `config_epoch` as pending a restart.
+- `[policy.explain]` and `[policy.reject_retention]` no longer count as changes
+  that need a daemon restart. `rbgp config apply` commits them, alone or with
+  other edits except `[[fib_tables]]`, and the plan, the apply and the diff say
+  that they apply at each neighbor's next session.
+  **Operator-visible:** in the unversioned `--diff --json` document,
+  `policy_explain_changed` and `policy_reject_retention_changed` moved from
+  `restart_required` to `reload_applied`.
+  `rbgp config last-reload` no longer lists the two sections in
+  `pending_restart_required_fields`. A reload that changes them records
+  `policy.explain.sync` with the section name as an applied operation, also
+  when it changes neighbors or policies too.
+- A config change on a daemon whose `config.toml` is mounted into the container
+  as a single file is refused before any neighbor is touched, on Linux 5.8 or
+  newer. Such a file cannot be replaced, which used to surface only after
+  sessions had been reset and restored, and still does on older kernels. The
+  error names the cause and the remedy: mount the directory
+  that contains the file. See the
+  [deployment guide](docs/how-to/deployment.md).
+- `[global.telemetry.grpc_tcp]` with `enabled = false` and no
+  `[global.telemetry.grpc_uds]` table was refused, although the local socket is
+  on by default. It is now accepted.
+- The config JSON Schema refused a repeated type code in
+  `discard_path_attributes`. The daemon accepts it, and now the schema does too.
+- A policy reload is no longer slow for a large group of clients whose export
+  policy reads a
+  [dataset](docs/reference/rpol-language.md#datasets--external-set-content).
+  When one reload changed the export policies of two groups, the smaller one
+  shared its new table only with its first 100 clients. Each client after them
+  got a whole-table step of its own, which could hold up the router for
+  minutes with many routes. The same could happen to a group of more than 100
+  clients when a failed reload was taken back. Now they all share the table.
+  Releases up to v0.90.3 are affected. Prefix, ASN and community sets that are
+  written in the policy itself are not.
+- After a restart, while one address family still waited, a client whose first
+  table went out in pages did not count injected blackhole and host routes of
+  that family that its export policy denied. Its count of denied routes was too
+  low by those routes. It is now the same as when the table goes out in one
+  step.
+- `rbgp diff advertised` checks the ASN, negotiated families and advertised
+  routes of the same neighbor. If several neighbors share a link-local
+  address, use `--neighbor fe80::2%swp1` to select one. An ambiguous address
+  now exits 2 and lists the matching peers.
+- `rbgp diff advertised --family` now exits 2 if the peer did not negotiate
+  the requested family, the session is down or the daemon cannot report
+  negotiation. Without `--family`, comparing two empty tables also requires
+  at least one negotiated family.
+- `rbgp config plan` and `config apply` now name the streamed storage folder
+  and the operating-system cause when spooling fails (for example a full
+  runtime-state directory), instead of reporting a length change.
+- `rbgp doctor` now checks free space in the config file's folder with the
+  runtime-state thresholds, adding `config_dir.disk` when the two folders are
+  on different filesystems and one shared line when they are on the same one.
+- Streamed config planning now retries runtime-state storage preparation after
+  the directory is repaired, without requiring a daemon restart.
+- `rbgp doctor` now follows an absolute symlink from the daemon's root
+  directory when it checks the age of the config file and the credential
+  files, or reads the local config. With the daemon in a container, it could
+  inspect a file of the host, or report a missing one.
+- `AddDynamicNeighbor` now returns `NOT_FOUND` for a missing peer group,
+  like `AddNeighbor`. Clients that handled this as `INVALID_ARGUMENT` should
+  check for `NOT_FOUND` before creating the group and retrying.
+- Applying a neighbor's existing default or inherited settings no longer resets
+  its BGP session. `rbgp config diff` and `rustbgpd --diff` mark the change as
+  `configuration only` (`config_only` in JSON). An explicit value still overrides
+  later peer-group changes until you remove it or undo the transaction.
+- A neighbor with many EVPN routes that leaves no longer stops the RIB until
+  every client has every withdrawal. Selecting, sending and freeing its routes
+  was one step that grew with the routes and the clients: about 3 s for 100,000
+  routes and 32 clients. The routes now leave in pages of at most 256, also when
+  the restart timer of a neighbor ends that did not come back, and EVPN and VPN
+  updates of other neighbors are served between two pages. Ethernet A-D,
+  inclusive multicast and Ethernet segment routes are withdrawn first. See
+  [Session ends](docs/reference/rib-lifecycle.md#session-ends).
+  **Operator-visible:** these departures no longer add to
+  `bgp_rib_paced_fallback_total{job="source_departure",cause="ineligible_shape"}`.
+  A departure whose EVPN routes fit into one page now counts
+  `cause="small_departure"`. Labeled, FlowSpec and RT-Constrain routes of the
+  neighbor leave in the first step. If it has more than 1,024 of them, or any
+  BGP-LS routes, everything still leaves in one step.
+- A client that gets its table in pages and reads more slowly than routes
+  change now gets a changed FlowSpec rule between two pages. If its queue was
+  full when the rule changed, the rule used to wait until the last page, which
+  could be as long as the routes went on changing. A withdrawn rule could stay
+  in effect on the client that long. In v0.90.3 this affected a client that
+  negotiated FlowSpec next to IPv4 or IPv6 unicast and joined an existing
+  update group while the RIB had no FlowSpec rule. Clients that keep a table
+  of their own, such as those with Add-Path, were not affected.
+- `rbgp config apply` accepts a peer-group edit in the same file as neighbors
+  that only write out the settings they already have, such as the output of
+  `rbgp config effective`. It used to refuse the file (`mixed transaction
+  families`).
+- A very long API error, for example for a config file with a syntax error on a
+  long line, now reaches the client with its status code. Clients reported a
+  broken connection instead. Messages over 1.5 KiB lose their middle part, marked
+  `... [truncated] ...`. For a config error, look at the line and column at the
+  start and the cause at the end
+  ([API reference](docs/reference/api.md#error-taxonomy)).
+- A config plan, `rbgp config diff` and `rustbgpd --diff` now count added,
+  changed and removed interface-only neighbors, in the `Plan:` line and in the
+  `neighbors_added`, `neighbors_changed` and `neighbors_removed` fields of the
+  JSON summary. Before, such an edit read as no neighbor change next to a
+  session reset. The result of a transaction counts the interface-only
+  neighbors it reconfigures too.
+- `rbgp config apply` with the tokens of a plan now says to plan again when the
+  file or the running config changed since, as it already did for an expired
+  plan token.
+- `rbgp doctor` no longer takes a malformed pre-release such as `1.0.0-rc..1`
+  for a daemon version that reports outbound registration.
+- A `runtime_snapshot_token` now covers an edit that is in the accepted config
+  file but does not run yet. If SIGHUP accepted such an edit after
+  `rbgp config plan`, `rbgp config apply` with the older token removed it from
+  the file although the plan had not named it.
+  **Operator-visible:** the apply is refused with `runtime config snapshot
+  changed`; plan again. A comment or another spelling in the file changes no
+  token.
+- `rbgp config last-reload` keeps its list of edits that wait for a restart when
+  a later SIGHUP is refused because a transaction waits for its confirmation.
+- A withdrawal no longer reads every route that any client could not be sent,
+  for example because its UPDATE is too long. The router looks up only the
+  withdrawn routes. An End-of-RIB from a neighbor that did not restart no
+  longer reads them either. With many such routes, a neighbor could hold up
+  the router with a few small UPDATEs.
+- `bgp_rfc8212_missing_export_policy` follows a policy change that gives several
+  neighbors the same new export chain. It kept its old value until a later
+  change of each neighbor. Route handling and the status in
+  `rbgp neighbor <address>` were right.
+- When a client changes its Route Targets (RT-Constrain), the daemon compares
+  and sends only VPN and EVPN routes. A client without a VPN update group used
+  to get all its other routes again too, for example the whole IPv4 table, on
+  every change. For a VPN client in an update group, the daemon no longer
+  copies the list of sent routes on every change. A client that is behind,
+  waits for a restart to finish or still gets a table in pages is resent as
+  before.
+- With `slow_peer_isolation`, a client that has its own table for another
+  reason, such as Add-Path send, ORR or an export policy that reads the client,
+  no longer gets a whole resync each time it is marked slow or no longer slow.
+  Nothing that the client gets depends on the mark. Before, the RIB evaluated
+  every route for the client again in one step and sent it every FlowSpec rule
+  again. With 400,000 IPv4 routes that step took 0.7 s to 1.2 s, and the
+  updates of every other neighbor waited for it. A client that is behind still
+  gets the routes that it is owed. `bgp_rib_paced_fallback_total` counted the
+  step as `grouped_resync` with cause `ineligible_shape`, and no longer does.
+- An EVPN route that a client could not be sent, for example because its UPDATE
+  is too long, no longer counts as refused after export policy, a control
+  community, Route Target membership or a better route of the client's own has
+  stopped it. **Operator-visible:** if the route is permitted again and still
+  cannot be sent, `bgp_exact_export_rejections_total` counts it again.
+- A unicast route that a client could not be sent, for example because its
+  UPDATE is too long, no longer counts as refused in three more cases: after an
+  export policy change stopped it while a restart still held back the client's
+  other address family; after its source replaced it with one whose SRv6
+  service cannot be used while the client was behind; and after its source
+  withdrew it while the client was getting its table in pages that then had to
+  start over. The same now holds for a FlowSpec rule that an export policy or a
+  community stops, and for a VPN route that its source replaces with one whose
+  SRv6 service cannot be used.
+  **Operator-visible:** if the route is offered again and still cannot be sent,
+  `bgp_exact_export_rejections_total` counts it again.
+- An IPv4 or IPv6 unicast route that a client could not be sent, for example
+  because its UPDATE is too long, no longer counts as refused after export
+  policy, a community, the client's own prefix filter (ORF) or its BGP role has
+  stopped it. Clients with Add-Path or a table of their own always kept the
+  mark. Clients that share a table kept it when a restart still held back their
+  other address family, when a community stopped the route while the client was
+  behind, or when the route was withdrawn before the client's first table
+  reached it.
+  **Operator-visible:** if the route is permitted again and still cannot be
+  sent, `bgp_exact_export_rejections_total` counts it again. Policy reloads for
+  a client whose refused routes are all stopped no longer add
+  `bgp_rib_paced_fallback_total{cause="ineligible_shape"}`. A client that fell
+  behind can get more withdrawals of routes it never had, which BGP ignores.
+- `rbgp config apply` and `rbgp config rollback` now take an edit that waits for
+  a restart out of the config file when the document is otherwise the running
+  config. They answered `No changes.` and left the edit there, so the next
+  restart activated it.
+  **Operator-visible:** the plan of such a document is now committable (exit
+  code 2 from `rbgp config plan`) and lists each edit that goes as
+  `config file only: drop <section>`. The running config and the sessions stay as
+  they are, and `rbgp config last-reload` no longer lists the edit. If the apply
+  needs a confirmation, abort, timeout and a restart in the confirm window put
+  the edit back in the file. See
+  [operations](docs/reference/operations.md).
+- `rbgp config plan` and `rbgp config diff` no longer count an interface-only
+  neighbor without a peer among the sessions that will reset.
+- When a neighbor refuses an in-place undo, the abort reply and automatic
+  rollback status now name the neighbor whose session had to be reset.
+- Added `rbgp prepare-restart` before stopping the daemon in the package
+  upgrade guide ([deployment.md](docs/how-to/deployment.md#upgrade)) so
+  neighbors using plain RFC 4724 Graceful Restart keep routes across upgrades.
+- After a planned restart, a client could keep VPN routes of a route target
+  that it had given up while the VPN family still waited. This needed a client
+  with IPv4 and IPv6 unicast in a shared update group for which there was no
+  space left to record what it had been sent. The routes stayed until the
+  client's session was reset. The daemon now remembers these withdrawals and
+  sends them when the wait ends. See the
+  [known issues](docs/reference/known-issues.md).
+- A VPN client that does not read, and has none of the routes that change, no
+  longer costs a copy of its list of sent routes on every VPN update.
+- A neighbor with many VPNv4 or VPNv6 routes that leaves no longer stops the RIB
+  in one step that grows with its routes: about 0.4 s for 100,000 routes and 32
+  clients. The routes now leave in pages of about 1,024, as EVPN routes do (all paths of
+  a prefix leave together), and updates of other neighbors are served between two
+  pages. See
+  [Session ends](docs/reference/rib-lifecycle.md#session-ends).
+  **Operator-visible:** these departures no longer add to
+  `bgp_rib_paced_fallback_total{job="source_departure",cause="ineligible_shape"}`.
+
+### Documentation
+
+- The [API reference](docs/reference/api.md) says what a client should do
+  for each error code and what happens when a call is repeated. It also covers
+  Unix-socket authority, FlowSpec value spelling and host bits in prefixes.
+
+### Upgrade notes
+
+- Give every `[peer_groups]` and `[policy.neighbor_sets]` entry a nonblank
+  name and update its references before upgrading. Empty and whitespace-only
+  names now fail validation, as they already do on the management API.
+- Read `page_version.epoch` as a decimal string in `rbgp evpn received`
+  and `advertised`, both plain `-j` and `--json-version 1`. This one-time
+  pre-freeze exception changes the type in place to preserve all 64 bits.
+  Accept numbers from older CLIs during upgrades. The RPC is unchanged.
+- Replace `address = "0.0.0.0"` in `[[neighbors]]` with the peer's actual
+  address before upgrading. The daemon rejects that neighbor address because
+  `0.0.0.0` selects local injections. Listener addresses are unaffected.
+- Regenerate gRPC clients to check presence of `NeighborConfig.max_prefixes`
+  (field 5, still `uint32`). On neighbor reads, absent means unlimited and
+  present zero means a limit of zero. Older daemons omitted both; check the
+  aggregate `inbound_prefix_limits` row on a fresh session before assuming
+  unlimited. On `AddNeighbor`, absent and zero still inherit the group limit.
+- Two fields of the gRPC API have new names, because the old ones did not
+  compile in generated C++, C# or Java clients:
+  `PeerGroupDefinition.has_md5_password` is now `md5_password_set`, and
+  `BgpLsRouteEntry.descriptor` is now `raw_descriptor`. Use the new names when
+  you generate stubs again, and in JSON for `grpcurl` and similar tools. The
+  field numbers are the same, so clients built from the old file keep working.
+  The keys of `rbgp --json` do not change.
+
 ## [0.90.3] — 2026-12-26
 
 ### Highlights
