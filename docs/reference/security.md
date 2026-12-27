@@ -501,10 +501,10 @@ and Unix socket; owner-only permissions do not make cross-process sharing safe.
 `<runtime_state_dir>/stream-plan-v1` only
 through the already pinned runtime-state directory descriptor. The child is
 owner-only (`0700`); each exclusive, no-follow temporary file is regular and
-owner-only (`0600`) and is unlinked immediately after open, before candidate
-bytes are accepted, so candidate bytes never survive at a pathname. A crash
-between exclusive creation and unlink can leave an empty owner-only stub;
-unlink failure disables that request before ingress. The RPC is
+owner-only (`0600`). The daemon unlinks it immediately after open and syncs
+the directory before accepting candidate bytes, so those bytes never survive
+at a pathname. A crash before the sync can leave an empty owner-only stub.
+An unlink or directory sync failure rejects that request before ingress. The RPC is
 disabled when its authority is unavailable and admits one active stream
 process-wide. Both methods are `operator_only`. If busy, one nonpreemptive
 operator Plan or Apply may wait under its original 30-minute deadline; a second

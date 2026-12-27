@@ -69,7 +69,7 @@ impl Default for StreamLimits {
 
 /// Process-wide state shared by every configured listener.
 pub(crate) struct StreamPlanState {
-    directory: Arc<File>,
+    directory: tokio::fs::File,
     spool_path: PathBuf,
     admission: Arc<Semaphore>,
     admission_gate: Mutex<()>,
@@ -80,6 +80,8 @@ pub(crate) struct StreamPlanState {
     corrupt_before_read: AtomicBool,
     #[cfg(test)]
     flush_failure: AtomicBool,
+    #[cfg(test)]
+    spool_ready: tokio::sync::Notify,
 }
 
 struct PlanTokenBinding {
@@ -157,7 +159,7 @@ impl StreamPlanState {
             ));
         }
         Ok(Arc::new(Self {
-            directory: Arc::new(directory),
+            directory: tokio::fs::File::from_std(directory),
             spool_path,
             admission: Arc::new(Semaphore::new(1)),
             admission_gate: Mutex::new(()),
@@ -168,6 +170,8 @@ impl StreamPlanState {
             corrupt_before_read: AtomicBool::new(false),
             #[cfg(test)]
             flush_failure: AtomicBool::new(false),
+            #[cfg(test)]
+            spool_ready: tokio::sync::Notify::new(),
         }))
     }
 
@@ -356,11 +360,15 @@ impl StreamPlanState {
             .map_err(|error| self.storage_error("failed to spool streamed config", error))
     }
 
-    fn create_spool(&self) -> Result<Spool, Status> {
+    async fn create_spool(
+        &self,
+        deadline: Instant,
+        deadline_message: &'static str,
+    ) -> Result<Spool, Status> {
         for _ in 0..8 {
             let name = format!("{SPOOL_PREFIX}{}", Uuid::new_v4().simple());
             match openat(
-                self.directory.as_ref(),
+                &self.directory,
                 name.as_str(),
                 OFlag::O_RDWR
                     | OFlag::O_CREAT
@@ -371,14 +379,22 @@ impl StreamPlanState {
             ) {
                 Ok(fd) => {
                     let file = File::from(fd);
-                    unlinkat(
-                        self.directory.as_ref(),
-                        name.as_str(),
-                        UnlinkatFlags::NoRemoveDir,
-                    )
-                    .map_err(|error| {
-                        self.nix_storage_error("failed to anonymize streamed config storage", error)
-                    })?;
+                    unlinkat(&self.directory, name.as_str(), UnlinkatFlags::NoRemoveDir).map_err(
+                        |error| {
+                            self.nix_storage_error(
+                                "failed to anonymize streamed config storage",
+                                error,
+                            )
+                        },
+                    )?;
+                    // Without this barrier the name can survive power loss
+                    // together with bytes written after unlink.
+                    timeout_at(deadline, self.directory.sync_all())
+                        .await
+                        .map_err(|_| Status::deadline_exceeded(deadline_message))?
+                        .map_err(|error| {
+                            self.storage_error("failed to sync streamed config unlink", error)
+                        })?;
                     let metadata = file.metadata().map_err(|error| {
                         self.storage_error("failed to validate streamed config storage", error)
                     })?;
@@ -391,6 +407,10 @@ impl StreamPlanState {
                             self.spool_path.display()
                         )));
                     }
+                    // Admission precedes asynchronous storage preparation. The
+                    // next frame's idle timer starts only when we resume reading.
+                    #[cfg(test)]
+                    self.spool_ready.notify_one();
                     return Ok(Spool {
                         file: tokio::fs::File::from_std(file),
                     });
@@ -531,7 +551,9 @@ pub(super) async fn stream_plan_config_transaction(
     audit.outcome = "receiving";
     audit.publish();
 
-    let mut spool = state.create_spool()?;
+    let mut spool = state
+        .create_spool(deadline, "streamed config plan exceeded total deadline")
+        .await?;
     let mut digest = Sha256::new();
     let mut length = 0u64;
     let end = loop {
@@ -2162,7 +2184,7 @@ mod tests {
                 .stream_apply_config_transaction(ReceiverStream::new(idle_rx))
                 .await
         });
-        yield_until(|| state.try_admit().is_err()).await;
+        state.spool_ready.notified().await;
         tokio::time::advance(Duration::from_secs(11)).await;
         drop(idle_tx);
         let error = idle.await.unwrap().unwrap_err();
@@ -2831,7 +2853,7 @@ mod tests {
                 .stream_plan_config_transaction(ReceiverStream::new(idle_rx))
                 .await
         });
-        yield_until(|| state.try_admit().is_err()).await;
+        state.spool_ready.notified().await;
         tokio::time::advance(Duration::from_secs(11)).await;
         drop(idle_tx);
         let error = idle.await.unwrap().unwrap_err();

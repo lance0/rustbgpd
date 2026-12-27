@@ -4167,7 +4167,7 @@ mod tests {
             "let state = state.map_err(",
             "let deadline = Instant::now() + state.limits.total_timeout",
             ".admit(\n            role,\n            deadline,",
-            "let mut spool = state.create_spool()?",
+            ".create_spool(",
         ]
         .map(|needle| handler.find(needle).unwrap());
         assert!(positions.is_sorted());
