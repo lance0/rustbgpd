@@ -496,6 +496,11 @@ legacy unary RPC if the encoded request fits its four-MiB ceiling. An explicit
 `--plan-token` fails closed when streamed Apply is unavailable because unary
 Apply cannot honor the reviewed binding. Other streaming errors are terminal.
 
+A plan compares configurations, not routes. To see which routes an export policy
+would newly reject, use
+[`rbgp policy compare`](rpol-language.md#comparing-a-candidate-with-the-installed-export-chain).
+It takes a `.rpol` file, not the TOML candidate, and evaluates policy only.
+
 For a safe deploy that should roll back unless explicitly confirmed, provide a
 confirm handle and timeout on the same apply. The daemon applies the candidate
 immediately, starts the timer, and rolls back when the timer expires unless the
@@ -888,7 +893,8 @@ example `hold_time`, `max_prefixes`, or ORF receive), run
 own import or export chain is refused as `mixed transaction families`: use
 SIGHUP, or change the policy, peer group, or global chain that it uses;
 combining that chain edit with a session-changing field such as `hold_time` on
-the same neighbor is committable and resets that session. The transaction stages the
+the same neighbor is committable and resets that session. The text of a refused
+plan names the neighbors and their changed fields. The transaction stages the
 candidate on disk first, so a config directory the daemon cannot write refuses
 the change before the peer is touched. It then rebuilds that peer, which resets
 its session, unless it can apply
@@ -5439,6 +5445,11 @@ coverage. When GR coverage is usable it also shows the peer-advertised Restart
 Time and the effective initial disconnected retention after
 `gr_peer_restart_time_max`; the effective value is absent when the local GR
 helper is disabled. It does not substitute configured families or timers.
+The text output calls this direction `GR When Peer Restarts`: whether rustbgpd
+keeps the peer's routes. `rbgp prepare-restart` lists the other one, whether the
+peer keeps rustbgpd's routes. It also
+[prepares that restart](#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors)
+until 5 minutes have passed or you run it with `--cancel`.
 
 Human output distinguishes `unknown (not exposed by daemon)` during a rolling
 CLI upgrade, `unavailable (retention-only row: no session)` for a row that only

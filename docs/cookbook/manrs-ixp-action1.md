@@ -61,6 +61,12 @@ match_rpki_validation = "invalid"
 action = "deny"
 ```
 
+Until the first table from the cache arrives, every route is `not_found`, so
+this rule rejects nothing and an invalid route can reach other members. After
+each start, check that `rbgp rpki caches` shows the cache `connected` with its
+VRP counts. How to keep that time short:
+[Before the first RPKI table arrives](route-server.md#before-the-first-rpki-table-arrives).
+
 Later VRP updates re-evaluate established members whose import policy
 depends on validation state, so verdicts track the cache rather than
 freezing at ingress time. By default that asks each such member for an

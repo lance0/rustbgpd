@@ -1523,6 +1523,15 @@ fn transaction_v1_takes_a_chain_edit_only_with_a_rebuild() {
     new.neighbors[0].import_policy_chain = vec!["deny-all".to_string()];
     let class = classify_config_transaction_v1(&diff_config(&old, &new));
     assert_eq!(class.unsupported_sections, ["mixed transaction families"]);
+    let note = mixed_transaction_note(&diff_config(&old, &new), &class.unsupported_sections);
+    let neighbor = &old.neighbors[0].address;
+    assert!(
+        note.contains(&format!(
+            "Neighbors in this change: {neighbor} (import_policy_chain)\n"
+        )),
+        "{note}"
+    );
+    assert!(note.contains("run `rbgp reload`"), "{note}");
 
     new.neighbors[0].hold_time = Some(61);
     let class = classify_config_transaction_v1(&diff_config(&old, &new));
@@ -1563,6 +1572,15 @@ fn transaction_v1_commits_next_session_settings() {
     new.policy.explain.cache_size += 1;
     let class = classify_config_transaction_v1(&diff_config(&old, &new));
     assert_eq!(class.unsupported_sections, ["mixed transaction families"]);
+    for port in 0..12 {
+        (new.neighbors).push(test_neighbor(&format!("10.0.1.{port}"), 65078));
+    }
+    let diff = diff_config(&old, &new);
+    let note = mixed_transaction_note(&diff, &class.unsupported_sections);
+    assert!(note.contains("10.0.1.0 (added)"), "{note}");
+    assert!(note.contains("; and 2 more\n"), "{note}");
+    assert!(note.contains("Apply them one after the other"), "{note}");
+    assert_eq!(mixed_transaction_note(&diff, &[]), "");
 }
 
 /// The diagnostic settings are no session change: they must not turn a live

@@ -242,13 +242,13 @@ fn mtls_principal_from_extensions(
 /// Redacted bearer-token verifier shared by the audit layer and tonic interceptor.
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct BearerAuthSecret {
-    expected_header: Arc<String>,
+    expected_token: Arc<String>,
 }
 
 impl BearerAuthSecret {
     pub(crate) fn from_token(token: &str) -> Self {
         Self {
-            expected_header: Arc::new(format!("Bearer {token}")),
+            expected_token: Arc::new(token.to_string()),
         }
     }
 
@@ -277,10 +277,15 @@ impl BearerAuthSecret {
     }
 
     fn authenticate_str(&self, actual: &str) -> Result<(), Status> {
-        if constant_time_eq(actual.as_bytes(), self.expected_header.as_bytes()) {
-            Ok(())
-        } else {
-            Err(Status::unauthenticated("invalid bearer token"))
+        // The scheme has no secret and no case (RFC 9110 section 11.1).
+        match actual.split_once(' ') {
+            Some((scheme, token))
+                if scheme.eq_ignore_ascii_case("bearer")
+                    && constant_time_eq(token.as_bytes(), self.expected_token.as_bytes()) =>
+            {
+                Ok(())
+            }
+            _ => Err(Status::unauthenticated("invalid bearer token")),
         }
     }
 }
@@ -293,12 +298,12 @@ impl fmt::Debug for BearerAuthSecret {
 
 impl Drop for BearerAuthSecret {
     fn drop(&mut self) {
-        // The shared header can only be scrubbed through the last live Arc;
+        // The shared token can only be scrubbed through the last live Arc;
         // earlier clone drops are no-ops, so retired credential generations
         // are zeroized when their final holder (e.g. a pinned RPC snapshot)
         // goes away, not at rotation time.
-        if let Some(header) = Arc::get_mut(&mut self.expected_header) {
-            zeroize::Zeroize::zeroize(header);
+        if let Some(token) = Arc::get_mut(&mut self.expected_token) {
+            zeroize::Zeroize::zeroize(token);
         }
     }
 }

@@ -4378,6 +4378,46 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
     }
 
+    /// RFC 9110 section 11.1: the scheme has no case. The token has, and only
+    /// one space separates them.
+    #[test]
+    fn both_token_stores_take_the_bearer_scheme_in_any_case() {
+        let mut token = tempfile::NamedTempFile::new().unwrap();
+        token.write_all(b"Secret").unwrap();
+        token.flush().unwrap();
+        let store = CredentialStore::stage(vec![CredentialSource {
+            token_file: Some(token.path().to_path_buf()),
+            tls: None,
+        }])
+        .unwrap();
+        for mut interceptor in [
+            AuthInterceptor::from_token(Some("Secret")),
+            AuthInterceptor::new(store, 0),
+        ] {
+            for (header, accepted) in [
+                ("Bearer Secret", true),
+                ("bearer Secret", true),
+                ("BEARER Secret", true),
+                ("bearer secret", false),
+                ("bearer wrong", false),
+                ("bearer Secret2", false),
+                ("bearer  Secret", false),
+                ("bearer ", false),
+                ("bearer", false),
+                ("bearerSecret", false),
+                ("Basic Secret", false),
+                ("Secret", false),
+                (" Secret", false),
+            ] {
+                let mut request = Request::new(());
+                request
+                    .metadata_mut()
+                    .insert("authorization", header.parse().unwrap());
+                assert_eq!(interceptor.call(request).is_ok(), accepted, "{header:?}");
+            }
+        }
+    }
+
     #[test]
     fn dynamic_interceptor_applies_rotation_to_next_rpc_on_same_instance() {
         let mut token = tempfile::NamedTempFile::new().unwrap();

@@ -913,7 +913,7 @@ fn render_neighbor_detail_human(n: &crate::proto::NeighborState) -> String {
         );
         rows.field(
             1,
-            "Graceful Restart",
+            "GR When Peer Restarts",
             graceful_restart_status_label(negotiated.graceful_restart.as_ref()),
         );
         if let Some(gr) = negotiated.graceful_restart.as_ref() {
@@ -936,6 +936,11 @@ fn render_neighbor_detail_human(n: &crate::proto::NeighborState) -> String {
                 ),
             );
         }
+        rows.field(
+            1,
+            "GR When We Restart",
+            "listed by `rbgp prepare-restart` (`--cancel` undoes it)",
+        );
     }
     if retained {
         rows.field(0, "Peer Group", absent);
@@ -1219,7 +1224,17 @@ fn render_neighbor_detail_human(n: &crate::proto::NeighborState) -> String {
         }
     }
     if !n.inbound_prefix_limits.is_empty() {
-        rows.line(0, "Inbound Prefix Limits:");
+        // A latched session has no routes left: name the count that ended it.
+        let latched = n.admin_state == crate::proto::NeighborAdminState::MaxPrefixLatched as i32
+            && !n.last_error.is_empty();
+        rows.line(
+            0,
+            if latched {
+                format!("Inbound Prefix Limits (now, after: {}):", n.last_error)
+            } else {
+                "Inbound Prefix Limits:".to_string()
+            },
+        );
         for row in &n.inbound_prefix_limits {
             let blocking = row
                 .reason
@@ -2366,6 +2381,11 @@ mod tests {
                 None => assert!(!detail.contains("Admin State:"), "{admin:?}: {detail}"),
             }
             assert!(detail.contains(error_label), "{admin:?}: {detail}");
+            assert_eq!(
+                detail.contains("Inbound Prefix Limits (now, after: hold timer expired):"),
+                admin == Admin::MaxPrefixLatched,
+                "{detail}"
+            );
             let row = serde_json::to_value(json_neighbor(&state)).unwrap();
             let captured = captured_neighbor_detail(&state);
             for json in [&row, &captured] {
@@ -3194,10 +3214,11 @@ Negotiation:                 negotiated
   Outbound Max Message:      109 bytes
   Notification GR:           true
   Negotiated Families:       families-value
-  Graceful Restart:          peer capable; helper active
+  GR When Peer Restarts:     peer capable; helper active
     Peer Families:           peer_families-value
     Peer Restart Time:       0s
     Effective Retention:     103s
+  GR When We Restart:        listed by `rbgp prepare-restart` (`--cancel` undoes it)
 Peer Group:                  peer_group-value
 RR Client:                   true
 Route Server Client:         false

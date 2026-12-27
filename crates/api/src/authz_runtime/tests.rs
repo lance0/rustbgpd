@@ -822,6 +822,7 @@ async fn aspa_diagnostics_require_authenticated_sensitive_read_access() {
     for method in ["LookupAspa", "VerifyAsPath"] {
         for (ceiling, token, expected) in [
             (AuthTier::SensitiveRead, "Bearer secret", None),
+            (AuthTier::SensitiveRead, "bearer secret", None),
             (
                 AuthTier::Read,
                 "Bearer secret",

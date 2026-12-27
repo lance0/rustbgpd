@@ -663,6 +663,10 @@ impl PeerManager {
             &classification.unsupported_sections,
             &classification.restart_required_sections,
         );
+        human_text.push_str(&crate::config::mixed_transaction_note(
+            operational_diff,
+            &classification.unsupported_sections,
+        ));
         if status == RuntimeConfigTransactionStatus::Committable {
             human_text.push_str(&crate::config::plan_summary_line(operational_diff));
             human_text.push('\n');

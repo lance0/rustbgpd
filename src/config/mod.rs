@@ -2715,6 +2715,7 @@ pub enum GrpcMaxTier {
 }
 
 pub(crate) const TRANSACTION_FIB_SECTION: &str = "[[fib_tables]]";
+const TRANSACTION_MIXED_FAMILIES: &str = "mixed transaction families";
 pub(crate) const TRANSACTION_DYNAMIC_SECTION: &str = "[[dynamic_neighbors]]";
 pub(crate) const TRANSACTION_NEIGHBOR_ADD_SECTION: &str = "[[neighbors]] add";
 pub(crate) const TRANSACTION_NEIGHBOR_DELETE_SECTION: &str = "[[neighbors]] delete";
@@ -5514,7 +5515,7 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
     if !transaction_sections_are_one_family(&class.supported_sections) {
         class
             .unsupported_sections
-            .push("mixed transaction families".to_string());
+            .push(TRANSACTION_MIXED_FAMILIES.to_string());
     }
     if diff.policy.rpol_changed {
         push_transaction_external_policy_inputs_reason(&mut class);
@@ -5703,6 +5704,52 @@ pub(crate) fn next_session_note(sections: &[String]) -> String {
         "{}: applies at each neighbor's next session; reset a neighbor to use it now.\n",
         named.join(", ")
     )
+}
+
+/// Which neighbors a refused mixed transaction changes, and what to do instead.
+/// The section list keeps its short text: clients join and split it.
+pub(crate) fn mixed_transaction_note(diff: &ConfigDiff, unsupported: &[String]) -> String {
+    use std::fmt::Write as _;
+    const SHOWN: usize = 10;
+    if !(unsupported.iter()).any(|section| section == TRANSACTION_MIXED_FAMILIES) {
+        return String::new();
+    }
+    let changed: Vec<(String, Vec<&str>)> = (diff.neighbors.changed.iter())
+        .map(|neighbor| {
+            let fields = neighbor.changes.iter().map(|change| change.field.as_ref());
+            let name = scoped_neighbor_label(&neighbor.address, neighbor.interface.as_deref());
+            (name, fields.collect())
+        })
+        .collect();
+    let own_policy = (changed.iter().flat_map(|(_, fields)| fields))
+        .any(|field| field.starts_with("import_policy") || field.starts_with("export_policy"));
+    let added = (diff.neighbors.added.iter())
+        .map(|new| scoped_neighbor_label(&new.address, new.interface.as_deref()) + " (added)");
+    let removed = (diff.neighbors.removed.iter()).map(|old| format!("{old} (removed)"));
+    let neighbors: Vec<String> = (changed.iter())
+        .map(|(neighbor, fields)| format!("{neighbor} ({})", fields.join(", ")))
+        .chain(added)
+        .chain(removed)
+        .collect();
+    let mut note = "One transaction can change only one of these: [[neighbors]], \
+                    [[dynamic_neighbors]], [[fib_tables]], or policy and peer groups.\n"
+        .to_string();
+    if !neighbors.is_empty() {
+        note.push_str("Neighbors in this change: ");
+        note.push_str(&neighbors[..neighbors.len().min(SHOWN)].join("; "));
+        if let Some(more @ 1..) = neighbors.len().checked_sub(SHOWN) {
+            let _ = write!(note, "; and {more} more");
+        }
+        note.push('\n');
+    }
+    note.push_str(if own_policy {
+        "A neighbor's own policy or chain counts as policy. Change the policy, peer group or \
+         global chain that it uses, or edit the daemon's config file and run `rbgp reload`. See \
+         docs/reference/operations.md, \"The transactional quartet\".\n"
+    } else {
+        "Apply them one after the other, or edit the daemon's config file and run `rbgp reload`.\n"
+    });
+    note
 }
 
 /// Says that a transaction changes only the config file, and how.

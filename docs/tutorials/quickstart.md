@@ -223,7 +223,10 @@ Plan: 1 to change · 1 session will reset
 ## 4. Verify
 
 The `lab` profile (and `examples/minimal/config.toml`) uses `/tmp/rustbgpd` as
-its runtime state directory, so point the CLI at that socket. gRPC access and
+its runtime state directory, so point the CLI at that socket. If you put the
+state somewhere else, check every parent directory of the socket: one that its
+group or others can write to is refused, unless it is sticky like `/tmp`
+([rules](../reference/security.md#unix-socket-path-integrity)). gRPC access and
 authorization need no configuration here: the local socket is owner-only, so its
 clients are authorized as the implicit `local-operator` principal — even a
 config with no gRPC or `[security.grpc]` section at all gets this listener by

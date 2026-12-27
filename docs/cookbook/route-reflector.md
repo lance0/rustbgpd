@@ -167,6 +167,10 @@ sed -i 's#^path = "/var/lib/rustbgpd/grpc.sock"#path = "/tmp/rustbgpd/grpc.sock"
 rustbgpd rr.toml
 ```
 
+`listen_port` changes only where the daemon listens. It always dials neighbors
+on port 179, and no neighbor setting changes that. In this lab the clients
+therefore either dial port 1179 or listen on 179 themselves.
+
 In the second terminal, export the socket for your path (both options are
 shown at the start of [Verify](#verify)).
 
@@ -201,7 +205,10 @@ Then:
 $ rbgp neighbor
 ```
 
-Expect one row per client in `Established`. The per-peer detail view
+Expect one row per client in `Established`. If a client receives nothing
+(`Tx Pfx` 0), look for `RR Client: false` in its detail view: without
+`route_reflector_client = true`, on the neighbor or its peer group, routes from
+one iBGP peer do not go to another. The per-peer detail view also
 carries the update-group membership: uniform clients share a
 `group:N` id; a peer on the per-peer fallback shows its reason
 instead:
