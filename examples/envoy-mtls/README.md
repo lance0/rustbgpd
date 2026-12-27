@@ -78,6 +78,9 @@ not a socket directly in `/tmp`. See
 
 ## Example client call
 
+Run this on the operator host. Replace `envoy.example.net` with the name of the
+Envoy host. It must match a name in the server certificate.
+
 ```bash
 grpcurl \
   -cacert /etc/controller/ca.crt \
@@ -85,7 +88,7 @@ grpcurl \
   -key /etc/controller/client.key \
   -import-path . \
   -proto proto/rustbgpd.proto \
-  localhost:50052 \
+  envoy.example.net:50052 \
   rustbgpd.v1.ControlService/GetHealth
 ```
 

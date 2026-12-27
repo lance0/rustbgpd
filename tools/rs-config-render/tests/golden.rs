@@ -1966,6 +1966,37 @@ fn matched_terms(source: &str, policy: &str, test: &str) -> Vec<String> {
 }
 
 #[test]
+/// Load-bearing: prefixes shorter than 2000::/3 are outside the global unicast
+/// space, with or without an IPv6 length window that also covers them.
+fn short_ipv6_prefixes_are_not_global_unicast_without_a_length_window() {
+    let mut open = healthy_value();
+    set_path(
+        &mut open,
+        &["cfg", "filtering", "ipv6_pref_len"],
+        serde_yaml::Value::Null,
+    );
+    for (value, window) in [(healthy_value(), true), (open, false)] {
+        let rendered = render(&to_yaml(&value), &rtr_options()).unwrap();
+        let hygiene = &rendered.files["policy/rs-hygiene.rpol"];
+        assert_eq!(hygiene.contains("rs-v6-len-outside-window"), window);
+        for prefix in ["::/0", "::/1", "8000::/1", "::/2", "c000::/2"] {
+            let terms = matched_terms(
+                hygiene,
+                "rs-hygiene",
+                &format!(
+                    "test short {{ route {{ prefix {prefix} }} expect rs-hygiene == reject }}"
+                ),
+            );
+            assert_eq!(
+                terms.last().map(String::as_str),
+                Some("reject-v6-not-global-unicast"),
+                "{prefix}"
+            );
+        }
+    }
+}
+
+#[test]
 /// Load-bearing: `use_rpki_roas_as_route_objects` accepts a route whose origin
 /// is in the client's AS-SET and whose prefix has a valid ROA but no IRR route
 /// object, ahead of the white list and IRR enforcement (arouteserver 1.23.2

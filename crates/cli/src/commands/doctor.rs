@@ -265,10 +265,13 @@ impl Bundle {
             }
         };
         // A full filesystem can allow creation but fail on the first write
-        // or the gzip trailer. Leave no partial archive behind.
-        self.write_tar_gz(&mut file, &name).inspect_err(|_| {
-            let _ = fs::remove_file(&path);
-        })?;
+        // or the gzip trailer, or report the lost write only when synced.
+        // Leave no partial archive behind.
+        self.write_tar_gz(&mut file, &name)
+            .and_then(|()| file.sync_all())
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&path);
+            })?;
         Ok(path)
     }
 

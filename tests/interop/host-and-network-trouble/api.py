@@ -84,17 +84,18 @@ class Api:
         self.neighbors = rpc.NeighborServiceStub(self.channel)
         self.rib = rpc.RibServiceStub(self.channel)
         self.inject = rpc.InjectionServiceStub(self.channel)
+        self.rpki = rpc.RpkiServiceStub(self.channel)
 
     async def plan(self, text):
         return await self.cfg.PlanConfigTransaction(pb.PlanConfigTransactionRequest(candidate_toml=text))
 
-    async def apply(self, text, confirm='', refuse=False):
+    async def apply(self, text, confirm='', refuse=False, timeout=3):
         plan = await self.plan(text)
         assert plan.status == 2, plan
         try:
             row = await self.cfg.ApplyConfigTransaction(pb.ApplyConfigTransactionRequest(
                 candidate_toml=text, expected_runtime_snapshot_token=plan.runtime_snapshot_token,
-                confirm_id=confirm, confirm_timeout_seconds=3 if confirm else 0))
+                confirm_id=confirm, confirm_timeout_seconds=timeout if confirm else 0))
         except grpc.aio.AioRpcError as e:
             assert refuse and e.code() == grpc.StatusCode.FAILED_PRECONDITION, e
             assert re.search('space|permission|read-only', str(e.details()), re.I), e
@@ -114,6 +115,23 @@ class Api:
             else:
                 assert plan.status == 3 and 'address' in str(plan), plan
 
+    async def origin(self):
+        row = await self.rpki.ValidateRouteOrigin(pb.ValidateRouteOriginRequest(
+            prefix='192.0.2.0', prefix_length=24, origin_asn=65000))
+        assert row.validation == pb.ROUTE_ORIGIN_VALIDATION_VALID and row.complete, row
+        assert [(v.prefix, v.prefix_length, v.max_length, v.origin_asn, v.authorizes)
+                for v in row.covering_vrps] == [('192.0.2.0', 24, 24, 65000, True)], row
+
+    async def accepted(self, session, serial):
+        caches = (await self.rpki.ListCaches(pb.ListRpkiCachesRequest())).caches
+        assert len(caches) == 1, caches
+        row = caches[0]
+        return row.connected and (row.accepted.session_id, row.accepted.serial) == (session, serial)
+
+    async def last_event(self):
+        events = (await self.rib.ListRouteEvents(pb.ListRouteEventsRequest(limit=1))).events
+        return events[-1].event_id
+
     async def recovered(self, peers):
         rows = (await self.neighbors.ListNeighbors(pb.ListNeighborsRequest())).neighbors
         if len(rows) != 4 or any(n.state != 6 or n.stale for n in rows):
@@ -130,9 +148,15 @@ class Api:
         for peer in peers.all:
             page = await self.rib.ListAdvertisedRoutes(pb.ListRoutesRequest(
                 neighbor_address=peer.addr, page_size=1000))
-            keys = {f'{r.prefix}/{r.prefix_length}' for r in page.routes}
-            if page.next_page_token or len(keys) != len(page.routes) or keys != peer.table.keys():
+            shown = {f'{r.prefix}/{r.prefix_length}': (r.origin, list(r.as_path), r.next_hop, r.local_pref)
+                    for r in page.routes}
+            if page.next_page_token or len(shown) != len(page.routes) or shown.keys() != peer.table.keys():
                 return False
+            # This view shows the preference in effect, 100 without the attribute. The
+            # reflection attributes are added when encoding and are not part of it.
+            for key, wire in peer.table.items():
+                want = (wire['origin'], wire['path'], wire['nh'], wire.get('lp', 100))
+                assert shown[key] == want, (peer.addr, key, shown[key], want)
         return all(n.prefixes_received == counts[n.config.address] and
                    n.prefixes_sent == len(best) - counts[n.config.address] for n in rows)
 
@@ -142,14 +166,16 @@ class Api:
                                    next_hop='192.0.2.9', communities=[0xffffff02]),
             lease=pb.InjectionLease(owner='clock', lease_seconds=5)))
 
-    async def shifted(self, delta):
+    async def shifted(self, delta, before):
         leases = (await self.inject.ListInjectionLeases(pb.ListInjectionLeasesRequest())).leases
         assert len(leases) == 1 and 0 < leases[0].lease_remaining_ms <= 5000, leases
         dates = subprocess.check_output(['openssl', 'x509', '-in', '/run/lab/cert', '-noout', '-dates'], text=True)
         begin, end = (ssl.cert_time_to_seconds(line.split('=', 1)[1]) for line in dates.splitlines())
         assert await tls() == (begin <= int(time.time()) + delta <= end), delta
         events = (await self.rib.ListRouteEvents(pb.ListRouteEventsRequest(limit=100))).events
-        assert any(abs(e.timestamp_unix_ms / 1000 - time.time() - delta) < 2 for e in events), delta
+        # The caller changed a route after the shift. Older events carry the true time.
+        new = [e.timestamp_unix_ms / 1000 for e in events if e.event_id > before]
+        assert new and all(abs(when - time.time() - delta) < 2 for when in new), (delta, before, new)
         assert all(a.event_id < b.event_id for a, b in zip(events, events[1:])), events[-3:]
         status = await self.cfg.GetConfigTransactionStatus(pb.GetConfigTransactionStatusRequest())
         assert status.confirmation.status == 2, status

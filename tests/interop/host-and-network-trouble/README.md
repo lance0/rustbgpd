@@ -35,7 +35,8 @@ repeats one fault; `--kill` forces a crash. Packet loss and scheduling vary.
   source. In-flight withdrawals can lag. After repair all four wire tables,
   received, best and advertised routes, prefix counts, session states, VRPs
   and saved and running configuration must agree. The lab checks the saved
-  bytes before making another change, including after [boot revert](../../../docs/reference/operations.md).
+  bytes before making another change. A crash during a trial edit must also count
+  one [boot revert](../../../docs/reference/operations.md) in the new process.
 - BGP egress sees 1–20% loss, delay with reordering or duplication. Separate
   filters silently drop packets over 600 bytes or cut one direction. Check
   filter traffic, not an exact loss fraction. Reset halfway through 256 routes.
@@ -66,7 +67,8 @@ repeats one fault; `--kill` forces a crash. Packet loss and scheduling vary.
   is not a disk latency target.
 - Hold an RTR reply or restart the cache with a new session ID. Validation
   keeps the “last accepted VRPs and ASPAs until replacement, expiry or flush”
-  (one VRP here). Stop reading BMP or leave a [watch](../../../docs/reference/api.md)
+  (one VRP here, queried during and after the fault). The daemon must then report the
+  new session and serial as accepted. Stop reading BMP or leave a [watch](../../../docs/reference/api.md)
   unread: “Slow live-stream consumers do not block the daemon.” Check resumed
   monitoring and watch release, not queue overflow. Both collector addresses
   must be numeric; the planner rejects DNS names before resolution.

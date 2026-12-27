@@ -29,12 +29,12 @@ collectors = [{{ address = "{HOST}:11019", reconnect_interval = 1 }}]
         self.gate, self.waiting = asyncio.Event(), asyncio.Event()
         self.gate.set()
         self.session = self.serial = 1
-        self.cache, self.collector = {}, {}
+        self.cache, self.collector = set(), {}
         self.rtr = await asyncio.start_server(self.answer, HOST, 3323)
         self.bmp = await asyncio.start_server(self.collect, HOST, 11019)
 
     async def answer(self, reader, writer):
-        self.cache[writer] = None
+        self.cache.add(writer)
         try:
             while True:
                 ver, kind, sid, size = struct.unpack('!BBHI', await reader.readexactly(8))
@@ -51,11 +51,10 @@ collectors = [{{ address = "{HOST}:11019", reconnect_interval = 1 }}]
                     writer.write(pdu(4, 0, struct.pack('!BBBxII', 1, 24, 24, 0xc0000200, 65000)))
                 writer.write(pdu(7, self.session, struct.pack('!IIII', self.serial, 5, 1, 600)))
                 await writer.drain()
-                self.cache[writer] = (self.session, self.serial)
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
         finally:
-            del self.cache[writer]
+            self.cache.discard(writer)
             writer.close()
 
     async def collect(self, reader, writer):
@@ -73,8 +72,9 @@ collectors = [{{ address = "{HOST}:11019", reconnect_interval = 1 }}]
             del self.collector[writer]
             writer.close()
 
-    async def healthy(self):
-        return (self.session, self.serial) in self.cache.values() and any(self.collector.values())
+    async def healthy(self, api):
+        # Sending End of Data does not show that the daemon accepted it.
+        return any(self.collector.values()) and await api.accepted(self.session, self.serial)
 
     @asynccontextmanager
     async def fault(self, name):
