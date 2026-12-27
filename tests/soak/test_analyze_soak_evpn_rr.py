@@ -222,7 +222,8 @@ CLEAN_DAEMON = daemon_record("daemon ready", 70) + daemon_record(
 
 
 def run_analyzer(rows=None, cycles=None, meta=None, management=None,
-                 snapshots_blob=CLEAN_SNAPSHOTS, daemon=CLEAN_DAEMON, fields=FIELDS):
+                 snapshots_blob=CLEAN_SNAPSHOTS, daemon=CLEAN_DAEMON, fields=FIELDS,
+                 probe=None):
     meta = smoke_meta() if meta is None else meta
     with tempfile.TemporaryDirectory() as tmp:
         run_dir = Path(tmp)
@@ -238,6 +239,8 @@ def run_analyzer(rows=None, cycles=None, meta=None, management=None,
         if snapshots_blob is not None:
             (run_dir / "metrics-snapshots.txt.gz").write_bytes(snapshots_blob)
         (run_dir / "rustbgpd.log").write_bytes(daemon)
+        if probe is not None:
+            (run_dir / "probe.jsonl").write_bytes(probe)
         result = subprocess.run(
             ["python3", str(ANALYZER), str(run_dir)],
             text=True, capture_output=True, check=False,
@@ -503,6 +506,10 @@ class EvpnRrAnalyzerContracts(unittest.TestCase):
         gate = self.assert_only_failure("sent_counters_monotone", snapshots_blob=blob)
         self.assertEqual(gate["value"]["decreases"][0]["to"], 3.0)
 
+    def test_nonfinite_sent_counter_cannot_hide_a_reset(self):
+        blob = snapshots([{"127.1.0.1": 10}, {"127.1.0.1": "NaN"}, {"127.1.0.1": 2}])
+        self.assert_only_failure("sent_counters_monotone", snapshots_blob=blob)
+
     def test_vanished_sent_series_fails(self):
         blob = snapshots([{"127.1.0.1": 10, "127.1.0.2": 10}, {"127.1.0.1": 20}])
         self.assert_only_failure("sent_counters_monotone", snapshots_blob=blob)
@@ -539,6 +546,225 @@ class EvpnRrAnalyzerContracts(unittest.TestCase):
                 del meta[key]
                 result, _ = run_analyzer(meta=meta)
                 self.assertEqual(result.returncode, 2)
+
+
+REFLECTOR_FIELDS = [*FIELDS, "livez_code", "livez_ms", "log_drops", "refresh_stale"]
+
+
+def reflector_cycles(checks=(40, 120, 200)):
+    """Three rounds. The runner copies each round's lines together."""
+    lines = []
+    for n, check in enumerate(checks, 1):
+        copied = int(check) + 1
+        replay = (50, 40, 0)[n - 1]
+        for i, name in enumerate((
+                "churn", "late", "home", "away", "back", "sticky", "rtc_off", "rtc_return", "rtc_on",
+                "deny", "permit", "pending", "expired", "clear", "gr_replay", "gr_restore",
+                "llgr_replay", "llgr_restore")):
+            if name in ("late", "rtc_return", "gr_replay", "llgr_replay"):
+                index, client = {"late": (1, 11), "rtc_return": (2, 6),
+                                 "gr_replay": (3, 1), "llgr_replay": (4, 2)}[name]
+                flap = f"evpn_flap n={(n - 1) * 4 + index} client={client}"
+                lines.append(cline(copied, f"{flap} down wall_us={wall_us(check - 2)}"))
+                lines.append(cline(copied, f"{flap} up wall_us={wall_us(check - 1)} reestablish_ms=1000"))
+            if name in ("deny", "permit"):
+                reload = 2 * n - int(name == "deny")
+                lines.extend(cline(copied, f"reload {reload} {state}") for state in ("issued", "complete"))
+            extra = {
+                "churn": " plain=1 enhanced=1 paused_ms=1000 slow_cycles=2 writer_bytes=1 "
+                         "refreshed_ms=1",
+                "late": " eor=1",
+                "rtc_return": " eor=1",
+                "gr_replay": f" stale=50 replay={replay} eor=1",
+                "llgr_replay": f" stale=50 replay={replay} eor=1",
+            }.get(name, "")
+            lines.append(cline(copied, f"evpn_step n={n} step={name} receivers={PEERS} "
+                               f"check_wall_us={wall_us(check) - (18 - i) * 1000} converge_ms=1{extra}"))
+        lines.append(cline(copied, epoch_line(n, check_wall_us=wall_us(check), flap_client=11,
+                                              reload=2 * n, churn_events=20 * PEERS)))
+    lines.append(cline(240, receipt_line(epochs=3, converged_epochs=3, flaps=12, reloads=6)))
+    return lines
+
+
+def probe_record(event, t, seconds=0.01, **fields):
+    return (json.dumps({"event": event, "t": T0.timestamp() + t, "start": T0.timestamp() + t - seconds,
+                        "seconds": seconds, **fields}) + "\n").encode()
+
+
+def probe_records(waits=range(1, 241), ready=range(1, 241)):
+    return (b"".join(probe_record("wait", t, seen=True) for t in waits)
+            + b"".join(probe_record("readyz", t) for t in ready))
+
+
+def reflector_run():
+    meta = smoke_meta(reflector_version=1, epoch_sec=80, planned_epochs=3,
+                      flap_every=1, reload_every=1, planned_flaps=12, planned_reloads=6)
+    rows = smoke_rows()
+    for row in rows:
+        elapsed = row["elapsed_sec"]
+        row.update(established=PEERS + 2, livez_code=200, livez_ms=2.0, log_drops=0,
+                   refresh_stale=5 if elapsed == 30 else 0,
+                   flaps_total=4 * sum(elapsed >= t for t in (40, 120, 200)))
+    return dict(meta=meta, cycles=reflector_cycles(), rows=rows, fields=REFLECTOR_FIELDS,
+                management=management_jsonl({**meta, "peers": PEERS + 2}), probe=probe_records())
+
+
+class ReflectorContracts(unittest.TestCase):
+    def failure(self, gate, **over):
+        result, payload = run_analyzer(**{**reflector_run(), **over})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertFalse(payload["gates"][gate]["pass"], gate)
+        return payload["gates"][gate]
+
+    def test_complete_three_round_rotation(self):
+        run = reflector_run()
+        run["rows"][4].update(established=PEERS + 1, livez_ms=1000)
+        result, payload = run_analyzer(**run)
+        self.assertEqual(result.returncode, 0, payload or result.stderr)
+        self.assertEqual(payload["gates"]["progress"]["value"]["longest_gap_sec"], 80)
+
+    def test_rss_ceiling_follows_the_current_rounds(self):
+        rows = reflector_run()["rows"]
+        rows[4]["rss_mb"] = 1700.0
+        self.assertEqual(self.failure("rss_peak_mb", rows=rows)["limit"], 1700.0)
+
+    def test_version_cannot_be_stripped_or_unknown(self):
+        for evidence in (dict(probe=b""), dict(cycles=reflector_cycles())):
+            result, _ = run_analyzer(**evidence)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("reflector_version", result.stderr)
+        for edits in (dict(reflector_version=True), dict(reflector_version=2), dict(flap_every=3),
+                      dict(reload_every=2), dict(planned_reloads=3), dict(planned_flaps=3),
+                      dict(expected_per_client=EXPECTED - 1), dict(peers=11),
+                      dict(planned_epochs=2, epoch_sec=120, planned_flaps=8, planned_reloads=4)):
+            with self.subTest(edits=edits):
+                run = reflector_run()
+                run["meta"].update(edits)
+                result, _ = run_analyzer(**run)
+                self.assertEqual(result.returncode, 2)
+
+    def test_round_must_check_each_step_once_in_order(self):
+        lines = reflector_cycles()
+        i = next(i for i, line in enumerate(lines) if "n=2 step=away " in line)
+        for replacement in ([], [lines[i], lines[i]], [lines[i].replace("away", "home")]):
+            self.failure("evpn_steps", cycles=lines[:i] + replacement + lines[i + 1:])
+        lines[i], lines[i + 1] = lines[i + 1], lines[i]
+        self.failure("evpn_steps", cycles=lines)
+
+    def test_step_evidence_is_checked_each_round(self):
+        for which, before, after in (
+                ("n=1 step=churn ", "plain=1", "plain=0"),
+                ("n=2 step=churn ", "enhanced=1", ""),
+                ("n=3 step=churn ", "paused_ms=1000", "paused_ms=999"),
+                ("n=2 step=churn ", "slow_cycles=2", "slow_cycles=1"),
+                ("n=1 step=churn ", "writer_bytes=1", "writer_bytes=0"),
+                ("n=3 step=churn ", "writer_bytes=1", ""),
+                ("n=2 step=churn ", "refreshed_ms=1", "refreshed_ms=10001"),
+                ("n=1 step=churn ", "refreshed_ms=1", ""),
+                ("n=3 step=late ", "eor=1", "eor=0"),
+                ("n=2 step=rtc_return ", "eor=1", ""),
+                ("n=1 step=gr_replay ", "stale=50", "stale=49"),
+                ("n=2 step=llgr_replay ", "replay=40", "replay=50"),
+                ("n=3 step=gr_replay ", "replay=0", "replay=40"),
+                ("n=1 step=llgr_replay ", "eor=1", ""),
+                ("n=1 step=sticky ", "receivers=12", "receivers=11"),
+                ("n=3 step=pending ", "n=3", "n=2"),
+                ("n=1 step=rtc_on ", "converge_ms=1", "converge_ms=10001"),
+                ("n=1 step=churn ", "converge_ms=1", "converge_ms=10001"),
+                ("n=2 step=permit ", "converge_ms=1", "converge_ms=-1"),
+                ("n=2 step=back ", "check_wall_us=", "other="),
+                ("n=3 step=expired ", "check_wall_us=", "check_wall_us=0 other="),
+                ("n=2 step=home ", "check_wall_us=", f"check_wall_us={wall_us(125)} other=")):
+            with self.subTest(which=which, before=before):
+                lines = [line.replace(before, after) if which in line else line for line in reflector_cycles()]
+                self.failure("evpn_steps", cycles=lines)
+
+    def test_invalid_or_ambiguous_cycle_evidence(self):
+        for replacement in ("plain=1.5", "plain=0 plain=1"):
+            lines = [line.replace("plain=1", replacement) for line in reflector_cycles()]
+            result, _ = run_analyzer(**{**reflector_run(), "cycles": lines})
+            self.assertEqual(result.returncode, 2)
+
+    def test_exact_schedule_and_multiplicity(self):
+        for old, new in (("n=5 client=11 ", "n=5 client=3 "), ("n=11 client=1 ", "n=11 client=2 "),
+                         ("reload 4 issued", "reload 3 issued")):
+            lines = [line.replace(old, new) for line in reflector_cycles()]
+            self.failure("evpn_steps", cycles=lines)
+        for event in ("n=3 client=1 down", "reload 5 complete"):
+            lines = reflector_cycles()
+            i = next(i for i, line in enumerate(lines) if event in line)
+            lines.insert(i, lines[i])
+            self.failure("evpn_steps", cycles=lines)
+        for old, new in (("churn_events=240", "churn_events=220"), ("flap_client=11", "flap_client=1"),
+                         ("reload=4", "reload=2")):
+            lines = [line.replace(old, new) for line in reflector_cycles()]
+            self.failure("evpn_convergence", cycles=lines)
+
+    def test_wall_clock_progress_including_edges_and_short_run(self):
+        for checks in ((141, 170, 200), (40, 181, 200), (20, 60, 99)):
+            gate = self.failure("progress", cycles=reflector_cycles(checks))
+            self.assertEqual(gate["value"]["longest_gap_sec"], 141)
+        rows = reflector_run()["rows"]
+        rows[-1]["elapsed_sec"] = 239
+        self.failure("progress", rows=rows)
+        rows[-1].update(elapsed_sec=240, timestamp=ts(239))
+        self.failure("progress", rows=rows)
+        meta = reflector_run()["meta"]
+        meta["measured_end_monotonic"] -= 1
+        self.failure("progress", meta=meta)
+
+    def test_probe_peers_are_part_of_wire_and_management_counts(self):
+        rows = reflector_run()["rows"]
+        rows[0]["established"] = PEERS + 1
+        self.failure("session_floor", rows=rows)
+        rows[0]["established"] = PEERS + 2
+        rows[4]["established"] = PEERS
+        self.failure("session_floor", rows=rows)
+        self.failure("management_evidence", management=management_jsonl(reflector_run()["meta"]))
+
+    def test_probe_evidence_missing_malformed_or_reports_failure(self):
+        for fault in (None, b"{", b'{"event":"wait","event":"readyz"}\n',
+                      probe_record("loss", 10), probe_record("finding", 10),
+                      probe_record("wait", 10, seconds=float("nan"), seen=True)):
+            with self.subTest(fault=fault):
+                self.failure("probe_evidence", probe=None if fault is None else probe_records() + fault)
+        self.failure("unrelated_client", probe=probe_records(waits=[]))
+        self.failure("probe_readyz", probe=probe_records(ready=[]))
+
+    def test_probe_seen_and_latency_limits(self):
+        for extra in ({}, {"seen": False}, {"seen": 1}, {"seen": True, "seconds": 1.0001}):
+            self.failure("unrelated_client", probe=probe_records() + probe_record("wait", 240.1, **extra))
+        self.failure("probe_readyz", probe=probe_records() + probe_record("readyz", 240.1, 1.0001))
+        # Three slow waits in 240 are enough to move the 99th percentile.
+        for seconds in (0.25, 0.2501):
+            probe = probe_records(waits=range(1, 238)) + b"".join(
+                probe_record("wait", t, seconds, seen=True) for t in (238, 239, 240))
+            result, payload = run_analyzer(**{**reflector_run(), "probe": probe})
+            self.assertEqual(payload["gates"]["unrelated_client"]["p99"], seconds)
+            self.assertEqual(result.returncode, int(seconds > 0.25))
+
+    def test_probe_gap_bound_includes_both_edges_and_each_series(self):
+        for hole in (range(1, 11), range(101, 111), range(230, 241)):
+            times = [t for t in range(1, 241) if t not in hole]
+            self.failure("unrelated_client", probe=probe_records(waits=times))
+            self.failure("probe_readyz", probe=probe_records(ready=times))
+        result, payload = run_analyzer(**{**reflector_run(), "probe": probe_records(range(10, 240, 10), range(10, 240, 10))})
+        self.assertEqual(result.returncode, 0, payload or result.stderr)
+
+    def test_liveness_drops_and_final_refresh_sweep(self):
+        for field, value, gate in (("livez_code", 503, "livez"), ("livez_ms", 1000.1, "livez"),
+                                   ("log_drops", 1, "log_drops"), ("refresh_stale", 1, "refresh_stale")):
+            rows = reflector_run()["rows"]
+            rows[-1 if field == "refresh_stale" else 1][field] = value
+            self.failure(gate, rows=rows)
+
+    def test_no_legacy_fallback_for_missing_current_samples(self):
+        for field in ("allocated_mb", "livez_code", "livez_ms", "log_drops", "refresh_stale"):
+            run = reflector_run()
+            run["fields"] = [f for f in REFLECTOR_FIELDS if f != field]
+            result, _ = run_analyzer(**run)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(field, result.stderr)
 
 
 if __name__ == "__main__":

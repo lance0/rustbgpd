@@ -12,6 +12,12 @@ outbound registration wait bound (max sampled oldest wait <= 300 s),
 late-window intern slope, no ABORT record, the daemon-log gate and every
 management-plane gate (with the EVPN operation set). Scenario-specific:
 
+  - reflector_version 1: ordered exact checks, restarts and policy changes
+    in every round, progress over the full sampled window, /livez, dropped
+    logs, refresh cleanup, and the independent client's wait and /readyz
+    streams in probe.jsonl. Only historical receipts without step or probe
+    evidence may omit the version.
+
   - late-window slope of jemalloc-allocated memory (samples.csv allocated_mb)
     under the shared 10 MB/h limit; the RSS slope is reported, not gated. A
     run recorded without the allocated_mb column keeps the RSS slope gate.
@@ -61,7 +67,7 @@ from pathlib import Path
 
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
-from flagship_daemon_log import analyze_daemon_log  # noqa: E402
+from flagship_daemon_log import analyze_daemon_log, reject_constant, unique_members  # noqa: E402
 
 _SPEC = importlib.util.spec_from_file_location(
     "rs_soak_analyzer", HERE / "analyze-soak-rs-flagship.py")
@@ -75,6 +81,8 @@ EVPN_PEER = "127.1.0.1"
 # Precommitted in soak-acceptance-gates.md scenario 12: 1.6x the 2,512 MB
 # peak (initial table dump; 2.15 GB steady) measured at the default shape.
 EVPN_RSS_PEAK_LIMIT_MB = 4096.0
+# The current rounds peak at 1,043 MB at the default shape; the same margin.
+REFLECTOR_RSS_PEAK_LIMIT_MB = 1700.0
 REUSED_GATES = (
     "min_samples", "msgs_sent_monotone", "readyz",
     "rss_late_slope_per_hour", "intern_late_slope_per_hour", "no_abort",
@@ -87,36 +95,93 @@ META_INTS = (
     "reload_every", "planned_flaps", "planned_reloads", "sample_interval_sec",
     "warmup_sec",
 )
+REFLECTOR_COLUMNS = {"allocated_mb", "livez_code", "livez_ms", "log_drops", "refresh_stale"}
+STEPS = (
+    "churn", "late", "home", "away", "back", "sticky", "rtc_off", "rtc_return",
+    "rtc_on", "deny", "permit", "pending", "expired", "clear", "gr_replay", "gr_restore",
+    "llgr_replay", "llgr_restore",
+)
+FLAP_CLIENTS = (11, 6, 1, 2)
+# A table normally settles in well under a second. Churn also waits this long
+# at most for the stopped reader to take its whole table.
+STEP_LIMIT_MS = 10_000
+# Same wait bounds and percentile convention as the hot-reload soak. Its analyzer
+# imports allocated_slope_gate from here, so don't import it back.
+# A wait is recorded about once a second and may not exceed one, so a
+# longer silence means that the probe itself stopped measuring.
+PROBE_GAP_SEC = 10
+WAIT_LIMIT_SEC = 1.0
+WAIT_P99_SEC = 0.25
 DEFERRED_MESSAGE = "outbound channel full \u2014 EVPN update deferred"
 KV_RE = re.compile(r"(\w+)=(-?\d+)")
 SENT_RE = re.compile(r"^bgp_messages_sent_total\{(?P<labels>[^}]*)\} (?P<value>\S+)$")
 
 
-def kv(body: str) -> dict[str, int]:
-    return {key: int(value) for key, value in KV_RE.findall(body)}
+def kv(body: str, current: bool) -> dict:
+    if not current:
+        return {key: int(value) for key, value in KV_RE.findall(body)}
+    # Don't turn a truncated value like "1.5" into 1 or let a second
+    # occurrence of a field hide a failure.
+    kind, *tokens = body.split()
+    fields = {}
+    for token in tokens:
+        key, _, value = token.partition("=")
+        if kind == "evpn_flap" and token in ("down", "up"):
+            key, value = "state", token
+        elif kind != "evpn_step" or key != "step":
+            if not KV_RE.fullmatch(token):
+                raise ValueError(f"{kind}: invalid field {token!r}")
+            value = int(value)
+        if key in fields:
+            raise ValueError(f"{kind}: duplicate {key}")
+        fields[key] = value
+    return fields
 
 
-def parse_evpn_cycles(lines: list[str]) -> dict:
+def parse_evpn_cycles(lines: list[str], current: bool) -> dict:
     epochs: list[dict] = []
     receipts: list[dict] = []
     flaps: dict[int, dict] = {}
     lost: list[str] = []
-    for raw in lines:
+    steps, resets, reloads = [], [], []
+    previous = 0
+    for line, raw in enumerate(lines, 1):
         m = rs.CYCLE_RE.match(raw.strip())
         if not m:
+            if current:
+                raise ValueError(f"cycles.log:{line}: missing timestamp")
             continue
         ts = rs.parse_ts(m.group("ts"))
         body = m.group("body")
+        if current and ts < previous:
+            raise ValueError(f"cycles.log:{line}: timestamp went backwards")
+        previous = ts
+        if current and receipts and body.startswith(("evpn_step ", "evpn_epoch ", "evpn_flap ", "reload ")):
+            raise ValueError(f"cycles.log:{line}: workload after terminal receipt")
         if body.startswith("evpn_epoch "):
-            epochs.append({**kv(body), "_ts": ts})
+            epoch = kv(body, current)
+            epoch["_ts"] = ts
+            if current:
+                # Keep multiplicity and order: the maps below collapse duplicate events.
+                epoch.update(_steps=steps, _resets=resets, _reloads=reloads)
+                steps, resets, reloads = [], [], []
+            epochs.append(epoch)
+        elif current and body.startswith("evpn_step "):
+            steps.append({**kv(body, current), "_ts": ts})
+        elif current and body.startswith("reload "):
+            reloads.append(body)
         elif body.startswith("evpn_receipt "):
-            receipts.append(kv(body))
+            receipts.append(kv(body, current))
         elif body.startswith("evpn_session_lost "):
             lost.append(body)
         elif body.startswith("evpn_flap "):
-            fields = kv(body)
-            state = "up" if " up " in body else "down" if " down " in body else None
+            fields = kv(body, current)
             n = fields.get("n")
+            if current:
+                state = fields.get("state")
+                resets.append((n, fields.get("client"), state))
+            else:
+                state = "up" if " up " in body else "down" if " down " in body else None
             if n is None or state is None:
                 continue
             flap = flaps.setdefault(n, {})
@@ -126,6 +191,10 @@ def parse_evpn_cycles(lines: list[str]) -> dict:
             flap[state] = ts
             if state == "up":
                 flap["reestablish_ms"] = fields.get("reestablish_ms")
+        elif current and body.startswith("evpn_"):
+            raise ValueError(f"cycles.log:{line}: unknown or incomplete EVPN record")
+    if current and (steps or resets or reloads):
+        raise ValueError("cycles.log: workload without closing epoch")
     return {"epochs": epochs, "receipts": receipts, "flaps": flaps, "lost": lost}
 
 
@@ -143,6 +212,8 @@ def epoch_defects(e: dict, meta: dict) -> list[str]:
         "self_reflected": 0,
         "churn_events": per_client * (clients - 1 if flap_due else clients),
     }
+    if "reflector_version" in meta:
+        want.update(churn_events=per_client * clients, flap_client=11, reload=2 * (n or 0))
     bad = [f"{k}={e.get(k)} expected {v}" for k, v in want.items() if e.get(k) != v]
     if (e.get("flap_client", -1) != -1) != flap_due or e.get("flap_client") == 0:
         bad.append(f"flap_client={e.get('flap_client')} (flap due: {flap_due})")
@@ -151,8 +222,8 @@ def epoch_defects(e: dict, meta: dict) -> list[str]:
     if not isinstance(e.get("check_wall_us"), int) or e["check_wall_us"] <= 0:
         bad.append(f"check_wall_us={e.get('check_wall_us')} (driver check time missing)")
     ms = e.get("converge_ms")
-    if ms is None or ms > meta["converge_cap_sec"] * 1000:
-        bad.append(f"converge_ms={ms} > cap {meta['converge_cap_sec'] * 1000}")
+    if ms is None or not 0 <= ms <= meta["converge_cap_sec"] * 1000:
+        bad.append(f"converge_ms={ms} outside 0..{meta['converge_cap_sec'] * 1000}")
     return bad
 
 
@@ -214,8 +285,8 @@ def check_flaps(flaps: dict[int, dict], meta: dict) -> dict:
                 or not 0 < flap["client"] < meta["peers"]:
             bad.append(f"client={flap.get('client')}")
         ms = flap.get("reestablish_ms")
-        if ms is None or ms > bound_ms:
-            bad.append(f"reestablish_ms={ms} > {bound_ms}")
+        if ms is None or not 0 <= ms <= bound_ms:
+            bad.append(f"reestablish_ms={ms} outside 0..{bound_ms}")
         if "down" in flap and "up" in flap and flap["up"] < flap["down"]:
             bad.append("up precedes down")
         if bad and len(defects) < 20:
@@ -235,7 +306,7 @@ def session_floor(rows: list[dict], flaps: dict[int, dict], meta: dict) -> dict:
     for row in rows:
         elapsed = float(row["elapsed_sec"])
         established = int(row["established"])
-        if elapsed < meta["warmup_sec"] or established == meta["peers"]:
+        if established == meta["peers"] or ("reflector_version" not in meta and elapsed < meta["warmup_sec"]):
             continue
         stamp = rs.parse_ts(row["timestamp"])
         if established == meta["peers"] - 1 and any(lo <= stamp <= hi for lo, hi in windows):
@@ -257,7 +328,10 @@ def sent_series_monotone(path: Path) -> dict:
                     continue
                 m = SENT_RE.match(line.rstrip("\n"))
                 if m and snapshots:
-                    snapshots[-1][m.group("labels")] = float(m.group("value"))
+                    value = rs.safe_float(m.group("value"))
+                    if value is None or value < 0:
+                        raise ValueError(f"invalid sent counter: {line.rstrip()}")
+                    snapshots[-1][m.group("labels")] = value
     except (OSError, EOFError, zlib.error, UnicodeDecodeError, ValueError) as exc:
         error = f"{type(exc).__name__}: {exc}"
     decreases, vanished = [], []
@@ -368,6 +442,161 @@ def allocated_slope_gate(rows: list[dict], min_slope_seconds: float) -> dict:
     }
 
 
+def check_rounds(epochs: list[dict], meta: dict, start: float, end: float) -> dict:
+    """Every step belongs to the round it precedes, not just to the run."""
+    defects = []
+    slowest = {}
+    total = meta["type2_per_client"] + meta["type5_per_client"]
+    previous = int(start) * 1_000_000
+    for n, epoch in enumerate(epochs, 1):
+        resets = [(len(FLAP_CLIENTS) * (n - 1) + i, client, state)
+                  for i, client in enumerate(FLAP_CLIENTS, 1) for state in ("down", "up")]
+        reloads = [f"reload {i} {state}" for i in (2 * n - 1, 2 * n)
+                   for state in ("issued", "complete")]
+        if epoch["_resets"] != resets:
+            defects.append(f"epoch {n}: wrong flap order {epoch['_resets'][:6]}")
+        if epoch["_reloads"] != reloads:
+            defects.append(f"epoch {n}: wrong reload order {epoch['_reloads'][:4]}")
+        names = tuple(s.get("step") for s in epoch["_steps"])
+        if names != STEPS:
+            defects.append(f"epoch {n}: steps {names[:20]} != {STEPS}")
+        replay = (total, meta["type2_per_client"], 0)[(n - 1) % 3]
+        for step in epoch["_steps"]:
+            name = step.get("step")
+            want = {"n": n, "receivers": meta["peers"]}
+            if name == "churn":
+                want.update(plain=1, enhanced=1)
+                if step.get("paused_ms", 0) < 1000 or step.get("slow_cycles", 0) < 2:
+                    defects.append(f"epoch {n}: insufficient pause or slow reads")
+                if step.get("writer_bytes", 0) < 1:
+                    defects.append(f"epoch {n}: the stopped reader never held up the daemon's writer")
+                if not 0 <= step.get("refreshed_ms", -1) <= STEP_LIMIT_MS:
+                    defects.append(f"epoch {n}: invalid refreshed_ms={step.get('refreshed_ms')}")
+            elif name in ("late", "rtc_return"):
+                want.update(eor=1)
+            elif name in ("gr_replay", "llgr_replay"):
+                want.update(stale=total, replay=replay, eor=1)
+            for key, expected in want.items():
+                if step.get(key) != expected:
+                    defects.append(f"epoch {n} {name}: {key}={step.get(key)} expected {expected}")
+            ms = step.get("converge_ms", -1)
+            limit = min(meta["converge_cap_sec"] * 1000, STEP_LIMIT_MS)
+            if not 0 <= ms <= limit:
+                defects.append(f"epoch {n} {name}: invalid converge_ms={ms}")
+            elif name in STEPS:
+                slowest[name] = max(slowest.get(name, 0), ms)
+        # The runner stamps whole seconds when it copies a line. Its stamp
+        # may be later than the check, never an earlier second.
+        for record in (*epoch["_steps"], epoch):
+            checked = record.get("check_wall_us", 0)
+            if not previous <= checked < (min(end, record["_ts"]) + 1) * 1_000_000:
+                defects.append(f"epoch {n} {record.get('step', 'final')}: invalid check_wall_us={checked}")
+            previous = checked
+        if len(defects) >= 20:
+            break
+    return {
+        "value": {"rounds": len(epochs), "max_converge_ms": slowest, "defects": defects[:20]},
+        "pass": len(epochs) == meta["planned_epochs"] >= 3 and not defects,
+    }
+
+
+def progress(rows: list[dict], epochs: list[dict], meta: dict, start: float, end: float) -> dict:
+    # The log copier can drain a backlog in one second. Count only checks
+    # timed by the driver itself, including the gaps at both ends.
+    times = [e.get("check_wall_us", 0) for e in epochs]
+    points = [int(start) * 1_000_000, *times, int(end) * 1_000_000]
+    gap = max(b - a for a, b in zip(points, points[1:])) / 1_000_000
+    elapsed = float(rows[-1]["elapsed_sec"]) - float(rows[0]["elapsed_sec"])
+    began = rs.finite_number(meta.get("measured_start_monotonic"))
+    finished = rs.finite_number(meta.get("measured_end_monotonic"))
+    duration = meta["soak_seconds"]
+    limit = meta["epoch_sec"] + 60
+    return {
+        "value": {"elapsed_sec": elapsed, "wall_sec": end - start, "longest_gap_sec": gap},
+        "limit": {"elapsed_at_least": duration, "longest_gap_sec": limit},
+        "pass": bool(times) and elapsed >= duration and end - start >= duration
+        and began is not None and finished is not None and finished >= began + duration
+        and gap <= limit and all(a < b for a, b in zip(times, times[1:])),
+    }
+
+
+def probe_gates(path: Path, start: float, end: float) -> dict:
+    """Stream the two probe series. Only update waits need a percentile."""
+    counts = {"wait": 0, "readyz": 0}
+    last = dict.fromkeys(counts, start)
+    gaps = dict.fromkeys(counts, 0.0)
+    maxima = dict.fromkeys(counts, 0.0)
+    waits = []
+    problems = []
+    unseen = 0
+    try:
+        with path.open(encoding="utf-8") as stream:
+            for number, line in enumerate(stream, 1):
+                row = json.loads(line, object_pairs_hook=unique_members, parse_constant=reject_constant)
+                if not line.endswith("\n") or not isinstance(row, dict):
+                    raise ValueError(f"line {number}: incomplete probe record")
+                event = row.get("event")
+                if event in ("loss", "finding"):
+                    if len(problems) < 10:
+                        problems.append(row)
+                    continue
+                t = rs.finite_number(row.get("t"))
+                began = rs.finite_number(row.get("start"))
+                seconds = rs.finite_number(row.get("seconds"))
+                if (event not in counts or t is None or began is None or not 0 < began <= t
+                        or seconds is None or seconds < 0):
+                    raise ValueError(f"line {number}: invalid probe record")
+                maxima[event] = max(maxima[event], seconds)
+                if event == "wait" and row.get("seen") is not True:
+                    unseen += 1
+                # The probe can start before the baseline and stop after the
+                # final sample. Neither tail can prove coverage of this run.
+                if t < start or t >= end + 1:
+                    continue
+                if t < last[event]:
+                    raise ValueError(f"line {number}: {event} went backwards")
+                counts[event] += 1
+                gaps[event] = max(gaps[event], t - last[event])
+                last[event] = t
+                if event == "wait":
+                    waits.append(seconds)
+    except (OSError, ValueError, TypeError, OverflowError) as exc:
+        problems.append(str(exc))
+
+    gates = {"probe_evidence": {"value": problems, "pass": not problems}}
+    waits.sort()
+    for event, name in (("readyz", "probe_readyz"), ("wait", "unrelated_client")):
+        gap = max(gaps[event], end - last[event])
+        gate = gates[name] = {
+            "value": maxima[event] if counts[event] else None,
+            "count": counts[event], "limit": WAIT_LIMIT_SEC,
+            "longest_gap": gap, "gap_limit": PROBE_GAP_SEC,
+            "pass": counts[event] > 0 and maxima[event] <= WAIT_LIMIT_SEC and gap <= PROBE_GAP_SEC,
+        }
+        if event == "wait":
+            p99 = waits[int(0.99 * len(waits))] if waits else None
+            gate.update(p99=p99, p99_limit=WAIT_P99_SEC, unseen=unseen)
+            gate["pass"] = gate["pass"] and unseen == 0 and p99 <= WAIT_P99_SEC
+    return gates
+
+
+def reflector_gates(run: Path, rows: list[dict], epochs: list[dict], meta: dict) -> dict:
+    start, end = rs.parse_ts(rows[0]["timestamp"]), rs.parse_ts(rows[-1]["timestamp"])
+    livez = max(float(r["livez_ms"]) for r in rows)
+    misses = sum(int(r["livez_code"]) != 200 for r in rows)
+    drops = max(int(r["log_drops"]) for r in rows)
+    stale = int(rows[-1]["refresh_stale"])
+    return {
+        "evpn_steps": check_rounds(epochs, meta, start, end),
+        "progress": progress(rows, epochs, meta, start, end),
+        "livez": {"value": {"max_ms": livez, "bad_status": misses}, "limit": 1000,
+                  "pass": not misses and livez <= 1000},
+        "log_drops": {"value": drops, "limit": 0, "pass": drops == 0},
+        "refresh_stale": {"value": stale, "limit": 0, "pass": stale == 0},
+        **probe_gates(run / "probe.jsonl", start, end),
+    }
+
+
 def evpn_identity(meta: dict) -> tuple[dict, list[str]]:
     peer = meta.get("management_evpn_peer")
     errors = [] if peer == EVPN_PEER else [
@@ -378,18 +607,23 @@ def evpn_identity(meta: dict) -> tuple[dict, list[str]]:
 def analyze(run_dir: str, rows: list[dict], cycle_lines: list[str], meta: dict,
             management_raw: bytes, min_slope_seconds: float) -> dict:
     cycles = rs.parse_cycles(cycle_lines)
-    evpn = parse_evpn_cycles(cycle_lines)
+    current = "reflector_version" in meta
+    evpn = parse_evpn_cycles(cycle_lines, current)
+    wire_meta = {**meta, "peers": meta["peers"] + 2} if current else meta
     daemon_log = analyze_daemon_log(run_dir)
     cycles["sighup_settled"] = daemon_log["value"]["sighup_settlements_unix"]
-    base = rs.analyze(rows, cycles, {**meta, "planned_trips": 0}, min_slope_seconds)
+    base = rs.analyze(rows, cycles, {**wire_meta, "planned_trips": 0}, min_slope_seconds)
     gates = {name: base["gates"][name] for name in REUSED_GATES}
+    if current:
+        gates.update(reflector_gates(Path(run_dir), rows, evpn["epochs"], meta))
     if "allocated_mb" in rows[0]:
         del gates["rss_late_slope_per_hour"]
         gates["allocated_late_slope_per_hour"] = allocated_slope_gate(rows, min_slope_seconds)
     peak = base["peak_rss_mb"]
+    peak_limit = REFLECTOR_RSS_PEAK_LIMIT_MB if current else EVPN_RSS_PEAK_LIMIT_MB
     gates["rss_peak_mb"] = {
-        "value": peak, "limit": EVPN_RSS_PEAK_LIMIT_MB,
-        "pass": peak is not None and peak < EVPN_RSS_PEAK_LIMIT_MB,
+        "value": peak, "limit": peak_limit,
+        "pass": peak is not None and peak < peak_limit,
     }
 
     issued, complete = len(cycles["reload_issued"]), len(cycles["reload_complete"])
@@ -399,7 +633,7 @@ def analyze(run_dir: str, rows: list[dict], cycle_lines: list[str], meta: dict,
         "pass": planned_reloads > 0 and issued == complete == planned_reloads
         and sorted(cycles["reload_complete"]) == list(range(1, planned_reloads + 1)),
     }
-    gates["session_floor"] = session_floor(rows, evpn["flaps"], meta)
+    gates["session_floor"] = session_floor(rows, evpn["flaps"], wire_meta)
     gates["flap_accounting"] = check_flaps(evpn["flaps"], meta)
     flaps = [int(r["flaps_total"]) for r in rows]
     executed = gates["flap_accounting"]["value"]["executed"]
@@ -422,7 +656,7 @@ def analyze(run_dir: str, rows: list[dict], cycle_lines: list[str], meta: dict,
     gates["evpn_deferral_recovery"] = deferral_recovery(
         run_dir, evpn["epochs"], meta, gates["daemon_log"])
     gates.update(rs.analyze_management_load(
-        management_raw, meta,
+        management_raw, wire_meta,
         gates["daemon_log"]["value"]["first_administrative_shutdown_unix"],
         cycles, EVPN_OPERATIONS, evpn_identity, run_dir,
     ))
@@ -440,6 +674,26 @@ def analyze(run_dir: str, rows: list[dict], cycle_lines: list[str], meta: dict,
     }
 
 
+def validate_plan(meta: dict) -> None:
+    if type(meta["reflector_version"]) is not int or meta["reflector_version"] != 1:
+        raise ValueError("unsupported reflector_version")
+    epochs = meta["planned_epochs"]
+    if meta["peers"] < 12 or epochs < 3:
+        raise ValueError("reflector soak needs at least 12 EVPN clients and 3 epochs")
+    if (meta["shift2_per_epoch"] > meta["type2_per_client"]
+            or meta["shift5_per_epoch"] > meta["type5_per_client"]):
+        raise ValueError("churn exceeds the route window")
+    want = {
+        "soak_seconds": epochs * meta["epoch_sec"],
+        "expected_per_client": (meta["peers"] - 1) * (meta["type2_per_client"] + meta["type5_per_client"]),
+        "flap_every": 1, "reload_every": 1,
+        "planned_flaps": len(FLAP_CLIENTS) * epochs, "planned_reloads": 2 * epochs,
+    }
+    for key, expected in want.items():
+        if meta[key] != expected:
+            raise ValueError(f"run.json: {key}={meta[key]} expected {expected}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Analyze the EVPN route-reflector soak")
     parser.add_argument("run_dir")
@@ -448,16 +702,26 @@ def main() -> int:
     args = parser.parse_args()
     run = Path(args.run_dir)
     try:
-        meta = json.loads((run / "run.json").read_text(encoding="utf-8"))
+        meta = json.loads((run / "run.json").read_text(encoding="utf-8"),
+                          object_pairs_hook=unique_members, parse_constant=reject_constant)
+        if not isinstance(meta, dict):
+            raise ValueError("run.json is not an object")
+        current = "reflector_version" in meta
+        required = rs.REQUIRED | REFLECTOR_COLUMNS if current else rs.REQUIRED
         with (run / "samples.csv").open(newline="", encoding="utf-8") as f:
             reader = csv.DictReader(f)
-            missing = rs.REQUIRED - set(reader.fieldnames or [])
+            columns = reader.fieldnames or []
+            if len(columns) != len(set(columns)):
+                raise ValueError("duplicate samples.csv column")
+            missing = required - set(columns)
             if missing:
                 print("error: missing required columns: " + ", ".join(sorted(missing)),
                       file=sys.stderr)
                 return 2
             rows = list(reader)
         cycle_lines = (run / "cycles.log").read_text(encoding="utf-8").splitlines()
+        if not current and ((run / "probe.jsonl").exists() or any("evpn_step" in line for line in cycle_lines)):
+            raise ValueError("run.json missing reflector_version for step or probe evidence")
         management_raw = (run / "management-plane-load.jsonl").read_bytes()
     except (OSError, ValueError) as e:
         print(f"error reading run dir: {e}", file=sys.stderr)
@@ -473,19 +737,23 @@ def main() -> int:
     if not rows:
         print("error: samples.csv is empty", file=sys.stderr)
         return 2
+    counters = rs.COUNTERS | {"livez_code", "log_drops", "refresh_stale"}
+    previous_stamp = None
     for line, row in enumerate(rows, 2):
-        for column in rs.REQUIRED - {"timestamp"}:
+        for column in required - {"timestamp"}:
             value = rs.safe_float(row.get(column))
-            if value is None or value < 0 or (
-                    column in rs.COUNTERS and not value.is_integer()):
+            if value is None or value < 0 or (column in counters and not value.is_integer()):
                 print(f"error: row {line}: invalid {column}", file=sys.stderr)
                 return 2
         if "allocated_mb" in row and not (rs.safe_float(row["allocated_mb"]) or 0) > 0:
             print(f"error: row {line}: invalid allocated_mb", file=sys.stderr)
             return 2
         try:
-            rs.parse_ts(row["timestamp"])
-        except ValueError:
+            stamp = rs.parse_ts(row["timestamp"])
+            if current and previous_stamp is not None and stamp < previous_stamp:
+                raise ValueError("timestamp went backwards")
+            previous_stamp = stamp
+        except (ValueError, TypeError):
             print(f"error: row {line}: invalid timestamp", file=sys.stderr)
             return 2
     if any(float(a["elapsed_sec"]) >= float(b["elapsed_sec"])
@@ -493,9 +761,17 @@ def main() -> int:
         print("error: sample elapsed times must strictly increase", file=sys.stderr)
         return 2
 
-    result = analyze(args.run_dir, rows, cycle_lines, meta, management_raw,
-                     args.min_slope_seconds)
-    out = json.dumps(result, indent=2)
+    try:
+        if current:
+            validate_plan(meta)
+            if not 0 <= args.min_slope_seconds <= 3600:
+                raise ValueError("reflector --min-slope-seconds must be in 0..3600")
+        result = analyze(args.run_dir, rows, cycle_lines, meta, management_raw,
+                         args.min_slope_seconds)
+        out = json.dumps(result, indent=2, allow_nan=False)
+    except (ValueError, TypeError, OverflowError) as exc:
+        print(f"error analyzing run: {exc}", file=sys.stderr)
+        return 2
     print(out)
     if args.output:
         Path(args.output).write_text(out, encoding="utf-8")

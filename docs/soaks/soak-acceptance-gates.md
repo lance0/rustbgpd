@@ -562,36 +562,63 @@ sampled aggregate counter proves neither that every churn update propagated in
 real time nor that partial or sub-sampling-interval stalls were absent, and the
 churn-floor slack is unchanged.
 
-### 12. EVPN route reflector (Type 2/5 churn, client flaps, reloads) — `run-soak-evpn-rr.sh` (`analyze-soak-evpn-rr.py`)
+### 12. EVPN route reflector — `run-soak-evpn-rr.sh` (`analyze-soak-evpn-rr.py`)
 
-A bare-host daemon reflecting `l2vpn_evpn` only to `SOAK_CLIENTS` real iBGP
-route-reflector-client sessions (default 150), driven by `bench/evpn-load`'s
-`evpn-rr-soak` driver. Each client advertises a sliding window of
-`SOAK_TYPE2` Type 2 MAC/IP routes (default 200) and `SOAK_TYPE5` Type 5 IPv4
-prefix routes (default 50), with its own RD, a route target and the VXLAN
-encapsulation community. The default 24 h shape is 1440 epochs of 60 s. In
-every epoch, each client announces `SOAK_SHIFT2` + `SOAK_SHIFT5` new routes
-(default 20 + 5) and withdraws as many old ones, paced across the first 30 s.
-Every fifth epoch, one client sends Cease/Administrative Reset, reconnects and
-re-announces; client 0 never flaps. Every thirtieth epoch, the driver copies
-the other description generation over the live config and sends SIGHUP to the
-daemon PID. That is a hot neighbor update on every client. The defaults give 288 flaps
-and 48 reloads per 24 h. The management-plane load is scenario 10's driver with the
-EVPN operation set. It reads `/metrics` every second, `rbgp neighbor` every
-5 s, one page of each of client 0's paged EVPN views (`rbgp evpn received` and
-`rbgp evpn advertised`) every 5 s, and `rbgp doctor` every 600 s. The same
-fd-headroom precondition and `daemon_log` gate as scenarios 10 and 11 apply.
-The default shape is sized for an 8 vCPU / 15 GiB soak host and needs no
-containers.
+One daemon serves 150 iBGP reflector clients and scenario 2's unrelated
+unicast pair for 1,440 rounds of 60 s. Each reflector client keeps 200 Type 2
+and 50 Type 5 routes under RT 64512:100. Over the first 30 s of each round
+each replaces 20 and 5 respectively. That gives 7,500 changes and 1,117,500
+reflected announcements and withdrawals before refreshes and session
+changes. At rest each client must hold exactly 37,250 other clients' routes.
+The 24 h target is eight CPUs and 15 GiB. No container or dataplane is needed.
 
-The convergence check after each epoch is exact on the wire. Every client
-must hold exactly the current windows of every other client: no more, no
-fewer and nothing else. That is (`SOAK_CLIENTS` − 1) × (`SOAK_TYPE2` +
-`SOAK_TYPE5`) = 37 250 routes at the default shape. The driver also counts
-reflected routes it never originated and UPDATEs it cannot parse. The slope
-bounds and readyz rule are scenario 10's, reused through its analyzer. Each
-epoch rotates route identities, so this tests intern-table release as well as
-reflection.
+`reflector_version = 1` requires 18 ordered checks per round. Each uses the
+same table built from received UPDATEs and may take 10 s to settle. The
+stopped reader has another 10 s to take its whole table after it resumes. The
+driver compares membership and contents, including RT, encapsulation,
+labels, ESI, gateway, mobility, unchanged next hop, originator and cluster.
+A bad path on an ordinary route fails even if a later update replaces it.
+So does the withdrawal of a route that its source has not given up, during
+any step: a restart, a refresh or a reload may not interrupt a kept route.
+
+* During churn, clients 4 and 8 request plain and enhanced refresh. Each
+  must receive all unchanged keys again before the end marker. Those keys
+  cannot come from churn. Client 9 alternates socket reads and pauses at
+  least twice to distinguish it from client 10, which stops for the whole
+  churn (at least one second) and also requests an enhanced refresh, so that
+  its whole table waits for it. Before client 10 reads again, the daemon's
+  writer must hold bytes for it that its socket would not take. Both must
+  catch up.
+* Client 11 sends Cease/Administrative Reset and rejoins after its old
+  routes leave the other tables. Compare the new table at End-of-RIB,
+  before a later update can hide a premature marker.
+* Clients 0 and 3 originate Types 1–5 under RT 64512:200. Check the home
+  path, the higher sequence, the move back, and a lower-sequence sticky
+  winner. Two other RDs keep the same MAC independently. Client 7 sends
+  a labeled VPNv4 route to client 6. Removing and restoring client 6's
+  RT 200 membership must change both families, leaving RT 100 intact.
+  While RT 200 is removed, client 6 sends a Cease, returns and names only
+  RT 100. Its first table must hold every RT 100 route and nothing else.
+* Two SIGHUPs deny and restore the RT 200 slice at client 5. Commit the
+  same deny with a ten-second confirmation window (long enough to check
+  the pending table inside the round), then require `auto_reverted`, the
+  permitted table and no configuration drift. The undo must be complete
+  between 9 s and 20 s after the apply returns. Withdraw the fixtures.
+* Clients 1 and 2 lose TCP without a Cease, one at a time. Verify the
+  stale count, including LLGR promotion on the wire for client 2, then
+  reconnect with forwarding preserved. Client 1 has a 30 s restart time, so
+  a slow reconnect does not end its restart. Client 2 has 3 s, which keeps
+  the deliberate wait for promotion short. A 60 s
+  LLGR interval leaves a convergence window. Replay all routes, Type 2
+  only, then none in successive rounds. Check the stale sweep after EOR
+  before restoring the full table. Three rounds cover both sets of cases.
+
+The runner keeps client 0 up for management reads. Every five seconds it
+rotates the route-type filter from 1 to 5 on received, source-filtered
+best and advertised pages. It reads `/metrics` each second and runs
+`rbgp doctor` every 600 s. The file descriptor and daemon log checks
+match scenarios 10 and 11. Older receipts without the version, step
+records or probe keep their original Type 2/5 gates.
 
 RSS ceiling rationale: a 5-minute run of the default shape pinned to eight
 CPUs peaked at 2,512 MB during the initial table dump and held 2.13–2.16 GB
@@ -601,6 +628,10 @@ peak, so this scenario precommits 4096 MB, about 1.6× the measured peak. It
 leaves more than 10 GiB of a 15 GiB host for the driver, the management load
 and the page cache. Without swap, a leak of about 1.5 GB still trips the gate;
 the slope gates catch slower growth.
+
+With `reflector_version = 1` the ceiling is 1,700 MB, by the same 1.6×
+margin. A ten-minute run of the default shape on eight CPUs peaked at
+1,043 MB, and allocated memory stayed between 989 and 1,005 MB.
 
 Memory slope rationale (changed 2026-12-25): the 10 MB/h limit applies to
 memory allocated by the daemon, not to RSS. When a client leaves, the runtime
@@ -614,22 +645,23 @@ their verdicts stand. Scenarios 10 and 11 keep the RSS slope gate.
 
 | Gate | Precommitted bound | Evidence | Refreshes under scenario via |
 |------|--------------------|----------|------------------------------|
-| Session floor | `established == SOAK_CLIENTS` on every post-warmup sample, except exactly one client down inside a flap window (`down` − 1 sample interval … `up` + 1 sample interval) | CSV `established` + `cycles.log` `evpn_flap` lines | Every flap takes one session down and back. |
-| Flap accounting exact | executed flaps == planned (`epochs ÷ FLAP_EVERY`), numbered 1…planned, never client 0, each re-established within `REESTABLISH_CAP_SEC` | `cycles.log` `evpn_flap … down` / `… up reestablish_ms=` | One per flap epoch. |
-| Session-flap budget exact | daemon flap delta == executed flaps | CSV `flaps_total`, with a baseline row before epoch 1 and a final row taken while the driver still holds every session | Each deliberate reset is one transition out of Established; any other reset breaks equality. |
-| Reload accounting exact | issued == complete == planned (`epochs ÷ RELOAD_EVERY`); each completion is one `complete` SIGHUP outcome with no other outcome counter moving | `cycles.log` `reload N issued` / `reload N complete` (driver verifies `bgp_sighup_reload_outcomes_total` and fails closed) | One per reload epoch. |
-| EVPN reflected-route convergence | one `evpn_epoch` line per planned epoch, numbered 1…planned; each has `converged=1`, `receivers == SOAK_CLIENTS`, `min_live == max_live ==` the expected count with exact set membership, `invalid == 0` (a reflected announcement must match every field its origin sent, not only the route key), `self_reflected == 0`, `parse_errors == 0`, `converge_ms` ≤ `CONVERGE_CAP_SEC`, the planned churn volume, and the flap/reload schedule | `cycles.log` `evpn_epoch` lines | Each epoch replaces routes on every client and re-checks every client's whole view. |
+| Sessions | `SOAK_CLIENTS + 2` after warmup, except one down within one sample of its flap window; exactly four flaps per round (11, 6, 1, 2), each back within 120 s; exact flap delta | `established`, `flaps_total`, `evpn_flap` | Baseline and final samples with all sessions held |
+| Policy | Two complete SIGHUPs per round, no other outcome, pending deny and automatic undo | `reload`, `evpn_step` | Check both directions on the wire |
+| Tables and coverage | All 18 steps above, then exact windows on all clients; no invalid, self-reflected or unparseable routes, no withdrawal of a kept route; each check within 10 s, the stopped reader's refresh within 10 s | `evpn_step`, `evpn_epoch` | Every round, with replay mode rotating over three rounds |
+| Progress | Full requested duration, no gap between completed rounds or at either end over `EPOCH_SEC + 60` | Driver check times and sampler times | One nominal round plus one convergence allowance |
+| Unrelated update and readiness | Maximum 1 s each, update p99 ≤ 250 ms, no loss or unseen update, no gap > 10 s | `probe.jsonl` | Scenario 2's independent probe and wait limits; a longer gap means that the probe stopped |
+| Liveness and counters | `/livez` 200 within 1 s, zero dropped logs, no refresh-stale entries at the end | CSV | Liveness must answer within the readiness limit; lost logs invalidate evidence and completed refreshes leave no debt |
 | EVPN terminal receipt | exactly one `evpn_receipt` matching the planned epochs, flaps and reloads, with every client at the exact expected count | `cycles.log` `evpn_receipt` | Emitted once after the last epoch. |
 | No lost session | zero `evpn_session_lost` lines (an unrequested session close also aborts the run) | `cycles.log` | Any non-deliberate session close. |
 | Deferred-update recovery | every `outbound channel full — EVPN update deferred` record before the first received Cease/Administrative Shutdown (the final teardown) is followed by an `evpn_epoch` line whose exact check the driver started strictly later, by its own `check_wall_us` and not by the runner's `cycles.log` stamp (equal or missing is no proof), and that epoch passes the convergence row above: the full announced set present and every withdrawn route absent on every client. A deferral with no later epoch line fails. `verdict.json` (`evpn_deferral_recovery.value`) records the count, the first and last timestamps, the distinct peers and the teardown deferrals it excluded, and the 24 h receipt document quotes those values. The driver's `evpn_receipt` line does not carry them: the driver never reads the daemon log. The gate only evaluates deferrals that occur; recovery itself is pinned independently by the RIB test `deferred_evpn_churn_recovers_exact_announces_and_withdrawals`, which saturates a one-slot outbound channel during Type 2/5 churn with withdrawals | `rustbgpd.log` (no metric counts deferrals) + `cycles.log` | Churn and flap re-dumps can fill a peer's outbound channel; the daemon marks the peer dirty and resends later. |
 | Per-series sent counters | every `bgp_messages_sent_total{peer,type}` series in a retained `/metrics` snapshot is present in each later snapshot and never decreases; at least two snapshots with at least one series | `metrics-snapshots.txt.gz` (every `METRICS_SNAPSHOT_EVERY` samples; 0 is refused) | Flaps reconnect a peer; a counter reset or a dropped series on reconnect fails. |
 | Aggregate sent counter | `bgp_messages_sent_total` sum never decreases (scenario 10 rule) | CSV `msgs_sent_total` | Churn and keepalives on every session. |
 | Max-prefix flat | `bgp_max_prefix_exceeded_total` == 0 on every sample | CSV `max_prefix_exceeded_total` | No bounds are configured. |
-| Peak RSS | < 4096 MB (rationale above) | CSV `rss_mb` | Full-table dumps at start and after every flap; route identities rotate every epoch. |
+| Peak RSS | < 1,700 MB; < 4096 MB for receipts without the version (rationale above) | CSV `rss_mb` | Full-table dumps at start and after every flap; route identities rotate every epoch. |
 | Allocated-memory slope / intern slope | < 10 MB/h and < 100 entries/h over the final 25 %, evaluated when that window ≥ 1 h; a missing or zero `allocated_mb` sample makes the run invalid (analyzer exit 2) | `jemalloc_allocated_bytes` → CSV `allocated_mb`; CSV `intern_size` | Route identities rotate every epoch. |
 | readyz availability | scenario 10 rule (fewer than 3 consecutive misses of 200 within 250 ms; no dropped scrape or observation gap) | CSV `readyz_code`, `readyz_ms` | Probed every sample under churn, flaps and reloads. |
 | Outbound registration wait | scenario 10 rule (the run's maximum sampled oldest registration wait is recorded and must not exceed 300 s); client flaps re-register, and a deferred registration clears within seconds once queued imports drain | `bgp_rib_outbound_registration_pending_oldest_seconds` → CSV `registration_pending_oldest_sec` | Sampled every row under churn, flaps and reloads. |
-| Management plane | scenario 10's management gates with the EVPN operation set and identity `evpn_peer == 127.1.0.1`; EVPN view rows must be Type 2 or 5, sourced from client 0 (received) or never from client 0 (advertised) | `management-plane-load.jsonl` | Bounded reads throughout the measured window. |
+| Management plane | Scenario 10's gates with `evpn_peer == 127.1.0.1`; each row matches its requested type, sourced from client 0 (received and best) or never from client 0 (advertised) | `management-plane-load.jsonl` | Bounded reads throughout the measured window |
 | Minimum sample count / no abort / daemon log | scenario 10 rules | CSV, `cycles.log`, `rustbgpd.log` | As scenario 10. |
 
 ## Failure-injection inventory
@@ -654,6 +686,7 @@ scripts), mapped to the daemon guarantee it tests.
 | Max-prefix trip + timed restart | designated member announces over its `max_prefixes` bound; daemon Cease teardown, hold-down, one timed restart; compliant re-announce | 10 | ADR-0108 enforcement + latch/restart cycle: exact breach accounting, countdown visibility, bounded recovery, headroom re-arm |
 | Dynamic neighbor and FlowSpec cycle after each reload | `SOAK_NEIGHBOR_CHURN=1`: one dynamic neighbor joins, restarts, rejoins and leaves; one FlowSpec rule is added and deleted over gRPC | 10 (opt-in) | Dynamic admission, Graceful Restart retention and controller FlowSpec at flagship scale |
 | Route churn at RR flagship scale | engine churners flap dedicated blocks every 125 ms across 1000 real iBGP RR-client sessions for 24 h, closed by a full-fleet ROUTE_REFRESH re-request | 11 | RFC 4456 reflection correctness under sustained churn: exact terminal Adj-RIB-Out delivery (99 900 non-self prefixes per observer), zero flaps, no RIB/intern leak |
+| EVPN reflection | Type 1–5 mobility and policy changes, RTC, VPNv4, both refresh modes, late and slow readers, Cease, GR and LLGR | 12 | Exact per-client paths, restart sweep and unrelated update waits |
 
 ### Coverage gaps — guarantees with NO soak injection
 
@@ -679,9 +712,8 @@ coverage:
 4. **RTR / RPKI cache withdrawal.** No soak exercises the rpki path at
    all — cache restart, serial desync, or mass VRP withdrawal under
    load are uncovered.
-5. **Rapid peer flap storm.** The fastest failure cadence in the suite
-   is one event per 90 s (scenario 6), apart from the single clients that
-   leave and return in scenario 2. Sub-minute repeated flaps
+5. **Rapid peer flap storm.** Scenarios 2 and 12 take individual clients
+   down and back. Sub-minute repeated flaps of the same peer
    (session re-establishment and pending-withdrawal pressure; rustbgpd
    implements no route flap dampening, see
    [ADR-0138](../adr/0138-route-flap-dampening.md)) have bench coverage
