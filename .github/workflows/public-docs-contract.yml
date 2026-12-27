@@ -121,6 +121,9 @@ jobs:
         run: |
           git rev-parse --verify --quiet HEAD^2
           python3 scripts/check-model-functions.py --warn --since HEAD^1
+      - name: Check the v1 stable surface
+        if: matrix.contract == 'public'
+        run: python3 scripts/check-v1-stable-surface.py
       - name: Check emitted metrics have a shipped consumer
         if: matrix.contract == 'public'
         run: |

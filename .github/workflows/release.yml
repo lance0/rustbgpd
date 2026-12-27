@@ -32,6 +32,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # The stable-surface check compares fixtures with released tags.
+          fetch-depth: 0
+      - name: Check the v1 stable surface
+        run: python3 scripts/check-v1-stable-surface.py
       - name: Assert tag matches workspace version
         run: |
           set -euo pipefail

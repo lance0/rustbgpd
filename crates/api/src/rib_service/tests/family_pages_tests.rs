@@ -2272,3 +2272,224 @@ async fn peer_scoped_continuation_for_removed_neighbor_is_invalid_argument() {
         "refused continuations never read routes"
     );
 }
+
+fn stable_evpn_nlris() -> [EvpnRoute; 6] {
+    use rustbgpd_wire::{
+        EthernetSegmentIdentifier, EthernetTagId, EvpnEadPerEs, EvpnEadPerEvi, EvpnEs, EvpnImet,
+        EvpnIpPrefixRoute, EvpnIpPrefixValue, EvpnMacIp, Ipv4Prefix, MacAddress, MplsLabel,
+    };
+    let rd = "65000:100".parse().unwrap();
+    let esi = EthernetSegmentIdentifier([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let ethernet_tag = EthernetTagId(17);
+    [
+        EvpnRoute::EadPerEs(EvpnEadPerEs {
+            rd,
+            esi,
+            ethernet_tag: EthernetTagId::MAX_ET,
+            label: MplsLabel::new(101),
+        }),
+        EvpnRoute::EadPerEvi(EvpnEadPerEvi {
+            rd,
+            esi,
+            ethernet_tag,
+            label: MplsLabel::new(102),
+        }),
+        EvpnRoute::MacIp(EvpnMacIp {
+            rd,
+            esi,
+            ethernet_tag,
+            mac: MacAddress([2, 0, 0, 0, 0, 10]),
+            ip: Some("192.0.2.12".parse().unwrap()),
+            label1: MplsLabel::new(201),
+            label2: Some(MplsLabel::new(202)),
+        }),
+        EvpnRoute::Imet(EvpnImet {
+            rd,
+            ethernet_tag,
+            originator_ip: "2001:db8::13".parse().unwrap(),
+        }),
+        EvpnRoute::Es(EvpnEs {
+            rd,
+            esi,
+            originator_ip: "2001:db8::14".parse().unwrap(),
+        }),
+        EvpnRoute::IpPrefix(EvpnIpPrefixRoute {
+            rd,
+            esi,
+            ethernet_tag,
+            prefix: EvpnIpPrefixValue::V4(Ipv4Prefix::new("198.51.100.0".parse().unwrap(), 24)),
+            gateway: "192.0.2.15".parse().unwrap(),
+            label: MplsLabel::new(501),
+        }),
+    ]
+}
+
+#[tokio::test]
+async fn stable_evpn_type_filters_select_only_that_type_in_each_view() {
+    let source = PeerId::from_addr("192.0.2.1".parse().unwrap());
+    let destination = PeerId::from_addr("192.0.2.2".parse().unwrap());
+    let (seed, ..) = non_unicast_routes(source.addr());
+    let candidates = stable_evpn_nlris().map(|route| EvpnRibRoute {
+        route,
+        ..seed.clone()
+    });
+    let (tx, mut rx) = mpsc::channel(1);
+    let service = RibService::new(tx);
+    let scopes = [
+        RouteQueryScope::Received { peer: Some(source) },
+        RouteQueryScope::Advertised { peer: destination },
+        RouteQueryScope::Best,
+    ];
+    let actor = tokio::spawn(async move {
+        for expected_scope in scopes {
+            for _ in 1..=5 {
+                let Some(RibUpdate::QueryEvpnRoutesPage {
+                    scope,
+                    filter,
+                    reply,
+                    ..
+                }) = rx.recv().await
+                else {
+                    panic!("expected EVPN page")
+                };
+                assert_eq!(scope, expected_scope);
+                let routes: Vec<_> = candidates
+                    .iter()
+                    .filter(|route| filter.as_ref().is_none_or(|matches| matches(route)))
+                    .cloned()
+                    .collect();
+                reply
+                    .send(Ok(rustbgpd_rib::EvpnRoutePage {
+                        total: routes.len() as u64,
+                        routes,
+                        ..Default::default()
+                    }))
+                    .unwrap();
+            }
+        }
+    });
+    for scope in scopes {
+        for (route_type_filter, expected) in
+            [(1, &[1, 1][..]), (2, &[2]), (3, &[3]), (4, &[4]), (5, &[5])]
+        {
+            let (routes, total) = match scope {
+                RouteQueryScope::Best => {
+                    let page = service
+                        .list_best_evpn_routes(Request::new(proto::ListBestEvpnRoutesRequest {
+                            route_type_filter,
+                            ..Default::default()
+                        }))
+                        .await
+                        .unwrap()
+                        .into_inner();
+                    (page.routes, page.total_count)
+                }
+                RouteQueryScope::Received { peer: Some(peer) }
+                | RouteQueryScope::Advertised { peer } => {
+                    let req = Request::new(proto::ListPeerEvpnRoutesRequest {
+                        neighbor_address: peer.to_string(),
+                        route_type_filter,
+                        ..Default::default()
+                    });
+                    let page = if matches!(scope, RouteQueryScope::Advertised { .. }) {
+                        service.list_advertised_evpn_routes(req).await
+                    } else {
+                        service.list_received_evpn_routes(req).await
+                    }
+                    .unwrap()
+                    .into_inner();
+                    (page.routes, page.total_count)
+                }
+                RouteQueryScope::Received { peer: None } => unreachable!(),
+            };
+            assert_eq!(total, expected.len() as u64);
+            assert_eq!(
+                routes.iter().map(|r| r.route_type).collect::<Vec<_>>(),
+                expected
+            );
+            assert!(routes.iter().all(|r| r.peer_address == "192.0.2.1"));
+        }
+    }
+    actor.await.unwrap();
+}
+
+#[test]
+fn stable_evpn_fields_keep_their_route_specific_values() {
+    use rustbgpd_wire::ExtendedCommunity;
+    let addr: IpAddr = "fe80::49".parse().unwrap();
+    let peer = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(addr, Some("swp49")));
+    let peers = PeerScope::capture();
+    let (mut row, ..) = non_unicast_routes(addr);
+    row.peer = peer;
+    row.next_hop = "2001:db8::99".parse().unwrap();
+    row.attributes = AttrSet::new(vec![
+        PathAttribute::AsPath(AsPath {
+            segments: vec![
+                AsPathSegment::AsSequence(vec![65011, 65012]),
+                AsPathSegment::AsSequence(vec![4_200_000_013]),
+            ],
+        }),
+        PathAttribute::Communities(vec![0xfde8_000a]),
+        PathAttribute::ExtendedCommunities(vec![ExtendedCommunity::bgp_encapsulation(8)]),
+    ]);
+    let esi = "00:01:02:03:04:05:06:07:08:09";
+    let expected = [
+        (1, esi, "MAX_ET", "", "", "", "", 101, 0),
+        (1, esi, "17", "", "", "", "", 102, 0),
+        (
+            2,
+            esi,
+            "17",
+            "02:00:00:00:00:0a",
+            "192.0.2.12",
+            "",
+            "",
+            201,
+            202,
+        ),
+        (3, "", "17", "", "2001:db8::13", "", "", 0, 0),
+        (4, esi, "", "", "2001:db8::14", "", "", 0, 0),
+        (
+            5,
+            esi,
+            "17",
+            "",
+            "",
+            "198.51.100.0/24",
+            "192.0.2.15",
+            501,
+            0,
+        ),
+    ];
+    for (route, fields) in stable_evpn_nlris().into_iter().zip(expected) {
+        row.route = route;
+        for flags in [(false, false), (true, false), (false, true)] {
+            (row.is_stale, row.is_llgr_stale) = flags;
+            let entry = evpn_route_to_proto_in(&row, &peers);
+            assert_eq!(
+                (
+                    entry.route_type,
+                    entry.esi.as_str(),
+                    entry.ethernet_tag.as_str(),
+                    entry.mac.as_str(),
+                    entry.ip.as_str(),
+                    entry.prefix.as_str(),
+                    entry.gateway.as_str(),
+                    entry.label,
+                    entry.label2
+                ),
+                fields
+            );
+            assert_eq!(entry.rd, "65000:100");
+            assert_eq!(entry.next_hop, "2001:db8::99");
+            assert_eq!(entry.peer_address, "fe80::49");
+            assert_eq!(entry.peer_interface, "swp49");
+            assert_eq!(entry.as_path, [65011, 65012, 4_200_000_013]);
+            assert_eq!(entry.communities, [0xfde8_000a]);
+            assert_eq!(entry.extended_communities, [0x030c_0000_0000_0008]);
+            assert_eq!(entry.tunnel_type, 8);
+            assert_eq!((entry.stale, entry.llgr_stale), flags);
+        }
+    }
+    assert!(peer.release());
+}

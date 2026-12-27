@@ -4013,3 +4013,34 @@ async fn prepare_restart_changes_only_the_next_signal_stop() {
         assert!(restart_state, "{name}\n{}", daemon.logs());
     }
 }
+
+#[test]
+fn unknown_gr_marker_version_cold_starts_with_restart_state_clear() {
+    let temp = private_tempdir();
+    let path = write_config(temp.path(), DAEMON_CHOOSES, DAEMON_CHOOSES);
+    add_loopback_neighbor(&path);
+    let config = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("graceful_restart = false", "graceful_restart = true");
+    std::fs::write(&path, config).unwrap();
+    let marker = temp.path().join("runtime/gr-restart.toml");
+    std::fs::write(&marker, "version = 4\nexpires_at_unix = 4102444800\n").unwrap();
+    std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut daemon = spawn_daemon(temp.path(), &path);
+    daemon.wait_for_log_line("rustbgpd ready:");
+    assert!(daemon.logs().contains("unsupported marker version 4"));
+    let port = wait_for_bound_bgp_port(&mut daemon);
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let Message::Open(open) = read_bgp_message(&mut stream) else {
+        panic!("expected OPEN");
+    };
+    let restart = open.capabilities.iter().find_map(|cap| match cap {
+        rustbgpd_wire::Capability::GracefulRestart { restart_state, .. } => Some(*restart_state),
+        _ => None,
+    });
+    assert_eq!(restart, Some(false), "{open:?}");
+}

@@ -1312,3 +1312,43 @@ async fn aspa_posture_reports_not_applicable_for_ibgp_only() {
         "RPKI still applies to iBGP"
     );
 }
+
+#[tokio::test]
+async fn health_counts_an_established_peer_after_a_stale_neighbor_observation() {
+    let (command_tx, _command_rx) = mpsc::channel(1);
+    let (readiness_tx, readiness_rx) = mpsc::channel(1);
+    let mut manager = test_peer_manager().with_readiness_queries(readiness_rx);
+    let probe = core_probe(&command_tx, &readiness_tx);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let remote = listener.local_addr().unwrap();
+    let peer = key(remote.ip());
+    let _rib = super::events::spawn_real_primary(&mut manager, remote);
+    manager.peers[&peer].handle().start().await.unwrap();
+    let (mut stream, _) = listener.accept().await.unwrap();
+    super::events::establish_real_session(&manager, &mut stream).await;
+
+    // Keep the TCP session up, but leave no command slot for QueryState.
+    let commands = manager.peers[&peer].handle().commands_sender();
+    {
+        let _held = commands.try_reserve_many(commands.max_capacity()).unwrap();
+        tokio::time::pause();
+        let (reply, rows) = oneshot::channel();
+        manager
+            .answer_operator_query(PeerManagerOperatorQuery::ListPeers { reply })
+            .await;
+        let rows = rows.await.unwrap();
+        let [row] = rows.as_slice() else {
+            panic!("expected one configured neighbor");
+        };
+        assert_eq!(row.address, remote.ip());
+        assert!(row.stale, "the established peer did not answer QueryState");
+
+        let health = manager
+            .await_with_readiness(probe.snapshot(), OperatorReadAdmission::Served)
+            .await
+            .unwrap();
+        assert_eq!(health.active_peers, 1);
+    }
+    let session = manager.peers.remove(&peer).unwrap();
+    session.into_parts().0.shutdown().await.unwrap().unwrap();
+}

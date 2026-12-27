@@ -477,13 +477,18 @@ checks". `config diff CANDIDATE` and `diff advertised` follow `diff`(1):
 0 no differences, 1 differences, 2 an error. `config diff --history N`
 returns 0 for no change, 1 for a committable rollback, 2 for an error and
 3 for a rejected plan. Its `PreviewConfigRollback` RPC is outside v1.
-The versioned machine formats
-currently include `rbgp-json/2.0` (`-j --json-version 2` for `neighbor`, including
-`summary` and neighbor actions, and for `flowspec` listings), `rbgp-json/1.8`
-(`-j --json-version 1` elsewhere), `rbgp-rib/1.2` (explicit `--json-lines`
-accepted-unicast listings), `rbgp-ribdiff/1`, and `rbgp-ribsnap/2`. Neighbor
-JSON reports `rib_status` and allows a null `prefixes_sent` in lists and
-detail; FlowSpec version 2 omits the legacy `components` field. The RIB JSON-lines header
+For `rbgp-json/2.0` (`-j --json-version 2`), v1 covers `neighbor` lists
+and detail and the inventoried actions `add`, `delete`, `disable`, `enable`,
+`refresh-in`, `refresh-out` and `reset`. Neighbor JSON reports `rib_status`
+and allows a null `prefixes_sent` in lists and detail. `summary` is an alias
+for `neighbor`, not a separate stable command path. The alias, `neighbor`
+actions `prefix-limits` and `replay-out`, and `flowspec` listings, `add` and
+`delete` also support version 2, but the inventory does not pin them.
+FlowSpec CLI commands and output remain outside v1.
+
+Other versioned formats include `rbgp-json/1.8` (`-j --json-version 1` on
+supported paths), `rbgp-rib/1.2` (explicit `--json-lines` accepted-unicast
+listings), `rbgp-ribdiff/1`, and `rbgp-ribsnap/2`. The RIB JSON-lines header
 declares `format: "rbgp-rib"` and `format_version: "1.2"`. Version 1.2 covers
 the optional `route.lease` object, also present in some 1.1 streams. Additive optional
 fields increment the minor version, while incompatible types, meaning, or

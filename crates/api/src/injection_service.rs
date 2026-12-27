@@ -6542,6 +6542,80 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn advertised_flowspec_pages_follow_export_order_and_abort_after_commit() {
+        let rig = GuardedRig::start();
+        let peer = PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+        let (outbound_tx, _outbound_rx) = mpsc::channel(16);
+        for update in [
+            RibUpdate::SetPeerExportEncoder {
+                peer,
+                session_id: 0,
+                encoder: Arc::new(AcceptAllEncoder),
+            },
+            RibUpdate::PeerUp {
+                supersedes: None,
+                peer,
+                session_id: 0,
+                peer_asn: 65_010,
+                peer_router_id: Ipv4Addr::UNSPECIFIED,
+                outbound_tx,
+                export_policy: None,
+                sendable_families: vec![(Afi::Ipv4, rustbgpd_wire::Safi::FlowSpec)],
+                is_ebgp: true,
+                route_reflector_client: false,
+                orr_vantage: None,
+                per_client_best: false,
+                interpret_rfc1997: true,
+                add_path_send_families: vec![],
+                negotiated_orf_recv: vec![],
+                negotiated_llgr_families: vec![],
+            },
+        ] {
+            rig.rib_tx.send(update).await.unwrap();
+        }
+        let ipv4 = proto::AddressFamily::Ipv4Flowspec;
+        for port in [80, 443, 22] {
+            add_port_rule(&rig.svc, ipv4, port).await;
+        }
+        // In the Loc-RIB, but not negotiated with this destination.
+        add_port_rule(&rig.svc, proto::AddressFamily::Ipv6Flowspec, 53).await;
+        let request = |page_token: String| proto::ListFlowSpecRequest {
+            advertised_peer_address: "10.0.0.1".into(),
+            page_size: 2,
+            page_token,
+            ..Default::default()
+        };
+        let first = list_flowspec_page(&rig.rib, request(String::new()))
+            .await
+            .unwrap();
+        assert_ne!(first.next_page_token, "");
+        assert!(first.page_version.is_some());
+        let more = request(first.next_page_token.clone());
+        let last = list_flowspec_page(&rig.rib, more.clone()).await.unwrap();
+        assert_eq!(last.next_page_token, "");
+        assert_eq!(first.page_version, last.page_version);
+        for (page, ports) in [(&first, &["==22", "==80"][..]), (&last, &["==443"][..])] {
+            assert!(page.advertised_view && !page.received_view);
+            assert_eq!(
+                page.received_routes,
+                [] as [proto::ReceivedFlowSpecRouteEntry; 0]
+            );
+            assert_eq!(page.total_count, 3);
+            assert_eq!(page.routes.len(), ports.len());
+            for (route, &port) in page.routes.iter().zip(ports) {
+                assert_eq!(route.afi_safi, ipv4 as i32);
+                assert_eq!(route.peer_address, "0.0.0.0");
+                assert_eq!(route.components[1].value, port);
+            }
+        }
+        add_port_rule(&rig.svc, ipv4, 25).await;
+        assert_eq!(
+            list_flowspec_page(&rig.rib, more).await.unwrap_err().code(),
+            tonic::Code::Aborted
+        );
+        rig.stop().await;
+    }
     /// The pages of `ListFlowSpecRoutes` join into exactly the unpaged
     /// answer, with no row repeated or missing, in the selected, local and
     /// VPN views. A change between pages refuses the continuation, and an
@@ -6765,6 +6839,18 @@ mod tests {
             );
             assert_eq!(reply.next_page_token, "");
             assert_eq!(reply.page_version, None);
+            let mut request = proto::ListFlowSpecRequest {
+                page_size: u32::MAX,
+                ..view
+            };
+            let first = list_flowspec_page(&rib, request.clone()).await.unwrap();
+            assert_eq!(first.routes.len() + first.received_routes.len(), 1000);
+            assert_eq!(first.total_count, 1001);
+            assert_ne!(first.next_page_token, "");
+            request.page_token = first.next_page_token;
+            let last = list_flowspec_page(&rib, request).await.unwrap();
+            assert_eq!(last.routes.len() + last.received_routes.len(), 1);
+            assert_eq!(last.next_page_token, "");
         }
 
         drop((svc, rib, rib_tx));

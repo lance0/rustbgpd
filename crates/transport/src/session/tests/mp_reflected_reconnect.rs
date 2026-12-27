@@ -34,6 +34,27 @@ async fn register(
     remote_asn: u16,
     generation: u64,
 ) -> (PeerSession, TcpStream) {
+    register_with_role(
+        tx,
+        family,
+        address,
+        identifier,
+        remote_asn,
+        generation,
+        remote_asn == 65001,
+    )
+    .await
+}
+
+async fn register_with_role(
+    tx: &mpsc::Sender<RibUpdate>,
+    family: Family,
+    address: Ipv4Addr,
+    identifier: Ipv4Addr,
+    remote_asn: u16,
+    generation: u64,
+    rr_client: bool,
+) -> (PeerSession, TcpStream) {
     let cluster = Ipv4Addr::new(10, 0, 0, 1);
     let mut config = PeerConfig::new(65001, u32::from(remote_asn), cluster);
     config.families = vec![family];
@@ -43,7 +64,7 @@ async fn register(
     session.rib_tx = tx.clone();
     session.session_identity = SessionIdentity::primary(generation);
     session.config.cluster_id = Some(cluster);
-    session.config.route_reflector_client = remote_asn == 65001;
+    session.config.route_reflector_client = rr_client;
     session.config.local_ipv6_nexthop = Some("2001:db8::1".parse().unwrap());
     let (socket, remote) = connected_stream_pair().await;
     session.test_install_stream(socket);
@@ -171,6 +192,7 @@ async fn decoded(
         .await
         .expect("MP UPDATE on the writer socket");
         let mut originator = None;
+        let mut clusters = None;
         let mut reached = false;
         for attr in &parsed.attributes {
             match attr {
@@ -186,10 +208,17 @@ async fn decoded(
                     reached = true;
                 }
                 PathAttribute::OriginatorId(id) => assert!(originator.replace(*id).is_none()),
+                PathAttribute::ClusterList(ids) => {
+                    assert!(clusters.replace(ids.as_slice()).is_none());
+                }
                 _ => {}
             }
         }
         assert!(reached, "missing MP_REACH_NLRI");
+        if matches!(family.1, Safi::BgpLs | Safi::BgpLsVpn) {
+            let cluster = [Ipv4Addr::new(10, 0, 0, 1)];
+            assert_eq!(clusters, originator.map(|_| cluster.as_slice()));
+        }
         ids.push(originator);
     }
     ids
@@ -427,6 +456,42 @@ async fn rtc_membership() {
     Box::pin(check_route(&reach)).await;
 }
 
+async fn check_link_state_roles(reach: &MpReachNlri) {
+    let family = (reach.afi, reach.safi);
+    let cluster = Ipv4Addr::new(10, 0, 0, 1);
+    let source_addr = Ipv4Addr::new(10, 0, 0, 2);
+    let source_id = Ipv4Addr::new(192, 0, 2, 42);
+    let client_addr = Ipv4Addr::new(10, 0, 0, 3);
+    let other_addr = Ipv4Addr::new(10, 0, 0, 4);
+    for source_client in [false, true] {
+        let (tx, rx) = mpsc::channel(128);
+        let (_qtx, qrx) = mpsc::channel(8);
+        let manager =
+            rustbgpd_rib::RibManager::new(rx, qrx, None, Some(cluster), BgpMetrics::new());
+        let actor = tokio::spawn(manager.run());
+        let mut client = register(&tx, family, client_addr, client_addr, 65001, 7).await;
+        let mut other =
+            register_with_role(&tx, family, other_addr, other_addr, 65001, 7, false).await;
+        let (mut source, _wire) =
+            register_with_role(&tx, family, source_addr, source_id, 65001, 1, source_client).await;
+        source.process_update(announcement(reach, None)).await;
+        assert_eq!(
+            selected(&tx, family.1, source.rib_peer()).await,
+            (source_id, false)
+        );
+        assert_eq!(decoded(&mut client, reach).await, [Some(source_id)]);
+        let seen = decoded(&mut other, reach).await;
+        if source_client {
+            assert_eq!(seen, [Some(source_id)]);
+        } else {
+            assert!(
+                seen.is_empty(),
+                "{family:?}: non-client route sent to a non-client"
+            );
+        }
+        actor.abort();
+    }
+}
 async fn check_link_state(safi: Safi) {
     let mut reach = empty_nonunicast_reach(Afi::BgpLs, safi, Ipv4Addr::new(192, 0, 2, 7).into());
     let rd = (safi == Safi::BgpLsVpn).then_some([0, 0, 0xfd, 0xe8, 0, 0, 0, 100]);
@@ -438,6 +503,7 @@ async fn check_link_state(safi: Safi) {
     reach
         .bgpls_announced
         .push(BgpLsNlri::try_new(BgpLsNlriType::Node, rd, payload).unwrap());
+    Box::pin(check_link_state_roles(&reach)).await;
     Box::pin(check_route(&reach)).await;
 }
 
