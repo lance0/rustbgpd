@@ -7,7 +7,7 @@ with OTC, RPKI origin validation, and both path-hiding mitigations.
 | File | Purpose |
 |---|---|
 | `config.toml` | Daemon config: two members, RPKI, policy chain |
-| `hygiene.rpol` | Import hygiene in the rpol policy language, with in-language tests: reject ASPA-invalid paths and prefixes in a dated dual-stack special-purpose snapshot. AS_SET announcements need no term; the daemon treats them as withdrawn when it decodes the UPDATE (RFC 9774). It does not add RPKI validation state to routes as a community, because members would receive it and [draft-ietf-sidrops-avoid-rpki-state-in-bgp §6](https://datatracker.ietf.org/doc/html/draft-ietf-sidrops-avoid-rpki-state-in-bgp-12#section-6) forbids that |
+| `hygiene.rpol` | Import hygiene in the rpol policy language, with in-language tests: reject ASPA-invalid paths, prefixes in a dated dual-stack special-purpose snapshot, and other prefixes that do not belong in the global routing table. AS_SET announcements need no term; the daemon treats them as withdrawn when it decodes the UPDATE (RFC 9774). It does not add RPKI validation state to routes as a community, because members would receive it and [draft-ietf-sidrops-avoid-rpki-state-in-bgp §6](https://datatracker.ietf.org/doc/html/draft-ietf-sidrops-avoid-rpki-state-in-bgp-12#section-6) forbids that |
 
 ## Special-purpose prefix starter
 
@@ -28,6 +28,14 @@ rbgp policy fmt --check hygiene.rpol
 rbgp policy check hygiene.rpol
 rustbgpd --check --strict config.toml
 ```
+
+`reject-outside-routing-table` rejects what the registries do not cover:
+prefixes shorter than /8 (IPv4) or /16 (IPv6), multicast, IPv6 outside
+`2000::/3`, 6to4 more-specifics and the former 6bone. The two shortest lengths
+follow OpenBGPD's
+[example configuration](https://github.com/openbsd/src/blob/master/etc/examples/bgpd.conf);
+[RFC 7454](https://www.rfc-editor.org/rfc/rfc7454.html#section-6.1) gives no
+shortest length.
 
 The long-prefix guard remains a separate, later chain member. If the exchange
 accepts RFC 7999 BLACKHOLE more-specifics, do not add a blanket bypass: put a

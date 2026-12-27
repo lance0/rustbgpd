@@ -37,7 +37,7 @@ complete configuration that passes `rustbgpd --check --strict`.
 |------------------|-------------------------|-------------|
 | RPKI-based filtering (validated cache) | [`[rpki]`](../reference/configuration.md#rpki) RTR client + a one-statement deny policy; `maxLength` is enforced in the Invalid determination (RFC 6811) | `rbgp policy explain` (requires `[policy.explain] enabled = true`), looking-glass filtered view |
 | IRR-based filtering (AS-SET resolution) | Per-member prefix/origin sets rendered from arouteserver's resolved IRR data ([IXP filter pipeline](ixp-filter-pipeline.md)) | render receipt + looking-glass filtered view |
-| Bogon / martian hygiene | Shared hygiene chain: special-purpose prefix rejection, ASPA-invalid reject (AS_SET announcements are treated as withdrawn at decode, RFC 9774) ([`examples/route-server/hygiene.rpol`](../../examples/route-server/hygiene.rpol)); the rendered `rs-hygiene.rpol` adds transit-free and path-length caps | `rbgp rib received <member> --rejected` |
+| Bogon / martian hygiene | Shared hygiene chain: rejection of special-purpose, too short and unroutable prefixes, ASPA-invalid reject (AS_SET announcements are treated as withdrawn at decode, RFC 9774) ([`examples/route-server/hygiene.rpol`](../../examples/route-server/hygiene.rpol)); the rendered `rs-hygiene.rpol` adds transit-free and path-length caps | `rbgp rib received <member> --rejected` |
 | Filtering per published policy, fail-closed | RFC 8212 posture (`ebgp_requires_policy`), fail-stale rendering, parse-then-swap reload | `rustbgpd --check --strict`, `rbgp policy` surfaces |
 | Containment of misbehaving members | Per-family max-prefix ceilings with latched teardown ([ADR-0108](../adr/0108-per-family-max-prefix-limits.md)), outbound mirrors ([ADR-0113](../adr/0113-outbound-prefix-limits.md)) | `rbgp neighbor <ip>` limit state, metrics |
 | Member-visible transparency | Reject-retention store + looking-glass filtered view with reject-reason communities | Alice-LG, `rbgp rib received <member> --rejected` |
@@ -100,8 +100,10 @@ repository.
 
 The checked-in starter hygiene chain
 ([`examples/route-server/hygiene.rpol`](../../examples/route-server/hygiene.rpol))
-rejects ASPA-invalid paths and applies a dated dual-stack special-purpose (bogon/martian)
-prefix snapshot; the rendered pipeline's `rs-hygiene.rpol` adds
+rejects ASPA-invalid paths, prefixes in a dated dual-stack special-purpose (bogon/martian)
+snapshot, and other prefixes that do not belong in the global routing table:
+shorter than /8 (IPv4) or /16 (IPv6), multicast, and IPv6 outside `2000::/3`.
+The rendered pipeline's `rs-hygiene.rpol` adds
 transit-free rejection and a path-length cap, with RPKI origin
 validation folded in. Announcements carrying AS_SET segments never reach
 this chain: the daemon treats them as withdrawn when it decodes the

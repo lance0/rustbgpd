@@ -6,7 +6,14 @@ from ipaddress import ip_network
 RS, RS_BLACKHOLE = 60000, 60001 << 16 | 666
 BLACKHOLE, NO_EXPORT, NO_ADVERTISE = 0xFFFF029A, 0xFFFFFF01, 0xFFFFFF02
 TRANSIT_FREE = {174, 3356}
-BOGONS = ip_network('10.0.0.0/8'), ip_network('fc00::/7')
+SITE_BOGONS = '10.0.0.0/8', 'fc00::/7'  # the ARouteServer context
+MULTICAST = '224.0.0.0/4', 'ff00::/8'
+# IXP Manager's own list, without its single addresses.
+MARTIANS = ('0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12',
+            '192.0.0.0/24', '192.0.2.0/24', '192.168.0.0/16', '198.18.0.0/15', '198.51.100.0/24',
+            '203.0.113.0/24', '224.0.0.0/4', '240.0.0.0/4', '::/8', '200::/7', '3ffe::/16', '2001:db8::/32',
+            '2002::/24', '2002:a00::/24', '2002:7f00::/24', '2002:ac10::/28', '2002:c0a8::/32', '2002:e000::/20',
+            '2002:ff00::/24', 'fc00::/7', 'fe80::/10', 'fec0::/10', 'ff00::/8')
 CONTROLS = {0, 1, 101, 102, 103}
 VALID, NOT_FOUND, INVALID = range(3)  # in order of preference
 
@@ -34,18 +41,27 @@ def private(asn):
     return asn in (0, 23456) or 64496 <= asn <= 65551 or asn >= 4200000000
 
 
+def bogon(c, net):
+    if c.ixp:
+        return net.version == 4 and net.prefixlen < 8 or any(covers(p, net) for p in MARTIANS)
+    return (net.version == 6 and not covers('2000::/3', net)
+            or any(covers(p, net) for p in (*SITE_BOGONS, *MULTICAST)))
+
+
 def accept(c, m, prefix, route):
     """Return the origin validation state of an accepted route, None for a rejected one."""
     net, path = ip_network(prefix), route['path']  # 'unknown' holds an Only to Customer attribute
     shortest, longest = (8, 24) if net.version == 4 else (12, 48)
     blackhole = not c.ixp and marked(route)
     if ('aset' in route or 'unknown' in route or path[0] != m.asn or RS in path or route['nh'] != m.ip
-            or TRANSIT_FREE.intersection(path) or any(covers(b, net) for b in BOGONS)):
+            or TRANSIT_FREE.intersection(path) or bogon(c, net)):
         return None
     if net.prefixlen > longest and not blackhole:
         return None
-    # Only the ARouteServer context sets these three.
-    if not c.ixp and (net.prefixlen < shortest or len(path) > 32 or any(map(private, path))):
+    if len(path) > (64 if c.ixp else 32):
+        return None
+    # Only the ARouteServer context sets these two.
+    if not c.ixp and (net.prefixlen < shortest or any(map(private, path))):
         return None
     state = rpki(net, path[-1], c.roas)
     listed = any(covers(p, net) if blackhole or c.longer else ip_network(p) == net for p in m.prefixes)

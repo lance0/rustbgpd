@@ -180,7 +180,7 @@ must not be activated:
     "datasets/client-4-prefixes.list": "26a65a96…",
     "policy/client-1.rpol": "1ae08bbf…",
     "policy/client-4.rpol": "0001d311…",
-    "policy/ixp-hygiene.rpol": "23a80e76…"
+    "policy/ixp-hygiene.rpol": "ec045c4e…"
   },
   "host": { "router_handle": "b2-rs1-lan1-ipv4",
             "runtime_state_dir": "/var/lib/rustbgpd/b2-rs1-lan1-ipv4" },
@@ -308,6 +308,9 @@ the candidate is mode 0600 because it carries the members' MD5 secrets.
 
 These import rules are the same as in IXP Manager's own BIRD filters:
 
+- The prefixes in IXP Manager's martian list are rejected, also for a member
+  without registry filtering. The list includes IPv4 prefixes shorter than /8,
+  but no shortest length for IPv6: `2400::/11` is accepted.
 - An AS_PATH with more than 64 ASNs is rejected.
 - Private and reserved ASNs in the AS_PATH are accepted.
 - `BLACKHOLE` (`65535:666`) has no special meaning. A request for one address

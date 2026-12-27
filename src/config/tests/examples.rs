@@ -592,6 +592,7 @@ fn route_server_example_exception_chain_preserves_later_guards() {
             "reject-rpki-invalid",
             "ixp-hygiene",
             "reject-special-purpose",
+            "reject-outside-routing-table",
             "reject-long-prefixes",
             "prefer-rpki-valid",
         ]
@@ -684,6 +685,57 @@ fn route_server_example_exception_chain_preserves_later_guards() {
         assert_eq!(
             result.modifications.set_local_pref, local_pref,
             "unexpected local-pref modification for {prefix}"
+        );
+    }
+}
+
+/// Prefixes a member must not be able to announce although no registry row
+/// lists them: too short, or outside the space IANA assigns from.
+#[test]
+fn route_server_example_rejects_prefixes_outside_the_routing_table() {
+    let config = route_server_example_config();
+    let (import, _) = config
+        .effective_policy_chains_for_neighbor(&config.neighbors[0])
+        .expect("route-server example policy chains resolve");
+    for (prefix, rejected_by) in [
+        ("12.0.0.0/7", Some("reject-outside-routing-table")),
+        ("64.0.0.0/6", Some("reject-outside-routing-table")),
+        ("128.0.0.0/1", Some("reject-outside-routing-table")),
+        ("224.0.0.0/3", Some("reject-outside-routing-table")),
+        ("224.1.0.0/16", Some("reject-outside-routing-table")),
+        ("45.0.0.0/8", None),
+        ("45.1.1.0/24", None),
+        ("45.1.1.1/32", Some("reject-long-prefixes")),
+        ("240.1.0.0/16", Some("reject-special-purpose")),
+        ("2400::/11", Some("reject-outside-routing-table")),
+        ("2000::/3", Some("reject-outside-routing-table")),
+        ("200::/16", Some("reject-outside-routing-table")),
+        ("3ffe:1::/32", Some("reject-outside-routing-table")),
+        ("fec0:1::/32", Some("reject-outside-routing-table")),
+        ("64:ff9b::/48", Some("reject-outside-routing-table")),
+        ("64:ff9b::/96", Some("reject-outside-routing-table")),
+        ("100::/48", Some("reject-outside-routing-table")),
+        ("4000::/16", Some("reject-outside-routing-table")),
+        ("ff0e::/16", Some("reject-outside-routing-table")),
+        ("2002:a00::/24", Some("reject-outside-routing-table")),
+        ("2002:a01::/32", Some("reject-outside-routing-table")),
+        ("2002:c0a8:1::/48", Some("reject-outside-routing-table")),
+        ("2001:db8:1::/48", Some("reject-special-purpose")),
+        ("2002::/16", None),
+        ("2600::/16", None),
+        ("2600::/32", None),
+    ] {
+        let context = route_server_test_context(
+            route_server_test_prefix(prefix),
+            rustbgpd_wire::RpkiValidation::NotFound,
+            rustbgpd_wire::AspaValidation::Unknown,
+        );
+        let (_, evaluation) =
+            rustbgpd_policy::evaluate_chain_with_attribution(import.as_ref(), &context);
+        assert_eq!(
+            evaluation.matched_policy.as_deref(),
+            Some(rejected_by.unwrap_or(rustbgpd_policy::CHAIN_DEFAULT_PERMIT_ATTRIBUTION)),
+            "{prefix}"
         );
     }
 }

@@ -2692,7 +2692,10 @@ fn stable_dedupe<T: Clone + Eq + std::hash::Hash>(values: &mut Vec<T>) {
 fn ixp_manager_reject_reason_id(route: &proto::RejectedRoute) -> u64 {
     match (route.reason.as_str(), route.reason_detail.as_str()) {
         ("policy_reject", "ixp-manager-hygiene:reject-too-specific") => 1,
-        ("policy_reject", "reject-special-purpose:reject-non-global") => 3,
+        (
+            "policy_reject",
+            "reject-special-purpose:reject-non-global" | "ixp-manager-hygiene:reject-bogon",
+        ) => 3,
         ("policy_reject", "ixp-manager-hygiene:reject-as-path-too-long") => 5,
         ("policy_reject", "ixp-manager-hygiene:reject-as-path-too-short") => 6,
         ("treat_as_withdraw", "aspa_first_as_mismatch") if route.as_path.is_empty() => 6,
@@ -4353,6 +4356,7 @@ mod tests {
     fn ixp_manager_reason_mapping_is_conservative_and_stable() {
         const TOO_SPECIFIC: &str = "ixp-manager-hygiene:reject-too-specific";
         const NON_GLOBAL: &str = "reject-special-purpose:reject-non-global";
+        const BOGON: &str = "ixp-manager-hygiene:reject-bogon";
         const PATH_LONG: &str = "ixp-manager-hygiene:reject-as-path-too-long";
         const PATH_SHORT: &str = "ixp-manager-hygiene:reject-as-path-too-short";
         const FIRST_AS: &str = "client-3:reject-first-as-not-peer-as";
@@ -4373,6 +4377,7 @@ mod tests {
         for (reason, detail, rpki, id) in [
             ("policy_reject", TOO_SPECIFIC, "valid", 1),
             ("policy_reject", NON_GLOBAL, "valid", 3),
+            ("policy_reject", BOGON, "valid", 3),
             ("policy_reject", PATH_LONG, "valid", 5),
             ("policy_reject", PATH_SHORT, "valid", 6),
             ("policy_reject", FIRST_AS, "valid", 7),

@@ -108,13 +108,15 @@ set_local_pref = 100
 default_action = "permit"
 
 [policy]
-# ixp-hygiene and reject-special-purpose live in hygiene.rpol; rpol and
-# TOML policies share one namespace and compose in one ordered chain.
+# ixp-hygiene, reject-special-purpose and reject-outside-routing-table live
+# in hygiene.rpol; rpol and TOML policies share one namespace and compose in
+# one ordered chain.
 rpol_files = ["hygiene.rpol"]
 import_chain = [
     "reject-rpki-invalid",
     "ixp-hygiene",
     "reject-special-purpose",
+    "reject-outside-routing-table",
     "reject-long-prefixes",
     "prefer-rpki-valid",
 ]

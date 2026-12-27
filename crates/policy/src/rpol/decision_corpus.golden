@@ -1,39 +1,39 @@
-# rpol decision corpus: 315 programs, 2283 cases. Regenerate with
+# rpol decision corpus: 315 programs, 2337 cases. Regenerate with
 # RPOL_DECISION_GOLDEN_BLESS=1 cargo test -p rustbgpd-policy --lib corpus_decisions_are_pinned
 
 ## constructs (cases exercising each)
 ast.policy.default-action 47
 ast.policy.parameters 37
-ast.stmt.if 686
+ast.stmt.if 716
 ast.stmt.else-if 31
 ast.stmt.else 76
 ast.stmt.nested-if 13
-ast.stmt.for 123
+ast.stmt.for 124
 ast.stmt.call 96
-ast.for.field 102
+ast.for.field 103
 ast.for.set 21
-ast.action.accept 1484
+ast.action.accept 1488
 ast.action.done 23
-ast.action.reject 561
+ast.action.reject 587
 ast.action.set-local-pref 208
 ast.action.set-med 342
 ast.action.set-next-hop-self 3
 ast.action.set-next-hop-address 9
 ast.action.set-next-hop-parameter 1
-ast.action.community-literal 569
+ast.action.community-literal 570
 ast.action.large-community-admin-wildcard 22
 ast.action.community-all 77
 ast.action.community-binding 23
 ast.action.community-in-set 27
 ast.action.community-not-in-set 23
 ast.community.add 541
-ast.community.remove 173
-ast.community.kind.standard 588
-ast.community.kind.large 94
+ast.community.remove 174
+ast.community.kind.standard 589
+ast.community.kind.large 95
 ast.community.kind.extended 60
 ast.community.kind.any 2
-ast.literal.standard 526
-ast.literal.large 29
+ast.literal.standard 527
+ast.literal.large 30
 ast.literal.route-target 13
 ast.literal.route-origin 2
 ast.literal.route-target-ipv4 2
@@ -49,8 +49,8 @@ ast.action.continue 3
 ast.expr.or 11
 ast.expr.and 45
 ast.expr.not 5
-ast.expr.cmp 338
-ast.expr.in 134
+ast.expr.cmp 340
+ast.expr.in 162
 ast.expr.ident-in 49
 ast.expr.has 12
 ast.expr.has-parameter 1
@@ -76,22 +76,22 @@ ast.arith.sub 35
 ast.arith.mul 136
 ast.arith.div 11
 ast.arith.rem 11
-ast.cmp.eq 230
+ast.cmp.eq 232
 ast.cmp.ne 40
 ast.cmp.ge 255
 ast.cmp.le 4
 ast.rhs.integer 165
-ast.rhs.identifier 92
+ast.rhs.identifier 94
 ast.rhs.ip 9
 ast.rhs.prefix 61
 ast.rhs.string 9
 ast.rhs.field 9
-ast.field.route.prefix 152
+ast.field.route.prefix 180
 ast.field.route.communities 80
 ast.field.route.large-communities 1
 ast.field.route.ext-communities 10
 ast.field.route.any-community 5
-ast.field.route.as-path 97
+ast.field.route.as-path 98
 ast.field.route.as-path.len 104
 ast.field.route.as-path.first 5
 ast.field.route.as-path.unique-len 3
@@ -103,7 +103,7 @@ ast.field.route.local-pref 96
 ast.field.route.med 324
 ast.field.route.next-hop 22
 ast.field.route.rpki 39
-ast.field.route.aspa 12
+ast.field.route.aspa 14
 ast.field.route.route-type 5
 ast.field.route.evpn-route-type 7
 ast.field.route.family 36
@@ -139,17 +139,17 @@ ast.param.asn-set 3
 ast.param.community 2
 ast.param.ip 2
 ast.decl.import 20
-ast.decl.prefix-set 235
-ast.decl.prefix-set.ge-le 80
+ast.decl.prefix-set 277
+ast.decl.prefix-set.ge-le 104
 ast.decl.community-set 169
-ast.decl.asn-set 139
+ast.decl.asn-set 140
 ast.decl.as-path-set 23
 ast.decl.dataset.prefix-set 2
 ast.decl.dataset.asn-set 5
 ast.decl.dataset.community-set 6
 ast.decl.fn 51
 ast.decl.fn.let 41
-ast.decl.test 293
+ast.decl.test 317
 ast.set.community.standard 37
 ast.set.community.large 3
 ast.set.community.route-target 1
@@ -167,16 +167,16 @@ ast.set.pattern-field.private-as 1
 ast.set.asn.range 15
 ast.set.asn.private-as 1
 ast.test.dataset-override 11
-ast.test.route.prefix 273
+ast.test.route.prefix 297
 ast.test.route.communities 51
 ast.test.route.large-communities 16
 ast.test.route.ext-communities 19
-ast.test.route.as-path 91
+ast.test.route.as-path 93
 ast.test.route.next-hop 9
 ast.test.route.local-pref 10
 ast.test.route.med 44
 ast.test.route.rpki 9
-ast.test.route.aspa 6
+ast.test.route.aspa 7
 ast.test.route.route-type 3
 ast.test.route.evpn-route-type 8
 ast.test.route.family 36
@@ -186,8 +186,8 @@ ast.test.peer.local-as 1
 ast.test.peer.group 4
 ast.test.expect.chain 8
 ast.test.expect.with-only 36
-ast.test.expect.accept 196
-ast.test.expect.reject 95
+ast.test.expect.accept 206
+ast.test.expect.reject 109
 ast.test.expect.error 2
 ast.test.with.local-pref 48
 ast.test.with.med 56
@@ -204,22 +204,22 @@ ast.test.with.without.local-pref 5
 ast.test.with.without.med 4
 ast.test.with.without.next-hop 1
 ast.test.with.without.prepend 1
-ir.guard.true 1683
-ir.guard.prefix-in-set 222
+ir.guard.true 1684
+ir.guard.prefix-in-set 264
 ir.guard.address-in-set 13
 ir.guard.prefix-eq 306
 ir.guard.prefix-ne 12
 ir.guard.community-contains 59
 ir.guard.community-in-set 25
 ir.guard.community-kind-in-set 85
-ir.guard.as-path-matches 127
+ir.guard.as-path-matches 128
 ir.guard.as-path-matches-set 23
-ir.guard.as-path-len 112
+ir.guard.as-path-len 113
 ir.guard.origin-as-eq 21
 ir.guard.origin-as-ne 9
 ir.guard.origin-as-in-set 53
 ir.guard.as-path-in-set 7
-ir.guard.peer-as-in-set 8
+ir.guard.peer-as-in-set 9
 ir.guard.local-pref 16
 ir.guard.med 172
 ir.guard.next-hop-eq 13
@@ -235,15 +235,15 @@ ir.guard.evpn-route-type-ne 13
 ir.guard.family-is 101
 ir.guard.family-ne 12
 ir.guard.rpki-is 52
-ir.guard.aspa-is 76
+ir.guard.aspa-is 88
 ir.guard.value-cmp 328
 ir.guard.exists 12
 ir.guard.local-in-asn-set 39
 ir.guard.local-in-community-set 15
 ir.guard.in-dataset 10
-ir.guard.and 322
+ir.guard.and 323
 ir.guard.or 15
-ir.guard.not 91
+ir.guard.not 92
 ir.value.const 369
 ir.value.community 16
 ir.value.field 279
@@ -252,12 +252,12 @@ ir.value.binary 221
 ir.value.min 91
 ir.value.max 11
 ir.value.clamp 11
-ir.action.permit 1446
+ir.action.permit 1450
 ir.action.done 38
-ir.action.deny 515
-ir.action.continue 343
+ir.action.deny 541
+ir.action.continue 344
 ir.action.bind 200
-ir.action.for-each 135
+ir.action.for-each 136
 ir.action.break 13
 ir.action.continue-loop 3
 ir.action.community-var 23
@@ -272,9 +272,9 @@ ir.mod.set-next-hop 24
 ir.mod.prepend 34
 ir.mod.prepend-computed 22
 ir.mod.community-add 520
-ir.mod.community-remove 33
+ir.mod.community-remove 34
 ir.mod.large-community-add 11
-ir.mod.large-community-remove 17
+ir.mod.large-community-remove 18
 ir.mod.ext-community-add 38
 ir.mod.ext-community-remove 13
 
@@ -510,18 +510,17 @@ tests/fixtures/v1-stable/v0.75.0/route-server/hygiene.rpol = tests/fixtures/v1-s
 tests/fixtures/v1-stable/v0.76.0/route-server/hygiene.rpol = tests/fixtures/v1-stable/v0.72.0/route-server/hygiene.rpol
 tests/fixtures/v1-stable/v0.77.0/route-server/hygiene.rpol = tests/fixtures/v1-stable/v0.72.0/route-server/hygiene.rpol
 tests/fixtures/v1-stable/v0.78.0/route-server/hygiene.rpol = tests/fixtures/v1-stable/v0.72.0/route-server/hygiene.rpol
-tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol = examples/route-server/hygiene.rpol
-tests/fixtures/v1-stable/v0.80.0/route-server/hygiene.rpol = examples/route-server/hygiene.rpol
-tests/fixtures/v1-stable/v0.81.0/route-server/hygiene.rpol = examples/route-server/hygiene.rpol
-tests/fixtures/v1-stable/v0.82.0/route-server/hygiene.rpol = examples/route-server/hygiene.rpol
-tests/fixtures/v1-stable/v0.83.0/route-server/hygiene.rpol = examples/route-server/hygiene.rpol
-tests/fixtures/v1-stable/v0.84.0/route-server/hygiene.rpol = examples/route-server/hygiene.rpol
-tests/fixtures/v1-stable/v0.85.0/route-server/hygiene.rpol = examples/route-server/hygiene.rpol
-tests/fixtures/v1-stable/v0.86.0/route-server/hygiene.rpol = examples/route-server/hygiene.rpol
-tests/fixtures/v1-stable/v0.87.0/route-server/hygiene.rpol = examples/route-server/hygiene.rpol
-tests/fixtures/v1-stable/v0.88.0/route-server/hygiene.rpol = examples/route-server/hygiene.rpol
-tests/fixtures/v1-stable/v0.89.0/route-server/hygiene.rpol = examples/route-server/hygiene.rpol
-tests/fixtures/v1-stable/v0.90.0/route-server/hygiene.rpol = examples/route-server/hygiene.rpol
+tests/fixtures/v1-stable/v0.80.0/route-server/hygiene.rpol = tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol
+tests/fixtures/v1-stable/v0.81.0/route-server/hygiene.rpol = tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol
+tests/fixtures/v1-stable/v0.82.0/route-server/hygiene.rpol = tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol
+tests/fixtures/v1-stable/v0.83.0/route-server/hygiene.rpol = tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol
+tests/fixtures/v1-stable/v0.84.0/route-server/hygiene.rpol = tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol
+tests/fixtures/v1-stable/v0.85.0/route-server/hygiene.rpol = tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol
+tests/fixtures/v1-stable/v0.86.0/route-server/hygiene.rpol = tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol
+tests/fixtures/v1-stable/v0.87.0/route-server/hygiene.rpol = tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol
+tests/fixtures/v1-stable/v0.88.0/route-server/hygiene.rpol = tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol
+tests/fixtures/v1-stable/v0.89.0/route-server/hygiene.rpol = tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol
+tests/fixtures/v1-stable/v0.90.0/route-server/hygiene.rpol = tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol
 
 ## term names (every lowered row of every instantiation, with what it holds)
 bench/scale/matrix/artifacts-rung1/rustbgpd/scenario/gen-a.rpol | member-in | row member-in default => #2 accept
@@ -1005,6 +1004,7 @@ docs/reference/rpol-language.md#f78466098ad857e2 | strip-many-communities | row 
 examples/manrs-action1/member-a-irr.rpol | member-a-irr | row member-a-irr accept-authorized => #1 accept
 examples/manrs-action1/member-a-irr.rpol | member-a-irr | row member-a-irr reject-unauthorized => #2 reject
 examples/route-server/hygiene.rpol | ixp-hygiene | row ixp-hygiene reject-aspa-invalid => #1 reject
+examples/route-server/hygiene.rpol | reject-outside-routing-table | row reject-outside-routing-table reject-listed => #1 reject
 examples/route-server/hygiene.rpol | reject-special-purpose | row reject-special-purpose preserve-active-parent-exception => #1 accept
 examples/route-server/hygiene.rpol | reject-special-purpose | row reject-special-purpose reject-non-global => #2 reject
 examples/vpn-flowspec-controller/transit.rpol | transit-vpn-flowspec | row transit-vpn-flowspec ipv4 => #1 accept
@@ -1031,6 +1031,9 @@ tests/fixtures/v1-stable/v0.72.0/route-server/hygiene.rpol | ixp-hygiene | row i
 tests/fixtures/v1-stable/v0.72.0/route-server/hygiene.rpol | ixp-hygiene | row ixp-hygiene reject-aspa-invalid => #2 reject
 tests/fixtures/v1-stable/v0.72.0/route-server/hygiene.rpol | reject-special-purpose | row reject-special-purpose preserve-active-parent-exception => #1 accept
 tests/fixtures/v1-stable/v0.72.0/route-server/hygiene.rpol | reject-special-purpose | row reject-special-purpose reject-non-global => #2 reject
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | ixp-hygiene | row ixp-hygiene reject-aspa-invalid => #1 reject
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | reject-special-purpose | row reject-special-purpose preserve-active-parent-exception => #1 accept
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | reject-special-purpose | row reject-special-purpose reject-non-global => #2 reject
 tests/interop/configs/m81-bmp-policy-rejects.rpol | m81-bmp-policy-rejects | row m81-bmp-policy-rejects accept-existing-receipt => #3 accept
 tests/interop/configs/m81-bmp-policy-rejects.rpol | m81-bmp-policy-rejects | row m81-bmp-policy-rejects reject-v4 => #1 reject
 tests/interop/configs/m81-bmp-policy-rejects.rpol | m81-bmp-policy-rejects | row m81-bmp-policy-rejects reject-v6 => #2 reject
@@ -1071,15 +1074,16 @@ tools/rs-config-render/tests/golden/client-as197000-1.rpol | client-as197000-1 |
 tools/rs-config-render/tests/golden/client-as197000-1.rpol | client-as197000-1 | row client-as197000-1 rest => #2 reject
 tools/rs-config-render/tests/golden/client-as4242-1.rpol | client-as4242-1 | row client-as4242-1 accept-authorized => #1 accept
 tools/rs-config-render/tests/golden/client-as4242-1.rpol | client-as4242-1 | row client-as4242-1 rest => #2 reject
-tools/rs-config-render/tests/golden/rs-hygiene.rpol | rs-hygiene | row rs-hygiene reject-black-list-prefix => #10 reject
-tools/rs-config-render/tests/golden/rs-hygiene.rpol | rs-hygiene | row rs-hygiene reject-bogon-prefix => #9 reject
+tools/rs-config-render/tests/golden/rs-hygiene.rpol | rs-hygiene | row rs-hygiene reject-black-list-prefix => #11 reject
+tools/rs-config-render/tests/golden/rs-hygiene.rpol | rs-hygiene | row rs-hygiene reject-bogon-prefix => #10 reject
 tools/rs-config-render/tests/golden/rs-hygiene.rpol | rs-hygiene | row rs-hygiene reject-invalid-asn => #5 for asn in route.as-path { break | reject }
 tools/rs-config-render/tests/golden/rs-hygiene.rpol | rs-hygiene | row rs-hygiene reject-long-as-path => #8 reject
 tools/rs-config-render/tests/golden/rs-hygiene.rpol | rs-hygiene | row rs-hygiene reject-never-via-rs => #7 reject
-tools/rs-config-render/tests/golden/rs-hygiene.rpol | rs-hygiene | row rs-hygiene reject-rpki-invalid => #13 reject
+tools/rs-config-render/tests/golden/rs-hygiene.rpol | rs-hygiene | row rs-hygiene reject-rpki-invalid => #14 reject
 tools/rs-config-render/tests/golden/rs-hygiene.rpol | rs-hygiene | row rs-hygiene reject-transit-free-in-path => #6 reject
-tools/rs-config-render/tests/golden/rs-hygiene.rpol | rs-hygiene | row rs-hygiene reject-v4-len-outside-window => #11 reject
-tools/rs-config-render/tests/golden/rs-hygiene.rpol | rs-hygiene | row rs-hygiene reject-v6-len-outside-window => #12 reject
+tools/rs-config-render/tests/golden/rs-hygiene.rpol | rs-hygiene | row rs-hygiene reject-v4-len-outside-window => #12 reject
+tools/rs-config-render/tests/golden/rs-hygiene.rpol | rs-hygiene | row rs-hygiene reject-v6-len-outside-window => #13 reject
+tools/rs-config-render/tests/golden/rs-hygiene.rpol | rs-hygiene | row rs-hygiene reject-v6-not-global-unicast => #9 reject
 tools/rs-config-render/tests/golden/rs-hygiene.rpol | rs-hygiene | row rs-hygiene scrub-arin-whois-tag => #1 continue with remove community 65530:4; remove large-community 65500:65530:4
 tools/rs-config-render/tests/golden/rs-hygiene.rpol | rs-hygiene | row rs-hygiene scrub-custom-communities => #4 continue with remove community 65530:100
 tools/rs-config-render/tests/golden/rs-hygiene.rpol | rs-hygiene | row rs-hygiene scrub-reject-cause-map => #3 continue with remove large-community 65500:65521:3
@@ -3128,6 +3132,17 @@ examples/route-server/hygiene.rpol | test as112-parent-exception-is-preserved | 
 examples/route-server/hygiene.rpol | test ordinary-global-ipv4-falls-through | reject-special-purpose => permit
 examples/route-server/hygiene.rpol | test ordinary-global-ipv6-falls-through | reject-special-purpose => permit
 examples/route-server/hygiene.rpol | test too-long-parent-exception-falls-through | reject-special-purpose => permit
+examples/route-server/hygiene.rpol | test ipv4-shorter-than-8-is-rejected | reject-outside-routing-table => deny
+examples/route-server/hygiene.rpol | test ipv4-covering-multicast-is-rejected | reject-outside-routing-table => deny
+examples/route-server/hygiene.rpol | test ipv6-shorter-than-16-is-rejected | reject-outside-routing-table => deny
+examples/route-server/hygiene.rpol | test ipv6-outside-global-unicast-is-rejected | reject-outside-routing-table => deny
+examples/route-server/hygiene.rpol | test translation-more-specific-is-rejected | reject-outside-routing-table => deny
+examples/route-server/hygiene.rpol | test site-local-is-rejected | reject-outside-routing-table => deny
+examples/route-server/hygiene.rpol | test six-to-four-more-specific-is-rejected | reject-outside-routing-table => deny
+examples/route-server/hygiene.rpol | test six-bone-is-rejected | reject-outside-routing-table => deny
+examples/route-server/hygiene.rpol | test ipv4-slash-8-falls-through | reject-outside-routing-table => permit
+examples/route-server/hygiene.rpol | test ipv6-slash-16-falls-through | reject-outside-routing-table => permit
+examples/route-server/hygiene.rpol | test six-to-four-relay-falls-through | reject-outside-routing-table => permit
 examples/route-server/hygiene.rpol | reject-special-purpose | m01-v4-transit => deny
 examples/route-server/hygiene.rpol | reject-special-purpose | m02-v4-invalid-long => deny
 examples/route-server/hygiene.rpol | reject-special-purpose | m03-v6-tagged => deny
@@ -3138,6 +3153,16 @@ examples/route-server/hygiene.rpol | reject-special-purpose | m07-default => den
 examples/route-server/hygiene.rpol | reject-special-purpose | m08-host-routes => deny
 examples/route-server/hygiene.rpol | reject-special-purpose | m09-evpn => deny
 examples/route-server/hygiene.rpol | reject-special-purpose | m10-v6-bogon => deny
+examples/route-server/hygiene.rpol | reject-outside-routing-table | m01-v4-transit => permit
+examples/route-server/hygiene.rpol | reject-outside-routing-table | m02-v4-invalid-long => permit
+examples/route-server/hygiene.rpol | reject-outside-routing-table | m03-v6-tagged => permit
+examples/route-server/hygiene.rpol | reject-outside-routing-table | m04-bare => permit
+examples/route-server/hygiene.rpol | reject-outside-routing-table | m05-internal => permit
+examples/route-server/hygiene.rpol | reject-outside-routing-table | m06-local-as-set => permit
+examples/route-server/hygiene.rpol | reject-outside-routing-table | m07-default => deny
+examples/route-server/hygiene.rpol | reject-outside-routing-table | m08-host-routes => permit
+examples/route-server/hygiene.rpol | reject-outside-routing-table | m09-evpn => permit
+examples/route-server/hygiene.rpol | reject-outside-routing-table | m10-v6-bogon => permit
 examples/route-server/hygiene.rpol | ixp-hygiene | m01-v4-transit => permit
 examples/route-server/hygiene.rpol | ixp-hygiene | m02-v4-invalid-long => deny
 examples/route-server/hygiene.rpol | ixp-hygiene | m03-v6-tagged => permit
@@ -3262,6 +3287,38 @@ tests/fixtures/v1-stable/v0.72.0/route-server/hygiene.rpol | ixp-hygiene | m07-d
 tests/fixtures/v1-stable/v0.72.0/route-server/hygiene.rpol | ixp-hygiene | m08-host-routes => permit
 tests/fixtures/v1-stable/v0.72.0/route-server/hygiene.rpol | ixp-hygiene | m09-evpn => permit
 tests/fixtures/v1-stable/v0.72.0/route-server/hygiene.rpol | ixp-hygiene | m10-v6-bogon => permit
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | test aspa-invalid-is-rejected | ixp-hygiene => deny
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | test clean-route-falls-through | ixp-hygiene => permit
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | test ipv4-default-is-rejected | reject-special-purpose => deny
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | test ipv6-default-is-rejected | reject-special-purpose => deny
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | test shared-address-more-specific-is-rejected | reject-special-purpose => deny
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | test unique-local-more-specific-is-rejected | reject-special-purpose => deny
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | test pcp-parent-exception-is-preserved | reject-special-purpose => permit
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | test teredo-parent-exception-is-preserved | reject-special-purpose => permit
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | test as112-parent-exception-is-preserved | reject-special-purpose => permit
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | test ordinary-global-ipv4-falls-through | reject-special-purpose => permit
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | test ordinary-global-ipv6-falls-through | reject-special-purpose => permit
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | test too-long-parent-exception-falls-through | reject-special-purpose => permit
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | reject-special-purpose | m01-v4-transit => deny
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | reject-special-purpose | m02-v4-invalid-long => deny
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | reject-special-purpose | m03-v6-tagged => deny
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | reject-special-purpose | m04-bare => deny
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | reject-special-purpose | m05-internal => deny
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | reject-special-purpose | m06-local-as-set => deny
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | reject-special-purpose | m07-default => deny
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | reject-special-purpose | m08-host-routes => deny
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | reject-special-purpose | m09-evpn => deny
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | reject-special-purpose | m10-v6-bogon => deny
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | ixp-hygiene | m01-v4-transit => permit
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | ixp-hygiene | m02-v4-invalid-long => deny
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | ixp-hygiene | m03-v6-tagged => permit
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | ixp-hygiene | m04-bare => permit
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | ixp-hygiene | m05-internal => permit
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | ixp-hygiene | m06-local-as-set => permit
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | ixp-hygiene | m07-default => permit
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | ixp-hygiene | m08-host-routes => permit
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | ixp-hygiene | m09-evpn => permit
+tests/fixtures/v1-stable/v0.79.0/route-server/hygiene.rpol | ixp-hygiene | m10-v6-bogon => permit
 tests/interop/configs/m81-bmp-policy-rejects.rpol | test rejects-dedicated-v4 | m81-bmp-policy-rejects => deny
 tests/interop/configs/m81-bmp-policy-rejects.rpol | test rejects-dedicated-v6 | m81-bmp-policy-rejects => deny
 tests/interop/configs/m81-bmp-policy-rejects.rpol | test preserves-existing-v4 | m81-bmp-policy-rejects => permit
@@ -3356,6 +3413,7 @@ tools/rs-config-render/tests/golden/rs-hygiene.rpol | test member-sent-scrubbed-
 tools/rs-config-render/tests/golden/rs-hygiene.rpol | test private-16bit-asn-in-path-is-rejected | rs-hygiene => deny
 tools/rs-config-render/tests/golden/rs-hygiene.rpol | test private-32bit-asn-in-path-is-rejected | rs-hygiene => deny
 tools/rs-config-render/tests/golden/rs-hygiene.rpol | test overlong-as-path-is-rejected | rs-hygiene => deny
+tools/rs-config-render/tests/golden/rs-hygiene.rpol | test v6-outside-global-unicast-is-rejected | rs-hygiene => deny
 tools/rs-config-render/tests/golden/rs-hygiene.rpol | test v4-default-route-is-rejected | rs-hygiene => deny
 tools/rs-config-render/tests/golden/rs-hygiene.rpol | test v6-default-route-is-rejected | rs-hygiene => deny
 tools/rs-config-render/tests/golden/rs-hygiene.rpol | test rpki-invalid-is-rejected | rs-hygiene => deny

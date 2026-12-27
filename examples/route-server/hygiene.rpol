@@ -55,11 +55,33 @@ prefix-set non-global-special-purpose {
     fe80::/10 le 128,
 }
 
+# Other prefixes that do not belong in the global routing table. The shortest
+# accepted lengths, /8 and /16, are those of OpenBGPD's example configuration;
+# RFC 7454 names none. Without them a prefix that covers a listed range, such
+# as 224.0.0.0/3, is accepted.
+prefix-set outside-routing-table {
+    0.0.0.0/0 le 7,
+    ::/0 le 15,
+    # Multicast.
+    224.0.0.0/4 le 32,
+    # IANA assigns IPv6 unicast space only from 2000::/3.
+    ::/3 le 128,
+    4000::/2 le 128,
+    8000::/1 le 128,
+    # 6to4 more-specifics (RFC 3056 section 5.2) and the former 6bone (RFC 3701).
+    2002::/16 ge 17 le 128,
+    3ffe::/16 le 128,
+}
+
 policy reject-special-purpose {
     term preserve-active-parent-exception {
         if route.prefix in special-purpose-parent-exceptions { accept }
     }
     term reject-non-global { if route.prefix in non-global-special-purpose { reject } }
+}
+
+policy reject-outside-routing-table {
+    term reject-listed { if route.prefix in outside-routing-table { reject } }
 }
 
 policy ixp-hygiene {
@@ -134,9 +156,65 @@ test ordinary-global-ipv6-falls-through {
     expect reject-special-purpose == accept
 }
 
-# This policy only classifies the dated special-purpose snapshot. The later
-# reject-long-prefixes chain member remains responsible for prefix-length caps.
+# This policy only classifies the dated special-purpose snapshot.
+# reject-outside-routing-table has the shortest lengths, and the later
+# reject-long-prefixes chain member the longest.
 test too-long-parent-exception-falls-through {
     route { prefix 2001:4:112::1/128 }
     expect reject-special-purpose == accept
+}
+
+test ipv4-shorter-than-8-is-rejected {
+    route { prefix 12.0.0.0/7 }
+    expect reject-outside-routing-table == reject
+}
+
+test ipv4-covering-multicast-is-rejected {
+    route { prefix 224.0.0.0/3 }
+    expect reject-outside-routing-table == reject
+}
+
+test ipv6-shorter-than-16-is-rejected {
+    route { prefix 2400::/11 }
+    expect reject-outside-routing-table == reject
+}
+
+test ipv6-outside-global-unicast-is-rejected {
+    route { prefix 200::/16 }
+    expect reject-outside-routing-table == reject
+}
+
+test translation-more-specific-is-rejected {
+    route { prefix 64:ff9b::/48 }
+    expect reject-outside-routing-table == reject
+}
+
+test site-local-is-rejected {
+    route { prefix fec0:1::/32 }
+    expect reject-outside-routing-table == reject
+}
+
+test six-to-four-more-specific-is-rejected {
+    route { prefix 2002:a01::/32 }
+    expect reject-outside-routing-table == reject
+}
+
+test six-bone-is-rejected {
+    route { prefix 3ffe:1::/32 }
+    expect reject-outside-routing-table == reject
+}
+
+test ipv4-slash-8-falls-through {
+    route { prefix 45.0.0.0/8 }
+    expect reject-outside-routing-table == accept
+}
+
+test ipv6-slash-16-falls-through {
+    route { prefix 2600::/16 }
+    expect reject-outside-routing-table == accept
+}
+
+test six-to-four-relay-falls-through {
+    route { prefix 2002::/16 }
+    expect reject-outside-routing-table == accept
 }

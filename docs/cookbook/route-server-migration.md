@@ -132,7 +132,9 @@ Start from:
 - [`examples/route-server/hygiene.rpol`](../../examples/route-server/hygiene.rpol)
 - [`docs/cookbook/route-server.md`](route-server.md)
 
-Core member shape:
+Core member shape. The member uses the example's global `import_chain`; a
+member's own `import_policy_chain` replaces that chain, so it must name every
+policy that still applies:
 
 ```toml
 [[neighbors]]
@@ -143,7 +145,6 @@ families = ["ipv4_unicast", "ipv6_unicast"]
 route_server_client = true
 role = "route_server"
 max_prefixes = 50000
-import_policy_chain = ["reject-rpki-invalid", "ixp-hygiene", "prefer-rpki-valid"]
 ```
 
 For path hiding, prefer Add-Path receive on the member. The
@@ -158,7 +159,6 @@ families = ["ipv4_unicast", "ipv6_unicast"]
 route_server_client = true
 role = "route_server"
 max_prefixes = 50000
-import_policy_chain = ["reject-rpki-invalid", "ixp-hygiene", "prefer-rpki-valid"]
 
 [neighbors.add_path]
 send = true
@@ -179,7 +179,6 @@ route_server_client = true
 per_client_best = true
 role = "route_server"
 max_prefixes = 50000
-import_policy_chain = ["reject-rpki-invalid", "ixp-hygiene", "prefer-rpki-valid"]
 ```
 
 ## FRR
@@ -267,7 +266,6 @@ remote_asn = 64501
 route_server_client = true
 role = "route_server"
 families = ["ipv4_unicast", "ipv6_unicast"]
-import_policy_chain = ["ixp-hygiene"]
 
 [neighbors.add_path]
 send = true
@@ -354,7 +352,14 @@ description = "member-alpha"
 route_server_client = true
 role = "route_server"
 max_prefixes = 50000
-import_policy_chain = ["ixp-hygiene", "member-alpha-in"]
+import_policy_chain = [
+    "reject-rpki-invalid",
+    "ixp-hygiene",
+    "reject-special-purpose",
+    "reject-outside-routing-table",
+    "reject-long-prefixes",
+    "member-alpha-in",
+]
 export_policy_chain = ["member-alpha-out"]
 per_client_best = true
 ```

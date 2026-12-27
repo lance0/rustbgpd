@@ -25,8 +25,13 @@ After each change the best routes and every member's table must match in prefix,
 AS path, next hop, origin, MED, communities and Only to Customer. An
 announcement that neither the old nor the new rules permit also fails.
 
+Some announcements use a prefix at the edge of what an exchange accepts:
+shorter than /8, IPv6 outside `2000::/3`, or a special-purpose range.
+`UNUSUAL` in `cases.py` lists them.
+
 `oracle.py` follows the [renderer rules](../../../tools/rs-config-render/README.md),
 the [IXP Manager profile](../../../docs/cookbook/ixp-manager-route-server.md),
+IXP Manager's martian list,
 the [member controls](../../../docs/cookbook/route-server.md#member-set-control-communities),
 the [best-path order](../../../docs/explanation/design.md) and
 [prefix limits](../../../docs/adr/0108-per-family-max-prefix-limits.md), not the
