@@ -134,6 +134,44 @@ fn a_repeated_borr_costs_what_was_sent_again() {
     }
 }
 
+/// The end of another family's window leaves alone what a window notes, even
+/// if nothing is left to be replaced. An inventory goes with its last window.
+#[test]
+fn another_eorr_does_not_make_a_repeated_borr_read_the_table() {
+    let unicast = (Afi::Ipv4, Safi::Unicast);
+    let flowspec = (Afi::Ipv4, Safi::FlowSpec);
+    for family in FAMILIES {
+        let sibling = match family {
+            (Afi::Ipv4, safi) if safi != Safi::RtConstrain => (Afi::Ipv6, safi),
+            (Afi::BgpLs, _) => (Afi::BgpLs, Safi::BgpLsVpn),
+            _ => unicast,
+        };
+        for other in [unicast, flowspec, sibling] {
+            if other == family {
+                continue;
+            }
+            let work = [300, 3000].map(|rows| {
+                let mut manager = manager(3, |_| false);
+                deliver(&mut manager, marker(other, true));
+                deliver(&mut manager, marker(family, true));
+                let rib = manager.ribs.get_mut(&peer_v4(ADDRESS)).unwrap();
+                (0..rows).for_each(|n| insert_snapshot_siblings(rib, n));
+                deliver(&mut manager, update(family, &[0, 1, 2], &[]));
+                deliver(&mut manager, marker(other, false));
+                let work = work(&mut manager, marker(family, true));
+                let count = manager.refresh_stale_counts[&(peer_v4(ADDRESS), family.0, family.1)];
+                assert_eq!(count, 3, "{family:?} {other:?}");
+                deliver(&mut manager, marker(family, false));
+                let left = snapshot_inventory_shape(&manager, peer_v4(ADDRESS));
+                assert_eq!(left, [(0, 0); 7], "{family:?} {other:?}");
+                work
+            });
+            assert_eq!(work[0], work[1], "{family:?} {other:?}");
+            assert!(work[1] < 20, "{family:?} {other:?}: {work:?}");
+        }
+    }
+}
+
 struct Rng(u64);
 
 impl Rng {

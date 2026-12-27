@@ -160,6 +160,103 @@ fn a_recovery_keeps_the_refusals_it_does_not_reach() {
     }
 }
 
+/// A recovery counts the policy verdicts of the routes it looks at, for a
+/// client of a group as for a private one, and not those of the whole table.
+#[test]
+fn a_recovery_counts_the_routes_it_looks_at() {
+    for mode in RECEIVER_MODES {
+        let (mut manager, [peer, _], [mut out, _]) = clients(mode, &[]);
+        let policy = rpol_chain(DENY_TAGGED, &DatasetBindings::new());
+        manager
+            .replace_peer_export_policy_synchronously(peer, Some(policy))
+            .unwrap();
+        install(&mut manager, 1, limit_config(&[(peer, Some(4), None)], &[]));
+        let rows = (0..12).map(|n| route(FIRST_SOURCE, n, 100, n >= 9));
+        announce(&mut manager, peer_v4(FIRST_SOURCE), rows.collect());
+        settle_limit(&mut manager);
+        let mut sent = WireRows::new();
+        read_wire(&mut out, &mut sent);
+        let counts = |manager: &RibManager| {
+            let stats = manager.export_policy_counters[&peer].snapshot();
+            let peer = peer.to_string();
+            let metric = |(policy, action)| {
+                let labels = [
+                    ("peer", peer.as_str()),
+                    ("policy", policy),
+                    ("direction", "export"),
+                    ("action", action),
+                ];
+                counter_metric_value(&manager.metrics, "bgp_policy_routes_total", &labels)
+                    .to_string()
+            };
+            let verdicts = [
+                stats.export_policy_routes_permitted,
+                stats.export_policy_routes_denied,
+            ];
+            assert_eq!(
+                verdicts.map(|count| count.to_string()),
+                [("chain_default_permit", "permit"), ("p", "deny")].map(metric)
+            );
+            verdicts
+        };
+        let mut before = counts(&manager);
+        let mut recover = |manager: &mut RibManager, rows| {
+            settle_limit(manager);
+            read_wire(&mut out, &mut sent);
+            assert_eq!(distinct_prefixes(&sent).len(), rows, "{mode:?}");
+            let now = counts(manager);
+            let change = [now[0] - before[0], now[1] - before[1]];
+            before = now;
+            change
+        };
+        // Room for two of the five withheld: the scan stops at the third.
+        install(&mut manager, 2, limit_config(&[(peer, Some(6), None)], &[]));
+        let [permitted, denied] = recover(&mut manager, 6);
+        assert_eq!(permitted, 3, "{mode:?}");
+        assert!(denied <= 3, "{mode:?}: {denied}");
+        // Room for all: the scan also passes each denied route once.
+        install(
+            &mut manager,
+            3,
+            limit_config(&[(peer, Some(20), None)], &[]),
+        );
+        assert_eq!(recover(&mut manager, 9), [3, 3], "{mode:?}");
+    }
+}
+
+/// A recovery of a client of a group counts the denied routes while it scans
+/// the table: they cost nothing after the scan.
+#[test]
+fn a_grouped_recovery_passes_the_denied_routes_once() {
+    const SCAN: &str = "limit_recovery_scan";
+    for mode in [ReceiverMode::Grouped, ReceiverMode::PerClientBest] {
+        let work = [300, 3000].map(|denied| {
+            let (mut manager, [peer, _], [mut out, _]) = clients(mode, &[]);
+            let policy = rpol_chain(DENY_TAGGED, &DatasetBindings::new());
+            manager
+                .replace_peer_export_policy_synchronously(peer, Some(policy))
+                .unwrap();
+            assert!(manager.grouped_member_of(peer).is_some(), "{mode:?}");
+            install(&mut manager, 1, limit_config(&[(peer, Some(4), None)], &[]));
+            let rows = (0..5 + denied).map(|n| route(FIRST_SOURCE, n, 100, n >= 5));
+            announce(&mut manager, peer_v4(FIRST_SOURCE), rows.collect());
+            settle_limit(&mut manager);
+            let mut sent = WireRows::new();
+            read_wire(&mut out, &mut sent);
+            assert_eq!(sent.len(), 4, "{mode:?}");
+            install(&mut manager, 2, limit_config(&[(peer, Some(9), None)], &[]));
+            let work = super::super::work_scaling::checkpoints_in(|| {
+                assert!(manager.drain_outbound_limit_recovery());
+            });
+            read_wire(&mut out, &mut sent);
+            assert_eq!(sent.len(), 5, "{mode:?}");
+            assert!(work[SCAN] >= denied as usize, "{mode:?}: {work:?}");
+            work["checkpoints"] - work[SCAN]
+        });
+        assert_eq!(work[0], work[1], "{mode:?}");
+    }
+}
+
 /// After a source has left, a client can still have more routes than the
 /// Loc-RIB: the withheld ones are found all the same.
 #[test]

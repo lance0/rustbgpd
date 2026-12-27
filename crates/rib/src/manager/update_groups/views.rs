@@ -697,6 +697,30 @@ impl RibManager {
         self.apply_group_replay_counters(peer, gid, family, [false; 2]);
     }
 
+    /// Add to `rows` what [`Self::apply_group_join_counters`] counts for the
+    /// unicast `prefix`. The scan of a limit recovery calls this for each
+    /// prefix it passes, so that it keeps no list of them.
+    pub(in crate::manager) fn count_recovery_verdicts(
+        &self,
+        group: &GroupRibOut,
+        peer: PeerId,
+        prefix: &Prefix,
+        rows: &mut Vec<(Option<String>, PolicyAction, u64)>,
+    ) {
+        if let Some(adv) = group.adv_entry(peer, prefix, 0) {
+            bump_counter_row(rows, adv.policy_label, PolicyAction::Permit);
+        }
+        let Some(denials) = group.policy_filtered.get(prefix) else {
+            return;
+        };
+        for (&(source, _), denial) in denials.iter() {
+            self.replacement_checkpoint_at("limit_recovery_scan", false);
+            if source != peer {
+                bump_counter_row(rows, denial.label.as_ref(), PolicyAction::Deny);
+            }
+        }
+    }
+
     pub(in crate::manager) fn apply_group_replay_counters(
         &mut self,
         peer: PeerId,

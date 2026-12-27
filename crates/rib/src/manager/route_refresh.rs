@@ -158,12 +158,14 @@ impl<K: Clone + Eq + std::hash::Hash> RefreshStale<K> {
     }
 }
 
-/// Take the keys `matches` accepts out of `peer`'s refresh-stale inventory,
-/// dropping the peer's entry once it is empty. Checkpoints per visited key;
-/// the result is reserved from the inventory's size.
+/// End `family`'s window: take the keys `matches` accepts out of `peer`'s
+/// refresh-stale inventory. The peer's entry goes once it is empty and no
+/// other window needs it. Checkpoints per visited key; the result is reserved
+/// from the inventory's size.
 fn take_refresh_stale<K: Clone + Eq + std::hash::Hash>(
     inventory: &mut HashMap<PeerId, RefreshStale<K>>,
     peer: PeerId,
+    family: (Afi, Safi),
     matches: impl Fn(&K) -> bool,
     checkpoint: &mut impl FnMut(),
 ) -> Vec<K> {
@@ -180,7 +182,8 @@ fn take_refresh_stale<K: Clone + Eq + std::hash::Hash>(
         }
         !taken
     });
-    if stale.is_empty() {
+    stale.resent.remove(&family);
+    if stale.is_empty() && stale.resent.is_empty() {
         inventory.remove(&peer);
     }
     keys
@@ -2190,6 +2193,7 @@ impl RibManager {
             // the send below. ORF disqualifies from grouping, so the
             // deferred-ORF withdraw sweep in the per-peer arm can never
             // apply to a grouped member.
+            let mut verdicts = Vec::new();
             if let Some(group) = self.group_ribs.get(&gid) {
                 // LAN-474: same per-target divergence as the join
                 // replay — source-suppressed entries skipped, announced
@@ -2201,6 +2205,7 @@ impl RibManager {
                     let unsent = room.map(|_| self.unsent_prefixes(peer, afi));
                     let rows = (whole.into_iter().flatten().map(|row| ((0, 0), row))).chain(
                         unsent.into_iter().flatten().filter_map(|(place, prefix)| {
+                            self.count_recovery_verdicts(group, peer, &prefix, &mut verdicts);
                             group.table.get(&prefix, 0).map(|row| (place, row))
                         }),
                     );
@@ -2282,10 +2287,13 @@ impl RibManager {
                     },
                 );
             }
-            // Export counters for the replayed family, from the group's
-            // staged residue (per-peer refresh re-eval parity).
+            // Export counters for the replayed family, or for what a recovery
+            // looked at, from the group's staged residue (per-peer refresh
+            // re-eval parity).
             if room.is_none() {
                 self.apply_group_join_counters(peer, gid, Some(family));
+            } else {
+                self.bump_export_counters(peer, &verdicts);
             }
         } else {
             // Capacity recovery after the first scan is not a request to
@@ -3277,17 +3285,25 @@ impl RibManager {
         let mut stale_route_keys = take_refresh_stale(
             &mut self.refresh_stale_routes,
             peer,
+            family,
             |(prefix, _)| prefix_family(prefix) == family,
             &mut inventory,
         );
         let mut stale_flowspec_keys = take_refresh_stale(
             &mut self.refresh_stale_flowspec,
             peer,
+            family,
             |key| key.family() == family,
             &mut inventory,
         );
         let mut stale_evpn_keys = if family == (Afi::L2Vpn, Safi::Evpn) {
-            take_refresh_stale(&mut self.refresh_stale_evpn, peer, |_| true, &mut inventory)
+            take_refresh_stale(
+                &mut self.refresh_stale_evpn,
+                peer,
+                family,
+                |_| true,
+                &mut inventory,
+            )
         } else {
             Vec::new()
         };
@@ -3296,6 +3312,7 @@ impl RibManager {
             take_refresh_stale(
                 &mut self.refresh_stale_bgpls,
                 peer,
+                family,
                 |key| key.family == bgpls_family,
                 &mut inventory,
             )
@@ -3306,6 +3323,7 @@ impl RibManager {
             take_refresh_stale(
                 &mut self.refresh_stale_vpn,
                 peer,
+                family,
                 |key| key.afi_safi() == family,
                 &mut inventory,
             )
@@ -3316,6 +3334,7 @@ impl RibManager {
             take_refresh_stale(
                 &mut self.refresh_stale_labeled,
                 peer,
+                family,
                 |key| key.afi_safi() == family,
                 &mut inventory,
             )
@@ -3323,7 +3342,13 @@ impl RibManager {
             Vec::new()
         };
         let mut stale_rtc_keys = if safi == Safi::RtConstrain {
-            take_refresh_stale(&mut self.refresh_stale_rtc, peer, |_| true, &mut inventory)
+            take_refresh_stale(
+                &mut self.refresh_stale_rtc,
+                peer,
+                family,
+                |_| true,
+                &mut inventory,
+            )
         } else {
             Vec::new()
         };
