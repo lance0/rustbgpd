@@ -61,6 +61,7 @@ class FuzzTargetInventoryTests(unittest.TestCase):
                 "import_bird",
                 "import_frr",
                 "import_gobgp",
+                "render_exchange",
                 "ribdiff_snapshot",
                 "ribsnap_convert",
                 "state_file",

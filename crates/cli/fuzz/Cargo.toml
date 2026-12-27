@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 serde_json = "1"
+serde_yaml = { package = "yaml_serde", version = "0.10.7" }
 tempfile = "3"
 toml = "1"
 tonic = "0.14"
@@ -25,6 +26,9 @@ features = ["bench-internals"]
 [dependencies.rustbgpd-api]
 path = "../../api"
 features = ["fuzz-support"]
+
+[dependencies.rs-config-render]
+path = "../../../tools/rs-config-render"
 
 [[bin]]
 name = "api_ingress"
@@ -83,6 +87,12 @@ doc = false
 [[bin]]
 name = "state_file"
 path = "fuzz_targets/state_file.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "render_exchange"
+path = "fuzz_targets/render_exchange.rs"
 test = false
 doc = false
 

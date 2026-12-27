@@ -1839,10 +1839,139 @@ fn aspa_enabled(ctx: &Context) -> bool {
     ctx.cfg.filtering.rpki_aspa_verification.enabled == Some(true)
 }
 
+fn prefix_entry_error(entry: &PrefixEntry) -> Option<String> {
+    let Ok(addr) = entry.prefix.parse::<std::net::IpAddr>() else {
+        return Some(format!("prefix {:?} is not an IP address", entry.prefix));
+    };
+    let bits = match addr {
+        std::net::IpAddr::V4(_) => 32u8,
+        std::net::IpAddr::V6(_) => 128u8,
+    };
+    if entry.length > bits {
+        return Some(format!(
+            "prefix {}/{} exceeds IPv{bits} bit length",
+            entry.prefix,
+            entry.length,
+            bits = if bits == 32 { 4 } else { 6 }
+        ));
+    }
+    let canonical = match addr {
+        std::net::IpAddr::V4(ip) => {
+            let mask = if entry.length == 0 {
+                0
+            } else {
+                u32::MAX << (32 - entry.length)
+            };
+            std::net::IpAddr::V4(std::net::Ipv4Addr::from(u32::from(ip) & mask))
+        }
+        std::net::IpAddr::V6(ip) => {
+            let mask = if entry.length == 0 {
+                0
+            } else {
+                u128::MAX << (128 - entry.length)
+            };
+            std::net::IpAddr::V6(std::net::Ipv6Addr::from(u128::from(ip) & mask))
+        }
+    };
+    if canonical != addr {
+        return Some(format!(
+            "prefix {}/{} has host bits set (did you mean {canonical}/{}?)",
+            entry.prefix, entry.length, entry.length
+        ));
+    }
+    if entry.exact {
+        return None;
+    }
+    for (name, bound) in [
+        ("ge", entry.ge),
+        ("le", entry.le),
+        ("max_length", entry.max_length),
+    ] {
+        if let Some(bound) = bound
+            && (bound < entry.length || bound > bits)
+        {
+            return Some(format!(
+                "prefix {}/{}: {name} {bound} is outside {}..={bits}",
+                entry.prefix, entry.length, entry.length
+            ));
+        }
+    }
+    if let (Some(ge), Some(le)) = (entry.ge, entry.le.or(entry.max_length))
+        && ge > le
+    {
+        return Some(format!(
+            "prefix {}/{}: ge {ge} exceeds le {le}",
+            entry.prefix, entry.length
+        ));
+    }
+    None
+}
+
+/// Whether `address` can be an endpoint of a BGP session without an interface.
+fn usable_address(address: &std::net::IpAddr) -> bool {
+    !address.is_unspecified()
+        && !address.is_multicast()
+        && match address {
+            std::net::IpAddr::V4(v4) => !v4.is_broadcast(),
+            std::net::IpAddr::V6(v6) => {
+                v6.to_ipv4_mapped().is_none() && !v6.is_unicast_link_local()
+            }
+        }
+}
+
+fn check_prefix_entries(scope: &str, entries: Option<&[PrefixEntry]>, refusals: &mut Vec<String>) {
+    for (index, entry) in entries.unwrap_or_default().iter().enumerate() {
+        if let Some(reason) = prefix_entry_error(entry) {
+            refusals.push(format!("{scope}[{index}]: {reason}"));
+        }
+    }
+}
+
 fn check_refusals(ctx: &Context, opts: &Options) -> Result<(), RenderError> {
     let mut refusals = Vec::new();
     let cfg = &ctx.cfg;
     let filtering = &cfg.filtering;
+
+    if cfg.rs_as == 0 {
+        refusals.push("cfg.rs_as must be non-zero".to_owned());
+    }
+    let router_id = match &cfg.router_id {
+        RouterId::One(id) => Some(id.as_str()),
+        RouterId::Many(ids) => ids.first().map(String::as_str),
+    };
+    match router_id.and_then(|id| id.parse::<std::net::Ipv4Addr>().ok()) {
+        Some(ip) if !ip.is_unspecified() => {}
+        _ => refusals.push(format!(
+            "cfg.router_id {:?} is not a usable non-zero IPv4 address",
+            router_id.unwrap_or("")
+        )),
+    }
+    for (name, window, bits) in [
+        ("ipv4_pref_len", filtering.ipv4_pref_len.as_ref(), 32u8),
+        ("ipv6_pref_len", filtering.ipv6_pref_len.as_ref(), 128u8),
+    ] {
+        if let Some(window) = window
+            && (window.min > window.max || window.max > bits)
+        {
+            refusals.push(format!(
+                "filtering.{name} must satisfy min <= max <= {bits} (got {}..={})",
+                window.min, window.max
+            ));
+        }
+    }
+    check_prefix_entries("bogons", Some(&ctx.bogons), &mut refusals);
+    check_prefix_entries(
+        "filtering.global_black_list_pref",
+        filtering.global_black_list_pref.as_deref(),
+        &mut refusals,
+    );
+    for (id, bundle) in &ctx.irrdb_info {
+        check_prefix_entries(
+            &format!("irrdb_info.{id}.prefixes"),
+            Some(&bundle.prefixes),
+            &mut refusals,
+        );
+    }
 
     if ctx.rtt_based_functions_are_used {
         refusals.push(
@@ -2071,8 +2200,45 @@ fn check_refusals(ctx: &Context, opts: &Options) -> Result<(), RenderError> {
         ));
     }
 
+    let mut addresses = BTreeSet::new();
     for client in &ctx.clients {
         let scope = format!("client {}", client.id);
+        if client.asn == 0 {
+            refusals.push(format!("{scope}: asn must be non-zero"));
+        }
+        if client.asn == cfg.rs_as {
+            refusals.push(format!(
+                "{scope}: asn {} is the route server's own",
+                cfg.rs_as
+            ));
+        }
+        match client.ip.parse() {
+            Ok(address) if !usable_address(&address) => refusals.push(format!(
+                "{scope}: ip {address} is not a usable session address"
+            )),
+            Ok(address) if !addresses.insert(address) => {
+                refusals.push(format!("{scope}: ip {address} is used by another client"));
+            }
+            Ok(_) => {}
+            Err(_) => refusals.push(format!("{scope}: ip {:?} is not an IP address", client.ip)),
+        }
+        if client
+            .password
+            .as_deref()
+            .is_some_and(|password| password.len() > 80)
+        {
+            refusals.push(format!("{scope}: password exceeds 80 bytes"));
+        }
+        check_prefix_entries(
+            &format!("{scope}: white_list_pref"),
+            client.cfg.filtering.irrdb.white_list_pref.as_deref(),
+            &mut refusals,
+        );
+        check_prefix_entries(
+            &format!("{scope}: white_list_route"),
+            client.cfg.filtering.irrdb.white_list_route.as_deref(),
+            &mut refusals,
+        );
         let (enforce_origin, enforce_prefix) = irr_enforcement(ctx, client);
         if !enforce_origin && (!enforce_prefix || active_blackhole) {
             refusals.push(format!(
@@ -3220,7 +3386,21 @@ fn generated_header(kind: &str, fingerprint: &str) -> String {
 }
 
 fn toml_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch.is_control() => {
+                let _ = write!(&mut out, "\\u{:04X}", u32::from(ch));
+            }
+            ch => out.push(ch),
+        }
+    }
+    out
 }
 
 fn render_toml(
@@ -3404,8 +3584,7 @@ fn render_toml(
             out.push_str("strict_role = true\n");
         }
         if let Some(password) = rc.md5_password {
-            let quoted = serde_json::to_string(password).expect("string serialization cannot fail");
-            let _ = writeln!(out, "md5_password = {quoted}");
+            let _ = writeln!(out, "md5_password = \"{}\"", toml_escape(password));
         }
         if rc.rfc8950 {
             out.push_str(

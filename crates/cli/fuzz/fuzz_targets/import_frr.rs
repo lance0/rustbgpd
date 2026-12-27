@@ -1,5 +1,8 @@
 #![no_main]
 
+#[path = "../structured.rs"]
+mod structured;
+
 #[allow(dead_code)]
 #[path = "../importer_support.rs"]
 mod support;

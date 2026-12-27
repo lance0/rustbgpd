@@ -854,7 +854,7 @@ fn protocol_aliases_are_sorted_family_exact_and_bounded() {
     let mut clients = (0..4097_u64)
         .map(|index| {
             let mut client = template.clone();
-            let asn = 64_000 + index;
+            let asn = 70_000 + index;
             let address = format!("10.{}.{}.1", index / 256, index % 256);
             client["customer_id"] = (index + 1).into();
             client["vlan_interface_id"] = (index + 1).into();
@@ -870,14 +870,45 @@ fn protocol_aliases_are_sorted_family_exact_and_bounded() {
     capped["complete"]["client_count"] = 4096.into();
     let aliases = &rendered(&capped).unwrap().files["birdwatcher-protocol-aliases.conf"];
     assert_eq!(aliases.lines().count(), 4096);
-    assert!(aliases.starts_with("pb_0001_as64000=10.0.0.1@master4\n"));
-    assert!(aliases.ends_with("pb_4096_as68095=10.15.255.1@master4\n"));
+    assert!(aliases.starts_with("pb_0001_as70000=10.0.0.1@master4\n"));
+    assert!(aliases.ends_with("pb_4096_as74095=10.15.255.1@master4\n"));
     capped["clients"].as_array_mut().unwrap().push(extra);
     capped["complete"]["client_count"] = 4097.into();
     assert_eq!(
         rendered(&capped).err(),
         Some(Error::Refused("Birdwatcher protocol alias cap exceeded"))
     );
+}
+
+#[test]
+fn identities_the_daemon_rejects_are_refused() {
+    let mut member = value();
+    member["clients"][0]["asn"] = member["router"]["asn"].clone();
+    assert_eq!(
+        rendered(&member).err(),
+        Some(Error::Refused("a member uses the route server's AS number"))
+    );
+    let mut router = value();
+    router["router"]["router_id"] = "0.0.0.0".into();
+    assert_eq!(
+        rendered(&router).err(),
+        Some(Error::Refused("invalid route-server identity"))
+    );
+    for address in ["0.0.0.0", "224.0.0.1", "255.255.255.255"] {
+        let mut member = value();
+        member["clients"][0]["address"] = address.into();
+        member["clients"][0]["peering_ips"] = serde_json::json!([address]);
+        assert_eq!(
+            rendered(&member).err(),
+            Some(Error::Refused("invalid or duplicate client data"))
+        );
+        let mut router = value();
+        router["router"]["peering_ip"] = address.into();
+        assert_eq!(
+            rendered(&router).err(),
+            Some(Error::Refused("invalid addressing"))
+        );
+    }
 }
 
 #[test]

@@ -1,11 +1,55 @@
 //! Shared property checks for the BIRD, FRR and GoBGP importer targets.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use rustbgpctl::importer::{SourceFormat, detect_format, import_source};
 use rustbgpd::config::Config;
 
 const MAX_INPUT: usize = 65_536;
+
+const BIRD_BASES: &[&str] = &[
+    include_str!("../tests/fixtures/import/bird.conf"),
+    include_str!("../tests/fixtures/import/bird3.conf"),
+    include_str!("../tests/fixtures/import/bird-includes.conf"),
+    include_str!("../../../tests/interop/configs/bird-m83.conf"),
+    include_str!("../../../tests/interop/configs/bird-m105-receiver.conf"),
+    include_str!("../../../tests/interop/configs/bird-m43-tcp-ao.conf"),
+];
+const FRR_BASES: &[&str] = &[
+    include_str!("../tests/fixtures/import/frr.conf"),
+    include_str!("../../../tests/interop/configs/frr-bgpd-m16-llgr.conf"),
+    include_str!("../../../tests/interop/configs/frr-bgpd-m10-ipv6.conf"),
+    include_str!("../../../tests/interop/configs/frr-bgpd-m22-flowspec.conf"),
+    include_str!("../../../tests/interop/configs/frr-bgpd-m115-a.conf"),
+];
+const GOBGP_BASES: &[&str] = &[
+    include_str!("../tests/fixtures/import/gobgp.toml"),
+    include_str!("../../../tests/interop/configs/gobgp-m90-member1.toml"),
+    include_str!("../../../tests/interop/configs/gobgp-m77-pe.toml"),
+    include_str!("../../../tests/interop/configs/gobgp-m118-peer.toml"),
+    include_str!("../../../tests/interop/configs/gobgp-m75-sink.toml"),
+];
+
+fn format_bases(format: SourceFormat) -> &'static [&'static str] {
+    match format {
+        SourceFormat::Bird => BIRD_BASES,
+        SourceFormat::Frr => FRR_BASES,
+        SourceFormat::Gobgp => GOBGP_BASES,
+    }
+}
+
+fn structured_input(format: SourceFormat, payload: &[u8]) -> String {
+    let bases = format_bases(format);
+    let base = usize::from(payload.first().copied().unwrap_or(0)) % bases.len();
+    let rest = payload.get(1..).unwrap_or(&[]);
+    match format {
+        SourceFormat::Bird | SourceFormat::Frr => {
+            crate::structured::mutate_lines(bases[base], rest, bases)
+        }
+        SourceFormat::Gobgp => crate::structured::mutate_toml(bases[base], rest, bases),
+    }
+}
 
 fn expected_exit_code(report: &rustbgpctl::importer::Report) -> i32 {
     if report.warnings.is_empty() && report.skipped.is_empty() {
@@ -17,6 +61,24 @@ fn expected_exit_code(report: &rustbgpctl::importer::Report) -> i32 {
 
 fn canonical_ip(raw: &str) -> Option<String> {
     raw.parse::<IpAddr>().ok().map(|ip| ip.to_string())
+}
+
+fn canonical_neighbor_ip(raw: &str) -> Option<IpAddr> {
+    match raw.parse::<IpAddr>().ok()? {
+        IpAddr::V6(ip) => Some(ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4)),
+        ip => Some(ip),
+    }
+}
+
+fn report_text(report: &rustbgpctl::importer::Report) -> String {
+    let mut text = report.warnings.join("\n");
+    for skip in &report.skipped {
+        text.push('\n');
+        text.push_str(&skip.stanza);
+        text.push('\n');
+        text.push_str(&skip.guidance);
+    }
+    text
 }
 
 /// Cheap FRR-only check: an explicit `no neighbor <ip> activate` under a
@@ -173,12 +235,286 @@ fn assert_frr_deactivated_families_absent(source: &str, config_toml: &str) {
     }
 }
 
+fn check_model_properties(
+    format: SourceFormat,
+    input: &str,
+    imported: &rustbgpctl::importer::Imported,
+    loaded: &Result<Config, String>,
+) {
+    let model = match format {
+        SourceFormat::Bird => rustbgpctl::importer::bird::parse(input),
+        SourceFormat::Frr => rustbgpctl::importer::frr::parse(input),
+        SourceFormat::Gobgp => match rustbgpctl::importer::gobgp::parse(input) {
+            Ok(model) => model,
+            Err(_) => return,
+        },
+    };
+    let report = &imported.report;
+    let text = report_text(report);
+    let mut skip_lines: Vec<Option<usize>> = report.skipped.iter().map(|skip| skip.line).collect();
+    for skip in &model.skips {
+        if let Some(position) = skip_lines.iter().position(|line| *line == skip.line) {
+            skip_lines.remove(position);
+        } else {
+            panic!(
+                "source skipped stanza at line {:?} `{}` is missing from the import report",
+                skip.line, skip.stanza
+            );
+        }
+    }
+    let Ok(config_value) = toml::from_str::<toml::Value>(&imported.config_toml) else {
+        assert_ne!(
+            report.exit_code, 0,
+            "emitted config_toml is not valid TOML: {}",
+            imported.config_toml
+        );
+        return;
+    };
+    let neighbors = config_value
+        .get("neighbors")
+        .and_then(toml::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let emitted_address_counts: BTreeMap<IpAddr, usize> = neighbors
+        .iter()
+        .filter_map(|neighbor| canonical_neighbor_ip(neighbor.get("address")?.as_str()?))
+        .fold(BTreeMap::new(), |mut counts, address| {
+            *counts.entry(address).or_default() += 1;
+            counts
+        });
+    let peer_group_names: BTreeSet<&str> = config_value
+        .get("peer_groups")
+        .and_then(toml::Value::as_table)
+        .map(|table| table.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+
+    assert_eq!(
+        report.neighbor_count,
+        neighbors.len(),
+        "report neighbor_count differs from emitted neighbors"
+    );
+    assert_eq!(
+        report.peer_group_count,
+        peer_group_names.len(),
+        "report peer_group_count differs from emitted peer groups"
+    );
+    let global_asn = config_value
+        .get("global")
+        .and_then(|global| global.get("asn"))
+        .and_then(toml::Value::as_integer);
+    assert_eq!(global_asn, Some(i64::from(report.local_asn)));
+
+    let mut group_auth = 0usize;
+    for group in &model.groups {
+        assert!(
+            peer_group_names.contains(group.name.as_str()),
+            "peer group {:?} from source was neither emitted nor reported",
+            group.name
+        );
+        for limit in [group.ipv4_limit.as_ref(), group.ipv6_limit.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            assert!(
+                imported
+                    .config_toml
+                    .contains(&format!("max_prefixes_ipv4_unicast = {}", limit.limit))
+                    || imported
+                        .config_toml
+                        .contains(&format!("max_prefixes_ipv6_unicast = {}", limit.limit))
+                    || text.contains(&limit.limit.to_string()),
+                "source limit {} on peer group {:?} was dropped without a word",
+                limit.limit,
+                group.name
+            );
+        }
+        if let Some(hold) = group.hold_time {
+            assert!(
+                imported
+                    .config_toml
+                    .contains(&format!("hold_time = {hold}\n"))
+                    || text.contains(&format!("hold time {hold}")),
+                "source hold time {hold} on peer group {:?} was dropped without a word",
+                group.name
+            );
+        }
+        if group.auth_present {
+            group_auth += 1;
+        }
+    }
+    let mut raw_address_counts: BTreeMap<IpAddr, usize> = BTreeMap::new();
+    for neighbor in &model.neighbors {
+        if let Some(address) = canonical_neighbor_ip(&neighbor.address) {
+            *raw_address_counts.entry(address).or_default() += 1;
+        }
+    }
+    let neighbor_named = |neighbor: &rustbgpctl::importer::Neighbor| {
+        text.contains(&neighbor.address)
+            || report.skipped.iter().any(|skip| {
+                skip.stanza.starts_with("neighbor ")
+                    && (neighbor.source_line == 0 || skip.line == Some(neighbor.source_line))
+            })
+    };
+    let mut raw_auth_neighbors = 0usize;
+    for neighbor in &model.neighbors {
+        let parsed_address = canonical_neighbor_ip(&neighbor.address);
+        let raw_count = parsed_address
+            .and_then(|ip| raw_address_counts.get(&ip))
+            .copied()
+            .unwrap_or(0);
+        let emitted_count = parsed_address
+            .and_then(|ip| emitted_address_counts.get(&ip))
+            .copied()
+            .unwrap_or(0);
+        if emitted_count == 0 {
+            assert!(
+                neighbor_named(neighbor),
+                "neighbor {} from source was neither emitted nor reported",
+                neighbor.address
+            );
+            continue;
+        }
+        if neighbor.auth_present {
+            raw_auth_neighbors += 1;
+        }
+        if raw_count > emitted_count {
+            continue;
+        }
+        if raw_count == 1 {
+            let emitted = neighbors.iter().find(|emitted| {
+                let address = emitted.get("address").and_then(toml::Value::as_str);
+                address.and_then(canonical_neighbor_ip) == parsed_address
+            });
+            let number = |field: &str| emitted?.get(field)?.as_integer();
+            if let Some(asn) = neighbor.remote_asn {
+                assert_eq!(number("remote_asn"), Some(asn.into()), "{neighbor:?}");
+            }
+            for (field, value, words) in [
+                ("hold_time", neighbor.hold_time.map(u32::from), "hold time "),
+                (
+                    "max_prefixes_ipv4_unicast",
+                    neighbor.ipv4_limit.as_ref().map(|limit| limit.limit),
+                    "",
+                ),
+                (
+                    "max_prefixes_ipv6_unicast",
+                    neighbor.ipv6_limit.as_ref().map(|limit| limit.limit),
+                    "",
+                ),
+            ] {
+                let Some(value) = value else { continue };
+                let reported = report.warnings.iter().any(|warning| {
+                    warning.contains(&neighbor.address)
+                        && warning.contains(&format!("{words}{value}"))
+                });
+                assert!(
+                    number(field) == Some(value.into()) || reported,
+                    "{field} {value} of {neighbor:?} became {:?}",
+                    number(field)
+                );
+            }
+        }
+        for limit in [neighbor.ipv4_limit.as_ref(), neighbor.ipv6_limit.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            assert!(
+                imported
+                    .config_toml
+                    .contains(&format!("max_prefixes_ipv4_unicast = {}", limit.limit))
+                    || imported
+                        .config_toml
+                        .contains(&format!("max_prefixes_ipv6_unicast = {}", limit.limit))
+                    || text.contains(&limit.limit.to_string()),
+                "source limit {} on neighbor {} was dropped without a word",
+                limit.limit,
+                neighbor.address
+            );
+        }
+        if let Some(hold) = neighbor.hold_time {
+            assert!(
+                imported
+                    .config_toml
+                    .contains(&format!("hold_time = {hold}\n"))
+                    || text.contains(&format!("hold time {hold}")),
+                "source hold time {hold} on neighbor {} was dropped without a word",
+                neighbor.address
+            );
+        }
+    }
+    for (address, raw_count) in &raw_address_counts {
+        let emitted_count = emitted_address_counts.get(address).copied().unwrap_or(0);
+        if *raw_count > emitted_count {
+            let rendered = address.to_string();
+            let named = model
+                .neighbors
+                .iter()
+                .filter(|neighbor| canonical_neighbor_ip(&neighbor.address) == Some(*address))
+                .any(neighbor_named);
+            assert!(
+                named,
+                "{raw_count} source neighbor(s) resolve to {rendered} but only \
+                 {emitted_count} were emitted and no skip names the dropped one"
+            );
+        }
+    }
+    let auth_markers = imported
+        .config_toml
+        .matches("configures TCP MD5/auth here")
+        .count();
+    assert!(
+        auth_markers >= group_auth,
+        "source peer groups configure MD5/auth but the config carries only {auth_markers} \
+         placeholder(s) for {group_auth} group(s)"
+    );
+    let carried_neighbor_auth = auth_markers - group_auth;
+    assert!(
+        carried_neighbor_auth <= raw_auth_neighbors,
+        "config carries {carried_neighbor_auth} neighbor MD5/auth placeholder(s) but the \
+         source has only {raw_auth_neighbors}"
+    );
+    if carried_neighbor_auth < raw_auth_neighbors {
+        let dropped_named = model
+            .neighbors
+            .iter()
+            .filter(|neighbor| neighbor.auth_present)
+            .any(neighbor_named)
+            || text.contains("TCP MD5/auth");
+        assert!(
+            dropped_named,
+            "{} source neighbor(s) configure MD5/auth but only {carried_neighbor_auth} were \
+             emitted and no skip names the dropped one",
+            raw_auth_neighbors
+        );
+    }
+    if auth_markers > 0 || raw_auth_neighbors > 0 || group_auth > 0 {
+        assert!(
+            report.exit_code == 2,
+            "MD5/auth was flagged without a review result"
+        );
+    }
+    if report.exit_code == 0 {
+        assert!(
+            loaded.is_ok(),
+            "clean import emitted a config rustbgpd rejects: {:?}",
+            loaded.as_ref().err()
+        );
+    }
+}
+
 pub fn exercise(format: SourceFormat, path: &str, data: &[u8]) {
     if data.len() > MAX_INPUT {
         return;
     }
-    let Ok(input) = std::str::from_utf8(data) else {
-        return;
+    let generated;
+    let input = if let Some(payload) = crate::structured::payload(data) {
+        generated = structured_input(format, payload);
+        generated.as_str()
+    } else {
+        let Ok(input) = std::str::from_utf8(data) else {
+            return;
+        };
+        input
     };
 
     let first = import_source(format, path, input);
@@ -207,16 +543,16 @@ pub fn exercise(format: SourceFormat, path: &str, data: &[u8]) {
                 first.report.exit_code, expected_exit,
                 "report exit code disagrees with the documented skip/warning rule"
             );
-            match Config::load_toml_with_diagnostics(&first.config_toml, "imported-config.toml") {
-                Ok(_) => {}
-                Err(error) => {
-                    assert_ne!(
-                        expected_exit, 0,
-                        "clean import emitted a config rustbgpd rejects: {error}\n{}",
-                        first.config_toml
-                    );
-                }
+            let loaded =
+                Config::load_toml_with_diagnostics(&first.config_toml, "imported-config.toml");
+            if let Err(error) = &loaded {
+                assert_ne!(
+                    expected_exit, 0,
+                    "clean import emitted a config rustbgpd rejects: {error}\n{}",
+                    first.config_toml
+                );
             }
+            check_model_properties(format, input, &first, &loaded);
             if format == SourceFormat::Frr && first.report.skipped.is_empty() {
                 assert_frr_deactivated_families_absent(input, &first.config_toml);
             }

@@ -560,7 +560,10 @@ fn validate(
         || !matches!(router.protocol, 4 | 6)
         || router.asn == 0
         || router.vlan_id == 0
-        || router.router_id.parse::<Ipv4Addr>().is_err()
+        || router
+            .router_id
+            .parse::<Ipv4Addr>()
+            .map_or(true, |id| id.is_unspecified())
         || router.listen_port == Some(0)
     {
         return Err(Error::Refused("invalid route-server identity"));
@@ -572,7 +575,7 @@ fn validate(
         .peering_ip
         .parse()
         .map_err(|_| Error::Refused("invalid addressing"))?;
-    if (router.protocol == 4) != local.is_ipv4() {
+    if (router.protocol == 4) != local.is_ipv4() || !crate::usable_address(&local) {
         return Err(Error::Refused("invalid addressing"));
     }
     if document.policy.no_transit.source != "IXP_NO_TRANSIT_ASNS_OVERRIDE"
@@ -646,11 +649,15 @@ fn validate(
             .map(|ip| ip.parse())
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| Error::Refused("invalid addressing"))?;
+        if client.asn == router.asn {
+            return Err(Error::Refused("a member uses the route server's AS number"));
+        }
         if client.customer_id == 0
             || client.vlan_interface_id == 0
             || client.asn == 0
             || client.max_prefix == 0
             || (router.protocol == 4) != address.is_ipv4()
+            || !crate::usable_address(&address)
             || customers
                 .insert(client.customer_id, client.asn)
                 .is_some_and(|asn| asn != client.asn)
