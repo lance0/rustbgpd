@@ -5107,8 +5107,14 @@ owned entry's `injection_owner`, `lease_generation` and `lease_remaining_ms`
 (0 means expired, withdrawal pending); unowned entries leave them unset. The
 three are set together or not at all, so a row with only some of them is
 malformed.
-`ListBestRoutes` reports them on a best local route too. Advertised rows never
-carry them, because their `path_id` is the outbound one.
+An unscoped `ListReceivedRoutes` and `ListBestRoutes` report them on a local
+route too. No other reply does: `ListAdvertisedRoutes` (its `path_id` is the
+outbound one), `ExplainBestPath`, `LookupBestPath`, and the selected and
+advertised views of `ListFlowSpecRoutes` always leave the three fields unset.
+An empty `injection_owner` there does not mean that the entry is not leased;
+read the owner from one of the listings above.
+`PolicyService.ListPrePolicyRoutes` lists only neighbor routes, which are
+never leased.
 `InjectionService.ListInjectionLeases` lists the lease table. `rbgp rib
 received 0.0.0.0` and `rbgp flowspec received 0.0.0.0` show each owned
 entry's owner and remaining lease, in text and under `lease` in `--json`.

@@ -507,10 +507,10 @@ message SighupReloadRecord {
   string reason_code = 5;
   string failure_bucket = 6;
   string failure_target = 7;
-  uint64 applied_count = 8;
+  uint64 applied_total = 8;
   repeated SighupReloadEffect applied = 9;
   uint64 applied_omitted = 10;
-  uint64 unapplied_count = 11;
+  uint64 unapplied_total = 11;
   repeated SighupReloadEffect unapplied = 12;
   uint64 unapplied_omitted = 13;
   // Daemon host CLOCK_MONOTONIC, in microseconds, when this reload started;
@@ -3696,12 +3696,14 @@ message Route {
   // For a route injected with AddLeasedPath (source peer 0.0.0.0): its lease
   // owner, the generation it is tagged with, and the time to the owner's
   // deadline, rounded up to whole milliseconds, where 0 means expired and
-  // withdrawal pending. Set on received
-  // and best rows only: advertised rows carry an outbound path_id, so they
-  // leave these unset. Unset for every other route. The three are set
-  // together or not at all: a row with injection_owner non-empty also has
-  // lease_generation and lease_remaining_ms, and a row with any of them
-  // unset has none.
+  // withdrawal pending. Only ListReceivedRoutes and ListBestRoutes set them;
+  // an empty injection_owner there means that no lease owns the route.
+  // ListAdvertisedRoutes, ExplainBestPath and LookupBestPath never set them,
+  // so an empty injection_owner there does not mean that the route is not
+  // leased. ListPrePolicyRoutes has only neighbor routes, which are never
+  // leased. The three are set together or not at all: a row with
+  // injection_owner non-empty also has lease_generation and
+  // lease_remaining_ms, and a row with any of them unset has none.
   string injection_owner = 23;
   LeaseGeneration lease_generation = 24;
   optional uint32 lease_remaining_ms = 25;
@@ -4889,8 +4891,10 @@ message FlowSpecRouteEntry {
   // communities appear only here.
   repeated uint64 extended_communities = 7;
   // Same as Route.injection_owner, lease_generation and lease_remaining_ms,
-  // for a rule injected with AddLeasedFlowSpec. Set only in the
-  // received_peer_address "0.0.0.0" view of ListFlowSpecRoutes. As on
+  // for a rule injected with AddLeasedFlowSpec or AddGuardedFlowSpec. Set
+  // only in the received_peer_address "0.0.0.0" view of ListFlowSpecRoutes:
+  // the selected and advertised views never set them, so an empty
+  // injection_owner there does not mean that the rule is not leased. As on
   // Route, the three are set together or not at all.
   string injection_owner = 8;
   LeaseGeneration lease_generation = 9;

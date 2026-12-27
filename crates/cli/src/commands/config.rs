@@ -1113,11 +1113,11 @@ fn last_reload_human(
     lines.extend([
         format!(
             "Applied operations: {} ({} omitted)",
-            record.applied_count, record.applied_omitted,
+            record.applied_total, record.applied_omitted,
         ),
         format!(
             "Unapplied operations: {} ({} omitted)",
-            record.unapplied_count, record.unapplied_omitted,
+            record.unapplied_total, record.unapplied_omitted,
         ),
     ]);
     for effect in &record.applied {
@@ -1161,10 +1161,10 @@ fn last_reload_to_json(record: &SighupReloadRecord) -> serde_json::Value {
         "reason_code": if record.reason_code.is_empty() { None } else { Some(record.reason_code.as_str()) },
         "failure_bucket": if record.failure_bucket.is_empty() { None } else { Some(record.failure_bucket.as_str()) },
         "failure_target": if record.failure_target.is_empty() { None } else { Some(record.failure_target.as_str()) },
-        "applied_count": record.applied_count,
+        "applied_count": record.applied_total,
         "applied": effects(&record.applied),
         "applied_omitted": record.applied_omitted,
-        "unapplied_count": record.unapplied_count,
+        "unapplied_count": record.unapplied_total,
         "unapplied": effects(&record.unapplied),
         "unapplied_omitted": record.unapplied_omitted,
         "pending_restart_required_fields": record.pending_restart_required_fields,
@@ -1915,13 +1915,13 @@ mod tests {
             failure_bucket: "neighbors.reconcile".to_string(),
             failure_target: "192.0.2.1".to_string(),
             failure_detail: String::new(),
-            applied_count: 33,
+            applied_total: 33,
             applied: vec![crate::proto::SighupReloadEffect {
                 bucket: "policy.add".to_string(),
                 target: "edge".to_string(),
             }],
             applied_omitted: 32,
-            unapplied_count: 1,
+            unapplied_total: 1,
             unapplied: vec![crate::proto::SighupReloadEffect {
                 bucket: "neighbors.reconcile".to_string(),
                 target: "192.0.2.1".to_string(),
@@ -2158,12 +2158,12 @@ mod tests {
             reason_code: "step_rejected".to_string(),
             failure_bucket: "neighbors.reconcile".to_string(),
             failure_target: "192.0.2.1".to_string(),
-            applied_count: 1,
+            applied_total: 1,
             applied: vec![crate::proto::SighupReloadEffect {
                 bucket: "policy.add".to_string(),
                 target: "edge".to_string(),
             }],
-            unapplied_count: 1,
+            unapplied_total: 1,
             unapplied: vec![crate::proto::SighupReloadEffect {
                 bucket: "neighbors.reconcile".to_string(),
                 target: "192.0.2.1".to_string(),

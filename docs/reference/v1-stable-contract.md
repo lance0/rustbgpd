@@ -232,7 +232,9 @@ lifecycle in the stable `InjectionService` set: `AddLeasedPath`,
 key listing `ListLeasedKeys`; the owner-aware delete fields `owner` and
 `override_owner` on `DeletePath` and `DeleteFlowSpec`; and the
 `injection_owner`, `lease_generation` and `lease_remaining_ms` read-back on
-`Route` and `FlowSpecRouteEntry`. The following semantics are part of the
+the `Route` rows of `ListReceivedRoutes` and `ListBestRoutes` and on the
+`FlowSpecRouteEntry` rows of `ListFlowSpecRoutes` with
+`received_peer_address: "0.0.0.0"`. The following semantics are part of the
 promise:
 
 | Semantics | Pinned by |
@@ -250,6 +252,9 @@ A leased add with an unknown outcome may be retried as the same leased add.
 `lease_remaining_ms` 0 until the expiry pass takes it; that generation is not
 renewable. On `Route` and `FlowSpecRouteEntry`, `injection_owner`,
 `lease_generation` and `lease_remaining_ms` are set together or not at all.
+`ListAdvertisedRoutes`, `ExplainBestPath`, `LookupBestPath`, and the selected
+and advertised views of `ListFlowSpecRoutes` leave them unset: an empty
+`injection_owner` in those replies does not mean that the entry is not leased.
 An owner holds at most 16,384 keys across unicast and FlowSpec together.
 
 When peers withdraw an expired entry, and whether any dataplane stops
