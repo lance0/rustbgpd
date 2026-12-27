@@ -202,6 +202,7 @@ pub(super) struct WriterBytes {
     completed: AtomicU64,
     published: AtomicU64,
     gauges: OutboundWriterBytesGauges,
+    depth: std::sync::Mutex<Option<prometheus::IntGauge>>,
 }
 
 /// `WriterBytes::published` once retired; no backlog reaches it.
@@ -285,6 +286,7 @@ impl WriterBytes {
             completed: AtomicU64::new(0),
             published: AtomicU64::new(0),
             gauges,
+            depth: std::sync::Mutex::default(),
         }
     }
 
@@ -329,9 +331,45 @@ impl WriterBytes {
         self.move_gauges(held, previous);
     }
 
+    // Bind on the first enqueue sample. A losing handshake never has a
+    // gauge. Serialize sampling and detachment so retirement is final even
+    // if both ends are running on different executor threads.
+    pub(super) fn sample_depth(&self, tx: &mpsc::Sender<Bytes>, gauge: &prometheus::IntGauge) {
+        let mut depth = self
+            .depth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.published.load(Ordering::Acquire) != RETIRED {
+            depth
+                .get_or_insert_with(|| gauge.clone())
+                .set(i64::try_from(tx.max_capacity() - tx.capacity()).unwrap_or(i64::MAX));
+        }
+    }
+
+    fn drained(&self, rx: &mpsc::Receiver<Bytes>) {
+        let depth = self
+            .depth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(gauge) = &*depth {
+            gauge.set(i64::try_from(rx.len()).unwrap_or(i64::MAX));
+        }
+    }
+
     /// The writer is gone, and its queue with it.
     pub(super) fn retire(&self) {
-        let previous = self.published.swap(RETIRED, Ordering::AcqRel);
+        // Both ends must cross the depth guard before returning: a reconnect
+        // can reuse this actor's gauge as soon as its retirement returns.
+        let previous = {
+            let mut depth = self
+                .depth
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(gauge) = depth.take() {
+                gauge.set(0);
+            }
+            self.published.swap(RETIRED, Ordering::AcqRel)
+        };
         if previous != RETIRED {
             self.move_gauges(0, previous);
         }
@@ -741,8 +779,6 @@ struct WriterTask {
 /// example after an administrative stop).
 impl Drop for WriterTask {
     fn drop(&mut self) {
-        self.metrics
-            .set_peer_outbound_queue_depth(&self.peer_label, 0);
         self.bytes.retire();
     }
 }
@@ -878,10 +914,7 @@ impl WriterTask {
                 // already pulls many frames per wake — and it walks the
                 // gauge back down as the peer catches up, so a peer that
                 // has drained never reads as pinned-high.
-                self.metrics.set_peer_outbound_queue_depth(
-                    &self.peer_label,
-                    i64::try_from(self.bulk_rx.len()).unwrap_or(i64::MAX),
-                );
+                self.bytes.drained(&self.bulk_rx);
                 coalesced
             } else {
                 bytes
@@ -1395,6 +1428,10 @@ mod tests {
     async fn close_budget_joins_a_stalled_write_with_the_send_hold_disabled() {
         let metrics = BgpMetrics::new();
         let (handle, polled) = spawn_stalled(128, metrics.clone(), "stalled-peer".into(), None);
+        handle.bytes.sample_depth(
+            &handle.bulk_tx,
+            &metrics.claim_outbound_gauges("stalled-peer").1,
+        );
         // 66 frames: one full 64-frame coalesce batch goes in flight and two
         // frames stay queued, so the queue-depth gauge has a backlog to
         // release when the writer exits.
@@ -2294,6 +2331,10 @@ mod keepalive_cadence_tests {
         let (_read, write) = server.into_split();
         let metrics = BgpMetrics::with_registry(prometheus::Registry::new());
         let handle = spawn(write, 256, metrics.clone(), "depth-peer".to_string(), None);
+        handle.bytes.sample_depth(
+            &handle.bulk_tx,
+            &metrics.claim_outbound_gauges("depth-peer").1,
+        );
 
         // Enqueue a burst far larger than the wedged socket can absorb, so
         // frames pile up faster than the writer can drain them.

@@ -631,7 +631,7 @@ pub(super) fn rfc8212_statuses(
 /// [`rfc8212_status`] from configured presence alone: a governed direction
 /// with no operator policy resolves to the reserved deny (missing), and one
 /// with a policy to that chain (present).
-fn rfc8212_presence_status(enforced: bool, present: bool) -> Rfc8212PolicyStatus {
+pub(super) fn rfc8212_presence_status(enforced: bool, present: bool) -> Rfc8212PolicyStatus {
     match (enforced, present) {
         (false, _) => Rfc8212PolicyStatus::NotRequired,
         (true, false) => Rfc8212PolicyStatus::Missing,

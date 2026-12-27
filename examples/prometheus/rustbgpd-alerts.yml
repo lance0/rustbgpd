@@ -562,8 +562,8 @@ groups:
             rustbgpd on {{ $labels.instance }} has had no RTR session to cache
             {{ $labels.cache }} for 15 minutes. While this cache's
             bgp_rpki_cache_end_of_data_ready is 1, its last accepted
-            contribution is still used for validation until the effective
-            expire (bgp_rpki_cache_effective_expire_seconds) passes; at 0 it
+            contribution is still used for validation until its original
+            deadline unless replaced or flushed first. At 0 it
             was flushed or expired and no longer contributes. Run rbgp rpki
             caches for its state and age, and check the cache and the path to it.
 
@@ -586,15 +586,14 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "RPKI cache {{ $labels.cache }} retained data expires in {{ $value | humanizeDuration }}"
+          summary: "RPKI cache {{ $labels.cache }} estimated time to expiry: {{ $value | humanizeDuration }}"
           description: >-
             rustbgpd on {{ $labels.instance }} has had no new RTR End of Data
             from cache {{ $labels.cache }} for over three quarters of its
-            effective expire (bgp_rpki_cache_effective_expire_seconds); the
-            retained contribution stops counting for validation in
-            {{ $value | humanizeDuration }} unless the cache delivers a fresh
-            End of Data. Run rbgp rpki caches for its session state and age,
-            and check the cache and the path to it.
+            latest client interval (bgp_rpki_cache_effective_expire_seconds).
+            During resync the retained data can have a different deadline.
+            Run rbgp rpki caches for its session state and age, and check the
+            cache and the path to it.
 
       - alert: RpkiTaskRestarted
         # The VRP manager and the validation-table forwarders recover from a
@@ -628,10 +627,9 @@ groups:
             rustbgpd on {{ $labels.instance }} has waited 15 minutes for a
             full table from cache {{ $labels.cache }} after a recovered VRP
             manager panic. Until its expire, validation uses that cache's
-            last applied data, unrefreshed
-            (bgp_rpki_cache_end_of_data_age_seconds against
-            bgp_rpki_cache_effective_expire_seconds); after it the cache
-            contributes nothing. Check
+            last applied data. Its deadline can differ from the latest
+            client interval, so the near-expiry alert can miss expiry.
+            Check
             bgp_rpki_task_restarts_total{task="vrp_manager"} for repeated
             panics, and run rbgp rpki caches for the cache's session state.
 
@@ -929,8 +927,8 @@ groups:
             warning and reset the session.
 
       - alert: BgpSendHoldExpired
-        # RFC 9687 expiry means the remote peer stopped draining TCP long
-        # enough for rustbgpd to tear down the session without a NOTIFICATION.
+        # A writer timed out. A late report from an earlier connection
+        # does not mean the current session ended.
         expr: increase(bgp_send_hold_expirations_total[10m]) > 0
         for: 0m
         labels:
@@ -941,9 +939,9 @@ groups:
             bgp_send_hold_expirations_total for peer {{ $labels.peer }} on
             {{ $labels.instance }} increased by
             {{ $value | printf "%.0f" }} in the last 10 minutes. The RFC 9687
-            send-hold timer expired because the peer stopped draining its TCP
-            socket, so rustbgpd tore down the session without a NOTIFICATION;
-            inspect the writer and peer before allowing the session to recover.
+            send-hold timer expired while writing to the peer. Check the writer
+            and peer, then check the session history: the writer can report an
+            expiry after the session has ended for another reason.
 
       - alert: BgpSessionEventSourceDrops
         # Source loss happens before peer-manager publication.

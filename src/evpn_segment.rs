@@ -659,7 +659,9 @@ async fn segment_loop(
     // Suppress forwarding before any RIB subscription or publication await.
     // Every member needs an explicit NonDf row: incomplete roles fail open.
     for state in by_esi.values_mut() {
-        if !runtime.drained_esis.contains(&state.config.esi) {
+        if runtime.drained_esis.contains(&state.config.esi) {
+            publish_non_df_roles(&runtime.metrics, &state.config);
+        } else {
             prepare_segment_startup(&runtime, state, true);
         }
     }
@@ -1006,7 +1008,8 @@ async fn apply_runtime_snapshot(
         for esi in removed {
             starting.retain(|pending_esi| *pending_esi != esi);
             if let Some(mut state) = by_esi.remove(&esi) {
-                drain_segment_state(runtime, &mut state, pending).await;
+                withdraw_segment_routes(runtime, &mut state, pending).await;
+                remove_departed_df_roles(&runtime.metrics, &state.config, None);
                 latest = {
                     let segments = desired_rx.1.borrow();
                     (desired_rx.0.borrow().clone(), segments.as_ref().clone())
@@ -1027,7 +1030,7 @@ async fn apply_runtime_snapshot(
                 continue;
             }
             let mut administrative_change = false;
-            if let Some(mut old) = by_esi.remove(&seg.esi) {
+            let previous_config = if let Some(mut old) = by_esi.remove(&seg.esi) {
                 // RFC 9785 §4.1: explicit administrative DF changes force
                 // a switchover instead of inheriting the previous reference.
                 // A prepared override remains administrative if a newer
@@ -1039,15 +1042,21 @@ async fn apply_runtime_snapshot(
                         old.config.df_dont_preempt,
                         old.config.df_algorithm,
                     ) != (seg.df_preference, seg.df_dont_preempt, seg.df_algorithm);
-                drain_segment_state(runtime, &mut old, pending).await;
+                withdraw_segment_routes(runtime, &mut old, pending).await;
                 latest = {
                     let segments = desired_rx.1.borrow();
                     (desired_rx.0.borrow().clone(), segments.as_ref().clone())
                 };
-            }
+                Some(old.config)
+            } else {
+                None
+            };
             let esi = seg.esi;
-            let Some(mut state) = build_segment_state(runtime, seg.clone(), esi_label_allocator)
-            else {
+            let replacement = build_segment_state(runtime, seg.clone(), esi_label_allocator);
+            if let Some(previous) = previous_config {
+                remove_departed_df_roles(&runtime.metrics, &previous, replacement.as_ref());
+            }
+            let Some(mut state) = replacement else {
                 starting.retain(|pending_esi| *pending_esi != esi);
                 esi_label_allocator.release(esi);
                 continue;
@@ -1055,6 +1064,9 @@ async fn apply_runtime_snapshot(
             let start = !runtime.drained_esis.contains(&esi);
             if start {
                 prepare_segment_startup(runtime, &mut state, !administrative_change);
+            } else {
+                // A drained ES can return after its member instances catch up.
+                publish_non_df_roles(&runtime.metrics, &state.config);
             }
             by_esi.insert(esi, state);
             if start && !starting.contains(&esi) {
@@ -1180,9 +1192,13 @@ fn prepare_segment_startup(runtime: &SegmentRuntime, state: &mut SegmentState, r
         .iter()
         .map(|&vni| (vni, DfRole::NonDf))
         .collect();
-    let esi = format_esi(state.config.esi);
-    for &vni in &state.config.member_vnis {
-        runtime.metrics.set_evpn_df_role(&esi, vni.as_u32(), false);
+    publish_non_df_roles(&runtime.metrics, &state.config);
+}
+
+fn publish_non_df_roles(metrics: &BgpMetrics, segment: &EthernetSegment) {
+    let esi = format_esi(segment.esi);
+    for &vni in &segment.member_vnis {
+        metrics.set_evpn_df_role(&esi, vni.as_u32(), false);
     }
 }
 
@@ -1267,12 +1283,23 @@ async fn drain(
     }
 }
 
+/// A drained segment has no `last_roles` but still has non-DF gauges.
+fn remove_departed_df_roles(
+    metrics: &BgpMetrics,
+    previous: &EthernetSegment,
+    replacement: Option<&SegmentState>,
+) {
+    let esi = format_esi(previous.esi);
+    for vni in &previous.member_vnis {
+        if replacement.is_none_or(|state| !state.config.member_vnis.contains(vni)) {
+            metrics.remove_evpn_df_role(&esi, vni.as_u32());
+        }
+    }
+}
+
 /// Withdraw one ES's three route classes (EAD-per-EVI, EAD-per-ES,
-/// Type 4 — most-specific NLRI shape down, the shutdown convention)
-/// without dropping its `SegmentState`. Clears the per-VNI role
-/// tracking so a later re-origination re-runs election from a clean
-/// slate. Members without a role keep suppressed BUM enforcement rows.
-async fn drain_segment_state(
+/// Type 4 — most-specific NLRI shape down, the shutdown convention).
+async fn withdraw_segment_routes(
     runtime: &SegmentRuntime,
     state: &mut SegmentState,
     pending: &mut PendingRibOps,
@@ -1289,13 +1316,18 @@ async fn drain_segment_state(
     apply(runtime, state, actions, pending).await;
     let actions = state.es_origin.on_shutdown();
     apply(runtime, state, actions, pending).await;
+}
 
-    let esi_str = format_esi(state.config.esi);
-    for (vni, _) in std::mem::take(&mut state.last_roles) {
-        runtime
-            .metrics
-            .set_evpn_df_role(esi_str.as_str(), vni.as_u32(), false);
-    }
+/// A live drain keeps members suppressed and clears role tracking so a
+/// later re-origination re-runs election from a clean slate.
+async fn drain_segment_state(
+    runtime: &SegmentRuntime,
+    state: &mut SegmentState,
+    pending: &mut PendingRibOps,
+) {
+    withdraw_segment_routes(runtime, state, pending).await;
+    state.last_roles.clear();
+    publish_non_df_roles(&runtime.metrics, &state.config);
 }
 
 /// The converger seeds Link drain and publishes the binding of a newly bound
@@ -4310,6 +4342,74 @@ mod tests {
         );
 
         handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn df_role_series_follow_membership_even_after_drain() {
+        let mut instances = EvpnInstanceTable::new();
+        for member in [101, 103] {
+            instances.insert(instance(member)).unwrap();
+        }
+        let mut actor =
+            DfWaitActor::with_members(DfAlgorithm::HighestPreference, instances, &[101, 103]);
+        let control = actor.handle.runtime_control();
+        let metrics = actor.metrics.clone();
+        let roles = |member| {
+            let text = crate::test_support::gather_metrics_text(&metrics);
+            let vni_label = format!("vni=\"{member}\"");
+            let mut values = BTreeMap::new();
+            for line in text
+                .lines()
+                .filter(|line| line.starts_with("evpn_df_role{") && line.contains(&vni_label))
+            {
+                let role = if line.contains("role=\"df\"") {
+                    "df"
+                } else {
+                    "nondf"
+                };
+                values.insert(role, line.ends_with(" 1"));
+            }
+            values
+        };
+        answer_for(&mut actor, Duration::from_secs(40), &[]).await;
+        let elected = BTreeMap::from([("df", true), ("nondf", false)]);
+        assert_eq!(roles(101), elected);
+        assert_eq!(roles(103), elected);
+
+        let mut segments = control.segments_tx.borrow().as_ref().clone();
+        segments[0].member_vnis.remove(&vni(103));
+        assert!(control.replace_segments(Arc::new(segments)));
+        answer_for(&mut actor, Duration::from_secs(40), &[]).await;
+        assert_eq!(roles(101), elected);
+        assert_eq!(roles(103), BTreeMap::new(), "removed VNI");
+
+        assert!(control.replace_drained_esis(drained_set(&[esi(1)])));
+        answer_for(&mut actor, Duration::from_secs(1), &[]).await;
+        let suppressed = BTreeMap::from([("df", false), ("nondf", true)]);
+        assert_eq!(roles(101), suppressed);
+
+        // Instance and segment watches can advance separately during a
+        // tenant teardown. The ES disappears until both snapshots agree.
+        let mut segments = control.segments_tx.borrow().as_ref().clone();
+        segments[0].member_vnis.insert(vni(103));
+        assert!(control.replace_segments(Arc::new(segments.clone())));
+        answer_for(&mut actor, Duration::from_secs(1), &[]).await;
+        let mut remaining = EvpnInstanceTable::new();
+        remaining.insert(instance(101)).unwrap();
+        assert!(control.replace_instances(Arc::new(remaining)));
+        answer_for(&mut actor, Duration::from_secs(1), &[]).await;
+        assert!(!actor.status.borrow().contains_key(&esi(1)));
+
+        segments[0].member_vnis.remove(&vni(103));
+        assert!(control.replace_segments(Arc::new(segments)));
+        answer_for(&mut actor, Duration::from_secs(1), &[]).await;
+        assert!(actor.status.borrow().contains_key(&esi(1)));
+        assert_eq!(roles(101), suppressed, "surviving drained VNI");
+        assert_eq!(roles(103), BTreeMap::new(), "deleted VNI");
+        assert!(control.replace_segments(Arc::new(Vec::new())));
+        answer_for(&mut actor, Duration::from_secs(1), &[]).await;
+        assert_eq!(roles(101), BTreeMap::new(), "removed drained ESI");
+        actor.finish().await;
     }
 
     #[tokio::test(start_paused = true)]

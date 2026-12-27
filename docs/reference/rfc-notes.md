@@ -2724,6 +2724,9 @@ or finite.
   (local close, no NOTIFICATION) with FSM event code 29
   (`SendHoldTimer_Expires`). `NotificationCode::SendHoldTimerExpired`
   (8) decodes/logs if a peer ever sends it to us.
+  If the writer reports expiry after the session has already ended, the
+  counter still advances. That late report does not change the recorded
+  cause or end a new session.
 - **Default (§6):** enabled by default at
   `max(480, 2 × configured hold_time)` seconds. §6 recommends
   max(8 min, 2 × *negotiated* hold time); the negotiated value is

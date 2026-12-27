@@ -397,8 +397,11 @@ impl RibManager {
                     else {
                         break;
                     };
-                    pass.pcb = None;
                     let group = self.group_ribs.get_mut(&gid).expect("group being staged");
+                    group
+                        .pending_eval_errors
+                        .absorb(&mut pcb.pending_eval_errors);
+                    pass.pcb = None;
                     let history = prepared.rows.policy_filtered.len()
                         + group.release_history_len(&prefix)
                         + prepared

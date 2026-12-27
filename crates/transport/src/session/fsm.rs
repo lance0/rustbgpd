@@ -1552,6 +1552,9 @@ impl PeerSession {
                     }
                 }
                 Action::SessionEstablished(legacy_negotiated) => {
+                    if self.established.registration().promotion_committed() {
+                        self.session_telemetry_metric_lease.claim_outbound();
+                    }
                     self.adopt_diagnostic_settings();
                     // A replaced session may have left its series behind.
                     self.metrics

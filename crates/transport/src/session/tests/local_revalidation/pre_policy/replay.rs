@@ -628,6 +628,57 @@ async fn the_setting_off_keeps_nothing_and_asks_the_peer() {
     assert!(!f.session.revalidation_pending() && !f.session.retention_sweeping());
 }
 
+#[tokio::test]
+async fn only_the_primary_publishes_retention_before_establishment() {
+    let metrics = BgpMetrics::new();
+    let gauge = || {
+        metrics
+            .registry()
+            .gather()
+            .into_iter()
+            .find(|family| family.name() == "bgp_import_retained_routes")
+            .map(|family| family.get_metric()[0].get_gauge().get_value())
+    };
+    let (mut primary, _rx) =
+        make_test_session_with_metrics_and_identity(metrics.clone(), SessionIdentity::primary(1));
+    primary.set_retain_pre_policy(true);
+    primary.begin_retention_turn();
+    assert_eq!(gauge(), Some(0.0));
+    metrics.set_import_retained_routes(&primary.peer_label, Some(7));
+    let (mut candidate, _rx) = make_test_session_with_metrics_and_identity(
+        metrics.clone(),
+        SessionIdentity::inbound_candidate(2),
+    );
+    candidate.set_retain_pre_policy(true);
+    candidate.begin_retention_turn();
+    candidate.set_retain_pre_policy(false);
+    candidate.begin_retention_turn();
+    drop(candidate);
+    assert_eq!(gauge(), Some(7.0));
+    primary.set_retain_pre_policy(false);
+    primary.begin_retention_turn();
+    assert_eq!(gauge(), None);
+}
+
+#[tokio::test]
+async fn replacement_disables_retention_before_its_first_open() {
+    let metrics = BgpMetrics::new();
+    let (mut session, _rx) =
+        make_test_session_with_metrics_and_identity(metrics.clone(), SessionIdentity::primary(2));
+    // The prior actor published zero. The replacement inherited the config,
+    // but has not published a count itself.
+    metrics.set_import_retained_routes(&session.peer_label, Some(0));
+    session.config.retain_pre_policy = true;
+    session.apply_configured_retention();
+    session.set_retain_pre_policy(false);
+    assert!(
+        !metrics
+            .registry()
+            .gather()
+            .iter()
+            .any(|f| f.name() == "bgp_import_retained_routes")
+    );
+}
 /// The gauge follows the store and exists only with the setting on.
 #[tokio::test]
 async fn the_gauge_follows_the_setting() {

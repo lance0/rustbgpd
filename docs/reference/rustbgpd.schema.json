@@ -2335,7 +2335,7 @@
           "minimum": 1
         },
         "max_prefix_warning_percent": {
-          "description": "Warning threshold as a percentage (1..=100) of every finite\nmax-prefix bound. Crossing it emits one warning log line,\none session event, and one counter increment per crossing,\nre-armed when usage falls back under; never a teardown.\nUnset warns only at the bound under `max_prefix_action =\n\"warning\"`.",
+          "description": "Warning threshold as a percentage (1..=100) of every finite\nmax-prefix bound. Each crossing logs a warning and increments\nthe counter. A queued event can report several crossings.\nFalling below the threshold re-arms it. Never a teardown.\nUnset warns only at the bound under `max_prefix_action =\n\"warning\"`.",
           "type": [
             "integer",
             "null"

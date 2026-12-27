@@ -710,7 +710,7 @@
       "id": 36,
       "type": "timeseries",
       "title": "Send hold expirations (RFC 9687)",
-      "description": "bgp_send_hold_expirations_total: sessions torn down because the peer stopped draining its TCP socket and outbound data could not be written within SendHoldTime (terminated locally without a NOTIFICATION).",
+      "description": "bgp_send_hold_expirations_total: writer expirations observed by the session, including late reports from an earlier connection. Check session history for the cause of a disconnect.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"

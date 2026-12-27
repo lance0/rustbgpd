@@ -336,6 +336,8 @@ async fn failed_start_exact_reaps_provisional_truth_and_preserves_scoped_sibling
     for family in [
         "bgp_send_hold_expirations_total",
         "bgp_max_prefix_exceeded_total",
+        "bgp_session_flaps_total",
+        "bgp_session_established_total",
     ] {
         assert_eq!(
             peer_counter_value(&metrics, family, "fe80::1%eth0"),
@@ -379,6 +381,9 @@ fn seed_peer_metric_series(metrics: &BgpMetrics, peer_label: &str) {
     metrics.seed_session_task_crashes(peer_label, "");
     metrics.set_peer_session_established(peer_label, "", true);
     metrics.set_peer_session_state(peer_label, "", "established");
+    // Direct insertion bypasses the primary's initial outbound gauge claim.
+    metrics.set_peer_slow(peer_label, false);
+    metrics.set_peer_outbound_queue_depth(peer_label, 0);
     metrics.record_message_sent(peer_label, "keepalive");
     metrics.set_rib_prefixes(peer_label, "ipv4_unicast", 42);
     metrics.record_bfd_state(peer_label, true, false);
@@ -1051,6 +1056,65 @@ fn peer_info_labels(
     .into_iter()
     .map(|(name, value)| (name.to_owned(), value.to_owned()))
     .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_start_reaps_only_the_provisional_outbound_gauges() {
+    let mut mgr = test_peer_manager();
+    let config = |name: &str, index| {
+        let mut peer = make_config("fe80::1".parse().unwrap(), 65002);
+        peer.interface = Some(name.to_owned());
+        peer.scope_id = Some(index);
+        peer
+    };
+    mgr.add_peer(config("eth1", 2), false).await.unwrap();
+    mgr.fail_next_peer_start = true;
+    assert!(mgr.add_peer(config("eth0", 1), false).await.is_err());
+    assert!(!mgr.fail_next_peer_start);
+    let families = mgr.metrics.registry().gather();
+    for name in ["bgp_peer_slow", "bgp_peer_outbound_queue_depth"] {
+        let family = families.iter().find(|f| f.name() == name).unwrap();
+        let peers: Vec<_> = family
+            .get_metric()
+            .iter()
+            .flat_map(prometheus::proto::Metric::get_label)
+            .filter(|l| l.name() == "peer")
+            .map(prometheus::proto::LabelPair::value)
+            .collect();
+        assert_eq!(peers, ["fe80::1%eth1"], "{name}");
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn retention_gauge_follows_config_before_first_session() {
+    let mut mgr = test_peer_manager();
+    let address = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let mut config = make_config(address, 65002);
+    config.admin_down = Some("maintenance".into());
+    config.retain_pre_policy = true;
+    mgr.add_configured_peers(vec![config.clone()])
+        .await
+        .unwrap();
+    let gauge = |mgr: &PeerManager| {
+        mgr.metrics
+            .registry()
+            .gather()
+            .into_iter()
+            .find(|family| family.name() == "bgp_import_retained_routes")
+            .and_then(|family| {
+                family.get_metric().iter().find_map(|row| {
+                    row.get_label()
+                        .iter()
+                        .any(|l| l.name() == "peer" && l.value() == "10.0.0.2")
+                        .then(|| row.get_gauge().get_value())
+                })
+            })
+    };
+    assert_eq!(gauge(&mgr), Some(0.0));
+    for retain in [false, true] {
+        config.retain_pre_policy = retain;
+        mgr.hot_update_peer(config.clone()).await.unwrap();
+        assert_eq!(gauge(&mgr), retain.then_some(0.0));
+    }
 }
 
 #[tokio::test(start_paused = true)]

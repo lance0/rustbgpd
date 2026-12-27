@@ -3,7 +3,7 @@
 //! the partial rank on candidate mutation before resuming it.
 
 use super::super::update_groups::{
-    GroupEvalAccumulator, GroupRibOut, PerClientBestPrefixStage, PolicyLabel,
+    GroupEvalAccumulator, GroupEvalErrors, GroupRibOut, PerClientBestPrefixStage, PolicyLabel,
 };
 use super::pcb_rank::{PagedPaths, Path, RankedPaths};
 use super::unicast::{PcbWalk, multipath_candidate_suppressed};
@@ -44,6 +44,7 @@ pub(in crate::manager) struct ReleasePcb<S = Vec<Path>> {
     walk: PcbWalk,
     rows: UnicastDistributionResult<(PolicyFilteredRouteKey, Option<PolicyLabel>)>,
     evals: VecDeque<GroupEvalAccumulator>,
+    pub(super) pending_eval_errors: GroupEvalErrors,
     otc_blocked: Vec<Route>,
 }
 
@@ -85,7 +86,7 @@ impl RibManager {
 
     pub(in crate::manager) fn poll_first_group_pcb(
         &self,
-        group: &GroupRibOut,
+        group: &mut GroupRibOut,
         prefix: Prefix,
         pcb: &mut FirstGroupSelection,
         memo: &mut ExportMemo,
@@ -94,7 +95,11 @@ impl RibManager {
         debug_assert!(group.per_client_best && group.is_ebgp);
         debug_assert!(!super::otc_role_blocks(group.local_role));
         // The build's persistent memo shares modified attributes across pages.
-        self.poll_pcb_prefix(group, prefix, pcb, memo, budget)
+        let result = self.poll_pcb_prefix(group, prefix, pcb, memo, budget);
+        group
+            .pending_eval_errors
+            .absorb(&mut pcb.pending_eval_errors);
+        result
     }
 
     fn poll_pcb_prefix<S: RankedPaths>(
@@ -179,6 +184,14 @@ impl RibManager {
                 pcb.walk_complete = true;
                 break;
             }
+        }
+        // Count here, before the page can take either member replay path.
+        if group.members.is_empty() {
+            pcb.pending_eval_errors.absorb(&mut evals.errors);
+        } else {
+            evals
+                .errors
+                .publish(&self.metrics, || self.replacement_checkpoint(false));
         }
         // The synchronous first-group builder discards speculative pass
         // evaluations. Member counters come from the completed table on join.

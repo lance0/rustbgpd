@@ -266,14 +266,8 @@ struct IpVrfMetricLabels {
     installed: BTreeSet<String>,
 }
 
-/// Publish the per-IP-VRF route series from one reconcile pass.
-///
-/// Labels come from `report.ip_vrf_status` (the live `(vrf_id, vrf_name)`
-/// pairs), never from startup config. A gauge whose IP-VRF is absent from
-/// this pass is removed, matching the managed-netdev and apply-failure
-/// gauges. The filtered counter is cumulative: an old VRF's label keeps its
-/// last value after a delete, and a re-add under a new name starts a new
-/// series rather than resetting the old one.
+/// Publish route gauges using this pass's IP-VRF definitions. Remove gauges
+/// for deleted VRFs; the forwarder counts filtered routes before broadcast.
 fn update_evpn_ip_vrf_route_metrics(
     metrics: &BgpMetrics,
     previous: &mut IpVrfMetricLabels,
@@ -291,11 +285,6 @@ fn update_evpn_ip_vrf_route_metrics(
                     i64::try_from(rows.len()).unwrap_or(i64::MAX),
                 );
                 previous.observed.insert(vrf.name.clone());
-            }
-        }
-        for ((vrf_id, reason), delta) in &dump.filter_counts {
-            if let Some(vrf) = definitions.get_by_id(*vrf_id) {
-                metrics.add_evpn_ip_vrf_observed_routes_filtered(&vrf.name, reason.label(), *delta);
             }
         }
     }
@@ -6569,12 +6558,7 @@ async fn run<T>(
                             &report.managed_netdevs,
                         );
                         evpn_managed_netdev_status_tx.send_replace(report.managed_netdevs);
-                        // Slice 6a/6c: observed, filtered and installed IP-VRF
-                        // series. Labels come from this pass's live status rows,
-                        // so a runtime add uses its operator name and a delete
-                        // removes the gauge rather than freezing it. The
-                        // `ip_vrf_routes = None` transient-failure branch keeps
-                        // the last-good observation gauges.
+                        // Keep the last good observation snapshot on a failed dump.
                         if let Some(dump) = report.ip_vrf_routes {
                             evpn_ip_vrf_routes_tx
                                 .send_replace(std::sync::Arc::new(dump.observations));
@@ -10214,6 +10198,7 @@ mod tests {
             &[(id, 3)],
             &[(id, malformed)],
         );
+        evpn_dataplane::record_ip_vrf_filter_metrics(&metrics, &add);
         update_evpn_ip_vrf_route_metrics(&metrics, &mut previous, &add);
         assert_eq!(
             ip_vrf_metric(&metrics, "evpn_ip_vrf_observed_routes", "blue", None, false),
@@ -10282,6 +10267,7 @@ mod tests {
             &[(id, 1)],
             &[(id, malformed)],
         );
+        evpn_dataplane::record_ip_vrf_filter_metrics(&metrics, &readd);
         update_evpn_ip_vrf_route_metrics(&metrics, &mut previous, &readd);
         assert_eq!(
             ip_vrf_metric(
@@ -10347,6 +10333,7 @@ mod tests {
             &[(id, 3)],
             &[(id, malformed)],
         );
+        evpn_dataplane::record_ip_vrf_filter_metrics(&metrics, &first);
         update_evpn_ip_vrf_route_metrics(&metrics, &mut previous, &first);
         assert_eq!(
             ip_vrf_metric(&metrics, "evpn_ip_vrf_observed_routes", "blue", None, false),
@@ -10362,6 +10349,7 @@ mod tests {
             &[(id, 4)],
             &[(id, malformed)],
         );
+        evpn_dataplane::record_ip_vrf_filter_metrics(&metrics, &unread);
         update_evpn_ip_vrf_route_metrics(&metrics, &mut previous, &unread);
         assert_eq!(
             ip_vrf_metric(&metrics, "evpn_ip_vrf_observed_routes", "blue", None, false),

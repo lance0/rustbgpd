@@ -297,8 +297,11 @@ impl ReconcilerState {
         self.owned.len() + self.adoption.pending.len()
     }
 
-    /// Rows that the last dump showed, for the metric.
+    /// Only receipt-authorized rows count as active, even while we hold slots.
     fn active_count(&self) -> usize {
+        if !self.ownership.available {
+            return 0;
+        }
         self.held_count().saturating_sub(self.missed.len())
     }
 }
@@ -6938,21 +6941,34 @@ pub(super) mod tests {
         let (dir, _pinned, ownership) = durable_ownership(owned_state::FaultPoint::None);
         let mut state = ReconcilerState::new(enabled(), deferred_adoption().reap_after, ownership);
         let mut fib = FakeFib::default();
-        pass(&mut state, &mut fib, blackholed(&[prefix])).await;
+        let metrics = BgpMetrics::new();
+        let (status_tx, status_rx) = watch::channel(Vec::new());
+        let rib = rib_with_routes(blackholed(&[prefix]));
+        let active = || gauge_value(&metrics, "bgp_blackhole_discard_active");
+        reconcile_once(enabled(), &rib, &mut fib, &metrics, &status_tx, &mut state).await;
+        assert!((active() - 1.0).abs() < f64::EPSILON);
         std::fs::remove_file(dir.path().join("blackhole-owned.json")).unwrap();
         fib.installed.remove(&prefix);
 
-        let statuses = pass(&mut state, &mut fib, blackholed(&[prefix])).await;
-        assert_eq!(
-            fib.install_calls,
-            vec![prefix],
-            "reinstalled without receipt evidence"
-        );
-        assert!(!state.ownership.available);
-        assert_eq!(
-            reason_of(&statuses, prefix),
-            (BlackholeState::Failed, "ownership_state_unavailable")
-        );
+        for pass in 1..=2 {
+            reconcile_once(enabled(), &rib, &mut fib, &metrics, &status_tx, &mut state).await;
+            assert_eq!(
+                fib.install_calls,
+                vec![prefix],
+                "reinstalled without receipt evidence"
+            );
+            assert!(!state.ownership.available);
+            assert_eq!(
+                reason_of(&status_rx.borrow(), prefix),
+                (BlackholeState::Failed, "ownership_state_unavailable")
+            );
+            assert_eq!(state.held_count(), 1);
+            assert!(
+                active().abs() < f64::EPSILON,
+                "empty dump {pass}: active={}",
+                active()
+            );
+        }
     }
 
     /// Ownership with a receipt that already names `prefixes`, as a previous
