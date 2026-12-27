@@ -1747,7 +1747,8 @@ async fn validation_cache_refresh_targets_matching_established_import_policies()
     );
     assert_eq!(idle_rpki.route_refresh.load(Ordering::SeqCst), 0);
     assert!(
-        !takes_owed_refresh(&mgr, idle_rpki_peer) && !takes_owed_refresh(&mgr, rpki_peer),
+        takes_owed_refresh(&mgr, idle_rpki_peer).is_none()
+            && takes_owed_refresh(&mgr, rpki_peer).is_none(),
         "an answer leaves nothing to do later"
     );
     assert_eq!(
@@ -1859,18 +1860,18 @@ async fn validation_cache_refresh_times_out_unresponsive_route_refresh() {
     assert_validation_import_refresh_metric(&mgr, "rpki", "failed", 1.0);
 }
 
-/// Whether the session of `peer` was left a refresh to do when it has a turn.
-/// Empties the slot.
-fn takes_owed_refresh(mgr: &PeerManager, peer: IpAddr) -> bool {
-    let slot = mgr.peers[&key(peer)].handle().owed_import_refresh();
-    std::pin::pin!(slot.notified()).enable()
+/// Whether the session of `peer` was left a refresh to do when it has a turn,
+/// and if so whether a local re-evaluation alone does not settle it. Empties
+/// the slot.
+fn takes_owed_refresh(mgr: &PeerManager, peer: IpAddr) -> Option<bool> {
+    mgr.peers[&key(peer)].handle().owed_import_refresh().take()
 }
 
 /// Nothing repeats a validation refresh before the cache changes again, so a
 /// session too busy to take part in the pass is left one refresh to do later,
 /// whatever it had no time for and however many changes find it busy. The
-/// commands the pass sent are withdrawn, and a refresh that a policy change
-/// owes is neither armed nor settled.
+/// commands the pass sent are withdrawn. A refresh that a policy change owes
+/// makes it one for every family, and stays owed.
 #[tokio::test(start_paused = true)]
 async fn a_busy_session_owes_one_validation_refresh() {
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1946,8 +1947,14 @@ async fn a_busy_session_owes_one_validation_refresh() {
                 assert!(result.unwrap_err().contains("timed out"), "{case}");
                 assert_eq!(started.elapsed(), wait, "{case}");
             }
-            assert!(takes_owed_refresh(&mgr, addr), "{case}");
-            assert!(!takes_owed_refresh(&mgr, addr), "{case}: one is enough");
+            // A request for every family that got no answer stays one.
+            let every_family = policy_refresh_owed || busy == Busy::AfterTheAnswer;
+            assert_eq!(takes_owed_refresh(&mgr, addr), Some(every_family), "{case}");
+            assert_eq!(
+                takes_owed_refresh(&mgr, addr),
+                None,
+                "{case}: one is enough"
+            );
             while let Ok((ticket, _reply)) = requests.try_recv() {
                 assert!(!ticket.claim(), "{case}: the request was withdrawn");
             }
@@ -1990,7 +1997,7 @@ async fn a_late_poll_leaves_the_session_the_validation_refresh() {
         panic!("the wait is over");
     };
     assert!(error.contains("timed out"), "{error}");
-    assert!(takes_owed_refresh(&mgr, addr));
+    assert!(takes_owed_refresh(&mgr, addr).is_some());
 }
 
 #[tokio::test(start_paused = true)]
@@ -2010,7 +2017,7 @@ async fn validation_cache_state_timeout_fails_and_is_counted() {
 
     let error = result.expect_err("an unknown session state must fail the refresh");
     assert!(error.contains("state query timed out"), "{error}");
-    assert!(takes_owed_refresh(&mgr, peer));
+    assert!(takes_owed_refresh(&mgr, peer).is_some());
     assert_validation_import_refresh_metric(&mgr, "rpki", "skipped_state_unknown", 1.0);
     assert_validation_import_refresh_metric(&mgr, "rpki", "failed", 1.0);
 }

@@ -572,7 +572,8 @@ impl PeerSession {
     }
 
     /// Do what [`crate::PeerHandle::owed_import_refresh`] asks for.
-    pub(super) fn settle_owed_import_refresh(&mut self) {
+    /// `every_family` as in [`crate::handle::OwedImportRefresh::ask`].
+    pub(super) fn settle_owed_import_refresh(&mut self, every_family: bool) {
         if self.fsm.state() != SessionState::Established {
             return;
         }
@@ -589,7 +590,11 @@ impl PeerSession {
                     peer = %self.peer_label,
                     "checking the kept routes again after a change this session was too busy to take"
                 );
-                refresh_families
+                if every_family {
+                    self.negotiated_families().to_vec()
+                } else {
+                    refresh_families
+                }
             }
             _ => self.negotiated_families().to_vec(),
         };

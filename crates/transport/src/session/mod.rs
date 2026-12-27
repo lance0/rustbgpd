@@ -616,7 +616,7 @@ pub(crate) struct PeerSession {
     /// session between connections.
     pub(crate) desired_graceful_shutdown: Arc<std::sync::atomic::AtomicBool>,
     /// See [`crate::PeerHandle::owed_import_refresh`].
-    pub(crate) owed_import_refresh: Arc<tokio::sync::Notify>,
+    pub(crate) owed_import_refresh: Arc<crate::handle::OwedImportRefresh>,
     /// Channel to notify `PeerManager` of lossless collision-coordination events.
     /// Unbounded so notifications are never dropped and never block (avoids
     /// deadlock with `QueryState`).
@@ -4370,7 +4370,9 @@ impl PeerSession {
                     }
                 }
 
-                () = owed_import_refresh.notified() => self.settle_owed_import_refresh(),
+                every_family = owed_import_refresh.asked() => {
+                    self.settle_owed_import_refresh(every_family);
+                }
 
                 // Deliver held RIB-bound messages as the channel frees, then
                 // resume the peer input parked behind them.

@@ -2579,37 +2579,13 @@ impl Config {
 
     /// Static iBGP neighbors and route-server clients on IPv4 transport that
     /// negotiate `ipv6_unicast`, have no `local_ipv6_nexthop`, and whose TOML
-    /// export policy sets next-hop self on IPv6 routes. `.rpol` members are
-    /// left out: whether such a term applies to an IPv6 route is not known.
+    /// export policy sends an ordinary IPv6 route with next-hop self.
     fn ipv6_next_hop_self_without_address(&self) -> Vec<IpAddr> {
-        let sets_self = |chain: &rustbgpd_policy::PolicyChain| {
-            // An `.rpol` member has no entries.
-            for entries in chain.policies.iter().map(|member| &member.policy.entries) {
-                for entry in entries {
-                    if entry.modifications.set_next_hop
-                        == Some(rustbgpd_policy::NextHopAction::Self_)
-                        && !matches!(entry.prefix, Some(rustbgpd_wire::Prefix::V4(_)))
-                        && !matches!(entry.match_next_hop, Some(IpAddr::V4(_)))
-                        && entry.match_evpn_route_type.is_none()
-                    {
-                        return true;
-                    }
-                    if decides_every_ipv6_route(entry) {
-                        // A Deny ends the chain, a Permit only this policy.
-                        if entry.action == rustbgpd_policy::PolicyAction::Deny {
-                            return false;
-                        }
-                        break;
-                    }
-                }
-            }
-            false
-        };
         self.exporting_neighbors(|neighbor| {
             let tc = &neighbor.transport_config;
             !sends_own_next_hop(tc)
                 && ipv6_unicast_without_address(tc)
-                && neighbor.export_policy.as_ref().is_some_and(sets_self)
+                && sends_ordinary_ipv6_route_with_self(neighbor)
         })
     }
 
@@ -2663,23 +2639,72 @@ impl Config {
     }
 }
 
-/// Whether `entry` is `::/0` with every prefix length and no other condition.
-fn decides_every_ipv6_route(entry: &rustbgpd_policy::PolicyStatement) -> bool {
-    matches!(entry.prefix, Some(rustbgpd_wire::Prefix::V6(prefix)) if prefix.len == 0)
-        && entry.ge.or(entry.le).is_some()
-        && entry.ge.unwrap_or(0) == 0
-        && entry.le.unwrap_or(128) == 128
-        && {
-            // A second condition compiles to a conjunction.
-            let alone = rustbgpd_policy::PolicyChain::new(vec![rustbgpd_policy::Policy {
-                entries: vec![entry.clone()],
-                default_action: entry.action,
-            }]);
-            matches!(
-                alone.compiled().policies[0].terms[0].guard,
-                rustbgpd_policy::ir::MatchExpr::PrefixEq { .. }
-            )
-        }
+/// Whether the export chain permits an ordinary external IPv6 route and leaves
+/// its next hop at self. The chain is run on sample routes, so an entry that no
+/// IPv6 route reaches, a later next hop and a later denial all count. The
+/// samples are one global prefix and each IPv6 prefix that the chain names,
+/// without communities, MED or a validation result. A policy that sets self
+/// only on other routes is missed. So is a chain with an `.rpol` member, which
+/// `--check` does not judge.
+fn sends_ordinary_ipv6_route_with_self(neighbor: &super::ResolvedNeighbor) -> bool {
+    use rustbgpd_wire::{Ipv6Prefix, Prefix};
+
+    const ORIGIN: u32 = 3333;
+    let Some(chain) = &neighbor.export_policy else {
+        return false;
+    };
+    if chain.policies.iter().any(|member| member.rpol.is_some()) {
+        return false;
+    }
+    // Every sample walks the chain, which costs entries × prefixes.
+    if chain
+        .set_next_hop_self_reaching(rustbgpd_policy::RouteFamily::Ipv6Unicast)
+        .is_none()
+    {
+        return false;
+    }
+    let peer = &neighbor.transport_config;
+    let as_path = rustbgpd_wire::AsPath {
+        segments: vec![rustbgpd_wire::AsPathSegment::AsSequence(vec![ORIGIN])],
+    };
+    let as_path_str = as_path.to_aspath_string();
+    let global = Ipv6Prefix::new(Ipv6Addr::new(0x2001, 0x67c, 0x2e8, 0, 0, 0, 0, 0), 48);
+    let named = chain
+        .policies
+        .iter()
+        .flat_map(|member| &member.policy.entries)
+        .filter_map(|entry| match entry.prefix {
+            Some(Prefix::V6(prefix)) => Some(Ipv6Prefix::new(
+                prefix.addr,
+                prefix.len.max(entry.ge.unwrap_or(0)),
+            )),
+            _ => None,
+        });
+    std::iter::once(global).chain(named).any(|prefix| {
+        let result = chain.evaluate(&rustbgpd_policy::RouteContext {
+            prefix: Some(Prefix::V6(prefix)),
+            next_hop: Some(IpAddr::V6(global.addr)),
+            extended_communities: &[],
+            communities: &[],
+            large_communities: &[],
+            as_path_str: &as_path_str,
+            as_path: Some(&as_path),
+            as_path_len: as_path.len(),
+            origin_asn: as_path.origin_asn(),
+            validation_state: rustbgpd_wire::RpkiValidation::NotFound,
+            aspa_state: rustbgpd_wire::AspaValidation::Unknown,
+            peer_address: Some(peer.remote_addr.ip()),
+            peer_asn: Some(peer.peer.remote_asn),
+            peer_group: neighbor.peer_group.as_deref(),
+            route_type: Some(rustbgpd_policy::RouteType::External),
+            family: Some(rustbgpd_policy::RouteFamily::Ipv6Unicast),
+            evpn_route_type: None,
+            local_pref: None,
+            med: None,
+        });
+        result.action == rustbgpd_policy::PolicyAction::Permit
+            && result.modifications.set_next_hop == Some(rustbgpd_policy::NextHopAction::Self_)
+    })
 }
 
 /// Ordinary eBGP replaces the next hop; iBGP and route-server clients keep it.
