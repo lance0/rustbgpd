@@ -1226,6 +1226,24 @@ mod tests {
     }
 
     #[test]
+    fn optional_parameter_errors_respect_both_length_bounds() {
+        // A complete TLV in the buffer can cross the declared OPEN boundary,
+        // and the buffer can end before the declared header or value does.
+        for (mut bytes, declared, expected_offset) in [
+            (&[2, 2, 2, 0, 2, 0][..], 5, 4),
+            (&[2, 2, 2, 0, 2][..], 6, 4),
+            (&[2, 2, 2, 0][..], 3, 0),
+            (&[2, 2, 2][..], 4, 0),
+        ] {
+            assert!(matches!(
+                decode_optional_parameters(&mut bytes, declared),
+                Err(DecodeError::MalformedOptionalParameter { offset, .. })
+                    if offset == expected_offset
+            ));
+        }
+    }
+
+    #[test]
     fn reject_truncated_capability() {
         let data: &[u8] = &[65, 4, 0, 0]; // FourOctetAs but only 2 bytes of value
         let mut buf = Bytes::copy_from_slice(data);
@@ -1317,6 +1335,21 @@ mod tests {
                 families: vec![],
             }
         );
+    }
+
+    #[test]
+    fn graceful_restart_largest_whole_family_list() {
+        // Two header octets and 63 four-octet tuples fit the u8 value length.
+        let mut data = bytes::BytesMut::from(&[64, 254, 0, 60][..]);
+        for _ in 0..63 {
+            data.extend_from_slice(&[0, 1, 1, 0x80]);
+        }
+        let cap = Capability::decode(&mut data.freeze()).unwrap();
+        assert!(matches!(
+            cap,
+            Capability::GracefulRestart { restart_time: 60, families, .. }
+                if families.len() == 63 && families.iter().all(|f| f.forwarding_preserved)
+        ));
     }
 
     #[test]
@@ -2118,6 +2151,22 @@ mod tests {
         let mut encoded = bytes::BytesMut::new();
         decoded.encode(&mut encoded).unwrap();
         assert_eq!(Capability::decode(&mut encoded.freeze()).unwrap(), decoded);
+    }
+
+    #[test]
+    fn entirely_unmodeled_next_hop_and_orf_values_are_preserved() {
+        for wire in [
+            &[5, 6, 0, 99, 0, 1, 0, 2][..],
+            &[3, 7, 0, 99, 0, 1, 1, 64, 1][..],
+        ] {
+            assert_eq!(
+                Capability::decode(&mut Bytes::from_static(wire)).unwrap(),
+                Capability::Unknown {
+                    code: wire[0],
+                    data: Bytes::from_static(&wire[2..]),
+                }
+            );
+        }
     }
 
     #[test]

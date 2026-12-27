@@ -1130,6 +1130,16 @@ mod tests {
     }
 
     #[test]
+    fn unpin_at_sequence_ceiling_replaces_the_static_advertisement() {
+        let mut o = fresh();
+        let m = mac(0xAA);
+        o.on_local_learned(m, 10, true, None);
+        o.adopt_peer_sequence(m, u32::MAX);
+        let actions = o.on_local_learned(m, 10, false, None);
+        assert_inject(&actions[0], Some(u32::MAX), false);
+    }
+
+    #[test]
     fn relearn_after_aged_with_contender_at_max_saturates() {
         let mut o = fresh();
         let v = remote(Some(u32::MAX));
@@ -1165,6 +1175,23 @@ mod tests {
         assert_eq!(actions.len(), 1);
         assert_inject(&actions[0], None, false);
         assert_eq!(o.advertised_count(), 1);
+
+        // Changing ports after aging is not a move of an advertised MAC.
+        o.on_local_aged(mac(0xAA));
+        let actions = o.on_local_learned(mac(0xAA), 11, false, None);
+        assert_inject(&actions[0], None, false);
+
+        // With contention history a fresh learn must beat our last
+        // advertisement (6), not just the last remote sequence (5).
+        let m = mac(0xBB);
+        let contender = RemoteMacView {
+            mac: m,
+            ..remote(Some(5))
+        };
+        o.on_local_learned(m, 10, false, Some(&contender));
+        o.on_local_aged(m);
+        let actions = o.on_local_learned(m, 10, false, None);
+        assert_inject(&actions[0], Some(7), false);
     }
 
     #[test]

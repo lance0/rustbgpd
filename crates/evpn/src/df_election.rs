@@ -629,10 +629,13 @@ mod tests {
         // D(V,Es) = 42_737_338; Wrand = 664_511_525. This pins the byte-exact
         // weight so a regression to a non-conformant hash is caught.
         assert_eq!(hrw_digest(vni(100), esi(1)), 42_737_338);
-        assert_eq!(
-            hrw_weight_from_digest(hrw_digest(vni(100), esi(1)), ip("10.0.0.1")),
-            664_511_525
-        );
+        // The high bit of Si cannot affect the weight modulo 2^31.
+        for pe in ["10.0.0.1", "138.0.0.1"] {
+            assert_eq!(
+                hrw_weight_from_digest(hrw_digest(vni(100), esi(1)), ip(pe)),
+                664_511_525
+            );
+        }
     }
 
     #[test]
@@ -703,12 +706,14 @@ mod tests {
     #[test]
     fn unanimous_lowest_preference_prefers_smaller_preference() {
         let election = DfElection::new(esi(1), [vni(100)]);
-        let candidates = vec![
-            preference_candidate("10.0.0.1", DfAlgorithm::LowestPreference, 100, false),
-            preference_candidate("10.0.0.2", DfAlgorithm::LowestPreference, 500, false),
-        ];
-        let roles = election.run(&candidates, ip("10.0.0.1")).unwrap();
-        assert_eq!(roles[&vni(100)], DfRole::Df);
+        for (low, high) in [(100, 500), (0, 1)] {
+            let candidates = [
+                preference_candidate("10.0.0.1", DfAlgorithm::LowestPreference, high, true),
+                preference_candidate("10.0.0.2", DfAlgorithm::LowestPreference, low, false),
+            ];
+            let roles = election.run(&candidates, ip("10.0.0.2")).unwrap();
+            assert_eq!(roles[&vni(100)], DfRole::Df);
+        }
     }
 
     #[test]

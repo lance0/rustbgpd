@@ -512,6 +512,16 @@ mod tests {
             OpenMessage::decode(&mut buf, 3),
             Err(DecodeError::MalformedField { .. })
         ));
+        // A valid advertised length with a short buffer is incomplete,
+        // not a malformed OPEN. Leave the bytes available for retry.
+        assert_eq!(
+            OpenMessage::decode(&mut buf, 10),
+            Err(DecodeError::Incomplete {
+                needed: 10,
+                available: 3,
+            })
+        );
+        assert_eq!(buf.as_ref(), body);
     }
 
     #[test]
@@ -532,8 +542,8 @@ mod tests {
             4, // version
             0xFD, 0xE9, // AS 65001
             0, 90, // hold time
-            10, 0, 0, 1, // router ID
-            5, // opt params len = 5, but body_len says 10
+            10, 0, 0, 1,   // router ID
+            255, // maximum classic parameter length, but no parameters follow
         ];
         let mut buf = bytes::Bytes::copy_from_slice(body);
         assert!(matches!(
