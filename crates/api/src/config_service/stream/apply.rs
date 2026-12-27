@@ -211,7 +211,9 @@ async fn receive_candidate(
     deadline: Instant,
     audit: &mut ApplyAudit,
 ) -> Result<ReceivedCandidate, Status> {
-    let mut spool = state.create_spool()?;
+    let mut spool = state
+        .create_spool(deadline, "streamed config apply exceeded total deadline")
+        .await?;
     let mut digest = Sha256::new();
     let mut length = 0u64;
     let end = loop {

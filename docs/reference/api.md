@@ -1103,10 +1103,10 @@ When it is busy, exactly one operator Plan or Apply may wait without preemption
 under that request's original 30-minute deadline. A second waiter returns
 `RESOURCE_EXHAUSTED`; this is one bounded waiter, not a general queue. The listener must authenticate clients (mTLS, bearer token, or the
 owner-only UDS identity).
-The owner-only descriptor-relative spool file is unlinked immediately after
-open, before any candidate bytes are accepted, so candidate bytes never survive
-at a pathname. A crash between exclusive creation and unlink can leave an empty
-owner-only stub; unlink failure rejects the request before ingress.
+The daemon opens an owner-only spool file, immediately unlinks it and syncs
+the spool directory before accepting any candidate bytes. A crash before the
+sync can leave an empty owner-only stub, never candidate bytes at a pathname.
+An unlink or directory sync failure rejects the request before ingress.
 A `COMMITTABLE` streamed plan additionally carries `plan_token`, a UUIDv4
 bound in memory to the runtime token, candidate digest, and length for 30
 minutes. At most 256 bindings are live; a new binding evicts the oldest.
