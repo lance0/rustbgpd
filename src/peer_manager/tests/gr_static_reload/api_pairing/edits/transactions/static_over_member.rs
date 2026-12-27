@@ -5,6 +5,7 @@ use super::super::walk::Client;
 use super::*;
 use crate::config::{PreparedDatasetGeneration, plan_reload_peer_actions};
 use crate::peer_manager::generation::ReloadGenerationOutcome;
+use crate::peer_manager::tests::collision::expect_cease;
 
 #[derive(Clone, Copy, Debug)]
 enum Undo {
@@ -125,12 +126,12 @@ async fn restored_over_a_member(undo: Undo) {
     let deleted = range();
     for (disabled, drained) in [(false, false), (true, false), (false, true)] {
         let context = format!("disabled={disabled} drained={drained}");
-        let (f, socket) = Box::pin(client(&range_and_static(""))).await;
+        let (f, mut socket) = Box::pin(client(&range_and_static(""))).await;
         let metrics = f.mgr.metrics.clone();
         let mut daemon = run(f);
         let (peers, rib_tx) = (daemon.peers.clone(), daemon.rib_tx.clone());
         let member = async {
-            drop(socket);
+            expect_cease(&mut socket, &mut BytesMut::new(), 9, &[6, 3]).await;
             let member = router(&peers, &rib_tx).await;
             assert_eq!(slots_used(&metrics), "1", "{context}");
             if disabled {
@@ -193,17 +194,18 @@ async fn a_refused_save_restores_a_neighbor_whose_router_was_turned_away() {
 /// neighbor replaces the member, and undoing it lets the router back in as a
 /// member.
 async fn added_over_a_member_and_undone(undo: Undo) {
-    let (f, _socket) = Box::pin(range_client(range())).await;
+    let (f, mut socket) = Box::pin(range_client(range())).await;
     let metrics = f.mgr.metrics.clone();
     let mut daemon = run(f);
     let (peers, rib_tx) = (daemon.peers.clone(), daemon.rib_tx.clone());
     let connected = async {
+        expect_cease(&mut socket, &mut BytesMut::new(), 9, &[6, 3]).await;
         assert_eq!(slots_used(&metrics), "0");
         router(&peers, &rib_tx).await
     };
     let next = range_and_static("");
     let mut client = Box::pin(undone(&mut daemon, &next, undo, connected)).await;
-    assert!(client.table().await.is_none(), "its session ends");
+    client.expect_deconfigured().await;
     await_loc_rib_count(&rib_tx, 0).await;
     let _member = router(&peers, &rib_tx).await;
     assert!(daemon.info().await.is_dynamic);
@@ -249,6 +251,7 @@ async fn reload_adds_over_a_member(batched: bool) {
     }
     assert!(!f.mgr.peers[&key(SOURCE)].is_dynamic);
     assert_eq!(f.mgr.dynamic_peer_count, 0);
+    expect_cease(&mut socket, &mut BytesMut::new(), 9, &[6, 3]).await;
     await_loc_rib_count(&f.rib_tx, 0).await;
     f.rib_task.abort();
 }

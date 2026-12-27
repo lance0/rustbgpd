@@ -1,0 +1,54 @@
+set / interface ethernet-1/1 admin-state enable
+set / interface ethernet-1/1 subinterface 0 admin-state enable
+set / interface ethernet-1/1 subinterface 0 ipv4 admin-state enable
+set / interface ethernet-1/1 subinterface 0 ipv4 address 10.203.72.2/24
+set / interface ethernet-1/1 subinterface 0 ipv6 admin-state enable
+set / interface ethernet-1/1 subinterface 0 ipv6 address 2001:db8:72::2/64
+set / interface system0 admin-state enable
+set / interface system0 subinterface 0 admin-state enable
+set / interface system0 subinterface 0 ipv4 admin-state enable
+set / interface system0 subinterface 0 ipv4 address 192.0.2.2/32
+set / network-instance default interface ethernet-1/1.0
+set / network-instance default interface system0.0
+
+set / routing-policy prefix-set vendor-loopback prefix 192.0.2.2/32 mask-length-range exact
+set / routing-policy policy vendor-import-all default-action policy-result accept
+set / routing-policy policy vendor-export-loopback default-action policy-result reject
+set / routing-policy policy vendor-export-loopback statement 10 match prefix prefix-set vendor-loopback
+set / routing-policy policy vendor-export-loopback statement 10 action policy-result accept
+
+set / network-instance default protocols bgp autonomous-system 4200000001
+set / network-instance default protocols bgp router-id 10.203.72.2
+set / network-instance default protocols bgp afi-safi ipv4-unicast admin-state enable
+set / network-instance default protocols bgp afi-safi ipv4-unicast ipv4-unicast receive-ipv6-next-hops true
+set / network-instance default protocols bgp afi-safi ipv6-unicast admin-state enable
+set / network-instance default protocols bgp afi-safi evpn admin-state enable
+set / network-instance default protocols bgp afi-safi evpn evpn keep-all-routes true
+set / network-instance default protocols bgp afi-safi route-target admin-state enable
+set / network-instance default protocols bgp authentication password vendor-fixture
+set / network-instance default protocols bgp graceful-restart admin-state enable
+set / network-instance default protocols bgp group rr peer-as 4200000001
+set / network-instance default protocols bgp group rr import-policy [ vendor-import-all ]
+set / network-instance default protocols bgp group rr export-policy [ vendor-export-loopback ]
+set / network-instance default protocols bgp group rr transport local-address 10.203.72.2
+set / network-instance default protocols bgp group rr timers hold-time 45
+set / network-instance default protocols bgp group rr afi-safi ipv4-unicast admin-state enable
+set / network-instance default protocols bgp group rr afi-safi ipv6-unicast admin-state enable
+set / network-instance default protocols bgp group rr afi-safi evpn admin-state enable
+set / network-instance default protocols bgp group rr afi-safi route-target admin-state enable
+set / network-instance default protocols bgp neighbor 10.203.72.1 peer-group rr
+set / network-instance default protocols bgp neighbor 10.203.72.1 admin-state enable
+set / network-instance default protocols bgp neighbor 2001:db8:72::1 peer-group rr
+set / network-instance default protocols bgp neighbor 2001:db8:72::1 transport local-address 2001:db8:72::2
+
+set / tunnel-interface vxlan1 vxlan-interface 100 type bridged ingress vni 100
+set / network-instance bd100 type mac-vrf
+set / network-instance bd100 admin-state enable
+set / network-instance bd100 vxlan-interface vxlan1.100
+set / network-instance bd100 protocols bgp-evpn bgp-instance 1 admin-state enable
+set / network-instance bd100 protocols bgp-evpn bgp-instance 1 vxlan-interface vxlan1.100
+set / network-instance bd100 protocols bgp-evpn bgp-instance 1 evi 100
+set / network-instance bd100 protocols bgp-evpn bgp-instance 1 routes bridge-table vlan-aware-bundle-eth-tag 100
+set / network-instance bd100 protocols bgp-vpn bgp-instance 1 route-distinguisher rd 192.0.2.2:100
+set / network-instance bd100 protocols bgp-vpn bgp-instance 1 route-target export-rt target:65000:100
+set / network-instance bd100 protocols bgp-vpn bgp-instance 1 route-target import-rt target:65000:100

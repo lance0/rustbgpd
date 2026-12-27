@@ -1,4 +1,5 @@
 use super::*;
+use rustbgpd_transport::handle::FinalStop;
 
 /// Session stub that records every `Stop` reason and counts `Start`, and keeps
 /// running across both so a down/up cycle stays observable.
@@ -20,7 +21,9 @@ fn recording_admin_handle() -> (
                 PeerCommand::Start => {
                     task_starts.fetch_add(1, Ordering::SeqCst);
                 }
-                PeerCommand::Stop { reason } => {
+                PeerCommand::Stop {
+                    reason: FinalStop::Disable(reason),
+                } => {
                     let _ = stop_tx.send(reason);
                 }
                 PeerCommand::Shutdown => break,
@@ -423,7 +426,10 @@ async fn admin_down_stop_keeps_its_place_in_a_full_session_queue() {
         session_rx.recv().await,
         Some(PeerCommand::CheckLinks)
     ));
-    let Some(PeerCommand::Stop { reason }) = session_rx.recv().await else {
+    let Some(PeerCommand::Stop {
+        reason: FinalStop::Disable(reason),
+    }) = session_rx.recv().await
+    else {
         panic!("the late stop is next in line");
     };
     assert_eq!(

@@ -414,7 +414,7 @@ async fn close_drain_cease8_purges_without_notification_gr() {
     for path in ["stop", "reconnect stop", "shutdown", "reset"] {
         for notification_gr in [false, true] {
             let command = match path {
-                "stop" => PeerCommand::Stop { reason: None },
+                "stop" => PeerCommand::disable(None),
                 "reconnect stop" => PeerCommand::StopForReconnect { reason: None },
                 "shutdown" => PeerCommand::Shutdown,
                 _ => PeerCommand::AdministrativeReset { reason: None },
@@ -836,7 +836,7 @@ async fn ordinary_closes_flush_queued_updates_then_end_with_the_notification() {
     let cases = [
         (
             "stop",
-            PeerCommand::Stop { reason: None },
+            PeerCommand::disable(None),
             cease_subcode::ADMINISTRATIVE_SHUTDOWN,
         ),
         (
@@ -917,10 +917,7 @@ async fn stop_past_the_flush_budget_discards_the_backlog_and_clears_the_queue_ga
     assert!(metrics.peer_outbound_queue_depth(&label) > 0);
     let mut senders_dropped = session.writer_teardown_tx.as_ref().unwrap().subscribe();
     let session_task = tokio::spawn(async move { session.run().await });
-    cmd_tx
-        .send(PeerCommand::Stop { reason: None })
-        .await
-        .unwrap();
+    cmd_tx.send(PeerCommand::disable(None)).await.unwrap();
     assert!(senders_dropped.changed().await.is_err());
     assert_eq!(metrics.peer_outbound_queue_depth(&label), 0);
     // Let the writer, parked in a bulk write, record the close.
@@ -965,10 +962,7 @@ async fn close_past_the_bulk_budget_with_a_reading_peer(notification_gr: bool) -
     let mut senders_dropped = session.writer_teardown_tx.as_ref().unwrap().subscribe();
     let session_task = tokio::spawn(async move { session.run().await });
 
-    cmd_tx
-        .send(PeerCommand::Stop { reason: None })
-        .await
-        .unwrap();
+    cmd_tx.send(PeerCommand::disable(None)).await.unwrap();
     // The drain is done and the Cease is queued while the writer is still
     // parked in a bulk write behind the peer that has not read yet.
     assert!(senders_dropped.changed().await.is_err());
@@ -1128,10 +1122,7 @@ async fn dropping_the_handle_after_a_stop_still_flushes_the_cease() {
     let (mut session, cmd_tx, _rib_rx, mut peer) = wedged_session_with_backlog().await;
     let mut senders_dropped = session.writer_teardown_tx.as_ref().unwrap().subscribe();
     let session_task = tokio::spawn(async move { session.run().await });
-    cmd_tx
-        .send(PeerCommand::Stop { reason: None })
-        .await
-        .unwrap();
+    cmd_tx.send(PeerCommand::disable(None)).await.unwrap();
     assert!(senders_dropped.changed().await.is_err());
     drop(cmd_tx);
 
@@ -1161,7 +1152,7 @@ async fn administrative_closes_drain_a_queued_withdraw_before_the_cease() {
     let cases = [
         (
             "stop",
-            PeerCommand::Stop { reason: None },
+            PeerCommand::disable(None),
             cease_subcode::ADMINISTRATIVE_SHUTDOWN,
         ),
         (
@@ -1259,7 +1250,7 @@ async fn close_drain_shares_the_flush_budget_with_the_writer() {
         .unwrap();
     session
         .deferred_commands
-        .push_back(PeerCommand::Stop { reason: None });
+        .push_back(PeerCommand::disable(None));
     let session_task = tokio::spawn(async move { session.run().await });
     // Virtual time: this wakes only once every task is idle, after the drain
     // has hit its deadline and queued the Cease. The peer reads only then.
@@ -1309,7 +1300,7 @@ async fn admission_failure_during_the_close_drain_still_hard_tears_down() {
         .unwrap();
     session
         .deferred_commands
-        .push_back(PeerCommand::Stop { reason: None });
+        .push_back(PeerCommand::disable(None));
     let session_task = tokio::spawn(async move { session.run().await });
 
     let mut wire = Vec::new();
@@ -1351,7 +1342,7 @@ async fn admission_failure_during_the_close_drain_still_hard_tears_down() {
 #[tokio::test]
 async fn admission_failure_during_the_close_drain_records_only_the_cease_8() {
     let cases = [
-        ("stop", PeerCommand::Stop { reason: None }),
+        ("stop", PeerCommand::disable(None)),
         ("shutdown", PeerCommand::Shutdown),
         (
             "administrative reset",
@@ -2475,7 +2466,7 @@ async fn late_writer_error_keeps_the_notification_reason() {
         ),
         (
             SessionNotificationDirection::Sent,
-            "sent NOTIFICATION 6/6 (Other Configuration Change)",
+            "sent NOTIFICATION 6/8 (Out of Resources)",
         ),
     ] {
         let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
@@ -2486,7 +2477,7 @@ async fn late_writer_error_keeps_the_notification_reason() {
             if direction == SessionNotificationDirection::Received {
                 4
             } else {
-                6
+                8
             },
             Bytes::new(),
         );
@@ -2514,14 +2505,16 @@ async fn late_writer_error_keeps_the_notification_reason() {
     }
 }
 
-/// A local maintenance Cease (6/2 or 6/4) also ends the connection: later
+/// A local maintenance Cease also ends the connection: later
 /// socket errors are secondary and must not replace the earlier last error.
 #[tokio::test]
 async fn maintenance_cease_keeps_the_earlier_error_through_late_io_errors() {
     use rustbgpd_wire::{NotificationCode, NotificationMessage};
     for subcode in [
         rustbgpd_wire::notification::cease_subcode::ADMINISTRATIVE_SHUTDOWN,
+        rustbgpd_wire::notification::cease_subcode::PEER_DECONFIGURED,
         rustbgpd_wire::notification::cease_subcode::ADMINISTRATIVE_RESET,
+        rustbgpd_wire::notification::cease_subcode::OTHER_CONFIGURATION_CHANGE,
     ] {
         let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
         session.last_error = "earlier real cause".to_string();
@@ -2599,9 +2592,7 @@ async fn stop_before_the_dial_finishes_keeps_the_notification_reason() {
     session.config.remote_addr = "127.0.0.1:9".parse().unwrap();
     let _ = session.handle_command(PeerCommand::Start).await;
     assert!(session.connect_task.is_some(), "Start must launch the dial");
-    let _ = session
-        .handle_command(PeerCommand::Stop { reason: None })
-        .await;
+    let _ = session.handle_command(PeerCommand::disable(None)).await;
     session
         .handle_writer_exit(Ok(Err(super::writer::WriterExit::Io(
             std::io::Error::from(std::io::ErrorKind::ConnectionReset),

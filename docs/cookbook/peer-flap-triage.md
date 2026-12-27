@@ -48,9 +48,11 @@ The cause is one of:
   `code/subcode (description)`, for example hold-timer expiry
   (`sent ... 4/0`), a max-prefix cease (`sent ... 6/1`, or `6/9 (Hard
   Reset: Maximum Number of Prefixes Reached)` when Notification GR was
-  negotiated), or an operator shutdown on either side (`6/2`). A valid
-  RFC 9003 shutdown communication follows in quotes, with control and
-  non-ASCII characters escaped.
+  negotiated), an operator shutdown on either side (`6/2`), a removed
+  neighbor (`6/3`) or a session rebuilt for changed settings (`6/6`). With
+  Notification GR, a disable or removal shows as `6/9` with the inner
+  reason in the description. A valid RFC 9003 shutdown communication
+  follows in quotes, with control and non-ASCII characters escaped.
 - A transport cause, such as `TCP reader I/O failure (ConnectionReset)`
   or `send hold timer expired after 180s (RFC 9687)`.
 - `closed without NOTIFICATION` when the TCP connection closed with no

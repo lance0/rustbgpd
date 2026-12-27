@@ -1,4 +1,4 @@
-reviewed: 719f26c6811c2518
+reviewed: 1c4f3f7eb2c011d5
 crates/transport/src/handle.rs PeerCommand::is_canceled_read 5c6f29867d17098c
 crates/transport/src/handle.rs PeerCommand::closes_session 13689552ddbefd4c
 crates/transport/src/session/shared_group.rs PeerSession::admit_control_command 2db96d86974e5b97
@@ -12,9 +12,9 @@ crates/transport/src/session/mod.rs PeerSession::after_outbound_step 0c3a4199101
 crates/transport/src/session/mod.rs PeerSession::handle_ready_command 34693a8f387f2624
 crates/transport/src/session/mod.rs PeerSession::advance_ready_pending_outbound c876fc36fcb4030d
 crates/transport/src/session/commands.rs PeerSession::handle_command befc1585fb1dc948
-crates/transport/src/session/commands.rs PeerSession::manual_stop 1316c5ced6bc41f8
+crates/transport/src/session/commands.rs PeerSession::manual_stop e06d5ff78cf3121a
 crates/transport/src/session/commands.rs PeerSession::administrative_reset 84bc3705687ab379
-crates/transport/src/session/commands.rs PeerSession::shutdown_actor 44fd52d919e274b4
+crates/transport/src/session/commands.rs PeerSession::shutdown_actor e53bd3ad1d42fb57
 crates/transport/src/session/outbound.rs PeerSession::handle_outbound_route_update be8683d45fd69005
 crates/transport/src/session/outbound.rs PeerSession::drain_outbound_before_close 711d2d585d9493d8
 crates/transport/src/session/outbound.rs PeerSession::expire_outbound_admission 60f4f9bbf2fa4447

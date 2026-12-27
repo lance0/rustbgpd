@@ -32,6 +32,27 @@ pub(super) async fn read_bgp_message(stream: &mut TcpStream, buf: &mut BytesMut)
     }
 }
 
+/// Read through the final UPDATEs and check the entire Cease, including
+/// any Hard Reset envelope and shutdown communication.
+pub(super) async fn expect_cease(
+    stream: &mut TcpStream,
+    buf: &mut BytesMut,
+    subcode: u8,
+    data: &[u8],
+) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Message::Notification(n) = read_bgp_message(stream, buf).await {
+                assert_eq!(n.code, rustbgpd_wire::NotificationCode::Cease);
+                assert_eq!((n.subcode, n.data.as_ref()), (subcode, data));
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the peer receives a Cease");
+}
+
 pub(super) async fn send_bgp_message(stream: &mut TcpStream, msg: &Message) {
     let encoded = encode_message(msg).expect("encode BGP message");
     stream.write_all(&encoded).await.expect("TCP write");

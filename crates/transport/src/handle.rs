@@ -807,6 +807,15 @@ pub struct PeerRuntimeConfigUpdate {
     pub retain_pre_policy: bool,
 }
 
+/// Why a peer is leaving for good (RFC 4486 §4).
+#[derive(Debug)]
+pub enum FinalStop {
+    /// Administrative Shutdown, with optional encoded RFC 9003 communication.
+    Disable(Option<Bytes>),
+    /// Peer De-configured. This subcode carries no shutdown communication.
+    PeerDeconfigured,
+}
+
 /// Commands sent to a running peer session.
 #[derive(Debug)]
 pub enum PeerCommand {
@@ -822,13 +831,12 @@ pub enum PeerCommand {
         notification_idle_failures: u32,
     },
     /// Tear down the session for good (`ManualStop`): a disable or a
-    /// deletion. Optional reason is included in the Cease NOTIFICATION (RFC
-    /// 9003). When the peer negotiated the RFC 8538 N bit the Cease goes out
+    /// deletion. When the peer negotiated the RFC 8538 N bit the Cease goes out
     /// as a Hard Reset, and routes retained from an earlier session loss are
     /// purged, so neither side keeps the other's routes.
     Stop {
-        /// Shutdown communication reason (pre-encoded), or None.
-        reason: Option<Bytes>,
+        /// Selects the Cease subcode and any shutdown communication.
+        reason: FinalStop,
     },
     /// [`Self::Stop`] for a peer expected to reconnect at once, such as a
     /// dynamic peer bounced onto new peer-group configuration: a plain
@@ -1213,6 +1221,14 @@ pub enum PeerCommand {
 }
 
 impl PeerCommand {
+    /// Stop a configured peer with optional encoded shutdown communication.
+    #[must_use]
+    pub fn disable(reason: Option<Bytes>) -> Self {
+        Self::Stop {
+            reason: FinalStop::Disable(reason),
+        }
+    }
+
     /// Only abandoned snapshots may be discarded. A lost mutation acknowledgement
     /// does not cancel the command or relinquish its place in the session FIFO.
     pub(crate) fn is_canceled_read(&self) -> bool {
@@ -3598,7 +3614,7 @@ impl PeerHandle {
         &self,
         reason: Option<Bytes>,
     ) -> Result<(), mpsc::error::SendError<PeerCommand>> {
-        self.commands.send(PeerCommand::Stop { reason }).await
+        self.commands.send(PeerCommand::disable(reason)).await
     }
 
     /// Send a typed BFD-down command with a bounded deadline.

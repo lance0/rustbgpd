@@ -10,7 +10,8 @@ use super::{
 };
 use crate::config::PrefixLimitFamily;
 use crate::handle::{
-    ImportLimits, ImportPolicyInstall, MaxPrefixState, PeerCommandError, WarmCheckpointSessionState,
+    FinalStop, ImportLimits, ImportPolicyInstall, MaxPrefixState, PeerCommandError,
+    WarmCheckpointSessionState,
 };
 
 struct TcpAoSessionAddOnlyPlan {
@@ -359,23 +360,24 @@ impl PeerSession {
             "shutdown requested"
         );
         self.hard_reset_teardown = hard_reset;
-        // In OpenSent and OpenConfirm, `ManualStop` sends Cease/2 (wrapped in
+        // In OpenSent and OpenConfirm, `ManualStop` sends Cease (wrapped in
         // a Hard Reset under the N bit when `hard_reset` is set) before TCP
         // closes, without waiting on an outbound route drain that cannot exist
         // before Established. In Established (or on a hard-reset replacement)
         // the existing drain + `ManualStop` path runs. In Idle, Connect, and
         // Active, nothing is sent before TCP closes.
-        if hard_reset || self.fsm.state() == SessionState::Established {
-            if self.drain_outbound_before_close().await {
-                self.finish_drain_teardown().await;
-            } else {
-                self.drive_fsm(Event::ManualStop { reason }).await;
-            }
-        } else if matches!(
-            self.fsm.state(),
-            SessionState::OpenSent | SessionState::OpenConfirm
-        ) {
-            self.drive_fsm(Event::ManualStop { reason }).await;
+        let drain = hard_reset || self.fsm.state() == SessionState::Established;
+        if drain && self.drain_outbound_before_close().await {
+            self.finish_drain_teardown().await;
+        } else if drain
+            || matches!(
+                self.fsm.state(),
+                SessionState::OpenSent | SessionState::OpenConfirm
+            )
+        {
+            let replacement = (purge_earlier_retention && !hard_reset)
+                .then_some(cease_subcode::OTHER_CONFIGURATION_CHANGE);
+            self.drive_manual_stop(reason, replacement).await;
         }
         self.hard_reset_teardown = false;
         self.close_tcp();
@@ -502,12 +504,31 @@ impl PeerSession {
         self.drive_fsm(Event::TcpConnectionFails).await;
     }
 
+    /// Keep the FSM's `ManualStop` action order. RFC 9003 communication belongs
+    /// only on Administrative Shutdown, never on a configuration Cease.
+    async fn drive_manual_stop(&mut self, reason: Option<bytes::Bytes>, config_cease: Option<u8>) {
+        let notification = config_cease.map(|subcode| {
+            rustbgpd_wire::NotificationMessage::new(
+                NotificationCode::Cease,
+                subcode,
+                bytes::Bytes::new(),
+            )
+        });
+        self.drive_fsm_with_notification(Event::ManualStop { reason }, notification)
+            .await;
+    }
+
     /// `ManualStop`. A final stop (`hard_reset`: a disable or a deletion)
     /// never leaves the peer's routes retained: under the N bit its Cease,
     /// or a Cease/8 its drain raises, goes out as a Hard Reset (RFC 8538
     /// §5.1), and routes an earlier close left retained are purged. A stop
     /// for a peer expected back sends a plain Cease, so both sides may retain.
-    async fn manual_stop(&mut self, reason: Option<bytes::Bytes>, hard_reset: bool) {
+    async fn manual_stop(
+        &mut self,
+        reason: Option<bytes::Bytes>,
+        hard_reset: bool,
+        config_cease: Option<u8>,
+    ) {
         self.stop_requested = true;
         self.reconnect_timer = None;
         if hard_reset {
@@ -517,7 +538,7 @@ impl PeerSession {
         if self.drain_outbound_before_close().await {
             self.finish_drain_teardown().await;
         } else {
-            self.drive_fsm(Event::ManualStop { reason }).await;
+            self.drive_manual_stop(reason, config_cease).await;
         }
         self.hard_reset_teardown = false;
     }
@@ -2178,11 +2199,15 @@ impl PeerSession {
                 ControlFlow::Continue(())
             }
             PeerCommand::Stop { reason } => {
-                self.manual_stop(reason, true).await;
+                let (text, subcode) = match reason {
+                    FinalStop::Disable(text) => (text, None),
+                    FinalStop::PeerDeconfigured => (None, Some(cease_subcode::PEER_DECONFIGURED)),
+                };
+                self.manual_stop(text, true, subcode).await;
                 ControlFlow::Continue(())
             }
             PeerCommand::StopForReconnect { reason } => {
-                self.manual_stop(reason, false).await;
+                self.manual_stop(reason, false, None).await;
                 ControlFlow::Continue(())
             }
             PeerCommand::BfdWithhold | PeerCommand::BfdDown => {

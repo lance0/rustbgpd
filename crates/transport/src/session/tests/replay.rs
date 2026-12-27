@@ -472,7 +472,7 @@ async fn exercise_live_replay_admission(wait: ReplayAdmissionWait) {
         .unwrap();
     let close = match wait {
         ReplayAdmissionWait::Enrollment => PeerCommand::BfdDown,
-        ReplayAdmissionWait::Bmp => PeerCommand::Stop { reason: None },
+        ReplayAdmissionWait::Bmp => PeerCommand::disable(None),
         ReplayAdmissionWait::Rib => PeerCommand::StopForReconnect { reason: None },
     };
     let started = tokio::time::Instant::now();

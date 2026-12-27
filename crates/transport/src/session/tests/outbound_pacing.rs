@@ -4133,10 +4133,6 @@ async fn several_refresh_markers_cross_a_one_slot_writer_once_in_order() {
 
 /// A send-hold expiry from the stopped connection must not label the next
 /// session's remote close as a local one.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one real run-loop scenario covers the stop, expiry, restart and remote close"
-)]
 #[tokio::test(start_paused = true)]
 async fn send_hold_expiry_after_stop_does_not_label_the_next_remote_close() {
     use super::super::writer::LAST_WRITE_START;
@@ -4173,10 +4169,7 @@ async fn send_hold_expiry_after_stop_does_not_label_the_next_remote_close() {
     // Leave less than the send hold before the write's deadline, then stop:
     // the hold expires before the close-write deadline.
     tokio::time::advance(Duration::from_millis(700)).await;
-    cmd_tx
-        .send(PeerCommand::Stop { reason: None })
-        .await
-        .unwrap();
+    cmd_tx.send(PeerCommand::disable(None)).await.unwrap();
     // Idle alone does not prove the old writer's expiry was handled; if
     // Start ran first, the Connect/Active discard would count it too.
     let mut expiry_handled = false;

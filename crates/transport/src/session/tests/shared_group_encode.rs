@@ -1061,9 +1061,7 @@ async fn shared_group_elected_encoder_queues_routine_commands_and_stops_for_a_cl
             }
             Shape::StopBehindMutation => {
                 mutation(&commands);
-                commands
-                    .try_send(PeerCommand::Stop { reason: None })
-                    .unwrap();
+                commands.try_send(PeerCommand::disable(None)).unwrap();
             }
             Shape::ReconnectStopBehindMutation => {
                 mutation(&commands);

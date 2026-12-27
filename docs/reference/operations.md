@@ -5480,15 +5480,19 @@ without contacting the daemon.
 rbgp neighbor 10.0.0.5 delete
 ```
 
-Sends NOTIFICATION, tears down the session, removes from config. A peer that
-negotiated RFC 8538 Notification Graceful Restart receives Cease / Hard Reset
-wrapping the Administrative Shutdown, so it does not keep rustbgpd's routes
-as stale; the peer's own routes are removed from the RIB, including any still
-retained from an earlier session loss. The same applies to a peer removed by
-a config reload, to an interface-only neighbor removed from the
-configuration, and to a dynamic peer removed because a config rollback left
-no range that admits it. A reload or config transaction that fails after
-removing peers has already sent them that Hard Reset, so restoring them on
+The daemon sends Cease / Peer De-configured (6/3), closes the session and
+removes the neighbor from the configuration. With RFC 8538 Notification
+Graceful Restart, the peer receives Cease / Hard Reset (6/9) carrying 6/3,
+so it does not keep rustbgpd's routes as stale. The sent NOTIFICATION event
+and `bgp_notifications_sent_total` report the outer subcode: 9 with the
+wrapper, 3 without it. The RIB drops the peer's routes, including any
+retained from an earlier session loss.
+
+The same applies when a reload or transaction removes a neighbor, including
+an interface-only neighbor, or a static neighbor displaces a dynamic member.
+Deleting a range alone leaves established members connected. A reload or
+config transaction that fails after
+removing peers has already sent them that Cease, so restoring them on
 rollback is a full session flap, not a graceful-restart resume.
 
 ### Manage dynamic-neighbor ranges at runtime

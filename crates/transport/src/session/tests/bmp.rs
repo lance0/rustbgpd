@@ -192,10 +192,7 @@ async fn run_with_pending_peer_up(case: WhileFull) {
     };
     match case {
         WhileFull::Stop => {
-            commands
-                .send(PeerCommand::Stop { reason: None })
-                .await
-                .unwrap();
+            commands.send(PeerCommand::disable(None)).await.unwrap();
             assert_eq!(state().await.fsm_state, SessionState::Idle);
             drop(full);
         }
@@ -232,10 +229,7 @@ async fn run_with_pending_peer_up(case: WhileFull) {
                 tokio::time::timeout(BMP_STREAM_REPAIR_RETRY * 2, bmp.recv()).await,
                 Ok(Some(BmpEvent::PeerUp { .. }))
             ));
-            commands
-                .send(PeerCommand::Stop { reason: None })
-                .await
-                .unwrap();
+            commands.send(PeerCommand::disable(None)).await.unwrap();
             assert!(matches!(
                 tokio::time::timeout(Duration::from_secs(2), bmp.recv()).await,
                 Ok(Some(BmpEvent::PeerDown { .. }))
@@ -1304,7 +1298,7 @@ async fn bmp_peer_down_survives_full_channel() {
 /// then the next Peer Up.
 #[tokio::test(start_paused = true)]
 async fn established_close_does_not_wait_on_a_full_bmp_channel() {
-    for close in [PeerCommand::Stop { reason: None }, PeerCommand::BfdDown] {
+    for close in [PeerCommand::disable(None), PeerCommand::BfdDown] {
         let label = format!("{close:?}");
         let (mut session, _rib_rx, mut bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);
         let (client, _server) = connected_stream_pair().await;
@@ -1416,7 +1410,7 @@ async fn the_session_task_ends_after_its_handed_off_peer_down() {
         });
     }
     assert_eq!(
-        old.handle_command(PeerCommand::Stop { reason: None }).await,
+        old.handle_command(PeerCommand::disable(None)).await,
         ControlFlow::Continue(())
     );
     assert!(old.bmp_peer_down_handoff.is_some(), "the channel was full");

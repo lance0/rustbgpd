@@ -923,9 +923,7 @@ async fn stop_command_sends_and_reports_exact_shutdown_communication() {
 
     assert_eq!(
         session
-            .handle_command(PeerCommand::Stop {
-                reason: Some(encoded_reason.clone()),
-            })
+            .handle_command(PeerCommand::disable(Some(encoded_reason.clone())))
             .await,
         ControlFlow::Continue(())
     );
@@ -2035,9 +2033,7 @@ async fn enable_clears_notification_idle_backoff() {
     assert_eq!(notification_cycle(&mut session).await, 60);
 
     assert!(matches!(
-        session
-            .handle_command(PeerCommand::Stop { reason: None })
-            .await,
+        session.handle_command(PeerCommand::disable(None)).await,
         ControlFlow::Continue(())
     ));
     assert_eq!(session.fsm.state(), SessionState::Idle);
@@ -2250,9 +2246,7 @@ async fn stop_then_start_after_cease8_does_not_leak_the_latch() {
     session
         .handle_outbound_route_update(update_without_export_snapshot())
         .await;
-    let _ = session
-        .handle_command(PeerCommand::Stop { reason: None })
-        .await;
+    let _ = session.handle_command(PeerCommand::disable(None)).await;
     assert!(!session.local_notification_teardown);
     finish_writer_teardown(&mut session).await;
     assert!(!session.local_notification_teardown);
@@ -2315,9 +2309,7 @@ async fn administrative_reset_in_idle_when_stopped_clears_backoff_without_reconn
     assert_eq!(notification_cycle(&mut session).await, 60);
 
     assert!(matches!(
-        session
-            .handle_command(PeerCommand::Stop { reason: None })
-            .await,
+        session.handle_command(PeerCommand::disable(None)).await,
         ControlFlow::Continue(())
     ));
     assert_eq!(session.fsm.state(), SessionState::Idle);

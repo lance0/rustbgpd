@@ -176,9 +176,7 @@ async fn a_purged_retention_cannot_end_a_later_connections_routes() {
     assert!(session.gr_retained_connection.import_purge());
 
     // An administrative purge ends this retention before a later connection.
-    let _ = session
-        .handle_command(PeerCommand::Stop { reason: None })
-        .await;
+    let _ = session.handle_command(PeerCommand::disable(None)).await;
     rib.release().await;
     assert_eq!(rib.loc_rib_count().await, 0);
     let session_id = session.session_identity.id;

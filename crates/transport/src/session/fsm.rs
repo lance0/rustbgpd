@@ -457,19 +457,17 @@ impl PeerSession {
         shutdown_reason: Option<&str>,
         detail: Option<&str>,
     ) {
-        let inner_hard_reset_maintenance = notification.subcode == cease_subcode::HARD_RESET
-            && notification.data.len() >= 2
-            && notification.data[0] == NotificationCode::Cease.as_u8()
-            && matches!(
-                notification.data[1],
-                cease_subcode::ADMINISTRATIVE_SHUTDOWN | cease_subcode::ADMINISTRATIVE_RESET
-            );
         let local_maintenance = direction == SessionNotificationDirection::Sent
-            && notification.code == NotificationCode::Cease
-            && (matches!(
-                notification.subcode,
-                cease_subcode::ADMINISTRATIVE_SHUTDOWN | cease_subcode::ADMINISTRATIVE_RESET
-            ) || inner_hard_reset_maintenance);
+            && matches!(
+                hard_reset_cause(notification).unwrap_or((notification.code, notification.subcode)),
+                (
+                    NotificationCode::Cease,
+                    cease_subcode::ADMINISTRATIVE_SHUTDOWN
+                        | cease_subcode::ADMINISTRATIVE_RESET
+                        | cease_subcode::PEER_DECONFIGURED
+                        | cease_subcode::OTHER_CONFIGURATION_CHANGE
+                )
+            );
         let direction = match direction {
             SessionNotificationDirection::Sent => "sent",
             SessionNotificationDirection::Received => "received",
@@ -1018,7 +1016,7 @@ impl PeerSession {
     }
 
     /// Preserve the FSM's teardown actions while supplying a transport-level
-    /// diagnostic that requires the original received PDU.
+    /// diagnostic or a more specific configuration Cease.
     pub(super) async fn drive_fsm_with_notification(
         &mut self,
         initial_event: Event,
@@ -1040,20 +1038,13 @@ impl PeerSession {
             // session for good, so they go out as a Hard Reset wrapping the
             // original code, subcode and data (with any shutdown
             // communication). A stop for a peer expected back stays plain.
-            let hard_reset_subcode = match &event {
-                Event::BfdDown => Some(cease_subcode::BFD_DOWN),
-                Event::AdministrativeReset { .. } => Some(cease_subcode::ADMINISTRATIVE_RESET),
-                Event::ManualStop { .. } if self.hard_reset_teardown => {
-                    Some(cease_subcode::ADMINISTRATIVE_SHUTDOWN)
-                }
-                _ => None,
-            }
-            .filter(|_| {
-                self.negotiated
+            let hard_reset = (matches!(&event, Event::BfdDown | Event::AdministrativeReset { .. })
+                || (matches!(&event, Event::ManualStop { .. }) && self.hard_reset_teardown))
+                && self
+                    .negotiated
                     .as_deref()
                     .or(self.fsm.negotiated())
-                    .is_some_and(|negotiated| negotiated.peer_notification_gr)
-            });
+                    .is_some_and(|negotiated| negotiated.peer_notification_gr);
             let actions = self.fsm.handle_event(event.clone());
             // The FSM changes state only here.
             self.established.publish(
@@ -1070,15 +1061,14 @@ impl PeerSession {
             {
                 *original = replacement;
             }
-            if let Some(subcode) = hard_reset_subcode {
+            if hard_reset {
                 for action in &mut actions {
                     if let Action::SendNotification(notification) = action
                         && notification.code == NotificationCode::Cease
-                        && notification.subcode == subcode
                     {
                         let mut hard_reset_data = Vec::with_capacity(notification.data.len() + 2);
                         hard_reset_data.push(NotificationCode::Cease.as_u8());
-                        hard_reset_data.push(subcode);
+                        hard_reset_data.push(notification.subcode);
                         hard_reset_data.extend_from_slice(&notification.data);
                         *notification = rustbgpd_wire::NotificationMessage::new(
                             NotificationCode::Cease,

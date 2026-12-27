@@ -2672,18 +2672,17 @@ or finite.
   [§3](https://www.rfc-editor.org/rfc/rfc9003.html#section-3); the receiver
   accepts the full 255-octet RFC 9003 limit. The send cap is not the RFC's
   maximum receive length.
-- When the peer negotiated the RFC 8538 N bit, a disable (`DisableNeighbor`
-  or a config `admin_down`), a neighbor deletion (gRPC, CLI or reload) and
-  the removal of a dynamic peer that a config rollback leaves without an
-  admitting range send Cease / Hard Reset whose data is the Administrative
-  Shutdown code and subcode followed by the RFC 9003 communication, as
-  [RFC 8538 §5.1 and §5.2](https://www.rfc-editor.org/rfc/rfc8538.html#section-5)
-  advise for Administrative Shutdown and Peer De-configured: the session is
-  not coming back, so neither side keeps the other's routes as stale. A
-  deletion carries subcode 2, not 3 (Peer De-configured). Daemon shutdown, a
-  neighbor rebuilt by a reload and a dynamic peer bounced onto new
-  peer-group configuration still send a plain Cease / Administrative
-  Shutdown, so both sides may retain across the reconnect.
+- A disable (`DisableNeighbor` or `admin_down`) sends Administrative Shutdown
+  (6/2) with any shutdown communication. Removing a neighbor sends Peer
+  De-configured (6/3) without text, as [RFC 4486 §4](https://www.rfc-editor.org/rfc/rfc4486.html#section-4)
+  recommends. With the RFC 8538 N bit, rustbgpd wraps either reason in
+  [Hard Reset](https://www.rfc-editor.org/rfc/rfc8538.html#section-5) (6/9)
+  so neither side retains stale routes.
+- An ordinary static neighbor rebuild sends Other Configuration Change
+  (6/6). Daemon shutdown and a dynamic member's reconnect for a peer-group
+  change still send Administrative Shutdown (6/2). The latter carries the
+  text `peer-group configuration change`. These stops omit the Hard Reset
+  so both sides may retain routes across the reconnect.
 - Receive-side extraction handles both direct administrative subcodes and
   one [RFC 8538 Hard Reset envelope](https://www.rfc-editor.org/rfc/rfc8538.html#section-3.1)
   encapsulating either subcode. Other inner errors, nested envelopes, and
