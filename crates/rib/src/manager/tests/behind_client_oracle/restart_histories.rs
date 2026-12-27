@@ -40,6 +40,9 @@ use rustbgpd_wire::COMMUNITY_BLACKHOLE;
 
 const MARKER: Duration = Duration::from_secs(120);
 const DEFAULT_SEEDS: u64 = 400;
+/// The RIB registers one waiting session per turn. One that waits for longer
+/// than this is late.
+const REGISTRATION_TICKS: usize = 20;
 const FAMS: [Fam; 6] = [
     Fam::V4,
     Fam::V6,
@@ -700,19 +703,23 @@ impl World {
         .await;
     }
 
-    async fn owed(&self, client: usize) -> bool {
+    async fn owed(&self, client: usize, tick: usize) -> bool {
         let owed = self
             .ask(|reply| RibUpdate::TestQueryPeerOutboundOwed {
                 peer: id(client),
                 reply,
             })
             .await;
-        owed.resync || owed.live_operation || !owed.refresh.is_empty() || !owed.owed.is_empty()
+        (owed.registering && tick < REGISTRATION_TICKS)
+            || owed.resync
+            || owed.live_operation
+            || !owed.refresh.is_empty()
+            || !owed.owed.is_empty()
     }
 
     async fn quiet(&mut self) -> Result<(), String> {
         let mut calm = 0;
-        for _ in 0..200 {
+        for tick in 0..200 {
             let mut busy = false;
             for client in 0..CLIENTS {
                 busy |= self.read(client, None)? != 0;
@@ -725,7 +732,7 @@ impl World {
             self.sync().await;
             for client in 0..CLIENTS {
                 if self.clients[client].session.is_some() {
-                    busy |= self.owed(client).await;
+                    busy |= self.owed(client, tick).await;
                 }
             }
             calm = if busy { 0 } else { calm + 1 };
@@ -782,11 +789,12 @@ impl World {
                 {
                     continue;
                 }
-                // A hold can keep back the deletion of the plain route.
+                // A hold can keep back the deletion of the plain route. A stale
+                // one is from before a blackhole that the client never had.
                 let plain =
                     |row: &(String, bool)| !row.0.contains(&COMMUNITY_BLACKHOLE.to_string());
                 if let Some(row) = has(&loc.key())
-                    && !(self.followed.contains(&loc) && plain(row))
+                    && !((self.followed.contains(&loc) || row.1) && plain(row))
                 {
                     return Err(format!(
                         "kept: client {index} keeps deleted {loc:?}: {row:?}"
@@ -1486,4 +1494,61 @@ async fn a_kept_blackhole_is_noticed_after_a_plain_route_at_its_key() {
     world.clients[0].held.insert(network.key(), rows[0].clone());
     let error = world.locals_reached().unwrap_err();
     assert!(error.contains("keeps deleted Net(1)"), "{error}");
+    // Without a later plain route, only a stale plain row may stay.
+    world.followed.clear();
+    for (row, stale, kept) in [(1, true, true), (1, false, false), (0, true, false)] {
+        let row = (rows[row].0.clone(), stale);
+        world.clients[0].held.insert(network.key(), row);
+        assert_eq!(world.locals_reached().is_ok(), kept);
+    }
+}
+
+/// A client that waits behind another registration is not late yet.
+#[test]
+fn a_client_that_waits_to_register_is_not_late() {
+    let opts = Opts {
+        capacity: 1,
+        families: 1,
+        helper: true,
+        restarting: false,
+        enhanced: true,
+        gr: 1,
+        llgr: false,
+        add_path: true,
+        client_best: false,
+        policy: 0,
+    };
+    let setup = Setup {
+        ibgp: true,
+        proof_limit: Some(0),
+        page: 16,
+        paced: Some(1),
+        roster: [1, 0, 1, 1, 1, 0],
+        grace: [0; CLIENTS],
+        times: (5, 5000),
+    };
+    let source = |source, restarting, resend| Event::SourceUp {
+        source,
+        restarting,
+        enhanced: true,
+        gr: 1,
+        llgr: false,
+        resend,
+        replace: false,
+    };
+    let ended = Event::End {
+        peer: CLIENTS + 1,
+        gr: 1,
+        keep: true,
+        llgr: false,
+    };
+    let events = [
+        source(1, true, 0),
+        Event::Add(Loc::Host(2)),
+        ended,
+        Event::Quiet,
+        source(0, false, 1),
+        Event::ClientUp(0, opts),
+    ];
+    run(&setup, &events).unwrap();
 }
