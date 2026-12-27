@@ -1862,7 +1862,10 @@ async fn dynamic_purge_follows_the_ranges_in_force() {
 
     let signaled = mgr.purge_dynamic_group_inheritors("ix-members").await;
 
-    assert_eq!(signaled, Ok(1));
+    assert_eq!(
+        signaled.unwrap(),
+        std::collections::BTreeSet::from([key(members[0].0)])
+    );
     wait_counter(&members[0].1.purge_reset, 1).await;
     for (addr, counters) in &members {
         let purged = u32::from(*addr == members[0].0);
@@ -1907,7 +1910,7 @@ async fn dynamic_purge_keeps_a_member_whose_as_its_group_no_longer_accepts() {
 
     let signaled = mgr.purge_dynamic_group_inheritors("ix-members").await;
 
-    assert_eq!(signaled, Ok(2));
+    assert_eq!(signaled.unwrap().len(), 2);
     wait_counter(&members[0].purge_reset, 1).await;
     wait_counter(&members[2].purge_reset, 1).await;
     assert_eq!(members[1].purge_reset.load(Ordering::SeqCst), 0);

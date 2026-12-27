@@ -3455,6 +3455,139 @@ async fn inconsistent_actions_reject_before_any_effect() {
 }
 
 #[tokio::test]
+async fn generation_counts_distinct_neighbors_per_catalog_edit() {
+    let fixture = RsFixture::new();
+    let config = |hold, limit, action: &str| {
+        fixture.write_toml(&format!(
+            r#"[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[policy.definitions.shared]
+default_action = "{action}"
+
+[policy.definitions.solo]
+default_action = "{action}"
+
+[policy.definitions.unused]
+default_action = "{action}"
+
+[peer_groups.members]
+hold_time = {hold}
+max_prefixes = {limit}
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+peer_group = "members"
+hold_time = 90
+
+[[neighbors]]
+address = "2001:db8::3"
+remote_asn = 65003
+peer_group = "members"
+import_policy_chain = ["solo"]
+export_policy_chain = ["shared"]
+
+[[neighbors]]
+address = "10.0.0.9"
+remote_asn = 65009
+peer_group = "members"
+hold_time = 180
+max_prefixes = 500
+import_policy_chain = ["shared"]
+export_policy_chain = ["shared"]
+"#
+        ));
+        fixture.load()
+    };
+    let mut harness = GenerationHarness::new(&config(90, 1000, "permit"));
+    let mut events = harness.mgr.policy_events_tx.subscribe();
+    let mut candidate = config(60, 2000, "deny");
+    candidate.neighbors[2].description = Some("independent hot edit".into());
+    let outcome = harness.apply(&candidate).await;
+    let ReloadGenerationOutcome::Applied(receipt) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(
+        (
+            receipt.hot_updated,
+            receipt.replaced,
+            receipt.policy_updated
+        ),
+        (2, 1, 1)
+    );
+
+    // .2 takes only the new limit; ::3 is replaced with its final policies.
+    // .9's own hot edit masks both group knobs. It takes shared twice.
+    let mut counts = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        counts.push((event.target.clone(), event.affected_peer_count));
+    }
+    counts.sort_unstable();
+    assert_eq!(
+        counts,
+        [
+            ("members".to_owned(), 2),
+            ("shared".to_owned(), 2),
+            ("solo".to_owned(), 1),
+            ("unused".to_owned(), 0),
+        ]
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn generation_counts_effective_global_chains_and_neighbor_sets() {
+    let fixture = RsFixture::new();
+    let config = |name: &str, asn| {
+        let base = fixture
+            .base_toml()
+            .replace(
+                "[policy]",
+                &format!("[policy]\nimport_chain = [\"{name}\"]"),
+            )
+            .replace(
+                "remote_asn = 65009",
+                "remote_asn = 65009\nimport_policy_chain = [\"other\"]",
+            );
+        fixture.write_toml(&format!(
+            r#"{base}
+[policy.neighbor_sets.live]
+remote_asns = [{asn}]
+[policy.neighbor_sets.unused]
+remote_asns = [{asn}]
+[policy.definitions.filtered]
+[[policy.definitions.filtered.statements]]
+action = "deny"
+match_neighbor_set = "live"
+[policy.definitions.other]
+default_action = "permit"
+"#
+        ));
+        fixture.load()
+    };
+    let mut harness = GenerationHarness::new(&config("other", 65002));
+    let mut events = harness.mgr.policy_events_tx.subscribe();
+    let outcome = harness.apply(&config("filtered", 65003)).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    let mut counts = BTreeMap::new();
+    while let Ok(event) = events.try_recv() {
+        counts.insert(event.target.clone(), event.affected_peer_count);
+    }
+    assert_eq!(counts["global"], 2);
+    assert_eq!(counts["live"], 2);
+    assert_eq!(counts["unused"], 0);
+    harness.shutdown().await;
+}
+#[tokio::test]
 async fn generation_publishes_the_catalog_events_it_contains() {
     let fixture = RsFixture::new();
     let prior = fixture.load();
@@ -8137,6 +8270,70 @@ async fn dataset_generation_long_export_keeps_clean_state_retry_window() {
     );
     harness.shutdown().await;
     proxy.await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn direct_hot_group_event_counts_bound_members_but_not_unbound_ports() {
+    let fixture = RsFixture::new();
+    fixture.write_toml(&format!(
+        "{}\n[[neighbors]]\ninterface = \"swp1\"\nremote_asn = 65004\nmax_prefixes = 1000\npeer_group = \"members\"\n\
+         [[neighbors]]\ninterface = \"swp2\"\nremote_asn = 65005\npeer_group = \"members\"\n\
+         [[neighbors]]\naddress = \"10.0.0.4\"\nremote_asn = 65006\npeer_group = \"members\"\n\
+         max_prefixes = 500\nexport_policy_chain = [\"members-out\"]\n\
+         [policy.definitions.alt]\ndefault_action = \"permit\"\n\
+         [[policy.definitions.alt.statements]]\naction = \"permit\"\n\
+         match_as_path_length_ge = 0\nset_med = 30\n",
+        fixture.base_toml()
+    ));
+    let mut harness = GenerationHarness::new(&fixture.load());
+    let bound = harness.add_bound_interface_only("swp1", "fe80::4", 7);
+    let mut group = crate::policy_admin::config_peer_group_to_api(
+        &harness.mgr.current_config.peer_groups["members"],
+    );
+    group.max_prefixes = Some(2000);
+    group.export_policy_chain = vec!["alt".to_owned()];
+    let mut events = harness.mgr.policy_events_tx.subscribe();
+    let (reply, outcome) = oneshot::channel();
+    let _ = Box::pin(
+        harness
+            .mgr
+            .dispatch_command(PeerManagerCommand::OwnedCatalogMutation {
+                mutation: rustbgpd_api::peer_types::OwnedCatalogMutation::SetPeerGroup {
+                    name: "members".to_owned(),
+                    definition: Box::new(group),
+                },
+                reply,
+            }),
+    )
+    .await;
+    let outcome = outcome.await.unwrap();
+    assert!(
+        matches!(
+            outcome,
+            rustbgpd_api::peer_types::OwnedCatalogMutationOutcome::Success
+        ),
+        "{outcome:?}"
+    );
+    for member in [
+        key("10.0.0.2".parse().unwrap()),
+        key("2001:db8::3".parse().unwrap()),
+        bound,
+    ] {
+        assert_eq!(harness.export_med_of(&member), Some(30), "{member}");
+    }
+    assert_eq!(
+        harness.export_med_of(&key("10.0.0.9".parse().unwrap())),
+        Some(10)
+    );
+    let event = events.try_recv().unwrap();
+    assert_eq!(
+        (event.operation, event.target_type, event.target.as_str()),
+        ("set", "peer_group", "members")
+    );
+    // Not 10.0.0.4, which sets both edited fields itself.
+    assert_eq!(event.affected_peer_count, 3);
+    harness.shutdown().await;
 }
 
 /// Runtime `SetPeerGroup` on a group a bound interface-only peer uses: a

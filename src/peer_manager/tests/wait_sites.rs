@@ -2860,9 +2860,9 @@ const SESSION_SWEEP_SITES: &[(&str, usize, &str)] = &[
         "one session's bounded shutdown",
     ),
     (
-        "lifecycle.rs::bounce_dynamic_peers_for_ranges",
+        "lifecycle.rs::bounce_dynamic_peers_recording",
         1,
-        "the stop signals of every dynamic neighbor in the changed ranges",
+        "concurrent, bounded stop or purge signals to dynamic members of the changed ranges",
     ),
     (
         "lifecycle.rs::purge_reset_for_delete",
