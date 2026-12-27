@@ -93,6 +93,8 @@ impl ReleaseRejections {
 pub(super) struct RetireReleaseRejections {
     prefixes: Vec<Prefix>,
     announcer: usize,
+    /// The last path of the announcer that was looked at.
+    after_path: Option<u32>,
     source_absent: bool,
 }
 
@@ -113,13 +115,14 @@ impl RibManager {
         (!prefixes.is_empty()).then_some(RetireReleaseRejections {
             prefixes,
             announcer: 0,
+            after_path: None,
             source_absent: false,
         })
     }
 
     /// Distribution holds its mutation fence until these prefixes have been
-    /// checked. Every step visits one input source, removes one matching
-    /// outbound rank, or advances between prefixes.
+    /// checked. Every step looks at one path of an input source, removes one
+    /// matching outbound rank, or advances between sources or prefixes.
     pub(super) fn retire_release_rejections(
         &mut self,
         retirement: &mut RetireReleaseRejections,
@@ -135,19 +138,22 @@ impl RibManager {
                     .epochs(&prefix)
                     .nth(retirement.announcer)
                 {
-                    let live = self
+                    let path = self
                         .unicast_prefix_peers
                         .epoch_peers
                         .get(&epoch)
                         .and_then(|peer| self.ribs.get(peer))
-                        .is_some_and(|rib| {
-                            rib.iter_prefix(&prefix).any(crate::srv6::unicast_eligible)
+                        .and_then(|rib| {
+                            rib.iter_prefix_after(&prefix, retirement.after_path).next()
                         });
-                    if live {
-                        retirement.prefixes.pop();
-                        retirement.announcer = 0;
-                    } else {
-                        retirement.announcer += 1;
+                    retirement.after_path = None;
+                    match path {
+                        Some(route) if crate::srv6::unicast_eligible(route) => {
+                            retirement.prefixes.pop();
+                            retirement.announcer = 0;
+                        }
+                        Some(route) => retirement.after_path = Some(route.path_id),
+                        None => retirement.announcer += 1,
                     }
                 } else {
                     retirement.source_absent = true;
@@ -171,7 +177,7 @@ impl RibManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adj_rib_in::AdjRibIn;
+    use crate::adj_rib_in::{AdjRibIn, PREFIX_PATHS_READ};
     use crate::manager::selection_deferral::{
         SelectionDeferralConfig, SelectionDeferralWaiterConfig,
     };
@@ -243,13 +249,13 @@ mod tests {
         let mut retirement = manager
             .release_rejections_for_batch(&HashSet::from([dead, live]))
             .unwrap();
-        for turn in 1..=7 {
+        for turn in 1..=8 {
             let before = manager.unicast_release.rejections.len();
             let done = manager.retire_release_rejections(&mut retirement, 1);
             assert!(before - manager.unicast_release.rejections.len() <= 1);
             assert_eq!(
                 done,
-                turn == 7,
+                turn == 8,
                 "only covered prefixes and their actual sources/ranks cost work"
             );
         }
@@ -263,5 +269,66 @@ mod tests {
         index.retire_index(3);
         assert_eq!(index.len(), before - 3);
         assert_eq!(manager.peer_unexportable[&peer], kept);
+    }
+
+    /// One prefix can have many received paths, so each path that the release
+    /// looks at is a step of its own.
+    #[test]
+    fn release_charges_each_path_of_a_source() {
+        const PATHS: u32 = 40;
+        const BUDGET: usize = 16;
+        let source = PeerId::from_ipv4(Ipv4Addr::new(198, 51, 100, 1));
+        let client = PeerId::from_ipv4(Ipv4Addr::new(192, 0, 2, 1));
+        let prefixes = [0, 1, 2].map(|n| Ipv4Prefix::new(Ipv4Addr::new(10, n, 0, 0), 24));
+        let key = |n: usize| ExactExportKey::Unicast(Prefix::V4(prefixes[n]), 0);
+        let mut manager = RibManager::new(
+            mpsc::channel(1).1,
+            mpsc::channel(1).1,
+            None,
+            None,
+            BgpMetrics::new(),
+        );
+        manager
+            .peer_unexportable
+            .insert(client, [0, 1, 2].map(key).into());
+        manager = manager.with_selection_deferral(SelectionDeferralConfig {
+            timeout: Duration::from_secs(60),
+            waiters: vec![SelectionDeferralWaiterConfig {
+                peer: client.into(),
+                families: vec![(Afi::Ipv4, Safi::Unicast)],
+            }],
+        });
+        let mut rib = AdjRibIn::new(source);
+        for (n, prefix) in prefixes.into_iter().enumerate() {
+            for path_id in 0..PATHS {
+                let mut route = make_route(prefix, Ipv4Addr::new(198, 51, 100, 1));
+                route.path_id = path_id;
+                // A client can be offered only the last path of the last prefix.
+                if (n, path_id) != (2, PATHS - 1) {
+                    crate::attr_set::AttrSet::edit(&mut route.attributes, |attributes| {
+                        attributes.push(crate::srv6::tests::unusable_service());
+                    });
+                }
+                rib.insert(route);
+            }
+        }
+        manager.ribs.insert(source, rib);
+        for prefix in prefixes {
+            manager.register_unicast_announcer(source, Prefix::V4(prefix));
+        }
+        let covered = prefixes.map(Prefix::V4).into();
+        let mut retirement = manager.release_rejections_for_batch(&covered).unwrap();
+        let mut read = Vec::new();
+        loop {
+            let before = PREFIX_PATHS_READ.get();
+            let done = manager.retire_release_rejections(&mut retirement, BUDGET);
+            read.push(PREFIX_PATHS_READ.get() - before);
+            if done {
+                break;
+            }
+        }
+        assert!(read.iter().all(|paths| *paths <= BUDGET), "{read:?}");
+        assert_eq!(read.iter().sum::<usize>(), 3 * PATHS as usize);
+        assert_eq!(manager.peer_unexportable[&client], [key(2)].into());
     }
 }
