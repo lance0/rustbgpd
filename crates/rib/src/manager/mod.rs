@@ -2708,9 +2708,9 @@ struct SuspendedOrf {
 )]
 pub(super) struct LiveSessionRecord {
     session_id: u64,
-    /// One bit per configured family, retained across live profile changes
-    /// and collision failback but not a new session.
-    next_hop_warned: u16,
+    /// Family and remedy of each next-hop warning, retained across live
+    /// profile changes and collision failback but not a new session.
+    next_hop_warned: Vec<(&'static str, &'static str)>,
     /// Start of this session's current outbound-registration wait: its
     /// `PeerUp`, or the collision failback that handed an earlier-registered
     /// survivor the registration again. `None` once its registration installs.
@@ -2816,7 +2816,7 @@ impl LiveSessionRecord {
     ) -> Self {
         Self {
             session_id: 1,
-            next_hop_warned: 0,
+            next_hop_warned: Vec::new(),
             registration_wait_since: None,
             registration_policy_fallback: false,
             registration_overflows: 0,

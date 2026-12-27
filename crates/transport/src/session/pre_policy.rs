@@ -165,8 +165,8 @@ pub struct PrePolicyRoute {
 /// What `next-hop self` installs for an imported route of this session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrePolicyNextHopSelf {
-    /// For an IPv4 prefix.
-    pub ipv4: IpAddr,
+    /// For an IPv4 prefix; `None` keeps the received next hop.
+    pub ipv4: Option<IpAddr>,
     /// For an IPv6 prefix; `None` keeps the received next hop.
     pub ipv6: Option<IpAddr>,
 }
@@ -177,8 +177,9 @@ impl PrePolicyNextHopSelf {
     pub fn resolve(&self, prefix: Prefix, received: IpAddr) -> IpAddr {
         match prefix {
             Prefix::V4(_) => self.ipv4,
-            Prefix::V6(_) => self.ipv6.unwrap_or(received),
+            Prefix::V6(_) => self.ipv6,
         }
+        .unwrap_or(received)
     }
 }
 
@@ -312,23 +313,25 @@ impl PeerSession {
     /// Ask live import's own resolution for each family.
     pub(super) fn pre_policy_next_hop_self(&self) -> PrePolicyNextHopSelf {
         let mut local_addr = LazyLocalAddr::default();
+        let extended_nexthop_ipv4 = self.use_extended_nexthop_ipv4();
         let mut resolve = |unspecified: IpAddr, prefix| {
-            resolve_import_nexthop(
+            let resolved = resolve_import_nexthop(
                 Some(&NextHopAction::Self_),
                 unspecified,
                 prefix,
                 self.read_half.as_ref(),
                 &mut local_addr,
+                extended_nexthop_ipv4,
                 &self.config,
-            )
+            );
+            // The received next hop comes back when there is no local one.
+            (resolved != unspecified).then_some(resolved)
         };
         let v4 = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
         let v6 = Prefix::V6(Ipv6Prefix::new(Ipv6Addr::UNSPECIFIED, 0));
         PrePolicyNextHopSelf {
             ipv4: resolve(Ipv4Addr::UNSPECIFIED.into(), v4),
-            // The received next hop comes back when there is no local one.
-            ipv6: Some(resolve(Ipv6Addr::UNSPECIFIED.into(), v6))
-                .filter(|address| !address.is_unspecified()),
+            ipv6: resolve(Ipv6Addr::UNSPECIFIED.into(), v6),
         }
     }
 

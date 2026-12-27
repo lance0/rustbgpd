@@ -4014,6 +4014,7 @@ impl PeerSession {
         let mut invalid_unicast: Vec<((Prefix, u32), IpAddr, bool)> = Vec::new();
         let mut multicast = None;
         let mut import_local_addr = LazyLocalAddr::default();
+        let extended_nexthop_ipv4 = self.use_extended_nexthop_ipv4();
         let mut announced: Vec<Route> = if !ipv4_body_eligible
             || otc_drop_unicast_announcements
             || ownership_drop_unicast_announcements
@@ -4139,6 +4140,7 @@ impl PeerSession {
                         prefix,
                         self.read_half.as_ref(),
                         &mut import_local_addr,
+                        extended_nexthop_ipv4,
                         &self.config,
                     );
                     // Without a next-hop action the stored NEXT_HOP is the
@@ -4796,6 +4798,7 @@ impl PeerSession {
                                 entry.prefix,
                                 self.read_half.as_ref(),
                                 &mut import_local_addr,
+                                extended_nexthop_ipv4,
                                 &self.config,
                             );
                             let link_local_next_hop = if next_hop == mp.next_hop {

@@ -1408,7 +1408,9 @@ impl LazyLocalAddr {
 /// `NextHopAction::Self_` uses the local TCP address (or router-id as
 /// fallback). For an IPv6 prefix it must be an IPv6 address (RFC 2545 §3):
 /// the local TCP address if IPv6, else `local_ipv6_nexthop`, else the route
-/// keeps `original`.
+/// keeps `original`. For an IPv4 prefix an IPv6 address needs
+/// `extended_nexthop_ipv4` (RFC 8950 negotiated on this session); without it
+/// the route keeps `original`, which peers without RFC 8950 can receive.
 /// `NextHopAction::Specific` uses the given address.
 /// `None` keeps the original next-hop from the UPDATE.
 fn resolve_import_nexthop(
@@ -1417,6 +1419,7 @@ fn resolve_import_nexthop(
     prefix: Prefix,
     read_half: Option<&OwnedReadHalf>,
     local_addr: &mut LazyLocalAddr,
+    extended_nexthop_ipv4: bool,
     config: &TransportConfig,
 ) -> IpAddr {
     match nh_action {
@@ -1428,7 +1431,11 @@ fn resolve_import_nexthop(
                     .or(config.local_ipv6_nexthop.map(IpAddr::V6))
                     .unwrap_or(original)
             } else {
-                local.unwrap_or(IpAddr::V4(config.peer.local_router_id))
+                match local {
+                    Some(IpAddr::V6(_)) if !extended_nexthop_ipv4 => original,
+                    Some(local) => local,
+                    None => IpAddr::V4(config.peer.local_router_id),
+                }
             }
         }
         Some(rustbgpd_policy::NextHopAction::Specific(addr)) => *addr,

@@ -2357,6 +2357,8 @@ impl Config {
             });
         }
 
+        advisories.extend(self.ipv6_next_hop_self_advisory());
+
         // Conditional: Extended Next Hop, which `--check` cannot see, gives
         // the session an IPv6 next hop instead.
         let v4_on_v6 = self.ebgp_ipv4_unicast_on_ipv6_transport();
@@ -2543,13 +2545,72 @@ impl Config {
     /// exempt (they keep the received next hop), and so is a neighbor whose
     /// export chain denies everything, such as a route collector's.
     pub(crate) fn ebgp_ipv6_unicast_without_next_hop(&self) -> Vec<IpAddr> {
-        self.exporting_ebgp_neighbors(|tc| {
-            tc.remote_addr.is_ipv4()
-                && tc.local_ipv6_nexthop.is_none()
-                && tc
-                    .peer
-                    .effective_families()
-                    .contains(&(rustbgpd_wire::Afi::Ipv6, rustbgpd_wire::Safi::Unicast))
+        self.exporting_neighbors(|neighbor| {
+            let tc = &neighbor.transport_config;
+            sends_own_next_hop(tc) && ipv6_unicast_without_address(tc)
+        })
+    }
+
+    /// The same missing address on a session that keeps the received next hop
+    /// matters only when export policy asks for next-hop self.
+    fn ipv6_next_hop_self_advisory(&self) -> Option<ConfigAdvisory> {
+        let neighbors = self.ipv6_next_hop_self_without_address();
+        if neighbors.is_empty() {
+            return None;
+        }
+        let neighbors = neighbors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(ConfigAdvisory {
+            headline: "export policy sets next-hop self on ipv6_unicast routes toward \
+                       neighbors on IPv4 transport with no local_ipv6_nexthop.",
+            detail: format!(
+                "Neighbors: {neighbors}.\n\
+                 The session has no IPv6 address to advertise, so each IPv6 route the action\n\
+                 applies to is withheld from that neighbor, counted in\n\
+                 bgp_exact_export_rejections_total with reason missing_ipv6_next_hop. Set\n\
+                 local_ipv6_nexthop on the neighbor or its peer group, or restrict the policy\n\
+                 entry to an IPv4 prefix."
+            )
+            .into(),
+        })
+    }
+
+    /// Static iBGP neighbors and route-server clients on IPv4 transport that
+    /// negotiate `ipv6_unicast`, have no `local_ipv6_nexthop`, and whose TOML
+    /// export policy sets next-hop self on IPv6 routes. `.rpol` members are
+    /// left out: whether such a term applies to an IPv6 route is not known.
+    fn ipv6_next_hop_self_without_address(&self) -> Vec<IpAddr> {
+        let sets_self = |chain: &rustbgpd_policy::PolicyChain| {
+            // An `.rpol` member has no entries.
+            for entries in chain.policies.iter().map(|member| &member.policy.entries) {
+                for entry in entries {
+                    if entry.modifications.set_next_hop
+                        == Some(rustbgpd_policy::NextHopAction::Self_)
+                        && !matches!(entry.prefix, Some(rustbgpd_wire::Prefix::V4(_)))
+                        && !matches!(entry.match_next_hop, Some(IpAddr::V4(_)))
+                        && entry.match_evpn_route_type.is_none()
+                    {
+                        return true;
+                    }
+                    if decides_every_ipv6_route(entry) {
+                        // A Deny ends the chain, a Permit only this policy.
+                        if entry.action == rustbgpd_policy::PolicyAction::Deny {
+                            return false;
+                        }
+                        break;
+                    }
+                }
+            }
+            false
+        };
+        self.exporting_neighbors(|neighbor| {
+            let tc = &neighbor.transport_config;
+            !sends_own_next_hop(tc)
+                && ipv6_unicast_without_address(tc)
+                && neighbor.export_policy.as_ref().is_some_and(sets_self)
         })
     }
 
@@ -2560,8 +2621,10 @@ impl Config {
     /// Interface-bound (link-local) neighbors are exempt too: without
     /// Extended Next Hop they withhold IPv4 unicast for another reason.
     pub(crate) fn ebgp_ipv4_unicast_on_ipv6_transport(&self) -> Vec<IpAddr> {
-        self.exporting_ebgp_neighbors(|tc| {
-            tc.remote_addr.is_ipv6()
+        self.exporting_neighbors(|neighbor| {
+            let tc = &neighbor.transport_config;
+            sends_own_next_hop(tc)
+                && tc.remote_addr.is_ipv6()
                 && tc.peer_interface.is_none()
                 && tc
                     .peer
@@ -2570,11 +2633,11 @@ impl Config {
         })
     }
 
-    /// Addresses of static eBGP neighbors, other than route-server clients
-    /// and those whose export chain denies everything, that match `filter`.
-    fn exporting_ebgp_neighbors(
+    /// Addresses of static neighbors that match `filter`, other than those
+    /// whose export chain denies everything.
+    fn exporting_neighbors(
         &self,
-        filter: impl Fn(&rustbgpd_transport::TransportConfig) -> bool,
+        filter: impl Fn(&super::ResolvedNeighbor) -> bool,
     ) -> Vec<IpAddr> {
         // A chain stops at the first Deny, so one TOML member that can only
         // deny makes the whole chain export nothing.
@@ -2595,13 +2658,44 @@ impl Config {
             .unwrap_or_default()
             .into_iter()
             .filter(|neighbor| !neighbor.export_policy.as_ref().is_some_and(exports_nothing))
-            .map(|neighbor| neighbor.transport_config)
-            .filter(|tc| {
-                tc.peer.local_asn != tc.peer.remote_asn && !tc.route_server_client && filter(tc)
-            })
-            .map(|tc| tc.remote_addr.ip())
+            .filter(filter)
+            .map(|neighbor| neighbor.transport_config.remote_addr.ip())
             .collect()
     }
+}
+
+/// Whether `entry` is `::/0` with every prefix length and no other condition.
+fn decides_every_ipv6_route(entry: &rustbgpd_policy::PolicyStatement) -> bool {
+    matches!(entry.prefix, Some(rustbgpd_wire::Prefix::V6(prefix)) if prefix.len == 0)
+        && entry.ge.or(entry.le).is_some()
+        && entry.ge.unwrap_or(0) == 0
+        && entry.le.unwrap_or(128) == 128
+        && {
+            // A second condition compiles to a conjunction.
+            let alone = rustbgpd_policy::PolicyChain::new(vec![rustbgpd_policy::Policy {
+                entries: vec![entry.clone()],
+                default_action: entry.action,
+            }]);
+            matches!(
+                alone.compiled().policies[0].terms[0].guard,
+                rustbgpd_policy::ir::MatchExpr::PrefixEq { .. }
+            )
+        }
+}
+
+/// Ordinary eBGP replaces the next hop; iBGP and route-server clients keep it.
+fn sends_own_next_hop(tc: &rustbgpd_transport::TransportConfig) -> bool {
+    tc.peer.local_asn != tc.peer.remote_asn && !tc.route_server_client
+}
+
+/// `ipv6_unicast` over IPv4 transport with no address to use as next hop.
+fn ipv6_unicast_without_address(tc: &rustbgpd_transport::TransportConfig) -> bool {
+    tc.remote_addr.is_ipv4()
+        && tc.local_ipv6_nexthop.is_none()
+        && tc
+            .peer
+            .effective_families()
+            .contains(&(rustbgpd_wire::Afi::Ipv6, rustbgpd_wire::Safi::Unicast))
 }
 
 fn validate_blackhole_discard_limits(config: &Config) -> Result<(), ConfigError> {

@@ -7,6 +7,8 @@ use rustbgpd_policy::NextHopAction;
 use rustbgpd_rib::update::CohortPreparation;
 use rustbgpd_rib::{ExportPolicyCohortOutcome, PeerExportPolicyReplacement, RouteOrigin};
 
+mod address;
+
 const LOCAL_ASN: u32 = 65001;
 const LOCALS: [Ipv4Addr; 3] = [
     Ipv4Addr::new(192, 0, 2, 10),
@@ -79,12 +81,22 @@ impl Kind {
     }
 }
 
+/// How a member picks IPv6 routes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Shared,
+    PerClientBest,
+    AddPath,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct MemberShape {
     local: usize,
-    local_v6: usize,
+    /// `None`: no IPv6 address, so next-hop self is refused for IPv6 routes.
+    local_v6: Option<usize>,
     extended_next_hop: bool,
     rs_control: bool,
+    mode: Mode,
 }
 
 #[derive(Clone, Debug)]
@@ -270,7 +282,7 @@ impl Lab {
         session.config.route_reflector_client = kind == Kind::Reflector;
         session.config.route_server_client = kind == Kind::RouteServer;
         session.config.cluster_id = Some(Ipv4Addr::new(192, 0, 2, 1));
-        session.config.local_ipv6_nexthop = Some(local_v6(shape.local_v6));
+        session.config.local_ipv6_nexthop = shape.local_v6.map(local_v6);
         let (stream, socket) = connected_stream_pair().await;
         session.test_install_stream(stream);
         session.test_set_export_local_addr(Some(IpAddr::V4(LOCALS[shape.local])));
@@ -278,6 +290,12 @@ impl Lab {
         negotiated
             .negotiated_families
             .push((Afi::Ipv6, Safi::Unicast));
+        if shape.mode == Mode::AddPath {
+            session.config.peer.add_path_send = true;
+            negotiated
+                .add_path_families
+                .insert((Afi::Ipv6, Safi::Unicast), AddPathMode::Send);
+        }
         session.negotiated = Some(Arc::new(negotiated));
         session.publish_export_profile();
         if shape.rs_control {
@@ -295,8 +313,19 @@ impl Lab {
         })
         .await;
         let (outbound_tx, exports) = mpsc::channel(512);
-        self.send(peer_up(peer, kind, asn, outbound_tx, policy.clone()))
-            .await;
+        let mut up = peer_up(peer, kind, asn, outbound_tx, policy.clone());
+        if let RibUpdate::PeerUp {
+            per_client_best,
+            add_path_send_families,
+            ..
+        } = &mut up
+        {
+            *per_client_best = shape.mode == Mode::PerClientBest;
+            if shape.mode == Mode::AddPath {
+                add_path_send_families.push(((Afi::Ipv6, Safi::Unicast), 4));
+            }
+        }
+        self.send(up).await;
         Client {
             peer,
             session,
@@ -621,12 +650,14 @@ async fn run_seed(seed: u64, tally: &mut Tally) {
     let rs_control = kind == Kind::RouteServer && rng.one_in(2);
     let spread = 1 + rng.below(3);
     let mixed_encoding = rng.one_in(3);
+    let without_v6 = kind != Kind::External && seed.is_multiple_of(3);
     let shapes: Vec<_> = (0..2 + rng.below(4))
-        .map(|_| MemberShape {
+        .map(|index| MemberShape {
             local: rng.below(spread),
-            local_v6: rng.below(spread),
+            local_v6: (!without_v6 || index % 2 == 0).then(|| rng.below(spread)),
             extended_next_hop: mixed_encoding && rng.one_in(2),
             rs_control: rs_control && rng.one_in(2),
+            mode: Mode::Shared,
         })
         .collect();
     let sources = [200, 201].map(|host| PeerId::from_ipv4(Ipv4Addr::new(10, 0, 0, host)));
@@ -702,6 +733,78 @@ async fn run_seed(seed: u64, tally: &mut Tally) {
         .sum::<usize>();
     shared.manager.abort();
     slow.manager.abort();
+}
+
+/// Next-hop self withdraws a learned IPv6 route from the member without an
+/// IPv6 address only, and a reload that drops the action or supplies an
+/// address sends it again.
+#[tokio::test]
+async fn ipv6_next_hop_self_withholds_only_the_member_without_an_address() {
+    let chain = |action| {
+        let mut statement = next_hop_statement(NextHopAction::Self_, None, None);
+        statement.modifications.set_next_hop = action;
+        PolicyChain::new(vec![Policy {
+            entries: vec![statement],
+            default_action: PolicyAction::Deny,
+        }])
+    };
+    let (keep, to_self) = (chain(None), chain(Some(NextHopAction::Self_)));
+    let source = PeerId::from_ipv4(Ipv4Addr::new(10, 0, 0, 200));
+    let received = IpAddr::V6(local_v6(9));
+    let shape = |local_v6| MemberShape {
+        local: 0,
+        local_v6,
+        extended_next_hop: false,
+        rs_control: false,
+        mode: Mode::Shared,
+    };
+    for kind in [Kind::Reflector, Kind::RouteServer] {
+        // Three members share a group; only the first has no address.
+        let shapes = [shape(None), shape(Some(1)), shape(Some(1))];
+        let mut lab = Lab::start(kind, &shapes, &[source], &keep).await;
+        let mut route = make_v6_unicast_route(local_v6(9));
+        route.prefix = prefix(1);
+        route.peer = source;
+        route.origin_type = RouteOrigin::Ibgp;
+        lab.apply(&Op::Routes(Some(source), vec![route], vec![]))
+            .await;
+        let own = Some(IpAddr::V6(local_v6(1)));
+        let peers = [0, 1, 2].map(member);
+        let check = async |lab: &mut Lab, step: &str, expected: [Option<IpAddr>; 3]| {
+            lab.settle().await;
+            for (index, expected) in expected.into_iter().enumerate() {
+                lab.clients[index].drain(true).await;
+                let client = &lab.clients[index];
+                let hop = client.view.get(&prefix(1)).map(|(_, mp)| mp.unwrap().0);
+                assert_eq!(hop, expected, "{kind:?} {step} member {index}");
+                assert_eq!(
+                    lab.advertised(client.peer).await,
+                    usize::from(expected.is_some()),
+                    "{kind:?} {step} member {index} advertised"
+                );
+            }
+        };
+        check(&mut lab, "keep", [Some(received); 3]).await;
+        lab.reload_shared(&peers, &to_self, &[], &[]).await;
+        check(&mut lab, "self", [None, own, own]).await;
+        lab.reload_shared(&peers, &keep, &[], &[]).await;
+        check(&mut lab, "keep again", [Some(received); 3]).await;
+        lab.reload_shared(&peers, &to_self, &[], &[]).await;
+        check(&mut lab, "self again", [None, own, own]).await;
+        // What a live `local_ipv6_nexthop` edit does.
+        lab.clients[0].session.config.local_ipv6_nexthop = Some(local_v6(1));
+        lab.clients[0].session.publish_export_profile();
+        let (reply, response) = oneshot::channel();
+        lab.send(RibUpdate::RefreshPeerOutbound {
+            peer: member(0),
+            reply,
+            done: None,
+        })
+        .await;
+        response.await.unwrap().unwrap();
+        check(&mut lab, "address", [own; 3]).await;
+        lab.manager.abort();
+    }
 }
 
 /// `RELOAD_SEEDS=first:count` widens the search.

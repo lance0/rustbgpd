@@ -397,3 +397,28 @@ export_policy_chain = ["nh"]
         }
     }
 }
+
+/// `--check` does not judge `.rpol` terms: it cannot tell whether one applies
+/// to an IPv6 route. The same TOML policy raises the warning.
+#[test]
+fn ipv6_next_hop_self_advisory_leaves_rpol_out() {
+    let neighbor = r#"
+[[neighbors]]
+address = "192.0.2.1"
+remote_asn = 65001
+families = ["ipv4_unicast", "ipv6_unicast"]
+export_policy_chain = ["nh"]
+"#;
+    let rpol = "policy nh { term t { set next-hop self; accept } }";
+    let toml = toml_set_next_hop("self") + neighbor;
+    for (config, warns) in [
+        (load(rpol, neighbor).unwrap(), false),
+        (load(UNUSED_RPOL, &toml).unwrap(), true),
+    ] {
+        let warned = config
+            .advisories()
+            .iter()
+            .any(|advisory| advisory.headline.contains("next-hop self"));
+        assert_eq!(warned, warns);
+    }
+}

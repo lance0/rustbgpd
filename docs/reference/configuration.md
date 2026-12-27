@@ -1213,7 +1213,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `discard_path_attributes` | [u8] | no | `[]` | Route-server-client-only inbound attribute filter. Canonicalized by numeric type code; a neighbor `[]` clears an inherited group list. See [Inbound path-attribute discard](#inbound-path-attribute-discard) |
 | `route_reflector_client` | bool   | no       | false   | Mark this iBGP peer as a route reflector client (RFC 4456) |
 | `orr_vantage`          | string   | no       | --      | RFC 9107 Optimal Route Reflection IGP location: either an IP identifying a node in the BGP-LS-sourced topology, or the literal `"peer_address"` (alias `"peer-address"`) meaning this peer's own peering address — on a `[[dynamic_neighbors]]` peer group that gives every accepted peer its own vantage. This client's best paths use the interior-cost tiebreak from that node's SPF. Requires `route_reflector_client = true` + iBGP; inherits from the peer-group; an unresolved vantage falls back silently to the standard best (see `rbgp orr`). ADR-0095 |
-| `local_ipv6_nexthop`   | string   | no       | --      | Override IPv6 next-hop for eBGP exports (must be valid non-link-local IPv6); also the import `next-hop self` address for IPv6 routes on a session over IPv4 transport |
+| `local_ipv6_nexthop`   | string   | no       | --      | Override IPv6 next-hop for eBGP and next-hop-self exports (must be valid non-link-local IPv6); also the import `next-hop self` address for IPv6 routes on a session over IPv4 transport |
 | `import_policy_chain`  | [string] | no       | --      | Named policy chain for import (mutually exclusive with inline import_policy). Used instead of the peer group and global chains, not in addition; see [Policy resolution order](#policy-resolution-order) |
 | `export_policy_chain`  | [string] | no       | --      | Named policy chain for export (mutually exclusive with inline export_policy). Used instead of the peer group and global chains, not in addition; see [Policy resolution order](#policy-resolution-order) |
 | `import_policy`        | [table]  | no       | --      | Inline import policy statements (`[[neighbors.import_policy]]`, see [Policy entries](#policy-entries)); mutually exclusive with `import_policy_chain` |
@@ -2566,8 +2566,20 @@ over IPv4 transport) withholds the IPv6 unicast family from export until a
 reload supplies `local_ipv6_nexthop`, which restores the family without a
 session reset. It logs one WARN and counts the session in
 `bgp_export_family_suppressed_total`, and `rustbgpd --check` warns about the
-neighbor. Route-server-client sessions keep the family and instead refuse such
-routes one at a time (`bgp_exact_export_rejections_total`).
+neighbor.
+
+iBGP and route-server-client sessions keep the family and send the stored next
+hop, so they need an IPv6 address of their own only for next-hop self: export
+policy `set_next_hop = "self"` or an injected next-hop-self route. Without a
+usable one, each such IPv6 route is withheld from that peer and counted in
+`bgp_exact_export_rejections_total{reason="missing_ipv6_next_hop"}`; a copy
+already advertised is withdrawn. The received next hop is never sent instead.
+The first such refusal on a session logs one WARN. An interface-bound link-local
+session has a usable address only with `local_ipv6_nexthop` or negotiated
+capability 77. `rustbgpd --check` warns when a TOML export policy sets
+`"self"` on IPv6 routes toward such a neighbor on IPv4 transport; it does not
+judge `.rpol` terms. Neither this warning nor the eBGP one covers
+`[[dynamic_neighbors]]` ranges, so check their peer groups by hand.
 
 The missing-next-hop configuration is valid: plain `--check` exits 0 with the
 warning, while `--check --strict` exits 1 because the check is not warning-free.
@@ -5480,6 +5492,11 @@ the IPv6 form, such as `"::ffff:192.0.2.9"`. A received IPv4-mapped next hop
 is reflected unchanged. On import, `"self"` for an IPv6 route resolves to the
 session's local IPv6 address, else `local_ipv6_nexthop`; with neither (IPv4
 transport and no `local_ipv6_nexthop`) the route keeps its received next hop.
+For an IPv4 route it resolves to the session's local address, but over IPv6
+transport only when the session negotiated Extended Next Hop; otherwise the
+route keeps its received IPv4 next hop.
+On export, `"self"` for an IPv6 route with neither address withholds the route
+(`missing_ipv6_next_hop`).
 
 Export unicast next-hop decisions are part of the peer's advertised state. If
 an unchanged policy switches between `"self"` and the received next hop because

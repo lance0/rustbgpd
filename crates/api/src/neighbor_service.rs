@@ -6374,7 +6374,7 @@ mod tests {
             bmp_peer_up_pending: false,
             local_address: Some("127.0.0.1".parse().unwrap()),
             import_next_hop_self: rustbgpd_transport::PrePolicyNextHopSelf {
-                ipv4: "127.0.0.1".parse().unwrap(),
+                ipv4: Some("127.0.0.1".parse().unwrap()),
                 ipv6: None,
             },
             hold_time: 0,
