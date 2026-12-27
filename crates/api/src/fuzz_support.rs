@@ -1,11 +1,12 @@
 //! Entry point of the `api_ingress` fuzz target into the request parsers.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use prost::Message;
 use tonic::Status;
 
 use crate::event_service::filters;
+use crate::proto::flow_spec_action::Action;
 use crate::{injection_service, neighbor_service, policy_service, proto, rib_service};
 
 /// Number of request kinds that [`check_request`] knows.
@@ -61,7 +62,7 @@ pub fn check_request(kind: u8, payload: &[u8]) -> Result<(), Status> {
             Ok(())
         }
         9 => add_path(&decode(payload)?),
-        10 => add_flowspec(decode(payload)?),
+        10 => add_flowspec(&decode(payload)?),
         11 => rib_service::RouteFilters::from_request(&decode(payload)?).map(drop),
         12 => rib_service::FibRouteFilters::from_request(&decode(payload)?, None).map(drop),
         _ => {
@@ -80,8 +81,8 @@ fn route_distinguisher(payload: &[u8]) -> Result<(), Status> {
     let text = std::str::from_utf8(payload)
         .map_err(|error| Status::invalid_argument(format!("invalid RD text: {error}")))?;
     let rd = parse_rd(text)?;
-    assert_eq!(parse_family_rd(text)?, Some(rd));
-    assert_eq!(parse_rd(&format_rd(rd))?, rd);
+    assert_eq!(parse_family_rd(text).expect("a valid RD"), Some(rd));
+    assert_eq!(parse_rd(&format_rd(rd)).expect("a printed RD"), rd);
     parse_originated_rd(text).map(drop)
 }
 
@@ -92,12 +93,10 @@ fn add_path(request: &proto::AddPathRequest) -> Result<(), Status> {
     // The API contract: host bits are masked.
     let prefix = match address(&request.prefix) {
         IpAddr::V4(ip) => {
-            let mask = u32::MAX.checked_shl(32 - request.prefix_length);
-            IpAddr::V4((ip.to_bits() & mask.unwrap_or(0)).into())
+            IpAddr::V4((ip.to_bits() & network_mask_v4(request.prefix_length)).into())
         }
         IpAddr::V6(ip) => {
-            let mask = u128::MAX.checked_shl(128 - request.prefix_length);
-            IpAddr::V6((ip.to_bits() & mask.unwrap_or(0)).into())
+            IpAddr::V6((ip.to_bits() & network_mask_v6(request.prefix_length)).into())
         }
     };
     assert_eq!(address(&served.prefix), prefix);
@@ -127,20 +126,171 @@ fn add_path(request: &proto::AddPathRequest) -> Result<(), Status> {
     Ok(())
 }
 
-fn add_flowspec(request: proto::AddFlowSpecRequest) -> Result<(), Status> {
-    let afi_safi = request.afi_safi;
-    let route = injection_service::build_injected_flowspec(request)?;
+fn add_flowspec(request: &proto::AddFlowSpecRequest) -> Result<(), Status> {
+    let route = injection_service::build_injected_flowspec(request.clone())?;
     let served = rib_service::flowspec_route_to_proto(&route);
+
+    // The key: family, distinguisher and components.
+    assert_eq!(served.afi_safi, request.afi_safi);
+    let rd = |text: &str| crate::route_distinguisher::parse_family_rd(text).expect("accepted RD");
+    assert_eq!(rd(&served.rd), rd(&request.rd));
+    assert_eq!(served.components.len(), request.components.len());
+    for (served, asked) in served.components.iter().zip(&request.components) {
+        assert_eq!(
+            (served.r#type, served.offset),
+            (asked.r#type, asked.offset),
+            "component"
+        );
+        if matches!(asked.r#type, 1 | 2) {
+            let (address, length) = flowspec_prefix(&asked.prefix);
+            let address = match address {
+                IpAddr::V4(ip) => IpAddr::V4((ip.to_bits() & network_mask_v4(length)).into()),
+                IpAddr::V6(ip) => {
+                    // RFC 8956 section 3.1: the bits before the offset do not count.
+                    let mask =
+                        network_mask_v6(length) & u128::MAX.checked_shr(asked.offset).unwrap_or(0);
+                    IpAddr::V6((ip.to_bits() & mask).into())
+                }
+            };
+            assert_eq!(flowspec_prefix(&served.prefix), (address, length));
+        } else {
+            let bitmask = matches!(asked.r#type, 9 | 12);
+            assert_eq!(
+                flowspec_terms(&served.value, bitmask),
+                flowspec_terms(&asked.value, bitmask)
+            );
+        }
+    }
+
+    // The payload: typed entries and raw communities, each reported once.
+    assert_eq!(served.communities, request.communities);
+    let raw = &request.extended_communities;
+    let raw_ipv6 = &request.ipv6_extended_communities;
+    let typed = flowspec_actions(&request.actions);
+    let typed_ipv6 = typed.iter().filter(
+        |action| matches!(action, Action::RedirectIp(target) if target.address.contains(':')),
+    );
+    let typed_ipv6 = typed_ipv6.count();
+    let built = without(served.extended_communities.clone(), raw);
+    let targets = &request.route_targets;
+    assert_eq!(built.len(), typed.len() - typed_ipv6 + targets.len());
+    let built = without(served.ipv6_extended_communities.clone(), raw_ipv6);
+    assert_eq!(built.len(), typed_ipv6);
+    let decoded = without(flowspec_actions(&served.actions), &typed);
+    assert!(decoded.is_empty() || !raw.is_empty() || !raw_ipv6.is_empty());
+    let normalized = |targets: &[String]| -> Vec<_> {
+        targets.iter().map(|target| route_target(target)).collect()
+    };
+    let decoded = without(normalized(&served.route_targets), &normalized(targets));
+    // Raw route targets (RFC 4360 and 5668) scope a VPN rule as well.
+    let scopes = |value: &&u64| matches!(**value >> 48, 0x0002 | 0x0102 | 0x0202);
+    let scopes = if served.rd.is_empty() {
+        0
+    } else {
+        raw.iter().filter(scopes).count()
+    };
+    assert_eq!(decoded.len(), scopes, "raw route targets");
+
+    // What a listing shows can be sent back.
     let again = injection_service::build_injected_flowspec(proto::AddFlowSpecRequest {
-        afi_safi,
+        afi_safi: served.afi_safi,
         rd: served.rd,
         components: served.components,
+        communities: served.communities,
+        extended_communities: served.extended_communities,
+        ipv6_extended_communities: served.ipv6_extended_communities,
         ..Default::default()
-    })?;
+    })
+    .expect("a served rule can be injected");
     assert_eq!(
         (again.afi, again.rd, again.rule),
-        (route.afi, route.rd, route.rule),
-        "a served rule must inject as itself"
+        (route.afi, route.rd, route.rule)
     );
+    assert!(again.attributes == route.attributes, "attributes changed");
     Ok(())
+}
+
+fn network_mask_v4(length: u32) -> u32 {
+    u32::MAX.checked_shl(32 - length).unwrap_or(0)
+}
+
+fn network_mask_v6(length: u32) -> u128 {
+    u128::MAX.checked_shl(128 - length).unwrap_or(0)
+}
+
+/// Remove each of `some` once.
+fn without<T: PartialEq + std::fmt::Debug>(mut all: Vec<T>, some: &[T]) -> Vec<T> {
+    for value in some {
+        let found = all.iter().position(|other| other == value);
+        all.remove(found.unwrap_or_else(|| panic!("{value:?} is missing from {all:?}")));
+    }
+    all
+}
+
+fn flowspec_prefix(text: &str) -> (IpAddr, u32) {
+    let (address, length) = text.split_once('/').expect("accepted prefix");
+    (address.parse().unwrap(), length.parse().unwrap())
+}
+
+/// The terms of a component value in any accepted spelling: whether AND joins
+/// one to the previous term, its operator bits, and the operand. The bits are
+/// less, greater and equal, or for a bitmask NOT and "any bit".
+fn flowspec_terms(text: &str, bitmask: bool) -> Vec<(bool, [bool; 3], u64)> {
+    let mut and = false;
+    let terms = text.split_inclusive([',', '&']).map(|piece| {
+        let joined = std::mem::replace(&mut and, piece.ends_with('&'));
+        let term = piece.trim_end_matches([',', '&']).trim();
+        let operand = term.trim_start_matches(|c: char| "=<>!".contains(c) || c.is_whitespace());
+        let operators = &term[..term.len() - operand.len()];
+        let has = |operator: char| operators.contains(operator);
+        let (number, suffix) = operand.split_once('/').unwrap_or((operand, "match"));
+        let number = number.trim();
+        let hex = number
+            .strip_prefix("0x")
+            .or_else(|| number.strip_prefix("0X"));
+        let number = hex.map_or_else(|| number.parse(), |hex| u64::from_str_radix(hex, 16));
+        let bits = if bitmask {
+            [has('!'), suffix == "any", false]
+        } else {
+            let not = has('!');
+            let equal = operators.is_empty() || has('=') && !not;
+            [has('<') || not, has('>') || not, equal]
+        };
+        (joined, bits, number.expect("accepted operand"))
+    });
+    terms.collect()
+}
+
+/// Form, administrator and value of a route target in any accepted spelling.
+fn route_target(text: &str) -> (u8, u32, u32) {
+    let number = |text: &str| text.parse::<u32>().expect("accepted number");
+    let (admin, value) = text.split_once(':').expect("accepted route target");
+    let (form, admin) = match admin.split('.').collect::<Vec<_>>().as_slice() {
+        [asn] if number(asn) > 0xffff => (2, number(asn)),
+        [asn] => (0, number(asn)),
+        [high, low] => (2, (number(high) << 16) | number(low)),
+        _ => (1, admin.parse::<Ipv4Addr>().unwrap().into()),
+    };
+    (form, admin, number(value))
+}
+
+/// The set actions, with their addresses and route targets in one spelling.
+fn flowspec_actions(actions: &[proto::FlowSpecAction]) -> Vec<Action> {
+    let mut actions: Vec<_> = actions
+        .iter()
+        .filter_map(|action| action.action.clone())
+        .collect();
+    for action in &mut actions {
+        match action {
+            Action::Redirect(target) => {
+                target.route_target = format!("{:?}", route_target(&target.route_target));
+            }
+            Action::RedirectIp(target) => {
+                let address: IpAddr = target.address.parse().expect("accepted address");
+                target.address = address.to_string();
+            }
+            _ => {}
+        }
+    }
+    actions
 }

@@ -11,7 +11,7 @@
 //! must be gone once its expire interval has passed. Time is virtual.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream as StdUnixStream;
@@ -168,8 +168,6 @@ struct Cache<'a> {
     data: Database,
     session: u16,
     serial: u32,
-    /// The databases of this session by serial.
-    history: HashMap<u32, Database>,
     held: Option<Held>,
     /// The cache reported a fatal error, so the client may drop its data.
     may_flush: bool,
@@ -291,16 +289,15 @@ impl Cache<'_> {
                     let _ = stream.write_all(&bytes).await;
                     return None;
                 }
-                5 => {
-                    self.session = self.session.wrapping_add(1);
-                    self.history.clear();
-                }
+                5 => self.session = self.session.wrapping_add(1),
                 _ => {}
             }
 
+            // A Serial Query names the accepted epoch, so its data is the only
+            // earlier snapshot that a delta can start from.
             let base = match query {
-                Some((session, serial)) if session == self.session => {
-                    self.history.get(&serial).cloned()
+                Some((session, _)) if session == self.session => {
+                    self.held.as_ref().map(|held| held.data.clone())
                 }
                 _ => None,
             };
@@ -316,7 +313,6 @@ impl Cache<'_> {
                     self.data.change(change);
                 }
             }
-            self.history.insert(self.serial, self.data.clone());
 
             let [shape, timers, cut] = self.take()?;
             let mut pdus = records(version, &base.unwrap_or_default(), &self.data);
@@ -423,7 +419,6 @@ async fn run(script: &[u8]) {
         data: Database::default(),
         session: 7,
         serial: u32::MAX - 1,
-        history: HashMap::new(),
         held: None,
         may_flush: false,
         queries,

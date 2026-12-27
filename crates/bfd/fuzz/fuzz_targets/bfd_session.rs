@@ -140,7 +140,18 @@ fuzz_target!(|data: &[u8]| {
                 // Section 6.8.7: no periodic packets for a peer that asks
                 // for none, and none once we are administratively down.
                 let silent = peer_min_rx == 0 || state == SessionState::AdminDown;
-                assert_eq!(actions.is_empty(), silent, "periodic transmission");
+                let expected = match actions.as_slice() {
+                    [] => silent,
+                    [
+                        Action::SendPacket(_),
+                        Action::StartTimer {
+                            kind: TimerKind::Tx,
+                            ..
+                        },
+                    ] => !silent,
+                    _ => false,
+                };
+                assert!(expected, "periodic transmission: {actions:?}");
                 actions
             }
             5 | 6 => {
