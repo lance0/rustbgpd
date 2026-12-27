@@ -157,7 +157,8 @@ The crate-root facade exports the primary application surface:
   `CacheList`, `CacheState`, `AcceptedCacheState`, and `CacheQueryError`,
   which connect `RtrClient`s to a `VrpManager` and serve its atomic
   accepted-epoch inventory
-- `VrpManager`, `RpkiTableUpdate`, and `AspaTableUpdate`
+- `VrpManager`, `ValidationTableUpdate`, `RpkiTableUpdate`, and
+  `AspaTableUpdate`
 
 The public modules are also part of the public API. They expose the advanced
 ASPA helpers (`ProviderAuth`, `verify`, `verify_detailed`, `verify_upstream`,

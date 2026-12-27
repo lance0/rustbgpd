@@ -2175,7 +2175,8 @@ fn invalid_invocation(message: impl std::fmt::Display) -> ! {
     process::exit(2);
 }
 
-/// One validation forwarder's handoff to the peer manager: at most one
+/// The validation forwarder's handoff of one table's deltas to the peer
+/// manager, one queue for VRPs and one for ASPAs: at most one
 /// revalidation pass in flight, and the deltas that arrive meanwhile merged
 /// into one pending delta, sent when that pass ends.
 ///
@@ -2303,16 +2304,6 @@ fn merge_validation_deltas(
     }
 }
 
-/// Entries in the validation table a forwarded RIB update installs; no cap
-/// for any other update.
-fn validation_table_len(update: &RibUpdate) -> usize {
-    match update {
-        RibUpdate::RpkiCacheUpdate { table, .. } => table.len(),
-        RibUpdate::AspaTableUpdate { table, .. } => table.len(),
-        _ => usize::MAX,
-    }
-}
-
 /// The VRP table update to forward for `newer`, merged into the still-pending
 /// `older` if there is one: the newer table, with a delta that holds every
 /// entry of both. The delta becomes a full re-evaluation when either side is
@@ -2364,42 +2355,148 @@ fn merge_aspa_table_updates(
     }
 }
 
-/// Forward one validation cache's table updates: `split` turns each into
-/// the RIB's update and the sessions' delta, and the peer manager gets the
-/// deltas through a [`ValidationRefreshQueue`]. Ends when the cache's channel
-/// closes, after sending any update still pending.
+/// The update to forward for `newer`, merged into the still-pending `older`
+/// if there is one: each table as [`merge_vrp_table_updates`] and
+/// [`merge_aspa_table_updates`] merge it, and the older one where `newer` did
+/// not change it. The result is the pair of tables that `newer` led to.
+fn merge_validation_table_updates(
+    older: Option<rustbgpd_rpki::ValidationTableUpdate>,
+    newer: rustbgpd_rpki::ValidationTableUpdate,
+) -> rustbgpd_rpki::ValidationTableUpdate {
+    let (older_vrps, older_aspas) = older.map_or((None, None), |older| (older.vrps, older.aspas));
+    rustbgpd_rpki::ValidationTableUpdate {
+        vrps: match newer.vrps {
+            Some(newer) => Some(merge_vrp_table_updates(older_vrps, newer)),
+            None => older_vrps,
+        },
+        aspas: match newer.aspas {
+            Some(newer) => Some(merge_aspa_table_updates(older_aspas, newer)),
+            None => older_aspas,
+        },
+    }
+}
+
+/// Forward the VRP manager's table updates to the RIB, the sessions'
+/// validation snapshot and the peer manager with [`forward_validation_cache`].
+///
+/// What one update changes stays together: the RIB gets it in one message and
+/// the snapshot in one write, so no route is judged against the new VRPs with
+/// the old ASPAs or the reverse. The `panic_on`-th forwarded update panics,
+/// for tests.
+async fn forward_validation_tables(
+    updates: mpsc::Receiver<rustbgpd_rpki::ValidationTableUpdate>,
+    rib_tx: mpsc::Sender<RibUpdate>,
+    peer_mgr_tx: mpsc::Sender<PeerManagerCommand>,
+    snapshot_tx: tokio::sync::watch::Sender<rustbgpd_rpki::ValidationSnapshot>,
+    panic_on: Option<usize>,
+    on_restart: impl Fn(),
+) {
+    use rustbgpd_transport::ValidationDelta;
+
+    let mut forwarded = 0_usize;
+    forward_validation_cache(
+        updates,
+        rib_tx,
+        peer_mgr_tx,
+        merge_validation_table_updates,
+        move |update, admission| {
+            forwarded += 1;
+            assert!(Some(forwarded) != panic_on, "injected VRP forwarder panic");
+            // Routes evaluated before the first table saw none, so the first
+            // table re-evaluates everything (the RIB applies the same rule to
+            // its own revalidation).
+            let (mut first_vrps, mut first_aspas) = (false, false);
+            snapshot_tx.send_modify(|snapshot| {
+                if let Some(vrps) = &update.vrps {
+                    let old = snapshot.vrp_table.replace(Arc::clone(&vrps.table));
+                    first_vrps = old.is_none();
+                }
+                if let Some(aspas) = &update.aspas {
+                    let old = snapshot.aspa_table.replace(Arc::clone(&aspas.table));
+                    first_aspas = old.is_none();
+                }
+            });
+            let vrps = update.vrps.as_ref().map(|vrps| {
+                let delta = vrps.delta.as_deref().filter(|_| !first_vrps);
+                let delta = delta.map(|delta| (delta.into(), Arc::downgrade(&vrps.table)));
+                (ValidationDelta::Rpki(delta), vrps.table.len())
+            });
+            let aspas = update.aspas.as_ref().map(|aspas| {
+                let changed = aspas.changed_customer_asns.as_ref();
+                let delta = changed
+                    .filter(|_| !first_aspas)
+                    .map(|changed| (Arc::new(changed.clone()), Arc::downgrade(&aspas.table)));
+                (ValidationDelta::Aspa(delta), aspas.table.len())
+            });
+            let rib_update = RibUpdate::ValidationTables {
+                update,
+                admission: Some(admission),
+            };
+            (rib_update, [vrps, aspas])
+        },
+        |update| rustbgpd_rpki::ValidationTableUpdate {
+            vrps: update
+                .vrps
+                .as_ref()
+                .map(|vrps| rustbgpd_rpki::RpkiTableUpdate {
+                    table: Arc::clone(&vrps.table),
+                    delta: None,
+                }),
+            aspas: update
+                .aspas
+                .as_ref()
+                .map(|aspas| rustbgpd_rpki::AspaTableUpdate {
+                    table: Arc::clone(&aspas.table),
+                    changed_customer_asns: None,
+                }),
+        },
+        on_restart,
+    )
+    .await;
+}
+
+/// Forward validation table updates: `split` turns each into the RIB's
+/// update and the sessions' VRP and ASPA deltas, each with the size of the
+/// table it leads to, and the peer manager gets the deltas through one
+/// [`ValidationRefreshQueue`] per kind. Ends when the update channel closes,
+/// after sending any update still pending.
 ///
 /// At most one update is queued in the RIB mailbox at a time: `split` puts the
 /// admission permit in the RIB update, and the RIB drops it once the update is
 /// applied. Each update that arrives passes through `merge`, which combines it
-/// with the one already pending, if any, and caps its delta. Every update is a whole table, so a slow RIB holds a fixed
-/// number of them however many the caches send, instead of one per table.
-/// Skipping an intermediate table is sound: the merged delta covers every
-/// entry that changed since the last table the RIB applied.
+/// with the one already pending, if any, and caps its deltas. An update holds
+/// whole tables, so a slow RIB holds a fixed number of them however many the
+/// caches send, instead of one per update. Skipping an intermediate table is
+/// sound: the merged delta covers every entry that changed since the last
+/// table the RIB applied.
 ///
 /// A panic while forwarding does not end the forwarder. The receiver, the
-/// admission semaphore and the refresh queue outlive it; the update that was
+/// admission semaphore and the refresh queues outlive it; the update that was
 /// being forwarded may or may not have reached the RIB and the sessions, so
-/// after a [`rustbgpd_api::restart::RestartBackoff`] delay the latest table received is forwarded
-/// again as `full` builds it: a full re-evaluation, which reaches the right
+/// after a [`rustbgpd_api::restart::RestartBackoff`] delay the latest tables received are forwarded
+/// again as `full` builds them: a full re-evaluation, which reaches the right
 /// state whatever the RIB last applied. A panic in `full` is fatal because
-/// the newest complete table cannot be retained for recovery. `on_restart`
+/// the newest complete tables cannot be retained for recovery. `on_restart`
 /// is told of each recovered panic; failure of that observer is isolated.
 async fn forward_validation_cache<U>(
     mut updates: mpsc::Receiver<U>,
     rib_tx: mpsc::Sender<RibUpdate>,
     peer_mgr_tx: mpsc::Sender<PeerManagerCommand>,
-    mut merge: impl FnMut(Option<U>, U) -> U,
+    merge: impl Fn(Option<U>, U) -> U,
     mut split: impl FnMut(
         U,
         tokio::sync::OwnedSemaphorePermit,
-    ) -> (RibUpdate, rustbgpd_transport::ValidationDelta),
+    ) -> (
+        RibUpdate,
+        [Option<(rustbgpd_transport::ValidationDelta, usize)>; 2],
+    ),
     full: impl Fn(&U) -> U,
     on_restart: impl Fn(),
 ) {
     use futures::FutureExt as _;
 
-    let mut refresh = ValidationRefreshQueue::new(peer_mgr_tx);
+    let mut vrp_refresh = ValidationRefreshQueue::new(peer_mgr_tx.clone());
+    let mut aspa_refresh = ValidationRefreshQueue::new(peer_mgr_tx);
     let admission = Arc::new(tokio::sync::Semaphore::new(1));
     let mut pending: Option<U> = None;
     let mut latest: Option<U> = None;
@@ -2413,9 +2510,12 @@ async fn forward_validation_cache<U>(
                     update = updates.recv(), if open => match update {
                         Some(update) => {
                             // Losing the newest table cannot be repaired by
-                            // redelivering an older one.
+                            // redelivering an older one. An update that
+                            // changes one table leaves the other's latest.
                             latest = Some(std::panic::catch_unwind(
-                                std::panic::AssertUnwindSafe(|| full(&update)),
+                                std::panic::AssertUnwindSafe(|| {
+                                    merge(latest.take(), full(&update))
+                                }),
                             )?);
                             pending = Some(merge(pending.take(), update));
                         }
@@ -2424,21 +2524,26 @@ async fn forward_validation_cache<U>(
                     permit = Arc::clone(&admission).acquire_owned(), if pending.is_some() => {
                         let Some(update) = pending.take() else { continue };
                         let permit = permit.expect("the admission semaphore is never closed");
-                        let (rib_update, delta) = split(update, permit);
-                        let table_len = validation_table_len(&rib_update);
+                        let (rib_update, [vrps, aspas]) = split(update, permit);
                         let _ = rib_tx.send(rib_update).await;
-                        refresh.push(delta, table_len).await;
+                        if let Some((delta, table_len)) = vrps {
+                            vrp_refresh.push(delta, table_len).await;
+                        }
+                        if let Some((delta, table_len)) = aspas {
+                            aspa_refresh.push(delta, table_len).await;
+                        }
                     }
-                    outcome = refresh.finished() => refresh.complete(outcome).await,
+                    outcome = vrp_refresh.finished() => vrp_refresh.complete(outcome).await,
+                    outcome = aspa_refresh.finished() => aspa_refresh.complete(outcome).await,
                 }
             }
             Ok::<(), Box<dyn std::any::Any + Send>>(())
         };
         // Unwind safety: the panicked future is not polled again. What it
         // borrowed is rebuilt or self-correcting: `pending` is replaced
-        // below by the latest table in full, which supersedes anything it
+        // below by the latest tables in full, which supersede anything it
         // held; an admission permit dropped by the unwind is returned to the
-        // semaphore, and one already sent stays with the RIB; the refresh
+        // semaphore, and one already sent stays with the RIB; each refresh
         // queue holds at most a reply receiver and a pending delta, and the
         // full pass that follows covers any delta it lost.
         match std::panic::AssertUnwindSafe(forward).catch_unwind().await {
@@ -2461,7 +2566,7 @@ async fn forward_validation_cache<U>(
             tokio::select! {
                 () = &mut backoff_over => break,
                 update = updates.recv(), if open => match update {
-                    Some(update) => latest = Some(full(&update)),
+                    Some(update) => latest = Some(merge(latest.take(), full(&update))),
                     None => open = false,
                 },
             }
@@ -4217,7 +4322,6 @@ enum RpkiTaskKind {
     Unknown,
     VrpManager,
     VrpForwarder,
-    AspaForwarder,
     RtrClient,
 }
 
@@ -4227,7 +4331,6 @@ impl RpkiTaskKind {
             Self::Unknown => "Unknown",
             Self::VrpManager => "VrpManager",
             Self::VrpForwarder => "VrpForwarder",
-            Self::AspaForwarder => "AspaForwarder",
             Self::RtrClient => "RtrClient",
         }
     }
@@ -5768,14 +5871,11 @@ async fn run<T>(
     if let Some(ref rpki_config) = config.rpki
         && !rpki_config.cache_servers.is_empty()
     {
-        // One slot each: the forwarders coalesce while the RIB is busy, so a
+        // One slot: the forwarder coalesces while the RIB is busy, so a
         // deeper queue would only hold more uncharged whole-table snapshots.
         // A forwarder that cannot take an update blocks the manager, and so
         // the RTR clients, whose undelivered data stays charged.
-        let (rpki_table_tx, rpki_table_rx) = mpsc::channel(1);
-
-        // ASPA table channel (VrpManager → RIB)
-        let (aspa_table_tx, aspa_table_rx) = mpsc::channel(1);
+        let (validation_table_tx, validation_table_rx) = mpsc::channel(1);
 
         let configured_cache_addrs: Vec<std::net::SocketAddr> = rpki_config
             .cache_servers
@@ -5788,8 +5888,7 @@ async fn run<T>(
 
         // Spawn VRP + ASPA manager
         let vrp_mgr = observe_rpki_cache_metrics(
-            rustbgpd_rpki::VrpManager::new(cache_inventory, rpki_table_tx)
-                .with_aspa_tx(aspa_table_tx),
+            rustbgpd_rpki::VrpManager::new(cache_inventory, validation_table_tx),
             &metrics,
             &configured_cache_addrs,
             test_rpki_task_exit == Some(TestRpkiTaskExit::VrpManagerUpdate),
@@ -5814,52 +5913,17 @@ async fn run<T>(
             RpkiTaskKind::VrpManager,
         );
 
-        // Forward VRP table updates to RIB manager + validation watch
-        let rpki_rib_tx = rib_tx.clone();
-        let rpki_peer_mgr_tx = peer_mgr_tx.clone();
-        let validation_tx_vrp = validation_watch_tx.clone();
-        // Routes evaluated before the first table saw no VRPs, so the first
-        // table re-evaluates everything (the RIB applies the same rule to its
-        // own revalidation).
-        let mut first_table = true;
-        let mut forwarded = 0_usize;
+        // Forward table updates to RIB manager + validation watch
         let inject_forwarder_panic = test_rpki_task_exit == Some(TestRpkiTaskExit::VrpForwarder);
-        let vrp_forwarder_metrics = metrics.clone();
-        let handle = rpki_tasks.spawn(forward_validation_cache(
-            rpki_table_rx,
-            rpki_rib_tx,
-            rpki_peer_mgr_tx,
-            merge_vrp_table_updates,
-            move |update: rustbgpd_rpki::RpkiTableUpdate, admission| {
-                forwarded += 1;
-                assert!(
-                    !(inject_forwarder_panic && forwarded == 2),
-                    "injected VRP forwarder panic"
-                );
-                validation_tx_vrp.send_modify(|snapshot| {
-                    snapshot.vrp_table = Some(std::sync::Arc::clone(&update.table));
-                });
-                let session_delta = update
-                    .delta
-                    .as_deref()
-                    .filter(|_| !first_table)
-                    .map(|delta| (delta.into(), std::sync::Arc::downgrade(&update.table)));
-                first_table = false;
-                (
-                    RibUpdate::RpkiCacheUpdate {
-                        table: update.table,
-                        delta: update.delta,
-                        admission: Some(admission),
-                    },
-                    rustbgpd_transport::ValidationDelta::Rpki(session_delta),
-                )
-            },
-            |update| rustbgpd_rpki::RpkiTableUpdate {
-                table: Arc::clone(&update.table),
-                delta: None,
-            },
+        let forwarder_metrics = metrics.clone();
+        let handle = rpki_tasks.spawn(forward_validation_tables(
+            validation_table_rx,
+            rib_tx.clone(),
+            peer_mgr_tx.clone(),
+            validation_watch_tx.clone(),
+            inject_forwarder_panic.then_some(2),
             move || {
-                vrp_forwarder_metrics
+                forwarder_metrics
                     .record_rpki_task_restart(rustbgpd_telemetry::metrics::RPKI_TASK_VRP_FORWARDER);
             },
         ));
@@ -5867,55 +5931,6 @@ async fn run<T>(
             &mut rpki_task_registry,
             handle.id(),
             RpkiTaskKind::VrpForwarder,
-        );
-
-        // Forward ASPA table updates to RIB manager + validation watch
-        let aspa_rib_tx = rib_tx.clone();
-        let aspa_peer_mgr_tx = peer_mgr_tx.clone();
-        let validation_tx_aspa = validation_watch_tx.clone();
-        let mut first_table = true;
-        let aspa_forwarder_metrics = metrics.clone();
-        let handle = rpki_tasks.spawn(forward_validation_cache(
-            aspa_table_rx,
-            aspa_rib_tx,
-            aspa_peer_mgr_tx,
-            merge_aspa_table_updates,
-            move |update: rustbgpd_rpki::AspaTableUpdate, admission| {
-                validation_tx_aspa.send_modify(|snapshot| {
-                    snapshot.aspa_table = Some(std::sync::Arc::clone(&update.table));
-                });
-                let session_delta = update
-                    .changed_customer_asns
-                    .clone()
-                    .filter(|_| !first_table)
-                    .map(|changed| {
-                        let table = std::sync::Arc::downgrade(&update.table);
-                        (std::sync::Arc::new(changed), table)
-                    });
-                first_table = false;
-                (
-                    RibUpdate::AspaTableUpdate {
-                        table: update.table,
-                        changed_customer_asns: update.changed_customer_asns,
-                        admission: Some(admission),
-                    },
-                    rustbgpd_transport::ValidationDelta::Aspa(session_delta),
-                )
-            },
-            |update| rustbgpd_rpki::AspaTableUpdate {
-                table: Arc::clone(&update.table),
-                changed_customer_asns: None,
-            },
-            move || {
-                aspa_forwarder_metrics.record_rpki_task_restart(
-                    rustbgpd_telemetry::metrics::RPKI_TASK_ASPA_FORWARDER,
-                );
-            },
-        ));
-        register_rpki_task_kind(
-            &mut rpki_task_registry,
-            handle.id(),
-            RpkiTaskKind::AspaForwarder,
         );
 
         // One record budget shared by every cache's client.
@@ -9170,7 +9185,7 @@ mod tests {
         report_fib_measurement_memory("released");
     }
 
-    /// Each validation forwarder keeps one revalidation pass in flight and
+    /// Each refresh queue keeps one revalidation pass in flight and
     /// merges the deltas that arrive meanwhile into one, sent when that pass
     /// ends. Forwarding never waits for a pass, so the next delta's RIB
     /// update is not held behind it, and validation passes never fill the
@@ -9210,7 +9225,7 @@ mod tests {
         assert_eq!(first, BTreeSet::from([1]));
         assert!(
             peer_mgr_rx.try_recv().is_err(),
-            "one revalidation pass in flight per forwarder"
+            "one revalidation pass in flight per queue"
         );
 
         reply.send(Ok(())).unwrap();
@@ -9522,7 +9537,7 @@ mod tests {
                         peer,
                         session_id: 0,
                     },
-                    delta,
+                    [Some((delta, usize::MAX)), None],
                 )
             },
             Clone::clone,
@@ -9595,13 +9610,20 @@ mod tests {
         ))
     }
 
-    /// A VRP forwarder wired as the daemon wires it: a one-slot channel from
-    /// the manager and the admission permit in each RIB update. The peer
-    /// manager never answers.
+    /// The VRP half of a forwarded RIB update.
+    fn vrps_of(update: RibUpdate) -> rustbgpd_rpki::RpkiTableUpdate {
+        let RibUpdate::ValidationTables { update, .. } = update else {
+            panic!("expected a validation table update");
+        };
+        update.vrps.expect("a VRP table")
+    }
+
+    /// The daemon's validation forwarder behind the one-slot channel from the
+    /// manager. The peer manager never answers.
     fn spawn_vrp_forwarder(
         rib_capacity: usize,
     ) -> (
-        mpsc::Sender<rustbgpd_rpki::RpkiTableUpdate>,
+        mpsc::Sender<rustbgpd_rpki::ValidationTableUpdate>,
         mpsc::Receiver<RibUpdate>,
         mpsc::Receiver<PeerManagerCommand>,
     ) {
@@ -9617,7 +9639,7 @@ mod tests {
         panic_on: Option<usize>,
         panic_on_restart: bool,
     ) -> (
-        mpsc::Sender<rustbgpd_rpki::RpkiTableUpdate>,
+        mpsc::Sender<rustbgpd_rpki::ValidationTableUpdate>,
         mpsc::Receiver<RibUpdate>,
         mpsc::Receiver<PeerManagerCommand>,
         Arc<std::sync::atomic::AtomicUsize>,
@@ -9629,32 +9651,14 @@ mod tests {
         let (peer_mgr_tx, peer_mgr_rx) = mpsc::channel(8);
         let restarts = Arc::new(AtomicUsize::new(0));
         let restart_count = Arc::clone(&restarts);
-        let mut forwarded = 0;
-        tokio::spawn(forward_validation_cache(
+        let (snapshot_tx, _) =
+            tokio::sync::watch::channel(rustbgpd_rpki::ValidationSnapshot::default());
+        tokio::spawn(forward_validation_tables(
             updates_rx,
             rib_tx,
             peer_mgr_tx,
-            merge_vrp_table_updates,
-            move |update: rustbgpd_rpki::RpkiTableUpdate, admission| {
-                forwarded += 1;
-                assert!(Some(forwarded) != panic_on, "injected forwarder panic");
-                let session_delta = update
-                    .delta
-                    .as_deref()
-                    .map(|delta| (delta.into(), Arc::downgrade(&update.table)));
-                (
-                    RibUpdate::RpkiCacheUpdate {
-                        table: update.table,
-                        delta: update.delta,
-                        admission: Some(admission),
-                    },
-                    rustbgpd_transport::ValidationDelta::Rpki(session_delta),
-                )
-            },
-            |update| rustbgpd_rpki::RpkiTableUpdate {
-                table: Arc::clone(&update.table),
-                delta: None,
-            },
+            snapshot_tx,
+            panic_on,
             move || {
                 restart_count.fetch_add(1, Ordering::SeqCst);
                 assert!(!panic_on_restart, "injected restart observer panic");
@@ -9680,10 +9684,8 @@ mod tests {
                 .expect("the forwarder forwards a table")
                 .expect("the forwarder is running");
             // Dropping the update returns its admission permit.
-            match update {
-                RibUpdate::RpkiCacheUpdate { table, delta, .. } => (table, delta),
-                _ => panic!("expected a VRP table update"),
-            }
+            let update = vrps_of(update);
+            (update.table, update.delta)
         }
         let delta = || Some(vec![vrp(24)]);
 
@@ -9692,7 +9694,7 @@ mod tests {
         let first = vrp_table(65_001, 2);
         let table = Arc::clone(&first);
         updates_tx
-            .send(rustbgpd_rpki::RpkiTableUpdate { table, delta: None })
+            .send(rustbgpd_rpki::RpkiTableUpdate { table, delta: None }.into())
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&next_table(&mut rib_rx).await.0, &first));
@@ -9702,7 +9704,7 @@ mod tests {
             table: Arc::clone(&second),
             delta: delta(),
         };
-        updates_tx.send(update).await.unwrap();
+        updates_tx.send(update.into()).await.unwrap();
         let lost_at = tokio::time::Instant::now();
         let (table, forwarded_delta) = next_table(&mut rib_rx).await;
         assert_eq!(
@@ -9718,11 +9720,143 @@ mod tests {
             table: Arc::clone(&third),
             delta: delta(),
         };
-        updates_tx.send(update).await.unwrap();
+        updates_tx.send(update.into()).await.unwrap();
         let (table, forwarded_delta) = next_table(&mut rib_rx).await;
         assert!(Arc::ptr_eq(&table, &third));
         assert_eq!(forwarded_delta, delta());
         assert_eq!(restarts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    fn both_tables(size: u16) -> rustbgpd_rpki::ValidationTableUpdate {
+        rustbgpd_rpki::ValidationTableUpdate {
+            vrps: Some(vrp_update(&vrp_table(65_000, size), Some(&[24]))),
+            aspas: Some(aspa_update(&aspa_table(1..u32::from(size) + 1), Some(&[1]))),
+        }
+    }
+
+    /// An update that changes one table keeps what an older one, still
+    /// waiting, changed in the other.
+    #[test]
+    fn a_merged_update_keeps_the_table_the_newer_one_left_alone() {
+        let older = both_tables(3);
+        let (vrps, aspas) = (older.vrps.clone().unwrap(), older.aspas.clone().unwrap());
+
+        let newer = aspa_table(1..5);
+        let merged = merge_validation_table_updates(
+            Some(older.clone()),
+            aspa_update(&newer, Some(&[2])).into(),
+        );
+        let (kept, changed) = (merged.vrps.unwrap(), merged.aspas.unwrap());
+        assert!(Arc::ptr_eq(&kept.table, &vrps.table));
+        assert_eq!(delta_lens(&kept), Some(BTreeSet::from([24])));
+        assert!(Arc::ptr_eq(&changed.table, &newer));
+        assert_eq!(changed.changed_customer_asns.unwrap().len(), 2);
+
+        let newer = vrp_table(65_001, 3);
+        let merged =
+            merge_validation_table_updates(Some(older), vrp_update(&newer, Some(&[25])).into());
+        let (changed, kept) = (merged.vrps.unwrap(), merged.aspas.unwrap());
+        assert!(Arc::ptr_eq(&kept.table, &aspas.table));
+        assert_eq!(kept.changed_customer_asns.unwrap().len(), 1);
+        assert!(Arc::ptr_eq(&changed.table, &newer));
+        assert_eq!(delta_lens(&changed), Some(BTreeSet::from([24, 25])));
+    }
+
+    /// The RIB gets what one update changes in one message, the sessions get
+    /// one pass per table, and whoever reads the snapshot at any moment sees
+    /// both tables of an update or neither.
+    #[tokio::test]
+    async fn no_reader_sees_half_of_an_update() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (updates_tx, updates_rx) = mpsc::channel(1);
+        let (rib_tx, mut rib_rx) = mpsc::channel(8);
+        let (peer_mgr_tx, mut peer_mgr_rx) = mpsc::channel(8);
+        let (snapshot_tx, snapshot_rx) =
+            tokio::sync::watch::channel(rustbgpd_rpki::ValidationSnapshot::default());
+        let forwarder = tokio::spawn(forward_validation_tables(
+            updates_rx,
+            rib_tx,
+            peer_mgr_tx,
+            snapshot_tx,
+            None,
+            || {},
+        ));
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&done);
+        let watched = snapshot_rx.clone();
+        let reader = std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let snapshot = watched.borrow().clone();
+                assert_eq!(
+                    snapshot.vrp_table.map(|table| table.len()),
+                    snapshot.aspa_table.map(|table| table.len()),
+                    "half of an update"
+                );
+            }
+        });
+        for round in 0..2000 {
+            let update = both_tables(1 + round % 2);
+            updates_tx.send(update.clone()).await.unwrap();
+            let Some(RibUpdate::ValidationTables { update: sent, .. }) = rib_rx.recv().await else {
+                panic!("a validation table update");
+            };
+            let (vrps, aspas) = (sent.vrps.unwrap(), sent.aspas.unwrap());
+            assert!(Arc::ptr_eq(&vrps.table, &update.vrps.unwrap().table));
+            assert!(Arc::ptr_eq(&aspas.table, &update.aspas.unwrap().table));
+        }
+        done.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
+        let mut passes = Vec::new();
+        while let Ok(PeerManagerCommand::SoftResetImportValidationDependents { delta, reply }) =
+            peer_mgr_rx.try_recv()
+        {
+            // The first table re-evaluates everything.
+            passes.push(match delta {
+                rustbgpd_transport::ValidationDelta::Rpki(None) => "vrps",
+                rustbgpd_transport::ValidationDelta::Aspa(None) => "aspas",
+                other => panic!("a full pass: {other:?}"),
+            });
+            // Unanswered: the later deltas wait for this pass.
+            std::mem::forget(reply);
+        }
+        assert_eq!(passes, ["vrps", "aspas"]);
+        forwarder.abort();
+    }
+
+    /// A panic while an update of one table is forwarded redelivers the
+    /// latest table of both kinds: what the RIB last applied is unknown. An
+    /// update of one table during the backoff keeps the other's latest.
+    #[tokio::test(start_paused = true)]
+    async fn forwarder_panic_forwards_both_latest_tables_again() {
+        for during_backoff in [false, true] {
+            let (updates_tx, mut rib_rx, _peer_mgr_rx, restarts) =
+                spawn_vrp_forwarder_panicking_on(8, Some(2), false);
+            let first = both_tables(3);
+            updates_tx.send(first.clone()).await.unwrap();
+            vrps_of(rib_rx.recv().await.unwrap());
+
+            let mut newest = aspa_table(1..5);
+            let update = aspa_update(&newest, Some(&[4]));
+            updates_tx.send(update.into()).await.unwrap();
+            if during_backoff {
+                // Paused time cannot end the backoff while this task yields.
+                while restarts.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+                newest = aspa_table(1..6);
+                let update = aspa_update(&newest, Some(&[5]));
+                updates_tx.send(update.into()).await.unwrap();
+            }
+            let Some(RibUpdate::ValidationTables { update, .. }) = rib_rx.recv().await else {
+                panic!("a validation table update");
+            };
+            let vrps = update.vrps.expect("the VRP table from before the panic");
+            let aspas = update.aspas.unwrap();
+            assert!(Arc::ptr_eq(&vrps.table, &first.vrps.unwrap().table));
+            assert!(Arc::ptr_eq(&aspas.table, &newest));
+            assert!(vrps.delta.is_none() && aspas.changed_customer_asns.is_none());
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -9731,26 +9865,22 @@ mod tests {
             spawn_vrp_forwarder_panicking_on(1, Some(1), true);
         let table = vrp_table(65_001, 2);
         updates
-            .send(rustbgpd_rpki::RpkiTableUpdate {
-                table: Arc::clone(&table),
-                delta: Some(vec![vrp(24)]),
-            })
+            .send(
+                rustbgpd_rpki::RpkiTableUpdate {
+                    table: Arc::clone(&table),
+                    delta: Some(vec![vrp(24)]),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         let recovered = tokio::time::timeout(Duration::from_secs(1), rib_rx.recv())
             .await
             .expect("redelivery after backoff")
             .expect("forwarder remains running");
-        let RibUpdate::RpkiCacheUpdate {
-            table: received,
-            delta,
-            ..
-        } = recovered
-        else {
-            panic!("expected a VRP table");
-        };
-        assert!(Arc::ptr_eq(&table, &received));
-        assert_eq!(delta, None);
+        let received = vrps_of(recovered);
+        assert!(Arc::ptr_eq(&table, &received.table));
+        assert_eq!(received.delta, None);
         assert_eq!(restarts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
@@ -9843,7 +9973,7 @@ mod tests {
             sent.push(Arc::downgrade(&table));
             tokio::time::timeout(
                 Duration::from_secs(1),
-                updates_tx.send(rustbgpd_rpki::RpkiTableUpdate { table, delta: None }),
+                updates_tx.send(rustbgpd_rpki::RpkiTableUpdate { table, delta: None }.into()),
             )
             .await
             .expect("the forwarder keeps taking updates while the RIB is stalled")
@@ -9885,9 +10015,12 @@ mod tests {
                 .await
                 .expect("the RIB gets an update")
                 .expect("the forwarder is running");
-            let RibUpdate::RpkiCacheUpdate {
-                table,
-                delta,
+            let RibUpdate::ValidationTables {
+                update:
+                    rustbgpd_rpki::ValidationTableUpdate {
+                        vrps: Some(rustbgpd_rpki::RpkiTableUpdate { table, delta }),
+                        aspas: None,
+                    },
                 admission: Some(admission),
             } = update
             else {
@@ -9905,6 +10038,7 @@ mod tests {
                 table: Arc::clone(table),
                 delta: delta.map(|lens| lens.iter().map(|&len| vrp(len)).collect()),
             }
+            .into()
         };
         let (updates_tx, mut rib_rx, _peer_mgr_rx) = spawn_vrp_forwarder(64);
         let tables: Vec<_> = (0..7).map(|asn| vrp_table(65_000 + asn, 4)).collect();
@@ -9952,6 +10086,19 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_shrinking_vrp_table_is_forwarded_as_a_full_reevaluation() {
         let (updates_tx, mut rib_rx, mut peer_mgr_rx) = spawn_vrp_forwarder(64);
+        // The first table always re-evaluates everything; get past it.
+        let first = rustbgpd_rpki::RpkiTableUpdate {
+            table: vrp_table(65_000, 1000),
+            delta: None,
+        };
+        updates_tx.send(first.into()).await.unwrap();
+        vrps_of(rib_rx.recv().await.unwrap());
+        let Some(PeerManagerCommand::SoftResetImportValidationDependents { reply, .. }) =
+            peer_mgr_rx.recv().await
+        else {
+            panic!("a revalidation pass");
+        };
+        reply.send(Ok(())).unwrap();
         // 999 of 1000 VRPs withdrawn: a one-entry table, a 999-entry delta.
         let withdrawn: Vec<_> = (0..999u16)
             .map(|index| {
@@ -9965,21 +10112,21 @@ mod tests {
             })
             .collect();
         updates_tx
-            .send(rustbgpd_rpki::RpkiTableUpdate {
-                table: vrp_table(65_001, 1),
-                delta: Some(withdrawn),
-            })
+            .send(
+                rustbgpd_rpki::RpkiTableUpdate {
+                    table: vrp_table(65_001, 1),
+                    delta: Some(withdrawn),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         let update = tokio::time::timeout(Duration::from_secs(1), rib_rx.recv())
             .await
             .expect("the RIB gets the update")
             .unwrap();
-        let RibUpdate::RpkiCacheUpdate { delta, .. } = update else {
-            panic!("a VRP table update");
-        };
         assert_eq!(
-            delta.map(|delta| delta.len()),
+            vrps_of(update).delta.map(|delta| delta.len()),
             None,
             "the RIB rescans fully"
         );
@@ -10006,7 +10153,7 @@ mod tests {
                 .await
                 .expect("the RIB gets an update")
                 .expect("the forwarder is running");
-            assert!(matches!(update, RibUpdate::RpkiCacheUpdate { .. }));
+            vrps_of(update);
         }
         async fn pass(
             peer_mgr_rx: &mut mpsc::Receiver<PeerManagerCommand>,
@@ -10025,27 +10172,27 @@ mod tests {
         }
         let (updates_tx, mut rib_rx, mut peer_mgr_rx) = spawn_vrp_forwarder(64);
         let table = vrp_table(65_000, 1);
-        for len in [24, 25, 26] {
+        // The first table re-evaluates everything, so a second change waits.
+        for len in [23, 24, 25, 26] {
             updates_tx
-                .send(rustbgpd_rpki::RpkiTableUpdate {
-                    table: Arc::clone(&table),
-                    delta: Some(vec![vrp(len)]),
-                })
+                .send(
+                    rustbgpd_rpki::RpkiTableUpdate {
+                        table: Arc::clone(&table),
+                        delta: Some(vec![vrp(len)]),
+                    }
+                    .into(),
+                )
                 .await
                 .unwrap();
             // Applied at once, so each update reaches the sessions' queue.
             applied(&mut rib_rx).await;
         }
-        let (first, reply) = pass(&mut peer_mgr_rx).await;
-        assert!(matches!(
-            first,
-            rustbgpd_transport::ValidationDelta::Rpki(Some(_))
-        ));
+        let (_first, reply) = pass(&mut peer_mgr_rx).await;
         reply.send(Ok(())).unwrap();
         let (merged, _reply) = pass(&mut peer_mgr_rx).await;
         assert!(
             matches!(merged, rustbgpd_transport::ValidationDelta::Rpki(None)),
-            "two waiting changes against a one-entry table: {merged:?}"
+            "three waiting changes against a one-entry table: {merged:?}"
         );
     }
 
@@ -11646,7 +11793,6 @@ mod tests {
         for kind in [
             RpkiTaskKind::VrpManager,
             RpkiTaskKind::VrpForwarder,
-            RpkiTaskKind::AspaForwarder,
             RpkiTaskKind::RtrClient,
         ] {
             let mut tasks = JoinSet::new();

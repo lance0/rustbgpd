@@ -2177,12 +2177,12 @@ a healthy cache has withdrawn therefore stays in force while a resync-pending
 (or disconnected) cache's held data still has it, until that cache
 resynchronizes or its data expires.
 
-A panic in a validation-table forwarder is handled the same way: it logs
+A panic in the validation-table forwarder is handled the same way: it logs
 `validation-table forwarder panicked; forwarding the latest table again in full`,
-counts in `bgp_rpki_task_restarts_total{task}` (`vrp_forwarder` or
-`aspa_forwarder`), waits out a restart backoff (100 ms, doubling to 10 s) and
-forwards the latest table to the RIB and the sessions again. Until then they
-keep the table they last received; the forwarder keeps accepting newer tables
+counts in `bgp_rpki_task_restarts_total{task="vrp_forwarder"}`,
+waits out a restart backoff (100 ms, doubling to 10 s) and
+forwards the latest VRP and ASPA tables to the RIB and the sessions again. Until then they
+keep the tables they last received; the forwarder keeps accepting newer tables
 from the manager during the backoff, so the manager is not held up. Because the forwarder cannot know whether
 the interrupted table arrived, it requests a full revalidation. Routes without
 an ASPA source context keep their stored ASPA verdict, as described in
@@ -2212,7 +2212,7 @@ failures and data expiry continue through the retry behavior below.
 
 The daemon emits exactly one structured fatal receipt. `task` and `outcome`
 name the primary observed result, preferring a recovered panic
-(`VrpManager`, `VrpForwarder`, `AspaForwarder`, or `RtrClient`);
+(`VrpManager`, `VrpForwarder`, or `RtrClient`);
 `panic_count` is the number of recovered panic results and
 `resolution_complete` is boolean. `first_observed` records the initial
 completion boundary as `<Task>:<outcome>`; it is context, not a claim of causal
@@ -4754,7 +4754,7 @@ batches run between messages.
 | `bgp_rpki_cache_connected{cache}` | Per-cache RTR session state: `1` while a session to that configured cache is established, `0` at startup and whenever it is down, whether or not a contribution is still retained (compare `bgp_rpki_cache_end_of_data_ready`) |
 | `bgp_rpki_rtr_client_restarts_total{cache}` | Times that cache's RTR client panicked and restarted its session. `0` from startup for each configured cache. The client retains data as for an ordinary disconnect and sends a Reset Query on the [ordinary retry schedule](#rpki-cache-unreachable) |
 | `bgp_rpki_rtr_record_limit_refusals_total{cache,limit}` | Times that cache's RTR session was refused for exceeding `max_records_per_cache` (`limit="per_cache"`) or `max_records_total` (`limit="total"`). The last accepted data stays until replaced or expired; `0` from startup for each configured cache and limit. `rbgp doctor` warns per cache and names the limit |
-| `bgp_rpki_task_restarts_total{task}` | Panics the VRP manager (`vrp_manager`) or a validation-table forwarder (`vrp_forwarder`, `aspa_forwarder`) recovered from in place. All three series are `0` from startup. BGP sessions are not affected and the validation tables in use are kept; see [RPKI subsystem task exits unexpectedly](#rpki-subsystem-task-exits-unexpectedly). `RpkiTaskRestarted` fires on any increase |
+| `bgp_rpki_task_restarts_total{task}` | Panics the VRP manager (`vrp_manager`) or the validation-table forwarder (`vrp_forwarder`) recovered from in place. Both series are `0` from startup. BGP sessions are not affected and the validation tables in use are kept; see [RPKI subsystem task exits unexpectedly](#rpki-subsystem-task-exits-unexpectedly). `RpkiTaskRestarted` fires on any increase |
 | `bgp_rpki_cache_resync_pending{cache}` | `1` while the VRP manager waits for a full table from that cache after losing one of its updates to a recovered panic, `0` otherwise and from startup. While `1`, until its expire, validation uses the cache's last applied VRPs and ASPAs, unrefreshed (`bgp_rpki_cache_end_of_data_age_seconds{cache}` is their age); after it the cache contributes nothing and the gauge stays `1` until the full table is applied. `RpkiCacheResyncPending` fires after 15 minutes |
 | `bgp_rpki_cache_end_of_data_age_seconds{cache}` | Seconds since the cache's last accepted End of Data, computed at scrape time from a monotonic clock (the age `rbgp rpki caches` shows). Absent until the first End of Data and after a flush or expiry; advances through an ordinary disconnect. Subtract this age from the effective expire interval only when both refer to the same transaction |
 | `bgp_aspa_records` | ASPA customer records loaded in the merged table. Renamed from `bgp_aspa_records_total` (a gauge must not carry the counter `_total` suffix) |
@@ -4918,7 +4918,7 @@ rustbgpd uses structured logging: JSON under `log_format = "json"` (the
 | `RPKI subsystem task exited unexpectedly` | ERROR | Fatal — coordinated shutdown follows |
 | `RTR client panicked; restarting its session with the held data retained` | ERROR | One cache's RTR client panicked (`server`). It retries when the retry interval ends or retained data expires, whichever comes first. Not fatal |
 | `VRP manager panicked handling a message; continuing with its state as before it` | ERROR | The VRP manager lost one message (`what`, `server`) to a panic; validation data is as before it, and a cache whose data update was lost resynchronizes with a Reset Query. Not fatal |
-| `validation-table forwarder panicked; forwarding the latest table again in full` | ERROR | A validation-table forwarder panicked; after `restart_in_ms` it forwards the latest table again and the RIB revalidates once. Not fatal |
+| `validation-table forwarder panicked; forwarding the latest table again in full` | ERROR | The validation-table forwarder panicked; after `restart_in_ms` it forwards the latest tables again and the RIB revalidates once. Not fatal |
 | `data held for a cache awaiting resynchronization reached its expiry` | WARN | A resync-pending cache (`server`) delivered no full table before its held data expired; that data now leaves the tables |
 | `serial delta dropped: cache is awaiting resynchronization` | WARN | A serial delta from a resync-pending cache (`server`) was discarded; its full table replaces the held data |
 | `BGP listener task exited unexpectedly` | ERROR | Fatal — coordinated shutdown follows |

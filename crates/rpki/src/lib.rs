@@ -80,7 +80,8 @@ pub use rtr_client::{
 pub use vrp::{CoveringVrp, CoveringVrps, MAX_COVERING_VRPS, VrpEntry, VrpTable};
 pub use vrp_manager::{
     AcceptedCacheState, AspaTableUpdate, CacheInventoryAttachment, CacheList, CacheQueryError,
-    CacheQueryHandle, CacheState, CacheUpdateHandle, RpkiTableUpdate, VrpManager,
+    CacheQueryHandle, CacheState, CacheUpdateHandle, RpkiTableUpdate, ValidationTableUpdate,
+    VrpManager,
 };
 
 /// Resolve the RFC 6811 §2 route origin ASN for RPKI origin validation.

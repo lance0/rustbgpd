@@ -907,9 +907,12 @@ fn rpki_update(
     table: &[rustbgpd_rpki::VrpEntry],
     delta: Option<Vec<rustbgpd_rpki::VrpEntry>>,
 ) {
-    manager.handle_update(RibUpdate::RpkiCacheUpdate {
-        table: Arc::new(rustbgpd_rpki::VrpTable::new(table.to_vec())),
-        delta,
+    manager.handle_update(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::RpkiTableUpdate {
+            table: Arc::new(rustbgpd_rpki::VrpTable::new(table.to_vec())),
+            delta,
+        }
+        .into(),
         admission: None,
     });
 }
@@ -994,17 +997,20 @@ fn aspa_row(source: Ipv4Addr, octet: u8, path: Vec<u32>) -> Route {
 }
 
 fn aspa_update(manager: &mut RibManager, records: &[(u32, u32)]) {
-    manager.handle_update(RibUpdate::AspaTableUpdate {
-        table: Arc::new(rustbgpd_rpki::AspaTable::new(
-            records
-                .iter()
-                .map(|&(customer_asn, provider)| rustbgpd_rpki::AspaRecord {
-                    customer_asn,
-                    provider_asns: vec![provider],
-                })
-                .collect(),
-        )),
-        changed_customer_asns: None,
+    manager.handle_update(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::AspaTableUpdate {
+            table: Arc::new(rustbgpd_rpki::AspaTable::new(
+                records
+                    .iter()
+                    .map(|&(customer_asn, provider)| rustbgpd_rpki::AspaRecord {
+                        customer_asn,
+                        provider_asns: vec![provider],
+                    })
+                    .collect(),
+            )),
+            changed_customer_asns: None,
+        }
+        .into(),
         admission: None,
     });
 }

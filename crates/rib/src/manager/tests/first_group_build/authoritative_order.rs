@@ -456,14 +456,17 @@ async fn rpki_refresh_behind_accepted_reload_revalidates_a_staged_prefix() {
     );
     reload
         .primary
-        .try_send(RibUpdate::RpkiCacheUpdate {
-            table: Arc::new(VrpTable::new(vec![VrpEntry {
-                prefix: IpAddr::V4(prefix.addr),
-                prefix_len: 32,
-                max_len: 32,
-                origin_asn: 65001,
-            }])),
-            delta: None,
+        .try_send(RibUpdate::ValidationTables {
+            update: rustbgpd_rpki::RpkiTableUpdate {
+                table: Arc::new(VrpTable::new(vec![VrpEntry {
+                    prefix: IpAddr::V4(prefix.addr),
+                    prefix_len: 32,
+                    max_len: 32,
+                    origin_asn: 65001,
+                }])),
+                delta: None,
+            }
+            .into(),
             admission: None,
         })
         .unwrap();

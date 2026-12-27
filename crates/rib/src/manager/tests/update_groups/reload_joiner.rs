@@ -697,19 +697,20 @@ impl Run {
             }
             PrivateDeparts => self.send(private_down()),
             Validation => {
-                let table = Arc::new(rustbgpd_rpki::VrpTable::new(vec![]));
-                let (delta, admission) = (None, None);
-                self.send(RibUpdate::RpkiCacheUpdate {
-                    table,
-                    delta,
-                    admission,
-                });
-                let table = Arc::new(rustbgpd_rpki::AspaTable::new(vec![]));
-                let (changed_customer_asns, admission) = (None, None);
-                self.send(RibUpdate::AspaTableUpdate {
-                    table,
-                    changed_customer_asns,
-                    admission,
+                let vrps = rustbgpd_rpki::RpkiTableUpdate {
+                    table: Arc::new(rustbgpd_rpki::VrpTable::new(vec![])),
+                    delta: None,
+                };
+                let aspas = rustbgpd_rpki::AspaTableUpdate {
+                    table: Arc::new(rustbgpd_rpki::AspaTable::new(vec![])),
+                    changed_customer_asns: None,
+                };
+                self.send(RibUpdate::ValidationTables {
+                    update: rustbgpd_rpki::ValidationTableUpdate {
+                        vrps: Some(vrps),
+                        aspas: Some(aspas),
+                    },
+                    admission: None,
                 });
             }
             Routes | ReadyReconciles(_) => {

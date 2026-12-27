@@ -287,9 +287,12 @@ async fn rpki_revalidation_over_4096_routes_keeps_the_first_build() {
         max_len: 32,
         origin_asn: 65009,
     };
-    manager.handle_update(RibUpdate::RpkiCacheUpdate {
-        table: Arc::new(VrpTable::new(vec![vrp.clone()])),
-        delta: Some(vec![vrp]),
+    manager.handle_update(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::RpkiTableUpdate {
+            table: Arc::new(VrpTable::new(vec![vrp.clone()])),
+            delta: Some(vec![vrp]),
+        }
+        .into(),
         admission: None,
     });
     let mut validation_pages = 0usize;
@@ -408,16 +411,19 @@ async fn aspa_update_over_4096_routes_keeps_the_first_build() {
     };
     assert_eq!(valid(&m), 0);
     let mut build = start_bulk_build(&mut m, &DUAL);
-    m.handle_update(RibUpdate::AspaTableUpdate {
-        table: Arc::new(AspaTable::new(
-            (65002..=65004)
-                .map(|customer_asn| AspaRecord {
-                    customer_asn,
-                    provider_asns: vec![customer_asn - 1],
-                })
-                .collect(),
-        )),
-        changed_customer_asns: None,
+    m.handle_update(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::AspaTableUpdate {
+            table: Arc::new(AspaTable::new(
+                (65002..=65004)
+                    .map(|customer_asn| AspaRecord {
+                        customer_asn,
+                        provider_asns: vec![customer_asn - 1],
+                    })
+                    .collect(),
+            )),
+            changed_customer_asns: None,
+        }
+        .into(),
         admission: None,
     });
     // Validation gets one page before registration on ordinary actor turns.

@@ -265,7 +265,7 @@ async fn rfc_rule_rtr_no_data_does_not_block_other_cache() {
             RTR_VERSION,
         )
         .await;
-        let table = rx.recv().await.unwrap().table;
+        let table = rx.recv().await.unwrap().vrps.unwrap().table;
         let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 1), 32));
         assert_eq!(table.validate(&prefix, 65001), RpkiValidation::Valid);
         let (mut retry, _) = first.accept().await.unwrap();

@@ -20,8 +20,8 @@ use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
 use rustbgpd_rpki::{
-    AspaRecord, AspaTable, AspaTableUpdate, CacheInventoryAttachment, CacheQueryHandle,
-    RecordBudget, RpkiTableUpdate, RtrClient, RtrClientConfig, VrpEntry, VrpManager, VrpTable,
+    AspaRecord, AspaTable, CacheInventoryAttachment, CacheQueryHandle, RecordBudget, RtrClient,
+    RtrClientConfig, ValidationTableUpdate, VrpEntry, VrpManager, VrpTable,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UnixStream};
@@ -176,8 +176,7 @@ struct Cache<'a> {
     refused: bool,
     queries: CacheQueryHandle,
     budget: Arc<RecordBudget>,
-    vrp_rx: mpsc::Receiver<RpkiTableUpdate>,
-    aspa_rx: mpsc::Receiver<AspaTableUpdate>,
+    table_rx: mpsc::Receiver<ValidationTableUpdate>,
     vrps: Arc<VrpTable>,
     aspas: Arc<AspaTable>,
 }
@@ -192,11 +191,13 @@ impl Cache<'_> {
     /// Compare what the manager publishes with what the client must hold.
     async fn check(&mut self) {
         tokio::time::sleep(SETTLE).await;
-        while let Ok(update) = self.vrp_rx.try_recv() {
-            self.vrps = update.table;
-        }
-        while let Ok(update) = self.aspa_rx.try_recv() {
-            self.aspas = update.table;
+        while let Ok(update) = self.table_rx.try_recv() {
+            if let Some(vrps) = update.vrps {
+                self.vrps = vrps.table;
+            }
+            if let Some(aspas) = update.aspas {
+                self.aspas = aspas.table;
+            }
         }
         let list = self.queries.list().await.expect("the manager runs");
         let now = Instant::now();
@@ -396,9 +397,8 @@ impl Cache<'_> {
 async fn run(script: &[u8]) {
     let server = SocketAddr::from(([192, 0, 2, 1], 323));
     let (attachment, handle, queries) = CacheInventoryAttachment::new([server]);
-    let (vrp_tx, vrp_rx) = mpsc::channel(1_024);
-    let (aspa_tx, aspa_rx) = mpsc::channel(1_024);
-    let manager = VrpManager::new(attachment, vrp_tx).with_aspa_tx(aspa_tx);
+    let (table_tx, table_rx) = mpsc::channel(1_024);
+    let manager = VrpManager::new(attachment, table_tx);
     let manager = tokio::spawn(manager.run());
     let budget = RecordBudget::new(RECORD_LIMIT);
     let config = RtrClientConfig {
@@ -436,8 +436,7 @@ async fn run(script: &[u8]) {
         refused: false,
         queries,
         budget,
-        vrp_rx,
-        aspa_rx,
+        table_rx,
         vrps: Arc::new(Database::default().vrp_table()),
         aspas: Arc::new(Database::default().aspa_table()),
     };

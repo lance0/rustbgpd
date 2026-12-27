@@ -4795,12 +4795,7 @@ mod tests {
         let (mut cache, _) = accepted.unwrap();
         let (attachment, vrp_tx, _queries) = CacheInventoryAttachment::new([addr]);
         let (rib_tx, mut rib_rx) = mpsc::channel(8);
-        let (aspa_tx, mut aspa_rx) = mpsc::channel(8);
-        let manager = tokio::spawn(
-            VrpManager::new(attachment, rib_tx)
-                .with_aspa_tx(aspa_tx)
-                .run(),
-        );
+        let manager = tokio::spawn(VrpManager::new(attachment, rib_tx).run());
         let mut client = zero_retry_client(addr, vrp_tx);
         let mut read_buf = [0u8; 8192];
         let mut parse_buf = Vec::new();
@@ -4832,8 +4827,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read_pdu(&mut cache).await, RtrPdu::ResetQuery);
-        assert_eq!(rib_rx.recv().await.unwrap().table.len(), 1);
-        assert_eq!(aspa_rx.recv().await.unwrap().table.len(), 1);
+        let update = rib_rx.recv().await.unwrap();
+        assert_eq!(update.vrps.unwrap().table.len(), 1);
+        assert_eq!(update.aspas.unwrap().table.len(), 1);
         let accepted_at = client.last_end_of_data_at;
         let epoch = client.epoch;
         let timers = (
@@ -4903,8 +4899,9 @@ mod tests {
             assert!(client.last_end_of_data_at.is_none());
             assert!(client.epoch.is_none());
             assert_eq!(client.held_records, 0);
-            assert!(rib_rx.recv().await.unwrap().table.is_empty());
-            assert!(aspa_rx.recv().await.unwrap().table.is_empty());
+            let update = rib_rx.recv().await.unwrap();
+            assert!(update.vrps.unwrap().table.is_empty());
+            assert!(update.aspas.unwrap().table.is_empty());
         } else {
             result.unwrap();
             assert!(client.data_expires_at.unwrap() > expiry);
@@ -6900,12 +6897,7 @@ mod tests {
 
         let (attachment, vrp_tx, _queries) = CacheInventoryAttachment::new([addr_a, addr_b]);
         let (rib_tx, mut rib_rx) = mpsc::channel(16);
-        let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
-        let manager_handle = tokio::spawn(
-            VrpManager::new(attachment, rib_tx)
-                .with_aspa_tx(aspa_tx)
-                .run(),
-        );
+        let manager_handle = tokio::spawn(VrpManager::new(attachment, rib_tx).run());
 
         // expire 3600: the flush below must be eager, not expiry.
         let client_a = zero_retry_client(addr_a, vrp_tx.clone());
@@ -6942,17 +6934,13 @@ mod tests {
             ],
         )
         .await;
-        let table = timeout(Duration::from_secs(2), rib_rx.recv())
+        let update = timeout(Duration::from_secs(2), rib_rx.recv())
             .await
             .unwrap()
-            .unwrap()
-            .table;
+            .unwrap();
+        let table = update.vrps.unwrap().table;
         assert_eq!(table.len(), 1);
-        let aspa_table = timeout(Duration::from_secs(2), aspa_rx.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .table;
+        let aspa_table = update.aspas.unwrap().table;
         assert_eq!(aspa_table.len(), 1);
 
         // Cache B: a different VRP.
@@ -6979,11 +6967,11 @@ mod tests {
             ],
         )
         .await;
-        let table = timeout(Duration::from_secs(2), rib_rx.recv())
+        let update = timeout(Duration::from_secs(2), rib_rx.recv())
             .await
             .unwrap()
-            .unwrap()
-            .table;
+            .unwrap();
+        let table = update.vrps.unwrap().table;
         assert_eq!(table.len(), 2);
 
         let route_a = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24));
@@ -7004,19 +6992,15 @@ mod tests {
 
         // A's data — and only A's — is flushed immediately: validation
         // flips to NotFound for the A-only route, B's stays Valid.
-        let table = timeout(Duration::from_secs(2), rib_rx.recv())
+        let update = timeout(Duration::from_secs(2), rib_rx.recv())
             .await
             .unwrap()
-            .unwrap()
-            .table;
+            .unwrap();
+        let table = update.vrps.unwrap().table;
         assert_eq!(table.len(), 1);
         assert_eq!(table.validate(&route_a, 65001), RpkiValidation::NotFound);
         assert_eq!(table.validate(&route_b, 65002), RpkiValidation::Valid);
-        let aspa_table = timeout(Duration::from_secs(2), aspa_rx.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .table;
+        let aspa_table = update.aspas.unwrap().table;
         assert!(aspa_table.is_empty());
 
         handle_a.abort();
@@ -7406,7 +7390,7 @@ mod tests {
         let (mut stream, _) = listener.accept().await.unwrap();
         assert_eq!(read_pdu(&mut stream).await, RtrPdu::ResetQuery);
         write_pdus(&mut stream, &host_prefixes_and_end_of_data(100, &[1])).await;
-        assert_eq!(table_rx.recv().await.unwrap().table.len(), 1);
+        assert_eq!(table_rx.recv().await.unwrap().vrps.unwrap().table.len(), 1);
 
         notify_and_expect_serial_query(&mut stream, 101, 100).await;
         write_pdus(&mut stream, &host_prefixes_and_end_of_data(101, &[2])).await;
@@ -7423,7 +7407,7 @@ mod tests {
         // The next table the manager publishes is the resynchronized one:
         // the retained data was neither flushed nor changed in between.
         write_pdus(&mut stream2, &host_prefixes_and_end_of_data(101, &[3, 4])).await;
-        let table = table_rx.recv().await.unwrap().table;
+        let table = table_rx.recv().await.unwrap().vrps.unwrap().table;
         let state = |last| {
             let host = rustbgpd_wire::Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, last), 32);
             table.validate(&rustbgpd_wire::Prefix::V4(host), 65001)
@@ -7531,7 +7515,7 @@ mod tests {
         let (mut stream, _) = listener.accept().await.unwrap();
         assert_eq!(read_pdu(&mut stream).await, RtrPdu::ResetQuery);
         write_pdus(&mut stream, &timed_table(100, &[1], 5, 600)).await;
-        assert_eq!(table_rx.recv().await.unwrap().table.len(), 1);
+        assert_eq!(table_rx.recv().await.unwrap().vrps.unwrap().table.len(), 1);
 
         faults.store(1, Ordering::SeqCst);
         notify_and_expect_serial_query(&mut stream, 101, 100).await;
@@ -7550,7 +7534,7 @@ mod tests {
         assert!(table_rx.try_recv().is_err(), "nothing published while held");
 
         write_pdus(&mut stream, &timed_table(101, &[2, 3], 5, 600)).await;
-        let update = table_rx.recv().await.unwrap();
+        let update = table_rx.recv().await.unwrap().vrps.unwrap();
         let mut delta = update
             .delta
             .expect("the replacing table carries its difference");
@@ -7587,7 +7571,7 @@ mod tests {
         let (mut stream, _) = listener.accept().await.unwrap();
         assert_eq!(read_pdu(&mut stream).await, RtrPdu::ResetQuery);
         write_pdus(&mut stream, &timed_table(100, &[1], 7, 120)).await;
-        assert_eq!(table_rx.recv().await.unwrap().table.len(), 1);
+        assert_eq!(table_rx.recv().await.unwrap().vrps.unwrap().table.len(), 1);
         let accepted_at = TokioInstant::now();
 
         // Every later table is lost: the cache arms one fault per answer.
@@ -7617,6 +7601,8 @@ mod tests {
         let update = timeout(Duration::from_secs(1000), table_rx.recv())
             .await
             .expect("the held data was never dropped")
+            .unwrap()
+            .vrps
             .unwrap();
         assert_eq!(
             accepted_at.elapsed(),
@@ -7675,6 +7661,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
+            .vrps
+            .unwrap()
             .table;
         assert_eq!(held.validate(&v4_pfx(p0), 65001), RpkiValidation::Valid);
 
@@ -7708,6 +7696,8 @@ mod tests {
         let recovered = timeout(Duration::from_secs(2), table_rx.recv())
             .await
             .unwrap()
+            .unwrap()
+            .vrps
             .unwrap();
         assert_eq!(recovered.delta.map(|changed| changed.len()), Some(1));
         let recovered = recovered.table;

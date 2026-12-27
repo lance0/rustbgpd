@@ -120,8 +120,7 @@ fn applies_before_writer(next: &RibUpdate) -> bool {
         | RibUpdate::BeginRouteRefresh { .. }
         | RibUpdate::EndRouteRefresh { .. }
         | RibUpdate::RouteRefreshTimeout { .. }
-        | RibUpdate::RpkiCacheUpdate { .. }
-        | RibUpdate::AspaTableUpdate { .. }
+        | RibUpdate::ValidationTables { .. }
         | RibUpdate::InjectFlowSpec { .. }
         | RibUpdate::WithdrawFlowSpec { .. }
         | RibUpdate::InjectLeasedFlowSpec { .. }

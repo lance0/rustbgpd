@@ -1492,8 +1492,8 @@ pub struct RibManager {
     /// Current RPKI VRP table for origin validation. `None` = no RPKI data.
     vrp_table: Option<Arc<VrpTable>>,
     validation_walk: Option<Box<vrp_validation::ValidationWalk>>,
-    /// One admitted snapshot per kind behind an older startup release.
-    waiting_validation: VecDeque<RibUpdate>,
+    /// The admitted table change behind an older startup release.
+    waiting_validation: Option<Box<RibUpdate>>,
     /// Current ASPA table for path verification. `None` = no ASPA data.
     aspa_table: Option<Arc<rustbgpd_rpki::AspaTable>>,
     route_events_tx: broadcast::Sender<Arc<RouteEvent>>,
@@ -4146,7 +4146,7 @@ impl RibManager {
             local_as: None,
             vrp_table: None,
             validation_walk: None,
-            waiting_validation: VecDeque::new(),
+            waiting_validation: None,
             aspa_table: None,
             route_events_tx,
             fib_candidate_changes_tx: watch::channel(0).0,
@@ -6380,9 +6380,9 @@ impl RibManager {
         if self.validation_waits(&primary.update) {
             // Count admission against due timers now. Keep the envelope
             // (including its permit) off the FIFO until delivery finishes.
-            if self.release_owns_selection() && !self.validation_queued(&primary.update) {
+            if self.release_owns_selection() && self.waiting_validation.is_none() {
                 self.charge_primary_admission();
-                self.waiting_validation.push_back(primary.update);
+                self.waiting_validation = Some(Box::new(primary.update));
             } else {
                 self.parked.put_classified(primary);
             }
@@ -6689,7 +6689,7 @@ impl RibManager {
         let mut unit = PrimaryUnit::Applied;
         if !self.traced_route_chunk() {
             let parked = self.first_group_deferred_intents.len();
-            let caches = self.waiting_validation.len();
+            let cache_waited = self.waiting_validation.is_some();
             // A read-ahead that hashed rows or probed tables takes this
             // unit: it admits nothing and serves the queries below.
             let (update, read, fifo) = match self.take_overtake(RibInboundOvertakeSeam::Drain) {
@@ -6721,7 +6721,7 @@ impl RibManager {
             } else if read {
                 unit = PrimaryUnit::ReadAhead;
             } else if parked == self.first_group_deferred_intents.len()
-                && caches == self.waiting_validation.len()
+                && cache_waited == self.waiting_validation.is_some()
             {
                 return None;
             }
@@ -8041,19 +8041,8 @@ impl RibManager {
                     self.ensure_all_route_pages_advanced(peer, page_versions);
                 }
             }
-            RibUpdate::RpkiCacheUpdate {
-                table,
-                delta,
-                admission,
-            } => {
-                self.start_vrp_walk(table, delta, admission);
-            }
-            RibUpdate::AspaTableUpdate {
-                table,
-                changed_customer_asns,
-                admission,
-            } => {
-                self.start_aspa_walk(table, changed_customer_asns, admission);
+            RibUpdate::ValidationTables { update, admission } => {
+                self.start_validation_walk(update, admission);
             }
             RibUpdate::InjectFlowSpec { route, reply } => self.handle_inject_flowspec(route, reply),
             RibUpdate::InjectLeasedFlowSpec {

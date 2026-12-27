@@ -4933,31 +4933,17 @@ pub enum RibUpdate {
         /// Subsequent address family identifier.
         safi: Safi,
     },
-    /// RPKI cache update — new VRP table for origin validation.
-    RpkiCacheUpdate {
-        /// The new VRP table snapshot.
-        table: Arc<VrpTable>,
-        /// VRP entries announced or withdrawn since the previously
-        /// distributed snapshot (see [`rustbgpd_rpki::RpkiTableUpdate`]).
-        /// `Some` scopes revalidation to routes covered by these entries;
-        /// `None` forces a full revalidation of every Adj-RIB-In.
-        delta: Option<Vec<rustbgpd_rpki::VrpEntry>>,
-        /// The sender's admission permit, released when the RIB has applied
-        /// the update. A sender that waits for it keeps at most one VRP table
-        /// queued in the mailbox and coalesces newer ones meanwhile.
-        admission: Option<tokio::sync::OwnedSemaphorePermit>,
-    },
-    /// ASPA cache update — new ASPA table for path verification.
-    AspaTableUpdate {
-        /// The new ASPA table snapshot.
-        table: Arc<AspaTable>,
-        /// Customer ASNs changed by an incremental RTR update. `Some` supplies
-        /// scope usable only when a prior distributed ASPA baseline exists.
-        /// `None` requests full revalidation. The first installed table always
-        /// revalidates fully regardless of this payload.
-        changed_customer_asns: Option<crate::fast_hash::AspaAsnSet>,
-        /// The sender's admission permit, as for
-        /// [`RibUpdate::RpkiCacheUpdate`].
+    /// The RPKI caches changed one or both validation tables. Tables that
+    /// changed together arrive together, so that no route is judged with a
+    /// pair that never existed.
+    ValidationTables {
+        /// The new tables. The first table of a kind always revalidates in
+        /// full, whatever scope comes with it.
+        update: rustbgpd_rpki::ValidationTableUpdate,
+        /// The sender's admission permit, released when the RIB has published
+        /// the last route the update changed. A sender that waits for it
+        /// keeps at most one update queued in the mailbox and coalesces newer
+        /// ones meanwhile.
         admission: Option<tokio::sync::OwnedSemaphorePermit>,
     },
     /// Inject a locally-originated `FlowSpec` route.
@@ -5664,9 +5650,7 @@ impl RibUpdate {
             | Self::WithdrawGuardedFlowSpec { .. }
             | Self::InjectEvpn { .. }
             | Self::WithdrawEvpn { .. } => RibActorTurnKind::Injection,
-            Self::RpkiCacheUpdate { .. } | Self::AspaTableUpdate { .. } => {
-                RibActorTurnKind::Validation
-            }
+            Self::ValidationTables { .. } => RibActorTurnKind::Validation,
             Self::PublishDampeningOwners { .. }
             | Self::PrepareDampeningEnable { .. }
             | Self::CompleteDampeningEnable { .. } => RibActorTurnKind::Dampening,

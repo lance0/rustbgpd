@@ -1659,15 +1659,21 @@ fn bench_announce_validation(c: &mut Criterion) {
                             RibManager::new(rx, query_rx, None, None, BgpMetrics::new());
                         manager.bench_register_restarted_source(peer);
                         if arm != "table_off" {
-                            tx.try_send(RibUpdate::RpkiCacheUpdate {
-                                table: Arc::clone(&vrps),
-                                delta: None,
+                            tx.try_send(RibUpdate::ValidationTables {
+                                update: rustbgpd_rpki::RpkiTableUpdate {
+                                    table: Arc::clone(&vrps),
+                                    delta: None,
+                                }
+                                .into(),
                                 admission: None,
                             })
                             .unwrap();
-                            tx.try_send(RibUpdate::AspaTableUpdate {
-                                table: Arc::clone(&aspa),
-                                changed_customer_asns: None,
+                            tx.try_send(RibUpdate::ValidationTables {
+                                update: rustbgpd_rpki::AspaTableUpdate {
+                                    table: Arc::clone(&aspa),
+                                    changed_customer_asns: None,
+                                }
+                                .into(),
                                 admission: None,
                             })
                             .unwrap();

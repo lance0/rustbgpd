@@ -49,7 +49,7 @@ fn note_ended_passes(manager: &RibManager) {
     let waiting = [
         manager.parked.len(),
         manager.pending_route_batches.len(),
-        manager.waiting_validation.len(),
+        usize::from(manager.waiting_validation.is_some()),
         manager.first_group_deferred_intents.len(),
         manager.release_general_reads.len(),
         manager.release_primary_reads.len(),

@@ -455,7 +455,7 @@ impl Arm {
         // A walk that goes on can still change exports, and a gate withholds
         // routes without a denial.
         self.judged = self.m.validation_walk.is_some()
-            || !self.m.waiting_validation.is_empty()
+            || self.m.waiting_validation.is_some()
             || self.m.conditional_gate(peer_v4(ip), false, None).is_some();
         self.m
             .handle_update(own_up(ip, self.sid, tx, fams.to_vec(), pcb, pol));
@@ -561,14 +561,17 @@ impl Arm {
                     });
             }
             Event::Vrps(table) => {
-                let update = RibUpdate::RpkiCacheUpdate {
-                    table: Arc::clone(table),
-                    delta: None,
+                let update = RibUpdate::ValidationTables {
+                    update: rustbgpd_rpki::RpkiTableUpdate {
+                        table: Arc::clone(table),
+                        delta: None,
+                    }
+                    .into(),
                     admission: None,
                 };
-                // As the actor's intake does.
+                // The forwarder merges what waits into one update.
                 if self.m.validation_waits(&update) {
-                    self.m.waiting_validation.push_back(update);
+                    self.m.waiting_validation = Some(Box::new(update));
                 } else {
                     self.m.handle_update(update);
                 }

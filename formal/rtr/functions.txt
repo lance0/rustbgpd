@@ -1,4 +1,4 @@
-reviewed: f558c12e95e05f7c
+reviewed: 77ec6c20fdf9a62f
 crates/rpki/src/rtr_client.rs RtrClient::take_resync_request 8cd18a63826d7f92
 crates/rpki/src/rtr_client.rs RtrClient::prepare_fresh_connection_attempt adc18fd55ddb2362
 crates/rpki/src/rtr_client.rs RtrClient::v2_reprobe_due 3710590d14df097a
@@ -25,4 +25,4 @@ crates/rpki/src/vrp_manager.rs VrpManager::handle_enhanced_update dc741d55cac488
 crates/rpki/src/vrp_manager.rs VrpManager::discard_if_expired 207cf4c9c67436f5
 crates/rpki/src/vrp_manager.rs VrpManager::handle_accepted_update 0f418ce27192facf
 crates/rpki/src/vrp_manager.rs VrpManager::accept ac2becfb3747890b
-crates/rpki/src/vrp_manager.rs VrpManager::commit d0a595faa8be368d
+crates/rpki/src/vrp_manager.rs VrpManager::commit d5605f211661590f

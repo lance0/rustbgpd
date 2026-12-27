@@ -216,22 +216,25 @@ async fn new_data_reaches_a_restarted_peers_routes_before_and_after_end_of_rib()
     }
 }
 async fn publish(rib: &mpsc::Sender<RibUpdate>, s: &ValidationSnapshot) {
-    let fence = Arc::new(tokio::sync::Semaphore::new(2));
-    for message in [
-        RibUpdate::RpkiCacheUpdate {
-            table: s.vrp_table.clone().unwrap(),
-            delta: None,
-            admission: Some(fence.clone().try_acquire_owned().unwrap()),
+    let fence = Arc::new(tokio::sync::Semaphore::new(1));
+    let vrps = rustbgpd_rpki::RpkiTableUpdate {
+        table: s.vrp_table.clone().unwrap(),
+        delta: None,
+    };
+    let aspas = rustbgpd_rpki::AspaTableUpdate {
+        table: s.aspa_table.clone().unwrap(),
+        changed_customer_asns: None,
+    };
+    rib.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::ValidationTableUpdate {
+            vrps: Some(vrps),
+            aspas: Some(aspas),
         },
-        RibUpdate::AspaTableUpdate {
-            table: s.aspa_table.clone().unwrap(),
-            changed_customer_asns: None,
-            admission: Some(fence.clone().try_acquire_owned().unwrap()),
-        },
-    ] {
-        rib.send(message).await.unwrap();
-    }
-    drop(fence.acquire_many(2).await.unwrap());
+        admission: Some(fence.clone().try_acquire_owned().unwrap()),
+    })
+    .await
+    .unwrap();
+    drop(fence.acquire().await.unwrap());
 }
 
 async fn rows(rib: &mpsc::Sender<RibUpdate>, scope: rustbgpd_rib::RouteQueryScope) -> Delivered {
@@ -418,6 +421,88 @@ async fn both_tables_swap_and_expire_under_each_retention_mode() {
                 fresh(s, both(), 65004).await,
                 "local={local},keep={keep}"
             );
+        }
+    }
+}
+
+/// One cache transfer makes the origin Invalid and the provider authorized,
+/// or the reverse. Whichever delta comes first, and with every way to bring
+/// routes current, the RIB hears of no verdict that neither state gives.
+#[tokio::test]
+async fn a_change_of_both_tables_delivers_no_verdict_between_them() {
+    let permit_valid = |rpki: bool| PolicyStatement {
+        action: PolicyAction::Permit,
+        match_rpki_validation: rpki.then_some(RpkiValidation::Valid),
+        match_aspa_validation: (!rpki).then_some(AspaValidation::Valid),
+        ..deny_invalid_statement(rpki)
+    };
+    let either_valid = PolicyChain::new(vec![Policy {
+        entries: vec![permit_valid(true), permit_valid(false)],
+        default_action: PolicyAction::Deny,
+    }]);
+    // The first chain denies the route in both states, the second permits it.
+    for (chain, permitted) in [(both(), false), (either_valid, true)] {
+        for case in 0..16 {
+            let bit = |b: u32| case >> b & 1 == 1;
+            let (local, keep, swapped, aspa_first) = (bit(0), bit(1), bit(2), bit(3));
+            let context = format!("{permitted} {local} {keep} {swapped} {aspa_first}");
+            let mut states = [data(65099, 65002), data(65004, 65099)];
+            let mut deltas = [
+                changed_vrps(vec![vrp(VALID, 65099), vrp(VALID, 65004)]),
+                changed_asns(&[65004]),
+            ];
+            if swapped {
+                states.reverse();
+            }
+            if aspa_first {
+                deltas.reverse();
+            }
+            let [old, new] = states;
+            let mut f = fixture_with(old, chain.clone(), |c| {
+                c.local_revalidation = local;
+                c.retain_pre_policy = keep;
+            })
+            .await;
+            negotiate(&mut f.session, true, false);
+            send(&mut f, 65004).await;
+            let mut before = Delivered::new();
+            collect(&mut f, &mut before);
+            assert_eq!(!before.is_empty(), permitted, "{context}");
+            let after = fresh(new.clone(), chain.clone(), 65004).await;
+
+            f.validation.send_replace(new.clone());
+            let mut sent = before.clone();
+            for delta in deltas {
+                update(&mut f, local, new.clone(), delta).await.unwrap();
+                if !local && !keep {
+                    assert_eq!(f.next_refresh_request().await, Some(Afi::Ipv4));
+                    f.session.begin_refresh_accounting(V4.0, V4.1);
+                    send(&mut f, 65004).await;
+                    f.session.end_refresh_accounting(V4.0, V4.1);
+                }
+                f.drain().await;
+                while let Ok(update) = f.rib_rx.try_recv() {
+                    let RibUpdate::RoutesReceived {
+                        announced,
+                        withdrawn,
+                        ..
+                    } = update
+                    else {
+                        continue;
+                    };
+                    assert!(!permitted || withdrawn.is_empty(), "{context}: withdrawn");
+                    for row in &announced {
+                        let state = (row.validation_state, row.aspa_state);
+                        assert!(
+                            before.get(&row.prefix) == Some(&state)
+                                || after.get(&row.prefix) == Some(&state),
+                            "{context}: {state:?}, not {before:?} or {after:?}"
+                        );
+                        sent.insert(row.prefix, state);
+                    }
+                }
+            }
+            assert_eq!(sent, after, "{context}");
         }
     }
 }
