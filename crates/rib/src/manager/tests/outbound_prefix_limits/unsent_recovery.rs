@@ -224,6 +224,39 @@ fn a_recovery_counts_the_routes_it_looks_at() {
     }
 }
 
+/// A recovery of a client of a group counts the denied routes while it scans
+/// the table: they cost nothing after the scan.
+#[test]
+fn a_grouped_recovery_passes_the_denied_routes_once() {
+    const SCAN: &str = "limit_recovery_scan";
+    for mode in [ReceiverMode::Grouped, ReceiverMode::PerClientBest] {
+        let work = [300, 3000].map(|denied| {
+            let (mut manager, [peer, _], [mut out, _]) = clients(mode, &[]);
+            let policy = rpol_chain(DENY_TAGGED, &DatasetBindings::new());
+            manager
+                .replace_peer_export_policy_synchronously(peer, Some(policy))
+                .unwrap();
+            assert!(manager.grouped_member_of(peer).is_some(), "{mode:?}");
+            install(&mut manager, 1, limit_config(&[(peer, Some(4), None)], &[]));
+            let rows = (0..5 + denied).map(|n| route(FIRST_SOURCE, n, 100, n >= 5));
+            announce(&mut manager, peer_v4(FIRST_SOURCE), rows.collect());
+            settle_limit(&mut manager);
+            let mut sent = WireRows::new();
+            read_wire(&mut out, &mut sent);
+            assert_eq!(sent.len(), 4, "{mode:?}");
+            install(&mut manager, 2, limit_config(&[(peer, Some(9), None)], &[]));
+            let work = super::super::work_scaling::checkpoints_in(|| {
+                assert!(manager.drain_outbound_limit_recovery());
+            });
+            read_wire(&mut out, &mut sent);
+            assert_eq!(sent.len(), 5, "{mode:?}");
+            assert!(work[SCAN] >= denied as usize, "{mode:?}: {work:?}");
+            work["checkpoints"] - work[SCAN]
+        });
+        assert_eq!(work[0], work[1], "{mode:?}");
+    }
+}
+
 /// After a source has left, a client can still have more routes than the
 /// Loc-RIB: the withheld ones are found all the same.
 #[test]

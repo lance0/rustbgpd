@@ -1494,8 +1494,11 @@ impl RtrClient {
     fn handle_idle_pdus(&mut self, parse_buf: &mut Vec<u8>) -> Result<Option<QueryKind>, RtrError> {
         let mut next_query = None;
 
-        let phase = ResponsePhase::Idle(self.epoch.map(|e| e.session_id));
-        while let Some(pdu) = self.next_pdu(parse_buf, phase)? {
+        // A Cache Reset clears the epoch for the PDUs behind it in the buffer.
+        while let Some(pdu) = self.next_pdu(
+            parse_buf,
+            ResponsePhase::Idle(self.epoch.map(|e| e.session_id)),
+        )? {
             match pdu {
                 RtrPdu::SerialNotify { session_id, serial } => {
                     debug!(

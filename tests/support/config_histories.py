@@ -1806,7 +1806,7 @@ def main():
     parser.add_argument("--work", default="/dev/shm/cfh", help="scratch folder with a short path")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--count", type=int, default=1)
-    parser.add_argument("--jobs", type=int, default=4, help="histories at once, at most 5; they share six daemons")
+    parser.add_argument("--jobs", type=int, default=4, choices=range(1, 6), help="histories at once; they share six daemons")
     parser.add_argument("--ops", help="run only these steps, for example 0,3")
     parser.add_argument("--steps", help="run these kinds of steps instead of random ones")
     parser.add_argument("--also", help="run this kind of step after every other one, for example read-back")

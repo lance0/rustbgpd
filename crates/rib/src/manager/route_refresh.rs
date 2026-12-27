@@ -2193,7 +2193,7 @@ impl RibManager {
             // the send below. ORF disqualifies from grouping, so the
             // deferred-ORF withdraw sweep in the per-peer arm can never
             // apply to a grouped member.
-            let mut read = Vec::new();
+            let mut verdicts = Vec::new();
             if let Some(group) = self.group_ribs.get(&gid) {
                 // LAN-474: same per-target divergence as the join
                 // replay — source-suppressed entries skipped, announced
@@ -2205,7 +2205,7 @@ impl RibManager {
                     let unsent = room.map(|_| self.unsent_prefixes(peer, afi));
                     let rows = (whole.into_iter().flatten().map(|row| ((0, 0), row))).chain(
                         unsent.into_iter().flatten().filter_map(|(place, prefix)| {
-                            read.push(prefix);
+                            self.count_recovery_verdicts(group, peer, &prefix, &mut verdicts);
                             group.table.get(&prefix, 0).map(|row| (place, row))
                         }),
                     );
@@ -2293,7 +2293,7 @@ impl RibManager {
             if room.is_none() {
                 self.apply_group_join_counters(peer, gid, Some(family));
             } else {
-                self.apply_group_recovery_counters(peer, gid, &read);
+                self.bump_export_counters(peer, &verdicts);
             }
         } else {
             // Capacity recovery after the first scan is not a request to

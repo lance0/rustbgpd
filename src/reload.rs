@@ -2974,6 +2974,30 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         error!(error = %message, "reload pinning produced an invalid runtime configuration; refusing reload before any runtime actor mutation");
         return clean_reload_failure("reload.validate", message);
     }
+    // An EVPN change that waits for a restart leaves the running tables in
+    // place. `diff_config_with` checks the same; what only the coordinator can
+    // refuse is checked after its answer.
+    let conflict = if svd_pinned || !config::evpn_runtime_config_changed(&new_config, current) {
+        None
+    } else if evpn_runtime_apply.is_none()
+        || config::classify_evpn_runtime_change(current, &new_config).is_restart_required()
+    {
+        let mut held = new_config.clone();
+        match evpn_runtime_apply {
+            Some(apply) => apply.copy_committed_evpn_fields_to(&mut held),
+            None => copy_evpn_runtime_fields(&mut held, current),
+        }
+        held.validate_structure().err().map(|error| {
+            progress.pending_evpn_restart(current, &new_config);
+            config::pinned_config_error(&error)
+        })
+    } else {
+        config::fib_table_handoff_error(&new_config, current)
+    };
+    if let Some(message) = conflict {
+        error!(error = %message, "refusing the reload before any runtime change");
+        return clean_reload_failure("reload.validate", message);
+    }
 
     let dialout_targets = match config::gnmi_dialout_targets(&new_config) {
         Ok(targets) => targets,
@@ -3699,7 +3723,10 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                     target: String::new(),
                     error: ReloadStepError::Rejected(format!("{error:?}")),
                 };
+                // A conflict with the running EVPN tables hides the other
+                // edits from the diff; the check below names it.
                 if !progress.accepted_effect
+                    && new_config.validate_structure().is_ok()
                     && !config::diff_config_with(
                         current,
                         &new_config,
@@ -19765,50 +19792,142 @@ enforcement = "tier"
         );
     }
 
+    /// A moved `range` changes the listener's MD5 keys.
+    fn evpn_fib_file(blue: &str, green_vni: u32, fib_table: u32, range: &str) -> String {
+        let green = BLUE_IP_VRF
+            .replace("blue", "green")
+            .replace("vni = 5000", &format!("vni = {green_vni}"))
+            .replace("5000", "5001")
+            .replace("00:01", "00:02");
+        format!(
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+             [global.telemetry]\nlog_format = \"json\"\n{blue}{green}\n\
+             [[fib_tables]]\nname = \"edge\"\ntable_id = {fib_table}\nmetric = 200\n\
+             [peer_groups.edge]\nmd5_password = \"secret\"\n\
+             [[dynamic_neighbors]]\nprefix = \"{range}\"\npeer_group = \"edge\"\n\
+             remote_asn = 65002\n"
+        )
+    }
+
+    /// Reload `desired` over `initial`, which must be refused before the
+    /// listener, the FIB or the peer manager sees a change.
+    async fn refused_evpn_fib_reload(
+        initial: &Config,
+        desired: &str,
+        apply: Option<&EvpnRuntimeReloadApply>,
+        trace: &SighupReloadTraceHandle,
+    ) -> String {
+        let (peer_tx, mut peer_rx) = mpsc::channel(4);
+        let (fib_tx, mut fib_rx) = mpsc::channel(4);
+        let (accept_tx, _accept_rx) = mpsc::channel(1);
+        let listener =
+            rustbgpd_transport::BgpListener::bind("127.0.0.1:0".parse().unwrap(), accept_tx)
+                .await
+                .unwrap();
+        let handle = listener.tcp_ao_rotation_handle();
+        let listener_task = tokio::spawn(listener.run());
+        let plan = SighupReloadPlan {
+            running_cluster_id: None,
+            baseline_runtime: initial.clone(),
+            desired: AcceptedConfigSnapshot::from_config_for_test(load_config_from_toml(
+                "evpn-fib-desired",
+                desired,
+            )),
+            honor_redrive: HonorRedrive::default(),
+        };
+        let grpc = &initial.global.telemetry;
+        let outcome = tokio::select! {
+            outcome = reload_config_with_tcp_ao_recorded(
+                plan, grpc.grpc_tcp.as_ref(), grpc.grpc_uds.as_ref(), &peer_tx, None,
+                None, Some(&fib_tx), apply, Some(&handle), None, Some(Arc::clone(trace)),
+            ) => outcome,
+            _ = fib_rx.recv() => panic!("the FIB got the new tables"),
+            _ = peer_rx.recv() => panic!("the rest of the reload went on"),
+        };
+        listener_task.abort();
+        assert_eq!(handle.last_inbound_auth_request(), None);
+        let SighupReloadOutcome::CleanNoEffect(error) = outcome else {
+            panic!("{outcome:?}");
+        };
+        error.to_string()
+    }
+
     /// The EVPN edit is refused, and `[[fib_tables]]` asks for the kernel table
-    /// of an IP-VRF that therefore stays: nothing of the file may apply.
+    /// of an IP-VRF that therefore stays: nothing of the file may apply, not
+    /// even for a moment.
     #[tokio::test]
     async fn a_held_evpn_vrf_keeps_its_table_from_the_fib() {
-        let file = |blue: &str, green_vni: u32, fib_table: u32| {
-            let green = BLUE_IP_VRF
-                .replace("blue", "green")
-                .replace("vni = 5000", &format!("vni = {green_vni}"))
-                .replace("5000", "5001")
-                .replace("00:01", "00:02");
-            format!(
-                "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
-                 [global.telemetry]\nlog_format = \"json\"\n{blue}{green}\n\
-                 [[fib_tables]]\nname = \"edge\"\ntable_id = {fib_table}\nmetric = 200\n"
-            )
-        };
-        let initial = load_config_from_toml("evpn-fib-start", &file(BLUE_IP_VRF, 5001, 6000));
+        let initial = load_config_from_toml(
+            "evpn-fib-start",
+            &evpn_fib_file(BLUE_IP_VRF, 5001, 6000, "192.0.2.0/25"),
+        );
         // The new VNI of tenant-green needs a restart, so tenant-blue is not
         // removed either.
-        let desired = file("", 5002, 5000);
-        load_config_from_toml("evpn-fib-desired", &desired);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        std::fs::write(&path, &desired).unwrap();
-
+        let desired = evpn_fib_file("", 5002, 5000, "192.0.2.128/25");
         for coordinator in [true, false] {
             let apply = coordinator.then(|| evpn_reload_apply(&initial, Ok(())).0);
-            let (peer_tx, mut peer_rx) = mpsc::channel(4);
-            let (fib_tx, mut fib_rx) = mpsc::channel(4);
-            let outcome = tokio::select! {
-                outcome = reload_config_recorded(
-                    path.to_str().unwrap(), &initial, None, None, &peer_tx, Some(&fib_tx),
-                    apply.as_ref(), None,
-                ) => outcome,
-                _ = fib_rx.recv() => panic!("the FIB got the table of a running IP-VRF"),
-                _ = peer_rx.recv() => panic!("the rest of the reload went on"),
-            };
-            let SighupReloadOutcome::CleanNoEffect(error) = outcome else {
-                panic!("coordinator {coordinator}: {outcome:?}");
-            };
-            let message = error.to_string();
+            let trace = SighupReloadTraceHandle::default();
+            let message = refused_evpn_fib_reload(&initial, &desired, apply.as_ref(), &trace).await;
             for detail in ["reload.validate", "5000", "change both with a restart"] {
                 assert!(message.contains(detail), "{detail:?} in {message:?}");
             }
+            assert!(
+                (trace.lock().unwrap().pending_restart_required_fields)
+                    .contains("[[evpn_ip_vrfs]]")
+            );
+        }
+    }
+
+    /// Only the coordinator knows that it cannot remove tenant-blue now. The
+    /// refusal must name the table, not only the coordinator's error.
+    #[tokio::test]
+    async fn a_refused_evpn_change_names_the_table_that_the_fib_cannot_have() {
+        let initial = load_config_from_toml(
+            "evpn-fib-start",
+            &evpn_fib_file(BLUE_IP_VRF, 5001, 6000, "192.0.2.0/25"),
+        );
+        let desired = evpn_fib_file("", 5001, 5000, "192.0.2.0/25");
+        let refusal = crate::evpn_runtime_converger::DaemonEvpnRuntimeConvergeError::Failed(
+            rustbgpd_evpn::EvpnRuntimeConvergeError::new("rollback acknowledged"),
+        );
+        let (apply, _) = evpn_reload_apply(&initial, Err(refusal));
+        let trace = SighupReloadTraceHandle::default();
+        let message = refused_evpn_fib_reload(&initial, &desired, Some(&apply), &trace).await;
+        for detail in ["reload.validate", "tenant-blue", "table_id 5000"] {
+            assert!(message.contains(detail), "{detail:?} in {message:?}");
+        }
+    }
+
+    /// EVPN changes before the FIB. A new IP-VRF must not write to a kernel
+    /// table that the FIB still uses, so the FIB has to leave it first.
+    #[tokio::test]
+    async fn an_ip_vrf_cannot_take_a_fib_table_in_the_same_reload() {
+        let start = evpn_fib_file("", 5001, 5000, "192.0.2.0/25");
+        let moved = evpn_fib_file("", 5001, 6000, "192.0.2.0/25");
+        let end = evpn_fib_file(BLUE_IP_VRF, 5001, 6000, "192.0.2.0/25");
+        let initial = load_config_from_toml("evpn-fib-start", &start);
+        let (apply, coordinator) = evpn_reload_apply(&initial, Ok(()));
+        let generation = coordinator.lock().unwrap().model().generation();
+        let desired = end.replace("192.0.2.0/25", "192.0.2.128/25");
+        let trace = SighupReloadTraceHandle::default();
+        let message = refused_evpn_fib_reload(&initial, &desired, Some(&apply), &trace).await;
+        for detail in ["tenant-blue", "\"edge\"", "table_id 5000", "in one reload"] {
+            assert!(message.contains(detail), "{detail:?} in {message:?}");
+        }
+        assert_eq!(coordinator.lock().unwrap().model().generation(), generation);
+
+        let refusal = |from: &str, to: &str| {
+            let (from, to) = (
+                load_config_from_toml("from", from),
+                load_config_from_toml("to", to),
+            );
+            config::diff_config(&from, &to).reload_validation_error
+        };
+        let shown = refusal(&start, &desired).expect("the diff shows the conflict");
+        assert!(message.contains(&shown), "{shown:?} in {message:?}");
+        // One step at a time, and the other way around, where EVPN leaves first.
+        for (from, to) in [(&start, &moved), (&moved, &end), (&end, &start)] {
+            assert_eq!(refusal(from, to), None);
         }
     }
 }

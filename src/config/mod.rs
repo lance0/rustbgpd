@@ -3765,7 +3765,7 @@ impl EvpnRuntimeChangeClass {
         }
     }
 
-    const fn is_restart_required(self) -> bool {
+    pub(crate) const fn is_restart_required(self) -> bool {
         matches!(self, Self::RestartRequired)
     }
 }
@@ -6498,8 +6498,9 @@ pub fn diff_config_with(
     // credential field of a neighbor, so the credential files are not read
     // again: the peer manager compares on its own task, which must not wait
     // for a file system.
-    let reload_validation_error =
-        (reload_new.validate_structure().err()).map(|error| pinned_config_error(&error));
+    let reload_validation_error = (reload_new.validate_structure().err())
+        .map(|error| pinned_config_error(&error))
+        .or_else(|| fib_table_handoff_error(&reload_new, old));
     let neighbor_diff = diff_neighbors(&old.neighbors, &reload_new.neighbors);
 
     let old_map: HashMap<(&str, Option<&str>), &Neighbor> =
@@ -6807,7 +6808,7 @@ pub(crate) fn evpn_runtime_config_changed(old: &Config, new: &Config) -> bool {
         || old.evpn_core_isolation != new.evpn_core_isolation
 }
 
-fn classify_evpn_runtime_change(old: &Config, new: &Config) -> EvpnRuntimeChangeClass {
+pub(crate) fn classify_evpn_runtime_change(old: &Config, new: &Config) -> EvpnRuntimeChangeClass {
     if !evpn_runtime_config_changed(old, new) {
         return EvpnRuntimeChangeClass::Unchanged;
     }
@@ -7174,6 +7175,20 @@ pub(crate) fn pinned_config_error(error: &ConfigError) -> String {
         "{error}. This edit conflicts with the running value of a setting that waits for a \
          restart: change both with a restart"
     )
+}
+
+/// Why a reload cannot give a kernel table of the running `[[fib_tables]]` to
+/// an IP-VRF. It changes EVPN first and the FIB near its end, so both would
+/// write to the table, and they would stay so if a step in between fails.
+pub(crate) fn fib_table_handoff_error(new: &Config, running: &Config) -> Option<String> {
+    new.evpn_ip_vrfs.iter().find_map(|vrf| {
+        let table = (running.fib_tables.iter()).find(|table| table.table_id == vrf.table_id)?;
+        Some(format!(
+            "evpn_ip_vrfs[{}]: the running [[fib_tables]] entry {:?} still uses table_id {}. \
+             Move or remove that entry in one reload and add the IP-VRF in the next one",
+            vrf.name, table.name, vrf.table_id
+        ))
+    })
 }
 
 /// Profiles are named definitions; their declaration order has no runtime effect.
