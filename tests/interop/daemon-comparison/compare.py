@@ -7,8 +7,9 @@ Quick check after building the release daemon:
 Use a new output directory. Images must already be present, including
 ubuntu:24.04 and python:3.12-slim. Each lane saves its configs, frames.gz
 and tables.jsonl. A 'new' entry gives reference daemon, observer, family,
-route key, rustbgpd paths and reference paths. With --sessions the last two
-columns are expected and received paths. 'gone' means agreement again.
+route key and two path lists. For rr, rs, add and vpn in table mode these
+are rustbgpd and reference paths. Otherwise they are expected and received
+paths. 'gone' means agreement again.
 By default collect differences for analysis, not as a conformance verdict:
 vendors differ in route selection and capability support. FRR lacks RTC;
 the VPN role omits BIRD. Only x, y and late joiner z are observers.
@@ -29,6 +30,7 @@ import frr
 import gopeer
 import rustpeer
 from histories import transport6
+from roles import MODULES, lab
 
 HERE = Path(__file__).resolve().parent
 IMAGES = {
@@ -56,11 +58,14 @@ def lane(args, network, slot):
         for i, name in enumerate(IMAGES, 21)
         if name in args.daemons and not (args.role == "vpn" and name.startswith("bird"))
     }
+    scenario = lab(args.role)
     settings = dict(
         role=args.role,
+        sessions=args.sessions,
+        rtr_version=args.rtr_version,
         peers=peers,
         addresses={
-            d: transport6(ip) if d == "frr" and args.role != "vpn" else ip
+            d: transport6(ip) if d == "frr" and not scenario and args.role != "vpn" else ip
             for d, ip in addresses.items()
         },
         seeds=list(range(args.seed + slot, args.seed + args.count, args.sets)),
@@ -72,6 +77,15 @@ def lane(args, network, slot):
     owned = []
     daemons = {}
 
+    def render(name, module, endpoint, neighbors, kw, deny=False):
+        if scenario and hasattr(scenario, "render"):
+            return scenario.render(
+                name, args.role, endpoint, neighbors, sessions=args.sessions, deny=deny
+            )
+        return module.render(
+            args.role, endpoint, neighbors, sessions=args.sessions, deny=deny, **kw
+        )
+
     def apply(name, action):
         container, module, config, endpoint, neighbors, kw = daemons[name]
         if action == b"restart":
@@ -81,11 +95,10 @@ def lane(args, network, slot):
             raise ValueError(action)
         deny = action == b"deny"
         tmp = config.with_suffix(".next")
-        tmp.write_text(
-            module.render(args.role, endpoint, neighbors, sessions=True, deny=deny, **kw)
-        )
+        tmp.write_text(render(name, module, endpoint, neighbors, kw, deny))
         tmp.replace(config)
-        commands = module.reload_commands(args.role, endpoint, neighbors, deny=deny, **kw)
+        role = "vpn" if args.role == "evpn" else args.role
+        commands = module.reload_commands(role, endpoint, neighbors, deny=deny, **kw)
         if not commands:
             docker("kill", "--signal=HUP", container)
         for command in commands:
@@ -141,9 +154,7 @@ def lane(args, network, slot):
             # transport. Its router ID and the advertised next hops stay fixed.
             endpoint = settings["addresses"][name]
             neighbors = {p: transport6(v) for p, v in peers.items()} if ":" in endpoint else peers
-            config.write_text(
-                module.render(args.role, endpoint, neighbors, sessions=args.sessions, **kw)
-            )
+            config.write_text(render(name, module, endpoint, neighbors, kw))
             path = "/config/" + config.name
             options = ["-v", f"{folder}:/config:ro"]
             if ":" in endpoint:
@@ -151,6 +162,11 @@ def lane(args, network, slot):
             if name == "rust":
                 options.extend(["-v", f"{args.binary}:/lab/rustbgpd:ro", "-e", "RUST_LOG=warn"])
             command = module.command(path, **kw)
+            if module is frr:
+                if args.role == "mp":
+                    command.append("-x")
+                elif args.role in ("rpki-rs", "rpki-rr"):
+                    command.extend(["-M", "rpki"])
             if args.sessions and module in (gopeer, bird):
                 flag = "-r" if module is gopeer else "-R"
                 command = [
@@ -169,7 +185,7 @@ def lane(args, network, slot):
             path.chmod(0o666)
             thread = threading.Thread(target=control.serve_forever, daemon=True)
             thread.start()
-        script = "sessions.py" if args.sessions else "speaker.py"
+        script = ["roles.py", args.role] if scenario else ["sessions.py" if args.sessions else "speaker.py"]
         driver = start(
             "speaker",
             f"{args.prefix}.{offset + 10}",
@@ -183,7 +199,7 @@ def lane(args, network, slot):
                 "-w",
                 "/run/lab",
             ],
-            ["python3", "-Bu", f"/driver/{script}"],
+            ["python3", "-Bu", f"/driver/{script[0]}", *script[1:]],
         )
         status = docker("wait", driver, timeout=120 + 180 * len(settings["seeds"]))
         if status != "0":
@@ -193,7 +209,7 @@ def lane(args, network, slot):
             for line in stream:
                 row = json.loads(line)
                 differences += len(row.get("new", ())) + len(row.get("violations", ()))
-                known += len(row.get("known", ()))
+                known += len(row.get("known", ())) + len(row.get("known_violations", ()))
                 if row.get("end"):
                     completed += 1
                     if (
@@ -235,7 +251,7 @@ def main():
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.add_argument("role", choices=["rr", "rs", "add", "vpn"])
+    p.add_argument("role", choices=["rr", "rs", "add", "vpn", *MODULES])
     p.add_argument(
         "output", type=Path, help="new directory for configs, first observations and differences"
     )
@@ -245,7 +261,11 @@ def main():
     p.add_argument("--sets", type=int, choices=range(1, 5), default=1)
     p.add_argument("--prefix", default="10.234.127", help="free private /24, first three octets")
     p.add_argument("--quiet", type=float, default=0.16, help="minimum seconds of UPDATE silence")
-    p.add_argument("--daemons", nargs="+", choices=IMAGES, default=list(IMAGES))
+    p.add_argument("--daemons", nargs="+", choices=IMAGES)
+    p.add_argument(
+        "--rtr-version", type=int, choices=(1, 2), default=2,
+        help="RTR version served to rustbgpd in the validation roles (v1: origins only)",
+    )
     p.add_argument(
         "--sessions",
         action="store_true",
@@ -261,6 +281,12 @@ def main():
         "--events", help="replay a JSON list of explicit events instead of generating histories"
     )
     args = p.parse_args()
+    scenario = lab(args.role)
+    supported = scenario.DAEMONS if scenario else IMAGES
+    if args.daemons is None:
+        args.daemons = list(supported)
+    elif not set(args.daemons) <= set(supported):
+        p.error(f"{args.role} supports only {', '.join(supported)}")
     if args.events:
         args.events = json.loads(Path(args.events).read_text())
         if not isinstance(args.events, list) or not args.events:
@@ -279,7 +305,7 @@ def main():
         p.error("require a private /24, positive silence and at least one history per set")
     if (
         "rust" not in args.daemons
-        or not args.sessions
+        or not scenario and not args.sessions
         and not any(
             n != "rust" and (args.role != "vpn" or not n.startswith("bird")) for n in args.daemons
         )

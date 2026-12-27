@@ -13,7 +13,7 @@ import time
 
 import wire
 from histories import ASNS, ROUTER, history, transport6
-from known import KNOWN, canonical, table_difference
+from known import KNOWN, canonical, duplicate_replays, table_difference
 
 
 def aliases(peers, *, ipv6=transport6):
@@ -49,6 +49,8 @@ class Session:
         self.pump = None
         self.sent = {}
         self.retained = {}
+        self.role_code = None
+        run.configure(self)
 
     def send(self, frame):
         self.writer.write(frame)
@@ -88,7 +90,8 @@ class Session:
                     )
                     self.send(
                         wire.open_msg(
-                            self.asn, self.local, sorted(self.families), self.add, **options
+                            self.asn, self.local, sorted(self.families), self.add,
+                            role=self.role_code, **options
                         )
                     )
                     kind, body = await self.read()
@@ -244,6 +247,9 @@ class Run:
         self.previous_y = {}
         self.replaced = {}
 
+    def configure(self, s):
+        """Specialized histories can change the local OPEN before connecting."""
+
     def raw(self, direction, s, frame):
         self.rawlog.write(
             f"{time.monotonic():.6f} {self.seed} {self.step} {direction} {s.daemon} {s.name} {frame.hex()}\n"
@@ -275,6 +281,8 @@ class Run:
                 for i, row in enumerate(fields["new"])
                 if (label := self.difference(fields["event"], row)) in KNOWN
             }
+            if fields.get("violations"):
+                fields["known_violations"] = duplicate_replays(fields)
         print(canonical(dict(seed=self.seed, step=self.step, **fields)), file=self.log, flush=True)
         if fields.get("new") or fields.get("violations"):
             self.different = True

@@ -3,7 +3,18 @@
 from ipaddress import IPv4Address, IPv4Network, IPv6Network, ip_address
 from struct import iter_unpack, pack, unpack
 
-FAMILIES = {"v4": (1, 1), "v6": (2, 1), "vpn": (1, 128), "rtc": (1, 132), "evpn": (25, 70)}
+FAMILIES = {
+    "v4": (1, 1),
+    "v6": (2, 1),
+    "lu4": (1, 4),
+    "lu6": (2, 4),
+    "vpn": (1, 128),
+    "vpn6": (2, 128),
+    "rtc": (1, 132),
+    "evpn": (25, 70),
+    "ls": (16388, 71),
+    "lsvpn": (16388, 72),
+}
 _NAMES = {pair: name for name, pair in FAMILIES.items()}
 _MARKER = b"\xff" * 16
 
@@ -74,6 +85,7 @@ def open_msg(
     llgr=0,
     enhanced=False,
     hold=90,
+    role=None,
 ):
     """Timers are in seconds. Either timer enables GR; forwarding sets F in both capabilities."""
     _need(type(restart) is int and 0 <= restart <= 0xFFF, "invalid GR restart time")
@@ -82,6 +94,9 @@ def open_msg(
     pairs = sorted(FAMILIES[f] for f in families)
     caps = b"".join(pack("!BBHBB", 1, 4, afi, 0, safi) for afi, safi in pairs)
     caps += b"\x02\x00\x41\x04" + pack("!I", asn)  # Route Refresh, AS4
+    if role is not None:
+        _need(role in range(5), "invalid BGP role")
+        caps += bytes([9, 1, role])
     if add and pairs:
         caps += b"\x45" + _block(b"".join(pack("!HBB", a, s, 3) for a, s in pairs))
     if enhanced:
@@ -117,7 +132,7 @@ def parse_open(body, details=False):
     families, both = set(), set()
     add_path = {}
     mp = refresh_ok = enhanced = False
-    asn = gr_value = None
+    asn = gr_value = role = None
     llgr_values = []
     while options:
         _need(options.num() == 2, "unsupported OPEN parameter")
@@ -133,6 +148,9 @@ def parse_open(body, details=False):
             elif code == 2:
                 _need(not value, "invalid Route Refresh capability")
                 refresh_ok = True
+            elif code == 9:
+                _need(len(value) == 1 and value[0] < 5 and role is None, "invalid Role capability")
+                role = value[0]
             elif code == 64:
                 gr_value = value  # RFC 4724 §3: only the last instance counts.
             elif code == 65:
@@ -187,6 +205,8 @@ def parse_open(body, details=False):
         hold=hold,
         add_path=add_path,
     )
+    if role is not None:
+        extra["role"] = role
     return (*result, extra)
 
 
@@ -237,11 +257,17 @@ def _read_admin(raw, subtype=0):
 
 def _evpn(route):
     kind, i = map(int, route.split(":"))
-    _need(kind in (2, 3, 5) and 1 <= i <= 200, "unsupported EVPN route")
+    _need(1 <= kind <= 5 and 1 <= i <= 200, "unsupported EVPN route")
     rd = pack("!HHI", 0, 65000, i)
     tag = pack("!I", i)
     label = ((1000 + i) << 4).to_bytes(3, "big")
-    if kind == 2:
+    if kind in (1, 4):
+        # MAC-based ESI, with the same system MAC in the ES-Import RT.
+        esi = bytes([3, 2, 0, 0, 0, 0, i, 0, 0, 1])
+        if kind == 1 and i & 2:
+            tag, label = b"\xff" * 4, bytes(3)  # per-ES, RFC 7432 §8.2.1
+        body = rd + esi + (tag + label if kind == 1 else bytes([32, 198, 51, 100, i]))
+    elif kind == 2:
         mac = bytes([2, 0, 0, 0, 0, i])
         body = rd + bytes(10) + tag + b"\x30" + mac + bytes([32, 192, 0, 2, i]) + label
     elif kind == 3:
@@ -254,18 +280,28 @@ def _evpn(route):
 def _nlri(family, route, withdrawing):
     if family == "evpn":
         return _evpn(route)
+    if family in ("ls", "lsvpn"):
+        # RFC 9552 §5.2: the RD, if present, is inside the NLRI length.
+        raw = bytes.fromhex(route)
+        _need(len(raw) >= 4 and int.from_bytes(raw[2:4], "big") == len(raw) - 4, "invalid LS NLRI")
+        _need(family != "lsvpn" or len(raw) >= 12, "missing LS VPN RD")
+        return raw
     if family == "rtc":
         if route == "*":
             return b"\x00"
         origin, rt = route.split("|")
         return pack("!BI", 96, int(origin)) + _admin(rt, 2)
+    afi, safi = FAMILIES[family]
     header = b""
-    if family == "vpn":
-        rd, label, route = route.split("|")
-        word = (int(label) << 4 | 1).to_bytes(3, "big")
-        # RFC 8277 section 2.4: the withdrawal carries a compatibility field.
-        header = (b"\x80\x00\x00" if withdrawing else word) + _admin(rd)
-    net = (IPv6Network if family == "v6" else IPv4Network)(route)
+    if safi == 128:
+        rd, route = route.split("|", 1)
+        header = _admin(rd)
+    if safi in (4, 128):
+        label, route = route.split("|")
+        # RFC 8277 §2.4: the compatibility field replaces the whole label stack.
+        word = 0x800000 if withdrawing else (int(label) << 4) | 1
+        header = word.to_bytes(3, "big") + header
+    net = (IPv6Network if afi == 2 else IPv4Network)(route)
     bits = net.prefixlen
     return bytes([bits + 8 * len(header)]) + header + net.network_address.packed[: (bits + 7) // 8]
 
@@ -367,8 +403,8 @@ def update(family, announce, withdraw, attrs, add=False):
     mp = b""
     if came:
         nh = ip_address(attrs["nh"]).packed
-        _need(family != "v6" or len(nh) == 16, "IPv6 next hop required")
-        if family == "vpn":
+        _need(pair[0] != 2 or len(nh) == 16, "IPv6 next hop required")
+        if family in ("vpn", "vpn6", "lsvpn"):
             nh = bytes(8) + nh
         mp = _attr(0x80, 14, af + _block(nh) + b"\x00" + came)
     if gone:
@@ -378,6 +414,15 @@ def update(family, announce, withdraw, attrs, add=False):
 
 def _read_evpn(reader, attrs):
     kind, body = reader.num(), reader.block()
+    # For A-D and ES the ESI is part of the key (RFC 7432 §§7.1, 7.4).
+    if kind == 1:
+        _need(len(body) == 25, "invalid EVPN Type 1")
+        if attrs is not None:
+            attrs = dict(attrs, labels=[int.from_bytes(body[-3:], "big")])
+        return "1:" + body[:-3].hex(), attrs
+    if kind == 4:
+        _need(len(body) in (23, 35) and body[18] == (len(body) - 19) * 8, "invalid EVPN Type 4")
+        return "4:" + body.hex(), attrs
     # Labels, ESI and gateway can be zeroed in withdrawals. Keep them on the
     # path, not in the table key (RFC 7432 sections 7.2-3, RFC 9136 section 3).
     if kind == 3:
@@ -408,23 +453,33 @@ def _read_evpn(reader, attrs):
 def _read_route(reader, family, attrs):
     if family == "evpn":
         return _read_evpn(reader, attrs)
+    if family in ("ls", "lsvpn"):
+        start = reader.pos
+        reader.take(2)  # Type
+        size = reader.num(2)
+        _need(family != "lsvpn" or size >= 8, "missing LS VPN RD")
+        reader.take(size)
+        return reader.data[start : reader.pos].hex(), attrs
     bits = reader.num()
     if family == "rtc":
         if not bits:
             return "*", attrs
         _need(bits == 96, "only full RT memberships and default are supported")
         return f"{reader.num(4)}|{_read_admin(reader.take(8), 2)}", attrs
+    afi, safi = FAMILIES[family]
+    width, network = (16, IPv6Network) if afi == 2 else (4, IPv4Network)
     prefix = ""
-    if family == "vpn":
-        _need(88 <= bits <= 120, "invalid single-label VPNv4 NLRI length")
+    if safi in (4, 128):
+        bits -= 88 if safi == 128 else 24
+        _need(0 <= bits <= width * 8, "invalid single-label NLRI length")
         word = reader.num(3)
         if attrs is not None:
             # No Multiple Labels capability: ignore Rsrv and S (RFC 8277 §2.2).
             attrs = dict(attrs, label=word >> 4)
-        prefix = _read_admin(reader.take(8)) + "|"
-        bits -= 88
-    width, network = (16, IPv6Network) if family == "v6" else (4, IPv4Network)
-    _need(bits <= width * 8, "invalid unicast prefix length")
+        if safi == 128:
+            prefix = _read_admin(reader.take(8)) + "|"
+    else:
+        _need(bits <= width * 8, "invalid unicast prefix length")
     address = reader.take((bits + 7) // 8).ljust(width, b"\x00")
     return prefix + str(network((address, bits), strict=False)), attrs
 
@@ -461,7 +516,10 @@ def _read_attrs(reader):
         seen.add(code)
         if code not in _FLAGS:
             # Extended Length only describes how the sender packed the length.
-            attrs.setdefault("unknown", []).append([flags & ~0x10, code, value.hex()])
+            flags &= ~0x10
+            if code == 29:
+                _need(flags == 0x80, "invalid BGP-LS attribute flags")
+            attrs.setdefault("unknown", []).append([flags, code, value.hex()])
             continue
         expected = _FLAGS[code]
         _need(
@@ -505,14 +563,17 @@ def _read_attrs(reader):
 def _read_hop(family, data):
     raw = data.block()
     _need(data.num() == 0, "nonzero MP_REACH reserved byte")
-    if family == "vpn":
-        _need(len(raw) in (12, 24, 48) and raw[:8] == bytes(8), "invalid VPN next hop")
+    if family in ("vpn", "vpn6", "lsvpn"):
+        # RFC 9552 §5.5 prepends one RD to the pair, RFC 4659 §3.2.1 one per hop.
+        sizes = (12, 24, 40) if family == "lsvpn" else (12, 24, 48)
+        _need(len(raw) in sizes and raw[:8] == bytes(8), "invalid VPN next hop")
         if len(raw) == 48:
             _need(raw[24:32] == bytes(8), "invalid VPN link-local RD")
             raw = raw[8:24] + raw[32:]
         else:
             raw = raw[8:]
-    _need(len(raw) in (4, 16, 32) and not (family == "v6" and len(raw) == 4), "invalid MP next hop")
+    _need(len(raw) in (4, 16, 32), "invalid MP next hop")
+    _need(FAMILIES[family][0] != 2 or len(raw) != 4, "IPv6 next hop required")
     _need(family != "evpn" or len(raw) != 32, "invalid EVPN next hop")
     hop = {"nh": str(ip_address(raw[:16]))}
     if len(raw) == 32:
@@ -523,7 +584,9 @@ def _read_hop(family, data):
 def parse_update(body, add=False):
     """Return withdrawals first, then announcements. Treat shared attrs as read-only.
 
-    VPN keys are RD|prefix; label is a 20-bit path value. EVPN keys are type:hex
+    BGP-LS keys are the entire NLRI in hex, including type, length and any RD.
+    Labeled unicast keys are prefixes, VPN keys RD|prefix; labels are 20-bit
+    path values rather than part of either key. EVPN keys are type:hex
     of the identifying fields; labels are the full 24-bit words (also for VNIs).
     Path IDs are unmodified, or zero without Add-Path. Only an EOR has key ''.
     """
