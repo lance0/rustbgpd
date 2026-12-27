@@ -2595,10 +2595,12 @@ usable one, each such IPv6 route is withheld from that peer and counted in
 already advertised is withdrawn. The received next hop is never sent instead.
 The first such refusal on a session logs one WARN. An interface-bound link-local
 session has a usable address only with `local_ipv6_nexthop` or negotiated
-capability 77. `rustbgpd --check` warns when a TOML export policy sets
-`"self"` on IPv6 routes toward such a neighbor on IPv4 transport; it does not
-judge `.rpol` terms. Neither this warning nor the eBGP one covers
-`[[dynamic_neighbors]]` ranges, so check their peer groups by hand.
+capability 77. `rustbgpd --check` warns when a TOML export policy sends an
+ordinary external IPv6 route to such a neighbor on IPv4 transport with
+`"self"`. It does not warn about a policy that sets `"self"` only on particular
+IPv6 routes, such as those with a community or learned from iBGP, and does not
+judge a chain with an `.rpol` policy. Neither this warning nor the eBGP one
+covers `[[dynamic_neighbors]]` ranges, so check their peer groups by hand.
 
 The missing-next-hop configuration is valid: plain `--check` exits 0 with the
 warning, while `--check --strict` exits 1 because the check is not warning-free.
