@@ -6593,7 +6593,7 @@ pub fn diff_config_with(
     let dynamic_tcp_ao_pinned = if tcp_ao_live_rotation {
         false
     } else {
-        pin_dynamic_tcp_ao_startup_only(&mut dynamic_reload_new, old) > 0
+        pin_dynamic_tcp_ao_startup_only(&mut dynamic_reload_new, old) != Ok(0)
     };
     let dynamic_neighbors_reload_applied_changed =
         dynamic_ranges_changed_apart_from_bfd(old, &dynamic_reload_new);
@@ -6614,9 +6614,11 @@ pub fn diff_config_with(
     // The dynamic pass also applies to the validated candidate: SIGHUP pins it
     // before validation, so a removed protected range cannot make a new
     // plaintext neighbor inside it validate here but fail on reload.
-    if !tcp_ao_live_rotation {
-        pin_dynamic_tcp_ao_startup_only(&mut reload_new, old);
-    }
+    let dynamic_pin_error = if tcp_ao_live_rotation {
+        None
+    } else {
+        pin_dynamic_tcp_ao_startup_only(&mut reload_new, old).err()
+    };
     // Profiles stay startup-owned; member attachments remain reload-applied.
     pin_bfd_startup_only_runtime(&mut reload_new, old);
     let managed_svd_binding_changes = managed_svd_binding_changes(old, new);
@@ -6634,8 +6636,13 @@ pub fn diff_config_with(
     // credential field of a neighbor, so the credential files are not read
     // again: the peer manager compares on its own task, which must not wait
     // for a file system.
-    let reload_validation_error = (reload_new.validate_structure().err())
-        .map(|error| pinned_config_error(&error))
+    let reload_validation_error = dynamic_pin_error
+        .or_else(|| {
+            reload_new
+                .validate_structure()
+                .err()
+                .map(|e| pinned_config_error(&e))
+        })
         .or_else(|| fib_table_handoff_error(&reload_new, old));
     let neighbor_diff = diff_neighbors(&old.neighbors, &reload_new.neighbors);
 
@@ -7448,115 +7455,115 @@ fn protected_dynamic_range_cmp(
 
 /// Pin dynamic TCP-AO listener state to the startup snapshot while preserving
 /// disjoint unprotected range edits that the live matcher can safely apply.
-pub(crate) fn pin_dynamic_tcp_ao_startup_only(new_config: &mut Config, current: &Config) -> usize {
-    let current_protected: Vec<_> = current
-        .dynamic_neighbors
-        .iter()
-        .filter(|range| range.tcp_ao.is_some())
-        .cloned()
-        .collect();
-    let new_protected: Vec<_> = new_config
-        .dynamic_neighbors
-        .iter()
-        .filter(|range| range.tcp_ao.is_some())
-        .cloned()
-        .collect();
+pub(crate) fn pin_dynamic_tcp_ao_startup_only(
+    new_config: &mut Config,
+    current: &Config,
+) -> Result<usize, String> {
     if protected_dynamic_ranges_equal(current, new_config) {
-        return 0;
+        return Ok(0);
     }
 
     let mut current_by_prefix = BTreeMap::new();
-    for range in &current_protected {
-        if let Some(prefix) = effective_prefix_str(&range.prefix) {
-            current_by_prefix.insert(prefix, range);
-        }
-    }
     let mut new_by_prefix = BTreeMap::new();
-    for range in &new_protected {
-        if let Some(prefix) = effective_prefix_str(&range.prefix) {
-            new_by_prefix.insert(prefix, range);
+    for range in &new_config.dynamic_neighbors {
+        if let Some(ao) = &range.tcp_ao
+            && let Some(prefix) = effective_prefix_str(&range.prefix)
+        {
+            new_by_prefix.insert(prefix, ao);
         }
     }
+    // An existing plaintext owner keeps its matcher entry while its first
+    // keyring waits for restart.
+    let mut protected = Vec::new();
+    let mut first_keys = Vec::new();
+    for live in &current.dynamic_neighbors {
+        let Some(prefix) = effective_prefix_str(&live.prefix) else {
+            continue;
+        };
+        if live.tcp_ao.is_some() {
+            protected.push(prefix);
+        } else if !new_by_prefix.contains_key(&prefix) {
+            continue;
+        } else {
+            first_keys.push((prefix, &live.prefix));
+        }
+        current_by_prefix.insert(prefix, live);
+    }
+    refuse_md5_loss_under_first_keys(new_config, current, &first_keys)?;
     let affected_ranges = current_by_prefix
-        .keys()
-        .chain(new_by_prefix.keys())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .filter(|prefix| {
-            let current = current_by_prefix
-                .get(*prefix)
-                .and_then(|range| range.tcp_ao.as_ref());
-            let new = new_by_prefix
-                .get(*prefix)
-                .and_then(|range| range.tcp_ao.as_ref());
-            current != new
-        })
-        .count();
-
-    let current_prefixes: Vec<_> = current_protected
         .iter()
-        .filter_map(|range| effective_prefix_str(&range.prefix))
-        .collect();
-    let mut restored = vec![false; current_protected.len()];
+        .filter(|(prefix, live)| live.tcp_ao.as_ref() != new_by_prefix.get(*prefix).copied())
+        .count()
+        + new_by_prefix
+            .keys()
+            .filter(|prefix| !current_by_prefix.contains_key(*prefix))
+            .count();
+
     new_config.dynamic_neighbors.retain_mut(|range| {
         let Some(prefix) = effective_prefix_str(&range.prefix) else {
             return true;
         };
-        if range.tcp_ao.is_none() {
-            // A keyring removal on an existing protected prefix is held too:
-            // pin the keyring back but keep every co-edited range field.
-            if let Some((index, startup_range)) =
-                current_protected
-                    .iter()
-                    .enumerate()
-                    .find(|(index, startup_range)| {
-                        !restored[*index]
-                            && effective_prefix_str(&startup_range.prefix) == Some(prefix)
-                    })
-            {
-                range.tcp_ao.clone_from(&startup_range.tcp_ao);
-                restored[index] = true;
-                return true;
-            }
+        // A matching owner keeps its live keyring (including absence) and
+        // the candidate's other fields. A new protected owner must wait.
+        if let Some(live) = current_by_prefix.remove(&prefix) {
+            range.tcp_ao.clone_from(&live.tcp_ao);
+            return true;
         }
-        if range.tcp_ao.is_some() {
-            if let Some((index, startup_range)) =
-                current_protected
-                    .iter()
-                    .enumerate()
-                    .find(|(index, startup_range)| {
-                        !restored[*index]
-                            && effective_prefix_str(&startup_range.prefix) == Some(prefix)
-                    })
-            {
-                // Keep every co-edited range field (description, limits, a
-                // `bfd` attachment, ...) and pin only the startup-owned
-                // keyring.
-                range.tcp_ao.clone_from(&startup_range.tcp_ao);
-                restored[index] = true;
-                return true;
-            }
-            return false;
-        }
-
-        !current_prefixes
-            .iter()
-            .any(|protected| dynamic_prefixes_intersect(prefix, *protected))
-    });
-    for (index, startup_range) in current_protected.into_iter().enumerate() {
-        if !restored[index] {
-            let startup_index = current
-                .dynamic_neighbors
+        range.tcp_ao.is_none()
+            && !protected
                 .iter()
-                .position(|range| range == &startup_range)
-                .unwrap_or(new_config.dynamic_neighbors.len());
-            new_config.dynamic_neighbors.insert(
-                startup_index.min(new_config.dynamic_neighbors.len()),
-                startup_range,
-            );
+                .any(|old| dynamic_prefixes_intersect(prefix, *old))
+    });
+    for (index, live) in current.dynamic_neighbors.iter().enumerate() {
+        if live.tcp_ao.is_some()
+            && let Some(prefix) = effective_prefix_str(&live.prefix)
+            && current_by_prefix.contains_key(&prefix)
+        {
+            new_config
+                .dynamic_neighbors
+                .insert(index.min(new_config.dynamic_neighbors.len()), live.clone());
         }
     }
-    affected_ranges
+    Ok(affected_ranges)
+}
+
+/// Refuse to keep a range without its first keyring if an address in it would
+/// lose TCP MD5: the range itself has MD5, or a range or static neighbor in it
+/// has MD5 and leaves in the same edit. The candidate cannot carry MD5 there
+/// beside TCP-AO, and the old group or its password may already be gone.
+fn refuse_md5_loss_under_first_keys(
+    new_config: &Config,
+    current: &Config,
+    first_keys: &[((IpAddr, u8), &String)],
+) -> Result<(), String> {
+    let group_has_md5 = |name: &String| {
+        (current.peer_groups.get(name)).is_some_and(|group| group.md5_password.is_some())
+    };
+    let ranges = (current.dynamic_neighbors.iter())
+        .filter(|range| range.tcp_ao.is_none() && group_has_md5(&range.peer_group))
+        .filter_map(|range| effective_prefix_str(&range.prefix));
+    let hosts = (current.neighbors.iter())
+        .filter(|neighbor| {
+            (neighbor.md5_password.is_some()
+                || neighbor.peer_group.as_ref().is_some_and(group_has_md5))
+                && !(new_config.neighbors.iter())
+                    .any(|kept| neighbor_key(kept) == neighbor_key(neighbor))
+        })
+        .filter_map(|neighbor| {
+            let address = neighbor.address.parse::<IpAddr>().ok()?;
+            Some((address, if address.is_ipv4() { 32 } else { 128 }))
+        });
+    for owner in ranges.chain(hosts) {
+        if let Some((_, range)) =
+            (first_keys.iter()).find(|(prefix, _)| dynamic_prefixes_intersect(*prefix, owner))
+        {
+            return Err(format!(
+                "dynamic range {range}: changing {}/{} from TCP MD5 to TCP-AO requires a restart",
+                owner.0, owner.1
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Return whether two validated effective IP prefixes cover any common address.

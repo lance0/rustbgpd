@@ -2831,7 +2831,17 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     let pinned_dynamic_tcp_ao = if tcp_ao_rotation_candidate {
         0
     } else {
-        config::pin_dynamic_tcp_ao_startup_only(&mut new_config, current)
+        match config::pin_dynamic_tcp_ao_startup_only(&mut new_config, current) {
+            Ok(count) => count,
+            Err(reason) => {
+                progress.pending_restart("[[dynamic_neighbors]].tcp_ao");
+                error!(
+                    reason,
+                    "refusing reload before changing dynamic authentication"
+                );
+                return clean_reload_failure("reload.validate", reason);
+            }
+        }
     };
     if pinned_dynamic_tcp_ao > 0 {
         progress.pending_restart("[[dynamic_neighbors]].tcp_ao");
@@ -16821,7 +16831,7 @@ tcp_ao = {{ key = "{key}", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)" 
 
         assert_eq!(
             config::pin_dynamic_tcp_ao_startup_only(&mut candidate, &current),
-            1
+            Ok(1)
         );
         assert_eq!(candidate.dynamic_neighbors.len(), 2);
         let protected = candidate
@@ -16869,7 +16879,7 @@ peer_group = "dynamic"
 
         assert_eq!(
             config::pin_dynamic_tcp_ao_startup_only(&mut candidate, &current),
-            1
+            Ok(1)
         );
         assert_eq!(candidate.dynamic_neighbors, current.dynamic_neighbors);
     }
@@ -17688,6 +17698,47 @@ remote_asn = 65002
         assert!(live.status().last_error.is_none());
     }
 
+    /// A first keyring stays pending on every reload of the same file while the
+    /// range keeps its live authentication; a switch from TCP MD5 is refused
+    /// without effect. Both receipts name the setting that waits.
+    #[tokio::test]
+    async fn first_dynamic_keyring_reloads_report_the_pending_key() {
+        let toml = |group: &str, extra: &str| {
+            format!(
+                "{}\n[peer_groups.dynamic]\nhold_time = 90\n[peer_groups.md5]\n\
+                 md5_password = \"prior\"\n[[dynamic_neighbors]]\n\
+                 prefix = \"192.0.2.0/24\"\npeer_group = \"{group}\"\n{extra}",
+                baseline_toml()
+            )
+        };
+        let desired = toml(
+            "dynamic",
+            "description = \"edited\"\ntcp_ao = { key = \"first\", send_id = 1, recv_id = 1, \
+             algorithm = \"hmac(sha256)\" }\n",
+        );
+        for (group, accepted) in [("dynamic", true), ("md5", false)] {
+            let trace = Arc::new(Mutex::new(SighupReloadTrace::default()));
+            let (outcomes, tags) =
+                drive_reloads_traced(&toml(group, ""), &desired, 2, Some(trace.clone())).await;
+            for outcome in outcomes {
+                let Some(settled) = outcome.as_ref() else {
+                    assert!(outcome.is_none() && !accepted);
+                    continue;
+                };
+                assert!(accepted);
+                let range = &settled.runtime.dynamic_neighbors[0];
+                assert!(range.tcp_ao.is_none());
+                assert_eq!(range.description.as_deref(), Some("edited"));
+                assert!(settled.desired.dynamic_neighbors[0].tcp_ao.is_some());
+            }
+            assert!(tags.is_empty(), "{tags:?}");
+            assert_eq!(
+                trace.lock().unwrap().pending_restart_required_fields,
+                BTreeSet::from(["[[dynamic_neighbors]].tcp_ao".to_owned()])
+            );
+        }
+    }
+
     #[test]
     fn dynamic_tcp_ao_pin_count_reports_only_affected_ranges() {
         let config = |ranges: &[(&str, &str)]| {
@@ -17757,7 +17808,7 @@ remote_asn = 65002
             let mut candidate = load(&ranges);
             assert_eq!(
                 config::pin_dynamic_tcp_ao_startup_only(&mut candidate, &current),
-                expected,
+                Ok(expected),
                 "{label}"
             );
             if expected > 0 {
