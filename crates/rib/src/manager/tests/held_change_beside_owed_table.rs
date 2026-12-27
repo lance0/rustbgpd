@@ -348,6 +348,61 @@ fn a_held_change_leaves_the_owed_table_of_the_other_family() {
     }
 }
 
+/// The client has both tables when IPv4 is held again, and an IPv6 change
+/// reaches it. Then it stops reading and is owed changes of IPv6. A dataset
+/// change that keeps back an IPv4 route must not keep those back too.
+#[test]
+fn a_held_change_leaves_rows_owed_after_a_send_in_the_hold() {
+    let _guard = PageSizeGuard::set(4, 16);
+    for kind in [Kind::Orf, Kind::Orr] {
+        let (handle, policy) = dataset(&[v4_prefix(5)]);
+        let client = Client {
+            kind,
+            policy: 0,
+            limited: false,
+            filter: None,
+            up: true,
+            session: 1,
+        };
+        let mut w = World::new(3, vec![client], true);
+        w.restart(0, 0);
+        w.restart(1, 0);
+        for i in 0..N {
+            w.route(SRC_X, 1, v4_prefix(i), Some(100));
+            w.route(SRC_X, 1, v6_prefix(i), Some(100));
+        }
+        w.connect(0, Some(policy));
+        assert!(w.settle());
+        w.collide(0, 0);
+        w.collide(1, 0);
+        assert!(w.settle());
+        let sent = |w: &World| FAMILIES.map(|f| w.readers[0].paths(&[f]).len());
+        assert_eq!(sent(&w), [N - 1, N], "{kind:?}: both tables were sent");
+
+        w.restart(0, 1);
+        w.route(SRC_X, 1, v6_prefix(N), Some(100));
+        w.read();
+        w.paused[0] = true;
+        for i in 0..6 {
+            w.route(SRC_X, 1, v6_prefix(i), None);
+        }
+        assert!(w.m.owes_sendable_rows(peer(0)), "{kind:?}");
+        // The writer has room for the changed IPv4 route.
+        let update = w.rx[0].as_mut().unwrap().try_recv().unwrap();
+        w.readers[0].take(&update, &|_, _| ());
+        handle.refresh(named(&[v4_prefix(6)]));
+        w.m.handle_update(RibUpdate::ReevaluatePeerExportPolicies {
+            peers: vec![peer(0)],
+            swaps: None,
+            reply: oneshot::channel().0,
+        });
+        assert!(w.m.dirty_peers.contains(&peer(0)), "{kind:?}");
+        assert!(w.settle());
+        assert_eq!(w.free_families(), [V6]);
+        assert_eq!(sent(&w), [N - 1, N - 5], "{kind:?}: in the hold");
+    }
+}
+
 /// Clients of every kind while a neighbor that restarted twice ends a release
 /// early: routes, policies, datasets, limits, filters, sessions, resends and
 /// more restarts at random. A family that no hold is for ends as in a daemon

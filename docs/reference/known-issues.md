@@ -560,8 +560,10 @@ resolved.
   connected in between, so that the first family had to wait again, and a
   dataset refresh changed a route of that family for the client, the client got
   the second family only when the
-  [restart window](configuration.md#planned-restart-window) ended. Seen in tests
-  with clients that send prefix filters (ORF) or have an ORR vantage.
+  [restart window](configuration.md#planned-restart-window) ended. A slow client
+  that already had both tables could wait in the same way for changes of the
+  other family, withdrawals included. Seen in tests with clients that send
+  prefix filters (ORF) or have an ORR vantage.
 
 - **Traffic to an EVPN Type 5 prefix with an ESI was lost at a Linux VTEP
   (affected: v0.40.0 to v0.90.1; now refused).** A rustbgpd VTEP installed
