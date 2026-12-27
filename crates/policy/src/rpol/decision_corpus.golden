@@ -1,39 +1,39 @@
-# rpol decision corpus: 315 programs, 2337 cases. Regenerate with
+# rpol decision corpus: 315 programs, 2338 cases. Regenerate with
 # RPOL_DECISION_GOLDEN_BLESS=1 cargo test -p rustbgpd-policy --lib corpus_decisions_are_pinned
 
 ## constructs (cases exercising each)
 ast.policy.default-action 47
 ast.policy.parameters 37
-ast.stmt.if 716
+ast.stmt.if 717
 ast.stmt.else-if 31
 ast.stmt.else 76
 ast.stmt.nested-if 13
-ast.stmt.for 124
+ast.stmt.for 125
 ast.stmt.call 96
-ast.for.field 103
+ast.for.field 104
 ast.for.set 21
 ast.action.accept 1488
 ast.action.done 23
-ast.action.reject 587
+ast.action.reject 588
 ast.action.set-local-pref 208
 ast.action.set-med 342
 ast.action.set-next-hop-self 3
 ast.action.set-next-hop-address 9
 ast.action.set-next-hop-parameter 1
-ast.action.community-literal 570
+ast.action.community-literal 571
 ast.action.large-community-admin-wildcard 22
 ast.action.community-all 77
 ast.action.community-binding 23
 ast.action.community-in-set 27
 ast.action.community-not-in-set 23
 ast.community.add 541
-ast.community.remove 174
-ast.community.kind.standard 589
-ast.community.kind.large 95
+ast.community.remove 175
+ast.community.kind.standard 590
+ast.community.kind.large 96
 ast.community.kind.extended 60
 ast.community.kind.any 2
-ast.literal.standard 527
-ast.literal.large 30
+ast.literal.standard 528
+ast.literal.large 31
 ast.literal.route-target 13
 ast.literal.route-origin 2
 ast.literal.route-target-ipv4 2
@@ -50,7 +50,7 @@ ast.expr.or 11
 ast.expr.and 45
 ast.expr.not 5
 ast.expr.cmp 340
-ast.expr.in 162
+ast.expr.in 163
 ast.expr.ident-in 49
 ast.expr.has 12
 ast.expr.has-parameter 1
@@ -86,12 +86,12 @@ ast.rhs.ip 9
 ast.rhs.prefix 61
 ast.rhs.string 9
 ast.rhs.field 9
-ast.field.route.prefix 180
+ast.field.route.prefix 181
 ast.field.route.communities 80
 ast.field.route.large-communities 1
 ast.field.route.ext-communities 10
 ast.field.route.any-community 5
-ast.field.route.as-path 98
+ast.field.route.as-path 99
 ast.field.route.as-path.len 104
 ast.field.route.as-path.first 5
 ast.field.route.as-path.unique-len 3
@@ -139,17 +139,17 @@ ast.param.asn-set 3
 ast.param.community 2
 ast.param.ip 2
 ast.decl.import 20
-ast.decl.prefix-set 277
-ast.decl.prefix-set.ge-le 104
+ast.decl.prefix-set 278
+ast.decl.prefix-set.ge-le 105
 ast.decl.community-set 169
-ast.decl.asn-set 140
+ast.decl.asn-set 141
 ast.decl.as-path-set 23
 ast.decl.dataset.prefix-set 2
 ast.decl.dataset.asn-set 5
 ast.decl.dataset.community-set 6
 ast.decl.fn 51
 ast.decl.fn.let 41
-ast.decl.test 317
+ast.decl.test 318
 ast.set.community.standard 37
 ast.set.community.large 3
 ast.set.community.route-target 1
@@ -167,7 +167,7 @@ ast.set.pattern-field.private-as 1
 ast.set.asn.range 15
 ast.set.asn.private-as 1
 ast.test.dataset-override 11
-ast.test.route.prefix 297
+ast.test.route.prefix 298
 ast.test.route.communities 51
 ast.test.route.large-communities 16
 ast.test.route.ext-communities 19
@@ -187,7 +187,7 @@ ast.test.peer.group 4
 ast.test.expect.chain 8
 ast.test.expect.with-only 36
 ast.test.expect.accept 206
-ast.test.expect.reject 109
+ast.test.expect.reject 110
 ast.test.expect.error 2
 ast.test.with.local-pref 48
 ast.test.with.med 56
@@ -204,22 +204,22 @@ ast.test.with.without.local-pref 5
 ast.test.with.without.med 4
 ast.test.with.without.next-hop 1
 ast.test.with.without.prepend 1
-ir.guard.true 1684
-ir.guard.prefix-in-set 264
+ir.guard.true 1685
+ir.guard.prefix-in-set 265
 ir.guard.address-in-set 13
 ir.guard.prefix-eq 306
 ir.guard.prefix-ne 12
 ir.guard.community-contains 59
 ir.guard.community-in-set 25
 ir.guard.community-kind-in-set 85
-ir.guard.as-path-matches 128
+ir.guard.as-path-matches 129
 ir.guard.as-path-matches-set 23
-ir.guard.as-path-len 113
+ir.guard.as-path-len 114
 ir.guard.origin-as-eq 21
 ir.guard.origin-as-ne 9
 ir.guard.origin-as-in-set 53
 ir.guard.as-path-in-set 7
-ir.guard.peer-as-in-set 9
+ir.guard.peer-as-in-set 10
 ir.guard.local-pref 16
 ir.guard.med 172
 ir.guard.next-hop-eq 13
@@ -241,9 +241,9 @@ ir.guard.exists 12
 ir.guard.local-in-asn-set 39
 ir.guard.local-in-community-set 15
 ir.guard.in-dataset 10
-ir.guard.and 323
+ir.guard.and 324
 ir.guard.or 15
-ir.guard.not 92
+ir.guard.not 93
 ir.value.const 369
 ir.value.community 16
 ir.value.field 279
@@ -254,10 +254,10 @@ ir.value.max 11
 ir.value.clamp 11
 ir.action.permit 1450
 ir.action.done 38
-ir.action.deny 541
-ir.action.continue 344
+ir.action.deny 542
+ir.action.continue 345
 ir.action.bind 200
-ir.action.for-each 136
+ir.action.for-each 137
 ir.action.break 13
 ir.action.continue-loop 3
 ir.action.community-var 23
@@ -272,9 +272,9 @@ ir.mod.set-next-hop 24
 ir.mod.prepend 34
 ir.mod.prepend-computed 22
 ir.mod.community-add 520
-ir.mod.community-remove 34
+ir.mod.community-remove 35
 ir.mod.large-community-add 11
-ir.mod.large-community-remove 18
+ir.mod.large-community-remove 19
 ir.mod.ext-community-add 38
 ir.mod.ext-community-remove 13
 
@@ -3414,6 +3414,7 @@ tools/rs-config-render/tests/golden/rs-hygiene.rpol | test private-16bit-asn-in-
 tools/rs-config-render/tests/golden/rs-hygiene.rpol | test private-32bit-asn-in-path-is-rejected | rs-hygiene => deny
 tools/rs-config-render/tests/golden/rs-hygiene.rpol | test overlong-as-path-is-rejected | rs-hygiene => deny
 tools/rs-config-render/tests/golden/rs-hygiene.rpol | test v6-outside-global-unicast-is-rejected | rs-hygiene => deny
+tools/rs-config-render/tests/golden/rs-hygiene.rpol | test v6-shorter-than-global-unicast-is-rejected | rs-hygiene => deny
 tools/rs-config-render/tests/golden/rs-hygiene.rpol | test v4-default-route-is-rejected | rs-hygiene => deny
 tools/rs-config-render/tests/golden/rs-hygiene.rpol | test v6-default-route-is-rejected | rs-hygiene => deny
 tools/rs-config-render/tests/golden/rs-hygiene.rpol | test rpki-invalid-is-rejected | rs-hygiene => deny

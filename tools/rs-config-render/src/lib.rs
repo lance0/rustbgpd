@@ -3835,13 +3835,13 @@ fn render_hygiene(ctx: &Context, fingerprint: &str) -> String {
     // of the site's own lists: only 2000::/3 is accepted, blackhole requests
     // included.
     sets.push_str(
-        "prefix-set rs-v6-not-global-unicast {\n    ::/3 le 128,\n    4000::/2 le 128,\n    8000::/1 le 128,\n}\n",
+        "prefix-set rs-v6-not-global-unicast {\n    ::/0 le 2,\n    ::/3 le 128,\n    4000::/2 le 128,\n    8000::/1 le 128,\n}\n",
     );
     terms.push_str(
         "    # Only the IPv6 global unicast space, 2000::/3, is accepted.\n    term reject-v6-not-global-unicast { if route.prefix in rs-v6-not-global-unicast { reject } }\n",
     );
     tests.push_str(
-        "test v6-outside-global-unicast-is-rejected {\n    route { prefix 4000::/16 }\n    expect rs-hygiene == reject\n}\n",
+        "test v6-outside-global-unicast-is-rejected {\n    route { prefix 4000::/16 }\n    expect rs-hygiene == reject\n}\ntest v6-shorter-than-global-unicast-is-rejected {\n    route { prefix ::/2 }\n    expect rs-hygiene == reject\n}\n",
     );
 
     if !ctx.bogons.is_empty() {

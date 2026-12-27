@@ -19,7 +19,7 @@ def case_watch_slots_release_retry():
         event = d.service('Event')
         calls = [event.WatchEvents(pb.WatchEventsRequest(categories=[pb.EVENT_CATEGORY_ROUTE]), timeout=60) for _ in range(64)]
         until(lambda: metric(d, 'bgp_event_stream_subscribers') == 64)
-        with refused('RESOURCE_EXHAUSTED', 'all 64 WatchEvents streams'):
+        with refused('RESOURCE_EXHAUSTED', 'all 64 WatchEvents streams', 'WATCH_EVENTS_STREAM_LIMIT'):
             list(event.WatchEvents(pb.WatchEventsRequest(), timeout=2))
         calls.pop().cancel()
         until(lambda: metric(d, 'bgp_event_stream_subscribers') == 63)
@@ -140,7 +140,7 @@ def case_lease_owner_cap_release_retry():
             inj.AddLeasedPath(pb.AddLeasedPathRequest(path=route(i + 1), lease=lease(f'o{i}', 5)))
         assert len(inj.ListInjectionLeases(pb.ListInjectionLeasesRequest()).leases) == 64
         assert metric(d, 'bgp_injection_leases') == 64
-        with refused('RESOURCE_EXHAUSTED', 'at most 64 owners'):
+        with refused('RESOURCE_EXHAUSTED', 'at most 64 owners', 'LEASE_OWNER_LIMIT'):
             inj.AddLeasedPath(pb.AddLeasedPathRequest(path=route(100), lease=lease('o64', 5)))
         until(lambda: metric(d, 'bgp_injection_leases') == 0, timeout=8)
         assert inj.ListInjectionLeases(pb.ListInjectionLeasesRequest()).leases == []
@@ -154,7 +154,7 @@ def case_lease_key_cap_and_paging():
         inj = d.service('Injection')
         for i in range(16384):
             inj.AddLeasedPath(pb.AddLeasedPathRequest(path=route(i + 1), lease=lease('big', 60)))
-        with refused('RESOURCE_EXHAUSTED', 'already holds 16384'):
+        with refused('RESOURCE_EXHAUSTED', 'already holds 16384', 'LEASE_KEY_LIMIT'):
             inj.AddLeasedPath(pb.AddLeasedPathRequest(path=route(16385), lease=lease('big', 60)))
         page = inj.ListLeasedKeys(pb.ListLeasedKeysRequest(owner='big', page_size=1001))
         assert len(page.keys) == 1000 and page.next_page_token
@@ -167,7 +167,7 @@ def case_mutation_window_caps_release_retry():
         inj = d.service('Injection')
         for _ in range(64):
             assert inj.IssueMutationWindow(pb.IssueMutationWindowRequest(owner='one', window_seconds=1)).window_remaining_ms == 1000
-        with refused('RESOURCE_EXHAUSTED', 'at most 64 live mutation windows'):
+        with refused('RESOURCE_EXHAUSTED', 'at most 64 live mutation windows', 'OWNER_WINDOW_LIMIT'):
             inj.IssueMutationWindow(pb.IssueMutationWindowRequest(owner='one', window_seconds=1))
         time.sleep(1.1)
         assert inj.IssueMutationWindow(pb.IssueMutationWindowRequest(owner='one', window_seconds=120)).window_remaining_ms == 120000
@@ -176,7 +176,7 @@ def case_mutation_window_caps_release_retry():
             for _ in range(64):
                 inj.IssueMutationWindow(pb.IssueMutationWindowRequest(owner=f'm{owner}', window_seconds=120))
         for _ in range(63): inj.IssueMutationWindow(pb.IssueMutationWindowRequest(owner='m63', window_seconds=120))
-        with refused('RESOURCE_EXHAUSTED', '4096 in total'):
+        with refused('RESOURCE_EXHAUSTED', 'at most 4096 live mutation windows', 'GLOBAL_WINDOW_LIMIT'):
             inj.IssueMutationWindow(pb.IssueMutationWindowRequest(owner='m63', window_seconds=120))
 
 def case_guarded_flowspec_and_reasons():
