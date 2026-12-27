@@ -582,6 +582,11 @@ Nonzero intervals from 1 second through 1 hour are retained exactly; sub-second
 or above-1-hour requests fail with `INVALID_ARGUMENT`. Multiple SAMPLE paths in
 one subscription retain their own accepted intervals; co-due neighbor paths
 share one peer snapshot, and delayed ticks skip missed periods without bursts.
+A removed neighbor drops out of subsequent wildcard samples. Do not keep
+merging those samples into a peer inventory and expect a `session-state`
+delete: [gNMI](https://github.com/openconfig/reference/blob/master/rpc/gnmi/gnmi-specification.md)
+makes explicit deletes optional for SAMPLE. Use ON_CHANGE for session-state
+deletes or refresh the inventory with `Get`.
 
 STREAM/SAMPLE also supports per-path `suppress_redundant` and
 `heartbeat_interval`. Suppression compares the exact rendered `TypedValue` at

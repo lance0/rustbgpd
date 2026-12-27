@@ -688,6 +688,12 @@ snapshot: routes changing during the walk do not stop it. No command calls a dep
 whole-table RPC, so the daemon must serve the bounded ones; an older daemon
 answers `not supported by this daemon`.
 
+When comparing JSON with the [API fields](../../docs/reference/api.md),
+use `peer_address` for the source peer. `rib vpn` calls the printable RD
+`route_distinguisher` and its eight bytes `route_distinguisher_bytes` (hex).
+`rib bgpls` uses `route_distinguisher` for the hex bytes instead, and
+`descriptor` for the hex encoding of `raw_descriptor`.
+
 These listings print rows in the daemon's ascending key order:
 
 | Command | Row order |
