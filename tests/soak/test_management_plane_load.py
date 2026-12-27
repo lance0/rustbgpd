@@ -210,64 +210,95 @@ class ManagementPlaneLoadContracts(unittest.TestCase):
                 "route",
             )
 
-    def test_evpn_views_require_typed_rows_from_the_right_source(self):
-        peer = "127.1.0.1"
+    def test_evpn_views_require_the_requested_type_and_source(self):
+        peer, other = "127.1.0.1", "127.1.0.2"
 
-        def page(view, rows, total=None, neighbor=peer):
-            return json.dumps({
-                "view": view, "neighbor": neighbor, "routes": rows,
-                "total_count": len(rows) if total is None else total,
-                "next_page_token": "", "page_version": None,
-            }).encode()
+        def check(view, route_type, rows, **overrides):
+            page = {
+                "view": view, "neighbor": peer, "routes": rows,
+                "total_count": len(rows), "next_page_token": "", "page_version": None,
+            }
+            page.update(overrides)
+            return load.validate_cli_json(
+                "evpn_" + view, json.dumps(page).encode(), 2, peer, route_type=route_type,
+            )
 
-        own = [{"route_type": 2, "peer_address": peer}, {"route_type": 5, "peer_address": peer}]
-        other = [{"route_type": 5, "peer_address": "127.1.0.2"}]
-        self.assertEqual(
-            load.validate_cli_json("evpn_received", page("received", own, 900), 1, peer),
-            "ok",
-        )
-        self.assertEqual(
-            load.validate_cli_json("evpn_advertised", page("advertised", other), 1, peer),
-            "ok",
-        )
-        cases = {
-            ("evpn_received", page("received", other)): "route",
-            ("evpn_received", page("received", [])): "route",
-            ("evpn_received", page("received", [{"route_type": 3, "peer_address": peer}])): "route",
-            ("evpn_received", page("received", own, total=1)): "route",
-            ("evpn_advertised", page("advertised", own)): "route",
-            ("evpn_received", page("advertised", own)): "schema",
-            ("evpn_received", page("received", own, neighbor="127.1.0.2")): "schema",
-            ("evpn_advertised", b"[]"): "schema",
-        }
-        for (operation, payload), expected in cases.items():
-            with self.subTest(operation=operation, payload=payload):
-                self.assertEqual(
-                    load.validate_cli_json(operation, payload, 1, peer), expected
-                )
+        for view in ("received", "advertised", "best"):
+            source, wrong_source = (other, peer) if view == "advertised" else (peer, other)
+            for route_type in range(1, 6):
+                with self.subTest(view=view, route_type=route_type):
+                    row = {"route_type": route_type, "peer_address": source}
+                    self.assertEqual(check(view, route_type, [row]), "ok")
+                    self.assertEqual(check(view, route_type, [row], total_count=0), "route")
+                    self.assertEqual(check(view, route_type, [row], neighbor=other), "schema")
+                    for address in (wrong_source, None, ""):
+                        bad = dict(row, peer_address=address)
+                        self.assertEqual(check(view, route_type, [bad]), "route")
+                    for bad_type in (route_type % 5 + 1, 6, True, float(route_type), "1"):
+                        bad = dict(row, route_type=bad_type)
+                        self.assertEqual(check(view, route_type, [row, bad]), "route")
+                    expected = "route" if route_type in (2, 5) else "ok"
+                    self.assertEqual(check(view, route_type, []), expected)
+                    self.assertEqual(check(view, route_type, [], total_count=1), "route")
+                    self.assertEqual(check(view, route_type, [], next_page_token="more"), "route")
+            for invalid in (None, 0, 6, True):
+                row = {"route_type": invalid, "peer_address": source}
+                self.assertEqual(check(view, invalid, [row]), "route")
+        self.assertEqual(load.validate_cli_json("evpn_advertised", b"[]", 2, peer, route_type=1),
+                         "schema")
+        wrong = json.dumps({"view": "advertised", "neighbor": peer, "routes": [],
+                            "total_count": 0, "next_page_token": ""}).encode()
+        self.assertEqual(load.validate_cli_json("evpn_received", wrong, 2, peer, route_type=1),
+                         "schema")
 
-    def test_evpn_mode_swaps_unicast_reads_for_paged_peer_views(self):
-        commands = load.cli_commands(
-            "/bin/rbgp", "unix:///tmp/grpc.sock", "20.0.0.0/24", "/run/b.tar.gz",
-            evpn_peer="127.1.0.1",
-        )
-        self.assertEqual(set(commands), {"neighbor", "doctor", "evpn_received",
-                                         "evpn_advertised"})
-        self.assertEqual(
-            commands["evpn_received"],
-            ["/bin/rbgp", "-s", "unix:///tmp/grpc.sock", "--json",
-             "evpn", "received", "127.1.0.1"],
-        )
+    def test_evpn_mode_rotates_bounded_pages_and_gates_best_failures(self):
         with tempfile.TemporaryDirectory() as tmp:
+            rbgp = Path(tmp) / "rbgp"
+            # Return the wrong type on the best page only. The received
+            # page's digest must survive, but its operation must fail.
+            rbgp.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "_, _, _, fmt, family, view, *args = sys.argv\n"
+                "assert fmt == '--json' and family == 'evpn'\n"
+                "if view == 'best': assert args.pop(0) == '--neighbor'\n"
+                "peer, flag, number = args\n"
+                "assert peer == '127.1.0.1' and flag == '--route-type'\n"
+                "kind = int(number)\n"
+                "if view == 'best' and kind == 3: kind = 4\n"
+                "source = '127.1.0.2' if view == 'advertised' else peer\n"
+                "print(json.dumps(dict(view=view, neighbor=peer, total_count=1, "
+                "routes=[dict(route_type=kind, peer_address=source)])))\n"
+            )
+            rbgp.chmod(0o755)
             engine = load.ManagementPlaneLoad(
                 output=str(Path(tmp) / "load.jsonl"), metrics_url="http://x/metrics",
-                rbgp="/bin/rbgp", uds="unix:///tmp/grpc.sock", peer_count=3,
+                rbgp=str(rbgp), uds="unix:///tmp/grpc.sock", peer_count=3,
                 route_prefix="20.0.0.0/24", doctor_bundle="/run/b.tar.gz",
                 metrics_interval_seconds=1.0, cli_interval_seconds=5.0,
                 doctor_interval_seconds=60.0, timeout_seconds=5.0,
                 evpn_peer="127.1.0.1",
             )
-            engine.sink.close()
+            try:
+                for operation in ("evpn_received", "evpn_advertised"):
+                    for attempt, kind in enumerate((1, 2, 3, 4, 5, 1)):
+                        with self.subTest(operation=operation, kind=kind):
+                            record = engine._evpn_record(operation, attempt)
+                            self.assertEqual(record["route_type"], kind)
+                            if operation == "evpn_received":
+                                best = record["best"]
+                                self.assertEqual(best["route_type"], kind)
+                                self.assertNotEqual(record["sha256"], best["sha256"])
+                                if kind == 3:
+                                    self.assertEqual(best["result"], "route")
+                                    self.assertEqual(record["result"], "best_route")
+                                    continue
+                                self.assertEqual(best["result"], "ok")
+                            else:
+                                self.assertNotIn("best", record)
+                            self.assertEqual(record["result"], "ok")
+            finally:
+                engine.sink.close()
         self.assertEqual(engine.operations, load.EVPN_OPERATIONS)
         self.assertEqual(set(engine.intervals), set(load.EVPN_OPERATIONS))
         self.assertEqual(set(engine.phase_offsets), set(load.EVPN_OPERATIONS))

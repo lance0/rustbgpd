@@ -1247,29 +1247,36 @@ and fresh-per-run rules as the route-server flagship soak apply.
 
 ---
 
-# EVPN route-reflector soak (Type 2/5 churn, client flaps, reloads)
+# EVPN route-reflector soak
 
-`run-soak-evpn-rr.sh` runs a bare-host daemon as an EVPN-only route reflector
-for `SOAK_CLIENTS` real iBGP clients driven by `bench/evpn-load`'s
-`evpn-rr-soak` (no containers). Each epoch replaces part of every client's
-Type 2 and Type 5 windows, flaps one client every `FLAP_EVERY` epochs, and
-reloads (a description-only config swap plus SIGHUP) every `RELOAD_EVERY`
-epochs. After each epoch the driver requires every client's reflected view to
-be exactly the other clients' current windows. The management-plane load
-reads client 0's paged EVPN views alongside the scenario 10 reads. The
-existing EVPN soaks (M33, M67, Gate 8b) measure VTEP state, not reflection.
+`run-soak-evpn-rr.sh` keeps one daemon running while `evpn-rr-soak` checks
+each client's table on the wire. Each round shifts the Type 2 and Type 5
+windows, moves a MAC between two sources, changes RT interest and export
+policy, and checks the undo after a confirm timeout. The driver also checks
+Types 1, 3 and 4, VPNv4 alongside EVPN, both refresh modes, slow and paused
+readers, and initial tables on return. Run at least three rounds for full,
+partial and empty replays after both GR and LLGR. Two unicast peers measure
+the time an unrelated update takes. No containers or dataplane are involved.
 
 ```bash
 # 24 h default (150 clients x 200 Type 2 + 50 Type 5, 60 s epochs):
 bash tests/soak/run-soak-evpn-rr.sh
 
-# ~6-minute smoke:
-SOAK_CLIENTS=12 SOAK_TYPE2=40 SOAK_TYPE5=10 SOAK_SHIFT2=8 SOAK_SHIFT5=2 \
-SOAK_SECONDS=300 EPOCH_SEC=20 CHURN_SEC=8 FLAP_EVERY=2 RELOAD_EVERY=3 \
-WARMUP_SEC=30 SAMPLE_INTERVAL=10 MANAGEMENT_CLI_INTERVAL_SEC=2 \
+# Ten-minute smoke at the same load:
+SOAK_SECONDS=600 WARMUP_SEC=30 SAMPLE_INTERVAL=10 \
 MANAGEMENT_DOCTOR_INTERVAL_SEC=60 METRICS_SNAPSHOT_EVERY=3 \
 bash tests/soak/run-soak-evpn-rr.sh
 ```
+
+Set `SOAK_BIN_DIR` to an absolute directory containing `rustbgpd`, `rbgp`
+and `evpn-rr-soak` to use prebuilt binaries. The runner records their hashes.
+For a negative control set `PLANT` to `withdrawal`, `stale`, `mobility`,
+`attribute`, `missing` or `early`. Each must exit nonzero. Keep the run
+directory: `driver.log` identifies the first wrong checkpoint, and
+`probe.jsonl` holds the individual waits.
+
+A small shape needs a table large enough to fill the stopped reader's socket. With
+12 clients use `SOAK_TYPE2=2000 SOAK_TYPE5=500 SOAK_SHIFT2=280 SOAK_SHIFT5=70`.
 
 It needs ports 1790 and 9179 free and the same file-descriptor headroom as the
 flagship soaks. Output lands in `tests/soak/runs/soak-evpn-rr-<UTC>/` with

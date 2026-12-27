@@ -291,7 +291,9 @@ pub async fn establish_on_with_read_hold(
     let (stream, remote) = listener.accept().await?;
     tracing::info!(%remote, "evpn-load peer accepted inbound BGP connection");
     drop(listener);
-    establish_stream_with_read_hold(stream, cfg, read_hold).await
+    handshake(stream, cfg, read_hold, vec![])
+        .await
+        .map(|(handle, _)| handle)
 }
 
 /// Establish a synthetic peer over an already-connected TCP stream.
@@ -303,22 +305,38 @@ pub async fn establish_on_with_read_hold(
 ///
 /// Returns a [`PeerError`] if the OPEN exchange or initial KEEPALIVE fails.
 pub async fn establish_stream(stream: TcpStream, cfg: PeerConfig) -> Result<PeerHandle, PeerError> {
+    establish_stream_with_capabilities(stream, cfg, vec![])
+        .await
+        .map(|(handle, _)| handle)
+}
+
+/// Add capabilities to the normal OPEN and return the remote OPEN for negotiation checks.
+///
+/// # Errors
+/// Returns a [`PeerError`] if the OPEN exchange or initial KEEPALIVE fails.
+pub async fn establish_stream_with_capabilities(
+    stream: TcpStream,
+    cfg: PeerConfig,
+    extra: Vec<Capability>,
+) -> Result<(PeerHandle, OpenMessage), PeerError> {
     let hold = cfg.hold_time;
-    establish_stream_with_read_hold(stream, cfg, hold).await
+    handshake(stream, cfg, hold, extra).await
 }
 
 #[expect(clippy::too_many_lines, reason = "reader task body is the bulk")]
-async fn establish_stream_with_read_hold(
+async fn handshake(
     mut stream: TcpStream,
     cfg: PeerConfig,
     // The reader's hold timer, in seconds; `cfg.hold_time` is advertised.
     hold: u16,
-) -> Result<PeerHandle, PeerError> {
+    extra: Vec<Capability>,
+) -> Result<(PeerHandle, OpenMessage), PeerError> {
     validate_hold_time(cfg.hold_time)?;
 
     // Send our OPEN first — simplifies the handshake; the peer will
     // respond in kind.
-    let our_open = build_open(&cfg);
+    let mut our_open = build_open(&cfg);
+    our_open.capabilities.extend(extra);
     let bytes = encode_message(&Message::Open(our_open))?;
     stream.write_all(&bytes).await?;
 
@@ -499,17 +517,20 @@ async fn establish_stream_with_read_hold(
         }
     });
 
-    Ok(PeerHandle {
-        tx: tx_out,
-        rx: rx_out,
-        established_at,
-        tasks: [writer_task, reader_task],
-        io_control: PeerIoControl {
-            read_request,
-            read_ack: read_acknowledged,
-            write_completed: write_progress,
+    Ok((
+        PeerHandle {
+            tx: tx_out,
+            rx: rx_out,
+            established_at,
+            tasks: [writer_task, reader_task],
+            io_control: PeerIoControl {
+                read_request,
+                read_ack: read_acknowledged,
+                write_completed: write_progress,
+            },
         },
-    })
+        peer_open,
+    ))
 }
 
 fn keepalive_interval(hold_time: u16) -> Option<Duration> {

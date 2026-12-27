@@ -236,14 +236,6 @@ def instrument(files, here):
 
     # Reuse the input's real pre-connect receive-buffer setter. Add its live
     # identity/readback, without adding another socket tuning operation.
-    edit("bench/evpn-load/Cargo.toml", "serde_json.workspace = true\n",
-         "serde_json.workspace = true\nsocket2.workspace = true\n")
-    lock = files["Cargo.lock"].decode()
-    before, load = split_once(lock, 'name = "rustbgpd-evpn-load"\n')
-    # The first following package header ends this entry; it is a delimiter, not an anchor.
-    load, after = load.split("\n[[package]]", 1)
-    load = once(load, ' "serde_json",\n', ' "serde_json",\n "socket2",\n')
-    files["Cargo.lock"] = (before + 'name = "rustbgpd-evpn-load"\n' + load + "\n[[package]]" + after).encode()
     edit("bench/evpn-load/src/bin/rr_soak.rs", "    stream.set_nodelay(true)?;\n",
          "    stream.set_nodelay(true)?;\n"
          "    if args.qualification_control_dir.is_some() {\n"

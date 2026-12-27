@@ -304,7 +304,7 @@ class FlagshipLifecycleContracts(unittest.TestCase):
             "RUSTBGPD_HOST_LOCK": str(directory / "host.lock"),
             "SOAK_PEERS": "9",
             "SOAK_ROUTES_PER_PEER": "1",
-            "SOAK_SECONDS": "60",
+            "SOAK_SECONDS": "180",
             "RELOAD_INTERVAL_SEC": "60",
             "TRIP_INTERVAL_SEC": "60",
             "TRIP_RESTART_SECONDS": "10",
