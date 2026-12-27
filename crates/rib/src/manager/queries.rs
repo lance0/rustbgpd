@@ -35,6 +35,7 @@ use crate::update::{
 #[cfg(test)]
 thread_local! {
     pub(super) static ROUTE_PAGE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static VPN_EXPLAIN_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The value of each field that all paths of a source agree on. The fields
@@ -4157,14 +4158,25 @@ impl RibManager {
             let rejected = self.peer_unexportable.get(&peer);
             let initial = self.initial_group_admitted(peer);
             let mut view = AdjRibOut::new(peer);
-            for route in group.table.iter_vpn().filter(|route| {
+            // The dry run stages only this RD and prefix, including its prior paths.
+            let paths = group.table.vpn_path_ids_for_key(&key);
+            for &path_id in paths {
+                let Some(route) = group.table.get_vpn(&crate::route::VpnRibRouteKey {
+                    nlri_key: key,
+                    path_id,
+                }) else {
+                    continue;
+                };
+                #[cfg(test)]
+                VPN_EXPLAIN_ROWS.with(|rows| rows.set(rows.get() + 1));
                 let key = ExactExportKey::Vpn(route.key());
-                route.peer != peer
+                if route.peer != peer
                     && initial.is_none_or(|admitted| admitted.contains(&key))
                     && update_groups::rt_passes(rtc_filter.as_ref(), group.vpn_rt_ecs(route))
                     && !rejected.is_some_and(|keys| keys.contains(&key))
-            }) {
-                view.insert_vpn(route.clone());
+                {
+                    view.insert_vpn(route.clone());
+                }
             }
             grouped_rib_out = view;
             &grouped_rib_out
