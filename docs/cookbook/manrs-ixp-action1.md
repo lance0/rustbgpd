@@ -44,8 +44,8 @@ complete configuration that passes `rustbgpd --check --strict`.
 
 ## RPKI: invalid = reject
 
-Connect to your validated cache (Routinator, rpki-client, StayRTR,
-OctoRPKI — anything speaking RTR) and deny Invalid at import. A route
+Connect to an RTR server such as Routinator or StayRTR and deny Invalid
+at import. A route
 is Invalid when a covering VRP exists but the origin AS does not match
 **or the announced prefix exceeds the VRP's `maxLength`** — so
 maxLength violations are rejected by the same statement, per RFC 6811:

@@ -306,7 +306,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn aspa_lookup_preserves_presence_as0_union_and_bound() {
+    async fn aspa_lookup_bounds_the_union_after_removing_mixed_as0() {
         use rustbgpd_rpki::{AspaRecord, AspaTable};
         let absent = RpkiService::new(Arc::new(ValidationSnapshot::default));
         assert_eq!(
@@ -337,9 +337,9 @@ mod tests {
             .unwrap()
             .into_inner();
         assert!(response.found);
-        assert_eq!(response.provider_asns, (0..256).collect::<Vec<_>>());
+        assert_eq!(response.provider_asns, (1..=256).collect::<Vec<_>>());
         assert!(!response.complete);
-        assert_eq!(response.omitted, 45);
+        assert_eq!(response.omitted, 44);
         // Provider 300 is outside the displayed slice but still authorizes.
         let mut request = path_request(vec![300, 1], AspaLocalRole::Peer);
         request.neighbor_asn = 300;

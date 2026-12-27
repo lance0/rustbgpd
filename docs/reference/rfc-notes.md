@@ -2405,7 +2405,8 @@ or finite.
   since expiring early is safe; a refresh/retry not below the expire is
   lowered under it per the §6 relationship rule); ASPA PDUs must be
   well-shaped per §5.12 (announce: at least one provider, strictly
-  increasing, no AS 0 among multiple; withdraw: no provider list, PDU
+  increasing, no AS 0 among multiple, no customer in its own list per
+  8210bis-32 §5.12; withdraw: no provider list, PDU
   length exactly 12) — violations get Error Report code 9.
 - Deviation: Duplicate Announcement Received (Error Code 7) and
   Withdrawal of Unknown Record (Error Code 6) are not detected. The RTR

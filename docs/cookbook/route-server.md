@@ -128,7 +128,7 @@ path = "/var/lib/rustbgpd/grpc.sock"
 # --- RPKI origin validation ---
 [rpki]
 [[rpki.cache_servers]]
-address = "127.0.0.1:3323"       # Routinator, rpki-client, StayRTR, etc.
+address = "127.0.0.1:3323"       # Routinator's default RTR port
 
 # --- Import hygiene, applied to every member ---
 # reject-rpki-invalid, reject-long-prefixes, and prefer-rpki-valid are TOML

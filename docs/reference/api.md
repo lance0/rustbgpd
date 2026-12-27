@@ -6546,8 +6546,9 @@ rbgp --json rpki verify-path --role peer --neighbor-asn 64496 "64496 64497"
 `LookupAspa` takes a nonzero `customer_asn`. It returns `found` plus at most
 256 sorted, deduplicated `provider_asns` from the effective merged table;
 `complete` and exact `omitted` describe truncation. A missing customer has
-`found: false`; a present empty provider set has `found: true`. AS0 providers
-remain visible. An authoritative empty table yields a complete missing result.
+`found: false`; a present empty provider set has `found: true`. AS 0 appears
+only when no cache lists a nonzero provider for that customer. An authoritative
+empty table yields a complete missing result.
 
 `VerifyAsPath` takes `segments` of kind `SEQUENCE` or `SET`, an explicit nonzero
 `neighbor_asn`, and `local_role`. The role describes the receiving speaker:

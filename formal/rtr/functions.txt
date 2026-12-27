@@ -1,4 +1,4 @@
-reviewed: e5275056e6d3d30c
+reviewed: db2e21389bf71f87
 crates/rpki/src/rtr_client.rs RtrClient::take_resync_request 2075402846f0adc2
 crates/rpki/src/rtr_client.rs RtrClient::prepare_fresh_connection_attempt adc18fd55ddb2362
 crates/rpki/src/rtr_client.rs RtrClient::v2_reprobe_due 3710590d14df097a
@@ -14,7 +14,7 @@ crates/rpki/src/rtr_client.rs RtrClient::commit_end_of_data db404e48a9f2a5a9
 crates/rpki/src/rtr_client.rs RtrClient::run_session 13af0a6714c8cf13
 crates/rpki/src/rtr_client.rs RtrClient::handle_idle_pdus 140011c7c2d59775
 crates/rpki/src/rtr_client.rs RtrClient::wait_for_next_query 329ccd9d1c2e45ae
-crates/rpki/src/rtr_client.rs RtrClient::fetch_until_end_of_data a2c1eacc2cf6b4b9
+crates/rpki/src/rtr_client.rs RtrClient::fetch_until_end_of_data 64e9ee607b7e8afc
 crates/rpki/src/rtr_client.rs RtrError::disposition 5b935200839c409c
 crates/rpki/src/vrp_manager.rs VrpManager::pending_expiry db071bc064ed3abd
 crates/rpki/src/vrp_manager.rs VrpManager::receive 66f5d1c38acd59db

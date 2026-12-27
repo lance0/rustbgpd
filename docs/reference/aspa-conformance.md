@@ -13,9 +13,8 @@ rustbgpd is listed in the Implementation Status section of
 (removed when the draft becomes an RFC).
 
 rustbgpd selects the draft-34 validation procedure by local BGP role.
-It keeps AS 0 in a merged provider set where §5.3 removes it (no
-received-route verdict differs). **§5.7 mitigation and §5.8 re-evaluation
-are partial.** Invalid routes remain eligible unless policy denies them.
+**§5.7 mitigation and §5.8 re-evaluation are partial.** Invalid routes
+remain eligible unless policy denies them.
 Rechecking rejected routes depends on retained input or peer replay.
 Rechecking admitted routes in the RIB depends on the
 [route source context limit](known-issues.md#limitations-by-design-not-bugs).
@@ -42,8 +41,8 @@ Rechecking admitted routes in the RIB depends on the
   CAS (covered by row 8 below), added a §6.4 caveat that downstream fallback
   on an unsegregated Complex session may miss leaks by a Customer or Peer,
   and updated the ASPA profile reference to `-32`. Earlier, one procedure
-  changed from -28 to -31, the construction of the Union SPAS in §5.3, which
-  row 2 marks Partial; §5.4–§5.6 differ only in notation, and no
+  changed from -28 to -31, the construction of the Union SPAS in §5.3
+  (row 2); §5.4–§5.6 differ only in notation, and no
   received-route verdict changes. The -28→-29 delta retitles §5.1 "Interaction with
   Other AS_PATH Checks", removes AS 0 from a Union SPAS that also holds
   other ASes (§5.3, where -28 said that an unexpected AS 0 has no
@@ -62,8 +61,15 @@ Rechecking admitted routes in the RIB depends on the
   §5.2–§5.7, the -26→-27 delta was editorial, and the meaningful
   -25→-26 clarifications (consecutive-duplicate compression,
   semantic-invalid first-AS handling) are implemented and covered below.
-- **draft-ietf-sidrops-8210bis-31** (2 December 2026) — the RTR client's
-  ASPA transport is drift-checked against revision 31. PDU type assignments
+- **[draft-ietf-sidrops-8210bis-32](https://datatracker.ietf.org/doc/html/draft-ietf-sidrops-8210bis-32)**
+  (23 December 2026). Section 5.12 now forbids the customer in its own
+  provider list. A cache that cannot fit the complete set in one PDU must
+  withdraw any previous announcement rather than send a partial set.
+  Section 11 specifies the union across equal-preference caches, including
+  removal of AS 0 when another provider exists. These ASPA rules supplement
+  the revision 31 baseline below. They do not imply full revision 32
+  support for transport errors, timers or session recovery.
+- **draft-ietf-sidrops-8210bis-31** (2 December 2026). PDU type assignments
   remain unchanged (End of Data 7, Cache Reset 8, ASPA 11), and the prior
   session-version and malformed-ASPA tightenings remain implemented. Revision
   27's noncanonical Prefix host-bit rejection remains required; that
@@ -83,7 +89,7 @@ column names the receipt to re-check against the new text.
 | # | Section | Requirement | Status | What exists | Evidence |
 |---|---------|-------------|--------|-------------|----------|
 | 1 | §5.1 | Checks that precede ASPA validation when implemented: RFC 9774 treat-as-withdraw for AS_SET / AS_CONFED_SET in AS_PATH or AS4_PATH; the RFC 4271 §6.3 match of the most recently added AS with the neighbor ASN, with the transparent IX route-server exception (RFC 7947) | Implemented | AS_SET / AS_CONFED_SET in AS_PATH or AS4_PATH draws RFC 7606 treat-as-withdraw in the revised inbound decoder on every session and family. The neighbor-AS check is enforced on eligible eBGP IPv4/IPv6-unicast UPDATEs even with no BGP Role configured, before policy or cache state can influence the disposition. The exemption applies only when this speaker has the local `route_server_client` Role; `route_server_client = true` identifies a remote member and remains checked. An RFC 6793 OLD peer is checked against the reconstructed effective AS_PATH, not exempted. Only a peer whose OPEN carries AS_TRANS (23456) without the 4-octet AS capability is checked against the received two-octet AS_PATH, and validation treats its neighbor ASN as unknown. | RFC 9774 segment inspection in `crates/wire/src/attribute.rs` and [RFC 9774 notes](rfc-notes.md#rfc-9774--as_set--as_confed_set-deprecation) · `aspa_first_as_mismatch` in `crates/transport/src/session/inbound.rs` · `crates/transport/src/session/tests/rpki_aspa.rs` · [ADR-0049](../adr/0049-aspa-verification.md) 2026-08-19 and 2026-12-12 amendments |
-| 2 | §5.2–§5.3 | Provider authorization function `authorized(customer, provider)` over the Union SPAS, from which AS 0 is removed when it holds other ASes | **Partial** | `AspaTable::authorized` returns Provider+ / Not Provider+ / No Attestation from binary search on sorted provider sets; multiple records for one customer merge as a union across caches, with 8210bis replacement semantics within one cache. Not implemented: the removal of AS 0 from a merged set that also holds other ASes, which `AspaTable::new` keeps (one cache cannot send such a set, two caches can: `[0]` from one and `[65000]` from the other). No received-route verdict differs, because RFC 7607 handling rejects AS 0 in a received AS_PATH before validation; `AspaTable::providers` and `rbgp rpki aspa` show the AS 0. | `crates/rpki/src/aspa.rs` |
+| 2 | §5.2–§5.3 | Provider authorization over the Union SPAS | Implemented | Within a cache, an announcement replaces the provider set. Across caches, rustbgpd takes the union and drops AS 0 if any nonzero provider exists. For example, `[0]` and `[65000]` yield `[65000]` in both validation and `rbgp rpki aspa`. A lone `[0]` still means no providers. | `crates/rpki/src/aspa.rs` |
 | 3 | §5.5/§5.6 preamble | Path preparation: AS4_PATH reconstruction, consecutive-duplicate compression, AS_SET makes the path unverifiable (Invalid), empty AS_PATH Invalid, single-hop Valid | Implemented | `compress_as_path` flattens segments and removes consecutive duplicates, returns Invalid on any AS_SET; validation runs on the post-reconstruction effective path. | `crates/rpki/src/aspa_verify.rs` · reconstruction in `crates/transport/src/session/inbound.rs` |
 | 4 | §5.4 | Up-ramp / down-ramp bounds computation | Implemented | Downstream validation computes `max_up_ramp` / `min_up_ramp` / `max_down_ramp` / `min_down_ramp` directly per §5.4. Upstream uses the equivalent pairwise walk; the equivalence to the §5.4 bounds form is exhaustively verified by a 69,210-case synthetic corpus with a bounds-checker reference implementation kept in-tree as a regression oracle, and proved for every path in the Lean model. | `spike_bounds_equivalence_on_synthetic_corpus` in `crates/rpki/src/aspa_verify.rs` · [Lean model](../../formal/aspa/README.md), a local check of §5.2–§5.6, not a CI gate |
 | 5 | §5.5 | Upstream validation (routes from customers, lateral peers, RS, RS-clients); step 2 exempts the neighbor-AS match only on an eBGP session where the receiving router acts as an RS-client | Implemented | Full procedure. Step 2 exempts the neighbor-AS check only when this receiving speaker has the local `route_server_client` Role; eBGP sessions with any other role, with no configured role, or with `route_server_client = true` (remote member) remain checked. Outcomes pinned by unit tests including role/roleless cases and an offline subset of the NIST-BRIO ASPA demo corpus (b7.1.2), and end-to-end against FRR with an RTR v2 cache. | `validation_context` and `verify_upstream_with_context_detailed` in `crates/rpki/src/aspa_verify.rs` · `aspa_first_as_mismatch` in `crates/transport/src/session/inbound.rs` · `aspa_validation_context_exempts_only_local_route_server_client_role`, `aspa_first_as_mismatch_enforced_without_configured_role`, `aspa_first_as_mismatch_exempts_local_route_server_client_role` in `crates/transport/src/session/tests/rpki_aspa.rs` · M27 row in [interop.md](../interop.md) |
@@ -187,7 +193,7 @@ learned over iBGP arrives as Unknown.
 
 | # | Requirement | Status | What exists | Evidence |
 |---|-------------|--------|-------------|----------|
-| 1 | ASPA PDU (type 11) decode with §5.12 shape enforcement | Implemented | Announce requires at least one provider, strictly increasing order (the no-duplicate Provider ASN MUST is already present in revision 29 §5.12), and no AS 0 among multiple providers; withdraw requires no provider list and PDU length exactly 12. These provider-list shape violations draw Error Report code 9. A PDU Length below 12 or not equal to 12 plus a whole number of provider ASNs fails decoding as corrupt data and draws Error Report code 0 instead. | §5.12 tests in `crates/rpki/src/rtr_client.rs` |
+| 1 | ASPA PDU (type 11) decode with §5.12 shape enforcement, including revision 32 | Implemented | Announcements need at least one provider in strictly increasing order. The customer cannot be a provider. AS 0 must stand alone. Withdrawals carry no providers and have length 12. Provider-list violations draw Error Report code 9. A length below 12 or not equal to 12 plus a whole number of four-octet ASNs draws code 0 instead. | §5.12 tests in `crates/rpki/src/rtr_client.rs` |
 | 2 | §5.12 replacement semantics | Implemented | Within one cache an announcement replaces the customer's provider set (never merges) and a withdrawal removes the customer ASN; proven live, including a valid→invalid REPLACE that a merge would have left valid. | `crates/rpki/src/aspa.rs` · M84 row in [interop.md](../interop.md) |
 | 3 | §7 version negotiation with v1 fallback | Implemented | A fresh connection probes v2 unless it resumes data held from a v1 session. An Unsupported Protocol Version error (code 4) during negotiation, or a closed connection or no answer by the transaction deadline before the cache accepts v2 when no v2 epoch is held, lands v1 for that attempt; with a held v2 epoch only the explicit code-4 rejection permits this downgrade. A v1 session entered by fallback reconnects to probe v2 again at its first refresh at least one hour later, so a transient failure does not keep a v2-capable cache at v1; a refused or unanswered probe returns to v1 at once. If the probe fails in another way and v1 data remains valid, the client resumes v1 and waits another hour before probing again. It uses a Serial Query unless the cache epoch was lost. At v1 no ASPA PDUs arrive, but held v2 ASPAs remain in that cache's table and can keep determining validation results until the v1 End of Data replaces its data or it expires; other caches can continue supplying ASPA. Proven against StayRTR (v1-only) alongside Routinator (v2) and a deterministic v2 ASPA source. | M84 row in [interop.md](../interop.md) |
 | 4 | Per-cache session/serial epoch with retention across resync | Implemented | Cache state is one per-cache `(version, session ID, serial)` epoch advanced only at validated End of Data. Identity mismatches force a Reset Query. A conflicting unsolicited or duplicate response also flushes that cache's data, including ASPA. | M84 row in [interop.md](../interop.md) · [RTR notes in rfc-notes.md](rfc-notes.md#rfc-6811--rpki-origin-validation--rfc-8210--rtr) |

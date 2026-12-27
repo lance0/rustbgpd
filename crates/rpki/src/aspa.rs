@@ -33,7 +33,8 @@ impl AspaTable {
     /// sets are merged (union). Within one cache, 8210bis replacement
     /// semantics are applied upstream in the VRP manager (one record per
     /// customer ASN per cache); the union here merges records for the same
-    /// customer from *different* configured caches.
+    /// customer from *different* configured caches. AS 0 means no providers
+    /// and drops out of a union with other ASNs (8210bis-32 §11).
     #[must_use]
     pub fn new(records: Vec<AspaRecord>) -> Self {
         let mut map: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -44,6 +45,9 @@ impl AspaTable {
                     entry.insert(pos, asn);
                 }
             }
+            if entry.len() > 1 && entry[0] == 0 {
+                entry.remove(0);
+            }
         }
         Self { records: map }
     }
@@ -51,7 +55,7 @@ impl AspaTable {
     /// Return the sorted, deduplicated merged provider set for a customer.
     ///
     /// `None` means no attestation; `Some(&[])` is a present empty set.
-    /// AS0 is preserved when present in the effective records.
+    /// AS 0 appears only as the sole provider.
     #[must_use]
     pub fn providers(&self, customer: u32) -> Option<&[u32]> {
         self.records.get(&customer).map(Vec::as_slice)
@@ -98,7 +102,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn provider_lookup_preserves_union_presence_and_as0() {
+    fn provider_lookup_preserves_presence_and_removes_mixed_as0() {
         let table = AspaTable::new(vec![
             AspaRecord {
                 customer_asn: 1,
@@ -113,10 +117,25 @@ mod tests {
                 provider_asns: vec![],
             },
         ]);
-        assert_eq!(table.providers(1), Some([0, 2, 3, 4].as_slice()));
+        assert_eq!(table.providers(1), Some([2, 3, 4].as_slice()));
         assert_eq!(table.providers(5), Some([].as_slice()));
         assert_eq!(table.authorized(5, 3), ProviderAuth::NotProviderPlus);
         assert_eq!(table.providers(6), None);
+    }
+
+    #[test]
+    fn as0_only_survives_until_another_cache_names_a_provider() {
+        let record = |asn| AspaRecord {
+            customer_asn: 65001,
+            provider_asns: vec![asn],
+        };
+        let alone = AspaTable::new(vec![record(0), record(0)]);
+        assert_eq!(alone.providers(65001), Some([0].as_slice()));
+        for pair in [[0, 65002], [65002, 0]] {
+            let table = AspaTable::new(pair.map(record).into());
+            assert_eq!(table.providers(65001), Some([65002].as_slice()));
+            assert_eq!(table.authorized(65001, 0), ProviderAuth::NotProviderPlus);
+        }
     }
 
     #[test]

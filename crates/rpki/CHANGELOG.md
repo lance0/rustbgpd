@@ -3,6 +3,13 @@
 This changelog covers the independently versioned `rustbgpd-rpki` crate.
 Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
+## Unreleased
+
+- `RtrClient` rejects RTR v2 ASPA announcements that list the customer as
+  a provider with Error Report code 9. `AspaTable::new` removes AS 0 from
+  the merged set when any nonzero provider exists. An AS 0-only attestation
+  remains visible.
+
 ## 0.12.3 - 2026-12-26
 
 - `VrpTable` validation and covering-VRP diagnostics skip empty prefix-length
