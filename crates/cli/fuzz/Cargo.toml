@@ -12,6 +12,7 @@ libfuzzer-sys = "0.4"
 serde_json = "1"
 tempfile = "3"
 toml = "1"
+tonic = "0.14"
 
 [dependencies.rustbgpctl]
 path = ".."
@@ -20,6 +21,16 @@ path = ".."
 path = "../../.."
 default-features = false
 features = ["bench-internals"]
+
+[dependencies.rustbgpd-api]
+path = "../../api"
+features = ["fuzz-support"]
+
+[[bin]]
+name = "api_ingress"
+path = "fuzz_targets/api_ingress.rs"
+test = false
+doc = false
 
 [[bin]]
 name = "config_diff"

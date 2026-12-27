@@ -7,8 +7,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
+use sha2::{Digest as _, Sha256};
+
 use crate::blackhole_owned_state::{OwnedStateStore, decode, encode};
 use crate::config::FibTableConfig;
+use crate::config_history::{self, HistoryStatus, RollbackPayload, v2};
 use crate::fib_runtime::FibRuntimeConfig;
 use crate::fib_runtime::{encode_owned_state, load_owned_state};
 use crate::gr_restart_marker::{
@@ -251,4 +254,71 @@ pub fn check_commit_metadata(bytes: &[u8]) -> Result<StateFileOutcome, String> {
         }
         Err(error) => Ok(StateFileOutcome::Refused(error.to_string())),
     }
+}
+
+/// Store `bytes` under the name that the daemon would give this history file
+/// and read it back through the bounded directory reader. An accepted payload
+/// must be the file's own text, under the digest that the file states.
+pub fn check_config_history(directory: &Path, bytes: &[u8]) -> Result<StateFileOutcome, String> {
+    let file: serde_json::Value = serde_json::from_slice(bytes).unwrap_or_default();
+    let number = |field: &str| file[field].as_u64().unwrap_or(0);
+    let source = file["source_sha256"].as_str().unwrap_or_default();
+    let is_digest = source.len() == 64 && source.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let no_digest = "0".repeat(64);
+    let name = format!(
+        "v{}-{:020}-{}-{}.json",
+        number("version"),
+        number("sequence"),
+        number("timestamp_unix_seconds"),
+        if is_digest { source } else { &no_digest },
+    );
+    let path = directory.join(name);
+    write_private(&path, bytes)?;
+    let rows = config_history::list_mixed_at(directory, None)
+        .map_err(|error| format!("list config history: {error}"))?;
+    let served = rows.first().map(|row| {
+        (
+            row,
+            config_history::read_mixed_rollback_at(directory, None, row),
+        )
+    });
+    std::fs::remove_file(&path).map_err(|error| format!("remove history fixture: {error}"))?;
+    match served {
+        Some((
+            row,
+            Ok(RollbackPayload::V2 {
+                normalized_toml, ..
+            }),
+        )) if row.status == HistoryStatus::Recorded => {
+            let digest = v2::encode_hex(&Sha256::digest(&normalized_toml));
+            if file["normalized_toml"] != normalized_toml
+                || file["sha256"] != digest
+                || row.sha256 != Some(digest)
+            {
+                return Err("config history served text that its file does not vouch for".into());
+            }
+            Ok(StateFileOutcome::Accepted("payload".into()))
+        }
+        Some((row, Err(_))) if row.status == HistoryStatus::MetadataOnly => {
+            Ok(StateFileOutcome::Accepted("metadata".into()))
+        }
+        Some((row, Err(_))) if row.status == HistoryStatus::Unreadable => {
+            Ok(StateFileOutcome::Refused(row.summary.clone()))
+        }
+        None => Ok(StateFileOutcome::Refused("not a history file".into())),
+        Some((row, _)) => Err(format!("a {:?} row served the wrong payload", row.status)),
+    }
+}
+
+/// Recompute the digests of a history file, which arbitrary input cannot
+/// guess, so that changed content reaches the checks behind them.
+#[must_use]
+pub fn reseal_config_history(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut envelope: v2::Envelope = serde_json::from_slice(bytes).ok()?;
+    envelope.sha256 = Sha256::digest(&envelope.normalized_toml).into();
+    envelope.manifest.toml_sha256 = envelope.sha256;
+    envelope.source_sha256 = v2::manifest_source_sha256(&envelope.manifest);
+    let mut sealed = serde_json::to_vec(&envelope).ok()?;
+    sealed.push(b'\n');
+    Some(sealed)
 }

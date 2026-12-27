@@ -354,7 +354,7 @@ fn input_statement_to_proto(statement: &PolicyStatementDefinition) -> proto::Pol
     }
 }
 
-fn proto_definition_to_input(
+pub(crate) fn proto_definition_to_input(
     definition: proto::PolicyDefinition,
 ) -> Result<NamedPolicyDefinition, Status> {
     validate_policy_action(&definition.default_action)?;
@@ -369,7 +369,9 @@ fn proto_definition_to_input(
     })
 }
 
-fn input_definition_to_proto(definition: &NamedPolicyDefinition) -> proto::PolicyDefinition {
+pub(crate) fn input_definition_to_proto(
+    definition: &NamedPolicyDefinition,
+) -> proto::PolicyDefinition {
     proto::PolicyDefinition {
         default_action: definition.default_action.clone(),
         statements: definition

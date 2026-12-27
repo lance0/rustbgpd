@@ -4,21 +4,23 @@
 
 rustbgpd fuzzes untrusted decode surfaces with
 [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) (libFuzzer). There are
-seven fuzz crates, one per fuzzed workspace crate:
+eight fuzz crates, one per fuzzed workspace crate:
 
-- `crates/bfd/fuzz` — the BFD control-packet codec (`rustbgpd-bfd`)
+- `crates/bfd/fuzz` — the BFD control-packet codec and session (`rustbgpd-bfd`)
 - `crates/cli/fuzz` — the `rbgp diff snapshot from-bmp` and `from-mrt`
   capture adapters and NDJSON snapshot parser, BIRD/FRR/GoBGP configuration
-  importers (`rustbgpctl`), plus the daemon's configuration loader, reload
-  diff/classification, gNMI dial-out path parser, and startup state-file
-  readers
+  importers (`rustbgpctl`), plus the daemon's gRPC request parsers,
+  configuration loader, reload diff/classification, gNMI dial-out path parser,
+  and readers of startup state files and configuration history
 - `crates/wire/fuzz` — the BGP wire codec (`rustbgpd-wire`)
 - `crates/policy/fuzz` — the `.rpol` policy-language frontend
   (`rustbgpd-policy`)
 - `crates/evpn/fuzz` — EVPN route-target parsing (`rustbgpd-evpn`)
+- `crates/fsm/fuzz` — OPEN validation and capability negotiation
+  (`rustbgpd-fsm`)
 - `crates/mrt/fuzz` — the MRT snapshot and warm-bundle readers
   (`rustbgpd-mrt`)
-- `crates/rpki/fuzz` — the RTR PDU codec (`rustbgpd-rpki`)
+- `crates/rpki/fuzz` — the RTR PDU codec and client (`rustbgpd-rpki`)
 
 The daemon's BMP crate (`crates/bmp`) is encode-only — rustbgpd never decodes
 BMP from the network — so it has no fuzz surface. The offline BMP capture
@@ -29,6 +31,7 @@ reader behind `rbgp diff snapshot from-bmp` is fuzzed through `crates/cli/fuzz`.
 | Target | Crate | Covers | Property |
 |---|---|---|---|
 | `decode_bfd_control` | bfd | RFC 5880 mandatory control-packet section and discard rules | decoder never panics; inputs are capped at 256 bytes |
+| `bfd_session` | bfd | the BFD session over a sequence of control packets, timer expirations and administrative shutdown | state, detection time, Poll/Final and transmit rate match a separate model of RFC 5880 §6.8 |
 | `decode_message` | wire | Full message framing: header, marker, per-type dispatch (OPEN, UPDATE, NOTIFICATION, KEEPALIVE, ROUTE-REFRESH) | never panics |
 | `decode_update` | wire | UPDATE body + path attributes, incl. MP_REACH/MP_UNREACH for every family (unicast, VPNv4/v6 RD+label stacks, EVPN, BGP-LS NLRI + attr 29 TLVs, RTC, FlowSpec, labeled-unicast), 2/4-octet AS_PATH, Add-Path across all families, plus RFC 7606 semantic validation | never panics |
 | `decode_open` | wire | OPEN body + the full optional-parameter/capability codec (MP-BGP, Add-Path, ORF, unknown caps) | lossless round-trip |
@@ -52,6 +55,8 @@ reader behind `rbgp diff snapshot from-bmp` is fuzzed through `crates/cli/fuzz`.
 | `snapshot_reader_drain` | mrt | arbitrary MRT `TABLE_DUMP_V2` framing plus arbitrary records after a valid empty peer-index table, and BGP4MP/BGP4MP_ET recorded-message framing | reader construction, snapshot iteration, and recorded-message iteration never panic |
 | `warm_bundle_manifest` | mrt | real owner-checked `manifest.json` load through JSON decoding, V1 structure, boot identity, freshness, and safe snapshot lookup/error handling, plus publication and reload of the same bytes as a content-addressed snapshot | loader and publisher never panic; accepted snapshots reload byte-for-byte |
 | `decode_rtr_pdu` | rpki | RFC 8210 / 8210bis PDU framing and all supported payloads | decoder never panics; campaign inputs are capped at 65,535 bytes |
+| `rtr_transaction` | rpki | the RTR client and the VRP manager against a model cache: full and incremental answers, session restarts, version fallback, errors, silence, broken and arbitrary PDUs, under virtual time | after each answer the published VRP and ASPA tables equal the model cache's data at the last complete transaction; queries name that session and serial; data outlives a lost cache until the expire interval and no longer |
+| `open_negotiation` | fsm | `validate_open` on a peer's OPEN with raw capabilities against generated local settings | refused exactly when an RFC rule is broken, with a matching subcode; families, hold time, Add-Path directions, role and restart settings follow from both sides |
 | `ribsnap_convert` | cli | the same in-memory conversion `rbgp diff snapshot from-mrt` and `from-bmp` run after reading the file: `TABLE_DUMP_V2` records and attributes; BMP framing, per-peer headers, Peer Up OPENs, statistics, and embedded UPDATE folding | each conversion returns a refusal or a snapshot, never panics; a snapshot's trailer counts its route records; inputs are capped at 65,536 bytes |
 | `ribdiff_snapshot` | cli | the `rbgp diff` NDJSON snapshot parser: header/trailer completeness, schema v1/v2 records, family/peer filters, and byte/route caps | arbitrary line streams return a complete snapshot or a refusal, never panic or exceed caps; filters cannot make a truncated snapshot complete; producer goldens keep their route counts; inputs are capped at 65,536 bytes |
 | `gnmi_path` | cli | the `[gnmi_dialout]` gNMI xpath parser and subscription construction, checked against the shared dial-in STREAM validator for SAMPLE and ON_CHANGE | arbitrary UTF-8 parses or refuses without panicking; accepted elements and key names are non-empty; dial-out construction and dial-in validation agree on every path; inputs are capped at 65,536 bytes |
@@ -60,7 +65,8 @@ reader behind `rbgp diff snapshot from-bmp` is fuzzed through `crates/cli/fuzz`.
 | `import_gobgp` | cli | GoBGP configuration text through `import_source` and `detect_format` | repeated imports produce identical TOML, report text, and exit code; a clean import is accepted by the daemon config loader; never panics; inputs are capped at 65,536 bytes |
 | `config_load` | cli | daemon TOML configuration loading, diagnostics, validation, and canonical persistence/reload; external policy and credential paths are skipped | repeated loads are identical; accepted configs persist through the daemon renderer and reload to the canonical equivalent; inputs are capped at 65,536 bytes |
 | `config_diff` | cli | accepted configuration pairs through reload diff, SIGHUP and transaction classification; split by a `---` line, or one config for self-diff/order checks | self-diffs are empty; documented order-independent collections keep the same classification when reordered; never panics; inputs are capped at 65,536 bytes |
-| `state_file` | cli | daemon startup state files through the real readers: `fib-owned.json`, `blackhole-owned.json`, `gr-restart.toml`, and v3 commit-confirm locator/metadata (the first byte selects the surface) | malformed inputs are refused or quarantined exactly as documented; accepted state is deterministic and round-trips through the production writer/reader; never panics; inputs are capped at 65,536 bytes |
+| `api_ingress` | cli | gRPC requests as their handlers decode and validate them: event filters, route distinguishers, policy definitions, path and FlowSpec injection, route and FIB queries, neighbor creation, soft reset, gNMI subscriptions; plus the event JSON formatter | a refusal is a client error with a message; an accepted policy, path or FlowSpec rule reads back as the request stated it; inputs are capped at 65,536 bytes |
+| `state_file` | cli | daemon startup state files through the real readers: `fib-owned.json`, `blackhole-owned.json`, `gr-restart.toml`, v3 commit-confirm locator/metadata, and v2/v3 configuration history (the first byte selects the surface) | malformed inputs are refused or quarantined exactly as documented; accepted state is deterministic and round-trips through the production writer/reader; a history payload is served only under digests that vouch for it; never panics; inputs are capped at 65,536 bytes |
 
 "Round-trip" targets assert the promise the interop labs pin for specific
 bytes (M73 BGP-LS byte fidelity, M74 VPN preserve-verbatim) over the whole
@@ -141,9 +147,10 @@ availability does not change the result of the completed test campaign.
 ## CI
 
 `.github/workflows/fuzz.yml` runs nightly (04:00 UTC) and on manual
-dispatch: every target in all seven fuzz crates for 120 seconds each, starting
-from tracked seeds or the validated prior wire corpus. The 33 targets use 66
-minutes of target time inside the job's 90-minute bound, which does not cancel
+dispatch: every target in all eight fuzz crates for 60 seconds each, starting
+from tracked seeds or the validated prior wire corpus. The 37 targets use 37
+minutes, and building the fuzz crates about 30 more, inside the job's 90-minute
+bound; a run that reaches the bound saves no corpus. The job does not cancel
 an older lineage writer and retains failure artifacts for 14 days. Budget choice:
 all targets briefly rather than a rotating subset — every surface gets
 nightly coverage and the whole job stays bounded by per-target timers.
@@ -178,7 +185,7 @@ which cannot meet rustbgpd's fail-closed corpus-reuse rule. ClusterFuzzLite's
 Rust integration also documents AddressSanitizer as the only supported
 sanitizer, so the manual workflow does not claim unsupported coverage mode.
 
-`scripts/check_fuzz_target_inventory.py` gates the exact 33-target inventory in
+`scripts/check_fuzz_target_inventory.py` gates the exact 37-target inventory in
 the ordinary PR/push `CI / core` job (which feeds the aggregate `CI / check`
 result), before a manual ClusterFuzzLite build,
 and again inside the shared fuzzer build path. It compares cargo metadata and
@@ -193,7 +200,7 @@ step order, and outage behavior.
 
 ## When the nightly goes red
 
-The nightly steps run in order — wire, policy, EVPN, MRT, BFD, RTR, CLI — and the
+The nightly steps run in order — wire, policy, EVPN, MRT, BFD, RTR, OPEN, CLI — and the
 first failing step ends the job. **Every later crate is skipped and the wire
 corpus is not sealed**, so a red night costs coverage well beyond the target
 that actually failed. Triage it rather than waiting to see whether it clears.
@@ -293,7 +300,7 @@ identical to one nobody noticed, and it hides the crates that never ran.
 
 The standard OSS-Fuzz project files are staged in `fuzz/oss-fuzz/`
 (`project.yaml`, `Dockerfile`, `build.sh`). OSS-Fuzz and ClusterFuzzLite both
-delegate to `fuzz/build-fuzzers.sh`, which validates and builds all seven fuzz
+delegate to `fuzz/build-fuzzers.sh`, which validates and builds all eight fuzz
 crates with `cargo fuzz build -O --debug-assertions`. The crates share one
 Cargo target directory so compatible sanitizer build-std and dependency
 artifacts can be reused across crate builds. The integration ships each
@@ -304,7 +311,7 @@ in the upstream Rust builder image and must remain at or above the workspace
 MSRV. They also install cargo-fuzz 0.13.2 explicitly because the Ubuntu 24.04
 Rust builder does not bundle it.
 
-The shared build uses one explicit Cargo target directory for all seven fuzz
+The shared build uses one explicit Cargo target directory for all eight fuzz
 crates and fails unless every expected executable exists before copying it to
 the integration output. Per-target libFuzzer options travel with the binaries,
 and the reviewed BGP dictionary travels with all 12 binary wire targets, so

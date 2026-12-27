@@ -27,6 +27,9 @@ pub mod credentials;
 pub mod dampening_control;
 mod event_service;
 pub mod evpn_service;
+#[cfg(feature = "fuzz-support")]
+#[doc(hidden)]
+pub mod fuzz_support;
 mod global_service;
 pub mod gnmi_dialout;
 mod gnmi_service;

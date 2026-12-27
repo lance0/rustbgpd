@@ -78,10 +78,11 @@ jobs:
             --cache-hit "$cache_hit"
           rm -rf -- "$WIRE_CACHE_BUNDLE"
           echo "wire corpus restore staging cleared before campaign"
-      # Every target in each fuzz crate, 2 minutes apiece. Seed corpora are
+      # Every target in each fuzz crate, 1 minute apiece: building the crates
+      # takes about half an hour, and the job ends at 90 minutes. Seed corpora are
       # tracked under fuzz/seeds/<target>/ (fuzz/corpus/ is gitignored, so a
       # CI run starts from a validated prior bundle or the tracked seeds).
-      - name: Fuzz wire codecs (2 minutes per target)
+      - name: Fuzz wire codecs (1 minute per target)
         run: |
           cd crates/wire
           # `$(cargo fuzz list)` inline would let an errored or empty
@@ -116,9 +117,9 @@ jobs:
             [ -d "fuzz/seeds/$t" ] && seeds="fuzz/seeds/$t"
             dict_args=()
             [ "$t" != parse_rd ] && dict_args+=("-dict=fuzz/bgp.dict")
-            cargo fuzz run "$t" "fuzz/corpus/$t" ${seeds:+"$seeds"} -- -max_total_time=120 -max_len="$max_len" "${dict_args[@]}"
+            cargo fuzz run "$t" "fuzz/corpus/$t" ${seeds:+"$seeds"} -- -max_total_time=60 -max_len="$max_len" "${dict_args[@]}"
           done
-      - name: Fuzz rpol policy frontend (2 minutes per target)
+      - name: Fuzz rpol policy frontend (1 minute per target)
         run: |
           cd crates/policy
           # `$(cargo fuzz list)` inline would let an errored or empty
@@ -132,9 +133,9 @@ jobs:
             mkdir -p "fuzz/corpus/$t"
             seeds=""
             [ -d "fuzz/seeds/$t" ] && seeds="fuzz/seeds/$t"
-            cargo fuzz run "$t" "fuzz/corpus/$t" ${seeds:+"$seeds"} -- -max_total_time=120 -max_len=8192
+            cargo fuzz run "$t" "fuzz/corpus/$t" ${seeds:+"$seeds"} -- -max_total_time=60 -max_len=8192
           done
-      - name: Fuzz EVPN parsers (2 minutes per target)
+      - name: Fuzz EVPN parsers (1 minute per target)
         run: |
           cd crates/evpn
           # Keep target discovery fail-closed as new EVPN parsers are added.
@@ -151,9 +152,9 @@ jobs:
             mkdir -p "fuzz/corpus/$t"
             seeds=""
             [ -d "fuzz/seeds/$t" ] && seeds="fuzz/seeds/$t"
-            cargo fuzz run "$t" "fuzz/corpus/$t" ${seeds:+"$seeds"} -- -max_total_time=120 -max_len=1024
+            cargo fuzz run "$t" "fuzz/corpus/$t" ${seeds:+"$seeds"} -- -max_total_time=60 -max_len=1024
           done
-      - name: Fuzz MRT snapshot and warm-bundle readers (2 minutes per target)
+      - name: Fuzz MRT snapshot and warm-bundle readers (1 minute per target)
         run: |
           cd crates/mrt
           # Keep target discovery fail-closed as new MRT parsers are added.
@@ -170,9 +171,9 @@ jobs:
             mkdir -p "fuzz/corpus/$t"
             seeds=""
             [ -d "fuzz/seeds/$t" ] && seeds="fuzz/seeds/$t"
-            cargo fuzz run "$t" "fuzz/corpus/$t" ${seeds:+"$seeds"} -- -max_total_time=120 -max_len=65536
+            cargo fuzz run "$t" "fuzz/corpus/$t" ${seeds:+"$seeds"} -- -max_total_time=60 -max_len=65536
           done
-      - name: Fuzz BFD control decoder (2 minutes)
+      - name: Fuzz BFD control decoder and session (1 minute per target)
         run: |
           cd crates/bfd
           targets=$(cargo fuzz list)
@@ -184,13 +185,17 @@ jobs:
             echo "required BFD fuzz target decode_bfd_control is missing" >&2
             exit 1
           fi
+          if ! grep -Fxq bfd_session <<<"$targets"; then
+            echo "required BFD fuzz target bfd_session is missing" >&2
+            exit 1
+          fi
           for t in $targets; do
             mkdir -p "fuzz/corpus/$t"
             seeds=()
             [ -d "fuzz/seeds/$t" ] && seeds+=("fuzz/seeds/$t")
-            cargo fuzz run "$t" "fuzz/corpus/$t" "${seeds[@]}" -- -max_total_time=120 -max_len=256
+            cargo fuzz run "$t" "fuzz/corpus/$t" "${seeds[@]}" -- -max_total_time=60 -max_len=256
           done
-      - name: Fuzz RTR PDU decoder (2 minutes)
+      - name: Fuzz RTR PDU decoder and client (1 minute per target)
         run: |
           cd crates/rpki
           targets=$(cargo fuzz list)
@@ -202,13 +207,35 @@ jobs:
             echo "required RTR fuzz target decode_rtr_pdu is missing" >&2
             exit 1
           fi
+          if ! grep -Fxq rtr_transaction <<<"$targets"; then
+            echo "required RTR fuzz target rtr_transaction is missing" >&2
+            exit 1
+          fi
           for t in $targets; do
             mkdir -p "fuzz/corpus/$t"
             seeds=()
             [ -d "fuzz/seeds/$t" ] && seeds+=("fuzz/seeds/$t")
-            cargo fuzz run "$t" "fuzz/corpus/$t" "${seeds[@]}" -- -max_total_time=120 -max_len=65535
+            cargo fuzz run "$t" "fuzz/corpus/$t" "${seeds[@]}" -- -max_total_time=60 -max_len=65535
           done
-      - name: Fuzz rbgp adapters, importers, daemon config, startup state, and snapshots (2 minutes per target)
+      - name: Fuzz OPEN negotiation (1 minute per target)
+        run: |
+          cd crates/fsm
+          targets=$(cargo fuzz list)
+          if [ -z "$targets" ]; then
+            echo "fuzz-target enumeration returned no targets" >&2
+            exit 1
+          fi
+          if ! grep -Fxq open_negotiation <<<"$targets"; then
+            echo "required FSM fuzz target open_negotiation is missing" >&2
+            exit 1
+          fi
+          for t in $targets; do
+            mkdir -p "fuzz/corpus/$t"
+            seeds=()
+            [ -d "fuzz/seeds/$t" ] && seeds+=("fuzz/seeds/$t")
+            cargo fuzz run "$t" "fuzz/corpus/$t" "${seeds[@]}" -- -max_total_time=60 -max_len=512
+          done
+      - name: Fuzz rbgp adapters, importers, API requests, daemon config, startup state, and snapshots (1 minute per target)
         run: |
           cd crates/cli
           targets=$(cargo fuzz list)
@@ -220,7 +247,7 @@ jobs:
             echo "required CLI fuzz target ribsnap_convert is missing" >&2
             exit 1
           fi
-          for required in config_diff config_load gnmi_path import_bird import_frr import_gobgp ribdiff_snapshot state_file; do
+          for required in api_ingress config_diff config_load gnmi_path import_bird import_frr import_gobgp ribdiff_snapshot state_file; do
             if ! grep -Fxq "$required" <<<"$targets"; then
               echo "required CLI fuzz target $required is missing" >&2
               exit 1
@@ -230,7 +257,7 @@ jobs:
             mkdir -p "fuzz/corpus/$t"
             seeds=()
             [ -d "fuzz/seeds/$t" ] && seeds+=("fuzz/seeds/$t")
-            cargo fuzz run "$t" "fuzz/corpus/$t" "${seeds[@]}" -- -max_total_time=120 -max_len=65536
+            cargo fuzz run "$t" "fuzz/corpus/$t" "${seeds[@]}" -- -max_total_time=60 -max_len=65536
           done
       - name: Upload crash artifacts
         if: failure()
@@ -245,6 +272,7 @@ jobs:
             crates/mrt/fuzz/artifacts/
             crates/bfd/fuzz/artifacts/
             crates/rpki/fuzz/artifacts/
+            crates/fsm/fuzz/artifacts/
             crates/cli/fuzz/artifacts/
       - name: Seal bounded wire corpus cache
         id: wire-corpus-seal

@@ -12,7 +12,7 @@ use tracing::debug;
 
 pub(crate) mod convert;
 pub(crate) mod dataplane;
-mod filters;
+pub(crate) mod filters;
 
 use convert::{evpn_event_to_bgp_event, policy_event_to_bgp_event, session_event_to_bgp_event};
 pub(crate) use convert::{route_event_to_bgp_event, stream_lag_bgp_event};

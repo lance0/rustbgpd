@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "test-util", "time"] }
 
 [dependencies.rustbgpd-rpki]
 path = ".."
@@ -16,6 +17,12 @@ path = ".."
 [[bin]]
 name = "decode_rtr_pdu"
 path = "fuzz_targets/decode_rtr_pdu.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "rtr_transaction"
+path = "fuzz_targets/rtr_transaction.rs"
 test = false
 doc = false
 

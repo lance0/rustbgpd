@@ -2,9 +2,10 @@
 //! Fuzz daemon startup state files through the real readers.
 //!
 //! The first byte selects the surface: `fib-owned.json`, `blackhole-owned.json`,
-//! `gr-restart.toml`, the v3 commit-confirm locator, or the v3 commit-confirm
-//! metadata. Each probe exercises the production parser and verifies the
-//! documented parsed/refused outcome and writer/reader round trip.
+//! `gr-restart.toml`, the v3 commit-confirm locator, the v3 commit-confirm
+//! metadata, or a configuration-history file. Each probe exercises the
+//! production parser and verifies the documented parsed/refused outcome and
+//! writer/reader round trip.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
@@ -12,7 +13,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use libfuzzer_sys::fuzz_target;
 use rustbgpd::state_fuzz::{
     StateFileOutcome, check_blackhole_owned_state, check_commit_locator, check_commit_metadata,
-    check_fib_owned_state, check_gr_restart_marker,
+    check_config_history, check_fib_owned_state, check_gr_restart_marker, reseal_config_history,
 };
 
 const MAX_BODY: usize = 65_536;
@@ -21,11 +22,18 @@ const BLACKHOLE_SEED: &[u8] = include_bytes!("../seeds/state_file/blackhole_owne
 const MARKER_SEED: &[u8] = include_bytes!("../seeds/state_file/gr_restart");
 const LOCATOR_SEED: &[u8] = include_bytes!("../seeds/state_file/commit_locator");
 const METADATA_SEED: &[u8] = include_bytes!("../seeds/state_file/commit_metadata");
+const HISTORY_PAYLOAD_SEED: &[u8] = include_bytes!("../seeds/state_file/config_history_v2");
+const HISTORY_METADATA_SEED: &[u8] = include_bytes!("../seeds/state_file/config_history_v3");
 
-fn write_state_file(name: &str, body: &[u8]) -> Result<tempfile::TempDir, String> {
+fn private_directory() -> Result<tempfile::TempDir, String> {
     let temp = tempfile::tempdir().map_err(|error| format!("create state fixture: {error}"))?;
     fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700))
         .map_err(|error| format!("chmod state fixture dir: {error}"))?;
+    Ok(temp)
+}
+
+fn write_state_file(name: &str, body: &[u8]) -> Result<tempfile::TempDir, String> {
+    let temp = private_directory()?;
     let path = temp.path().join(name);
     fs::write(&path, body).map_err(|error| format!("write state fixture: {error}"))?;
     let mut permissions = fs::metadata(&path)
@@ -49,6 +57,45 @@ fn run_file(kind: u8, body: &[u8]) -> Result<StateFileOutcome, String> {
     };
     let temp = write_state_file(name, body)?;
     probe(temp.path())
+}
+
+fn check_history(body: &[u8]) -> StateFileOutcome {
+    let temp = private_directory().expect("history fixture");
+    let probe =
+        |bytes: &[u8]| check_config_history(temp.path(), bytes).expect("history reader invariants");
+    let outcome = probe(body);
+    assert_eq!(outcome, probe(body), "history outcome changed");
+    let sealed = reseal_config_history(body);
+    if let Some(sealed) = &sealed
+        && probe(sealed) == StateFileOutcome::Accepted("payload".into())
+    {
+        // Each digest counts: one wrong digit refuses the file.
+        for field in ["sha256", "toml_sha256", "source_sha256"] {
+            let field = format!("\"{field}\":\"");
+            let mut found = sealed.windows(field.len());
+            let at = found.position(|text| text == field.as_bytes());
+            let at = at.expect("digest field") + field.len();
+            let mut wrong = sealed.clone();
+            wrong[at] = if wrong[at] == b'0' { b'1' } else { b'0' };
+            assert!(
+                matches!(probe(&wrong), StateFileOutcome::Refused(_)),
+                "accepted a wrong digest after {field}"
+            );
+        }
+    }
+    if let StateFileOutcome::Accepted(kind) = &outcome {
+        // The digests and the canonical form leave one acceptable file.
+        assert!(
+            kind == "metadata" || sealed.as_deref() == Some(body),
+            "accepted a history payload with wrong digests or form"
+        );
+        let cut = probe(&body[..body.len() - 1]);
+        assert!(
+            matches!(cut, StateFileOutcome::Refused(_)),
+            "accepted a cut file"
+        );
+    }
+    outcome
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -96,6 +143,14 @@ fuzz_target!(|data: &[u8]| {
                     matches!(&first, StateFileOutcome::Accepted(summary) if summary.starts_with("bytes=")),
                     "released commit-confirm fixture must decode: {first:?}"
                 );
+            }
+        }
+        5 => {
+            let outcome = check_history(body);
+            if data == HISTORY_PAYLOAD_SEED {
+                assert_eq!(outcome, StateFileOutcome::Accepted("payload".into()));
+            } else if data == HISTORY_METADATA_SEED {
+                assert_eq!(outcome, StateFileOutcome::Accepted("metadata".into()));
             }
         }
         _ => {}

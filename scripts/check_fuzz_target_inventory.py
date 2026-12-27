@@ -16,8 +16,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_TARGETS: dict[str, tuple[str, ...]] = {
-    "crates/bfd": ("decode_bfd_control",),
+    "crates/bfd": ("bfd_session", "decode_bfd_control"),
     "crates/cli": (
+        "api_ingress",
         "config_diff",
         "config_load",
         "gnmi_path",
@@ -29,6 +30,7 @@ EXPECTED_TARGETS: dict[str, tuple[str, ...]] = {
         "state_file",
     ),
     "crates/evpn": ("parse_rt",),
+    "crates/fsm": ("open_negotiation",),
     "crates/mrt": ("snapshot_reader_drain", "warm_bundle_manifest"),
     "crates/policy": (
         "compile_chain",
@@ -38,7 +40,7 @@ EXPECTED_TARGETS: dict[str, tuple[str, ...]] = {
         "rpol_format",
         "rpol_graph",
     ),
-    "crates/rpki": ("decode_rtr_pdu",),
+    "crates/rpki": ("decode_rtr_pdu", "rtr_transaction"),
     "crates/wire": (
         "decode_bgpls",
         "decode_evpn",
@@ -239,12 +241,8 @@ EXPECTED_SEEDS: dict[str, bytes] = {
 }
 EXPECTED_SEED_SHA256 = {
     "crates/bfd/fuzz/seeds/decode_bfd_control/valid_down": "8d957e98d56df1f958c656f227080d6292b08650f28282a86efebc8c19f0ef1a",
-    # Written from the from-bmp golden capture and from-mrt sample dump
-    # fixtures in crates/cli/src/ribsnap_bmp.rs and ribsnap.rs.
     "crates/cli/fuzz/seeds/ribsnap_convert/bmp_golden_capture": "e37ecbeb7572f44e3513c0f6836f9fb6a4f8531db3148528956e85c81662fe24",
     "crates/cli/fuzz/seeds/ribsnap_convert/mrt_sample_dump": "ef0fbd5ef7c5e2493ca2861e63376677317063eab33840446f430d08f781f4a7",
-    # Producer-format goldens from crates/cli/tests/fixtures/ribsnap, plus
-    # schema-v1, empty, and over-max_routes boundary seeds.
     "crates/cli/fuzz/seeds/ribdiff_snapshot/bird-m83.ndjson": "cd0000d48fe267a1443feb0c65a47f724d7e7eda2624734275e90d9c72e483c9",
     "crates/cli/fuzz/seeds/ribdiff_snapshot/empty.ndjson": "60f98dc7f63aa4a661953465d49ff83e6df96bbb47a5478fe116a15deaf16422",
     "crates/cli/fuzz/seeds/ribdiff_snapshot/from-bmp.ndjson": "efbc63af252b74be9fa90fc8ae99f752a568f2004ba3003af8f7841292da47ff",
@@ -252,15 +250,11 @@ EXPECTED_SEED_SHA256 = {
     "crates/cli/fuzz/seeds/ribdiff_snapshot/many-routes.ndjson": "1f0504af6b3272cd564613616bac8a986a6de80d964c04bc76da9b8e797b0735",
     "crates/cli/fuzz/seeds/ribdiff_snapshot/rr-from-bmp.ndjson": "f8d96fafe1dde98cf3b511bf2beaf9404ca5468da238becdf42ac43e9355f25a",
     "crates/cli/fuzz/seeds/ribdiff_snapshot/v1-minimal.ndjson": "eff15ed3743ce79f84087edd0055492c325da9e6d8181251c09f853c8607f28b",
-    # Dial-out path strings from crates/api/src/gnmi_dialout.rs constants and
-    # boundary forms (concrete peer, slash in key, malformed key block).
     "crates/cli/fuzz/seeds/gnmi_path/concrete-session-state": "5e8a3ea53a5d90146c1c48674d2f21aac64ecf3390db780de861bf681d37110f",
     "crates/cli/fuzz/seeds/gnmi_path/global-as": "04e10cc3c592c349f4cac2b07ced265d196324ca30a7b466b5e4e0b9f4ad3ad4",
     "crates/cli/fuzz/seeds/gnmi_path/malformed-unterminated": "3bbfd61964ddc93c0358b2a5f507b798d50764bf153cf5f78d9d60301162e59e",
     "crates/cli/fuzz/seeds/gnmi_path/session-state": "ba9f086be5baa1d69ca4b158160b82b0c20ebe4c34962515e70e430ec739bb79",
     "crates/cli/fuzz/seeds/gnmi_path/slash-in-key": "a95744c006495035d83ad68623159bee1c5b0a85dab155a233ed8a98363fb28c",
-    # Importer seeds: the checked-in import fixtures plus 64 KiB structural
-    # inputs that keep the long-input path in every campaign.
     "crates/cli/fuzz/seeds/import_bird/bird.conf": "5c5f67dac1a5f31d029f8f95c35e4667618645fdb85d144dc3b547b3a5507ddf",
     "crates/cli/fuzz/seeds/import_bird/long.conf": "218d7f6ead414e399ab04d8f763b3b12e02e50c7e8b1ede5654ea2cf1f071e4a",
     "crates/cli/fuzz/seeds/import_frr/frr.conf": "06946af3d6cbe4db53601bb1cdea783407a1b6f90ef8efdbc25ad8718a717099",
@@ -271,8 +265,6 @@ EXPECTED_SEED_SHA256 = {
     "crates/cli/fuzz/seeds/import_gobgp/gobgp.toml": "e417106b776a37e1bb8a41f78dab0676013f6858b43ce374333b9da08aaf2449",
     "crates/cli/fuzz/seeds/import_gobgp/long.toml": "5f09a43f70705f393bfb3ed0c4a12358d818c5a71833bf4f18ab2b97c0f10f13",
     "crates/cli/fuzz/seeds/import_gobgp/mapped.toml": "a31f04187fd71f1fdd481570c439534c8580988153d7e2f2c954e2b39ebaf6d9",
-    # Shipped standalone example configs and docs fences loaded by
-    # starter_configs_check_strict; config_diff pairs use a `---` line.
     "crates/cli/fuzz/seeds/config_load/ddos-mitigation.toml": "a651208270ce65ee60d85314935598d1ba35041e981a6a6abc7f26958a02e982",
     "crates/cli/fuzz/seeds/config_load/evpn-vtep-leaf.toml": "4add0d76dfc4f7fca2e7f622c96c607ed070819e56f14e1f7d1566b7d939a2c5",
     "crates/cli/fuzz/seeds/config_load/flowspec-controller.toml": "d9dac79a16ca3163559aa674c9a4ce52d8aefa2a8b091fd7cc474f7c217ab048",
@@ -293,7 +285,6 @@ EXPECTED_SEED_SHA256 = {
     "crates/cli/fuzz/seeds/config_diff/linux-edge-fib.toml": "c46921d11dd3794793a71415a073fd066381bae86fa8e71faab46d5a702c3a77",
     "crates/cli/fuzz/seeds/config_diff/minimal-pair.toml": "65f46a5a6c1bde38a2652ceece8e8ed950b5e3ddf7d460f59eadce3d30ac53c7",
     "crates/cli/fuzz/seeds/config_diff/minimal.toml": "bdeac6cd5a47366352495f1e07044ef43405c2d5ca988acf6d21e66a2b244e95",
-    # Released startup state fixtures prefixed by the target surface selector.
     "crates/cli/fuzz/seeds/state_file/blackhole_owned": "94799cf312b048323194714372d087804dad64678ea8e6eba82ab62d74278e49",
     "crates/cli/fuzz/seeds/state_file/commit_locator": "22b50e60a1481d36feee387a932f02db07d14cf408cfc9f83cae5c62514952b6",
     "crates/cli/fuzz/seeds/state_file/commit_metadata": "40b04d67b9294c16b2e37b57b9f15065426ed558193d06fa1841a24095eb7115",
@@ -347,6 +338,36 @@ EXPECTED_SEED_SHA256 = {
     "crates/wire/fuzz/seeds/encode_evpn/smet_v6_sg": "67f5eba9605c95e9708762ee3a1e525dc290ad48a9acf3e8b993d71cbb32c16b",
     "crates/wire/fuzz/seeds/encode_update/canonical_update_constructor": "befd0d99b0d5dd5847cb1af164c8ff004472ac8631727ae268fb4fd60887fbd4",
     "crates/wire/fuzz/seeds/parse_rd/type0": "32d1dcb763d1b36497a4993e088047e25be3dedb9068ec718a531f397bd2372d",
+    "crates/bfd/fuzz/seeds/bfd_session/local-admin-down": "35775adb544c9c82a55ce55e72bdbfbe94f7744a9bdd9f4944e9785c5ded23d5",
+    "crates/bfd/fuzz/seeds/bfd_session/peer-goes-down": "be0c12a4b42bd5d1ae0d77f951af7b8f7651da57baad906f7362bfe3257d3289",
+    "crates/bfd/fuzz/seeds/bfd_session/poll-and-timeout": "08e175558573eacd8b6ef00b4125a7f76474bf5a1d06ced73659e9295ececc88",
+    "crates/cli/fuzz/seeds/api_ingress/add-flowspec": "80947e20bb8ad3cd98687a0acfc0c10ba0f3c0edca18de85aa2a2e4bbc242d01",
+    "crates/cli/fuzz/seeds/api_ingress/add-neighbor": "e6ebcf37fe4451e6238c06055881a0d3ca1a5bf08b039dc57371930c11b3d05f",
+    "crates/cli/fuzz/seeds/api_ingress/add-path": "ac89fb5852c18a2ee904e5ef4a1c9ba7a414c4f4e35f99823058da9d5fc40a8a",
+    "crates/cli/fuzz/seeds/api_ingress/bgp-event-json": "4d28fc60b8e4792c24ec8c900557d66b183c7a6619357cf84cec17d5afcc8ca3",
+    "crates/cli/fuzz/seeds/api_ingress/evpn-events": "cfca22b479bfa3b41316d9b992921c960daaf914623640414460836636a85a0a",
+    "crates/cli/fuzz/seeds/api_ingress/gnmi-empty": "67586e98fad27da0b9968bc039a1ef34c939b9b8e523a8bef89d478608c5ecf6",
+    "crates/cli/fuzz/seeds/api_ingress/gnmi-subscribe": "1a7a56d54ed8ec7ea93083a554191c0da2c993fc79f2af280f1342651b7dc88d",
+    "crates/cli/fuzz/seeds/api_ingress/list-fib-routes": "d0be4a685e6faaa4806204210a53c91f8f0be37c24b784a63e3c61e62dd07805",
+    "crates/cli/fuzz/seeds/api_ingress/list-routes": "4a710ba657053c572b899092eb3499013287900435aa83d5102ab78f6ef38861",
+    "crates/cli/fuzz/seeds/api_ingress/policy-definition": "70f6f5228f53e043886d6520172f2f1bd2d499b3868f4e06432c492ae16ad423",
+    "crates/cli/fuzz/seeds/api_ingress/policy-events": "dbc1b4c900ffe48d575b5da5c638040125f65db0fe3e24494b76ea986457d986",
+    "crates/cli/fuzz/seeds/api_ingress/rd-ipv4": "4bb5fe88321548bf43c27888ead1cb19e85933c7ab83b27df0e288505684a6aa",
+    "crates/cli/fuzz/seeds/api_ingress/rd-text": "1d46403f06fb151217c0f58307870d9c4c23a762092f1647f110ae37b79065a7",
+    "crates/cli/fuzz/seeds/api_ingress/session-events": "4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a",
+    "crates/cli/fuzz/seeds/api_ingress/soft-reset-in": "07b2b1f5d9ca486647f6b55da984217cf032aa73ea221db0e75c75bbdce8920e",
+    "crates/cli/fuzz/seeds/api_ingress/watch-events": "b1cbeb7540ea6a372282d1b6e21f48dc115011f75592c3bf85471608407a74e8",
+    "crates/fsm/fuzz/seeds/open_negotiation/all-capabilities": "22390f398689c4d6d2a9db245b87bad32a42d6c8b0686720cd7099d322057462",
+    "crates/fsm/fuzz/seeds/open_negotiation/no-capabilities": "dbd2338bbd1612bcb29be1122cc72ee443bb367b5d11639b7bd6202dbacf7819",
+    "crates/fsm/fuzz/seeds/open_negotiation/required-family-missing": "0609121f401598af8f9e42bc3280ccf7132f9cdb16047d9a0bc685a741672c64",
+    "crates/fsm/fuzz/seeds/open_negotiation/role-mismatch": "2a26d6036b4db44fa22c3888cc1d26c94387b8cfb708f7ee526c2c2eab077161",
+    "crates/rpki/fuzz/seeds/rtr_transaction/arbitrary-pdus": "f6d69009845bcf12ecb1e68603401363f2060c120425da411c4833ed862842f4",
+    "crates/rpki/fuzz/seeds/rtr_transaction/broken-answers": "764298ffe06d2f3b5d236eaa5eb58e8ceb5777a9d942d539d0eaa8720d72070c",
+    "crates/rpki/fuzz/seeds/rtr_transaction/full-then-deltas": "cdb475c3a625e601ca9e7427749c5fb52bcfab37488cbefdcaff18d71ff088a5",
+    "crates/rpki/fuzz/seeds/rtr_transaction/restarted-cache": "27709827b7e7ef443ec31d9a8ee621958f892921211dabcb8e1bc967870e8ef1",
+    "crates/rpki/fuzz/seeds/rtr_transaction/version-1-fallback": "2cd2f51ea854e4ab721524d70bd38c8b3b88fc035bb42f0b011fc99f0437b72d",
+    "crates/cli/fuzz/seeds/state_file/config_history_v2": "ccfe6670f089e41e4f5e7cca55ba31296feb4f748bba1303a72a7f5be85d4039",
+    "crates/cli/fuzz/seeds/state_file/config_history_v3": "543950d643a6a7a2cc51472285b53704c4a6594f49641062c846d74a588fc81e",
 }
 
 
@@ -838,8 +859,9 @@ def validate_seed_corpus(seed_contents: Mapping[str, bytes]) -> None:
 
 def repository_seed_contents() -> dict[str, bytes]:
     seed_roots = {
-        "crates/bfd/fuzz/seeds": {"decode_bfd_control"},
+        "crates/bfd/fuzz/seeds": {"bfd_session", "decode_bfd_control"},
         "crates/cli/fuzz/seeds": {
+            "api_ingress",
             "config_diff",
             "config_load",
             "gnmi_path",
@@ -850,7 +872,8 @@ def repository_seed_contents() -> dict[str, bytes]:
             "ribsnap_convert",
             "state_file",
         },
-        "crates/rpki/fuzz/seeds": {"decode_rtr_pdu"},
+        "crates/fsm/fuzz/seeds": {"open_negotiation"},
+        "crates/rpki/fuzz/seeds": {"decode_rtr_pdu", "rtr_transaction"},
         "crates/wire/fuzz/seeds": set(EXPECTED_TARGETS["crates/wire"]),
     }
     seed_contents: dict[str, bytes] = {}

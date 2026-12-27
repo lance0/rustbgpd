@@ -17,6 +17,7 @@ FUZZ_ROOTS = (
     "crates/bfd/fuzz",
     "crates/cli/fuzz",
     "crates/evpn/fuzz",
+    "crates/fsm/fuzz",
     "crates/mrt/fuzz",
     "crates/policy/fuzz",
     "crates/rpki/fuzz",
