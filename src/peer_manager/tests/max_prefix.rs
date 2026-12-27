@@ -3,6 +3,169 @@ use rustbgpd_rib::PeerId;
 
 mod rollback;
 
+const MISSING_INTERFACE: &str = "test-missing0";
+
+/// Settle one configuration change with `file` as the accepted file.
+async fn settle_with_file(
+    mgr: &mut PeerManager,
+    accepted: &watch::Sender<Arc<crate::config::AcceptedConfigSnapshot>>,
+    file: &Config,
+    trial: bool,
+) -> rustbgpd_api::peer_types::ConfiguredOwnerPublicationReceipt {
+    use rustbgpd_api::peer_types::ConfiguredOwnerPublicationOperation as Publication;
+
+    let receipt = (mgr.configured_owner_publication(Publication::Begin).await).unwrap();
+    if trial {
+        mgr.begin_limit_trial();
+    }
+    accepted.send_replace(crate::config::AcceptedConfigSnapshot::from_config_for_test(
+        file.clone(),
+    ));
+    mgr.configured_owner_publication(Publication::Publish(receipt))
+        .await
+        .unwrap()
+}
+
+/// Commit an unconfirmed change of `[[fib_tables]]` alone with the file
+/// `during`, then undo it to the file `after`.
+async fn undo_tables(
+    mgr: &mut PeerManager,
+    accepted: &watch::Sender<Arc<crate::config::AcceptedConfigSnapshot>>,
+    during: &Config,
+    after: &Config,
+) {
+    use rustbgpd_api::peer_types::ConfiguredOwnerPublicationOperation as Publication;
+
+    for file in [during, after] {
+        let receipt = (mgr.configured_owner_publication(Publication::Begin).await).unwrap();
+        mgr.stage_transaction_config(during.clone(), TransactionConfigScope::FibTablesOnly)
+            .await
+            .unwrap();
+        accepted.send_replace(crate::config::AcceptedConfigSnapshot::from_config_for_test(
+            file.clone(),
+        ));
+        mgr.finish_snapshot_stage();
+        mgr.configured_owner_publication(Publication::Publish(receipt))
+            .await
+            .unwrap();
+    }
+}
+
+/// A replacement that fails removes a held neighbor and keeps its hold. The
+/// hold lasts while the file has the neighbor and ends with a file without
+/// it: at once, or when a transaction on trial is confirmed or undone.
+///
+/// Red proof: without `end_holds_without_neighbor` the neighbor comes back
+/// disabled although a file without it was loaded.
+#[tokio::test]
+async fn a_hold_after_a_failed_replacement_ends_with_a_file_without_the_neighbor() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Then {
+        Corrected,
+        OtherChange,
+        Without,
+        Confirmed,
+        /// A stage of `[[fib_tables]]` alone, which has no trial, and its undo.
+        TablesUndone,
+        Undone {
+            to_file_with_it: bool,
+        },
+    }
+    let addr = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1));
+    let peer = scoped_key(addr, MISSING_INTERFACE);
+    let global = "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+                  [global.telemetry]\nprometheus_addr = \"127.0.0.1:9179\"\nlog_format = \"json\"\n";
+    let without = load_test_config(global);
+    let with_it = load_test_config(&format!(
+        "{global}[[neighbors]]\naddress = \"fe80::1\"\ninterface = \"{MISSING_INTERFACE}\"\n\
+         remote_asn = 65002\n"
+    ));
+    for crashed in [false, true] {
+        for (then, held) in [
+            (Then::Corrected, true),
+            (Then::OtherChange, true),
+            (Then::Without, false),
+            (Then::Confirmed, false),
+            (Then::TablesUndone, true),
+            (
+                Then::Undone {
+                    to_file_with_it: false,
+                },
+                false,
+            ),
+            (
+                Then::Undone {
+                    to_file_with_it: true,
+                },
+                true,
+            ),
+        ] {
+            let mut mgr = test_peer_manager();
+            let (accepted, accepted_rx) = watch::channel(
+                crate::config::AcceptedConfigSnapshot::from_config_for_test(with_it.clone()),
+            );
+            mgr = mgr.with_accepted_identity(accepted_rx);
+            let mut config = make_config(addr, 65002);
+            config.interface = Some(MISSING_INTERFACE.to_string());
+            config.scope_id = Some(42);
+            mgr.add_peer(config.clone(), false).await.unwrap();
+            if crashed {
+                while !mgr.session_crash_latched(&peer) {
+                    mgr.record_session_crash(&peer, "test");
+                }
+            } else {
+                assert!(mgr.install_max_prefix_latch(peer.clone(), 1, "max-prefix".into(), None));
+            }
+            // A dynamic peer that is away keeps its unlatched crash count.
+            let away = key(IpAddr::V4(Ipv4Addr::new(10, 9, 9, 9)));
+            mgr.record_session_crash(&away, "test");
+
+            let mut refused = config.clone();
+            refused.hold_time = Some(30);
+            refused.scope_id = None;
+            let result = mgr
+                .reconcile_peers(Vec::new(), Vec::new(), vec![refused])
+                .await;
+            assert_eq!(result.failures.len(), 1, "{:?}", result.failures);
+            assert!(!mgr.peers.contains_key(&peer));
+            settle_with_file(&mut mgr, &accepted, &with_it, false).await;
+
+            match then {
+                Then::Corrected => {}
+                // An API change of something else saves the same neighbors.
+                Then::OtherChange => {
+                    settle_with_file(&mut mgr, &accepted, &with_it, false).await;
+                }
+                Then::Without => {
+                    settle_with_file(&mut mgr, &accepted, &without, false).await;
+                }
+                Then::Confirmed => {
+                    let trial = settle_with_file(&mut mgr, &accepted, &without, true).await;
+                    assert!(mgr.explicit_enable_hold(&peer).is_some(), "on trial");
+                    mgr.finish_limit_trial(trial, false).await;
+                }
+                Then::TablesUndone => undo_tables(&mut mgr, &accepted, &without, &with_it).await,
+                Then::Undone { to_file_with_it } => {
+                    let trial = settle_with_file(&mut mgr, &accepted, &without, true).await;
+                    let prior = if to_file_with_it { &with_it } else { &without };
+                    settle_with_file(&mut mgr, &accepted, prior, false).await;
+                    assert!(mgr.explicit_enable_hold(&peer).is_some(), "on trial");
+                    Box::pin(mgr.finish_limit_trial(trial, true)).await;
+                }
+            }
+            let result = mgr
+                .reconcile_peers(vec![config], Vec::new(), Vec::new())
+                .await;
+            assert!(result.failures.is_empty(), "{:?}", result.failures);
+            assert_eq!(
+                mgr.peers[&peer].enabled, !held,
+                "{then:?}, crashed {crashed}"
+            );
+            assert!(mgr.session_crash_error(&away).is_some(), "{then:?}");
+        }
+    }
+}
+
 /// Load-bearing timed-restart proof: removing the run-loop sleep, using
 /// `>=` one second early, extending on a duplicate terminal notice, or leaving
 /// the latch armed after success makes one of the exact count/deadline/status

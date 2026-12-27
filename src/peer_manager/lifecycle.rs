@@ -985,6 +985,33 @@ impl PeerManager {
         Some(removed)
     }
 
+    /// Forget the prefix-limit and crash holds of peers that neither run nor
+    /// are in the accepted file. A failed replacement leaves its hold, so that
+    /// the corrected file does not restart the peer. The running config lacks
+    /// that neighbor too, so only the file tells whether it was removed.
+    pub(super) fn end_holds_without_neighbor(&mut self) {
+        // An unlatched crash record outlives a dynamic peer on purpose.
+        let mut ended: Vec<PeerKey> = (self.max_prefix_latches.keys())
+            .chain(self.session_crashes.keys())
+            .filter(|peer| !self.peers.contains_key(peer))
+            .filter(|peer| self.explicit_enable_hold(peer).is_some())
+            .cloned()
+            .collect();
+        let Some(accepted) = self.accepted_rx.as_ref().filter(|_| !ended.is_empty()) else {
+            return;
+        };
+        let accepted = accepted.borrow().clone();
+        ended.retain(|peer| {
+            !accepted.config_ref().neighbors.iter().any(|neighbor| {
+                neighbor.address.parse() == Ok(peer.address) && neighbor.interface == peer.interface
+            })
+        });
+        for peer in ended {
+            self.remove_max_prefix_latch(&peer);
+            self.clear_session_crashes(&peer);
+        }
+    }
+
     /// Re-install a deleted peer's captured incident records before admission
     /// checks `explicit_enable_hold`; returns `(latch, crashes)` installed so a
     /// failed re-add undoes only its own inserts.

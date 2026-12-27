@@ -37,6 +37,8 @@ struct PendingPublication {
     /// A session took a tentative admission from this publication, so its
     /// acknowledgement must wait behind the RIB's primary-lane barrier.
     session_captured: bool,
+    /// A stage of `[[fib_tables]]` alone has no trial, but can be undone.
+    keeps_holds: bool,
 }
 
 pub(super) struct ConfiguredOwners {
@@ -114,6 +116,7 @@ impl ConfiguredOwners {
             receipt,
             reservations: BTreeMap::new(),
             session_captured: false,
+            keeps_holds: false,
         });
         Ok(receipt)
     }
@@ -138,6 +141,12 @@ impl ConfiguredOwners {
             .reservations
             .insert(identity, entry.clone());
         Ok(Some(entry))
+    }
+
+    pub(super) fn keep_holds(&mut self) {
+        if let Some(pending) = &mut self.pending {
+            pending.keeps_holds = true;
+        }
     }
 
     pub(super) fn pending_receipt(&self) -> Option<PublicationReceipt> {
@@ -333,8 +342,13 @@ impl PeerManager {
                     entry.admission.acknowledge_publication();
                 }
                 self.configured_owners.committed = next;
-                self.configured_owners.pending = None;
+                let keeps_holds = (self.configured_owners.pending.take())
+                    .is_some_and(|pending| pending.keeps_holds);
                 self.configured_owners.last_publication = receipt;
+                // A transaction on trial can still bring the prior file back.
+                if self.limit_trial.is_none() && !keeps_holds {
+                    self.end_holds_without_neighbor();
+                }
                 Ok(receipt)
             }
         }

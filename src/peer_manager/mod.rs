@@ -3955,7 +3955,7 @@ impl PeerManager {
         match scope {
             TransactionConfigScope::Full => self.begin_limit_trial(),
             TransactionConfigScope::FullRestore => self.begin_trial_undo(&previous),
-            TransactionConfigScope::FibTablesOnly => {}
+            TransactionConfigScope::FibTablesOnly => self.configured_owners.keep_holds(),
         }
         self.config_snapshot_staged = true;
         // A stage whose caller went away is superseded, not finished.
