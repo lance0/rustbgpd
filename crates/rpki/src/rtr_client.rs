@@ -1455,7 +1455,7 @@ impl RtrClient {
                 .await
             {
                 if next_query == QueryKind::Serial
-                    && error.refuses_response(self.negotiation_complete)
+                    && error.refuses_response()
                     && error.disposition() != SessionEndDisposition::FlushAndDrop
                     // Set if the refused answer was already a full table,
                     // after a Cache Reset or an older serial.
@@ -2397,12 +2397,11 @@ pub enum RtrError {
 impl RtrError {
     /// Whether the client refused what the cache sent in answer to a query,
     /// as opposed to losing the connection or getting no answer. The cache
-    /// can be expected to repeat such an answer to the same query. Another
-    /// version before one is `negotiated` answers the version, not the query.
-    fn refuses_response(&self, negotiated: bool) -> bool {
+    /// can be expected to repeat such an answer to the same query.
+    fn refuses_response(&self) -> bool {
         match self {
-            RtrError::VersionMismatch { .. } => negotiated,
-            RtrError::Decode(_)
+            RtrError::VersionMismatch { .. }
+            | RtrError::Decode(_)
             | RtrError::BufferOverflow
             | RtrError::TransactionLimit(_)
             | RtrError::RecordLimit(_)
@@ -5115,10 +5114,11 @@ mod tests {
     }
 
     /// 8210bis §5.8: a nonempty enclosed PDU must retain at least four
-    /// octets. A truncated v1 code-4 report is not a valid refusal and
-    /// must not drop the held v2 epoch.
+    /// octets. A truncated v1 code-4 report is not a valid refusal of v2, so
+    /// the client stays at v2 and keeps its data. As the answer to a Serial
+    /// Query it leads to a Reset Query.
     #[tokio::test]
-    async fn truncated_v1_error_report_code_4_keeps_the_v2_serial_epoch() {
+    async fn truncated_v1_error_report_code_4_keeps_v2_and_its_data() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (vrp_tx, mut vrp_rx) = updates(8);
@@ -5157,13 +5157,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             read_pdu_with_version(&mut v2).await,
-            (
-                crate::rtr_codec::RTR_VERSION_2,
-                RtrPdu::SerialQuery {
-                    session_id: 7,
-                    serial: 100,
-                }
-            )
+            (crate::rtr_codec::RTR_VERSION_2, RtrPdu::ResetQuery)
         );
         assert!(
             vrp_rx.try_recv().is_err(),

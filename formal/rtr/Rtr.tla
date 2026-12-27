@@ -22,7 +22,8 @@ vars == <<cache, client, net, ask, out, queue, mgr, pub, late, left>>
 Off == 99       \* a timer that does not run
 None == 99      \* no session
 AllBreaks == {<<"stall">>, <<"closed">>, <<"length">>, <<"reset">>, <<"conflict">>, <<"changed">>,
-              <<"error", 0>>, <<"error", 2>>, <<"error", 12>>, <<"error", 13>>}
+              <<"error", 0>>, <<"error", 2>>, <<"error", 10>>, <<"error", 12>>,
+              <<"error", 13>>}
 Rule(name) == name \notin Dropped
 Min(a, b) == IF a < b THEN a ELSE b
 Down(t) == IF t \in {0, Off} THEN t ELSE t - 1
@@ -192,7 +193,8 @@ End(c, s, e) ==
                               \/ e[1] = "length" /\ Rule("flush-wrong-length")
                               \/ e[1] = "conflict" /\ Rule("flush-conflict")
                               \/ e[1] = "error" /\ Fatal(e) /\ Rule("flush-fatal-report")
-                              \/ zero /\ ~Rule("retain-on-error-0"))
+                              \/ zero /\ ~Rule("retain-on-error-0")
+                              \/ e = <<"error", 10>> /\ ~Rule("retain-on-error-10"))
 
 Dial(c, s) ==
     LET a == IF s.resync THEN [Void(s) EXCEPT !.resync = FALSE] ELSE s

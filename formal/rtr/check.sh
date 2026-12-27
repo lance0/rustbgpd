@@ -81,6 +81,7 @@ start reject stuck-at-version-1 Settles '"hourly-probe"' "$settles"
 # Made-up faults for the other rules.
 start reject wrong-serial EpochMatches '"query-serial"' "$one"
 start reject same-query-after-error-0 AnsweringCacheKeepsData '"resync-on-error-0"'
+start reject flush-on-error-10 NoNeedlessGap '"retain-on-error-10"' "$one"
 start reject keep-after-fatal-report FatalFlushes '"flush-fatal-report"'
 start reject keep-while-down NothingExpired '"expire-while-down"'
 start reject no-pending-expiry NothingExpired '"pending-expiry"'

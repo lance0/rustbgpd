@@ -29,7 +29,7 @@ Two rules are only in our own documentation, the [conformance table](../../docs/
 
 ## What is checked
 
-A cache has a session, a serial and a table for each pair of them. It speaks version 2, or only version 1; then it answers a version 2 query with error 4, closes the connection or says nothing. It may publish a new serial, with or without a PDU in the update that the client refuses each time, restart with a new session and another version, have no data for a while, go down, hang and come back. The connection may be cut or stall after any PDU, and a wrong-length Prefix PDU, a Cache Reset or error 0, 12 or 13 may cut into a table. The manager may fall behind and may lose an update to a panic.
+A cache has a session, a serial and a table for each pair of them. It speaks version 2, or only version 1; then it answers a version 2 query with error 4, closes the connection or says nothing. It may publish a new serial, with or without a PDU in the update that the client refuses each time, restart with a new session and another version, have no data for a while, go down, hang and come back. The connection may be cut or stall after any PDU, and a wrong-length Prefix PDU, a Cache Reset or error 0, 10, 12 or 13 may cut into a table. The manager may fall behind and may lose an update to a panic.
 
 | Property | Meaning |
 |---|---|
@@ -63,6 +63,7 @@ The recipe then removes one rule at a time through `Dropped`. TLC must report th
 | A conflicting unsolicited or duplicate response flushes the cache's data | `FatalFlushes` |
 | A Serial Query carries the serial of the last accepted End of Data | `EpochMatches` |
 | Error 0 voids the serial state | `AnsweringCacheKeepsData` |
+| Error 10 keeps the data | `NoNeedlessGap` |
 | A fatal Error Report flushes the cache's data | `FatalFlushes` |
 | Data also expires while the cache is unreachable | `NothingExpired` |
 | The manager expires data of a cache that owes it a full table | `NothingExpired` |
@@ -99,7 +100,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 - Expire Intervals too short for an unanswered probe: a refresh and the transaction deadline must fit. The draft only requires Expire to be larger than Refresh and Retry.
 - A Cache Reset that answers no query, or a second one for the same query. PDUs do not name their query, so if one crosses a Serial Query, the client takes the answer to that query as the answer to its Reset Query. Caches send Cache Reset only in response to a Serial Query (§5.6 of the draft).
 - A version 2 cache replaced by a version 1 cache that does not send error 4. The client keeps its version 2 state and data until they expire, and the model accepts that expiry.
-- The kinds of malformed PDU. A Prefix PDU of the wrong length flushes; `malformed` stands for the others in an incremental update, such as an unordered ASPA provider list or a PDU of another version. A refused whole table is left out: the client keeps its data and asks again, as after a lost connection. The codec and client tests cover the PDUs themselves.
+- The kinds of malformed PDU. A Prefix PDU of the wrong length flushes; `malformed` stands for the others in an incremental update, such as an unordered ASPA provider list or a PDU of another version, also as the first answer on a connection. A refused whole table is left out: the client keeps its data and asks again, as after a lost connection. The codec and client tests cover the PDUs themselves.
 - Two provider lists for one customer. An ASPA record is a single element here; the unit tests in `crates/rpki/src/aspa.rs` cover replacement and merging.
 - Record, byte and total budgets, timers that change with an End of Data, and a session ID that a cache uses again for other data.
 - Panics in the client and in a removal. Connections that hang while they are being set up; the model fails them at once.
