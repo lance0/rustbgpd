@@ -748,8 +748,10 @@
           "items": {
             "type": "integer",
             "format": "uint32",
-            "minimum": 0
-          }
+            "maximum": 16777215,
+            "minimum": 1
+          },
+          "minItems": 1
         },
         "originator_ip": {
           "description": "Originator IP carried on the Type 4 ES route.",
@@ -2166,7 +2168,19 @@
             "type": "integer",
             "format": "uint8",
             "maximum": 255,
-            "minimum": 0
+            "minimum": 4,
+            "not": {
+              "enum": [
+                6,
+                7,
+                14,
+                15,
+                17,
+                18,
+                33,
+                35
+              ]
+            }
           }
         },
         "export_policy": {
@@ -2560,7 +2574,7 @@
             {
               "type": "integer",
               "format": "uint32",
-              "minimum": 0
+              "minimum": 1
             },
             {
               "type": "string",
@@ -2857,7 +2871,19 @@
             "type": "integer",
             "format": "uint8",
             "maximum": 255,
-            "minimum": 0
+            "minimum": 4,
+            "not": {
+              "enum": [
+                6,
+                7,
+                14,
+                15,
+                17,
+                18,
+                33,
+                35
+              ]
+            }
           }
         },
         "export_policy": {

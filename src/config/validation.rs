@@ -357,6 +357,13 @@ impl EffectiveGracefulRestartTimers {
         {
             return Err(format!("llgr_stale_time {t} exceeds 16777215 (24-bit max)"));
         }
+        if let Some(grace) = self.eor_grace_time
+            && grace > 4095
+        {
+            return Err(format!(
+                "gr_eor_grace_time {grace} exceeds 4095 (12-bit max)"
+            ));
+        }
         if let Some(grace) = self.eor_grace_time.filter(|grace| *grace > 0) {
             if !self.enabled {
                 return Err("gr_eor_grace_time requires graceful_restart".to_string());
@@ -4411,12 +4418,17 @@ fn validate_grpc_principal(principal: Option<&str>, field_name: &str) -> Result<
     Ok(())
 }
 
+pub(super) const PROTECTED_DISCARD_PATH_ATTRIBUTES: [u8; 11] =
+    [1, 2, 3, 6, 7, 14, 15, 17, 18, 33, 35];
+
 fn validate_discard_path_attributes(codes: &std::collections::BTreeSet<u8>) -> Result<(), String> {
-    const PROTECTED: [u8; 11] = [1, 2, 3, 6, 7, 14, 15, 17, 18, 33, 35];
     if codes.contains(&0) {
         return Err("attribute type code 0 is reserved".to_string());
     }
-    if let Some(code) = PROTECTED.into_iter().find(|code| codes.contains(code)) {
+    if let Some(code) = PROTECTED_DISCARD_PATH_ATTRIBUTES
+        .into_iter()
+        .find(|code| codes.contains(code))
+    {
         return Err(format!(
             "attribute type code {code} is protected and cannot be discarded"
         ));

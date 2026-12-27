@@ -160,7 +160,7 @@ impl JsonSchema for RemoteAsn {
     fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
         schemars::json_schema!({
             "anyOf": [
-                { "type": "integer", "format": "uint32", "minimum": 0 },
+                { "type": "integer", "format": "uint32", "minimum": 1 },
                 { "type": "string", "enum": ["external", "internal"] }
             ]
         })

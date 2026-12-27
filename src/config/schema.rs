@@ -2110,12 +2110,12 @@ define_neighbor_and_peer_group_configs! {
                 /// Path-attribute type codes to discard from accepted inbound routes
                 /// after route-safety validation and before import policy. Route-server
                 /// clients only; an explicit empty list clears an inherited group list.
-                #[schemars(with = "Option<Vec<u8>>")]
+                #[schemars(with = "Option<Vec<DiscardPathAttributeCode>>")]
             }
             peer_group {
                 /// Inbound path-attribute type codes discarded by route-server clients.
                 /// See the neighbor-level `discard_path_attributes`.
-                #[schemars(with = "Option<Vec<u8>>")]
+                #[schemars(with = "Option<Vec<DiscardPathAttributeCode>>")]
             }
         }
         add_path: Option<AddPathConfig> {
@@ -4014,6 +4014,7 @@ pub struct EthernetSegmentConfig {
     pub esi: String,
     /// VNIs participating in this ES. Each must already be declared
     /// in `[[evpn_instances]]`.
+    #[schemars(schema_with = "member_vnis_schema")]
     pub member_vnis: Vec<u32>,
     /// RFC 9785 DF preference. Default 32767.
     #[serde(default = "default_df_preference")]
@@ -4103,6 +4104,50 @@ fn default_df_algorithm() -> String {
 
 fn default_redundancy_mode() -> String {
     "all-active".to_string()
+}
+
+struct DiscardPathAttributeCode;
+
+impl JsonSchema for DiscardPathAttributeCode {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("DiscardPathAttributeCode")
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        // Codes 0 (reserved) and 1..=3 (protected) are contiguous below 4, so
+        // the lowest accepted code is 4 (MED) and the remaining protected
+        // codes stay in `not.enum`.
+        let excluded: Vec<u8> = super::validation::PROTECTED_DISCARD_PATH_ATTRIBUTES
+            .into_iter()
+            .filter(|&code| code >= 4)
+            .collect();
+        schemars::json_schema!({
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 4,
+            "maximum": 255,
+            "not": {
+                "enum": excluded
+            }
+        })
+    }
+}
+
+fn member_vnis_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "array",
+        "minItems": 1,
+        "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 1,
+            "maximum": 16_777_215
+        }
+    })
 }
 
 /// JSON Schema for the TOML config file, pretty-printed with a trailing
