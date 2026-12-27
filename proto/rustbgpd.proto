@@ -257,10 +257,19 @@ message DiffRuntimeConfigRequest {
 }
 
 message DiffRuntimeConfigResponse {
+  // True if the runtime diff contains a reload-applied or restart-required
+  // change; not a transaction committability check.
   bool has_actionable_changes = 1;
+  // True if SIGHUP would reconcile at least one change; false if validation of
+  // the pinned reload candidate refuses the reload.
   bool has_reload_applied_changes = 2;
+  // True if at least one classified change requires a daemon restart.
   bool has_restart_required_changes = 3;
+  // True when a transaction plan reports making the RFC 8212 settings explicit
+  // without changing their effective values. False for DiffRuntimeConfig itself.
   bool has_informational_changes = 4;
+  // True if the underlying runtime diff contains a reload-applied,
+  // restart-required or informational change. Does not compare file contents.
   bool has_any_changes = 5;
   // Plain-text diff suitable for terminal display. Secret-bearing
   // values follow the same redaction policy as `rustbgpd --diff`.
@@ -725,21 +734,19 @@ message NeighborState {
   uint64 prefixes_received = 4;
   // Present (including zero) only for a completed RIB observation.
   optional uint64 prefixes_sent = 5;
-  // UPDATE messages received from / sent to this neighbor, End-of-RIB
-  // included. Sent counts writer queue admission, not completed writes.
-  // Daemon-lifetime per neighbor (address and interface): the
-  // count persists across session resets and re-establishment, including on
-  // a replacement session, and is cleared only by daemon restart or neighbor
-  // deletion. A reconfigure keeps it.
+  // Decoded UPDATE messages received in Established, including End-of-RIB, before
+  // route processing. Counts persist across session replacement and
+  // reconfiguration; neighbor deletion or daemon restart clears them.
   uint64 updates_received = 6;
+  // UPDATE messages, including End-of-RIB, admitted to the writer queue, not
+  // completed writes. Same lifetime as updates_received.
   uint64 updates_sent = 7;
-  // NOTIFICATION messages received from / sent to this neighbor, all codes:
-  // the events bgp_notifications_{received,sent}_total count. Sent counts
-  // writer queue admission, not completed writes. Daemon-lifetime
-  // per neighbor (address and interface), persisting across session resets
-  // and replacement sessions; cleared only by daemon restart or neighbor
-  // deletion.
+  // Decoded NOTIFICATION messages received from this neighbor, all codes. Like
+  // updates_received, survives session replacement and reconfiguration until
+  // neighbor deletion or daemon restart.
   uint64 notifications_received = 8;
+  // NOTIFICATION messages admitted to the writer queue, all codes. This is not a
+  // delivery count. Same lifetime as notifications_received.
   uint64 notifications_sent = 9;
   // Transitions out of Established (the events bgp_session_flaps_total
   // counts), with the same per-neighbor daemon-lifetime scope.
@@ -782,11 +789,13 @@ message NeighborState {
   // Total BGP messages received/sent, all types (OPEN, KEEPALIVE,
   // UPDATE, NOTIFICATION, ROUTE-REFRESH). Sent counts writer queue admission
   // or, for periodic KEEPALIVEs, write attempts, not completed writes. Mirrors the
-  // bgp_messages_{received,sent}_total telemetry counters: values are
-  // daemon-lifetime and persist across session flaps, matching the
-  // classic "show ip bgp summary" MsgRcvd/MsgSent semantics (cleared
-  // only by daemon restart).
+  // bgp_messages_{received,sent}_total telemetry counters. Counts survive
+  // session flaps and reconfiguration. Deleting the neighbor or restarting
+  // the daemon clears them; a re-added neighbor starts at zero.
   uint64 messages_received = 23;
+  // Total recorded messages of the same five types sent. Counts writer queue
+  // admission or, for periodic KEEPALIVEs, write attempts, not completed writes.
+  // Same lifetime as messages_received.
   uint64 messages_sent = 24;
   // True when this iBGP peer is configured as a route-reflector
   // client. Read-only state: RR-client is configured via TOML or
@@ -1072,17 +1081,24 @@ message InboundPrefixLimitState {
 }
 
 message NegotiatedSessionState {
-  // Scalars are optional so false/zero negotiated values remain distinct from
-  // fields not exposed by an older daemon during a rolling upgrade.
+  // Scalars are optional to distinguish zero and false from fields omitted by
+  // older daemons. Smaller of the two OPEN Hold Times in seconds. Present zero
+  // disables the Hold Timer and periodic KEEPALIVEs.
   optional uint32 hold_time_seconds = 1;
+  // Peer's BGP Identifier from OPEN, in dotted-decimal notation.
   optional string remote_router_id = 2;
   optional bool four_octet_as = 3;
   repeated string families = 4;
   // Present only when the peer advertised usable GR coverage for at least one
   // mutually negotiated family supported by the local helper.
   NegotiatedGracefulRestartState graceful_restart = 5;
+  // Whether the peer advertised Route Refresh (RFC 2918) in its OPEN.
   optional bool peer_route_refresh = 6;
+  // Whether the peer advertised Enhanced Route Refresh (RFC 7313) in its OPEN,
+  // independently of ordinary Route Refresh.
   optional bool peer_enhanced_route_refresh = 7;
+  // Whether the peer advertised Extended Messages (RFC 8654) in its OPEN; governs
+  // our send limit, not our receive limit.
   optional bool peer_extended_message = 8;
   // Directional send-side limit: the peer's Extended Messages capability
   // governs whether rustbgpd may send 4096 or 65535-byte BGP messages.
@@ -1102,6 +1118,9 @@ message NegotiatedSessionState {
 }
 
 message NegotiatedGracefulRestartState {
+  // Families from the peer's last GR capability that were negotiated and are
+  // supported for retention, in numeric AFI/SAFI order using configuration names.
+  // Does not require the forwarding-state bit or local GR enablement.
   repeated string peer_families = 1;
   // Peer-advertised Restart Time. Presence preserves a negotiated zero.
   optional uint32 peer_restart_time_seconds = 2;
@@ -1112,7 +1131,11 @@ message NegotiatedGracefulRestartState {
 
 message UpdateGroupComparison {
   UpdateGroupComparisonVerdict verdict = 1;
+  // Requested neighbor's RIB membership: grouped, its private-path reason, or
+  // UNKNOWN if it has no membership entry.
   UpdateGroupComparisonMembership primary_membership = 2;
+  // Comparison neighbor's RIB membership, independent of the primary neighbor:
+  // grouped, its private-path reason, or UNKNOWN if it has no membership entry.
   UpdateGroupComparisonMembership comparison_membership = 3;
   repeated UpdateGroupComparisonDifference differences = 4;
 }
@@ -1155,13 +1178,23 @@ message SelectionDeferralFamilyState {
   uint32 safi = 2;
   // False for a dormant startup roster as well as a released family.
   bool active = 3;
+  // This peer's state in the family roster: not_in_roster, awaiting_session (no
+  // session or an unclassified session), awaiting_eor, awaiting_refresh
+  // (collision recovery), satisfied, or excluded. Preserved at release.
   string waiter_state = 4;
   // Process-local session stamp; explicitly unstable.
   optional uint64 waiter_session_id = 5;
+  // Number of peers in this family with an unclassified session or an outstanding
+  // End-of-RIB or collision refresh. Zero after release.
   uint64 blocking_waiters = 6;
+  // Whole milliseconds left until the original startup deadline for an armed
+  // gate, rounded down and clamped at zero. Zero when dormant or released.
   uint64 remaining_millis = 7;
-  // Empty while dormant or active; all_eor, timer, collision_refresh or
-  // all_excluded after release.
+  // Empty until release. all_eor means normal completion with a satisfied waiter,
+  // not necessarily an EoR from every peer. collision_refresh means refresh
+  // completion cleared the last blocker. timer means an armed deadline expired;
+  // all_excluded means no satisfied waiter remained or the gate never armed
+  // before expiry.
   string release_reason = 8;
   // Canonical family label for afi/safi, for example "ipv4_unicast", using
   // the configuration spelling. Empty from an older daemon.
@@ -1832,7 +1865,11 @@ message ClearNeighborPeerGroupRequest {
 message ClearNeighborPeerGroupResponse {}
 
 message GlobalPolicyChains {
+  // Names from the configured global import chain, in order. Empty if no named
+  // chain is assigned.
   repeated string import_policy_names = 1;
+  // Names from the configured global export chain, in order. Empty if no named
+  // chain is assigned.
   repeated string export_policy_names = 2;
 }
 
@@ -1860,7 +1897,11 @@ message ClearGlobalExportChainResponse {}
 
 message NeighborPolicyChains {
   string address = 1;
+  // Names assigned directly to this configured neighbor's import chain, in order.
+  // Empty if none; does not include inherited or inline policy.
   repeated string import_policy_names = 2;
+  // Names assigned directly to this configured neighbor's export chain, in order.
+  // Empty if none; does not include inherited or inline policy.
   repeated string export_policy_names = 3;
 }
 
@@ -2045,21 +2086,22 @@ message ImportExplainStatementStep {
   // anonymous. On a chain Permit, `matched_policy` names the chain
   // default rather than this final trace member.
   string policy_name = 2;
-  // True when no statement in this policy matched and the policy's
-  // default action decided (fallthrough). `statement_index` is
-  // meaningless in that case and `matched_conditions` is empty.
+  // True when the policy fell through to its default action. Earlier rpol terms
+  // may have matched and continued. Ignore statement_index in this case;
+  // matched_conditions is empty.
   bool default_action = 3;
-  // 0-based index of the first matching statement within the policy.
-  // Valid only when `default_action` is false.
+  // Zero-based first matching TOML statement or deciding compiled rpol term,
+  // including a term that fails closed. Ignore when default_action is true (the
+  // wire value is zero).
   uint32 statement_index = 4;
   // The action this policy contributed: "permit" or "deny" (stable).
   string action = 5;
-  // Rendered summaries of every condition the matched statement
-  // carries — all matched (statement conditions AND together). Each
-  // entry leads with a stable label (`prefix`, `community`, `as_path`,
-  // `neighbor_set`, `route_type`, `evpn_route_type`, `rpki`, `aspa`,
-  // `as_path_len`, `local_pref`, `med`, `next_hop`); an unconditional
-  // statement renders as the single entry "any".
+  // For TOML, each matching condition has a stable leading label: prefix,
+  // community, as_path, neighbor_set, route_type, evpn_route_type, rpki, aspa,
+  // as_path_len, local_pref, med, or next_hop. A community OR-list reports its
+  // first match; an unconditional statement reports "any". For rpol, one "guard
+  // …" entry describes the deciding term, including one that failed closed. Empty
+  // on default-action fallthrough.
   repeated string matched_conditions = 6;
   // Rendered attribute modifications this statement contributes, with
   // "before -> after" for scalar attributes (the before side is the
@@ -2072,13 +2114,11 @@ message ImportExplainStatementStep {
   // rpol term name of the deciding term (ADR-0096). Empty for TOML
   // statements and for default-action fallthroughs.
   string term = 8;
-  // Per-term rendered trace lines for an rpol member, in walk order:
-  // "term NAME: GUARD => ACTION [matched|not matched]". Guards render
-  // in rpol surface syntax with sets shown by their source name;
-  // human-oriented, not a machine-parsable grammar. Terms after the
-  // deciding one were never evaluated and carry no line; on a
-  // default-action fallthrough every term appears. Empty for TOML
-  // members.
+  // Human-readable rpol trace in walk order. Ordinary term lines show the guard,
+  // action and `[matched]` or `[not matched]`; internal return-flag binds are
+  // omitted. Loops, bindings and evaluation errors can add detail. No terms after
+  // the decision are traced. Normally empty for TOML; a prepend-limit denial adds
+  // an error line for either language.
   repeated string term_traces = 9;
 }
 
@@ -2644,6 +2684,10 @@ message TestPolicyResponse {
   // import, next-hop self is the address the source neighbor's session
   // installs; without an Established session it counts as a change.
   uint64 modified = 6;
+  // Guard-match counts for this dry run, in compiled policy and term order,
+  // including continuing terms and zero counts. Unnamed terms use "term N"
+  // (zero-based within the policy). Empty if compiled is false or there are no
+  // terms.
   repeated TestPolicyTermHits term_hits = 7;
   // Up to request.show_changes samples, in canonical
   // (prefix, peer, path_id) order across the whole walk.
@@ -2950,8 +2994,10 @@ message ListRoutesRequest {
   // Empty = no filter. Multiple values are OR-matched.
   repeated uint32 community_filter = 9;
 
-  // Large community filter — match routes containing this large community.
-  // Format: "global_admin:local_data1:local_data2". Empty = no filter.
+  // Match any canonical decimal global_admin:local_data1:local_data2 string
+  // (three uint32 values). Noncanonical or malformed entries never match; a
+  // nonempty list with no valid entry matches no routes. An empty list disables
+  // this filter.
   repeated string large_community_filter = 10;
 
   // Recorded RPKI origin-validation verdict. UNSPECIFIED = no filter.
@@ -3112,11 +3158,24 @@ message ExplainModifications {
   optional uint32 set_local_pref = 1;
   optional uint32 set_med = 2;
   string set_next_hop = 3;
+  // Standard communities the policy requests adding, packed as high16 << 16 |
+  // low16. Empty if none.
   repeated uint32 communities_add = 4;
+  // Standard communities the policy requests removing, packed as high16 << 16 |
+  // low16. Empty if none.
   repeated uint32 communities_remove = 5;
+  // Extended communities the policy requests adding, each as its raw eight-byte
+  // value. Empty if none.
   repeated uint64 extended_communities_add = 6;
+  // Extended communities the policy requests removing, each as its raw eight-byte
+  // value. Route targets and route origins each match equivalent encodings. Empty
+  // if none.
   repeated uint64 extended_communities_remove = 7;
+  // Large communities the policy requests adding, in decimal
+  // global_admin:local_data1:local_data2 form. Empty if none.
   repeated string large_communities_add = 8;
+  // Large communities the policy requests removing, in decimal
+  // global_admin:local_data1:local_data2 form. Empty if none.
   repeated string large_communities_remove = 9;
   // Replaced by `as_path_prepend`: a single ASN and count cannot represent
   // an ordered sequence such as `666.5 666.5 2.5 2.5 2.5`.
@@ -3154,6 +3213,10 @@ message ExplainAdvertisedRouteResponse {
   uint32 prefix_length = 4;
   string next_hop = 5;
   uint32 path_id = 6;
+  // Source of the path examined for export, not the target peer. Empty if the
+  // trace stopped before recording a source; 0.0.0.0 denotes local origination.
+  // Pair a link-local address with route_peer_interface. An unresolved source
+  // handle renders as peer#index.generation.
   string route_peer_address = 7;
   string route_type = 8;
   repeated ExplainReason reasons = 9;
@@ -3258,13 +3321,14 @@ message BestPathCandidate {
   // srv6_sid_invalid denotes a retained candidate excluded before ranking;
   // its multipath is none and advertised_path_id is zero.
   string vs_best_reason = 2;
+  // Candidate relative to the selected path: "better", "equal", or "worse". A
+  // retained SRv6-ineligible candidate reports "worse" even when no eligible best
+  // route exists.
   string vs_best_ordering = 3;
-  // Compared values behind vs_best_reason, candidate's value first,
-  // e.g. "local_pref 100 < 200" or "as_path_len 3 > 1". Categorical
-  // steps render as "x vs y" (e.g. "ibgp vs ebgp", "rpki invalid vs
-  // valid"). Human-oriented diagnostic text — not a stable
-  // machine-parsable grammar; consume vs_best_reason for the step
-  // identity.
+  // Compared values behind vs_best_reason, candidate first, e.g. "local_pref 100
+  // < 200" or "ibgp vs ebgp". For srv6_sid_invalid this explains the exclusion
+  // instead; no comparison is needed. Human-readable diagnostic, not a stable
+  // grammar; use vs_best_reason for the step identity.
   string vs_best_detail = 5;
   // Whether this candidate survives the equal-cost multipath cut vs
   // the best route (ADR-0066): "eligible" (groups under the strict
@@ -3643,6 +3707,9 @@ enum RouteEventType {
 }
 
 message RouteEvent {
+  // Unicast Loc-RIB best path added, withdrawn or changed, or export policy
+  // denied a path to the target peer. Uses RouteEventType, not the envelope's
+  // BgpEventType.
   RouteEventType event_type = 1;
   string prefix = 2;
   uint32 prefix_length = 3;
@@ -3851,6 +3918,8 @@ message ListPolicyEventsResponse {
 }
 
 message SessionEvent {
+  // Same BgpEventType as the envelope: a state transition or promotion snapshot,
+  // peer addition/removal or enable/disable, or max-prefix warning.
   BgpEventType event_type = 1;
   string peer_address = 2;
   // 3 was the decimal-string Unix-seconds timestamp; use timestamp_unix_ms.
@@ -3889,6 +3958,8 @@ message StreamLagEvent {
 }
 
 message NotificationEvent {
+  // BGP_EVENT_TYPE_NOTIFICATION_SENT when the local writer accepts the frame;
+  // BGP_EVENT_TYPE_NOTIFICATION_RECEIVED for a frame received from the peer.
   BgpEventType event_type = 1;
   string peer_address = 2;
   // 3 was the decimal-string Unix-seconds timestamp; use timestamp_unix_ms.
@@ -3919,18 +3990,23 @@ message NotificationEvent {
 }
 
 message PolicyEvent {
+  // Always BGP_EVENT_TYPE_POLICY_CHANGED.
   BgpEventType event_type = 1;
   // Operation label such as `set`, `delete`, or `clear`.
   string operation = 2;
-  // Target class such as `policy`, `neighbor_set`, `peer_group`,
-  // `global_import_chain`, or `neighbor_export_chain`.
+  // Edited object: policy, neighbor_set, peer_group, global_import_chain,
+  // global_export_chain, neighbor_import_chain, neighbor_export_chain or
+  // neighbor_peer_group.
   string target_type = 3;
   // Target name or address-scoped target string.
   string target = 4;
   // Peer address when this mutation is scoped to one peer. Empty for
   // global policy / peer-group / neighbor-set mutations.
   string peer_address = 5;
-  // Number of currently managed peers the runtime mutation touched.
+  // Peers counted by the runtime update, saturated at uint32 max. A reload
+  // generation repeats its policy-update count on every catalog event, not a
+  // count specific to the target. A peer-group edit can omit peers reset by a
+  // purge or updated separately. Zero is a count, not unknown.
   uint32 affected_peer_count = 6;
   // 7 was the decimal-string Unix-seconds timestamp; use timestamp_unix_ms.
   reserved 7;
@@ -4045,6 +4121,7 @@ message BgpEvent {
   // while payloads preserve the full source event shape for category-specific
   // clients.
   EventCategory category = 2;
+  // Kind of event carried by payload; BGP_EVENT_TYPE_UNSPECIFIED is not emitted.
   BgpEventType event_type = 3;
   EventSeverity severity = 4;
   string peer_address = 5;
@@ -4069,6 +4146,8 @@ message BgpEvent {
   oneof payload {
     RouteEvent route = 11;
     SessionEvent session = 12;
+    // Present only for BGP_EVENT_TYPE_STREAM_LAGGED. Reports a gap in the named
+    // source instead of carrying a data event.
     StreamLagEvent stream_lag = 13;
     NotificationEvent notification = 14;
     PolicyEvent policy = 15;
@@ -5030,7 +5109,8 @@ message IssueMutationWindowRequest {
 
 message IssueMutationWindowResponse {
   MutationWindow window = 1;
-  // The window's lifetime, from the daemon's monotonic clock.
+  // Full lifetime in milliseconds at issuance on the daemon’s monotonic clock.
+  // Does not subtract delivery time.
   uint32 window_remaining_ms = 2;
 }
 
@@ -5267,11 +5347,19 @@ message Srv6SidInformation {
 
 // All lengths and offsets are the advertised numbers of bits.
 message Srv6SidStructure {
+  // Advertised width of the SID locator's block portion, in bits.
   uint32 locator_block_length = 1;
+  // Advertised width of the SID locator's node portion, in bits.
   uint32 locator_node_length = 2;
+  // Advertised width of the SID Function, in bits.
   uint32 function_length = 3;
+  // Advertised width of the SID Argument, in bits.
   uint32 argument_length = 4;
+  // Advertised number of SID bits carried in the NLRI label field; zero means no
+  // transposition.
   uint32 transposition_length = 5;
+  // Advertised starting bit of the transposed slice in the SID, counting from
+  // zero at the most significant bit.
   uint32 transposition_offset = 6;
 }
 
@@ -5522,8 +5610,14 @@ message ExplainEvpnExport {
 message BgpLsRouteEntry {
   AddressFamily afi_safi = 1;
   string family = 2;
+  // Unsigned 16-bit NLRI type from the wire; unknown values are preserved.
   uint32 nlri_type = 3;
+  // For types 1–4: node, link, ipv4_topology_prefix, ipv6_topology_prefix. Other
+  // wire values use `unknown_<decimal>`; unmodeled is reserved for a wire-library
+  // variant not yet named by this API.
   string nlri_type_name = 4;
+  // Raw eight-byte Route Distinguisher for BGP-LS VPN, including an all-zero
+  // value; empty for non-VPN BGP-LS.
   bytes route_distinguisher = 5;
   bytes payload = 6;
   // Descriptor TLVs of a known NLRI type, as received; otherwise empty.
@@ -5553,7 +5647,9 @@ message VpnRouteEntry {
   string afi_safi = 1;
   // Raw 8-byte Route Distinguisher.
   bytes route_distinguisher = 2;
-  // Human-readable RD per RFC 4364 §4.2, e.g. "65000:1".
+  // Lossless RD text: ASN:value or IPv4:value; unknown types and Type 2 RDs with
+  // ASN at most 65535 use 0x plus 16 lowercase hexadecimal digits. Accepted
+  // unchanged by rd_filter.
   string route_distinguisher_str = 3;
   // Inner IP prefix, e.g. "10.1.0.0/24".
   string prefix = 4;
@@ -6027,12 +6123,16 @@ message HealthResponse {
 message MetricsRequest {}
 
 message MetricsResponse {
+  // UTF-8 Prometheus text exposition of the daemon's metrics registry, gathered
+  // for this request as for HTTP /metrics.
   string prometheus_text = 1;
 }
 
 message TriggerMrtDumpRequest {}
 
 message TriggerMrtDumpResponse {
+  // Path on the daemon host to the published MRT dump in its configured output
+  // directory. Returned only on success.
   string file_path = 1;
 }
 

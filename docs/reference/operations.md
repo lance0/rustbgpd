@@ -3548,6 +3548,7 @@ name it.
 | `bgp_injection_lease_expiries_total{owner}` | Lease generations that expired and had all of the owner's injected routes and FlowSpec rules withdrawn. A rise means a controller stopped renewing. The `owner` label takes at most 64 values per process, then `_other` |
 | `bgp_messages_received_total` | Inbound BGP messages by type |
 | `bgp_messages_sent_total` | Outbound messages by type. Counts frames accepted by the writer, not completed TCP writes. The writer counts its own periodic KEEPALIVEs when it starts sending them. |
+| `bgp_notifications_received_total{peer,code,subcode}` | Increments once per decoded inbound BGP NOTIFICATION, even if its shutdown text is malformed. `code` and `subcode` are decimal wire values. A label combination is absent until first seen and disappears when the daemon removes the peer's series. |
 | `bgp_notifications_sent_total` | NOTIFICATIONs accepted by the writer, by peer, code and subcode. A failed enqueue does not count. |
 | `bgp_outbound_route_drops_total{peer}` | Outbound BGP work of any address family (unicast, FlowSpec, EVPN, BGP-LS, VPN, labeled unicast, RT-Constrain) not handed to the peer writer because its channel was full or closed, or the peer had no registered writer. Unlike inbound RIB backpressure, the work leaves the producer, but it is not lost for good: ordinary route updates and initial dumps enter dirty-peer resync; a peer-refresh response stays owed and is sent once the channel has room, without a resync; prefix-limit recovery remains queued for automatic family-scoped retry; a closed channel belongs to a session that is going down, and the next session receives a full initial advertisement. Collision-failback inbound ROUTE-REFRESH requests retain one peer/session-generation-scoped intent and retry on the same bounded cadence, so temporary saturation of that request does not increment this counter; a closed matching session does increment it. Private-family updates deferred before staging because the channel is already full remain owed and do not increment this counter. Fail-closed refusals are counted in `bgp_outbound_commit_refusals_total`, not here |
 | `bgp_outbound_eor_deferrals_total{peer}` | End-of-RIB markers not handed to the peer writer because its channel was full or closed. An End-of-RIB is not route work, so it is counted here and not in `bgp_outbound_route_drops_total`. The marker stays pending and is retried after the peer's next resync, so a deferred marker delays the peer's End-of-RIB rather than losing it. An End-of-RIB is otherwise sent by the event that clears its last hold. If the resync tick finds one that nothing holds and no refused send explains, it sends it and logs `End-of-RIB left to the resync tick` at WARN (see [Key log messages](#key-log-messages)). Reaped with the peer's other series |
@@ -5202,6 +5203,14 @@ rustbgpd-doctor-<ts>/
 └── system/                  # environment.json, health.json, global.json, metrics.prom, daemon rlimits
 ```
 
+These `manifest.json` fields are present even when the daemon is unreachable:
+
+| Field | Meaning |
+|---|---|
+| `generated_at_unix_seconds` | Start of doctor collection on the CLI host, after the connection attempt, in whole seconds since the Unix epoch. A clock before the epoch yields `0`. This is not the time the archive was written. |
+| `cli_version` | Package version compiled into the `rbgp` binary that wrote the bundle, independent of `daemon_version`. |
+| `daemon_address` | Target supplied by `--addr` or `RUSTBGPD_ADDR`, or the CLI default `unix:///var/lib/rustbgpd/grpc.sock`; not evidence that the target answered. |
+| `token_file_configured` | `true` if `--token-file` or `RUSTBGPD_TOKEN_FILE` supplied a path, `false` otherwise. Does not establish that the file was readable or the token accepted. |
 `session_events` and `policy_events` are reported independently in the
 manifest. A failed history RPC marks only its source `partial`; the bundle
 keeps the successful peer, BFD, and other event-history evidence.

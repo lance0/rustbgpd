@@ -213,9 +213,12 @@ rbgp dynamic-neighbor delete 10.0.0.0/24
 
 rbgp peer-group list                       # manage [[peer_groups]] entries
 rbgp peer-group set <name> --from-file group.json
+rbgp peer-group delete <name>               # remove the group; fails if absent or still referenced
 rbgp peer-group attach <addr> --group <name>   # bind a neighbor to a group
 rbgp peer-group detach <addr>                  # unbind
 rbgp neighbor-set list                     # manage [[neighbor_sets]] used by policy
+rbgp neighbor-set get <name>                # show configured addresses, remote ASNs and peer groups, not live members
+rbgp neighbor-set delete <name>             # remove the set; fails if absent or still referenced by policy
 rbgp neighbor-set set <name> --from-file set.json
 
 rbgp bfd
@@ -279,6 +282,45 @@ complete atomic block, while `--no-add-path` explicitly disables it. The CLI
 sends only the presence-aware `intent` carrier and never retries with legacy
 semantics; a daemon predating v0.65 rejects the RPC because it does not read
 that field.
+
+#### Neighbor detail and comparison JSON
+
+`rbgp --json neighbor ADDR` (`neighbor-detail-v2`) always includes these top-level fields. The six counters count BGP messages, not prefixes. They survive session replacement and reconfiguration; deleting the neighbor or restarting the daemon clears them. A retention-only row reports zero, not the former session's totals.
+
+| Field | Meaning |
+|---|---|
+| `messages_received`, `messages_sent` | Totals across OPEN, KEEPALIVE, UPDATE, NOTIFICATION and ROUTE-REFRESH. Sent counts writer queue admissions or, for periodic KEEPALIVEs, write attempts; it does not confirm delivery. |
+| `updates_received`, `updates_sent` | UPDATEs, including End-of-RIB. Receive counts decoded UPDATEs in Established, before import policy; an UPDATE received earlier counts toward `messages_received` only. Send counts writer queue admissions. |
+| `notifications_received`, `notifications_sent` | Decoded incoming NOTIFICATIONs and outgoing NOTIFICATIONs admitted to the writer, across all codes and subcodes. |
+| `distribution_mode` | The API's `effective_distribution_mode` for live unicast selection. In precedence order: `add_path`, `per_client_best`, `orr` (resolved vantage), `single_best`. `unknown` means no active outbound registration, no RIB observation, or an unspecified or unrecognized API value. |
+| `role_negotiated` | True when the peer's OPEN supplied a compatible RFC 9234 role for the configured local role. This can already be true in OpenConfirm. False also covers a stale or missing session observation. |
+
+`negotiated_session` is omitted without an Established-session snapshot. Within it an absent optional scalar means the daemon did not report it; false and zero are explicit values.
+
+| Field in `negotiated_session` | Meaning |
+|---|---|
+| `hold_time_seconds` | Smaller of the two OPEN hold times, in seconds; zero disables the hold timer and periodic KEEPALIVEs. |
+| `remote_router_id` | BGP Identifier from the peer's OPEN, in dotted-decimal notation; not its transport address. |
+| `peer_route_refresh`, `peer_enhanced_route_refresh`, `peer_extended_message` | Independent booleans: the peer advertised Route Refresh, Enhanced Route Refresh or Extended Message respectively in its OPEN. |
+| `outbound_max_message_bytes` | Send-side BGP message ceiling in bytes: 65535 if the peer advertised Extended Message, otherwise 4096. Not the receive limit. |
+| `graceful_restart.peer_families` | Peer-listed ordinary GR families that were negotiated and that rustbgpd can retain, in numeric AFI/SAFI order using configuration labels. With no such family the whole `graceful_restart` object is omitted, even for an LLGR-capable peer. |
+| `graceful_restart.peer_restart_time_seconds` | Restart Time from the peer's GR capability, in seconds, including zero; before any local retention cap. Reported even if the local helper is disabled. |
+
+`selection_deferral` is omitted when the RIB returns no family rows. During a planned restart each `selection_deferral[]` row describes one family, not a timer private to this neighbor.
+
+| Field | Meaning |
+|---|---|
+| `waiter_state` | This peer's state in the frozen roster: `not_in_roster`, `awaiting_session` (not connected or connected but not yet classified), `awaiting_eor`, `awaiting_refresh` (collision recovery), `satisfied` or `excluded`. A released row retains its last state. |
+| `blocking_waiters` | Number of peers still blocking this family: connected but not classified, waiting for End-of-RIB, or waiting for refresh completion. A still-disconnected roster member does not count. Zero is explicit, including after release. |
+| `remaining_millis` | Whole milliseconds to the startup deadline on an armed gate. JSON omits the API's zero, including on dormant or released gates and when less than a millisecond remains. |
+| `release_reason` | Omitted until release. `all_eor` means normal completion, `collision_refresh` completion by collision refresh, `all_excluded` no satisfied waiter, and `timer` an armed gate reached its deadline. |
+
+`rbgp --json neighbor ADDR --compare OTHER` (`neighbor-update-group-comparison-v1`) returns a comparison instead of peer detail. A missing comparison or unavailable RIB produces an error, not two `unknown` memberships.
+
+| Field | Meaning |
+|---|---|
+| `primary_neighbor`, `comparison_neighbor` | The CLI echoes `ADDR` and `OTHER`, respectively, in their supplied spelling. These are not addresses returned or normalized by the API. |
+| `primary_membership`, `comparison_membership` | Live outbound membership of the corresponding peer. `grouped` means it uses shared staging (no group ID); a private path reports `policy_peer_context`, `add_path_send`, `per_client_best`, `orr_vantage`, `orf_installed`, `conditional_advertisement` or `slow_peer`. `unknown` means no live membership or an unspecified or unrecognized API value. Two `grouped` values alone do not imply a shared group; read `verdict`. |
 
 ### Routes, Policy, and Dataplane
 
