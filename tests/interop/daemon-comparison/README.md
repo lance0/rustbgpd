@@ -21,6 +21,12 @@ python3 "$lab" rr rr-tables --seed 41001 --count 200 --strict
 python3 "$lab" rr rr-sessions --sessions --seed 52000 --count 200 --strict
 ```
 
+To check ASPA revalidation across a cache restart, run
+`python3 "$lab" rpki-rs aspa-check --daemons rust --strict --events tests/interop/daemon-comparison/aspa-boundary.json`
+with the default network prefix. One provider moves between customers, but the
+concatenated list of providers stays the same. The old route must disappear,
+a fresh copy must fail admission, and an unrelated route must remain.
+
 All daemons cover IPv4 and IPv6 reflection (`rr`), transparent route serving
 (`rs`) and bidirectional Add-Path reflection (`add`). For `vpn`, rustbgpd and
 GoBGP cover VPNv4, RTC and EVPN types 2, 3 and 5. FRR omits RTC; BIRD skips

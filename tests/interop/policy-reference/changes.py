@@ -28,7 +28,7 @@ def decisions(cli, rows, wanted, states=None):
             check((result["rpki_validation"], result["aspa_validation"]), states[p], p)
 
 
-def validation():
+def validation(*, export_only=False):
     record = importlib.import_module("validation")._record
     config = """[rpki]
 local_revalidation = true
@@ -38,15 +38,19 @@ refresh_interval = 30
 retry_interval = 1
 expire_interval = 600
 """
-    rules = """policy ingress {
+    rules = """policy validated {
 term origin { if route.rpki == invalid { reject } }
 term path { if route.aspa == invalid { reject } }
 term ok { set med 99; accept }
 }"""
+    incoming, outgoing = "validated", "pass"
+    if export_only:
+        rules += "\npolicy prefer { term all { set local-pref 170; accept } }"
+        incoming, outgoing = "prefer", "validated"
     rows = {route(i): attributes(i) for i in range(1, 5)}
     with (
         socket.create_server(("127.0.0.5", 3323)) as listener,
-        pair(config, rules, retain=False) as (_, cli, source, sink),
+        pair(config, rules, incoming, outgoing, retain=False) as (_, cli, source, sink),
     ):
         listener.settimeout(5)
         cache, _ = listener.accept()
@@ -109,8 +113,17 @@ term ok { set med 99; accept }
                             wire.parse_msg(wire.eor("v4")),
                             "unexpected inbound refresh",
                         )
-                decisions(cli, rows, expected, states)
+                if export_only:
+                    # Each invalid path is still selected. Only the export
+                    # policy can account for its absence on the other wire.
+                    for prefix in rows:
+                        result = json.loads(cli("rib", "--prefix", prefix, "--explain"))
+                        best = result["best_route"]
+                        check((best["peer_address"], best["local_pref"]), (SOURCE, 170), prefix)
+                else:
+                    decisions(cli, rows, expected, states)
                 print(
+                    "export" if export_only else "import",
                     "RTR serial",
                     serial,
                     "verified in",

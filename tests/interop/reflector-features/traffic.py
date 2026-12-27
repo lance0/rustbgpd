@@ -1,6 +1,7 @@
 """Two dual-homed clients. The receiving client installs the reflected next hop."""
 
 import fcntl
+import json
 import socket
 import struct
 import sys
@@ -8,7 +9,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from lab import Router, attrs, check, ip, reflect, wire
+from lab import Router, attrs, check, eventually, ip, reflect, wire
 
 PREFIX, HOST, PORT = '203.0.113.0/24', '203.0.113.1', 47890
 
@@ -44,12 +45,25 @@ def run(rng):
     primary, backup = attrs(nh=ip(42), lp=200), attrs(nh=ip(43))
 
     def connect(r, a, returning=False):
-        tx, rx = (r.peer(n, restart=15) for n in peers)
-        if returning:
-            assert wire.parse_open(rx.open, True)[-1]['restarting']
+        tx = r.peer(source, restart=15)
         tx.put('v4', PREFIX, a)
-        for p in (tx, rx):
-            p.send(wire.eor('v4'))
+        tx.send(wire.eor('v4'))
+        if returning:
+            # The first peer finishing replay must not clear Restart State
+            # in the OPEN to the other peer in the restart roster.
+            check('first restart OPEN', wire.parse_open(tx.open, True)[-1]['restarting'], True, False)
+
+            def source_finished():
+                row = json.loads(r.cli('-j', 'neighbor', ip(source)))
+                return any(gate['family'] == 'ipv4_unicast' and gate['waiter_state'] == 'satisfied'
+                           for gate in row.get('selection_deferral', []))
+
+            eventually(source_finished)
+        rx = r.peer(receiver, restart=15)
+        if returning:
+            check('restart OPEN after EOR', wire.parse_open(rx.open, True)[-1]['restarting'],
+                  True, False)
+        rx.send(wire.eor('v4'))
         rx.expect([('v4', PREFIX, reflect(a, source, r))])
         return rx
 

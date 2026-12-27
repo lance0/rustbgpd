@@ -5,7 +5,8 @@ from random import Random
 import clusters
 from lab import controls, resources
 
-FEATURES = 'clusters reference positions targets hops opaque filters replay pressure keys traffic'.split()
+FEATURES = ('clusters reference positions targets hops opaque filters overlap scalars '
+            'replay siblings refresh_paths fanout retained pressure keys traffic').split()
 p = argparse.ArgumentParser()
 p.add_argument('--seed', type=int, default=41001)
 p.add_argument('--count', type=int, default=3)

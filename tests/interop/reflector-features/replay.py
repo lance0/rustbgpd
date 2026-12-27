@@ -1,7 +1,7 @@
 """Check replay contents and boundaries, then separate GR retention from LLGR."""
 
 import json
-from lab import Router, attrs, check, eventually, ip, reflect, wire
+from lab import Router, attrs, check, eventually, ip, reflect, repr_row, wire
 from mp import _route
 
 
@@ -15,7 +15,7 @@ def refresh(peer, family, enhanced, rows):
             if kind == 5:
                 trace.append(wire.msg(kind, body))
             elif kind == 2:
-                for f, k, _, a in wire.parse_update(body):
+                for f, k, _, a in wire.parse_update(body, peer.add):
                     trace.append((f, k, a) if k else wire.eor(f))
         return end in trace
 
@@ -25,8 +25,8 @@ def refresh(peer, family, enhanced, rows):
     assert payload
     assert trace[:len(begin)] == begin and trace[-1] == end, trace
     check(f'{family} {"enhanced" if enhanced else "plain"} refresh',
-          sorted(trace[len(begin):-1], key=lambda row: row[1]),
-          sorted(payload, key=lambda row: row[1]), [])
+          sorted(trace[len(begin):-1], key=repr_row),
+          sorted(payload, key=repr_row), [])
 
 
 def run(rng):

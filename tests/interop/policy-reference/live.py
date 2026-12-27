@@ -444,6 +444,7 @@ if __name__ == "__main__":
 
     families.run()
     changes.validation()
+    changes.validation(export_only=True)
     changes.datasets()
     changes.neighbors()
     members.run(int(sys.argv[1]))
