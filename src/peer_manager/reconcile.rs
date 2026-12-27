@@ -552,6 +552,10 @@ impl PeerManager {
         candidate: &Config,
     ) -> crate::config::ConfigTransactionSectionClassification {
         let mut classification = crate::config::classify_config_transaction_v1(diff);
+        if let Some(error) = &diff.reload_validation_error {
+            classification.supported_sections.clear();
+            (classification.unsupported_sections).push(format!("reload.validate: {error}"));
+        }
         classification
             .unsupported_sections
             .extend(self.unnumbered_preflight(candidate).err());
@@ -816,10 +820,11 @@ fn format_transaction_plan_text(
         for section in restart_required_sections {
             let _ = writeln!(out, "  - {section}");
         }
-        out.push_str(
-            "To change these, edit the daemon's config file and restart rustbgpd. \
-             To apply the rest now, keep their running values in the candidate.\n",
-        );
+        out.push_str("To change these, edit the daemon's config file and restart rustbgpd.");
+        if !supported_sections.is_empty() {
+            out.push_str(" To apply the rest now, keep their running values in the candidate.");
+        }
+        out.push('\n');
     }
     out
 }

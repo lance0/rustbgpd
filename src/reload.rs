@@ -2696,7 +2696,6 @@ async fn reload_config_with_tcp_ao_recorded_inner(
              bytes behind unchanged token/TLS paths rotate independently \
              on SIGHUP."
         );
-        new_config.global.telemetry.grpc_tcp = live_grpc_tcp.cloned();
     }
     if new_config.global.telemetry.grpc_uds.as_ref() != live_grpc_uds {
         error!(
@@ -2704,7 +2703,6 @@ async fn reload_config_with_tcp_ao_recorded_inner(
              (path / mode / token): live listener is unchanged. Restart \
              rustbgpd to apply."
         );
-        new_config.global.telemetry.grpc_uds = live_grpc_uds.cloned();
     }
 
     // Pin the remaining startup-owned daemon inventory before validation or
@@ -2719,6 +2717,8 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         );
     }
     pin_unreconciled_daemon_runtime_fields(&mut new_config, current);
+    new_config.global.telemetry.grpc_tcp = live_grpc_tcp.cloned();
+    new_config.global.telemetry.grpc_uds = live_grpc_uds.cloned();
     let (static_mss_pinned, interface_mss_pinned) =
         config::pin_reload_tcp_mss(&mut new_config, current);
     if static_mss_pinned || !interface_mss_pinned.is_empty() {
@@ -2856,28 +2856,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
              repaired by a restart (ADR-0091); delete the link first."
         );
     }
-    if let Err(error) = new_config.validate() {
-        let message = match binding_changes.first() {
-            Some(change) => {
-                format!("{change} requires restart; holding the committed EVPN model: {error}")
-            }
-            None => error.to_string(),
-        };
-        error!(error = %message, "reload pinning produced an invalid runtime configuration; refusing reload before any runtime actor mutation");
-        return clean_reload_failure("reload.validate", message);
-    }
-
-    let dialout_targets = match config::gnmi_dialout_targets(&new_config) {
-        Ok(targets) => targets,
-        Err(error) => return clean_reload_failure("gnmi_dialout.plan", error),
-    };
-
-    let dataset_commit = desired_config.prepare_staged_datasets(&current.policy.dataset_bindings);
-    let dataset_commit_pending = !dataset_commit.is_empty();
-    new_config.policy.dataset_bindings = desired_config.policy.dataset_bindings.clone();
-    new_config.policy.dataset_events = desired_config.policy.dataset_events.clone();
-
-    if new_config.apply_bum_enforcement != current.apply_bum_enforcement {
+    if desired_config.apply_bum_enforcement != current.apply_bum_enforcement {
         progress.pending_restart("apply_bum_enforcement");
         error!(
             "apply_bum_enforcement differs from the live config: the \
@@ -2885,7 +2864,6 @@ async fn reload_config_with_tcp_ao_recorded_inner(
              when it was spawned. Restart rustbgpd to apply the Gate 8b \
              kernel-enforcement opt-in."
         );
-        new_config.apply_bum_enforcement = current.apply_bum_enforcement;
     }
     // Restart-required sections resolved once at startup: without an
     // explicit pin, a SIGHUP would silently advance the in-memory
@@ -2894,7 +2872,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     // even though nothing was applied. Pin each back to the live
     // startup snapshot (the operator's edit survives in the desired
     // on-disk config for the next restart).
-    if new_config.security != current.security {
+    if desired_config.security != current.security {
         progress.pending_restart("[security.grpc]");
         error!(
             "[security.grpc] changed — gRPC authorization enforcement and roles \
@@ -2902,16 +2880,14 @@ async fn reload_config_with_tcp_ao_recorded_inner(
              rustbgpd to apply; the live listeners keep their startup \
              authorization until then."
         );
-        new_config.security = current.security.clone();
     }
-    if new_config.inbound_admission != current.inbound_admission {
+    if desired_config.inbound_admission != current.inbound_admission {
         progress.pending_restart("[inbound_admission]");
         error!(
             "[inbound_admission] changed — the ADR-0120 accept-path limiter is \
              built once at startup. Restart rustbgpd to apply; inbound admission \
              keeps its startup configuration until then."
         );
-        new_config.inbound_admission = current.inbound_admission.clone();
     }
     // `[[fib_tables]]` is hot-applied to the running FIB reconciler below
     // (after the honor knobs), ack-gated on the actor accepting the new set —
@@ -2961,15 +2937,6 @@ async fn reload_config_with_tcp_ao_recorded_inner(
              blackhole_discard_install_rate_per_minute, or \
              blackhole_discard_install_burst edits."
         );
-        new_config.global.install_blackhole_discard = current.global.install_blackhole_discard;
-        new_config.global.allow_blackhole_broad_prefixes =
-            current.global.allow_blackhole_broad_prefixes;
-        new_config.global.blackhole_discard_max_active =
-            current.global.blackhole_discard_max_active;
-        new_config.global.blackhole_discard_install_rate_per_minute =
-            current.global.blackhole_discard_install_rate_per_minute;
-        new_config.global.blackhole_discard_install_burst =
-            current.global.blackhole_discard_install_burst;
     }
     if blackhole_fib_reload_touches_spawn_gate && honor_blackhole_changed {
         progress.pending_restart("[global].honor_blackhole");
@@ -2980,9 +2947,68 @@ async fn reload_config_with_tcp_ao_recorded_inner(
              honor_blackhole && install_blackhole_discard. Restart \
              rustbgpd to apply this edit."
         );
-        new_config.global.honor_blackhole = current.global.honor_blackhole;
         honor_blackhole_changed = false;
     }
+    if config::rfc8212_posture_requires_restart(&desired_config, current) {
+        let (desired, live) = (desired_config.rfc8212_posture(), current.rfc8212_posture());
+        if desired.config_epoch_effective != live.config_epoch_effective {
+            progress.pending_restart("config_epoch");
+        }
+        if desired.policy_effective != live.policy_effective {
+            progress.pending_restart("[global].ebgp_requires_policy");
+        }
+        error!(
+            "config_epoch or [global].ebgp_requires_policy differs from the live config: \
+             the ADR-0112/0119 RFC 8212 posture is read once at startup. Restart rustbgpd \
+             to change it. The complete running epoch/policy tuple is kept at its startup \
+             value for this reload."
+        );
+    }
+
+    if let Err(error) = new_config.validate() {
+        let error = config::pinned_config_error(&error);
+        let message = match binding_changes.first() {
+            Some(change) => format!("{change} requires restart; {error}"),
+            None => error,
+        };
+        error!(error = %message, "reload pinning produced an invalid runtime configuration; refusing reload before any runtime actor mutation");
+        return clean_reload_failure("reload.validate", message);
+    }
+    // An EVPN change that waits for a restart leaves the running tables in
+    // place. `diff_config_with` checks the same; what only the coordinator can
+    // refuse is checked after its answer.
+    let conflict = if svd_pinned || !config::evpn_runtime_config_changed(&new_config, current) {
+        None
+    } else if evpn_runtime_apply.is_none()
+        || config::classify_evpn_runtime_change(current, &new_config).is_restart_required()
+    {
+        let mut held = new_config.clone();
+        match evpn_runtime_apply {
+            Some(apply) => apply.copy_committed_evpn_fields_to(&mut held),
+            None => copy_evpn_runtime_fields(&mut held, current),
+        }
+        held.validate_structure().err().map(|error| {
+            progress.pending_evpn_restart(current, &new_config);
+            config::pinned_config_error(&error)
+        })
+    } else {
+        config::fib_table_handoff_error(&new_config, current)
+    };
+    if let Some(message) = conflict {
+        error!(error = %message, "refusing the reload before any runtime change");
+        return clean_reload_failure("reload.validate", message);
+    }
+
+    let dialout_targets = match config::gnmi_dialout_targets(&new_config) {
+        Ok(targets) => targets,
+        Err(error) => return clean_reload_failure("gnmi_dialout.plan", error),
+    };
+
+    let dataset_commit = desired_config.prepare_staged_datasets(&current.policy.dataset_bindings);
+    let dataset_commit_pending = !dataset_commit.is_empty();
+    new_config.policy.dataset_bindings = desired_config.policy.dataset_bindings.clone();
+    new_config.policy.dataset_events = desired_config.policy.dataset_events.clone();
+
     // An honor step an earlier SIGHUP left known-partial runs again with the
     // unchanged knob value. Only the sequential route reaches the step; a
     // generation re-resolves every live peer on its own, and the re-drive is
@@ -3004,22 +3030,6 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             prior = current.effective_dynamic_neighbor_limit(),
             next = new_config.effective_dynamic_neighbor_limit(),
             "reload: [global].dynamic_neighbor_limit changed"
-        );
-    }
-    config::pin_rfc8212_posture_startup_only(&mut new_config, current);
-    if config::rfc8212_posture_requires_restart(&desired_config, current) {
-        let (desired, live) = (desired_config.rfc8212_posture(), current.rfc8212_posture());
-        if desired.config_epoch_effective != live.config_epoch_effective {
-            progress.pending_restart("config_epoch");
-        }
-        if desired.policy_effective != live.policy_effective {
-            progress.pending_restart("[global].ebgp_requires_policy");
-        }
-        error!(
-            "config_epoch or [global].ebgp_requires_policy differs from the live config: \
-             the ADR-0112/0119 RFC 8212 posture is read once at startup. Restart rustbgpd \
-             to change it. The complete running epoch/policy tuple is kept at its startup \
-             value for this reload."
         );
     }
 
@@ -3638,6 +3648,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         }
     }
 
+    let mut evpn_held = false;
     if let Some(apply) = evpn_runtime_apply {
         let evpn_operation = operation.cloned();
         let attempt = apply
@@ -3668,21 +3679,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                 {
                     copy_evpn_runtime_fields(&mut new_config, &attempt.baseline);
                     progress.pending_evpn_restart(&new_config, &desired_config);
-                    if let Err(error) = new_config.validate() {
-                        let message = format!(
-                            "EVPN changed during reload while {} requires restart: {error}",
-                            binding_changes[0]
-                        );
-                        if !progress.accepted_effect {
-                            return clean_reload_failure("reload.validate", message);
-                        }
-                        return fenced_reload_failure(
-                            &progress,
-                            "reload.validate",
-                            ReloadStepError::Rejected(message),
-                            RuntimeConfigFenceReason::KnownDivergence,
-                        );
-                    }
+                    evpn_held = true;
                 }
                 if let Some(trace) = &progress.trace {
                     trace
@@ -3726,7 +3723,10 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                     target: String::new(),
                     error: ReloadStepError::Rejected(format!("{error:?}")),
                 };
+                // A conflict with the running EVPN tables hides the other
+                // edits from the diff; the check below names it.
                 if !progress.accepted_effect
+                    && new_config.validate_structure().is_ok()
                     && !config::diff_config_with(
                         current,
                         &new_config,
@@ -3739,6 +3739,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                 progress.completion = SighupCompletion::KnownPartial {
                     failures: vec![failure],
                 };
+                evpn_held = true;
             }
             EvpnRuntimeReloadTerminal::KnownPartial(error)
             | EvpnRuntimeReloadTerminal::KnownDivergence(error) => {
@@ -3776,6 +3777,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
              [[ethernet_segments]] edits."
         );
         copy_evpn_runtime_fields(&mut new_config, current);
+        evpn_held = true;
     }
     if !policy_diff.has_changes()
         && peer_groups_unchanged
@@ -3838,6 +3840,25 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     // sequence. Carry their accepted-or-pinned state into partial snapshots
     // returned by authoritative partial receipts.
     copy_evpn_runtime_fields(&mut working_config, &new_config);
+
+    // The validation above saw the EVPN tables of the file. The running ones
+    // can own a kernel table that the file gives to `[[fib_tables]]`.
+    if evpn_held && let Err(error) = new_config.validate() {
+        return acknowledge_partial(
+            &progress,
+            working_config,
+            &desired_snapshot,
+            ReloadStepFailure {
+                bucket: "reload.validate",
+                target: String::new(),
+                error: ReloadStepError::Rejected(format!(
+                    "{error}. The EVPN change was not applied, and this edit conflicts with the \
+                     running EVPN configuration: change both with a restart"
+                )),
+            },
+        )
+        .await;
+    }
 
     if let Some(rib_tx) = rib_tx
         && current.outbound_prefix_limits() != new_config.outbound_prefix_limits()
@@ -19599,6 +19620,315 @@ peer_group = "ix"
         );
         std::fs::remove_file(&path_a).ok();
         std::fs::remove_file(&path_b).ok();
+    }
+
+    #[tokio::test]
+    async fn reload_refuses_pinned_honor_blackhole_with_discard_communities() {
+        let initial_toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+install_blackhole_discard = true
+honor_blackhole = true
+
+[global.telemetry]
+log_format = "json"
+
+[[neighbors]]
+address = "192.0.2.2"
+remote_asn = 65002
+route_server_client = true
+"#;
+        let initial =
+            Config::load_toml_with_diagnostics(initial_toml, "blackhole-pinned-start").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        for (label, install_discard) in
+            [("keep-install-true", true), ("clear-install-false", false)]
+        {
+            let desired_toml = format!(
+                r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+install_blackhole_discard = {install_discard}
+honor_blackhole = false
+
+[global.telemetry]
+log_format = "json"
+
+[[neighbors]]
+address = "192.0.2.2"
+remote_asn = 65002
+route_server_client = true
+discard_path_attributes = [8]
+"#
+            );
+            // Raw candidate must validate cleanly on its own.
+            let _ = Config::load_toml_with_diagnostics(&desired_toml, "blackhole-pinned-candidate")
+                .unwrap();
+            std::fs::write(&path, &desired_toml).unwrap();
+
+            let (tx, mut rx) = mpsc::channel(4);
+            let trace: SighupReloadTraceHandle = Arc::default();
+            let outcome = tokio::select! {
+                outcome = reload_config_recorded(
+                    path.to_str().unwrap(),
+                    &initial,
+                    initial.global.telemetry.grpc_tcp.as_ref(),
+                    initial.global.telemetry.grpc_uds.as_ref(),
+                    &tx,
+                    None,
+                    None,
+                    Some(trace.clone()),
+                ) => outcome,
+                _ = rx.recv() => {
+                    panic!("{label}: peer manager received a live edit that conflicts with pinned honor_blackhole")
+                }
+            };
+            let SighupReloadOutcome::CleanNoEffect(error) = outcome else {
+                panic!("{label}: expected clean refusal before actor mutation, got {outcome:?}");
+            };
+            let message = error.to_string();
+            for detail in [
+                "reload.validate",
+                "honor_blackhole",
+                "restart",
+                "Communities (8)",
+                "change both with a restart",
+            ] {
+                assert!(
+                    message.contains(detail),
+                    "{label}: expected {detail:?} in {message:?}"
+                );
+            }
+            assert!(
+                trace
+                    .lock()
+                    .unwrap()
+                    .pending_restart_required_fields
+                    .contains("[global].honor_blackhole"),
+                "{label}: {:?}",
+                trace.lock().unwrap().pending_restart_required_fields
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reload_accepts_coedited_grpc_listener_and_security_roles() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("grpc.token");
+        std::fs::write(&token, "test-bearer-token\n").unwrap();
+        let path = dir.path().join("config.toml");
+
+        let make_toml = |principal: &str| {
+            format!(
+                r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[global.telemetry.grpc_tcp]
+address = "127.0.0.1:50051"
+token_file = {token:?}
+principal = {principal:?}
+
+[security.grpc]
+enforcement = "tier"
+
+[security.grpc.roles]
+{principal:?} = "operator"
+"#,
+                token = token.to_str().unwrap(),
+            )
+        };
+
+        let initial_toml = make_toml("ops");
+        std::fs::write(&path, &initial_toml).unwrap();
+        let initial =
+            Config::load_toml_with_diagnostics(&initial_toml, "grpc-coedit-start").unwrap();
+        let live_grpc_tcp = initial.global.telemetry.grpc_tcp.clone();
+        let live_grpc_uds = initial.global.telemetry.grpc_uds.clone();
+
+        // Rename principal in both grpc_tcp and [security.grpc.roles]. Both
+        // sections wait for a restart, so pinning both together keeps the
+        // running config valid instead of falsely rejecting the reload.
+        std::fs::write(&path, make_toml("ops2")).unwrap();
+        let (tx, _rx) = mpsc::channel(4);
+        let trace: SighupReloadTraceHandle = Arc::default();
+        let authority = reload_config_recorded(
+            path.to_str().unwrap(),
+            &initial,
+            live_grpc_tcp.as_ref(),
+            live_grpc_uds.as_ref(),
+            &tx,
+            None,
+            None,
+            Some(trace.clone()),
+        )
+        .await
+        .expect("co-edited listener and security roles must pin together cleanly");
+        assert_eq!(
+            authority.runtime.global.telemetry.grpc_tcp, live_grpc_tcp,
+            "listener must stay pinned"
+        );
+        assert_eq!(
+            authority.runtime.security, initial.security,
+            "[security.grpc] must stay pinned"
+        );
+        assert!(
+            trace
+                .lock()
+                .unwrap()
+                .pending_restart_required_fields
+                .contains("[security.grpc]")
+        );
+    }
+
+    /// A moved `range` changes the listener's MD5 keys.
+    fn evpn_fib_file(blue: &str, green_vni: u32, fib_table: u32, range: &str) -> String {
+        let green = BLUE_IP_VRF
+            .replace("blue", "green")
+            .replace("vni = 5000", &format!("vni = {green_vni}"))
+            .replace("5000", "5001")
+            .replace("00:01", "00:02");
+        format!(
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+             [global.telemetry]\nlog_format = \"json\"\n{blue}{green}\n\
+             [[fib_tables]]\nname = \"edge\"\ntable_id = {fib_table}\nmetric = 200\n\
+             [peer_groups.edge]\nmd5_password = \"secret\"\n\
+             [[dynamic_neighbors]]\nprefix = \"{range}\"\npeer_group = \"edge\"\n\
+             remote_asn = 65002\n"
+        )
+    }
+
+    /// Reload `desired` over `initial`, which must be refused before the
+    /// listener, the FIB or the peer manager sees a change.
+    async fn refused_evpn_fib_reload(
+        initial: &Config,
+        desired: &str,
+        apply: Option<&EvpnRuntimeReloadApply>,
+        trace: &SighupReloadTraceHandle,
+    ) -> String {
+        let (peer_tx, mut peer_rx) = mpsc::channel(4);
+        let (fib_tx, mut fib_rx) = mpsc::channel(4);
+        let (accept_tx, _accept_rx) = mpsc::channel(1);
+        let listener =
+            rustbgpd_transport::BgpListener::bind("127.0.0.1:0".parse().unwrap(), accept_tx)
+                .await
+                .unwrap();
+        let handle = listener.tcp_ao_rotation_handle();
+        let listener_task = tokio::spawn(listener.run());
+        let plan = SighupReloadPlan {
+            running_cluster_id: None,
+            baseline_runtime: initial.clone(),
+            desired: AcceptedConfigSnapshot::from_config_for_test(load_config_from_toml(
+                "evpn-fib-desired",
+                desired,
+            )),
+            honor_redrive: HonorRedrive::default(),
+        };
+        let grpc = &initial.global.telemetry;
+        let outcome = tokio::select! {
+            outcome = reload_config_with_tcp_ao_recorded(
+                plan, grpc.grpc_tcp.as_ref(), grpc.grpc_uds.as_ref(), &peer_tx, None,
+                None, Some(&fib_tx), apply, Some(&handle), None, Some(Arc::clone(trace)),
+            ) => outcome,
+            _ = fib_rx.recv() => panic!("the FIB got the new tables"),
+            _ = peer_rx.recv() => panic!("the rest of the reload went on"),
+        };
+        listener_task.abort();
+        assert_eq!(handle.last_inbound_auth_request(), None);
+        let SighupReloadOutcome::CleanNoEffect(error) = outcome else {
+            panic!("{outcome:?}");
+        };
+        error.to_string()
+    }
+
+    /// The EVPN edit is refused, and `[[fib_tables]]` asks for the kernel table
+    /// of an IP-VRF that therefore stays: nothing of the file may apply, not
+    /// even for a moment.
+    #[tokio::test]
+    async fn a_held_evpn_vrf_keeps_its_table_from_the_fib() {
+        let initial = load_config_from_toml(
+            "evpn-fib-start",
+            &evpn_fib_file(BLUE_IP_VRF, 5001, 6000, "192.0.2.0/25"),
+        );
+        // The new VNI of tenant-green needs a restart, so tenant-blue is not
+        // removed either.
+        let desired = evpn_fib_file("", 5002, 5000, "192.0.2.128/25");
+        for coordinator in [true, false] {
+            let apply = coordinator.then(|| evpn_reload_apply(&initial, Ok(())).0);
+            let trace = SighupReloadTraceHandle::default();
+            let message = refused_evpn_fib_reload(&initial, &desired, apply.as_ref(), &trace).await;
+            for detail in ["reload.validate", "5000", "change both with a restart"] {
+                assert!(message.contains(detail), "{detail:?} in {message:?}");
+            }
+            assert!(
+                (trace.lock().unwrap().pending_restart_required_fields)
+                    .contains("[[evpn_ip_vrfs]]")
+            );
+        }
+    }
+
+    /// Only the coordinator knows that it cannot remove tenant-blue now. The
+    /// refusal must name the table, not only the coordinator's error.
+    #[tokio::test]
+    async fn a_refused_evpn_change_names_the_table_that_the_fib_cannot_have() {
+        let initial = load_config_from_toml(
+            "evpn-fib-start",
+            &evpn_fib_file(BLUE_IP_VRF, 5001, 6000, "192.0.2.0/25"),
+        );
+        let desired = evpn_fib_file("", 5001, 5000, "192.0.2.0/25");
+        let refusal = crate::evpn_runtime_converger::DaemonEvpnRuntimeConvergeError::Failed(
+            rustbgpd_evpn::EvpnRuntimeConvergeError::new("rollback acknowledged"),
+        );
+        let (apply, _) = evpn_reload_apply(&initial, Err(refusal));
+        let trace = SighupReloadTraceHandle::default();
+        let message = refused_evpn_fib_reload(&initial, &desired, Some(&apply), &trace).await;
+        for detail in ["reload.validate", "tenant-blue", "table_id 5000"] {
+            assert!(message.contains(detail), "{detail:?} in {message:?}");
+        }
+    }
+
+    /// EVPN changes before the FIB. A new IP-VRF must not write to a kernel
+    /// table that the FIB still uses, so the FIB has to leave it first.
+    #[tokio::test]
+    async fn an_ip_vrf_cannot_take_a_fib_table_in_the_same_reload() {
+        let start = evpn_fib_file("", 5001, 5000, "192.0.2.0/25");
+        let moved = evpn_fib_file("", 5001, 6000, "192.0.2.0/25");
+        let end = evpn_fib_file(BLUE_IP_VRF, 5001, 6000, "192.0.2.0/25");
+        let initial = load_config_from_toml("evpn-fib-start", &start);
+        let (apply, coordinator) = evpn_reload_apply(&initial, Ok(()));
+        let generation = coordinator.lock().unwrap().model().generation();
+        let desired = end.replace("192.0.2.0/25", "192.0.2.128/25");
+        let trace = SighupReloadTraceHandle::default();
+        let message = refused_evpn_fib_reload(&initial, &desired, Some(&apply), &trace).await;
+        for detail in ["tenant-blue", "\"edge\"", "table_id 5000", "in one reload"] {
+            assert!(message.contains(detail), "{detail:?} in {message:?}");
+        }
+        assert_eq!(coordinator.lock().unwrap().model().generation(), generation);
+
+        let refusal = |from: &str, to: &str| {
+            let (from, to) = (
+                load_config_from_toml("from", from),
+                load_config_from_toml("to", to),
+            );
+            config::diff_config(&from, &to).reload_validation_error
+        };
+        let shown = refusal(&start, &desired).expect("the diff shows the conflict");
+        assert!(message.contains(&shown), "{shown:?} in {message:?}");
+        // One step at a time, and the other way around, where EVPN leaves first.
+        for (from, to) in [(&start, &moved), (&moved, &end), (&end, &start)] {
+            assert_eq!(refusal(from, to), None);
+        }
     }
 }
 

@@ -3765,7 +3765,7 @@ impl EvpnRuntimeChangeClass {
         }
     }
 
-    const fn is_restart_required(self) -> bool {
+    pub(crate) const fn is_restart_required(self) -> bool {
         matches!(self, Self::RestartRequired)
     }
 }
@@ -6485,17 +6485,22 @@ pub fn diff_config_with(
     // Profiles stay startup-owned; member attachments remain reload-applied.
     pin_bfd_startup_only_runtime(&mut reload_new, old);
     let managed_svd_binding_changes = managed_svd_binding_changes(old, new);
-    if !managed_svd_binding_changes.is_empty() {
+    let evpn_runtime_change_class = if managed_svd_binding_changes.is_empty() {
+        classify_evpn_runtime_change(old, new)
+    } else {
+        EvpnRuntimeChangeClass::RestartRequired
+    };
+    if evpn_runtime_change_class.is_restart_required() {
         copy_evpn_runtime_fields(&mut reload_new, old);
     }
     pin_managed_netdevs(&mut reload_new, old);
-    // SIGHUP validates before the RFC 8212 posture pin; mirror that order so
-    // `--diff` refuses exactly what the reload refuses. Callers load `new` with
-    // full validation and no pin above changes a credential field, so the
-    // credential files are not read again: the peer manager compares on its own
-    // task, which must not wait for a file system.
-    let reload_validation_error = (reload_new.validate_structure().err()).map(|e| e.to_string());
-    pin_rfc8212_posture_startup_only(&mut reload_new, old);
+    // Callers load `new` with full validation and no pin above changes a
+    // credential field of a neighbor, so the credential files are not read
+    // again: the peer manager compares on its own task, which must not wait
+    // for a file system.
+    let reload_validation_error = (reload_new.validate_structure().err())
+        .map(|error| pinned_config_error(&error))
+        .or_else(|| fib_table_handoff_error(&reload_new, old));
     let neighbor_diff = diff_neighbors(&old.neighbors, &reload_new.neighbors);
 
     let old_map: HashMap<(&str, Option<&str>), &Neighbor> =
@@ -6577,12 +6582,6 @@ pub fn diff_config_with(
         || old.global.blackhole_discard_install_burst != new.global.blackhole_discard_install_burst
         || ((old.global.install_blackhole_discard || new.global.install_blackhole_discard)
             && old.global.honor_blackhole != new.global.honor_blackhole);
-    let evpn_runtime_change_class = if managed_svd_binding_changes.is_empty() {
-        classify_evpn_runtime_change(old, new)
-    } else {
-        EvpnRuntimeChangeClass::RestartRequired
-    };
-
     let (listener_inbound_auth_changed, listener_auth_roster_changed) = match (
         listener_inbound_auth_inventory(old),
         listener_inbound_auth_inventory(&reload_new),
@@ -6594,12 +6593,6 @@ pub fn diff_config_with(
         ),
         _ => (false, false),
     };
-    // Interface-only reporting follows SIGHUP's daemon-global pins as well:
-    // a restart-only global edit (`asn`, `router_id`, the RFC 8212 tuple)
-    // rebinds nothing until restart.
-    let mut interface_new = reload_new.clone();
-    pin_unreconciled_daemon_runtime_fields(&mut interface_new, old);
-    pin_rfc8212_posture_startup_only(&mut interface_new, old);
     let mut global_changes = global_restart_required_changes(&old.global, &new.global);
     // RFC 4456: with no explicit `cluster_id`, enabling the first RR client
     // derives a new identity, but the RIB's reflection mode is fixed at
@@ -6661,9 +6654,9 @@ pub fn diff_config_with(
         blackhole_fib_discard_changed,
         neighbor_tcp_ao_changed,
         tcp_mss_changed,
-        interface_only_neighbors_changed: interface_only_neighbors_changed(old, &interface_new),
-        interface_only_rebinds: interface_only_rebinds(old, &interface_new),
-        interface_only_counts: interface_only_counts(old, &interface_new),
+        interface_only_neighbors_changed: interface_only_neighbors_changed(old, &reload_new),
+        interface_only_rebinds: interface_only_rebinds(old, &reload_new),
+        interface_only_counts: interface_only_counts(old, &reload_new),
         unnumbered_changed: unnumbered_settings_changed(old, new),
         bfd_changed,
         bfd_members_changed,
@@ -6815,7 +6808,7 @@ pub(crate) fn evpn_runtime_config_changed(old: &Config, new: &Config) -> bool {
         || old.evpn_core_isolation != new.evpn_core_isolation
 }
 
-fn classify_evpn_runtime_change(old: &Config, new: &Config) -> EvpnRuntimeChangeClass {
+pub(crate) fn classify_evpn_runtime_change(old: &Config, new: &Config) -> EvpnRuntimeChangeClass {
     if !evpn_runtime_config_changed(old, new) {
         return EvpnRuntimeChangeClass::Unchanged;
     }
@@ -7148,6 +7141,54 @@ pub(crate) fn pin_unreconciled_daemon_runtime_fields(new_config: &mut Config, cu
         .global
         .unnumbered
         .clone_from(&current.global.unnumbered);
+    // The listeners and their roles are checked against each other, so they
+    // stay together.
+    let live = &current.global.telemetry;
+    let telemetry = &mut new_config.global.telemetry;
+    telemetry.grpc_tcp.clone_from(&live.grpc_tcp);
+    telemetry.grpc_uds.clone_from(&live.grpc_uds);
+    new_config.security.clone_from(&current.security);
+    new_config
+        .inbound_admission
+        .clone_from(&current.inbound_admission);
+    new_config.apply_bum_enforcement = current.apply_bum_enforcement;
+    // `honor_blackhole` is live, except where it starts or stops the discard
+    // reconciler.
+    if current.global.install_blackhole_discard || new_config.global.install_blackhole_discard {
+        new_config.global.honor_blackhole = current.global.honor_blackhole;
+    }
+    new_config.global.install_blackhole_discard = current.global.install_blackhole_discard;
+    new_config.global.allow_blackhole_broad_prefixes =
+        current.global.allow_blackhole_broad_prefixes;
+    new_config.global.blackhole_discard_max_active = current.global.blackhole_discard_max_active;
+    new_config.global.blackhole_discard_install_rate_per_minute =
+        current.global.blackhole_discard_install_rate_per_minute;
+    new_config.global.blackhole_discard_install_burst =
+        current.global.blackhole_discard_install_burst;
+    pin_rfc8212_posture_startup_only(new_config, current);
+}
+
+/// Why a file that is valid by itself is refused: a setting that waits for a
+/// restart keeps its running value, and the rest of the file conflicts with it.
+pub(crate) fn pinned_config_error(error: &ConfigError) -> String {
+    format!(
+        "{error}. This edit conflicts with the running value of a setting that waits for a \
+         restart: change both with a restart"
+    )
+}
+
+/// Why a reload cannot give a kernel table of the running `[[fib_tables]]` to
+/// an IP-VRF. It changes EVPN first and the FIB near its end, so both would
+/// write to the table, and they would stay so if a step in between fails.
+pub(crate) fn fib_table_handoff_error(new: &Config, running: &Config) -> Option<String> {
+    new.evpn_ip_vrfs.iter().find_map(|vrf| {
+        let table = (running.fib_tables.iter()).find(|table| table.table_id == vrf.table_id)?;
+        Some(format!(
+            "evpn_ip_vrfs[{}]: the running [[fib_tables]] entry {:?} still uses table_id {}. \
+             Move or remove that entry in one reload and add the IP-VRF in the next one",
+            vrf.name, table.name, vrf.table_id
+        ))
+    })
 }
 
 /// Profiles are named definitions; their declaration order has no runtime effect.
@@ -8944,7 +8985,6 @@ pub fn reject_unappliable_sequential_reload(
     let mut pinned = new.clone();
     pin_reload_tcp_mss(&mut pinned, old);
     pin_unreconciled_daemon_runtime_fields(&mut pinned, old);
-    pin_rfc8212_posture_startup_only(&mut pinned, old);
     let mut blocked = peer_group_file_only_changes(&old.peer_groups, &pinned.peer_groups);
     if interface_only_neighbors_changed(old, &pinned) {
         blocked.push("interface-only [[neighbors]]".to_string());

@@ -33,7 +33,16 @@ bug — file an issue.
 
 These classes describe accepted changes. A candidate that fails parse-time
 validation is refused whole and never reaches a field class: the daemon
-refuses to start, or a reload keeps the running config. See
+refuses to start, or a reload keeps the running config. A file can also be
+valid by itself and still conflict with a setting that waits for a restart. For
+example, with `install_blackhole_discard = true`, turning `honor_blackhole` off
+waits for a restart, so `discard_path_attributes = [8]` in the same file is
+refused. SIGHUP then changes nothing, `rustbgpd --diff` and `rbgp config plan`
+print the conflict, and `rbgp config apply` refuses the candidate: make both
+changes with a restart. A reload also changes EVPN before `[[fib_tables]]`, so
+it refuses to give a kernel table of a running `[[fib_tables]]` entry to a new
+`[[evpn_ip_vrfs]]` entry: move or remove the FIB table in one reload and add
+the IP-VRF in the next one. See
 [Rejected configurations](#rejected-configurations-parse-time)
 and [Validation-only constraints](#validation-only-constraints).
 
