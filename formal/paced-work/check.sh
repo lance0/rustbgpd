@@ -29,7 +29,7 @@ reject() {
     sed "$2" "$src/$model.tla" >"$model.tla"
     sed '/^PROPERTY /d' "$model.cfg" >"$1.cfg"
     if [[ $model = Progress ]]; then
-        echo 'CONSTANT Focus = "large"' >>"$1.cfg"
+        echo "CONSTANT Focus = \"${4:-large}\"" >>"$1.cfg"
     fi
     run_tlc "$1" "$model" || status=$?
     if [[ $status != 12 ]] || ! grep -Fxq "Error: Invariant $1 is violated." "$1.log"; then
@@ -87,4 +87,5 @@ cycle_without no-pass-share clients 's/^PassDue(c) == .*/PassDue(c) == FALSE/'
 cycle_without no-catch-up-replay replay 's/^Owed(c) == .*/Owed(c) == FALSE/'
 cycle_without no-catch-up-first first 's/^Owed(c) == .*/Owed(c) == FALSE/'
 reject FairShare 's/pcb.burst = 1 -> Burst/pcb.burst = 1 -> 1/' Progress
+reject Recorded 's/ELSE Write(job,work,n)/ELSE IF n = 5 THEN Whole(work,"scan_repair_limit") ELSE Write(job,work,n)/' Progress reload
 exit "$failed"

@@ -24,11 +24,13 @@ Two refusals in a row count as final here, three in the daemon. The recipe fails
 | `Blocks` | Once the outside stands still, five complete passes block a non-forwarder's port |
 | `Opens` | In the same way, a forwarder's port ends open, unless another program set its flood flags |
 | `Releases` | In the same way, a port without a segment keeps no block of the daemon |
-| `ReadySettles` | After those passes, the reported state matches the kernel's flags |
+| `ReadySettles` | After five passes, a bound non-forwarder in flood mode reports failure exactly when another VLAN requires flooding or the port still floods |
 
-The last four are checked from every reachable state between two passes. The fourth of the five passes makes the slow retry of refused writes. A port whose kernel still refuses the write is excused.
+The last four are checked from every reachable state between two passes. The fourth of the five passes makes the slow retry of refused writes. A continuing refusal excuses the flag change, not the failure report.
 
 ## Where the rules come from
+
+Only our documentation defines `OnlyOurs`, `Releases`, `CleanStop`, `HonestReady`, `Steady`, `ReadySettles` and the slow retry.
 
 | Rule | Source |
 |---|---|
@@ -63,6 +65,7 @@ The recipe edits temporary copies of the model and checks only the named invaria
 | Past: a port that an earlier daemon blocked stays blocked after a restart | `Opens` |
 | A whole-port block without a reply leaves the older entry in place, with its old bridge and state | `Releases` |
 | A lost reply counts as confirmed | `Releases` |
+| The flood planner issues a write on a bridge outside the segment | `OnlyOurs` |
 | A clean stop with an incomplete list restores from memory | `OnlyOurs` |
 | A clean stop ignores a block without a reply | `CleanStop` |
 | A reported failure never ends | `ReadySettles` |
@@ -84,7 +87,7 @@ Functions are in `crates/evpn-linux/src/reconcile.rs` unless noted.
 |---|---|
 | `Read`, `Look` | `reconcile_pass`: the dump and the published intent |
 | `Desired` | `crates/evpn-linux/src/enforcement.rs`: `resolve_bum_enforcement`; `bum_filter.rs`: `compute_flag_plan`; `ac_gate.rs`: `resolve_ac_gate_plan` |
-| `Same`, `Forget`, `Clear` | `same_bum_port`, `KernelSnapshot::shows_port`, `forget_moved_ports` |
+| `Same`, `Forget`, `Clear` | `same_bum_port`, `snapshot.rs`’s `KernelSnapshot::shows_port`, `forget_moved_ports` |
 | `Settle` | `settle_unconfirmed_bum_ports`, `settle_unconfirmed_ac_ports` |
 | `ForgetRefusal` | `prune_missing_bridge_port_permanent_failures`, `forget_refusals_of_other_port_states` |
 | `Op`, `Rewrite` | `bum_filter.rs`: `diff_flag_plans`; `bum_ports_to_rewrite`; `ac_gate.rs`: `restore_ops`; the filters for incomplete lists in `reconcile_pass` |

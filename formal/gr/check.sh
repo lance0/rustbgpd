@@ -4,7 +4,7 @@ set -euo pipefail
 model=formal/gr/Retention
 source formal/tlc.sh
 check_model 600s 2
-for action in PeerUp ReplacingPeerUp GracefulRestart PeerDown Announce Withdraw EndOfRib GrTimer Llst; do
+for action in PeerUp ReplacingPeerUp GracefulRestart PeerDown Announce Withdraw Reject EndOfRib GrTimer Llst; do
     grep -Fq "\"REACHED $action\"" "$work/model.log" || { echo "$action is never reached" >&2; exit 1; }
 done
 
@@ -34,6 +34,10 @@ reject llst-renewed Released 's/!.cfg = Without(@, F)]/!.cfg = @]/'
 # the first one, also in a family with a positive LLST.
 reject second-end ConsecutiveRestart \
     's/^KeepGr(.*/KeepGr(retained, llgr, n) == IF n THEN retained ELSE {}/'
+
+# A returning dynamic peer lost the inherited replay signal. Rejection
+# withdrew only keys the new session had accepted.
+reject lost-replay RejectedGone 's/inherited == .*/inherited == FALSE/'
 
 # Made-up faults for the checks that no bug above reaches first.
 reject keep-without-llst ConsecutiveRestart \

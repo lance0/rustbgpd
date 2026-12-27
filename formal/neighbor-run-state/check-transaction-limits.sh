@@ -12,7 +12,7 @@ log=$work/model.log
     -config "$module.cfg" "$module") >"$log" 2>&1 || { cat "$log"; exit 1; }
 for action in Apply Save Refuse Abort Timeout Confirm Undo Again Resume Breach Enable Disable \
               Crash Capacity LateNotice RetireDisabled Unbind Bind Tick TimedSuccess TimedFailure TimedBlocked \
-              Replace Adopt Fail Continue Rearm Reboot; do
+              Replace Adopt Fail Continue Rearm Reboot TrialDelete AbortDelete; do
     grep -Eq "^<$action line .*>: [0-9]+:[1-9][0-9]*$" "$log" ||
         { echo "$action was never taken" >&2; exit 1; }
 done
@@ -64,6 +64,8 @@ fault late-retirement Disabled 's/Dropped = {}/Dropped = {"late-retirement"}/
     /^Confirm ==$/{n;s/pc = "pending"/FALSE/;}
     /^Timeout ==$/{n;s/pc = "pending"/FALSE/;}'
 drop keep-trial Confirmed
+fault skip-readd Undone '/^AbortDelete ==$/,/^$/s/!.place = "peer"/!.place = @/'
+fault enable-deleted Disabled 's/on == undo.was/on == ~prior.down/'
 fault no-release Undone 's/~MayRelease ->/TRUE ->/'
 fault ignore-count Undone 's/incident.count <= prior.limit/TRUE/'
 fault lift-second Undone 's/incident.exclude # "repeat"/TRUE/'
@@ -82,6 +84,7 @@ fault arm-disabled OneAttempt '/IF ~x.latch/s/prior.down/FALSE/'
 # survive compensation to admin_down, even after a correct retime.
 fault retain-disabled OneAttempt 's|CASE prior.down -> Off|CASE prior.down -> IF incident.exclude = "operator" THEN Retime(@, candidate.every, prior.every) ELSE Off|'
 fault reset-refused OneAttempt 's/carried # Off -> carried/carried # Off -> prior.every/'
+fault restart-refused OneAttempt '/Rule("refused-retime")/s/Retime(@, candidate.every, prior.every)/IF @ = Off THEN Off ELSE Delay(prior.every)/'
 drop refused-retime OneAttempt
 fault lose-canceled OneAttempt 's/IF @ = Off THEN prior.every/IF @ = Off THEN Off/'
 fault failed-release-spends-timer OneAttempt 's/THEN Running(x) ELSE x/THEN Running(x) ELSE IF busy THEN [x EXCEPT !.left = Off] ELSE x/'

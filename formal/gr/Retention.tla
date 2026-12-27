@@ -241,6 +241,17 @@ Withdraw(f, p) ==
     /\ s.up /\ s.path[f][p] # "none"
     /\ Step("Withdraw", PublishIfMoved(s, [s EXCEPT !.path[f][p] = "none"]), {})
 
+\* A returning session knows only fresh keys. Before End-of-RIB the RIB
+\* can still hold a predecessor's key under the GR wait or a running LLST.
+Reject(f, p) ==
+    /\ s.up /\ s.path[f][p] # "none"
+    /\ LET known == s.path[f][p] = "fresh"
+           inherited == f \in s.grw \/ f \in s.llst
+           t == IF known \/ inherited
+                THEN PublishIfMoved(s, [s EXCEPT !.path[f][p] = "none"])
+                ELSE s
+       IN Step("Reject", t, {<<"rejected", t.path[f][p] # "none">>})
+
 EndOfRib(f) ==
     /\ s.up
     /\ LET t == Resolve(s, f, FALSE)
@@ -280,6 +291,7 @@ Next == \/ \E o \in Opens : PeerUp(o)
         \/ PeerDown
         \/ \E f \in Fam, p \in Paths : Announce(f, p)
         \/ \E f \in Fam, p \in Paths : Withdraw(f, p)
+        \/ \E f \in Fam, p \in Paths : Reject(f, p)
         \/ \E f \in Fam : EndOfRib(f)
         \/ GrTimer
         \/ \E due \in SUBSET Fam : Llst(due)
@@ -294,6 +306,8 @@ OriginalDeadline == "zero" \notin s.failed
 \* End-of-RIB and timers sweep no fresh path. A graceful end keeps every
 \* path the ending session refreshed.
 RefreshedKept == "lost" \notin s.failed
+\* A refused replacement leaves no old path, without waiting for End-of-RIB.
+RejectedGone == "rejected" \notin s.failed
 \* Another session end before End-of-RIB deletes the paths that were GR-stale,
 \* except with the N bit or in a family with a positive LLST.
 ConsecutiveRestart == "consecutive" \notin s.failed

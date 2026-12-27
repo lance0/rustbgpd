@@ -46,6 +46,9 @@ reject no-fallback OverlapNeedsDifference "$cold; "'s/IF Winner(c, v) = p THEN/I
 reject no-forwarder NoBlackHole "$cold; "'s/IF Winner(c, v) = p THEN/IF Winner(c, v) = p \/\\ (p # 1 \\\/ Agreed(c)) THEN/'
 reject trust-old-kernel KernelMatches 's/IF known\[p\]\[v\] = Target(p, v) THEN kern/IF known[p][v] \\in {Target(p, v), "unknown"} THEN kern/'
 reject lost-event RoleFresh '/^Deliver/,/^---/s/!.dirty = TRUE/!.dirty = FALSE/'
+# A consistent off-by-one winner, and recovery that yields only on a strict lead.
+reject shifted-winner RoleFresh "$cold; "'s/Ordinal(c, p) = v %/Ordinal(c, p) = (v+1) %/'
+reject equal-preference InheritedYields "$cold; $one_vni; "'s/admin.pref >= remote/admin.pref > remote/'
 reject late-timer WaitIsSilent '/^Withdraw(r)/,/^$/s/!.wait = FALSE, //; s/r.seen.drained \\\/ (r.wait/(r.wait/'
 reject inherited-wins InheritedYields "$one_vni; "'s/IF Reference(c) = p THEN admin ELSE r.op/r.op/'
 # A shared VLAN-aware trunk has one port-wide flood flag: a DF vote on one

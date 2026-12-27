@@ -184,8 +184,10 @@ Finish(p, sn, res) ==
 \* shown them since a failed block. flooding: the port of a non-forwarder was last
 \* seen with open flags. bad: broken rules.
 Ghost == [bound |-> {}, last |-> "none", flooding |-> FALSE, bad |-> {}]
+\* The observed binding authorizes a write, not the planner's decision.
+Authorized(sn) == sn.at # None /\ sn.want # "gone" /\ (Kind = "whole" \/ sn.at # Foreign)
 LastBound(sn) ==
-    IF Desired(sn) = "none" THEN g.bound
+    IF ~Authorized(sn) THEN g.bound
     ELSE {sn.at} \cup (IF sn.full THEN {} ELSE g.bound)
 Last(sn, op, res) ==
     LET shown == Latest(g.last, sn) IN
@@ -205,7 +207,7 @@ Flaps(sn, before, after) ==
        \/ Desired(sn) = Latest(g.last, sn) /\ ~after.unc
 \* A write needs a list that shows the port in a bridge where the segment is
 \* bound, or where it was bound last.
-Trespass(sn, sent) == sent /\ Desired(sn) = "none" /\ (~Shown(sn) \/ sn.at \notin g.bound)
+Trespass(sn, sent) == sent /\ ~Authorized(sn) /\ sn.at \notin g.bound
 
 Did(name) ==
     IF name \in TLCGet(1) THEN TRUE

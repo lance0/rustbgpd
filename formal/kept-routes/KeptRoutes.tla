@@ -30,6 +30,9 @@ Shape == CASE Focus = "local" ->
            [] Focus = "families" ->
                 [Default EXCEPT !.fams = <<1, 1, 2>>, !.ceiling = 1,
                    !.budget = [@ EXCEPT !.in = 2, !.pol = 2, !.val = 2]]
+           [] Focus = "validation-timeout" ->
+                [Default EXCEPT !.fams = <<1, 2>>, !.routes = {"a"}, !.refresh = "plain",
+                   !.budget = [@ EXCEPT !.set = 1, !.val = 1]]
            [] Focus = "validation" ->
                 [Default EXCEPT !.fams = <<1, 1>>, !.rule = "validation", !.rejects = 1,
                    !.refresh = "marked",
@@ -815,7 +818,7 @@ Tell(x, fly) ==
              ELSE IF Fault = "stale-table" \/ data = "old" THEN y
              ELSE [told EXCEPT !.wait = y.wait, !.unrun = y.unrun]
     IN IF here THEN HoldQueued(Enqueue(z, [fams |-> fly.fams, full |-> fly.full]))
-       ELSE [z EXCEPT !.mgr = Manage("data", 0)]
+       ELSE [z EXCEPT !.mgr = Manage(IF Focus = "validation-timeout" THEN "waiting" ELSE "data", 0)]
 Request ==
     /\ s.mgr # Idle /\ s.stop = None
     /\ LET f == Head(s.mgr.todo)
@@ -845,6 +848,10 @@ Request ==
                         !.mgr.todo = IF Fault = "one-refusal" THEN <<>> ELSE @]
        IN s' = IF ~s.up THEN [s EXCEPT !.mgr = Idle, !.cap = Cap(s.pol)]
                ELSE IF s.mgr.op = "tell" THEN Settle(Tell([s EXCEPT !.mgr = Idle], s.fly))
+               \* The manager withdraws the first request at timeout. The session
+               \* takes the retry from its owed slot and starts with both families.
+               ELSE IF s.mgr.op = "waiting" THEN
+                   [s EXCEPT !.mgr.op = "data", !.mgr.todo = IF Fault = "lost-tail" THEN <<f>> ELSE @]
                ELSE Settle(IF y.mgr.todo = <<>> THEN Finish(y) ELSE y)
 
 \* The session reads the newest validation data at once. What changed is

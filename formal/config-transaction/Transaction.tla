@@ -129,7 +129,8 @@ Edit ==
 Start(kind, new, doc, want, next) ==
     /\ pc = "idle" /\ requests < MaxRequests /\ requests' = requests + 1
     /\ op' = [kind |-> kind, id |-> requests + 1,
-              prior |-> PriorDocument, target |-> ExpectedTarget,
+              prior |-> IF kind = "confirmed" /\ ~Rule("save-prior") THEN doc ELSE PriorDocument,
+              target |-> ExpectedTarget,
               old |-> run, new |-> new, doc |-> doc, want |-> want]
     /\ before' = [run |-> run, file |-> file, loc |-> loc]
     /\ pc' = next /\ told' = "none"
@@ -344,6 +345,20 @@ Next ==
     \/ Exit \/ Crash
     \/ Boot \/ Save \/ SyncSave \/ Restore \/ SyncRestore \/ Clear \/ SyncClear \/ Load
 
+\* Separate trace: reload a restart-only edit, then apply exactly what runs.
+\* Successful staging has no live work, so go straight to the checked rename.
+TakeBack ==
+    /\ Free /\ known.restart # run.restart
+    /\ Start("apply", run, run, run, IF Rule("take-back") THEN "publish" ELSE "done")
+    /\ MayWrite(run) /\ UNCHANGED fresh
+CrashAfterApply == requests = 2 /\ told = "ok" /\ Crash
+TakeBackNext ==
+    \/ Edit /\ file'.live = run.live
+    \/ edited /\ Reload
+    \/ Half \/ Live \/ Adopt
+    \/ TakeBack \/ Publish \/ Sync \/ Ack \/ Done
+    \/ CrashAfterApply \/ Boot \/ Load
+
 ----
 Idle == pc = "idle"
 \* The running configuration and the file agree when nothing is in progress:
@@ -358,7 +373,10 @@ Refused == Idle /\ told = "refused" =>
     run = before.run /\ file = before.file /\ loc = before.loc
 \* A pending transaction can still be undone, now and by a restart.
 Undoable == Idle /\ pending # NoPending =>
-    loc = pending.id /\ jnl = [id |-> pending.id, prior |-> pending.prior]
+    /\ loc = pending.id /\ pending.prior = pending.target
+    /\ jnl = [id |-> pending.id, prior |-> pending.target]
+    /\ known = pending.want /\ disk.journal = {jnl}
+    /\ \A d \in disk.config : d.loc = pending.id /\ (~edited => d.file = pending.want)
 \* A start finds a config file and a journal that it can use.
 Starts == pc # "stuck"
 \* A start keeps every file that it moves away.

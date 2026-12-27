@@ -182,7 +182,8 @@ RankPoll ==
 \* even across intervening light turns. End of discovery cuts off intake
 \* after the already admitted frontier (zero further messages here).
 ReloadInput ==
-    /\ \E n \in 0..1 : work' = IF sealed THEN work ELSE Write(job,work,n)
+    \* Five pages stand for one release larger than the four-page log.
+    /\ \E n \in {0, 1, 5} : work' = IF sealed THEN work ELSE Write(job,work,n)
     /\ behind' = IF work'.tries > work.tries THEN 0 ELSE behind
     /\ UNCHANGED <<member, sealed, slots, pcb>>
 ReloadPoll ==
@@ -218,6 +219,9 @@ Serve ==
 
 Spec == Start /\ [][Input \/ Serve]_allVars /\ WF_allVars(Input) /\ WF_allVars(Serve)
 Recorded == FallbackRecorded /\ Counted("replay",member.work)
+            /\ (Focus = "reload" => work.tries <= 3)
+            /\ ((Focus = "reload" /\ work.phase = "whole" /\ work.cause = "scan_repair_limit")
+                => work.tries = 3)
             /\ \A i \in {"a", "b"} : Counted("replay",clients.at[i].work)
 FairShare == ~pcb.bad /\ pcb.pause <= Burst /\ pcb.owed <= Burst
 Completes == <>(CASE Focus = "access" -> slots.joined /\ slots.sent = {"a","b"}

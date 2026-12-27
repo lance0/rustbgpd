@@ -10,7 +10,7 @@ Each session runs one tuple: export chain, import chain, inbound prefix limits, 
 
 | Invariant | Meaning |
 |---|---|
-| `Paired` | A session that can send runs entirely one configuration, old or new. A route change, a publication or a resync can run the exporter at any time, so this must hold in every state. An additional gate is allowed because it only suppresses routes. |
+| `Paired` | A session that can send runs entirely one configuration, old or new. A route change, a publication or a resync can run the exporter at any time, so this must hold in every state. During the chain walk, a continuing static sender changing chains must have both gates. Elsewhere an extra gate may only suppress routes. |
 | `Loaded` | A running session's export policy reads contents of the configuration that the policy comes from. Holds and gates do not matter here, because they do not cover what a session accepts. |
 | `ImportPaired` | A live session's import policy and inbound limits belong to one configuration. They install together in the policy step, survive the later hot-settings undo together, and roll back together. |
 | `ImportLoaded` | A live session whose import policy reads the dataset reads contents of the configuration that its import policy and limits come from. Holds and gates do not matter here. |
@@ -30,6 +30,7 @@ The recipe then removes one rule at a time, through `Dropped` or by editing a te
 | New contents get their own handle when a retiring session's gate reads them | `Paired` |
 | Retiring sessions keep a frozen dataset copy | `Paired` |
 | Both gates stay attached while chains change | `Paired` |
+| A continuing sender starts checking the candidate gate before its chain changes | `Paired` |
 | The old gate is removed last | `Paired` |
 | A port awaiting rebind keeps its gate | `Paired` |
 | Rollback restores the gate last | `Paired` |
@@ -82,14 +83,16 @@ TLC explores one evaluation against three reloads (339,744 distinct states). Eac
 
 ## Where the rules come from
 
-No RFC covers a reload.
+Only our documentation requires the overlap in `Paired`, `RolledBack`, `Applied`, `ImportPaired` and `OneVersion`. `NoFlap` checks the gate set, not uninterrupted delivery.
 
 | Rule | Source |
 |---|---|
-| `NoFlap`, `RolledBack`, `Applied` | Our own documentation only: the [reload matrix](../../docs/reference/reload-matrix.md#sighup-reload-routes) |
+| `RolledBack`, `Applied` | Our own documentation only: the [reload matrix](../../docs/reference/reload-matrix.md#sighup-reload-routes) |
+| `NoFlap` | Internal check on extra gates |
 | `ImportPaired` | Our own documentation only: [inbound limits and import policy](../../docs/reference/reload-matrix.md#inbound-limits-and-import-policy) |
 | `OneVersion` | Our own documentation only: each evaluation reads the changed datasets as one set, see [configuration reload](../../docs/reference/operations.md#configuration-reload-sighup) |
-| `Paired`, `Loaded`, `ImportLoaded`, `HoldReleased`, `Progress`, `NeverWaits` | Internal consistency; no outside source |
+| `Paired` | [Reload matrix](../../docs/reference/reload-matrix.md) for the overlapping conditional gates; internal consistency for the version tuple |
+| `Loaded`, `ImportLoaded`, `HoldReleased`, `Progress`, `NeverWaits` | Internal consistency; no outside source |
 
 ## Action map
 
@@ -110,7 +113,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `ReplacePeer` | `apply_peer_reshape_snapshot_classified` in `src/peer_manager/lifecycle.rs` |
 | `AddPeer` | `add_peer` in `src/peer_manager/lifecycle.rs` |
 | `Advance`, `Commit` | step order in `apply_resolved_generation` |
-| `CloseGate` | `reconcile_conditional_advertisements` after a commit and `restore_conditional_advertisements` after a rollback, both in `src/peer_manager/conditional.rs` |
+| `CloseGate` | `reconcile_conditional_advertisements` after a commit and `restore_conditional_advertisements` after a rollback, both in `src/peer_manager/conditional.rs`. On success the model closes before `Release`; Rust releases the holds before the loop reconciles pending gates. `Applied` describes the settled model, not the instant Rust replies. |
 | `Fail`, `UndoSession`, `UndoFails`, `UndoContents`, `UndoAdvance` | `fail_reload_generation` and `unwind_reload_generation` in `src/peer_manager/generation.rs`; `restore_resolved_policies` in `src/peer_manager/policy.rs`; `paired_import_limits` and `ImportLimitPair::for_install` in `src/peer_manager/lifecycle.rs`, `src/peer_manager/generation.rs` and `src/peer_manager/policy.rs`; `DatasetRollback::restore` in `src/config/mod.rs`; `restore_peer_reshape_priors` in `src/peer_manager/lifecycle.rs` |
 | `FailStop` | `ReloadGenerationOutcome::CompensationAmbiguous` |
 | `Down`, `Reconnect`, `Accept` | session events outside the generation; for a crashed session task, `handle_session_task_exit` in `src/peer_manager/notifications.rs`, which may delay `Reconnect` until a rollback ends |

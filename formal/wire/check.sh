@@ -30,11 +30,13 @@ grep -q '^test result: ok. 1 passed;' "$work/replay.log"
 # Each edit breaks the model or a contract in a fresh copy. The first Lean error
 # must be in the theorem that covers the edited part.
 reject() {
-    local line theorem
+    local line theorem status=0
     sed "$3" formal/wire/Contracts.lean >"$work/Mutant.lean"
     ! cmp -s "$work/Mutant.lean" formal/wire/Contracts.lean || { echo "$1: edit matched nothing" >&2; exit 1; }
-    if run_lean Mutant.lean >"$work/$1.log" 2>&1; then
-        echo "$1: broken copy still proved" >&2
+    run_lean Mutant.lean >"$work/$1.log" 2>&1 || status=$?
+    if [[ $status != 1 ]]; then
+        cat "$work/$1.log"
+        echo "$1: expected a proof failure (exit 1), got exit $status" >&2
         exit 1
     fi
     line=$(sed -n 's/^Mutant\.lean:\([0-9]*\):[0-9]*: error.*/\1/p' "$work/$1.log" | sort -n | head -1)
@@ -56,4 +58,5 @@ reject first-and-bit isPair_iff 's/⟨!first \&\& op \&\&\& 0x40/⟨op \&\&\& 0x
 reject long-prefix decodePrefix_iff 's/if l.toNat > w ∨ rest.length < n/if rest.length < n/'
 reject host-bits netmask_getMsbD 's/(w - len)) - 1#w)$/(w - len - 1)) - 1#w)/'
 reject equal-as-count reconstruct_valid 's/if asCount asPath < asCount as4Path/if asCount asPath ≤ asCount as4Path/'
+reject lost-confed-suffix discardConfed_eq 's/| \.confed _ :: rest => discardConfed rest/| .confed _ :: _ => []/'
 reject aggregator-mismatch reconcile_valid 's/a.asn != asTrans/false/'

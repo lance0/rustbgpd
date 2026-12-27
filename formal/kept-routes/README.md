@@ -23,6 +23,7 @@ the kept routes and the accepted routes, each with the policy that made it.
 | `marked` | Enhanced route refresh: windows, timeouts, a marker that waits for the RIB, the setting turned on late, Graceful Restart |
 | `families` | Two families, one of which can overflow |
 | `validation` | Only `local_revalidation`, with a bound on rejected routes |
+| `validation-timeout` | With retention off, the manager withdraws the first request at timeout. The session retries both families with plain Route Refresh |
 | `switch`, `switch-marked` | Both settings, `retain_pre_policy` turned on and off, without Route Refresh and with enhanced route refresh |
 | `block`, `block-plain`, `block-marked`, `block-set` | A limit with `"block"`: no Route Refresh, plain and enhanced route refresh, and the setting turned off beside an overflow |
 | `block-paths`, `siblings`, `siblings-marked` | `"block"` with Add-Path: paths of one prefix, a limit on paths, and room that a refresh makes |
@@ -117,18 +118,21 @@ passes during a replay. `Goals` in the model lists them.
 ## Where the rules come from
 
 RFC 9324 §§4 and 5 are the source for keeping the received routes and evaluating
-them again after an RPKI change. The policy and ASPA cases, the limits and the
-fallbacks are ours. "Our own documentation" is that of
+them again after an RPKI change. Only our documentation specifies policy,
+dataset and ASPA replay, store guarantees, fallbacks, restart handling and limits.
+See
 [`retain_pre_policy`](../../docs/reference/configuration.md#keep-pre-policy-routes-retain_pre_policy)
 and [`local_revalidation`](../../docs/reference/configuration.md#local-re-evaluation-rfc-9324).
 
 | Rule | Source |
 |---|---|
 | `NoneBack` | RFC 4271 §3.1 for a withdrawn route, RFC 7313 §4 for one that a refresh does not bring again |
-| `Exact` | RFC 9324 §§4 and 5 for an RPKI change, our own documentation only for a policy or ASPA change |
-| `WholeIsWhole`, `ShortIsShort`, `RestartCurrent`, `SettingApplied`, `Bounded` | Our own documentation only |
-| `FreeSlot`, `FairStop`, `NoOrderStop`, `NoEarlyStop`, `Within`, `LimitMet`, `OneDeadline`, `HoldEnds`, `Ends`, `Expires` | Our own documentation only. The deadline is five minutes there |
-| `DataApplied`, `ShortQueue`, `NoDouble`, `Reaches`, `EpisodeRight` | Internal consistency; no outside source |
+| `Exact` | RFC 9324 §§4 and 5 for an RPKI change; configuration reference for the other changes |
+| `WholeIsWhole`, `ShortIsShort`, `SettingApplied`, `Bounded`, `Reaches` | Configuration reference. The fairness assumptions are internal |
+| `RestartCurrent` | [Import replay and graceful restart](../../docs/reference/reload-matrix.md#import-replay-and-graceful-restart) |
+| `EpisodeRight` | [Peer max-prefix exceeded](../../docs/reference/operations.md#peer-max-prefix-exceeded) |
+| `FreeSlot`, `FairStop`, `NoOrderStop`, `NoEarlyStop`, `Within`, `LimitMet`, `OneDeadline`, `HoldEnds`, `Ends`, `Expires` | Configuration reference. The deadline is five minutes there |
+| `DataApplied`, `ShortQueue`, `NoDouble` | Internal consistency; no outside source |
 
 ## Controls
 
@@ -139,6 +143,7 @@ limits were being built, and expects each to fail:
 |---|---|
 | `lost-replay` | Overflow dropped routes that waited for a new policy, and the session went on |
 | `one-refusal` | One family that could not be refreshed kept the next from its replay |
+| `lost-tail` | A timeout waiting for the first family's reply left the second family's refresh unsent and its validation result stale |
 | `late-off` | The setting turned off stayed in force after an overflow ended the work |
 | `revived` | A route whose refresh had ended without it counted as a replacement |
 | `capped` | A rejection withheld by the path limit left the route it replaced |
@@ -212,8 +217,9 @@ slots bring withheld routes back) and `all-free` (one page at a time).
 | `Announce`, `Resend`, `Withdraw`, `Unsafe`, `Evaluate`, `Forget` | `process_decoded_update`, `path_receive_admission`, `block_over_limit_announcements` |
 | `Change`, `Install`, `Relimit` | `UpdateImportPolicy`, `UpdateRuntimeConfig`, `install_import_limits` in [commands.rs](../../crates/transport/src/session/commands.rs), `apply_retention_rule`, `allow_import_replay_excess`, `enforce_path_limit_now` |
 | `Request`, `Finish` | `answer_route_refresh`, `replay_retained_family`, `SoftResetTarget::send` in [lifecycle.rs](../../src/peer_manager/lifecycle.rs), `reset_unrefreshable_restore` in [policy.rs](../../src/peer_manager/policy.rs) |
-| `Validate`, `Deliver`, `Tell` | `ValidationRefreshQueue` in [main.rs](../../src/main.rs), `revalidate_import_validation_dependents`, `revalidate_import` |
-| `Contents` | `DatasetHandle::refresh` in [datasets.rs](../../crates/policy/src/datasets.rs), `prepare_dataset_dependents`, `settle_dataset_dependents` |
+| `Validate`, `Deliver`, `Tell` | `ValidationRefreshQueue` in [main.rs](../../src/main.rs), `revalidate_import_validation_dependents`, `revalidate_import`, `refresh_validation_dependent` in [policy.rs](../../src/peer_manager/policy.rs) |
+| `Request` from `waiting` | `refresh_validation_dependent` signals `owed_import_refresh` after withdrawal; `settle_owed_import_refresh` in [commands.rs](../../crates/transport/src/session/commands.rs) takes the retry |
+| `Contents` | `DatasetHandle::refresh_batch` in [datasets.rs](../../crates/policy/src/datasets.rs), `prepare_dataset_dependents`, `settle_dataset_dependents` |
 | `Set`, `Widen`, `TurnOff`, `Narrow` | `set_retain_pre_policy`, `apply_retention_rule`, `set_rule` |
 | `Lose`, `Down` | `execute_actions` in [fsm.rs](../../crates/transport/src/session/fsm.rs), `finish_connection` in [handle.rs](../../crates/transport/src/handle.rs) |
 
@@ -226,8 +232,11 @@ updates and one or two changes of each other kind. `steady` has one family and
 stop, so a run says nothing about real times.
 
 The sweep removes any one ended route in place of a page. A refresh that times
-out counts what was not re-sent as gone. The model assumes that commands get a
-reply and that the RIB has room again at some time.
+out counts what was not re-sent as gone. Except for the first reply in
+`validation-timeout`, the model assumes that commands get a reply. That case
+combines withdrawal and pickup of the retry in one step. It checks the families
+refreshed, not when the session takes the retry or how it combines several
+changes. The model assumes that the RIB has room again at some time.
 
 It leaves out:
 

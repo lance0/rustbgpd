@@ -54,7 +54,7 @@ retry has drained. A blocked client cannot hide an error at the other one.
   including one injected again while the client was away.
 - `ReplayComplete`: after release and grace expiry, the drained client has
   read the marker and holds exactly the selected table, with no stale rows.
-- `MarkerLast`: a queued marker never overtakes a pending table update.
+- `MarkerLast`: at marker admission, neither receiver still waits for a current route or carries an extra live one. The helper has no queued table update alongside the marker.
 - `LearnedKept`: the second client, once it read a learned FlowSpec rule,
   keeps it for as long as the source offers it and no injection displaces
   it. This holds while the client stays connected, after a flap, and when
@@ -68,6 +68,8 @@ unread replacement in each family. Other faults mistake a frozen winner
 for a live candidate, withdraw a learned replacement the helper read,
 drop a learned rule that is sent again, forget the selected rule when a
 second source stops selection again, or skip a live injection on reconnect.
+Two more send End-of-RIB too soon: one ignores the hold and the other
+loses the table update, so the queue looks empty.
 A timeout or a different failure does not count.
 
 The two families share gate transitions and a marker in this model. It
@@ -85,6 +87,8 @@ link-local session without Extended Next Hop have no encoding and wait for
 another session (`helper_withdrawal_mode`).
 
 ## Where the rules come from
+
+Only our documentation requires `InjectedKept`, `SpareKept`, `LearnedKept` and the stale-row exceptions to `RemovedGone`.
 
 | Rule | Source |
 |---|---|

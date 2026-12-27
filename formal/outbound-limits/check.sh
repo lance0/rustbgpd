@@ -35,6 +35,7 @@ control blind Honest TRUE
 control seed Exact
 control seed Checked
 control group-count Checked
+control proof-send Exact TRUE
 control no-check Within
 control tombstone NothingLost
 control keep-blocked Settled
