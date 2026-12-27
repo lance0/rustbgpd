@@ -175,8 +175,9 @@ pub mod attr_type {
     pub const BGP_LS: u8 = 29;
     /// RFC 8205: `BGPsec_PATH` attribute.
     pub const BGPSEC_PATH: u8 = 33;
-    /// Community Container attribute (temporary IANA assignment for a
-    /// work-in-progress specification).
+    /// BGP Community Container Attribute (IANA temporary assignment,
+    /// registered 2017-07-28, extension registered 2024-08-22, expired
+    /// 2025-07-28; draft-ietf-idr-wide-bgp-communities-11).
     pub const COMMUNITY_CONTAINER: u8 = 34;
     /// RFC 9234 §5: Only-to-Customer (OTC).
     pub const ONLY_TO_CUSTOMER: u8 = 35;
@@ -186,7 +187,7 @@ pub mod attr_type {
     pub const SFP: u8 = 37;
     /// RFC 9026: BFD Discriminator attribute.
     pub const BFD_DISCRIMINATOR: u8 = 38;
-    /// Next Hop Dependent Characteristics attribute.
+    /// RFC 10093: Next Hop-Dependent Characteristic (NHC) attribute.
     pub const NHC: u8 = 39;
     /// RFC 8669: BGP Prefix-SID attribute.
     pub const PREFIX_SID: u8 = 40;
