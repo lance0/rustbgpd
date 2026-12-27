@@ -7897,6 +7897,10 @@ pub(crate) fn global_restart_required_changes(old: &Global, new: &Global) -> Vec
     new.blackhole_discard_install_burst = old.blackhole_discard_install_burst;
     new.dynamic_neighbor_limit = old.dynamic_neighbor_limit;
     new.ebgp_requires_policy = old.ebgp_requires_policy;
+    // The runtime treats zero as unset, not as an explicit worker count.
+    if old.worker_threads.unwrap_or(0) == new.worker_threads.unwrap_or(0) {
+        new.worker_threads = old.worker_threads;
+    }
     if *old == new {
         return Vec::new();
     }
