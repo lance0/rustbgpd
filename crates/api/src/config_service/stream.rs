@@ -67,6 +67,32 @@ impl Default for StreamLimits {
     }
 }
 
+impl StreamLimits {
+    fn next_length(self, length: u64, chunk: usize) -> Result<u64, Status> {
+        if chunk == 0 {
+            return Err(Status::invalid_argument(
+                "candidate chunks must be non-empty",
+            ));
+        }
+        if chunk > self.max_chunk_bytes {
+            return Err(candidate_limit(&format!(
+                "candidate chunk exceeds limit: send chunks of at most {} bytes",
+                self.max_chunk_bytes
+            )));
+        }
+        u64::try_from(chunk)
+            .ok()
+            .and_then(|n| length.checked_add(n))
+            .filter(|total| *total <= self.max_candidate_bytes)
+            .ok_or_else(|| {
+                candidate_limit(&format!(
+                    "candidate exceeds limit: reduce the TOML to at most {} bytes",
+                    self.max_candidate_bytes
+                ))
+            })
+    }
+}
+
 /// Process-wide state shared by every configured listener.
 pub(crate) struct StreamPlanState {
     directory: tokio::fs::File,
@@ -562,20 +588,7 @@ pub(super) async fn stream_plan_config_transaction(
             .ok_or_else(|| Status::invalid_argument("end frame is required"))?;
         match frame.frame {
             Some(proto::stream_plan_config_transaction_request::Frame::CandidateChunk(chunk)) => {
-                if chunk.is_empty() {
-                    return Err(Status::invalid_argument(
-                        "candidate chunks must be non-empty",
-                    ));
-                }
-                if chunk.len() > state.limits.max_chunk_bytes {
-                    return Err(candidate_limit("candidate chunk exceeds limit"));
-                }
-                let chunk_len = u64::try_from(chunk.len())
-                    .map_err(|_| candidate_limit("candidate exceeds limit"))?;
-                length = length
-                    .checked_add(chunk_len)
-                    .filter(|length| *length <= state.limits.max_candidate_bytes)
-                    .ok_or_else(|| candidate_limit("candidate exceeds limit"))?;
+                length = state.limits.next_length(length, chunk.len())?;
                 timeout_at(deadline, spool.file.write_all(&chunk))
                     .await
                     .map_err(|_| {
@@ -1751,7 +1764,7 @@ mod tests {
                     apply_chunk_frame(b"abcde".to_vec()),
                 ],
                 tonic::Code::ResourceExhausted,
-                "candidate chunk exceeds limit",
+                "candidate chunk exceeds limit: send chunks of at most 4 bytes",
             ),
             (
                 vec![
@@ -1760,7 +1773,7 @@ mod tests {
                     apply_chunk_frame(b"efgh".to_vec()),
                 ],
                 tonic::Code::ResourceExhausted,
-                "candidate exceeds limit",
+                "candidate exceeds limit: reduce the TOML to at most 7 bytes",
             ),
             (
                 duplicate_metadata,
@@ -2450,8 +2463,8 @@ mod tests {
             (leading_chunk, Invalid, "metadata frame is required first"),
             (wrong_version, Invalid, "unsupported stream framing version"),
             (empty_chunk, Invalid, "candidate chunks must be non-empty"),
-            (oversized_chunk, Exhausted, "candidate chunk exceeds limit"),
-            (aggregate_overflow, Exhausted, "candidate exceeds limit"),
+            (oversized_chunk, Exhausted, "candidate chunk exceeds limit: send chunks of at most 4 bytes"),
+            (aggregate_overflow, Exhausted, "candidate exceeds limit: reduce the TOML to at most 7 bytes"),
             (duplicate_metadata, Invalid, "metadata frame may appear only once"),
             (missing_end, Invalid, "end frame is required"),
             (bad_sha_size, Invalid, "candidate SHA-256 must be exactly 32 bytes"),

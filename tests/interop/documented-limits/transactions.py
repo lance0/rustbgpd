@@ -58,9 +58,9 @@ def case_transaction_sizes():
             if delta == 1:
                 with refused('OUT_OF_RANGE', '4194304'):
                     d.cfg.PlanConfigTransaction(req)
-                with refused('RESOURCE_EXHAUSTED', 'chunk exceeds limit', 'CONFIG_INVALID_REQUEST'):
+                with refused('RESOURCE_EXHAUSTED', 'chunk exceeds limit: .*1048576 bytes', 'CONFIG_INVALID_REQUEST'):
                     stream(frames(MIB+1, chunk=MIB+1))
-                with refused('RESOURCE_EXHAUSTED', 'candidate exceeds limit', 'CONFIG_INVALID_REQUEST'):
+                with refused('RESOURCE_EXHAUSTED', 'candidate exceeds limit: .*402653184 bytes', 'CONFIG_INVALID_REQUEST'):
                     stream(frames(384*MIB+1))
             else:
                 assert d.cfg.PlanConfigTransaction(req).status == pb.CONFIG_TRANSACTION_PLAN_STATUS_COMMITTABLE

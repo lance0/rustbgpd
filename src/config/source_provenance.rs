@@ -115,7 +115,7 @@ impl SourceCapture {
         prior: Option<&SourceManifest>,
     ) -> Result<(), &'static str> {
         let source = prior
-            .and_then(|manifest| manifest.datasets.iter().find(|source| source.name == name))
+            .and_then(|manifest| manifest.dataset_named(name))
             .ok_or("failed staged dataset refresh has no prior accepted provenance")?;
         self.datasets.push(source.clone());
         Ok(())
@@ -137,10 +137,17 @@ impl SourceCapture {
 }
 
 impl SourceManifest {
-    fn dataset(&self, name: &str, kind: DatasetKind) -> Option<&DatasetSource> {
+    fn dataset_named(&self, name: &str) -> Option<&DatasetSource> {
+        // Binding emits one entry per name; SourceCapture::finish sorts them.
         self.datasets
-            .iter()
-            .find(|source| source.name == name && source.kind == kind)
+            .binary_search_by(|source| source.name.as_str().cmp(name))
+            .ok()
+            .map(|index| &self.datasets[index])
+    }
+
+    fn dataset(&self, name: &str, kind: DatasetKind) -> Option<&DatasetSource> {
+        self.dataset_named(name)
+            .filter(|source| source.kind == kind)
     }
 
     fn source_sha256(&self) -> [u8; 32] {
@@ -1579,6 +1586,16 @@ log_format = "json"
         let left = left.finish([7; 32]);
         let right = right.finish([7; 32]);
         assert_eq!(left.datasets[0].name, "alpha");
+        assert_eq!(
+            left.dataset("alpha", DatasetKind::Prefix),
+            Some(&left.datasets[0])
+        );
+        assert_eq!(
+            left.dataset("zeta", DatasetKind::Asn),
+            Some(&left.datasets[1])
+        );
+        assert!(left.dataset("zeta", DatasetKind::Prefix).is_none());
+        assert!(left.dataset_named("beta").is_none());
         assert_eq!(left, right);
         assert_eq!(left.source_sha256(), right.source_sha256());
     }

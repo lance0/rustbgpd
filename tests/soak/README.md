@@ -1090,13 +1090,10 @@ designated member down on purpose, and the session-floor, flap-budget, and
 trip-evidence gates measure peer health far more exactly than `doctor`'s
 fleet-wide heuristics can.
 
-`doctor`'s rlimit check reports every `rustbgpd` process on the host, not only
-the one under measurement. A second daemon with a low descriptor limit turns
-the assertion red; a second daemon with adequate limits does not. This check
-does not replace host isolation: `preflight.sh` refuses a live `rustbgpd`, and
-the host mutex coordinates cooperating workloads. A red
-`daemon.rlimit.nofile.<pid>` naming an unknown pid means another daemon on the
-host has insufficient descriptor headroom.
+`doctor` checks descriptor limits only for the verified process at the
+connected Unix socket. TCP or unavailable local process identity leaves
+that check unavailable. This does not replace host isolation: `preflight.sh`
+refuses a live `rustbgpd`, and the host mutex coordinates cooperating workloads.
 
 The analyzer splits non-ok management results into two classes. Correctness
 (`management_failures`, `management_doctor`) is zero-tolerance: a wrong or

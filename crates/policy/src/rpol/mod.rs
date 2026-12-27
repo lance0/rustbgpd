@@ -558,61 +558,49 @@ impl RpolPolicySet {
     /// their complete source identity is unchanged.
     #[doc(hidden)]
     pub fn reuse_unchanged_files_from(&mut self, prior: &Self) {
-        let mut seen_files = Vec::new();
-        let mut replacements = Vec::new();
-        for candidate in self.policies.values() {
-            let candidate_ptr = Arc::as_ptr(&candidate.file);
-            if seen_files.contains(&candidate_ptr) {
-                continue;
-            }
-            seen_files.push(candidate_ptr);
+        let mut prior_counts = HashMap::new();
+        for entry in prior.policies.values() {
+            *prior_counts
+                .entry(Arc::as_ptr(&entry.file))
+                .or_insert(0usize) += 1;
+        }
 
-            let members: Vec<_> = self
+        // A candidate file must map as a whole to one prior file. Check the
+        // source graph once per file and the registry metadata once per name.
+        let mut groups = HashMap::new();
+        for (name, entry) in &self.policies {
+            let accepted = prior
                 .policies
-                .iter()
-                .filter(|(_, entry)| Arc::as_ptr(&entry.file) == candidate_ptr)
-                .collect();
-            let Some((_, first)) = members.first() else {
-                continue;
-            };
-            let Some(accepted_file) = prior
-                .policies
-                .get(members[0].0)
-                .map(|entry| Arc::clone(&entry.file))
-            else {
-                continue;
-            };
-            let accepted_ptr = Arc::as_ptr(&accepted_file);
-            let all_members_match = members.iter().all(|(name, entry)| {
-                prior.policies.get(*name).is_some_and(|accepted| {
-                    accepted.params == entry.params
-                        && accepted.path == entry.path
-                        && Arc::as_ptr(&accepted.file) == accepted_ptr
-                })
-            });
-            let accepted_members = prior
-                .policies
-                .values()
-                .filter(|entry| Arc::as_ptr(&entry.file) == accepted_ptr)
-                .count();
-            if all_members_match
-                && accepted_members == members.len()
-                && first
-                    .file
-                    .source_fingerprints()
-                    .eq(accepted_file.source_fingerprints())
-                && first.file.content_eq(&accepted_file)
+                .get(name)
+                .filter(|old| old.params == entry.params && old.path == entry.path)
+                .map(|old| &old.file);
+            let (count, replacement) =
+                groups.entry(Arc::as_ptr(&entry.file)).or_insert_with(|| {
+                    (
+                        0usize,
+                        accepted.filter(|old| {
+                            entry
+                                .file
+                                .source_fingerprints()
+                                .eq(old.source_fingerprints())
+                                && entry.file.content_eq(old)
+                        }),
+                    )
+                });
+            *count += 1;
+            if let Some(old) = replacement
+                && !accepted.is_some_and(|file| Arc::ptr_eq(file, old))
             {
-                replacements.push((candidate_ptr, accepted_file));
+                *replacement = None;
             }
         }
 
         for entry in self.policies.values_mut() {
-            if let Some((_, accepted)) = replacements
-                .iter()
-                .find(|(candidate, _)| *candidate == Arc::as_ptr(&entry.file))
+            let (count, replacement) = groups[&Arc::as_ptr(&entry.file)];
+            if let Some(old) = replacement
+                && prior_counts[&Arc::as_ptr(old)] == count
             {
-                entry.file = Arc::clone(accepted);
+                entry.file = Arc::clone(old);
             }
         }
     }

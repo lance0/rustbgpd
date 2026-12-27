@@ -128,6 +128,22 @@ fn accepted_file_reuse_requires_every_source_identity_axis() {
     assert!(Arc::ptr_eq(&same.policies["p"].file, &prior_file));
 
     let prior_unit = unit_set(Arc::clone(&prior_file), 0, "main.rpol");
+    // Two separately loaded files with identical bytes must not be merged
+    // into one unit, nor may either half replace a complete prior unit.
+    let mut split = unit_set(load(dir.path()), 0, "main.rpol");
+    split.policies.get_mut("q").unwrap().file = load(dir.path());
+    let mut joined = unit_set(load(dir.path()), 0, "main.rpol");
+    joined.reuse_unchanged_files_from(&split);
+    for name in ["p", "q"] {
+        assert!(!Arc::ptr_eq(
+            &joined.policies[name].file,
+            &split.policies[name].file
+        ));
+    }
+    split.reuse_unchanged_files_from(&prior_unit);
+    for name in ["p", "q"] {
+        assert!(!Arc::ptr_eq(&split.policies[name].file, &prior_file));
+    }
     let exact_unit_file = load(dir.path());
     let mut exact_unit = unit_set(Arc::clone(&exact_unit_file), 0, "main.rpol");
     exact_unit.reuse_unchanged_files_from(&prior_unit);

@@ -652,6 +652,12 @@ Notes on the sandbox:
   and exits non-zero unless it completed. See the
   [reload matrix](../reference/reload-matrix.md) for which fields hot-apply vs.
   need a restart.
+- The native unit inherits the service manager's file descriptor limits.
+  rustbgpd raises its soft limit to the hard limit at startup. Check
+  `systemctl show rustbgpd -p LimitNOFILE` and set `LimitNOFILE=` under
+  `[Service]` in a drop-in if needed. Budget a socket per connected peer,
+  plus listeners, management connections, files and overlapping reconnects.
+  The 4,096 floor in `rbgp doctor` is not a session capacity estimate.
 - `Type=notify` is load-bearing. The daemon sends `READY=1` only after every
   configured gRPC listener is bound, the configured peer roster is installed,
   and BGP ingress is active — the same boundary `/readyz` cannot go green
@@ -1397,8 +1403,8 @@ systemd's `Restart=on-failure`. If the config moves the socket, set
 
 - **File descriptors**: `--ulimit nofile` sets the ceiling. rustbgpd
   raises its soft limit to the hard limit at startup, so the hard limit
-  must clear the 4096 floor `rbgp doctor` enforces; peers exhaust
-  descriptors at scale.
+  must cover all peer sockets plus headroom for reconnects, listeners, management
+  connections and files. The 4,096 floor in `rbgp doctor` is a minimum check.
 
 - **Writable config directory**: mount `/etc/rustbgpd` read-write and
   make it owned by the daemon user (`chown` the host directory to the
