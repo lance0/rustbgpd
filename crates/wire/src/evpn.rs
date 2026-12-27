@@ -208,8 +208,8 @@ pub enum RouteDistinguisherParseError {
     /// A raw fallback was not exactly `0x` plus 16 hexadecimal digits, or
     /// encoded one of the three RD types that has a structured text form.
     InvalidHexFallback(String),
-    /// Input did not contain exactly one `':'` separating administrator and
-    /// assigned-number fields.
+    /// No `:` separates the administrator and assigned number. An extra
+    /// `:` is part of the invalid assigned number instead.
     MissingColon,
     /// The administrator field could not be parsed as either an ASN
     /// (`u32`) or an IPv4 address.
@@ -1554,8 +1554,9 @@ fn encode_type6_body(r: &EvpnSmet, out: &mut Vec<u8>) -> Result<(), EncodeError>
 /// # Errors
 ///
 /// Returns [`EncodeError::ValueOutOfRange`] if a route violates a wire
-/// invariant the decoder discriminates on: a Type 5 gateway whose
-/// address family differs from its prefix, an EAD-per-ES route whose
+/// invariant the decoder discriminates on: a Type 5 prefix longer than
+/// 32 bits for IPv4 or 128 for IPv6, a Type 5 gateway whose address
+/// family differs from its prefix, an EAD-per-ES route whose
 /// ethernet tag is not `MAX_ET`, or an EAD-per-EVI route whose ethernet
 /// tag is `MAX_ET`, or a Type 6 source/group family or wildcard mismatch.
 /// `buf` is left unchanged on error.
@@ -1905,11 +1906,14 @@ mod tests {
 
     #[test]
     fn rd_parse_rejects_invalid_assigned() {
-        let err = "65000:abc".parse::<RouteDistinguisher>().unwrap_err();
-        assert!(matches!(
-            err,
-            RouteDistinguisherParseError::InvalidAssignedNumber(_)
-        ));
+        for assigned in ["abc", "1:2"] {
+            assert_eq!(
+                format!("65000:{assigned}").parse::<RouteDistinguisher>(),
+                Err(RouteDistinguisherParseError::InvalidAssignedNumber(
+                    assigned.into()
+                ))
+            );
+        }
     }
 
     #[test]

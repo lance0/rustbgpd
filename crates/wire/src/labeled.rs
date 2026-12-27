@@ -174,9 +174,8 @@ pub fn decode_labeled_nlri(
 ///
 /// # Errors
 ///
-/// Returns [`EncodeError`] if an entry belongs to the wrong family, its
-/// label stack is invalid, or its encoded length cannot fit in the
-/// one-octet NLRI length.
+/// Returns [`EncodeError`] for a family mismatch, an invalid prefix length
+/// or label stack, or an encoded length that does not fit in one octet.
 pub fn encode_labeled_nlri(
     entries: &[LabeledNlri],
     family: LabeledAddressFamily,
@@ -206,7 +205,7 @@ pub fn encode_labeled_nlri(
 ///
 /// # Errors
 ///
-/// Returns [`DecodeError`] for malformed length or prefix encodings.
+/// Returns [`DecodeError`] for a malformed length, echoed label stack, or prefix.
 pub fn decode_labeled_withdraw_nlri(
     mut buf: &[u8],
     family: LabeledAddressFamily,
@@ -252,7 +251,7 @@ pub fn decode_labeled_withdraw_nlri(
 ///
 /// # Errors
 ///
-/// Returns [`EncodeError`] if an entry belongs to the wrong family.
+/// Returns [`EncodeError`] for a family mismatch or invalid prefix length.
 pub fn encode_labeled_withdraw_nlri(
     entries: &[LabeledNlri],
     family: LabeledAddressFamily,
@@ -330,8 +329,8 @@ pub fn decode_labeled_nlri_addpath(
 ///
 /// # Errors
 ///
-/// Returns [`DecodeError`] for a truncated path ID or malformed length or
-/// prefix encodings.
+/// Returns [`DecodeError`] for a truncated path ID or a malformed length,
+/// echoed label stack, or prefix.
 pub fn decode_labeled_withdraw_nlri_addpath(
     mut buf: &[u8],
     family: LabeledAddressFamily,
@@ -406,9 +405,7 @@ fn split_labeled_nlri_value<'a>(
 ///
 /// # Errors
 ///
-/// Returns [`EncodeError`] if an entry belongs to the wrong family, its label
-/// stack is invalid, or its encoded length cannot fit in the one-octet NLRI
-/// length.
+/// Returns [`EncodeError`] for the same cases as [`encode_labeled_nlri`].
 pub fn encode_labeled_nlri_addpath(
     entries: &[LabeledNlriEntry],
     family: LabeledAddressFamily,
@@ -436,7 +433,7 @@ pub fn encode_labeled_nlri_addpath(
 ///
 /// # Errors
 ///
-/// Returns [`EncodeError`] if an entry belongs to the wrong family.
+/// Returns [`EncodeError`] for a family mismatch or invalid prefix length.
 pub fn encode_labeled_withdraw_nlri_addpath(
     entries: &[LabeledNlriEntry],
     family: LabeledAddressFamily,

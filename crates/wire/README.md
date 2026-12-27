@@ -62,7 +62,7 @@ release's API and decode-acceptance changes are in the [changelog](CHANGELOG.md)
 | 7606 | Revised UPDATE error handling: `UpdateMessage::parse_revised` recovers malformed path attributes without aborting the parse, each carrying its §7 per-attribute disposition (treat-as-withdraw / attribute-discard / session-reset) from `malformed_attr_disposition`; `parse_revised_observed` additionally returns sparse per-type EVPN NLRI discard observations from §5.4 without changing the established result structs; an attribute that decodes but fails validation may be retained in `update.attributes` for observation alongside its disposition; malformed framing or duplication of `MP_REACH_NLRI` / `MP_UNREACH_NLRI` and unparseable NLRI stay session-reset (§5.3, §7.11); canonical Type 6 announcement flag errors retain decoded keys for treat-as-withdraw |
 | 7607 | AS 0 rejection in `AS_PATH`, `AS4_PATH`, `AGGREGATOR`, and `AS4_AGGREGATOR`, including revised-error dispositions and canonical encoder rejection |
 | 7674 | FlowSpec Redirect Extended Community formatting (obsoleted by RFC 8955, whose §7.4 carries the same encodings): redirect-to-IPv4 type 0x8108 and redirect-to-4-octet-AS type 0x8208 in `FlowSpecAction` |
-| 7911 | Add-Path: path ID in NLRI encode/decode |
+| 7911 | Add-Path: path IDs for IPv4/IPv6 unicast, labeled unicast and VPN unicast. `UpdateMessage::try_build` takes one Add-Path setting for the whole message. Build separate messages when the families need different settings |
 | 7999 | `BLACKHOLE` well-known community (`0xFFFF_029A`, rendered as `65535:666`) |
 | 8092 | Large communities (3× u32), represented by `LargeCommunities` or the received Partial-preserving `LargeCommunitiesPartial` variant; duplicate values normalize in first-seen order |
 | 8097 | Origin Validation State Extended Community (type 0x43): `ORIGIN_VALIDATION_{VALID,NOT_FOUND,INVALID}` `ExtendedCommunity` constants with `OV_*` textual rendering. Codec only — RPKI-to-community stamping lives in the daemon |
@@ -88,7 +88,7 @@ release's API and decode-acceptance changes are in the [changelog](CHANGELOG.md)
 | 9494 | Long-lived graceful restart capability |
 | 9552 | BGP-LS and BGP-LS-VPN NLRI/TLV codec with opaque preservation of unknown NLRI types and TLVs. Attribute 29 enforces optional non-transitive flags and structural TLV framing; malformed contained framing uses RFC 9552 whole-attribute discard while retaining the NLRI. The daemon consumes the codec for BGP-LS receive, API, and reflection. Typed topology read accessors live in `bgpls_topo`; local topology production remains outside the wire crate |
 | 9687 | Send Hold Timer: NOTIFICATION code 8 (`NotificationCode::SendHoldTimerExpired`, subcode always 0 per §6). Codec only — the timer itself lives in the daemon |
-| 9774 | AS_SET / AS_CONFED_SET deprecation: prohibited segment types in `AS_PATH` / `AS4_PATH` are rejected on decode with RFC 7606 treat-as-withdraw disposition, and an `AS_PATH` containing an AS_SET refuses to encode (`EncodeError::ValueOutOfRange`) |
+| 9774 | Revised decoding reports `AS_SET` / `AS_CONFED_SET` in `AS_PATH` / `AS4_PATH` with RFC 7606 treat-as-withdraw disposition. The legacy parser can return an `AS_PATH` containing `AS_SET` for inspection. Encoding that path returns `EncodeError::ValueOutOfRange` |
 | 9785 §3 | DF Election preference algorithms + Don't-Preempt bit, extending the RFC 8584 DF Election Extended Community |
 | 10005 | Link Bandwidth Extended Community receiver subset: decode exact transitive/non-transitive types 0x00/0x40, subtype 0x04, as raw AS + IEEE-754 bytes/second; the constructor remains non-transitive type 0x40 |
 | 10085 | Direct target-IP FlowSpec redirect: IPv4 `FlowSpecAction::RedirectToIp { addr, copy }` (extended community type 0x010c with the copy bit) and the IPv6 form in attribute 25 through `Ipv6ExtendedCommunity::as_flowspec_redirect_to_ip` / `from_flowspec_redirect_to_ip` (type 0x000c). Originated reserved bits are zero; received bits are retained. Distinct from the RFC 7674 route-target redirect |
@@ -151,8 +151,8 @@ fn handle(raw_bytes: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-For a deterministic interoperability check, run the standalone captured UPDATE
-decoder in `examples/decode_update.rs` with
+From the repository root, run the captured UPDATE decoder in
+`examples/decode_update.rs` with
 `cargo run -p rustbgpd-wire --example decode_update`.
 
 Build and encode an OPEN message:
@@ -184,6 +184,16 @@ Tokio-util's codec support graph, but it does not enable Tokio runtime,
 network, or I/O-util features; the application continues to own its socket
 and runtime.
 
+The example imports the framing traits directly, so declare `tokio-util`
+alongside the codec:
+
+```toml
+[dependencies]
+rustbgpd-wire = { version = "0.30.1", features = ["tokio-codec"] }
+bytes = "1"
+tokio-util = { version = "0.7", features = ["codec"] }
+```
+
 Extended Messages negotiation is directional. The capability this side
 advertises controls the inbound ceiling, while the peer's capability controls
 the outbound ceiling:
@@ -195,17 +205,19 @@ use rustbgpd_wire::{
 };
 use tokio_util::codec::{Decoder, Encoder};
 
-let mut codec = BgpCodec::with_max_message_lengths(
-    EXTENDED_MAX_MESSAGE_LEN, // we advertised Extended Messages
-    MAX_MESSAGE_LEN,          // the peer did not
-);
-let mut wire = BytesMut::new();
-codec.encode(Message::Keepalive, &mut wire)?;
-assert_eq!(codec.decode(&mut wire)?, Some(Message::Keepalive));
-# Ok::<(), rustbgpd_wire::BgpCodecError>(())
+fn main() -> Result<(), rustbgpd_wire::BgpCodecError> {
+    let mut codec = BgpCodec::with_max_message_lengths(
+        EXTENDED_MAX_MESSAGE_LEN, // we advertised Extended Messages
+        MAX_MESSAGE_LEN,          // the peer did not
+    );
+    let mut wire = BytesMut::new();
+    codec.encode(Message::Keepalive, &mut wire)?;
+    assert_eq!(codec.decode(&mut wire)?, Some(Message::Keepalive));
+    Ok(())
+}
 ```
 
-Run the standalone adapter example with:
+Run the standalone adapter example from the repository root:
 
 ```console
 cargo run -p rustbgpd-wire --features tokio-codec --example tokio_codec
@@ -220,7 +232,12 @@ cargo run -p rustbgpd-wire --features tokio-codec --example tokio_codec
   attributes; build from a slice with `UpdateMessage::try_build` or from one
   ordered pass over borrowed attributes with
   `UpdateMessage::try_build_from_attribute_iter`
-- **`PathAttribute`** — typed variants plus `Unknown` pass-through, including `AsPath`, `Aggregator`, `AtomicAggregate`, `NextHop`, canonical/Partial pairs `Communities` / `CommunitiesPartial`, `ExtendedCommunities` / `ExtendedCommunitiesPartial`, `Ipv6ExtendedCommunities` / `Ipv6ExtendedCommunitiesPartial` (RFC 5701, attribute 25), `LargeCommunities` / `LargeCommunitiesPartial`, and `PmsiTunnel` / `PmsiTunnelPartial`, plus boxed `MpReachNlri` / `MpUnreachNlri` payloads (boxed since 0.22.0, so the enum is sized by its largest stored attribute rather than MP framing) and canonical/Partial `OnlyToCustomer` (RFC 9234)
+- **`PathAttribute`** — typed variants including `AsPath`, `Aggregator`, `AtomicAggregate`, `NextHop`, canonical/Partial pairs `Communities` / `CommunitiesPartial`, `ExtendedCommunities` / `ExtendedCommunitiesPartial`, `Ipv6ExtendedCommunities` / `Ipv6ExtendedCommunitiesPartial` (RFC 5701, attribute 25), `LargeCommunities` / `LargeCommunitiesPartial`, and `PmsiTunnel` / `PmsiTunnelPartial`, plus boxed `MpReachNlri` / `MpUnreachNlri` payloads (boxed since 0.22.0, so the enum is sized by its largest stored attribute rather than MP framing) and canonical/Partial `OnlyToCustomer` (RFC 9234).
+  `Unknown` follows propagation rules, not byte-for-byte replay. The encoder
+  skips unrecognized optional non-transitive attributes and sets Partial on
+  raw optional transitive attributes even if you constructed them locally.
+  It derives AS4_PATH and AS4_AGGREGATOR from typed attributes instead of
+  forwarding raw copies.
 - **`Prefix`** — `V4(Ipv4Prefix)` / `V6(Ipv6Prefix)` enum
 - **`RpkiValidation` / `AspaValidation` / `AspaValidationContext`** — shared
   routing-domain validation state and ASPA session context used by rustbgpd's

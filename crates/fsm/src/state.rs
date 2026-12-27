@@ -5,7 +5,7 @@ use std::fmt;
 /// RFC 4271 §8 — BGP session states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SessionState {
-    /// No resources allocated; waiting for `ManualStart`.
+    /// Waiting for `ManualStart`. The session retains its configuration.
     Idle,
     /// Outbound TCP connection in progress.
     Connect,

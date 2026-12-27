@@ -402,8 +402,8 @@ pub fn decode_vpn_nlri(
 ///
 /// # Errors
 ///
-/// Returns [`EncodeError`] if an entry is not `VPNv4`, its label stack is
-/// invalid, or its encoded length cannot fit in the one-octet NLRI length.
+/// Returns [`EncodeError`] for non-`VPNv4` entries or any other error
+/// from [`encode_vpn_nlri`].
 pub fn encode_vpnv4_nlri(entries: &[VpnNlri], buf: &mut Vec<u8>) -> Result<(), EncodeError> {
     encode_vpn_nlri(entries, VpnAddressFamily::V4, buf)
 }
@@ -412,8 +412,8 @@ pub fn encode_vpnv4_nlri(entries: &[VpnNlri], buf: &mut Vec<u8>) -> Result<(), E
 ///
 /// # Errors
 ///
-/// Returns [`EncodeError`] if an entry is not `VPNv6`, its label stack is
-/// invalid, or its encoded length cannot fit in the one-octet NLRI length.
+/// Returns [`EncodeError`] for non-`VPNv6` entries or any other error
+/// from [`encode_vpn_nlri`].
 pub fn encode_vpnv6_nlri(entries: &[VpnNlri], buf: &mut Vec<u8>) -> Result<(), EncodeError> {
     encode_vpn_nlri(entries, VpnAddressFamily::V6, buf)
 }
@@ -424,9 +424,8 @@ pub fn encode_vpnv6_nlri(entries: &[VpnNlri], buf: &mut Vec<u8>) -> Result<(), E
 ///
 /// # Errors
 ///
-/// Returns [`EncodeError`] if an entry belongs to the wrong family, its label
-/// stack is invalid, or its encoded length cannot fit in the one-octet NLRI
-/// length.
+/// Returns [`EncodeError`] for a family mismatch, an invalid prefix length
+/// or label stack, or an encoded length that does not fit in one octet.
 pub fn encode_vpn_nlri(
     entries: &[VpnNlri],
     family: VpnAddressFamily,
@@ -487,8 +486,8 @@ pub fn decode_vpn_nlri_addpath(
 ///
 /// # Errors
 ///
-/// Returns [`DecodeError`] for a truncated path ID or malformed length, RD,
-/// or prefix encodings.
+/// Returns [`DecodeError`] for a truncated path ID or a malformed length,
+/// echoed label stack, RD, or prefix.
 pub fn decode_vpn_withdraw_nlri_addpath(
     mut buf: &[u8],
     family: VpnAddressFamily,
@@ -560,9 +559,8 @@ fn split_vpn_nlri_value<'a>(
 ///
 /// # Errors
 ///
-/// Returns [`EncodeError`] if an entry belongs to the wrong family, its label
-/// stack is invalid, or its encoded length cannot fit in the one-octet NLRI
-/// length.
+/// Returns [`EncodeError`] for a family mismatch, an invalid prefix length
+/// or label stack, or an encoded length that does not fit in one octet.
 pub fn encode_vpn_nlri_addpath(
     entries: &[VpnNlriEntry],
     family: VpnAddressFamily,
@@ -590,7 +588,7 @@ pub fn encode_vpn_nlri_addpath(
 ///
 /// # Errors
 ///
-/// Returns [`EncodeError`] if an entry belongs to the wrong family.
+/// Returns [`EncodeError`] for a family mismatch or invalid prefix length.
 pub fn encode_vpn_withdraw_nlri_addpath(
     entries: &[VpnNlriEntry],
     family: VpnAddressFamily,
@@ -625,7 +623,7 @@ pub const VPN_WITHDRAW_COMPATIBILITY: [u8; MPLS_LABEL_ENTRY_LEN] = [0x80, 0x00, 
 ///
 /// # Errors
 ///
-/// Returns [`DecodeError`] for malformed length, RD, or prefix encodings.
+/// Returns [`DecodeError`] for a malformed length, echoed label stack, RD, or prefix.
 pub fn decode_vpn_withdraw_nlri(
     mut buf: &[u8],
     family: VpnAddressFamily,
@@ -745,7 +743,7 @@ fn decode_one_vpn_withdraw_nlri(
 ///
 /// # Errors
 ///
-/// Returns [`EncodeError`] if an entry belongs to the wrong family.
+/// Returns [`EncodeError`] for a family mismatch or invalid prefix length.
 pub fn encode_vpn_withdraw_nlri(
     entries: &[VpnNlri],
     family: VpnAddressFamily,

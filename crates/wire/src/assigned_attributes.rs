@@ -91,8 +91,9 @@ impl kani::Arbitrary for Srv6SidInformation {
 /// raw value; this view neither rewrites it nor reconstructs transposed SIDs.
 ///
 /// The complete value is validated before any result is returned, using the
-/// same framing checks as UPDATE decoding. UPDATE validation itself remains
-/// allocation-free and does not call this inspection helper.
+/// same framing checks as UPDATE decoding. The framing check does not
+/// allocate the service list. Reporting a validation error can allocate
+/// storage for the offending bytes.
 ///
 /// # Errors
 ///

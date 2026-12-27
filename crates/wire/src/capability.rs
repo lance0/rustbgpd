@@ -941,9 +941,10 @@ fn decode_optional_parameters_inner(
     let parameter_header_len = if extended { 3 } else { 2 };
 
     while remaining > 0 {
+        let offset = opt_params_len - remaining;
         if remaining < parameter_header_len || buf.remaining() < parameter_header_len {
             return Err(DecodeError::MalformedOptionalParameter {
-                offset: opt_params_len - remaining,
+                offset,
                 detail: "optional parameter TLV too short".into(),
             });
         }
@@ -956,12 +957,12 @@ fn decode_optional_parameters_inner(
         };
         remaining -= parameter_header_len;
 
-        if param_len > remaining || buf.remaining() < param_len {
+        let available = remaining.min(buf.remaining());
+        if param_len > available {
             return Err(DecodeError::MalformedOptionalParameter {
-                offset: opt_params_len - remaining,
+                offset,
                 detail: format!(
-                    "parameter type {param_type} claims length {param_len}, \
-                     but only {remaining} bytes remain"
+                    "parameter type {param_type} claims length {param_len}, available: {available}"
                 ),
             });
         }
@@ -973,7 +974,12 @@ fn decode_optional_parameters_inner(
             let param_bytes = buf.copy_to_bytes(param_len);
             let mut cap_buf = param_bytes;
             while cap_buf.has_remaining() {
-                let cap = Capability::decode(&mut cap_buf)?;
+                let cap = Capability::decode(&mut cap_buf).map_err(|mut error| {
+                    if let DecodeError::MalformedOptionalParameter { offset: at, .. } = &mut error {
+                        *at = offset;
+                    }
+                    error
+                })?;
                 capabilities.push(cap);
             }
         } else {
@@ -1193,6 +1199,30 @@ mod tests {
         let mut buf = Bytes::new();
         let caps = decode_optional_parameters(&mut buf, 0).unwrap();
         assert_eq!(caps.len(), 0);
+    }
+
+    #[test]
+    fn malformed_parameters_identify_the_enclosing_tlv_and_available_bytes() {
+        let mut nested: &[u8] = &[2, 2, 2, 0, 2, 2, 65, 1];
+        assert_eq!(
+            decode_optional_parameters(&mut nested, 8),
+            Err(DecodeError::MalformedOptionalParameter {
+                offset: 4,
+                detail: "capability code 65 claims length 1, but only 0 bytes remain".into(),
+            })
+        );
+        for (mut input, declared) in [
+            (&[2, 2, 2, 0, 2, 5, 0][..], 11),
+            (&[2, 2, 2, 0, 2, 5, 0, 1, 2, 3, 4][..], 7),
+        ] {
+            assert_eq!(
+                decode_optional_parameters(&mut input, declared),
+                Err(DecodeError::MalformedOptionalParameter {
+                    offset: 4,
+                    detail: "parameter type 2 claims length 5, available: 1".into(),
+                })
+            );
+        }
     }
 
     #[test]

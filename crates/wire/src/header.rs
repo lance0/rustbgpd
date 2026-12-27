@@ -117,7 +117,7 @@ impl BgpHeader {
     }
 }
 
-/// Peek at a buffer to check if a complete BGP message is available.
+/// Read the declared BGP message length without waiting for the body.
 ///
 /// Returns `Ok(Some(length))` if the header is valid and the full message
 /// needs `length` bytes. Returns `Ok(None)` if fewer than 19 bytes are
@@ -128,7 +128,8 @@ impl BgpHeader {
 /// OPEN and KEEPALIVE remain capped at 4096 and are rejected here before a
 /// framing caller buffers the declared body.
 ///
-/// Does NOT advance the buffer.
+/// Does not advance the buffer. After `Ok(Some(length))`, wait until
+/// `buf.len() >= usize::from(length)` before splitting off the frame.
 ///
 /// # Errors
 ///
@@ -335,6 +336,13 @@ mod tests {
             BgpHeader::decode(&mut buf, MAX_MESSAGE_LEN),
             Err(DecodeError::InvalidLength { length: 4097 })
         ));
+    }
+
+    #[test]
+    fn short_extended_frame_does_not_report_the_standard_ceiling() {
+        let err = peek_message_length(&make_header(18, 2), EXTENDED_MAX_MESSAGE_LEN).unwrap_err();
+        assert_eq!(err.to_string(), "invalid message length 18");
+        assert_eq!(err.to_notification().2.as_ref(), &[0, 18]);
     }
 
     #[test]

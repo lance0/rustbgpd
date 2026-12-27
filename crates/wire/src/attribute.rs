@@ -192,9 +192,9 @@ pub struct MpReachNlri {
     /// field is unused (defaults to `0.0.0.0`).
     pub next_hop: IpAddr,
     /// Optional IPv6 link-local next-hop carried alongside the global
-    /// address per RFC 4760 §3 / RFC 2545 §3. Populated only when the
-    /// wire NH-Len is 32 bytes (global + link-local). The decoder
-    /// preserves the second 16 bytes here so re-encode round-trips.
+    /// address per RFC 4760 §3 / RFC 2545 §3. The decoder preserves the
+    /// second IPv6 address for inspection. Validation and encoding require
+    /// that address to be in `fe80::/10`.
     pub link_local_next_hop: Option<Ipv6Addr>,
     /// Announced NLRI entries.
     pub announced: Vec<NlriEntry>,
@@ -261,22 +261,17 @@ enum MpNlriFamily {
     Labeled,
     Rtc,
 }
-fn classify_mp_nlri_family(
-    afi: Afi,
-    safi: Safi,
-    attribute: &'static str,
-) -> Result<MpNlriFamily, DecodeError> {
+fn classify_mp_nlri_family(afi: Afi, safi: Safi) -> Option<MpNlriFamily> {
     match (afi, safi) {
-        (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast) => Ok(MpNlriFamily::Unicast),
-        (Afi::Ipv4 | Afi::Ipv6, Safi::FlowSpec) => Ok(MpNlriFamily::FlowSpec),
-        (Afi::Ipv4 | Afi::Ipv6, Safi::FlowSpecVpn) => Ok(MpNlriFamily::VpnFlowSpec),
-        (Afi::L2Vpn, Safi::Evpn) => Ok(MpNlriFamily::Evpn),
-        (Afi::BgpLs, Safi::BgpLs | Safi::BgpLsVpn) => Ok(MpNlriFamily::BgpLs),
-        (Afi::Ipv4 | Afi::Ipv6, Safi::MplsVpn) => Ok(MpNlriFamily::Vpn),
-        (Afi::Ipv4 | Afi::Ipv6, Safi::LabeledUnicast) => Ok(MpNlriFamily::Labeled),
-        // RT-Constrain is AFI 1 only (RFC 4684 §7); (Ipv6, RtConstrain)
-        // stays rejected below.
-        (Afi::Ipv4, Safi::RtConstrain) => Ok(MpNlriFamily::Rtc),
+        (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast) => Some(MpNlriFamily::Unicast),
+        (Afi::Ipv4 | Afi::Ipv6, Safi::FlowSpec) => Some(MpNlriFamily::FlowSpec),
+        (Afi::Ipv4 | Afi::Ipv6, Safi::FlowSpecVpn) => Some(MpNlriFamily::VpnFlowSpec),
+        (Afi::L2Vpn, Safi::Evpn) => Some(MpNlriFamily::Evpn),
+        (Afi::BgpLs, Safi::BgpLs | Safi::BgpLsVpn) => Some(MpNlriFamily::BgpLs),
+        (Afi::Ipv4 | Afi::Ipv6, Safi::MplsVpn) => Some(MpNlriFamily::Vpn),
+        (Afi::Ipv4 | Afi::Ipv6, Safi::LabeledUnicast) => Some(MpNlriFamily::Labeled),
+        // RT-Constrain is AFI 1 only (RFC 4684 §7).
+        (Afi::Ipv4, Safi::RtConstrain) => Some(MpNlriFamily::Rtc),
         (Afi::Ipv4 | Afi::Ipv6 | Afi::L2Vpn, Safi::Multicast | Safi::BgpLs | Safi::BgpLsVpn)
         | (Afi::Ipv4 | Afi::Ipv6, Safi::Evpn)
         | (Afi::L2Vpn, Safi::Unicast | Safi::FlowSpec | Safi::MplsVpn | Safi::LabeledUnicast)
@@ -290,9 +285,7 @@ fn classify_mp_nlri_family(
             | Safi::LabeledUnicast,
         )
         | (Afi::Ipv6 | Afi::L2Vpn | Afi::BgpLs, Safi::RtConstrain)
-        | (Afi::L2Vpn | Afi::BgpLs, Safi::FlowSpecVpn) => {
-            Err(unsupported_mp_nlri_family(attribute, afi, safi))
-        }
+        | (Afi::L2Vpn | Afi::BgpLs, Safi::FlowSpecVpn) => None,
     }
 }
 fn unsupported_mp_nlri_family(attribute: &'static str, afi: Afi, safi: Safi) -> DecodeError {
@@ -813,7 +806,9 @@ impl PathAttribute {
             Self::Unknown(raw) => raw.type_code,
         }
     }
-    /// Return the wire flags for this attribute.
+    /// Return the base flags for encoding. Typed attributes do not retain
+    /// the received Extended Length bit; the encoder sets it as needed.
+    /// `Unknown` preserves the raw flags, including Extended Length.
     #[must_use]
     pub fn flags(&self) -> u8 {
         match self {
@@ -964,9 +959,8 @@ pub struct RawAttribute {
 }
 
 /// Most UPDATEs carry four to six path attributes; eight also covers the
-/// seven-attribute tail seen on the RIS rrc03 replay. The capacity is fixed,
-/// so a peer-chosen attribute section length cannot make this allocation
-/// large.
+/// seven-attribute tail seen on the RIS rrc03 replay. The initial allocation
+/// does not depend on the section length. The vector grows as needed.
 const ATTRIBUTE_VEC_CAPACITY: usize = 8;
 
 /// Largest large-community list deduplicated with a linear scan. Above it a
@@ -2423,7 +2417,8 @@ fn decode_mp_reach_nlri(
         message_type: "UPDATE",
         detail: format!("MP_REACH_NLRI unsupported SAFI {safi_raw}"),
     })?;
-    let family = classify_mp_nlri_family(afi, safi, "MP_REACH_NLRI")?;
+    let family = classify_mp_nlri_family(afi, safi)
+        .ok_or_else(|| unsupported_mp_nlri_family("MP_REACH_NLRI", afi, safi))?;
     // 4 bytes for AFI+SAFI+NH-Len, then nh_len bytes, then 1 reserved byte
     if value.len() < 4 + nh_len + 1 {
         return Err(DecodeError::MalformedField {
@@ -2780,7 +2775,8 @@ fn decode_mp_unreach_nlri(
         message_type: "UPDATE",
         detail: format!("MP_UNREACH_NLRI unsupported SAFI {safi_raw}"),
     })?;
-    let family = classify_mp_nlri_family(afi, safi, "MP_UNREACH_NLRI")?;
+    let family = classify_mp_nlri_family(afi, safi)
+        .ok_or_else(|| unsupported_mp_nlri_family("MP_UNREACH_NLRI", afi, safi))?;
     let withdrawn_bytes = &value[3..];
     // FlowSpec (SAFI 133): withdrawn is FlowSpec rules
     if family == MpNlriFamily::FlowSpec {
@@ -3231,10 +3227,6 @@ fn encode_bgpls_mp_next_hop(mp: &MpReachNlri, buf: &mut Vec<u8>) {
     match (mp.next_hop, mp.link_local_next_hop) {
         (IpAddr::V4(addr), _) => next_hop.extend_from_slice(&addr.octets()),
         (IpAddr::V6(addr), Some(ll)) => {
-            debug_assert!(
-                (ll.segments()[0] & 0xffc0) == 0xfe80,
-                "MP_REACH BGP-LS NH-Len=32 second segment must be link-local (fe80::/10), got {ll}"
-            );
             next_hop.extend_from_slice(&addr.octets());
             next_hop.extend_from_slice(&ll.octets());
         }
@@ -3320,10 +3312,6 @@ fn encode_vpn_mp_next_hop(mp: &MpReachNlri, buf: &mut Vec<u8>) {
     match (mp.next_hop, mp.link_local_next_hop) {
         (IpAddr::V4(addr), _) => next_hop.extend_from_slice(&addr.octets()),
         (IpAddr::V6(addr), Some(ll)) => {
-            debug_assert!(
-                (ll.segments()[0] & 0xffc0) == 0xfe80,
-                "MP_REACH VPN 48-byte next-hop second address must be link-local (fe80::/10), got {ll}"
-            );
             next_hop.extend_from_slice(&addr.octets());
             next_hop.extend_from_slice(&ZERO_RD);
             next_hop.extend_from_slice(&ll.octets());
@@ -3357,7 +3345,8 @@ fn encode_vpn_mp_next_hop(mp: &MpReachNlri, buf: &mut Vec<u8>) {
 /// - an attribute value longer than 65,535 bytes;
 /// - an `MP_REACH_NLRI` or `MP_UNREACH_NLRI` payload that is invalid or does
 ///   not fit, such as a prefix length out of range, an unsupported address
-///   family, or an oversized `FlowSpec` rule or BGP-LS NLRI/TLV.
+///   family, a second next hop outside `fe80::/10`, or an oversized
+///   `FlowSpec` rule or BGP-LS NLRI/TLV.
 ///
 /// `buf` is unchanged after an error.
 ///
@@ -3736,16 +3725,21 @@ fn encode_attribute_triplet(
     buf.extend_from_slice(value);
     Ok(())
 }
-/// Reject unsupported VPN `FlowSpec` AFIs before writing any bytes.
-fn check_vpn_flowspec_afi(afi: Afi) -> Result<(), EncodeError> {
-    if matches!(afi, Afi::Ipv4 | Afi::Ipv6) {
-        Ok(())
-    } else {
-        Err(EncodeError::ValueOutOfRange {
+fn check_mp_family(afi: Afi, safi: Safi) -> Result<(), EncodeError> {
+    if classify_mp_nlri_family(afi, safi).is_some() {
+        return Ok(());
+    }
+    // Keep the existing VPN FlowSpec diagnostic for callers matching its field.
+    if safi == Safi::FlowSpecVpn {
+        return Err(EncodeError::ValueOutOfRange {
             field: "VPN FlowSpec AFI",
             value: (afi as u16).to_string(),
-        })
+        });
     }
+    Err(EncodeError::ValueOutOfRange {
+        field: "MP AFI/SAFI",
+        value: format!("{}/{}", afi as u16, safi as u8),
+    })
 }
 /// Encode `MP_REACH_NLRI` value bytes.
 ///
@@ -3756,8 +3750,14 @@ fn encode_mp_reach_nlri(
     buf: &mut Vec<u8>,
     add_path: bool,
 ) -> Result<(), EncodeError> {
-    if mp.safi == Safi::FlowSpecVpn {
-        check_vpn_flowspec_afi(mp.afi)?;
+    check_mp_family(mp.afi, mp.safi)?;
+    if let Some(ll) = mp.link_local_next_hop
+        && !ll.is_unicast_link_local()
+    {
+        return Err(EncodeError::ValueOutOfRange {
+            field: "MP_REACH link-local next hop",
+            value: ll.to_string(),
+        });
     }
     buf.extend_from_slice(&(mp.afi as u16).to_be_bytes());
     buf.push(mp.safi as u8);
@@ -3862,21 +3862,6 @@ fn encode_plain_mp_next_hop(mp: &MpReachNlri, buf: &mut Vec<u8>) {
             buf.extend_from_slice(&addr.octets());
         }
         (IpAddr::V6(addr), Some(ll)) => {
-            // Symmetric to inbound validation: a NH-Len=32 form
-            // requires the second 16 bytes to be in fe80::/10. No
-            // live outbound construction site sets a non-LL value
-            // (every `MpReachNlri { link_local_next_hop: ..., .. }`
-            // in the daemon either passes `None` or a peer-validated
-            // LL), so this is a defense-in-depth catch for future
-            // code paths (MRT replay, RR reflection of corrupt
-            // upstream input, etc.). Emitting a malformed 32-byte
-            // form would tear sessions against any RFC-compliant
-            // peer's validator (FRR, GoBGP) — exactly the inverse
-            // of the v0.12.1 inbound bug.
-            debug_assert!(
-                (ll.segments()[0] & 0xffc0) == 0xfe80,
-                "MP_REACH NH-Len=32 second segment must be link-local (fe80::/10), got {ll}"
-            );
             buf.push(32); // NH-Len: global + link-local
             buf.extend_from_slice(&addr.octets());
             buf.extend_from_slice(&ll.octets());
@@ -3895,9 +3880,7 @@ fn encode_mp_unreach_nlri(
     buf: &mut Vec<u8>,
     add_path: bool,
 ) -> Result<(), EncodeError> {
-    if mp.safi == Safi::FlowSpecVpn {
-        check_vpn_flowspec_afi(mp.afi)?;
-    }
+    check_mp_family(mp.afi, mp.safi)?;
     buf.extend_from_slice(&(mp.afi as u16).to_be_bytes());
     buf.push(mp.safi as u8);
     // FlowSpec: encode FlowSpec NLRI rules

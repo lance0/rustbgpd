@@ -2,11 +2,12 @@
 
 use thiserror::Error;
 
-/// Errors that the FSM can surface to diagnostics.
+/// Diagnostic descriptions embedders can construct for logging.
 ///
-/// Note: `handle_event` itself never returns `Result` — every input produces
-/// a well-defined output.  These errors exist for logging / telemetry when
-/// the FSM encounters protocol violations.
+/// The FSM does not return this type. [`crate::Session::handle_event`]
+/// returns actions, including [`crate::Action::SendNotification`] for
+/// protocol errors. [`crate::negotiation::validate_open`] returns the
+/// notification itself on failure.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FsmError {

@@ -352,6 +352,19 @@ mod tests {
     }
 
     #[test]
+    fn malformed_extended_capability_reports_its_parameter_offset() {
+        let mut body = extended_open_body(255, &[2, 0, 2, 2, 0, 2, 0, 1, 65]).freeze();
+        let len = body.len();
+        assert_eq!(
+            OpenMessage::decode(&mut body, len),
+            Err(DecodeError::MalformedOptionalParameter {
+                offset: 5,
+                detail: "capability TLV too short".into(),
+            })
+        );
+    }
+
+    #[test]
     fn decode_accepts_zero_length_extended_encoding() {
         let mut body = extended_open_body(255, &[]).freeze();
         let body_len = body.len();

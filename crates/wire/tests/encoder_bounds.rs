@@ -120,6 +120,69 @@ fn update_try_build_rejects_oversized_ipv4_prefix_len() {
 }
 
 #[test]
+fn unsupported_mp_pairs_do_not_fall_through_to_unicast() {
+    for (afi, safi) in [
+        (Afi::L2Vpn, Safi::Unicast),
+        (Afi::Ipv4, Safi::Evpn),
+        (Afi::Ipv6, Safi::RtConstrain),
+        (Afi::BgpLs, Safi::MplsVpn),
+    ] {
+        let reach = empty_mp_reach(afi, safi, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        for attr in [
+            PathAttribute::MpReachNlri(Box::new(reach)),
+            PathAttribute::MpUnreachNlri(Box::new(empty_mp_unreach(afi, safi))),
+        ] {
+            let mut buf = vec![0xaa];
+            let error = EncodeError::ValueOutOfRange {
+                field: "MP AFI/SAFI",
+                value: format!("{}/{}", afi as u16, safi as u8),
+            };
+            let attrs = [attr];
+            assert_eq!(
+                encode_path_attributes(&attrs, &mut buf, true, false),
+                Err(error.clone())
+            );
+            assert_eq!(buf, [0xaa]);
+            assert_eq!(
+                UpdateMessage::try_build(&[], &[], &attrs, true, false, Ipv4UnicastMode::MpReach)
+                    .unwrap_err(),
+                error
+            );
+        }
+    }
+}
+
+#[test]
+fn fallible_encoders_reject_a_non_link_local_second_next_hop() {
+    for (afi, safi) in [
+        (Afi::Ipv6, Safi::Unicast),
+        (Afi::Ipv6, Safi::LabeledUnicast),
+        (Afi::Ipv6, Safi::MplsVpn),
+        (Afi::BgpLs, Safi::BgpLs),
+        (Afi::BgpLs, Safi::BgpLsVpn),
+    ] {
+        let mut reach = empty_mp_reach(afi, safi, "2001:db8::1".parse().unwrap());
+        reach.link_local_next_hop = Some("fec0::1".parse().unwrap());
+        let attrs = [PathAttribute::MpReachNlri(Box::new(reach))];
+        let mut buf = vec![0xbb];
+        let error = encode_path_attributes(&attrs, &mut buf, true, false).unwrap_err();
+        assert_eq!(buf, [0xbb]);
+        assert_eq!(
+            error,
+            EncodeError::ValueOutOfRange {
+                field: "MP_REACH link-local next hop",
+                value: "fec0::1".into(),
+            }
+        );
+        assert_eq!(
+            UpdateMessage::try_build(&[], &[], &attrs, true, false, Ipv4UnicastMode::MpReach)
+                .unwrap_err(),
+            error
+        );
+    }
+}
+
+#[test]
 fn mp_unicast_encoders_reject_oversized_prefix_len() {
     let cases = [
         (
