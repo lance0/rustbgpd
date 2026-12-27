@@ -2398,6 +2398,8 @@ Prefixes Reached). With the RFC 8538 N-bit, the daemon sends outer Cease/9
 preventing the over-limit routes from being retained as stale. By default the
 peer is not automatically re-enabled — use `rbgp neighbor <addr> enable` or the
 gRPC `EnableNeighbor` RPC to restart it.
+A daemon restart clears the latch. Set `admin_down = true` before restarting
+if the peer must stay down.
 
 If a trial limit stopped a neighbor and the save failed, or a confirmed
 transaction was aborted or expired, check the rejection or rollback result
@@ -4941,8 +4943,9 @@ records for a later outage.
    These dial misses do not advance the reconnect streak. Every retry wait is
    jittered down by up to 25% (RFC 4271 §10), so the reported wait can be
    shorter than the doubled value.
-   A max-prefix shutdown stays latched until an explicit enable. There is no
-   configuration knob for these curves or the jitter.
+   These retry curves and the jitter are not configurable. After a max-prefix
+   shutdown, the peer stays down until explicit enable, a configured restart
+   attempt or a daemon restart.
 
 2. **Check logs for the peer:**
    ```bash
@@ -5240,6 +5243,9 @@ addresses only, never copied into the bundle.
 `CONFIG`, the file the upgraded daemon will boot, under the same 0/1/2 exit
 contract. Green means the separate samples passed, not that they all held
 at once. Missing evidence is red. Doctor takes no maintenance lock.
+Doctor checks TOML syntax and RFC 8212 posture, not the target release's
+full configuration schema. Run that release's `rustbgpd --check --strict CONFIG`
+before stopping the current daemon.
 
 Run the target release's `rustbgpd --check --strict CONFIG` before stopping.
 Doctor reads TOML for the RFC 8212 settings. It can report a match even if
@@ -5313,6 +5319,9 @@ working directory, `runtime_state_dir`, the temp directory — so the
 container image, whose working directory is not writable by its nonroot
 user, still produces one. The final path is printed on the last line
 (`bundle` in `--json`). `--output <FILE>` overrides the choice.
+The default name uses whole seconds. To keep both reports when running
+`doctor` and `doctor --pre-upgrade` back to back, give each a different
+`--output` path. A second write to the same path replaces the first report.
 
 For live inspection, `rbgp neighbor <address>` reports the effective protected
 transport and an explicit TCP-AO health state. Direct dynamic-prefix sessions

@@ -627,8 +627,11 @@ Notes on the sandbox:
 - `CAP_NET_BIND_SERVICE` lets the daemon bind port 179 without running
   as root. Nothing else is granted by default — in particular **not**
   `CAP_NET_ADMIN`, so the unprivileged unit cannot program the kernel.
-- `ProtectSystem=strict` + explicit `ReadWritePaths` confines the
-  daemon to `/var/lib/rustbgpd` (state) and `/etc/rustbgpd` (config).
+- With `ProtectSystem=strict`, `ReadWritePaths` permits writes to
+  `/var/lib/rustbgpd` (state) and `/etc/rustbgpd` (config).
+  `RuntimeDirectory=rustbgpd` also makes `/run/rustbgpd` writable.
+  For a socket in another directory under `/run`, allow writes to that
+  directory in a service drop-in.
 - `ExecStart` passes `--runtime-state-dir /var/lib/rustbgpd` (and
   `--runtime-state-dir /var/lib/rustbgpd/%i` in `rustbgpd@.service`); the
   daemon refuses to start when that differs from the config's

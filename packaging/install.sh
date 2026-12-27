@@ -232,7 +232,9 @@ fi
 if [ -n "$prefix" ]; then
     if [ -e "$prefix" ] || [ -L "$prefix" ]; then
         [ -d "$prefix" ] || die "prefix is not a directory: $prefix"
-        [ -z "$(find "$prefix" -mindepth 1 -maxdepth 1 -print -quit)" ] \
+        entry=$(find "$prefix" -mindepth 1 -maxdepth 1 -print -quit) \
+            || die "cannot inspect prefix: $prefix"
+        [ -z "$entry" ] \
             || die "prefix must be empty: $prefix"
     else
         mkdir -p "$prefix"

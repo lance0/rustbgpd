@@ -33,7 +33,7 @@ case "$old" in
         pkg_remove() { dpkg --purge rustbgpd; }
         ;;
     *.rpm)
-        pkg_install() { rpm -U "$1"; }
+        pkg_install() { rpm -U --oldpackage "$1"; }
         pkg_remove() { rpm -e rustbgpd; }
         ;;
     *) fail "unknown package type: $old" ;;
@@ -90,6 +90,17 @@ systemctl is-active --quiet rustbgpd.service || fail "upgrade stopped rustbgpd"
     || fail "upgrade restarted rustbgpd"
 [ "$(stat -c '%a %U:%G' /etc/rustbgpd)" = "750 rustbgpd:rustbgpd" ] \
     || fail "/etc/rustbgpd permissions after upgrade: $(stat -c '%a %U:%G' /etc/rustbgpd)"
+
+# Both fixtures contain the same binaries and hooks with different versions.
+echo "== return to $old"
+out=$(pkg_install "$old" 2>&1) || { echo "$out"; fail "return failed"; }
+echo "$out"
+if grep -q 'rustbgpd upgraded' <<<"$out"; then
+    fail "return reported an upgrade"
+fi
+grep -q 'restart required' <<<"$out" || fail "return printed no restart notice"
+[ "$(systemctl show -P MainPID rustbgpd.service)" = "$pid" ] || fail "return restarted rustbgpd"
+pkg_install "$new"
 
 echo "== remove"
 pkg_remove
