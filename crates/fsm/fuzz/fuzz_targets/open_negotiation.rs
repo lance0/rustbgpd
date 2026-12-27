@@ -4,8 +4,9 @@
 //! The first nine bytes choose the settings. The rest is the peer's AS,
 //! hold time, identifier and raw capabilities, which this target frames as
 //! one optional parameter: `decode_open` covers broken framing. The expected
-//! verdict and session come from RFC 4271 section 6.2, 4760, 5492, 6286,
-//! 7607, 7911 and 9234, with sets instead of an order of checks.
+//! verdict and session come from RFC 4271 section 6.2, 4724, 4760, 5492,
+//! 6286, 7607, 7911, 8538, 9234 and 9494, with sets instead of an order of
+//! checks.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::Ipv4Addr;
@@ -68,6 +69,49 @@ fn local_config(recipe: &[u8; 9]) -> PeerConfig {
     config.gr_restart_time = u16::from(recipe[7]) * 10;
     config.llgr_stale_time = u32::from(recipe[7] & 1) * 7_200;
     config
+}
+
+/// Whether a capability that has a defined layout does not follow it. RFC 9234
+/// has its own rule for a malformed Role.
+fn malformed(mut capabilities: &[u8]) -> bool {
+    while let [code, length, rest @ ..] = capabilities {
+        let (value, next) = rest.split_at(usize::from(*length));
+        capabilities = next;
+        let length = value.len();
+        let wrong = match *code {
+            capability_code::MULTI_PROTOCOL | capability_code::FOUR_OCTET_AS => length != 4,
+            capability_code::ROUTE_REFRESH
+            | capability_code::ENHANCED_ROUTE_REFRESH
+            | capability_code::EXTENDED_MESSAGE
+            | capability_code::LINK_LOCAL_NEXT_HOP => length != 0,
+            capability_code::EXTENDED_NEXT_HOP => length % 6 != 0,
+            capability_code::GRACEFUL_RESTART => length % 4 != 2,
+            capability_code::LONG_LIVED_GRACEFUL_RESTART => length % 7 != 0,
+            capability_code::ADD_PATH => length == 0 || length % 4 != 0,
+            capability_code::PATHS_LIMIT => length % 5 != 0,
+            capability_code::OUTBOUND_ROUTE_FILTERING => !whole_orf_blocks(value),
+            _ => false,
+        };
+        if wrong {
+            return true;
+        }
+    }
+    false
+}
+
+/// RFC 5291 section 5: one or more blocks of AFI, a reserved octet, SAFI, a
+/// count, and two octets for each ORF type counted.
+fn whole_orf_blocks(mut value: &[u8]) -> bool {
+    loop {
+        let Some(([.., count], types)) = value.split_first_chunk::<5>() else {
+            return false;
+        };
+        match types.split_at_checked(2 * usize::from(*count)) {
+            Some((_, [])) => return true,
+            Some((_, next)) => value = next,
+            None => return false,
+        }
+    }
 }
 
 /// The families of a list capability, for all of its instances.
@@ -178,17 +222,14 @@ fuzz_target!(|data: &[u8]| {
     let Some((fixed, capabilities)) = rest.split_first_chunk::<8>() else {
         return;
     };
-    let Ok(length) = u8::try_from(capabilities.len()) else {
-        return;
-    };
     let mut body = vec![4];
     body.extend(fixed);
-    if (1..=253).contains(&length) {
-        body.extend([length + 2, 2, length]);
-        body.extend(capabilities);
-    } else {
-        body.push(0);
+    match u8::try_from(capabilities.len()) {
+        Ok(0) => body.push(0),
+        Ok(length @ ..=253) => body.extend([length + 2, 2, length]),
+        _ => return,
     }
+    body.extend(capabilities);
     let Ok(open) = OpenMessage::decode(&mut body.as_slice(), body.len()) else {
         return;
     };
@@ -220,6 +261,10 @@ fuzz_target!(|data: &[u8]| {
     if open.my_as == 0 || peer_as == 0 || unwanted {
         errors.insert(BAD_PEER_AS);
     }
+    // RFC 4271 section 6.2: a recognized parameter that is malformed.
+    if malformed(capabilities) {
+        errors.insert(UNSPECIFIC);
+    }
     if role.is_err() {
         errors.insert(ROLE_MISMATCH);
     }
@@ -231,13 +276,8 @@ fuzz_target!(|data: &[u8]| {
     let session = match validate_open(&open, &config) {
         Err(notification) => {
             assert_eq!(notification.code.as_u8(), 2, "OPEN Message Error");
-            let malformed = notification.subcode == UNSPECIFIC
-                && open
-                    .capabilities
-                    .iter()
-                    .any(|capability| matches!(capability, Capability::Unknown { .. }));
             assert!(
-                malformed || errors.contains(&notification.subcode),
+                errors.contains(&notification.subcode),
                 "refused with subcode {}, expected one of {errors:?}",
                 notification.subcode
             );
@@ -283,25 +323,59 @@ fuzz_target!(|data: &[u8]| {
         has(&Capability::ExtendedMessage)
     );
 
-    // RFC 4724 section 3: the last instance counts.
-    let restart = open
+    // RFC 4724 section 3: the last instance counts. Every family that these
+    // settings can negotiate survives a restart.
+    let kept = |afi, safi| negotiated.contains(&(afi, safi));
+    let mut restart = None;
+    for capability in &open.capabilities {
+        if let Capability::GracefulRestart {
+            restart_state,
+            notification,
+            restart_time,
+            families,
+        } = capability
+        {
+            let mut families = families.clone();
+            families.retain(|family| kept(family.afi, family.safi));
+            restart = Some((*restart_state, *notification, *restart_time, families));
+        }
+    }
+    let advertised = restart.is_some();
+    let (restarted, notification, restart_time, families) = restart.unwrap_or_default();
+    let capable = !families.is_empty();
+    assert_eq!(session.peer_gr_capable, capable);
+    assert_eq!(session.peer_restart_state, restarted);
+    assert_eq!(session.peer_restart_time, restart_time);
+    assert_eq!(session.peer_gr_families, families);
+    // RFC 8538 section 2: both speakers must set the N bit, and we set it
+    // whenever we offer graceful restart.
+    assert_eq!(
+        session.peer_notification_gr,
+        notification && config.graceful_restart
+    );
+
+    // RFC 9494 section 4.1: long-lived restart needs the plain capability,
+    // and without a plain restart period only a stale time above zero keeps
+    // routes. No RFC says which of several instances counts.
+    let mut long_lived: Vec<_> = open
         .capabilities
         .iter()
-        .rev()
-        .find_map(|capability| match capability {
-            Capability::GracefulRestart {
-                restart_time,
-                families,
-                ..
-            } => Some((*restart_time, families)),
+        .filter_map(|capability| match capability {
+            Capability::LongLivedGracefulRestart(families) if advertised => {
+                let mut families = families.clone();
+                families.retain(|family| kept(family.afi, family.safi));
+                let stale = families.iter().any(|family| family.stale_time > 0);
+                Some((!families.is_empty() && (capable || stale), families))
+            }
             _ => None,
-        });
-    let (restart_time, restart_families) = restart.unzip();
-    assert_eq!(session.peer_restart_time, restart_time.unwrap_or(0));
-    for family in &session.peer_gr_families {
-        assert!(restart_families.is_some_and(|families| families.contains(family)));
-        assert!(negotiated.contains(&(family.afi, family.safi)));
+        })
+        .collect();
+    if long_lived.is_empty() {
+        long_lived.push((false, Vec::new()));
     }
-    // RFC 9494 section 4.1: long-lived restart needs the plain capability.
-    assert!(restart.is_some() || !session.peer_llgr_capable);
+    let actual = (session.peer_llgr_capable, session.peer_llgr_families);
+    assert!(
+        long_lived.contains(&actual),
+        "{actual:?} is not one of {long_lived:?}"
+    );
 });

@@ -342,6 +342,7 @@ EXPECTED_SEED_SHA256 = {
     "crates/bfd/fuzz/seeds/bfd_session/peer-goes-down": "be0c12a4b42bd5d1ae0d77f951af7b8f7651da57baad906f7362bfe3257d3289",
     "crates/bfd/fuzz/seeds/bfd_session/poll-and-timeout": "08e175558573eacd8b6ef00b4125a7f76474bf5a1d06ced73659e9295ececc88",
     "crates/cli/fuzz/seeds/api_ingress/add-flowspec": "80947e20bb8ad3cd98687a0acfc0c10ba0f3c0edca18de85aa2a2e4bbc242d01",
+    "crates/cli/fuzz/seeds/api_ingress/add-flowspec-vpn": "03f8be4582b67def13e77081007619e3f94082723497aec0d7a4112aa2523129",
     "crates/cli/fuzz/seeds/api_ingress/add-neighbor": "e6ebcf37fe4451e6238c06055881a0d3ca1a5bf08b039dc57371930c11b3d05f",
     "crates/cli/fuzz/seeds/api_ingress/add-path": "ac89fb5852c18a2ee904e5ef4a1c9ba7a414c4f4e35f99823058da9d5fc40a8a",
     "crates/cli/fuzz/seeds/api_ingress/bgp-event-json": "4d28fc60b8e4792c24ec8c900557d66b183c7a6619357cf84cec17d5afcc8ca3",
