@@ -6539,12 +6539,17 @@ mod tests {
         let v6 = Prefix::V6(Ipv6Prefix::new("2001:db8::".parse().unwrap(), 32));
         let peer = Ipv4Addr::new(10, 0, 0, 1);
         let paths = [0, 7, 11, 23, 31, 41];
+        // Both setups describe the same received routes: a wall-clock stamp
+        // taken separately for each would make the row snapshot depend on how
+        // much time passed between the two calls.
+        let received_at = std::time::Instant::now();
         let setup =
             || {
                 let mut rib = AdjRibIn::new(PeerId::from_addr(IpAddr::V4(peer)));
                 for prefix in [v4, v6] {
                     for path_id in paths {
                         let mut route = make_route(Ipv4Prefix::new(peer, 32), peer);
+                        route.received_at = crate::route::ReceivedAt::from_instant(received_at);
                         route.prefix = prefix;
                         route.path_id = path_id;
                         route.is_stale = matches!(path_id, 0 | 11);

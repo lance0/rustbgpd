@@ -3478,6 +3478,7 @@ mod tests {
         );
         assert!(!operation.response_attached());
         assert_eq!(receiver.recv_timeout(Duration::from_secs(5)).unwrap(), 70);
+        wait_for_propagation(&operation);
         assert!(coordinator.is_closed());
         assert_eq!(
             operation.fence_reason(),
