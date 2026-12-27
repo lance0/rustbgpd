@@ -97,6 +97,10 @@ routes without a route object are rejected until then; the table update
 refreshes sessions whose import policy reads RPKI state. Without `router.rpki`
 the prefix term is unconditional, as upstream.
 
+The [IXP Manager cookbook](../../docs/cookbook/ixp-manager-route-server.md#what-the-candidate-looks-like)
+lists the other import rules: AS_PATH length and private ASNs, blackhole
+requests, and more specifics.
+
 Accepted routes carry IXP Manager v7.4's informational large communities,
 added by `info-*` terms just before `accept-authorized`: `RS:1000:1` for an
 RPKI-valid route, `RS:1000:2` for RPKI not-found, `RS:1000:3` when the router
@@ -588,7 +592,9 @@ than `strict`
  an effective `reject_policy: tag_and_reject` while ASPA import rejection is
  enabled for that client (reject cause 16 is not translated), and
  `rfc1997_wellknown_communities.policy: rfc1997` (the rendered sessions pass
- NO_EXPORT through to members, as the default `pass` does),
+ NO_EXPORT and NO_EXPORT_SUBCONFED through to members, as the default `pass`
+ does; [NO_ADVERTISE is always enforced](../../docs/reference/rfc-notes.md#rfc-1997--well-known-community-export-coverage),
+ so a route that carries it is announced to no member),
  a nonzero `graceful_shutdown.local_pref` while graceful shutdown is enabled
  (the daemon always applies LOCAL_PREF 0),
  any configured entry of `communities` the renderer does not know,
@@ -647,6 +653,11 @@ the key and both values, because the daemon would act on a community the
 site never declared (or not act on one it did). `add_noexport_to_*` and
 `add_noadvertise_to_*` have no daemon action and are refused when
 configured.
+
+With `irrdb.allow_longer_prefixes: True`, every more specific route below a
+registered prefix is accepted, up to the maximum length in `ipv4_pref_len` or
+`ipv6_pref_len`. With the default `False`, a route must equal a registered
+prefix.
 
 IRR white lists render rather than refuse: `white_list_pref` and
 `white_list_asn` are extra members of the client's prefix and origin
@@ -794,6 +805,30 @@ false: BIRD enables ASPA verification only when it and the general switch are
 both true; an absent key (as in sectioned reports) keeps the general switch
 in control.
 
+### Blackhole requests
+
+Blackhole policies support `propagate-unchanged` and
+`rewrite-next-hop`. Active-family marked routes must have an IRR-authorized
+origin and fall under a separately widened IRR covering set; this bypasses
+ordinary maximum-length and RPKI rejection only after shared AS-path, bogon,
+and blacklist hygiene.
+
+A client with `enforce_prefix_in_as_set: False` can announce ordinary routes
+outside its registered prefixes, but its blackhole requests must still fall
+under one of them. ARouteServer's BIRD filters are less strict: from that client
+they accept a request for any address that the bogon and black lists allow. If
+the client has no registered prefix in the session's family, all its blackhole
+requests are rejected, and the render warns about it.
+
+Export policy normalizes standard, large, and extended
+local markers to `BLACKHOLE`, scrubs only those configured local markers,
+honors client-over-general `announce_to_client`, optionally adds `NO_EXPORT`,
+adds the client's own RTBH community,
+and applies the family-specific rewrite. The emitted global setting is
+`honor_blackhole = false`; the renderer never relies on its implicit
+`NO_ADVERTISE` behavior. Unknown policies, malformed markers, and missing or
+wrong-family rewrite addresses refuse before output.
+
 ### Client RTBH community
 
 With an active blackhole policy, arouteserver 1.27 adds a client's own
@@ -828,19 +863,7 @@ because the IPv4 blackhole terms are bound to IPv4 sessions.
 [`tests/interop/m107-rs-rfc8950-uniform-fleet/`](../../tests/interop/m107-rs-rfc8950-uniform-fleet/README.md)
 proves the rendered shape on an IPv6-only peering LAN: strict_peer accepts the
 RFC 8950 next hop, rejects a foreign one, and transparent export keeps the
-originator's IPv6 next hop. Blackhole
-policies support `propagate-unchanged` and
-`rewrite-next-hop`. Active-family marked routes must have an IRR-authorized
-origin and fall under a separately widened IRR covering set; this bypasses
-ordinary maximum-length and RPKI rejection only after shared AS-path, bogon,
-and blacklist hygiene. Export policy normalizes standard, large, and extended
-local markers to `BLACKHOLE`, scrubs only those configured local markers,
-honors client-over-general `announce_to_client`, optionally adds `NO_EXPORT`,
-adds the client's own RTBH community,
-and applies the family-specific rewrite. The emitted global setting is
-`honor_blackhole = false`; the renderer never relies on its implicit
-`NO_ADVERTISE` behavior. Unknown policies, malformed markers, and missing or
-wrong-family rewrite addresses refuse before output.
+originator's IPv6 next hop.
 
 An empty per-client prefix or origin set aborts the whole render: an
 empty set under the default-reject tail is fail-closed for that client,

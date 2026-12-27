@@ -329,6 +329,22 @@ candidates rather than one runner-up entry. Prefixes without a suppression
 form keep the two-candidate walk. The kept candidates are not counted in
 `bgp_update_group_runner_up_entries`.
 
+### Members with several sessions
+
+The server does not send a route back on the session it came from, but it does
+send it to the other sessions of the same AS. The member's routers normally
+drop such a route, because their own ASN is in its AS_PATH. To keep it from
+being sent at all, use one of these:
+
+- The member tags its routes with `0:PEER` or `RS:0:PEER`, with its own ASN as
+  `PEER`. This needs `rs_control_communities`.
+- You give every session of that AS an export policy that rejects routes whose
+  AS_PATH starts with its ASN, for example with the term
+  `if route.as-path matches "^64501_" { reject }`, ahead of the transparent
+  export policy. With ARouteServer data, add it as a
+  [site-local policy](../../tools/rs-config-render/README.md#local-customization).
+  IXP Manager mode accepts no site-local policy.
+
 ## Verify
 
 This section assumes the two configured members are already running and

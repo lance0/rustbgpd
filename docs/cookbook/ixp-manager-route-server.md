@@ -286,7 +286,9 @@ the RFC 9234 `route_server` role, strict next-hop ownership (RFC 7948
 §4.8), `per_client_best` path-hiding mitigation, IXP Manager's control
 communities, and `interpret_rfc1997` set from the router's IXP Manager
 `rfc1997_passthru` flag (off in this capture, so the server enforces
-`NO_EXPORT` itself; the hand-written example derives passthrough). The
+`NO_EXPORT` itself; the hand-written example derives passthrough;
+[`NO_ADVERTISE`](../reference/rfc-notes.md#rfc-1997--well-known-community-export-coverage)
+is enforced with either setting). The
 import chain is hygiene → IXP Manager hygiene → the member's IRR set. With
 RPKI on, the member's IRR prefix term passes an RPKI-valid route whose origin
 is in the member's AS-SET, as IXP Manager's own BIRD templates do, so a member
@@ -303,6 +305,22 @@ the router ASN, informational ones included, and preserves everyone else's.
 `ebgp_requires_policy = true` makes deleting a chain fail closed. The
 gRPC socket and `runtime_state_dir` are fixed under the handle's directory;
 the candidate is mode 0600 because it carries the members' MD5 secrets.
+
+These import rules are the same as in IXP Manager's own BIRD filters:
+
+- An AS_PATH with more than 64 ASNs is rejected.
+- Private and reserved ASNs in the AS_PATH are accepted.
+- `BLACKHOLE` (`65535:666`) has no special meaning. A request for one address
+  is rejected because its prefix is too long. A prefix of ordinary length is
+  passed on like any other route and keeps the community.
+- With more specifics enabled for a member (`rsmorespecifics`), every more
+  specific route below a registered prefix is accepted, down to IXP Manager's
+  smallest accepted subnet: /24 and /48 unless you changed it. Without it, a
+  route must equal a registered prefix, unless it is RPKI-valid as described
+  above.
+
+Two sessions of one member
+[receive each other's routes](route-server.md#members-with-several-sessions).
 
 The render refuses (exit 2, no receipt) rather than degrade: active BIRD
 skin overrides, applicable UI filters it cannot translate exactly, the
@@ -381,7 +399,8 @@ against its receipt, copies it into an immutable content-addressed
 generation, atomically renames the relative `current` symlink, runs the one
 synchronous activation command, and requires both `rbgp health` and
 `rbgp config diff` against the live daemon to settle. Equal content is a
-no-op.
+no-op. Routes that members announced before a reload meet the new import rules
+[a little later](ixp-filter-pipeline.md#when-new-rules-reach-existing-routes).
 
 Expected output — initial activation, the settled state, and a second run
 of the same candidate:

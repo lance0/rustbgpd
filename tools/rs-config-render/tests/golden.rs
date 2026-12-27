@@ -3101,6 +3101,48 @@ fn per_client_irr_enforcement_is_rendered_per_client() {
 }
 
 #[test]
+/// Load-bearing: with prefix enforcement off an empty prefix list passes the
+/// plausibility floor, but no blackhole request can then be authorized.
+fn empty_blackhole_cover_is_warned_about() {
+    let mut value = healthy_value();
+    set_client(
+        &mut value,
+        0,
+        &["cfg", "filtering", "irrdb", "enforce_prefix_in_as_set"],
+        false.into(),
+    );
+    set_blackhole_policy(&mut value, "policy_ipv4", Some("propagate-unchanged"));
+    let warnings = |value: &serde_yaml::Value| {
+        let rendered = render(&to_yaml(value), &rtr_options()).expect("render");
+        assert_eq!(
+            rendered.receipt["warnings"],
+            serde_json::json!(rendered.warnings)
+        );
+        rendered.warnings
+    };
+    assert!(warnings(&value).is_empty());
+
+    let bundle = value["clients"][0]["cfg"]["filtering"]["irrdb"]["as_set_bundle_ids"][0].clone();
+    // An IPv6 prefix does not cover a request on this client's IPv4 session.
+    for prefixes in [
+        "[]",
+        "[{prefix: '2001:db8::', length: 32, exact: false, ge: 32, le: 128}]",
+    ] {
+        value["irrdb_info"][&bundle]["prefixes"] = yaml(prefixes);
+        assert_eq!(
+            warnings(&value),
+            [
+                "client AS4242_1: no registered IPv4 prefix, so every blackhole request from this \
+              client will be rejected"
+            ]
+        );
+    }
+
+    set_blackhole_policy(&mut value, "policy_ipv4", None);
+    assert!(warnings(&value).is_empty());
+}
+
+#[test]
 /// Load-bearing: each per-client option the rendered sessions cannot carry is
 /// refused by client and key when it changes ARouteServer's behavior, one
 /// fixture per key.

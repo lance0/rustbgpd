@@ -326,7 +326,10 @@ RTR version 2); JSON-sourced ASPA, not-performed tagging, and a per-client
 candidates for one prefix, rustbgpd's ASPA best-path preference ranks Valid
 and Unknown equally, above Invalid; ARouteServer's BIRD templates add no
 equivalent preference, so the advertised best path can differ even when the
-filters agree. The renderer refuses other knobs it cannot map faithfully (see its
+filters agree. Blackhole requests are
+[checked more strictly](../../tools/rs-config-render/README.md#blackhole-requests)
+than by ARouteServer when a client's prefix enforcement is off. The renderer
+refuses other knobs it cannot map faithfully (see its
 README); a site relying on those, or hand-tuned ARouteServer output, follows
 the manual path:
 
