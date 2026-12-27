@@ -23,6 +23,16 @@ resolved.
   first neighbor supports graceful restart, enable it for that neighbor
   before the planned restart.
 
+- **A resend during a restart release can wait until the end of the restart
+  window.** After a planned restart, a session collision of a restarting
+  neighbor can let rustbgpd send an address family before the wait for that
+  neighbor is over. A resend asked for in the last steps of that, with
+  `rbgp neighbor ADDRESS refresh-out`, by a graceful shutdown toggle or by a
+  client's prefix filter (ORF), waits until the
+  [restart window](configuration.md#planned-restart-window) ends. A client with
+  a table of its own (Add-Path send, ORR or an export policy that reads the
+  client) can also miss that family's routes for the same time.
+
 - **Route reads can time out while rustbgpd waits after a planned restart.**
   This is rare. Once every awaited neighbor has sent End-of-RIB, rustbgpd
   selects its routes in steps. If another neighbor joins the wait before the
