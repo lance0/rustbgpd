@@ -50,6 +50,14 @@ impl RuntimeProbe {
 
 async fn run(metrics: BgpMetrics, busy: Vec<prometheus::IntCounter>, shutdown: CancellationToken) {
     let runtime = tokio::runtime::Handle::current().metrics();
+    // The repetition lab needs to distinguish leaked futures from OS threads.
+    #[cfg(feature = "bench-internals")]
+    let tasks = prometheus::register_int_gauge_with_registry!(
+        "lab_runtime_alive_tasks",
+        "Live tasks on the daemon runtime.",
+        metrics.registry()
+    )
+    .expect("register lab task count");
     let mut reported = vec![0_u128; busy.len()];
     let mut interval = tokio::time::interval(PROBE_PERIOD);
     // Delay re-bases the schedule after a late tick, so each sample is the
@@ -62,6 +70,8 @@ async fn run(metrics: BgpMetrics, busy: Vec<prometheus::IntCounter>, shutdown: C
             scheduled = interval.tick() => scheduled,
         };
         metrics.observe_runtime_scheduler_lateness(scheduled.elapsed());
+        #[cfg(feature = "bench-internals")]
+        tasks.set(i64::try_from(runtime.num_alive_tasks()).unwrap_or(i64::MAX));
         for (worker, (counter, reported)) in busy.iter().zip(&mut reported).enumerate() {
             let total = runtime.worker_total_busy_duration(worker).as_micros();
             counter.inc_by(u64::try_from(total.saturating_sub(*reported)).unwrap_or(u64::MAX));

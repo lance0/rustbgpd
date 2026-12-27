@@ -1046,9 +1046,11 @@ rollback. Absence means the caller was not recorded or the row is unreadable.
 A manual rollback or abort records its caller, not the author of the restored
 config. Confirmation alone does not create a row.
 
-History recording is best effort after an accepted durable config. Exactly
-10 MiB of normalized TOML retains a payload; larger snapshots retain only a
-canonical metadata envelope of at most 64 KiB, including a redacted summary of
+History recording is best effort after an accepted durable config. Up to and
+including 10 MiB of normalized TOML qualifies for a payload, subject to the
+16 MiB serialized source manifest limit and the 32 MiB limit on the complete
+JSON row. If either limit is exceeded, recording fails. Larger TOML snapshots
+retain only a canonical metadata envelope of at most 64 KiB, including a redacted summary of
 at most 4 KiB. Neither normalized TOML nor the external-source roster is retained
 in metadata-only rows. All versions share one newest-first, twenty-row sequence. Listing rejects
 a twenty-first recognized final before decoding any row (`INTERNAL`, storage

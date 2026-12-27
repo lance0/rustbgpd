@@ -830,7 +830,10 @@ normalized byte count and a metadata-only reason. Valid payloads are `recorded`;
 corrupt or duplicate-sequence rows are `unreadable` with both digests withheld.
 Accepted normalized TOML strictly above 10 MiB produces a `metadata_only`
 row, explicitly marked metadata-only and rollback-ineligible in human output
-and with `rollback_eligible: false` in JSON. Exactly 10 MiB retains a payload.
+and with `rollback_eligible: false` in JSON. Exactly 10 MiB still qualifies for
+a payload. The serialized source manifest must fit in 16 MiB and the entire
+JSON row, including that manifest and the escaped TOML, in 32 MiB. Exceeding
+either limit fails history recording; it does not produce a metadata row.
 A metadata row contains hashes, byte count, recording identity and a redacted summary;
 it never retains normalized TOML or the external-source roster. It is capped
 at 64 KiB, with a 4 KiB summary limit. Only an identical verified newest metadata
@@ -3665,7 +3668,7 @@ name it.
 | `bgp_outbound_prefix_headroom{peer,family}` | Saturating `limit - usage`; absent while the family is unlimited or unique-prefix usage is unknown |
 | `bgp_outbound_prefix_blocking{peer,family}` | 1 while a blocking episode is open — the peer's advertised view is intentionally diverging from group intent until capacity recovers |
 | `bgp_outbound_prefix_blocked_total{peer,family}` | Net-new prefixes dropped from this peer's outbound vector by its configured maximum. Deliberately carries no prefix label: the blocked set is exactly the unbounded quantity the limit exists to contain — use `rbgp rib advertised <addr>` (or `rbgp rib --prefix <P> advertised <addr> --explain` for a single prefix's gates) against the export policy to find what is missing |
-| `bgp_rib_attr_intern_global_size` | Unique attribute sets in the daemon-wide cross-peer intern table (attribute-memory dedup across ALL peers). Tracks reclaim sweeps and growth under churn; a monotonic slope under steady-state churn indicates an intern leak. Replaces the per-peer `bgp_rib_attr_intern_size{peer}` gauge |
+| `bgp_rib_attr_intern_global_size` | Unique attribute sets shared across peers. The last 4,096 EVPN events can keep both the previous and new best paths' attributes alive after a withdrawal. Unused sets can also wait for a sweep. Under steady churn, check for continued growth after the history turns over and sweeps finish, not just a rise while the history fills. Replaces the per-peer `bgp_rib_attr_intern_size{peer}` gauge |
 | `bgp_rib_export_attr_sets` | Diagnostic gauge of live export-modified attribute sets across the process. Routes sharing a set count once. Separate copies count separately even if their contents match. This includes temporary policy results, so compare settled samples after updates and reloads drain. The intern table can also hold export results; don't sum the two gauges. |
 | `bgp_injection_leases` | Owners in the ADR-0141 injection lease table, live or awaiting expiry |
 | `bgp_injection_lease_expiries_total{owner}` | Lease generations that expired and had all of the owner's injected routes and FlowSpec rules withdrawn. A rise means a controller stopped renewing. The `owner` label takes at most 64 values per process, then `_other` |
