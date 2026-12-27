@@ -1068,10 +1068,11 @@ fn ipv6_next_hop_self_over_ipv4_without_an_address_raises_an_advisory() {
         for (first, warns) in [
             ("prefix = \"::/0\"\nge = 0", false),
             ("prefix = \"::/0\"\nle = 128", false),
+            // Every global route, and every one of an ordinary length.
+            ("prefix = \"2000::/3\"\nle = 128", false),
+            ("prefix = \"::/0\"\nle = 48", false),
             // Only the default route, and only some of the routes.
             ("prefix = \"::/0\"", true),
-            ("prefix = \"::/0\"\nle = 48", true),
-            ("prefix = \"2000::/3\"\nle = 128", true),
             ("prefix = \"::/0\"\nle = 128\nmatch_med_ge = 10", true),
         ] {
             let text = advisory(remote, &format!("{first}\n\n{next}"));
@@ -1083,25 +1084,56 @@ fn ipv6_next_hop_self_over_ipv4_without_an_address_raises_an_advisory() {
     }
 }
 
-/// A policy that denies every IPv6 route ends the chain. One that permits them
-/// all hands them to the next policy.
+/// Only a route that leaves the whole chain with next-hop self needs the
+/// address. In each quiet case none does.
 #[test]
 fn ipv6_next_hop_self_advisory_follows_the_chain() {
-    for (action, warns) in [("deny", false), ("permit", true)] {
+    let all_v4 = "prefix = \"0.0.0.0/0\"\nle = 32";
+    let v4_fixed = "prefix = \"0.0.0.0/0\"\nle = 32\nset_next_hop = \"192.0.2.7\"";
+    let all_v6 = "prefix = \"::/0\"\nle = 128";
+    let one_v6 = "prefix = \"2001:db8::/32\"\nle = 128";
+    let fixed = "match_as_path = \".*\"\nset_next_hop = \"2001:db8::1\"";
+    let others = "match_neighbor_set = \"others\"\nset_next_hop = \"self\"";
+    // The action and the rest of the only statement, and the default action.
+    let to_self = (
+        "permit",
+        "match_as_path = \".*\"\nset_next_hop = \"self\"",
+        "permit",
+    );
+    for (first, second, warns) in [
+        (("deny", all_v6, "permit"), to_self, false),
+        (("permit", all_v6, "permit"), to_self, true),
+        (("permit", all_v4, "deny"), to_self, false),
+        (("permit", one_v6, "deny"), to_self, true),
+        (("deny", one_v6, "permit"), to_self, true),
+        (to_self, ("permit", fixed, "permit"), false),
+        (to_self, ("permit", v4_fixed, "permit"), true),
+        (to_self, ("deny", all_v6, "permit"), false),
+        (to_self, ("permit", all_v4, "deny"), false),
+        (to_self, ("permit", one_v6, "deny"), true),
+        (("permit", others, "permit"), to_self, true),
+        (
+            ("permit", others, "permit"),
+            ("permit", all_v6, "permit"),
+            false,
+        ),
+    ] {
         let toml = v6_over_v4_toml(
             &format!(
                 "address = \"192.0.2.1\"\nremote_asn = 65001\n\
                  families = [\"ipv4_unicast\", \"ipv6_unicast\"]\n\
-                 export_policy_chain = [\"ipv6\", \"to-self\"]\n\n\
-                 [[policy.definitions.ipv6.statements]]\naction = \"{action}\"\n\
-                 prefix = \"::/0\"\nle = 128\n\n\
-                 [[policy.definitions.to-self.statements]]\naction = \"permit\"\n\
-                 match_as_path = \".*\"\nset_next_hop = \"self\""
+                 export_policy_chain = [\"first\", \"second\"]\n\n\
+                 [policy.neighbor_sets.others]\naddresses = [\"192.0.2.9\"]\n\n\
+                 [policy.definitions.first]\ndefault_action = \"{}\"\n\
+                 [[policy.definitions.first.statements]]\naction = \"{}\"\n{}\n\n\
+                 [policy.definitions.second]\ndefault_action = \"{}\"\n\
+                 [[policy.definitions.second.statements]]\naction = \"{}\"\n{}",
+                first.2, first.0, first.1, second.2, second.0, second.1
             ),
             "",
         );
         let text = v6_next_hop_advisory(&parse(&toml).unwrap());
-        assert_eq!(text.is_some(), warns, "{action}");
+        assert_eq!(text.is_some(), warns, "{first:?} then {second:?}: {text:?}");
     }
 }
 

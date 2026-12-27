@@ -1116,7 +1116,7 @@ async fn an_owed_refresh_re_evaluates_kept_input() {
     f.rib_routes();
     f.validation
         .send_replace(vrps(vec![vrp(INVALID, 65099), vrp(INVALID, 65002)]));
-    f.session.owed_import_refresh.notify_one();
+    f.session.owed_import_refresh.ask(false);
     let (_commands, command_rx) = mpsc::channel(8);
     f.session.commands = command_rx;
     let announced = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1143,13 +1143,13 @@ async fn an_owed_refresh_re_evaluates_kept_input() {
 #[tokio::test]
 async fn a_new_connection_drops_an_owed_refresh() {
     let mut f = fixture(vrps(vec![]), deny_invalid(true)).await;
-    f.session.owed_import_refresh.notify_one();
+    f.session.owed_import_refresh.ask(false);
     f.session.drive_fsm(Event::TcpConnectionFails).await;
     assert_eq!(f.session.fsm.state(), SessionState::Idle);
     let (client, _server) = connected_stream_pair().await;
     f.session.test_install_stream(client);
     establish_test_session(&mut f.session, 65002).await;
-    assert!(!std::pin::pin!(f.session.owed_import_refresh.notified()).enable());
+    assert!(f.session.owed_import_refresh.take().is_none());
 }
 
 /// Queued re-evaluation sends routes to the RIB, so it waits behind a spent
