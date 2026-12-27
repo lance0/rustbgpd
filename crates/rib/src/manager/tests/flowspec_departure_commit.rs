@@ -206,7 +206,7 @@ fn flowspec_departure_with_an_outstanding_recovery_operation_uses_ordinary_stagi
 }
 
 #[test]
-fn flowspec_departure_preserves_an_exact_rejection_and_withdraws_its_admitted_neighbor() {
+fn flowspec_departure_ends_an_exact_rejection_and_withdraws_its_admitted_neighbor() {
     let (mut manager, peer, mut output) = target();
     let good = rule(1);
     let denied = rule(2);
@@ -242,7 +242,8 @@ fn flowspec_departure_preserves_an_exact_rejection_and_withdraws_its_admitted_ne
         std::slice::from_ref(&admitted)
     );
     assert!(output.try_recv().is_err());
-    assert!(manager.peer_unexportable[&peer].contains(&overlay));
+    // The refused rule is gone too, so it is no longer refused.
+    assert!(!manager.peer_unexportable.contains_key(&peer));
     assert!(
         manager.adj_ribs_out[&peer]
             .get_flowspec(&admitted)

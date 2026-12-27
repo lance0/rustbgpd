@@ -8,7 +8,7 @@ use crate::PeerId;
 use crate::injection_lease::{GuardedFence, InjectedKey, LeaseGeneration};
 use crate::manager::lease_expiry::GuardedAdmission;
 use crate::route::{FlowSpecKey, FlowSpecRouteKey};
-use crate::update::InjectOutcome;
+use crate::update::{ExactExportKey, InjectOutcome};
 
 /// The first advertised key proves that admission needs a writer and credit.
 pub(in crate::manager) struct DepartureWithdrawals<'a> {
@@ -397,6 +397,7 @@ impl RibManager {
     /// Uses `loc_rib` as the current best-route source and diffs against the
     /// provided outbound view. Every permitted rule is announced again, also
     /// one the view already holds, which ROUTE-REFRESH responses rely on.
+    /// Returns the `refused` keys of the rules that are no longer offered.
     #[expect(
         clippy::too_many_arguments,
         reason = "FlowSpec staging keeps the family-local export ladder together"
@@ -422,8 +423,10 @@ impl RibManager {
         fs_announce: &mut Vec<crate::route::FlowSpecRoute>,
         fs_withdraw: &mut Vec<FlowSpecKey>,
         memo: &mut super::ExportMemo,
+        refused: Option<&HashSet<ExactExportKey>>,
         checkpoint: &mut impl FnMut(),
-    ) {
+    ) -> Vec<ExactExportKey> {
+        let offered_before = fs_announce.len();
         let needs_as_path_string = export_pol.is_some_and(PolicyChain::requires_as_path_string);
         for key in keys {
             #[cfg(test)]
@@ -485,6 +488,18 @@ impl RibManager {
                 fs_withdraw.push(key.clone());
             }
         }
+        super::stale_refusals(
+            refused.map(|refused| (refused, 0)),
+            None,
+            keys.iter().map(|key| {
+                let key_at = move |_| ExactExportKey::FlowSpec(key.clone());
+                (key.family(), key_at)
+            }),
+            |key| matches!(key, ExactExportKey::FlowSpec(key) if keys.contains(key)),
+            (fs_announce[offered_before..].iter())
+                .map(|route| ExactExportKey::FlowSpec(route.selection_key())),
+            checkpoint,
+        )
     }
 
     /// The live export ladder for the Loc-RIB rule `best` toward the
@@ -894,7 +909,7 @@ impl RibManager {
             .or_insert_with(|| AdjRibOut::with_hint(peer, self.loc_rib.len()));
         let mut tally = NeighborPolicyStats::default();
         let mut batch = OutboundCommitBatch::default();
-        Self::stage_flowspec_rules_with_checkpoint(
+        let stale = Self::stage_flowspec_rules_with_checkpoint(
             &self.loc_rib,
             rib_out,
             &self.peer_is_rr_client,
@@ -915,6 +930,7 @@ impl RibManager {
             &mut batch.flowspec_announce,
             &mut batch.flowspec_withdraw,
             memo,
+            self.peer_unexportable.get(&peer),
             checkpoint,
         );
         Self::hold_learned_flowspec(
@@ -925,6 +941,7 @@ impl RibManager {
             checkpoint,
         );
         crate::manager::add_export_tally(&mut self.export_policy_counters, peer, tally);
+        self.clear_exact_export_rejections(peer, stale);
         batch
     }
 

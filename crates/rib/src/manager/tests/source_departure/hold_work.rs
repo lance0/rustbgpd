@@ -28,13 +28,8 @@ fn late_prefix() -> Ipv4Prefix {
 }
 
 fn expected_input_pages(rows: u32) -> u64 {
-    let slot_pages = rows.div_ceil(PAGE);
-    let prefix_pages = if rows.is_multiple_of(PAGE) {
-        rows / PAGE + 1
-    } else {
-        rows.div_ceil(PAGE)
-    };
-    u64::from(slot_pages + prefix_pages)
+    // The routes, then their prefixes.
+    u64::from(2 * rows.div_ceil(PAGE))
 }
 
 fn expected_key_pages(rows: u32) -> usize {

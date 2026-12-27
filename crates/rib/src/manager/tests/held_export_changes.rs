@@ -795,3 +795,50 @@ fn a_vpn_release_evaluates_each_touched_key_once_for_a_group() {
         }
     }
 }
+
+/// A client that gives up a route target during a hold can have a whole VPN
+/// table to give back. A readiness request is answered between the routes.
+#[test]
+fn noting_held_vpn_withdrawals_has_a_checkpoint_for_each_route() {
+    const ROUTES: u32 = 100;
+    let family = (Afi::Ipv4, Safi::MplsVpn);
+    let open = PolicyChain::new(vec![]);
+    let change = Change::FewerRouteTargets;
+    let mut case = case(
+        family,
+        change,
+        true,
+        1,
+        &open,
+        false,
+        Record::RefusedUpToDate,
+    );
+    let announced = (0..ROUTES)
+        .map(|n| {
+            let mut route = make_vpn_rib_route(SOURCE, 1, 100, 100);
+            let address = Ipv4Addr::from(0x1400_0000 + n);
+            route.nlri.prefix = rustbgpd_wire::VpnPrefix::v4(address, 32).unwrap();
+            AttrSet::edit(&mut route.attributes, |attributes| {
+                attributes.push(PathAttribute::ExtendedCommunities(vec![rt(ROWS[0].1)]));
+            });
+            route
+        })
+        .collect();
+    case.manager.handle_update(RibUpdate::VpnRoutesReceived {
+        peer: peer_v4(SOURCE),
+        session_id: 1,
+        announced,
+        withdrawn: vec![],
+    });
+    case.settle();
+    case.manager.pending_group_admitted.set_test_peer_limit(0);
+    case.hold(LEDGER);
+    case.settle();
+    let peer = case.clients[0].peer;
+    let work = super::work_scaling::checkpoints_in(|| {
+        case.interest(peer, UNUSED, Some(ROWS[0].1));
+    });
+    let noted = case.manager.pending_extra_withdraws[&peer].vpn.len();
+    assert!(noted > ROUTES as usize);
+    assert_eq!(work.get("held_vpn_withdrawals"), Some(&noted));
+}

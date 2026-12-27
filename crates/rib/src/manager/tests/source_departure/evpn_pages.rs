@@ -603,3 +603,32 @@ async fn evpn_departure_holds_its_marker_and_counts_each_fallback_once() {
         assert_paced_fallbacks(&manager.metrics, &expected);
     }
 }
+
+/// The source's last page of prefixes can be exactly full. An EVPN UPDATE of
+/// another neighbor still goes on between the pages that follow.
+#[tokio::test(start_paused = true)]
+async fn an_update_waits_only_for_the_unicast_pages_of_a_departure() {
+    for prefixes in [3, 5, 4] {
+        let (tx, mut manager, _receivers) = setup(1);
+        manager.retention_page_rows = 4;
+        seed(&mut manager, Shape::Grouped, prefixes);
+        feed(&mut manager, SOURCE, (0..40).map(|row| mac(SOURCE, row)));
+        let probe = mac(OTHER, PROBE);
+        let key = probe.key();
+        tx.try_send(evpn_update(OTHER, 0, vec![probe])).unwrap();
+        manager.handle_update(down(SOURCE));
+
+        let mut observed = false;
+        let mut turns = 0;
+        while manager.source_departure.is_some() {
+            observed |= manager.loc_rib.get_evpn(&key).is_some();
+            manager.poll_source_departure_turn();
+            turns += 1;
+            assert!(turns < 1_000, "departure stalled with {prefixes} prefixes");
+        }
+        assert!(
+            observed,
+            "the UPDATE waited for all pages after {prefixes} prefixes"
+        );
+    }
+}

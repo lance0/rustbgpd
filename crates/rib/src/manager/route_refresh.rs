@@ -1700,7 +1700,7 @@ impl RibManager {
                 .collect();
             let mut export_memo = super::distribution::ExportMemo::default();
             if !flow_rules.is_empty() {
-                Self::stage_flowspec_rules_with_checkpoint(
+                stale_refusals = Self::stage_flowspec_rules_with_checkpoint(
                     loc_rib,
                     rib_out,
                     &self.peer_is_rr_client,
@@ -1721,6 +1721,7 @@ impl RibManager {
                     &mut fs_announce,
                     &mut fs_withdraw,
                     &mut export_memo,
+                    self.peer_unexportable.get(&peer),
                     &mut || {
                         super::replacement_readiness_checkpoint(&self.replacement_readiness, false);
                     },

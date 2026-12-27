@@ -1018,9 +1018,8 @@ impl LocRib {
         {
             let bucket_visits = keys.len();
             keys.retain(|key| {
-                !scan.queued.contains(key)
-                    && self.routes.contains_key(key)
-                    && table.iter_prefix(key).next().is_none()
+                // One without a route has its refusal ended.
+                !scan.queued.contains(key) && table.iter_prefix(key).next().is_none()
             });
             cursor.next_pass();
             scan.discovery_finished = true;

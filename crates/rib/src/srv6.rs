@@ -570,6 +570,12 @@ pub(crate) mod tests {
     use super::*;
     use crate::attr_set::AttrSet;
 
+    /// An L3 service whose SID structure is not valid.
+    pub(crate) fn unusable_service() -> PathAttribute {
+        let sid = "2001:db8:111:1::".parse().unwrap();
+        service_attribute(5, sid, 19, Some([255; 6]))
+    }
+
     pub(crate) fn service_attribute(
         kind: u8,
         sid: Ipv6Addr,
