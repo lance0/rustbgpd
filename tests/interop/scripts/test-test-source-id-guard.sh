@@ -126,7 +126,7 @@ grep -q 'cannot list the containers of lab source-id-guard' "$stubs/stderr" \
     || fail 'failed lab listing was not reported'
 
 # Soak runners that do not source test-lib call the same guard after their
-# own deployment checks and before the soak starts. The hot-reload runner
+# own deployment checks and before the soak starts. The inject-churn runner
 # stands for them: its first step after the guard is a docker exec into the
 # daemon container, which the stub fails with 97.
 # Usage: run_soak "<containers>" "<image ids>"
@@ -135,7 +135,7 @@ run_soak() {
     env -u CI -u GITHUB_ACTIONS PATH="$stubs:$PATH" STUB_LOG="$log" \
         STUB_CONTAINERS="$1" STUB_IDS="$2" STUB_PS_FAIL= TOPO=source-id-guard \
         RUSTBGPD_HOST_LOCK="$stubs/host.lock" RUN_DIR_OVERRIDE="$stubs/soak-run" \
-        bash tests/soak/run-soak-hot-reload.sh 2>&1 | cat >"$stubs/stderr"
+        bash tests/soak/run-soak-inject-churn.sh 2>&1 | cat >"$stubs/stderr"
 }
 frr="$lab-frr|quay.io/frrouting/frr:10.3.1|sha256:frr"
 

@@ -980,12 +980,34 @@ per-cycle events recorded in `churn.log`.
 | Harness | Proves | Topology / analyzer |
 |---------|--------|---------------------|
 | `run-soak-gr-restart-intern-gc.sh` | The attribute intern table does not grow across GR-restart → EoR → stale-clear cycles: `bgp_rib_attr_intern_global_size` slope `< 1.0`/hr | containerlab topology + post-hoc slope analyzer |
-| `run-soak-hot-reload.sh` | Sustained transactional `config plan` / `config apply` churn leaks no state | containerlab topology + post-hoc analyzer |
 | `run-soak-inject-churn.sh` | Sustained gRPC AddPath/DeletePath churn holds RSS + intern-table size flat; `LEASE_MODE=1` adds owner-lease renewal, expiry and re-add cycles beside it | containerlab topology + post-hoc analyzer |
 
 Each pairs a containerlab topology with a post-hoc analyzer and runs under the
 shared host mutex (see the top-of-file bench-vs-soak section); consult each
 script's header for the deploy step and its env vars.
+
+---
+
+# Hot-reload soak (reloads, transactions and undo)
+
+`run-soak-hot-reload.sh` keeps one bare-host daemon for the whole window (no
+containerlab) while SIGHUP reloads, `config apply`, confirm, abort, confirm
+timeouts, rollbacks, dataset refreshes and refused edits run in random order.
+After each round it compares every client with a fresh daemon on the saved
+config. The clients are Python BGP sessions from
+`tests/support/config_histories.py`, one kind for each way the daemon builds a
+table.
+
+```bash
+SOAK_SECONDS=600 GAP_SEC=2 SAMPLE_INTERVAL=10 bash tests/soak/run-soak-hot-reload.sh   # smoke
+bash tests/soak/run-soak-hot-reload.sh                                                 # 24 h
+```
+
+`SEED=<n>` deals the same operations again; their timing against the sessions
+differs. The runner refuses a `RUN_DIR_OVERRIDE` that holds an older run.
+`DRIVER_ARGS="--plant route"` or
+`"--plant loss"` plants a fault; the run must then fail. The gates are scenario
+2 of [the acceptance gates](../../docs/soaks/soak-acceptance-gates.md).
 
 ---
 
