@@ -552,6 +552,19 @@ resolved.
   policy that reads the client) could also miss that family's routes for the
   same time.
 
+- **A dataset refresh during a restart hold could keep back a client's other
+  table until the end of the restart window (affected: v0.84.0 to v0.90.4).**
+  After a planned restart, session collisions can let rustbgpd send IPv4 and
+  IPv6 before the wait for the restarting neighbors is over. A client with a
+  table of its own gets them one after the other. If another restarting neighbor
+  connected in between, so that the first family had to wait again, and a
+  dataset refresh changed a route of that family for the client, the client got
+  the second family only when the
+  [restart window](configuration.md#planned-restart-window) ended. A slow client
+  that already had both tables could wait in the same way for changes of the
+  other family, withdrawals included. Seen in tests with clients that send
+  prefix filters (ORF) or have an ORR vantage.
+
 - **Traffic to an EVPN Type 5 prefix with an ESI was lost at a Linux VTEP
   (affected: v0.40.0 to v0.90.1; now refused).** A rustbgpd VTEP installed
   such a prefix, for example from a sender with `overlay_index_mode = "esi"`,

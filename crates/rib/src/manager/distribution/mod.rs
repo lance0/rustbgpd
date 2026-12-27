@@ -6139,7 +6139,17 @@ impl RibManager {
         // Row gating ends when selection stages; each marker waits for its own release.
         let mut unicast_deferral_exemptions = FastMap::default();
         let eligible_was_caught_up =
-            !self.dirty_peers.contains(&peer) || self.selection_partial_caught_up(peer);
+            if self.dirty_peers.contains(&peer) || self.force_outbound_peers.contains(&peer) {
+                self.selection_partial_caught_up(peer)
+            } else {
+                // If this batch makes it dirty, only its resync sends these. An
+                // earlier send in this hold can have marked it caught up.
+                let caught_up = !self.owes_sendable_rows(peer);
+                if !caught_up {
+                    self.set_selection_partial_caught_up(peer, false);
+                }
+                caught_up
+            };
         // A private table that matches the admitted counts records the
         // actual wire. Read the proof's absence after the commit: a proof
         // refused inside it leaves the table as the only record, and counts
