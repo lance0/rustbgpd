@@ -608,6 +608,23 @@ async fn ordinary_established_teardown_is_not_counted_twice_by_the_lease_drop() 
     assert_eq!(flap_counter.flaps(), 1, "the operator counter agrees");
 }
 
+/// A task that crashes inside its `SessionDown` closed the epoch but never
+/// left Established: the lease drop still counts the flap.
+#[tokio::test]
+async fn a_crash_inside_session_down_is_one_flap() {
+    let (mut session, _rib_rx) = make_test_session_with_metrics_and_identity(
+        BgpMetrics::new(),
+        SessionIdentity::primary(23),
+    );
+    let flap_counter = session.config.neighbor_counters.clone();
+
+    transition(&mut session, SessionState::Idle, SessionState::Established).await;
+    session.execute_actions(vec![Action::SessionDown]).await;
+    drop(session);
+
+    assert_eq!(flap_counter.flaps(), 1);
+}
+
 /// A session that drops before Established has no flap to count.
 #[tokio::test]
 async fn lease_drop_before_established_counts_no_flap() {

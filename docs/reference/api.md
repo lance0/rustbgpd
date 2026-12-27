@@ -4394,7 +4394,7 @@ Unified event types:
 | `BGP_EVENT_TYPE_ROUTE_BEST_CHANGED` | Best path for a prefix changed |
 | `BGP_EVENT_TYPE_SESSION_STATE_CHANGED` | BGP FSM state changed; payload carries old/new state and session role. An empty `old_state` marks a promotion snapshot, not an FSM step. A retry that re-enters `connect` keeps `old_state=connect` |
 | `BGP_EVENT_TYPE_SESSION_ESTABLISHED` | FSM reached `Established` |
-| `BGP_EVENT_TYPE_SESSION_LOST` | FSM left `Established`; severity is `WARNING` |
+| `BGP_EVENT_TYPE_SESSION_LOST` | The session left `Established`; severity is `WARNING`. The reason names the cause, including a session task that crashed or was aborted because it did not stop in time |
 | `BGP_EVENT_TYPE_PEER_ADDED` | Peer entered the authoritative managed set; payload carries new state `idle` and the neighbor's exact address and interface. An idle dynamic neighbor kept for Graceful Restart retention stays in the set, so its reconnect emits no second `PEER_ADDED` |
 | `BGP_EVENT_TYPE_PEER_REMOVED` | Peer left the authoritative managed set after session retirement; payload carries no FSM state or role and preserves the neighbor's exact address and interface. For a dynamic neighbor kept for Graceful Restart retention it arrives when the neighbor is deleted, not when its session goes idle |
 | `BGP_EVENT_TYPE_PEER_ENABLED` | Peer reported as administratively enabled, including at startup or after automatic max-prefix recovery |

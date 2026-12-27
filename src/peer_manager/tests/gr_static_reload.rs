@@ -22,6 +22,7 @@ mod import_pairing;
 mod import_probe;
 mod kept_input;
 mod limit_rollback;
+mod lost_sessions;
 mod mixed_import;
 mod refused_policy;
 mod restart_reconnect;

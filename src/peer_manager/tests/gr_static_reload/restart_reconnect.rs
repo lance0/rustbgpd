@@ -192,7 +192,7 @@ async fn graceful_restart_reconnect_replaces_the_established_session() {
 }
 
 /// `sessions` establishments, each but the last followed by its one loss.
-async fn assert_session_rows(mgr: &mut PeerManager, sessions: usize) {
+pub(super) async fn assert_session_rows(mgr: &mut PeerManager, sessions: usize) {
     use rustbgpd_api::peer_types::SessionLifecycleEventType::{Established, Lost};
     mgr.drain_ready_session_lifecycle_notifications();
     let kinds = BTreeSet::from([Established, Lost]);
