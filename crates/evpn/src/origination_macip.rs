@@ -166,11 +166,11 @@ impl LocalMacIpOriginationState {
     /// See `crate::origination::LocalMacOriginationState::rendered_seq`
     /// for the rationale on the `our_seq > 0` case.
     fn rendered_seq(&self) -> Option<u32> {
-        if self.last_seen_remote_seq.is_some() || self.sticky || self.our_seq > 0 {
-            Some(self.our_seq)
-        } else {
-            None
-        }
+        crate::origination::advertised_sequence(
+            self.sticky,
+            self.last_seen_remote_seq.is_some(),
+            self.our_seq,
+        )
     }
 }
 
@@ -724,13 +724,13 @@ mod tests {
             let actions = o.adopt_peer_sequence(mac(0xAA), 3);
             assert_eq!(actions.len(), 2);
             assert_inject(&actions[0], Some(3), false);
-            assert_inject(&actions[1], Some(3), true);
+            assert_inject(&actions[1], Some(0), true);
             assert_eq!(o.adopt_peer_sequence(mac(0xAA), 3).len(), 0);
             assert_eq!(o.adopt_peer_sequence(mac(0xAA), 2).len(), 0);
             o.on_local_ip_aged(mac(0xAA), v4);
             let actions = o.adopt_peer_sequence(mac(0xAA), u32::MAX);
             assert_eq!(actions.len(), 1);
-            assert_inject(&actions[0], Some(u32::MAX), true);
+            assert_inject(&actions[0], Some(0), true);
             assert_eq!(o.sequence_for_mac(mac(0xAA)), Some(u32::MAX));
             for other_mac in [mac(0x99), mac(0xBB)] {
                 assert_eq!(o.sequence_for_mac(other_mac), Some(20));
@@ -783,6 +783,16 @@ mod tests {
             actions.is_empty(),
             "idempotent re-learn must return empty: {actions:?}"
         );
+    }
+
+    #[test]
+    fn sticky_binding_advertises_zero_despite_contention_and_moves() {
+        let mut o = fresh();
+        let peer = remote(Some(7));
+        let learned = o.on_local_ip_learned(peer.mac, peer.ip, true, Some(&peer));
+        assert_inject(&learned[0], Some(0), true);
+        let moved = o.on_local_mac_moved(peer.mac, Some(9));
+        assert_inject(&moved[0], Some(0), true);
     }
 
     #[test]

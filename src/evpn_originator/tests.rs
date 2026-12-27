@@ -7895,7 +7895,7 @@ async fn same_segment_peer_sticky_bit_does_not_leak_into_local_advertisement() {
         assert_eq!(routes.len(), 1);
         assert_eq!(
             extract_mac_mobility_full(&routes[0].attributes),
-            (local_sticky, Some(3)),
+            (local_sticky, Some(if local_sticky { 0 } else { 3 })),
             "adoption preserves configured local sticky state"
         );
     }
