@@ -1954,7 +1954,9 @@ impl RibManager {
     /// It is pending until that was sent, also when the client is not dirty.
     pub(super) fn unsettle(&mut self, peer: PeerId) {
         let since = self.dirty_since.get(&peer).map(|episode| episode.since);
-        self.unsettle_since(peer, since.unwrap_or_else(tokio::time::Instant::now));
+        let since = since.unwrap_or_else(tokio::time::Instant::now);
+        self.pend_live_replay(peer, since);
+        self.unsettle_since(peer, since);
     }
 
     /// A source departure ended: its last pages can have logged more for

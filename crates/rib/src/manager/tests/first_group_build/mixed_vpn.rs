@@ -752,6 +752,16 @@ fn mixed_replay_dataset_change_withdraws_delivered_vpn_and_unicast() {
         reply,
     });
     assert!(response.try_recv().unwrap().is_ok());
+    // It counts as pending for as long as it holds a route now denied.
+    delivered.read(&mut rx);
+    assert!(delivered.unicast.contains_key(&denied_unicast));
+    while delivered.unicast.contains_key(&denied_unicast) || delivered.vpn.contains_key(&denied_vpn)
+    {
+        assert!(manager.neighbor_rib_snapshot(peer).outbound_resync.pending);
+        assert_eq!(manager.outbound_convergence().pending_peers, 1);
+        advance_turn(&mut manager);
+        delivered.read(&mut rx);
+    }
     let (expected_unicast, expected_vpn) = one_step_tables(Some(policy));
     assert!(!expected_unicast.contains_key(&denied_unicast));
     assert!(!expected_vpn.contains_key(&denied_vpn));

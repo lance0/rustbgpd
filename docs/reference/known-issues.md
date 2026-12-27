@@ -582,9 +582,16 @@ resolved.
   that reads the client. `rbgp neighbor ADDRESS` then showed no `Outbound
   Resync: pending` either. The client could still hold routes that the new
   policy denies; they were withdrawn with the rest of its first table. It now
-  counts as pending until then. On an affected version, use `rbgp rib
-  advertised ADDRESS` to see what such a client holds, with `--prefix` for a
-  single route.
+  counts as pending until then. The same happened to a client in an update group
+  when a dataset changed during such a first table (affected: v0.85.0 to
+  v0.90.4). It also happened to a client in an update group when its export
+  policy changed while the [restart window](configuration.md#planned-restart-window)
+  held a family: the client kept the denied routes until the hold ended
+  (affected: v0.85.0 to v0.90.4). On an affected version, use
+  `rbgp rib advertised ADDRESS` to see what such a client holds, with `--prefix`
+  for a single route. While a hold delays a policy change, that command fails
+  with "advertised routes are unavailable until outbound resynchronization
+  completes": the client still waits.
 
 - **A resend during a restart release could wait until the end of the restart
   window (affected: v0.84.0 to v0.90.4).** After a planned restart, a session

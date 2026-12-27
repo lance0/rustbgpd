@@ -305,7 +305,7 @@ struct Replay {
     // of its own and counts fallbacks separately from initial joins.
     resync: bool,
     // The start of the dirty episode this replay took over, at enrollment
-    // or from a later dirty mark. The member counts as pending a resync
+    // or from a later dirty mark or dataset update. The member counts as pending a resync
     // until the replay completes.
     dirty_since: Option<tokio::time::Instant>,
 }
@@ -1882,6 +1882,14 @@ impl RibManager {
             .members
             .get(&peer)
             .and_then(|replay| replay.dirty_since)
+    }
+
+    /// Count `peer` as pending until its live replay completes: a dataset
+    /// update left it withdrawals to send, but no dirty mark.
+    pub(super) fn pend_live_replay(&mut self, peer: PeerId, since: tokio::time::Instant) {
+        if let Some(replay) = self.initial_member_replays.members.get_mut(&peer) {
+            replay.dirty_since.get_or_insert(since);
+        }
     }
 
     /// Restart a reconcile at the first group prefix. The proof stays.

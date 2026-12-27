@@ -164,6 +164,9 @@ impl RibManager {
                 .expect("returning writer")
                 .held_policy_page[i] = Some(page);
             self.queue_held_policy_release(peer, i);
+            if held[i] {
+                self.pend_held_policy(peer, i);
+            }
             // Do not manufacture a new marker for the held operation; only
             // the unaffected family's ordinary registration offers a new one.
             if !held[i] || duties & (MARKER << i) != 0 {

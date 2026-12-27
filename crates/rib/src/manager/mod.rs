@@ -1247,6 +1247,9 @@ pub struct RibManager {
     /// When each peer's current dirty episode began. Written when a peer
     /// enters `dirty_peers`; meaningful only while it is still there.
     dirty_since: HashMap<PeerId, DirtyEpisode>,
+    /// Since when a selection hold freezes routes that a client was sent under
+    /// its previous policy, for IPv4 and IPv6 unicast.
+    held_policy_since: HashMap<PeerId, [Option<tokio::time::Instant>; 2]>,
     /// Ring position of the dirty-resync round-robin: the last peer
     /// attempted. Selection resumes strictly after it (wrapping), so peers
     /// whose sends keep failing cannot monopolize every tick while
@@ -4011,6 +4014,7 @@ impl RibManager {
             export_reload_holds: BTreeSet::new(),
             dirty_peers: BTreeSet::new(),
             dirty_since: HashMap::new(),
+            held_policy_since: HashMap::new(),
             dirty_resync_cursor: None,
             pending_inbound_refresh: BTreeMap::new(),
             pending_inbound_refresh_cursor: None,
@@ -5701,23 +5705,24 @@ impl RibManager {
 
     fn outbound_convergence(&self) -> crate::update::OutboundConvergence {
         let now = tokio::time::Instant::now();
+        let mut pending_peers = self.dirty_peers.len();
+        let dirty = self.dirty_peers.iter();
+        let mut oldest = dirty
+            .filter_map(|peer| self.dirty_since.get(peer).map(|episode| episode.since))
+            .min();
         // A member whose resync reconciles in pages, or a client whose policy
         // reload does, is still pending, once even while a new dirty mark
-        // waits for the pages to take it.
-        let paged = || self.resync_reconciles().chain(self.private_reloads());
+        // waits for the pages to take it. So is a client whose policy changed
+        // while a selection hold freezes what it was sent.
+        let paged = self.resync_reconciles().chain(self.private_reloads());
+        for (peer, since) in paged.chain(self.held_policies()) {
+            pending_peers += usize::from(!self.dirty_peers.contains(&peer));
+            oldest = Some(oldest.map_or(since, |oldest| oldest.min(since)));
+        }
         crate::update::OutboundConvergence {
-            pending_peers: self.dirty_peers.len()
-                + paged()
-                    .filter(|(peer, _)| !self.dirty_peers.contains(peer))
-                    .count(),
-            oldest_pending_secs: self
-                .dirty_peers
-                .iter()
-                .filter_map(|peer| self.dirty_since.get(peer).map(|episode| episode.since))
-                .chain(paged().map(|(_, since)| since))
-                .map(|since| now.saturating_duration_since(since).as_secs())
-                .max()
-                .unwrap_or(0),
+            pending_peers,
+            oldest_pending_secs: oldest
+                .map_or(0, |since| now.saturating_duration_since(since).as_secs()),
         }
     }
 

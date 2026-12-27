@@ -915,9 +915,10 @@ older daemons, which return no row for such a peer. An incomplete
 see [Partial neighbor listing](#partial-neighbor-listing).
 
 `outbound_resync_pending` is true while the peer missed outbound delivery and
-waits for the RIB's full export resync, or while the RIB sends an export-policy
-change to it in pages; `outbound_dirty_seconds` is the whole
-seconds that resync has been pending and is present only while it is.
+waits for the RIB's full export resync, while the RIB sends an export-policy
+change to it in pages, or while a restart hold keeps routes that it was sent
+before an export-policy change; `outbound_dirty_seconds` is the whole seconds
+that this has been pending and is present only while it is.
 `update_group_recovery_fallback` names the update-group recovery fallback cause
 recorded for the current session (`peer_limit`, `daemon_limit`,
 `allocation_failure` or `missing_proof`) and is empty otherwise.

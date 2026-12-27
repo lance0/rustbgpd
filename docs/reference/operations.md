@@ -1546,9 +1546,16 @@ peers await the resync tick or an affected peer's writer remains full. It also
 does so while clients without an update group, such as Add-Path clients, get
 their changes in pages. That includes routes that every source withdrew during
 the reload, and a policy change or dataset update that arrives while such a
-client still gets its first table. A pending client can still hold routes that
-the new policy denies, so check for `converged` before you rely on a stricter
-policy ([RIB lifecycle](rib-lifecycle.md#policy-or-config-change)).
+client still gets its first table. So does a client in an update group that a
+dataset update reaches during its first table. If the export policy of a client
+changes while the [restart window](configuration.md#planned-restart-window)
+holds a family, the client is pending until the hold ends, provided that it was
+already sent routes of that family: the hold freezes those routes. That also
+applies if the new policy turns out to keep them all. A client that only waits
+for its first routes, as after a start of the daemon, is not pending for that
+reason. A pending client can still hold routes that the new policy denies, so
+check for `converged` before you rely on a stricter policy
+([RIB lifecycle](rib-lifecycle.md#policy-or-config-change)).
 
 When a gRPC credential store is configured, an accepted SIGHUP also attempts
 an atomic credential-generation publication, even if the config file is
@@ -2778,7 +2785,10 @@ Per-peer state is in `rbgp neighbor <addr>` and `NeighborState`:
 yellow while a fallback cause is set or a resync has been pending for 60
 seconds or more (about sixty failed retries, twice the default
 `slow_peer_duration`), and green while a shorter resync is pending; settled
-peers add no check. `rib.update_group_recovery` is yellow when the
+peers add no check. After an export-policy change during a restart hold, a
+client can also be pending until the hold ends, for up to `gr_restart_time`.
+Nothing is retried then, and the check, like the one of the latest reload, turns
+green by itself after the hold. `rib.update_group_recovery` is yellow when the
 `peer_limit`, `daemon_limit` or `allocation_failure` count is above zero since
 daemon start, or when the current recovery charge is above 75% of the daemon
 cap, and green otherwise; `missing_proof` alone stays green. A daemon that does
@@ -3650,7 +3660,7 @@ name it.
 | `bgp_rib_outbound_owing_flips_total` | Private families a receiver began to owe whole rather than route by route: its owed set exceeded its byte cap (a quarter of the family's Loc-RIB plus the peer's Adj-RIB-Out at the estimated per-key cost, with a 64-key floor), or a FlowSpec, BGP-LS or RT-Constrain update was deferred by spent credit or a full channel, or joined an already owed whole-family pass; an RFC 4724 selection release also owes the released family whole to each such receiver, and a client with Add-Path send starts by owing its unicast initial table if that [goes out in pages](rib-lifecycle.md#session-comes-up). Every family except RT-Constrain, owed whole, drains as bounded steps over the routes that changed since, each an ordinary update charged against the receiver's credit; its owed set (FlowSpec and BGP-LS have none) is kept and stops growing, and the family stays owed whole (so it is counted once) until that set is empty and every later change has been sent. RT-Constrain drains by one family-scoped diff once credit and channel capacity are available |
 | `bgp_rib_outbound_eviction_recovery_seconds{outcome}` | Wall-clock duration of one receiver's whole-table recovery by the resync tick: after the owed-row list cap evicts it, or after a resync inside an EVPN, BGP-LS or labeled-unicast selection hold left the rows of the held family it holds to a rebuild that follows the release. Timing starts after whole-table operation preflight and ends after that receiver's build, commit handling and cleanup. `processed` means the data commit succeeded or the diff needed no send. `commit_refused` counts a build whose data commit failed. A retry can supply another observation. Other dirty resyncs and preflight refusals supply none. Both outcomes start at zero. The debug event `owed-row cap eviction recovery built` carries the peer, elapsed duration and commit refusal flag. |
 | `bgp_rib_outbound_owed_drain_step_seconds{scope}` | Wall-clock duration of one owed-route drain step toward one receiver on the RIB actor. The closed `scope` set is `cursor` (up to 1,024 routes of a unicast, labeled-unicast, VPN, EVPN, FlowSpec or BGP-LS family owed whole, sent as a charged ordinary update), `keyed` (up to 1,024 routes of a receiver's owed set) and `whole` (one whole-family pass of RT-Constrain, including one sent for a waiting End-of-RIB). A step runs to completion, so every other peer's updates wait for it; a resync tick runs steps for about 20 ms. `cursor` and `keyed` steps do not grow with the table; a `whole` step does. Bucket edges include 0.05 and 0.25. Every series is exported at 0 from startup |
-| `bgp_rib_outbound_dirty_peers` | Peers currently marked dirty and awaiting outbound resync, sampled from the RIB's dirty set once per manager loop iteration. A group member whose resync reconciles in pages counts until the reconcile completes, and a client without an update group until the pages of its policy reload are read. A healthy episode returns to 0 within seconds; under steady churn it can stay above 0 while every peer keeps resyncing. `rbgp doctor` and `rbgp neighbor` identify the peers |
+| `bgp_rib_outbound_dirty_peers` | Peers currently marked dirty and awaiting outbound resync, sampled from the RIB's dirty set once per manager loop iteration. A group member whose resync reconciles in pages counts until the reconcile completes, a client without an update group until the pages of its policy reload are read, and a group member whose export policy changed during a restart hold until the hold releases the routes it was sent. A healthy episode returns to 0 within seconds; under steady churn it can stay above 0 while every peer keeps resyncing. `rbgp doctor` and `rbgp neighbor` identify the peers |
 | `bgp_rib_outbound_dirty_oldest_seconds` | Age in whole seconds of the oldest current dirty episode, 0 when no peer is dirty; sampled with `bgp_rib_outbound_dirty_peers`. An episode starts when a peer becomes dirty and ends when its resync completes, so the value tracks the longest-waiting peer, not churn. `BgpOutboundResyncStalled` fires at 900 seconds |
 | `bgp_rib_paced_fallback_total{job,cause}` | Paced RIB refusals, restarts, over-budget prefix selections and recovery handoffs by owning job and cause. See [Paced-job fallbacks](#paced-job-fallbacks) for the labels |
 | `bgp_rib_outbound_credit_rows` | Raw count of private-family rows in ordinary outbound updates queued for or being sent by sessions, summed over all peers. Each announcement or withdrawal counts once, regardless of size. Sampled once per manager loop iteration |

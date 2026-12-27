@@ -459,7 +459,7 @@ async fn history(seed: u64, private: bool) -> Vec<Wire> {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let hold = seed.is_multiple_of(3);
     let mut history = History {
-        side: Side::new(private, hold, &mut rng).await,
+        side: Box::pin(Side::new(private, hold, &mut rng)).await,
         rng,
         live: Default::default(),
         pool: attribute_pool(),

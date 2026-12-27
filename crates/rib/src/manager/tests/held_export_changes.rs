@@ -349,9 +349,25 @@ impl Case {
         });
     }
 
+    /// Register the clients that wait for a first table, as the actor does
+    /// between messages.
+    fn register(&mut self) {
+        for _ in 0..256 {
+            if !self.manager.registration_runnable() {
+                return;
+            }
+            self.manager.advance_pending_initial_registration();
+            if self.manager.optional_destination_retirement_active() {
+                self.manager.advance_optional_destination_retirement();
+            }
+        }
+        panic!("the registrations do not finish");
+    }
+
     /// Every session reads between ticks: unread updates keep their credit,
     /// and a private client is sent nothing more until it has some.
     fn settle(&mut self) {
+        self.register();
         drain_unicast_release(&mut self.manager);
         for _ in 0..64 {
             for client in self.clients.iter_mut().chain(&mut self.others) {
