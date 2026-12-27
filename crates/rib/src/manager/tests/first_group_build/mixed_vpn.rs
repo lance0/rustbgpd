@@ -8,6 +8,7 @@ use crate::manager::slice_timing::checkpoint_count;
 use crate::manager::tests::cursor_presize::prefix_dataset;
 use crate::manager::tests::exportability::MockExactExportEncoder;
 use crate::manager::tests::local_route_export::allowed_dataset_chain;
+use crate::manager::tests::orr_and_held_first_table::PageSizeGuard;
 use crate::manager::tests::update_groups::community_chain;
 use crate::route::VpnRibRouteKey;
 use crate::update::DatasetSwap;
@@ -469,6 +470,93 @@ fn mixed_replay_full_writer_parks_without_work_or_fallback_then_resumes() {
     assert_paced_fallbacks(&manager.metrics, &[]);
 }
 
+/// The VPN table took the last slot of the writer. Its End-of-RIB is next, and
+/// a hold of that marker does not stop the unicast pages.
+#[test]
+fn vpn_marker_follows_its_table_before_the_next_unicast_page() {
+    for held in [false, true] {
+        let Published {
+            mut manager,
+            primary: _primary,
+            ..
+        } = published_mixed();
+        let peer = receiver(1);
+        let mut rx = join_mixed(&mut manager, peer, 7, 1, None);
+        let mut turns = 0;
+        let table = loop {
+            assert!(turns < 100, "no VPN table");
+            turns += 1;
+            advance_turn(&mut manager);
+            if let Ok(update) = rx.try_recv() {
+                break update;
+            }
+        };
+        assert_eq!(table.vpn_announce.len(), usize::from(VPN_ROWS));
+        assert_eq!(table.end_of_rib, []);
+        drop(table);
+        if held {
+            manager = hold_waiter(manager, VPN4);
+        }
+        // The turns of the replay alone, without the tick that retries markers.
+        let mut sent = Vec::new();
+        for _ in 0..4 {
+            advance_turn(&mut manager);
+            // The writer is busy until it drops the message.
+            let row_count = |u: OutboundRouteUpdate| (u.announce.len(), u.end_of_rib.clone());
+            sent.extend(rx.try_recv().map(row_count));
+        }
+        let pages = sent.iter().filter(|(rows, _)| *rows > 0).count();
+        assert!(pages > 0, "held={held}: no unicast page: {sent:?}");
+        if held {
+            let mut ends = sent.iter().flat_map(|(_, ends)| ends);
+            assert!(ends.all(|&family| family == V4), "{sent:?}");
+        } else {
+            assert_eq!(sent[0], (0, vec![VPN4]));
+        }
+    }
+}
+
+/// The VPN part of a first table runs under a readiness owner: the count of the
+/// denied routes, and each page of the keys that the record of the table adds.
+#[test]
+fn vpn_first_table_work_serves_readiness() {
+    let _guard = PageSizeGuard::set(64, 256);
+    let (policy, dataset) = allowed_dataset_chain(
+        "policy p { term t { if route.prefix in allowed { reject } accept } }",
+        false,
+    );
+    let Published {
+        mut manager,
+        primary: _primary,
+        founder_vpn,
+        ..
+    } = published_mixed_with_policy(Some(policy.clone()));
+    let prior = dataset.pin();
+    let denied: [Prefix; 50] = std::array::from_fn(|n| *founder_vpn.keys().nth(n).unwrap());
+    assert!(dataset.refresh(prefix_dataset(denied)).is_some());
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReevaluatePeerExportPolicies {
+        peers: vec![FOUNDER()],
+        swaps: Some(vec![DatasetSwap {
+            handle: Arc::clone(&dataset),
+            prior,
+        }]),
+        reply,
+    });
+    assert!(response.try_recv().unwrap().is_ok());
+    let peer = receiver(1);
+    let observed = owned_checkpoints(&mut manager, |manager| {
+        let _rx = join_mixed(manager, peer, 7, 64, Some(policy));
+        for _ in 0..200 {
+            advance_turn(manager);
+        }
+    });
+    let count = |stage| observed.iter().filter(|(seen, _)| *seen == stage).count();
+    let counts = [count("vpn_replay_policy"), count("vpn_universe_page")];
+    assert_eq!(counts, [50, 150_usize.div_ceil(64)]);
+    assert_owned_inside_handoff("join", &observed, "vpn_replay_policy");
+}
+
 #[test]
 fn mixed_replay_send_refusal_takes_counted_dirty_recovery() {
     for position in ["before_vpn", "after_vpn", "after_unicast_page"] {
@@ -710,8 +798,15 @@ fn mixed_replay_policy_change_matches_synchronous_peer() {
     );
 }
 
+/// A dataset change serves the whole group, whichever member it names.
 #[test]
 fn mixed_replay_dataset_change_withdraws_delivered_vpn_and_unicast() {
+    for named in [receiver(1), FOUNDER()] {
+        dataset_change_withdraws_delivered_routes(named);
+    }
+}
+
+fn dataset_change_withdraws_delivered_routes(named: PeerId) {
     let (policy, dataset) = allowed_dataset_chain(
         "policy p { term t { if route.prefix in allowed { reject } accept } }",
         false,
@@ -744,7 +839,7 @@ fn mixed_replay_dataset_change_withdraws_delivered_vpn_and_unicast() {
     );
     let (reply, mut response) = oneshot::channel();
     manager.handle_update(RibUpdate::ReevaluatePeerExportPolicies {
-        peers: vec![peer],
+        peers: vec![named],
         swaps: Some(vec![DatasetSwap {
             handle: Arc::clone(&dataset),
             prior,

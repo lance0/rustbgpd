@@ -235,6 +235,7 @@ jobs:
           python3 tests/interop/scripts/test_m111_capture_oracle.py
           python3 tests/interop/scripts/test_m99_open_oracle.py
           python3 tests/interop/scripts/test_vendor_wire.py
+          python3 tests/interop/scripts/test_older_neighbors_wire.py
           python3 tests/interop/scripts/test_m114_wire_oracle.py
           python3 tests/interop/scripts/test_m115_wire_oracle.py
           python3 tests/interop/scripts/test_m116_wire_oracle.py

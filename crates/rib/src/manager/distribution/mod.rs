@@ -1508,6 +1508,14 @@ pub(super) fn stale_refusals<K: Fn(u32) -> ExactExportKey>(
     stale
 }
 
+/// The union of two sets. The smaller one moves into the larger, so that a
+/// table load and a batch that only replaces winners copy nothing.
+pub(super) fn join_sets(a: HashSet<Prefix>, b: HashSet<Prefix>) -> HashSet<Prefix> {
+    let (mut large, small) = if a.len() < b.len() { (b, a) } else { (a, b) };
+    large.extend(small);
+    large
+}
+
 impl RibManager {
     /// Whether the member's resolved prior slot — RFC 7947 fallback
     /// included — was admitted to its wire.
@@ -14967,10 +14975,7 @@ impl RibManager {
                 }
             }
         }
-        // On a table load `changed` is empty, so nothing is copied.
-        let mut full = self.recompute_best_owned(needs_full);
-        full.extend(changed);
-        full
+        join_sets(changed, self.recompute_best_owned(needs_full))
     }
 
     /// Withdraw fast path: the withdrawals (already applied to ONE peer's

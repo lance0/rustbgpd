@@ -30,16 +30,31 @@ if __name__ == '__main__':
     tap()
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from m105_capture_oracle import capabilities, messages, reassemble
+from m105_capture_oracle import MARKER, capabilities, messages, reassemble
+
+
+def complete(stream):
+    """Leave out an unfinished last message. messages() still rejects a malformed one."""
+    at = 0
+    while at < len(stream):
+        header = stream[at:at+18]
+        length = int.from_bytes(header[16:], 'big') if len(header) == 18 else None
+        if not MARKER.startswith(header[:16]) or (length is not None and not 19 <= length <= 4096):
+            return stream
+        if length is None or at + length > len(stream):
+            return stream[:at]
+        at += length
+    return stream
 
 
 def events(text, kinds=(1, 3, 5)):
+    """BGP messages of a capture that may still run: its last line and message can be unfinished."""
     flows = {}
-    for line in text.splitlines()[1:]:
+    for line in text[:text.rfind('\n') + 1].splitlines()[1:]:
         src, dst, ports, seq, ttl, data = line.split()
         flows.setdefault((src, dst, ports, int(ttl)), []).append((int(seq), bytes.fromhex(data)))
     for (src, dst, _, ttl), chunks in flows.items():
-        for kind, body in messages(reassemble(chunks)):
+        for kind, body in messages(complete(reassemble(chunks))):
             if kind in kinds:
                 yield src, dst, ttl, kind, body
 

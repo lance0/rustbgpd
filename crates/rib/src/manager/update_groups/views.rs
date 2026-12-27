@@ -682,7 +682,11 @@ impl RibManager {
                 ));
             }
             for (source, label, rts) in group.vpn_policy_denied.values() {
-                self.replacement_checkpoint(false);
+                crate::manager::counted_checkpoint(
+                    &self.replacement_readiness,
+                    "vpn_replay_policy",
+                    false,
+                );
                 if *source != peer && rt_passes(filter, rts) {
                     bump_counter_row(&mut rows, label.as_ref(), PolicyAction::Deny);
                 }

@@ -398,6 +398,15 @@ fn a_lagged_member_reconciles_its_table_in_pages_under_churn() {
     // The member is still pending a resync.
     let convergence = lagged.manager.outbound_convergence();
     assert_eq!(convergence.pending_peers, 1);
+    // Its policy has waited for a hold for longer: it counts once, by that age.
+    let peer = lagged.peer;
+    let older = tokio::time::Instant::now() - Duration::from_secs(3600);
+    let held = &mut lagged.manager.held_policy_since;
+    held.insert(peer, [Some(older), None]);
+    let convergence = lagged.manager.outbound_convergence();
+    assert_eq!(convergence.pending_peers, 1);
+    assert!(convergence.oldest_pending_secs >= 3600);
+    lagged.manager.held_policy_since.remove(&peer);
     assert_eq!(lagged.listing(), Err(RoutePageError::ResyncInProgress));
     let mut n = 0;
     lagged.settle(|lagged, _| {

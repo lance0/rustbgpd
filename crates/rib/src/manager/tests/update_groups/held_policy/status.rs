@@ -166,3 +166,56 @@ fn a_client_is_pending_until_the_last_held_family_is_released() {
     release(&mut fleet.manager);
     assert_pending(&fleet.manager, &fleet.members, &[]);
 }
+
+/// The age is that of the oldest reason that still holds, for the client and for
+/// the daemon alike.
+#[tokio::test(start_paused = true)]
+async fn a_pending_client_is_as_old_as_its_oldest_reason() {
+    let mut fleet = batched_pcb_fleet(None);
+    let peer = fleet.members[0];
+    let old = crate::manager::DirtyEpisode::start();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    hold(&mut fleet, &[FAMILY]);
+    let denied = Prefix::V4(fleet.shared_prefix);
+    change(&mut fleet, &[0], &deny_prefixes_chain(&[denied]));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let manager = &mut fleet.manager;
+    let ages = |manager: &RibManager| {
+        let client = manager.neighbor_rib_snapshot(peer).outbound_resync;
+        let all = manager.outbound_convergence();
+        assert_eq!(all.pending_peers, 1);
+        (client.dirty_secs, all.oldest_pending_secs)
+    };
+    assert_eq!(ages(manager), (Some(5), 5));
+    manager.dirty_since.insert(peer, old);
+    assert_eq!(ages(manager), (Some(5), 5), "an episode that ended");
+    manager.dirty_peers.insert(peer);
+    assert_eq!(ages(manager), (Some(10), 10));
+}
+
+/// The count reads every injected route that the client was sent.
+#[test]
+fn the_count_of_injected_routes_serves_readiness() {
+    for blackholes in [0, 40] {
+        let mut fleet = replacement_readiness_fleet(&deny_prefixes_chain(&[]));
+        for host in 0..u8::try_from(blackholes).unwrap() {
+            let host = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 100 + host), 32);
+            super::super::super::selection_deferral_dirty_rtbh::inject_host(
+                &mut fleet.manager,
+                host,
+            );
+            for rx in &mut fleet.receivers {
+                while rx.try_recv().is_ok() {}
+            }
+        }
+        hold(&mut fleet, &[FAMILY]);
+        let peer = fleet.members[0];
+        let seen = super::super::super::owned_checkpoints(&mut fleet.manager, |manager| {
+            manager.pend_held_policy(peer, 0);
+        });
+        let counted = seen
+            .iter()
+            .filter(|&&s| s == ("held_policy_local_route", true));
+        assert_eq!(counted.count(), blackholes, "{seen:?}");
+    }
+}
