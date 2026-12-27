@@ -24,6 +24,7 @@ the kept routes and the accepted routes, each with the policy that made it.
 | `families` | Two families, one of which can overflow |
 | `validation` | Only `local_revalidation`, with a bound on rejected routes |
 | `validation-timeout` | With retention off, the manager withdraws the first request at timeout. The session retries both families with plain Route Refresh |
+| `busy`, `busy-refresh` | A validation pass finds the session in a turn: it times out and leaves one owed refresh however many changes arrive, and a reconnect drops the debt. The second shape turns retention off and asks the peer for its routes |
 | `switch`, `switch-marked` | Both settings, `retain_pre_policy` turned on and off, without Route Refresh and with enhanced route refresh |
 | `block`, `block-plain`, `block-marked`, `block-set` | A limit with `"block"`: no Route Refresh, plain and enhanced route refresh, and the setting turned off beside an overflow |
 | `block-paths`, `siblings`, `siblings-marked` | `"block"` with Add-Path: paths of one prefix, a limit on paths, and room that a refresh makes |
@@ -67,6 +68,11 @@ The accepted routes and the store:
   `local_revalidation` the bound is on rejected routes.
 - `SettingApplied`: a setting turned off leaves no store once work is done.
 - `Reaches`: a policy change reaches every accepted route.
+- `OneDebt`: a session owes at most one refresh, however many changes find it
+  busy.
+- `FreshDebt`: any debt a session holds belongs to its current connection.
+  `Exact` and `DataApplied` wait for a turn to end and for an owed refresh to
+  be taken.
 
 A limit with `"block"`:
 
@@ -133,6 +139,7 @@ and [`local_revalidation`](../../docs/reference/configuration.md#local-re-evalua
 | `EpisodeRight` | [Peer max-prefix exceeded](../../docs/reference/operations.md#peer-max-prefix-exceeded) |
 | `FreeSlot`, `FairStop`, `NoOrderStop`, `NoEarlyStop`, `Within`, `LimitMet`, `OneDeadline`, `HoldEnds`, `Ends`, `Expires` | Configuration reference. The deadline is five minutes there |
 | `DataApplied`, `ShortQueue`, `NoDouble` | Internal consistency; no outside source |
+| `OneDebt`, `FreshDebt` | [`bgp_validation_import_refreshes_total`](../../docs/reference/operations.md#rpki--aspa-validation) for the one-request slot and its clearing on reconnect |
 
 ## Controls
 
@@ -144,6 +151,10 @@ limits were being built, and expects each to fail:
 | `lost-replay` | Overflow dropped routes that waited for a new policy, and the session went on |
 | `one-refusal` | One family that could not be refreshed kept the next from its replay |
 | `lost-tail` | A timeout waiting for the first family's reply left the second family's refresh unsent and its validation result stale |
+| `busy-drop` | A validation pass that timed out on a busy session left no owed refresh, so the change was lost |
+| `busy-many` | Each timeout on a busy session added its own retry instead of filling one slot |
+| `clear-late` | Clearing the slot at the end of service erased a new change that arrived during the retry |
+| `keep-debt` | A reconnect kept the refresh owed by the connection before it |
 | `late-off` | The setting turned off stayed in force after an overflow ended the work |
 | `revived` | A route whose refresh had ended without it counted as a replacement |
 | `capped` | A rejection withheld by the path limit left the route it replaced |
@@ -219,9 +230,11 @@ slots bring withheld routes back) and `all-free` (one page at a time).
 | `Request`, `Finish` | `answer_route_refresh`, `replay_retained_family`, `SoftResetTarget::send` in [lifecycle.rs](../../src/peer_manager/lifecycle.rs), `reset_unrefreshable_restore` in [policy.rs](../../src/peer_manager/policy.rs) |
 | `Validate`, `Deliver`, `Tell` | `ValidationRefreshQueue` in [main.rs](../../src/main.rs), `revalidate_import_validation_dependents`, `revalidate_import`, `refresh_validation_dependent` in [policy.rs](../../src/peer_manager/policy.rs) |
 | `Request` from `waiting` | `refresh_validation_dependent` signals `owed_import_refresh` after withdrawal; `settle_owed_import_refresh` in [commands.rs](../../crates/transport/src/session/commands.rs) takes the retry |
+| `Occupy`, `Release` | A session turn that keeps validation commands out (`run_loop` in [session/mod.rs](../../crates/transport/src/session/mod.rs)) |
+| `SettleOwed` | `settle_owed_import_refresh` in [commands.rs](../../crates/transport/src/session/commands.rs), `PeerHandle::owed_import_refresh` in [handle.rs](../../crates/transport/src/handle.rs), and the Established path in [fsm.rs](../../crates/transport/src/session/fsm.rs) that empties the slot |
 | `Contents` | `DatasetHandle::refresh_batch` in [datasets.rs](../../crates/policy/src/datasets.rs), `prepare_dataset_dependents`, `settle_dataset_dependents` |
 | `Set`, `Widen`, `TurnOff`, `Narrow` | `set_retain_pre_policy`, `apply_retention_rule`, `set_rule` |
-| `Lose`, `Down` | `execute_actions` in [fsm.rs](../../crates/transport/src/session/fsm.rs), `finish_connection` in [handle.rs](../../crates/transport/src/handle.rs) |
+| `Lose`, `Down`, `Return` | `execute_actions` and the Established path in [fsm.rs](../../crates/transport/src/session/fsm.rs), `finish_connection` in [handle.rs](../../crates/transport/src/handle.rs) |
 
 ## Bounds
 
@@ -232,11 +245,15 @@ updates and one or two changes of each other kind. `steady` has one family and
 stop, so a run says nothing about real times.
 
 The sweep removes any one ended route in place of a page. A refresh that times
-out counts what was not re-sent as gone. Except for the first reply in
-`validation-timeout`, the model assumes that commands get a reply. That case
-combines withdrawal and pickup of the retry in one step. It checks the families
+out counts what was not re-sent as gone. In `validation-timeout` the model
+assumes that commands get a reply, except for the first reply: it combines
+withdrawal and pickup of the retry in one step and checks the families
 refreshed, not when the session takes the retry or how it combines several
-changes. The model assumes that the RIB has room again at some time.
+changes. In `busy` a validation pass that reaches a session in a turn times
+out at once. `SettleOwed` takes the slot and starts a full replay or asks
+the peer for every family. TLC must reach a second timeout before `Release`
+ends that service turn. Each run allows two changes and one reconnect. The model
+assumes that the RIB has room again at some time.
 
 It leaves out:
 
@@ -264,6 +281,15 @@ It leaves out:
   send its End-of-RIB. It runs over the routes the peer sent since
   (`retained_input_settles`). No shape combines the two
 - a refresh that an operator asks for
+- how a busy session's validation pass races the end of its turn: the pass
+  either runs or times out as a whole. Nor does it model a validation command
+  queued behind the session's other commands, how many Route Refresh frames a
+  family request becomes, or an owed request taken during a held marker or
+  while the manager is still asking the session for something else
+- an owed request that asks every family for its routes although the kept
+  routes can be checked locally. The daemon sends it for a policy or dataset
+  change whose own refresh is still owed. That request also does all
+  that the retry in the model does
 - attribute groups and chunks that mix routes, and dampening
 - limits together with parked refresh markers or an overflow of the validation
   rule's bound. An overflow ends an allowance before the peer has answered. It

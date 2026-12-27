@@ -1,7 +1,7 @@
 --------------------------- MODULE Progress ---------------------------
 EXTENDS PacedWork, Sequences
 CONSTANT Focus
-ASSUME Focus \in Jobs \cup {"large", "access", "clients"}
+ASSUME Focus \in Jobs \cup {"large", "access", "clients", "refresh"}
 
 \* The producer stays runnable after completion. No fairness on its contents.
 Pair == Focus \in {"first", "replay", "access", "clients"}
@@ -19,11 +19,25 @@ InARow == 2
 CatchUp == 3
 Unfinished == 6
 Replay == [work |-> Fresh, pages |-> 0, unfinished |-> 0, row |-> 0]
-VARIABLES turn, member, behind, sealed, slots, pcb, clients
-allVars == <<vars, turn, member, behind, sealed, slots, pcb, clients>>
+\* Repeated BoRR keeps stale keys by adding only live keys sent since the
+\* last marker. Rust: RESENT_LIMIT = 1024 per open window.
+RefreshKeys == {"A", "B", "C"}
+ResentLimit == 2
+RefreshStart == [
+    live |-> {"A", "B"},
+    stale |-> {},
+    open |-> FALSE,
+    resent |-> <<>>,
+    overflow |-> FALSE,
+    sent |-> {},
+    needlessScan |-> FALSE]
+ResentKeys(s) == {s[i] : i \in 1..Len(s)}
+VARIABLES turn, member, behind, sealed, slots, pcb, clients, refresh
+allVars == <<vars, turn, member, behind, sealed, slots, pcb, clients, refresh>>
 Start ==
     /\ Init /\ ~claimed
-    /\ job = CASE Pair -> "first" [] Focus = "large" -> "pcb" [] OTHER -> Focus
+    /\ job = CASE Pair -> "first" [] Focus = "large" -> "pcb"
+                 [] Focus = "refresh" -> "replay" [] OTHER -> Focus
     /\ turn = "input" /\ member = Replay /\ behind = 0 /\ sealed = FALSE
     /\ slots = [due |-> [open \in BOOLEAN |-> FALSE], head |-> "a",
                 joined |-> FALSE, sent |-> {}, log |-> 0, pending |-> FALSE]
@@ -32,6 +46,7 @@ Start ==
               pause |-> 0, owed |-> 0, bad |-> FALSE]
     /\ \E queue \in {<<"a", "b">>, <<"b", "a">>} :
         clients = [at |-> [i \in {"a", "b"} |-> Replay], queue |-> queue]
+    /\ refresh = RefreshStart
 
 Write(j,s,n) ==
     IF s.phase # "scan" THEN s
@@ -100,7 +115,7 @@ Access(open) ==
               !.pending = ~drain /\ (@ \/ (open /\ change /\ slots.log < 2)),
               !.log = IF drain THEN @+1 ELSE @,
               !.sent = IF send /\ ~drain THEN @ \cup {slots.head} ELSE @]
-       /\ UNCHANGED <<work, member, sealed, pcb>>
+       /\ UNCHANGED <<work, member, sealed, pcb, refresh>>
 
 \* Dense coalescing suffix: one chunk per message, no pending distribution
 \* at admission. An overflow of either log starts its scan over.
@@ -114,7 +129,7 @@ Shared(input) ==
           /\ work' = Write("first", IF founder THEN page(work) ELSE work, n)
           /\ member' = Changed(next,Write("replay",next.work,n))
        /\ slots' = [slots EXCEPT !.due = NextDue(open, founder)]
-       /\ UNCHANGED <<behind, sealed, pcb>>
+       /\ UNCHANGED <<behind, sealed, pcb, refresh>>
 
 \* Two replays take turns in step with batches that open and close, and a
 \* new client joins each time "b" ends: without the catch-up's choice, "a"
@@ -154,7 +169,7 @@ RankInput ==
         IN pcb' = [pcb EXCEPT
                !.left = [i \in Keys |-> IF i \in changed THEN Cost ELSE pcb.left[i]],
                !.lost[k] = IF lost /\ @ < 2 THEN @+1 ELSE @]
-    /\ UNCHANGED <<work, member, behind, sealed, slots>>
+    /\ UNCHANGED <<work, member, behind, sealed, slots, refresh>>
 
 RankPoll ==
     LET boost == pcb.burst > 0
@@ -176,7 +191,7 @@ RankPoll ==
            !.owed = IF boost THEN @+1 ELSE IF @ > 0 THEN @-1 ELSE 0,
            !.bad = boost /\ (force \/ (pcb.pause = 0 /\ pcb.owed > 0))]
        /\ work' = IF done THEN Finish(work) ELSE work
-       /\ UNCHANGED <<member, sealed, slots>>
+       /\ UNCHANGED <<member, sealed, slots, refresh>>
 
 \* An accepted reload owns the build slot. Above half, lag accumulates
 \* even across intervening light turns. End of discovery cuts off intake
@@ -185,12 +200,77 @@ ReloadInput ==
     \* Five pages stand for one release larger than the four-page log.
     /\ \E n \in {0, 1, 5} : work' = IF sealed THEN work ELSE Write(job,work,n)
     /\ behind' = IF work'.tries > work.tries THEN 0 ELSE behind
-    /\ UNCHANGED <<member, sealed, slots, pcb>>
+    /\ UNCHANGED <<member, sealed, slots, pcb, refresh>>
 ReloadPoll ==
     /\ behind' = IF ~sealed /\ work.debt > 2 THEN behind+1 ELSE behind
     /\ work' = IF behind' = 64 /\ ~sealed THEN Whole(work,"lag") ELSE Poll(work)
     /\ sealed' = (sealed \/ work'.left = 0 \/ work'.phase = "whole")
-    /\ UNCHANGED <<member, slots, pcb>>
+    /\ UNCHANGED <<member, slots, pcb, refresh>>
+
+\* Repeated BoRR: with a recorded resent list, add only the keys sent since
+\* the last BoRR that are still live; an overflow has no list, so the table
+\* supplies the live set again. The stale keys already present stay stale.
+RefreshBorr ==
+    LET recorded == refresh.open /\ ~refresh.overflow
+        nextStale == IF recorded
+                     THEN refresh.stale \cup (ResentKeys(refresh.resent) \cap refresh.live)
+                     ELSE refresh.live
+    IN refresh' = [refresh EXCEPT
+           !.stale = nextStale,
+           !.open = TRUE,
+           !.resent = <<>>,
+           !.overflow = FALSE,
+           !.sent = {},
+           !.needlessScan = refresh.open /\ ~refresh.overflow /\ ~recorded]
+
+RefreshWithdraw ==
+    \E key \in RefreshKeys :
+        refresh' = [refresh EXCEPT
+            !.live = refresh.live \ {key},
+            !.stale = refresh.stale \ {key},
+            !.sent = refresh.sent \ {key}]
+
+RefreshAnnounce ==
+    \E key \in RefreshKeys :
+        LET overflow == IF refresh.open /\ ~refresh.overflow
+                         THEN Len(refresh.resent) >= ResentLimit
+                         ELSE refresh.overflow
+            resent == IF ~refresh.open \/ refresh.overflow THEN refresh.resent
+                      ELSE IF Len(refresh.resent) < ResentLimit
+                           THEN Append(refresh.resent, key)
+                           ELSE <<>>
+        IN refresh' = [refresh EXCEPT
+            !.live = refresh.live \cup {key},
+            !.stale = refresh.stale \ {key},
+            !.resent = resent,
+            !.overflow = overflow,
+            !.sent = IF refresh.open THEN refresh.sent \cup {key} ELSE {}]
+
+RefreshEnd ==
+    IF refresh.open
+    THEN refresh' = [refresh EXCEPT
+            !.live = refresh.live \ refresh.stale,
+            !.stale = {},
+            !.open = FALSE,
+            !.resent = <<>>,
+            !.overflow = FALSE,
+            !.sent = {}]
+    ELSE refresh' = refresh
+
+RefreshStep ==
+    RefreshBorr \/ RefreshWithdraw \/ RefreshAnnounce \/ RefreshEnd
+
+RefreshNext ==
+    /\ RefreshStep
+    /\ UNCHANGED <<work, member, behind, sealed, slots, pcb>>
+
+\* In an open window the stale keys are exactly the live keys that the peer has
+\* not sent since the last BoRR (`sent`, which the daemon does not have): right
+\* after a BoRR, also after an overflow, all of them. A repeated BoRR with a
+\* recorded list must stay narrow rather than read the whole table.
+RefreshExact ==
+    /\ (refresh.open => refresh.stale = refresh.live \ refresh.sent)
+    /\ ~refresh.needlessScan
 
 \* At a departure seam a conflicting head waits; a disjoint batch may
 \* pass. Neither adds any keys to the detached retirement inventory.
@@ -199,23 +279,25 @@ Input ==
     /\ UNCHANGED <<job, claimed, offered, held, priorAge>>
     /\ IF Focus = "clients" THEN Clients(TRUE) ELSE UNCHANGED clients
     /\ CASE Focus = "access" -> Access(TRUE)
-         [] Focus = "clients" -> UNCHANGED <<work, member, behind, sealed, slots, pcb>>
+         [] Focus = "clients" -> UNCHANGED <<work, member, behind, sealed, slots, pcb, refresh>>
          [] Pair -> Shared(TRUE)
          [] job = "pcb" /\ Active(work) -> RankInput
          [] job = "reload" -> ReloadInput
-         [] OTHER -> UNCHANGED <<work, member, behind, sealed, slots, pcb>>
+         [] Focus = "refresh" -> RefreshNext
+         [] OTHER -> UNCHANGED <<work, member, behind, sealed, slots, pcb, refresh>>
 
 Serve ==
     /\ turn = "poll" /\ turn' = "input"
     /\ UNCHANGED <<job, claimed, offered, held, priorAge>>
     /\ IF Focus = "clients" THEN Clients(FALSE) ELSE UNCHANGED clients
     /\ CASE Focus = "access" -> Access(FALSE)
-         [] Focus = "clients" -> UNCHANGED <<work, member, behind, sealed, slots, pcb>>
+         [] Focus = "clients" -> UNCHANGED <<work, member, behind, sealed, slots, pcb, refresh>>
          [] Pair -> Shared(FALSE)
          [] job = "pcb" /\ Active(work) -> RankPoll
          [] job = "reload" -> ReloadPoll
+         [] Focus = "refresh" -> RefreshNext
          [] OTHER -> /\ work' = Poll(work)
-                     /\ UNCHANGED <<member, behind, sealed, slots, pcb>>
+                     /\ UNCHANGED <<member, behind, sealed, slots, pcb, refresh>>
 
 Spec == Start /\ [][Input \/ Serve]_allVars /\ WF_allVars(Input) /\ WF_allVars(Serve)
 Recorded == FallbackRecorded /\ Counted("replay",member.work)
@@ -224,7 +306,8 @@ Recorded == FallbackRecorded /\ Counted("replay",member.work)
                 => work.tries = 3)
             /\ \A i \in {"a", "b"} : Counted("replay",clients.at[i].work)
 FairShare == ~pcb.bad /\ pcb.pause <= Burst /\ pcb.owed <= Burst
-Completes == <>(CASE Focus = "access" -> slots.joined /\ slots.sent = {"a","b"}
+Completes == <>(CASE Focus = "refresh" -> TRUE
+                  [] Focus = "access" -> slots.joined /\ slots.sent = {"a","b"}
                   [] Focus = "replay" -> member.work.phase = "done"
                   [] Focus = "clients" -> ~Active(clients.at["a"].work)
                   [] OTHER -> work.phase = "done")

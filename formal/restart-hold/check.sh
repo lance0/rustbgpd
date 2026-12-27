@@ -5,9 +5,10 @@ model=formal/restart-hold/RestartHold
 # shellcheck source=formal/tlc.sh
 source formal/tlc.sh
 
-for focus in unicast flow both; do
+for focus in unicast flow both resend; do
     echo "Restart hold: $focus"
     sed "s/Focus = .*/Focus = \"$focus\"/" "$model.cfg" >"$work/$module.cfg"
+    if [[ $focus == resend ]]; then echo 'PROPERTY DebtKept' >>"$work/$module.cfg"; fi
     check_model 180s 2
 done
 
@@ -35,3 +36,7 @@ reject second-hold LearnedKept 's/Focus = "unicast"/Focus = "flow"/;s/Omit = "no
 reject reinjected InjectedKept '/^Export(r, p, k) ==/{n;s/THEN r.local\[k\]/THEN IF k \\in p.carry THEN "absent" ELSE r.local[k]/;}'
 # A missing envelope makes the queue look empty even after release.
 reject lost-table MarkerLast 's/!.queue = delta \\cup remove/!.queue = remove/'
+# A forced resend that arrived during the hold must wake even on a clean peer.
+reject clean-force ForceWoken 's/Focus = "unicast"/Focus = "resend"/;s/Omit = "none"/Omit = "clean-force"/'
+# A held change must not mark a clean peer caught up while it owes another family.
+reject strand-debt DebtOutlivesHold 's/Focus = "unicast"/Focus = "resend"/;s/Omit = "none"/Omit = "strand-debt"/'

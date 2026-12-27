@@ -4,7 +4,8 @@ CONSTANTS Focus, Omit
 VARIABLES rib, slow, helper
 
 Keys == {"unicast", "flow"}
-Moving == IF Focus = "both" THEN Keys ELSE {Focus}
+Resend == Focus = "resend"
+Moving == IF Focus = "both" \/ Resend THEN Keys ELSE {Focus}
 Empty == [k \in Keys |-> "absent"]
 IsLocal(x) == x \in {"red", "blue"}
 Locals(table) == {k \in Keys : IsLocal(table[k])}
@@ -102,12 +103,22 @@ Publish(r) ==
     /\ slow' = IF slow.full THEN slow ELSE [slow EXCEPT !.view = Serve(r)]
     /\ helper' = Pump(r, [helper EXCEPT !.keepFlow = @ /\ Offered(r)])
 
-Init ==
+BaseInit ==
     /\ \E g \in BOOLEAN : rib = Start(g)
     /\ LET first == [Session EXCEPT !.sent = rib.local, !.wire = rib.local,
                       !.marker = IF rib.grace THEN "owed" ELSE "read"]
        IN /\ slow = [full |-> FALSE, view |-> first]
           /\ helper = first
+
+\* A single registration, already caught up. The two keys here stand for
+\* two sendable families, not for particular kinds of routes.
+ResendInit ==
+    /\ rib = [Start(FALSE) EXCEPT !.phase = "hold"]
+    /\ helper = [Session EXCEPT !.marker = "read"] @@
+                 [force |-> FALSE, dirty |-> FALSE, partial |-> FALSE, debt |-> {}, held |-> {}]
+    /\ slow = [full |-> FALSE, view |-> helper]
+
+Init == IF Resend THEN ResendInit ELSE BaseInit
 
 \* inject_local_route / inject_local_flowspec, handle_withdraw_injected /
 \* handle_withdraw_flowspec, expire_injection_leases. Expiry of a current
@@ -189,10 +200,70 @@ Select(phase) == Publish([rib EXCEPT !.phase = phase, !.frozen = FALSE,
 Resume == rib.phase = "hold" /\ Select("resumed")
 Release == rib.phase # "released" /\ Select("released")
 GraceEnds == rib.grace /\ Publish([rib EXCEPT !.grace = FALSE])
-Next == \/ \E k \in Moving : Inject(k) \/ Delete(k) \/ Learn(k) \/ SendAgain(k)
+
+\* Enrollment saw no force. A later request must not wait for another
+\* selection release. A new hold can interrupt this release instead.
+Enroll == /\ rib.phase = "hold"
+          /\ rib' = [rib EXCEPT !.phase = "enrolled"]
+          /\ UNCHANGED <<helper, slow>>
+RequestForce ==
+    /\ rib.phase = "enrolled" /\ ~helper.dirty /\ ~helper.force
+    /\ helper' = [helper EXCEPT !.force = TRUE]
+    /\ UNCHANGED <<rib, slow>>
+FinishRelease(rearm) ==
+    /\ rib.phase = "enrolled"
+    /\ rib' = [rib EXCEPT !.phase = "released"]
+    /\ helper' = [helper EXCEPT
+         !.dirty = @ \/ (helper.force /\ Omit # "clean-force"),
+         !.held = IF rearm THEN {"unicast"} ELSE {}]
+    /\ UNCHANGED slow
+
+\* Rows of one family wait. A refused send also marks the client dirty
+\* (mark_outbound_dirty_inner). Rows that a clean client is owed go out by
+\* themselves (DrainOwed), until something else makes it dirty.
+Owe(k) ==
+    /\ k \notin helper.held /\ helper.debt = {}
+    /\ \/ helper' = [helper EXCEPT !.debt = {k}, !.dirty = TRUE, !.partial = FALSE]
+       \/ ~helper.dirty /\ helper' = [helper EXCEPT !.debt = {k}]
+    /\ UNCHANGED <<rib, slow>>
+NewHold(k) ==
+    /\ helper.held = {}
+    /\ helper' = [helper EXCEPT !.held = {k}]
+    /\ UNCHANGED <<rib, slow>>
+\* `eligible_was_caught_up`: a held change makes the client dirty and leaves a
+\* resync that is due alone. A clean client counts as caught up only if it is
+\* owed nothing that it can be sent now.
+HeldChange ==
+    /\ helper.held # {}
+    /\ helper' = [helper EXCEPT !.dirty = TRUE,
+          !.partial = IF helper.dirty \/ helper.force THEN @
+                      ELSE Omit = "strand-debt" \/ helper.debt \subseteq helper.held]
+    /\ UNCHANGED <<rib, slow>>
+EndHold ==
+    /\ helper.held # {}
+    /\ helper' = [helper EXCEPT !.held = {}, !.partial = FALSE]
+    /\ UNCHANGED <<rib, slow>>
+RetrySend ==
+    /\ rib.phase = "released" /\ helper.dirty /\ ~helper.partial
+    /\ helper' = [helper EXCEPT !.debt = @ \cap helper.held,
+          !.force = @ /\ helper.held # {},
+          !.dirty = helper.held # {}, !.partial = helper.held # {}]
+    /\ UNCHANGED <<rib, slow>>
+DrainOwed ==
+    /\ ~helper.dirty /\ helper.debt \ helper.held # {}
+    /\ helper' = [helper EXCEPT !.debt = @ \cap helper.held]
+    /\ UNCHANGED <<rib, slow>>
+ResendNext ==
+    \/ Enroll \/ RequestForce \/ \E rearm \in BOOLEAN : FinishRelease(rearm)
+    \/ /\ rib.phase = "released"
+       /\ (RetrySend \/ DrainOwed \/ HeldChange \/ EndHold \/ \E k \in Keys : Owe(k) \/ NewHold(k))
+
+BaseNext == \/ \E k \in Moving : Inject(k) \/ Delete(k) \/ Learn(k) \/ SendAgain(k)
         \/ Expire
         \/ Block \/ Retry \/ Drain \/ Return \/ Drop(TRUE) \/ Drop(FALSE)
         \/ Arm \/ Resume \/ Release \/ GraceEnds
+
+Next == IF Resend THEN ResendNext ELSE BaseNext
 
 \* Independent expectations from current inputs and the receiver's own
 \* table. A candidate excuses only a stale helper row, never a refused
@@ -206,10 +277,21 @@ RemovedGone == \A p \in Settled, k \in Keys :
     IsLocal(p.wire[k]) /\ ~IsLocal(rib.local[k]) => Exception(p, k)
 InjectedKept == \A p \in Settled, k \in Keys :
     IsLocal(rib.local[k]) => p.wire[k] = rib.local[k]
-ReplayComplete == \A p \in Settled : rib.phase = "released" /\ ~rib.grace =>
+ReplayComplete == \A p \in Settled :
+    rib.phase = "released" /\ ~rib.grace =>
     /\ p.stale = {} /\ p.marker = "read"
     /\ p.wire = [k \in Keys |-> IF IsLocal(rib.local[k]) THEN rib.local[k]
                                   ELSE IF k \in rib.learned THEN "learned" ELSE "absent"]
+ForceWoken == Resend => (helper.force /\ rib.phase = "released" /\ helper.held = {}
+                        => ENABLED RetrySend)
+DebtOutlivesHold == Resend => (helper.debt \ helper.held # {}
+                              => ENABLED (RetrySend \/ DrainOwed))
+\* A hold cannot erase a pending send. Only a send retires a family, and none
+\* retires a held one, or a force while there is a hold.
+DebtKept == [][Resend =>
+    /\ LET paid == helper.debt \ helper'.debt
+       IN paid # {} => (RetrySend \/ DrainOwed) /\ paid \cap helper.held = {}
+    /\ helper.force /\ ~helper'.force => helper.held = {}]_<<rib, slow, helper>>
 MarkerLast == /\ ~helper.early /\ ~slow.view.early
               /\ helper.marker = "queued" => helper.queue = {}
 LearnedKept == helper.keepFlow => helper.wire["flow"] = "learned"

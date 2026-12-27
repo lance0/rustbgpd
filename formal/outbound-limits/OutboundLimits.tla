@@ -175,6 +175,37 @@ Recover ==
                         r == IF Owes(q) THEN q ELSE [q EXCEPT !.rebuilding = FALSE]
                     IN Put(IF c.cap = Max THEN Release(r) ELSE r)
 
+\* Zoom in on Recover, starting just after room opened. Keys are candidates
+\* before the final export check; table is the subset that passes. The clean
+\* client knows what it was sent. No edit or route change during this scan.
+RecoveryInit ==
+    /\ table \in SUBSET Keys /\ limit \in Limits
+    /\ counted = TRUE /\ grew = FALSE /\ marked = FALSE /\ edit = "partial"
+    /\ \E sent \in SUBSET table :
+        /\ Cardinality(sent) < limit
+        /\ c = [Client EXCEPT !.cap = limit, !.wire = sent, !.set = sent,
+                               !.blocking = TRUE, !.due = TRUE]
+
+\* Any order of the unsent keys. Stop after one more offer than fits.
+\* A limit denial proves the slots filled. Without one we cannot infer
+\* anything about the unvisited suffix, even if all the offers failed.
+Partial ==
+    LET unsent == Keys \ Admitted(c)
+        n == limit - Cardinality(Admitted(c)) + 1
+        stopped == Cardinality(unsent) >= n
+    IN \E offer \in SUBSET unsent :
+        /\ Cardinality(offer) = Min(n, Cardinality(unsent))
+        /\ \E p \in Commits(Recheck(c), offer \cap table, {}) :
+            /\ Step([p EXCEPT !.blocking = stopped,
+                              !.due = stopped /\ ~p.blocking /\ Omit # "no-whole"], table)
+            /\ UNCHANGED limit /\ edit' = "whole"
+
+\* Partial is the first step only. A queued second pass uses the ordinary
+\* whole-family recovery. No other service or external event can fill a gap.
+RecoveryNext == IF ~c.due THEN UNCHANGED <<table, c, limit, counted, grew, marked, edit>>
+                ELSE IF edit = "partial" THEN Partial ELSE Recover
+ScanEnds == c.due /\ edit = "whole" => ENABLED (RecoveryNext /\ ~c'.due)
+
 \* handle_peer_slow_state, recompute_update_group_inner: a client that is
 \* behind leaves its group and carries its possible withdrawals with it.
 Split ==
