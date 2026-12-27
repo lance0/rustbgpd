@@ -6114,7 +6114,11 @@ impl RibManager {
 
     /// Apply aggregated export-policy verdict rows to a peer's counters
     /// (integer adds — no per-(prefix × peer) prometheus lookups).
-    fn bump_export_counters(&mut self, peer: PeerId, rows: &[(Option<String>, PolicyAction, u64)]) {
+    pub(in crate::manager) fn bump_export_counters(
+        &mut self,
+        peer: PeerId,
+        rows: &[(Option<String>, PolicyAction, u64)],
+    ) {
         let mut stats = crate::update::NeighborPolicyStats::default();
         let series = self.peer_series(peer);
         for (policy, action, n) in rows {
