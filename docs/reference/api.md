@@ -3077,7 +3077,9 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 ```
 
 `ListRouteEvents` reads the same unicast route events that feed
-`WatchEvents`, but from a bounded 4096-event in-memory ring. Peer filters
+`WatchEvents`, but from a bounded 4096-event in-memory ring. `limit` selects
+the newest matching events and returns them oldest first. Omit `limit`, set
+it to 0, or ask for more than 4096 to get all retained matches. Peer filters
 match `peer_address`, `previous_peer_address`, and `target_peer_address`, so a
 peer-scoped query includes withdraws, best-path moves away from that peer, and
 routes filtered by that peer's export policy. Prefix filters are exact-match

@@ -2124,9 +2124,9 @@ attach to a profile.
 # A named timing profile. Intervals are milliseconds.
 [[bfd_profiles]]
 name = "fast"
-min_tx_interval = 300   # default 300, floor 100
-min_rx_interval = 300   # default 300, floor 100
-multiplier = 3          # default 3, min 2 (detection ≈ interval × multiplier)
+min_tx_interval = 300   # default 300, range 100–4,294,967 ms
+min_rx_interval = 300   # default 300, range 100–4,294,967 ms
+multiplier = 3          # default 3, range 2–255 (detection ≈ interval × multiplier)
 
 [[neighbors]]
 address = "10.0.0.2"
@@ -2468,7 +2468,7 @@ and unnumbered peering are unaffected.
 
 Peer groups are reusable neighbor templates defined at the top level under
 `[peer_groups.<name>]`. A neighbor can reference one with `peer_group = "..."`.
-The group name must contain a non-whitespace character.
+The group name must contain a non-whitespace character and fit in 1,024 UTF-8 bytes.
 Explicit neighbor settings win over peer-group settings. Peer-group definitions
 can also be managed at runtime through the gRPC `PeerGroupService`; successful
 mutations persist back to TOML.
@@ -3466,7 +3466,7 @@ receive_max = 3   # advertise and locally cap received paths per prefix
 |------------|---------|----------|---------|--------------------------------------------|
 | `receive`  | bool    | no       | false   | Accept multiple paths per prefix from peer  |
 | `send`     | bool    | no       | false   | Advertise multiple paths per prefix to peer |
-| `send_max` | integer | no       | —       | Max paths per prefix (omit for unlimited)   |
+| `send_max` | u32 | no       | —       | Max paths per prefix. Omit or set to 0 for no local limit. A peer's Paths-Limit still applies |
 | `receive_max` | integer | no    | —       | Experimental Paths-Limit preference and local Add-Path receive cap per prefix (unicast, VPN and labeled unicast; 1..=65535); omit or set 0 to advertise nothing and apply the default local cap of 1024 |
 
 When `receive` is true, the Add-Path capability (code 69) is advertised in
@@ -5951,7 +5951,7 @@ monitor = ["rib_in_pre", "rib_out_post"]   # + RFC 8671 Adj-RIB-Out
 
 | Field                | Type   | Required | Default | Description                          |
 |----------------------|--------|----------|---------|--------------------------------------|
-| `address`            | string | yes      | --      | Collector `host:port` socket address  |
+| `address`            | string | yes      | --      | Numeric `IP:port` (bracket IPv6). Each collector needs a distinct address and port pair |
 | `reconnect_interval` | u64   | no       | 30      | Maximum retry delay in seconds. After a failed connection attempt, rustbgpd waits 1 second, then doubles the delay on each failure up to this limit |
 | `monitor`            | array  | no       | `["rib_in_pre"]` | Route-monitoring streams: `rib_in_pre` (RFC 7854 pre-policy Adj-RIB-In), `rib_out_post` (RFC 8671 post-policy Adj-RIB-Out), and/or `loc_rib` (RFC 9069 Loc-RIB instance with collector-connect table sync) |
 | `version`            | u8     | no       | 3       | BMP wire version framed for this collector: `3` (RFC 7854) or `4` (BMPv4 TLV framing, see below) |
@@ -6141,8 +6141,8 @@ tls_key_file = "/etc/rustbgpd/client.key"    # required with tls_cert_file
 | `paths` | array | yes | -- | OpenConfig gNMI paths in xpath form — the same path surface the dial-in Subscribe server supports (see `docs/reference/gnmi.md`) |
 | `mode` | string | no | `"sample"` | `"sample"` (periodic resample) or `"on_change"` (event-driven from the live session-event stream; covers the `session-state` leaf) |
 | `sample_interval` | u64 | no | 10 | Seconds between samples in SAMPLE mode; values from 1 through 3600 are retained, while zero and values above 3600 are rejected |
-| `backoff_initial` | u64 | no | 1 | First reconnect delay in seconds; doubles per consecutive failure |
-| `backoff_max` | u64 | no | 30 | Reconnect delay cap in seconds |
+| `backoff_initial` | u64 | no | 1 | First reconnect delay in seconds. Must be positive. Doubles after each consecutive failure |
+| `backoff_max` | u64 | no | 30 | Reconnect delay cap in seconds. Must be at least `backoff_initial` |
 | `tls_ca_file` | string | no | -- | CA bundle (PEM path) verifying the collector's server certificate; setting it enables TLS |
 | `tls_cert_file` | string | no | -- | Client certificate (PEM path) for mutual TLS; requires `tls_key_file` + `tls_ca_file` |
 | `tls_key_file` | string | no | -- | Client private key (PEM path); required together with `tls_cert_file` |

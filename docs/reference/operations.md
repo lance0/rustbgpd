@@ -519,8 +519,9 @@ rbgp config confirm deploy-20260605-1
 rbgp config abort deploy-20260605-1
 ```
 
-Confirm handles must be non-empty, at most 128 characters, and free of control
-characters. `--confirm-timeout` requires `--confirm-id`; the daemon default is
+Use at most 128 characters for a confirm handle. Include at least one
+non-whitespace character and no control characters.
+`--confirm-timeout` requires `--confirm-id`; the daemon default is
 600 seconds and the maximum accepted timeout is 86400 seconds. The full window
 starts after Apply commits, so a large candidate does not consume its own
 confirmation time while it is still applying. Durable rollback authority is
@@ -3272,6 +3273,9 @@ histogram_quantile(0.95, sum by (instance, method, le) (
 
 ### HTTP probes
 
+Keep the HTTP request line within 8,192 bytes, including the newline.
+A longer line returns `400 Bad Request` with `Request Line Too Long`.
+
 The telemetry HTTP listener exposes these read-only paths:
 
 | Path | Success | Failure |
@@ -5431,8 +5435,9 @@ most recent. A panic at the same source location as the report the daemon
 wrote last writes no new report, so a recovered panic that repeats (an RTR
 client restarting on every retry) cannot push older reports out; it is still
 logged and counted every time. Each report is written to a temporary file and renamed into
-place, so a report is either complete or absent. `rbgp doctor` sweeps them into `crashes/`; a report in a bug
-ticket usually pinpoints the crash without a core dump.
+place, so a report is either complete or absent. `rbgp doctor` checks the
+10 newest reports and copies those no larger than 64 KiB into `crashes/`.
+A report in a bug ticket usually pinpoints the crash without a core dump.
 
 Attach the tarball to bug reports — the GitHub bug-report template asks
 for it.

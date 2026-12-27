@@ -1454,10 +1454,11 @@ Consequences:
   the missing `route.as-path.first`.
   Guards render calls source-level:
   `penalty(route.as-path.len, 10) >= route.med`.
-- **Budgets compound honestly.** The cost DP charges the fully-inlined
-  body per call site, against the same `MAX_APPLY_EXPANSION` /
-  `MAX_EVAL_COST` budgets as `apply` — a big body called from many
-  sites is rejected at compile time. Inlined bodies also consume
+- **Compile limits.** Expressions can nest up to 128 levels. Long chains of
+  arithmetic or Boolean operators count toward that depth. Each call site
+  counts the entire inlined body toward the same limits as `apply`: 100,000
+  IR nodes per policy (`MAX_APPLY_EXPANSION`) and 1,000,000 evaluation steps
+  per route (`MAX_EVAL_COST`). Inlined bodies also consume
   caller-frame binding slots (arguments + body lets + the result, per
   call site); a term whose calls exceed the 256-slot frame is a
   compile error at the term's span.
