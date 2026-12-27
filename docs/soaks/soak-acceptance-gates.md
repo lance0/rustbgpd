@@ -337,6 +337,56 @@ trip/timed-restart cycle every `TRIP_INTERVAL_SEC` (default 14 400 s →
 6/24 h) on the designated member (stub 0, `127.1.0.1`,
 `max_prefixes = routes + 50`, `max_prefix_restart_seconds = 120`).
 
+#### Shared live-table gates (scenarios 10 and 11)
+
+The route server runs one round per reload. The reflector distributes one
+round per started half hour across the hold, with at least three even in
+a smoke. Both need at least 16 peers and two IPv4 routes per peer to keep
+the restart sources outside the eight churners and allow partial replay.
+The default day gives 48 rounds, or 16 full/partial/empty GR rotations.
+Only completed rounds count. Missing, extra or out-of-order evidence fails.
+
+- Require every receiver's current eligible IPv4 keys and policy generation,
+  plus the IPv6 route from peer 3. Check the entire path on arrival, including
+  next hop, AS path, communities and reflector attributes. Withdrawals clear
+  membership. A base or IPv6 withdrawal is accepted only while the harness has
+  taken that source away, so withdrawing a route and announcing it again fails
+  even though the settled table is right. Freeze four churn blocks at a time
+  while the other four move; prove each block present and then absent on all
+  eligible receivers before refresh and after recovery. A subsequent replay
+  cannot excuse a missed change.
+  One churner also stops during the reload (RS), one as the slow
+  readers replay, and one while peer 3 is down. Each makes one more change
+  first, a withdrawal in odd rounds and an announcement in even ones, and every
+  receiver must hold that change before the block moves again.
+- Each single change must settle on every receiver within 5 s: a churn block, a
+  special or IPv6 route, a lost source, and the source's return. `settle_us` is
+  the slowest one of the round.
+- On the RS, two sources compete. Require the alternative for the client that
+  rejects the winner, selective suppression, and no control tags on export.
+  On the RR, two non-clients cannot reflect to each other; one Add-Path
+  receiver must keep the other path when the winner leaves.
+- Require a normal replay through End-of-RIB (EOR) and an enhanced replay
+  between start and end markers during churn. Require unread socket bytes
+  on both the throttled and stopped reader, then complete catch-up. While
+  blocked, `queued_bytes` records what the daemon's own writer still holds for
+  the stopped reader. It must be positive from 50,000 IPv4 prefixes; a smaller
+  replay fits in the kernel's socket buffers and proves only unread bytes.
+  Another client must see an IPv6 withdrawal within 1 s, the
+  unrelated update ceiling from scenario 2. This is one probe per round,
+  not a percentile or a service guarantee.
+- Drop TCP without Cease in order: peer 2 without GR, peer 3 with GR, peer 7
+  through LLGR promotion. Require withdrawal or retained paths as appropriate,
+  exact returning IPv4 and IPv6 base coverage at each negotiated EOR, and the intended
+  survivor set after replay and stale removal **before** restoring missing keys.
+  Peer 3's IPv6 route is retained, replayed and swept with its IPv4 routes.
+  Allow 60 s for a full replay or a timed promotion and 120 s overall per
+  returning peer (the connection deadline). Require one `live_down`/`live_up`
+  pair per peer followed by `live_round` with the right replay, receiver count,
+  positive backlogs and bounded wait. A recovery window spans the pair's
+  wall times plus one sample interval either side for scrape alignment.
+  Windows never authorize two missing peers. No other losses are permitted.
+
 Both bare-host flagship runners raise their own `RLIMIT_NOFILE` soft limit to
 `SOAK_NOFILE_SOFT` (default 65536, the soft value the shipped container unit
 and compose files pin) before the daemon is launched, and refuse to run if the
@@ -427,11 +477,11 @@ never as silent green.
 
 | Gate | Precommitted bound | Evidence | Refreshes under scenario via |
 |------|--------------------|----------|------------------------------|
-| Session floor | `established == 1000` on every post-warmup sample, EXCEPT exactly `999` inside a declared trip window (`announce_over` → `reestablished` ± one sample interval, from `cycles.log`) for the designated member only | sum of `bgp_peer_session_established` → CSV `established`; windows from `cycles.log` | Every trip flips the designated member 1→0→1; reload barriers fail the engine closed if any other session drops. |
+| Session floor | 1,000 after warmup; 999 allowed only in a recovery window or a trip (`announce_over` to `reestablished` ± one interval) | CSV `established` and `cycles.log` | Only the scheduled member may disconnect. |
 | Reload accounting exact | issued == barrier-verified complete; complete ≥ 0.9 × planned | `cycles.log` `reload N issued` (engine SIGHUP marker) / `reload N complete` (only after the engine's completion + marker barriers and integrity check pass) | Every reload cycle appends both lines; a reload whose barrier never completes stalls the engine's fail-closed watchdog. |
-| Trip accounting exact | executed == planned; per cycle the full evidence chain: breach counter reaches exactly N, hold-down countdown observed via `rbgp neighbor -j` (`max_prefix_restart_remaining_millis`, action `restart`), re-Established ≤ `max_prefix_restart_seconds` + 60 s after teardown, post-recovery `usage == routes`, `limit == max_prefixes`, `usage + headroom == limit`; zero unexpected latch-offs | `cycles.log` trip lines; `bgp_max_prefix_exceeded_total`, `bgp_max_prefix_usage/limit/headroom` (scope `aggregate`) | Each trip cycle drives breach → teardown → countdown → timed restart → compliant re-announce; the runner polls the CLI and metrics inside every window and fails closed on any missing link. |
+| Trip accounting exact | executed == planned; per cycle the full evidence chain: breach counter reaches exactly N, hold-down countdown observed via `rbgp neighbor -j` (`max_prefix_restart_remaining_millis`, action `restart`), re-Established no earlier than `max_prefix_restart_seconds` after teardown (less 1 s for whole-second log stamps) and at most 60 s after that, post-recovery `usage == routes`, `limit == max_prefixes`, `usage + headroom == limit`; zero unexpected latch-offs | `cycles.log` trip lines; `bgp_max_prefix_exceeded_total`, `bgp_max_prefix_usage/limit/headroom` (scope `aggregate`) | Each trip cycle drives breach → teardown → countdown → timed restart → compliant re-announce; the runner polls the CLI and metrics inside every window and fails closed on any missing link. |
 | Exceeded-counter exact | final `bgp_max_prefix_exceeded_total` == executed trips | CSV `max_prefix_exceeded_total` | Incremented once per deliberate breach; any spurious latch-off breaks the equality. |
-| Session-flap budget exact | flap delta over the run == executed trips (one per deliberate teardown) | sum of `bgp_session_flaps_total` → CSV `flaps_total` | Each trip teardown adds exactly one flap; reload cycles must add zero (the engine's per-reload `sessions_up` integrity check backs this). |
+| Session-flap budget exact | executed trips + 3 × planned live rounds | CSV `flaps_total` delta | One flap per planned teardown, none from reload itself. |
 | Peak RSS | < 3072 MB (rationale above) | daemon process-tree RSS → CSV `rss_mb` | Full-table re-advertisement on every reload; teardown/re-announce churn on every trip. |
 | RSS late-window slope | < 10 MB/h over the final 25 % of the run (evaluated only when that window ≥ 1 h; rationale above) | CSV `rss_mb` | Same. |
 | Intern-table late-window slope | < 100 entries/h over the same window (the scenario's attribute universe is fixed; reload re-interning must return to plateau) | `bgp_rib_attr_intern_global_size` → CSV `intern_size` | Every reload re-interns per-chain attributes; GC reclaims after transition. |
@@ -503,22 +553,13 @@ and scenario 11 below retain their own, different readiness gates.
 
 ### 11. Route-reflector flagship (reflection correctness under churn) — `run-soak-rr-flagship.sh` (`analyze-soak-rr-flagship.py`)
 
-The documented RR flagship shape on a bare-host daemon: 1000 real iBGP
-route-reflector-client sessions × 100 routes each (100 k total, the
-`docs/cookbook/route-reflector.md` / 1000-peer-scale-receipt shape),
-driven by the `bench/scale/reloadstall` engine's iBGP-RR mode
-(`RELOADSTALL_IBGP_RR_ASN`) with its steady churn running throughout.
-No SIGHUP reloads and no max-prefix trips — scenario 10 covers those;
-this receipt's job is the flagship-RR shape + churn + stability. The same
-fail-closed file-descriptor headroom precondition as scenario 10 applies, with
-the achieved limit recorded as `nofile_soft` in `run.json`; this scenario
-carries no management-plane load, so the runner's guard is the whole assertion. The
-24 h window is the engine's `RELOADSTALL_IBGP_RR_HOLD_SECS` hold (one
-fail-closed status line per minute), closed by the terminal
-reflected-delivery verification: every observer re-requests the
-daemon's Adj-RIB-Out with a Normal ROUTE_REFRESH and must complete its
-full-table-minus-own-slice bitmap exactly (99 900 non-self prefixes per
-observer).
+The RR flagship uses 1,000 real iBGP sessions × 100 IPv4 routes each
+(100 k total) against a bare-host daemon. Two peers are non-clients.
+The shared live-table gates in scenario 10 apply. There is no management
+load, policy reload or prefix-limit trip. Both flagship runners enforce
+descriptor headroom. During the 24 h hold the engine checks integrity at
+least every minute between rounds, then asks every observer for a fresh
+replay while churn continues. It checks the live table before and after.
 
 RSS bounds rationale: calibrated from the in-process rrharness
 flood-1000×100k receipt, which converges at 213 MiB manager-direct at
@@ -540,9 +581,9 @@ recorded and annotated as not evaluated — never silent green.
 
 | Gate | Precommitted bound | Evidence | Refreshes under scenario via |
 |------|--------------------|----------|------------------------------|
-| Session floor | `established == 1000` on every post-warmup sample, no exceptions (this scenario has no deliberate teardowns) | sum of `bgp_peer_session_established` → CSV `established` | Every churn UPDATE rides the sessions; the engine's per-minute hold check fails closed on any drop, and the sampler sees it within one interval. |
-| Session-flap budget exact | flap delta over the run == 0 | sum of `bgp_session_flaps_total` → CSV `flaps_total` | Any reconnect increments it; there is no legitimate source of flaps in this scenario. |
-| Terminal reflected-delivery exact | engine `rr_terminal_receipt`: `min_unique == max_unique == expected == 99 900`, `sessions_up == 1000`, `parse_errors == 0` — the load-bearing correctness gate | `cycles.log` `rr_terminal_receipt` line (engine fails closed on the same equality before emitting it; the analyzer re-checks independently) | The terminal ROUTE_REFRESH forces the daemon to re-send every observer's Adj-RIB-Out after 24 h of churn; a single lost, duplicated-as-missing, or mis-reflected prefix breaks the exact equality. |
+| Session floor | 1,000 after warmup; 999 allowed only in a recovery window | CSV `established` and `cycles.log` | Only the scheduled peer may disconnect. |
+| Session-flap budget exact | 3 × planned live rounds | CSV `flaps_total` delta | One per planned loss. |
+| Terminal reflected-delivery exact | 99,900 base routes per client, 99,800 per non-client, 1,000 sessions up, no parse errors | `rr_terminal_receipt` minimum and maximum after every client passes | No self routes or non-client to non-client reflection. |
 | Churn-cycle floor | final `churn_cycles` ≥ 0.5 × 64 × `SOAK_SECONDS` (8 churners × one flap message per 125 ms nominal; 0.5× tolerates timer drift + send backpressure, same rationale as scenario 3's floor), nondecreasing across hold lines | engine churn counter → `cycles.log` `rr_hold` lines + `rr_terminal_receipt` `churn_cycles` | Incremented on every churner announce/withdraw actually written to a live session; a wedged churner or dead session stalls it. |
 | Reflection under churn | churn add + withdraw propagate to the full fleet for the whole window | CSV `msgs_sent_total` strictly advancing across every adjacent sample, including warmup and the terminal window (1000-session fan-out of every churn flap) + the terminal gate above (a daemon that stopped reflecting cannot re-deliver an exact table) | Churners flap dedicated blocks every 125 ms; the daemon reflects each to 999 other clients. |
 | Max-prefix flat | `bgp_max_prefix_exceeded_total` == 0 on every sample (no bounds configured; any latch is spurious enforcement) | CSV `max_prefix_exceeded_total` | Column kept from the shared sampler; the scenario never breaches. |

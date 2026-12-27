@@ -169,14 +169,14 @@ class ManagementPlaneLoadContracts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, ".metrics.prom").write_text(
                 'bgp_session_flaps_total{peer="127.1.0.1"} 2\n'
-                'bgp_session_flaps_total{peer="127.1.0.13"} 7\n'
-                'bgp_session_flaps_total{peer="127.1.0.14"} 1\n'
+                'bgp_session_flaps_total{peer="127.1.0.17"} 7\n'
+                'bgp_session_flaps_total{peer="127.1.0.18"} 1\n'
             )
             for mode, total in (("0", "10"), ("1", "3")):
                 result = subprocess.check_output(
                     ["bash", "-c", 'source "$1"; prom_sum bgp_session_flaps_total "$CHURN_ADDR"',
                      "runner-flaps-test", str(runner)],
-                    env={**os.environ, "SOAK_NEIGHBOR_CHURN": mode, "SOAK_PEERS": "12",
+                    env={**os.environ, "SOAK_NEIGHBOR_CHURN": mode, "SOAK_PEERS": "16",
                          "RUN_DIR_OVERRIDE": tmp}, text=True,
                 )
                 self.assertEqual(result, total)
