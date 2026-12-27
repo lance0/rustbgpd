@@ -256,24 +256,6 @@ impl PeerManager {
         });
     }
 
-    /// Publish the loss of an Established session whose task ended without
-    /// reporting it, naming why the task ended. The transitions it did report
-    /// are published first, so each loss appears once and in order.
-    pub(super) fn publish_unreported_loss(&mut self, session_id: u64, cause: &str) {
-        self.drain_ready_session_lifecycle_notifications();
-        if self.established_sessions.remove(&session_id)
-            && let Some(peer) = self.peer_key_for_session(session_id)
-        {
-            self.publish_state_lifecycle_event(
-                &peer,
-                rustbgpd_transport::SessionRole::Primary,
-                Some(SessionState::Established),
-                SessionState::Idle,
-                Some(cause),
-            );
-        }
-    }
-
     pub(super) fn publish_notification_event(&mut self, event: TransportNotificationEvent) {
         let event_type = match event.direction {
             TransportNotificationDirection::Sent => SessionNotificationEventType::Sent,

@@ -107,7 +107,7 @@ async fn a_crashed_session_reports_its_loss_before_the_next_establishment() {
         &mut fixture.mgr,
         &counters,
         &[Established, Lost, Established],
-        "; session task crashed: panicked",
+        "; session task crashed",
     )
     .await;
     fixture.rib_task.abort();
@@ -124,7 +124,7 @@ async fn a_crashed_dynamic_session_reports_its_loss() {
         &mut fixture.mgr,
         &counters,
         &[Established, Lost, PeerRemoved],
-        "; session task crashed: panicked",
+        "; session task crashed",
     )
     .await;
     fixture.rib_task.abort();
@@ -197,6 +197,30 @@ async fn a_session_aborted_by_a_dampening_capacity_block_reports_its_loss() {
         &mut fixture.mgr,
         &counters,
         &[Established, Lost, PeerDisabled],
+        "; session task aborted before it reported its end",
+    )
+    .await;
+    fixture.rib_task.abort();
+}
+
+/// A failed key change aborts the primary in place: nothing replaces it yet.
+#[tokio::test]
+async fn a_session_aborted_in_place_reports_its_loss() {
+    let (mut fixture, _old, counters) = established().await;
+    fixture.mgr.peers[&key(SOURCE)]
+        .handle()
+        .abort_for_transport_safety();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while counters.flaps() < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_rows(
+        &mut fixture.mgr,
+        &counters,
+        &[Established, Lost],
         "; session task aborted before it reported its end",
     )
     .await;

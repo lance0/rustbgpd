@@ -529,7 +529,6 @@ impl PeerManager {
             debug!(peer = %peer_addr, session_id, ?role, "ignoring task exit of unknown session");
             return;
         };
-        self.publish_unreported_loss(session_id, &format!("session task crashed: {cause}"));
         let Some(managed) = self.peers.get(&peer_key) else {
             return;
         };
@@ -1913,11 +1912,6 @@ impl PeerManager {
         // A detached session still owns its final loss, and the establishment
         // before it if that was still queued, but no longer controls discovery
         // state for the interface or its replacement.
-        if *new == rustbgpd_fsm::SessionState::Established {
-            self.established_sessions.insert(session_id);
-        } else {
-            self.established_sessions.remove(&session_id);
-        }
         self.publish_state_lifecycle_event(&peer_key, role, *old, *new, teardown_cause.as_deref());
     }
 
