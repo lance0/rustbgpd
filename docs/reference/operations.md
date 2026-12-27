@@ -3291,7 +3291,10 @@ its request line do not wait for the daemon's workers, so `/livez` and
 `/metrics` answer while those workers are saturated. `/readyz` still asks
 PeerManager and the RIB, which run on the daemon runtime: if they cannot be
 scheduled, it returns `503` once the 200 ms deadline passes. The listener costs
-one OS thread, plus a short-lived blocking thread while a scrape renders.
+one OS thread, plus a short-lived thread while a scrape renders. If the OS
+refuses to start the render thread, `/metrics` returns `500` and logs
+`cannot start metrics renderer`. The next scrape tries again. Check the
+service's thread and process limits.
 
 `/readyz` does not bound route-processing latency. While the RIB actor runs
 a long checkpointed operation, it answers the readiness lane between
