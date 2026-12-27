@@ -110,6 +110,46 @@ running values, `rbgp config diff` keeps naming the edited field (for example
 the daemon restarts. See the
 [reload matrix](../reference/reload-matrix.md#rpki-bmp-mrt).
 
+## Check both reflectors against one policy source
+
+Render a candidate for each host from the same revision. Keep each host's
+router ID, listeners and state directory in its own render. On **each** host,
+run these commands against its local socket:
+
+```bash
+rbgp health
+rbgp config diff candidate.toml
+rbgp config effective
+rbgp -j rib --prefix 198.51.100.0/24 --explain
+```
+
+Check the running version in `health` and record the build or image digest
+during a [rolling upgrade](../how-to/deployment.md#upgrade). Two builds can
+report the same version. For a binary install, run `sha256sum` on each
+executable before starting it. `config diff` compares **one running daemon** to its
+candidate: exit 0 means no actionable changes, 1 means differences, 2 means
+the check failed. After the first apply, expect 0 there and 1 on the waiting
+host. If the second refuses the change, stop. Check the effective policy on
+each side and inspect what the client received. An abort or rollback on one
+host leaves the other alone. Review a fresh plan on the host you change next.
+
+For a prefix with two paths, compare `best_route`, `best_reason` and the
+losing candidates. With the same inputs, rustbgpd's
+[unicast selection](../explanation/design.md) does not prefer the oldest
+announcement. For example, `lower_bgp_identifier` can pick the same peer
+even when the paths arrived in opposite orders. Check validation state and
+cluster lists before blaming arrival order. A session between reflectors
+can give one a candidate via the other; a reflector rejects a path that
+already lists its own cluster. Matching global winners alone do not prove
+that a given client received both copies.
+
+Check `rbgp rib advertised 192.0.2.13` on each reflector for that client.
+For a [mechanical comparison](../how-to/ribdiff.md), use `rbgp diff advertised`
+against the other reflector's snapshot with an explicit `--neighbor` for
+each client. Use `rbgp diff snapshots` on two post-policy BMP captures
+converted to snapshots to compare ORIGINATOR_ID and CLUSTER_LIST too.
+Different cluster IDs can give different lists even for the same path.
+
 ## Risky edits: commit-confirm
 
 For anything you would want auto-rolled-back if you cut yourself off,
