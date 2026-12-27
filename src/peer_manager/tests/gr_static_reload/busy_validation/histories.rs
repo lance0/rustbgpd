@@ -355,6 +355,14 @@ impl Side {
         .is_ok()
     }
 
+    /// Wait until the session can take another import policy: without Route
+    /// Refresh that is from the peer's End-of-RIB on.
+    async fn await_policy_change(&self) {
+        if !self.shape.route_refresh {
+            kept_input::await_end_of_rib(&self.mgr).await;
+        }
+    }
+
     async fn apply(&mut self, chain: usize) -> bool {
         let (import_policy, export_policy) = self.chain_policy(chain);
         let applied = Box::pin(
@@ -450,9 +458,7 @@ async fn busy_change(
     held.publication.join().unwrap();
     if closes {
         counts[3] += 1;
-        if busy.mgr.peers[&key(SOURCE)].session_id() == old {
-            await_back_to_idle(&mut busy.mgr, old).await;
-        }
+        await_back_to_idle(&mut busy.mgr, old).await;
         busy.connect().await;
     }
     if let (2, Some(chain)) = (order, policy) {
@@ -462,6 +468,7 @@ async fn busy_change(
         counts[2] += 1;
         // An edit whose undo could not be confirmed is repeated.
         if !ok && busy.mgr.peers[&key(SOURCE)].import_install_unknown {
+            busy.await_policy_change().await;
             assert!(busy.apply(chain).await, "the repeated edit applies");
         }
         if busy.chain != free.chain {
@@ -517,6 +524,7 @@ async fn history(shape: Shape, seed: u64, steps: usize) -> Counts {
                 counts[2] += 1;
                 let chain = random.below(CHAINS.len());
                 for side in [&mut busy, &mut free] {
+                    side.await_policy_change().await;
                     if !side.apply(chain).await {
                         assert!(side.apply(chain).await, "seed {seed} {log:?}");
                     }

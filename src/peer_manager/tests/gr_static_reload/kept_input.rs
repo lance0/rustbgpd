@@ -72,6 +72,12 @@ async fn kept(f: &Retained) -> (bool, usize) {
 }
 
 async fn kept_by(mgr: &PeerManager) -> (bool, usize) {
+    let page = page(mgr).await;
+    (page.enabled, page.routes.len())
+}
+
+/// What the running session answers about the routes it keeps.
+async fn page(mgr: &PeerManager) -> rustbgpd_transport::PrePolicyPage {
     let (reply, answer) = oneshot::channel();
     mgr.peers[&key(SOURCE)]
         .handle()
@@ -84,8 +90,24 @@ async fn kept_by(mgr: &PeerManager) -> (bool, usize) {
         })
         .await
         .unwrap();
-    let page = answer.await.unwrap();
-    (page.enabled, page.routes.len())
+    answer.await.unwrap()
+}
+
+/// Wait for the peer's IPv4 End-of-RIB. After a graceful restart its import
+/// policy cannot run over kept routes before that, and a peer without Route
+/// Refresh refuses the change.
+pub(super) async fn await_end_of_rib(mgr: &PeerManager) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let families = page(mgr).await.families;
+            if families.iter().any(|f| f.afi == Afi::Ipv4 && f.end_of_rib) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the peer's End-of-RIB arrives");
 }
 
 #[tokio::test]
@@ -108,6 +130,39 @@ async fn a_reload_changes_the_import_policy_of_a_peer_without_route_refresh() {
         "{outcome:?}"
     );
     f.observer.await_advertised(prefix()).await;
+    assert_eq!(f.mgr.peers[&key(SOURCE)].session_id(), session);
+    f.rib_task.abort();
+}
+
+/// After a graceful restart the RIB still holds routes the session did not
+/// keep, so the change is refused until End-of-RIB.
+#[tokio::test]
+async fn after_a_restart_the_same_reload_waits_for_end_of_rib() {
+    let (mut f, source) = established(true).await;
+    let old = f.mgr.peers[&key(SOURCE)].session_id();
+    drop(source);
+    await_back_to_idle(&mut f.mgr, old).await;
+    let (mut source, session) =
+        Box::pin(establish_source_with(&mut f.mgr, graceful_open(SOURCE_ASN))).await;
+
+    for _ in 0..2 {
+        let outcome = Box::pin(reload(&mut f, true, "block")).await;
+        assert!(
+            format!("{outcome:?}").contains("did not negotiate Route Refresh"),
+            "{outcome:?}"
+        );
+        assert_eq!(loc_rib_count(&f.rib_tx).await, 1);
+    }
+
+    send_bgp_message(&mut source, &peer_update([198, 51, 100, 0], None)).await;
+    send_bgp_message(&mut source, &restart_reconnect::end_of_rib()).await;
+    await_end_of_rib(&f.mgr).await;
+    let outcome = Box::pin(reload(&mut f, true, "block")).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    await_loc_rib_count(&f.rib_tx, 0).await;
     assert_eq!(f.mgr.peers[&key(SOURCE)].session_id(), session);
     f.rib_task.abort();
 }
