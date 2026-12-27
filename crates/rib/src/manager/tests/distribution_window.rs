@@ -1233,7 +1233,7 @@ async fn open_stale(o: &mut Oracle, stale: Stale) -> (u64, Duration, RibUpdate) 
                     vec![rustbgpd_wire::LlgrFamily {
                         afi: v4.0,
                         safi: v4.1,
-                        forwarding_preserved: false,
+                        forwarding_preserved: true,
                         stale_time: 1_000,
                     }]
                 } else {

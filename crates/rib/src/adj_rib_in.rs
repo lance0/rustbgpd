@@ -2301,20 +2301,21 @@ impl AdjRibIn {
     }
 
     /// Whether End-of-RIB still has unicast routes of `family` to remove:
-    /// LLGR-stale ones, or with `gr` GR-stale ones. A locally tagged route is
-    /// LLGR-stale: whatever ends that state also removes the tag.
-    pub(crate) fn owes_end_of_rib(&self, family: (Afi, Safi), gr: bool) -> bool {
-        self.retained_family_len(family, true) != 0
+    /// with `llgr` LLGR-stale ones, with `gr` GR-stale ones. A locally tagged
+    /// route is LLGR-stale: whatever ends that state also removes the tag.
+    pub(crate) fn owes_end_of_rib(&self, family: (Afi, Safi), gr: bool, llgr: bool) -> bool {
+        (llgr && self.retained_family_len(family, true) != 0)
             || (gr && self.retained_family_len(family, false) != 0)
     }
 
-    /// End-of-RIB for one unicast prefix: remove its LLGR-stale and, with
-    /// `gr`, GR-stale paths, and clear the local LLGR tag of the others.
-    /// Returns whether any path changed.
+    /// End-of-RIB for one unicast prefix: with `gr` remove its GR-stale paths,
+    /// with `llgr` its LLGR-stale ones, and clear the local LLGR tag of the
+    /// others. Returns whether any path changed.
     pub(crate) fn finish_prefix_stale(
         &mut self,
         prefix: &Prefix,
         gr: bool,
+        llgr: bool,
         checkpoint: &mut impl FnMut(),
     ) -> bool {
         let Some(paths) = self.prefix_index.get(prefix) else {
@@ -2327,9 +2328,9 @@ impl AdjRibIn {
                 continue;
             };
             let key = (*prefix, path_id);
-            if route.is_llgr_stale || (gr && route.is_stale) {
+            if (llgr && route.is_llgr_stale) || (gr && route.is_stale) {
                 stale.push(key);
-            } else if self.llgr_stale_local_tags.contains_key(&key) {
+            } else if llgr && self.llgr_stale_local_tags.contains_key(&key) {
                 tagged.push(key);
             }
         }
@@ -6520,7 +6521,8 @@ mod tests {
             .collect();
         prefixes.sort_unstable();
         prefixes.dedup();
-        let mut finish = |prefix: &Prefix| paged.finish_prefix_stale(prefix, true, &mut || {});
+        let mut finish =
+            |prefix: &Prefix| paged.finish_prefix_stale(prefix, true, true, &mut || {});
         let mut first = prefixes.clone();
         first.retain(&mut finish);
         assert_eq!(first, changed, "{family:?}");

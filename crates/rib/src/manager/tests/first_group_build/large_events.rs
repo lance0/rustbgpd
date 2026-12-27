@@ -448,7 +448,7 @@ fn restart_without_replay(m: &mut RibManager, peer: PeerId) {
         peer_restart_state: true,
         peer_gr_helper: true,
         peer_restart_time: 10,
-        peer_gr_families: ipv4_sendable(),
+        peer_gr_families: preserved(ipv4_sendable()),
         peer_enhanced_refresh: false,
         peer_llgr_families: vec![],
         local_llgr_stale_time: 0,
@@ -1049,7 +1049,7 @@ fn mark_stale_peer(manager: &mut RibManager, peer: PeerId, llgr: bool) {
             vec![rustbgpd_wire::LlgrFamily {
                 afi: Afi::Ipv4,
                 safi: Safi::Unicast,
-                forwarding_preserved: false,
+                forwarding_preserved: true,
                 stale_time: 3600,
             }]
         } else {

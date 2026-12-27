@@ -63,12 +63,15 @@ pub(super) struct RetentionMark {
     inherit: Option<u32>,
 }
 
-/// The unicast family an End-of-RIB resolves. Its LLGR-stale routes end.
+/// The unicast family whose stale routes end, at its End-of-RIB or because the
+/// new OPEN did not preserve them.
 #[derive(Clone, Copy)]
 pub(super) struct EndOfRibSweep {
     pub(super) family: (Afi, Safi),
-    /// The GR phase: GR-stale routes end too.
+    /// GR-stale routes end.
     pub(super) gr: bool,
+    /// LLGR-stale routes end. Only an OPEN can keep them.
+    pub(super) llgr: bool,
     /// The original LLST ran out first. The wait for End-of-RIB goes on.
     pub(super) expiry: bool,
 }
@@ -1231,7 +1234,7 @@ impl RibManager {
         for prefix in page {
             visit();
             let deleted = match (work.end_of_rib, &work.mark) {
-                (Some(sweep), _) => rib.finish_prefix_stale(&prefix, sweep.gr, visit),
+                (Some(sweep), _) => rib.finish_prefix_stale(&prefix, sweep.gr, sweep.llgr, visit),
                 (None, Some(mark)) => {
                     let keep = mark.keep_gr_stale.contains(&prefix_family(&prefix));
                     rib.mark_prefix_stale(&prefix, keep, mark.inherit, visit)
@@ -1268,7 +1271,7 @@ impl RibManager {
             }
         }
         if let Some(sweep) = work.end_of_rib {
-            work.done |= !rib.owes_end_of_rib(sweep.family, sweep.gr);
+            work.done |= !rib.owes_end_of_rib(sweep.family, sweep.gr, sweep.llgr);
         }
         if skipped {
             self.wake_fib_candidates();
@@ -2025,7 +2028,7 @@ impl RibManager {
             return None;
         }
         let rib = self.ribs.get(&peer)?;
-        rib.owes_end_of_rib(family, self.llst_ends_gr_stale(peer, family))
+        rib.owes_end_of_rib(family, self.llst_ends_gr_stale(peer, family), true)
             .then(|| self.retained_input_refusal(rib).map_or(Ok(()), Err))
     }
 
@@ -2036,6 +2039,7 @@ impl RibManager {
         let sweep = EndOfRibSweep {
             family,
             gr: self.llst_ends_gr_stale(peer, family),
+            llgr: true,
             expiry: true,
         };
         self.retire_expired_llst(peer, &[family], self.current_session_id(peer));

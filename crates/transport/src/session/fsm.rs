@@ -1683,11 +1683,7 @@ impl PeerSession {
                             )
                         });
                     let peer_restart_time = neg.peer_restart_time;
-                    let peer_gr_families = neg
-                        .peer_gr_families
-                        .iter()
-                        .map(|family| (family.afi, family.safi))
-                        .collect();
+                    let peer_gr_families = neg.peer_gr_families.clone();
                     // This value only tells the RIB whether to wait for
                     // BoRR/EoRR after WE request a refresh; we request only
                     // from peers with basic Route Refresh, so an enhanced-only

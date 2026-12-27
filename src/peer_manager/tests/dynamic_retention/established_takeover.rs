@@ -160,7 +160,7 @@ fn gr_open(asn: u32, router_id: Ipv4Addr, hold_time: u16, restart_time: u16) -> 
                 families: vec![GracefulRestartFamily {
                     afi: Afi::Ipv4,
                     safi: Safi::Unicast,
-                    forwarding_preserved: false,
+                    forwarding_preserved: true,
                 }],
             },
         ],
@@ -1036,7 +1036,7 @@ async fn long_lived_only_member_takes_over_and_keeps_its_routes() {
             rustbgpd_wire::LlgrFamily {
                 afi: Afi::Ipv4,
                 safi: Safi::Unicast,
-                forwarding_preserved: false,
+                forwarding_preserved: true,
                 stale_time: 300,
             },
         ]));

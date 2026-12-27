@@ -140,7 +140,11 @@ async fn register_newer(rib_tx: &mpsc::Sender<RibUpdate>, peer: PeerId, session_
             peer_restart_state: false,
             peer_gr_helper: false,
             peer_restart_time: 120,
-            peer_gr_families: vec![family],
+            peer_gr_families: vec![rustbgpd_wire::GracefulRestartFamily {
+                afi: family.0,
+                safi: family.1,
+                forwarding_preserved: true,
+            }],
             peer_enhanced_refresh: true,
             peer_llgr_families: vec![],
             local_llgr_stale_time: 0,

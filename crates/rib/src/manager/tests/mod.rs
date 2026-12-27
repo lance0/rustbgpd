@@ -632,6 +632,19 @@ fn ipv4_sendable() -> Vec<(Afi, Safi)> {
     vec![(Afi::Ipv4, Safi::Unicast)]
 }
 
+/// A GR capability's `families`, each with the Forwarding State bit.
+fn preserved(
+    families: impl IntoIterator<Item = (Afi, Safi)>,
+) -> Vec<rustbgpd_wire::GracefulRestartFamily> {
+    (families.into_iter())
+        .map(|(afi, safi)| rustbgpd_wire::GracefulRestartFamily {
+            afi,
+            safi,
+            forwarding_preserved: true,
+        })
+        .collect()
+}
+
 /// A startup waiter that negotiates `families` but takes no exports. Keep
 /// it out of the receiver set without erasing its inbound tables.
 fn receive_only_waiter(peer: PeerId, session_id: u64, families: &[(Afi, Safi)]) -> [RibUpdate; 3] {
@@ -642,7 +655,7 @@ fn receive_only_waiter(peer: PeerId, session_id: u64, families: &[(Afi, Safi)]) 
             peer_restart_state: false,
             peer_gr_helper: true,
             peer_restart_time: 120,
-            peer_gr_families: families.to_vec(),
+            peer_gr_families: preserved(families.to_vec()),
             peer_enhanced_refresh: true,
             peer_llgr_families: vec![],
             local_llgr_stale_time: 0,
@@ -2016,7 +2029,7 @@ fn gr_with_llgr(
             .map(|(afi, safi)| rustbgpd_wire::LlgrFamily {
                 afi,
                 safi,
-                forwarding_preserved: false,
+                forwarding_preserved: true,
                 stale_time: llgr_stale_time,
             })
             .collect(),

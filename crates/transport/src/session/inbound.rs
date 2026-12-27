@@ -2419,8 +2419,10 @@ impl PeerSession {
     }
 
     /// The RIB, not this TCP session, owns routes retained from the old
-    /// connection. Its `PeerUp` keeps listed GR/LLGR families until their
-    /// End-of-RIB. A retained connection can reconnect with the R-bit clear.
+    /// connection. Its `PeerUp` keeps the GR/LLGR families listed with their
+    /// forwarding bit until End-of-RIB. The bit is not read here: a yes for a
+    /// family that the RIB no longer holds costs nothing but a needless
+    /// withdrawal. A retained connection can reconnect with the R-bit clear.
     /// With Graceful Restart off here nothing is retained, so the peer's R-bit
     /// alone means nothing.
     /// Shared with the disconnect decision: a family this session accepted

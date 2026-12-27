@@ -1517,7 +1517,7 @@ async fn evpn_llgr_gr_timer_promotes_to_llgr_stale() {
         peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
             afi: Afi::L2Vpn,
             safi: Safi::Evpn,
-            forwarding_preserved: false,
+            forwarding_preserved: true,
             stale_time: 3600,
         }],
         llgr_stale_time: 7200,
@@ -1586,7 +1586,7 @@ async fn evpn_llgr_timer_sweeps_llgr_stale_routes() {
         peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
             afi: Afi::L2Vpn,
             safi: Safi::Evpn,
-            forwarding_preserved: false,
+            forwarding_preserved: true,
             stale_time: 10,
         }],
         llgr_stale_time: 10,
@@ -1655,7 +1655,7 @@ async fn evpn_llgr_eor_clears_llgr_stale() {
         peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
             afi: Afi::L2Vpn,
             safi: Safi::Evpn,
-            forwarding_preserved: false,
+            forwarding_preserved: true,
             stale_time: 3600,
         }],
         llgr_stale_time: 3600,
@@ -1782,7 +1782,7 @@ async fn evpn_gr_no_llgr_community_drops_route_on_promotion() {
         peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
             afi: Afi::L2Vpn,
             safi: Safi::Evpn,
-            forwarding_preserved: false,
+            forwarding_preserved: true,
             stale_time: 3600,
         }],
         llgr_stale_time: 3600,
@@ -3968,7 +3968,7 @@ async fn evpn_sessions_synced_waits_for_selection_deferral_release() {
                 peer_restart_state: false,
                 peer_gr_helper: true,
                 peer_restart_time: 120,
-                peer_gr_families: evpn_sendable(),
+                peer_gr_families: preserved(evpn_sendable()),
                 peer_enhanced_refresh: true,
                 peer_llgr_families: Vec::new(),
                 local_llgr_stale_time: 0,

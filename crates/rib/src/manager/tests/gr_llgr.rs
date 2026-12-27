@@ -739,7 +739,7 @@ async fn llgr_gr_timer_promotes_to_llgr_stale() {
         peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
-            forwarding_preserved: false,
+            forwarding_preserved: true,
             stale_time: 3600,
         }],
         llgr_stale_time: 7200,
@@ -800,7 +800,7 @@ async fn llgr_timer_sweeps_llgr_stale_routes() {
         peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
-            forwarding_preserved: false,
+            forwarding_preserved: true,
             stale_time: 10,
         }],
         llgr_stale_time: 10,
@@ -863,7 +863,7 @@ async fn llgr_eor_clears_llgr_stale() {
         peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
-            forwarding_preserved: false,
+            forwarding_preserved: true,
             stale_time: 3600,
         }],
         llgr_stale_time: 3600,
@@ -991,7 +991,7 @@ async fn late_end_of_rib_after_llgr_promotion_from_a_registered_session() {
         peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
-            forwarding_preserved: false,
+            forwarding_preserved: true,
             stale_time: 3600,
         }],
         llgr_stale_time: 3600,
@@ -1065,7 +1065,7 @@ async fn llgr_peer_down_aborts_llgr() {
         peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
-            forwarding_preserved: false,
+            forwarding_preserved: true,
             stale_time: 3600,
         }],
         llgr_stale_time: 3600,
@@ -1244,7 +1244,7 @@ async fn llgr_reestablish_uses_captured_stale_routes_time() {
         peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
-            forwarding_preserved: false,
+            forwarding_preserved: true,
             stale_time: 3600,
         }],
         llgr_stale_time: 3600,
@@ -1283,7 +1283,7 @@ async fn llgr_expiry_sweep_drops_llgr_peer_config() {
         peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
-            forwarding_preserved: false,
+            forwarding_preserved: true,
             stale_time: 10,
         }],
         llgr_stale_time: 10,
@@ -1406,7 +1406,7 @@ async fn llgr_expiry_without_reestablish_releases_peer_state() {
         peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
-            forwarding_preserved: false,
+            forwarding_preserved: true,
             stale_time: 10,
         }],
         llgr_stale_time: 10,
@@ -1668,7 +1668,7 @@ async fn ungrouped_llgr_promotion_keeps_rr_client_route_advertised() {
         peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
             afi: family.0,
             safi: family.1,
-            forwarding_preserved: false,
+            forwarding_preserved: true,
             stale_time: 600,
         }],
         llgr_stale_time: 600,
@@ -1852,7 +1852,7 @@ fn check_nonclient_replay(safi: Safi, old: bool, new: bool, receiver: Receiver) 
             peer_restart_state: supersedes.is_some(),
             peer_gr_helper: true,
             peer_restart_time: 120,
-            peer_gr_families: vec![family],
+            peer_gr_families: preserved([family]),
             peer_enhanced_refresh: false,
             peer_llgr_families: vec![],
             local_llgr_stale_time: 0,
@@ -2128,13 +2128,13 @@ async fn llgr_mixed_stale_times_sweep_per_family() {
             rustbgpd_wire::LlgrFamily {
                 afi: Afi::Ipv4,
                 safi: Safi::Unicast,
-                forwarding_preserved: false,
+                forwarding_preserved: true,
                 stale_time: 10,
             },
             rustbgpd_wire::LlgrFamily {
                 afi: Afi::Ipv4,
                 safi: Safi::MplsVpn,
-                forwarding_preserved: false,
+                forwarding_preserved: true,
                 stale_time: 60,
             },
         ],
@@ -2765,7 +2765,7 @@ async fn deferred_retention_peer(
             vec![rustbgpd_wire::LlgrFamily {
                 afi: Afi::Ipv4,
                 safi: Safi::FlowSpec,
-                forwarding_preserved: false,
+                forwarding_preserved: true,
                 stale_time: 10,
             }]
         } else {
@@ -2960,14 +2960,14 @@ fn reconnect_with_llgr_stale_time(
         peer_restart_state: false,
         peer_gr_helper: true,
         peer_restart_time: 120,
-        peer_gr_families: gr_families.to_vec(),
+        peer_gr_families: preserved(gr_families.to_vec()),
         peer_enhanced_refresh: false,
         peer_llgr_families: llgr_families
             .iter()
             .map(|&(afi, safi)| rustbgpd_wire::LlgrFamily {
                 afi,
                 safi,
-                forwarding_preserved: false,
+                forwarding_preserved: true,
                 stale_time,
             })
             .collect(),
@@ -3766,7 +3766,7 @@ async fn llgr_only_family_with_zero_stale_time_is_withdrawn_at_session_down() {
     let llgr_family = |(afi, safi): (Afi, Safi), stale_time| rustbgpd_wire::LlgrFamily {
         afi,
         safi,
-        forwarding_preserved: false,
+        forwarding_preserved: true,
         stale_time,
     };
     manager.handle_update(RibUpdate::PeerGracefulRestart {
@@ -3966,7 +3966,7 @@ async fn gr_family_with_zero_llst_is_purged_at_gr_expiry() {
     let llgr_family = |(afi, safi): (Afi, Safi), stale_time| rustbgpd_wire::LlgrFamily {
         afi,
         safi,
-        forwarding_preserved: false,
+        forwarding_preserved: true,
         stale_time,
     };
     manager.handle_update(RibUpdate::PeerGracefulRestart {
@@ -4222,7 +4222,7 @@ async fn end_of_rib_family_scope_leaves_nothing_for_a_full_pass() {
         peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
-            forwarding_preserved: false,
+            forwarding_preserved: true,
             stale_time: 3600,
         }],
         llgr_stale_time: 3600,

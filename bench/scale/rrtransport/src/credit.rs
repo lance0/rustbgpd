@@ -731,7 +731,14 @@ async fn source_session_up(
             peer_restart_state,
             peer_gr_helper: true,
             peer_restart_time: 120,
-            peer_gr_families: gr_families.clone(),
+            peer_gr_families: gr_families
+                .iter()
+                .map(|&(afi, safi)| rustbgpd_wire::GracefulRestartFamily {
+                    afi,
+                    safi,
+                    forwarding_preserved: true,
+                })
+                .collect(),
             peer_enhanced_refresh: true,
             peer_llgr_families: Vec::new(),
             local_llgr_stale_time: 0,

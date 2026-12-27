@@ -53,7 +53,7 @@ fn connect_as(
         peer_restart_state: restarting,
         peer_gr_helper: helper,
         peer_restart_time: 120,
-        peer_gr_families: vec![V4, V6],
+        peer_gr_families: preserved([V4, V6]),
         peer_enhanced_refresh: true,
         peer_llgr_families: vec![],
         local_llgr_stale_time: 0,

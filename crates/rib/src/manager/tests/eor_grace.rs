@@ -723,7 +723,7 @@ async fn late_family_marker_retry_and_selection_release_respect_the_hold() {
             peer_gr_families, ..
         } = &mut messages[0]
         {
-            *peer_gr_families = vec![V4];
+            *peer_gr_families = preserved([V4]);
         }
         (messages, rx)
     };
@@ -760,7 +760,7 @@ async fn selection_released_refresh_behind_the_grace_hold_sends_one_end_of_rib()
         peer_gr_families, ..
     } = &mut messages[0]
     {
-        *peer_gr_families = vec![V4];
+        *peer_gr_families = preserved([V4]);
     }
     for message in messages {
         manager.handle_update(message);

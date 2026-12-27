@@ -605,14 +605,14 @@ impl Offer {
             Self::Restart => vec![restart(vec![rustbgpd_wire::GracefulRestartFamily {
                 afi: Afi::Ipv4,
                 safi: Safi::Unicast,
-                forwarding_preserved: false,
+                forwarding_preserved: true,
             }])],
             Self::LongLivedOnly => vec![
                 restart(Vec::new()),
                 Capability::LongLivedGracefulRestart(vec![rustbgpd_wire::LlgrFamily {
                     afi: Afi::Ipv4,
                     safi: Safi::Unicast,
-                    forwarding_preserved: false,
+                    forwarding_preserved: true,
                     stale_time: 3600,
                 }]),
             ],

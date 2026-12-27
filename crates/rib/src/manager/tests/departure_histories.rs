@@ -982,7 +982,7 @@ impl History {
             .map(|&(afi, safi)| rustbgpd_wire::LlgrFamily {
                 afi,
                 safi,
-                forwarding_preserved: false,
+                forwarding_preserved: true,
                 stale_time: 20,
             })
             .collect();
@@ -1013,6 +1013,17 @@ impl History {
             }
             return;
         }
+        // Families without the Forwarding State bit lose their stale routes
+        // before the new session sends anything, so no End-of-RIB is needed.
+        let mut lost = Vec::new();
+        match self.rng.next(4) {
+            0 => lost = FAMILIES.to_vec(),
+            1 => lost.extend(FAMILIES.iter().filter(|_| self.rng.next(2) == 0)),
+            _ => {}
+        }
+        if !lost.is_empty() {
+            self.open_without_state(source, &lost).await;
+        }
         self.source_up(source).await;
         let mut live = std::mem::take(&mut self.sources[source].live);
         if self.rng.next(2) == 0 {
@@ -1026,7 +1037,7 @@ impl History {
             self.source_down(source).await;
             return;
         }
-        for (afi, safi) in FAMILIES {
+        for (afi, safi) in FAMILIES.into_iter().filter(|family| !lost.contains(family)) {
             self.side
                 .send(RibUpdate::EndOfRib {
                     peer: peer_v4(SOURCES[source]),
@@ -1036,6 +1047,43 @@ impl History {
                 })
                 .await;
         }
+    }
+
+    /// The OPEN of the next session of `source`, whose forwarding bits for GR
+    /// and LLGR are clear for the `lost` families.
+    async fn open_without_state(&mut self, source: usize, lost: &[(Afi, Safi)]) {
+        let session = if source == 2 {
+            self.side.clients[SOURCE_CLIENT].session
+        } else {
+            self.sources[source].session
+        };
+        let mut open = RibUpdate::SetPeerGracefulRestartContext {
+            peer: peer_v4(SOURCES[source]),
+            session_id: session + 1,
+            peer_restart_state: true,
+            peer_gr_helper: true,
+            peer_restart_time: 30,
+            peer_gr_families: preserved(FAMILIES),
+            peer_enhanced_refresh: false,
+            peer_llgr_families: FAMILIES
+                .map(|family| rustbgpd_wire::LlgrFamily {
+                    afi: family.0,
+                    safi: family.1,
+                    forwarding_preserved: !lost.contains(&family),
+                    stale_time: 20,
+                })
+                .to_vec(),
+            local_llgr_stale_time: 20,
+        };
+        if let RibUpdate::SetPeerGracefulRestartContext {
+            peer_gr_families, ..
+        } = &mut open
+        {
+            for family in peer_gr_families {
+                family.forwarding_preserved = !lost.contains(&(family.afi, family.safi));
+            }
+        }
+        self.side.send(open).await;
     }
 
     async fn client_session(&mut self, at: usize) {
@@ -1125,7 +1173,7 @@ impl History {
                     peer_restart_state: false,
                     peer_gr_helper: true,
                     peer_restart_time: 120,
-                    peer_gr_families: vec![family],
+                    peer_gr_families: preserved([family]),
                     peer_enhanced_refresh: false,
                     peer_llgr_families: vec![],
                     local_llgr_stale_time: 0,

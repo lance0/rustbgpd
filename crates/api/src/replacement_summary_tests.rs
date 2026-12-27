@@ -473,7 +473,11 @@ async fn health_completes_inside_actual_rib_export(mode: HeldExport) {
                 peer_restart_state: false,
                 peer_gr_helper: true,
                 peer_restart_time: 120,
-                peer_gr_families: vec![(Afi::Ipv4, Safi::Unicast)],
+                peer_gr_families: vec![rustbgpd_wire::GracefulRestartFamily {
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                    forwarding_preserved: true,
+                }],
                 peer_enhanced_refresh: true,
                 peer_llgr_families: Vec::new(),
                 local_llgr_stale_time: 0,

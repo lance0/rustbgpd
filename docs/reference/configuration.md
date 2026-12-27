@@ -2900,6 +2900,11 @@ Graceful Restart is enabled by default. rustbgpd implements:
   [LLGR](#long-lived-graceful-restart-rfc-9494) applies. Re-advertisements replace
   stale routes; each End-of-RIB marker removes the remaining stale routes
   for that family. If the timer expires first, remaining stale routes are swept.
+  A family that the peer's new OPEN omits, or lists with the Forwarding State
+  bit clear, loses its stale routes as soon as the session is back. Such a peer
+  says that its forwarding did not survive. Many send that after every
+  connection loss unless they are configured otherwise; the log then records
+  `peer did not preserve`.
 - **Minimal restarting-speaker mode:** after a coordinated daemon restart,
   rustbgpd can temporarily advertise `restart_state = true` to static peers
   restored from config, using a marker file under `runtime_state_dir`.
@@ -3352,10 +3357,10 @@ the GR capability. RFC 9494 §4.2 also treats an unlisted family as having
 a Restart Time of zero. If both sides allow a positive Long-Lived Stale
 Time for the family, its routes become LLGR-stale on disconnect. Otherwise
 they are withdrawn. A reconnect does not extend the LLGR deadline. When the peer
-re-establishes, a retained family that its new OPEN no longer lists (in the GR
-capability for a family still in the GR phase, in the LLGR capability for a
-family already LLGR-stale) has its stale routes removed at once instead of at
-End-of-RIB.
+re-establishes, a retained family that its new OPEN no longer lists, or lists
+with the forwarding bit clear (in the GR capability for a family still in the GR
+phase, in the LLGR capability for a family already LLGR-stale), has its stale
+routes removed at once instead of at End-of-RIB.
 
 A non-zero `llgr_stale_time` advertises LLGR for every family this speaker
 lists in its own GR capability. It retains every family the peer lists in its
@@ -3368,8 +3373,9 @@ capability does not list it. There is no per-family LLGR switch (see
 A peer that advertises both GR and LLGR can receive `LLGR_STALE` routes
 from other peers for every negotiated family, even with an empty LLGR list.
 An LLGR capability without GR is ignored. On reconnect, omitting a family
-from the LLGR list removes its long-lived stale routes immediately. Listing
-it with a zero time leaves the original timer running until End-of-RIB or
+from the LLGR list or clearing its F bit removes its long-lived stale routes
+immediately. Listing it with the F bit and a zero time leaves the original
+timer running until End-of-RIB or
 expiry. If both times are zero for that family and the session drops again
 before End-of-RIB, rustbgpd withdraws all its routes from that peer at once.
 

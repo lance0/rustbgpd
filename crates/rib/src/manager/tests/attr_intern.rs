@@ -266,7 +266,7 @@ fn llgr_eor_reclaims_stale_clear_attr_intern_after_loc_rib_recompute() {
         peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
-            forwarding_preserved: false,
+            forwarding_preserved: true,
             stale_time: 3600,
         }],
         llgr_stale_time: 3600,
@@ -350,7 +350,7 @@ fn llgr_promotion_preserves_global_attribute_sharing() {
         peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
-            forwarding_preserved: false,
+            forwarding_preserved: true,
             stale_time: 3600,
         }],
         llgr_stale_time: 3600,

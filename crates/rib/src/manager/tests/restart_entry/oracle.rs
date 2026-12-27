@@ -178,13 +178,18 @@ fn add_ipv6(update: &mut RibUpdate) {
             gr_families,
             peer_llgr_families,
             ..
+        } => {
+            other(gr_families);
+            long_lived(peer_llgr_families);
         }
-        | RibUpdate::SetPeerGracefulRestartContext {
-            peer_gr_families: gr_families,
+        RibUpdate::SetPeerGracefulRestartContext {
+            peer_gr_families,
             peer_llgr_families,
             ..
         } => {
-            other(gr_families);
+            if !peer_gr_families.is_empty() {
+                *peer_gr_families = preserved([FAMILY, (Afi::Ipv6, Safi::Unicast)]);
+            }
             long_lived(peer_llgr_families);
         }
         RibUpdate::PeerUp {
@@ -276,14 +281,14 @@ impl Side {
             peer_restart_state: false,
             peer_gr_helper: true,
             peer_restart_time: if long_lived { 0 } else { 60 },
-            peer_gr_families: ipv4_sendable(),
+            peer_gr_families: preserved(ipv4_sendable()),
             peer_enhanced_refresh: true,
             local_llgr_stale_time: if long_lived { 30 } else { 0 },
             peer_llgr_families: long_lived
                 .then_some(rustbgpd_wire::LlgrFamily {
                     afi: Afi::Ipv4,
                     safi: Safi::Unicast,
-                    forwarding_preserved: false,
+                    forwarding_preserved: true,
                     stale_time: 30,
                 })
                 .into_iter()

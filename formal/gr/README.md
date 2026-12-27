@@ -8,7 +8,7 @@ TLC checks the model only. Nothing replays it through Rust: the action map below
 
 One peer, two families, two paths per family. Each path is absent, fresh, GR-stale or LLGR-stale. The state also holds the GR and LLGR waiter sets, the GR timer, one Long-Lived Stale Time (LLST) timer per family, the captured LLGR parameters, the families whose LLST ran out during a replay, and the two gauges.
 
-Each reconnect picks any OPEN: any set of GR families, a zero or positive Restart Time, each family unlisted or listed for LLGR with a zero or positive stale time, and LLGR enabled or disabled locally. There is no limit on the number of reconnects. Timers expire in any order. The recipe fails if any action is never reached.
+Each reconnect picks any OPEN: any set of GR families, a zero or positive Restart Time, each family unlisted or listed for LLGR with a zero or positive stale time, the Forwarding State bit of GR and the F bit of LLGR each set or clear for all listed families, and LLGR enabled or disabled locally. There is no limit on the number of reconnects. Timers expire in any order. The recipe fails if any action is never reached.
 
 The GR capability can list no families while LLGR lists only A with time
 zero. If A already has LLGR-stale paths, the rejoin keeps them. A GR timer
@@ -20,8 +20,8 @@ A second disconnect with this OPEN starts no new retention.
 
 | Invariant | Meaning |
 |---|---|
-| `OmittedGone` | After `PeerUp`, a family omitted from GR has no GR-stale path and a family omitted from LLGR has no LLGR-stale path |
-| `ListedRetained` | `PeerUp` keeps the stale paths whose own capability still lists the family |
+| `OmittedGone` | After `PeerUp`, a family omitted from GR or listed with a clear bit has no GR-stale path, and the same for LLGR and LLGR-stale paths |
+| `ListedRetained` | `PeerUp` keeps the stale paths whose own capability lists the family with its bit set |
 | `OriginalDeadline` | At GR expiry a zero listing neither arms a timer nor changes the existing LLGR-stale paths or deadline membership |
 | `StaleBounded` | Every stale path has a running timer of its kind; none remains after that timer or End-of-RIB |
 | `RefreshedKept` | End-of-RIB and timers never remove a fresh path; a graceful end or a replacement keeps the paths the ending session refreshed in the families it retains |
@@ -37,11 +37,11 @@ When a session ends that gave a family a zero Restart Time (or left it out of GR
 
 ## Where the rules come from
 
-Only our documentation specifies retention with a clear F bit, promotion on a live session and the [two gauge values](../../docs/reference/operations.md#graceful-restart).
+Only our documentation specifies promotion on a live session and the [two gauge values](../../docs/reference/operations.md#graceful-restart).
 
 | Rule | Source |
 |---|---|
-| `OmittedGone`, `ListedRetained` | RFC 4724 §4.2 and RFC 9494 §4.2. Both also remove a listed family whose Forwarding State bit or F bit is clear. The daemon [keeps it](../../docs/reference/rfc-notes.md#all-gr-families-retained) |
+| `OmittedGone`, `ListedRetained` | RFC 4724 §4.2 and RFC 9494 §4.2 |
 | `StaleBounded` | RFC 4724 §4.2, RFC 8538 §4.1 and RFC 9494 §4.2 |
 | `OriginalDeadline`; in `Released`, that an LLST does not start again | RFC 9494 §4.2, see below |
 | `RefreshedKept`, `RejectedGone` | RFC 4724 §4.2 requires updates to replace stale routes |
@@ -60,6 +60,7 @@ The recipe edits temporary copies of the model and checks only the named invaria
 |---|---|
 | Shipped: a later reconnect did not remove LLGR-stale paths of a family it omitted | `OmittedGone` |
 | Shipped: omission from GR alone also removed LLGR-stale paths | `ListedRetained` |
+| Shipped: a clear Forwarding State bit or F bit did not remove the stale paths of a listed family | `OmittedGone` |
 | Shipped: with a zero stale time, GR expiry left the peer in LLGR with nothing to wait for | `WaitersMatch` |
 | Discard zero-time tuples when GR lists no family and LLGR has no positive time | `ListedRetained` |
 | Replace an existing LLST on a zero listing, or promote GR-stale paths on that listing | `OriginalDeadline` |
@@ -84,10 +85,10 @@ The recipe edits temporary copies of the model and checks only the named invaria
 - The selection-deferral timer, which can count as End-of-RIB for the LLST rules.
 - Durations. The model shows that a timer runs and what its expiry does, not its length, so it does not check that a second reset keeps the earlier GR deadline. The Rust test `repeated_drops_before_eor_extend_neither_deadline` does.
 - `NO_LLGR` paths, Add-Path, route selection, distribution, the pages of a sweep and the per-family received-route gauges. All families share one set of rules here; the Rust sweeps are per family type.
-- Pages. The daemon marks, promotes and sweeps a large table in pages, and keeps later input that depends on them waiting until the last one ([model of the input order](../inbound-order/README.md)). Here each is one step.
+- A forwarding bit that differs between families. The daemon reads it for each family; here an omitted family stands for one whose bit alone is clear.
+- Pages. The daemon marks, promotes, sweeps and, on a reconnect, removes a large table in pages, and keeps later input that depends on them waiting until the last one ([model of the input order](../inbound-order/README.md)). Here each is one step.
 - A `PeerUp` without the staged OPEN context. Transport always stages it.
 - An OPEN that lists a family twice for LLGR. The code takes the shortest time (`peer_stale_time` in `../update.rs`), so a zero one counts as here.
-- The F bit, which the code does not check.
 
 ## Action map
 
@@ -97,7 +98,7 @@ Functions are in `crates/rib/src/manager/`.
 |---|---|
 | `PeerUp` | `peer_lifecycle.rs`: `handle_peer_up` |
 | `ReplacingPeerUp`, `Retire` | `peer_lifecycle.rs`: `handle_peer_up`, the branch for a registered session named by `supersedes` |
-| `Register` | `peer_lifecycle.rs`: `register_active_session`; `graceful_restart.rs`: `remove_unlisted_llgr_paths` |
+| `Register` | `peer_lifecycle.rs`: `register_active_session`, for a large table `page_routes_open_ends`; `graceful_restart.rs`: `remove_unlisted_llgr_paths`; `mod.rs`: `keeps_gr_stale`, `keeps_llgr_stale` |
 | `GracefulRestart` | `graceful_restart.rs`: `handle_peer_graceful_restart` |
 | `PeerDown`, `Teardown`, `AbortRetention` | `peer_lifecycle.rs`: `handle_peer_down`, `peer_down_teardown_inner`, `abort_retention` |
 | `Phases` | `graceful_restart.rs`: `reset_retention_phases`; `../update.rs`: `retention_phases` |

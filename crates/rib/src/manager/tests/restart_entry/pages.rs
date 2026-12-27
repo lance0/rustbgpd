@@ -8,6 +8,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 
+mod clear_forwarding_bit;
 mod end_of_rib;
 mod llst_model;
 

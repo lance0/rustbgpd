@@ -2365,7 +2365,8 @@ async fn startup_eor_wait_uses_both_opens_before_export_suppression() {
             {
                 // The peer never offered stale retention for IPv6.
                 let listed = (!helper_only).then_some(v4);
-                assert_eq!(peer_gr_families.as_slice(), listed.as_slice());
+                let families: Vec<_> = (peer_gr_families.iter()).map(|f| (f.afi, f.safi)).collect();
+                assert_eq!(families, listed.as_slice());
             }
             rib.bench_timed_update(update);
         }

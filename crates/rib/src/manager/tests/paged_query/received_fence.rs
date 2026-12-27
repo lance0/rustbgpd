@@ -663,7 +663,7 @@ fn graceful_restart(manager: &mut RibManager, peer: PeerId, llgr: &[(Afi, Safi)]
             .map(|&(afi, safi)| rustbgpd_wire::LlgrFamily {
                 afi,
                 safi,
-                forwarding_preserved: false,
+                forwarding_preserved: true,
                 stale_time: 3600,
             })
             .collect(),
@@ -751,7 +751,7 @@ fn llgr_session(manager: &mut RibManager, peer: PeerId, session_id: u64, llgr: &
             .map(|&(afi, safi)| rustbgpd_wire::LlgrFamily {
                 afi,
                 safi,
-                forwarding_preserved: false,
+                forwarding_preserved: true,
                 stale_time: 3600,
             })
             .collect()
@@ -762,7 +762,7 @@ fn llgr_session(manager: &mut RibManager, peer: PeerId, session_id: u64, llgr: &
         peer_restart_state: true,
         peer_gr_helper: true,
         peer_restart_time: 120,
-        peer_gr_families: vec![V4, V6],
+        peer_gr_families: preserved([V4, V6]),
         peer_enhanced_refresh: false,
         peer_llgr_families: families(),
         local_llgr_stale_time: 3600,

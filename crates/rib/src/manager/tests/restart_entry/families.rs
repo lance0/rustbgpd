@@ -666,3 +666,84 @@ fn a_returning_evpn_flowspec_bgpls_or_rtc_route_that_differs_is_selected_again()
         attributes = attributes(),
     );
 }
+
+/// The bit of the capability that keeps a stale route decides whether the
+/// route survives the reconnect. Both kinds are retained again when the next
+/// session ends, whatever its OPEN said.
+#[test]
+fn a_clear_forwarding_bit_ends_the_stale_routes_of_its_own_phase() {
+    for family in FAMILIES {
+        let ids: &[u32] = match family.1 {
+            Safi::MplsVpn | Safi::LabeledUnicast => &[0, 1],
+            _ => &[0],
+        };
+        for case in 0..16 {
+            let [long_lived, gr, llgr, one_row] = [1, 2, 4, 8].map(|bit| case & bit != 0);
+            let context = format!("{family:?} long-lived {long_lived} bits {gr} {llgr}");
+            let mut side = Side::new(family, false);
+            if one_row {
+                side.manager.retention_page_rows = 1;
+            }
+            let announce = |row, path_id, preference| Event::Announce {
+                row,
+                path_id,
+                preference,
+                community: 1,
+            };
+            side.apply(1, OTHER, family, Event::Up);
+            side.apply(1, OTHER, family, announce(1, 0, 100));
+            side.apply(1, SOURCE, family, Event::Up);
+            for row in [1, 2] {
+                for &id in ids {
+                    side.apply(1, SOURCE, family, announce(row, id, 200));
+                }
+            }
+            let end = |restart| Event::End {
+                restart,
+                llgr: true,
+                kept: false,
+            };
+            side.apply(1, SOURCE, family, end(if long_lived { 0 } else { 120 }));
+            let peer = peer_v4(SOURCE);
+            let held = |side: &Side| {
+                let rib = side.manager.ribs.get(&peer);
+                rib.map_or(0, |rib| rib.family_table_lengths().into_iter().sum())
+            };
+            let all = 2 * ids.len();
+            assert_eq!(held(&side), all, "{context}");
+            let (afi, safi) = family;
+            side.manager
+                .handle_update(RibUpdate::SetPeerGracefulRestartContext {
+                    peer,
+                    session_id: 2,
+                    peer_restart_state: false,
+                    peer_gr_helper: true,
+                    peer_restart_time: 120,
+                    peer_gr_families: vec![rustbgpd_wire::GracefulRestartFamily {
+                        afi,
+                        safi,
+                        forwarding_preserved: gr,
+                    }],
+                    peer_enhanced_refresh: false,
+                    peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
+                        afi,
+                        safi,
+                        forwarding_preserved: llgr,
+                        stale_time: 600,
+                    }],
+                    local_llgr_stale_time: 600,
+                });
+            side.apply(2, SOURCE, family, Event::Up);
+            let kept = if long_lived { llgr } else { gr };
+            assert_eq!(held(&side), if kept { all } else { 0 }, "{context}");
+            assert_eq!(side.manager.in_graceful_restart(peer), kept, "{context}");
+            for &id in ids {
+                side.apply(2, SOURCE, family, announce(1, id, 200));
+            }
+            side.apply(2, SOURCE, family, end(120));
+            let again = if kept { all } else { ids.len() };
+            assert_eq!(held(&side), again, "{context}");
+            assert_eq!(side.manager.retained_stale_count(peer), again as u64);
+        }
+    }
+}

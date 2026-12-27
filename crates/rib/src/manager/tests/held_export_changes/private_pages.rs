@@ -184,7 +184,7 @@ impl History {
                 peer_restart_state: restarting,
                 peer_gr_helper: true,
                 peer_restart_time: 120,
-                peer_gr_families: families.clone(),
+                peer_gr_families: preserved(families.clone()),
                 peer_enhanced_refresh: false,
                 peer_llgr_families: vec![],
                 local_llgr_stale_time: 0,

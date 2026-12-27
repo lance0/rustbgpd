@@ -631,7 +631,7 @@ fn registration(
         peer_restart_state: false,
         peer_gr_helper: helper,
         peer_restart_time: 120,
-        peer_gr_families: families.to_vec(),
+        peer_gr_families: preserved(families.to_vec()),
         peer_enhanced_refresh: true,
         peer_llgr_families: vec![],
         local_llgr_stale_time: 0,

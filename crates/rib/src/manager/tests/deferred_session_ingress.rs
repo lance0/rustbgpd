@@ -5,7 +5,7 @@ use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_wire::{Afi, Ipv4Prefix, Prefix, Safi};
 use tokio::sync::mpsc;
 
-use super::{dummy_query_rx, make_route_with_lp};
+use super::{dummy_query_rx, make_route_with_lp, preserved};
 use crate::test_support::peer_v4;
 use crate::{
     PeerId, RibManager, RibUpdate, SelectionDeferralConfig, SelectionDeferralWaiterConfig,
@@ -21,7 +21,7 @@ fn context(peer: PeerId, session_id: u64) -> RibUpdate {
         peer_restart_state: false,
         peer_gr_helper: true,
         peer_restart_time: 120,
-        peer_gr_families: vec![FAMILY],
+        peer_gr_families: preserved([FAMILY]),
         peer_enhanced_refresh: true,
         peer_llgr_families: Vec::new(),
         local_llgr_stale_time: 0,

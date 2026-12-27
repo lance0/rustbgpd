@@ -396,7 +396,7 @@ fn a_removed_limit_recovers_behind_the_hold_of_the_other_family() {
             peer_restart_state: false,
             peer_gr_helper: true,
             peer_restart_time: 120,
-            peer_gr_families: vec![v6],
+            peer_gr_families: preserved([v6]),
             peer_enhanced_refresh: true,
             peer_llgr_families: vec![],
             local_llgr_stale_time: 0,

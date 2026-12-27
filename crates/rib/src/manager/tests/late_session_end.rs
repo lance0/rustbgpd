@@ -866,7 +866,7 @@ fn reconnect_context(
         peer_restart_state: true,
         peer_gr_helper: true,
         peer_restart_time: 120,
-        peer_gr_families: gr_families,
+        peer_gr_families: preserved(gr_families),
         peer_enhanced_refresh: false,
         peer_llgr_families: llgr,
         local_llgr_stale_time: 3600,
@@ -1184,7 +1184,7 @@ async fn supersede_mark_keeps_llgr_stale_routes() {
     let llgr = vec![rustbgpd_wire::LlgrFamily {
         afi: Afi::Ipv4,
         safi: Safi::Unicast,
-        forwarding_preserved: false,
+        forwarding_preserved: true,
         stale_time: 3600,
     }];
     manager.handle_update(RibUpdate::PeerGracefulRestart {
@@ -1269,7 +1269,7 @@ fn llgr_both() -> Vec<rustbgpd_wire::LlgrFamily> {
         .map(|&(afi, safi)| rustbgpd_wire::LlgrFamily {
             afi,
             safi,
-            forwarding_preserved: false,
+            forwarding_preserved: true,
             stale_time: 3600,
         })
         .collect()
@@ -1543,7 +1543,7 @@ fn stage_reconnect_context(
         peer_restart_state: true,
         peer_gr_helper: true,
         peer_restart_time: 120,
-        peer_gr_families: gr_families,
+        peer_gr_families: preserved(gr_families),
         peer_enhanced_refresh: false,
         peer_llgr_families: llgr_families
             .into_iter()

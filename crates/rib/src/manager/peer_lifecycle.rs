@@ -12,11 +12,12 @@ use tracing::{debug, info, warn};
 
 use super::distribution::OutboundCommitBatch;
 use super::eor_hold::{EorHold, EorTrigger};
+use super::graceful_restart::EndOfRibSweep;
 use super::helpers::{LOCAL_PEER, prefix_family};
 use super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use super::{
     ExactExportKey, ExemptKey, LiveSessionRecord, MAX_LIVE_SESSIONS_PER_PEER,
-    PolicyFilteredRouteKey, RibManager,
+    PeerSelectionDeferralContext, PolicyFilteredRouteKey, RibManager,
 };
 use crate::adj_rib_in::AdjRibIn;
 use crate::adj_rib_out::AdjRibOut;
@@ -73,7 +74,9 @@ pub(super) enum AfterDeparture {
     /// The source's routes stay, stale.
     Retention,
     /// The source is connected, and one family's stale routes ended.
-    EndOfRib(super::graceful_restart::EndOfRibSweep),
+    EndOfRib(EndOfRibSweep),
+    /// The source reconnected without having preserved one family.
+    EndedByOpen(EndOfRibSweep),
     Replacement,
     Failback,
 }
@@ -88,9 +91,11 @@ impl AfterDeparture {
             Self::Rebind(endpoint) => manager.finish_rebind_peer(peer, endpoint),
             Self::Retention => manager.finish_paged_retention(peer),
             Self::EndOfRib(sweep) => manager.finish_paged_end_of_rib(peer, sweep),
-            Self::Replacement => {
-                manager.register_active_session(peer, ActiveSessionRegistration::PeerUp);
+            Self::EndedByOpen(sweep) => {
+                manager.finish_paged_end_of_rib(peer, sweep);
+                manager.register_peer_up(peer);
             }
+            Self::Replacement => manager.register_peer_up(peer),
             Self::Failback => {
                 manager.register_active_session(peer, ActiveSessionRegistration::CollisionFailback);
                 manager.request_inbound_refresh(peer);
@@ -813,12 +818,12 @@ impl RibManager {
         if self.gr_peers.remove(&peer).is_some() {
             self.gr_stale_deadlines.remove(&peer);
             self.gr_stale_timers.remove(&peer);
-            info!(%peer, "peer down during graceful restart — aborting GR");
+            info!(%peer, "graceful restart retention ended without End-of-RIB");
             self.clear_gr_gauges(peer, successor);
         }
 
         if self.llgr_peers.remove(&peer).is_some() {
-            info!(%peer, "peer down during LLGR — aborting LLGR");
+            info!(%peer, "LLGR retention ended without End-of-RIB");
             self.clear_gr_gauges(peer, successor);
         }
         // Per-family LLGR deadlines can outlive both maps above (they
@@ -2863,7 +2868,9 @@ impl RibManager {
                 self.reset_retention_phases(
                     peer,
                     context.peer_restart_time,
-                    std::mem::take(&mut context.peer_gr_families),
+                    (context.peer_gr_families.iter())
+                        .map(|f| (f.afi, f.safi))
+                        .collect(),
                     &mut context.peer_llgr_families,
                     context.local_llgr_stale_time,
                 )
@@ -3141,8 +3148,103 @@ impl RibManager {
 
         self.start_registration_wait(peer);
         if !register_after_departure {
+            self.register_peer_up(peer);
+        }
+    }
+
+    /// Register the newest session once the routes that its OPEN ends are gone.
+    fn register_peer_up(&mut self, peer: PeerId) {
+        if !self.page_routes_open_ends(peer) {
             self.register_active_session(peer, ActiveSessionRegistration::PeerUp);
         }
+    }
+
+    /// Remove in pages the stale routes that the new session's OPEN ends (see
+    /// `register_active_session`): the whole table like that of a departed
+    /// source, or one unicast family after the other like at its End-of-RIB.
+    /// The session's updates and its end wait for the last page, which comes
+    /// back here. Returns false if nothing is left or the registration removes
+    /// it in its turn.
+    fn page_routes_open_ends(&mut self, peer: PeerId) -> bool {
+        let Some((rib, context)) = self.ribs.get(&peer).zip(
+            (self.live_sessions.get(&peer))
+                .and_then(|sessions| sessions.last())
+                .and_then(|record| record.gr_context.as_ref()),
+        ) else {
+            return false;
+        };
+        #[cfg(test)]
+        if self.full_restart_entry {
+            return false;
+        }
+        if !self.needs_paged_departure(rib) {
+            return false;
+        }
+        let mut ended = 0;
+        let mut unicast = None;
+        for (family, counts) in rib.stale_route_counts() {
+            let gr = counts.stale != 0 && !context.keeps_gr_stale(family);
+            let llgr = counts.llgr_stale != 0 && !context.keeps_llgr_stale(family);
+            ended += u64::from(gr) * counts.stale + u64::from(llgr) * counts.llgr_stale;
+            if (gr || llgr) && family.1 == Safi::Unicast {
+                // A clear bit also ends a deadline that no route has. Left to
+                // the registration, that would walk all export refusals.
+                let llgr = llgr || !context.keeps_llgr_stale(family);
+                unicast = Some(EndOfRibSweep {
+                    family,
+                    gr,
+                    llgr,
+                    expiry: false,
+                });
+            }
+        }
+        if ended == 0 {
+            return false;
+        }
+        let stored: usize = rib.family_table_lengths().into_iter().sum();
+        if usize::try_from(ended) == Ok(stored)
+            && !self.preserves_a_phase(peer, context)
+            && self.can_detach_reset_input(peer)
+        {
+            info!(%peer, routes = ended, "peer did not preserve any retained family — removing its stale routes");
+            self.abort_retention(peer, self.label_successor(peer));
+            let private = (self.clear_replaced_input(peer)).expect("can detach");
+            self.attach_private_departure(peer, private, true);
+            self.source_departure
+                .as_mut()
+                .expect("detached reset input")
+                .after = Some(AfterDeparture::Replacement);
+            return true;
+        }
+        let refusal = self.retained_input_refusal(rib);
+        let (Some(sweep), None) = (unicast, refusal) else {
+            let cause = refusal.unwrap_or(PacedFallbackCause::IneligibleShape);
+            self.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);
+            return false;
+        };
+        let EndOfRibSweep {
+            family, gr, llgr, ..
+        } = sweep;
+        info!(%peer, ?family, gr, llgr, "peer did not preserve a retained family — removing its stale routes");
+        self.stamp_received_write(peer);
+        self.start_paged_end_of_rib(peer, sweep);
+        self.source_departure
+            .as_mut()
+            .expect("paged stale routes")
+            .after = Some(AfterDeparture::EndedByOpen(sweep));
+        true
+    }
+
+    /// Whether the OPEN of `context` keeps the wait or the original LLST of a
+    /// family, even one without routes.
+    fn preserves_a_phase(&self, peer: PeerId, context: &PeerSelectionDeferralContext) -> bool {
+        let gr = self.gr_peers.get(&peer).into_iter().flatten();
+        let llgr = self.llgr_peers.get(&peer).into_iter().flatten().copied();
+        let deadlines = self.llgr_stale_deadlines.for_peer(peer);
+        gr.copied().any(|family| context.keeps_gr_stale(family))
+            || llgr
+                .chain(deadlines.iter().map(|&((_, afi, safi), _)| (afi, safi)))
+                .any(|family| context.keeps_llgr_stale(family))
     }
 
     /// The newest live session, when `session_id` names it.
@@ -3347,43 +3449,36 @@ impl RibManager {
         );
 
         // RFC 4724 §4.2 / RFC 9494 §4.2: a family whose stale routes are
-        // retained but that the new OPEN no longer lists (a GR-phase family
-        // absent from the new GR capability, an LLGR-phase family absent
-        // from the new LLGR capability, or either capability missing) has
-        // its stale routes removed now, not at End-of-RIB or a timer. The
-        // check needs the staged OPEN context; without it nothing is removed.
-        // The F bit is not consulted (see rfc-notes, "All GR Families
-        // Retained").
+        // retained but that the new OPEN omits or lists with a clear
+        // Forwarding State bit (the GR capability for a GR-phase family, the
+        // LLGR capability and its F bit for an LLGR-phase one) has its stale
+        // routes removed now, not at End-of-RIB or a timer. The check needs
+        // the staged OPEN context; without it nothing is removed. A large
+        // table is gone already (`page_routes_open_ends`).
         // Export eligibility is peer-wide. Only the OPEN tuples decide
         // which of this peer's own stale families survive re-establishment.
-        let lists_llgr = |family| {
-            gr_context.as_ref().is_some_and(|context| {
-                context
-                    .peer_llgr_families
-                    .iter()
-                    .any(|f| (f.afi, f.safi) == family)
-            })
-        };
-        let (gr_omitted, llgr_omitted): (Vec<_>, Vec<_>) = gr_context
+        let keeps_llgr =
+            |family| (gr_context.as_ref()).is_some_and(|context| context.keeps_llgr_stale(family));
+        let (gr_ended, llgr_ended): (Vec<_>, Vec<_>) = gr_context
             .as_ref()
             .map(|context| {
-                let gr_omitted = self
+                let gr_ended = self
                     .gr_peers
                     .get(&peer)
                     .into_iter()
                     .flatten()
-                    .filter(|family| !context.peer_gr_families.contains(family))
+                    .filter(|family| !context.keeps_gr_stale(**family))
                     .copied()
                     .collect();
-                let llgr_omitted = self
+                let llgr_ended = self
                     .llgr_peers
                     .get(&peer)
                     .into_iter()
                     .flatten()
-                    .filter(|family| !lists_llgr(**family))
+                    .filter(|family| !keeps_llgr(**family))
                     .copied()
                     .collect();
-                (gr_omitted, llgr_omitted)
+                (gr_ended, llgr_ended)
             })
             .unwrap_or_default();
 
@@ -3427,25 +3522,24 @@ impl RibManager {
             self.arm_gr_timer(peer, srt, srt);
             info!(%peer, stale_routes_time = srt, "peer re-established during LLGR — waiting for End-of-RIB");
         }
-        for &(afi, safi) in &gr_omitted {
-            let keep_llgr = lists_llgr((afi, safi)) && !llgr_omitted.contains(&(afi, safi));
-            if keep_llgr {
-                info!(%peer, ?afi, ?safi, "re-established session omits a retained family from GR but still lists it for LLGR — removing only its GR-stale routes");
+        for &(afi, safi) in &gr_ended {
+            if keeps_llgr((afi, safi)) {
+                info!(%peer, ?afi, ?safi, "peer did not preserve a retained family for GR but did for LLGR — removing only its GR-stale routes");
                 self.remove_unrefreshed_gr_family_keeping_llgr(peer, afi, safi);
             } else {
-                info!(%peer, ?afi, ?safi, "re-established session does not list a retained family in its GR/LLGR capability — removing its stale routes");
+                info!(%peer, ?afi, ?safi, "peer did not preserve a retained family (omitted from its GR/LLGR capability or forwarding bit clear) — removing its stale routes");
                 self.remove_unrefreshed_stale_family(peer, afi, safi);
             }
         }
-        for &(afi, safi) in &llgr_omitted {
-            if gr_omitted.contains(&(afi, safi)) {
+        for &(afi, safi) in &llgr_ended {
+            if gr_ended.contains(&(afi, safi)) {
                 continue;
             }
-            info!(%peer, ?afi, ?safi, "re-established session does not list a retained family in its GR/LLGR capability — removing its stale routes");
+            info!(%peer, ?afi, ?safi, "peer did not preserve a retained family (omitted from its GR/LLGR capability or forwarding bit clear) — removing its stale routes");
             self.remove_unrefreshed_stale_family(peer, afi, safi);
         }
         if gr_context.is_some() {
-            self.remove_unlisted_llgr_paths(peer, lists_llgr);
+            self.remove_unlisted_llgr_paths(peer, keeps_llgr);
         }
         if self.cluster_id.is_some()
             && previous_client.is_some_and(|old| old != route_reflector_client)

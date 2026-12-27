@@ -76,7 +76,7 @@ fn context_of(address: Ipv4Addr, session_id: u64, open: Open) -> RibUpdate {
         peer_gr_helper: open != Open::NoGr,
         peer_restart_time: 120,
         peer_gr_families: if matches!(open, Open::Gr { .. }) {
-            vec![FAMILY]
+            preserved([FAMILY])
         } else {
             vec![]
         },
@@ -1116,7 +1116,11 @@ mod planned_restart_first_session {
             peer_restart_state: restarting,
             peer_gr_helper: gr_helper,
             peer_restart_time: 120,
-            peer_gr_families: if gr_helper { families.to_vec() } else { vec![] },
+            peer_gr_families: if gr_helper {
+                preserved(families.to_vec())
+            } else {
+                vec![]
+            },
             peer_enhanced_refresh: true,
             peer_llgr_families: vec![],
             local_llgr_stale_time: 0,

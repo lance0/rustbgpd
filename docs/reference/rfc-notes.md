@@ -1622,11 +1622,12 @@ nothing creates no retained record. If the old connection fails before the
 reconnect's OPEN arrives, the reconnect becomes the session at once under the
 same checks, as for a static neighbor.
 
-**Family handling:** ALL families from the peer's GR capability are retained
-as stale (not just those with `forwarding_preserved=true`). The
-`forwarding_preserved` flag affects forwarding decisions, not route
-retention. Routes for negotiated families NOT in the peer's GR capability
-are withdrawn immediately.
+**Family handling:** when the session ends, ALL families from the peer's GR
+capability are retained as stale (not just those with
+`forwarding_preserved=true`). That flag is about the restart before the
+session, so it says nothing about the one that begins now; the peer's next
+OPEN decides (see PeerUp during GR below). Routes for negotiated families NOT
+in the peer's GR capability are withdrawn immediately.
 
 **Stale route ranking:** `Route.is_stale` records GR retention. Ordinary
 GR-stale routes keep their normal best-path rank, including ECMP grouping,
@@ -1666,12 +1667,16 @@ until End-of-RIB or expiry.
 **PeerUp during GR:** Routes are NOT cleared of stale flags. Outbound state
 is re-registered. Stale flags are cleared only by
 per-family End-of-RIB, not by session re-establishment. The exception is a
-retained family that the new OPEN does not list: RFC 4724 §4.2 requires its
-stale routes to be removed immediately "if a specific address family is not
+retained family for which the new OPEN does not confirm the forwarding state.
+RFC 4724 §4.2 requires its stale routes to be removed immediately "if the
+Forwarding State bit for a specific address family is not set in the newly
+received Graceful Restart Capability, or if a specific address family is not
 included in the newly received Graceful Restart Capability, or if the Graceful
-Restart Capability is not received in the re-established session at all", and
-rustbgpd removes them at `PeerUp`. The Forwarding State bit in the new
-capability is not checked (see All GR Families Retained below).
+Restart Capability is not received in the re-established session at all".
+rustbgpd removes them at `PeerUp`, before it applies any update of the new
+session. A table of more than 1,024 routes usually leaves in pages, like that of a
+neighbor that went away, and the new session gets its first table after the
+last page. See All GR Families Retained below.
 
 **End-of-RIB:** Clears stale flag for the indicated address family and
 removes any routes still stale for it. Best paths are recomputed when those
@@ -1837,16 +1842,24 @@ on each comparison.
 RFC 4724 §4.2: "the receiving speaker MUST retain the routes received from
 the restarting speaker for all the address families that were previously
 received in the Graceful Restart Capability." The `forwarding_preserved`
-flag does NOT gate route retention — it indicates whether the data plane
-was preserved for forwarding decisions.
+flag in the OPEN of the session that ended does NOT gate this. It told whether
+the peer kept its forwarding state over the restart before that session.
 
-The same applies on re-establishment. RFC 4724 §4.2 and RFC 9494 §4.2 also
-require removing a family's stale routes when the Forwarding State bit (GR) or
-F bit (LLGR) is clear in the newly received capability. rustbgpd does not
-check either bit and keeps the stale routes until End-of-RIB or the timer.
-This receiving-side deviation is independent of the role-derived bits in
-rustbgpd's own outgoing OPEN. Removal on reconnect is limited to families
-the new OPEN does not list at all.
+On re-establishment the flag of the new OPEN counts. A clear Forwarding State
+bit (GR) removes the family's GR-stale routes and a clear F bit (LLGR) its
+LLGR-stale routes, exactly as if the capability did not list the family
+(RFC 4724 §4.2, RFC 9494 §4.2). Each bit counts for its own phase only, so
+LLGR-stale routes stay if the F bit is set and the Forwarding State bit is
+clear. The family stays eligible for the next restart: if the session drops
+again, its routes are retained as stale.
+
+After a plain connection loss many peers clear the Forwarding State bit, and
+their routes are withdrawn between the reconnect and their new announcements.
+From their sources: BIRD 2.0.12 and GoBGP 4.0.0 set both bits only while they
+recover from a restart of their own. FRR 10.3.1 sets the Forwarding State bit
+if it was started for a graceful restart or has
+`bgp graceful-restart preserve-fw-state`. v0.90.4 and earlier did not check
+either bit and kept the stale routes until End-of-RIB or the timer.
 
 ### RFC 9494 §4.2 — LLGR Families Outside the GR Capability
 
@@ -1878,21 +1891,19 @@ Export depends on the neighbor's capabilities, not its retention timers.
 A peer that sent both GR and LLGR can receive `LLGR_STALE` routes in any
 negotiated family (§4.3), even with no LLGR tuples (§3.1), without the
 `NO_EXPORT` and zero `LOCAL_PREF` applied to non-LLGR iBGP peers (§4.6).
-On reconnect, listing the family with a zero time leaves its original
-LLGR timer running until synchronization or expiry (§4.2).
+On reconnect, listing the family with the F bit and a zero time leaves its
+original LLGR timer running until synchronization or expiry (§4.2).
 
 On re-establishment, a family already in the LLGR phase whose tuple the new
-LLGR capability omits, or whose new OPEN has no LLGR capability (or no GR
-capability, which makes LLGR disregarded), has its stale routes removed at
-`PeerUp` (RFC 9494 §4.2: "a specific address family is not included in the
-newly received LLGR Capability, or the LLGR and accompanying GR Capability are
-not received in the re-established session at all"). A route the peer refreshed
+LLGR capability omits or lists with a clear F bit, or whose new OPEN has no
+LLGR capability (or no GR capability, which makes LLGR disregarded), has its
+stale routes removed at `PeerUp` (RFC 9494 §4.2). A route the peer refreshed
 after that phase began is GR-stale after the next session end if that session
 gave the family a positive Restart Time. Until that time runs out, the new GR
 capability decides (RFC 4724 §4.2): the route stays if that capability lists
-the family. With a zero Restart Time and a positive Long-Lived Stale Time the
-route enters the LLGR phase at once, so the new LLGR capability decides. The
-F-bit clause is not implemented; see All GR Families Retained above.
+the family with the Forwarding State bit. With a zero Restart Time and a
+positive Long-Lived Stale Time the route enters the LLGR phase at once, so the
+new LLGR capability decides. See All GR Families Retained above.
 
 If End-of-RIB is still missing when the re-armed GR timer expires, promotion to
 LLGR follows the new OPEN's LLGR capability and Long-Lived Stale Times, not the

@@ -255,7 +255,7 @@ fn run_timer_case(family: (Afi, Safi), excluded: u8, promote: bool) -> usize {
             peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
                 afi: configured.0,
                 safi: configured.1,
-                forwarding_preserved: false,
+                forwarding_preserved: true,
                 stale_time: 3600,
             }],
             local_llgr_stale_time: 3600,

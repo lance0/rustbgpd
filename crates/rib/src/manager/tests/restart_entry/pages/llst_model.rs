@@ -119,6 +119,7 @@ async fn llst_model() {
             panic!("seed {seed}: {what}");
         }
     }
+    eprintln!("{count:?}");
     for case in [
         "paged LLST",
         "LLST up removes",
@@ -127,6 +128,11 @@ async fn llst_model() {
         "GR timer down",
         "dropped after its LLST",
         "replaced without retention",
+        "bits clear",
+        "one bit clear",
+        "one bit clear, some kept",
+        "paged whole table",
+        "paged family",
     ] {
         assert!(count.contains_key(case), "never met {case}: {count:?}");
     }
@@ -154,7 +160,7 @@ async fn history(seed: u64, count: &mut BTreeMap<&'static str, usize>) -> Result
         let entry = |time| rustbgpd_wire::LlgrFamily {
             afi: FAMS[f].0,
             safi: Safi::Unicast,
-            forwarding_preserved: false,
+            forwarding_preserved: true,
             stale_time: time,
         };
         // Listed twice, the shortest time counts.
@@ -228,6 +234,36 @@ async fn history(seed: u64, count: &mut BTreeMap<&'static str, usize>) -> Result
                     id += 1;
                     wait = rng.pick([0, 30, 30]);
                     n_bit = rng.below(3) == 0;
+                    // The forwarding bits of each family for GR and LLGR. A
+                    // clear one ends the routes of its own phase only.
+                    let kept: [[bool; 2]; 2] = std::array::from_fn(|_| {
+                        let gr = rng.below(4) != 0;
+                        // A replacement also changes the phase of the routes.
+                        let one = choice == 100 && rng.below(3) == 0;
+                        [gr, gr != one]
+                    });
+                    log.push(format!("kept {kept:?}"));
+                    for f in 0..2 {
+                        let rib = sides[0].m.ribs.get(&peer);
+                        let before = expected[f].len();
+                        expected[f].retain(|key| {
+                            let long_lived = rib
+                                .and_then(|rib| rib.get(&key.0, key.1))
+                                .is_some_and(|route| route.is_llgr_stale);
+                            kept[f][usize::from(long_lived)]
+                        });
+                        if expected[f].len() < before {
+                            let what = match (expected[f].is_empty(), kept[f]) {
+                                (_, [false, false]) => "bits clear",
+                                (true, _) => "one bit clear",
+                                (false, _) => "one bit clear, some kept",
+                            };
+                            *count.entry(what).or_default() += 1;
+                        }
+                        if !kept[f][1] {
+                            deadline[f] = None;
+                        }
+                    }
                     for side in &mut sides {
                         side.m
                             .handle_update(RibUpdate::SetPeerGracefulRestartContext {
@@ -236,10 +272,22 @@ async fn history(seed: u64, count: &mut BTreeMap<&'static str, usize>) -> Result
                                 peer_restart_state: true,
                                 peer_gr_helper: true,
                                 peer_restart_time: wait,
-                                peer_gr_families: FAMS.to_vec(),
+                                peer_gr_families: (0..2)
+                                    .map(|f| rustbgpd_wire::GracefulRestartFamily {
+                                        afi: FAMS[f].0,
+                                        safi: Safi::Unicast,
+                                        forwarding_preserved: kept[f][0],
+                                    })
+                                    .collect(),
                                 peer_enhanced_refresh: true,
                                 local_llgr_stale_time: 1000,
-                                peer_llgr_families: listed.clone(),
+                                peer_llgr_families: (listed.iter())
+                                    .map(|&entry| rustbgpd_wire::LlgrFamily {
+                                        forwarding_preserved: kept
+                                            [usize::from(entry.afi == Afi::Ipv6)][1],
+                                        ..entry
+                                    })
+                                    .collect(),
                             });
                         let (tx, rx) = mpsc::channel(4096);
                         let mut message = both(Receives::Winner, SOURCE, id, tx);
@@ -250,6 +298,16 @@ async fn history(seed: u64, count: &mut BTreeMap<&'static str, usize>) -> Result
                         }
                         side.m.handle_update(message);
                         side.source = Some(rx);
+                        if let Some(job) = &side.m.source_departure
+                            && choice == 100
+                        {
+                            let what = if job.whole_table() {
+                                "paged whole table"
+                            } else {
+                                "paged family"
+                            };
+                            *count.entry(what).or_default() += 1;
+                        }
                     }
                     up = true;
                 }

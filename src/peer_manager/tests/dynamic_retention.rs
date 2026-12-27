@@ -184,7 +184,11 @@ fn session(
             peer_restart_state: restarting,
             peer_gr_helper: helper,
             peer_restart_time: 120,
-            peer_gr_families: vec![FAMILY],
+            peer_gr_families: vec![rustbgpd_wire::GracefulRestartFamily {
+                afi: FAMILY.0,
+                safi: FAMILY.1,
+                forwarding_preserved: true,
+            }],
             peer_enhanced_refresh: true,
             peer_llgr_families: vec![],
             local_llgr_stale_time: 0,
@@ -1044,7 +1048,7 @@ fn restarting_open(asn: u32) -> OpenMessage {
                 families: vec![rustbgpd_wire::GracefulRestartFamily {
                     afi: Afi::Ipv4,
                     safi: Safi::Unicast,
-                    forwarding_preserved: false,
+                    forwarding_preserved: true,
                 }],
             },
         ],

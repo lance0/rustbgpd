@@ -848,7 +848,11 @@ fn llgr(run: &mut Run, family: Family, cycles: &[u64]) {
             peer_restart_state: true,
             peer_gr_helper: true,
             peer_restart_time: 120,
-            peer_gr_families: vec![(afi, safi)],
+            peer_gr_families: vec![rustbgpd_wire::GracefulRestartFamily {
+                afi,
+                safi,
+                forwarding_preserved: true,
+            }],
             peer_enhanced_refresh: false,
             peer_llgr_families: llgr_families.clone(),
             local_llgr_stale_time: 3600,

@@ -1201,7 +1201,7 @@ async fn flowspec_llgr_eor_sweeps_non_readvertised() {
         peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
             afi: Afi::Ipv4,
             safi: Safi::FlowSpec,
-            forwarding_preserved: false,
+            forwarding_preserved: true,
             stale_time: 3600,
         }],
         llgr_stale_time: 3600,
