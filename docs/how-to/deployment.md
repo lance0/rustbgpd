@@ -172,7 +172,7 @@ sudo useradd --system --home-dir /var/lib/rustbgpd \
   --shell /usr/sbin/nologin rustbgpd 2>/dev/null || true
 sudo install -m 0644 share/systemd/rustbgpd.service \
   share/systemd/rustbgpd@.service /etc/systemd/system/
-sudo install -d -m 0755 /etc/rustbgpd
+sudo install -d -o rustbgpd -g rustbgpd -m 0755 /etc/rustbgpd
 rustbgpd --init-config edge | \
   sudo tee /etc/rustbgpd/config.toml >/dev/null
 sudo chmod 0640 /etc/rustbgpd/config.toml
@@ -772,7 +772,7 @@ sudo useradd --system --home-dir /var/lib/rustbgpd \
   --shell /usr/sbin/nologin rustbgpd
 sudo install -m 0644 examples/systemd/rustbgpd.service \
   /etc/systemd/system/rustbgpd.service
-sudo install -d -m 0755 /etc/rustbgpd
+sudo install -d -o rustbgpd -g rustbgpd -m 0755 /etc/rustbgpd
 sudo install -m 0640 examples/minimal/config.toml /etc/rustbgpd/config.toml
 sudo chgrp rustbgpd /etc/rustbgpd/config.toml   # readable by the service user
 $EDITOR /etc/rustbgpd/config.toml    # set ASN, router_id, neighbors
@@ -893,6 +893,12 @@ provenance, not kernel-enforced exclusivity).
 
 ### Operational checks
 
+To change an existing neighbor, edit its `[[neighbors]]` entry in
+`/etc/rustbgpd/config.toml`, for example add `hold_time = 30`, and run
+`sudo rbgp reload`. `rbgp neighbor ADDRESS add` only adds a neighbor. To see
+the effect first, edit a copy and run `sudo rbgp config plan FILE`; it prints
+the command that applies the copy.
+
 Replace the config atomically (write a temporary file, then rename it), or
 wait for the save to finish before reloading. The daemon rejects changes it
 detects during the read, but a paused writer can leave valid, incomplete TOML.
@@ -988,8 +994,9 @@ For your own deployment:
 
   The `edge` profile is used because its `runtime_state_dir`,
   `grpc_uds` path, and `0.0.0.0` metrics bind are already the container
-  forms; the `lab` profile's `/tmp` state directory and `127.0.0.1`
-  metrics bind both need editing first.
+  forms. The `lab` profile's `/tmp` state directory and `127.0.0.1` metrics
+  bind both need editing first, and so does the `127.0.0.1` metrics bind of
+  the `route-server` profile.
 
 ### Host networking and privileged BGP ports
 

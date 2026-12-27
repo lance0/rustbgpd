@@ -669,7 +669,8 @@ impl PeerManager {
         }
         if materialization.is_some() {
             human_text.push_str(
-                "The RFC 8212 tuple is materialized to its exact unchanged effective posture.\n",
+                "The config file will also name its config_epoch and ebgp_requires_policy \
+                 (RFC 8212); their values do not change.\n",
             );
         }
         // A committable candidate is bounded-rendered exactly once. Its token
@@ -783,7 +784,7 @@ fn runtime_config_diff_from_config_diff(
     })
 }
 
-fn format_transaction_plan_text(
+pub(super) fn format_transaction_plan_text(
     status: RuntimeConfigTransactionStatus,
     supported_sections: &[String],
     unsupported_sections: &[String],
@@ -795,14 +796,14 @@ fn format_transaction_plan_text(
     match status {
         RuntimeConfigTransactionStatus::Noop => out.push_str("No changes.\n"),
         RuntimeConfigTransactionStatus::Committable => {
-            out.push_str("Config transaction is committable by v1.\n");
+            out.push_str("This change can be applied.\n");
         }
         RuntimeConfigTransactionStatus::Rejected => {
-            out.push_str("Config transaction is not committable by v1.\n");
+            out.push_str("This change cannot be applied as one transaction.\n");
         }
     }
     if !supported_sections.is_empty() {
-        out.push_str("Supported sections:\n");
+        out.push_str("Changed sections that can be applied now:\n");
         for section in supported_sections {
             let _ = writeln!(out, "  - {section}");
         }
@@ -810,13 +811,13 @@ fn format_transaction_plan_text(
         out.extend(crate::config::config_file_note(supported_sections));
     }
     if !unsupported_sections.is_empty() {
-        out.push_str("Unsupported sections:\n");
+        out.push_str("Refused:\n");
         for section in unsupported_sections {
             let _ = writeln!(out, "  - {section}");
         }
     }
     if !restart_required_sections.is_empty() {
-        out.push_str("Restart-required sections:\n");
+        out.push_str("Sections that need a daemon restart:\n");
         for section in restart_required_sections {
             let _ = writeln!(out, "  - {section}");
         }

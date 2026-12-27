@@ -975,10 +975,24 @@ impl PeerManager {
                 return;
             }
 
-            // No dynamic range match either — drop with hint
+            // No dynamic range match either — drop with hint. A connection
+            // from this host's own address is mostly a probe such as
+            // `rbgp doctor`, so it gets no command to add a neighbor.
+            let from_this_host = stream
+                .local_addr()
+                .is_ok_and(|local| local.ip().to_canonical() == peer_ip.to_canonical());
             self.metrics
                 .record_inbound_connection_drop(InboundConnectionDropReason::Unconfigured);
-            if let Some(suppressed) = self.unknown_peer_log.should_log() {
+            if from_this_host {
+                if let Some(suppressed) = self.own_host_log.should_log() {
+                    info!(
+                        peer = %peer_ip,
+                        suppressed,
+                        "connection from this host dropped: a local probe, or a local BGP \
+                         speaker that is not configured"
+                    );
+                }
+            } else if let Some(suppressed) = self.unknown_peer_log.should_log() {
                 warn!(
                     peer = %peer_ip,
                     hint = %format_args!(

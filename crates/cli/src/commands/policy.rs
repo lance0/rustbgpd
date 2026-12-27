@@ -1,7 +1,7 @@
 //! `rbgp policy ...` — wraps PolicyService gRPCs.
 //!
 //! - `list` / `get NAME` / `set NAME --from-file FILE` / `delete NAME`
-//!   for named `[[policy_definitions]]` entries.
+//!   for named `[policy.definitions.NAME]` entries.
 //! - `chain show [--neighbor ADDR]` for global or per-neighbor chains.
 //! - `chain set-import (--global | --neighbor ADDR) POL...` /
 //!   `chain set-export (--global | --neighbor ADDR) POL...` to install

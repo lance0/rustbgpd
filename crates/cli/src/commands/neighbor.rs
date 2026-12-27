@@ -165,7 +165,7 @@ pub(crate) fn scoped_address(address: &str, interface: &str) -> String {
 /// A neighbor argument as the request's address and interface: an IP
 /// address, a scoped `fe80::1%eth0`, or an interface name, which selects
 /// that interface's interface-only neighbor (empty address).
-fn split_scoped_address(address: &str) -> (String, String) {
+pub(crate) fn split_scoped_address(address: &str) -> (String, String) {
     if let Some((addr, iface)) = address.rsplit_once('%') {
         return (addr.to_string(), iface.to_string());
     }
@@ -339,11 +339,43 @@ pub async fn list(connection: Connection, json: bool, wide: bool) -> Result<(), 
         // optional false healthy-state fields.
         NeighborListView::Json(out) => output::print_json_pretty(&out)?,
         human => {
+            let notes = match &human {
+                NeighborListView::Table(neighbors) => rejected_only_notes(neighbors),
+                _ => Vec::new(),
+            };
             let stdout = std::io::stdout();
             write_human_neighbor_list(&mut stdout.lock(), human, wide)?;
+            for note in notes {
+                rustbgpctl::report_err!("{note}");
+            }
         }
     }
     Ok(())
+}
+
+/// Says where the routes of a neighbor are that has no accepted route and at
+/// least one rejected route. The session reports both counts.
+pub(crate) fn rejected_only_note(state: &crate::proto::NeighborState) -> Option<String> {
+    let rejected = state.rejected_routes_retained.filter(|count| *count > 0)?;
+    let config = state.config.as_ref()?;
+    if state.stale || state.prefixes_received > 0 {
+        return None;
+    }
+    let address = scoped_address(&config.address, &config.interface);
+    Some(format!(
+        "{address}: no route accepted, {rejected} rejected; see `rbgp rib received {address} --rejected`"
+    ))
+}
+
+fn rejected_only_notes(neighbors: &[crate::proto::NeighborState]) -> Vec<String> {
+    const SHOWN: usize = 5;
+    let mut notes: Vec<_> = neighbors.iter().filter_map(rejected_only_note).collect();
+    if notes.len() > SHOWN {
+        let more = notes.len() - SHOWN;
+        notes.truncate(SHOWN);
+        notes.push(format!("{more} more neighbors have only rejected routes"));
+    }
+    notes
 }
 
 fn write_human_neighbor_list<W: Write + ?Sized>(
@@ -1701,7 +1733,8 @@ pub async fn add(
         &format!("`rbgp neighbor {address}`"),
         client.add_neighbor(add_neighbor_request(address, opts)),
     )
-    .await?;
+    .await
+    .map_err(add_refusal)?;
     output::print_result(
         json,
         "add_neighbor",
@@ -1710,6 +1743,20 @@ pub async fn add(
     )?;
     output::print_next_step(json, &add_next_step(address));
     Ok(())
+}
+
+/// `rbgp` has no command that edits a neighbor.
+pub(crate) const CHANGE_EXISTING: &str = "to change an existing neighbor, edit it in the daemon's \
+     config file and run `rbgp reload`; or edit a copy and run `rbgp config plan FILE`";
+
+fn add_refusal(status: tonic::Status) -> CliError {
+    let exists = status.code() == tonic::Code::AlreadyExists;
+    let error = CliError::from(status);
+    if exists {
+        CliError::Rpc(format!("{error}\n  hint: {CHANGE_EXISTING}"))
+    } else {
+        error
+    }
 }
 
 /// The follow-up after `add`. `rbgp watch` takes only an IP or scoped
@@ -2828,6 +2875,48 @@ mod tests {
             NeighborListView::Empty("empty".to_string()),
             NeighborListView::Table(Vec::new()),
         ]
+    }
+
+    #[test]
+    fn a_neighbor_with_only_rejected_routes_is_named_with_its_command() {
+        let state = |address: &str, accepted, rejected| crate::proto::NeighborState {
+            config: Some(NeighborConfig {
+                address: address.to_string(),
+                ..Default::default()
+            }),
+            prefixes_received: accepted,
+            rejected_routes_retained: rejected,
+            ..Default::default()
+        };
+        assert_eq!(
+            rejected_only_notes(&[
+                state("192.0.2.1", 0, Some(12)),
+                state("192.0.2.2", 3, Some(12)),
+                state("192.0.2.3", 0, Some(0)),
+                state("192.0.2.4", 0, None),
+            ]),
+            ["192.0.2.1: no route accepted, 12 rejected; see \
+              `rbgp rib received 192.0.2.1 --rejected`"]
+        );
+        let many: Vec<_> = (0..8).map(|_| state("192.0.2.1", 0, Some(1))).collect();
+        let notes = rejected_only_notes(&many);
+        assert_eq!(notes.len(), 6);
+        assert_eq!(notes[5], "3 more neighbors have only rejected routes");
+    }
+
+    #[test]
+    fn an_add_over_an_existing_neighbor_names_the_way_to_change_it() {
+        let hint = add_refusal(tonic::Status::already_exists(
+            "peer 192.0.2.1 already exists",
+        ))
+        .to_string();
+        assert_eq!(
+            hint,
+            format!("already exists: peer 192.0.2.1 already exists\n  hint: {CHANGE_EXISTING}")
+        );
+        assert!(CHANGE_EXISTING.contains("rbgp reload"));
+        let other = add_refusal(tonic::Status::invalid_argument("bad address")).to_string();
+        assert!(!other.contains("hint"), "{other}");
     }
 
     #[test]

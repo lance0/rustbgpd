@@ -524,6 +524,10 @@ message SighupReloadRecord {
   // refused because a transaction waits for its confirmation keeps the names
   // that the reload before it found.
   repeated string pending_restart_required_fields = 15;
+  // Why the config file did not load, when failure_bucket is parse.preflight:
+  // `path:line:column: message`, at most 4096 bytes. It never quotes the file,
+  // and a quoted value in the message shows as "...". Empty otherwise.
+  string failure_detail = 16;
 }
 
 // RIB-side outbound convergence of the export view the latest SIGHUP

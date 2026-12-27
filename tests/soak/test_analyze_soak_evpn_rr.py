@@ -591,7 +591,10 @@ def probe_record(event, t, seconds=0.01, **fields):
                         "seconds": seconds, **fields}) + "\n").encode()
 
 
-def probe_records(waits=range(1, 241), ready=range(1, 241)):
+PROBE_TIMES = range(1, 241)
+
+
+def probe_records(waits=PROBE_TIMES, ready=PROBE_TIMES):
     return (b"".join(probe_record("wait", t, seen=True) for t in waits)
             + b"".join(probe_record("readyz", t) for t in ready))
 

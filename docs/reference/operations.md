@@ -30,7 +30,8 @@ sudo systemctl start rustbgpd
 
 The daemon validates the config file at startup. Validation diagnostics name
 the file to fix; when the error maps to a TOML source span, they display
-rustc-style diagnostics showing the offending line with column markers:
+rustc-style diagnostics with column markers, and show the offending line unless
+it [could hold a secret](configuration.md#editor-integration-json-schema):
 
 ```
 error: invalid hold_time 2: must be 0 or >= 3
@@ -270,8 +271,8 @@ Prints a diagnostic and exits 1 on error, or `config OK` on success.
 Validation diagnostics name the file to fix: normally the checked config
 file, or the `.rpol` policy file when the failure surfaced there. When the
 error maps to a TOML span, the diagnostic adds the line and column and quotes
-it; an address-family typo in `families` or `required_families` names
-the neighbor or peer group and the field:
+a line that cannot hold a secret; an address-family typo in `families` or
+`required_families` names the neighbor or peer group and the field:
 
 ```
 error: invalid neighbor config for 10.0.0.2: families: unknown address family "ipv4-unicast", expected one of: ...
@@ -1459,7 +1460,12 @@ the daemon, makes `/readyz` fail, rejects another persisted mutation, and exits
 `policy_*` codes, never raw session, RIB, config, path, or credential-bearing
 error text. `rbgp config last-reload` (`--json` for automation) reports the
 latest process-local SIGHUP outcome, its closed reason code and failing bucket,
-and a sanitized target. The read-only outside-v1 `GetLastSighupReload` RPC
+and a sanitized target. When the config file does not load, `rbgp reload` and
+`rbgp config last-reload` print the file, line, column, and message, with the
+suggested key for a misspelled one. They never quote the file, and a quoted value
+in a message shows as `"..."`; numbers, key names, and neighbor addresses stay.
+The daemon log and `rustbgpd --check` show the line itself. The RPC carries this
+text as `failure_detail`, and `--json` leaves it out. The read-only outside-v1 `GetLastSighupReload` RPC
 retains one record in memory; restart clears it. Only a settled reload
 publishes a record, and each settled reload replaces the previous one; a
 coalesced signal publishes none of its own. The record's
@@ -5135,7 +5141,7 @@ From a remote CLI, listener connections are reachability observations; a
 failure cannot distinguish a failed bind from routing or filtering. Explicit
 daemon loopback addresses cannot be checked remotely. Run doctor on the
 daemon host to verify these binds, including for `--pre-upgrade` diagnostics.
-The `state_dir.*`, `config_dir.disk` checks and the `crashes.recent` sweep read the daemon host's
+The `state_dir.*`, `config_dir.*` checks and the `crashes.recent` sweep read the daemon host's
 disk, so a remote CLI skips them: human output prints one `skip` line, and the
 JSON report and bundle manifest record `sections.crashes` as `skipped: remote
 daemon`. Run doctor on the daemon host for those checks. For a verified
@@ -5169,7 +5175,7 @@ First-deploy checks (network probes are bounded to a 2s timeout; all are read-on
 
 | Check | What it probes | Red/yellow advice |
 |-------|----------------|-------------------|
-| `bgp.listener` | Daemon up: compare configured endpoints with the startup binds in `GetGlobal`, then probe TCP. Older daemons report no binds: a successful connection only proves that something answers. Daemon down: test-bind each `[global].listen_addresses` entry on the listen port (`0.0.0.0` when the list is unset) and release it | A missing wildcard family is yellow. A missing explicit bind or failed local explicit-address probe is red. Remote CLI reachability failures are yellow. On a test-bind, an address not assigned on the host is red (the daemon exits at startup), `CAP_NET_BIND_SERVICE` is needed for ports below 1024, and port-in-use is yellow |
+| `bgp.listener` | Daemon up: compare configured endpoints with the startup binds in `GetGlobal`, then probe TCP. The daemon counts the probe as a dropped unconfigured connection and logs it as a connection from this host, at info level and throttled. Older daemons report no binds: a successful connection only proves that something answers. Daemon down: test-bind each `[global].listen_addresses` entry on the listen port (`0.0.0.0` when the list is unset) and release it | A missing wildcard family is yellow. A missing explicit bind or failed local explicit-address probe is red. Remote CLI reachability failures are yellow. On a test-bind, an address not assigned on the host is red (the daemon exits at startup), `CAP_NET_BIND_SERVICE` is needed for ports below 1024, and port-in-use is yellow |
 | `rpki.vrp_table` | With configured caches and a reachable daemon, requires a nonzero complete IPv4 + IPv6 `bgp_rpki_vrps` snapshot and retained accepted complete End-of-Data readiness for every configured cache | yellow when the merged table is zero/missing/malformed/unavailable or a configured cache is not ready/missing from the readiness snapshot; this is retained readiness, not current RTR connectivity |
 | `rpki.cache.<addr>.session` | With configured caches and a reachable daemon, the daemon's `ListCaches` row for each `[rpki] cache_servers` entry | yellow when the RTR session is down (the detail says whether a contribution is still retained and its age), when the cache has no inventory row, or when `ListCaches` fails, for example because the token cannot read RPKI cache state |
 | `rpki.cache.<addr>.record_drop` | Per-cache loss warning from `bgp_rpki_cache_record_drop` | yellow while the count remains more than 2% below its pre-drop value |
@@ -5181,6 +5187,7 @@ First-deploy checks (network probes are bounded to a 2s timeout; all are read-on
 | `bmp.collector.<addr>.reachable_from_cli` | TCP connect from the `rbgp` process to each `[bmp] collectors` entry | yellow on failure because the daemon may have a different network vantage; inspect rustbgpd and collector logs for actual export state |
 | `gnmi_dialout.<name>.reachable_from_cli` | TCP connect from the `rbgp` process to each `[gnmi_dialout] targets` entry | yellow on failure because the daemon may have a different network vantage; inspect `gnmi_dialout_connected` and daemon logs for actual dial-out state |
 | `state_dir.writable` / `state_dir.disk` | Local daemon only: `runtime_state_dir` against the daemon's startup rule (a directory, not a symlink, owned by the daemon user and not writable by group or others), owner read, write and search permission for a non-root daemon user, and free space (yellow < 1 GiB, red < 100 MiB). The daemon user is the verified Unix-socket peer's effective user; without one, doctor judges for the invoking user and says so. A trailing `/` or `/.` does not let a symlink through. Doctor checks the host's view of the path; systemd sandboxing such as `ProtectSystem=` and `ReadWritePaths=` can give the daemon a different view | yellow only when nothing exists at the path yet; red when the daemon refuses what is there (including a regular file or a dangling symlink), the path ends in `..`, the owner lacks read, write or search permission, or the directory is on a read-only filesystem; yellow when only the owner differs and no verified daemon shows who will run it. The commit-confirm journal and crash reports write there |
+| `config_dir.writable` | Local daemon only, over its Unix socket: whether the daemon's user can write the directory of the config file (a symlink counts where it points), which every change by command needs, and whether that directory belongs to it and is not group- or world-writable, which `rbgp config apply --confirm-id` needs. Only the owner and mode bits are read, not ACLs | yellow, with a `chmod` command for the daemon's own directory and a `chown` command only for one named after the daemon; green with a note when it is mounted read-only for the daemon, because changing only the file is supported |
 | `config_dir.disk` | Local daemon only when the config file's folder is on a different filesystem from `runtime_state_dir`: free space where the config file is stored (a symlink counts where it points), with the same yellow (< 1 GiB) and red (< 100 MiB) thresholds. Omitted when both folders share one filesystem, so `state_dir.disk` is the one free-space line for that filesystem | same free-space advice as `state_dir.disk`; saved config changes (config apply and persisted mutations) are written here |
 | `credentials.<listener>.<field>`, `credentials.gnmi_dialout.targets[i].<field>` | For a Unix-socket daemon address, each configured gRPC `token_file`, `tls_cert_file`, `tls_key_file`, `tls_client_ca_file` and `tls_client_crl_file`, and each gNMI dial-out target's `tls_ca_file`, `tls_cert_file` and `tls_key_file`, judged by the daemon's [credential file rules](configuration.md#grpc-credential-file-permissions). A verified local daemon supplies its mount namespace and effective user and group; without one, only the mode is judged | red: the daemon refuses the file (not a regular file, larger than 4 MiB, or world-writable); yellow: a token or key readable beyond the daemon, or a file doctor could not inspect |
 | `host.run_context` | systemd / container / unknown from pid-1 facts | tailors remediation lines (e.g. `LimitNOFILE=` vs container ulimits) |

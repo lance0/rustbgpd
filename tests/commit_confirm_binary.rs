@@ -1336,11 +1336,11 @@ fn a_client_reads_the_reasons_of_a_confirm_window() {
     refused(confirm(WINDOW), "CONFIG_NO_PENDING_TRANSACTION");
     refused(confirm(""), "CONFIG_INVALID_REQUEST");
     refused(apply(WINDOW), "CONFIG_REPLAN_REQUIRED");
-    // A TOML error quotes its line and then names the cause. With a long line,
-    // both must reach a client that limits the size of the headers. The line
-    // can hold a password, so it must not reach the daemon's log.
+    // The place and the cause of a TOML error must reach a client that limits
+    // the size of the headers, also with a long line. The line can hold a
+    // password, so neither the client nor the daemon's log gets it.
     let long_line = format!(
-        "x = [{} oops, \"middle-of-the-line\", {}]",
+        "families = [{} oops, \"middle-of-the-line\", {}]",
         "\"192.0.2.0/24\", ".repeat(1_000),
         "\"192.0.2.0/24\", ".repeat(1_000)
     );
@@ -1366,7 +1366,7 @@ fn a_client_reads_the_reasons_of_a_confirm_window() {
     for text in [&printed, status.message()] {
         for part in [
             "candidate runtime config:1:",
-            " ... [truncated] ... ",
+            "<line redacted, possibly sensitive>",
             "string values must be quoted",
         ] {
             assert!(text.contains(part), "{text}");
