@@ -654,7 +654,7 @@ containerlab is the test harness — not "where feasible," but the default. Ever
 
 ### Fuzzing
 
-33 libFuzzer targets across seven crates, each with its own `fuzz/` workspace:
+38 libFuzzer targets across eight crates, each with its own `fuzz/` workspace:
 
 - `crates/wire/fuzz` (13) — OPEN / UPDATE / message and Route Refresh
   decoding, Route Distinguisher parsing, and per-family NLRI decoders
@@ -662,13 +662,15 @@ containerlab is the test harness — not "where feasible," but the default. Ever
   EVPN encode target and a canonical structured UPDATE encoder target.
 - `crates/policy/fuzz` (6) — `.rpol` compilation, dataset parsing, mixed-chain compilation, mixed-chain explain/live-walk agreement, formatter idempotence/policy equivalence, and file-graph resolution/confinement.
 - `crates/mrt/fuzz` (2) — snapshot-reader drain and warm-bundle manifest.
-- `crates/bfd/fuzz` (1) — BFD control-packet decoding.
-- `crates/rpki/fuzz` (1) — RTR PDU decoding.
+- `crates/bfd/fuzz` (2) — BFD control-packet decoding and the session state machine.
+- `crates/fsm/fuzz` (1) — OPEN negotiation.
+- `crates/rpki/fuzz` (2) — RTR PDU decoding and client transactions.
 - `crates/evpn/fuzz` (1) — Route Target parsing.
-- `crates/cli/fuzz` (9) — the `rbgp diff snapshot` BMP and MRT capture
+- `crates/cli/fuzz` (11) — the `rbgp diff snapshot` BMP and MRT capture
   adapters and NDJSON snapshot parser, BIRD/FRR/GoBGP config importers, daemon
-  configuration loading and reload diff/classification, gNMI dial-out path
-  parsing, and startup state-file readers.
+  configuration loading and reload diff/classification, gRPC request decoding,
+  the route-server configuration renderer, gNMI dial-out path parsing, and
+  startup state-file readers.
 
 Run them per crate — `cd` into the owning crate and use `cargo fuzz list` /
 `cargo fuzz run <target>` on the pinned nightly. Tracked seed corpora live

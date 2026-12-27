@@ -4238,3 +4238,106 @@ fn prefix_limit_suggestions_render_to_exactly_those_limits() {
         ]
     );
 }
+
+#[test]
+fn malformed_context_prefixes_are_refused_before_rendering() {
+    let cases = [
+        (
+            "- prefix: ''\n  length: 8\n",
+            None,
+            "bogons[0]: prefix \"\" is not an IP address",
+        ),
+        (
+            "- prefix: '10.0.0.0'\n  length: 33\n",
+            None,
+            "bogons[0]: prefix 10.0.0.0/33 exceeds",
+        ),
+        (
+            "- prefix: '10.0.0.1'\n  length: 8\n",
+            None,
+            "bogons[0]: prefix 10.0.0.1/8 has host bits set",
+        ),
+        (
+            "- prefix: '10.0.0.0'\n  length: 8\n  ge: 20\n  le: 16\n",
+            None,
+            "bogons[0]: prefix 10.0.0.0/8: ge 20 exceeds le 16",
+        ),
+        (
+            "",
+            Some(
+                "as_set_bundle_ids: [AS4242_bundle]\nwhite_list_pref:\n  - prefix: 'not-a-prefix'\n    length: 24\n",
+            ),
+            "client AS4242_1: white_list_pref[0]: prefix \"not-a-prefix\" is not an IP address",
+        ),
+    ];
+    for (yaml, client_irrdb, marker) in cases {
+        let mut value = healthy_value();
+        if let Some(irrdb) = client_irrdb {
+            set_client(
+                &mut value,
+                0,
+                &["cfg", "filtering", "irrdb"],
+                serde_yaml::from_str(irrdb).unwrap(),
+            );
+        } else {
+            set_path(&mut value, &["bogons"], serde_yaml::from_str(yaml).unwrap());
+        }
+        let items = refusals(render(&to_yaml(&value), &rtr_options()));
+        assert!(
+            items.iter().any(|item| item.contains(marker)),
+            "no refusal containing {marker:?}: {items:?}"
+        );
+    }
+}
+
+#[test]
+fn a_member_with_the_route_server_asn_is_refused() {
+    let mut value = healthy_value();
+    let own = value["cfg"]["rs_as"].clone();
+    set_client(&mut value, 0, &["asn"], own);
+    let items = refusals(render(&to_yaml(&value), &rtr_options()));
+    assert!(
+        items
+            .iter()
+            .any(|item| item.contains("is the route server's own")),
+        "{items:?}"
+    );
+}
+
+#[test]
+fn member_addresses_the_daemon_rejects_are_refused() {
+    for address in ["0.0.0.0", "224.0.0.1", "::", "fe80::1", "::ffff:192.0.2.1"] {
+        let mut value = healthy_value();
+        set_client(&mut value, 0, &["ip"], address.into());
+        let items = refusals(render(&to_yaml(&value), &rtr_options()));
+        assert!(
+            items
+                .iter()
+                .any(|item| item.contains("not a usable session address")),
+            "{address}: {items:?}"
+        );
+    }
+    let mut value = healthy_value();
+    let first = value["clients"][0]["ip"].clone();
+    set_client(&mut value, 1, &["ip"], first);
+    let items = refusals(render(&to_yaml(&value), &rtr_options()));
+    assert!(
+        items
+            .iter()
+            .any(|item| item.contains("is used by another client")),
+        "{items:?}"
+    );
+}
+
+#[test]
+fn control_characters_in_member_text_are_escaped_in_config_toml() {
+    let mut value = healthy_value();
+    let description = "line one\nline \"two\"\t\\ end";
+    let password = "p\"\\\t\u{7f}";
+    set_client(&mut value, 0, &["description"], description.into());
+    set_client(&mut value, 0, &["password"], password.into());
+    let rendered = render(&to_yaml(&value), &rtr_options()).expect("render");
+    let neighbor = neighbor(&rendered, "192.0.2.11");
+    assert_eq!(neighbor["md5_password"].as_str(), Some(password));
+    assert_eq!(neighbor["description"].as_str(), Some(description));
+}

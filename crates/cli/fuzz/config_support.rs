@@ -1,8 +1,49 @@
 //! Shared helpers for the daemon configuration fuzz targets.
 
-use rustbgpd::config::ConfigTransactionSectionClassification;
+use rustbgpd::config::{Config, ConfigTransactionSectionClassification};
 
 pub const MAX_INPUT: usize = 65_536;
+
+/// Checked-in example and test configurations used as structured-mutation
+/// bases: every generated TOML document stays syntactically valid and reaches
+/// the loader's cross-field rules instead of stopping at a parse error.
+pub const CONFIG_BASES: &[&str] = &[
+    include_str!("../../../examples/minimal/config.toml"),
+    include_str!("../../../examples/ddos-mitigation/config.toml"),
+    include_str!("../../../examples/evpn-vtep-leaf/config.toml"),
+    include_str!("../../../examples/flowspec-controller/config.toml"),
+    include_str!("../../../examples/hosting-provider/config.toml"),
+    include_str!("../../../examples/linux-edge-fib/config.toml"),
+    include_str!("../../../examples/route-collector/config.toml"),
+    include_str!("../../../examples/route-reflector/config.toml"),
+    include_str!("../../../examples/route-server/config.toml"),
+    include_str!("../../../examples/rr-evpn-fabric/config.toml"),
+    include_str!("../../../tests/fixtures/v1-stable/v0.60.0/route-server/config.toml"),
+    include_str!("../../../tests/fixtures/v1-stable/v0.90.0/route-server/config.toml"),
+];
+
+pub fn structured_config(payload: &[u8]) -> String {
+    let base = usize::from(payload.first().copied().unwrap_or(0)) % CONFIG_BASES.len();
+    let rest = payload.get(1..).unwrap_or(&[]);
+    crate::structured::mutate_toml(CONFIG_BASES[base], rest, CONFIG_BASES)
+}
+
+pub fn structured_pair(payload: &[u8]) -> (String, String) {
+    let base_a = usize::from(payload.first().copied().unwrap_or(0)) % CONFIG_BASES.len();
+    let base_b = usize::from(payload.get(1).copied().unwrap_or(0));
+    let rest = payload.get(2..).unwrap_or(&[]);
+    let middle = rest.len() / 2;
+    let left = crate::structured::mutate_toml(CONFIG_BASES[base_a], &rest[..middle], CONFIG_BASES);
+    // The upper half of the values starts from the first configuration, so
+    // that a pair can differ in one setting alone.
+    let base_b = if base_b < 128 {
+        CONFIG_BASES[base_b % CONFIG_BASES.len()]
+    } else {
+        &left
+    };
+    let right = crate::structured::mutate_toml(base_b, &rest[middle..], CONFIG_BASES);
+    (left, right)
+}
 
 const TELEMETRY_PATH_FIELDS: &[&str] = &[
     "token_file",
@@ -36,13 +77,12 @@ pub fn uses_external_files(source: &str) -> bool {
     let Some(root) = value.as_table() else {
         return false;
     };
-    if let Some(policy) = root.get("policy").and_then(toml::Value::as_table) {
-        if has_nonempty_array(policy, "rpol_files")
+    if let Some(policy) = root.get("policy").and_then(toml::Value::as_table)
+        && (has_nonempty_array(policy, "rpol_files")
             || has_nonempty_array(policy, "rpol_roots")
-            || has_nonempty_table(policy, "datasets")
-        {
-            return true;
-        }
+            || has_nonempty_table(policy, "datasets"))
+    {
+        return true;
     }
     if let Some(telemetry) = root
         .get("global")
@@ -70,14 +110,13 @@ pub fn uses_external_files(source: &str) -> bool {
         .and_then(toml::Value::as_table)
         .and_then(|dialout| dialout.get("targets"))
         .and_then(toml::Value::as_array)
-    {
-        if targets.iter().any(|target| {
+        && targets.iter().any(|target| {
             target
                 .as_table()
                 .is_some_and(|target| has_any_key(target, DIALOUT_PATH_FIELDS))
-        }) {
-            return true;
-        }
+        })
+    {
+        return true;
     }
     false
 }
@@ -91,6 +130,17 @@ pub fn reorder_order_independent(config: &mut rustbgpd::config::Config) {
     config.fib_tables.reverse();
 }
 
+/// Give those collections one order, to compare what they contain.
+pub fn sort_order_independent(config: &mut rustbgpd::config::Config) {
+    fn sort<T: std::fmt::Debug>(rows: &mut [T]) {
+        rows.sort_by_cached_key(|row| format!("{row:?}"));
+    }
+    sort(&mut config.bfd_profiles);
+    sort(&mut config.evpn_instances);
+    sort(&mut config.evpn_ip_vrfs);
+    sort(&mut config.fib_tables);
+}
+
 pub fn classification_key(
     classification: &ConfigTransactionSectionClassification,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
@@ -99,6 +149,39 @@ pub fn classification_key(
         classification.unsupported_sections.clone(),
         classification.restart_required_sections.clone(),
     )
+}
+
+/// The string loader (API candidate path) and the on-disk loader the daemon
+/// and `--check` share must accept the same self-contained documents and
+/// produce the same effective configuration.
+pub fn check_file_loader_parity(source: &str, from_string: &Result<Config, String>) {
+    let path =
+        std::env::temp_dir().join(format!("rustbgpd-fuzz-config-{}.toml", std::process::id()));
+    std::fs::write(&path, source).expect("write fuzz config");
+    let from_file = Config::load_with_diagnostics(path.to_str().expect("UTF-8 temp path"));
+    match (from_string, &from_file) {
+        (Ok(expected), Ok(actual)) => {
+            let mut expected = expected.clone();
+            let mut actual = actual.clone();
+            expected.file_path = None;
+            actual.file_path = None;
+            expected.source_file_target = None;
+            actual.source_file_target = None;
+            assert_eq!(
+                expected, actual,
+                "string and file config loaders produced different configs:\n{source}"
+            );
+        }
+        (Err(string_error), Err(file_error)) => {
+            assert!(
+                string_error.contains("error:") && file_error.contains("error:"),
+                "both loaders rejected but diagnostics are empty:\n{string_error}\n{file_error}"
+            );
+        }
+        (Ok(_), Err(error)) | (Err(error), Ok(_)) => panic!(
+            "string and file config loaders disagree on acceptance (other: {error}):\n{source}"
+        ),
+    }
 }
 
 pub fn check_roundtrip(config: &rustbgpd::config::Config) {

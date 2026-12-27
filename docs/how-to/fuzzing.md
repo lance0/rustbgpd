@@ -60,12 +60,13 @@ reader behind `rbgp diff snapshot from-bmp` is fuzzed through `crates/cli/fuzz`.
 | `ribsnap_convert` | cli | the same in-memory conversion `rbgp diff snapshot from-mrt` and `from-bmp` run after reading the file: `TABLE_DUMP_V2` records and attributes; BMP framing, per-peer headers, Peer Up OPENs, statistics, and embedded UPDATE folding | each conversion returns a refusal or a snapshot, never panics; a snapshot's trailer counts its route records; inputs are capped at 65,536 bytes |
 | `ribdiff_snapshot` | cli | the `rbgp diff` NDJSON snapshot parser: header/trailer completeness, schema v1/v2 records, family/peer filters, and byte/route caps | arbitrary line streams return a complete snapshot or a refusal, never panic or exceed caps; filters cannot make a truncated snapshot complete; producer goldens keep their route counts; inputs are capped at 65,536 bytes |
 | `gnmi_path` | cli | the `[gnmi_dialout]` gNMI xpath parser and subscription construction, checked against the shared dial-in STREAM validator for SAMPLE and ON_CHANGE | arbitrary UTF-8 parses or refuses without panicking; accepted elements and key names are non-empty; dial-out construction and dial-in validation agree on every path; inputs are capped at 65,536 bytes |
-| `import_bird` | cli | BIRD configuration text through `import_source` and `detect_format` | repeated imports produce identical TOML, report text, and exit code; a clean import is accepted by the daemon config loader; never panics; inputs are capped at 65,536 bytes |
-| `import_frr` | cli | FRR configuration text through `import_source` and `detect_format`, including deactivated address families | repeated imports produce identical TOML, report text, and exit code; a clean import is accepted by the daemon config loader; a source-deactivated family is absent; never panics; inputs are capped at 65,536 bytes |
-| `import_gobgp` | cli | GoBGP configuration text through `import_source` and `detect_format` | repeated imports produce identical TOML, report text, and exit code; a clean import is accepted by the daemon config loader; never panics; inputs are capped at 65,536 bytes |
+| `import_bird` | cli | BIRD configuration text through `import_source` and `detect_format` | repeated imports produce identical TOML, report text, and exit code; a clean import is accepted by the daemon config loader; each parsed neighbor's AS number, hold time, and prefix limits are emitted or reported; never panics; inputs are capped at 65,536 bytes |
+| `import_frr` | cli | FRR configuration text through `import_source` and `detect_format`, including deactivated address families | repeated imports produce identical TOML, report text, and exit code; a clean import is accepted by the daemon config loader; each parsed neighbor's AS number, hold time, and prefix limits are emitted or reported; a source-deactivated family is absent; never panics; inputs are capped at 65,536 bytes |
+| `import_gobgp` | cli | GoBGP configuration text through `import_source` and `detect_format` | repeated imports produce identical TOML, report text, and exit code; a clean import is accepted by the daemon config loader; each parsed neighbor's AS number, hold time, and prefix limits are emitted or reported; never panics; inputs are capped at 65,536 bytes |
 | `config_load` | cli | daemon TOML configuration loading, diagnostics, validation, and canonical persistence/reload; external policy and credential paths are skipped | repeated loads are identical; accepted configs persist through the daemon renderer and reload to the canonical equivalent; inputs are capped at 65,536 bytes |
-| `config_diff` | cli | accepted configuration pairs through reload diff, SIGHUP and transaction classification; split by a `---` line, or one config for self-diff/order checks | self-diffs are empty; documented order-independent collections keep the same classification when reordered; never panics; inputs are capped at 65,536 bytes |
+| `config_diff` | cli | accepted configuration pairs through reload diff, SIGHUP and transaction classification; split by a `---` line, or one config for self-diff/order checks | self-diffs are empty; documented order-independent collections keep the same classification when reordered; A-with-B and B-with-A name the same settings; two configurations without a reported change are equal; never panics; inputs are capped at 65,536 bytes |
 | `api_ingress` | cli | gRPC requests as their handlers decode and validate them: event filters, route distinguishers, policy definitions, path and FlowSpec injection, route and FIB queries, neighbor creation, soft reset, gNMI subscriptions; plus the event JSON formatter | a refusal is a client error with a message; an accepted policy, path or FlowSpec rule reads back as the request stated it; inputs are capped at 65,536 bytes |
+| `render_exchange` | cli | arouteserver template-context and IXP Manager exchange documents through the route-server configuration renderer; checked-in fixtures are embedded as structured-mutation bases | a render either refuses or materializes a configuration that loads through the daemon loader with the input's members, AS numbers, passwords, prefix length windows, and origins; inputs are capped at 65,536 bytes |
 | `state_file` | cli | daemon startup state files through the real readers: `fib-owned.json`, `blackhole-owned.json`, `gr-restart.toml`, v3 commit-confirm locator/metadata, and v2/v3 configuration history (the first byte selects the surface) | malformed inputs are refused or quarantined exactly as documented; accepted state is deterministic and round-trips through the production writer/reader; a history payload is served only under digests that vouch for it; never panics; inputs are capped at 65,536 bytes |
 
 "Round-trip" targets assert the promise the interop labs pin for specific
@@ -148,7 +149,7 @@ availability does not change the result of the completed test campaign.
 
 `.github/workflows/fuzz.yml` runs nightly (04:00 UTC) and on manual
 dispatch: every target in all eight fuzz crates for 60 seconds each, starting
-from tracked seeds or the validated prior wire corpus. The 37 targets use 37
+from tracked seeds or the validated prior wire corpus. The 38 targets use 38
 minutes, and building the fuzz crates about 30 more, inside the job's 90-minute
 bound; a run that reaches the bound saves no corpus. The job does not cancel
 an older lineage writer and retains failure artifacts for 14 days. Budget choice:
@@ -185,7 +186,7 @@ which cannot meet rustbgpd's fail-closed corpus-reuse rule. ClusterFuzzLite's
 Rust integration also documents AddressSanitizer as the only supported
 sanitizer, so the manual workflow does not claim unsupported coverage mode.
 
-`scripts/check_fuzz_target_inventory.py` gates the exact 37-target inventory in
+`scripts/check_fuzz_target_inventory.py` gates the exact 38-target inventory in
 the ordinary PR/push `CI / core` job (which feeds the aggregate `CI / check`
 result), before a manual ClusterFuzzLite build,
 and again inside the shared fuzzer build path. It compares cargo metadata and

@@ -2,9 +2,16 @@
 //! Fuzz the daemon's TOML configuration loader: diagnostics, validation,
 //! canonical persistence, and reload of the persisted document.
 //!
-//! External policy sources and credential files are skipped: this target
-//! judges only self-contained documents, so every result depends on the
-//! fuzzer input alone.
+//! Raw inputs are TOML text. Inputs starting with `RSFG1` are recipes that
+//! mutate checked-in example configurations at the TOML field level, so most
+//! generated documents parse and reach cross-field validation. External
+//! policy sources and credential files are skipped: this target judges only
+//! self-contained documents, so every result depends on the fuzzer input
+//! alone. Accepted documents must agree between the string loader and the
+//! on-disk loader shared by daemon startup and `--check`.
+
+#[path = "../structured.rs"]
+mod structured;
 
 #[allow(dead_code)]
 #[path = "../config_support.rs"]
@@ -17,8 +24,15 @@ fuzz_target!(|data: &[u8]| {
     if data.len() > support::MAX_INPUT {
         return;
     }
-    let Ok(source) = std::str::from_utf8(data) else {
-        return;
+    let generated;
+    let source = if let Some(payload) = structured::payload(data) {
+        generated = support::structured_config(payload);
+        generated.as_str()
+    } else {
+        let Ok(source) = std::str::from_utf8(data) else {
+            return;
+        };
+        source
     };
     if support::uses_external_files(source) {
         return;
@@ -26,13 +40,13 @@ fuzz_target!(|data: &[u8]| {
 
     let first = Config::load_toml_with_diagnostics(source, "fuzz-config.toml");
     let second = Config::load_toml_with_diagnostics(source, "fuzz-config.toml");
-    match (first, second) {
+    match (&first, &second) {
         (Ok(first), Ok(second)) => {
             assert_eq!(
                 first, second,
                 "config load result changed between identical calls"
             );
-            support::check_roundtrip(&first);
+            support::check_roundtrip(first);
         }
         (Err(first), Err(second)) => {
             assert_eq!(
@@ -46,4 +60,5 @@ fuzz_target!(|data: &[u8]| {
             second.is_ok()
         ),
     }
+    support::check_file_loader_parity(source, &first);
 });

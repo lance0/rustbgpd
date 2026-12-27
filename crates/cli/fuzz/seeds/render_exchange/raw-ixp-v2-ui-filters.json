@@ -1,0 +1,126 @@
+{
+    "schema": "rustbgpd.ixp-manager.router-config/v2",
+    "ixp_manager": {
+        "version": "7.4.0"
+    },
+    "router": {
+        "handle": "b2-rs1-lan1-ipv4",
+        "type": "route-server",
+        "protocol": 4,
+        "asn": 65501,
+        "router_id": "192.0.2.18",
+        "peering_ip": "192.0.2.18",
+        "vlan_id": 1,
+        "quarantine": false,
+        "bgp_lc": true,
+        "rfc1997_passthru": false,
+        "rpki": true,
+        "skip_md5": false
+    },
+    "policy": {
+        "minimum_prefix_length": 24,
+        "rtr_caches": [
+            "127.0.0.1:3323"
+        ],
+        "no_transit": {
+            "source": "IXP_NO_TRANSIT_ASNS_OVERRIDE",
+            "asns": []
+        }
+    },
+    "clients": [
+        {
+            "customer_id": 2,
+            "vlan_interface_id": 1,
+            "name": "HEAnet",
+            "asn": 1213,
+            "address": "10.1.0.10",
+            "peering_ips": [
+                "10.1.0.10"
+            ],
+            "max_prefix": 900,
+            "auth": {
+                "type": "md5",
+                "value": "N7rX2SdfbRsyBLTm"
+            },
+            "irr_filter": true,
+            "more_specifics": false,
+            "origins": [
+                1213
+            ],
+            "prefixes": [
+                "77.72.72.0/21"
+            ]
+        },
+        {
+            "customer_id": 4,
+            "vlan_interface_id": 4,
+            "name": "AS112",
+            "asn": 112,
+            "address": "10.1.0.6",
+            "peering_ips": [
+                "10.1.0.6"
+            ],
+            "max_prefix": 20,
+            "auth": {
+                "type": "md5",
+                "value": "w83fmGpRDtaKomQo"
+            },
+            "irr_filter": true,
+            "more_specifics": false,
+            "origins": [
+                112
+            ],
+            "prefixes": [
+                "192.175.48.0/24"
+            ]
+        }
+    ],
+    "ui_filters": [
+        {
+            "id": 31,
+            "customer_id": 2,
+            "peer": null,
+            "received_prefix": null,
+            "advertised_prefix": null,
+            "protocol": 4,
+            "action_advertise": "NO_ADVERTISE",
+            "action_receive": "NO_ADVERTISE",
+            "order_by": 2
+        },
+        {
+            "id": 33,
+            "customer_id": 2,
+            "peer": {
+                "customer_id": 4,
+                "asn": 112
+            },
+            "received_prefix": "192.175.48.0/24",
+            "advertised_prefix": "77.72.72.0/21",
+            "protocol": 4,
+            "action_advertise": "PREPEND_TWICE",
+            "action_receive": "PREPEND_TWICE",
+            "order_by": 4
+        },
+        {
+            "id": 35,
+            "customer_id": 2,
+            "peer": null,
+            "received_prefix": null,
+            "advertised_prefix": null,
+            "protocol": null,
+            "action_advertise": "AS_IS",
+            "action_receive": "AS_IS",
+            "order_by": 6
+        }
+    ],
+    "unsupported": {
+        "active_ui_filters": [],
+        "route_server_skin_files": []
+    },
+    "complete": {
+        "handle": "b2-rs1-lan1-ipv4",
+        "client_count": 2,
+        "ui_filter_count": 3,
+        "marker": "END_OF_RUSTBGPD_IXP_MANAGER_CONFIG_b2-rs1-lan1-ipv4"
+    }
+}
