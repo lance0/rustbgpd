@@ -152,7 +152,7 @@ impl Walk {
         )
         .await?;
         if page.version != self.version {
-            return Err(Status::aborted(format!(
+            return Err(crate::injection_service::walk_invalidated(format!(
                 "the routes of neighbor {} or their validation states changed during \
                  ComparePolicy; retry the whole RPC from the beginning",
                 self.peer
@@ -265,7 +265,7 @@ pub(crate) async fn list(
     let page = read_page(&reader(peer_mgr_tx, peer).await?, peer, afi, after, limit).await?;
     let store = page.version.store_instance();
     if listed.is_some_and(|listed| listed != store) {
-        return Err(Status::aborted(format!(
+        return Err(crate::injection_service::walk_invalidated(format!(
             "the session with neighbor {peer} or its retain_pre_policy setting restarted \
              during the listing; list again from the first page"
         )));

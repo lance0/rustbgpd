@@ -570,7 +570,7 @@ impl RibService {
             RoutePageError::ResyncInProgress => Status::failed_precondition(
                 "advertised routes are unavailable until outbound resynchronization completes",
             ),
-            RoutePageError::Invalidated => Status::aborted(
+            RoutePageError::Invalidated => crate::injection_service::walk_invalidated(
                 "route table changed during pagination; restart with an empty page_token",
             ),
             RoutePageError::GenerationExhausted => Status::unavailable(
@@ -796,7 +796,7 @@ impl RibService {
             RoutePageError::ResyncInProgress => Status::failed_precondition(
                 "EVPN advertised routes are unavailable until outbound resynchronization completes",
             ),
-            RoutePageError::Invalidated => Status::aborted(
+            RoutePageError::Invalidated => crate::injection_service::walk_invalidated(
                 "EVPN route table changed during pagination; restart with an empty page_token",
             ),
             RoutePageError::GenerationExhausted => Status::unavailable(
@@ -1657,7 +1657,7 @@ fn route_page_query_identity(afi_safi: i32, filters: &RouteFilters, live_paging:
 
 fn family_page_error(error: RoutePageError) -> Status {
     match error {
-        RoutePageError::Invalidated => Status::aborted(
+        RoutePageError::Invalidated => crate::injection_service::walk_invalidated(
             "route table changed during pagination; restart with an empty page_token",
         ),
         RoutePageError::ResyncInProgress => Status::failed_precondition(
@@ -12611,6 +12611,10 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), tonic::Code::Aborted);
         assert!(error.message().contains("empty page_token"));
+        assert_eq!(
+            crate::injection_service::error_info_reason(&error, tonic::Code::Aborted),
+            "WALK_INVALIDATED"
+        );
     }
 
     #[tokio::test]

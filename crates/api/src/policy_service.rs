@@ -2819,7 +2819,7 @@ async fn query_test_policy_page(
         RoutePageError::ResyncInProgress => Status::failed_precondition(
             "TestPolicy advertised routes are unavailable until outbound resynchronization completes",
         ),
-        RoutePageError::Invalidated => Status::aborted(
+        RoutePageError::Invalidated => crate::injection_service::walk_invalidated(
             "route table changed during TestPolicy; retry the whole RPC from the beginning",
         ),
         RoutePageError::GenerationExhausted => Status::unavailable(

@@ -3885,6 +3885,12 @@ fn open_daemon_path(_proc_dir: &Path, path: &Path) -> std::io::Result<fs::File> 
     fs::File::open(path)
 }
 
+/// A path to what `file` has open, for a call that takes a path.
+fn descriptor_path(file: &fs::File) -> PathBuf {
+    use std::os::fd::AsRawFd as _;
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
 /// Free space where the config file is stored, unless `state_dir.disk`
 /// already reports that same filesystem. `proc_dir` is the `/proc/<pid>` of
 /// the process that uses the file. A missing file falls back to its parent
@@ -3991,11 +3997,7 @@ fn local_state_dir(
         .read_file("status")
         .and_then(|status| parse_proc_status_identity(&status))
         .map(|identity| identity.uid);
-    let resolved = daemon_state_dir(
-        Path::new(&format!("/proc/{}", process.pid)),
-        Path::new("/"),
-        &dir,
-    );
+    let resolved = daemon_state_dir(&process_directory(process.pid), Path::new("/"), &dir);
     if connection.and_then(Connection::local_process) == Some(process) {
         (uid, resolved)
     } else {
@@ -4115,15 +4117,19 @@ fn credential_file_checks(document: &toml::Value, process: Option<LocalProcess>)
         parse_proc_status_identity(&status)
     });
     credential_file_checks_resolved(document, daemon, |path| match process {
-        Some(process) => process_config_path(process.pid, path),
-        None => path.to_path_buf(),
+        Some(process) => {
+            let file = open_daemon_path(&process_directory(process.pid), path)?;
+            let inspect = descriptor_path(&file);
+            Ok((Some(file), inspect))
+        }
+        None => Ok((None, path.to_path_buf())),
     })
 }
 
 fn credential_file_checks_resolved(
     document: &toml::Value,
     daemon: Option<crate::credential_file::DaemonIdentity>,
-    resolve: impl Fn(&Path) -> PathBuf,
+    resolve: impl Fn(&Path) -> std::io::Result<(Option<fs::File>, PathBuf)>,
 ) -> Vec<Check> {
     use crate::credential_file::{CredentialKind, Verdict, assess};
     let telemetry = document.get("global").and_then(|g| g.get("telemetry"));
@@ -4183,18 +4189,19 @@ fn credential_file_checks_resolved(
             let Some(configured) = table.get(field).and_then(toml::Value::as_str) else {
                 continue;
             };
-            let path = resolve(Path::new(configured));
             let name = format!("credentials.{listener}.{field}");
-            // Metadata and the ACL are both read from the daemon's resolved
-            // path, but a replacement between metadata and getxattr can still
-            // swap them: doctor is a diagnostic; the daemon judges its opened
-            // handle.
-            let (status, detail) = match fs::metadata(&path) {
+            // Metadata and the ACL are both read from the file that the
+            // daemon's path leads to. Without a daemon the host path can
+            // change between them: doctor is a diagnostic; the daemon judges
+            // its opened handle.
+            let inspected = resolve(Path::new(configured))
+                .and_then(|(file, path)| Ok((fs::metadata(&path)?, file, path)));
+            let (status, detail) = match inspected {
                 Err(error) => (
                     CheckStatus::Warn,
                     format!("{label} file {configured} could not be inspected: {error}"),
                 ),
-                Ok(metadata) => {
+                Ok((metadata, _file, path)) => {
                     match assess(Path::new(configured), &path, label, kind, &metadata, daemon) {
                         Verdict::Accept => (
                             CheckStatus::Ok,
@@ -4269,8 +4276,12 @@ fn proc_cmdline_config_path(process: LocalProcess) -> Option<PathBuf> {
     Some(process_config_path(process.pid, &path))
 }
 
-/// Traverse the peer's procfs magic links directly: resolving them into host
-/// paths first would lose the peer's mount namespace.
+fn process_directory(pid: u32) -> PathBuf {
+    PathBuf::from(format!("/proc/{pid}"))
+}
+
+/// How reports name a file of the connected process. To open it, use
+/// [`open_daemon_path`]: a symlink can lead out of the peer's root directory.
 fn process_config_path(pid: u32, path: &Path) -> PathBuf {
     if let Ok(relative) = path.strip_prefix("/") {
         PathBuf::from(format!("/proc/{pid}/root")).join(relative)
@@ -4367,8 +4378,15 @@ fn last_persist_marker(state_dir: &Path) -> Option<FreshnessReference> {
 /// exactly when the daemon reads or writes the file, and not when an operator
 /// edits it. Process start remains the fallback for a daemon that wrote no
 /// marker (no writable state dir, or an older build).
-fn config_freshness_reference(state_dir: &Path, pid: u32) -> Option<FreshnessReference> {
-    last_persist_marker(state_dir).or_else(|| proc_start_unix(pid).map(FreshnessReference::Seconds))
+fn config_freshness_reference(
+    proc_dir: &Path,
+    state_dir: &Path,
+    pid: u32,
+) -> Option<FreshnessReference> {
+    open_daemon_path(proc_dir, state_dir)
+        .ok()
+        .and_then(|directory| last_persist_marker(&descriptor_path(&directory)))
+        .or_else(|| proc_start_unix(pid).map(FreshnessReference::Seconds))
 }
 
 /// Pure freshness verdict: warn when the config mtime differs from the
@@ -6055,7 +6073,14 @@ async fn run_with_deadlines(
             .as_ref()
             .and_then(Connection::local_process);
         local_config_path(local_connection.as_ref(), opts.daemon_address).and_then(|path| {
-            let text = fs::read_to_string(&path).ok()?;
+            let text = match process {
+                Some(process) => {
+                    let config = proc_cmdline_config_display_path(process)?;
+                    let file = open_daemon_path(&process_directory(process.pid), &config).ok()?;
+                    fs::read_to_string(descriptor_path(&file)).ok()?
+                }
+                None => fs::read_to_string(&path).ok()?,
+            };
             (local_connection
                 .as_ref()
                 .and_then(Connection::local_process)
@@ -6121,7 +6146,7 @@ async fn run_with_deadlines(
                     .and_then(Connection::local_process)
                     .and_then(|process| {
                         Some((
-                            PathBuf::from(format!("/proc/{}", process.pid)),
+                            process_directory(process.pid),
                             proc_cmdline_config_display_path(process)?,
                         ))
                     })
@@ -6204,19 +6229,20 @@ async fn run_with_deadlines(
     let freshness_state_dir = PathBuf::from(state_dir.as_deref().unwrap_or(DEFAULT_STATE_DIR));
     if let Some(connection) = local_connection.as_ref()
         && let Some(process) = connection.local_process()
-        && let Some(config_path) = proc_cmdline_config_path(process)
+        && let Some(config) = proc_cmdline_config_display_path(process)
+        && let proc_dir = process_directory(process.pid)
+        && let Ok(file) = open_daemon_path(&proc_dir, &config)
         && let (Some(mtime), Some(reference)) = (
-            mtime_since_epoch(&config_path),
-            config_freshness_reference(
-                &process_config_path(process.pid, &freshness_state_dir),
-                process.pid,
-            ),
+            mtime_since_epoch(&descriptor_path(&file)),
+            config_freshness_reference(&proc_dir, &freshness_state_dir, process.pid),
         )
         && connection.local_process() == Some(process)
     {
         let check = config_freshness_check(
             process.pid,
-            &config_path.display().to_string(),
+            &process_config_path(process.pid, &config)
+                .display()
+                .to_string(),
             mtime,
             reference,
         );
@@ -10562,11 +10588,12 @@ paths = ["x"]
         ))
         .unwrap();
         let resolve = |path: &Path| {
-            if path == configured.as_path() {
-                resolved.clone()
+            let path = if path == configured.as_path() {
+                &resolved
             } else {
-                path.to_path_buf()
-            }
+                path
+            };
+            Ok((None, path.to_path_buf()))
         };
         let status = |checks: Vec<Check>| {
             assert_eq!(checks.len(), 1);
@@ -10861,7 +10888,7 @@ paths = ["x"]
         let root = proc_dir.path().join("root");
         fs::create_dir_all(root.join("doctor-only/v1")).unwrap();
         fs::create_dir(root.join("etc")).unwrap();
-        fs::write(root.join("doctor-only/v1/router.toml"), "").unwrap();
+        fs::write(root.join("doctor-only/v1/router.toml"), "daemon").unwrap();
         symlink("v1", root.join("doctor-only/current")).unwrap();
         symlink("/doctor-only/current", root.join("etc/absolute")).unwrap();
         symlink("absolute", root.join("etc/relative")).unwrap();
@@ -10881,7 +10908,15 @@ paths = ["x"]
         ] {
             let file = open_daemon_path(proc_dir.path(), Path::new(path)).unwrap();
             assert_eq!(file.metadata().unwrap().ino(), inode, "{path}");
+            let text = fs::read_to_string(descriptor_path(&file)).unwrap();
+            assert_eq!(text, "daemon", "{path}");
         }
+        let marker = root.join("doctor-only/v1").join(LAST_PERSIST_FILE);
+        fs::write(marker, "2000").unwrap();
+        assert_eq!(
+            config_freshness_reference(proc_dir.path(), Path::new("/etc/absolute"), u32::MAX),
+            Some(FreshnessReference::Seconds(2_000))
+        );
         // The folder of a missing file, and the comparison with the state dir.
         for name in ["router.toml", "missing.toml"] {
             let config = Path::new("/etc/absolute").join(name);
@@ -11376,7 +11411,7 @@ paths = ["x"]
         // The marker wins over process start: an unusable pid cannot
         // contribute a fallback, so the reference can only be the marker.
         assert_eq!(
-            config_freshness_reference(dir.path(), u32::MAX),
+            config_freshness_reference(Path::new("/proc/self"), dir.path(), u32::MAX),
             Some(marker)
         );
 
@@ -11421,7 +11456,7 @@ paths = ["x"]
         let dir = private_tempdir();
         assert_eq!(last_persist_marker(dir.path()), None);
         assert_eq!(
-            config_freshness_reference(dir.path(), std::process::id()),
+            config_freshness_reference(Path::new("/proc/self"), dir.path(), std::process::id()),
             proc_start_unix(std::process::id()).map(FreshnessReference::Seconds)
         );
     }
@@ -11435,7 +11470,8 @@ paths = ["x"]
         // The daemon read the file at `.000000100` into some second; the
         // operator saved again later in that same second.
         fs::write(dir.path().join(LAST_PERSIST_FILE), "2000.000000100\n").unwrap();
-        let reference = config_freshness_reference(dir.path(), u32::MAX).unwrap();
+        let reference =
+            config_freshness_reference(Path::new("/proc/self"), dir.path(), u32::MAX).unwrap();
         let edited = config_freshness_check(
             1,
             &config.display().to_string(),
@@ -11471,7 +11507,8 @@ paths = ["x"]
             edited.as_secs() == read.as_secs() && edited > read,
             "the filesystem kept sub-second mtimes: read {read:?}, edited {edited:?}"
         );
-        let reference = config_freshness_reference(dir.path(), u32::MAX).unwrap();
+        let reference =
+            config_freshness_reference(Path::new("/proc/self"), dir.path(), u32::MAX).unwrap();
         let check = config_freshness_check(1, "config.toml", edited, reference);
         assert_eq!(check.status, CheckStatus::Warn, "{}", check.detail);
     }
@@ -11482,7 +11519,8 @@ paths = ["x"]
     fn whole_second_marker_keeps_second_resolution() {
         let dir = private_tempdir();
         fs::write(dir.path().join(LAST_PERSIST_FILE), "2000\n").unwrap();
-        let reference = config_freshness_reference(dir.path(), u32::MAX).unwrap();
+        let reference =
+            config_freshness_reference(Path::new("/proc/self"), dir.path(), u32::MAX).unwrap();
         assert_eq!(reference, FreshnessReference::Seconds(2_000));
         let same = config_freshness_check(1, "c", Duration::new(2_000, 7), reference);
         assert_eq!(same.status, CheckStatus::Ok);
