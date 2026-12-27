@@ -1425,6 +1425,8 @@ fn keys_withdrawn_in_a_hold_leave_the_list_long_enough() {
 fn an_emptied_table_with_an_open_scan_gets_no_room() {
     const V6_ROWS: u16 = 10_000;
     let mut rig = Rig::held(2 * u32::from(V6_ROWS), 0, &[]);
+    // One page in each update, so that the client's 8 slots hold half a table.
+    rig.m.flush_poll_budget = Duration::ZERO;
     rig.m.handle_update(update(V6_WAITER, v6_rows(V6_ROWS)));
     drain_route_chunks(&mut rig.m);
     rig.m.handle_update(end_of_rib(V6_WAITER, V6));

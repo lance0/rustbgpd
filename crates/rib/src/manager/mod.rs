@@ -475,8 +475,11 @@ impl ExactExportEncoder for PermissiveTestExactExport {
         0
     }
 
+    // As from a session, the same snapshot until the profile changes.
     fn snapshot(&self) -> Arc<dyn crate::update::ExactExportSnapshot> {
-        Arc::new(Self)
+        static SNAPSHOT: std::sync::LazyLock<Arc<PermissiveTestExactExport>> =
+            std::sync::LazyLock::new(|| Arc::new(PermissiveTestExactExport));
+        Arc::clone(&*SNAPSHOT) as _
     }
 }
 
@@ -1048,6 +1051,10 @@ pub struct RibManager {
     owing_peers: BTreeSet<PeerId>,
     /// Ring position of the owed-key drain: the last peer it visited.
     owing_cursor: Option<PeerId>,
+    /// The client whose first-table pages this turn joins, and the envelope
+    /// that holds them until the turn ends, with its channel slot.
+    joining_peer: Option<PeerId>,
+    joined_pages: Option<Box<(mpsc::OwnedPermit<OutboundRouteUpdate>, OutboundRouteUpdate)>>,
     /// A cut shares its next turn with normal intake, including expiry drains.
     owed_resume: OwedResume,
     /// Per unicast and labeled-unicast AFI: the keys passes carried while a
@@ -1261,6 +1268,8 @@ pub struct RibManager {
     /// Tests override this to force deterministic per-stride parking.
     flush_poll_budget: std::time::Duration,
     service_deadline: Option<tokio::time::Instant>,
+    /// [`FLUSH_POLL_BUDGET`], unless a harness needs turns of a fixed size.
+    service_interval: std::time::Duration,
     /// Set by the actor's poll wrapper whenever the actor future returns
     /// `Pending`, whichever `select!` branch or await caused it; consumed by
     /// the primary run budget.
@@ -3059,8 +3068,10 @@ pub(in crate::manager) const COMMIT_MEMBERS_PER_POLL: usize = 8;
 /// or a dirty-resync tick. Bounds the readiness-seam latency (well under
 /// the 200 ms readiness deadline) while decoupling paced throughput from
 /// fleet size — a fixed 8-item poll at ~10 ms of interleaved actor work per
-/// poll seam cost ~0.88 s of staggered emission at 700 members.
-const FLUSH_POLL_BUDGET: std::time::Duration = std::time::Duration::from_millis(25);
+/// poll seam cost ~0.88 s of staggered emission at 700 members. A poll can
+/// start one more page just before the budget ends. The value leaves room for
+/// it: tests with 400,000 routes stayed below 25 ms.
+const FLUSH_POLL_BUDGET: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// The flush budget a new manager starts with. Unit tests can force it with
 /// `RUSTBGPD_TEST_FLUSH_BUDGET_US` so every update paces, which makes a test
@@ -3937,6 +3948,8 @@ impl RibManager {
             outbound_stagings: HashMap::new(),
             owing_peers: BTreeSet::new(),
             owing_cursor: None,
+            joining_peer: None,
+            joined_pages: None,
             owed_resume: OwedResume::Wait,
             owed_rows: Default::default(),
             owed_evpn_rows: outbound_owing::OwedRows::default(),
@@ -3950,6 +3963,7 @@ impl RibManager {
             owing_log: HashMap::new(),
             flush_poll_budget: initial_flush_poll_budget(),
             service_deadline: None,
+            service_interval: FLUSH_POLL_BUDGET,
             actor_suspended: Arc::default(),
             outbound_session_ids: HashMap::new(),
             live_sessions: HashMap::new(),
@@ -5687,19 +5701,20 @@ impl RibManager {
 
     fn outbound_convergence(&self) -> crate::update::OutboundConvergence {
         let now = tokio::time::Instant::now();
-        // A member whose resync reconciles in pages is still pending, once
-        // even while a new dirty mark waits for its reconcile to take it.
+        // A member whose resync reconciles in pages, or a client whose policy
+        // reload does, is still pending, once even while a new dirty mark
+        // waits for the pages to take it.
+        let paged = || self.resync_reconciles().chain(self.private_reloads());
         crate::update::OutboundConvergence {
             pending_peers: self.dirty_peers.len()
-                + self
-                    .resync_reconciles()
+                + paged()
                     .filter(|(peer, _)| !self.dirty_peers.contains(peer))
                     .count(),
             oldest_pending_secs: self
                 .dirty_peers
                 .iter()
                 .filter_map(|peer| self.dirty_since.get(peer).map(|episode| episode.since))
-                .chain(self.resync_reconciles().map(|(_, since)| since))
+                .chain(paged().map(|(_, since)| since))
                 .map(|since| now.saturating_duration_since(since).as_secs())
                 .max()
                 .unwrap_or(0),
@@ -9389,8 +9404,10 @@ impl RibManager {
         if !self.outbound_peers.contains_key(&peer) {
             return;
         }
+        // The VPN turn of a paged first table reads this membership.
         if old.as_ref().is_none_or(RtcMembership::is_empty)
             && !new.is_empty()
+            && !self.preparing_initial_replay(peer)
             && self.start_private_vpn_tables(peer)
         {
             return;
@@ -10010,11 +10027,11 @@ impl RibManager {
         let registration_wait_sleep = tokio::time::sleep(std::time::Duration::from_hours(24));
         tokio::pin!(registration_wait_sleep);
 
-        self.service_deadline = Some(tokio::time::Instant::now() + FLUSH_POLL_BUDGET);
+        self.service_deadline = Some(tokio::time::Instant::now() + self.service_interval);
         loop {
             self.helper_rows_left = Some(crate::outbound_credit::CHUNK_ROWS);
             if self.service_due() {
-                let next = tokio::time::Instant::now() + FLUSH_POLL_BUDGET;
+                let next = tokio::time::Instant::now() + self.service_interval;
                 match self.offer_paced_service_with_run(&mut primary_run) {
                     service_opportunity::PacedService::CaughtUp => {
                         self.service_deadline = Some(next);

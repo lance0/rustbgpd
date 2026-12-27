@@ -315,6 +315,7 @@ impl RibManager {
             if !sendable
                 .as_ref()
                 .is_some_and(|families| families.contains(&rtc_family))
+                || self.owes_first_table(peer, rtc_family)
             {
                 continue;
             }

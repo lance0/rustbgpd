@@ -38,7 +38,7 @@ use crate::update::RibUpdate;
 /// readiness deadline (`CORE_READINESS_DEADLINE` in `rustbgpd-api`, which
 /// depends on this crate) and the `le="0.2"` edge of the actor histograms:
 /// a message from any peer queued behind such a turn can wait a whole
-/// readiness deadline. `FLUSH_POLL_BUDGET` (25 ms) is a pacing target that
+/// readiness deadline. `FLUSH_POLL_BUDGET` (20 ms) is a pacing target that
 /// single bulk messages legitimately exceed, so it would warn constantly.
 pub(super) const SLOW_ACTOR_TURN: Duration = Duration::from_millis(200);
 

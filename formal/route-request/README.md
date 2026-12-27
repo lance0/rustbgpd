@@ -98,6 +98,12 @@ are relative to `crates/rib/src/manager/` unless they start with `crates/`.
 | `Plain`, `Release` | `selection_deferral.rs::finish_selection_marker_peer` settles the marker before `finish_selection_refresh`. See `tests/selection_deferral_orf_edges.rs::withheld_orf_family_refreshed_under_selection_keeps_its_refresh_markers`. |
 | `Queue`, `Read` | `route_refresh.rs` stages explicit withdrawals against the real advertised view. `eor_hold.rs` retains refused markers. `crates/transport/src/session/outbound.rs::send_route_update_slice` orders frames. The receiving table is an independent observer. |
 
+For a paged first table, the private RT-Constrain table goes first.
+Before the VPN turn, `Membership` changes the wanted view but the writer
+has admitted no VPN keys. The VPN turn reads the current view. The model's
+`Stage` can retain extra candidates in this interval; none can withdraw a
+key the writer never received. The model does not order different families.
+
 VPN filters the shared table per member. EVPN uses the same membership test
 but a private view with RTC. Labeled unicast uses neither gate. Only IPv4 and
 IPv6 unicast negotiate Address-Prefix ORF; those sessions do not share the

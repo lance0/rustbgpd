@@ -137,7 +137,8 @@ pub enum PacedJob {
     FirstGroupBuild,
     /// A per-client-best founder's first group table.
     PerClientBestBuild,
-    /// An export-policy reload's destination table.
+    /// An export-policy reload's destination table, or the table of a client
+    /// without an update group.
     ReloadBuild,
     /// A grouped member's initial table, replayed a page at a time.
     InitialReplay,

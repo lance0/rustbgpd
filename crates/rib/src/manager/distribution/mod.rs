@@ -9296,7 +9296,7 @@ impl RibManager {
                 (shared, withdraw)
             }
         };
-        let update = OutboundRouteUpdate {
+        let mut update = OutboundRouteUpdate {
             exact_export_snapshot,
             announce_source_exclusion,
             announce_rules: Arc::default(),
@@ -9337,6 +9337,7 @@ impl RibManager {
             .as_ref()
             .map_or(0, |probe| probe.withdrawals_for_receiver(peer, &update));
         match admission {
+            _ if self.hold_page(peer, &tx, &mut update, &admission) => {}
             LadderAdmission::Slot(slot) => slot.send(update),
             LadderAdmission::Ordinary {
                 permit,
@@ -9415,6 +9416,66 @@ impl RibManager {
         Ok(has_committed_route_payload)
     }
 
+    /// Keep the admitted `page` for one envelope with the other first-table
+    /// pages `peer` gets in this turn ([`Self::join_pages_of`]). The envelope
+    /// owns its channel slot and the credit of its rows from its first page
+    /// on. Returns false, with `page` untouched and nothing held that it must
+    /// follow, when the caller has to send it.
+    fn hold_page(
+        &mut self,
+        peer: PeerId,
+        tx: &tokio::sync::mpsc::Sender<OutboundRouteUpdate>,
+        page: &mut OutboundRouteUpdate,
+        admission: &LadderAdmission<'_>,
+    ) -> bool {
+        use crate::outbound_credit::{JOINED_ROWS, OutboundCharge, beside_unicast, join, joinable};
+        if self.joining_peer != Some(peer) || beside_unicast(page) {
+            return false;
+        }
+        if let LadderAdmission::Ordinary {
+            credit: Some(credit),
+            ..
+        } = admission
+            && joinable(page)
+        {
+            // Half the credit, so that a session frees some while it sends the rest.
+            let most = JOINED_ROWS.min(self.outbound_row_credit() / 2);
+            let held = self.joined_pages.as_mut();
+            if held.is_some_and(|held| join(&mut held.1, page, credit, most)) {
+                return true;
+            }
+            self.send_joined_pages();
+            // A prefix with many paths can exceed the limit alone. The caller
+            // sends it in pieces.
+            let rows = self.private_families(peer).rows(page);
+            if rows <= most
+                && let Ok(permit) = tx.clone().try_reserve_owned()
+            {
+                let mut held = std::mem::take(page);
+                held.credit = Some(OutboundCharge::new(credit, rows));
+                self.joined_pages = Some(Box::new((permit, held)));
+                return true;
+            }
+        }
+        self.send_joined_pages();
+        false
+    }
+
+    /// Send what is held, and join the first-table pages of `peer` from here on.
+    pub(in crate::manager) fn join_pages_of(&mut self, peer: Option<PeerId>) {
+        if self.joining_peer != peer {
+            self.send_joined_pages();
+            self.joining_peer = peer;
+        }
+    }
+
+    pub(in crate::manager) fn send_joined_pages(&mut self) {
+        if let Some(pages) = self.joined_pages.take() {
+            let (permit, held) = *pages;
+            permit.send(held);
+        }
+    }
+
     pub(in crate::manager) fn replace_peer_export_policy_synchronously(
         &mut self,
         peer: PeerId,
@@ -9482,6 +9543,7 @@ impl RibManager {
         self.create_installed_export_counters([peer]);
         let key_stable = before.is_some() && before == self.grouped_member_of(peer);
         if !key_stable {
+            self.start_private_reload(peer, before);
             self.mark_outbound_dirty_with_evpn_feed(peer, &mut evpn_feed);
         }
         self.distribute_scoped_resync(
@@ -10810,6 +10872,7 @@ impl RibManager {
                 let mut evpn_feed = self.recompute_update_group_inner(peer, true, membership);
                 let key_stable = before.is_some() && before == self.grouped_member_of(peer);
                 if !key_stable {
+                    self.start_private_reload(peer, before);
                     self.mark_outbound_dirty_with_evpn_feed(peer, &mut evpn_feed);
                 }
                 if let Some(feed) = evpn_feed {
@@ -14904,8 +14967,10 @@ impl RibManager {
                 }
             }
         }
-        changed.extend(self.recompute_best_inner::<false>(&needs_full));
-        changed
+        // On a table load `changed` is empty, so nothing is copied.
+        let mut full = self.recompute_best_owned(needs_full);
+        full.extend(changed);
+        full
     }
 
     /// Withdraw fast path: the withdrawals (already applied to ONE peer's
@@ -14938,7 +15003,22 @@ impl RibManager {
             })
             .copied()
             .collect();
-        self.recompute_best_inner::<false>(&needs_full)
+        self.recompute_best_owned(needs_full)
+    }
+
+    /// Fully recompute `prefixes` and keep only those that changed. Both
+    /// callers pass at most one received chunk.
+    fn recompute_best_owned(&mut self, mut prefixes: HashSet<Prefix>) -> HashSet<Prefix> {
+        let mut unchanged = Vec::new();
+        self.recompute_best_inner::<false>(&prefixes, |prefix, did_change| {
+            if !did_change {
+                unchanged.push(prefix);
+            }
+        });
+        for prefix in unchanged {
+            prefixes.remove(&prefix);
+        }
+        prefixes
     }
 
     /// Capture all changed candidates before the announce/withdraw fast paths
@@ -14955,17 +15035,31 @@ impl RibManager {
     pub(super) fn recompute_best(&mut self, affected: &HashSet<Prefix>) -> HashSet<Prefix> {
         #[cfg(test)]
         super::tests::source_departure::count_selection(affected.len());
-        if self.loc_rib.begin_bulk_candidate_changes(affected.len()) {
-            self.recompute_best_inner::<true>(affected)
+        let record_candidates = self.loc_rib.begin_bulk_candidate_changes(affected.len());
+        let owned = self.replacement_readiness.is_some();
+        let mut changed = HashSet::with_capacity(if owned { affected.len() } else { 0 });
+        #[cfg(test)]
+        let reserved = changed.capacity();
+        let mut visit = |prefix: Prefix, did_change: bool| {
+            if did_change {
+                changed.insert(prefix);
+            }
+        };
+        if record_candidates {
+            self.recompute_best_inner::<true>(affected, &mut visit);
         } else {
-            self.recompute_best_inner::<false>(affected)
+            self.recompute_best_inner::<false>(affected, &mut visit);
         }
+        #[cfg(test)]
+        crate::orr::rebuild_growth::record_selection(owned, reserved, &changed);
+        changed
     }
 
     fn recompute_best_inner<const RECORD_CANDIDATES: bool>(
         &mut self,
         affected: &HashSet<Prefix>,
-    ) -> HashSet<Prefix> {
+        mut visit: impl FnMut(Prefix, bool),
+    ) {
         let readiness = self.replacement_readiness.clone();
         let checkpoint = || {
             super::replacement_readiness_checkpoint_at(&readiness, "selection_candidates", false);
@@ -14973,13 +15067,6 @@ impl RibManager {
         // Keep the announce and withdraw paths' second recording of the
         // keys they hand to full recompute, as before candidate capture.
         self.record_deferred_unicast(affected);
-        // `changed` is a subset of `affected`: an owner reserves it so inserts
-        // never rehash between checkpoints; unowned passes grow it lazily.
-        let owned = readiness.is_some();
-        let mut changed = HashSet::with_capacity(if owned { affected.len() } else { 0 });
-        checkpoint();
-        #[cfg(test)]
-        let reserved = changed.capacity();
         for prefix in affected {
             if RECORD_CANDIDATES {
                 self.loc_rib.record_registration_candidate_change(*prefix);
@@ -15023,6 +15110,7 @@ impl RibManager {
                                         .is_some())
                         })
                     {
+                        visit(*prefix, false);
                         continue;
                     }
                 } else {
@@ -15055,15 +15143,14 @@ impl RibManager {
                 did_change
             };
             if did_change {
-                changed.insert(*prefix);
+                visit(*prefix, true);
                 self.publish_best_change_events(*prefix, previous_best);
+            } else {
+                visit(*prefix, false);
             }
             self.selection_readiness_checkpoint();
         }
-        #[cfg(test)]
-        crate::orr::rebuild_growth::record_selection(owned, reserved, &changed);
         self.publish_unicast_selection_counts();
-        changed
     }
 
     /// Emit the installed winner with its original install time; a withdrawal

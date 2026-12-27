@@ -87,6 +87,10 @@ def run(repo: Path, path: Path, limit: str) -> tuple[str, int]:
     try:
         for line in process.stdout:
             print(line, end="", flush=True)
+            # Temporal checks print the final queue depth and state count
+            # before checking liveness, then repeat the count in the result.
+            if line.startswith("Progress("):
+                continue
             if found := TLC_STATES.search(line):
                 states += int(found[1].replace(",", ""))
             worked = worked or states > 0 or shows_work(line)

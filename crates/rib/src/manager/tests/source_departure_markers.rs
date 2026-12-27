@@ -487,7 +487,8 @@ async fn a_departure_inherits_the_elapsed_opportunity_from_a_clean_transition() 
         committed.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
     ));
-    tokio::time::advance(Duration::from_millis(20)).await;
+    let rest = Duration::from_millis(5);
+    tokio::time::advance(super::super::FLUSH_POLL_BUDGET.checked_sub(rest).unwrap()).await;
     tx.try_send(RibUpdate::PeerDown {
         peer: donor,
         session_id: 0,
@@ -514,7 +515,7 @@ async fn a_departure_inherits_the_elapsed_opportunity_from_a_clean_transition() 
         reply,
     })
     .unwrap();
-    tokio::time::advance(Duration::from_millis(5)).await;
+    tokio::time::advance(rest).await;
     poll();
     assert!(chain.try_recv().unwrap().is_some());
     assert!(

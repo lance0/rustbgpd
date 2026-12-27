@@ -1709,7 +1709,8 @@ impl RibManager {
     // Past the restart bound, sustained ingest or repeated changes of a
     // source's role complete the founder through the one-turn
     // `ensure_group_table`. So does a founder that repeatedly stops fitting
-    // the pages, as with `FlowSpec` rules that keep crossing their limit.
+    // the pages, as with `FlowSpec` rules that keep crossing their limit, or
+    // a route count that keeps crossing the least one for a client with VPN.
     fn count_founder_overflow(&mut self, job: &FirstGroupBuild) {
         let Some(record) = self
             .live_sessions

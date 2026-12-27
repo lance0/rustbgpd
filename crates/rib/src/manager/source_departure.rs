@@ -209,6 +209,10 @@ pub(super) struct SourceDeparture {
     family_keys: HashMap<(Afi, Safi), usize>,
     page: Option<Page>,
     pub(super) refusals: RefusalCleanup,
+    /// Clients that sent all they owed after a policy change, each with the
+    /// start of that change. The last pages can still withdraw a route that
+    /// the earlier policy let through and the scan no longer found.
+    pub(super) unsettled: HashMap<PeerId, tokio::time::Instant>,
     primary: PrimaryTurn,
     /// Receiver-keys of the open key page: its keys toward the whole roster.
     page_rows: usize,
@@ -284,6 +288,7 @@ impl SourceDeparture {
             family_keys: HashMap::new(),
             page: None,
             refusals: RefusalCleanup::default(),
+            unsettled: HashMap::new(),
             primary: PrimaryTurn::CheckFrom {
                 head: None,
                 offset: 0,
@@ -781,9 +786,6 @@ impl RibManager {
             })
             .sum::<usize>()
             + flowspec.len().div_ceil(KEYS_PER_PAGE);
-        // With a single key batch, the first safe seam is also the last
-        // chance to admit an independent message before all its rows are sent.
-        let primary = PrimaryTurn::with_head(pages, None, 0);
         let mut work = Box::new(SourceDeparture {
             source,
             after: retention.is_some().then_some(match end_of_rib {
@@ -807,7 +809,10 @@ impl RibManager {
             family_keys,
             page: None,
             refusals: self.departure_refusals(absent, fs_affected),
-            primary,
+            unsettled: HashMap::new(),
+            // With a single key batch, the first safe seam is also the last
+            // chance to admit an independent message before all its rows are sent.
+            primary: PrimaryTurn::with_head(pages, None, 0),
             page_rows: 0,
             quiet_run_limit: None,
             progress: 0,
@@ -1197,7 +1202,9 @@ impl RibManager {
             }
             let work = self.source_departure.as_mut().expect("active departure");
             let after = work.after.take();
+            let unsettled = std::mem::take(&mut work.unsettled);
             self.source_departure = None;
+            self.unsettle_all(unsettled);
             // The last admitted export can release the final strong reference
             // to a departed route's attributes. Use the same retirement owner
             // as synchronous teardown once the rejection proofs are consumed.

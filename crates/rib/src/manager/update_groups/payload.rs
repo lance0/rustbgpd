@@ -2377,7 +2377,7 @@ pub(in crate::manager) fn emit_vpn_group_deltas_for_member(
         member,
         filter,
         &mut |route| vpn_announce.push(route.clone()),
-        vpn_withdraw,
+        &mut |key| vpn_withdraw.push(key),
         &mut || {},
     )
 }
@@ -2387,7 +2387,7 @@ pub(in crate::manager) fn emit_vpn_group_deltas_for_member_with_checkpoint(
     member: PeerId,
     filter: Option<&RtcMembership>,
     announce: &mut impl FnMut(&VpnRibRoute),
-    vpn_withdraw: &mut Vec<VpnRibRouteKey>,
+    withdraw: &mut impl FnMut(VpnRibRouteKey),
     checkpoint: &mut impl FnMut(),
 ) -> [i64; 2] {
     let mut count_delta = [0i64; 2];
@@ -2410,7 +2410,7 @@ pub(in crate::manager) fn emit_vpn_group_deltas_for_member_with_checkpoint(
                 count_delta[slot] += 1;
             }
         } else if had {
-            vpn_withdraw.push(VpnRibRouteKey {
+            withdraw(VpnRibRouteKey {
                 nlri_key: delta.key,
                 path_id: 0,
             });

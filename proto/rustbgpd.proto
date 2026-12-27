@@ -922,7 +922,8 @@ message NeighborState {
   // and from older daemons.
   optional bool retention_only = 61;
   // True while this peer missed outbound delivery and waits for the RIB's
-  // full export resync (retried every second). Absence means an older daemon.
+  // full export resync (retried every second), or while the RIB sends an
+  // export-policy change to it in pages. Absence means an older daemon.
   optional bool outbound_resync_pending = 62;
   // Whole seconds the current outbound resync has been pending. Present only
   // while outbound_resync_pending is true.

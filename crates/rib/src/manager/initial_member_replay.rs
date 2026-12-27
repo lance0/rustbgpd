@@ -425,6 +425,10 @@ pub(super) struct InitialMemberReplays {
 }
 
 impl InitialMemberReplays {
+    pub(super) fn settle_one_turn(&mut self, peer: PeerId) {
+        self.one_turn.remove(&peer);
+    }
+
     pub(super) fn note_founder_group(&mut self, gid: usize) {
         if !self.founder_groups.contains(&gid) {
             self.founder_groups.push(gid);
@@ -909,7 +913,8 @@ impl RibManager {
         peer: PeerId,
         gid: usize,
     ) -> Result<Option<SnapshotHandle>, Failure> {
-        let rows = self.group_ribs[&gid].table.len();
+        let table = &self.group_ribs[&gid].table;
+        let rows = table.len() + table.vpn_len();
         let key = self.replay_cohort_key(peer, gid).expect("published group");
         let shared = self.replay_cohort(key);
         let Some(universe) = self
@@ -1025,7 +1030,7 @@ impl RibManager {
     pub(super) fn abort_initial_member_replay(&mut self, peer: PeerId) -> bool {
         // Teardown and replacement end any owed one-turn resync with the
         // session; a fallback records its own entry after this.
-        self.initial_member_replays.one_turn.remove(&peer);
+        self.initial_member_replays.settle_one_turn(peer);
         let Some(replay) = self.initial_member_replays.members.remove(&peer) else {
             return false;
         };
@@ -1111,6 +1116,11 @@ impl RibManager {
             return false;
         };
         if replay.rewind
+            || (matches!(replay.phase, Phase::PrepareProof)
+                && self
+                    .group_ribs
+                    .get(&replay.gid)
+                    .is_some_and(super::update_groups::GroupRibOut::stages_vpn))
             || !self.pending_route_batches.is_empty()
             || self.unicast_distribution_pending()
         {
@@ -1244,7 +1254,8 @@ impl RibManager {
             | Cause::AlreadyDirty => true,
             Cause::ForcedResync => !self.peer_orf_filters.contains_key(&peer),
             _ => false,
-        } && (!resends || self.few_rules_beside_pages(peer))
+        } && self.vpn_grouped_member_of(peer).is_none()
+            && (!resends || self.few_rules_beside_pages(peer))
             && (!dirty || self.resync_reconcile_refusal(peer, Live).is_ok());
         let mut cause = cause;
         if reconcilable
@@ -1716,7 +1727,7 @@ impl RibManager {
         family: Option<Afi>,
     ) {
         let forced = self.force_outbound_peers.remove(&peer);
-        self.initial_member_replays.one_turn.remove(&peer);
+        self.initial_member_replays.settle_one_turn(peer);
         // The live replay predates any re-mark. The map outlives a dirty
         // episode, so only a current mark can supply a missing start.
         let marked_since = if self.dirty_peers.remove(&peer) {
@@ -1851,7 +1862,7 @@ impl RibManager {
                 BenchReplayEvent::ResyncOneTurn(fallback.map(PacedFallbackCause::as_str)),
             );
         }
-        self.initial_member_replays.one_turn.remove(&peer);
+        self.initial_member_replays.settle_one_turn(peer);
     }
 
     /// Each member whose replay took over a dirty episode, with its start:
@@ -1954,8 +1965,7 @@ impl RibManager {
             return;
         }
         let job = &self.initial_member_replays.members[&peer];
-        let gid = job.gid;
-        let rewind = job.rewind;
+        let (gid, rewind) = (job.gid, job.rewind);
         // The rescan covers a running departure's changes: rewinding before
         // it ends would only overflow again.
         if rewind && self.source_departure.is_some() {
@@ -1982,7 +1992,10 @@ impl RibManager {
             // The End-of-RIB of a family that still waits does not count: new
             // routes of the live one may go past a page, as after the wait.
             // Once the other family is released, its routes may not.
-            if sparse > registration_page_rows() && job.resync && self.owes_non_held_eor(peer) {
+            if sparse > registration_page_rows()
+                && (self.group_ribs[&gid].stages_vpn()
+                    || (job.resync && self.owes_non_held_eor(peer)))
+            {
                 Some(PacedFallbackCause::GroupChanged)
             } else {
                 if rewind {
@@ -2116,6 +2129,18 @@ impl RibManager {
     /// the universe. `true` once the walk has ended and `peer` may send in
     /// this turn.
     fn prepare_initial_member_proof_page(&mut self, peer: PeerId, gid: usize) -> bool {
+        let rtc = crate::route::RtcRibRouteKey::afi_safi();
+        if self.group_ribs[&gid].rtc_negotiated() && self.eor.owes(peer, rtc) {
+            if self.owes_first_table(peer, rtc) {
+                self.with_ingest_readiness(|manager| manager.send_initial_rtc(peer));
+                return false;
+            }
+            if self.eor_retry_ready(peer, rtc) {
+                self.settle_free_family_eor(peer, rtc, None);
+                self.initial_member_replays.ready.push_back(peer);
+                return false;
+            }
+        }
         let replays = &mut self.initial_member_replays;
         let universe = replays.members[&peer].universe;
         let Some(cohort) = replays
@@ -2127,6 +2152,10 @@ impl RibManager {
             return false;
         };
         if cohort.walked {
+            if self.group_ribs[&gid].stages_vpn() {
+                self.with_ingest_readiness(|manager| manager.send_initial_vpn(peer, gid));
+                return false;
+            }
             let replay = replays.members.get_mut(&peer).expect("live replay");
             replay.phase = Phase::Send;
             // No rider has sent anything before the first discovery page.
@@ -2164,10 +2193,169 @@ impl RibManager {
         if visits == registration_page_rows() {
             cohort.after = last;
         } else {
+            // The shared universe is ordered: VPN follows all unicast keys.
+            // Build this suffix once, before any writer can admit a VPN row.
             cohort.walked = true;
+            let handle = cohort.handle;
+            if table.vpn_len() != 0
+                && !self.with_ingest_readiness(|manager| {
+                    let mut vpn: Vec<_> = manager.group_ribs[&gid]
+                        .table
+                        .iter_vpn()
+                        .map(|row| {
+                            manager.replacement_checkpoint(false);
+                            Key::Vpn(row.nlri.key(), row.path_id)
+                        })
+                        .collect();
+                    vpn.sort_unstable_by(|a, b| {
+                        manager.replacement_checkpoint(false);
+                        a.cmp(b)
+                    });
+                    manager
+                        .pending_group_admitted
+                        .extend_initial_replay_universe(handle, vpn.into_iter())
+                })
+            {
+                self.recover_initial_member_replay(peer, PacedFallbackCause::MissingProof);
+                return false;
+            }
         }
-        replays.ready.push_back(peer);
+        self.initial_member_replays.ready.push_back(peer);
         false
+    }
+
+    // No VPN row has gone to this session yet. During the proof walk the
+    // group takes live changes, so read its current table, not a saved dump.
+    pub(super) fn preparing_initial_replay(&self, peer: PeerId) -> bool {
+        self.initial_member_replays
+            .members
+            .get(&peer)
+            .is_some_and(|job| matches!(job.phase, Phase::PrepareProof))
+    }
+
+    // RTC is private. Its live pass leaves changes to this snapshot until
+    // the writer accepts it, including our locally originated default.
+    fn send_initial_rtc(&mut self, peer: PeerId) {
+        let family = crate::route::RtcRibRouteKey::afi_safi();
+        if self.selection_deferred(family) {
+            self.recover_initial_member_replay(peer, PacedFallbackCause::SelectionRelease);
+            return;
+        }
+        let mut held = None;
+        let Some(operation) = self.replay_operation(peer, &mut held) else {
+            return;
+        };
+        let readiness = self.replacement_readiness.clone();
+        let mut checkpoint =
+            || super::replacement_readiness_checkpoint_at(&readiness, "initial_export", false);
+        let mut keys = self
+            .loc_rib
+            .iter_rtc()
+            .inspect(|_| checkpoint())
+            .map(crate::route::RtcRibRoute::key)
+            .collect();
+        let mut tally = crate::update::NeighborPolicyStats::default();
+        let mut batch = OutboundCommitBatch::default();
+        Self::stage_rtc_routes_with_checkpoint(
+            &self.loc_rib,
+            &self.adj_ribs_out[&peer],
+            &self.peer_is_rr_client,
+            &keys,
+            peer,
+            self.peer_asn.get(&peer).copied(),
+            self.peer_group.get(&peer).map(String::as_str),
+            self.peer_is_ebgp[&peer],
+            self.peer_interpret_rfc1997.contains(&peer),
+            self.peer_is_rr_client[&peer],
+            self.cluster_id,
+            self.peer_sendable_families.get(&peer),
+            self.peer_advertised_llgr_families.get(&peer),
+            self.export_chains.for_peer(peer),
+            &self.metrics,
+            &mut tally,
+            &peer.label(),
+            &mut batch.rtc_announce,
+            &mut batch.rtc_withdraw,
+            false,
+            &mut self.export_intern,
+            &mut checkpoint,
+        );
+        super::retire_hash_set(&mut keys, &mut checkpoint);
+        super::add_export_tally(&mut self.export_policy_counters, peer, tally);
+        if !batch.rtc_announce.is_empty() || !batch.rtc_withdraw.is_empty() {
+            batch.slot = operation.slot();
+            if !self.commit_initial_member_batch(peer, batch, FastSet::default(), None) {
+                return;
+            }
+        }
+        drop(held);
+        let members = &mut self.initial_member_replays.members;
+        let replay = members.get_mut(&peer).expect("live replay");
+        replay.first_table.complete.push(family);
+        self.settle_free_family_eor(peer, family, None);
+        self.initial_member_replays.ready.push_back(peer);
+    }
+
+    fn send_initial_vpn(&mut self, peer: PeerId, gid: usize) {
+        if !self.pending_route_batches.is_empty() {
+            // Keep this writer first for the boundary, as for unicast EOR.
+            self.initial_member_replays.ready.push_front(peer);
+            return;
+        }
+        if self.peer_sendable_families[&peer]
+            .iter()
+            .any(|&family| self.selection_deferred(family))
+        {
+            self.recover_initial_member_replay(peer, PacedFallbackCause::SelectionRelease);
+            return;
+        }
+        let mut held = None;
+        let Some(operation) = self.replay_operation(peer, &mut held) else {
+            return;
+        };
+        let group = &self.group_ribs[&gid];
+        let filter = self.rtc_export_filter_ref(peer, self.peer_sendable_families.get(&peer));
+        let mut checkpoint = || self.replacement_checkpoint(false);
+        let mut routes = Vec::with_capacity(group.vpn_advertised_count_for(peer));
+        routes.extend(
+            group
+                .table
+                .iter_vpn()
+                .filter(|route| {
+                    checkpoint();
+                    route.peer != peer
+                        && filter.is_none_or(|m| {
+                            m.matches_any_with_checkpoint(group.vpn_rt_ecs(route), &mut checkpoint)
+                        })
+                })
+                .cloned(),
+        );
+        if !routes.is_empty() {
+            let batch = OutboundCommitBatch {
+                slot: operation.slot(),
+                vpn_announce: routes.into(),
+                ..OutboundCommitBatch::default()
+            };
+            if !self.commit_initial_member_batch(peer, batch, FastSet::default(), None) {
+                return;
+            }
+        }
+        drop(held);
+        let job = self
+            .initial_member_replays
+            .members
+            .get_mut(&peer)
+            .expect("live replay");
+        job.phase = Phase::Send;
+        job.first_table.complete.extend(
+            self.peer_sendable_families[&peer]
+                .iter()
+                .copied()
+                .filter(|f| f.1 == Safi::MplsVpn),
+        );
+        self.settle_free_eor(peer);
+        self.start_cohort_scan(peer);
+        self.initial_member_replays.ready.push_back(peer);
     }
 
     /// The operation of `peer`'s turn, begun by its first page. A refused one
@@ -2540,7 +2728,7 @@ impl RibManager {
             self.recover_initial_member_replay(peer, failure.into());
             return false;
         }
-        // Replay batches carry only unicast, including catch-up and withdrawals.
+        // Neither unicast nor VPN batches change the FlowSpec inventory.
         if before.is_none() || before != held(self) {
             self.advance_advertised_pages_except_flowspec();
         }

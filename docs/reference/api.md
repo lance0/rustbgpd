@@ -915,7 +915,8 @@ older daemons, which return no row for such a peer. An incomplete
 see [Partial neighbor listing](#partial-neighbor-listing).
 
 `outbound_resync_pending` is true while the peer missed outbound delivery and
-waits for the RIB's full export resync; `outbound_dirty_seconds` is the whole
+waits for the RIB's full export resync, or while the RIB sends an export-policy
+change to it in pages; `outbound_dirty_seconds` is the whole
 seconds that resync has been pending and is present only while it is.
 `update_group_recovery_fallback` names the update-group recovery fallback cause
 recorded for the current session (`peer_limit`, `daemon_limit`,
@@ -4732,7 +4733,7 @@ a route for the prefix.
 | `exact_export_rejected:<reason>` | Withheld | The session's encoder refuses the route's exact wire form, for example `exact_export_rejected:missing_ipv6_next_hop`. A bare `exact_export_rejected` means a fresh probe no longer reproduces the refusal. |
 | `export_rule` | Withheld | Another export gate stops the route, such as split horizon, `NO_ADVERTISE`, `NO_EXPORT`, route-server control communities, LLGR, an ORF filter, OTC or conditional advertisement. For per-client best, `per_client_none_exportable` means some paths were suppressed before ranking and none of the ranked paths passed. |
 | `selection_deferred` | Pending | Graceful Restart selection deferral holds injected unicast other than local `/32`, `/128` or BLACKHOLE `65535:666` routes. An exact match to the peer's retained admitted row reports `COMMITTED`. |
-| `outbound_resync` | Pending | Outbound delivery to the peer is resynchronizing. |
+| `outbound_resync` | Pending | Outbound delivery to the peer is resynchronizing, or an export-policy change goes out to it in pages. |
 | `orf_pending` | Pending | The peer negotiated ORF and has not sent its first ROUTE-REFRESH. |
 | `not_yet_committed` | Pending | The route is staged but the Adj-RIB-Out does not hold it yet. |
 | `not_established` | Not established | The peer has no Established session. |

@@ -213,6 +213,10 @@ The recipes intentionally expose their direct commands:
   scan the whole family for eligible prefixes that still fit. This checks the
   recovery decision, not individual policy rules. It is optional and
   requires Java.
+- `just check-private-reload` checks the
+  [private reload model](formal/private-reload/README.md): what a client has
+  before End-of-RIB, when a tighter policy can report convergence, and whether
+  the table settles after changes stop. This optional check requires Java.
 - `just check-model-functions` names the models whose listed functions changed
   since somebody last compared the two. `formal/<model>/functions.txt` holds
   each function with a digest of its text at that review. If you change such a

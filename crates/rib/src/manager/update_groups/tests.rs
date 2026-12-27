@@ -8955,7 +8955,7 @@ fn l3vpn_rt_filter_looks_at_the_same_number_of_entries_for_1_and_1000() {
             MEMBER,
             Some(&filter),
             &mut |_route| announces += 1,
-            &mut withdraw,
+            &mut |key| withdraw.push(key),
             &mut || {},
         );
         assert_eq!(count, [0, 0]);

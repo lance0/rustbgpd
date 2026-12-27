@@ -925,10 +925,37 @@ impl RibManager {
         peer: PeerId,
         record: &super::super::LiveSessionRecord,
     ) -> Option<super::GroupKey> {
-        if record.suspended_policy_duties.is_some() || !self.paced_shape(record) {
+        if record.suspended_policy_duties.is_some()
+            || !(self.paced_shape(record) || self.mixed_vpn_first_table(record))
+        {
             return None;
         }
         self.pending_registration_key(peer, record)
+    }
+
+    // A first table only: the reconcile sweep cannot repair a VPN withdrawal.
+    fn mixed_vpn_first_table(&self, record: &super::super::LiveSessionRecord) -> bool {
+        use rustbgpd_wire::{Afi, Safi};
+
+        let families = &record.sendable_families;
+        record.route_reflector_client
+            && !record.is_ebgp
+            && !record.per_client_best
+            && !record.registration_policy_fallback
+            && !crate::manager::distribution::otc_role_blocks(record.local_role)
+            && self.loc_rib.len() >= self.initial_member_replay_min_routes()
+            && families.iter().any(|f| f.1 == Safi::Unicast)
+            && families.iter().any(|f| f.1 == Safi::MplsVpn)
+            && families.iter().all(|&family| {
+                matches!(
+                    family,
+                    (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast | Safi::MplsVpn)
+                        | (Afi::Ipv4, Safi::RtConstrain)
+                ) && !self
+                    .selection_deferral
+                    .as_ref()
+                    .is_some_and(|state| state.may_hold_family(family))
+            })
     }
 
     /// Whether a session's grouped unicast table can be sent in pages: an
@@ -1059,9 +1086,19 @@ impl RibManager {
                 .existing_registration_group(&mut key, record.export_policy.as_ref())?;
             self.group_ribs
                 .get(&gid)
-                .map(|group| (group.table.len(), Some(gid)))
+                .map(|group| (group.table.len() + group.table.vpn_len(), Some(gid)))
         };
-        published().unwrap_or_else(|| (self.loc_rib.len(), None))
+        published().unwrap_or_else(|| {
+            let vpn = self
+                .live_sessions
+                .get(&peer)
+                .and_then(|records| records.last())
+                .is_some_and(|record| self.mixed_vpn_first_table(record));
+            (
+                self.loc_rib.len() + if vpn { self.loc_rib.vpn_len() } else { 0 },
+                None,
+            )
+        })
     }
 
     pub(in crate::manager) fn current_first_group_record(
@@ -1286,8 +1323,41 @@ impl RibManager {
         }
         table.evpn_table_stamp = self.next_evpn_table_stamp().unwrap_or(0);
         self.denials_told.new_table(gid);
+        let vpn = table.stages_vpn();
         self.group_ribs.insert(gid, table);
+        if vpn {
+            self.with_ingest_readiness(|manager| manager.stage_initial_group_vpn(gid));
+        }
         None
+    }
+
+    // Complete the memberless table in the publication turn. No VPN input
+    // can interleave between this snapshot and the first registration.
+    fn stage_initial_group_vpn(&mut self, gid: usize) {
+        if self
+            .group_ribs
+            .get(&gid)
+            .is_some_and(GroupRibOut::stages_vpn)
+        {
+            self.replacement_checkpoint(true);
+            let mut keys = HashSet::with_capacity(self.loc_rib.vpn_len());
+            self.replacement_checkpoint(true);
+            keys.extend(
+                self.loc_rib
+                    .iter_vpn()
+                    .inspect(|_| self.replacement_checkpoint(false))
+                    .map(|r| r.nlri.key()),
+            );
+            if !keys.is_empty() {
+                let mut staged = self.stage_group_vpn_keys(gid, &keys);
+                staged.retire_with(&mut |force| self.replacement_checkpoint(force));
+            }
+            self.replacement_checkpoint(true);
+            crate::manager::retire_hash_set(&mut keys, &mut || {
+                self.replacement_checkpoint(false);
+            });
+            self.replacement_checkpoint(true);
+        }
     }
 
     /// Build the group's staged table when it does not exist yet — the
@@ -1380,30 +1450,7 @@ impl RibManager {
                 final_row.retire_with(&mut |force| self.replacement_checkpoint(force));
             }
             self.replacement_checkpoint(true);
-            if self
-                .group_ribs
-                .get(&gid)
-                .is_some_and(GroupRibOut::stages_vpn)
-            {
-                self.replacement_checkpoint(true);
-                let mut keys = HashSet::with_capacity(self.loc_rib.vpn_len());
-                self.replacement_checkpoint(true);
-                keys.extend(
-                    self.loc_rib
-                        .iter_vpn()
-                        .inspect(|_| self.replacement_checkpoint(false))
-                        .map(|r| r.nlri.key()),
-                );
-                if !keys.is_empty() {
-                    let mut staged = self.stage_group_vpn_keys(gid, &keys);
-                    staged.retire_with(&mut |force| self.replacement_checkpoint(force));
-                }
-                self.replacement_checkpoint(true);
-                crate::manager::retire_hash_set(&mut keys, &mut || {
-                    self.replacement_checkpoint(false);
-                });
-                self.replacement_checkpoint(true);
-            }
+            self.stage_initial_group_vpn(gid);
             if self
                 .group_ribs
                 .get(&gid)

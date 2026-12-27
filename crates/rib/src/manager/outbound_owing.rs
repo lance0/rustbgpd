@@ -121,7 +121,7 @@
 //! receiver can send, `W` and `D` wait for its final batch. Other receivers'
 //! evictions remain eligible under the usual EVPN selection rule.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::ops::Bound;
 use std::sync::Arc;
@@ -987,6 +987,17 @@ pub(super) struct PeerOwing {
     /// The forced walk still has pages to send. Once through, a capacity
     /// repair sends only differences, but the change log still owes `resend`.
     resend_pages: bool,
+    /// The owed unicast families in which the receiver may still hold what an
+    /// earlier policy let through. A family leaves the set once the table was
+    /// read under the policy of now and every change logged by then was sent:
+    /// only the log has the routes that left ahead of the scan.
+    unsettled: u16,
+    /// The `unsettled` families whose marker walk had started when the policy
+    /// changed again. End-of-RIB still follows that walk, or changes that come
+    /// faster than it ends would hold it back. The next one covers the change.
+    walk_again: u16,
+    /// Since when, while `unsettled` names a family.
+    unsettled_since: Option<tokio::time::Instant>,
     /// Per cursor family ([`OwedFamily::CURSORS`]) owed whole: the
     /// [`OwedRows`] sequence drained up to.
     cursor: [u64; OwedFamily::CURSORS.len()],
@@ -1064,6 +1075,9 @@ impl PeerOwing {
             whole: 0,
             resend: 0,
             resend_pages: false,
+            unsettled: 0,
+            walk_again: 0,
+            unsettled_since: None,
             cursor: Default::default(),
             marker: Default::default(),
             hold_cursor: Default::default(),
@@ -1093,6 +1107,21 @@ impl PeerOwing {
     /// Whether what `family` owes is sent even where the receiver holds it.
     fn resends(&self, family: OwedFamily) -> bool {
         self.resend & family.bit() != 0
+    }
+
+    /// Owe the unicast tables under a policy or view that changed at `since`.
+    fn unsettle(&mut self, since: tokio::time::Instant) {
+        if self.unsettled == 0 {
+            self.unsettled_since = Some(since);
+        }
+        for (index, family) in OwedFamily::UNICAST.into_iter().enumerate() {
+            if self.owes(family) {
+                self.unsettled |= family.bit();
+                if !matches!(self.marker[index], MarkerWalk::Idle) {
+                    self.walk_again |= family.bit();
+                }
+            }
+        }
     }
 
     /// Owed keys of `family` exempt from its selection hold.
@@ -1555,7 +1584,19 @@ impl RibManager {
     }
 
     /// Store `owing` back, dropping it once it owes nothing.
-    fn put_owing(&mut self, peer: PeerId, owing: Box<PeerOwing>) {
+    fn put_owing(&mut self, peer: PeerId, mut owing: Box<PeerOwing>) {
+        for family in OwedFamily::UNICAST {
+            if !owing.owes(family) {
+                owing.unsettled &= !family.bit();
+            }
+        }
+        owing.walk_again &= owing.unsettled;
+        if owing.unsettled == 0
+            && let Some(since) = owing.unsettled_since.take()
+            && let Some(work) = self.source_departure.as_mut()
+        {
+            work.unsettled.entry(peer).or_insert(since);
+        }
         if !owing.is_empty()
             && let Some(entry) = self.outbound_credit.get_mut(&peer)
         {
@@ -1618,8 +1659,17 @@ impl RibManager {
 
     /// Something else sends the rest of `peer`'s first table in one turn.
     pub(super) fn end_first_table(&mut self, peer: PeerId, cause: PacedFallbackCause) {
+        let job = self.first_table_job(peer);
         if self.loc_rib.stop_first_table_scan(peer) {
-            self.note_paced_fallback(PacedJob::InitialReplay, cause, peer);
+            self.note_paced_fallback(job, cause, peer);
+        }
+    }
+
+    fn first_table_job(&self, peer: PeerId) -> PacedJob {
+        if self.loc_rib.private_reload_open(peer) {
+            PacedJob::ReloadBuild
+        } else {
+            PacedJob::InitialReplay
         }
     }
 
@@ -1632,7 +1682,7 @@ impl RibManager {
             return false;
         };
         if read {
-            self.note_paced_fallback(PacedJob::InitialReplay, cause, peer);
+            self.note_paced_fallback(self.first_table_job(peer), cause, peer);
         }
         self.begin_limit_recheck(peer);
         true
@@ -1708,7 +1758,7 @@ impl RibManager {
         // Resyncs that arrive faster than the pages end in one turn, as they
         // do for a grouped member's replay.
         // Before its first page the client holds nothing to send again.
-        let resend = force && !self.first_table_waits(peer);
+        let waits = self.first_table_waits(peer);
         if !self.rewind_first_table(peer, cause) {
             return false;
         }
@@ -1716,7 +1766,13 @@ impl RibManager {
             self.owe_whole_family(peer, family);
         }
         self.reinsert_owed(peer, held);
-        if resend && let Some(mut owing) = self.take_owing(peer) {
+        if !waits {
+            self.unsettle(peer);
+        }
+        if force
+            && !waits
+            && let Some(mut owing) = self.take_owing(peer)
+        {
             // Until each family's walk ends: a route can leave ahead of the
             // scan and come back as it was behind it.
             let [ipv4, ipv6] = OwedFamily::UNICAST.map(OwedFamily::bit);
@@ -1822,14 +1878,8 @@ impl RibManager {
                 self.add_path_send_max_for_family_in(peer, family.afi_safis()[0], pending) > 0
             });
         if self.loc_rib.len() < self.initial_member_replay_min_routes()
-            || families.is_empty()
             || !eligible_private
             || self.grouped_member_of(peer).is_some()
-            || !self.owes_no_resync(peer)
-            // Registration installs the credit entry of a waiting session.
-            || (pending.is_none() && !self.outbound_credit.contains_key(&peer))
-            || self.outbound_prefix_limits.contains_key(&peer)
-            || self.configured_outbound_limit(peer)
             || self
                 .adj_ribs_out
                 .get(&peer)
@@ -1837,7 +1887,120 @@ impl RibManager {
         {
             return None;
         }
-        Some(families)
+        self.private_pages_allowed(peer, &families, pending)
+            .then_some(families)
+    }
+
+    /// Whether the unicast `families` of `peer`, which is in no update group,
+    /// can go out in pages.
+    fn private_pages_allowed(
+        &self,
+        peer: PeerId,
+        families: &[OwedFamily],
+        pending: Option<&super::LiveSessionRecord>,
+    ) -> bool {
+        !families.is_empty()
+            && self.owes_no_resync(peer)
+            // Registration installs the credit entry of a waiting session.
+            && (pending.is_some() || self.outbound_credit.contains_key(&peer))
+            && !self.outbound_prefix_limits.contains_key(&peer)
+            && !self.configured_outbound_limit(peer)
+    }
+
+    /// Start `peer`'s export-policy reload in pages, if it was in no update
+    /// group `before` the change and is in none now. The new policy is
+    /// installed. The caller next marks `peer` dirty and runs its resync,
+    /// which leaves unicast to the open scan ([`Self::restart_first_table`]):
+    /// every key of the Loc-RIB is compared with what the client was sent. A
+    /// clean client was sent no other key, and the change log has the later
+    /// removals. When this declines, the resync sends the difference in one
+    /// turn.
+    pub(super) fn start_private_reload(&mut self, peer: PeerId, before: Option<usize>) {
+        if before.is_some()
+            || self.grouped_member_of(peer).is_some()
+            || self.loc_rib.first_table_open(peer)
+            || self.loc_rib.len() < self.initial_member_replay_min_routes()
+        {
+            return;
+        }
+        // What a regroup left behind can name rows without a route.
+        let residue = self.pending_extra_withdraws.contains_key(&peer)
+            || self.pending_group_admitted.contains_key(&peer)
+            || self.pending_regroup_baseline.contains_key(&peer);
+        // The paged return of a slow client to its group reads a table that is
+        // complete under this policy.
+        let returns_to_group =
+            self.slow_isolated_peers.contains(&peer) && self.slow_rejoin_key(peer).is_some();
+        let Some(families) = self.first_table_families(peer).filter(|families| {
+            !residue && !returns_to_group && self.private_pages_allowed(peer, families, None)
+        }) else {
+            self.note_paced_fallback(
+                PacedJob::ReloadBuild,
+                PacedFallbackCause::IneligibleShape,
+                peer,
+            );
+            return;
+        };
+        for family in families {
+            self.owe_whole_family(peer, family);
+        }
+        self.unsettle(peer);
+        self.loc_rib.start_first_table_scan(peer, true);
+        #[cfg(test)]
+        super::slice_timing::record_work("paged_private_reloads", 1);
+    }
+
+    /// The policy of `peer` changed, and what it owes carries the difference.
+    /// It is pending until that was sent, also when the client is not dirty.
+    pub(super) fn unsettle(&mut self, peer: PeerId) {
+        let since = self.dirty_since.get(&peer).map(|episode| episode.since);
+        self.unsettle_since(peer, since.unwrap_or_else(tokio::time::Instant::now));
+    }
+
+    /// A source departure ended: its last pages can have logged more for
+    /// these `clients`.
+    pub(super) fn unsettle_all(&mut self, clients: HashMap<PeerId, tokio::time::Instant>) {
+        for (peer, since) in clients {
+            self.unsettle_since(peer, since);
+        }
+    }
+
+    fn unsettle_since(&mut self, peer: PeerId, since: tokio::time::Instant) {
+        if let Some(mut owing) = self.take_owing(peer) {
+            owing.unsettle(since);
+            self.put_owing(peer, owing);
+        }
+    }
+
+    /// Whether the log up to a fixed point completes `family`: for
+    /// End-of-RIB, or for a policy change whose table scan is through.
+    fn cursor_walks_to_mark(&self, peer: PeerId, owing: &PeerOwing, family: OwedFamily) -> bool {
+        let pair = family.afi_safis()[0];
+        self.eor_waits_only_on_cursor(peer, pair)
+            || (owing.unsettled & family.bit() != 0
+                && !self.loc_rib.first_table_open(peer)
+                && !self.owed_release_open(pair))
+    }
+
+    /// Clients that may still hold what an earlier policy let through although
+    /// they are not dirty, each with the start of that change.
+    pub(super) fn private_reloads(
+        &self,
+    ) -> impl Iterator<Item = (PeerId, tokio::time::Instant)> + '_ {
+        let departing = self.source_departure.iter();
+        let waiting = departing.flat_map(|work| work.unsettled.keys());
+        let peers = self.owing_peers.iter().chain(
+            // Each client once: a later change can owe again.
+            waiting.filter(|peer| !self.owing_peers.contains(peer)),
+        );
+        peers.filter_map(|&peer| Some((peer, self.private_reload_since(peer)?)))
+    }
+
+    pub(super) fn private_reload_since(&self, peer: PeerId) -> Option<tokio::time::Instant> {
+        let departing = self.source_departure.as_ref();
+        let waiting = departing.and_then(|work| work.unsettled.get(&peer).copied());
+        let waiting = waiting.filter(|_| self.outbound_peers.contains_key(&peer));
+        waiting.or_else(|| self.owing(peer)?.unsettled_since)
     }
 
     /// Whether the busy registration walk may take `record` in pages without
@@ -1875,7 +2038,7 @@ impl RibManager {
         for family in families {
             self.owe_whole_family(peer, family);
         }
-        self.loc_rib.start_first_table_scan(peer);
+        self.loc_rib.start_first_table_scan(peer, false);
         #[cfg(test)]
         super::slice_timing::record_work("paged_first_tables", 1);
         true
@@ -2185,16 +2348,19 @@ impl RibManager {
                 .and_then(|p| p.owing.as_mut())
         {
             owing.marker[i] = MarkerWalk::Idle;
+            owing.walk_again &= !OwedFamily::CURSORS[i].bit();
         }
     }
 
     /// Only later logged changes may follow the marker. In particular the
     /// kept set includes keys a page could not stage, even on its last step.
+    /// While a table scan is open, the log alone does not cover the family.
     pub(super) fn owes_before_marker(&self, peer: PeerId, pair: (Afi, Safi)) -> bool {
         if let Some(family) = OwedFamily::of(pair)
             && let Some(i) = family.cursor_index()
             && let Some(owing) = self.owing(peer)
             && matches!(owing.marker[i], MarkerWalk::Covered)
+            && !(family.is_unicast() && self.loc_rib.first_table_open(peer))
             && self.live_cursor(peer, owing, i).is_some()
         {
             return owing.keyed_len(family) != 0 || self.owed_release_open(pair);
@@ -2791,8 +2957,11 @@ impl RibManager {
             if family.is_unicast()
                 && owing.keyed_len(family) == 0
                 && self.loc_rib.first_table_open(peer)
+                && (at >= self.owed_rows[index].head() || !self.loc_rib.private_reload_open(peer))
             {
-                // The log follows the table: its next page is the next work.
+                // The log follows a first table: its next page is the next
+                // work. A reloaded client has its table, so it gets changes
+                // from the log while it waits for its pages.
                 return None;
             }
         }
@@ -2990,6 +3159,10 @@ impl RibManager {
         // Only the call after the last admitted page closes the scan. An
         // aborted scan leaves the recovery to the resync that replaces it.
         if keys.is_empty() && !self.loc_rib.first_table_open(peer) {
+            // What was logged ahead of the scan is still owed: walk it from here.
+            for family in OwedFamily::UNICAST {
+                self.restart_marker_walk(peer, family.afi_safis()[0]);
+            }
             if self.peer_has_outbound_limit_recovery(peer) {
                 for (family, covered) in OwedFamily::UNICAST.into_iter().zip(whole) {
                     if covered {
@@ -3073,6 +3246,7 @@ impl RibManager {
             // One first table goes on, at its client's place in the ring.
             // The clients behind it still get turns for whatever else they owe.
             let first_table = self.next_first_table();
+            self.join_pages_of(first_table);
             ring.retain(|&peer| {
                 first_table == Some(peer)
                     || !(self.loc_rib.first_table_open(peer) || self.is_initial_member_replay(peer))
@@ -3084,10 +3258,12 @@ impl RibManager {
                 progressed |= first_table == Some(peer) && self.take_first_table_page(peer);
                 progressed |= self.owing_peer_step(peer);
                 if self.poll_budget_spent(poll_start) {
+                    self.join_pages_of(None);
                     return true;
                 }
             }
             if !progressed {
+                self.join_pages_of(None);
                 return false;
             }
         }
@@ -3280,7 +3456,7 @@ impl RibManager {
         let mut drain = OwingDrain::new(peer, family, budget);
         drain.resend = owing.resends(family);
         let pair = family.afi_safis()[0];
-        let waiting = !held && self.eor_waits_only_on_cursor(peer, pair);
+        let waiting = !held && self.cursor_walks_to_mark(peer, owing, family);
         let log_end = self.owed_rows_head(list);
         let (mut next_range, mut next) = (None, None);
         let discovery = self.vpn_discovery(peer, pair);
@@ -4286,6 +4462,20 @@ impl RibManager {
             // (the last envelope may have taken its last slot) waits for
             // the tick's marker retry: a resync would send the table again.
             self.settle_free_eor(peer);
+        }
+        let pair = family.afi_safis()[0];
+        if family.is_unicast()
+            && !self.owes_before_marker(peer, pair)
+            && let Some(mut owing) = self.take_owing(peer)
+        {
+            if owing.walk_again & family.bit() == 0 {
+                owing.unsettled &= !family.bit();
+            } else if !(self.eor.owes(peer, pair) && self.eor_retry_ready(peer, pair)) {
+                // A refused marker leaves first.
+                owing.walk_again &= !family.bit();
+                owing.marker[family.unicast_index()] = MarkerWalk::Idle;
+            }
+            self.put_owing(peer, owing);
         }
     }
 

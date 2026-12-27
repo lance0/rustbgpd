@@ -67,6 +67,11 @@ pub(crate) const MAX_ROW_CREDIT: usize = 1_048_576;
 /// Rows per ordinary private envelope once a larger pass is chunked.
 pub(crate) const CHUNK_ROWS: usize = 1_024;
 
+/// Most rows of first-table pages one envelope joins. A session packs up to
+/// 2,048 rows of an envelope into UPDATE messages at a time, so eight such
+/// lots leave few messages short.
+pub(crate) const JOINED_ROWS: usize = 16 * CHUNK_ROWS;
+
 /// Per-peer row credit with `peers` registered outbound peers.
 pub(crate) fn row_credit_for(peers: usize) -> usize {
     (DAEMON_ROW_CREDIT / peers.max(1)).clamp(MIN_ROW_CREDIT, MAX_ROW_CREDIT)
@@ -374,9 +379,58 @@ fn total_rows(update: &OutboundRouteUpdate) -> usize {
     .rows(update)
 }
 
-/// Whether an ordinary envelope may be cut into `CHUNK_ROWS`-row pieces:
-/// it carries no marker, request, replay terminal or shared group payload.
+/// Whether an ordinary envelope may be cut into `CHUNK_ROWS`-row pieces.
 pub(crate) fn chunkable(update: &OutboundRouteUpdate) -> bool {
+    plain(update) && total_rows(update) > CHUNK_ROWS
+}
+
+/// Whether `update` carries no unicast row and nothing that must follow one.
+pub(crate) fn beside_unicast(update: &OutboundRouteUpdate) -> bool {
+    plain(update) && update.announce.is_empty() && update.withdraw.is_empty()
+}
+
+/// Whether `page` holds unicast rows alone, in no order of their own.
+pub(crate) fn joinable(page: &OutboundRouteUpdate) -> bool {
+    plain(page)
+        && page.exempt_announce == 0
+        && page.next_hop_override.len() == page.announce.len()
+        && total_rows(page) == page.announce.len() + page.withdraw.len() + page.otc_blocked.len()
+}
+
+/// Append `page` to `held` and charge its rows to `credit`, unless they have
+/// different encoders or together more than `most` rows, or `page` withdraws
+/// a row that `held` announces: an envelope sends its withdrawals first.
+pub(crate) fn join(
+    held: &mut OutboundRouteUpdate,
+    page: &mut OutboundRouteUpdate,
+    credit: &Arc<OutboundCredit>,
+    most: usize,
+) -> bool {
+    let withdrawn: crate::fast_hash::FastSet<_> = page.withdraw.iter().copied().collect();
+    let encoders = held
+        .exact_export_snapshot
+        .as_ref()
+        .zip(page.exact_export_snapshot.as_ref());
+    let rows = total_rows(held) + total_rows(page);
+    if rows > most
+        || !encoders.is_some_and(|(held, page)| Arc::ptr_eq(held, page))
+        || (!withdrawn.is_empty()
+            && (held.announce.iter()).any(|row| withdrawn.contains(&(row.prefix, row.path_id))))
+    {
+        return false;
+    }
+    let page = std::mem::take(page);
+    Arc::make_mut(&mut held.announce).extend(owned(page.announce));
+    Arc::make_mut(&mut held.next_hop_override).extend(owned(page.next_hop_override));
+    held.withdraw.extend(page.withdraw);
+    held.otc_blocked.extend(page.otc_blocked);
+    held.credit = Some(OutboundCharge::new(credit, rows));
+    true
+}
+
+/// Whether `update` carries no marker, request, replay terminal or shared
+/// group payload.
+fn plain(update: &OutboundRouteUpdate) -> bool {
     update.end_of_rib.is_empty()
         && update.refresh_markers.is_empty()
         && update.replay.is_none()
@@ -388,7 +442,6 @@ pub(crate) fn chunkable(update: &OutboundRouteUpdate) -> bool {
         && update.shared_withdraw.is_empty()
         && (update.next_hop_override.is_empty()
             || update.next_hop_override.len() == update.announce.len())
-        && total_rows(update) > CHUNK_ROWS
 }
 
 /// Row counts of the chunks `update` is cut into: its OTC diagnostics, then

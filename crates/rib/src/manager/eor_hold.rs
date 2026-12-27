@@ -1524,6 +1524,7 @@ impl RibManager {
         refresh_markers: Vec<(Afi, Safi, rustbgpd_wire::RouteRefreshSubtype)>,
         slot: Option<crate::outbound_credit::OutboundSlot>,
     ) -> bool {
+        self.send_joined_pages();
         let update = OutboundRouteUpdate {
             end_of_rib: families.to_vec(),
             refresh_markers,

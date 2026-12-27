@@ -5239,6 +5239,9 @@ impl RibManager {
                         }
                     }
                 };
+                for &peer in peers {
+                    manager.unsettle(peer);
+                }
                 if result.is_ok() {
                     for (gid, generations) in evaluated {
                         if let Some(group) = manager.group_ribs.get_mut(&gid) {
@@ -5916,6 +5919,9 @@ impl RibManager {
         if !self.finish_evpn_recovery(peer) {
             return;
         }
+        // A scoped policy resync can finish a partial join inline, without
+        // the dirty tick. A later dirty episode owes no such fallback.
+        self.initial_member_replays.settle_one_turn(peer);
         self.complete_initial_selection_replay(peer);
         if self.grouped_member_of(peer).is_none() {
             self.carry_outbound_admitted_across_regroup(peer, false);
@@ -6025,6 +6031,9 @@ impl RibManager {
         };
         let mut vpn_announce: Vec<VpnRibRoute> = Vec::new();
         let mut vpn_withdraw: Vec<VpnRibRouteKey> = Vec::new();
+        // Keep the wanted counts and policy tally current. No VPN route is
+        // on this writer yet, so neither a send nor residue is due.
+        let preparing = self.preparing_initial_replay(peer);
         let mut refused_delta = [0isize; 2];
         let rejected = self.peer_unexportable.get(&peer);
         let mut count_delta = [0i64; 2];
@@ -6075,11 +6084,16 @@ impl RibManager {
                             PolicyAction::Permit,
                             &mut || checkpoint(),
                         );
-                        vpn_announce.push(route.clone());
+                        if !preparing {
+                            vpn_announce.push(route.clone());
+                        }
                     }
                     (true, false) => {
                         let key = route.nlri.key();
                         count_delta[GroupRibOut::vpn_count_slot(&key) - 2] -= 1;
+                        if preparing {
+                            continue;
+                        }
                         vpn_withdraw.push(VpnRibRouteKey {
                             nlri_key: key,
                             path_id: 0,
@@ -6120,13 +6134,17 @@ impl RibManager {
             self.replacement_checkpoint(true);
             return;
         }
-        if vpn_announce.is_empty() && vpn_withdraw.is_empty() {
+        if !preparing && vpn_announce.is_empty() && vpn_withdraw.is_empty() {
             return;
         }
         if let Some(group) = self.group_ribs.get_mut(&gid) {
             // Optimistic: a failed send marks the member dirty and the
             // resync recompute restores exactness.
             group.apply_vpn_member_count_delta(peer, count_delta);
+        }
+        if preparing {
+            self.bump_export_counters(peer, &permit_rows);
+            return;
         }
         let mut withdraw_keys: Vec<VpnRouteKey> = vpn_withdraw
             .iter()

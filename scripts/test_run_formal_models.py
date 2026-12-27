@@ -32,7 +32,8 @@ class RunnerTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.repo = Path(temporary.name)
-        self.check("a", "echo '9 states generated, 1200 distinct states found'; echo 'Passed: x, 34 distinct states'")
+        self.check("a", "echo 'Progress(17) at 12:00:00: 2,400 states generated, 1,200 distinct states found, 0 states left on queue.'; "
+                        "echo '2400 states generated, 1200 distinct states found'; echo 'Passed: x, 34 distinct states'")
         self.check("b", "echo broken; exit 3")
         self.check("c", "true")
 

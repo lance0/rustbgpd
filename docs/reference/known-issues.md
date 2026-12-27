@@ -174,7 +174,7 @@ resolved.
     update pass does. One large withdrawal, a peer loss or a selection
     release does not cause it. Every receiver that far behind is marked in
     the same update pass. While they are resynced, the other receivers'
-    steps still run on every tick, but for about 25 ms per resync, so their
+    steps still run on every tick, but for about 20 ms per resync, so their
     tables arrive more slowly, not later than the resyncs. A ROUTE-REFRESH
     from a receiver waiting for that resync is answered after it, behind
     the initial End-of-RIB, with its BoRR and EoRR. Until then the list of
@@ -517,17 +517,6 @@ resolved.
   one of at most 64 clients that get their first table in pages. A client that
   waits for End-of-RIB, for example after its own restart, uses its own timer.
 
-- **`rbgp config last-reload` can report `converged` too early.** This happens
-  when an export policy or a dataset changes while a client that rustbgpd serves
-  outside the update groups still gets a first table of 10,000 routes or more.
-  Such clients use Add-Path, `orr_vantage`, `conditional_advertisements`,
-  `slow_peer_isolation` or a policy that reads the client. `rbgp neighbor
-  ADDRESS` then shows no `Outbound Resync: pending` either. The client can still
-  hold routes that the new policy denies; they are withdrawn with the rest of
-  its first table. Confirmed on v0.90.0, v0.90.3 and v0.90.4. To see what such a
-  client holds, use `rbgp rib advertised ADDRESS`, with `--prefix` for a single
-  route.
-
 - **An injected route also goes to the client that is its next hop.** When you
   inject an IPv4 or IPv6 unicast route (`rbgp rib add`, `AddPath`) whose next
   hop is the address of an iBGP peer or a route-server client, that client gets
@@ -583,6 +572,19 @@ resolved.
   the import policy and the export policy in separate edits.
 
 ## Resolved
+
+- **`rbgp config last-reload` could report `converged` too early (affected:
+  v0.90.0 to v0.90.4).** This happened when an export policy or a dataset
+  changed while a client that rustbgpd serves outside the update groups still
+  got a first table of 10,000 routes or more, or when a dataset changed while
+  such a client was behind on reading. These clients use Add-Path,
+  `orr_vantage`, `conditional_advertisements`, `slow_peer_isolation` or a policy
+  that reads the client. `rbgp neighbor ADDRESS` then showed no `Outbound
+  Resync: pending` either. The client could still hold routes that the new
+  policy denies; they were withdrawn with the rest of its first table. It now
+  counts as pending until then. On an affected version, use `rbgp rib
+  advertised ADDRESS` to see what such a client holds, with `--prefix` for a
+  single route.
 
 - **A resend during a restart release could wait until the end of the restart
   window (affected: v0.84.0 to v0.90.4).** After a planned restart, a session

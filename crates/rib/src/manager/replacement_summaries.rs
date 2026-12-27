@@ -1079,9 +1079,9 @@ mod tests {
     }
 
     /// The gap receipt counts a checkpoint only when service is eligible. With
-    /// an idle opportunity at 25 ms and a service pass at 30 ms, a checkpoint
-    /// at 50 ms is not an opportunity; the one at 60 ms records the 30 ms gap
-    /// a query queued at 50 ms actually waited. The clock is paused and time
+    /// an idle opportunity at 20 ms and a service pass at 24 ms, a checkpoint
+    /// at 40 ms is not an opportunity; the one at 48 ms records the 24 ms gap
+    /// since the last pass. The clock is paused and time
     /// is simulated by moving the recorded instants back, so no step sleeps
     /// and host scheduling cannot carry a checkpoint across the budget.
     #[tokio::test(start_paused = true)]
@@ -1092,7 +1092,7 @@ mod tests {
         let mut manager = RibManager::new(rx, general_rx, None, None, BgpMetrics::new());
         manager.readiness_rx = Some(readiness_rx);
         let ms = std::time::Duration::from_millis;
-        manager.flush_poll_budget = ms(25);
+        manager.flush_poll_budget = super::super::FLUSH_POLL_BUDGET;
         let queue = || {
             let (reply, response) = oneshot::channel();
             readiness_tx
@@ -1114,32 +1114,32 @@ mod tests {
             // t=0 is the scope's forced entry checkpoint.
             context.state.lock().unwrap().max_gap = std::time::Duration::ZERO;
 
-            advance(ms(25));
+            advance(ms(20));
             manager.replacement_checkpoint(false);
             assert!(
-                max_gap() >= ms(25),
-                "the idle checkpoint at 25 ms is an opportunity"
+                max_gap() >= ms(20),
+                "the idle checkpoint at 20 ms is an opportunity"
             );
 
-            advance(ms(5));
+            advance(ms(4));
             let mut first = queue();
             manager.replacement_checkpoint(false);
-            assert_eq!(first.try_recv().unwrap(), Ok(0), "served at 30 ms");
+            assert_eq!(first.try_recv().unwrap(), Ok(0), "served at 24 ms");
 
-            advance(ms(20));
+            advance(ms(16));
             let mut second = queue();
             manager.replacement_checkpoint(false);
             assert!(
                 matches!(second.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
-                "50 ms is within the budget of the 30 ms pass"
+                "40 ms is within the budget of the 24 ms pass"
             );
 
-            advance(ms(10));
+            advance(ms(8));
             manager.replacement_checkpoint(false);
-            assert_eq!(second.try_recv().unwrap(), Ok(0), "served at 60 ms");
+            assert_eq!(second.try_recv().unwrap(), Ok(0), "served at 48 ms");
             assert!(
-                max_gap() >= ms(30),
-                "the receipt spans 30 ms to 60 ms, not 50 ms to 60 ms"
+                max_gap() >= ms(24),
+                "the receipt spans 24 ms to 48 ms, not 40 ms to 48 ms"
             );
         });
     }
