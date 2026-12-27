@@ -5008,7 +5008,9 @@ per call or RIB page. `rbgp config effective` uses the effective-config
 allowance. Long-running config diff and plan, config mutations and streams,
 and live watches keep their existing budgets and lifetimes.
 
-`daemon.healthy` reads `GetHealth`. When the daemon answers `UNAVAILABLE`
+`daemon.healthy` reads `GetHealth` from the running process. It does not
+verify the installed package or predict whether the service will restart.
+When the daemon answers `UNAVAILABLE`
 (a core actor missed the 200 ms probe deadline), doctor waits one second and
 asks once more. The miss may be transient, as briefly while a reload settles,
 or persistent, from a wedged actor. A healthy second answer is yellow and
@@ -5017,6 +5019,13 @@ daemon-gate reason (`DAEMON_SHUTTING_DOWN`, `RUNTIME_CONFIG_RECOVERY_FENCE`)
 is red at once without a retry, because it lasts until the daemon exits. Any other
 error, including doctor's own 30-second response deadline, is red at once
 without a retry, as is a snapshot reporting `healthy=false`.
+
+`fib.kernel_failures` is yellow if any `bgp_fib_kernel_failures_total`
+counter is positive. It counts failed or unconfirmed operations since
+the daemon started, including failures that have since cleared. Check
+`rbgp rib fib`, the kernel table and the daemon logs. For `EPERM` on a
+systemd host that programs routes, follow the
+[dataplane drop-in instructions](../how-to/deployment.md#kernel-dataplane-opt-in-privilege-drop-in).
 
 `peer.<addr>.rfc8212_policy` is the ADR-0112 check. It is green for
 `not_required` — the compatibility default, so it never turns an existing
@@ -5318,10 +5327,9 @@ Without `--output` the bundle is written to the first writable of: the
 working directory, `runtime_state_dir`, the temp directory — so the
 container image, whose working directory is not writable by its nonroot
 user, still produces one. The final path is printed on the last line
-(`bundle` in `--json`). `--output <FILE>` overrides the choice.
-The default name uses whole seconds. To keep both reports when running
-`doctor` and `doctor --pre-upgrade` back to back, give each a different
-`--output` path. A second write to the same path replaces the first report.
+(`bundle` in `--json`). If the default name is taken, doctor tries `-1`,
+`-2`, and so on before `.tar.gz`. `--output <FILE>` uses that exact path
+and overwrites an existing file.
 
 For live inspection, `rbgp neighbor <address>` reports the effective protected
 transport and an explicit TCP-AO health state. Direct dynamic-prefix sessions

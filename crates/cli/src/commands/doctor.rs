@@ -235,14 +235,45 @@ impl Bundle {
         Ok(())
     }
 
-    fn write_tar_gz(&self, path: &Path, root: &str) -> Result<(), CliError> {
-        let file = fs::File::create(path).map_err(|error| {
+    fn write_tar_gz(
+        &self,
+        output: Option<&Path>,
+        cwd: &Path,
+        state_dir: Option<&str>,
+        started_at: u64,
+    ) -> Result<PathBuf, CliError> {
+        let write_error = |path: &Path, error: std::io::Error| {
             CliError::Argument(format!(
                 "cannot write support bundle to {}: {error}\n  \
                  hint: pass --output <FILE> to write it somewhere writable",
                 path.display()
             ))
-        })?;
+        };
+        let (path, file) = if let Some(path) = output {
+            let file = fs::File::create(path).map_err(|error| write_error(path, error))?;
+            (path.to_path_buf(), file)
+        } else {
+            let dir = default_bundle_dir(cwd, state_dir);
+            let mut path = dir.join(format!("rustbgpd-doctor-{started_at}.tar.gz"));
+            let mut suffix = 0_u64;
+            loop {
+                // Claim the name atomically, including when two runs finish together.
+                match fs::File::create_new(&path) {
+                    Ok(file) => break (path, file),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        suffix += 1;
+                        path.set_file_name(format!("rustbgpd-doctor-{started_at}-{suffix}.tar.gz"));
+                    }
+                    Err(error) => return Err(write_error(&path, error)),
+                }
+            }
+        };
+        let root = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.trim_end_matches(".tar.gz").trim_end_matches(".tgz"))
+            .filter(|n| !n.is_empty())
+            .map_or_else(|| format!("rustbgpd-doctor-{started_at}"), str::to_string);
         let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
         let mut tar = tar::Builder::new(encoder);
         let mtime = now_unix_seconds();
@@ -254,7 +285,7 @@ impl Bundle {
             tar.append_data(&mut header, format!("{root}/{rel_path}"), bytes.as_slice())?;
         }
         tar.into_inner()?.finish()?.flush()?;
-        Ok(())
+        Ok(path)
     }
 }
 
@@ -1333,6 +1364,24 @@ fn outbound_resync_check(identity: &str, n: &crate::proto::NeighborState) -> Opt
         name: format!("peer.{identity}.outbound_resync"),
         status,
         detail,
+    })
+}
+
+fn fib_kernel_check(metrics: &str) -> Option<Check> {
+    let failed = metrics.lines().any(|line| {
+        line.strip_prefix("bgp_fib_kernel_failures_total{")
+            .and_then(|sample| sample.split_once("} "))
+            .and_then(|(_, value)| value.trim().parse::<u64>().ok())
+            .is_some_and(|count| count > 0)
+    });
+    failed.then(|| Check {
+        name: "fib.kernel_failures".into(),
+        status: CheckStatus::Warn,
+        detail: "kernel FIB operations failed or had unknown outcomes since daemon start; \
+                 check `rbgp rib fib` and the daemon logs. For EPERM on a systemd dataplane \
+                 host, install the rustbgpd-dataplane.conf drop-in for CAP_NET_ADMIN, \
+                 run `systemctl daemon-reload` and restart the service"
+            .into(),
     })
 }
 
@@ -4897,13 +4946,13 @@ fn daemon_healthy_check(
                 (true, Some(miss)) => (
                     CheckStatus::Warn,
                     format!(
-                        "daemon healthy on retry {summary}; the first GetHealth attempt was \
+                        "running daemon healthy on retry {summary}; the first GetHealth attempt was \
                          unavailable: {}. A single miss is expected while a reload settles; \
                          repeated misses point at a busy or wedged core actor",
                         miss.message()
                     ),
                 ),
-                (true, None) => (CheckStatus::Ok, format!("daemon healthy {summary}")),
+                (true, None) => (CheckStatus::Ok, format!("running daemon healthy {summary}")),
             }
         }
         Err(error) => (
@@ -5630,6 +5679,7 @@ async fn run_with_deadlines(
                     let text = resp.into_inner().prometheus_text;
                     bundle.add("system/metrics.prom", redact_text(&text).into_bytes());
                     for check in [
+                        fib_kernel_check(&text),
                         update_group_recovery_check(Some(&text)),
                         retained_dynamic_neighbors_check(Some(&text), now_unix_seconds()),
                     ]
@@ -6759,22 +6809,12 @@ async fn run_with_deadlines(
         },
     )?;
     // Defaulted after the state dir is known, so the fallback can use it.
-    let bundle_path = opts.output.map_or_else(
-        || {
-            default_bundle_dir(Path::new("."), state_dir.as_deref())
-                .join(format!("rustbgpd-doctor-{started_at}.tar.gz"))
-        },
-        PathBuf::from,
-    );
-    // Root directory inside the tar: the bundle file name without
-    // extensions, so `tar xzf` yields exactly one directory.
-    let root = bundle_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(|n| n.trim_end_matches(".tar.gz").trim_end_matches(".tgz"))
-        .filter(|n| !n.is_empty())
-        .map_or_else(|| format!("rustbgpd-doctor-{started_at}"), str::to_string);
-    bundle.write_tar_gz(&bundle_path, &root)?;
+    let bundle_path = bundle.write_tar_gz(
+        opts.output,
+        Path::new("."),
+        state_dir.as_deref(),
+        started_at,
+    )?;
 
     let failed = reporter.any_fail();
     let pre_upgrade =
@@ -12316,6 +12356,56 @@ paths = ["x"]
         assert_eq!(server.state.metrics_calls.load(Ordering::SeqCst), 1);
     }
 
+    #[test]
+    fn same_second_bundles_keep_distinct_files_and_extraction_roots() {
+        let dir = private_tempdir();
+        let mut bundle = Bundle { files: Vec::new() };
+        bundle.add("probe", b"first".to_vec());
+        let first = bundle.write_tar_gz(None, dir.path(), None, 42).unwrap();
+        assert_eq!(first, dir.path().join("rustbgpd-doctor-42.tar.gz"));
+        let occupied = dir.path().join("rustbgpd-doctor-42-1.tar.gz");
+        fs::write(&occupied, "existing").unwrap();
+        bundle.add("second", b"new".to_vec());
+        let second = bundle.write_tar_gz(None, dir.path(), None, 42).unwrap();
+        assert_eq!(second, dir.path().join("rustbgpd-doctor-42-2.tar.gz"));
+        assert_eq!(extract_bundle(&first), [("probe".into(), "first".into())]);
+        assert_eq!(fs::read_to_string(&occupied).unwrap(), "existing");
+        let file = fs::File::open(second).unwrap();
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+        tar.unpack(dir.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("rustbgpd-doctor-42-2/second")).unwrap(),
+            "new"
+        );
+
+        let explicit = bundle
+            .write_tar_gz(Some(&occupied), dir.path(), None, 42)
+            .unwrap();
+        assert_eq!(explicit, occupied);
+        assert_eq!(find(&extract_bundle(&explicit), "second"), "new");
+    }
+
+    #[tokio::test]
+    async fn fib_failures_warn_without_failing_a_healthy_process() {
+        let (server, dir, _) = green_pre_upgrade_lab().await;
+        let zero = "bgp_fib_kernel_failures_total{action=\"dump\"} 0\n";
+        assert!(fib_kernel_check(zero).is_none());
+        assert!(fib_kernel_check("bgp_fib_kernel_failures_total_extra 1\n").is_none());
+        *server.state.metrics_text.lock().await = Some(format!(
+            "{zero}bgp_fib_kernel_failures_total{{action=\"install\"}} 1\n"
+        ));
+        let (code, manifest) =
+            run_doctor(&server.addr, &dir.path().join("bundle.tar.gz"), None).await;
+        assert_eq!(code, 0);
+        assert_eq!(manifest_check(&manifest, "daemon.healthy")["status"], "ok");
+        let warning = manifest_check(&manifest, "fib.kernel_failures");
+        assert_eq!(warning["status"], "warn");
+        let detail = warning["detail"].as_str().unwrap();
+        assert!(detail.contains("since daemon start"));
+        assert!(detail.contains("rustbgpd-dataplane.conf"));
+        assert!(detail.contains("CAP_NET_ADMIN"));
+    }
+
     /// Extract a produced tar.gz into (root-relative path -> contents).
     fn extract_bundle(path: &Path) -> Vec<(String, String)> {
         let file = fs::File::open(path).unwrap();
@@ -12517,7 +12607,7 @@ paths = ["x"]
         assert_eq!(check["status"], "warn", "{check}");
         let detail = check["detail"].as_str().unwrap();
         assert!(
-            detail.starts_with("daemon healthy on retry (uptime"),
+            detail.starts_with("running daemon healthy on retry (uptime"),
             "{detail}"
         );
         assert!(
@@ -12651,7 +12741,7 @@ paths = ["x"]
         assert_eq!(green.status, CheckStatus::Ok);
         assert_eq!(
             green.detail,
-            "daemon healthy (uptime 00:01:00, 3 active peers, 9 routes)"
+            "running daemon healthy (uptime 00:01:00, 3 active peers, 9 routes)"
         );
 
         let yellow = daemon_healthy_check(Ok(&healthy), Some(&miss));
