@@ -5202,13 +5202,12 @@ impl RibManager {
 
     /// Whether every row of `group` stands for the published contents of the
     /// datasets that its policy reads. The rows of a held family can wait for
-    /// the release, which evaluates each of them, and no client moves in a
-    /// batch before the release has done so.
+    /// the release, which evaluates each of them.
     pub(in crate::manager) fn group_datasets_current(&self, group: &GroupRibOut) -> bool {
         let mut families = group.sendable.iter();
         group.dataset_generations == dataset_generations(group.export_chain.as_ref())
             && (group.dataset_generations.is_empty()
-                || !families.any(|&family| self.selection_deferred(family)))
+                || !families.any(|&family| self.initial_selection_deferred(family)))
     }
 
     /// The dataset generations that the tables of `peers` stand for once a
