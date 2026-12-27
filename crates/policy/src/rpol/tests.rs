@@ -407,6 +407,92 @@ fn compiler_diagnostics_identify_the_producing_stage() {
     }
 }
 
+#[test]
+fn filter_errors_point_to_supported_expressions() {
+    for (body, hint) in [
+        ("set med 20ms", "without a unit suffix"),
+        ("if route.med > 100 { reject }", ">= 101"),
+        ("if route.med < 100 { reject }", "<= 99"),
+        ("set med route.med-1", "route.med - 1"),
+        (
+            "if route.prefix.len >= 25 { reject }",
+            "route.prefix in long",
+        ),
+        ("if route.prefix in 192.0.2.0/24 { reject }", "exact prefix"),
+        (
+            "if route.as-path-length == 1 { accept }",
+            "route.as-path.len",
+        ),
+        (
+            "if route.as-path in reserved { reject }",
+            "if a in reserved",
+        ),
+        (
+            "if route.communities has tags { reject }",
+            "route.communities in tags",
+        ),
+        (
+            "if route.communities has supplied { reject }",
+            "route.communities in supplied",
+        ),
+        (
+            "if route.large-communities has 64496:*:* { reject }",
+            "route.large-communities in tagged",
+        ),
+        (
+            "if route.large-communities has 64496:0:peer.asn { reject }",
+            "concrete values for each peer",
+        ),
+    ] {
+        let source = format!(
+            "community-set tags {{ 64496:1 }} asn-set reserved {{ 0 }} \
+             policy p(supplied: community-set) {{ term t {{ {body} }} }}"
+        );
+        let (diags, rendered) = diagnostics_of(&source);
+        assert!(
+            diags
+                .0
+                .iter()
+                .flat_map(|d| &d.notes)
+                .any(|note| note.contains(hint)),
+            "{body}: {rendered}"
+        );
+    }
+    let (_, rendered) = diagnostics_of(
+        "policy p { term t { accept } } test a { route {} expect p == accept med 20 }",
+    );
+    assert!(rendered.contains("accept with med 20"), "{rendered}");
+}
+
+#[test]
+fn filter_test_failures_explain_missing_operands_and_protected_tags() {
+    let report = run_rpol_tests(
+        "policy pad { term t { prepend as self 1 } }
+         policy scrub { term t { remove community * } }
+         test no-local-as { route {} expect pad == accept }
+         test scoped {
+             route { communities [NO_EXPORT] }
+             expect scrub == accept with removes community NO_EXPORT
+         }",
+    )
+    .unwrap();
+    let messages = report
+        .failures
+        .iter()
+        .map(|f| f.message.as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("peer { local-as 64496 }")),
+        "{messages:?}"
+    );
+    assert!(
+        messages.iter().any(|m| m.contains("keeps well-known")),
+        "{messages:?}"
+    );
+}
+
 // ── compile + IR shape goldens ─────────────────────────────────────
 
 #[test]

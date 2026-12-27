@@ -389,6 +389,18 @@ pub fn lex(source: &str, file: u32) -> (Vec<Token>, Vec<Diagnostic>) {
         };
         tokens.push(Token { kind, span });
     }
+    // Wait until adjacent bad characters have been coalesced. In
+    // particular, don't suggest changing `>>` into a comparison.
+    for diag in &mut diagnostics {
+        let example = match &source[diag.labels[0].0.range()] {
+            ">" => "`x > 100` as `x >= 101`",
+            "<" => "`x < 100` as `x <= 99`",
+            _ => continue,
+        };
+        diag.notes.push(format!(
+            "integer comparisons use inclusive bounds; for example, write {example}"
+        ));
+    }
     (tokens, diagnostics)
 }
 

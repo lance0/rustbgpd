@@ -72,7 +72,7 @@ two instances of any mode are [paired route servers](paired-route-servers.md).
 | [MANRS IXP Action 1](manrs-ixp-action1.md) | Document your MANRS IXP Programme participation: Action 1 mapped requirement-by-requirement to validated config and member-verifiable surfaces | M83, complete example passes `rustbgpd --check --strict` |
 | [Controller / monitoring feed](monitoring-feed.md) | Streaming BMP, live events, and MRT into a controller or collector stack | M24, M81 |
 | [EVPN fabric route reflector](evpn-fabric-rr.md) | Control-plane-only RR for a VXLAN-EVPN leaf/spine fabric | M29, M30, M82, M33 |
-| [Policy quickstart (`.rpol`)](policy-quickstart.md) | First typed policy: tests, dry-run, hot swap, explain | M80, M34 |
+| [Policy quickstart (`.rpol`)](policy-quickstart.md) | First typed policy: tests, dry-run, hot swap, explain. [Eight filters to adapt](policy-quickstart.md#eight-filters-to-adapt) | M80, M34; [offline filter tests](../../examples/policy-filters.rpol) |
 | [Backup route with conditional advertisement](conditional-advertisement-backup.md) | Announce a prefix to a backup upstream only while the primary upstream's route is absent: config, metrics, explain, alerting | [M115](../interop.md) |
 | [Route injection beside FRR on a SONiC switch](sonic-sidecar.md) | Run the container on a SONiC switch as an RTBH and injection speaker; FRR keeps the FIB | [`sonic` lab](../tutorials/operator-labs.md#sonic-an-rtbh-route-that-needs-a-discard-route), one virtual-switch build, no hardware |
 

@@ -327,8 +327,16 @@ pub(super) fn resolve_field(path: &FieldPath) -> Result<Field, Diagnostic> {
             format!("unknown field `{root_name}.{}`", first.node),
             format!("`{root_name}` has no field `{}`", first.node),
         );
-        if let Some(suggestion) = closest(&first.node, table.iter().map(|(name, _)| *name)) {
+        if root_name == "route" && matches!(first.node.as_str(), "as-path-length" | "as-path-len") {
+            diag = diag.with_note("use `route.as-path.len` to count AS hops");
+        } else if let Some(suggestion) = closest(&first.node, table.iter().map(|(name, _)| *name)) {
             diag = diag.with_note(format!("did you mean `{root_name}.{suggestion}`?"));
+        }
+        if let Some((base, suffix)) = first.node.rsplit_once('-')
+            && suffix.parse::<u32>().is_ok()
+            && table.iter().any(|&(name, _)| name == base)
+        {
+            diag = diag.with_note("for subtraction, put spaces around `-`, e.g. `route.med - 1`");
         }
         return Err(diag);
     };
@@ -357,11 +365,14 @@ fn no_sub_field(first: &Spanned<String>, extra: &Spanned<String>) -> Diagnostic 
         format!("field `{}` has no sub-field `{}`", first.node, extra.node),
         "unexpected sub-field",
     )
-    .with_note(
+    .with_note(if first.node == "prefix" {
+        "match lengths with `ge` and `le` in a prefix-set, e.g. \
+         `prefix-set long { 0.0.0.0/0 ge 25, ::/0 ge 49 }` then `route.prefix in long`"
+    } else {
         "the sub-fields are `route.as-path.len`, `route.as-path.first`, \
          `route.as-path.unique-len`, `route.communities.len`, \
-         `route.large-communities.len`, and `route.ext-communities.len`",
-    )
+         `route.large-communities.len`, and `route.ext-communities.len`"
+    })
 }
 
 /// The u32-typed [`ValueField`] a resolved field reads as a
@@ -653,6 +664,18 @@ impl<'a> Checker<'a> {
     /// The named community-set, if `name` is one.
     fn community_set(&self, name: &str) -> Option<&'a CommunitySetDef> {
         self.sets.get(name).and_then(|entry| entry.community)
+    }
+
+    fn names_community_set(&self, name: &str, scope: &Scope<'_>) -> bool {
+        match scope.param_type(name) {
+            Some(ty) => ty == ParamType::CommunitySet,
+            None => {
+                self.community_set(name).is_some()
+                    || self
+                        .dataset_of(name)
+                        .is_some_and(|d| d.kind == DatasetKind::Community)
+            }
+        }
     }
 
     fn push_diag(&mut self, diag: Diagnostic) {
@@ -2683,6 +2706,27 @@ impl<'a> Checker<'a> {
             }
             Expr::HasParam { field, param } => match resolve_field(field) {
                 Err(diag) => self.push_diag(diag),
+                Ok(resolved)
+                    if membership_param(resolved) == Some(ParamType::CommunitySet)
+                        && self.names_community_set(&param.node, scope) =>
+                {
+                    self.push_diag(
+                        Diagnostic::coded(
+                            DiagnosticCode::Typecheck,
+                            param.span,
+                            format!(
+                                "`{}` is a community-set, not a single community",
+                                param.node
+                            ),
+                            "`has` tests a single value",
+                        )
+                        .with_note(format!(
+                            "use `{} in {}`",
+                            field.render(),
+                            param.node
+                        )),
+                    );
+                }
                 Ok(Field::Communities) => {
                     if scope.typed_param(&param.node) != Some(ParamType::Community)
                         && !self.typed_param_misused(param, scope, "a `community` parameter")
@@ -3327,6 +3371,13 @@ impl<'a> Checker<'a> {
                     article(actual)
                 ))
                 .with_label(span, format!("`{}` is defined here", set.node));
+            if kind == "as-path-set" && actual == "asn-set" {
+                diag = diag.with_note(format!(
+                    "to reject a path containing any listed ASN, use \
+                     `for a in route.as-path {{ if a in {} {{ reject }} }}` in a term",
+                    set.node
+                ));
+            }
         } else {
             diag = with_suggestion(
                 diag,
