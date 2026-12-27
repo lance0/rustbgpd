@@ -13,7 +13,7 @@ static const volatile int *offset;
 __attribute__((constructor)) static void clock_init(void) {
     int fd = open("/run/lab/offset", O_RDONLY | O_CLOEXEC);
     if (fd < 0) abort();
-    offset = mmap(NULL, sizeof(int), PROT_READ, MAP_SHARED, fd, 0);
+    offset = mmap(NULL, 2 * sizeof(int), PROT_READ, MAP_SHARED, fd, 0);
     close(fd);
     if (offset == MAP_FAILED) abort();
 }
@@ -21,6 +21,10 @@ __attribute__((constructor)) static void clock_init(void) {
 int clock_gettime(clockid_t id, struct timespec *tp) {
     if (syscall(SYS_clock_gettime, id, tp) != 0) return -1;
     if (id == CLOCK_REALTIME && offset) tp->tv_sec += *offset;
+#ifdef SIMULATE_WAKE
+    // The wake lab supplies a second word. Never change kernel timer clocks.
+    if (id == CLOCK_MONOTONIC && offset) tp->tv_sec += offset[1];
+#endif
     return 0;
 }
 

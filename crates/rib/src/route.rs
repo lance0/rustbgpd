@@ -1734,6 +1734,18 @@ mod tests {
     }
 
     #[test]
+    fn received_at_preserves_long_ages_across_the_stamp_limit() {
+        let limit = u64::from(u32::MAX);
+        for seconds in [0, 50 * 86400, 500 * 86400, 5000 * 86400, limit - 1, limit] {
+            let received = Duration::from_secs(seconds);
+            let stamp = ReceivedAt::from_offset(received);
+            let later = received + Duration::from_secs(2);
+            assert_eq!(stamp.age_at(later), Duration::from_secs(2));
+            assert_eq!(ReceivedAt::from_offset(Duration::ZERO).age_at(later), later);
+        }
+    }
+
+    #[test]
     fn received_at_tracks_the_monotonic_clock() {
         ReceivedAt::init_epoch();
         let before_epoch = RECEIVE_EPOCH.checked_sub(Duration::from_secs(1));
