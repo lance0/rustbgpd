@@ -309,6 +309,49 @@ DYNAMIC = {"127.0.1.6": 65006, "127.0.1.7": 65007}
 GROUPS = ["edge", "members", "core"]
 POLICIES = ["pass", "tag", "pref", "drop"]
 
+GRPC_METHODS = {
+    m["path"] for m in json.loads((REPO / "docs/reference/grpc-method-inventory.json").read_text())["methods"]
+}
+PROTO_GROUP_FIELDS = (
+    "hold_time max_prefixes max_prefix_restart_seconds md5_password ttl_security ttl_security_hops"
+    " families graceful_restart gr_restart_time gr_peer_restart_time_max gr_stale_routes_time"
+    " llgr_stale_time local_ipv6_nexthop route_reflector_client route_server_client remove_private_as"
+    " add_path_receive add_path_send add_path_send_max import_policy export_policy"
+    " import_policy_chain export_policy_chain orr_vantage send_hold_time per_client_best"
+    " paths_limit_receive_max required_families min_hold_time discard_path_attributes"
+).split()
+OPERATOR_HEADER = "# An operator's own file."
+CANONICAL_HEADER = "# This file is maintained by rustbgpd."
+
+
+def bgp_gnmi_path(*tail):
+    return [
+        {"name": "network-instances"},
+        {"name": "network-instance", "key": {"name": "DEFAULT"}},
+        {"name": "protocols"},
+        {"name": "protocol", "key": {"identifier": "BGP", "name": "BGP"}},
+        {"name": "bgp"},
+        *[{"name": x} if isinstance(x, str) else x for x in tail],
+    ]
+
+
+def gnmi_key(name, key, value):
+    return {"name": name, "key": {key: value}}
+
+
+def gnmi_neighbor_path(address, *tail):
+    return bgp_gnmi_path("neighbors", gnmi_key("neighbor", "neighbor-address", address), "config", *tail)
+
+
+def gnmi_group_path(name, *tail):
+    return bgp_gnmi_path("peer-groups", gnmi_key("peer-group", "peer-group-name", name), "config", *tail)
+
+
+def gnmi_dynamic_path(prefix, *tail):
+    return bgp_gnmi_path(
+        "global", "dynamic-neighbor-prefixes", gnmi_key("dynamic-neighbor-prefix", "prefix", prefix), "config", *tail
+    )
+
 FIELDS = {
     "description": [None, "left", "right", 'Ümlaut "quoted"'],
     "hold_time": [None, 30, 60],
@@ -692,6 +735,28 @@ class Daemon:
         except ValueError:
             return {"rc": rc, "error": err.strip()[:300]}
 
+    def grpc(self, method, payload=None, timeout=60, proto="rustbgpd.proto"):
+        method = "/" + method.lstrip("/")
+        if method not in GRPC_METHODS:
+            raise Finding(f"gRPC method {method} is not in the method inventory")
+        command = ["grpcurl", "-plaintext", "-import-path", str(REPO / "proto"), "-proto", proto]
+        if payload is not None:
+            command += ["-d", json.dumps(payload)]
+        command += [f"unix://{self.root}/state/grpc.sock", method.lstrip("/")]
+        p = subprocess.run(command, capture_output=True, text=True, timeout=timeout, cwd=self.root, stdin=subprocess.DEVNULL)
+        return p.returncode, p.stdout, p.stderr
+
+    def gnmi(self, payload, timeout=60):
+        if "/gnmi.gNMI/Set" not in GRPC_METHODS:
+            raise Finding("gNMI Set is not in the method inventory")
+        command = [
+            "grpcurl", "-plaintext", "-import-path", str(REPO / "proto"),
+            "-proto", "github.com/openconfig/gnmi/proto/gnmi/gnmi.proto",
+            "-d", json.dumps(payload), f"unix://{self.root}/state/grpc.sock", "gnmi.gNMI/Set",
+        ]
+        p = subprocess.run(command, capture_output=True, text=True, timeout=timeout, cwd=self.root, stdin=subprocess.DEVNULL)
+        return p.returncode, p.stdout, p.stderr
+
     def http(self, path):
         try:
             with urllib.request.urlopen(f"http://{self.metrics}{path}", timeout=5) as f:
@@ -853,6 +918,9 @@ STEPS = (
     + "peer " * 3 + "kill " * 4 + "restart " * 2 + "prepared-restart fault fault fault external external race race"
     " restart-required next-session " + "in-place " * 6
 ).split()
+# Opt-in steps for edits through gRPC/gNMI and concurrent writers.  Keeping them
+# out of STEPS by default preserves the step choices of existing seeds.
+OTHER_DOOR_STEPS = ("grpc " * 8 + "gnmi " * 6 + "concurrent " * 4).split()
 
 
 def admin_down(m, address):
@@ -889,7 +957,8 @@ class History:
             a: {"refresh": r.random() < 0.85, "gr": r.choice([None, "plain", "plain", "notification"])}
             for a in [*NEIGHBORS, *DYNAMIC]
         }
-        kinds = ARGS.steps.split(",") if ARGS.steps else [r.choice(STEPS) for _ in range(r.randint(3, 8))]
+        pool = STEPS + OTHER_DOOR_STEPS if ARGS.grpc_edits else STEPS
+        kinds = ARGS.steps.split(",") if ARGS.steps else [r.choice(pool) for _ in range(r.randint(3, 8))]
         if ARGS.also:
             kinds = [x for kind in kinds for x in (kind, ARGS.also)]
         self.steps = [(i, kind) for i, kind in enumerate(kinds) if only is None or i in only]
@@ -905,6 +974,20 @@ class History:
         self.trace.append(" ".join([what, *words]))
         if ARGS.verbose:
             print(f"[{self.seed}] {self.trace[-1]}", flush=True)
+
+    def check_operator_file(self, why):
+        text = self.daemon.config.read_text()
+        if OPERATOR_HEADER not in text:
+            self.findings.append(f"comments: operator file header is gone after {why}: {text[:180]!r}")
+        elif CANONICAL_HEADER in text:
+            self.findings.append(f"comments: operator file became canonical after {why}")
+        self.count[f"comments {why}: operator file preserved"] += 1
+
+    def check_canonical(self, why):
+        text = self.daemon.config.read_text()
+        if not text.startswith(CANONICAL_HEADER) or OPERATOR_HEADER in text:
+            self.findings.append(f"comments: runtime mutation after {why} did not write the canonical file: {text[:220]!r}")
+        self.count["comments: canonical rewrite checked"] += 1
 
     # files
 
@@ -1061,6 +1144,7 @@ class History:
         try:
             self.write(self.daemon.config, render(self.model, self.a))
             self.start_daemon()
+            self.check_operator_file("startup")
             self.peers = self.make_peers(self.daemon.port)
             self.settle()
             self.remember_row()
@@ -1073,7 +1157,9 @@ class History:
                 if not self.daemon.alive():
                     self.after()
                 self.expect_disk([self.model], kind)
-                if kind in ("confirm", "in-place", "rollback", "fault", "kill", "restart", "prepared-restart", "race"):
+                if kind in ("sighup", "external"):
+                    self.check_operator_file(kind)
+                if kind in ("confirm", "in-place", "rollback", "fault", "kill", "restart", "prepared-restart", "race", "grpc", "gnmi", "concurrent"):
                     self.same_settings(kind)
                 if pause:
                     self.settle()
@@ -1247,6 +1333,7 @@ class History:
         before = self.watch()
         token = plan.get("runtime_snapshot_token") or "none"
         rc, out, err = self.daemon.rbgp("config", "apply", path, "--expected-runtime-snapshot-token", token, *extra)
+        self.last_apply_status = plan.get("status")
         keys = ("status", "supported_sections", "unsupported_sections", "restart_required_sections", "error")
         self.note(" apply", kinds, list(extra), rc, {k: plan[k] for k in keys if plan.get(k)}, err[-300:])
         self.count[f"apply {plan.get('status')} rc={rc}"] += 1
@@ -1255,9 +1342,12 @@ class History:
         return rc
 
     def do_apply(self, r, kinds=None):
+        old = self.model
         m, done = self.candidate(r, kinds)
         if self.apply(m, done) == 0:
             self.adopt(m)
+            if m != old and "NOOP" not in str(self.last_apply_status).upper():
+                self.check_canonical(f"apply of {done}")
             self.count.update("applied " + k.split(":")[0] for k in done)
             self.remember_row()
 
@@ -1350,6 +1440,7 @@ class History:
                 self.findings.append(f"window: {name} succeeded inside a confirm window")
 
     def do_rollback(self, r):
+        old = self.model
         rows = self.daemon.json("config", "history").get("entries") or []
         known = [x["index"] for x in rows if x["index"] > 0 and x["sha256"] in self.rows]
         if not known:
@@ -1370,6 +1461,8 @@ class History:
         elif rc == 0:
             self.adopt(m)
             self.expect_disk([m], f"rollback to row {index}")
+            if m != old:
+                self.check_canonical(f"rollback to row {index}")
             self.remember_row()
 
     # runtime commands
@@ -1464,6 +1557,7 @@ class History:
             if rc == 0:
                 self.adopt(m)
                 self.expect_disk([m], f"command {name}")
+                self.check_canonical(f"command {name}")
                 self.remember_row()
             else:
                 self.check_no_reset(before, f"the refused command {name}")
@@ -1505,6 +1599,775 @@ class History:
             elif what == "undrain-all":
                 self.drained.clear()
                 self.drain_all = False
+
+    # gRPC and gNMI config edits
+
+    def diff_allowed(self, m):
+        diff = self.daemon.json("config", "diff", self.candidate_file(m))
+        if not isinstance(diff, dict) or "reload_applied" not in diff:
+            return set()
+        return self.may_reset(diff, m)
+
+    def grpc_result(self, method, payload, m, before, allowed, canonical=True):
+        rc, out, err = self.daemon.grpc(method, payload)
+        self.note(" gRPC", method, rc, err[-300:])
+        self.count[f"gRPC {method.rsplit('/', 1)[-1]} {'ok' if rc == 0 else 'refused'}"] += 1
+        if rc:
+            text = out + err
+            if "policy_preflight_rejected" in text and "FailedPrecondition" in text:
+                self.count[f"gRPC {method.rsplit('/', 1)[-1]} refused policy preflight"] += 1
+                self.expect_disk([self.model], f"refused gRPC {method.rsplit('/', 1)[-1]}")
+                self.check_no_reset(before, f"refused gRPC {method.rsplit('/', 1)[-1]}", ())
+                return False
+            self.findings.append(f"gRPC {method} refused: {text[-400:]}")
+            return False
+        self.adopt(m)
+        self.expect_disk([m], f"gRPC {method}")
+        if canonical:
+            self.check_canonical(f"gRPC {method.rsplit('/', 1)[-1]}")
+        self.remember_row()
+        self.check_no_reset(before, f"gRPC {method.rsplit('/', 1)[-1]}", allowed)
+        return True
+
+    def grpc_change_neighbor(self, r, before):
+        for _ in range(8):
+            m = copy.deepcopy(self.model)
+            mutate(r, m, "neighbor-label")
+            if m == self.model or not self.valid(m):
+                continue
+            text = render(m, self.a)
+            rc, out, err = self.daemon.grpc(
+                "/rustbgpd.v1.ConfigService/PlanConfigTransaction", {"candidate_toml": text}
+            )
+            self.count[f"gRPC PlanConfigTransaction {'ok' if rc == 0 else 'refused'}"] += 1
+            self.note(" gRPC PlanConfigTransaction", rc, err[-250:])
+            if rc:
+                self.findings.append(f"gRPC PlanConfigTransaction refused: {err[-400:]}")
+                return True
+            try:
+                plan = json.loads(out)
+            except ValueError:
+                self.findings.append(f"gRPC PlanConfigTransaction returned non-JSON: {out[:300]}")
+                return True
+            status = str(plan.get("status", ""))
+            if "COMMITTABLE" not in status and status not in ("2", "CONFIG_TRANSACTION_PLAN_STATUS_COMMITTABLE"):
+                continue
+            token = plan.get("runtime_snapshot_token") or plan.get("runtimeSnapshotToken") or ""
+            if not token:
+                self.findings.append("gRPC PlanConfigTransaction committable plan has no runtime_snapshot_token")
+                return True
+            allowed = self.diff_allowed(m)
+            rc, out, err = self.daemon.grpc(
+                "/rustbgpd.v1.ConfigService/ApplyConfigTransaction",
+                {"candidate_toml": text, "expected_runtime_snapshot_token": token},
+            )
+            self.note(" gRPC ApplyConfigTransaction", rc, err[-300:])
+            self.count[f"gRPC ApplyConfigTransaction {'ok' if rc == 0 else 'refused'}"] += 1
+            if rc:
+                self.findings.append(f"gRPC ApplyConfigTransaction refused: {err[-400:]}")
+                return True
+            self.adopt(m)
+            self.expect_disk([m], "gRPC ApplyConfigTransaction")
+            self.check_canonical("gRPC ApplyConfigTransaction")
+            self.remember_row()
+            self.check_no_reset(before, "gRPC ApplyConfigTransaction", allowed)
+            return True
+        return False
+
+    def grpc_one(self, r, before):
+        actions = (
+            ["neighbor-add"] * 3 + ["neighbor-delete"] * 2 + ["neighbor-change"] * 2
+            + ["dynamic-add"] * 2 + ["dynamic-delete"] * 2 + ["group-set"] * 2 + ["group-delete"]
+            + ["policy-set"] * 2 + ["policy-delete"] * 2 + ["neighbor-set"] * 2 + ["neighbor-set-delete"]
+            + ["chain"] * 3 + ["neighbor-group"] * 2 + ["toggle"] * 3
+        )
+        action = r.choice(actions)
+        if action == "neighbor-add":
+            m = copy.deepcopy(self.model)
+            free = [a for a in NEIGHBORS if a not in m["neighbors"]]
+            if not free:
+                return False
+            a = r.choice(free)
+            asn = NEIGHBORS[a]
+            cfg = {"address": a, "remote_asn": asn}
+            n = {"remote_asn": asn}
+            if r.random() < 0.6:
+                desc = r.choice(["grpc peer", "added-rpc", "peer ü"])
+                cfg["description"] = desc
+                n["description"] = desc
+            if r.random() < 0.4:
+                hold = r.choice([30, 60])
+                cfg["hold_time"] = hold
+                n["hold_time"] = hold
+            if r.random() < 0.4 and m["peer_groups"]:
+                g = r.choice(list(m["peer_groups"]))
+                cfg["peer_group"] = g
+                n["peer_group"] = g
+            m["neighbors"][a] = n
+            if not self.valid(m):
+                return False
+            allowed = self.diff_allowed(m)
+            payload = {"intent": {"config": cfg, "overrideMask": {"paths": []}}}
+            return self.grpc_result(
+                "/rustbgpd.v1.NeighborService/AddNeighbor", payload, m, before, allowed
+            )
+        if action == "neighbor-delete":
+            m = copy.deepcopy(self.model)
+            candidates = list(m["neighbors"])
+            if not candidates:
+                return False
+            a = r.choice(candidates)
+            m["neighbors"].pop(a)
+            if not self.valid(m):
+                return False
+            allowed = self.diff_allowed(m) | {a}
+            return self.grpc_result(
+                "/rustbgpd.v1.NeighborService/DeleteNeighbor", {"address": a}, m, before, allowed
+            )
+        if action == "neighbor-change":
+            return self.grpc_change_neighbor(r, before)
+        if action in ("dynamic-add", "dynamic-delete"):
+            m = copy.deepcopy(self.model)
+            prefixes = ["127.0.2.0/24", "127.0.2.6/32"]
+            if action == "dynamic-add":
+                free = [p for p in prefixes if p not in m["dynamic_neighbors"]]
+                if not free or not m["peer_groups"]:
+                    return False
+                p = r.choice(free)
+                g = r.choice(list(m["peer_groups"]))
+                asn = r.choice([0, 65006])
+                m["dynamic_neighbors"][p] = {"peer_group": g, "remote_asn": asn}
+                if not self.valid(m):
+                    return False
+                allowed = self.diff_allowed(m)
+                payload = {"range": {"prefix": p, "peer_group": g, "remote_asn": asn}}
+                return self.grpc_result(
+                    "/rustbgpd.v1.NeighborService/AddDynamicNeighbor", payload, m, before, allowed
+                )
+            existing = list(m["dynamic_neighbors"])
+            if not existing:
+                return False
+            p = r.choice(existing)
+            m["dynamic_neighbors"].pop(p)
+            if not self.valid(m):
+                return False
+            allowed = self.diff_allowed(m)
+            return self.grpc_result(
+                "/rustbgpd.v1.NeighborService/DeleteDynamicNeighbor", {"prefix": p}, m, before, allowed
+            )
+        if action == "group-set":
+            m = copy.deepcopy(self.model)
+            name = r.choice(["core", "grpc-group"])
+            old = m["peer_groups"].get(name, {})
+            defn = {k: copy.deepcopy(old[k]) for k in PROTO_GROUP_FIELDS if k in old}
+            options = {
+                "hold_time": [60, 90], "gr_restart_time": [4, 5, 6],
+                "families": [["ipv4_unicast"], ["ipv4_unicast", "ipv6_unicast"]],
+                "route_server_client": [True, False], "route_reflector_client": [True, False],
+                "remove_private_as": ["remove", "all", "replace"], "max_prefixes": [None, 100],
+                "max_prefix_restart_seconds": [None, 300], "local_ipv6_nexthop": [None, "2001:db8:fe::1"],
+                "ttl_security": [None, True], "graceful_restart": [True, False],
+                "gr_stale_routes_time": [None, 5, 9], "per_client_best": [True],
+                "discard_path_attributes": [[4], [16]],
+            }
+            key = r.choice(list(options))
+            value = r.choice(options[key])
+            if value is None:
+                defn.pop(key, None)
+            else:
+                defn[key] = copy.deepcopy(value)
+            m["peer_groups"][name] = defn
+            if not self.valid(m):
+                return False
+            allowed = self.diff_allowed(m)
+            payload = {"name": name, "definition": defn}
+            return self.grpc_result(
+                "/rustbgpd.v1.PeerGroupService/SetPeerGroup", payload, m, before, allowed
+            )
+        if action == "group-delete":
+            m = copy.deepcopy(self.model)
+            pol = m["policy"]
+            refs = json.dumps([m["neighbors"], m["dynamic_neighbors"], pol["neighbor_sets"]])
+            candidates = [g for g in m["peer_groups"] if f'"{g}"' not in refs]
+            if not candidates:
+                return False
+            g = r.choice(candidates)
+            m["peer_groups"].pop(g)
+            if not self.valid(m):
+                return False
+            allowed = self.diff_allowed(m)
+            return self.grpc_result(
+                "/rustbgpd.v1.PeerGroupService/DeletePeerGroup", {"name": g}, m, before, allowed
+            )
+        if action == "policy-set":
+            m = copy.deepcopy(self.model)
+            name = r.choice(POLICIES)
+            body = {
+                "default_action": r.choice(["permit", "permit", "deny"]),
+                "statements": [statement(r) for _ in range(r.choice([0, 1, 1, 2]))],
+            }
+            m["policy"]["definitions"][name] = body
+            if not self.valid(m):
+                return False
+            allowed = self.diff_allowed(m)
+            return self.grpc_result(
+                "/rustbgpd.v1.PolicyService/SetPolicy", {"name": name, "definition": body}, m, before, allowed
+            )
+        if action == "policy-delete":
+            m = copy.deepcopy(self.model)
+            pol = m["policy"]
+            refs = json.dumps([m["neighbors"], m["peer_groups"], {k: v for k, v in pol.items() if k != "definitions"}])
+            candidates = [name for name in pol["definitions"] if f'"{name}"' not in refs]
+            if not candidates:
+                return False
+            name = r.choice(candidates)
+            pol["definitions"].pop(name)
+            if not self.valid(m):
+                return False
+            allowed = self.diff_allowed(m)
+            return self.grpc_result(
+                "/rustbgpd.v1.PolicyService/DeletePolicy", {"name": name}, m, before, allowed
+            )
+        if action == "neighbor-set":
+            m = copy.deepcopy(self.model)
+            mutate(r, m, "neighbor-set")
+            if not self.valid(m):
+                return False
+            allowed = self.diff_allowed(m)
+            name = "trusted"
+            return self.grpc_result(
+                "/rustbgpd.v1.PolicyService/SetNeighborSet",
+                {"name": name, "definition": m["policy"]["neighbor_sets"][name]}, m, before, allowed,
+            )
+        if action == "neighbor-set-delete":
+            m = copy.deepcopy(self.model)
+            pol = m["policy"]
+            refs = json.dumps({k: v for k, v in pol.items() if k != "neighbor_sets"})
+            candidates = [name for name in pol.get("neighbor_sets", {}) if f'"{name}"' not in refs]
+            if not candidates:
+                return False
+            name = r.choice(candidates)
+            pol["neighbor_sets"].pop(name)
+            if not self.valid(m):
+                return False
+            allowed = self.diff_allowed(m)
+            return self.grpc_result(
+                "/rustbgpd.v1.PolicyService/DeleteNeighborSet", {"name": name}, m, before, allowed
+            )
+        if action == "chain":
+            m = copy.deepcopy(self.model)
+            way = r.choice(["import", "export"])
+            clear = r.random() < 0.35
+            global_ = r.random() < 0.4
+            if global_:
+                key = way + "_chain"
+                if clear:
+                    m["policy"].pop(key, None)
+                    suffix = "Import" if way == "import" else "Export"
+                    method = f"/rustbgpd.v1.PolicyService/ClearGlobal{suffix}Chain"
+                    payload = {}
+                else:
+                    chain = pick_chain(r, m) or ["pass"]
+                    m["policy"][key] = chain
+                    suffix = "Import" if way == "import" else "Export"
+                    method = f"/rustbgpd.v1.PolicyService/SetGlobal{suffix}Chain"
+                    payload = {"policy_names": chain}
+            else:
+                addresses = list(m["neighbors"])
+                if not addresses:
+                    return False
+                a = r.choice(addresses)
+                key = way + "_policy_chain"
+                inline = way + "_policy"
+                if clear:
+                    m["neighbors"][a].pop(key, None)
+                    suffix = "Import" if way == "import" else "Export"
+                    method = f"/rustbgpd.v1.PolicyService/ClearNeighbor{suffix}Chain"
+                    payload = {"address": a}
+                else:
+                    chain = pick_chain(r, m) or ["pass"]
+                    m["neighbors"][a].pop(inline, None)
+                    m["neighbors"][a][key] = chain
+                    suffix = "Import" if way == "import" else "Export"
+                    method = f"/rustbgpd.v1.PolicyService/SetNeighbor{suffix}Chain"
+                    payload = {"address": a, "policy_names": chain}
+            if not self.valid(m):
+                return False
+            allowed = self.diff_allowed(m)
+            return self.grpc_result(method, payload, m, before, allowed)
+        if action == "neighbor-group":
+            m = copy.deepcopy(self.model)
+            addresses = list(m["neighbors"])
+            if not addresses:
+                return False
+            a = r.choice(addresses)
+            if r.random() < 0.45:
+                m["neighbors"][a].pop("peer_group", None)
+                method = "/rustbgpd.v1.PeerGroupService/ClearNeighborPeerGroup"
+                payload = {"address": a}
+            else:
+                if not m["peer_groups"]:
+                    return False
+                g = r.choice(list(m["peer_groups"]))
+                m["neighbors"][a]["peer_group"] = g
+                method = "/rustbgpd.v1.PeerGroupService/SetNeighborPeerGroup"
+                payload = {"address": a, "peer_group": g}
+            if not self.valid(m):
+                return False
+            allowed = self.diff_allowed(m)
+            return self.grpc_result(method, payload, m, before, allowed)
+        if action == "toggle":
+            what = r.choice(["disable", "disable", "enable", "gshut", "gshut", "gshut-all"])
+            if what in ("disable", "enable"):
+                addresses = list(self.model["neighbors"])
+                if not addresses:
+                    return False
+                a = r.choice(addresses)
+                method = "/rustbgpd.v1.NeighborService/" + ("DisableNeighbor" if what == "disable" else "EnableNeighbor")
+                payload = {"address": a} | ({"reason": "history"} if what == "disable" else {})
+                rc, out, err = self.daemon.grpc(method, payload)
+                self.note(" gRPC", method, rc, err[-300:])
+                self.count[f"gRPC {method.rsplit('/', 1)[-1]} {'ok' if rc == 0 else 'refused'}"] += 1
+                if rc:
+                    self.findings.append(f"gRPC {method} refused: {err[-400:]}")
+                    return True
+                if what == "disable":
+                    self.disabled.add(a)
+                    self.enabled.discard(a)
+                else:
+                    self.disabled.discard(a)
+                    self.enabled.add(a)
+                self.check_no_reset(before, f"gRPC {method.rsplit('/', 1)[-1]}", {a} if what == "disable" else ())
+                return True
+            all_ = what == "gshut-all"
+            if not all_ and not self.model["neighbors"]:
+                return False
+            address = "" if all_ else r.choice(list(self.model["neighbors"]))
+            enabled = r.choice([True, False])
+            method = "/rustbgpd.v1.NeighborService/SetGracefulShutdown"
+            payload = {"address": address, "enabled": enabled}
+            rc, out, err = self.daemon.grpc(method, payload)
+            self.note(" gRPC", method, payload, rc, err[-300:])
+            self.count[f"gRPC SetGracefulShutdown {'ok' if rc == 0 else 'refused'}"] += 1
+            if rc:
+                self.findings.append(f"gRPC {method} refused: {err[-400:]}")
+                return True
+            if all_:
+                if enabled:
+                    self.drained |= set(self.model["neighbors"])
+                    self.drain_all = True
+                else:
+                    self.drained.clear()
+                    self.drain_all = False
+            elif enabled:
+                self.drained.add(address)
+            else:
+                self.drained.discard(address)
+            self.check_no_reset(before, "gRPC SetGracefulShutdown", ())
+            return True
+        return False
+
+    def do_grpc(self, r):
+        for _ in range(r.choice([1, 1, 2, 3])):
+            if not self.grpc_one(r, self.watch()):
+                break
+
+    # gNMI Set config edits
+
+    def gnmi_result(self, payload, m, before, allowed, action=None):
+        rc, out, err = self.daemon.gnmi(payload)
+        text = out + err
+        self.note(" gNMI Set", action, rc, text[-300:])
+        self.count[f"gnmi Set {'ok' if rc == 0 else 'refused'}"] += 1
+        if rc:
+            if action == "dynamic-update" and "not committable" in text and "FailedPrecondition" in text:
+                self.count["gnmi dynamic-update refused by transaction planner"] += 1
+                self.expect_disk([self.model], "gNMI dynamic-update refusal")
+                self.check_no_reset(before, "refused gNMI dynamic-update", ())
+                return False
+            self.findings.append(f"gNMI Set refused: {text[-400:]}")
+            return False
+        self.adopt(m)
+        self.expect_disk([m], "gNMI Set")
+        self.check_canonical("gNMI Set")
+        self.remember_row()
+        self.check_no_reset(before, "gNMI Set", allowed)
+        return True
+
+    def gnmi_commit(self, r):
+        addresses = list(self.model["neighbors"])
+        if not addresses:
+            return
+        a = r.choice(addresses)
+        old = self.model["neighbors"][a].get("description")
+        desc = next(x for x in ("gnmi commit 1", "gnmi commit 2", "gnmi commit 3") if x != old)
+        m = copy.deepcopy(self.model)
+        m["neighbors"][a]["description"] = desc
+        if not self.valid(m):
+            return
+        allowed = self.diff_allowed(m)
+        prior = copy.deepcopy(self.model)
+        before = self.watch()
+        handle = f"gc{r.randrange(10**6)}"
+        payload = {
+            "update": [{"path": {"elem": gnmi_neighbor_path(a, "description")}, "val": {"string_val": desc}}],
+            "extension": [{"commit": {"id": handle, "commit": {"rollback_duration": "2s"}}}],
+        }
+        rc, out, err = self.daemon.gnmi(payload)
+        self.note(" gNMI commit-confirmed Set", rc, err[-300:])
+        self.count[f"gnmi commit-confirmed Set {'ok' if rc == 0 else 'refused'}"] += 1
+        if rc:
+            self.findings.append(f"gNMI commit-confirmed Set refused: {err[-400:]}")
+            return
+        if self.pending().get("confirm_id") != handle:
+            self.findings.append("gNMI commit-confirmed Set did not open a pending transaction")
+            return
+        self.adopt(m)
+        self.expect_disk([m], "gNMI commit-confirmed Set")
+        self.check_canonical("gNMI commit-confirmed Set")
+        self.remember_row()
+        action = r.choice(["confirm", "cancel"])
+        if action == "confirm":
+            ext = [{"commit": {"id": handle, "confirm": {}}}]
+        else:
+            ext = [{"commit": {"id": handle, "cancel": {}}}]
+        rc, out, err = self.daemon.gnmi({"extension": ext})
+        self.note(" gNMI commit", action, rc, err[-300:])
+        self.count[f"gnmi commit {action} {'ok' if rc == 0 else 'refused'}"] += 1
+        if rc:
+            self.findings.append(f"gNMI commit {action} refused: {err[-400:]}")
+            return
+        if action == "confirm":
+            self.expect_disk([m], "gNMI commit confirm")
+            self.check_canonical("gNMI commit confirm")
+            self.remember_row()
+        else:
+            self.adopt(prior)
+            self.expect_disk([prior], "gNMI commit cancel")
+            self.check_canonical("gNMI commit cancel")
+            self.remember_row()
+        self.check_no_reset(before, f"gNMI commit {action}", allowed)
+
+    def do_gnmi(self, r):
+        external = bool(self.model["policy"].get("rpol_files") or self.model["policy"].get("datasets"))
+        addresses = list(self.model["neighbors"])
+        if external:
+            if not addresses:
+                return
+            a = r.choice(addresses)
+            old = self.model["neighbors"][a].get("description")
+            desc = next(x for x in ("gnmi fence 1", "gnmi fence 2", "gnmi fence 3") if x != old)
+            payload = {"update": [{"path": {"elem": gnmi_neighbor_path(a, "description")}, "val": {"string_val": desc}}]}
+            before_text = self.daemon.config.read_bytes()
+            before = self.watch()
+            rc, out, err = self.daemon.gnmi(payload)
+            text = out + err
+            self.note(" gNMI Set external-policy fence", rc, text[-300:])
+            self.count[f"gnmi Set external-policy fence {'refused' if rc else 'accepted'}"] += 1
+            if rc == 0:
+                self.findings.append("gNMI Set accepted a config edit while external policy inputs are configured")
+            elif "FAILED_PRECONDITION" not in text and "FailedPrecondition" not in text:
+                self.findings.append(f"gNMI Set external-policy refusal was not FAILED_PRECONDITION: {text[-300:]}")
+            else:
+                if self.daemon.config.read_bytes() != before_text:
+                    self.findings.append("gNMI Set external-policy refusal changed the config file")
+                self.expect_disk([self.model], "gNMI Set external-policy refusal")
+                self.check_no_reset(before, "gNMI Set external-policy refusal", ())
+            return
+        if r.random() < 0.2:
+            self.gnmi_commit(r)
+            return
+        actions = (
+            ["neighbor-add"] * 3 + ["neighbor-update"] * 3 + ["neighbor-delete"] * 2
+            + ["group-create"] + ["group-update"] * 2 + ["group-delete"]
+            + ["dynamic-add"] * 2 + ["dynamic-update"] * 2 + ["dynamic-delete"]
+        )
+        action = r.choice(actions)
+        self.count[f"gnmi action {action}"] += 1
+        m = copy.deepcopy(self.model)
+        if action == "neighbor-add":
+            free = [a for a in NEIGHBORS if a not in m["neighbors"]]
+            if not free:
+                return
+            a = r.choice(free)
+            asn = NEIGHBORS[a]
+            n = {"remote_asn": asn}
+            updates = [{"path": {"elem": gnmi_neighbor_path(a, "peer-as")}, "val": {"uint_val": str(asn)}}]
+            if r.random() < 0.6:
+                desc = r.choice(["gnmi peer", "added by gnmi"])
+                n["description"] = desc
+                updates.append({"path": {"elem": gnmi_neighbor_path(a, "description")}, "val": {"string_val": desc}})
+            if r.random() < 0.4 and m["peer_groups"]:
+                g = r.choice(list(m["peer_groups"]))
+                n["peer_group"] = g
+                updates.append({"path": {"elem": gnmi_neighbor_path(a, "peer-group")}, "val": {"string_val": g}})
+            m["neighbors"][a] = n
+            if not self.valid(m):
+                return
+            payload = {"update": updates}
+        elif action == "neighbor-update":
+            if not addresses:
+                return
+            a = r.choice(addresses)
+            n = m["neighbors"][a]
+            what = r.choice(["description", "peer-group", "graceful-restart"])
+            if what == "description":
+                old = n.get("description")
+                desc = next(x for x in ("gnmi updated 1", "gnmi updated 2", "gnmi updated 3") if x != old)
+                n["description"] = desc
+                updates = [{"path": {"elem": gnmi_neighbor_path(a, "description")}, "val": {"string_val": desc}}]
+            elif what == "peer-group":
+                if not m["peer_groups"]:
+                    return
+                g = r.choice(list(m["peer_groups"]))
+                n["peer_group"] = g
+                updates = [{"path": {"elem": gnmi_neighbor_path(a, "peer-group")}, "val": {"string_val": g}}]
+            else:
+                enabled = r.choice([True, False])
+                n["graceful_restart"] = enabled
+                base = bgp_gnmi_path("neighbors", gnmi_key("neighbor", "neighbor-address", a), "graceful-restart", "config")
+                updates = [{"path": {"elem": [*base, {"name": "enabled"}]}, "val": {"bool_val": enabled}}]
+                if r.random() < 0.5:
+                    rt = r.choice([4, 6, 8])
+                    n["gr_restart_time"] = rt
+                    updates.append({"path": {"elem": [*base, {"name": "restart-time"}]}, "val": {"uint_val": str(rt)}})
+            if not self.valid(m):
+                return
+            payload = {"update": updates}
+        elif action == "neighbor-delete":
+            if not addresses:
+                return
+            a = r.choice(addresses)
+            m["neighbors"].pop(a)
+            if not self.valid(m):
+                return
+            payload = {"delete": [{"elem": bgp_gnmi_path("neighbors", gnmi_key("neighbor", "neighbor-address", a))}]}
+        elif action == "group-create":
+            free = [g for g in ("grpc-grp", "core") if g not in m["peer_groups"]]
+            if not free:
+                return
+            name = r.choice(free)
+            m["peer_groups"][name] = {}
+            updates = [{"path": {"elem": gnmi_group_path(name, "peer-group-name")}, "val": {"string_val": name}}]
+            if not self.valid(m):
+                return
+            payload = {"update": updates}
+        elif action == "group-update":
+            if not m["peer_groups"]:
+                return
+            name = r.choice(list(m["peer_groups"]))
+            group = m["peer_groups"][name]
+            what = r.choice(["hold-time", "remove-private-as"])
+            if what == "hold-time":
+                val = r.choice([60, 90])
+                group["hold_time"] = val
+                path = bgp_gnmi_path(
+                    "peer-groups", gnmi_key("peer-group", "peer-group-name", name),
+                    "timers", "config", "hold-time",
+                )
+                updates = [{"path": {"elem": path}, "val": {"uint_val": str(val)}}]
+            else:
+                val = r.choice(["remove", "all", "replace"])
+                group["remove_private_as"] = val
+                updates = [{
+                    "path": {"elem": gnmi_group_path(name, "remove-private-as")},
+                    "val": {"string_val": val},
+                }]
+            if not self.valid(m):
+                return
+            payload = {"update": updates}
+        elif action == "group-delete":
+            pol = m["policy"]
+            refs = json.dumps([m["neighbors"], m["dynamic_neighbors"], pol["neighbor_sets"]])
+            candidates = [g for g in m["peer_groups"] if f'"{g}"' not in refs]
+            if not candidates:
+                return
+            name = r.choice(candidates)
+            m["peer_groups"].pop(name)
+            if not self.valid(m):
+                return
+            payload = {"delete": [{"elem": bgp_gnmi_path("peer-groups", gnmi_key("peer-group", "peer-group-name", name))}]}
+        elif action in ("dynamic-add", "dynamic-update", "dynamic-delete"):
+            prefixes = ["127.0.2.0/24", "127.0.2.6/32"]
+            if action == "dynamic-add":
+                free = [p for p in prefixes if p not in m["dynamic_neighbors"]]
+                if not free or not m["peer_groups"]:
+                    return
+                p = r.choice(free)
+                g = r.choice(list(m["peer_groups"]))
+                m["dynamic_neighbors"][p] = {"peer_group": g, "remote_asn": 0}
+                if not self.valid(m):
+                    return
+                payload = {"update": [{
+                    "path": {"elem": gnmi_dynamic_path(p, "peer-group")},
+                    "val": {"string_val": g},
+                }]}
+            elif action == "dynamic-update":
+                existing = list(m["dynamic_neighbors"])
+                if not existing or not m["peer_groups"]:
+                    return
+                p = r.choice(existing)
+                g = r.choice(list(m["peer_groups"]))
+                m["dynamic_neighbors"][p]["peer_group"] = g
+                if not self.valid(m):
+                    return
+                payload = {"update": [{
+                    "path": {"elem": gnmi_dynamic_path(p, "peer-group")},
+                    "val": {"string_val": g},
+                }]}
+            else:
+                existing = list(m["dynamic_neighbors"])
+                if not existing:
+                    return
+                p = r.choice(existing)
+                m["dynamic_neighbors"].pop(p)
+                if not self.valid(m):
+                    return
+                payload = {"delete": [{
+                    "elem": bgp_gnmi_path("global", "dynamic-neighbor-prefixes", gnmi_key("dynamic-neighbor-prefix", "prefix", p)),
+                }]}
+        else:
+            return
+        if m == self.model:
+            return
+        allowed = self.diff_allowed(m)
+        if action in ("neighbor-delete",):
+            a = next(a for a in self.model["neighbors"] if a not in m["neighbors"])
+            allowed |= {a}
+        before = self.watch()
+        self.gnmi_result(payload, m, before, allowed, action)
+
+    # two writers at the same time
+
+    def open_confirmed(self, r):
+        for _ in range(4):
+            m, done = self.candidate(r, ["neighbor-label"])
+            if m == self.model:
+                continue
+            handle = f"g{r.randrange(10**6)}"
+            if self.apply(m, done, ["--confirm-id", handle, "--confirm-timeout", "300"]) == 0:
+                if self.pending().get("confirm_id") == handle:
+                    return m, done, handle
+        return None
+
+    def do_concurrent(self, r):
+        way = r.choice(["reload", "window", "window", "abort", "abort"])
+        self.count[f"concurrent {way}"] += 1
+        if way == "reload":
+            m_reload, done = self.candidate(r, ["neighbor-label"])
+            if m_reload == self.model:
+                return
+            allowed = self.diff_allowed(m_reload)
+            before = self.watch()
+            self.write(self.daemon.config, render(m_reload, self.a))
+            proc = self.spawn(["reload"])
+            time.sleep(r.random() * 0.01)
+            if proc.poll() is None:
+                self.count["concurrent reload still running when gRPC starts"] += 1
+            body = {"default_action": "permit", "statements": [statement(r)]}
+            rc_g, out_g, err_g = self.daemon.grpc(
+                "/rustbgpd.v1.PolicyService/SetPolicy", {"name": "drop", "definition": body}
+            )
+            self.note(" concurrent gRPC during reload", rc_g, err_g[-250:])
+            self.count[f"race gRPC during reload {'ok' if rc_g == 0 else 'refused'}"] += 1
+            err = proc.communicate()[1]
+            code = proc.returncode
+            self.note(" concurrent reload", code, err[-250:])
+            self.count[f"concurrent reload rc={code}"] += 1
+            if code != 0:
+                self.findings.append(f"concurrent reload failed: {err[-300:]}")
+            if rc_g == 0:
+                m_after = copy.deepcopy(m_reload)
+                m_after["policy"]["definitions"]["drop"] = body
+                self.adopt(m_after)
+                self.expect_disk([m_after], "gRPC during reload")
+                self.check_canonical("gRPC during reload")
+                self.remember_row()
+            else:
+                self.adopt(m_reload)
+                self.expect_disk([m_reload], "reload with refused gRPC")
+                self.check_operator_file("reload with refused gRPC")
+                self.remember_row()
+            self.check_no_reset(before, "gRPC during reload", allowed)
+            return
+
+        opened = self.open_confirmed(r)
+        if opened is None:
+            self.count["concurrent: no confirm window"] += 1
+            return
+        m_confirm, done, handle = opened
+        prior = copy.deepcopy(self.model)
+        if way == "window":
+            self.adopt(m_confirm)
+            before_text = self.daemon.config.read_bytes()
+            before = self.watch()
+            body = {"default_action": "permit", "statements": [statement(r)]}
+            rc, out, err = self.daemon.grpc(
+                "/rustbgpd.v1.PolicyService/SetPolicy", {"name": "drop", "definition": body}
+            )
+            text = out + err
+            self.note(" gRPC persisted edit in confirm window", rc, text[-300:])
+            self.count[f"race in window {'ok' if rc == 0 else 'refused'}"] += 1
+            if rc == 0:
+                self.findings.append("gRPC persisted edit succeeded inside an open confirm window")
+            elif "FAILED_PRECONDITION" not in text and "FailedPrecondition" not in text:
+                self.findings.append(f"gRPC edit in confirm window was not FAILED_PRECONDITION: {text[-300:]}")
+            else:
+                if self.daemon.config.read_bytes() != before_text:
+                    self.findings.append("refused gRPC edit in confirm window changed the config file")
+                self.expect_disk([m_confirm], "refused gRPC edit in confirm window")
+            rc, out, err = self.daemon.rbgp("config", "abort", handle)
+            self.note(" concurrent window abort", rc, err[-250:])
+            self.count[f"concurrent window abort rc={rc}"] += 1
+            if rc:
+                self.findings.append(f"abort after gRPC edit in window failed: {err[-300:]}")
+            limit = time.monotonic() + 60
+            while (status := self.pending().get("status")) == "pending":
+                if time.monotonic() > limit:
+                    raise Finding("timeout: concurrent window abort did not end")
+                time.sleep(0.1)
+            if status not in ("aborted", "auto_reverted"):
+                self.findings.append(f"concurrent window abort ended as {status}")
+            self.adopt(prior)
+            self.expect_disk([prior], "gRPC edit in confirm window then abort")
+            self.check_canonical("gRPC edit in confirm window then abort")
+            self.check_no_reset(before, "gRPC edit in confirm window", self.allowed)
+            self.remember_row()
+            return
+
+        # abort racing with a persisted gRPC edit
+        proc = self.spawn(["config", "abort", handle])
+        time.sleep(r.random() * 0.01)
+        if proc.poll() is None:
+            self.count["concurrent abort still running when gRPC starts"] += 1
+        body = {"default_action": "permit", "statements": [statement(r)]}
+        before = self.watch()
+        rc_g, out_g, err_g = self.daemon.grpc(
+            "/rustbgpd.v1.PolicyService/SetPolicy", {"name": "drop", "definition": body}
+        )
+        self.note(" concurrent gRPC during abort", rc_g, err_g[-250:])
+        self.count[f"race gRPC during abort {'ok' if rc_g == 0 else 'refused'}"] += 1
+        err = proc.communicate()[1]
+        code = proc.returncode
+        self.note(" concurrent abort", code, err[-250:])
+        self.count[f"concurrent abort rc={code}"] += 1
+        if code:
+            self.findings.append(f"concurrent abort failed: {err[-300:]}")
+        if rc_g == 0:
+            expected = copy.deepcopy(prior)
+            expected["policy"]["definitions"]["drop"] = body
+            self.adopt(expected)
+            self.expect_disk([expected], "gRPC edit during abort")
+            self.check_canonical("gRPC edit during abort")
+            self.remember_row()
+        else:
+            if "FAILED_PRECONDITION" not in err_g and "FailedPrecondition" not in err_g:
+                self.findings.append(f"gRPC edit during abort was refused for a reason other than the pending transaction: {err_g[-300:]}")
+            self.adopt(prior)
+            self.expect_disk([prior], "gRPC edit refused during abort")
+            self.check_canonical("gRPC edit refused during abort")
+            self.remember_row()
+        self.check_no_reset(before, "gRPC edit during abort", self.allowed)
 
     def do_peer(self, r):
         p = r.choice(self.peers)
@@ -1722,6 +2585,27 @@ class History:
         for row in rows if isinstance(rows, list) else []:
             if self.reset_all or self.reset_dynamic and row["is_dynamic"]:
                 self.daemon.rbgp("neighbor", row["address"], "reset")
+        # The aggregate max_prefixes bound is documented to apply on the next
+        # received UPDATE, not at reload. A reload that lowered it below the
+        # peer's current count therefore leaves the running peer over bound
+        # while a fresh daemon from the same file latches on the initial
+        # table. Reset such a peer so both sides reach the documented state
+        # before comparing them.
+        metrics_now = self.daemon.http("/metrics")
+        lagged = []
+        for row in rows if isinstance(rows, list) else []:
+            a = row["address"]
+            usage = re.search(rf'^bgp_max_prefix_usage\{{family="aggregate",peer="{re.escape(a)}",stage="accepted"\}} (\d+)$', metrics_now, re.M)
+            limit = re.search(rf'^bgp_max_prefix_limit\{{family="aggregate",peer="{re.escape(a)}",stage="accepted"\}} (\d+)$', metrics_now, re.M)
+            latched = f'bgp_max_prefix_latched{{interface="",peer="{a}"}} 1' in metrics_now
+            if usage and limit and int(usage.group(1)) > int(limit.group(1)) and not latched:
+                lagged.append(a)
+        for a in lagged:
+            self.daemon.rbgp("neighbor", a, "reset")
+            self.count["documented aggregate max-prefix lag reset at end"] += 1
+        if lagged:
+            time.sleep(0.4)
+            self.settle()
         if self.behind:  # an honor change skips a peer without Route Refresh until a later reload finds it down
             for row in rows if isinstance(rows, list) else []:
                 self.daemon.rbgp("neighbor", row["address"], "disable")
@@ -1812,6 +2696,7 @@ def main():
     parser.add_argument("--also", help="run this kind of step after every other one, for example read-back")
     parser.add_argument("--patience", type=float, default=20, help="seconds to become equal")
     parser.add_argument("--log", default="info")
+    parser.add_argument("--grpc-edits", action="store_true", help="mix gRPC/gNMI edits and concurrent writers into random histories")
     parser.add_argument("--before-in-place", action="store_true", help="for a build in which every transaction resets the neighbors it edits and an omitted config_epoch or ebgp_requires_policy differs from its default")
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("-v", "--verbose", action="store_true")
