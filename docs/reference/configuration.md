@@ -1221,7 +1221,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `next_hop_ownership`   | string   | no       | --      | ADR-0107 pre-policy NEXT_HOP ownership enforcement for route-server clients (RFC 7948 §4.8). `"strict_peer"` accepts a unicast announcement only when its complete wire next-hop identity is the advertising session's own address; non-conforming announcements are rejected before import policy (fail-closed, treat-as-withdraw). Requires `route_server_client = true`; inherits from the peer-group (see below) |
 | `interpret_rfc1997`    | bool     | no       | (derived) | Honor RFC 1997 `NO_EXPORT`/`NO_EXPORT_SUBCONFED` at egress: routes received with either community are not advertised to this neighbor when it is eBGP. Default: `true` unless `route_server_client = true` (route servers pass communities through transparently and let members enforce them). Inherits from the peer-group; set explicitly to override either default (see below) |
 | `accept_origin_validation_state` | bool | no | `false` | Accept RFC 8097 Origin Validation State Extended Communities from external (eBGP) peers. Default `false` drops these communities from received routes before policy evaluation and before the route enters the RIB; other extended communities are preserved and route-server clients and iBGP peers keep them. Inherits from the peer-group (see below) |
-| `retain_pre_policy` | bool | no | `false` | Keep the IPv4 and IPv6 unicast routes this neighbor sends as import policy receives them, accepted or rejected. While the kept routes are complete, import policy changes run over them instead of asking the neighbor for a route refresh. Costs memory; set a received-prefix limit with it. Applied without a session reset. Outside the v1 inventory. Inherits from the peer-group (see [below](#keep-pre-policy-routes-retain_pre_policy)) |
+| `retain_pre_policy` | bool | no | `false` | Keep the IPv4 and IPv6 unicast routes this neighbor sends as import policy receives them, accepted or rejected. While the kept routes are complete, import policy changes run over them instead of asking the neighbor for a route refresh. Costs memory; set a received-prefix limit with it. SIGHUP keeps the session up. Changing this setting on a static neighbor with `rbgp config apply` [resets its session](reload-matrix.md#neighbor-fields-that-keep-the-session). Outside the v1 inventory. Inherits from the peer-group (see [below](#keep-pre-policy-routes-retain_pre_policy)) |
 | `rs_control_communities` | bool   | no       | (derived) | Interpret RFC 7947 §2.3.2 / RFC 8195 route-server control communities set by this member: per-target announce suppression, announce-only overrides, and prepend toward a target, keyed on the *target* peer's ASN. Acted-on control communities are scrubbed from this session's outbound announcements. Default: `true` when `route_server_client = true`, `false` otherwise. Inherits from the peer-group; set explicitly to override either default (see below) |
 | `role`                 | string   | no       | --      | Local BGP Role for RFC 9234 route-leak protection: `"provider"`, `"route_server"`, `"route_server_client"`, `"customer"`, or `"peer"` (eBGP only; `"rs"` and `"rs-client"` are accepted aliases) |
 | `strict_role`          | bool     | no       | false   | Require the peer to advertise a compatible BGP Role capability; only valid when `role` is set |
@@ -7318,9 +7318,11 @@ rule) or at the isolation edge. It releases once EVPN has been continuously
 synced (an Established session, End-of-RIB from every one, and no GR selection
 deferral) for `hold_after_sync_seconds`, or, without sync, when
 `backstop_seconds` have passed since daemon start or since the core came back.
-A backstop release logs a warning with reason `backstop_unsynced` and reports
-`backstop_released` until sync is observed. The settle hold gives the dataplane
-time to program remote MACs; it does not confirm that it did.
+A backstop release logs a warning with reason `backstop_unsynced`. The state
+`backstop_released` can be brief: if the core is still isolated and no peer
+was seen while it was up, the next check reports `suppressed_no_peer` and
+leaves the link up. The settle hold gives the dataplane time to program
+remote MACs; it does not confirm that it did.
 
 **Device requirements.** The CE removes the member immediately when its end of
 the link loses carrier on admin-down, as with a veth or a NIC that drops PHY

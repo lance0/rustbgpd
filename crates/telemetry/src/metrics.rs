@@ -4001,7 +4001,7 @@ impl BgpMetrics {
         let bmp_replay_attempts = IntCounterVec::new(
             Opts::new(
                 "bmp_replay_attempts_total",
-                "PeerUp-cache replay attempts triggered by a BMP collector reconnect",
+                "Peer Up cache replay attempts on initial BMP collector connections and reconnects, including empty caches",
             ),
             &["collector"],
         )
@@ -5817,12 +5817,11 @@ impl BgpMetrics {
         }
     }
 
-    /// Seed the per-peer outbound-drop counter (RIB writer; see
-    /// [`Self::seed_per_peer_alert_counters`]) at 0 so a series born by a
-    /// first writer-unavailable event still pages the
-    /// `BgpOutboundRouteDrops` alert.
-    pub fn seed_rib_outbound_route_drops(&self, peer: &str) {
+    /// Seed RIB-written event counters before the first drop or GR expiry.
+    /// `increase()` and `rate()` need an earlier sample of the same series.
+    pub fn seed_rib_peer_event_counters(&self, peer: &str) {
         let _ = self.0.outbound_route_drops.with_label_values(&[peer]);
+        let _ = self.0.gr_timer_expired.with_label_values(&[peer]);
     }
 
     /// Publish the configured identity of one exact `(peer, interface)` peer

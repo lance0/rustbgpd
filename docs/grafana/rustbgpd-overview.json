@@ -114,8 +114,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(bgp_rib_outbound_registered_peers{instance=~\"$instance\"})",
-          "legendFormat": "",
+          "expr": "sum by (instance) (bgp_rib_outbound_registered_peers{instance=~\"$instance\"})",
+          "legendFormat": "{{instance}}",
           "refId": "A"
         }
       ]
@@ -168,8 +168,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(bgp_rib_loc_prefixes{instance=~\"$instance\"})",
-          "legendFormat": "",
+          "expr": "sum by (instance) (bgp_rib_loc_prefixes{instance=~\"$instance\"})",
+          "legendFormat": "{{instance}}",
           "refId": "A"
         }
       ]
@@ -222,8 +222,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(bgp_update_groups{instance=~\"$instance\"})",
-          "legendFormat": "",
+          "expr": "sum by (instance) (bgp_update_groups{instance=~\"$instance\"})",
+          "legendFormat": "{{instance}}",
           "refId": "A"
         }
       ]
@@ -276,8 +276,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(bgp_update_group_fallback_peers{instance=~\"$instance\"})",
-          "legendFormat": "",
+          "expr": "sum by (instance) (bgp_update_group_fallback_peers{instance=~\"$instance\"})",
+          "legendFormat": "{{instance}}",
           "refId": "A"
         }
       ]
@@ -338,8 +338,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(increase(bgp_session_flaps_total{instance=~\"$instance\",peer=~\"$peer\"}[1h]))",
-          "legendFormat": "",
+          "expr": "sum by (instance) (increase(bgp_session_flaps_total{instance=~\"$instance\",peer=~\"$peer\"}[1h]))",
+          "legendFormat": "{{instance}}",
           "refId": "A"
         }
       ]
@@ -401,8 +401,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (peer) (rate(bgp_session_established_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
-          "legendFormat": "established {{peer}}",
+          "expr": "sum by (instance, peer) (rate(bgp_session_established_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} established {{peer}}",
           "refId": "A"
         },
         {
@@ -410,8 +410,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (peer) (rate(bgp_session_flaps_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
-          "legendFormat": "flap {{peer}}",
+          "expr": "sum by (instance, peer) (rate(bgp_session_flaps_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} flap {{peer}}",
           "refId": "B"
         }
       ]
@@ -460,8 +460,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (peer, to) (rate(bgp_session_state_transitions_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
-          "legendFormat": "{{peer}} \u2192 {{to}}",
+          "expr": "sum by (instance, peer, to) (rate(bgp_session_state_transitions_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} {{peer}} \u2192 {{to}}",
           "refId": "A"
         }
       ]
@@ -573,8 +573,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (code, subcode) (rate(bgp_notifications_sent_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
-          "legendFormat": "sent {{code}}/{{subcode}}",
+          "expr": "sum by (instance, code, subcode) (rate(bgp_notifications_sent_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} sent {{code}}/{{subcode}}",
           "refId": "A"
         },
         {
@@ -582,8 +582,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (code, subcode) (rate(bgp_notifications_received_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
-          "legendFormat": "recv {{code}}/{{subcode}}",
+          "expr": "sum by (instance, code, subcode) (rate(bgp_notifications_received_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} recv {{code}}/{{subcode}}",
           "refId": "B"
         }
       ]
@@ -632,8 +632,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (peer) (rate(bgp_hold_timer_rearmed_pending_input_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
-          "legendFormat": "hold re-arm {{peer}}",
+          "expr": "sum by (instance, peer) (rate(bgp_hold_timer_rearmed_pending_input_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} hold re-arm {{peer}}",
           "refId": "A"
         },
         {
@@ -641,8 +641,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (peer, timer) (rate(bgp_fsm_stale_timer_events_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
-          "legendFormat": "stale {{timer}} {{peer}}",
+          "expr": "sum by (instance, peer, timer) (rate(bgp_fsm_stale_timer_events_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} stale {{timer}} {{peer}}",
           "refId": "B"
         }
       ]
@@ -672,7 +672,9 @@
             "showPoints": "never"
           }
         },
-        "overrides": []
+        "overrides": [
+          {"matcher": {"id": "byFrameRefID", "options": "B"}, "properties": [{"id": "unit", "value": "ops"}]}
+        ]
       },
       "options": {
         "legend": {
@@ -692,7 +694,7 @@
             "uid": "${datasource}"
           },
           "expr": "bfd_session_up{instance=~\"$instance\",peer=~\"$peer\"}",
-          "legendFormat": "up {{peer}}",
+          "legendFormat": "{{instance}} up {{peer}}",
           "refId": "A"
         },
         {
@@ -700,8 +702,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (peer) (rate(bfd_session_flaps_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
-          "legendFormat": "flaps {{peer}}",
+          "expr": "sum by (instance, peer) (rate(bfd_session_flaps_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} flaps {{peer}}",
           "refId": "B"
         }
       ]
@@ -750,8 +752,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (peer) (rate(bgp_send_hold_expirations_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
-          "legendFormat": "{{peer}}",
+          "expr": "sum by (instance, peer) (rate(bgp_send_hold_expirations_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} {{peer}}",
           "refId": "A"
         }
       ]
@@ -760,7 +762,7 @@
       "id": 38,
       "type": "timeseries",
       "title": "Graceful restart (RFC 4724 / LLGR)",
-      "description": "Gauges bgp_gr_active_peers / bgp_gr_stale_routes (peers in a graceful-restart window and stale routes retained for them) plus bgp_gr_timer_expired_total as a rate. Empty unless a GR/LLGR window is active.",
+      "description": "Peers in graceful restart and the stale routes retained for them, plus GR timer expirations per second. The gauges can be absent before the first restart window and stay at zero after it ends.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -781,7 +783,9 @@
             "showPoints": "never"
           }
         },
-        "overrides": []
+        "overrides": [
+          {"matcher": {"id": "byFrameRefID", "options": "C"}, "properties": [{"id": "unit", "value": "ops"}]}
+        ]
       },
       "options": {
         "legend": {
@@ -800,8 +804,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(bgp_gr_active_peers{instance=~\"$instance\",peer=~\"$peer\"})",
-          "legendFormat": "peers in GR",
+          "expr": "sum by (instance) (bgp_gr_active_peers{instance=~\"$instance\",peer=~\"$peer\"})",
+          "legendFormat": "{{instance}} peers in GR",
           "refId": "A"
         },
         {
@@ -809,8 +813,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(bgp_gr_stale_routes{instance=~\"$instance\",peer=~\"$peer\"})",
-          "legendFormat": "stale routes retained",
+          "expr": "sum by (instance) (bgp_gr_stale_routes{instance=~\"$instance\",peer=~\"$peer\"})",
+          "legendFormat": "{{instance}} stale routes retained",
           "refId": "B"
         },
         {
@@ -818,8 +822,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (peer) (rate(bgp_gr_timer_expired_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
-          "legendFormat": "timer expired {{peer}}",
+          "expr": "sum by (instance, peer) (rate(bgp_gr_timer_expired_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} timer expired {{peer}}",
           "refId": "C"
         }
       ]
@@ -882,7 +886,7 @@
             "uid": "${datasource}"
           },
           "expr": "bgp_rib_loc_prefixes{instance=~\"$instance\"}",
-          "legendFormat": "{{family}}",
+          "legendFormat": "{{instance}} {{family}}",
           "refId": "A"
         }
       ]
@@ -931,8 +935,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (family) (bgp_rib_prefixes{instance=~\"$instance\",peer=~\"$peer\"})",
-          "legendFormat": "{{family}}",
+          "expr": "sum by (instance, family) (bgp_rib_prefixes{instance=~\"$instance\",peer=~\"$peer\"})",
+          "legendFormat": "{{instance}} {{family}}",
           "refId": "A"
         }
       ]
@@ -981,8 +985,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (peer) (bgp_rib_prefixes{instance=~\"$instance\",peer=~\"$peer\"})",
-          "legendFormat": "{{peer}}",
+          "expr": "sum by (instance, peer) (bgp_rib_prefixes{instance=~\"$instance\",peer=~\"$peer\"})",
+          "legendFormat": "{{instance}} {{peer}}",
           "refId": "A"
         }
       ]
@@ -1031,8 +1035,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (peer) (bgp_rib_adj_out_prefixes{instance=~\"$instance\",peer=~\"$peer\"})",
-          "legendFormat": "{{peer}}",
+          "expr": "sum by (instance, peer) (bgp_rib_adj_out_prefixes{instance=~\"$instance\",peer=~\"$peer\"})",
+          "legendFormat": "{{instance}} {{peer}}",
           "refId": "A"
         }
       ]
@@ -1082,7 +1086,7 @@
             "uid": "${datasource}"
           },
           "expr": "bgp_rib_attr_intern_global_size{instance=~\"$instance\"}",
-          "legendFormat": "interned attribute sets",
+          "legendFormat": "{{instance}} interned attribute sets",
           "refId": "A"
         }
       ]
@@ -1255,8 +1259,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(bgp_messages_received_total{instance=~\"$instance\",peer=~\"$peer\",type=\"update\"}[$__rate_interval]))",
-          "legendFormat": "UPDATEs in",
+          "expr": "sum by (instance) (rate(bgp_messages_received_total{instance=~\"$instance\",peer=~\"$peer\",type=\"update\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} UPDATEs in",
           "refId": "A"
         },
         {
@@ -1264,8 +1268,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(bgp_messages_sent_total{instance=~\"$instance\",peer=~\"$peer\",type=\"update\"}[$__rate_interval]))",
-          "legendFormat": "UPDATEs out",
+          "expr": "sum by (instance) (rate(bgp_messages_sent_total{instance=~\"$instance\",peer=~\"$peer\",type=\"update\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} UPDATEs out",
           "refId": "B"
         }
       ]
@@ -1314,8 +1318,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (type) (rate(bgp_messages_sent_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
-          "legendFormat": "sent {{type}}",
+          "expr": "sum by (instance, type) (rate(bgp_messages_sent_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} sent {{type}}",
           "refId": "A"
         },
         {
@@ -1323,8 +1327,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (type) (rate(bgp_messages_received_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
-          "legendFormat": "recv {{type}}",
+          "expr": "sum by (instance, type) (rate(bgp_messages_received_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} recv {{type}}",
           "refId": "B"
         }
       ]
@@ -1354,7 +1358,9 @@
             "showPoints": "never"
           }
         },
-        "overrides": []
+        "overrides": [
+          {"matcher": {"id": "byFrameRefID", "options": "B"}, "properties": [{"id": "unit", "value": "ops"}]}
+        ]
       },
       "options": {
         "legend": {
@@ -1374,7 +1380,7 @@
             "uid": "${datasource}"
           },
           "expr": "bgp_update_group_members{instance=~\"$instance\"}",
-          "legendFormat": "group {{group}}",
+          "legendFormat": "{{instance}} group {{group}}",
           "refId": "A"
         },
         {
@@ -1382,8 +1388,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(bgp_update_group_regroups_total{instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "regroups/s",
+          "expr": "sum by (instance) (rate(bgp_update_group_regroups_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} regroups/s",
           "refId": "B"
         }
       ]
@@ -1432,8 +1438,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (peer) (bgp_rib_adj_out_prefixes{instance=~\"$instance\",peer=~\"$peer\",family=~\"l3vpn_ipv4_unicast|l3vpn_ipv6_unicast\"})",
-          "legendFormat": "{{peer}}",
+          "expr": "sum by (instance, peer) (bgp_rib_adj_out_prefixes{instance=~\"$instance\",peer=~\"$peer\",family=~\"l3vpn_ipv4_unicast|l3vpn_ipv6_unicast\"})",
+          "legendFormat": "{{instance}} {{peer}}",
           "refId": "A"
         }
       ]
@@ -1463,7 +1469,12 @@
             "showPoints": "never"
           }
         },
-        "overrides": []
+        "overrides": [
+          {"matcher": {"id": "byFrameRefID", "options": "B"}, "properties": [{"id": "unit", "value": "ops"}]},
+          {"matcher": {"id": "byFrameRefID", "options": "C"}, "properties": [{"id": "unit", "value": "ops"}]},
+          {"matcher": {"id": "byFrameRefID", "options": "D"}, "properties": [{"id": "unit", "value": "ops"}]},
+          {"matcher": {"id": "byFrameRefID", "options": "E"}, "properties": [{"id": "unit", "value": "ops"}]}
+        ]
       },
       "options": {
         "legend": {
@@ -1483,7 +1494,7 @@
             "uid": "${datasource}"
           },
           "expr": "bgp_rib_ingest_channel_depth{instance=~\"$instance\"}",
-          "legendFormat": "ingest depth",
+          "legendFormat": "{{instance}} ingest depth",
           "refId": "A"
         },
         {
@@ -1491,8 +1502,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (peer) (rate(bgp_inbound_rib_backpressure_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
-          "legendFormat": "inbound safely parked {{peer}}",
+          "expr": "sum by (instance, peer) (rate(bgp_inbound_rib_backpressure_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} inbound safely parked {{peer}}",
           "refId": "B"
         },
         {
@@ -1500,8 +1511,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (peer) (rate(bgp_outbound_route_drops_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
-          "legendFormat": "outbound deferred {{peer}}",
+          "expr": "sum by (instance, peer) (rate(bgp_outbound_route_drops_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} outbound deferred {{peer}}",
           "refId": "C"
         },
         {
@@ -1509,8 +1520,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (peer, reason) (rate(bgp_outbound_commit_refusals_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
-          "legendFormat": "outbound refused {{peer}} {{reason}}",
+          "expr": "sum by (instance, peer, reason) (rate(bgp_outbound_commit_refusals_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} outbound refused {{peer}} {{reason}}",
           "refId": "D"
         },
         {
@@ -1518,8 +1529,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (peer) (rate(bgp_outbound_eor_deferrals_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
-          "legendFormat": "End-of-RIB deferred {{peer}}",
+          "expr": "sum by (instance, peer) (rate(bgp_outbound_eor_deferrals_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} End-of-RIB deferred {{peer}}",
           "refId": "E"
         }
       ]
@@ -1549,7 +1560,9 @@
             "showPoints": "never"
           }
         },
-        "overrides": []
+        "overrides": [
+          {"matcher": {"id": "byFrameRefID", "options": "C"}, "properties": [{"id": "unit", "value": "ops"}]}
+        ]
       },
       "options": {
         "legend": {
@@ -1568,8 +1581,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (peer, family) (bgp_route_refresh_in_progress{instance=~\"$instance\",peer=~\"$peer\"})",
-          "legendFormat": "refresh {{peer}} {{family}}",
+          "expr": "sum by (instance, peer, family) (bgp_route_refresh_in_progress{instance=~\"$instance\",peer=~\"$peer\"})",
+          "legendFormat": "{{instance}} refresh {{peer}} {{family}}",
           "refId": "A"
         },
         {
@@ -1577,8 +1590,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (peer, family) (bgp_route_refresh_stale_entries{instance=~\"$instance\",peer=~\"$peer\"})",
-          "legendFormat": "stale {{peer}} {{family}}",
+          "expr": "sum by (instance, peer, family) (bgp_route_refresh_stale_entries{instance=~\"$instance\",peer=~\"$peer\"})",
+          "legendFormat": "{{instance}} stale {{peer}} {{family}}",
           "refId": "B"
         },
         {
@@ -1586,8 +1599,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (outcome) (rate(bgp_rib_dirty_resync_total{instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "resync {{outcome}}",
+          "expr": "sum by (instance, outcome) (rate(bgp_rib_dirty_resync_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} resync {{outcome}}",
           "refId": "C"
         }
       ]
@@ -1637,7 +1650,7 @@
             "uid": "${datasource}"
           },
           "expr": "bgp_update_group_keys{instance=~\"$instance\"}",
-          "legendFormat": "group keys",
+          "legendFormat": "{{instance}} group keys",
           "refId": "A"
         },
         {
@@ -1646,7 +1659,7 @@
             "uid": "${datasource}"
           },
           "expr": "bgp_update_group_interned_chains{instance=~\"$instance\"}",
-          "legendFormat": "interned chains",
+          "legendFormat": "{{instance}} interned chains",
           "refId": "B"
         },
         {
@@ -1655,7 +1668,7 @@
             "uid": "${datasource}"
           },
           "expr": "bgp_update_group_residue_entries{instance=~\"$instance\"}",
-          "legendFormat": "residue entries",
+          "legendFormat": "{{instance}} residue entries",
           "refId": "C"
         }
       ]
@@ -1687,6 +1700,7 @@
           }
         },
         "overrides": [
+          {"matcher": {"id": "byFrameRefID", "options": "A"}, "properties": [{"id": "unit", "value": "ops"}]},
           {
             "matcher": {
               "id": "byRegexp",
@@ -1891,8 +1905,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (direction, action) (rate(bgp_policy_routes_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
-          "legendFormat": "{{direction}}/{{action}}",
+          "expr": "sum by (instance, direction, action) (rate(bgp_policy_routes_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} {{direction}}/{{action}}",
           "refId": "A"
         }
       ]
@@ -1941,8 +1955,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "topk(10, sum by (policy) (rate(bgp_policy_routes_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval])))",
-          "legendFormat": "{{policy}}",
+          "expr": "topk by (instance) (10, sum by (instance, policy) (rate(bgp_policy_routes_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval])))",
+          "legendFormat": "{{instance}} {{policy}}",
           "refId": "A"
         }
       ]
@@ -1991,8 +2005,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (peer) (rate(bgp_max_prefix_exceeded_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
-          "legendFormat": "max-prefix {{peer}}",
+          "expr": "sum by (instance, peer) (rate(bgp_max_prefix_exceeded_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} max-prefix {{peer}}",
           "refId": "A"
         },
         {
@@ -2000,8 +2014,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (peer) (rate(bgp_as_path_loop_detected_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
-          "legendFormat": "as-path loop {{peer}}",
+          "expr": "sum by (instance, peer) (rate(bgp_as_path_loop_detected_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} as-path loop {{peer}}",
           "refId": "B"
         },
         {
@@ -2009,8 +2023,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (peer) (rate(bgp_rr_loop_detected_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
-          "legendFormat": "rr loop {{peer}}",
+          "expr": "sum by (instance, peer) (rate(bgp_rr_loop_detected_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} rr loop {{peer}}",
           "refId": "C"
         },
         {
@@ -2018,8 +2032,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (peer, reason) (rate(bgp_otc_routes_blocked_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
-          "legendFormat": "otc {{reason}} {{peer}}",
+          "expr": "sum by (instance, peer, reason) (rate(bgp_otc_routes_blocked_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} otc {{reason}} {{peer}}",
           "refId": "D"
         },
         {
@@ -2027,8 +2041,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (peer) (rate(bgp_role_mismatch_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
-          "legendFormat": "role mismatch {{peer}}",
+          "expr": "sum by (instance, peer) (rate(bgp_role_mismatch_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} role mismatch {{peer}}",
           "refId": "E"
         }
       ]
@@ -2077,8 +2091,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (direction, kind) (rate(bgp_policy_eval_errors_total{instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "eval {{direction}}/{{kind}}",
+          "expr": "sum by (instance, direction, kind) (rate(bgp_policy_eval_errors_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} eval {{direction}}/{{kind}}",
           "refId": "A"
         },
         {
@@ -2086,8 +2100,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (dataset) (rate(bgp_policy_dataset_refresh_errors_total{instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "dataset refresh {{dataset}}",
+          "expr": "sum by (instance, dataset) (rate(bgp_policy_dataset_refresh_errors_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} dataset refresh {{dataset}}",
           "refId": "B"
         }
       ]
@@ -2109,7 +2123,7 @@
       "id": 29,
       "type": "timeseries",
       "title": "BMP drops",
-      "description": "bmp_source_drops_total (peer source\u2192manager, including periodic state-query timeouts and omitted zero-stat reports), bmp_collector_drops_total (manager\u2192collector, by phase), bmp_control_event_drops_total. Any non-zero rate means the BMP feed is lossy.",
+      "description": "BMP drops per second at the peer and Loc-RIB sources, on the way to each collector, and on the control channel. The peer selector applies only to the peer source. A Loc-RIB encode error replaces an announcement with a withdrawal.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2149,8 +2163,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (peer, reason) (rate(bmp_source_drops_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
-          "legendFormat": "source {{reason}} {{peer}}",
+          "expr": "sum by (instance, peer, reason) (rate(bmp_source_drops_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} source {{reason}} {{peer}}",
           "refId": "A"
         },
         {
@@ -2158,8 +2172,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (collector, phase, reason) (rate(bmp_collector_drops_total{instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "{{collector}} {{phase}} {{reason}}",
+          "expr": "sum by (instance, collector, phase, reason) (rate(bmp_collector_drops_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} {{collector}} {{phase}} {{reason}}",
           "refId": "B"
         },
         {
@@ -2167,9 +2181,18 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (collector, kind, reason) (rate(bmp_control_event_drops_total{instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "ctl {{collector}} {{kind}} {{reason}}",
+          "expr": "sum by (instance, collector, kind, reason) (rate(bmp_control_event_drops_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} ctl {{collector}} {{kind}} {{reason}}",
           "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance, event, reason) (rate(bmp_loc_rib_source_drops_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} Loc-RIB {{event}} {{reason}}",
+          "refId": "D"
         }
       ]
     },
@@ -2177,7 +2200,7 @@
       "id": 30,
       "type": "timeseries",
       "title": "BMP collector replays",
-      "description": "bmp_replay_attempts_total: PeerUp-cache replays triggered by collector reconnects.",
+      "description": "Peer Up cache replay attempts per second on initial collector connections and reconnects, even when the cache is empty.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2217,8 +2240,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (collector) (rate(bmp_replay_attempts_total{instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "{{collector}}",
+          "expr": "sum by (instance, collector) (rate(bmp_replay_attempts_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} {{collector}}",
           "refId": "A"
         }
       ]
@@ -2270,7 +2293,7 @@
             "uid": "${datasource}"
           },
           "expr": "bmp_stream_diverged{instance=~\"$instance\",peer=~\"$peer\"}",
-          "legendFormat": "{{peer}}",
+          "legendFormat": "{{instance}} {{peer}}",
           "refId": "A"
         }
       ]
@@ -2333,7 +2356,7 @@
             "uid": "${datasource}"
           },
           "expr": "bgp_rpki_vrps{instance=~\"$instance\"}",
-          "legendFormat": "{{afi}}",
+          "legendFormat": "{{instance}} {{afi}}",
           "refId": "A"
         }
       ]
@@ -2383,7 +2406,7 @@
             "uid": "${datasource}"
           },
           "expr": "bgp_aspa_records{instance=~\"$instance\"}",
-          "legendFormat": "records",
+          "legendFormat": "{{instance}} records",
           "refId": "A"
         }
       ]
@@ -2432,8 +2455,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (dependency, outcome) (rate(bgp_validation_import_refreshes_total{instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "{{dependency}} {{outcome}}",
+          "expr": "sum by (instance, dependency, outcome) (rate(bgp_validation_import_refreshes_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} {{dependency}} {{outcome}}",
           "refId": "A"
         }
       ]
@@ -2495,8 +2518,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (operation, outcome) (rate(bgp_config_transaction_lifecycle_total{instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "{{operation}}/{{outcome}}",
+          "expr": "sum by (instance, operation, outcome) (rate(bgp_config_transaction_lifecycle_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} {{operation}}/{{outcome}}",
           "refId": "A"
         },
         {
@@ -2504,8 +2527,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (outcome) (rate(bgp_sighup_reload_outcomes_total{instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "sighup/{{outcome}}",
+          "expr": "sum by (instance, outcome) (rate(bgp_sighup_reload_outcomes_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} sighup/{{outcome}}",
           "refId": "B"
         }
       ]
@@ -2535,7 +2558,9 @@
             "showPoints": "never"
           }
         },
-        "overrides": []
+        "overrides": [
+          {"matcher": {"id": "byFrameRefID", "options": "B"}, "properties": [{"id": "unit", "value": "ops"}]}
+        ]
       },
       "options": {
         "legend": {
@@ -2554,8 +2579,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (service, source) (bgp_event_stream_subscribers{instance=~\"$instance\"})",
-          "legendFormat": "{{service}}/{{source}}",
+          "expr": "sum by (instance, service, source) (bgp_event_stream_subscribers{instance=~\"$instance\"})",
+          "legendFormat": "{{instance}} {{service}}/{{source}}",
           "refId": "A"
         },
         {
@@ -2563,8 +2588,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (service, source) (rate(bgp_event_stream_lagged_total{instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "lagged {{service}}/{{source}}",
+          "expr": "sum by (instance, service, source) (rate(bgp_event_stream_lagged_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} lagged {{service}}/{{source}}",
           "refId": "B"
         }
       ]
@@ -2614,7 +2639,7 @@
             "uid": "${datasource}"
           },
           "expr": "jemalloc_allocated_bytes{instance=~\"$instance\"}",
-          "legendFormat": "allocated",
+          "legendFormat": "{{instance}} allocated",
           "refId": "A"
         },
         {
@@ -2623,7 +2648,7 @@
             "uid": "${datasource}"
           },
           "expr": "jemalloc_active_bytes{instance=~\"$instance\"}",
-          "legendFormat": "active",
+          "legendFormat": "{{instance}} active",
           "refId": "B"
         },
         {
@@ -2632,7 +2657,7 @@
             "uid": "${datasource}"
           },
           "expr": "jemalloc_resident_bytes{instance=~\"$instance\"}",
-          "legendFormat": "resident",
+          "legendFormat": "{{instance}} resident",
           "refId": "C"
         }
       ]
@@ -2698,7 +2723,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_peer_outbound_queue_depth{instance=~\"$instance\",peer=~\"$peer\"}",
-          "legendFormat": "{{peer}}",
+          "legendFormat": "{{instance}} {{peer}}",
           "refId": "A"
         }
       ]
@@ -2716,7 +2741,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_peer_slow{instance=~\"$instance\",peer=~\"$peer\"}",
-          "legendFormat": "{{peer}}",
+          "legendFormat": "{{instance}} {{peer}}",
           "refId": "A"
         }
       ]
@@ -2753,6 +2778,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_rib_policy_transition_in_progress{instance=~\"$instance\"}",
+          "legendFormat": "{{instance}}",
           "refId": "A"
         }
       ]
@@ -2770,6 +2796,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_rib_policy_transition_last_duration_milliseconds{instance=~\"$instance\"}",
+          "legendFormat": "{{instance}}",
           "refId": "A"
         }
       ]
@@ -2841,6 +2868,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "clamp_min(time() - bgp_policy_generation_loaded_timestamp_seconds{instance=~\"$instance\"}, 0)",
+          "legendFormat": "{{instance}}",
           "refId": "A"
         }
       ]
@@ -3004,13 +3032,13 @@
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_rfc8212_missing_import_policy{instance=~\"$instance\",peer=~\"$peer\"}",
-          "legendFormat": "{{peer}} missing import",
+          "legendFormat": "{{instance}} {{peer}} missing import",
           "refId": "A"
         },
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_rfc8212_missing_export_policy{instance=~\"$instance\",peer=~\"$peer\"}",
-          "legendFormat": "{{peer}} missing export",
+          "legendFormat": "{{instance}} {{peer}} missing export",
           "refId": "B"
         }
       ]
@@ -3040,25 +3068,25 @@
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_outbound_prefix_usage{instance=~\"$instance\",peer=~\"$peer\"}",
-          "legendFormat": "{{peer}} {{family}} usage",
+          "legendFormat": "{{instance}} {{peer}} {{family}} usage",
           "refId": "A"
         },
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_outbound_prefix_limit{instance=~\"$instance\",peer=~\"$peer\"}",
-          "legendFormat": "{{peer}} {{family}} limit",
+          "legendFormat": "{{instance}} {{peer}} {{family}} limit",
           "refId": "B"
         },
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_outbound_prefix_headroom{instance=~\"$instance\",peer=~\"$peer\"}",
-          "legendFormat": "{{peer}} {{family}} headroom",
+          "legendFormat": "{{instance}} {{peer}} {{family}} headroom",
           "refId": "C"
         },
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "bgp_outbound_prefix_blocking{instance=~\"$instance\",peer=~\"$peer\"}",
-          "legendFormat": "{{peer}} {{family}} blocking",
+          "legendFormat": "{{instance}} {{peer}} {{family}} blocking",
           "refId": "D"
         }
       ]
@@ -3199,7 +3227,9 @@
       "description": "Per-instance RFC 9107 ORR SPF computation rate with the current cached topology node and usable directed-link counts for context. All three series remain zero while ORR has no configured vantage.",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "gridPos": { "h": 8, "w": 24, "x": 0, "y": 199 },
-      "fieldConfig": { "defaults": { "unit": "short", "min": 0 }, "overrides": [] },
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0 }, "overrides": [
+          {"matcher": {"id": "byFrameRefID", "options": "A"}, "properties": [{"id": "unit", "value": "ops"}]}
+        ] },
       "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
         {

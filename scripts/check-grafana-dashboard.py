@@ -367,7 +367,7 @@ TARGETS = {
         'bgp_peer_admin_enabled{instance=~"$instance",peer=~"$peer"}'
     ),
     ("Config lifecycle outcomes", "B"): (
-        "sum by (outcome) (rate(bgp_sighup_reload_outcomes_total"
+        "sum by (instance, outcome) (rate(bgp_sighup_reload_outcomes_total"
         '{instance=~"$instance"}[$__rate_interval]))'
     ),
     ("Peer administrative / session truth", "B"): (
@@ -377,19 +377,19 @@ TARGETS = {
         'bgp_peer_outbound_queue_depth{instance=~"$instance",peer=~"$peer"}'
     ),
     ("RIB ingest pressure", "B"): (
-        "sum by (peer) (rate(bgp_inbound_rib_backpressure_total"
+        "sum by (instance, peer) (rate(bgp_inbound_rib_backpressure_total"
         '{instance=~"$instance",peer=~"$peer"}[$__rate_interval]))'
     ),
     ("RIB ingest pressure", "C"): (
-        "sum by (peer) (rate(bgp_outbound_route_drops_total"
+        "sum by (instance, peer) (rate(bgp_outbound_route_drops_total"
         '{instance=~"$instance",peer=~"$peer"}[$__rate_interval]))'
     ),
     ("RIB ingest pressure", "D"): (
-        "sum by (peer, reason) (rate(bgp_outbound_commit_refusals_total"
+        "sum by (instance, peer, reason) (rate(bgp_outbound_commit_refusals_total"
         '{instance=~"$instance",peer=~"$peer"}[$__rate_interval]))'
     ),
     ("RIB ingest pressure", "E"): (
-        "sum by (peer) (rate(bgp_outbound_eor_deferrals_total"
+        "sum by (instance, peer) (rate(bgp_outbound_eor_deferrals_total"
         '{instance=~"$instance",peer=~"$peer"}[$__rate_interval]))'
     ),
     ("Update-group recovery", "A"): (
@@ -580,21 +580,21 @@ REQUIRED_LEGENDS = {
     ("Selection-deferral exceptional events", "B"): (
         "{{instance}} {{family}} ledger overflow"
     ),
-    ("RFC 8212 missing policy", "A"): "{{peer}} missing import",
-    ("RFC 8212 missing policy", "B"): "{{peer}} missing export",
-    ("Outbound prefix capacity", "A"): "{{peer}} {{family}} usage",
-    ("Outbound prefix capacity", "B"): "{{peer}} {{family}} limit",
-    ("Outbound prefix capacity", "C"): "{{peer}} {{family}} headroom",
-    ("Outbound prefix capacity", "D"): "{{peer}} {{family}} blocking",
+    ("RFC 8212 missing policy", "A"): "{{instance}} {{peer}} missing import",
+    ("RFC 8212 missing policy", "B"): "{{instance}} {{peer}} missing export",
+    ("Outbound prefix capacity", "A"): "{{instance}} {{peer}} {{family}} usage",
+    ("Outbound prefix capacity", "B"): "{{instance}} {{peer}} {{family}} limit",
+    ("Outbound prefix capacity", "C"): "{{instance}} {{peer}} {{family}} headroom",
+    ("Outbound prefix capacity", "D"): "{{instance}} {{peer}} {{family}} blocking",
     ("Dynamic-neighbor admission capacity", "A"): "{{instance}} used",
     ("Dynamic-neighbor admission capacity", "B"): "{{instance}} limit",
     ("Dynamic-neighbor admission capacity", "C"): "{{instance}} headroom",
     ("Dynamic-neighbor admission rejections", "A"): "{{instance}} rejected",
     ("Inbound connection drops by reason", "A"): "{{instance}} {{reason}}",
     ("Readiness probe failures", "A"): "{{instance}} {{reason}}",
-    ("RIB ingest pressure", "B"): "inbound safely parked {{peer}}",
-    ("RIB ingest pressure", "C"): "outbound deferred {{peer}}",
-    ("RIB ingest pressure", "D"): "outbound refused {{peer}} {{reason}}",
+    ("RIB ingest pressure", "B"): "{{instance}} inbound safely parked {{peer}}",
+    ("RIB ingest pressure", "C"): "{{instance}} outbound deferred {{peer}}",
+    ("RIB ingest pressure", "D"): "{{instance}} outbound refused {{peer}} {{reason}}",
     ("Update-group recovery", "A"): "{{instance}} fallback {{cause}}",
     ("Update-group recovery", "B"): "{{instance}} charge bytes",
     ("Update-group recovery", "C"): "{{instance}} peak bytes",
@@ -917,6 +917,28 @@ def check_evpn_promql_safety(
         raise ValueError(f"{context}: multi-value $vrf must use the =~ matcher")
 
 
+def check_panel_series(panel: dict[str, Any]) -> None:
+    """Keep selected daemons distinct and event rates separate from counts."""
+    config = panel["fieldConfig"]
+    for target in panel["targets"]:
+        ref = target["refId"]
+        name = f"{panel['title']}/{ref}"
+        expr = target["expr"]
+        for grouping in re.findall(r"\b(?:sum|topk)\s*(?:by\s*\(([^)]*)\)\s*)?\(", expr):
+            if "instance" not in {label.strip() for label in grouping.split(",")}:
+                raise ValueError(f"{name} aggregates away instance")
+        if panel["type"] != "table" and "{{instance}}" not in target.get("legendFormat", ""):
+            raise ValueError(f"{name} legend omits instance")
+        if config["defaults"].get("unit") != "short" or "rate(" not in expr:
+            continue
+        if not any(
+            override["matcher"] == {"id": "byFrameRefID", "options": ref}
+            and {"id": "unit", "value": "ops"} in override["properties"]
+            for override in config.get("overrides", [])
+        ):
+            raise ValueError(f"{name} displays a rate as a count")
+
+
 def check_evpn_dashboard(
     path: Path,
     inventory: dict[str, str],
@@ -1059,6 +1081,7 @@ def check_evpn_dashboard(
                 EVPN_METRICS,
                 f"{title}/{target.get('refId')}",
             )
+        check_panel_series(panel)
         if actual_metrics != required_metrics:
             raise ValueError(
                 f"EVPN panel {title!r} metrics must be {sorted(required_metrics)}; "
@@ -1141,6 +1164,11 @@ def main() -> None:
     legends: dict[tuple[str, str], list[str | None]] = {}
     for panel in panels:
         title = panel.get("title")
+        if panel.get("targets"):
+            try:
+                check_panel_series(panel)
+            except ValueError as error:
+                fail(str(error))
         for target in panel.get("targets", []):
             key = (title, target.get("refId"))
             targets.setdefault(key, []).append(normalized(target.get("expr", "")))

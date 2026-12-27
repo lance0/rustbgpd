@@ -1069,6 +1069,22 @@ mod tests {
     }
 
     #[test]
+    fn oversized_extended_update_reports_size_without_assuming_the_standard_limit() {
+        let msg = UpdateMessage {
+            withdrawn_routes: Bytes::new(),
+            path_attributes: Bytes::from(vec![0; 65_515]),
+            nlri: Bytes::new(),
+        };
+        let error = msg
+            .encode_with_limit(&mut BytesMut::new(), crate::EXTENDED_MAX_MESSAGE_LEN)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "message exceeds maximum size: 65538 bytes"
+        );
+    }
+
+    #[test]
     fn parse_revised_recovers_malformed_attribute_and_keeps_nlri() {
         // ORIGIN + AS_PATH + NEXT_HOP + malformed MED (length 3), one
         // announced prefix. RFC 7606: the malformed attribute is reported

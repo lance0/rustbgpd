@@ -141,7 +141,7 @@ pub enum DecodeError {
 #[non_exhaustive]
 pub enum EncodeError {
     /// Encoded message exceeds the maximum BGP message size.
-    #[error("message exceeds maximum size: {size} bytes (max 4096)")]
+    #[error("message exceeds maximum size: {size} bytes")]
     MessageTooLong {
         /// Total encoded size in bytes.
         size: usize,

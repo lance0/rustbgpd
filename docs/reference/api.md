@@ -907,8 +907,9 @@ seconds that resync has been pending and is present only while it is.
 `update_group_recovery_fallback` names the update-group recovery fallback cause
 recorded for the current session (`peer_limit`, `daemon_limit`,
 `allocation_failure` or `missing_proof`) and is empty otherwise.
-`prefixes_sent_pending` is true while `prefixes_sent` is not the number of
-routes the peer is known to hold. The peer is then a grouped member awaiting
+`prefixes_sent` counts advertised IPv4 and IPv6 unicast paths, not VPN
+paths. `prefixes_sent_pending` is true while that count differs from what
+the peer is known to hold. The peer is then a grouped member awaiting
 resync, and the count is the update group's desired count, or its resync still
 owes withdrawals for routes that the count leaves out. During the same window,
 `ListAdvertisedRoutes` for that peer returns `FAILED_PRECONDITION` if it has no

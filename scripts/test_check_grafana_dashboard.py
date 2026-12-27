@@ -92,6 +92,27 @@ registry.register(Box::new(ready.clone())).unwrap();
             CHECK.rust_metric_inventory(rust), {"bgp_a_total": "ordinary", "bgp_b": "ordinary"}
         )
 
+    def test_multiselect_keeps_peer_paths_separate(self):
+        overview = json.loads(CHECK.DASHBOARD.read_text())
+        panel = self.evpn_panel(overview, "Adj-RIB-In paths per peer")
+        target = panel["targets"][0]
+        target["legendFormat"] = "{{peer}}"
+        with self.assertRaisesRegex(ValueError, "legend omits instance"):
+            CHECK.check_panel_series(panel)
+        target["legendFormat"] = "{{instance}} {{peer}}"
+        target["expr"] = 'sum by (peer) (bgp_rib_prefixes{instance=~"$instance"})'
+        with self.assertRaisesRegex(ValueError, "aggregates away instance"):
+            CHECK.check_panel_series(panel)
+
+    def test_rate_unit_on_another_target_does_not_cover_a_count_axis(self):
+        panel = self.evpn_panel(self.evpn_dashboard(), "Single-active failover state")
+        panel["fieldConfig"]["overrides"] = [
+            {"matcher": {"id": "byFrameRefID", "options": "B"},
+             "properties": [{"id": "unit", "value": "ops"}]}
+        ]
+        with self.assertRaisesRegex(ValueError, "/C displays a rate as a count"):
+            CHECK.check_panel_series(panel)
+
     def test_registered_metric_resolves(self):
         CHECK.check_metric_linkage(self.refs(), CHECK.rust_metric_inventory(self.rust()))
 

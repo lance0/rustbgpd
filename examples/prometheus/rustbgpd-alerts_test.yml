@@ -3364,5 +3364,6 @@ tests:
               description: >-
                 The ipv4_unicast (received) max-prefix limit of 192.0.2.1 on
                 rs1:9179 is 50000, more than 10 times the highest usage of the
-                last 30 days. A large route leak could stay under it. rbgp
-                neighbor prefix-limits suggests a lower value.
+                last 30 days. A large route leak could stay under it. Compare
+                the peak with current usage in rbgp neighbor prefix-limits
+                before lowering the limit.

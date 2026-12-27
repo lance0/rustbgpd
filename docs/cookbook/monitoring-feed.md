@@ -7,7 +7,7 @@ Export routing state to your monitoring stack.
 **When this is you:** Your controller, analytics pipeline, or NOC needs
 routing state. It needs to see what this daemon sees — pre-policy,
 post-policy, and Loc-RIB route streams into BMP collectors, a live event
-stream your controller follows after reading a snapshot, periodic MRT table
+stream your controller subscribes to before taking a snapshot, periodic MRT table
 archives, and a Grafana dashboard on top. rustbgpd exports the full BMP
 monitoring trio on one exporter (RFC 7854 Adj-RIB-In, RFC 8671
 Adj-RIB-Out as byte-exact wire PDUs, RFC 9069 Loc-RIB), selectable per
@@ -245,17 +245,19 @@ what each view contains.
 
 ## Watch
 
-Import the overview dashboard per [the Grafana guide](../how-to/grafana.md); the
-BMP and event-streaming row is populated once the features above are
-configured. Key series:
+Import the overview dashboard per [the Grafana guide](../how-to/grafana.md).
+Open a watch before looking for its subscriber count. **BMP divergence repair**
+can stay empty until the first divergence, even with a connected collector.
+Check the collector for Peer Up and route messages. Key series:
 
 | Metric | Meaning |
 |--------|---------|
 | `bgp_event_stream_lagged_total{service,source}` | events missed by a subscriber or shared FIB or BFD bridge; each warned consumer reopens its watch, then re-reads state |
 | `bmp_collector_drops_total` | per-collector queue/dump failures; live fan-out Full/Closed automatically resets only that collector generation, replays cached Peer Up state, and rebuilds configured Loc-RIB state after the one-second reconnect |
 | `bmp_source_drops_total` | per-peer BMP events dropped at the source tap, including a periodic stats report omitted on session-state timeout or when no statistics are available for that tick |
-| `bmp_replay_attempts_total` | PeerUp-cache replays on collector reconnect |
-| `bgp_rib_outbound_registered_peers` | peers registered for outbound updates, even with no routes or BMP tap. Check the collector for Peer Up and route messages to verify delivery. |
+| `bmp_loc_rib_source_drops_total` | Loc-RIB events lost before fan-out. An `encode_error` replaces an announcement with a withdrawal, even on a fresh dump. Check the selected route and the daemon log |
+| `bmp_replay_attempts_total` | Peer Up cache replay attempts on first connect and reconnect, even with an empty cache |
+| `bgp_rib_outbound_registered_peers` | peers registered for outbound updates, even with no routes or BMP tap |
 
 ## Failure modes
 
