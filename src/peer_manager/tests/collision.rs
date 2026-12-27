@@ -184,6 +184,7 @@ async fn simultaneous_active_open_runs_inbound_candidate_before_primary_idle() {
                 PeerCommand::QueryState { reply } => {
                     let _ = reply.send(PeerSessionState {
                         fsm_state: SessionState::OpenSent,
+                        connection_accepted: false,
                         peer_ip: peer_addr,
                         peer_asn: None,
                         prefix_count: 0,
@@ -419,6 +420,7 @@ async fn max_prefix_latch_arriving_during_idle_query_blocks_inbound_replace() {
                         .unwrap();
                     let _ = reply.send(PeerSessionState {
                         fsm_state: SessionState::Idle,
+                        connection_accepted: false,
                         peer_ip: peer_addr,
                         peer_asn: Some(65002),
                         prefix_count: 0,
@@ -1124,8 +1126,14 @@ async fn production_collision_promotion_transfers_capacity_after_primary_termina
         "inactive candidate must not overwrite the primary"
     );
 
-    mgr.resolve_collision(key(peer_addr), Ipv4Addr::new(10, 0, 0, 2), 65002, false)
-        .await;
+    mgr.resolve_collision(
+        key(peer_addr),
+        Ipv4Addr::new(10, 0, 0, 2),
+        65002,
+        true,
+        false,
+    )
+    .await;
 
     assert!(terminated.load(Ordering::SeqCst));
     assert!(!activated_before_termination.load(Ordering::SeqCst));
@@ -5732,4 +5740,230 @@ async fn primary_connecting_during_promotion_sync_receives_collision_cease() {
         Some((6, 7)),
         "collision loser must receive Cease/7 (Connection Collision Resolution), never Cease/2"
     );
+}
+
+/// Two connections that the neighbor opened, with what the manager calls them.
+async fn two_accepted_connections(
+    local: Ipv4Addr,
+    first_has_open: bool,
+) -> (
+    PeerManager,
+    mpsc::Receiver<RibUpdate>,
+    (TcpStream, u64),
+    (TcpStream, u64),
+) {
+    let (mut mgr, _rib_tx, rib_rx) = replacement_residual_manager(SessionState::Idle);
+    mgr.router_id = local;
+    let peer = key(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let mut first = accept_residual_connection(&mut mgr).await;
+    let first_id = mgr.peers[&peer].session_id();
+    if first_has_open {
+        send_bgp_message(
+            &mut first,
+            &Message::Open(mock_open(Ipv4Addr::new(10, 0, 0, 2))),
+        )
+        .await;
+        let open = residual_notification(&mut mgr, first_id, false).await;
+        mgr.handle_session_notification(open).await;
+    }
+    let second = accept_residual_connection(&mut mgr).await;
+    let managed = &mgr.peers[&peer];
+    assert_eq!(
+        managed.session_id(),
+        first_id,
+        "a connection without an OPEN replaces nothing"
+    );
+    let second_id = managed
+        .pending_inbound
+        .as_ref()
+        .expect("the newer connection may still send its OPEN")
+        .session_id;
+    (mgr, rib_rx, (first, first_id), (second, second_id))
+}
+
+/// Our identifier above and below the neighbor's 10.0.0.2.
+const BOTH_ID_ORDERS: [Ipv4Addr; 2] = [Ipv4Addr::new(10, 0, 0, 9), Ipv4Addr::new(10, 0, 0, 1)];
+
+/// A neighbor that vanished during its OPEN exchange connects again. Both
+/// connections are its own, so the identifiers cannot choose between them.
+#[tokio::test]
+async fn newer_inbound_open_replaces_an_accepted_half_open_primary() {
+    for local in BOTH_ID_ORDERS {
+        for first_has_open in [false, true] {
+            let (mut mgr, mut rib_rx, (mut first, _), (mut second, second_id)) =
+                two_accepted_connections(local, first_has_open).await;
+            send_bgp_message(
+                &mut second,
+                &Message::Open(mock_open(Ipv4Addr::new(10, 0, 0, 2))),
+            )
+            .await;
+            send_bgp_message(&mut second, &Message::Keepalive).await;
+            let open = residual_notification(&mut mgr, second_id, false).await;
+            mgr.handle_session_notification(open).await;
+
+            let managed = &mgr.peers[&key(IpAddr::V4(Ipv4Addr::LOCALHOST))];
+            assert_eq!(
+                managed.session_id(),
+                second_id,
+                "local {local}, first has OPEN: {first_has_open}"
+            );
+            assert!(managed.pending_inbound.is_none());
+            assert_eq!(residual_peer_up(&mut rib_rx, second_id).await, None);
+            expect_cease(&mut first, &mut BytesMut::new(), 7, &[]).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_open_on_a_newer_inbound_keeps_the_accepted_primary() {
+    for local in BOTH_ID_ORDERS {
+        for first_has_open in [false, true] {
+            let (mut mgr, mut rib_rx, (mut first, first_id), (mut second, second_id)) =
+                two_accepted_connections(local, first_has_open).await;
+            let mut open = mock_open(Ipv4Addr::new(10, 0, 0, 2));
+            open.my_as = 65009;
+            open.capabilities = vec![Capability::FourOctetAs { asn: 65009 }];
+            send_bgp_message(&mut second, &Message::Open(open)).await;
+            let idle = residual_notification(&mut mgr, second_id, true).await;
+            mgr.handle_session_notification(idle).await;
+
+            let managed = &mgr.peers[&key(IpAddr::V4(Ipv4Addr::LOCALHOST))];
+            assert_eq!(managed.session_id(), first_id);
+            assert!(managed.pending_inbound.is_none());
+            if !first_has_open {
+                send_bgp_message(
+                    &mut first,
+                    &Message::Open(mock_open(Ipv4Addr::new(10, 0, 0, 2))),
+                )
+                .await;
+            }
+            send_bgp_message(&mut first, &Message::Keepalive).await;
+            assert_eq!(residual_peer_up(&mut rib_rx, first_id).await, None);
+        }
+    }
+}
+
+/// The OPEN of the older connection shows that it is alive: a newer one that
+/// is still silent does not end it, and once it is Established it is protected.
+#[tokio::test]
+async fn accepted_primary_that_goes_on_outlives_a_newer_inbound() {
+    for local in BOTH_ID_ORDERS {
+        let (mut mgr, mut rib_rx, (mut first, first_id), (mut second, second_id)) =
+            two_accepted_connections(local, false).await;
+        let peer = key(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let open = Message::Open(mock_open(Ipv4Addr::new(10, 0, 0, 2)));
+        send_bgp_message(&mut first, &open).await;
+        let notice = residual_notification(&mut mgr, first_id, false).await;
+        mgr.handle_session_notification(notice).await;
+        assert_eq!(mgr.peers[&peer].session_id(), first_id, "local {local}");
+        send_bgp_message(&mut first, &Message::Keepalive).await;
+        assert_eq!(residual_peer_up(&mut rib_rx, first_id).await, None);
+
+        send_bgp_message(&mut second, &open).await;
+        let notice = residual_notification(&mut mgr, second_id, false).await;
+        mgr.handle_session_notification(notice).await;
+        let managed = &mgr.peers[&peer];
+        assert_eq!(managed.session_id(), first_id);
+        assert!(managed.pending_inbound.is_none());
+        expect_cease(&mut second, &mut BytesMut::new(), 7, &[]).await;
+        assert_eq!(
+            managed.handle().query_state().await.unwrap().fsm_state,
+            SessionState::Established
+        );
+    }
+}
+
+/// A session that was accepted once and dials after a loss has a connection
+/// from our side: with one from the neighbor it is a collision again.
+#[tokio::test]
+async fn redialed_primary_collides_by_identifier() {
+    for (local, primary_stays) in BOTH_ID_ORDERS.into_iter().zip([true, false]) {
+        let (mut mgr, _rib_tx, mut rib_rx) = replacement_residual_manager(SessionState::Idle);
+        mgr.router_id = local;
+        let peer = key(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let transport = &mut mgr.peers.get_mut(&peer).unwrap().transport_config;
+        transport.remote_addr = listener.local_addr().unwrap();
+        transport.peer.connect_retry_secs = 1;
+        let (accepted, _outbound) = establish_inbound(&mut mgr, &mut rib_rx, peer.address).await;
+        let primary_id = mgr.peers[&peer].session_id();
+        drop(accepted);
+        let (mut dialed, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("the session dials after the loss")
+            .unwrap();
+        assert!(matches!(
+            read_bgp_message(&mut dialed, &mut BytesMut::new()).await,
+            Message::Open(_)
+        ));
+        let idle = residual_notification(&mut mgr, primary_id, true).await;
+        mgr.handle_session_notification(idle).await;
+
+        let mut inbound = accept_residual_connection(&mut mgr).await;
+        let candidate_id = mgr.peers[&peer]
+            .pending_inbound
+            .as_ref()
+            .unwrap()
+            .session_id;
+        send_bgp_message(
+            &mut inbound,
+            &Message::Open(mock_open(Ipv4Addr::new(10, 0, 0, 2))),
+        )
+        .await;
+        let open = residual_notification(&mut mgr, candidate_id, false).await;
+        mgr.handle_session_notification(open).await;
+
+        let managed = &mgr.peers[&peer];
+        assert!(managed.pending_inbound.is_none());
+        let (winner, loser) = if primary_stays {
+            (primary_id, &mut inbound)
+        } else {
+            (candidate_id, &mut dialed)
+        };
+        assert_eq!(managed.session_id(), winner, "local {local}");
+        expect_cease(loser, &mut BytesMut::new(), 7, &[]).await;
+    }
+}
+
+/// While we dial, the neighbor's connection waits as a candidate. One that
+/// never sent its OPEN gives way to the neighbor's next connection; one whose
+/// OPEN arrived is about to be decided and stays.
+#[tokio::test]
+async fn silent_candidate_gives_way_to_a_newer_inbound() {
+    for local in BOTH_ID_ORDERS {
+        let (mut mgr, _rib_tx, mut rib_rx) = replacement_residual_manager(SessionState::Active);
+        mgr.router_id = local;
+        let peer = key(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let pending_id = |mgr: &PeerManager| {
+            mgr.peers[&peer]
+                .pending_inbound
+                .as_ref()
+                .unwrap()
+                .session_id
+        };
+        let mut silent = accept_residual_connection(&mut mgr).await;
+        let silent_id = pending_id(&mgr);
+        let mut second = accept_residual_connection(&mut mgr).await;
+        let second_id = pending_id(&mgr);
+        assert_ne!(silent_id, second_id);
+        expect_cease(&mut silent, &mut BytesMut::new(), 7, &[]).await;
+        assert_eq!(mgr.peers[&peer].session_id(), 1, "we still dial");
+
+        send_bgp_message(
+            &mut second,
+            &Message::Open(mock_open(Ipv4Addr::new(10, 0, 0, 2))),
+        )
+        .await;
+        send_bgp_message(&mut second, &Message::Keepalive).await;
+        let open = residual_notification(&mut mgr, second_id, false).await;
+        let (server, mut third) = super::inbound_admission::localhost_inbound_stream().await;
+        mgr.handle_inbound(server, sock(peer.address), None, None)
+            .await;
+        assert_eq!(pending_id(&mgr), second_id);
+        assert_eq!(third.read(&mut [0]).await.unwrap(), 0, "closed unanswered");
+
+        mgr.handle_session_notification(open).await;
+        assert_eq!(mgr.peers[&peer].session_id(), second_id);
+        assert_eq!(residual_peer_up(&mut rib_rx, second_id).await, None);
+    }
 }

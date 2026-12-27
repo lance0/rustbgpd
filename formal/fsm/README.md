@@ -27,7 +27,7 @@ The recipe mutates temporary model copies to reproduce [the pre-0.15.0 retry tim
 | Rule | Source |
 |---|---|
 | Phases, timers and messages of one session (`Handshake`, `Released`, `Resources`) | [RFC 4271 §8.2.2](https://www.rfc-editor.org/rfc/rfc4271#section-8.2.2), with one difference below |
-| Which of two connections stays (`OneWinner`) | RFC 4271 §6.8 |
+| Which of two connections stays (`OneWinner`), one from each side | RFC 4271 §6.8. Two from the neighbor are in the [takeover model](../session-takeover/README.md) |
 | A primary in OpenSent takes part in a collision | RFC 4271 §6.8 allows it if the BGP Identifier is known by other means. Taking it from the OPEN of the other connection, as FRR 10.7.1 does, is our own reading: [RFC notes](../../docs/reference/rfc-notes.md#68--bgp-identifier-collision) |
 | The candidate holds back its KEEPALIVE (`CandidateHeld`) | Our own documentation only: the same RFC notes |
 

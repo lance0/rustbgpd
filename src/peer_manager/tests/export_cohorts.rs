@@ -104,6 +104,7 @@ async fn content_equal_policy_fanout_skips_unaffected_peers() {
                     PeerCommand::QueryState { reply } => {
                         let _ = reply.send(PeerSessionState {
                             fsm_state: SessionState::Established,
+                            connection_accepted: false,
                             peer_ip: addr,
                             peer_asn: None,
                             prefix_count: 0,

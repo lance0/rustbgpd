@@ -385,6 +385,9 @@ impl PeerManager {
         restart_reconnect: bool,
     ) -> bool {
         let peer_addr = peer_key.address;
+        if !restart_reconnect {
+            self.close_silent_candidate(&peer_key).await;
+        }
         if self
             .peers
             .get(&peer_key)
@@ -486,6 +489,28 @@ impl PeerManager {
             self.note_retained_dynamic_candidate(&peer_key, session_id, slot, counters);
         }
         true
+    }
+
+    /// Close `peer_key`'s candidate if the neighbor never sent its OPEN on it.
+    /// A neighbor that connects again has given up such a connection, and if
+    /// it vanished, nothing else ends it before the initial hold time. Without
+    /// an answer in time the candidate stays.
+    async fn close_silent_candidate(&mut self, peer_key: &PeerKey) {
+        let Some(pending) = self
+            .peers
+            .get(peer_key)
+            .and_then(|managed| managed.pending_inbound.as_ref())
+        else {
+            return;
+        };
+        if matches!(
+            pending.handle.query_state_outcome(PEER_QUERY_TIMEOUT).await,
+            StateQueryOutcome::State(state) if state.fsm_state == SessionState::OpenSent
+        ) {
+            info!(peer = %peer_key.address, "neighbor connected again, closing its older connection without an OPEN");
+            self.drop_collision_candidate(peer_key, "silent collision candidate")
+                .await;
+        }
     }
 
     /// The arrival matched by the interface's current index: adopt it, so
@@ -1221,7 +1246,8 @@ impl PeerManager {
             SessionState::OpenConfirm => {
                 // We already have the negotiated identity; start a live inbound
                 // candidate and resolve immediately without consulting config's
-                // dynamic-neighbor ASN wildcard.
+                // dynamic-neighbor ASN wildcard. If the neighbor opened both
+                // connections, this decides nothing before the candidate's OPEN.
                 let remote_identity =
                     current_state.and_then(|state| state.remote_router_id.zip(state.peer_asn));
                 let started = self
@@ -1236,7 +1262,7 @@ impl PeerManager {
                 if let Some((router_id, peer_asn)) = remote_identity {
                     if started {
                         super::boxed(|| {
-                            self.resolve_collision(peer_key, router_id, peer_asn, false)
+                            self.resolve_collision(peer_key, router_id, peer_asn, false, false)
                         })
                         .await;
                     }
@@ -1259,6 +1285,12 @@ impl PeerManager {
     /// `OpenSent` or `OpenConfirm`. The primary's state is read here, when the
     /// OPEN arrives, because it can change after the inbound was accepted.
     ///
+    /// The comparison keeps the connection that one of the speakers opened, so
+    /// it needs one from each side. When the neighbor opened the primary's
+    /// connection too, the candidate replaces it with its own OPEN
+    /// (`candidate_open`), whatever the identifiers: the neighbor has most
+    /// likely lost the older one. The primary's OPEN then decides nothing.
+    ///
     /// RFC 4724 §4.2 makes one exception: when the primary negotiated
     /// Graceful Restart and `graceful_restart` says the OPEN carries the
     /// capability and is the candidate's own, from a connection accepted
@@ -1270,11 +1302,12 @@ impl PeerManager {
         peer_key: PeerKey,
         remote_router_id: Ipv4Addr,
         peer_asn: u32,
+        candidate_open: bool,
         graceful_restart: bool,
     ) {
         let peer_addr = peer_key.address;
         let Some((primary_state, primary_notification_failures)) = self
-            .resolve_by_primary_state(&peer_key, graceful_restart)
+            .resolve_by_primary_state(&peer_key, candidate_open, graceful_restart)
             .await
         else {
             return;
@@ -1367,11 +1400,17 @@ impl PeerManager {
 
     /// Apply the rules that do not compare identifiers. Returns the
     /// primary's state and NOTIFICATION streak when it is `OpenSent` or
-    /// `OpenConfirm` and the caller must compare; otherwise the candidate has
-    /// been promoted or dropped.
+    /// `OpenConfirm` on a connection that we opened and the caller must
+    /// compare; otherwise the candidate has been promoted or dropped, or waits
+    /// for its own OPEN.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm for each state of the primary keeps the rules comparable"
+    )]
     async fn resolve_by_primary_state(
         &mut self,
         peer_key: &PeerKey,
+        candidate_open: bool,
         graceful_restart: bool,
     ) -> Option<(SessionState, u32)> {
         let peer_addr = peer_key.address;
@@ -1475,6 +1514,26 @@ impl PeerManager {
                 );
                 self.drop_collision_candidate(peer_key, "established-primary collision loser")
                     .await;
+                None
+            }
+            SessionState::OpenSent | SessionState::OpenConfirm
+                if primary
+                    .as_ref()
+                    .is_some_and(|state| state.connection_accepted) =>
+            {
+                if candidate_open {
+                    info!(
+                        peer = %peer_addr,
+                        primary_state = primary_state.as_str(),
+                        rule = "newer_neighbor_connection",
+                        "collision: the neighbor opened both connections, promoting the newer one"
+                    );
+                    self.promote_pending_inbound(
+                        peer_key,
+                        primary.map_or(0, |state| state.notification_idle_failures),
+                    )
+                    .await;
+                }
                 None
             }
             SessionState::OpenSent | SessionState::OpenConfirm => Some((

@@ -1671,9 +1671,15 @@ pub struct PrePolicyRouteCounts {
 
 /// Snapshot of a peer session's runtime state.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "query DTO reports independent session facts"
+)]
 pub struct PeerSessionState {
     /// Current FSM state.
     pub fsm_state: SessionState,
+    /// Whether the neighbor opened this session's latest TCP connection.
+    pub connection_accepted: bool,
     /// Remote peer IP address.
     pub peer_ip: IpAddr,
     /// Peer's ASN learned from OPEN negotiation, if available.

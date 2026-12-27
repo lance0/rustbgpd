@@ -55,7 +55,7 @@ reject() {
 member='s/Range = FALSE/Range = TRUE/;s/Budget = 3/Budget = 4/'
 settles='/^INVARIANT/d;s/^CHECK_DEADLOCK/PROPERTY Settles\n&/'
 events() { echo "s/Budget = 3/Budget = 4/;s/Events = .*/Events = {$1}/"; }
-both=(Drain Notice Resolve Back Sync Take EndPrimary Join Release Quiesce Learn Accept Recheck NoAnswer
+both=(Drain Notice Resolve Back Sync Take EndPrimary Join Release Quiesce Learn Accept Beside Recheck NoAnswer
     ReleaseLost Arrive Disable Enable EditInPlace Command Open Establish Announce Verdict EarlyVerdict Lose
     Crash Fill Room Deliver Deferred Expire)
 
@@ -78,6 +78,9 @@ start reject overtaken-predecessor Retained '"wait-for-predecessor"'
 start reject back-to-replaced-session NoReturn '"name-predecessor", "wait-for-predecessor"'
 start reject as-of-another-session OwnAs '"own-open"' "$member"
 start reject takeover-keeps-old-settings TakesEdit '"compare-settings"' "$member"
+start reject older-half-open-wins TakesNewer '"same-side"'
+start reject silent-newer-wins WaitsForOpen '"same-side"' "$member"
+start reject silent-candidate-stays TakesNewer '"renew-candidate"'
 start reject enabled-member-stays Recovers '"remove-enabled"' "$member"
 
 # Made-up faults for the other rules.

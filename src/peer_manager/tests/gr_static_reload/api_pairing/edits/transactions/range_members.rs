@@ -352,9 +352,9 @@ async fn connect_from(mgr: &mut PeerManager, address: IpAddr) -> TcpStream {
 /// resets it.
 #[tokio::test]
 async fn a_collision_loser_does_not_name_the_members_as() {
-    // The router ID in the loser's OPEN decides whether the first connection
-    // is kept or the second one replaces it.
-    for (promoted, loser_id) in [(false, 9), (true, 11)] {
+    // The second connection replaces the first with its own OPEN, unless the
+    // first is Established by the time that OPEN is handled.
+    for promoted in [false, true] {
         let mut config = range_config("permit-all");
         config.dynamic_neighbors[0].remote_asn = 0;
         let (mut mgr, rib_tx, rib_task) = manager_with_rib_for(config);
@@ -369,17 +369,29 @@ async fn a_collision_loser_does_not_name_the_members_as() {
         } else {
             (first, second)
         };
-        let mut open = graceful_open(OBSERVER_ASN);
-        open.bgp_identifier = Ipv4Addr::new(loser_id, 0, 0, 2);
-        send_bgp_message(&mut loser, &Message::Open(open)).await;
-        let notice = mgr.session_notify_rx.recv().await.unwrap();
-        mgr.handle_session_notification(notice).await;
+        send_bgp_message(&mut loser, &Message::Open(graceful_open(OBSERVER_ASN))).await;
+        let losers_open = mgr.session_notify_rx.recv().await.unwrap();
+        send_bgp_message(&mut winner, &Message::Open(dual_stack_open())).await;
+        send_bgp_message(&mut winner, &Message::Keepalive).await;
+        if promoted {
+            mgr.handle_session_notification(losers_open).await;
+            assert_ne!(mgr.peers[&key(SOURCE)].session_id(), candidate);
+            let winners_open = mgr.session_notify_rx.recv().await.unwrap();
+            mgr.handle_session_notification(winners_open).await;
+        } else {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !mgr.peers[&key(SOURCE)].handle().is_established() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the first connection establishes");
+            mgr.handle_session_notification(losers_open).await;
+        }
         ended(loser).await;
         let kept = mgr.peers[&key(SOURCE)].session_id();
         assert_eq!(kept == candidate, promoted);
 
-        send_bgp_message(&mut winner, &Message::Open(dual_stack_open())).await;
-        send_bgp_message(&mut winner, &Message::Keepalive).await;
         await_peer_established(&mut mgr, SOURCE).await;
         // The session can be Established before its OPEN notice is handled.
         while let Ok(notice) = mgr.session_notify_rx.try_recv() {

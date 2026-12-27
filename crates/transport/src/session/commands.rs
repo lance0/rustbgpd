@@ -1803,6 +1803,7 @@ impl PeerSession {
             .flatten();
         let state = PeerSessionState {
             fsm_state: self.fsm.state(),
+            connection_accepted: self.connection_accepted,
             peer_ip: self.peer_ip,
             peer_asn: neg.map(|n| n.peer_asn),
             prefix_count,
