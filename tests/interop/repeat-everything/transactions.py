@@ -235,12 +235,12 @@ def _reload_effects(record):
 def _require_config_reload_effect(record, label):
     effects = _reload_effects(record)
     _require(
-        record.unapplied_count == 0,
+        record.unapplied_total == 0,
         f"{label} left unapplied operations",
     )
     _require(
         any(bucket != "grpc_credentials.reload" for bucket, _ in effects)
-        and record.applied_count == len(effects),
+        and record.applied_total == len(effects),
         f"{label} applied no configuration operation: {effects}",
     )
 
@@ -536,11 +536,11 @@ def _op_reload_noop(lab):
     _require(response.HasField("record"), "no-op reload published no record")
     record = response.record
     _require(record.outcome == "complete", f"no-op reload ended {record.outcome!r}")
-    _require(record.unapplied_count == 0, "no-op reload left unapplied operations")
+    _require(record.unapplied_total == 0, "no-op reload left unapplied operations")
     effects = _reload_effects(record)
     _require(
         all(bucket == "grpc_credentials.reload" for bucket, _ in effects)
-        and record.applied_count == len(effects),
+        and record.applied_total == len(effects),
         f"no-op reload reported config effects: {effects}",
     )
     _require(_config_text(lab) == original, "no-op reload changed the config file")
@@ -562,7 +562,7 @@ def _op_reload_refused(lab):
             f"refused reload failed in {record.failure_bucket!r}",
         )
         _require(record.failure_detail.strip(), "refused reload returned no failure detail")
-        _require(record.applied_count == 0, "refused reload recorded applied operations")
+        _require(record.applied_total == 0, "refused reload recorded applied operations")
     finally:
         lab.config.write_text(original, encoding="utf-8")
     _require(_config_text(lab) == original, "refused reload did not restore the config file")

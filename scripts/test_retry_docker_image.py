@@ -156,7 +156,7 @@ class RetryDockerImageTests(unittest.TestCase):
         self.assertEqual(self.sleeps(), ["5", "10"])
 
     def test_both_workflow_bodies_retry_each_network_operation(self):
-        for label in ("9.1", "9.3"):
+        for label in ("9.3$", "9.3 image"):
             with self.subTest(label=label):
                 for op in ("index", "leaf", "pull"):
                     (self.path / op).unlink(missing_ok=True)
@@ -439,7 +439,7 @@ class RetryDockerImageTests(unittest.TestCase):
         )
 
     def test_bad_metadata_fails_before_pull(self):
-        for label in ("9.1", "9.3"):
+        for label in ("9.3$", "9.3 image"):
             env, body = primer(label)
             for case in ("malformed", "zero", "multiple", "wrong_leaf", "wrong_config"):
                 with self.subTest(label=label, case=case):
