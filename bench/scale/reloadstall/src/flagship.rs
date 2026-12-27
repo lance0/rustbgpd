@@ -61,20 +61,31 @@ fn plant(name: &str) -> bool {
     std::env::var("RELOADSTALL_PLANT").as_deref() == Ok(name)
 }
 async fn until(what: &str, ready: impl FnMut() -> bool) {
-    within(what, Duration::from_secs(60), ready).await;
+    within(what, Instant::now(), Duration::from_secs(60), ready).await;
 }
-async fn within(what: &str, limit: Duration, mut ready: impl FnMut() -> bool) -> Duration {
-    let start = Instant::now();
-    while !ready() {
-        if start.elapsed() > limit {
-            fail(format!("timeout: {what}"))
+async fn within(
+    what: &str,
+    since: Instant,
+    limit: Duration,
+    mut ready: impl FnMut() -> bool,
+) -> Duration {
+    loop {
+        // Read the clock after the check: a late change must not pass
+        // because the check itself started late.
+        let done = ready();
+        let took = since.elapsed();
+        if took > limit {
+            fail(format!("timeout: {what} after {took:?}"))
+        }
+        if done {
+            return took;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    start.elapsed()
 }
-async fn promptly(what: &str, ready: impl FnMut() -> bool) {
-    note(within(what, PROMPT, ready).await);
+/// `since` is the time just before the change was sent.
+async fn promptly(what: &str, since: Instant, ready: impl FnMut() -> bool) {
+    note(within(what, since, PROMPT, ready).await);
 }
 fn note(took: Duration) {
     SLOWEST_US.fetch_max(took.as_micros() as u64, Ordering::Relaxed);
@@ -212,6 +223,10 @@ pub(super) struct Table {
     dynamic: bool,
     churn: [u16; 8],
     churn_b: [u16; 8],
+    // When each churn block last appeared here or left.
+    churn_at: [Option<Instant>; 8],
+    // The end of this receiver's latest reload, restart or read pause.
+    excused: Option<Instant>,
     eor: bool,
     eor6: bool,
     returning: bool,
@@ -229,6 +244,7 @@ impl Table {
             version: Bits::new(n),
             stale: Bits::new(ctx.per_peer),
             returning,
+            excused: Some(Instant::now()),
             ids: if add_path(i) {
                 vec![0; (n + CHURNERS * CHURN_BLOCK) as usize]
             } else {
@@ -288,6 +304,7 @@ impl Table {
                 fail(format!("peer {i}: incomplete returning table at EOR"))
             }
             self.eor = true;
+            self.excused = Some(Instant::now());
             return;
         }
         let n = ctx.totals[0];
@@ -365,6 +382,9 @@ impl Table {
                 let c = offset / 16;
                 let bit = 1 << (offset % 16);
                 let old = self.churn[c] & bit != 0;
+                if old != add {
+                    self.churn_at[c] = Some(Instant::now());
+                }
                 self.churn[c] &= !bit;
                 self.churn_b[c] &= !bit;
                 if add {
@@ -411,6 +431,9 @@ impl Table {
                         {
                             fail(format!("peer {i}: unexpected IPv6 withdrawal"))
                         }
+                        if i == 5 && plant("late") {
+                            std::thread::sleep(PROMPT + Duration::from_secs(1));
+                        }
                         self.v6 = None;
                     }
                 }
@@ -437,8 +460,16 @@ pub(super) fn expected(ctx: &Ctx, i: u32) -> u32 {
 
 // Only legal bits can be set. Prove every permitted bit by cardinality after
 // excluding the exact omitted suffix, then require a uniform current version.
-async fn bases(ctx: &Ctx, round: u32, skip: Option<u32>, source: u32, keep: u32, stale: bool) {
-    let start = Instant::now();
+// `since` is the time just before the change was sent.
+async fn bases(
+    ctx: &Ctx,
+    round: u32,
+    since: Instant,
+    skip: Option<u32>,
+    source: u32,
+    keep: u32,
+    stale: bool,
+) {
     // Convergence and promotion wait for a whole table or a restart timer.
     let limit = if round == 0 || stale {
         Duration::from_secs(60)
@@ -480,7 +511,7 @@ async fn bases(ctx: &Ctx, round: u32, skip: Option<u32>, source: u32, keep: u32,
                 || !v.special.empty()
                 || v.dynamic
             {
-                if start.elapsed() > limit {
+                if since.elapsed() > limit {
                     fail(format!("round {round} peer {i} source {source} live={count}/{want} B={} stale={} v6={:?}",v.version.count(),v.stale.count(),v.v6))
                 }
                 done = false;
@@ -488,8 +519,14 @@ async fn bases(ctx: &Ctx, round: u32, skip: Option<u32>, source: u32, keep: u32,
             }
         }
         if done {
+            let took = since.elapsed();
+            if took > limit {
+                fail(format!(
+                    "round {round} source {source} settled after {took:?}"
+                ))
+            }
             if limit == PROMPT {
-                note(start.elapsed());
+                note(took);
             }
             return;
         }
@@ -498,7 +535,7 @@ async fn bases(ctx: &Ctx, round: u32, skip: Option<u32>, source: u32, keep: u32,
 }
 
 pub(super) async fn full(ctx: &Ctx, round: u32) {
-    bases(ctx, round, None, 0, ctx.per_peer, false).await;
+    bases(ctx, round, Instant::now(), None, 0, ctx.per_peer, false).await;
 }
 
 // Fence half of the actual churn writers at a time. Their siblings keep
@@ -514,7 +551,17 @@ static PARK: AtomicU32 = AtomicU32::new(0);
 static PARK_UP: AtomicBool = AtomicBool::new(false);
 // Parked churners seen in the other state, so their next change is a new one.
 static TURNED: AtomicU32 = AtomicU32::new(0);
+// When each churner sent its last change. Only a change goes out while the
+// churner is not held, so `held` itself notes the time.
+static SENT: Mutex<[Option<Instant>; 8]> = Mutex::new([None; 8]);
 pub(super) fn held(c: u32, announced: bool) -> bool {
+    let held = stops(c, announced);
+    if !held {
+        SENT.lock().unwrap()[c as usize] = Some(Instant::now());
+    }
+    held
+}
+fn stops(c: u32, announced: bool) -> bool {
     let bit = 1 << c;
     if HOLD.load(Ordering::Acquire) & bit == 0 {
         HELD.fetch_and(!bit, Ordering::Release);
@@ -552,15 +599,40 @@ pub(super) async fn park_in_reload(round: u32) {
     tokio::time::sleep(Duration::from_millis(u64::from(round) * 997 % 4000)).await;
     park(round, 0);
 }
-// Every receiver must agree with the last change of each held churner.
+/// Forgive a receiver for changes that waited behind its own disturbance.
+fn excuse<'a>(obs: impl IntoIterator<Item = &'a Obs>) {
+    let now = Instant::now();
+    for ob in obs {
+        ob.live.lock().unwrap().excused = Some(now);
+    }
+}
+// How long a receiver waited for a change, less its own disturbance.
+fn lateness(sent: Option<Instant>, excused: Option<Instant>, at: Option<Instant>) -> Duration {
+    match (at, sent.max(excused)) {
+        (Some(at), Some(from)) => at.saturating_duration_since(from),
+        _ => Duration::ZERO,
+    }
+}
+// Every receiver must agree with the last change of each held churner, and
+// must have received it in time. A parked change was sent long before this
+// check, so only the time of its arrival can show that it was late.
 async fn last_changes(ctx: &Ctx, round: u32) {
     let mask = HOLD.load(Ordering::Acquire);
     until("churn fence", || HELD.load(Ordering::Acquire) == mask).await;
     let live = LAST.load(Ordering::Acquire);
-    promptly(&format!("last churn change {mask:#x}/{live:#x}"), || {
-        churn_is(ctx, round, mask, live)
-    })
-    .await;
+    let what = format!("last churn change {mask:#x}/{live:#x}");
+    promptly(&what, Instant::now(), || churn_is(ctx, round, mask, live)).await;
+    let sent = *SENT.lock().unwrap();
+    for (i, ob) in ctx.obs.iter().enumerate() {
+        let v = ob.live.lock().unwrap();
+        for c in (0..CHURNERS as usize).filter(|c| mask & (1 << c) != 0) {
+            let late = lateness(sent[c], v.excused, v.churn_at[c]);
+            if late > PROMPT {
+                fail(format!("peer {i}: {what} of churner {c} after {late:?}"))
+            }
+            note(late);
+        }
+    }
 }
 fn churn_is(ctx: &Ctx, round: u32, mask: u32, live: u32) -> bool {
     ctx.obs.iter().enumerate().all(|(i, ob)| {
@@ -594,6 +666,7 @@ async fn settle(ctx: &Ctx, stubs: &[Stub], round: u32) {
                 // Block 1 is non-self even in the smallest fleet.
                 ctx.obs[8].live.lock().unwrap().lose = true;
             }
+            let since = Instant::now();
             for c in first..first + 4 {
                 let i = ctx.n_peers - CHURNERS + c;
                 let block: Vec<_> = (0..CHURN_BLOCK).map(|k| churn_prefix(c, k)).collect();
@@ -613,6 +686,7 @@ async fn settle(ctx: &Ctx, stubs: &[Stub], round: u32) {
                 } else {
                     "churn withdrawal"
                 },
+                since,
                 || churn_is(ctx, round, mask, if add { mask } else { 0 }),
             )
             .await;
@@ -652,6 +726,7 @@ async fn replayed(ctx: &Ctx) {
 pub(super) async fn round(ctx: &Arc<Ctx>, stubs: &mut [Stub], round: u32) {
     ROUND.store(round, Ordering::Release);
     SLOWEST_US.store(0, Ordering::Relaxed);
+    excuse(&ctx.obs); // the reload has just completed
     full(ctx, round).await;
     special::run(ctx, stubs, round).await;
     settle(ctx, stubs, round).await;
@@ -701,21 +776,29 @@ pub(super) async fn round(ctx: &Arc<Ctx>, stubs: &mut [Stub], round: u32) {
     if wait > 1_000_000 {
         fail(format!("unaffected wait {wait}us"))
     }
+    // The replay below can take a minute, so time everyone else before it.
+    let gone6 = |i: usize| ctx.obs[i].live.lock().unwrap().v6.is_none();
+    promptly("IPv6 withdrawal", start, || {
+        (0..ctx.obs.len()).all(|i| readers.contains(&i) || gone6(i))
+    })
+    .await;
     for i in readers {
         ctx.obs[i]
             .reader_pacing
             .send_replace(ReaderPacing::default());
     }
     replayed(ctx).await;
-    promptly("IPv6 withdrawal", || {
-        ctx.obs.iter().all(|o| o.live.lock().unwrap().v6.is_none())
+    excuse(readers.map(|i| &ctx.obs[i]));
+    promptly("IPv6 withdrawal after a pause", Instant::now(), || {
+        readers.into_iter().all(gone6)
     })
     .await;
     let prefix = base_prefix6(u32::from(plant("ipv6")));
     V6_LIVE.store(true, Ordering::Release);
     let source = &stubs[V6_SOURCE as usize];
+    let start = Instant::now();
     send(source, announce6_msgs(V6_SOURCE, &[prefix]).pop().unwrap()).await;
-    promptly("IPv6 announcement", || {
+    promptly("IPv6 announcement", start, || {
         ctx.obs
             .iter()
             .enumerate()
@@ -745,6 +828,20 @@ pub(super) async fn terminal(ctx: &Ctx, stubs: &[Stub], round: u32) -> (u64, u64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_is_late_by_its_arrival_not_by_the_check() {
+        let start = Instant::now();
+        let at = |s| Some(start + Duration::from_secs(s));
+        assert!(lateness(at(0), at(0), at(6)) > PROMPT);
+        assert_eq!(lateness(at(1), at(0), at(3)), Duration::from_secs(2));
+        // A reader that resumed at 4 had two seconds for it.
+        assert_eq!(lateness(at(0), at(4), at(6)), Duration::from_secs(2));
+        // It came in the returning receiver's own first table.
+        assert_eq!(lateness(at(0), at(9), at(6)), Duration::ZERO);
+        // A churner never receives its own block.
+        assert_eq!(lateness(at(0), at(0), None), Duration::ZERO);
+    }
 
     #[test]
     fn a_parked_churner_stops_only_after_the_chosen_change() {

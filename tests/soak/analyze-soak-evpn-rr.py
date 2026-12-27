@@ -59,6 +59,7 @@ import csv
 import gzip
 from datetime import datetime
 import importlib.util
+from itertools import zip_longest
 import json
 import re
 import sys
@@ -102,9 +103,16 @@ STEPS = (
     "llgr_replay", "llgr_restore",
 )
 FLAP_CLIENTS = (11, 6, 1, 2)
+# The rest of a round, in the order of its own log lines: a client leaves and
+# returns, or a reload runs, just before the step that checks the result.
+FLAP_STEPS = ("late", "rtc_return", "gr_replay", "llgr_replay")
+RELOAD_STEPS = ("deny", "permit")
 # A table normally settles in well under a second. Churn also waits this long
-# at most for the stopped reader to take its whole table.
+# at most, from its resume, for the stopped reader to take its whole table.
 STEP_LIMIT_MS = 10_000
+# From the confirmed apply: its 10 s timer, less 1 s for the driver's start
+# of the clock after the daemon's, and 10 s for the undo and its checks.
+EXPIRED_MS = (9_000, 20_000)
 # Same wait bounds and percentile convention as the hot-reload soak. Its analyzer
 # imports allocated_slope_gate from here, so don't import it back.
 # A wait is recorded about once a second and may not exceed one, so a
@@ -143,7 +151,7 @@ def parse_evpn_cycles(lines: list[str], current: bool) -> dict:
     receipts: list[dict] = []
     flaps: dict[int, dict] = {}
     lost: list[str] = []
-    steps, resets, reloads = [], [], []
+    steps, order = [], []
     previous = 0
     for line, raw in enumerate(lines, 1):
         m = rs.CYCLE_RE.match(raw.strip())
@@ -163,13 +171,14 @@ def parse_evpn_cycles(lines: list[str], current: bool) -> dict:
             epoch["_ts"] = ts
             if current:
                 # Keep multiplicity and order: the maps below collapse duplicate events.
-                epoch.update(_steps=steps, _resets=resets, _reloads=reloads)
-                steps, resets, reloads = [], [], []
+                epoch.update(_steps=steps, _order=order)
+                steps, order = [], []
             epochs.append(epoch)
         elif current and body.startswith("evpn_step "):
             steps.append({**kv(body, current), "_ts": ts})
+            order.append(f"step {steps[-1].get('step')}")
         elif current and body.startswith("reload "):
-            reloads.append(body)
+            order.append(body)
         elif body.startswith("evpn_receipt "):
             receipts.append(kv(body, current))
         elif body.startswith("evpn_session_lost "):
@@ -179,7 +188,7 @@ def parse_evpn_cycles(lines: list[str], current: bool) -> dict:
             n = fields.get("n")
             if current:
                 state = fields.get("state")
-                resets.append((n, fields.get("client"), state))
+                order.append(f"flap {n} client {fields.get('client')} {state}")
             else:
                 state = "up" if " up " in body else "down" if " down " in body else None
             if n is None or state is None:
@@ -193,7 +202,7 @@ def parse_evpn_cycles(lines: list[str], current: bool) -> dict:
                 flap["reestablish_ms"] = fields.get("reestablish_ms")
         elif current and body.startswith("evpn_"):
             raise ValueError(f"cycles.log:{line}: unknown or incomplete EVPN record")
-    if current and (steps or resets or reloads):
+    if current and order:
         raise ValueError("cycles.log: workload without closing epoch")
     return {"epochs": epochs, "receipts": receipts, "flaps": flaps, "lost": lost}
 
@@ -442,6 +451,20 @@ def allocated_slope_gate(rows: list[dict], min_slope_seconds: float) -> dict:
     }
 
 
+def round_order(n: int) -> list[str]:
+    order = []
+    for step in STEPS:
+        if step in FLAP_STEPS:
+            i = FLAP_STEPS.index(step)
+            flap = f"flap {len(FLAP_STEPS) * (n - 1) + i + 1} client {FLAP_CLIENTS[i]}"
+            order += [f"{flap} down", f"{flap} up"]
+        elif step in RELOAD_STEPS:
+            reload = f"reload {2 * n - 1 + RELOAD_STEPS.index(step)}"
+            order += [f"{reload} issued", f"{reload} complete"]
+        order.append(f"step {step}")
+    return order
+
+
 def check_rounds(epochs: list[dict], meta: dict, start: float, end: float) -> dict:
     """Every step belongs to the round it precedes, not just to the run."""
     defects = []
@@ -449,17 +472,11 @@ def check_rounds(epochs: list[dict], meta: dict, start: float, end: float) -> di
     total = meta["type2_per_client"] + meta["type5_per_client"]
     previous = int(start) * 1_000_000
     for n, epoch in enumerate(epochs, 1):
-        resets = [(len(FLAP_CLIENTS) * (n - 1) + i, client, state)
-                  for i, client in enumerate(FLAP_CLIENTS, 1) for state in ("down", "up")]
-        reloads = [f"reload {i} {state}" for i in (2 * n - 1, 2 * n)
-                   for state in ("issued", "complete")]
-        if epoch["_resets"] != resets:
-            defects.append(f"epoch {n}: wrong flap order {epoch['_resets'][:6]}")
-        if epoch["_reloads"] != reloads:
-            defects.append(f"epoch {n}: wrong reload order {epoch['_reloads'][:4]}")
-        names = tuple(s.get("step") for s in epoch["_steps"])
-        if names != STEPS:
-            defects.append(f"epoch {n}: steps {names[:20]} != {STEPS}")
+        order = round_order(n)
+        if epoch["_order"] != order:
+            at, found, expected = next(
+                (i, a, b) for i, (a, b) in enumerate(zip_longest(epoch["_order"], order)) if a != b)
+            defects.append(f"epoch {n}: record {at + 1} is {found!r}, expected {expected!r}")
         replay = (total, meta["type2_per_client"], 0)[(n - 1) % 3]
         for step in epoch["_steps"]:
             name = step.get("step")
@@ -470,7 +487,8 @@ def check_rounds(epochs: list[dict], meta: dict, start: float, end: float) -> di
                     defects.append(f"epoch {n}: insufficient pause or slow reads")
                 if step.get("writer_bytes", 0) < 1:
                     defects.append(f"epoch {n}: the stopped reader never held up the daemon's writer")
-                if not 0 <= step.get("refreshed_ms", -1) <= STEP_LIMIT_MS:
+                # The table's own time starts at the same resume, so it can't be shorter.
+                if not 0 <= step.get("refreshed_ms", -1) <= min(step.get("converge_ms", -1), STEP_LIMIT_MS):
                     defects.append(f"epoch {n}: invalid refreshed_ms={step.get('refreshed_ms')}")
             elif name in ("late", "rtc_return"):
                 want.update(eor=1)
@@ -480,8 +498,8 @@ def check_rounds(epochs: list[dict], meta: dict, start: float, end: float) -> di
                 if step.get(key) != expected:
                     defects.append(f"epoch {n} {name}: {key}={step.get(key)} expected {expected}")
             ms = step.get("converge_ms", -1)
-            limit = min(meta["converge_cap_sec"] * 1000, STEP_LIMIT_MS)
-            if not 0 <= ms <= limit:
+            low, high = EXPIRED_MS if name == "expired" else (0, STEP_LIMIT_MS)
+            if not low <= ms <= min(meta["converge_cap_sec"] * 1000, high):
                 defects.append(f"epoch {n} {name}: invalid converge_ms={ms}")
             elif name in STEPS:
                 slowest[name] = max(slowest.get(name, 0), ms)

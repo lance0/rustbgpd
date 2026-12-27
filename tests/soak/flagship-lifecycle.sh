@@ -26,9 +26,16 @@ flagship_identity_matches() {
 }
 
 # Call this just before the build. A later read can name a commit that was
-# checked out during the run, and a plain SHA hides local changes.
+# checked out during the run, and a plain SHA hides local changes. Git's own
+# mark leaves out untracked files, but Cargo or a glob can still use them. Only
+# this run's directory is excused; the default ones are ignored by Git.
 soak_source_commit() {
-    git -C "$REPO_ROOT" describe --always --dirty --abbrev=40 --exclude='*' 2>/dev/null || echo unknown
+    local commit untracked run_dir=${RUN_DIR:-}
+    local -a paths=(.)
+    commit=$(git -C "$REPO_ROOT" describe --always --dirty --abbrev=40 --exclude='*' 2>/dev/null) || commit=unknown
+    [[ $run_dir != "$REPO_ROOT"/* ]] || paths+=(":(exclude,literal)${run_dir#"$REPO_ROOT"/}")
+    untracked=$(git -C "$REPO_ROOT" ls-files --others --exclude-standard -- "${paths[@]}" 2>/dev/null) || commit=unknown
+    printf '%s\n' "$commit${untracked:+-untracked}"
 }
 
 start_flagship_lifecycle() {

@@ -116,8 +116,9 @@ REGISTRATION_WAIT_LIMIT_SEC = 300
 # The endpoint remains unchanged; isolated breaches are still reported.
 READYZ_CONSECUTIVE_LIMIT = 3
 REESTABLISH_GRACE_SEC = 60
-# cycles.log stamps are whole seconds, so a full hold-down can read 1 s short.
-HOLDDOWN_STAMP_SEC = 1
+# The engine polls for the teardown, so its clock starts a little late. Older
+# receipts have only whole-second log stamps, which can read 1 s short.
+HOLDDOWN_SLACK_SEC = 1
 MANAGEMENT_OPERATIONS = (
     "metrics", "neighbor", "policy_stats", "rib_prefix", "doctor",
 )
@@ -872,14 +873,13 @@ def parse_cycles(lines: list[str]) -> dict:
         n = int(r.group(1))
         rest = r.group(2)
         trip = trips.setdefault(n, {})
-        if rest == "announce_over":
-            trip["announce_over"] = ts
-        elif rest == "torn_down":
-            trip["torn_down"] = ts
-        elif rest == "reestablished":
-            trip["reestablished"] = ts
-        elif rest == "reannounced":
-            trip["reannounced"] = ts
+        e = re.match(r"^(announce_over|torn_down|reestablished|reannounced)"
+                     r"(?: wall_us=([0-9]{1,39}))?$", rest)
+        if e:
+            # Prefer the engine's own time: the runner can copy a line late.
+            trip[e.group(1)] = int(e.group(2)) / 1_000_000 if e.group(2) else ts
+            if not e.group(2):
+                trip["copied"] = True
         else:
             e = re.match(r"^exceeded_total=(\d+)$", rest)
             if e:
@@ -910,6 +910,8 @@ def parse_cycles(lines: list[str]) -> dict:
 def check_trip(n: int, trip: dict, meta: dict) -> list[str]:
     """Evidence-chain defects for one trip cycle (empty = clean)."""
     defects = []
+    if "live_rounds" in meta and "copied" in trip:
+        defects.append("missing the engine's own time")
     for key in ("announce_over", "torn_down", "reestablished", "reannounced",
                 "complete"):
         if key not in trip:
@@ -929,8 +931,8 @@ def check_trip(n: int, trip: dict, meta: dict) -> list[str]:
         bound = meta["trip_restart_seconds"] + REESTABLISH_GRACE_SEC
         if held > bound:
             defects.append(f"re-establish took {held:.0f}s > {bound}s bound")
-        if held < meta["trip_restart_seconds"] - HOLDDOWN_STAMP_SEC:
-            defects.append(f"re-established after {held:.0f}s, before the hold-down ended")
+        if held < meta["trip_restart_seconds"] - HOLDDOWN_SLACK_SEC:
+            defects.append(f"re-established after {held:.1f}s, before the hold-down ended")
     if "usage" in trip:
         if trip["usage"] != meta["routes_per_peer"]:
             defects.append(f"usage={trip['usage']} != routes_per_peer")

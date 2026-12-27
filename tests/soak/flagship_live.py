@@ -17,18 +17,21 @@ def edge(lines, n, peer, state):
     return int(match[1])
 
 
-def recovery_windows(events, rounds, peers, grace, large=False):
+def recovery_windows(events, rounds, peers, grace, large=False, *, start, end):
     if len(events) != 7 * rounds:
         raise ValueError(f"{len(events)} live records, expected {7 * rounds}")
     lines = iter(events)
     windows = []
-    previous = 0
+    # Samples carry whole seconds. The last one can precede the engine's end
+    # by an interval; a gap of two intervals already fails as missing evidence.
+    previous = int(start) * 1_000_000
+    end = (end + 2 * grace) * 1_000_000
     for n in range(1, rounds + 1):
         for peer in (2, 3, 7):
             down = edge(lines, n, peer, "down")
             up = edge(lines, n, peer, "up")
-            if not previous <= down <= up <= down + 120_000_000:
-                raise ValueError(f"round {n} peer {peer}: unordered or >120s down")
+            if not previous <= down <= up <= min(end, down + 120_000_000):
+                raise ValueError(f"round {n} peer {peer}: unordered, >120s down or outside the measured run")
             previous = up
             windows.append((down / 1_000_000 - grace, up / 1_000_000 + grace))
         replay = ("full", "partial", "empty")[(n - 1) % 3]
@@ -58,7 +61,8 @@ def session_gates(meta, events, rows, elapsed, stamps, *, trips=0, trip_windows=
             budget += 3 * rounds
             try:
                 windows = recovery_windows(events, rounds, peers, meta["sample_interval_sec"],
-                                           meta["total_prefixes"] >= WRITER_BACKLOG_PREFIXES)
+                                           meta["total_prefixes"] >= WRITER_BACKLOG_PREFIXES,
+                                           start=stamps[0], end=stamps[-1])
             except ValueError as error:
                 defect = str(error)
         gates["live_rounds"] = {"value": {"planned": rounds, "defect": defect},

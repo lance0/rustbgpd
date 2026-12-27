@@ -206,6 +206,16 @@ impl Round<'_> {
         }
     }
 
+    /// Name the state that the next step ends in, before anything can change:
+    /// the fixture routes in it must stay throughout.
+    fn enter(&mut self, change: impl FnOnce(&mut State)) {
+        change(&mut self.state);
+        for c in &*self.clients {
+            let mut view = c.view.lock().unwrap();
+            view.tracking.as_mut().unwrap().keep(c.index, &self.state);
+        }
+    }
+
     /// Keys at these places in one source's current Type 2 and Type 5 windows.
     fn keys(&self, i: usize, type2: Range<u32>, type5: Range<u32>) -> Vec<usize> {
         let (shape, c) = (self.shape, &self.clients[i]);
@@ -222,7 +232,11 @@ impl Round<'_> {
     }
 
     async fn point(&self, step: &str, extra: &str) -> anyhow::Result<()> {
-        let start = Instant::now();
+        self.point_since(step, Instant::now(), extra).await
+    }
+
+    /// `start` is when the step's own time limit began.
+    async fn point_since(&self, step: &str, start: Instant, extra: &str) -> anyhow::Result<()> {
         loop {
             healthy(self.clients, self.lost)?;
             let result = check_state(self.shape, self.clients, &self.state);
@@ -297,7 +311,7 @@ impl Round<'_> {
             // Four pauses, spread over the whole churn at every client count.
             let phase = k * 8 / self.shape.clients;
             if k == 0 || phase != (k - 1) * 8 / self.shape.clients {
-                pause(&mut self.clients[9], phase % 2 == 0).await?;
+                pause(&mut self.clients[9], phase.is_multiple_of(2)).await?;
                 slow += phase % 2;
             }
             events += churn(self.shape, &mut self.clients[k as usize]).await?;
@@ -325,8 +339,10 @@ impl Round<'_> {
             )
         })?;
         let refreshed = resumed.elapsed().as_millis();
-        self.point(
+        // One limit for both: the replies and the stopped reader's full table.
+        self.point_since(
             "churn",
+            resumed,
             &format!(
                 "plain=1 enhanced=1 paused_ms={held} slow_cycles={slow} writer_bytes={blocked} refreshed_ms={refreshed}"
             ),
@@ -336,10 +352,11 @@ impl Round<'_> {
     }
 
     async fn change(&mut self, stage: Stage, name: &str) -> anyhow::Result<()> {
-        for (origin, msg) in fixtures::transition(self.state.stage, stage) {
+        let messages = fixtures::transition(self.state.stage, stage);
+        self.enter(|state| state.stage = stage);
+        for (origin, msg) in messages {
             send_all(&mut self.clients[origin as usize], vec![msg]).await?;
         }
-        self.state.stage = stage;
         if matches!(stage, Stage::Away)
             && matches!(self.args.plant, Some(Fault::Mobility | Fault::Attribute))
         {
@@ -374,17 +391,18 @@ impl Round<'_> {
     async fn policy(&mut self) -> anyhow::Result<()> {
         for (deny, name) in [(true, "deny"), (false, "permit")] {
             let n = 2 * self.n - u32::from(deny);
+            self.enter(|state| state.denied = deny);
             let before = issue_reload(self.args, n).await?;
             settle_reload(self.args.metrics.unwrap(), n, before).await?;
-            self.state.denied = deny;
             self.point(name, "").await?;
         }
+        self.enter(|state| state.denied = true);
         let applied = transaction::begin(self.args, self.n).await?;
-        self.state.denied = true;
         self.point("pending", "").await?;
+        self.enter(|state| state.denied = false);
         transaction::expired(self.args, self.n, applied).await?;
-        self.state.denied = false;
-        self.point("expired", "").await
+        // The undo includes both configurations and every table.
+        self.point_since("expired", applied, "").await
     }
 
     async fn stale_count(&self, source: u32, count: u32) -> anyhow::Result<()> {
@@ -592,8 +610,8 @@ pub(super) async fn round(
         std::process::exit(0);
     }
     r.reconnect(11, n * 4 - 3).await?;
+    r.enter(|state| state.vpn = true);
     send_all(&mut r.clients[7], vec![secondary::vpn(true)]).await?;
-    r.state.vpn = true;
     for (stage, name) in [
         (Stage::Home, "home"),
         (Stage::Away, "away"),
@@ -602,16 +620,16 @@ pub(super) async fn round(
     ] {
         r.change(stage, name).await?;
     }
+    r.enter(|state| state.uninterested = true);
     send_all(&mut r.clients[6], vec![secondary::interest(false, 200)]).await?;
-    r.state.uninterested = true;
     r.point("rtc_off", "").await?;
     r.reconnect(6, n * 4 - 2).await?;
+    r.enter(|state| state.uninterested = false);
     send_all(&mut r.clients[6], vec![secondary::interest(true, 200)]).await?;
-    r.state.uninterested = false;
     r.point("rtc_on", "").await?;
     r.policy().await?;
+    r.enter(|state| state.vpn = false);
     send_all(&mut r.clients[7], vec![secondary::vpn(false)]).await?;
-    r.state.vpn = false;
     r.change(Stage::Empty, "clear").await?;
     r.reconnect(1, n * 4 - 1).await?;
     r.reconnect(2, n * 4).await?;

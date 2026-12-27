@@ -110,6 +110,7 @@ async fn recover(ctx: &Arc<Ctx>, stub: &mut Stub, round: u32, i: u32) {
     if i != 3 {
         gone(Some(i)); // peer 3's routes may leave only at its End-of-RIB
     }
+    let since = Instant::now();
     stub.reader.abort();
     stub.writer.abort();
     let _ = (&mut stub.reader).await;
@@ -122,7 +123,7 @@ async fn recover(ctx: &Arc<Ctx>, stub: &mut Stub, round: u32, i: u32) {
     let gr = i != 2;
     let retained = if gr { ctx.per_peer } else { 0 };
     let kept = retained + u32::from(i == V6_SOURCE);
-    bases(ctx, round, Some(i), i, retained, i == 7).await;
+    bases(ctx, round, since, Some(i), i, retained, i == 7).await;
     if gr {
         wait_gr(i, false, kept).await;
     }
@@ -140,7 +141,7 @@ async fn recover(ctx: &Arc<Ctx>, stub: &mut Stub, round: u32, i: u32) {
     }
     // Include the joiner before sending even the first source UPDATE. Peer
     // 2 has no EOR, so its exact live table alone gates replay.
-    bases(ctx, round, None, i, retained, i == 7).await;
+    bases(ctx, round, Instant::now(), None, i, retained, i == 7).await;
     if gr {
         wait_gr(i, true, kept).await;
     }
@@ -152,6 +153,7 @@ async fn recover(ctx: &Arc<Ctx>, stub: &mut Stub, round: u32, i: u32) {
     };
     let prefixes = own_slice(ctx, i);
     let extra = keep == 0 && std::env::var("RELOADSTALL_PLANT").as_deref() == Ok("stale");
+    let since = Instant::now();
     announce(stub, i, &prefixes[..keep as usize + usize::from(extra)]).await;
     let full = keep == ctx.per_peer;
     if i == V6_SOURCE {
@@ -167,13 +169,14 @@ async fn recover(ctx: &Arc<Ctx>, stub: &mut Stub, round: u32, i: u32) {
         send(stub, eor6()).await;
         check_sweep(i, keep).await;
     }
-    bases(ctx, round, None, i, keep, false).await;
+    bases(ctx, round, since, None, i, keep, false).await;
     gone(None);
     if !full {
         V6_LIVE.store(true, Ordering::Release);
+        let since = Instant::now();
         send(stub, announce6_msgs(i, &[base_prefix6(0)]).pop().unwrap()).await;
         announce(stub, i, &prefixes[keep as usize..]).await;
-        bases(ctx, round, None, i, ctx.per_peer, false).await;
+        bases(ctx, round, since, None, i, ctx.per_peer, false).await;
     }
     obs.source_replay_blocked.store(false, Ordering::Release);
 }

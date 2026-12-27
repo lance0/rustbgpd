@@ -104,6 +104,7 @@ pub(super) async fn run(ctx: &Ctx, stubs: &[Stub], round: u32) {
             table.special.want = expected(me, active);
             table.special.generation = tag(round);
         }
+        let since = Instant::now();
         let tx = &stubs[source as usize].tx;
         for (key, prefix) in prefixes.iter().enumerate() {
             let entry = Ipv4NlriEntry {
@@ -141,7 +142,8 @@ pub(super) async fn run(ctx: &Ctx, stubs: &[Stub], round: u32) {
                 fail(format_args!("special sender {source} closed"));
             }
         }
-        promptly(&format!("special round={round} active={active:?}"), || {
+        let what = format!("special round={round} active={active:?}");
+        promptly(&what, since, || {
             ctx.obs.iter().all(|obs| {
                 let table = obs.live.lock().unwrap();
                 table.special.live == table.special.want
