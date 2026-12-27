@@ -31,6 +31,8 @@ arrangement in any real deployment.
 
 ## Try it
 
+Run these commands from `examples/docker-compose/` as well.
+
 ```bash
 # Inside the container
 docker compose exec rustbgpd rbgp -s http://127.0.0.1:50051 neighbor

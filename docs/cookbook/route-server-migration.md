@@ -676,8 +676,9 @@ snapshots, daemon versions/configurations, and report for qualification.
 
    Exit code 0 means complete inputs with no semantic differences, 1
    means differences (listed in the report), and 2 means the comparison
-   was refused (incomplete, stale, or over-limit input is never treated
-   as equal). Gate each cutover batch on exit code 0 for its members.
+   was refused (incomplete, stale, or over-limit input or an operational
+   error; never treated as equal). Gate each cutover batch on exit code 0
+   for its members.
 
 5. Validate the path-hiding mitigation per member: for Add-Path members,
    verify multiple candidate paths are present; for non-Add-Path members,

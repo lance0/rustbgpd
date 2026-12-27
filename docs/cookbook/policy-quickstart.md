@@ -152,7 +152,7 @@ log_format = "json"
 path = "/var/lib/rustbgpd/grpc.sock"
 
 [policy]
-rpol_files = ["policies/edge.rpol"]   # relative to this config file
+rpol_files = ["edge.rpol"]   # relative to this config file
 
 [peer_groups.customers]
 hold_time = 90

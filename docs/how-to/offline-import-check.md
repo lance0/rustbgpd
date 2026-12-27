@@ -111,7 +111,8 @@ Assumed:
 Not checked: RPKI and ASPA state, prefix limits, families other than IPv4 and IPv6 unicast, neighbors in dynamic ranges, best-path selection and export policy. Accepted does not mean announced to anyone.
 ```
 
-Add `--json` for one JSON document with the same content.
+Add `--json` after the recording path for one JSON document with the same
+content: `rustbgpd --check-mrt check.mrt --json config.toml`.
 
 ## 3. Read the result
 

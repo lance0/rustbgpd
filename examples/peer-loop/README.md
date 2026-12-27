@@ -26,9 +26,10 @@ cargo run -p peer-loop -- \
   --peer 192.0.2.1 --local-asn 65001 --remote-asn 65002 --router-id 192.0.2.2
 ```
 
-Options: `--port` (default 179) and `--hold-time` in seconds (default 90; 0
-disables the hold and keepalive timers). Port 179 on the peer side needs no
-privilege here; only listening on it would.
+Options: `--port` (default 179) and `--hold-time` in seconds (default 90; `0`
+disables the hold and keepalive timers, otherwise the value must be at least
+3). Port 179 on the peer side needs no privilege here; only listening on it
+would.
 
 Sample output:
 

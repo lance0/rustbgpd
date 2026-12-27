@@ -323,3 +323,11 @@ page may not keep it. Then run
 `SONIC_VS_IMAGE=/path/to/sonic-vs.img.gz just lab sonic up`, and continue with
 the
 [lab walkthrough](../tutorials/operator-labs.md#sonic-an-rtbh-route-that-needs-a-discard-route).
+
+The lab defaults to the current release image, newer than the 0.88.0 image
+tested above. To reproduce these measurements exactly, pin the tested image:
+
+```bash
+RUSTBGPD_IMAGE=ghcr.io/lance0/rustbgpd:0.88.0 \
+    SONIC_VS_IMAGE=/path/to/sonic-vs.img.gz just lab sonic up
+```
