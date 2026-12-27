@@ -6231,7 +6231,9 @@ The parent spelling (`rbgp rib --prefix CIDR received PEER`) remains accepted
 for compatibility. On a continuously changing full table, use a selective
 filter or `--limit 1..1000`. For best, received (post-policy) and advertised
 unicast routes, a limited query reads one page. Continue with the same
-filters and output mode.
+filters and output mode. A page limits output, not the number of routes
+examined. For example, a community filter alone scans the selected table
+on every page. Add an exact prefix when you know it.
 
 Human listings read live pages. The table can change between pages, even
 though the CLI waits for the requested pages before printing the rows.
