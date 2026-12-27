@@ -48,6 +48,12 @@ pub(crate) fn scope_bgp_event(event: &mut BgpEvent) {
             );
             scope_address(&mut event.target_peer_address, &route.target_peer_interface);
             scope_route_event(route);
+            // Text output uses the summary, not the structured target field.
+            if event.event_type == BgpEventType::RoutePolicyFiltered as i32
+                && !route.target_peer_interface.is_empty()
+            {
+                event.summary = route_event_summary(route, event.event_type);
+            }
         }
         Some(Payload::Session(session)) => {
             scope_address(&mut event.peer_address, &session.peer_interface);
@@ -765,6 +771,7 @@ fn route_event_id(event: &BgpEvent) -> Option<u64> {
 }
 
 fn format_bgp_event_line(event: &BgpEvent) -> String {
+    use crate::proto::bgp_event::Payload;
     let event_id = route_event_id(event)
         .filter(|id| *id > 0)
         .map_or_else(String::new, |id| format!(" id={id}"));
@@ -775,7 +782,21 @@ fn format_bgp_event_line(event: &BgpEvent) -> String {
         event.summary,
         event_id
     );
-    if let Some(crate::proto::bgp_event::Payload::Evpn(evpn)) = &event.payload {
+    // Route summaries name the prefix or EVPN key, not the link.
+    if matches!(&event.payload, Some(Payload::Route(_) | Payload::Evpn(_))) {
+        for (label, address) in [
+            ("peer", &event.peer_address),
+            ("previous", &event.previous_peer_address),
+        ] {
+            if address.contains('%') {
+                line.push(' ');
+                line.push_str(label);
+                line.push('=');
+                line.push_str(address);
+            }
+        }
+    }
+    if let Some(Payload::Evpn(evpn)) = &event.payload {
         for (label, route) in [("current", &evpn.route), ("previous", &evpn.previous_route)] {
             if let Some(view) = route.as_ref().and_then(|route| route.prefix_sid.as_ref()) {
                 line.push_str(&format!(" {label}: {}", output::prefix_sid_summary(view)));
@@ -882,8 +903,7 @@ fn route_history_request_limit(backfill: u32, event_types: &[i32]) -> u32 {
     if event_types.is_empty() { backfill } else { 0 }
 }
 
-fn route_event_to_bgp_event(event: RouteEvent) -> BgpEvent {
-    let event_type = route_event_type_to_bgp_event_type(event.event_type);
+fn route_event_summary(event: &RouteEvent, event_type: i32) -> String {
     let event_label = match BgpEventType::try_from(event_type) {
         Ok(BgpEventType::RouteAdded) => "added",
         Ok(BgpEventType::RouteWithdrawn) => "withdrawn",
@@ -891,19 +911,23 @@ fn route_event_to_bgp_event(event: RouteEvent) -> BgpEvent {
         Ok(BgpEventType::RoutePolicyFiltered) => "policy filtered",
         _ => "changed",
     };
-    let summary = format!(
-        "route {event_label} {}/{}",
-        event.prefix, event.prefix_length
-    );
-    let summary = if event_type == BgpEventType::RoutePolicyFiltered as i32 {
+    if event_type == BgpEventType::RoutePolicyFiltered as i32 {
         format!(
-            "{summary} target={} reason={}",
-            event.target_peer_address, event.reason
+            "route {event_label} {}/{} target={} reason={}",
+            event.prefix, event.prefix_length, event.target_peer_address, event.reason
         )
     } else {
-        summary
-    };
+        format!(
+            "route {event_label} {}/{}",
+            event.prefix, event.prefix_length
+        )
+    }
+}
 
+fn route_event_to_bgp_event(mut event: RouteEvent) -> BgpEvent {
+    scope_route_event(&mut event);
+    let event_type = route_event_type_to_bgp_event_type(event.event_type);
+    let summary = route_event_summary(&event, event_type);
     BgpEvent {
         timestamp_unix_ms: event.timestamp_unix_ms,
         category: EventCategory::Route as i32,
@@ -1128,9 +1152,7 @@ pub async fn events_watch(
             if event.event_id != 0 {
                 backfilled.push(event.event_id);
             }
-            let mut event = route_event_to_bgp_event(event);
-            scope_bgp_event(&mut event);
-            print_bgp_event(&event, json)?;
+            print_bgp_event(&route_event_to_bgp_event(event), json)?;
         }
     }
 
@@ -2520,6 +2542,11 @@ mod tests {
         scope_bgp_event(&mut event);
         assert_eq!(event.peer_address, "fe80::1%eth1");
         assert_eq!(event.previous_peer_address, "fe80::1%eth0");
+        let line = format_bgp_event_line(&event);
+        assert!(
+            line.contains("peer=fe80::1%eth1 previous=fe80::1%eth0"),
+            "{line}"
+        );
         let Some(Payload::Evpn(payload)) = event.payload else {
             panic!("EVPN event")
         };

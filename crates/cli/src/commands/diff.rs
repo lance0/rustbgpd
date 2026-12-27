@@ -334,7 +334,7 @@ fn live_neighbor_map(
 async fn run(connection: Connection, opts: &AdvertisedDiffOpts) -> Result<(String, i32), CliError> {
     let ignored = validate_ignore_attributes(&opts.ignore_attributes)?;
     let family_filter = parse_family_filter(&opts.families)?;
-    let peer_filter = parse_peer_filter(&opts.peers)?;
+    let mut peer_filter = parse_peer_filter(&opts.peers)?;
     let limits = DiffLimits {
         max_routes: opts.max_routes,
         max_input_bytes: usize::try_from(opts.max_input_bytes).unwrap_or(usize::MAX),
@@ -433,12 +433,12 @@ async fn run(connection: Connection, opts: &AdvertisedDiffOpts) -> Result<(Strin
     // per side, never both full sides; finer within-peer page-by-page
     // release only if a single peer's full table ever hurts.
     for peer_addr in &requested {
-        let peer_display = peer_filter
+        let snapshot_bucket = snapshot.peers.remove(peer_addr);
+        let neighbor = if let Some((_, zone)) = peer_filter
             .scoped_labels
             .get(peer_addr)
-            .map_or_else(|| peer_addr.to_string(), Clone::clone);
-        let snapshot_bucket = snapshot.peers.remove(peer_addr);
-        let neighbor = if let Some((_, zone)) = peer_display.split_once('%') {
+            .and_then(|label| label.split_once('%'))
+        {
             neighbor_map.get(&(*peer_addr, zone))
         } else {
             let mut matches = neighbor_map
@@ -455,18 +455,32 @@ async fn run(connection: Connection, opts: &AdvertisedDiffOpts) -> Result<(Strin
                     .collect::<Vec<_>>()
                     .join(", ");
                 report.incomparable_reasons.push(format!(
-                    "peer {peer_display}: ambiguous address; select one with --neighbor: {choices}"
+                    "peer {peer_addr}: ambiguous address; select one with --neighbor: {choices}"
                 ));
                 continue;
+            }
+            // A unique live neighbor supplies the scope even without --neighbor.
+            if let Some((_, _, selector)) = first
+                && selector.contains('%')
+            {
+                peer_filter
+                    .scoped_labels
+                    .insert(*peer_addr, selector.clone());
             }
             first
         };
         let Some((remote_asn, negotiated_families, selector)) = neighbor else {
+            let peer_display = peer_filter
+                .scoped_labels
+                .get(peer_addr)
+                .map_or_else(|| peer_addr.to_string(), Clone::clone);
             report.incomparable_reasons.push(format!(
                 "peer {peer_display}: not configured on the daemon; equality refused"
             ));
             continue;
         };
+        // Keep an explicit selector's spelling in both the query and report.
+        let peer_display = peer_filter.scoped_labels.get(peer_addr).unwrap_or(selector);
         let Some(remote_asn) = remote_asn else {
             report.incomparable_reasons.push(format!(
                 "peer {peer_display}: its remote_asn is \"external\" or \"internal\" and its \
@@ -526,12 +540,10 @@ async fn run(connection: Connection, opts: &AdvertisedDiffOpts) -> Result<(Strin
             },
             limits,
         );
-        // Preserve an explicit selector's spelling after matching its parsed IP and zone.
-        let selector = peer_filter.scoped_labels.get(peer_addr).unwrap_or(selector);
         fetch_advertised_into(
             &mut rib_client,
             &peer_id,
-            selector,
+            peer_display,
             &mut live,
             &family_filter,
             &ignored,
@@ -3262,6 +3274,16 @@ mod tests {
             vec![page(vec![live_route("10.0.0.0", 0)], "", 1)];
         filtered.peers.clear();
         let (rendered, _) = run_against(&server, &filtered).await.unwrap();
+        assert!(rendered.contains("fe80::2%eth0 AS64501"), "{rendered}");
+        filtered.json = true;
+        *server.state.list_route_pages.lock().await =
+            vec![page(vec![live_route("10.0.0.0", 42)], "", 1)];
+        let (json, code) = run_against(&server, &filtered).await.unwrap();
+        assert_eq!(code, EXIT_DIVERGENT, "{json}");
+        let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+        for key in ["summaries", "entries"] {
+            assert_eq!(report[key][0]["peer"]["address"], "fe80::2%eth0", "{json}");
+        }
         let requests = server.state.list_route_requests.lock().await;
         assert_eq!(
             requests

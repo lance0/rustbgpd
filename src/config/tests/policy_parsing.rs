@@ -911,6 +911,8 @@ match_neighbor_set = "ixp"
 match_route_type = "external"
 match_next_hop = "10.0.0.3"
 match_local_pref_ge = 200
+match_local_pref_le = 200
+match_med_ge = 50
 match_med_le = 50
 set_local_pref = 250
 
@@ -935,8 +937,20 @@ peer_group = "rs-clients"
     assert_eq!(statement.match_route_type, Some(RouteType::External));
     assert_eq!(statement.match_next_hop, Some("10.0.0.3".parse().unwrap()));
     assert_eq!(statement.match_local_pref_ge, Some(200));
+    assert_eq!(statement.match_local_pref_le, Some(200));
+    assert_eq!(statement.match_med_ge, Some(50));
     assert_eq!(statement.match_med_le, Some(50));
     assert_eq!(statement.modifications.set_local_pref, Some(250));
+
+    for (bound, inverted) in [
+        ("match_local_pref_le = 200", "match_local_pref_le = 199"),
+        ("match_med_ge = 50", "match_med_ge = 51"),
+    ] {
+        assert!(
+            parse(&toml_str.replace(bound, inverted)).is_err(),
+            "{inverted}"
+        );
+    }
 }
 
 /// Every neighbor and direction resolves its own chain. All of them hold the

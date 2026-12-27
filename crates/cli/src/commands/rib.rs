@@ -2986,8 +2986,15 @@ pub async fn pre_policy(
             }
         }
         families.clone_from(&page.families);
-        let rows = std::mem::take(&mut page.routes);
+        let mut rows = std::mem::take(&mut page.routes);
         if json {
+            for route in rows.iter_mut().filter_map(|row| row.route.as_mut()) {
+                scope_row_source(
+                    &mut route.peer_address,
+                    &route.peer_interface,
+                    Some(&page.peer_address),
+                );
+            }
             shown += u32::try_from(rows.len()).unwrap_or(u32::MAX);
             routes.extend(rows);
         } else {

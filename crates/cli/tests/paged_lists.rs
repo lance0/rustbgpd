@@ -155,6 +155,152 @@ async fn cli_list_commands_page_until_done() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn route_commands_identify_the_link_local_neighbor() {
+    let server = test_support::spawn_mock_server(None).await;
+    let state = &server.state;
+    let source = "fe80::1%eth0";
+    let target = "fe80::1%eth1";
+    let route = proto::Route {
+        peer_address: "fe80::1".into(),
+        peer_interface: "eth0".into(),
+        prefix: "203.0.113.0".into(),
+        prefix_length: 24,
+        ..Default::default()
+    };
+    *state.list_route_pages.lock().await = vec![
+        proto::ListRoutesResponse {
+            routes: vec![route.clone()],
+            total_count: 1,
+            ..Default::default()
+        };
+        3
+    ];
+    *state.explain_best_path_response.lock().await = Some(proto::ExplainBestPathResponse {
+        best_route: Some(route.clone()),
+        ..Default::default()
+    });
+    let page = |accepted, next: &str| proto::ListPrePolicyRoutesResponse {
+        peer_address: route.peer_address.clone(),
+        peer_interface: route.peer_interface.clone(),
+        retention_enabled: true,
+        session_established: true,
+        routes: vec![proto::PrePolicyRoute {
+            route: Some(route.clone()),
+            accepted,
+        }],
+        next_page_token: next.into(),
+        ..Default::default()
+    };
+    let mut second = page(false, "");
+    // Older replies can carry the interface only on the page.
+    second.routes[0]
+        .route
+        .as_mut()
+        .unwrap()
+        .peer_interface
+        .clear();
+    *state.pre_policy_pages.lock().await = vec![page(true, "more"), second];
+    macro_rules! row {
+        ($entry:ident) => {
+            proto::$entry {
+                peer_address: route.peer_address.clone(),
+                peer_interface: route.peer_interface.clone(),
+                ..Default::default()
+            }
+        };
+    }
+    state.vpn_table.lock().await.push(row!(VpnRouteEntry));
+    state
+        .labeled_table
+        .lock()
+        .await
+        .push(row!(LabeledRouteEntry));
+    state.rtc_table.lock().await.push(row!(RtcRouteEntry));
+    state.evpn_table.lock().await.push(row!(EvpnRouteEntry));
+    state
+        .bgpls_pages
+        .lock()
+        .await
+        .push(proto::ListBgpLsRibRoutesResponse {
+            routes: vec![row!(BgpLsRouteEntry)],
+            ..Default::default()
+        });
+    state
+        .list_flowspec_response
+        .lock()
+        .await
+        .routes
+        .push(row!(FlowSpecRouteEntry));
+    state.watch_events_clean_end.store(true, Ordering::SeqCst);
+    state
+        .watch_events_response
+        .lock()
+        .await
+        .push(proto::BgpEvent {
+            category: proto::EventCategory::Route as i32,
+            event_type: proto::BgpEventType::RouteAdded as i32,
+            peer_address: route.peer_address.clone(),
+            payload: Some(proto::bgp_event::Payload::Route(row!(RouteEvent))),
+            ..Default::default()
+        });
+
+    let cases: &[(&[&str], &[&str])] = &[
+        (&["rib"], &["/0/peer_address"]),
+        (&["rib", "received", source], &["/0/peer_address"]),
+        (&["rib", "advertised", target], &["/0/peer_address"]),
+        (&["rib", "vpn"], &["/0/peer_address"]),
+        (&["rib", "labeled"], &["/0/peer_address"]),
+        (&["rib", "rtc"], &["/0/peer_address"]),
+        (&["rib", "bgpls"], &["/0/peer_address"]),
+        (&["flowspec"], &["/0/peer_address"]),
+        (&["evpn"], &["/0/peer_address"]),
+        (&["watch"], &["/peer_address"]),
+        (
+            &[
+                "rib",
+                "--prefix",
+                "203.0.113.0/24",
+                "advertised",
+                source,
+                "--explain",
+            ],
+            &["/peer_address"],
+        ),
+        (
+            &["rib", "received", source, "--rejected"],
+            &["/peer_address"],
+        ),
+        (
+            &["rib", "--prefix", "203.0.113.0/24", "--explain"],
+            &["/best_route/peer_address"],
+        ),
+        (
+            &["rib", "received", source, "--pre-policy"],
+            &[
+                "/peer_address",
+                "/routes/0/peer_address",
+                "/routes/1/peer_address",
+            ],
+        ),
+    ];
+    for &(args, paths) in cases {
+        let out = run(&server.addr, &[&["--json"], args].concat());
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        for path in paths {
+            assert_eq!(
+                body.pointer(path).and_then(serde_json::Value::as_str),
+                Some(source),
+                "{args:?}: {path} in {body}"
+            );
+        }
+    }
+    let requests = state.pre_policy_requests.lock().await;
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|req| req.peer_address == source));
+}
+
 /// `rib received --pre-policy` pages, says which routes import policy rejects,
 /// and says why a family is incomplete and what completes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
