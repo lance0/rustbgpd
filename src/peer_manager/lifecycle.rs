@@ -11,7 +11,7 @@ use rustbgpd_api::peer_types::{
     SessionLifecycleEventType, SetGshutError,
 };
 use rustbgpd_rib::{RibCommandError, RibUpdate};
-use rustbgpd_transport::handle::ImportLimits;
+use rustbgpd_transport::handle::{FinalStop, ImportLimits};
 use rustbgpd_transport::{MaxPrefixAction, PeerCommand, PeerCommandError, PrefixLimitFamily};
 use rustbgpd_transport::{PeerHandle, SessionIdentity, TcpAoKeyring};
 use rustbgpd_wire::{Afi, Safi};
@@ -450,14 +450,6 @@ async fn run_outbound_refresher(
         }
     }
 }
-
-/// A peer leaving for good (a deletion, or a replacement that disables it):
-/// its primary is sent a `Stop` with this shutdown communication before its
-/// shutdown, so under the RFC 8538 N bit it ends with a Hard Reset and
-/// neither side retains the other's routes. Without one, a replacement that
-/// keeps the peer up gets the plain shutdown, which lets both sides retain
-/// across the re-add.
-pub(super) struct FinalStop(pub(super) Option<bytes::Bytes>);
 
 /// A peer taken out of the table whose sessions have yet to stop
 /// ([`PeerManager::detach_peer_for_delete`]).
@@ -1467,7 +1459,8 @@ impl PeerManager {
         }
         if purge_earlier_retention {
             let (reason, hard_reset) = match stop {
-                Some(FinalStop(reason)) => (reason, true),
+                Some(FinalStop::Disable(reason)) => (reason, true),
+                Some(FinalStop::PeerDeconfigured) => unreachable!("a deletion has no replacement"),
                 None => (None, false),
             };
             let report = handle
@@ -1478,7 +1471,7 @@ impl PeerManager {
                 report.purged,
             );
         }
-        if let Some(FinalStop(reason)) = stop
+        if let Some(reason) = stop
             && deadline_at > tokio::time::Instant::now()
         {
             let commands = handle.commands_sender();
@@ -4082,7 +4075,7 @@ impl PeerManager {
             late_stop,
             pending,
             // A deleted peer is de-configured: its session ends for good.
-            stop: stop.or(reap_metric_series.then_some(FinalStop(None))),
+            stop: stop.or(reap_metric_series.then_some(FinalStop::PeerDeconfigured)),
             settlement: DeleteSettlement {
                 peer,
                 next_config,
@@ -4811,7 +4804,7 @@ impl PeerManager {
             .get(peer)
             .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
         let commands = managed.handle().commands_sender();
-        let mut stop = Box::pin(async move { commands.send(PeerCommand::Stop { reason }).await });
+        let mut stop = Box::pin(async move { commands.send(PeerCommand::disable(reason)).await });
         let sent = if operator {
             self.await_session_sweep(tokio::time::timeout(
                 PEER_LIFECYCLE_COMMAND_TIMEOUT,
@@ -5520,7 +5513,7 @@ pub(super) fn replacement_stop(
     next_enabled: bool,
     next: &PeerManagerNeighborConfig,
 ) -> Option<FinalStop> {
-    (enabled && !next_enabled).then(|| FinalStop(admin_down_shutdown_communication(next)))
+    (enabled && !next_enabled).then(|| FinalStop::Disable(admin_down_shutdown_communication(next)))
 }
 
 /// Log that a forward config change asked for `peer` enabled while `hold`

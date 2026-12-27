@@ -405,9 +405,7 @@ async fn stale_writer_exits_do_not_disturb_a_dial_in_flight() {
     let (client, _peer) = connected_stream_pair().await;
     session.test_install_stream(client);
     establish_test_session(&mut session, 65002).await;
-    let _ = session
-        .handle_command(PeerCommand::Stop { reason: None })
-        .await;
+    let _ = session.handle_command(PeerCommand::disable(None)).await;
     let _ = session.handle_command(PeerCommand::Start).await;
     assert!(session.connect_task.is_some(), "a dial is in flight");
     assert_eq!(session.fsm.state(), SessionState::Connect);
@@ -505,10 +503,7 @@ async fn old_writer_io_exit_during_new_connect_is_ignored() {
     let (observed_tx, mut observed_rx) = tokio::sync::mpsc::unbounded_channel();
     session.writer_exit_observed = Some(observed_tx);
 
-    cmd_tx
-        .send(PeerCommand::Stop { reason: None })
-        .await
-        .unwrap();
+    cmd_tx.send(PeerCommand::disable(None)).await.unwrap();
     cmd_tx.send(PeerCommand::Start).await.unwrap();
     let run = tokio::spawn(async move { session.run().await });
     let state = |tx: mpsc::Sender<PeerCommand>| async move {
@@ -551,9 +546,7 @@ async fn a_discarded_writer_exit_clears_the_saved_teardown_cause() {
     let (client, _peer) = connected_stream_pair().await;
     session.test_install_stream(client);
     establish_test_session(&mut session, 65002).await;
-    let _ = session
-        .handle_command(PeerCommand::Stop { reason: None })
-        .await;
+    let _ = session.handle_command(PeerCommand::disable(None)).await;
     session.pending_outbound_teardown_cause =
         Some(crate::handle::SessionFailureCause::OutboundSaturation);
     let _ = session.handle_command(PeerCommand::Start).await;
@@ -585,9 +578,7 @@ async fn a_replaced_writer_clears_the_saved_teardown_cause() {
     let (client, _peer) = connected_stream_pair().await;
     session.test_install_stream(client);
     establish_test_session(&mut session, 65002).await;
-    let _ = session
-        .handle_command(PeerCommand::Stop { reason: None })
-        .await;
+    let _ = session.handle_command(PeerCommand::disable(None)).await;
     session.pending_outbound_teardown_cause =
         Some(crate::handle::SessionFailureCause::OutboundSaturation);
     let _ = session.handle_command(PeerCommand::Start).await;
@@ -653,10 +644,7 @@ async fn refused_dial_then_old_writer_io_error(
         session.trigger_outbound_saturation_teardown();
         assert!(session.pending_outbound_teardown_cause.is_some());
     }
-    cmd_tx
-        .send(PeerCommand::Stop { reason: None })
-        .await
-        .unwrap();
+    cmd_tx.send(PeerCommand::disable(None)).await.unwrap();
     cmd_tx.send(PeerCommand::Start).await.unwrap();
     // Run until the refused dial has moved the session to Active.
     tokio::select! {
@@ -862,9 +850,7 @@ async fn ignored_send_hold_exit_counts_the_expiration_only() {
     let (client, _peer) = connected_stream_pair().await;
     session.test_install_stream(client);
     establish_test_session(&mut session, 65002).await;
-    let _ = session
-        .handle_command(PeerCommand::Stop { reason: None })
-        .await;
+    let _ = session.handle_command(PeerCommand::disable(None)).await;
     let _ = session.handle_command(PeerCommand::Start).await;
     assert!(session.connect_task.is_some());
     let last_error = session.last_error.clone();

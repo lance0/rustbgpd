@@ -650,7 +650,7 @@ impl PeerManager {
                     "disabled dynamic release primary",
                     handle,
                     late_stop,
-                    Some(super::lifecycle::FinalStop(None)),
+                    Some(rustbgpd_transport::handle::FinalStop::PeerDeconfigured),
                     false,
                     tokio::time::Instant::now() + super::PEER_LIFECYCLE_COMMAND_TIMEOUT,
                 )

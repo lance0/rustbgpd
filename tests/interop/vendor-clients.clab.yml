@@ -1,0 +1,57 @@
+# Same LAN for the two roles; test-vendor-{rs,rr}.sh select distinct
+# management networks, data addresses, ASNs, peer policies and families.
+name: ${CLIENT_LAB}
+mgmt:
+  network: ${CLIENT_LAB}
+  ipv4-subnet: ${CLIENT_MGMT}
+
+topology:
+  nodes:
+    lan:
+      kind: linux
+      image: nicolaka/netshoot:v0.14
+      cmd: sleep infinity
+      exec:
+        - ip link add br0 type bridge mcast_snooping 0
+        - ip link set eth1 master br0 up
+        - ip link set eth2 master br0 up
+        - ip link set eth3 master br0 up
+        - ip link set eth4 master br0 up
+        - ip link set eth5 master br0 up
+        - ip link set br0 up
+    rust:
+      kind: linux
+      image: python:3.12-slim
+      cmd: sleep infinity
+      binds:
+        - ${CLIENT_BIN}/rustbgpd:/usr/local/bin/rustbgpd:ro
+        - ${CLIENT_BIN}/rbgp:/usr/local/bin/rbgp:ro
+    srl:
+      kind: nokia_srlinux
+      image: ${SRL_IMAGE}
+      startup-config: ${CLIENT_SRL}
+    evo:
+      kind: juniper_cjunosevolved
+      image: ${EVO_IMAGE}
+      startup-config: ${CLIENT_EVO}
+      env:
+        CPTX_COSIM: BX
+    frr:
+      kind: linux
+      image: quay.io/frrouting/frr:10.7.1
+      binds:
+        - ./configs/frr-daemons-bfd:/etc/frr/daemons:ro
+        - ${CLIENT_FRR}:/etc/frr/frr.conf:ro
+    source:
+      kind: linux
+      image: python:3.12-slim
+      cmd: sleep infinity
+      binds:
+        - ./scripts/vendor_stimulus.py:/stimulus.py:ro
+        - ./scripts/m105_capture_oracle.py:/m105_capture_oracle.py:ro
+  links:
+    - endpoints: ["lan:eth1", "rust:eth1"]
+    - endpoints: ["lan:eth2", "srl:e1-1"]
+    - endpoints: ["lan:eth3", "evo:eth4"]
+    - endpoints: ["lan:eth4", "frr:eth1"]
+    - endpoints: ["lan:eth5", "source:eth1"]

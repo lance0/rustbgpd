@@ -271,7 +271,7 @@ async fn operator_reads_hold_behind_a_mutation_or_close_at_the_seam() {
 
     let (mut member, _commands, _frames) = shared_fairness_member();
     let (_, prefix) = seed_denied_route(&mut member).await;
-    member.handle_read_during_wait(PeerCommand::Stop { reason: None });
+    member.handle_read_during_wait(PeerCommand::disable(None));
     let (command, mut read) = read_command(kind, prefix);
     member.handle_read_during_wait(command);
     read.assert_held(kind, "a close");

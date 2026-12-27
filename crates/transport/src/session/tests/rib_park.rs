@@ -755,10 +755,7 @@ async fn rib_park_repeated_resets_keep_the_backlog_bounded() {
     assert!(session.reconnect_timer.is_some());
     // The accepted resets own one restart. A later Stop cancels it, and a
     // query observes that decision before RIB admission becomes available.
-    commands
-        .send(PeerCommand::Stop { reason: None })
-        .await
-        .unwrap();
+    commands.send(PeerCommand::disable(None)).await.unwrap();
     let (reply, response) = oneshot::channel();
     commands
         .send(PeerCommand::QueryState { reply })
@@ -1089,7 +1086,7 @@ async fn parked_mutation_then_close(command: PeerCommand, expected_subcode: u8) 
 #[tokio::test]
 async fn rib_park_refuses_mutation_and_observes_following_stop() {
     parked_mutation_then_close(
-        PeerCommand::Stop { reason: None },
+        PeerCommand::disable(None),
         cease_subcode::ADMINISTRATIVE_SHUTDOWN,
     )
     .await;
@@ -1183,9 +1180,7 @@ async fn rib_park_holds_orf_update_and_observes_following_stop() {
             reply,
         })
         .unwrap();
-    commands
-        .try_send(PeerCommand::Stop { reason: None })
-        .unwrap();
+    commands.try_send(PeerCommand::disable(None)).unwrap();
     {
         let run = session.run();
         let close = async {
@@ -1244,9 +1239,7 @@ async fn parked_conditional_retirement_is_refused(retirement: ParkedRetirement) 
         ..
     } = rib_park().await;
     park_with_buffered(&mut session, &[]).await;
-    let _ = session
-        .handle_command(PeerCommand::Stop { reason: None })
-        .await;
+    let _ = session.handle_command(PeerCommand::disable(None)).await;
     assert_eq!(session.fsm.state(), SessionState::Idle);
     assert_eq!(session.rib_backlog.len(), 2);
     let task = tokio::spawn(async move { session.run().await });
@@ -1324,9 +1317,7 @@ async fn rib_park_ends_an_idle_session_on_a_conditional_collision_dump() {
         ..
     } = rib_park().await;
     park_with_buffered(&mut session, &[]).await;
-    let _ = session
-        .handle_command(PeerCommand::Stop { reason: None })
-        .await;
+    let _ = session.handle_command(PeerCommand::disable(None)).await;
     assert_eq!(session.fsm.state(), SessionState::Idle);
     assert_eq!(session.rib_backlog.len(), 2);
     let task = tokio::spawn(async move { session.run().await });
@@ -1491,9 +1482,7 @@ async fn graceful_restart_close_keeps_a_session_that_is_not_established() {
     establish_test_session(&mut session, 65002).await;
     negotiate_graceful_restart(&mut session);
     let negotiated = session.negotiated.clone();
-    let _ = session
-        .handle_command(PeerCommand::Stop { reason: None })
-        .await;
+    let _ = session.handle_command(PeerCommand::disable(None)).await;
     assert_eq!(session.fsm.state(), SessionState::Idle);
     // The predicate's other inputs still say graceful restart.
     session.negotiated = negotiated;
@@ -1511,10 +1500,6 @@ async fn graceful_restart_close_keeps_a_session_that_is_not_established() {
     assert_eq!(session.fsm.state(), SessionState::Idle);
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "fixture keeps accepted start, held retirement, timer readiness, cancellation and exactly-once proof together"
-)]
 async fn parked_start_retains_owned_intent(inbound: bool, cancel: Option<PeerCommand>) {
     let RibPark {
         mut session,
@@ -1525,9 +1510,7 @@ async fn parked_start_retains_owned_intent(inbound: bool, cancel: Option<PeerCom
         ..
     } = rib_park().await;
     park_with_buffered(&mut session, &[]).await;
-    let _ = session
-        .handle_command(PeerCommand::Stop { reason: None })
-        .await;
+    let _ = session.handle_command(PeerCommand::disable(None)).await;
     let (metrics, peer) = (session.metrics.clone(), session.peer_label.clone());
     let starts = || {
         counter(
@@ -1631,7 +1614,7 @@ async fn rib_park_retains_accepted_start_until_rib_retirement_is_admitted() {
 #[tokio::test(start_paused = true)]
 async fn rib_park_later_stop_cancels_the_accepted_start() {
     for inbound in [false, true] {
-        parked_start_retains_owned_intent(inbound, Some(PeerCommand::Stop { reason: None })).await;
+        parked_start_retains_owned_intent(inbound, Some(PeerCommand::disable(None))).await;
     }
 }
 

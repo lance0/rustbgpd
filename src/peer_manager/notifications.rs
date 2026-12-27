@@ -163,7 +163,7 @@ impl NotificationRetirement {
             } else {
                 match tokio::time::timeout_at(
                     deadline_at,
-                    commands.send(rustbgpd_transport::PeerCommand::Stop { reason: None }),
+                    commands.send(rustbgpd_transport::PeerCommand::disable(None)),
                 )
                 .await
                 {
@@ -609,7 +609,7 @@ impl PeerManager {
             let _ = managed
                 .handle()
                 .commands_sender()
-                .try_send(rustbgpd_transport::PeerCommand::Stop { reason: None });
+                .try_send(rustbgpd_transport::PeerCommand::disable(None));
         }
         self.owe_link_check(&peer_key);
         // At once: an owed check holds back the next link change.

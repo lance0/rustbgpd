@@ -20,7 +20,7 @@ pub(crate) fn acknowledge_test_shutdown(command: PeerCommand) -> PeerCommand {
         } => {
             let _ = purged.send(());
             if hard_reset {
-                PeerCommand::Stop { reason }
+                PeerCommand::disable(reason)
             } else {
                 PeerCommand::Shutdown
             }

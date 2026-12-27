@@ -128,7 +128,7 @@ waiting for a natural flap. The matrix calls this out per row as
 "live (effective next session)"; `rustbgpd --diff` annotates these
 fields "session reset".
 
-An ordinary rebuild closes the old session with Cease/Administrative Shutdown,
+An ordinary rebuild closes the old session with Cease/Other Configuration Change (6/6),
 without an [RFC 8538](https://www.rfc-editor.org/rfc/rfc8538.html#section-4)
 Hard Reset. Routes learned from that session are withdrawn
 and re-learned, with one exception: if the old session has `graceful_restart`

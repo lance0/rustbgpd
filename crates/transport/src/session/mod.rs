@@ -867,7 +867,7 @@ pub(crate) struct PeerSession {
     /// Skip GR/LLGR retention on this teardown.
     suppress_gr_retention: bool,
     /// An administrative reset or stop is ending the session: a Cease/8 its
-    /// drain raises, and a stop's Administrative Shutdown, go out as a Hard
+    /// drain raises, and a final stop's Cease, go out as a Hard
     /// Reset when the N bit was negotiated, so neither side's routes stay
     /// retained (RFC 8538 §3.1, §4, §5.1). Without the N bit the plain Cease
     /// already purges them.

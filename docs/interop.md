@@ -15,6 +15,105 @@ manual-only rows are called out explicitly.
 > dataplane, benchmark, memory, and soak receipts together, see
 > [`operational-proof.md`](operational-proof.md).
 
+## Tested clients
+
+On 2026-12-27 we ran rustbgpd 0.90.4 (`0069a91b9`) on one Ethernet
+segment with Nokia SR Linux 25.10.1 (7220 IXR-D2L), cJunos Evolved
+25.2R1.8-EVO (PTX10002-36QDD) and FRR 10.7.1. These are control-plane
+observations from simulated routers, not forwarding, scale or platform
+certification. The [stability inventory](reference/stability.md) still applies.
+
+Run the [route server](../tests/interop/scripts/test-vendor-rs.sh) and
+[reflector](../tests/interop/scripts/test-vendor-rr.sh) scripts separately
+from the repository root with Bash. They need Linux/KVM, Docker, containerlab
+(tested with 0.74.3), Python 3, TShark and matching `rustbgpd` and `rbgp`
+binaries in `target/debug` or `CLIENT_BIN`. Supply licensed local images
+(`SRL_IMAGE` and `EVO_IMAGE` override the defaults); missing images or KVM
+produce `SKIP`. Junos reported BGP and L3 VPN license warnings. Use the
+disposable authentication strings only on an isolated lab network.
+
+The [topology](../tests/interop/vendor-clients.clab.yml) puts rustbgpd at
+`.1`, SR Linux at `.2`, Junos at `.3`, FRR at `.4` and a
+[fixed UPDATE source](../tests/interop/scripts/vendor_stimulus.py) at `.5`
+on `10.203.71.0/24` (server) or `10.203.72.0/24` (reflector). The scripts
+print a private evidence directory holding the capture, decoded controls,
+event times, client tables and logs. Keep it private: it includes lab
+configuration and router diagnostics.
+
+### Sessions and routes
+
+| Input | Observation | Protocol boundary |
+|---|---|---|
+| Four-octet ASNs, hold 30 vs 45 seconds | All three clients established with a 30-second hold; rustbgpd used 10-second keepalives. | RFC 6793 §4, RFC 4271 §§4.2, 10 |
+| Extended Message and enhanced refresh offered by rustbgpd | FRR offered both; SR Linux and Junos offered ordinary refresh only. The negotiated send limits were 65,535 vs 4,096 bytes. No oversized UPDATE was sent. | RFC 8654 §3, RFC 7313 §§3–4 |
+| TCP authentication | MD5 on SR Linux and FRR. A separate Junos session established with TCP-AO HMAC-SHA-1-96, key IDs 8 toward Junos and 3 back. | RFC 2385 §2, RFC 5925 §2, RFC 5926 §3 |
+| IPv4 default, `198.51.100.0/24` and `2001:db8:4::/48` from FRR | Both vendor RIBs showed the FRR next hop and MED 73 on the /24. | RFC 4271 §5.1, RFC 4760 §3 |
+| IPv6 global and global + link-local next hops | Both `/64`s arrived with the global address only. These IPv4 TCP peers lack an IPv6 interface binding. rustbgpd forwards a companion only between peers explicitly bound to the same interface, even on this shared LAN. | RFC 2545 §§3–4: common subnet rule; IPv4 transport needs explicit network information. Not a scoped or link-local-only test. |
+| `203.0.113.17/32` via the source's IPv6 address | SR Linux offered Extended Next Hop for IPv4 unicast on IPv6 TCP and received the prefix there, not over IPv4 TCP. | RFC 8950 §§3–4 |
+| Communities and long path | SR Linux and Junos showed `65000:10`, `65000:20`, `4200000005:100:1`, RT `65000:100`, BLACKHOLE and GRACEFUL_SHUTDOWN on separate test routes, plus an 80-AS sequence. No discard action was tested. | RFC 1997, RFC 8092 §2, RFC 4360 §4, RFC 7999 §3, RFC 8326 §4 |
+| Unknown optional transitive attribute 250 | Junos showed flags `e0` and the 15 bytes of `vendor-stimulus`; SR Linux showed length 15 and Partial set. | RFC 4271 §5 |
+| IPv4 Add-Path | Junos advertised send/receive on iBGP: its loopback carried a path ID into rustbgpd and Junos showed IDs on received routes. The same image rejected send on an external group, so the eBGP leg used receive only on Junos. FRR negotiated both directions. | RFC 7911 §§3–5; direction is per family |
+
+**Route server.** The members used ASNs 4200000002 through 4200000005;
+the server used 4200000001. FRR reported `rs-client` locally and
+`rs-server` remotely. Junos reported `route-server-client` / `route-server`
+and `Only-to-customer: 4200000001`. It set local preference 0 on the
+GRACEFUL_SHUTDOWN route. The UPDATE to SR Linux retained AS 4200000005
+and its next hop without prepending the server AS. It carried OTC
+4200000001; SR Linux did not offer Role and displayed attribute 35 as unknown. Role
+negotiation and OTC propagation are distinct (RFC 7947 §2.2, RFC 9234
+§§4–5). FRR's first-AS check was off for this peering.
+
+**Reflector.** All peers used AS 4200000001. Junos retained local
+preference 100 on the iBGP GRACEFUL_SHUTDOWN route; RFC 8326 §4
+describes the eBGP procedure. SR Linux and Junos showed
+the source ID `10.203.72.5`, cluster `10.203.72.100` and unchanged next
+hop on reflected test routes (RFC 4456 §§8, 10). Junos accepted the path
+to `192.0.2.2/32` via `10.203.72.2` and hid the second path via
+`192.0.2.2` as recursively unresolved (`LoopFound`, RFC 4271 §9.1.2.1).
+ORR was not exercised: one BGP-LS node provides no competing IGP paths
+or client vantage points.
+
+### Reflector and controller families
+
+| Input | Client observation | Protocol boundary |
+|---|---|---|
+| RT-Constrain | Junos showed default membership and `4200000001:65000:100/96`. No VPN exports before local interest. Configuring a VRF with RT `65000:100` made Junos advertise that membership. | RFC 4684 §§4, 6 |
+| VPNv4 and VPNv6, RD `65000:100` | Junos imported `203.0.113.128/25` with label 100 and `2001:db8:5:100::/64` with label 101, next hops `10.203.72.5` and `2001:db8:72::5`. This SR Linux profile did not accept the L3VPN AFI/SAFI configuration. | RFC 4364 §4.3.4, RFC 4659 §3.2 |
+| Labeled unicast | Junos required replacing unicast on this session. It accepted `203.0.113.64/32` and `2001:db8:5:200::/64` with labels 200 and 201. | RFC 8277 §2; one label per route |
+| EVPN Types 1–5 | SR Linux with `keep-all-routes` showed one of each: 1–3 used, 5 valid but unused, 4 rejected. Junos received 1, 2, 3 and 5 with the matching RT. Type 4 carried a distinct ES-Import RT; neither client joined that Ethernet segment. | RFC 7432 §§7, 7.6, RFC 9136 §3.1; receipt is not service installation |
+| IS-IS Level 2 node | Junos `lsdist.0` showed the node with hostname `vendor-stimulus`. | RFC 9552 §§5.2–5.3; no topology computation |
+| Controller-originated destination matches | Junos `inetflow.0` and `inet6flow.0` showed `203.0.113.77/32` and `2001:db8:77::/48` with `traffic-rate:0:0` and action `discard`. | RFC 8955 §§4, 7.1, RFC 8956 §§2–3; no traffic test |
+
+### Change and recovery
+
+| Operation | Observation | Protocol boundary |
+|---|---|---|
+| Request IPv4 refresh from all clients; request the reverse from Junos and FRR | The capture showed normal requests and FRR Begin/End-of-Route-Refresh markers in both directions. | RFC 2918 §3, RFC 7313 §4 |
+| Deny the FRR /24 on export, then restore permit | Both vendor tables lost and regained only the test prefix among the checked routes; the default remained. | RFC 4271 §9.1.3 |
+| Withdraw and immediately replace `203.0.113.18/32` | The source sent both messages in one write. Both vendor tables changed from MED 50 to 51. The observation is the final route, not a guarantee of a visible gap. | RFC 4271 §§9.1–9.2 |
+| `rbgp prepare-restart`, then terminate; separately kill rustbgpd | Junos logged plain `6/2` for the planned stop. The kill sent no NOTIFICATION. Junos and SR Linux marked the FRR prefix stale on each stop and cleared it on replay. | RFC 8538 §§3–5, RFC 4724 §4 |
+| Kill FRR `bgpd` with BFD detached | rustbgpd kept the /24 as stale. FRR restarted with the Restart State bit and re-advertised the route; the stale flag cleared. With BFD attached in a separate trial, BFD Down ended retention. | RFC 4724 §§3–4; no claim of forwarding preservation |
+| Isolate Junos, close the daemon socket and reconnect | Junos advertised 45 seconds GR and 90 seconds LLGR. rustbgpd retained `192.0.2.3/32` as stale and then `LLGR_STALE` after its 10-second local GR cap. SR Linux did not offer LLGR and no longer showed the route. | RFC 4724 §4.2, RFC 9494 §§4.2–4.3; not a Junos process reboot or LLGR expiry test |
+
+### Session stops
+
+| Operation on rustbgpd | Wire and client observation | Interpretation |
+|---|---|---|
+| Reset / disable | Junos logged Cease `6/4` / `6/2` with the supplied reason strings. | RFC 4486 §4, RFC 9003 §2 |
+| Lower IPv4 limit to one with two prefixes from FRR | FRR reported Maximum Number of Prefixes Reached (`6/1`). | RFC 4486 §4 |
+| Remove the Junos neighbor by reload | The original run logged Administrative Shutdown (`6/2`). Both scripts now require Hard Reset carrying Peer De-configured (`6/9` with `6/3`). | RFC 4486 §4, RFC 8538 §5 |
+| Re-add with a different expected ASN | Junos logged OPEN error Bad Peer AS (`2/2`). Correcting the ASN restored the session. | RFC 4271 §6.2 |
+| Pause FRR with BFD up | rustbgpd sent Cease `6/10` before the hold timer expired. | RFC 9384 §3 |
+
+The Ceases above used the negotiated Hard Reset wrapper (`6/9`, RFC 8538
+§§3, 5); the table gives the inner code. To isolate the removal result
+without any router image, run
+`python3 tests/interop/scripts/vendor_deconfigure.py target/debug/rustbgpd`
+in an isolated Linux network namespace with loopback up. It sends a fixed
+OPEN without GR and a KEEPALIVE, waits for Established, removes the peer
+by reload and requires an unwrapped Peer De-configured (`6/3`) with no data.
+
 ## Curated leg index
 
 <!-- BEGIN GENERATED: scripts/generate_evidence_index.py -->

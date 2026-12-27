@@ -268,7 +268,7 @@ async fn checkpoint_holds_a_mutation_and_never_fetches_its_successor() {
 #[tokio::test]
 async fn checkpoint_close_preempts_a_later_read() {
     let (mut member, _commands) = control_member();
-    member.handle_read_during_wait(PeerCommand::Stop { reason: None });
+    member.handle_read_during_wait(PeerCommand::disable(None));
     let (reply, mut state) = oneshot::channel();
     member.handle_read_during_wait(PeerCommand::QueryState { reply });
 
@@ -729,7 +729,7 @@ async fn a_close_drain_that_encodes_for_its_group_serves_no_later_command() {
         // envelope and leaves it to the drain.
         member
             .deferred_commands
-            .push_back(PeerCommand::Stop { reason: None });
+            .push_back(PeerCommand::disable(None));
         let state = query(&commands);
         let (reply, refresh) = oneshot::channel();
         commands
@@ -773,7 +773,7 @@ async fn a_close_drain_that_encodes_for_its_group_serves_no_later_command() {
 /// second close queued behind the first adds no budget of its own.
 #[tokio::test(start_paused = true)]
 async fn a_close_drain_cut_off_mid_encode_frees_its_group_within_the_budget() {
-    for second in [PeerCommand::Stop { reason: None }, PeerCommand::Shutdown] {
+    for second in [PeerCommand::disable(None), PeerCommand::Shutdown] {
         let (mut member, commands, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
         let (client, _wire) = connected_stream_pair().await;
         member.test_install_stream(client);
@@ -784,7 +784,7 @@ async fn a_close_drain_cut_off_mid_encode_frees_its_group_within_the_budget() {
         member.outbound_tx.try_send(update).unwrap();
         member
             .deferred_commands
-            .push_back(PeerCommand::Stop { reason: None });
+            .push_back(PeerCommand::disable(None));
         commands.try_send(second).unwrap();
         // Ends the run after a second Stop, too.
         commands.try_send(PeerCommand::Shutdown).unwrap();

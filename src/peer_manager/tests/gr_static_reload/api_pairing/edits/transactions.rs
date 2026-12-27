@@ -15,6 +15,7 @@ mod disable_timeout;
 mod dynamic_limit;
 mod member_without_range;
 mod range_members;
+mod removal_reason;
 mod static_limit;
 mod static_over_member;
 

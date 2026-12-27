@@ -1,5 +1,6 @@
 use super::*;
 use rustbgpd_rib::PeerId;
+use rustbgpd_transport::handle::FinalStop;
 
 /// `reset_peer` retires any pending inbound collision candidate before the
 /// enabled primary receives one `AdministrativeReset`; the peer stays enabled,
@@ -1557,7 +1558,11 @@ fn teardown_logging_session(
         while let Some(command) = command_rx.recv().await {
             match command {
                 PeerCommand::Stop { reason } => {
-                    let _ = log.send((addr, "stop", reason));
+                    let (command, text) = match reason {
+                        FinalStop::Disable(text) => ("disable", text),
+                        FinalStop::PeerDeconfigured => ("deconfigure", None),
+                    };
+                    let _ = log.send((addr, command, text));
                 }
                 PeerCommand::Shutdown => {
                     let _ = log.send((addr, "shutdown", None));
@@ -1739,7 +1744,7 @@ async fn a_peer_leaving_for_good_is_stopped_before_its_shutdown() {
     assert_eq!(
         got,
         vec![
-            (deleted, "stop", None),
+            (deleted, "deconfigure", None),
             (deleted, "shutdown", None),
             (replaced, "replace-graceful", None),
             (downed, "replace-hard", None),
@@ -1783,7 +1788,7 @@ async fn a_disabled_dynamic_peer_released_after_range_removal_is_stopped_before_
     while let Some((_, command, reason)) = log.recv().await {
         got.push((command, reason));
     }
-    assert_eq!(got, vec![("stop", None), ("shutdown", None)]);
+    assert_eq!(got, vec![("deconfigure", None), ("shutdown", None)]);
 }
 
 fn exited_session_peer_handle() -> PeerHandle {

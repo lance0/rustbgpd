@@ -8,6 +8,7 @@ use super::abort_handoff::{GatedRib, established, first, receive, tcp_fails};
 use super::rib_park::counter;
 use super::run_loop::negotiate_graceful_restart;
 use super::*;
+use crate::handle::FinalStop;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Retention {
@@ -107,7 +108,7 @@ async fn a_reset_or_stop_whose_close_drain_raises_cease_8_never_retains() {
         let command_sent = if command == "reset" {
             PeerCommand::AdministrativeReset { reason: None }
         } else {
-            PeerCommand::Stop { reason: None }
+            PeerCommand::disable(None)
         };
         let _ = session.handle_command(command_sent).await;
         rib.release().await;
@@ -159,13 +160,10 @@ async fn a_reset_or_stop_whose_close_drain_raises_cease_8_never_retains() {
 
 /// A final stop (`rbgp neighbor disable`, a config `admin_down`, a deletion)
 /// of a peer that negotiated the N bit ends the session for good on both
-/// sides: Cease / Hard Reset wrapping the Administrative Shutdown and any RFC
-/// 9003 communication (RFC 8538 §5.1, §5.2), then `PeerDown`, for GR and
-/// LLGR. The event and the sent-NOTIFICATION metric report the outer
-/// subcode. Without the N bit the plain Cease/2 is unchanged and already
+/// sides: Cease / Hard Reset wrapping the specific reason and any RFC 9003
+/// communication, then `PeerDown`, for GR and LLGR. The event and the sent
+/// counter report the outer subcode. Without N, the plain Cease already
 /// purges (RFC 4724 §4).
-/// Mutation-red: without the Hard Reset, the N-bit cases send a plain 6/2,
-/// queue `PeerGracefulRestart`, and keep the route as stale.
 #[tokio::test(start_paused = true)]
 async fn a_final_stop_hard_resets_under_notification_gr() {
     let communication = rustbgpd_wire::notification::encode_shutdown_communication("maintenance");
@@ -173,7 +171,15 @@ async fn a_final_stop_hard_resets_under_notification_gr() {
     let mut want = Vec::new();
     for retention in [Retention::Gr, Retention::Llgr] {
         for notification_gr in [true, false] {
-            for reason in [None, Some(communication.clone())] {
+            for (reason, inner_code, inner) in [
+                (FinalStop::Disable(None), 2, &[][..]),
+                (
+                    FinalStop::Disable(Some(communication.clone())),
+                    2,
+                    &communication[..],
+                ),
+                (FinalStop::PeerDeconfigured, 3, &[][..]),
+            ] {
                 let (mut rib, mut session, mut peer) =
                     session_with_one_route(retention, notification_gr).await;
                 let rib_peer = session.rib_peer();
@@ -181,11 +187,7 @@ async fn a_final_stop_hard_resets_under_notification_gr() {
                 session.session_event_tx = Some(event_tx);
                 session.last_error = "prior actionable failure".to_string();
 
-                let _ = session
-                    .handle_command(PeerCommand::Stop {
-                        reason: reason.clone(),
-                    })
-                    .await;
+                let _ = session.handle_command(PeerCommand::Stop { reason }).await;
                 rib.release().await;
 
                 let wire = read_until_notification(&mut peer).await;
@@ -209,7 +211,7 @@ async fn a_final_stop_hard_resets_under_notification_gr() {
                 got.push((
                     retention,
                     notification_gr,
-                    reason.is_some(),
+                    !inner.is_empty(),
                     wire.subcode,
                     wire.data.to_vec(),
                     event.subcode,
@@ -219,25 +221,21 @@ async fn a_final_stop_hard_resets_under_notification_gr() {
                     rib.retained_stale(rib_peer).await,
                     rib.loc_rib_count().await,
                 ));
-                let inner = reason.clone().unwrap_or_default().to_vec();
                 let (subcode, data) = if notification_gr {
-                    let mut data = vec![
-                        NotificationCode::Cease.as_u8(),
-                        cease_subcode::ADMINISTRATIVE_SHUTDOWN,
-                    ];
-                    data.extend_from_slice(&inner);
+                    let mut data = vec![6, inner_code];
+                    data.extend_from_slice(inner);
                     (cease_subcode::HARD_RESET, data)
                 } else {
-                    (cease_subcode::ADMINISTRATIVE_SHUTDOWN, inner)
+                    (inner_code, inner.to_vec())
                 };
                 want.push((
                     retention,
                     notification_gr,
-                    reason.is_some(),
+                    !inner.is_empty(),
                     subcode,
                     data,
                     subcode,
-                    reason.is_some().then(|| "maintenance".to_string()),
+                    (!inner.is_empty()).then(|| "maintenance".to_string()),
                     1.0,
                     vec![("PeerDown", 1)],
                     0,
@@ -528,7 +526,7 @@ async fn a_reset_or_stop_in_any_state_purges_routes_retained_by_an_earlier_close
             let command_sent = if command == "reset" {
                 PeerCommand::AdministrativeReset { reason: None }
             } else {
-                PeerCommand::Stop { reason: None }
+                PeerCommand::disable(None)
             };
             let _ = session.handle_command(command_sent).await;
             rib.release().await;
@@ -903,9 +901,7 @@ async fn a_restarted_session_after_a_final_stop_keeps_graceful_teardowns() {
         for command in ["shutdown", "reconnect stop"] {
             let (mut rib, mut session, mut peer) = session_with_one_route(retention, true).await;
             let rib_peer = session.rib_peer();
-            let _ = session
-                .handle_command(PeerCommand::Stop { reason: None })
-                .await;
+            let _ = session.handle_command(PeerCommand::disable(None)).await;
             rib.release().await;
             let stop_wire = read_until_notification(&mut peer).await.subcode;
 

@@ -190,6 +190,16 @@ fn open() -> OpenMessage {
 }
 
 impl Client {
+    pub(super) async fn expect_deconfigured(&mut self) {
+        crate::peer_manager::tests::collision::expect_cease(
+            &mut self.socket,
+            &mut self.buf,
+            9,
+            &[6, 3],
+        )
+        .await;
+    }
+
     /// The next message, or `None` once the session has ended.
     pub(super) async fn next(&mut self) -> Option<Message> {
         use tokio::io::AsyncReadExt as _;

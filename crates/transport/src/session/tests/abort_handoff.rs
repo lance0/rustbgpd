@@ -1854,7 +1854,7 @@ async fn predecessor_routes_after(
         let command = match command {
             "reset" => PeerCommand::AdministrativeReset { reason: None },
             "bfd" => PeerCommand::BfdDown,
-            "stop" => PeerCommand::Stop { reason: None },
+            "stop" => PeerCommand::disable(None),
             "purgereset" => PeerCommand::PurgeReset,
             "replace" => PeerCommand::ShutdownForReplacement {
                 reason: None,

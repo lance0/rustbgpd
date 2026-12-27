@@ -2760,6 +2760,33 @@ async fn a_reload_adds_the_first_interface_only_neighbor_and_starts_discovery() 
 }
 
 #[tokio::test]
+async fn interface_only_removal_sends_peer_deconfigured() {
+    use super::collision::{expect_cease, mock_open, read_bgp_message, send_bgp_message};
+
+    let mut h = harness(&["swp1"], &[("swp1", 7, true)]);
+    let mut socket = inbound(&mut h, 2, 7).await;
+    let mut buf = BytesMut::new();
+    let mut open = mock_open(Ipv4Addr::new(10, 0, 0, 2));
+    open.capabilities.push(Capability::MultiProtocol {
+        afi: Afi::Ipv6,
+        safi: Safi::Unicast,
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert!(matches!(read_bgp_message(&mut socket, &mut buf).await, Message::Open(_)));
+        send_bgp_message(&mut socket, &Message::Open(open)).await;
+        send_bgp_message(&mut socket, &Message::Keepalive).await;
+        loop {
+            tokio::select! {
+                Some(notice) = h.mgr.session_notify_rx.recv() => h.mgr.handle_session_notification(notice).await,
+                Some(update) = h.rib_rx.recv() => if matches!(update, RibUpdate::PeerUp { .. }) { break; },
+            }
+        }
+    }).await.expect("the interface-only peer establishes");
+    h.reload(config_with("")).await;
+    expect_cease(&mut socket, &mut buf, 3, &[]).await;
+}
+
+#[tokio::test]
 async fn deleting_an_interface_only_neighbor_ends_its_session_and_releases_its_identity() {
     let mut h = harness(&["swp1", "swp2"], &[("swp1", 7, true), ("swp2", 8, true)]);
     h.bind("swp1", Some(endpoint(2, 7))).await;

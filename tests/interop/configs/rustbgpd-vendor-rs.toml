@@ -1,0 +1,92 @@
+config_epoch = 2
+
+[global]
+ebgp_requires_policy = true
+asn = 4200000001
+router_id = "10.203.71.1"
+listen_addresses = ["10.203.71.1", "2001:db8:71::1"]
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[[bfd_profiles]]
+name = "lab"
+min_tx_interval = 500
+min_rx_interval = 500
+multiplier = 3
+
+[policy.definitions.allow]
+default_action = "permit"
+
+[policy.definitions.to-clients]
+default_action = "permit"
+
+[[neighbors]]
+address = "10.203.71.2"
+md5_password = "vendor-fixture"
+remote_asn = 4200000002
+hold_time = 30
+families = ["ipv4_unicast", "ipv6_unicast"]
+import_policy_chain = ["allow"]
+export_policy_chain = ["to-clients"]
+route_server_client = true
+role = "route_server"
+graceful_restart = true
+gr_restart_time = 45
+llgr_stale_time = 90
+add_path = { receive = true, send = true, send_max = 4 }
+
+[[neighbors]]
+address = "2001:db8:71::2"
+md5_password = "vendor-fixture"
+remote_asn = 4200000002
+hold_time = 30
+families = ["ipv4_unicast", "ipv6_unicast"]
+import_policy_chain = ["allow"]
+export_policy_chain = ["to-clients"]
+route_server_client = true
+role = "route_server"
+graceful_restart = true
+gr_restart_time = 45
+
+[[neighbors]]
+address = "10.203.71.3"
+gr_peer_restart_time_max = 10
+remote_asn = 4200000003
+hold_time = 30
+families = ["ipv4_unicast", "ipv6_unicast"]
+import_policy_chain = ["allow"]
+export_policy_chain = ["to-clients"]
+route_server_client = true
+role = "route_server"
+graceful_restart = true
+gr_restart_time = 45
+llgr_stale_time = 90
+add_path = { receive = true, send = true, send_max = 4 }
+
+[[neighbors]]
+address = "10.203.71.4"
+remote_asn = 4200000004
+hold_time = 30
+families = ["ipv4_unicast", "ipv6_unicast"]
+import_policy_chain = ["allow"]
+export_policy_chain = ["to-clients"]
+route_server_client = true
+role = "route_server"
+graceful_restart = true
+gr_restart_time = 45
+llgr_stale_time = 90
+add_path = { receive = true, send = true, send_max = 4 }
+md5_password = "vendor-fixture"
+bfd = { profile = "lab" }
+
+[[neighbors]]
+address = "10.203.71.5"
+remote_asn = 4200000005
+hold_time = 30
+families = ["ipv4_unicast", "ipv6_unicast"]
+import_policy_chain = ["allow"]
+export_policy_chain = ["to-clients"]
+route_server_client = true
+role = "route_server"
