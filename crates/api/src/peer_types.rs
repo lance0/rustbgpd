@@ -156,9 +156,9 @@ pub enum SessionLifecycleEventType {
     Established,
     /// Session left Established.
     Lost,
-    /// Operator enabled a configured peer.
+    /// Peer reported as administratively enabled, including on initial add.
     PeerEnabled,
-    /// Operator disabled a configured peer.
+    /// Peer reported as administratively disabled, including on initial add.
     PeerDisabled,
     /// A max-prefix warning threshold was crossed (once per crossing).
     MaxPrefixWarning,

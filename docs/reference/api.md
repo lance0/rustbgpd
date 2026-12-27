@@ -1509,7 +1509,7 @@ and so have the policy chains, `PolicyService.SetNeighborImportChain` and
 | `AddDynamicNeighbor` | Add a `[[dynamic_neighbors]]` prefix range at runtime; persists the accepted change atomically before returning; a persistence refusal before the runtime change leaves no range, while a final publication failure after the runtime change ends without a gRPC status (fenced, exit 70; the range remains live until restart) |
 | `DeleteDynamicNeighbor` | Remove a dynamic-neighbor range at runtime (stops future accepts; established peers drain on Idle; disabled members are released); waits for the atomic config-file update; a persistence refusal before the runtime change leaves the range, while a final publication failure after removal ends without a gRPC status (fenced, exit 70; the range stays removed and countdowns stay cleared until restart) |
 | `ListDynamicNeighbors` | List configured dynamic-neighbor ranges (prefix, peer group, remote ASN, description) ordered by prefix; supports optional keyset pagination via `page_size` (0 = full list; values above 1000 clamp, trimmed to ~3 MiB) and signed `page_token` / `next_page_token` + `total_count` |
-| `SetGracefulShutdown` | RFC 8326 initiator toggle — attach the `GRACEFUL_SHUTDOWN` community to outbound updates for one peer (or all peers when `address` is empty) and clear with `clear = true`. Returns once the live sessions accepted the toggle. The background refresher submits one request at a time and waits for up to eight replays concurrently. |
+| `SetGracefulShutdown` | Set `enabled = true` to attach the RFC 8326 `GRACEFUL_SHUTDOWN` community to outbound updates for one peer. Set `enabled = false` to clear it (`rbgp gshut --neighbor 192.0.2.2 --clear`). The request applies to all peers only when both `address` and `interface` are empty. Returns once the live sessions accept the toggle. The background refresher submits one request at a time and waits for up to eight replays concurrently. |
 
 `ListNeighbors` and `GetNeighborState` expose `stale=true` when a peer's
 session-state observation is unavailable. The row remains in the inventory;
@@ -4349,13 +4349,18 @@ Unified event types:
 | `BGP_EVENT_TYPE_SESSION_LOST` | FSM left `Established`; severity is `WARNING` |
 | `BGP_EVENT_TYPE_PEER_ADDED` | Peer entered the authoritative managed set; payload carries new state `idle` and the neighbor's exact address and interface. An idle dynamic neighbor kept for Graceful Restart retention stays in the set, so its reconnect emits no second `PEER_ADDED` |
 | `BGP_EVENT_TYPE_PEER_REMOVED` | Peer left the authoritative managed set after session retirement; payload carries no FSM state or role and preserves the neighbor's exact address and interface. For a dynamic neighbor kept for Graceful Restart retention it arrives when the neighbor is deleted, not when its session goes idle |
-| `BGP_EVENT_TYPE_PEER_ENABLED` | Operator enabled a configured peer |
-| `BGP_EVENT_TYPE_PEER_DISABLED` | Operator disabled a configured peer |
+| `BGP_EVENT_TYPE_PEER_ENABLED` | Peer reported as administratively enabled, including at startup or after automatic max-prefix recovery |
+| `BGP_EVENT_TYPE_PEER_DISABLED` | Peer reported as administratively disabled, including at startup or after repeated session crashes |
 | `BGP_EVENT_TYPE_NOTIFICATION_SENT` | The local writer accepted a BGP NOTIFICATION, not necessarily delivered to the peer; payload carries direction, code, subcode, description, session role, and optional RFC 9003 shutdown reason |
 | `BGP_EVENT_TYPE_NOTIFICATION_RECEIVED` | rustbgpd received a BGP NOTIFICATION from the peer; payload carries the same metadata |
 | `BGP_EVENT_TYPE_BFD_SESSION_UP` | BFD session transitioned to Up |
 | `BGP_EVENT_TYPE_BFD_SESSION_DOWN` | BFD session transitioned to Down |
 | `BGP_EVENT_TYPE_BFD_SESSION_STATE_CHANGED` | BFD session changed state; payload carries peer, state, diagnostic, and strict flag |
+
+Adding a configured peer publishes its initial administrative state. Repeating
+`EnableNeighbor` or `DisableNeighbor` also publishes the state again. Neither
+event proves that the state changed or that an operator made a call. For caller
+identity, check the [gRPC audit log](operations.md#grpc-audit-and-resource-guardrails).
 
 A send-hold expiry closes the session without a NOTIFICATION. Look for
 code 8, subcode 0 on the session loss, not a `NOTIFICATION_SENT` event.
