@@ -244,10 +244,10 @@ session whose range has since been narrowed, replaced or removed, as long as a
 transaction leaves the session on the policy it runs and
 [names it in the reply](#which-dynamic-members-are-reset); a targeted policy or
 peer-group RPC, or a reload that changes only policy, still updates it.
-Dynamic-range
-peer-group reassignments and mixed policy/session effective-impact candidates
-remain rejected even though SIGHUP can hot-reconcile some of those shapes
-best-effort.
+A transaction refuses a change to `peer_group` or `remote_asn` on an existing
+dynamic range. Use SIGHUP instead. The new settings apply to future connections.
+Transactions also refuse mixed policy/session effective-impact candidates,
+even though SIGHUP can reconcile some of those changes.
 
 ### Neighbor fields that keep the session
 
@@ -943,7 +943,7 @@ its TCP MD5 password until the restart.
 |---|---|---|
 | `prefix` | reload-applied | Consulted on every inbound TCP accept. |
 | `peer_group` | reload-applied | Inheritance resolves when a passive session promotes to a managed peer. |
-| `remote_asn` | reload-applied | Validated against the OPEN's `my_as` at promotion. |
+| `remote_asn` | reload-applied | Checked against the OPEN's `my_as` at promotion. Use SIGHUP to change the ASN on an existing range. A transaction refuses the edit with `effective neighbor inheritance impact`. |
 | `description` | reload-applied | Metadata. |
 | `bfd` | reload-applied | Adding or removing a range that runs BFD is one sequential SIGHUP. For an added range, the reload opens its BFD socket family before its first effect (failure: rejected, no effect; unacknowledged: fenced); a family opened by a reload that fails later stays open and inert. A removed range's running sessions keep their BFD sessions until they end. Editing `bfd` on an existing range is a BFD member attachment change: the reload generation registers, replaces or removes each running session's single-hop BFD session without a BGP reset, with the generation's preflight and fence. That edit combined with another range change is rejected with its own message. Runtime CRUD carries no `bfd` and cannot delete a range that runs it; config transactions that change a range's `bfd` are rejected. |
 | `tcp_ao` | live (ordered rotation generations) / otherwise restart-required | Append-only non-preferred successors install on SIGHUP; a later SIGHUP may select an installed successor and observation-gate predecessor deprecation in the same generation; a still-later SIGHUP may delete deprecated, unselected MKTs without changing the owner or survivor order. Protected owner/auth/key-order edits and non-deprecated/selected-key deletion remain pinned. A pinned keyring edit holds only `tcp_ao`: the range's other edited fields still apply by their own class on the same reload. Runtime CRUD/transactions remain restart-required. |
