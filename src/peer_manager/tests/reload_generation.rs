@@ -6214,7 +6214,7 @@ peer_group = "edge"
     assert_eq!(resolved.transport_config.peer_scope_id, Some(42));
     assert_eq!(
         resolved.transport_config.remote_addr,
-        "[fe80::5%42]:179".parse().unwrap()
+        format!("[fe80::5%42]:{DIAL_PORT}").parse().unwrap()
     );
     let outcome = harness.apply(&candidate).await;
     assert!(

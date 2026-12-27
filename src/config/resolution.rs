@@ -19,7 +19,7 @@ use super::parse::{
     resolve_chain, resolve_chain_with_store,
 };
 use super::schema::{
-    BGP_PORT, DEFAULT_CONNECT_RETRY_SECS, DEFAULT_DYNAMIC_NEIGHBOR_LIMIT, DEFAULT_HOLD_TIME,
+    DEFAULT_CONNECT_RETRY_SECS, DEFAULT_DYNAMIC_NEIGHBOR_LIMIT, DEFAULT_HOLD_TIME, DIAL_PORT,
     OrrVantage, parse_orr_vantage, validate_orr_vantage_address,
 };
 use super::{
@@ -1247,12 +1247,12 @@ impl Config {
                 })?)
             };
             (
-                SocketAddr::V6(SocketAddrV6::new(v6, BGP_PORT, 0, scope_id.unwrap_or(0))),
+                SocketAddr::V6(SocketAddrV6::new(v6, DIAL_PORT, 0, scope_id.unwrap_or(0))),
                 Some(interface.clone()),
                 scope_id,
             )
         } else {
-            (SocketAddr::new(peer_addr, BGP_PORT), None, None)
+            (SocketAddr::new(peer_addr, DIAL_PORT), None, None)
         };
         let mut transport = TransportConfig::new(peer, remote_addr);
         transport.local_forwarding_state =
