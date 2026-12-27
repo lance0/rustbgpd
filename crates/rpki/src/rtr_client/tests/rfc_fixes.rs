@@ -679,3 +679,58 @@ async fn refused_full_table_is_not_logged_as_a_refused_update() {
         task.abort();
     }
 }
+
+/// A Cache Response of another version is no answer that §7 allows, and no
+/// refusal of the held version either. When it answers the first query of a
+/// new connection, the cache would repeat it for the same Serial Query, so
+/// the client asks for a full table at the held version.
+#[tokio::test(start_paused = true)]
+async fn wrong_version_answer_after_a_reconnect_is_followed_by_a_full_table() {
+    for (held, other) in [(RTR_VERSION_2, RTR_VERSION), (RTR_VERSION, RTR_VERSION_2)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = listener.local_addr().unwrap();
+        let (tx, mut updates) = updates(8);
+        let mut client = RtrClient::new(test_config(server, 60, 5, 3600), tx);
+        client.negotiated_version = held;
+        let task = tokio::spawn(client.run());
+        let table = [
+            RtrPdu::CacheResponse { session_id: 7 },
+            host_prefix(1, 1),
+            RtrPdu::EndOfData {
+                session_id: 7,
+                serial: 100,
+                refresh: 60,
+                retry: 5,
+                expire: 3600,
+            },
+        ];
+        let serial_query = RtrPdu::SerialQuery {
+            session_id: 7,
+            serial: 100,
+        };
+        // The first load, the wrong answer and the full table that recovers.
+        for (query, version) in [
+            (RtrPdu::ResetQuery, held),
+            (serial_query.clone(), other),
+            (RtrPdu::ResetQuery, held),
+        ] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(read_pdu_with_version(&mut stream).await, (held, query));
+            assert!(updates.try_recv().is_err(), "the held data must stay");
+            write_pdus_version(&mut stream, &table, version).await;
+            if version == held {
+                assert!(matches!(
+                    updates.recv().await,
+                    Some(VrpUpdate::FullTable { .. })
+                ));
+            }
+        }
+        // The full table makes updates incremental again.
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(
+            read_pdu_with_version(&mut stream).await,
+            (held, serial_query)
+        );
+        task.abort();
+    }
+}
