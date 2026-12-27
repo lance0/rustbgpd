@@ -469,13 +469,15 @@ fn smallest_keys_after<K: Ord>(
 /// than `after`, ascending, plus the scope's total matching count.
 /// Single pass, O(page) allocation — the same mutation-robust cursor
 /// step as [`smallest_keys_after`], carrying the routes alongside the
-/// keys so no per-key re-lookup is needed.
+/// keys so no per-key re-lookup is needed. Cancellation discards the
+/// partial total and heap without cloning a page.
 pub(super) fn page_routes<'a, F: Fn(&crate::route::Route) -> bool + ?Sized>(
     routes: impl Iterator<Item = &'a crate::route::Route>,
     filter: Option<&F>,
     after: Option<RouteQueryKey>,
     page_size: usize,
-) -> RoutePage {
+    mut canceled: impl FnMut() -> bool,
+) -> Option<RoutePage> {
     /// Max-heap entry ordered by identity key only.
     struct Entry<'a>(RouteQueryKey, &'a crate::route::Route);
     impl PartialEq for Entry<'_> {
@@ -501,7 +503,10 @@ pub(super) fn page_routes<'a, F: Fn(&crate::route::Route) -> bool + ?Sized>(
     // Matching routes strictly past the cursor — tells whether routes
     // remain beyond this page.
     let mut remaining: u64 = 0;
-    for route in routes {
+    for (index, route) in routes.enumerate() {
+        if index != 0 && canceled_at_stride(index, &mut canceled) {
+            return None;
+        }
         #[cfg(test)]
         ROUTE_PAGE_ROWS.with(|rows| rows.set(rows.get() + 1));
         if let Some(filter) = filter
@@ -522,13 +527,16 @@ pub(super) fn page_routes<'a, F: Fn(&crate::route::Route) -> bool + ?Sized>(
             heap.push(Entry(key, route));
         }
     }
+    if canceled() {
+        return None;
+    }
     let routes: Vec<_> = heap
         .into_sorted_vec()
         .into_iter()
         .map(|entry| entry.1.clone())
         .collect();
     let has_more = remaining > routes.len() as u64;
-    RoutePage {
+    Some(RoutePage {
         releasing: [false; 2],
         peer_scope: crate::PeerScope::capture(),
         routes,
@@ -536,7 +544,7 @@ pub(super) fn page_routes<'a, F: Fn(&crate::route::Route) -> bool + ?Sized>(
         has_more,
         version: RoutePageVersion::default(),
         injection: Vec::new(),
-    }
+    })
 }
 /// Full unordered scope scan, O(page) retained references and clones.
 ///
@@ -1725,6 +1733,7 @@ impl RibManager {
             }
             _ => version,
         };
+        let canceled = || reply.is_closed();
         // A grouped member that missed delivery lists what it admitted, the
         // same state unicast export explain reads: its regroup baseline, or
         // a refusal when no admitted record exists.
@@ -1745,12 +1754,15 @@ impl RibManager {
                 // The baseline is unordered, so each page scans it whole;
                 // it exists only until the member's next successful resync.
                 let advertised_filter = filter.map(|filter| self.advertised_filter(peer, filter));
-                let mut page = page_routes(
+                let Some(mut page) = page_routes(
                     baseline.unicast.values(),
                     advertised_filter.as_ref(),
                     after,
                     page_size,
-                );
+                    canceled,
+                ) else {
+                    return;
+                };
                 self.refresh_advertised_fields(scope, &mut page.routes);
                 self.advertised_next_hops(peer, &mut page.routes, Some(baseline));
                 // Advertised rows carry outbound path IDs, so they are not
@@ -1779,7 +1791,7 @@ impl RibManager {
                     .map(|total| (family, total))
             });
         let page = if filter.is_some() && ordered_family.is_none() {
-            match scope {
+            let scanned = match scope {
                 RouteQueryScope::Received { peer: Some(peer) } => {
                     match (self.ribs.get(&peer), prefix_query) {
                         (Some(rib), Some(query)) => {
@@ -1790,19 +1802,20 @@ impl RibManager {
                                 })
                             });
                             if let Some(total) = total {
-                                page_ordered_routes(
+                                Some(page_ordered_routes(
                                     rib.iter_ordered_prefix_from(query.prefix, after).filter(
                                         move |route| filter.is_none_or(|filter| filter(route)),
                                     ),
                                     total,
                                     page_size,
-                                )
+                                ))
                             } else {
                                 page_routes(
                                     rib.iter_ordered_prefix_from(query.prefix, None),
                                     filter,
                                     after,
                                     page_size,
+                                    canceled,
                                 )
                             }
                         }
@@ -1812,6 +1825,7 @@ impl RibManager {
                             filter,
                             after,
                             page_size,
+                            canceled,
                         ),
                     }
                 }
@@ -1838,7 +1852,7 @@ impl RibManager {
                                     )
                                 })
                                 .collect();
-                            page_merged_ordered_routes(iterators, total, page_size)
+                            Some(page_merged_ordered_routes(iterators, total, page_size))
                         } else {
                             page_routes(
                                 self.ribs.values().flat_map(|rib| {
@@ -1847,6 +1861,7 @@ impl RibManager {
                                 filter,
                                 after,
                                 page_size,
+                                canceled,
                             )
                         }
                     } else {
@@ -1857,6 +1872,7 @@ impl RibManager {
                             filter,
                             after,
                             page_size,
+                            canceled,
                         )
                     }
                 }
@@ -1868,6 +1884,7 @@ impl RibManager {
                     filter,
                     after,
                     page_size,
+                    canceled,
                 ),
                 RouteQueryScope::Advertised { peer } => {
                     let advertised_filter =
@@ -1889,9 +1906,15 @@ impl RibManager {
                                         );
                                         filter(&row)
                                     };
-                                    page_routes(routes, Some(&wire_form), after, page_size)
+                                    page_routes(
+                                        routes,
+                                        Some(&wire_form),
+                                        after,
+                                        page_size,
+                                        canceled,
+                                    )
                                 }
-                                None => page_routes(routes, row_filter, after, page_size),
+                                None => page_routes(routes, row_filter, after, page_size, canceled),
                             }
                         }
                         None => page_routes(
@@ -1902,10 +1925,13 @@ impl RibManager {
                             row_filter,
                             after,
                             page_size,
+                            canceled,
                         ),
                     }
                 }
-            }
+            };
+            let Some(page) = scanned else { return };
+            page
         } else {
             let family = ordered_family.and_then(|(family, _)| family);
             let total = |unfiltered: usize| {
