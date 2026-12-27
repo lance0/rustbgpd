@@ -24,6 +24,17 @@ def _need(ok, reason):
         raise ValueError(reason)
 
 
+def exact(sock, size):
+    """Read size bytes. MSG_WAITALL can return early on a socket with a timeout."""
+    data = b""
+    while len(data) < size:
+        part = sock.recv(size - len(data))
+        if not part:
+            raise EOFError(f"{sock.getsockname()} closed after {len(data)} of {size} bytes")
+        data += part
+    return data
+
+
 class _Reader:
     """Each length-delimited field has its own boundary, including nested TLVs."""
 

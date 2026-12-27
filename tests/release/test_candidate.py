@@ -92,6 +92,19 @@ class CandidateTests(unittest.TestCase):
             self.main("--only", "check-model-functions", run=mock.Mock(side_effect=KeyboardInterrupt))
         self.assertEqual(self.checks()["check-model-functions"]["result"], "NOT RUN")
 
+    def test_interrupted_run_keeps_the_failures_it_found(self):
+        name = "package-install"
+        results = mock.Mock(side_effect=[("FAIL", "missing checks"), KeyboardInterrupt])
+        with self.assertRaises(KeyboardInterrupt):
+            self.main("--only", "manual", manual_result=results)
+        row = self.checks()[name]
+        self.assertEqual((row["result"], row["reason"]), ("FAIL", "missing checks"))
+        attempt = json.loads((self.root / row["logs"] / "summary.json").read_text())
+        self.assertEqual(attempt["checks"][name], row)
+        repeat = mock.Mock(return_value=("PASS", "complete"))
+        self.main("--only", "failed", manual_result=repeat)
+        repeat.assert_called_once_with(name, SHA, self.root)
+
     def test_unexpected_error_is_a_failed_check(self):
         status, checks = self.main("--only", "check-model-functions", run=mock.Mock(side_effect=IndexError))
         self.assertEqual((status, checks["check-model-functions"]["result"]), (1, "FAIL"))

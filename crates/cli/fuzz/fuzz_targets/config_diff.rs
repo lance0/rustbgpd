@@ -262,10 +262,11 @@ fn check_diff(a: &Config, b: &Config) {
             "no setting named for {address}"
         );
     }
-    if !diff.has_any_changes() {
+    // A refused candidate is reported as refused, not as changes to apply.
+    if !diff.has_any_changes() && diff.reload_validation_error.is_none() {
         let [mut a, mut b] = [a.clone(), b.clone()];
-        support::sort_order_independent(&mut a);
-        support::sort_order_independent(&mut b);
+        support::normalize(&mut a);
+        support::normalize(&mut b);
         assert_eq!(a, b, "a change was not reported");
     }
 }

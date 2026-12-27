@@ -1,6 +1,6 @@
 //! Shared helpers for the daemon configuration fuzz targets.
 
-use rustbgpd::config::{Config, ConfigTransactionSectionClassification};
+use rustbgpd::config::{Config, ConfigTransactionSectionClassification, Neighbor};
 
 pub const MAX_INPUT: usize = 65_536;
 
@@ -122,16 +122,29 @@ pub fn uses_external_files(source: &str) -> bool {
 }
 
 /// Reverse every configured collection whose order is documented as
-/// presentation-only: named BFD profiles, EVPN L2/L3 rows, and FIB tables.
-pub fn reorder_order_independent(config: &mut rustbgpd::config::Config) {
+/// presentation-only: neighbors, named BFD profiles, EVPN L2/L3 rows, and FIB
+/// tables.
+pub fn reorder_order_independent(config: &mut Config) {
     config.bfd_profiles.reverse();
     config.evpn_instances.reverse();
     config.evpn_ip_vrfs.reverse();
     config.fib_tables.reverse();
+    let mut interface_only = config.neighbors.interface_only().to_vec();
+    config.neighbors.reverse();
+    interface_only.reverse();
+    set_interface_only(config, interface_only);
 }
 
-/// Give those collections one order, to compare what they contain.
-pub fn sort_order_independent(config: &mut rustbgpd::config::Config) {
+fn set_interface_only(config: &mut Config, rows: Vec<Neighbor>) {
+    let addressed = config.neighbors.len();
+    for (slot, row) in config.neighbors.all_mut().skip(addressed).zip(rows) {
+        *slot = row;
+    }
+}
+
+/// Give those collections one order and write out the defaults that a file can
+/// also state explicitly, to compare what two configurations do.
+pub fn normalize(config: &mut Config) {
     fn sort<T: std::fmt::Debug>(rows: &mut [T]) {
         rows.sort_by_cached_key(|row| format!("{row:?}"));
     }
@@ -139,6 +152,19 @@ pub fn sort_order_independent(config: &mut rustbgpd::config::Config) {
     sort(&mut config.evpn_instances);
     sort(&mut config.evpn_ip_vrfs);
     sort(&mut config.fib_tables);
+    let mut interface_only = config.neighbors.interface_only().to_vec();
+    sort(&mut config.neighbors);
+    sort(&mut interface_only);
+    set_interface_only(config, interface_only);
+    state_rfc8212_defaults(config);
+    // Zero worker threads means unset.
+    config.global.worker_threads = config.global.worker_threads.filter(|count| *count != 0);
+}
+
+fn state_rfc8212_defaults(config: &mut Config) {
+    let posture = config.rfc8212_posture();
+    config.config_epoch = Some(posture.config_epoch_effective);
+    config.global.ebgp_requires_policy = Some(posture.policy_effective);
 }
 
 pub fn classification_key(
@@ -155,8 +181,8 @@ pub fn classification_key(
 /// and `--check` share must accept the same self-contained documents and
 /// produce the same effective configuration.
 pub fn check_file_loader_parity(source: &str, from_string: &Result<Config, String>) {
-    let path =
-        std::env::temp_dir().join(format!("rustbgpd-fuzz-config-{}.toml", std::process::id()));
+    let dir = tempfile::tempdir().expect("create a private directory");
+    let path = dir.path().join("config.toml");
     std::fs::write(&path, source).expect("write fuzz config");
     let from_file = Config::load_with_diagnostics(path.to_str().expect("UTF-8 temp path"));
     match (from_string, &from_file) {
@@ -193,9 +219,7 @@ pub fn check_roundtrip(config: &rustbgpd::config::Config) {
     let reloaded = Config::load_toml_with_diagnostics(&document, "persisted-config.toml")
         .expect("the persisted document must reload through the daemon's loader");
     let mut expected = config.clone();
-    let posture = config.rfc8212_posture();
-    expected.config_epoch = Some(posture.config_epoch_effective);
-    expected.global.ebgp_requires_policy = Some(posture.policy_effective);
+    state_rfc8212_defaults(&mut expected);
     assert_eq!(
         reloaded, expected,
         "persisted config differs from the accepted config:\n{document}"

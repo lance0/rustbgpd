@@ -56,13 +56,11 @@ term ok { set med 99; accept }
             for serial, flip in enumerate([False, True, False], 1):
                 start = time.monotonic()
                 if serial == 1:
-                    check(
-                        cache.recv(8, socket.MSG_WAITALL), pack("!BBHI", 2, 2, 0, 8), "reset query"
-                    )
+                    check(wire.exact(cache, 8), pack("!BBHI", 2, 2, 0, 8), "reset query")
                 else:
                     cache.sendall(pack("!BBHII", 2, 0, 1, 12, serial))
                     check(
-                        cache.recv(12, socket.MSG_WAITALL),
+                        wire.exact(cache, 12),
                         pack("!BBHII", 2, 1, 1, 12, serial - 1),
                         "serial query",
                     )

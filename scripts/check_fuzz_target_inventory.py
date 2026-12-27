@@ -287,6 +287,7 @@ EXPECTED_SEED_SHA256 = {
     "crates/cli/fuzz/seeds/config_diff/minimal-pair.toml": "65f46a5a6c1bde38a2652ceece8e8ed950b5e3ddf7d460f59eadce3d30ac53c7",
     "crates/cli/fuzz/seeds/config_diff/minimal.toml": "bdeac6cd5a47366352495f1e07044ef43405c2d5ca988acf6d21e66a2b244e95",
     "crates/cli/fuzz/seeds/config_diff/one-setting-pair.toml": "b5a924d693a29007c2878804b40e91fd71bdc7472873fa6e90d7a63152b6510d",
+    "crates/cli/fuzz/seeds/config_diff/same-settings-pair.toml": "7da06994a68e93b36acfbb83451fbd028517ae01c67c44c4da8f09a73b1acac5",
     # Structured recipes over checked-in fixtures; each file carries a short
     # deterministic mutation program after the shared magic prefix.
     "crates/cli/fuzz/seeds/config_diff/structured-pair-0-0": "db95470ac4d6b2f6d56b9570869d2b37204f58bbaae1ab3eda0619d153a0e3a1",

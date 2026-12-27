@@ -119,6 +119,10 @@ export_policy_chain = ["silent"]
         lab.peers[92].put('v4', PREFIX, self.attrs())
 
     def check(self, lab):
+        # Some changes leave the route's state as it was, so wait for the data too.
+        state, = rpc.RpkiServiceStub(lab.ch).ListCaches(
+            pb.ListRpkiCachesRequest(), timeout=2).caches
+        assert state.accepted.serial == len(self.cache.tables) - 1, state
         rib = rpc.RibServiceStub(lab.ch)
         page = rib.ListReceivedRoutes(pb.ListRoutesRequest(
             neighbor_address=PEER, prefix_filter=ADDRESS,

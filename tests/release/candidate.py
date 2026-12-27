@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import uuid
@@ -588,10 +589,15 @@ def main():
     for name in selected:
         rows[name] = dict(result="NOT RUN", reason="pending", seconds=0)
 
+    saving = threading.Lock()
+
     def save():
-        report = dict(commit=args.commit, model_checks=len(recipes), images=images, checks=rows)
-        (root / "summary.tmp").write_text(json.dumps(report, indent=2) + "\n")
-        (root / "summary.tmp").replace(summary)
+        # Model jobs also save, while the main thread adds images.
+        with saving:
+            report = dict(commit=args.commit, model_checks=len(recipes), images=dict(images), checks=rows)
+            for path in (root / "summary.json", summary):
+                (root / "summary.tmp").write_text(json.dumps(report, indent=2) + "\n")
+                (root / "summary.tmp").replace(path)
 
     # An interrupted run must not leave the results of the run before it.
     save()
@@ -604,7 +610,11 @@ def main():
         except Exception as exc:
             status, reason = "FAIL", f"{type(exc).__name__}: {exc}".splitlines()[0]
         elapsed = round(time.monotonic() - start, 2)
-        rows[name] = dict(result=status, reason=reason, seconds=elapsed, logs=root.name)
+        row = dict(result=status, reason=reason, seconds=elapsed, logs=root.name)
+        if name in manual:
+            row["command"] = manual[name]
+        rows[name] = row
+        save()
         print(f"{name}: {status} ({reason}, {elapsed}s)", flush=True)
 
     def functions():
@@ -626,6 +636,7 @@ def main():
             if name in labs:
                 if rows["build"]["result"] != "PASS":
                     rows[name]["reason"] = "build failed"
+                    save()
                     continue
                 binary = binaries["rustbgpd"][0]
                 if name == "contract":
@@ -646,7 +657,6 @@ def main():
                 record(name, model, root, name)
             elif name in manual:
                 record(name, manual_result, name, args.commit, out)
-                rows[name]["command"] = manual[name]
         for job in jobs:
             job.result()
     try:
@@ -656,7 +666,6 @@ def main():
         for name in selected:
             rows[name].update(result="FAIL", reason=f"checkout changed during the run: {exc}")
     save()
-    shutil.copyfile(summary, root / "summary.json")
     print(f"\n{'Check':36} {'Result':8} {'Seconds':>8}  Logs / next step")
     for name, row in rows.items():
         detail = row.get("logs", "")

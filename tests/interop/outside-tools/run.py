@@ -23,9 +23,8 @@ FAMILIES = ('v4', 'v6')
 
 
 def read(sock):
-    head = sock.recv(19, socket.MSG_WAITALL)
-    assert len(head) == 19, head.hex()
-    return wire.parse_msg(head + sock.recv(int.from_bytes(head[16:18], 'big') - 19, socket.MSG_WAITALL))
+    head = wire.exact(sock, 19)
+    return wire.parse_msg(head + wire.exact(sock, int.from_bytes(head[16:18], 'big') - 19))
 
 
 class State:
