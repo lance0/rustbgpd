@@ -86,7 +86,7 @@ def reason(a, b):
                        for code, value, raw in attributes(block))
     x, y = values(a), values(b)
     codes = sorted({code for code, _, _ in (x - y) + (y - x)})
-    if len(a) == len(b) == 1 and (3 in codes or 14 in codes):
+    if len(a) == len(b) == 1 and codes and set(codes) <= {3, 14}:
         return 'different next hop'
     return 'attributes ' + ','.join(map(str, codes)) if codes else 'attribute pairing'
 

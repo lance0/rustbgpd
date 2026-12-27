@@ -20,6 +20,7 @@ SERVICES = 'slow-rtr restart-rtr bmp stream'.split()
 BURST = 'mtu loss duplicate reorder reset bmp stream'.split()
 CASES = 'loss reorder duplicate mtu down oneway address reset stop cpu memory fds threads full readonly slow removed'.split() + SERVICES
 CASES += ['clock'] * 6
+MARGIN = 65  # seconds for setup, probes and recovery around the fault
 STEPS = [5, -5, 3600, -3600, 86400, -86400]
 
 
@@ -180,7 +181,7 @@ remote_asn = {asn}
         pending = early and (name == 'clock' or crash and seed % 2 == 0)
         if early:
             # A crash must interrupt the trial, so it may not expire before the kill.
-            await api.apply(candidate, f'test-{seed}' if pending else '', timeout=600 if crash else 3)
+            await api.apply(candidate, f'test-{seed}' if pending else '', timeout=int(duration) + MARGIN if crash else 3)
             if not pending:
                 self.text, self.saved = candidate, await self.command('saved')
         if name == 'clock':
@@ -320,6 +321,8 @@ async def main():
     args = parser.parse_args()
     if args.count < 0:
         parser.error('--count must be nonnegative')
+    if (args.duration or 0) + MARGIN > 86400:  # the API's longest confirmation window
+        parser.error(f'--duration must be at most {86400 - MARGIN}')
     lab = Lab()
     await lab.start(args.cold, args.fallback)
     for seed in range(args.start, args.start + args.count):
@@ -334,7 +337,7 @@ async def main():
             duration = args.duration or 1
         elif name == 'clock' and not crash:
             duration = 5.3
-        async with asyncio.timeout(duration + 65):
+        async with asyncio.timeout(duration + MARGIN):
             await lab.history(seed, name, value, duration, crash)
     # A fresh process has already run the reference workload once, just
     # like startup. Repeating it can grow the blocking pool a second time.

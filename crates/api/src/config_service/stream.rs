@@ -95,7 +95,9 @@ impl StreamLimits {
 
 /// Process-wide state shared by every configured listener.
 pub(crate) struct StreamPlanState {
-    directory: tokio::fs::File,
+    /// A sync holds the lock from its blocking thread, so a request that
+    /// gives up on stalled storage cannot be followed by a second sync.
+    directory: Arc<tokio::sync::Mutex<File>>,
     spool_path: PathBuf,
     admission: Arc<Semaphore>,
     admission_gate: Mutex<()>,
@@ -108,6 +110,8 @@ pub(crate) struct StreamPlanState {
     flush_failure: AtomicBool,
     #[cfg(test)]
     spool_ready: tokio::sync::Notify,
+    #[cfg(test)]
+    sync_stall: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 struct PlanTokenBinding {
@@ -185,7 +189,7 @@ impl StreamPlanState {
             ));
         }
         Ok(Arc::new(Self {
-            directory: tokio::fs::File::from_std(directory),
+            directory: Arc::new(tokio::sync::Mutex::new(directory)),
             spool_path,
             admission: Arc::new(Semaphore::new(1)),
             admission_gate: Mutex::new(()),
@@ -198,6 +202,8 @@ impl StreamPlanState {
             flush_failure: AtomicBool::new(false),
             #[cfg(test)]
             spool_ready: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            sync_stall: Mutex::new(None),
         }))
     }
 
@@ -391,10 +397,13 @@ impl StreamPlanState {
         deadline: Instant,
         deadline_message: &'static str,
     ) -> Result<Spool, Status> {
+        let directory = timeout_at(deadline, Arc::clone(&self.directory).lock_owned())
+            .await
+            .map_err(|_| Status::deadline_exceeded(deadline_message))?;
         for _ in 0..8 {
             let name = format!("{SPOOL_PREFIX}{}", Uuid::new_v4().simple());
             match openat(
-                &self.directory,
+                &*directory,
                 name.as_str(),
                 OFlag::O_RDWR
                     | OFlag::O_CREAT
@@ -405,7 +414,7 @@ impl StreamPlanState {
             ) {
                 Ok(fd) => {
                     let file = File::from(fd);
-                    unlinkat(&self.directory, name.as_str(), UnlinkatFlags::NoRemoveDir).map_err(
+                    unlinkat(&*directory, name.as_str(), UnlinkatFlags::NoRemoveDir).map_err(
                         |error| {
                             self.nix_storage_error(
                                 "failed to anonymize streamed config storage",
@@ -415,9 +424,19 @@ impl StreamPlanState {
                     )?;
                     // Without this barrier the name can survive power loss
                     // together with bytes written after unlink.
-                    timeout_at(deadline, self.directory.sync_all())
+                    #[cfg(test)]
+                    let stall = self.sync_stall.lock().unwrap().take();
+                    let sync = tokio::task::spawn_blocking(move || {
+                        #[cfg(test)]
+                        if let Some(stall) = stall {
+                            let _ = stall.recv();
+                        }
+                        directory.sync_all()
+                    });
+                    timeout_at(deadline, sync)
                         .await
                         .map_err(|_| Status::deadline_exceeded(deadline_message))?
+                        .unwrap_or_else(|error| Err(error.into()))
                         .map_err(|error| {
                             self.storage_error("failed to sync streamed config unlink", error)
                         })?;
@@ -2746,6 +2765,22 @@ mod tests {
                 .as_str()
                 .ends_with("outcome=applied_after_operator_wait")
         );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_spool_sync_outlives_its_request_and_blocks_the_next_sync() {
+        let runtime = TempDir::new().unwrap();
+        let state = state_at(runtime.path(), StreamLimits::default());
+        let attempt = |timeout| state.create_spool(Instant::now() + timeout, "too late");
+        let (release, stalled) = std::sync::mpsc::channel();
+        *state.sync_stall.lock().unwrap() = Some(stalled);
+        // Only the first sync stalls. The second attempt must not start one.
+        for _ in 0..2 {
+            let error = attempt(Duration::from_millis(50)).await.err().unwrap();
+            assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
+        }
+        drop(release);
+        attempt(Duration::from_mins(1)).await.unwrap();
     }
 
     #[tokio::test]

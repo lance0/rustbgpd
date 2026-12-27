@@ -219,7 +219,9 @@ def main(out):
     args = parser.parse_args()
     args.bin = args.bin.resolve()
     assert args.samples > 0
-    if not args.library:
+    if args.library:
+        args.library = args.library.resolve()  # the loader does not search the current directory
+    else:
         args.library = out / 'io.so'
         subprocess.run(['cc', '-Wall', '-Werror', '-shared', '-fPIC', '-pthread', HERE / 'io.c',
                         '-o', args.library], check=True)

@@ -69,6 +69,8 @@ def check_mrt(d):
     assert len(new) <= 1, new
     older, newer = sorted(OLD)
     assert (d.out / newer).read_bytes() == OLD[newer]
+    if d.mode == 'trace':
+        assert not (d.out / older).exists(), 'max_files = 2 kept a third dump'
     if (d.out / older).exists():
         assert (d.out / older).read_bytes() == OLD[older]
     else:
