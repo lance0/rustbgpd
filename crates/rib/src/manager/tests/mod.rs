@@ -2269,4 +2269,5 @@ pub(in crate::manager) fn run_shutdown(
 mod add_path_sources;
 mod orr_and_held_first_table;
 mod own_policy_first_table;
+mod resend_at_release_end;
 mod slow_mark_own_table;

@@ -1022,8 +1022,15 @@ fn immediate_orf_mid_release_waits_for_the_complete_table() {
     check_orf_release(&mut manager, &mut output, &expected);
 }
 
+/// The table goes out once and before its End-of-RIB, whether or not a tick
+/// runs before the hold ends.
 #[test]
-fn immediate_orf_mid_stage_survives_until_collision_release() {
+fn immediate_orf_mid_stage_is_handed_to_the_resync_tick() {
+    immediate_orf_mid_stage(false);
+    immediate_orf_mid_stage(true);
+}
+
+fn immediate_orf_mid_stage(tick: bool) {
     use crate::outbound_credit::CHUNK_ROWS;
 
     let waiter = peer_v4(Ipv4Addr::new(192, 0, 2, 93));
@@ -1044,7 +1051,8 @@ fn immediate_orf_mid_stage_survives_until_collision_release() {
         .collect();
     // One pre-arm key, then a full batch counting it. The last key's duplicate
     // in the deferred/announcer merge leaves a poll after the last delivery.
-    // A further delivery would itself mark the forced receiver dirty.
+    // A further delivery would itself mark the forced receiver dirty, and only
+    // the end of the Stage is to do that here.
     receive(&mut manager, &expected[..1]);
     let _survivor = connect(&mut manager, waiter, 1, false, &[], 64);
     let _replacement = connect(&mut manager, waiter, 2, false, &[], 64);
@@ -1073,11 +1081,17 @@ fn immediate_orf_mid_stage_survives_until_collision_release() {
     drain_unicast_release(&mut manager);
     assert!(manager.selection_convergence_held(V4));
     assert!(manager.force_outbound_peers.contains(&target));
-    assert!(!manager.dirty_peers.contains(&target));
-    assert!(output.is_empty(), "non-terminal Stage sent the ORF table");
+    assert!(
+        manager.dirty_peers.contains(&target),
+        "no tick runs the resend that waited for the Stage"
+    );
+    assert!(output.is_empty(), "the Stage itself sent the ORF table");
+    if tick {
+        drain_resync_ticks(&mut manager);
+        assert!(!output.is_empty(), "the table waits for the hold");
+    }
+    assert!(manager.selection_convergence_held(V4));
 
-    // Drive the selection transition alone: an intervening ordinary
-    // distribution pass could consume the force and mask a lost wakeup.
     assert!(
         manager
             .selection_deferral_begin_route_refresh(waiter, 1, V4)
