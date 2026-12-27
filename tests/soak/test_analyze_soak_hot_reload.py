@@ -66,11 +66,11 @@ class Run:
                 self.log += log_line("ERROR", "SIGHUP reload rejected without runtime effect", int(t) + 1)
             self.events.append(event)
         for kind in [*KINDS, "source"]:
-            self.events.append({"t": start, "event": "client", "kind": kind, "what": "return", "tables": [{"u": [1, 2], "v": [1, 2], "e": [1, 2]}]})
-            self.events.append({"t": start, "event": "client", "kind": kind, "what": "slow", "unread": [9000]})
+            self.events.append({"t": start, "event": "client", "kind": kind, "what": "return", "start": start, "tables": [{"u": [1, 2], "v": [1, 2], "e": [1, 2]}]})
+            self.events.append({"t": start, "event": "client", "kind": kind, "what": "slow", "start": start, "unread": [9000]})
         clients = {a: [k, 100, 100] for a, k in soak.CLIENTS.items()}
         self.events.append({"t": start, "event": "quiet", "round": number, "seconds": 8, "equal": True, "clients": clients, "fewest_prefixes": 12500})
-        self.events.append({"t": start, "event": "round", "round": number})
+        self.events.append({"t": start + 200, "event": "round", "round": number, "start": start})
 
     def ops(self, name):
         return [e for e in self.events if e["event"] == "op" and e["op"] == name]
@@ -145,6 +145,60 @@ class HotReloadAnalyzer(unittest.TestCase):
                     self.fails(run, "operations", "daemon_log")
                 else:
                     self.fails(run, "operations", *(["policy_changes"] if name in FLIPPING else []))
+
+    def test_activity_that_stops(self):
+        """Every round ran in the first third of the window; the probes went on."""
+        for going_on in (None, "client", "op"):
+            run = Run()
+            run.events, end = run.events[:1], run.events[-1]
+            run.log = log_line("INFO", "daemon started", START)
+            for number in range(1, ROUNDS + 1):
+                run.round(number, START + (number - 1) * SECONDS / ROUNDS / 3)
+            if going_on:
+                event = next(e for e in run.events if e["event"] == going_on)
+                run.events += [{**event, "t": t, "start": t, "end": t} for t in range(START + SECONDS // 3, START + SECONDS, 300)]
+            run.events.append(end)
+            gaps = self.fails(run, "progress")["gates"]["progress"]["value"]
+            self.assertEqual({k for k, v in gaps.items() if v > 900},
+                             {None: {"operations", "clients"}, "client": {"operations"}, "op": {"clients"}}[going_on])
+
+    def test_uneven_rounds(self):
+        """Extra events of one round do not stand in for missing ones of another."""
+        def move(run, match, count=1):
+            first, second = [e for e in run.events if e["event"] == "round"][4:6]
+            moved = [e for e in run.events if match(e) and e["start"] >= second["start"]][:count]
+            self.assertEqual(len(moved), count)
+            for e in moved:
+                e.update(start=first["start"] + 1, t=first["start"] + 2)
+            return second["round"]
+
+        run = Run()
+        number = move(run, lambda e: e.get("op") == "confirm")
+        self.assertEqual(self.fails(run, "operations")["gates"]["operations"]["missing"], [[number, "confirm"]])
+        run = Run()
+        number = move(run, lambda e: e.get("kind") == "vpn" and e["what"] == "return")
+        self.assertEqual(self.fails(run, "clients_return")["gates"]["clients_return"]["missing"], [[number, "vpn"]])
+        run = Run()
+        move(run, lambda e: e.get("kind") == "vpn" and e["what"] == "slow")
+        self.assertEqual(run.verdict()[0], 0)  # one round may lack it, two may not
+        move(run, lambda e: e.get("kind") == "vpn" and e["what"] == "slow" and e["start"] > START + 6 * SECONDS / ROUNDS - 1)
+        self.fails(run, "clients_slow")
+
+    def test_first_round_without_a_rollback(self):
+        for number in (0, 1):
+            run = Run()
+            run.events.remove(run.ops("rollback")[number])
+            if number:
+                self.fails(run, "operations")
+            else:
+                self.assertEqual(run.verdict()[0], 0)
+
+    def test_policy_changes_that_stop(self):
+        run = Run()
+        late = [e for e in run.events if e["event"] == "op" and e["start"] >= START + SECONDS / 2]
+        for e in late:
+            e["flips"].pop("evpn", None)
+        self.fails(run, "policy_changes")
 
     def test_policy_change_without_moved_rows(self):
         run = Run()
@@ -237,6 +291,33 @@ class HotReloadAnalyzer(unittest.TestCase):
             run = Run()
             spoil(run)
             self.assertEqual(run.verdict()[0], 2)
+
+
+class Runner(unittest.TestCase):
+    def test_cleanup_kills_a_stopped_driver(self):
+        """A stopped driver ignores SIGTERM; it and its daemon must go, and the cleanup must end."""
+        with tempfile.TemporaryDirectory() as folder:
+            body = f"""
+source {HERE}/run-soak-hot-reload.sh
+sleep() {{ :; }}
+finish_flagship_cleanup() {{ :; }}
+trap cleanup EXIT
+mkfifo {folder}/pipe
+setsid bash -c 'command sleep 60 & echo $! >{folder}/pipe; wait' >/dev/null 2>&1 &
+DRIVER_PID=$!
+DRIVER_GROUP=$!
+read -r daemon <{folder}/pipe
+kill -STOP "$DRIVER_PID"
+echo "$daemon" "$DRIVER_PID"
+exit 143
+"""
+            p = subprocess.run(["bash", "-c", body], capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual(p.returncode, 143, p.stderr)
+        pids = p.stdout.split()[:2]
+        self.assertEqual(len(pids), 2)
+        for pid in pids:
+            stat = Path(f"/proc/{pid}/stat")
+            self.assertTrue(not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z", pid)
 
 
 class Driver(unittest.TestCase):

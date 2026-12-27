@@ -69,13 +69,14 @@ cleanup() {
     trap - EXIT
     trap '' INT TERM
     set +e
-    # The driver stops its daemons on SIGTERM.
+    # The driver stops its daemons on SIGTERM. One that hangs gets 20 seconds.
     if [[ -n $DRIVER_PID ]]; then
         kill -TERM "$DRIVER_PID" 2>/dev/null
-        wait "$DRIVER_PID" 2>/dev/null
+        for _ in $(seq 1 200); do kill -0 "$DRIVER_PID" 2>/dev/null || break; sleep 0.1; done
     fi
     # A driver that was killed leaves its daemons and its probe behind.
     [[ -n $DRIVER_GROUP ]] && kill -KILL -- "-$DRIVER_GROUP" 2>/dev/null
+    [[ -n $DRIVER_PID ]] && wait "$DRIVER_PID" 2>/dev/null
     [[ -n $WORK && -d $WORK ]] && rm -rf -- "$WORK"
     ((rc == 0)) || log "FAILED rc=$rc — artifacts preserved in $RUN_DIR"
     if ! finish_flagship_cleanup "$rc" "$RUN_INTERRUPTED"; then

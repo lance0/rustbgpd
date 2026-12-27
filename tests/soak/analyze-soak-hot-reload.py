@@ -112,6 +112,18 @@ class PlannedErrors:
         return False
 
 
+def absent(rounds: list[dict], events: list[dict], wanted: set, keys, window: int = 1) -> list:
+    """(last round, key) wherever `window` completed rounds in a row have no event with a wanted key."""
+    out, missed = [], Counter()
+    for r in rounds:
+        seen = {k for e in events if r["start"] <= e["start"] and e["t"] <= r["t"] for k in keys(e)}
+        for k in sorted(wanted):
+            missed[k] = 0 if k in seen else missed[k] + 1
+            if missed[k] >= window:
+                out.append((r["round"], k))
+    return out
+
+
 def policy_changes(ops: list[dict], slice_rows: dict) -> Counter:
     """(operation, kind of client, direction) of each export-policy change that moved rows on the wire."""
     out: Counter = Counter()
@@ -175,23 +187,36 @@ def analyze(run: Path, meta: dict, events: list[dict], probe: list[dict], rows: 
     # What the run did.
     least = max(1, int(meta["soak_seconds"] / meta["round_limit_sec"]))
     gates["rounds"] = gate(len(rounds), len(rounds) >= least, limit=least)
-    done = Counter(o["op"] for o in ops if not o.get("skipped"))
-    gates["operations"] = gate(dict(done), all(done[k] >= max(1, len(rounds)) for k in OPERATIONS - {"rollback"})
-                               and done["rollback"] >= max(1, len(rounds) - 1), limit="each at least once in a round")
-    returned = Counter(c["kind"] for c in clients if c["what"] == "return")
-    slow = Counter(c["kind"] for c in clients if c["what"] == "slow" and max(c["unread"], default=0) >= 4096)
-    gates["clients_return"] = gate(dict(returned), all(returned[k] >= max(1, len(rounds)) for k in KINDS | {"source"}),
-                                   limit="each kind at least once in a round")
-    gates["clients_slow"] = gate(dict(slow), all(slow[k] >= max(1, len(rounds) // 2) for k in KINDS),
-                                 limit="each kind with 4,096 unread bytes at least in every second round")
-    changes = policy_changes(ops, start[0]["slice_rows"] if start else {})
+    # Totals alone would pass a run that did its work early. A run without an end fails the gate `complete`.
+    last = end[0]["t"] if end else max((e["t"] for e in events), default=0)
+    gaps = {name: longest_gap(times, start[0]["t"], last) if start else None
+            for name, times in (("operations", [o["end"] for o in ops]), ("clients", [c["t"] for c in clients]))}
+    gates["progress"] = gate(gaps, start and max(gaps.values()) <= meta["round_limit_sec"], limit=meta["round_limit_sec"])
+    finished = [o for o in ops if not o.get("skipped")]
+    missing = [x for x in absent(rounds, finished, OPERATIONS, lambda o: [o["op"]]) if x != (1, "rollback")]
+    done = Counter(o["op"] for o in finished)
+    gates["operations"] = gate(dict(done), rounds and done.keys() >= OPERATIONS and not missing, missing=missing[:10],
+                               limit="each in every completed round; the first one may have no config to roll back to")
+    back = [c for c in clients if c["what"] == "return"]
+    returned = Counter(c["kind"] for c in back)
+    missing = absent(rounds, back, KINDS | {"source"}, lambda c: [c["kind"]])
+    gates["clients_return"] = gate(dict(returned), rounds and not missing, missing=missing[:10], limit="each kind in every completed round")
+    held = [c for c in clients if c["what"] == "slow" and max(c["unread"], default=0) >= 4096]
+    slow = Counter(c["kind"] for c in held)
+    missing = absent(rounds, held, KINDS, lambda c: [c["kind"]], 2)
+    gates["clients_slow"] = gate(dict(slow), rounds and slow.keys() >= KINDS and not missing, missing=missing[:10],
+                                 limit="each kind with 4,096 unread bytes in any two completed rounds in a row")
+    slice_rows = start[0]["slice_rows"] if start else {}
+    changes = policy_changes(ops, slice_rows)
     cells = {f"{o} {k} {d}": changes[o, k, d] for o in sorted(FLIPPING) for k in sorted(KINDS) for d in ("deny", "permit")}
     by_kind = {f"{k} {d}": sum(n for (_, a, b), n in changes.items() if (a, b) == (k, d)) for k in sorted(KINDS) for d in ("deny", "permit")}
     each = len(rounds) // 8
+    missing = absent(rounds, ops, {*by_kind}, lambda o: [f"{k} {d}" for _, k, d in policy_changes([o], slice_rows)], 4)
     gates["policy_changes"] = gate(
         {"by_kind": by_kind, "rarest": sorted(cells.items(), key=lambda x: x[1])[:8]},
-        min(by_kind.values()) >= max(1, len(rounds)) and min(cells.values()) >= each,
-        limit=f"each direction for each kind once in a round; each operation, kind and direction {each} times",
+        min(by_kind.values()) >= max(1, len(rounds)) and min(cells.values()) >= each and not missing, missing=missing[:10],
+        limit=f"each direction for each kind as often as there are rounds, and in any four rounds in a row; "
+        f"each operation, kind and direction {each} times",
     )
 
     # Paged work. A changed row can follow its old version before End-of-RIB only if the table went out in parts.
