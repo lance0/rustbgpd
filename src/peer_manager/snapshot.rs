@@ -337,7 +337,7 @@ fn manager_peer_info(
         rfc8212_import_policy,
         rfc8212_export_policy,
         // The configured mode comes from the neighbor record; see
-        // `PeerManager::apply_configured_identity`.
+        // `PeerManager::complete_manager_snapshot`.
         remote_asn_mode: rustbgpd_api::peer_types::RemoteAsnMode::Numeric,
         negotiated_remote_asn: None,
         interface_only: None,
@@ -917,7 +917,12 @@ impl PeerManager {
             apply_max_prefix_latch(&mut info, &latch.error, latch.deadline);
         }
         apply_session_crash(&mut info, self.session_crash_error(peer));
-        self.apply_configured_identity(&mut info, peer, &self.non_numeric_remote_asn_modes());
+        self.complete_manager_snapshot(
+            &mut info,
+            peer,
+            managed,
+            &self.non_numeric_remote_asn_modes(),
+        );
         Some(info)
     }
 
@@ -949,7 +954,7 @@ impl PeerManager {
                 apply_max_prefix_latch(&mut info, &latch.error, latch.deadline);
             }
             apply_session_crash(&mut info, self.session_crash_error(peer));
-            self.apply_configured_identity(&mut info, peer, &modes);
+            self.complete_manager_snapshot(&mut info, peer, managed, &modes);
             infos.push(info);
         }
         infos.extend(self.unbound_interface_only_infos());
@@ -988,16 +993,22 @@ impl PeerManager {
             .collect()
     }
 
-    /// Fill the parts of a row the configuration owns: the `remote_asn` mode
-    /// from `modes` (numeric for a dynamic neighbor), and the discovery state
-    /// of an interface-only neighbor's bound peer.
-    pub(super) fn apply_configured_identity(
+    /// Fill configured identity and any lifetime totals missing from the
+    /// session reply. Detached rows capture the fallback at admission:
+    /// a replacement may own the same metric label by the reply deadline.
+    pub(super) fn complete_manager_snapshot(
         &self,
         info: &mut PeerInfo,
         peer: &PeerKey,
+        managed: &ManagedPeerState,
         modes: &RemoteAsnModes,
     ) {
         use rustbgpd_api::peer_types::{InterfaceOnlyState, NeighborDiscoveryState, RemoteAsnMode};
+        if info.stale {
+            (info.messages_received, info.messages_sent) = self
+                .metrics
+                .peer_message_totals(&managed.transport_config.peer_label());
+        }
         // A bound interface-only peer's stanza has no address; no static
         // neighbor may share its interface.
         info.remote_asn_mode = if modes.is_empty() {
@@ -1075,7 +1086,7 @@ impl PeerManager {
                 .map(|(peer, managed, permit)| DetachedPeerRow {
                     info: {
                         let mut info = manager_peer_info(peer, managed, ebgp_requires_policy);
-                        self.apply_configured_identity(&mut info, peer, &modes);
+                        self.complete_manager_snapshot(&mut info, peer, managed, &modes);
                         info.bmp_identity_excluded = self.bmp_excluded.contains(peer);
                         info
                     },

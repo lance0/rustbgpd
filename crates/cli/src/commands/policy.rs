@@ -2805,6 +2805,18 @@ fn print_statement_details(s: &proto::PolicyStatement, indent: &str) -> Result<(
     if let Some(p) = &s.match_as_path {
         outln!("{indent}match_as_path={p}")?;
     }
+    for (name, bound) in [
+        ("match_as_path_length_ge", s.match_as_path_length_ge),
+        ("match_as_path_length_le", s.match_as_path_length_le),
+        ("match_local_pref_ge", s.match_local_pref_ge),
+        ("match_local_pref_le", s.match_local_pref_le),
+        ("match_med_ge", s.match_med_ge),
+        ("match_med_le", s.match_med_le),
+    ] {
+        if let Some(value) = bound {
+            outln!("{indent}{name}={value}")?;
+        }
+    }
     if let Some(n) = &s.match_neighbor_set {
         outln!("{indent}match_neighbor_set={n}")?;
     }

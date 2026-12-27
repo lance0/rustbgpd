@@ -19,6 +19,57 @@ fn run(addr: &str, args: &[&str]) -> std::process::Output {
 }
 
 #[test]
+fn repeated_family_filters_fail_before_connection() {
+    let directory = tempfile::tempdir().unwrap();
+    let addr = format!(
+        "unix://{}",
+        directory.path().join("no-server.sock").display()
+    );
+    for (view, outer, inner) in [
+        ("vpn", "vpnv4", "vpnv6"),
+        ("vpn", "vpnv4", "vpnv4"),
+        ("labeled", "labeled-v4", "labeled-v6"),
+        ("labeled", "labeled-v4", "labeled-v4"),
+        ("bgpls", "linkstate", "linkstate_vpn"),
+        ("bgpls", "linkstate", "linkstate"),
+    ] {
+        let out = run(&addr, &["rib", "-a", outer, view, "-a", inner]);
+        // Cross-scope validation is after parsing, before transport.
+        assert_eq!(out.status.code(), Some(1), "{view}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("--family may be specified"),
+            "{out:?}"
+        );
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_family_continuation_does_not_deny_earlier_matches() {
+    let server = test_support::spawn_mock_server(None).await;
+    server.state.list_vpn_page_response.lock().await.total_count = 1;
+    server
+        .state
+        .list_labeled_page_response
+        .lock()
+        .await
+        .total_count = 1;
+    server.state.list_rtc_page_response.lock().await.total_count = 1;
+    for view in ["vpn", "labeled", "rtc"] {
+        let out = run(
+            &server.addr,
+            &["rib", view, "--limit", "1", "--page-token", "cursor"],
+        );
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            text.contains("No further") && text.contains("Total matching rows: 1"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn family_page_peer_errors_precede_endpoint_connection() {
     let directory = tempfile::tempdir().unwrap();
     let addr = format!(

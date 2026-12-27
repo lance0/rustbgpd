@@ -102,7 +102,8 @@ the affected bundle section incomplete. Its effective-config export has a
 separate 30-minute-and-30-second allowance for the server's supported large
 configuration operation and response transfer. This is a per-call limit, not
 a 30-second limit on the whole doctor command. `rbgp config effective` uses
-the same allowance.
+the same allowance. For `--pre-upgrade`, the timestamps bracket separate
+observations. A passing result does not prevent a new transaction.
 
 Runtime-only mutations wait up to 11 minutes: neighbor session controls,
 `gshut`, route injection, EVPN runtime controls and `shutdown`. Peer-manager

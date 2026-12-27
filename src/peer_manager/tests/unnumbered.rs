@@ -2588,6 +2588,41 @@ async fn a_staged_transaction_defers_an_ra_binding() {
 // the RPCs all replace `current_config`; the owner reconciles its ports to it.
 // ---------------------------------------------------------------------------
 
+#[tokio::test]
+async fn stale_totals_follow_the_installed_session_during_owner_change() {
+    let mut mgr = test_peer_manager();
+    let mut config = make_config(IpAddr::V6(ll(2)), 65002);
+    config.interface = Some("swp1".into());
+    config.scope_id = Some(7);
+    mgr.add_peer_with_admin_state(config, false, false)
+        .await
+        .unwrap();
+    let peer = swp1_key(2);
+    let installed = mgr.peers[&peer].transport_config.peer_label();
+    // Reload publishes the new configuration before retiring the static peer.
+    mgr.current_config = config_with(&port_stanza("swp1", ""));
+    let latest = mgr.peer_metric_label(&peer);
+    assert_eq!(installed, "fe80::2%swp1");
+    assert_eq!(latest, "interface:swp1");
+    mgr.metrics.record_message_received(&installed, "update");
+    mgr.metrics.record_message_sent(&latest, "update");
+    mgr.peers[&peer].handle().abort_for_transport_safety();
+    let single = mgr.get_peer_info(&peer).await.unwrap();
+    let listed = mgr.list_peers().await;
+    mgr.operator_rx = Some(mpsc::channel(4).1);
+    let (reply, detached) = oneshot::channel();
+    assert!(mgr.detach_list_peers(reply).is_ok());
+    let detached = detached.await.unwrap();
+    for row in [
+        &single,
+        listed.iter().find(|r| r.address == peer.address).unwrap(),
+        detached.iter().find(|r| r.address == peer.address).unwrap(),
+    ] {
+        assert!(row.stale);
+        assert_eq!((row.messages_received, row.messages_sent), (1, 0));
+    }
+}
+
 /// An interface-only neighbor stanza (`remote_asn = "external"` unless
 /// `extra` sets it).
 fn port_stanza(name: &str, extra: &str) -> String {

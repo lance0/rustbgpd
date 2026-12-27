@@ -1835,10 +1835,9 @@ while a runtime-config settlement owner (a transaction, neighbor or FIB
 change, or SIGHUP reload) is still settling; when the named file resolves to
 a different RFC 8212 epoch/posture than the live daemon runs; and whenever
 the evidence is unavailable, denied, or unimplemented. It never confirms,
-aborts, rewrites, or stops anything, and a green result is dated
-(`Pre-upgrade observation as of unix <t>` in text output,
-`observed_at_unix_seconds` in JSON): it is an observation at one instant, not a fence —
-a transaction can start after it. Continue with the coordinated stop,
+aborts, rewrites, or stops anything. The checks sample the daemon at
+different times. A transaction can start after its status check, even
+before doctor finishes. Continue with the coordinated stop,
 verify the service is inactive, then repeat the candidate `--check --strict`
 and any offline authority checks before installing. See
 [the check reference](#pre-upgrade-checks).
@@ -2029,8 +2028,8 @@ client uses `retry_interval`. BGP sessions and the other caches are not touched.
 whose client keeps restarting shows `bgp_rpki_cache_connected` at `0` and
 loses its data at the expire like any unreachable cache.
 
-`rbgp doctor` reports any panic report as `crashes.recent` FAIL, "the daemon
-has crashed recently", so it also flags a recovered RTR client panic while the
+`rbgp doctor` reports any panic report as `crashes.recent` FAIL,
+so it also flags a recovered RTR client panic while the
 daemon kept running. Tell the two apart by the report's `location` and by the
 daemon: a recovered client panic has a non-zero
 `bgp_rpki_rtr_client_restarts_total{cache}`, the ERROR log above with that
@@ -5002,6 +5001,10 @@ rather than reporting that every scope denies ASPA-invalid routes. Missing or un
 evidence is yellow, including `UNIMPLEMENTED` from an older daemon, and these warnings
 retain exit status 0.
 
+Doctor uses retained session transitions to estimate time in state. When
+the history cannot establish when a peer entered its current state, doctor
+reports an unknown duration instead of diagnosing a stuck session by age.
+
 Doctor treats a present max-prefix restart countdown, including `0ms`, as an
 intentional yellow hold-down rather than a stuck-session failure; stale
 session evidence still takes precedence. An active outbound prefix-limit
@@ -5112,6 +5115,15 @@ container, gets the same `skip` treatment with "run doctor inside the daemon's
 mount namespace"; doctor does not read through `/proc/<pid>/root` for these
 checks.
 
+A local panic report fails doctor (exit 2) even if doctor cannot read it or
+it exceeds the bundle size limit. If doctor cannot inspect the crash directory
+and detects no reports, it warns (exit 0 if nothing else fails). See
+`sections.crashes` in the bundle manifest for the inventory result.
+
+A peer held down after repeated session crashes fails doctor once a matching
+hold is at least two minutes old. The hold can predate the replacement
+session. Without reliable timing evidence, doctor warns instead.
+
 On Linux, local process limits and config freshness belong only to the peer
 identified by the connected Unix-domain socket. Doctor checks the process start
 time before using `/proc` evidence and refreshes identity on reconnect. Config
@@ -5153,9 +5165,8 @@ addresses only, never copied into the bundle.
 
 `rbgp doctor --pre-upgrade CONFIG` adds three read-only checks against
 `CONFIG`, the file the upgraded daemon will boot, under the same 0/1/2 exit
-contract. Green is an observation at one instant, never a maintenance fence;
-missing evidence is red, never green. The mode resolves nothing on the
-operator's behalf.
+contract. Green means the separate samples passed, not that they all held
+at once. Missing evidence is red. Doctor takes no maintenance lock.
 
 | Check | Evidence | Red when |
 |-------|----------|----------|
@@ -5163,10 +5174,12 @@ operator's behalf.
 | `upgrade.settlement` | `bgp_runtime_config_settlement_active` from the metrics doctor already collects; the daemon emits it only while an owner is live or recovery-fenced | any series is `1` (wait for the transaction, neighbor or FIB change, or SIGHUP reload to settle; a `fence_reason` other than `none` means an exit-70 restart is coming); the metrics RPC failed |
 | `upgrade.posture` | `CONFIG` and the daemon's effective config, both resolved with the `config_epoch` omitted-versus-explicit rules | the effective epoch/posture pair differs (restarting on the file changes RFC 8212 behavior: keep it only with explicit policy on every eBGP direction, or restore the live tuple after the stop: `pin-legacy` writes `(1, false)`, `prepare-secure` writes `(2, true)`; other tuples require setting `config_epoch` and `[global] ebgp_requires_policy` explicitly. Repeat candidate `--check --strict` after any rewrite); `CONFIG` is unreadable or invalid; the effective config is unavailable |
 
-`--json` output gains a `pre_upgrade` object (`candidate_config`,
-`observed_at_unix_seconds`, `ok`) and the manifest a `pre_upgrade` section;
-human output ends with the dated observation and the next step. Nothing else
-in the doctor output changes outside the mode.
+In `--json`, the `pre_upgrade` object includes `candidate_config`, `ok`,
+`observation_started_at_unix_seconds` and `observed_at_unix_seconds`. The
+timestamps bound the checks that contribute to `ok`, including local
+freshness and crash checks. The bundle manifest reports that window in
+`sections.pre_upgrade`. The end time is not a second check of the
+transaction status.
 
 ```
 rustbgpd-doctor-<ts>/
@@ -5345,7 +5358,8 @@ The same captured value appears as `Peer Source` in
 
 A stale row, whose session did not answer in time or has just ended, still
 reports the neighbor's lifetime flap, UPDATE, NOTIFICATION, OTC and policy
-counters. Its total message counts read 0 until a session answers again.
+counters, including total messages received and sent. These totals do not
+prove the session is still running. A retention-only row has no live session.
 
 Neighbor detail includes an Effective Posture block for the resolved running
 NEXT_HOP ownership, RFC 1997 interpretation, RFC 8097 Origin Validation State
