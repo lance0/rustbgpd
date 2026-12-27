@@ -2666,6 +2666,7 @@ impl RibManager {
         self.orf_eor_cap_passed.remove(&peer);
         self.dirty_peers.remove(&peer);
         self.dirty_since.remove(&peer);
+        self.held_policy_since.remove(&peer);
         // A forced resync is owed to the session whose channel it could not
         // reach; the next registration's initial table already sends it all.
         self.force_outbound_peers.remove(&peer);

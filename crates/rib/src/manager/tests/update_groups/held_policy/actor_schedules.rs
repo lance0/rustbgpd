@@ -477,6 +477,9 @@ async fn collision_failback(deny_old_route: bool, restore: bool) {
         session_id: 2,
     })
     .unwrap();
+    let (reply, mut waiting) = oneshot::channel();
+    tx.try_send(RibUpdate::QueryOutboundConvergence { reply })
+        .unwrap();
     for _ in 0..POLLS {
         turn(actor.as_mut()).await;
         a.read(&mut fleet.receivers[0]);
@@ -484,6 +487,8 @@ async fn collision_failback(deny_old_route: bool, restore: bool) {
             break;
         }
     }
+    let waiting = waiting.try_recv().unwrap();
+    assert_eq!(waiting.pending_peers, 1, "A still holds its old routes");
     if deny_old_route {
         assert_eq!(a.markers, 1, "A never received its marker on failback");
         assert!(

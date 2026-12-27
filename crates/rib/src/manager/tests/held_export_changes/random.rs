@@ -1,6 +1,7 @@
 //! Random histories: VPN and unicast routes, route target interest, policies
 //! and sessions change while some of the four families are held. At the end
-//! every client has what a client that joins then gets.
+//! every client has what a client that joins then gets. Until then a client
+//! with a route that its policy denies is pending.
 
 use super::*;
 
@@ -66,10 +67,15 @@ struct History {
     /// Clients that gave up an interest in a held family while they were up
     /// to date and had no record.
     unrecorded: usize,
+    /// The clients take only unicast routes, so that a policy change can move
+    /// a whole update group in a hold.
+    unicast: bool,
+    /// How often a client that waits for a hold had a route its policy denies.
+    denied_in_hold: usize,
 }
 
 impl History {
-    fn new(seed: u64) -> Self {
+    fn new(seed: u64, unicast: bool) -> Self {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let (_tx, rx) = mpsc::channel(1);
         let mut manager = RibManager::new(
@@ -93,8 +99,11 @@ impl History {
             1 => (manager.pending_group_admitted).set_test_peer_limit(100 + rng.next(900)),
             _ => manager.pending_group_admitted.set_test_peer_limit(0),
         }
-        let mut sendable = HELD.to_vec();
-        sendable.push(RTC);
+        let families = if unicast { &HELD[..2] } else { &HELD[..] };
+        let mut sendable = families.to_vec();
+        if !unicast {
+            sendable.push(RTC);
+        }
         let mut history = Self {
             case: Case {
                 manager,
@@ -108,9 +117,11 @@ impl History {
             policies: [("open", &[][..]), ("denied", &[65_001])]
                 .map(|(name, denied)| policy(&dataset(name, denied))),
             clients: vec![],
-            waiting: (0..HELD.len()).collect(),
+            waiting: (0..families.len()).collect(),
             started: vec![],
             unrecorded: 0,
+            unicast,
+            denied_in_hold: 0,
         };
         for source in SOURCES {
             let source = history.case.up(source, 1, true, None);
@@ -139,10 +150,14 @@ impl History {
         let policy = Some(self.policies[policy].clone());
         let client = self.case.up(addr, session, false, policy);
         self.tell(addr, session, &interest, &BTreeSet::new());
+        self.case.register();
         client
     }
 
     fn tell(&mut self, addr: Ipv4Addr, session: u64, new: &BTreeSet<u16>, old: &BTreeSet<u16>) {
+        if self.unicast {
+            return;
+        }
         let route = |target: &u16| make_rtc_rib_route(addr, *target, 100);
         let peer = peer_v4(addr);
         self.case
@@ -251,6 +266,41 @@ impl History {
         result.try_recv().unwrap().unwrap();
     }
 
+    /// Several clients get one policy in one reload.
+    fn change_policies(&mut self) {
+        let policy = self.rng.next(2);
+        let mut peers = vec![];
+        for at in 0..self.clients.len() {
+            if self.rng.next(3) != 0 {
+                self.clients[at].2 = policy;
+                peers.push(self.case.clients[at].peer);
+            }
+        }
+        if !peers.is_empty() {
+            reload_together(&mut self.case.manager, &peers, &self.policies[policy]);
+        }
+    }
+
+    /// The end of the last hold completes each client. Until then one with a
+    /// route that its policy denies is pending.
+    fn check(&mut self) {
+        let manager = &self.case.manager;
+        let mut all = 0;
+        for (client, (.., policy)) in self.case.clients.iter().zip(&self.clients) {
+            let peer = client.peer;
+            let denied = *policy == 1 && client.table.values().any(|row| row.contains("[65001]"));
+            let pending = manager.neighbor_rib_snapshot(peer).outbound_resync.pending;
+            assert!(pending || !denied, "{peer} has a denied route");
+            assert!(!pending || !self.started.is_empty(), "{peer} stays pending");
+            all += usize::from(pending);
+            let waits = manager.held_policy_since(peer).is_some();
+            self.denied_in_hold += usize::from(denied && waits);
+        }
+        // A source or a restarting neighbor can be pending too.
+        let pending = manager.outbound_convergence().pending_peers;
+        assert!(pending >= all && (pending == 0 || !self.started.is_empty()));
+    }
+
     /// A client leaves its update group, or returns to it.
     fn split(&mut self) {
         let at = self.rng.next(CLIENTS.into());
@@ -272,12 +322,19 @@ impl History {
     }
 
     fn end_hold(&mut self) {
+        if self.unicast && self.rng.next(4) == 0 {
+            self.waiting.clear();
+            self.started.clear();
+            self.case.manager.expire_selection_deferral();
+            return;
+        }
         let at = self.started.swap_remove(self.rng.next(self.started.len()));
         self.case.end_of_rib(peer_v4(waiter(at)), HELD[at]);
     }
 
     fn step(&mut self) {
         match self.rng.next(16) {
+            0..=2 if self.unicast => self.change_policies(),
             0..=2 => self.routes(true),
             3 | 4 => self.routes(false),
             5..=8 => self.change_interest(),
@@ -294,7 +351,10 @@ impl History {
         match self.rng.next(4) {
             0 => {}
             1 => drain_unicast_release(&mut self.case.manager),
-            _ => self.case.settle(),
+            _ => {
+                self.case.settle();
+                self.check();
+            }
         }
     }
 
@@ -306,6 +366,7 @@ impl History {
         while !self.started.is_empty() {
             self.end_hold();
             self.case.settle();
+            self.check();
         }
         self.case.manager.test_force_ungrouped = true;
         let mut wrong = vec![];
@@ -335,14 +396,26 @@ impl History {
 /// A long run chooses the histories itself: `HOLD_FIRST=1000 HOLD_SEEDS=3000`.
 #[test]
 fn random_changes_during_holds_reach_every_client() {
+    let (unrecorded, _) = run(false);
+    assert!(unrecorded > 0);
+}
+
+#[test]
+fn random_policy_changes_of_a_group_during_holds_reach_every_client() {
+    let (_, denied_in_hold) = run(true);
+    assert!(denied_in_hold > 0);
+}
+
+fn run(unicast: bool) -> (usize, usize) {
     let first = setting("HOLD_FIRST", 0);
-    let (mut wrong, mut unrecorded) = (vec![], 0);
+    let (mut wrong, mut unrecorded, mut denied_in_hold) = (vec![], 0, 0);
     for seed in first..first + setting("HOLD_SEEDS", 100) {
-        let mut history = History::new(seed);
+        let mut history = History::new(seed, unicast);
         for _ in 0..setting("HOLD_STEPS", 60) {
             history.step();
         }
         unrecorded += history.unrecorded;
+        denied_in_hold += history.denied_in_hold;
         wrong.extend(
             history
                 .finish()
@@ -351,5 +424,5 @@ fn random_changes_during_holds_reach_every_client() {
         );
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
-    assert!(unrecorded > 0);
+    (unrecorded, denied_in_hold)
 }

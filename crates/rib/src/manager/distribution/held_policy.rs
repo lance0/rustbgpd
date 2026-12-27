@@ -65,6 +65,52 @@ impl RibManager {
         {
             record.held_policy_page[index] = page;
         }
+        if page.is_none()
+            && let Some(since) = self.held_policy_since.get_mut(&peer)
+        {
+            since[index] = None;
+            if since.iter().all(Option::is_none) {
+                self.held_policy_since.remove(&peer);
+            }
+        }
+    }
+
+    /// Count `peer` as pending until the last page of a held family, if it was
+    /// sent a route there that the hold freezes. Only the release tells which
+    /// of these the new policy denies or changes: a table that is built in the
+    /// hold has none of them.
+    pub(in crate::manager) fn pend_held_policy(&mut self, peer: PeerId, index: usize) {
+        let rib = self.adj_ribs_out.get(&peer);
+        let sources = rib.into_iter().flat_map(AdjRibOut::local_export_sources);
+        let exempt = sources.filter(|((prefix, _), source)| {
+            source.deferral_exempt && usize::from(matches!(prefix, Prefix::V6(_))) == index
+        });
+        let sent = self.initial_group_admitted_counts(peer);
+        if sent.is_none_or(|sent| sent[index] > exempt.count()) {
+            let since = self.held_policy_since.entry(peer).or_default();
+            since[index].get_or_insert_with(tokio::time::Instant::now);
+        }
+    }
+
+    /// Since when `peer` waits for a hold to get the rest of its new policy.
+    pub(in crate::manager) fn held_policy_since(
+        &self,
+        peer: PeerId,
+    ) -> Option<tokio::time::Instant> {
+        let since = self.held_policy_since.get(&peer)?;
+        since.iter().flatten().min().copied()
+    }
+
+    /// Those clients, except any that a resync or reload in pages counts.
+    pub(in crate::manager) fn held_policies(
+        &self,
+    ) -> impl Iterator<Item = (PeerId, tokio::time::Instant)> + '_ {
+        self.held_policy_since.iter().filter_map(|(&peer, since)| {
+            let paged = self.resync_reconcile_since(peer);
+            let paged = paged.or_else(|| self.private_reload_since(peer));
+            let since = since.iter().flatten().min().copied()?;
+            paged.is_none().then_some((peer, since))
+        })
     }
 
     pub(in crate::manager) fn held_policy_pending(&self, peer: PeerId) -> bool {
@@ -237,6 +283,7 @@ impl RibManager {
         self.pending_group_admitted.begin_reconcile(peer);
         for index in 0..2 {
             if mask & (1 << index) != 0 {
+                self.pend_held_policy(peer, index);
                 self.set_held_policy_page(peer, index, Some(HeldPolicyPage::Old(None)));
                 self.queue_held_policy_release(peer, index);
             }
