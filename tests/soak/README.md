@@ -1016,7 +1016,10 @@ differs. The runner refuses a `RUN_DIR_OVERRIDE` that holds an older run.
 `run-soak-rs-flagship.sh` drives the flagship shape — 1000 real eBGP
 route-server-client sessions × 400 routes each — against a bare-host
 daemon via the `bench/scale/reloadstall` engine (no containerlab), with
-the engine's steady churn running throughout. Two serialized injections:
+the engine's steady churn running throughout. Each reload also drives the
+[shared live-table gates](../../docs/soaks/soak-acceptance-gates.md#shared-live-table-gates-scenarios-10-and-11):
+dual-stack wire checks, competing paths, slow and stopped readers, refresh
+and three abrupt returns. The two scheduled injections are:
 
 - a real SIGHUP policy-file reload every `RELOAD_INTERVAL_SEC`
   (default 1800 s), each verified by the engine's generation-marker
@@ -1124,7 +1127,7 @@ peer-manager probe; the readyz pass rule is unchanged.
 bash tests/soak/run-soak-rs-flagship.sh
 
 # ~7-minute smoke:
-SOAK_PEERS=12 SOAK_ROUTES_PER_PEER=50 SOAK_SECONDS=300 \
+SOAK_PEERS=16 SOAK_ROUTES_PER_PEER=50 SOAK_SECONDS=300 \
 RELOAD_INTERVAL_SEC=60 TRIP_INTERVAL_SEC=120 \
 TRIP_RESTART_SECONDS=20 WARMUP_SEC=30 SAMPLE_INTERVAL=10 \
 bash tests/soak/run-soak-rs-flagship.sh
@@ -1206,30 +1209,20 @@ correlation described in the [operations guide](../../docs/reference/operations.
 
 # Route-reflector flagship soak (reflection correctness under churn)
 
-`run-soak-rr-flagship.sh` drives the documented RR flagship shape —
-1000 real iBGP route-reflector-client sessions × 100 routes each
-(100 k total) — against a bare-host daemon via the
-`bench/scale/reloadstall` engine's iBGP-RR mode (no containerlab),
-with the engine's steady churn running throughout. No SIGHUP reloads
-and no max-prefix trips (the route-server flagship soak above covers
-those); this receipt's job is the flagship-RR shape + churn +
-stability:
-
-- the 24 h window is the engine's `RELOADSTALL_IBGP_RR_HOLD_SECS`
-  hold, with a fail-closed integrity check (all sessions up, zero
-  decode errors) and one `rr_hold` status line per minute;
-- at the end of the hold, the terminal reflected-delivery
-  verification: every observer sends a Normal ROUTE_REFRESH, the
-  daemon re-sends its Adj-RIB-Out, and every observer must complete
-  its full-table-minus-own-slice bitmap exactly (99 900 non-self
-  prefixes per observer at the flagship shape).
+`run-soak-rr-flagship.sh` drives 1,000 iBGP sessions × 100 IPv4 routes
+plus an IPv6 route. It runs the same live-table and recovery checks without
+the RS reloads and trips. Two non-clients must not exchange routes. One
+Add-Path client must retain the alternate when the winner leaves. After
+the hold, all peers refresh under churn: expect 99,900 IPv4 base routes
+per client and 99,800 per non-client. For either flagship, `SOAK_BIN_DIR`
+selects a directory containing prebuilt `rustbgpd`, `rbgp` and `reloadstall`.
 
 ```bash
 # Full 24 h flagship run (defaults):
 bash tests/soak/run-soak-rr-flagship.sh
 
 # ~6-minute smoke:
-SOAK_PEERS=12 SOAK_ROUTES_PER_PEER=20 SOAK_SECONDS=300 \
+SOAK_PEERS=16 SOAK_ROUTES_PER_PEER=20 SOAK_SECONDS=300 \
 WARMUP_SEC=30 SAMPLE_INTERVAL=10 \
 bash tests/soak/run-soak-rr-flagship.sh
 ```
