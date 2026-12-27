@@ -1447,6 +1447,73 @@ fn tcp_ao_neighbor_pin_keeps_hot_coedited_fields() {
 }
 
 #[test]
+fn first_dynamic_keyring_keeps_an_existing_range_but_never_strips_md5() {
+    let mut live = dynamic_tcp_ao_transaction_config(
+        None,
+        "[[dynamic_neighbors]]\nprefix = \"192.0.2.0/24\"\npeer_group = \"dynamic\"\n",
+    );
+    let mut desired = dynamic_tcp_ao_transaction_config(Some(("192.0.2.0/24", "new")), "");
+    let diff = super::diff_config(&live, &desired);
+    assert!(diff.dynamic_neighbor_tcp_ao_changed);
+    assert!(!diff.dynamic_neighbors_reload_applied_changed);
+    desired.dynamic_neighbors[0].prefix = "192.0.2.1/24".into();
+    desired.dynamic_neighbors[0].description = Some("updated".into());
+    let mut pinned = desired.clone();
+    assert_eq!(
+        super::pin_dynamic_tcp_ao_startup_only(&mut pinned, &live),
+        Ok(1)
+    );
+    assert!(pinned.dynamic_neighbors[0].tcp_ao.is_none());
+    assert_eq!(
+        pinned.dynamic_neighbors[0].description.as_deref(),
+        Some("updated")
+    );
+
+    live.peer_groups.get_mut("dynamic").unwrap().md5_password = Some("prior".into());
+    let diff = super::diff_config(&live, &desired);
+    let error = diff.reload_validation_error.unwrap();
+    assert!(error.contains("192.0.2.0/24"), "{error}");
+    assert!(error.contains("TCP MD5"), "{error}");
+}
+
+/// Keeping a range without its first keyring must not hand it the addresses
+/// of a TCP MD5 range or static neighbor that the same edit removes.
+#[test]
+fn first_dynamic_keyring_is_refused_when_md5_inside_the_range_leaves() {
+    let range = "[[dynamic_neighbors]]\nprefix = \"192.0.2.0/24\"\npeer_group = \"dynamic\"\n";
+    let desired = dynamic_tcp_ao_transaction_config(Some(("192.0.2.0/24", "new")), "");
+    for (extra, owner) in [
+        (
+            "[peer_groups.md5]\nmd5_password = \"prior\"\n[[dynamic_neighbors]]\n\
+             prefix = \"192.0.2.0/25\"\npeer_group = \"md5\"\n",
+            "192.0.2.0/25",
+        ),
+        (
+            "[[neighbors]]\naddress = \"192.0.2.5\"\nremote_asn = 65010\nmd5_password = \"prior\"\n",
+            "192.0.2.5/32",
+        ),
+        (
+            "[peer_groups.md5]\nmd5_password = \"prior\"\n[[neighbors]]\n\
+             address = \"192.0.2.5\"\nremote_asn = 65010\npeer_group = \"md5\"\n",
+            "192.0.2.5/32",
+        ),
+    ] {
+        let live = dynamic_tcp_ao_transaction_config(None, &format!("{range}{extra}"));
+        let error = super::diff_config(&live, &desired)
+            .reload_validation_error
+            .expect("the edit must be refused");
+        assert!(error.contains(owner), "{error}");
+    }
+
+    // An MD5 neighbor outside the range is no reason to refuse.
+    let outside =
+        "[[neighbors]]\naddress = \"198.51.100.5\"\nremote_asn = 65010\nmd5_password = \"prior\"\n";
+    let live = dynamic_tcp_ao_transaction_config(None, &format!("{range}{outside}"));
+    let diff = super::diff_config(&live, &desired);
+    assert_eq!(diff.reload_validation_error, None);
+}
+
+#[test]
 fn dynamic_tcp_ao_pin_keeps_hot_range_fields() {
     let live = parse(&format!(
         "{}\n[peer_groups.ix-members]\nhold_time = 90\n\n[[dynamic_neighbors]]\n\
@@ -1467,7 +1534,7 @@ fn dynamic_tcp_ao_pin_keeps_hot_range_fields() {
     keyring.0[0].key = "edited-key".to_string();
     keyring.0[0].send_id = 7;
     keyring.0[0].recv_id = 9;
-    let pinned = super::pin_dynamic_tcp_ao_startup_only(&mut candidate, &live);
+    let pinned = super::pin_dynamic_tcp_ao_startup_only(&mut candidate, &live).unwrap();
     assert_eq!(pinned, 1);
     let range = candidate
         .dynamic_neighbors
@@ -3180,7 +3247,7 @@ fn protected_range_description_edit_is_not_reported_as_pinned() {
         .unwrap();
     desired.dynamic_neighbors[index].description = Some("edited".to_string());
     let mut candidate = desired.clone();
-    let reported = super::pin_dynamic_tcp_ao_startup_only(&mut candidate, &live);
+    let reported = super::pin_dynamic_tcp_ao_startup_only(&mut candidate, &live).unwrap();
     assert_eq!(candidate.dynamic_neighbors, desired.dynamic_neighbors);
     let diff = super::diff_config(&live, &desired);
     assert!(diff.dynamic_neighbors_reload_applied_changed);
@@ -3210,7 +3277,7 @@ fn protected_range_keyring_removal_keeps_coedited_fields() {
         .unwrap();
     candidate.dynamic_neighbors[index].tcp_ao = None;
     candidate.dynamic_neighbors[index].description = Some("edited".to_string());
-    let pinned = super::pin_dynamic_tcp_ao_startup_only(&mut candidate, &live);
+    let pinned = super::pin_dynamic_tcp_ao_startup_only(&mut candidate, &live).unwrap();
     assert_eq!(pinned, 1);
     let range = candidate
         .dynamic_neighbors

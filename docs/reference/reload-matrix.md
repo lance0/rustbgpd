@@ -928,6 +928,16 @@ Adding and selecting together, moving, editing, or reordering protected
 owners/keys remains restart-required and pinned. Deletion is live only for
 deprecated, unselected MKTs in an otherwise identical owner/key order.
 Disjoint unprotected range edits can still reload normally.
+Adding TCP-AO to an existing unauthenticated range leaves that range
+available without TCP-AO until restart. Its other edits apply at once, so do not
+drop GTSM (`ttl_security`) from its peer group in the same edit.
+
+A reload that would replace TCP MD5 with TCP-AO on the range, or on a smaller
+range or a static neighbor that the same edit folds into it, is refused without
+changing anything: restart directly so these addresses never accept
+unauthenticated connections. Until then, every reload of that file is refused,
+including its unrelated edits. This differs from a static neighbor, which keeps
+its TCP MD5 password until the restart.
 
 | Field | Class | Notes |
 |---|---|---|
