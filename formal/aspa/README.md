@@ -50,7 +50,7 @@ The others are single changes to a step: the exemption for an RS-client, the nei
 
 The proofs are about the model. The replay is what connects it to Rust, and it samples. The walk in the spec is a transcription of the Rust loop. Not covered:
 
-- the RTR side: ASPA records on the wire, sessions, expiry and the merge of tables from several caches. `AspaTable::new` keeps AS 0 in a merged set that also holds other ASes, where section 5.3 removes it; see [the conformance page](../../docs/reference/aspa-conformance.md);
+- the RTR side: ASPA records on the wire, sessions, expiry and the merge of tables from several caches, including AS 0 removal; see [the conformance page](../../docs/reference/aspa-conformance.md);
 - local policy: what rustbgpd does with a verdict, its rank in the best-path order, and the revalidation of routes after a table changes;
 - how the path and the context are made: `AS4_PATH` reconstruction, AS confederations, the limit to IPv4 and IPv6 unicast on eBGP, and the checks that treat a route as withdrawn before validation (section 5.1);
 - the choice of a procedure per prefix on a Complex session (section 6.4).

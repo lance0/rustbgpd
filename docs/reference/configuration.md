@@ -4536,14 +4536,10 @@ days. Set `max_expire_interval` to shorten that limit.
 
 ### Prerequisites
 
-You need a running RPKI validator that speaks RTR:
-
-| Validator | Default RTR Port | Notes |
-|-----------|:----------------:|-------|
-| [Routinator](https://nlnetlabs.nl/projects/routinator/) | 3323 | Rust, recommended |
-| [rpki-client](https://www.rpki-client.org/) | 8282 | OpenBSD origin |
-| [FORT](https://fortproject.net/) | 8323 | C, lightweight |
-| [OctoRPKI](https://github.com/cloudflare/cfrpki) | 8282 | Go, Cloudflare |
+Point rustbgpd at an RTR listener. If your validator writes a file, as
+[rpki-client](https://www.rpki-client.org/) and
+[OctoRPKI](https://github.com/cloudflare/cfrpki) do, run an RTR server
+that reads the file. Use the address and port configured on that server.
 
 RTR runs over TCP. Per cache server, `md5_password` (RFC 2385) or `tcp_ao`
 (RFC 5925) authenticates the session at the TCP layer on Linux; the cache must
@@ -4551,6 +4547,36 @@ hold the same key. Without either the session is plain TCP: keep such caches on
 loopback or a trusted segment, or tunnel the session; see the
 [security checklist](../how-to/deployment.md#security-checklist) in the deployment guide.
 RTR over TLS or SSH is not implemented.
+
+### Tested caches
+
+These tests used plain TCP on port 3323 with 1,008,000 IPv4 VRPs and
+5,000 routes. The table lists the data exercised, not every feature of
+each release. rustbgpd tries RTR v2 first and can fall back to v1. For
+servers that support both, the test closed the v2 probe to exercise v1.
+
+| Cache | RTR | Test input and settings |
+|-------|-----|-------------------------|
+| [StayRTR](https://github.com/bgp/stayrtr) 0.6.4 | v1 | Local JSON VRPs, `-protocol 1`, notifications enabled |
+| [Routinator](https://nlnetlabs.nl/projects/routinator/) 0.16.2 | v1, v2 | Local exceptions, `--history 10`, ASPAs on v2 |
+| [RTRTR](https://github.com/NLnetLabs/rtrtr) 0.3.3 | v1, v2 | Local JSON input, ASPAs on v2; see withdrawal case below |
+| [FORT](https://fortproject.net/) 1.6.8 | v1 | Offline repository, local trust anchor, 60-second validation interval |
+| [rpki-prover](https://github.com/lolepezy/rpki-prover) 0.11.1 | v1, v2 | `--with-rtr`, local SLURM prefix assertions; separate v2 wire check with a signed ASPA |
+
+The expiry test used `max_expire_interval = 20` to shorten outages.
+That limit also applies while a large update is in flight. Allow enough
+time for your cache to finish a full transfer and send End of Data.
+
+In the RTRTR v2 test, a withdrawn ASPA still carried a provider. rustbgpd
+rejected the update with error 9. The tables matched the input again
+after expiry and a full transfer. See [ASPA conformance](aspa-conformance.md)
+for the wire rules.
+
+When one transfer changes both VRPs and ASPAs, rustbgpd can apply the
+two changes to export policy at different times. In the Routinator v2
+test, a neighbor briefly received routes that policy denied both before
+and after the update. A matching final route count does not rule out
+temporary advertisements.
 
 ### Basic setup
 
@@ -4564,7 +4590,8 @@ address = "127.0.0.1:3323"
 
 For production, connect to 2+ caches. Addresses must be numeric IP endpoints;
 DNS hostnames are not supported, and IPv6 addresses must be bracketed.
-rustbgpd uses the union of the caches' accepted VRPs. After an ordinary
+rustbgpd uses the union of the caches' accepted VRPs. Configuration order
+does not give one cache priority over another. After an ordinary
 disconnect, that cache's data still counts until rustbgpd replaces or
 flushes it, or it expires.
 

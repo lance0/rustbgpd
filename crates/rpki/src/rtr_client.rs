@@ -1818,7 +1818,8 @@ impl RtrClient {
                             // all-invalidating attestation); and the
                             // providers come "in increasing numeric order"
                             // with each one unique — i.e. strictly
-                            // increasing. A withdrawal (flag=0) carries the
+                            // increasing. Revision 32 also excludes the
+                            // customer. A withdrawal (flag=0) carries the
                             // customer AS only: "there MUST be no Provider
                             // list, and the PDU Length MUST be 12" (the
                             // codec derives the provider count from the
@@ -1827,8 +1828,9 @@ impl RtrClient {
                             // "ASPA Provider List Error" (Error Code 9).
                             let malformed = if flags & 1 == 1 {
                                 provider_asns.is_empty()
-                                    || (provider_asns.len() > 1 && provider_asns.contains(&0))
+                                    || (provider_asns.len() > 1 && provider_asns[0] == 0)
                                     || !provider_asns.is_sorted_by(|a, b| a < b)
+                                    || provider_asns.binary_search(&customer_asn).is_ok()
                             } else {
                                 !provider_asns.is_empty()
                             };
@@ -6008,6 +6010,18 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn aspa_customer_cannot_be_its_own_provider() {
+        for provider_asns in [vec![65001], vec![65000, 65001, 65002]] {
+            assert_aspa_pdu_rejected(RtrPdu::Aspa {
+                flags: 1,
+                customer_asn: 65001,
+                provider_asns,
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn aspa_unsorted_providers_rejected() {
         // 8210bis §5.12: providers come "in increasing numeric order".
         assert_aspa_pdu_rejected(RtrPdu::Aspa {
@@ -8349,7 +8363,7 @@ mod tests {
         let aspa = |last: u32| RtrPdu::Aspa {
             flags: 1,
             customer_asn: 65_000 + last,
-            provider_asns: vec![65_001],
+            provider_asns: vec![65_000],
         };
         run_full_table_case(2, vec![aspa(1), aspa(2)], true).await;
 

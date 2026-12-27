@@ -754,8 +754,7 @@ persistence.
 
 ### RTR transport authentication (local loopback lab)
 
-No public RTR cache (Routinator, StayRTR, rpki-client, FORT) offers a TCP MD5
-or TCP-AO listener, so the daemon-level receipt runs the in-repo RTR v2 server
+The daemon-level test runs the in-repo RTR v2 server
 with `TCP_MD5SIG` installed on its listener (`RTR_TCP_MD5_KEY`) on loopback —
 no containers, but the kernel enforces the key on both ends exactly as it
 would across a wire:

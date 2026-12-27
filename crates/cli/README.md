@@ -267,8 +267,9 @@ connected BMP collector whose `monitor` list includes `rib_out_post` and omits
 [replay contract](../../docs/reference/api.md#replay-one-peers-unicast-routes-with-terminal-eors)
 for monitoring reset behavior, completion evidence, and the five-second bound.
 
-`rpki aspa` returns up to 256 sorted effective providers, retaining AS0 and
-explicit `found`, `complete`, and `omitted` fields in JSON. `rpki verify-path`
+`rpki aspa` returns up to 256 sorted effective providers with explicit `found`,
+`complete`, and `omitted` fields in JSON. AS 0 appears only as a sole provider.
+`rpki verify-path`
 requires the **local receiving role** (`none`, `provider`, `customer`, `peer`,
 `route_server`, or `route_server_client`; `route-server`, `rs` and `rs-client`
 are accepted aliases) and an explicit nonzero neighbor ASN. Only

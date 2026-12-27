@@ -63,7 +63,8 @@ impl Database {
                 (address.into(), len, len + (kind / 3) % (129 - len))
             }
             _ => {
-                let customer = u32::from(a);
+                // Keep generated customers distinct from the AS 0 sentinel.
+                let customer = u32::from(a) + 1;
                 if c & 1 == 0 {
                     self.aspas.remove(&customer);
                 } else {
