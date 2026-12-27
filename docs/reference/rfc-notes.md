@@ -2378,7 +2378,12 @@ or finite.
   retained through reconnect/Cache Reset until replaced or expired.
   If the data expires while the connection waits for admission, the first
   query requests a full table. After No Data, retries continue with Reset
-  Queries until a new table arrives.
+  Queries until a new table arrives. After an incremental update that the
+  client refused for its content (a malformed or unexpected PDU, or a record
+  limit), the next query is a Reset Query as well: the cache would answer the
+  same Serial Query with the same update. RFC 8210 and 8210bis §8.1 allow it
+  when a router "fears that it has otherwise lost its way". A refused full
+  table is asked for again after the retry interval.
   Transactions are bounded by deadline and record/byte budgets. The expire
   interval (§6) is enforced at all times, including during an in-flight query
   and a hung connect.
@@ -2407,7 +2412,8 @@ or finite.
   well-shaped per §5.12 (announce: at least one provider, strictly
   increasing, no AS 0 among multiple, no customer in its own list per
   8210bis-32 §5.12; withdraw: no provider list, PDU
-  length exactly 12) — violations get Error Report code 9.
+  length exactly 12) — violations get Error Report code 9. On RTR v2 a
+  withdrawal in the answer to a Reset Query draws code 0 (8210bis-32 §5.5).
 - Deviation: Duplicate Announcement Received (Error Code 7) and
   Withdrawal of Unknown Record (Error Code 6) are not detected. The RTR
   client does not hold the per-cache active record set during a
@@ -2431,7 +2437,8 @@ or finite.
   itself still flushes: an invalid Prefix PDU (code 0), a conflicting
   session ID in an unsolicited Cache Response or End of Data or a duplicate
   Cache Response, and a fatal Error
-  Report the cache sends, Cache Shutdown (code 13) included. A received code
+  Report the cache sends, Cache Shutdown (code 13) included. Transport
+  Failure (code 10) is not fatal since 8210bis-32. A received code
   0 is handled as a Cache Reset, because StayRTR reports a restarted session
   that way.
 - Best-path step 0.5: Valid > NotFound > Invalid (between the least-preferred

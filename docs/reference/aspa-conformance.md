@@ -67,8 +67,9 @@ Rechecking admitted routes in the RIB depends on the
   withdraw any previous announcement rather than send a partial set.
   Section 11 specifies the union across equal-preference caches, including
   removal of AS 0 when another provider exists. These ASPA rules supplement
-  the revision 31 baseline below. They do not imply full revision 32
-  support for transport errors, timers or session recovery.
+  the revision 31 baseline below. The
+  [revision 32 table](#changes-in-8210bis-32) covers the other changes,
+  including those not implemented.
 - **draft-ietf-sidrops-8210bis-31** (2 December 2026). PDU type assignments
   remain unchanged (End of Data 7, Cache Reset 8, ASPA 11), and the prior
   session-version and malformed-ASPA tightenings remain implemented. Revision
@@ -195,8 +196,8 @@ learned over iBGP arrives as Unknown.
 |---|-------------|--------|-------------|----------|
 | 1 | ASPA PDU (type 11) decode with §5.12 shape enforcement, including revision 32 | Implemented | Announcements need at least one provider in strictly increasing order. The customer cannot be a provider. AS 0 must stand alone. Withdrawals carry no providers and have length 12. Provider-list violations draw Error Report code 9. A length below 12 or not equal to 12 plus a whole number of four-octet ASNs draws code 0 instead. | §5.12 tests in `crates/rpki/src/rtr_client.rs` |
 | 2 | §5.12 replacement semantics | Implemented | Within one cache an announcement replaces the customer's provider set (never merges) and a withdrawal removes the customer ASN; proven live, including a valid→invalid REPLACE that a merge would have left valid. | `crates/rpki/src/aspa.rs` · M84 row in [interop.md](../interop.md) |
-| 3 | §7 version negotiation with v1 fallback | Implemented | A fresh connection probes v2 unless it resumes data held from a v1 session. An Unsupported Protocol Version error (code 4) during negotiation, or a closed connection or no answer by the transaction deadline before the cache accepts v2 when no v2 epoch is held, lands v1 for that attempt; with a held v2 epoch only the explicit code-4 rejection permits this downgrade. A v1 session entered by fallback reconnects to probe v2 again at its first refresh at least one hour later, so a transient failure does not keep a v2-capable cache at v1; a refused or unanswered probe returns to v1 at once. If the probe fails in another way and v1 data remains valid, the client resumes v1 and waits another hour before probing again. It uses a Serial Query unless the cache epoch was lost. At v1 no ASPA PDUs arrive, but held v2 ASPAs remain in that cache's table and can keep determining validation results until the v1 End of Data replaces its data or it expires; other caches can continue supplying ASPA. Proven against StayRTR (v1-only) alongside Routinator (v2) and a deterministic v2 ASPA source. | M84 row in [interop.md](../interop.md) |
-| 4 | Per-cache session/serial epoch with retention across resync | Implemented | Cache state is one per-cache `(version, session ID, serial)` epoch advanced only at validated End of Data. Identity mismatches force a Reset Query. A conflicting unsolicited or duplicate response also flushes that cache's data, including ASPA. | M84 row in [interop.md](../interop.md) · [RTR notes in rfc-notes.md](rfc-notes.md#rfc-6811--rpki-origin-validation--rfc-8210--rtr) |
+| 3 | §7 version negotiation with v1 fallback | Implemented | A fresh connection probes v2 unless it resumes data held from a v1 session. An Unsupported Protocol Version error (code 4) during negotiation, or a closed connection or no answer by the transaction deadline before the cache accepts v2 when no v2 data is held, lands v1 for that attempt; while v2 data is held only the explicit code-4 rejection permits this downgrade, also after a Cache Reset or a changed session. A v1 session entered by fallback reconnects to probe v2 again at its first refresh at least one hour later, so a transient failure does not keep a v2-capable cache at v1; a refused or unanswered probe returns to v1 at once. If the probe fails in another way and v1 data remains valid, the client resumes v1 and waits another hour before probing again. It uses a Serial Query unless the cache epoch was lost. At v1 no ASPA PDUs arrive, but held v2 ASPAs remain in that cache's table and can keep determining validation results until the v1 End of Data replaces its data or it expires; other caches can continue supplying ASPA. Proven against StayRTR (v1-only) alongside Routinator (v2) and a deterministic v2 ASPA source. | M84 row in [interop.md](../interop.md) |
+| 4 | Per-cache session/serial epoch with retention across resync | Implemented | Cache state is one per-cache `(version, session ID, serial)` epoch advanced only at validated End of Data. A Cache Reset or an identity mismatch forces a Reset Query, and so does an incremental update that the client refused, because the cache would answer the same Serial Query with the same update. The held data stays in use until the full table arrives or it expires. A conflicting unsolicited or duplicate response also flushes that cache's data, including ASPA. | `refused_incremental_update_is_followed_by_a_full_copy` in `crates/rpki/src/rtr_client/tests/rfc_fixes.rs` · M84 row in [interop.md](../interop.md) · [RTR notes in rfc-notes.md](rfc-notes.md#rfc-6811--rpki-origin-validation--rfc-8210--rtr) |
 | 5 | §5.9/§5.10 canonical Prefix PDU network addresses | Implemented | Under negotiated v2, IPv4 and IPv6 Prefix PDUs with nonzero host bits are fatal corrupt data: the client sends Error Report code 0 with the offending frame, closes, flushes that cache's previously learned data, and publishes none of the incomplete transaction. RTR v1 still accepts nonzero host bits; invalid prefix-length and max-length PDUs on either version share the fatal code-0 flush disposition. | Codec boundary tables and end-to-end client test in `crates/rpki/src/rtr_codec.rs` and `crates/rpki/src/rtr_client.rs` |
 
 The full RTR conformance notes — timer bounds, error-code
@@ -205,6 +206,49 @@ detected; after a fatal error that the router itself detects in a cache's PDUs,
 other than an invalid Prefix PDU, it keeps that cache's last accepted data
 until replacement or expiry) — live in
 [rfc-notes.md](rfc-notes.md#rfc-6811--rpki-origin-validation--rfc-8210--rtr).
+
+### Changes in 8210bis-32
+
+Review of the differences between revisions 31 and 32 (23 December 2026),
+apart from the ASPA rules in row 1 above. Section numbers are those of
+revision 32. RTR v1 sessions keep to RFC 8210: of these changes, revision 32
+extends only the recommended PDU order to earlier versions.
+
+| Rule | Text | rustbgpd | Verdict |
+|------|------|----------|---------|
+| Withdrawal in the answer to a Reset Query | §5.5: the router MUST send code 0 | On v2 it sends code 0, uses nothing from that answer and asks for a full table again after the retry interval. On v1 it skips the PDU. | Done |
+| Transport Failure (code 10) received | §13: no longer fatal | Keeps the data and serial, retries. A v1 session does the same; RFC 8210 does not define the code. | Done |
+| Oversized PDU, unused flag bits | §5.1: MUST send code 0 above 65,535 octets; MUST ignore the bits | As required | Done |
+| End of Data with another session ID | §5.7: MUST send code 0 | As required. The answer is discarded and the next query is a Reset Query. | Done |
+| End of Data with another version | §5.7: MUST send code 0. §7: MUST send code 8 for any PDU of another version | Sends code 8 and drops the session | Draft is unclear |
+| Withdrawn ASPA with a provider list | §5.12: MUST have length 12; names code 9 for announcements only | Sends code 9 in an incremental update; in a full table §5.5 applies first | Draft is unclear |
+| Malformed Error Report | §5.8: the session MUST be dropped without a reply and the router MUST flush (both SHOULD before) | Drops the session without a reply. The data stays until replacement or expiry. | Deliberate deviation until the draft is an RFC |
+| Fatal error that the router detects | §5.1, §13: MUST flush; §1.2 now lists this as a change from RFC 8210 | Flushes for a corrupt Prefix PDU or a conflicting unsolicited or duplicate response. Otherwise keeps the last complete table; see the [RFC notes](rfc-notes.md#rfc-6811--rpki-origin-validation--rfc-8210--rtr). | Deliberate deviation until the draft is an RFC |
+| Fatal Error Report received | §13: MUST flush | Flushes, also for unknown codes. Code 0 keeps the data and forces a Reset Query, because StayRTR sends it after a restart. | Done, except code 0 |
+| Expire Interval not above Refresh and Retry | §6: MUST send code 0 | Accepts the table and lowers Refresh and Retry below Expire | Deliberate deviation until the draft is an RFC |
+| Timer of zero, or outside its range | §6 gives ranges, but no action except the rule above. Three zeros also break that rule. | Zero means "not provided". Values above the range are lowered to its maximum; a shorter Expire is used as is. | Draft is unclear |
+| Version negotiation | §7: after code 4, try the version in the report; end the connection if there is no common version; MUST send code 8 for another version later (SHOULD before) | Tries v1 after any code 4 and logs it. A cache that refuses v1 too is retried at the retry interval. Code 8 as required. | Done |
+| Cache Reset or No Data Available | §8.3, §8.4: MUST try more-preferred or other caches (SHOULD before) | Every configured cache has its own session at all times, with equal preference | Not applicable |
+| Retry after No Data Available | §8.4: SHOULD NOT ask more than once a minute, unless the cache is known to cope | Uses the effective retry interval: 600 s by default, less only if the operator or the cache sets it | Done |
+| Cache Restart | §9.1: MUST retry at the Retry Interval; MUST flush at expiry | As required | Done |
+| Transport stall | §10: SHOULD send code 10 and disconnect after three Retry Intervals | Ends a response that takes over five minutes and sends code 10 on v2 | Done, with a fixed limit |
+| Preference among caches | §11: load from the most preferred cache first | No preference setting; the union of all caches is used | Not applicable |
+| PDU order | §12.2: MUST for v2 caches; the router MAY check it and send code 11 | Not checked. Records apply together at End of Data, so order has no effect. | Not applicable |
+| Failed response | §12.3: SHOULD revert what was applied | Nothing is applied before End of Data | Done |
+
+rustbgpd keeps the three deviations until the draft is an RFC, because one
+bad PDU must not remove validation from a running router. Following them, and
+adding a preference among caches, would take:
+
+- **Flush on a malformed Error Report or another error that the router
+  detects.** A v2-only outcome in `RtrError::disposition`, with a new rule in
+  the RTR model. The flush removes validation for every route that only this
+  cache covers, so Invalid routes can turn into NotFound.
+- **Interval check.** A check before a v2 End of Data is accepted, and a
+  decision on zero. A cache configured with such timers works today and would
+  deliver no data at all after the change, so it needs an upgrade note.
+- **Preference, if wanted.** A setting for each cache, and sessions or merging by
+  preference in `VrpManager`.
 
 ## Route-server rollout positioning
 

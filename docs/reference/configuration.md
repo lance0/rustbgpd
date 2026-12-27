@@ -4568,8 +4568,10 @@ That limit also applies while a large update is in flight. Allow enough
 time for your cache to finish a full transfer and send End of Data.
 
 In the RTRTR v2 test, a withdrawn ASPA still carried a provider. rustbgpd
-rejected the update with error 9. The tables matched the input again
-after expiry and a full transfer. See [ASPA conformance](aspa-conformance.md)
+rejected the update with error 9. The tested build asked for the same update
+again, so the tables matched the input only after expiry and a full transfer.
+rustbgpd now refuses the update once, keeps the held data and asks for a full
+table after the retry interval. See [ASPA conformance](aspa-conformance.md)
 for the wire rules.
 
 When one transfer changes both VRPs and ASPAs, rustbgpd can apply the

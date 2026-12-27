@@ -171,6 +171,9 @@ struct Cache<'a> {
     held: Option<Held>,
     /// The cache reported a fatal error, so the client may drop its data.
     may_flush: bool,
+    /// An incremental update was bad and nothing was accepted since, so the
+    /// client must not ask for the same update again.
+    refused: bool,
     queries: CacheQueryHandle,
     budget: Arc<RecordBudget>,
     vrp_rx: mpsc::Receiver<RpkiTableUpdate>,
@@ -250,6 +253,7 @@ impl Cache<'_> {
                     (held.version, held.session, held.serial),
                     "a Serial Query names the accepted epoch"
                 );
+                assert!(!self.refused, "asked for a refused update again");
             }
             self.check().await;
             // An answer must not race the expiry of the held data.
@@ -269,8 +273,9 @@ impl Cache<'_> {
                 2 => {
                     let code = u16::from(arg % 16);
                     // 8210bis section 12: No Data Available, Unsupported
-                    // Version and Cache Restart leave the held data valid.
-                    self.may_flush |= !matches!(code, 2 | 4 | 12);
+                    // Version, Transport Failure and Cache Restart leave the
+                    // held data valid.
+                    self.may_flush |= !matches!(code, 2 | 4 | 10 | 12);
                     let report = pdu(1 + (arg >> 4) % 2, 10, code, &[0; 8]);
                     let _ = stream.write_all(&report).await;
                     self.check().await;
@@ -327,6 +332,12 @@ impl Cache<'_> {
             }
             let count = pdus.len().max(1);
             pdus.rotate_left(usize::from(cut) % count);
+            // A PDU of unknown type spoils the whole response.
+            let spoiled = op % 16 == 9;
+            if spoiled {
+                pdus.push(pdu(version, 99, 0, &[]));
+                self.refused |= query.is_some();
+            }
             let mut bytes = pdu(version, 3, self.session, &[]);
             bytes.extend(pdus.concat());
 
@@ -348,7 +359,7 @@ impl Cache<'_> {
             let truncated = op % 16 == 8;
             if truncated {
                 bytes.truncate(usize::from(cut) * bytes.len() / 256);
-            } else if !wrong_session && regressed.is_none() {
+            } else if !wrong_session && !spoiled && regressed.is_none() {
                 let mut data = self.data.clone();
                 if version == 1 {
                     data.aspas.clear();
@@ -362,6 +373,7 @@ impl Cache<'_> {
                     deadline: Instant::now() + expire,
                 });
                 self.may_flush = false;
+                self.refused = false;
             }
             // Two writes split the stream inside a PDU.
             let (first, second) = bytes.split_at(usize::from(cut).min(bytes.len()));
@@ -421,6 +433,7 @@ async fn run(script: &[u8]) {
         serial: u32::MAX - 1,
         held: None,
         may_flush: false,
+        refused: false,
         queries,
         budget,
         vrp_rx,

@@ -2268,6 +2268,14 @@ its last accepted data stays, and it reconnects to ask for a full table. See
 `bgp_rpki_rtr_record_limit_refusals_total{cache,limit}` and `rbgp doctor`
 flags the cache with the limit name.
 
+The client also refuses an incremental update with a malformed or unexpected
+PDU. It logs `RTR incremental update refused; asking for a full table next and
+keeping the held data until then or its expiry` with `server` and the `serial`
+it holds, then asks for a full table after the retry interval. If the log
+repeats, each update from that cache is bad. If the full table is refused too,
+`RTR session ended` repeats at the retry interval, and the cache's data goes
+at its expiry.
+
 Even if all RTR sessions are down, validation still uses each cache's last
 accepted VRPs and ASPAs until replacement, expiry or flush. An ordinary
 disconnect or Cache Reset leaves that data and the cache's End-of-Data

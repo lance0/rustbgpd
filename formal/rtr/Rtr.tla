@@ -47,14 +47,17 @@ Pdus(kind, S) == [i \in 1..Cardinality(S) |->
 (***************************************************************************)
 (* Caches. "v2" speaks both versions. The others speak only version 1:     *)
 (* "refuse" answers a version 2 query with error 4 as the RFC requires,    *)
-(* "close" closes the connection and "silent" says nothing.                *)
+(* "close" closes the connection and "silent" says nothing. `bad` is the   *)
+(* serial whose update has a PDU that the client refuses, or 0. Every      *)
+(* delta that leads over it has that PDU too. A whole table does not.      *)
 (***************************************************************************)
 Answer(c, a) ==
     LET k == cache[c]
         now == View(c, k.sid, k.ser, a.ver)
         old == View(c, a.sid, a.ser, a.ver)
         body == IF a.q = "reset" THEN Pdus("add", now) ELSE Pdus("add", now \ old) \o Pdus("del", old \ now)
-        full == <<<<"response", k.sid>>>> \o body \o <<<<"end", k.sid, k.ser>>>>
+        bad == IF a.q = "serial" /\ a.ser < k.bad THEN <<<<"malformed">>>> ELSE <<>>
+        full == <<<<"response", k.sid>>>> \o body \o bad \o <<<<"end", k.sid, k.ser>>>>
     IN  IF a.ver = 2 /\ k.proto = "refuse" THEN {<<<<"error", 4>>>>}
         ELSE IF a.ver = 2 /\ k.proto = "close" THEN {<<<<"closed">>>>}
         ELSE IF a.ver = 2 /\ k.proto = "silent" THEN {<<>>}
@@ -75,7 +78,8 @@ Cut(c, pdus) == /\ net' = [net EXCEPT ![c] = IF Connected(c) THEN pdus ELSE <<>>
                 /\ ask' = [ask EXCEPT ![c] = <<>>]
 Update(c) ==
     /\ Event /\ cache[c].up
-    /\ cache' = [cache EXCEPT ![c].ser = @ + 1]
+    /\ \E bad \in {cache[c].bad, cache[c].ser + 1} :
+          cache' = [cache EXCEPT ![c].ser = @ + 1, ![c].bad = bad]
     /\ \/ UNCHANGED net
        \/ Connected(c) /\ net' = [net EXCEPT ![c] = Append(@, <<"notify", cache[c].sid>>)]
     /\ UNCHANGED <<client, ask, out, queue, mgr, pub, late>>
@@ -83,7 +87,7 @@ Restart(c) ==
     /\ Event
     /\ \E p \in Protos, n \in BOOLEAN :
           cache' = [cache EXCEPT ![c] = [up |-> TRUE, hang |-> FALSE, proto |-> p, nodata |-> n,
-                                         sid |-> cache[c].sid + 1, ser |-> 0]]
+                                         sid |-> cache[c].sid + 1, ser |-> 0, bad |-> 0]]
     /\ Cut(c, <<<<"closed">>>>)
     /\ UNCHANGED <<client, out, queue, mgr, pub, late>>
 Outage(c) ==
@@ -127,18 +131,21 @@ Break(c) ==
 
 (***************************************************************************)
 (* The client. `ver` is the version of the next query. The epoch is `ev`   *)
-(* (0 without one), `es` and `en`. `exp` is the time left for the data it  *)
-(* last sent to the manager and `rep` the time to the version 2 probe.     *)
-(* `timer` is the refresh, retry or transaction timer of the phase.        *)
-(* `dv`, `excuse`, `lost` and `fatal` only serve the properties.           *)
+(* (0 without one), `es` and `en`. `full` says that the serial is of no    *)
+(* more use and the next query asks for a whole table. `exp` is the time   *)
+(* left for the data it last sent to the manager and `rep` the time to the *)
+(* version 2 probe. `timer` is the refresh, retry or transaction timer of  *)
+(* the phase. `dv`, `excuse`, `lost` and `fatal` only serve the properties.*)
 (***************************************************************************)
-NewClient == [ph |-> "dial", ver |-> 2, ev |-> 0, es |-> 0, en |-> 0, q |-> "reset",
+NewClient == [ph |-> "dial", ver |-> 2, ev |-> 0, es |-> 0, en |-> 0, full |-> FALSE, q |-> "reset",
               neg |-> FALSE, got |-> None, add |-> {}, del |-> {}, tries |-> 0,
               timer |-> 0, exp |-> Off, rep |-> Off, resync |-> FALSE,
               dv |-> 0, excuse |-> FALSE, lost |-> "no", fatal |-> FALSE]
-NoEpoch(s) == [s EXCEPT !.ev = 0, !.es = 0, !.en = 0]
+NoEpoch(s) == [s EXCEPT !.ev = 0, !.es = 0, !.en = 0, !.full = FALSE]
+\* The next query is a Reset Query. The epoch still names the data in hand.
+Void(s) == IF Rule("keep-version-on-reset") THEN [s EXCEPT !.full = s.ev # 0] ELSE NoEpoch(s)
 Clean(s) == [s EXCEPT !.neg = FALSE, !.got = None, !.add = {}, !.del = {}, !.tries = 0, !.q = "reset"]
-Query(s) == IF s.ev # 0 /\ s.ev = s.ver THEN "serial" ELSE "reset"
+Query(s) == IF s.ev # 0 /\ s.ev = s.ver /\ ~s.full THEN "serial" ELSE "reset"
 Fetch(s, q, neg) == [Clean(s) EXCEPT !.ph = "fetch", !.q = q, !.neg = neg, !.timer = Deadline]
 ProbeDue(s) == Rule("hourly-probe") /\ s.ver # 2 /\ s.rep = 0
 SelectV1(s) == [s EXCEPT !.ver = 1, !.rep = Reprobe]
@@ -167,7 +174,7 @@ Disconnect(c, s, flush) ==
 \* The draft makes these fatal and requires a flush. Error 0 is the
 \* exception that the README describes.
 Fatal(e) == \/ e[1] \in {"length", "conflict"}
-            \/ e[1] = "error" /\ e[2] \notin {0, 2, 4, 12}
+            \/ e[1] = "error" /\ e[2] \notin {0, 2, 4, 10, 12}
 Refused(s, e) ==
     /\ s.ver = 2
     /\ \/ e[1] = "error" /\ e[2] = 4
@@ -175,10 +182,12 @@ Refused(s, e) ==
 End(c, s, e) ==
     LET zero == e[1] = "error" /\ e[2] = 0
         void == e[1] = "mismatch" \/ (zero /\ Rule("resync-on-error-0"))
-        t == [(IF void THEN NoEpoch(s) ELSE s) EXCEPT !.fatal = @ \/ Fatal(e)]
+        refused == s.q = "serial" /\ e[1] \in {"malformed", "violation"} /\ Rule("full-after-refusal")
+        t == [(IF void \/ refused THEN Void(s) ELSE s) EXCEPT !.fatal = @ \/ Fatal(e)]
         v == SelectV1(IF s.ev = 2 THEN NoEpoch(s) ELSE s)
     IN  IF Refused(s, e)
-        THEN [s |-> [Clean(v) EXCEPT !.ph = "redial", !.timer = 0], ask |-> <<>>, keep |-> FALSE, msg |-> <<>>]
+        THEN [s |-> [Clean(v) EXCEPT !.ph = "redial", !.timer = 0,
+                     !.lost = IF s.dv = 2 /\ s.exp # Off /\ s.rep = Off /\ e[1] # "error" THEN "version" ELSE @], ask |-> <<>>, keep |-> FALSE, msg |-> <<>>]
         ELSE Disconnect(c, t, \/ e[1] = "expired"
                               \/ e[1] = "length" /\ Rule("flush-wrong-length")
                               \/ e[1] = "conflict" /\ Rule("flush-conflict")
@@ -186,7 +195,7 @@ End(c, s, e) ==
                               \/ zero /\ ~Rule("retain-on-error-0"))
 
 Dial(c, s) ==
-    LET a == IF s.resync THEN [NoEpoch(s) EXCEPT !.resync = FALSE] ELSE s
+    LET a == IF s.resync THEN [Void(s) EXCEPT !.resync = FALSE] ELSE s
         b == IF a.ev # 0 THEN [a EXCEPT !.ver = IF Rule("resume-at-v1") THEN a.ev ELSE 2] ELSE a
         d == IF ProbeDue(b) THEN [b EXCEPT !.ver = 2] ELSE b
         t == IF s.ph = "redial" THEN s ELSE d
@@ -206,12 +215,12 @@ Wake(s) ==
 Requery(s, q) == IF ProbeDue(s) THEN Again(s) ELSE Ask(Fetch(s, q, TRUE))
 StartOver(c, s) ==
     IF s.tries = 2 THEN End(c, s, <<"violation">>)
-    ELSE Ask([NoEpoch(s) EXCEPT !.q = "reset", !.tries = @ + 1, !.got = None, !.del = {},
+    ELSE Ask([Void(s) EXCEPT !.q = "reset", !.tries = @ + 1, !.got = None, !.del = {},
               !.add = IF Rule("discard-on-reset") THEN {} ELSE @])
 Commit(c, s, e) ==
     [s |-> [Clean(s) EXCEPT !.ph = "wait", !.neg = TRUE, !.timer = Refresh, !.exp = Expire,
             !.rep = IF s.ver = 2 THEN Off ELSE @,
-            !.ev = s.ver, !.es = e[2], !.en = e[3], !.dv = s.ver, !.excuse = FALSE, !.fatal = FALSE],
+            !.ev = s.ver, !.es = e[2], !.en = e[3], !.full = FALSE, !.dv = s.ver, !.excuse = FALSE, !.fatal = FALSE],
      ask |-> <<>>, keep |-> TRUE,
      msg |-> <<[c |-> c, kind |-> IF s.q = "reset" THEN "full" ELSE "delta", add |-> s.add, del |-> s.del,
                 at |-> <<e[2], e[3], s.ver>>, exp |-> Expire]>>]
@@ -222,12 +231,13 @@ Receive(c, s, e) ==
     IN  CASE e[1] \in {"closed", "length"} ->
                 IF e[1] = "closed" /\ s.got # None /\ ~Rule("whole-response")
                 THEN Commit(c, s, <<"end", s.got, s.en>>) ELSE End(c, s, e)
-          [] e[1] = "error" -> End(c, IF voided THEN NoEpoch(r) ELSE r, e)
+          [] e[1] = "malformed" -> End(c, r, e)
+          [] e[1] = "error" -> End(c, IF voided THEN Void(r) ELSE r, e)
           [] e[1] = "notify" -> IF s.ph = "fetch" THEN Stay(s)
                                 ELSE Requery(s, IF s.ev # 0 /\ s.es = e[2] THEN Query(s) ELSE "reset")
-          [] e[1] = "reset" -> IF s.ph = "wait" THEN Requery(NoEpoch(s), "reset") ELSE StartOver(c, r)
-          [] e[1] \notin {"closed", "length", "error", "notify", "reset"} /\ s.ph = "wait" ->
-                IF e[1] \in {"response", "end"} /\ s.ev # 0 /\ s.es # e[2]
+          [] e[1] = "reset" -> IF s.ph = "wait" THEN Requery(Void(s), "reset") ELSE StartOver(c, r)
+          [] e[1] \notin {"closed", "length", "malformed", "error", "notify", "reset"} /\ s.ph = "wait" ->
+                IF e[1] \in {"response", "end"} /\ s.ev # 0 /\ ~s.full /\ s.es # e[2]
                 THEN End(c, r, <<"conflict">>) ELSE Stay(s)
           [] e[1] = "response" /\ s.ph = "fetch" ->
                 IF s.got # None THEN End(c, r, IF s.got # e[2] THEN <<"conflict">> ELSE <<"violation">>)
@@ -254,7 +264,7 @@ ClientStep(c) ==
              ELSE IF s.ph = "sleep" THEN Wake(s)
              ELSE IF s.exp = 0 THEN End(c, s, <<"expired">>)
              ELSE IF s.ph = "wait" /\ s.resync
-             THEN Stay([NoEpoch(s) EXCEPT !.resync = FALSE, !.timer = Min(@, Retry)])
+             THEN Stay([Void(s) EXCEPT !.resync = FALSE, !.timer = Min(@, Retry)])
              ELSE IF s.timer = 0
              THEN IF s.ph = "wait" THEN Requery(s, Query(s)) ELSE End(c, s, <<"timeout">>)
              ELSE Receive(c, s, Head(net[c]))
@@ -353,7 +363,7 @@ Turn(c) == c = "a" \/ "a" \notin Caches \/ ~Busy("a")
 Init ==
     /\ \E p \in [Caches -> Protos] :
           cache = [c \in Caches |-> [up |-> TRUE, hang |-> FALSE, proto |-> p[c], nodata |-> FALSE,
-                                     sid |-> 0, ser |-> 0]]
+                                     sid |-> 0, ser |-> 0, bad |-> 0]]
     /\ client = [c \in Caches |-> NewClient]
     /\ net = [c \in Caches |-> <<>>] /\ ask = [c \in Caches |-> <<>>] /\ out = [c \in Caches |-> <<>>]
     /\ queue = <<>> /\ mgr = [c \in Caches |-> NoData] /\ pub = {} /\ late = FALSE /\ left = Budget
@@ -389,6 +399,8 @@ NothingExpired ==
 AnsweringCacheKeepsData == \A c \in Caches : client[c].lost # "expired"
 \* Only expiry and fatal errors remove data without a replacement.
 NoNeedlessGap == \A c \in Caches : client[c].lost # "flushed"
+\* With version 2 data in hand only error 4 lowers the version.
+KeepsVersion == \A c \in Caches : client[c].lost # "version"
 \* What the manager holds is one table that the cache had, never a part of
 \* one or a mix of two. ASPA records come only with version 2.
 WholeTables == \A c \in Caches : mgr[c].exp # Off =>

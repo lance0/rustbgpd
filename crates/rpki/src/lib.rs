@@ -31,7 +31,9 @@
 //!   validated End of Data. Incremental data is applied only when the
 //!   response identity (Cache Response and End of Data session IDs, RFC
 //!   1982 serial progression) matches the held epoch; any mismatch forces
-//!   a full resynchronization via Reset Query — never a splice.
+//!   a full resynchronization via Reset Query — never a splice. An
+//!   incremental update that is refused for its content is followed by a
+//!   Reset Query too, since the cache would send the same update again.
 //! - **Data retention** — validated VRPs and ASPAs are retained through
 //!   disconnect, reconnect, version fallback, and Cache Reset. They are
 //!   dropped when a full replacement completes, when the expire

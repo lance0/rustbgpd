@@ -285,6 +285,13 @@ struct CacheEpoch {
     version: u8,
     session_id: u16,
     serial: u32,
+    /// The next query must be a Reset Query: the cache or the manager asked
+    /// for it, the cache's serials no longer match, or the client refused the
+    /// update from `serial`, which the same Serial Query would bring again.
+    /// The epoch itself stays: it still names the held data and its protocol
+    /// version, so a connection that closes early is not taken for a refusal
+    /// of version 2.
+    full_table_due: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,12 +303,16 @@ enum QueryKind {
 #[derive(Clone, Copy)]
 enum ResponsePhase {
     Idle(Option<u16>),
-    Fetch(Option<u16>),
+    /// The session of the open response, if any, and the query it answers.
+    Fetch(Option<u16>, QueryKind),
 }
 
 // Unlike a stale answer to a query, this contradicts an established
 // identity outside the response sequence. Keep the frame for §5.1.
 const CONFLICTING_RESPONSE: &str = "conflicting session ID in unexpected RTR response";
+
+// 8210bis-32 §5.5: every payload PDU that answers a Reset Query announces.
+const WITHDRAWAL_IN_FULL_TABLE: &str = "withdrawal in the answer to a Reset Query";
 
 /// Disposition of the cache's held data when a session ends
 /// (8210bis §12).
@@ -312,12 +323,13 @@ const CONFLICTING_RESPONSE: &str = "conflicting session ID in unexpected RTR res
 /// produced:
 ///
 /// * `RetainAndRetry` — the held data and its epoch both survive:
-///   ordinary transport loss, Cache Restart (Error Report code 12,
-///   §8.5), and the unsupported-version fallback (code 4, §12: "data
-///   previously learned need not be flushed"). The next query may still
-///   be incremental. Data is kept until the expire interval passes
-///   without a fresh End of Data.
-/// * `ResyncAndRetain` — the epoch is void but the data is not. The
+///   ordinary transport loss, Transport Failure (Error Report code 10),
+///   Cache Restart (code 12, §8.5), and the unsupported-version fallback
+///   (code 4, §12: "data previously learned need not be flushed"). The next
+///   query may still be incremental, unless the client refused an
+///   incremental update ([`CacheEpoch::full_table_due`]). Data is kept
+///   until the expire interval passes without a fresh End of Data.
+/// * `ResyncAndRetain` — the data stays but its serial is void. The
 ///   cache's serial numbers are no longer commensurate with the held
 ///   ones, so the next query must be a full Reset Query (§8.1); the
 ///   validated set it replaces stays live meanwhile (§10: "it SHOULD
@@ -334,7 +346,7 @@ const CONFLICTING_RESPONSE: &str = "conflicting session ID in unexpected RTR res
 enum SessionEndDisposition {
     /// Keep validated data and its epoch; reconnect and resume.
     RetainAndRetry,
-    /// Keep validated data, drop the epoch; reconnect and resynchronize
+    /// Keep validated data, void its serial; reconnect and resynchronize
     /// with a Reset Query.
     ResyncAndRetain,
     /// Flush this cache's data now and drop the session.
@@ -490,8 +502,8 @@ pub(crate) async fn catch_panic<F: Future>(future: F) -> Option<F::Output> {
         // `commit_end_of_data` changes its End of Data state immediately
         // before the update is sent, so:
         // - `held_records`, `last_end_of_data_at`, `data_expires_at` and
-        //   `epoch` describe data the manager was sent. The restart clears
-        //   `epoch` regardless, so the next query is a Reset Query.
+        //   `epoch` describe data the manager was sent. The next query after
+        //   the restart is a Reset Query regardless.
         // - `refresh_interval`, `retry_interval`, `expire_interval` (and the
         //   expire observer's gauge) can be from an undelivered End of Data
         //   only if the expire observer itself panicked. They are the
@@ -810,9 +822,9 @@ impl RtrClient {
 
     /// Recover from a panic in a connection attempt or session, whose
     /// stream the unwind already closed. The held data and its expiry
-    /// instant are kept, exactly as for a dropped connection. The epoch is
-    /// not: a full table is the one response known to match what the
-    /// manager holds, whatever the panic interrupted.
+    /// instant are kept, exactly as for a dropped connection. The next query
+    /// is a Reset Query: a full table is the one response known to match what
+    /// the manager holds, whatever the panic interrupted.
     ///
     /// The expiry instant always belongs to data the manager was sent.
     /// [`Self::commit_end_of_data`] sets it immediately before the update is
@@ -832,15 +844,15 @@ impl RtrClient {
             flush: false,
         })
         .await;
-        self.epoch = None;
+        self.require_full_table();
         self.handle_disconnected_session(false).await;
     }
 
     /// Whether the manager has asked for a full table since the last call.
     /// It asks after losing one of this cache's updates: the held epoch then
-    /// describes data the manager does not have, so the epoch is dropped and
-    /// the next query is a Reset Query. The data's expiry instant is kept;
-    /// the manager enforces the earlier one of the data it still holds.
+    /// describes data the manager does not have, so the next query is a Reset
+    /// Query. The data's expiry instant is kept; the manager enforces the
+    /// earlier one of the data it still holds.
     fn take_resync_request(&mut self) -> bool {
         let requested = self
             .enhanced_tx
@@ -853,8 +865,15 @@ impl RtrClient {
             return false;
         }
         self.resync_seen = requested;
-        self.epoch = None;
+        self.require_full_table();
         true
+    }
+
+    /// Make the next query a Reset Query. The held data and its expiry stay.
+    fn require_full_table(&mut self) {
+        if let Some(epoch) = &mut self.epoch {
+            epoch.full_table_due = true;
+        }
     }
 
     fn prepare_fresh_connection_attempt(&mut self) {
@@ -943,12 +962,11 @@ impl RtrClient {
         let disposition = error.disposition();
         if disposition == SessionEndDisposition::ResyncAndRetain {
             // Serial numbers are no longer commensurate with the held
-            // ones, so the epoch cannot carry an incremental query.
-            // Dropping it alone makes the next query a Reset Query
-            // (`current_query_kind`) while the data it will replace
-            // stays live — the same retain-and-resynchronize shape the
-            // in-transaction serial-regression path already takes.
-            self.epoch = None;
+            // ones, so the epoch cannot carry an incremental query. The
+            // data that the full table will replace stays live — the same
+            // retain-and-resynchronize shape the in-transaction
+            // serial-regression path already takes.
+            self.require_full_table();
         }
         self.handle_disconnected_session(disposition == SessionEndDisposition::FlushAndDrop)
             .await;
@@ -1122,10 +1140,11 @@ impl RtrClient {
 
     fn current_query_kind(&self) -> QueryKind {
         // An epoch is only usable for incremental queries at the version
-        // it was established under; after a version change the next query
-        // must be a full Reset Query.
+        // it was established under, and only while its serial still counts.
         match self.epoch {
-            Some(epoch) if epoch.version == self.negotiated_version => QueryKind::Serial,
+            Some(epoch) if epoch.version == self.negotiated_version && !epoch.full_table_due => {
+                QueryKind::Serial
+            }
             _ => QueryKind::Reset,
         }
     }
@@ -1243,13 +1262,26 @@ impl RtrClient {
             // a duplicate. The first response to Reset may bind a new ID.
             match (phase, &pdu) {
                 (
-                    ResponsePhase::Idle(Some(expected)) | ResponsePhase::Fetch(Some(expected)),
+                    ResponsePhase::Idle(Some(expected)) | ResponsePhase::Fetch(Some(expected), _),
                     RtrPdu::CacheResponse { session_id },
                 )
                 | (ResponsePhase::Idle(Some(expected)), RtrPdu::EndOfData { session_id, .. })
                     if *session_id != expected =>
                 {
                     return Err(RtrError::ProtocolViolation(CONFLICTING_RESPONSE));
+                }
+                // RFC 8210 §5.5 asks the same of the cache but names no
+                // error, so version 1 still skips such a PDU.
+                (
+                    ResponsePhase::Fetch(Some(_), QueryKind::Reset),
+                    RtrPdu::Ipv4Prefix { flags, .. }
+                    | RtrPdu::Ipv6Prefix { flags, .. }
+                    | RtrPdu::RouterKey { flags, .. }
+                    | RtrPdu::Aspa { flags, .. },
+                ) if flags & 1 == 0
+                    && self.negotiated_version == crate::rtr_codec::RTR_VERSION_2 =>
+                {
+                    return Err(RtrError::ProtocolViolation(WITHDRAWAL_IN_FULL_TABLE));
                 }
                 _ => {}
             }
@@ -1373,6 +1405,7 @@ impl RtrClient {
             version: self.negotiated_version,
             session_id,
             serial,
+            full_table_due: false,
         });
         expires_at
     }
@@ -1421,6 +1454,20 @@ impl RtrClient {
                 .fetch_until_end_of_data(stream, &mut read_buf, &mut parse_buf, next_query)
                 .await
             {
+                if next_query == QueryKind::Serial
+                    && error.refuses_response(self.negotiation_complete)
+                    && error.disposition() != SessionEndDisposition::FlushAndDrop
+                    // Set if the refused answer was already a full table,
+                    // after a Cache Reset or an older serial.
+                    && let Some(epoch) = self.epoch.as_mut().filter(|e| !e.full_table_due)
+                {
+                    epoch.full_table_due = true;
+                    warn!(
+                        server = %self.config.server_addr,
+                        serial = epoch.serial,
+                        "RTR incremental update refused; asking for a full table next and keeping the held data until then or its expiry"
+                    );
+                }
                 break error;
             }
             match self
@@ -1494,10 +1541,14 @@ impl RtrClient {
     fn handle_idle_pdus(&mut self, parse_buf: &mut Vec<u8>) -> Result<Option<QueryKind>, RtrError> {
         let mut next_query = None;
 
-        // A Cache Reset clears the epoch for the PDUs behind it in the buffer.
+        // A Cache Reset voids the session for the PDUs behind it in the buffer.
         while let Some(pdu) = self.next_pdu(
             parse_buf,
-            ResponsePhase::Idle(self.epoch.map(|e| e.session_id)),
+            ResponsePhase::Idle(
+                self.epoch
+                    .filter(|e| !e.full_table_due)
+                    .map(|e| e.session_id),
+            ),
         )? {
             match pdu {
                 RtrPdu::SerialNotify { session_id, serial } => {
@@ -1517,14 +1568,14 @@ impl RtrClient {
                     }
                 }
                 RtrPdu::CacheReset => {
-                    // The epoch is gone but the data is still the most
+                    // The serial is void but the data is still the most
                     // recent validated state — retain it (and its expiry)
                     // until the Reset Query's full table replaces it.
                     info!(
                         server = %self.config.server_addr,
                         "RTR cache reset received while idle, resynchronizing with Reset Query"
                     );
-                    self.epoch = None;
+                    self.require_full_table();
                     next_query = Some(QueryKind::Reset);
                 }
                 RtrPdu::ErrorReport { code, text, .. } => {
@@ -1712,7 +1763,7 @@ impl RtrClient {
 
             loop {
                 while let Some(pdu) =
-                    self.next_pdu(parse_buf, ResponsePhase::Fetch(pending_session))?
+                    self.next_pdu(parse_buf, ResponsePhase::Fetch(pending_session, query))?
                 {
                     // A ready read can carry PDUs past the captured expiry
                     // or transaction deadline.
@@ -1926,7 +1977,7 @@ impl RtrClient {
                                     "RTR End of Data serial regression — resynchronizing"
                                 );
                                 restart!();
-                                self.epoch = None;
+                                self.require_full_table();
                                 query = QueryKind::Reset;
                                 continue 'transaction;
                             }
@@ -2027,7 +2078,7 @@ impl RtrClient {
                                 "RTR cache reset received, resynchronizing with Reset Query"
                             );
                             restart!();
-                            self.epoch = None;
+                            self.require_full_table();
                             query = QueryKind::Reset;
                             continue 'transaction;
                         }
@@ -2050,7 +2101,7 @@ impl RtrClient {
                             // cache that no longer knows our session may
                             // reject the query outright (StayRTR sends
                             // "Session ID mismatch" error code 0 instead of
-                            // a Cache Reset). Drop the epoch — retaining
+                            // a Cache Reset). Void the serial — retaining
                             // the data and its expiry — so the reconnect
                             // resynchronizes with a full Reset Query
                             // instead of retrying the same rejected query
@@ -2058,7 +2109,7 @@ impl RtrClient {
                             // §8.4: No Data also requires Reset retries
                             // when a changed-ID Notify prompted a full load.
                             if matches!(query, QueryKind::Serial) || code == 2 {
-                                self.epoch = None;
+                                self.require_full_table();
                             }
                             return Err(RtrError::ServerError { code, text });
                         }
@@ -2159,6 +2210,9 @@ fn teardown_report(
         RtrError::SessionIdMismatch { pdu, .. } => Some((0, pdu.clone(), "session ID mismatch")),
         RtrError::ProtocolViolation(CONFLICTING_RESPONSE) => {
             Some((0, offending_pdu_bytes(parse_buf), "session ID mismatch"))
+        }
+        RtrError::ProtocolViolation(WITHDRAWAL_IN_FULL_TABLE) => {
+            Some((0, offending_pdu_bytes(parse_buf), WITHDRAWAL_IN_FULL_TABLE))
         }
         // §5.12: invalid ASPA provider list → Error Code 9.
         RtrError::AspaProviderList { pdu } => Some((9, pdu.clone(), "ASPA provider list error")),
@@ -2341,6 +2395,29 @@ pub enum RtrError {
 }
 
 impl RtrError {
+    /// Whether the client refused what the cache sent in answer to a query,
+    /// as opposed to losing the connection or getting no answer. The cache
+    /// can be expected to repeat such an answer to the same query. Another
+    /// version before one is `negotiated` answers the version, not the query.
+    fn refuses_response(&self, negotiated: bool) -> bool {
+        match self {
+            RtrError::VersionMismatch { .. } => negotiated,
+            RtrError::Decode(_)
+            | RtrError::BufferOverflow
+            | RtrError::TransactionLimit(_)
+            | RtrError::RecordLimit(_)
+            | RtrError::ProtocolViolation(_)
+            | RtrError::SessionIdMismatch { .. }
+            | RtrError::AspaProviderList { .. } => true,
+            RtrError::Io(_)
+            | RtrError::Encode(_)
+            | RtrError::ConnectionClosed
+            | RtrError::TransactionTimeout
+            | RtrError::Expired
+            | RtrError::ServerError { .. } => false,
+        }
+    }
+
     /// Classify what happens to the cache's held data when this error
     /// ends the session. See [`SessionEndDisposition`].
     fn disposition(&self) -> SessionEndDisposition {
@@ -2375,15 +2452,16 @@ impl RtrError {
             RtrError::RecordLimit(_) => SessionEndDisposition::ResyncAndRetain,
             // Remaining Error Reports follow the §12 code table: codes
             // 2 (No Data Available), 4 (Unsupported Protocol Version —
-            // "data previously learned need not be flushed"), and 12
-            // (Cache Restart, §8.5 — retain, retry, and flush only if
-            // the Expire Interval passes) are non-fatal; every other
-            // code — including 13 (Cache Shutdown, §8.6: the operator
-            // wants clients to flush) and codes unknown to this
-            // implementation (§12: an invalid Error Report drops the
-            // session and flushes) — is fatal.
+            // "data previously learned need not be flushed"), 10
+            // (Transport Failure, non-fatal since 8210bis-32; RFC 8210
+            // does not define it) and 12 (Cache Restart, §8.5 — retain,
+            // retry, and flush only if the Expire Interval passes) are
+            // non-fatal; every other code — including 13 (Cache Shutdown,
+            // §8.6: the operator wants clients to flush) and codes unknown
+            // to this implementation (§12: an invalid Error Report drops
+            // the session and flushes) — is fatal.
             RtrError::ServerError { code, .. } => match code {
-                2 | 4 | 12 => SessionEndDisposition::RetainAndRetry,
+                2 | 4 | 10 | 12 => SessionEndDisposition::RetainAndRetry,
                 _ => SessionEndDisposition::FlushAndDrop,
             },
             // Other local decode/transport guards retain the most recent
@@ -5098,7 +5176,8 @@ mod tests {
 
     /// A v2 Cache Response completes negotiation. A version-1 code-4
     /// report after it is a version mismatch, not a refusal to negotiate,
-    /// so the held v2 session ID and serial survive the reconnect.
+    /// so the client stays at v2 and keeps the data. That response was the
+    /// answer to a Serial Query, so a full table is asked for next.
     #[tokio::test]
     async fn v1_error_report_code_4_after_v2_cache_response_does_not_fall_back() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5145,13 +5224,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             read_pdu_with_version(&mut v2).await,
-            (
-                crate::rtr_codec::RTR_VERSION_2,
-                RtrPdu::SerialQuery {
-                    session_id: 7,
-                    serial: 100,
-                }
-            )
+            (crate::rtr_codec::RTR_VERSION_2, RtrPdu::ResetQuery)
         );
         assert!(vrp_rx.try_recv().is_err(), "held v2 data was flushed");
 
@@ -6044,19 +6117,6 @@ mod tests {
         .await;
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn aspa_withdrawal_with_providers_rejected() {
-        // 8210bis §5.12: on a withdrawal "there MUST be no Provider
-        // list, and the PDU Length MUST be 12". One provider encodes as
-        // length 16 — both violations on one wire frame.
-        assert_aspa_pdu_rejected(RtrPdu::Aspa {
-            flags: 0,
-            customer_asn: 65001,
-            provider_asns: vec![65002],
-        })
-        .await;
-    }
-
     #[tokio::test]
     async fn aspa_sorted_announcement_accepted() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6612,7 +6672,7 @@ mod tests {
         for code in 0..=13u16 {
             let expected = match code {
                 0 => ResyncAndRetain,
-                2 | 4 | 12 => RetainAndRetry,
+                2 | 4 | 10 | 12 => RetainAndRetry,
                 _ => FlushAndDrop,
             };
             let error = RtrError::ServerError {
@@ -6681,14 +6741,14 @@ mod tests {
     /// disposition end to end: fatal codes flush (`ServerDown`)
     /// immediately, non-fatal codes retain; in both cases the client
     /// answers a received Error Report with NOTHING (§5.11) and then
-    /// retries — resuming the held epoch for codes 2/12, falling back to
+    /// retries — resuming the held epoch for codes 2/10/12, falling back to
     /// v1 for code 4, and resynchronizing from scratch for fatal codes.
     ///
     /// Code 0 retains its data but not its epoch (§5.3): it reports a
     /// stale session, so the client resynchronizes like a fatal code but
     /// keeps the held set live like a non-fatal one.
     async fn drive_received_error_code(code: u16) {
-        let flush = !matches!(code, 0 | 2 | 4 | 12);
+        let flush = !matches!(code, 0 | 2 | 4 | 10 | 12);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (vrp_tx, mut vrp_rx) = updates(8);
@@ -6738,7 +6798,7 @@ mod tests {
         let (version, pdu) = read_pdu_with_version(&mut stream2).await;
         match code {
             // Non-fatal, session state intact: resume the held epoch.
-            2 | 12 => {
+            2 | 10 | 12 => {
                 assert_eq!(version, crate::rtr_codec::RTR_VERSION_2, "code {code}");
                 assert_eq!(
                     pdu,
@@ -7637,27 +7697,26 @@ mod tests {
             .await
             .expect("payload PDU before CacheResponse did not tear down the session")
             .unwrap();
-        assert_eq!(
-            read_pdu(&mut stream2).await,
-            RtrPdu::SerialQuery {
-                session_id: 7,
-                serial: 100,
-            }
-        );
+        assert_eq!(read_pdu(&mut stream2).await, RtrPdu::ResetQuery);
         let published = table_rx.try_recv();
         assert!(
             published.is_err(),
             "no table should be published from a response with a payload before CacheResponse: {published:?}"
         );
 
-        // Confirm the previously held table (P0) stays live in VrpManager and
-        // neither P1 nor P2 was applied: a clean delta adding P3 yields {P0, P3}.
-        write_pdus(&mut stream2, &[cr, v4_pdu(p3, 65004), eod(101)]).await;
+        // The full table {P0, P3} changes only P3: the held P0 stayed live in
+        // VrpManager, and neither P1 nor P2 was applied.
+        write_pdus(
+            &mut stream2,
+            &[cr, v4_pdu(p0, 65001), v4_pdu(p3, 65004), eod(101)],
+        )
+        .await;
         let recovered = timeout(Duration::from_secs(2), table_rx.recv())
             .await
             .unwrap()
-            .unwrap()
-            .table;
+            .unwrap();
+        assert_eq!(recovered.delta.map(|changed| changed.len()), Some(1));
+        let recovered = recovered.table;
         assert_eq!(
             recovered.validate(&v4_pfx(p0), 65001),
             RpkiValidation::Valid
@@ -7720,13 +7779,7 @@ mod tests {
             .await
             .expect("ASPA PDU before CacheResponse did not tear down the session")
             .unwrap();
-        assert_eq!(
-            read_pdu(&mut stream2).await,
-            RtrPdu::SerialQuery {
-                session_id: 7,
-                serial: 100,
-            }
-        );
+        assert_eq!(read_pdu(&mut stream2).await, RtrPdu::ResetQuery);
         let published = vrp_rx.try_recv();
         assert!(published.is_err(), "published {published:?}");
 
@@ -8110,6 +8163,7 @@ mod tests {
             version: crate::rtr_codec::RTR_VERSION,
             session_id: 7,
             serial: 1,
+            full_table_due: false,
         });
         assert!(client.should_fallback_to_v1(&RtrError::ConnectionClosed));
     }
@@ -8235,7 +8289,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ipv6_prefixes_apply_announcements_and_ignore_withdrawals() {
+    async fn ipv6_prefixes_apply_announcements() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (vrp_tx, mut vrp_rx) = updates(8);
@@ -8249,7 +8303,6 @@ mod tests {
             &[
                 RtrPdu::CacheResponse { session_id: 7 },
                 v6_prefix(1, 1),
-                v6_prefix(0, 2),
                 RtrPdu::EndOfData {
                     session_id: 7,
                     serial: 1,

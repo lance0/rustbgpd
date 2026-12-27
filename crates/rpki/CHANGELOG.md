@@ -9,6 +9,17 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
   a provider with Error Report code 9. `AspaTable::new` removes AS 0 from
   the merged set when any nonzero provider exists. An AS 0-only attestation
   remains visible.
+- After `RtrClient` refuses an incremental update for its content, its next
+  query is a Reset Query. Before, it asked for the same update again until
+  the held data expired. The held data stays in use meanwhile.
+- While `RtrClient` holds RTR v2 data, a connection that closes or gets no
+  answer no longer lowers the version to v1 when a full table is due, such as
+  after a Cache Reset or a changed session ID. Only error code 4 does.
+- On RTR v2 sessions `RtrClient` refuses a full table that contains a
+  withdrawal and sends Error Report code 0 (8210bis-32 §5.5). Before, it
+  skipped the withdrawal.
+- A received Error Report with code 10 (Transport Failure) no longer flushes
+  the cache's data (8210bis-32 §13).
 
 ## 0.12.3 - 2026-12-26
 
