@@ -106,8 +106,9 @@ pub struct AttrSet {
     attrs: Vec<PathAttribute>,
     summary: SelectionSummary,
     export_policy_med: bool,
-    // Number of leading ASNs added on export. A shared staged row may
-    // have lost its control communities to policy before a member reads it.
+    // Number of leading ASNs that export policy added: a route-server
+    // control prepend repeats the ASN after them. It follows from the policy
+    // alone, so a changed control tag never makes equal exports differ.
     export_prepend_len: u8,
     // Allocation provenance only, never part of equality or the cached hash.
     export_lifetime: Option<rustbgpd_telemetry::metrics::LiveExportAttrSet>,
@@ -212,16 +213,27 @@ impl AttrSet {
 
     /// Apply an outbound policy result, retaining the provenance needed at
     /// the eBGP encoding boundary. Import policy edits use ordinary `edit`.
+    ///
+    /// # Panics
+    /// Panics if the edits prepend more than 255 ASNs, which policy refuses.
     pub fn apply_export_modifications(
         this: &mut Arc<Self>,
         mods: &rustbgpd_policy::RouteModifications,
     ) -> Option<rustbgpd_policy::NextHopAction> {
-        Self::stage_export(this, mods, 0)
+        let len = u8::try_from(mods.prepend_len()).expect("policy caps prepends at 255 ASNs");
+        Self::edit_export(this, mods, len)
     }
 
-    /// Only a staged source with a control prepend needs its path boundary.
-    /// Final egress rewrites discard it so equal wire paths compare equal.
-    pub(crate) fn stage_export(
+    /// Rewrite a staged export for one member, keeping what policy recorded.
+    pub(crate) fn apply_control_modifications(
+        this: &mut Arc<Self>,
+        mods: &rustbgpd_policy::RouteModifications,
+    ) {
+        let len = this.export_prepend_len;
+        Self::edit_export(this, mods, len);
+    }
+
+    fn edit_export(
         this: &mut Arc<Self>,
         mods: &rustbgpd_policy::RouteModifications,
         export_prepend_len: u8,

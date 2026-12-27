@@ -495,6 +495,69 @@ async fn prepend_toward_target_asn_only() {
     handle.await.unwrap();
 }
 
+/// A prepend tag that policy removes, or that is for another client, leaves
+/// this client's route as it was, so adding or removing it sends nothing. A
+/// tag that stays in the shared route of a group is part of that route.
+#[tokio::test]
+async fn a_prepend_tag_without_effect_sends_no_update() {
+    for (per_client_best, add_path) in [(false, false), (true, false), (false, true)] {
+        for (force_ungrouped, controls, remove) in [
+            (false, false, true),
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+            (true, true, false),
+        ] {
+            let case = (per_client_best, add_path, force_ungrouped, controls, remove);
+            let (tx, rx) = mpsc::channel(64);
+            let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+            manager.test_force_ungrouped = force_ungrouped;
+            let handle = tokio::spawn(manager.run());
+            let tag = large(102, 65002);
+            let policy = modifying_export_chain(rustbgpd_policy::RouteModifications {
+                as_path_prepend: vec![rustbgpd_policy::AsPathPrepend::asn(64496, 1)],
+                large_communities_remove: if remove { vec![tag] } else { vec![] },
+                ..Default::default()
+            });
+            let member = Ipv4Addr::new(198, 51, 100, 42);
+            let route = |network, tags: &[_]| {
+                let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, network, 0), 24);
+                let route = make_route_with_as_path(prefix, member, vec![65010, 64510]);
+                if tags.is_empty() {
+                    route
+                } else {
+                    tagged(route, vec![], tags.to_vec())
+                }
+            };
+            tx.send(registering_peer_up(peer_v4(member), 0))
+                .await
+                .unwrap();
+            announce_unicast(&tx, peer_v4(member), vec![route(121, &[])]).await;
+            let client = peer_v4(Ipv4Addr::new(192, 0, 2, 221));
+            let mut outbound = rs_client_up_full(
+                &tx,
+                client,
+                65001,
+                controls.then_some(RS_AS),
+                per_client_best,
+                Some(policy),
+                add_path,
+            )
+            .await;
+            drain_until_eor(&mut outbound, (Afi::Ipv4, Safi::Unicast)).await;
+            for (marker, tags) in [(130, &[tag][..]), (131, &[])] {
+                announce_unicast(&tx, peer_v4(member), vec![route(121, tags)]).await;
+                announce_unicast(&tx, peer_v4(member), vec![route(marker, &[])]).await;
+                let update = fixture_update(outbound.recv()).await;
+                let sent: Vec<_> = update.announce.iter().map(|route| route.prefix).collect();
+                assert_eq!(sent, [route(marker, &[]).prefix], "{case:?}");
+            }
+            drop(tx);
+            handle.await.unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 async fn control_prepend_repeats_member_not_export_policy_asn() {
     for (per_client_best, add_path) in [(false, false), (true, false), (false, true)] {
@@ -1424,7 +1487,7 @@ async fn rs_client_up_full(
     tx: &mpsc::Sender<RibUpdate>,
     peer: PeerId,
     peer_asn: u32,
-    rs_asn: u32,
+    rs_asn: impl Into<Option<u32>>,
     per_client_best: bool,
     export_policy: Option<rustbgpd_policy::PolicyChain>,
     add_path: bool,
@@ -1432,7 +1495,7 @@ async fn rs_client_up_full(
     tx.send(RibUpdate::SetPeerRsControl {
         peer,
         session_id: 0,
-        rs_control_asn: Some(rs_asn),
+        rs_control_asn: rs_asn.into(),
     })
     .await
     .unwrap();

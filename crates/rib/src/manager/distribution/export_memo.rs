@@ -444,13 +444,7 @@ impl ExportMemo {
             return (Arc::clone(attrs), nh.clone());
         }
         let mut attrs = Arc::clone(source);
-        let boundary =
-            if !mods.as_path_prepend.is_empty() && super::rs_control::may_request_prepend(source) {
-                u8::try_from(mods.prepend_len()).expect("policy caps prepends at 255 ASNs")
-            } else {
-                0
-            };
-        let nh = AttrSet::stage_export(&mut attrs, mods, boundary);
+        let nh = AttrSet::apply_export_modifications(&mut attrs, mods);
         if let Some(partition) = partition {
             partition.intern(&mut attrs);
         }
@@ -996,7 +990,7 @@ mod tests {
     }
 
     #[test]
-    fn only_control_prepends_distinguish_equal_staged_paths() {
+    fn a_removed_control_tag_leaves_the_staged_path_equal() {
         let tag = rustbgpd_wire::LargeCommunity {
             global_admin: 65501,
             local_data1: 102,
@@ -1006,22 +1000,17 @@ mod tests {
         let mut memo = ExportMemo::default();
         let mut partition = ExportIntern::default();
         memo.attach(&mut partition);
-        let mut mods = RouteModifications {
+        let mods = RouteModifications {
             as_path_prepend: vec![rustbgpd_policy::AsPathPrepend::asn(64496, 1)],
+            large_communities_remove: vec![tag],
             ..Default::default()
         };
         let (plain, _) = memo.apply(&incoming, &mods);
-        let received = route(AttrSet::new(plain.attributes.to_vec()));
-        assert!(crate::manager::helpers::routes_equal(&received, &plain));
         AttrSet::edit(&mut incoming.attributes, |a| {
             a.push(PathAttribute::LargeCommunities(vec![tag]));
         });
-        mods.large_communities_remove.push(tag);
         let (mut staged, _) = memo.apply(&incoming, &mods);
-        assert_eq!(plain.attributes.as_slice(), staged.attributes.as_slice());
-        assert_ne!(plain.attributes, staged.attributes);
-        assert_eq!(staged.attributes.export_prepend_len(), 1);
-        assert_eq!(plain.attributes.export_prepend_len(), 0);
+        assert!(crate::manager::helpers::routes_equal(&plain, &staged));
         super::super::rs_control::apply_rs_control_egress(&mut staged, 65501, 2);
         assert_eq!(
             staged.as_path().unwrap().to_aspath_string(),
