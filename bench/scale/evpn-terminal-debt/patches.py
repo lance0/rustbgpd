@@ -134,9 +134,13 @@ def instrument(files, here):
     anchor = next(form for form in noop if form in text)
     edit(path, anchor,
          "            if completed { self.bench_terminal_event(peer, \"complete_noop\", 0); }\n" + anchor)
-    edit(path, "        let update = OutboundRouteUpdate {\n            exact_export_snapshot,",
-         "        let terminal_rows = evpn_announce.len() + evpn_withdraw.len();\n"
-         "        let update = OutboundRouteUpdate {\n            exact_export_snapshot,")
+    # A comparison's parent may build the update without `mut`.
+    text = files[path].decode()
+    anchor = "        let mut update = OutboundRouteUpdate {\n            exact_export_snapshot,"
+    if anchor not in text:
+        anchor = anchor.replace("let mut ", "let ")
+    edit(path, anchor,
+         "        let terminal_rows = evpn_announce.len() + evpn_withdraw.len();\n" + anchor)
     edit(path, "        if owns_refresh_prior\n",
          "        if terminal_rows != 0 {\n"
          "            super::terminal_debt::count(\"data_admission\", 1);\n"
