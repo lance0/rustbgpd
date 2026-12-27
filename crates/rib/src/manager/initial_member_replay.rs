@@ -2577,17 +2577,13 @@ impl RibManager {
             let page = self
                 .loc_rib
                 .take_member_replay_page(peer, &group.table, refusals, || {
-                    let refused = self.peer_unexportable.get(&peer);
+                    let refused = self.peer_unexportable.get(&peer).into_iter().flatten();
                     refused
-                        .is_none_or(|keys| keys.len() <= registration_page_rows())
-                        .then(|| {
-                            let keys = refused.into_iter().flatten();
-                            keys.filter_map(|key| match key {
-                                ExactExportKey::Unicast(prefix, 0) => Some(*prefix),
-                                _ => None,
-                            })
-                            .collect()
+                        .filter_map(|key| match key {
+                            ExactExportKey::Unicast(prefix, 0) => Some(*prefix),
+                            _ => None,
                         })
+                        .collect()
                 });
             #[cfg(test)]
             super::slice_timing::record_work(

@@ -182,6 +182,9 @@ pub(crate) struct RegistrationScan {
     // The last table row of a pass that ran out of them. Its buckets carry
     // the keys behind it.
     cut: Option<Prefix>,
+    // What the member was refused when its pass left the table, less the pages
+    // taken. A later refusal is of a live route, and its end is a repair.
+    refused: Option<Vec<Prefix>>,
     rewinds: u16,
     // Growth is geometric: a few rewinds can discard many pages of work.
     rewound_pages: usize,
@@ -972,15 +975,15 @@ impl LocRib {
     }
 
     /// `peer`'s next page from its own scan: queued repairs, or the next part
-    /// of its one pass. `listed` gives every key that the member was refused,
-    /// if they fit one page. They then follow the table in one page, and the
-    /// pass skips the Loc-RIB buckets.
+    /// of its one pass. `listed` gives every key that the member was refused.
+    /// They follow the table in pages, and a pass that was not cut skips the
+    /// Loc-RIB buckets.
     pub(crate) fn take_member_replay_page(
         &mut self,
         peer: PeerId,
         table: &crate::adj_rib_out::AdjRibOut,
         denials: bool,
-        listed: impl FnOnce() -> Option<Vec<Prefix>>,
+        listed: impl FnOnce() -> Vec<Prefix>,
     ) -> RegistrationPage {
         let scan = self
             .registration_scans
@@ -1010,19 +1013,23 @@ impl LocRib {
             };
         }
         // Behind the table come the keys without a row. A pass that was cut
-        // finds them among the buckets, with the rows it left out.
+        // finds the live ones among the buckets, with the rows it left out.
         if let Some(cursor) = &mut scan.circle
             && (cursor.position, scan.bucket) == (ScanPosition::Buckets(0), 0)
-            && scan.cut.is_none()
-            && let Some(mut keys) = listed()
+            && (scan.cut.is_none() || scan.refused.as_ref().is_none_or(|keys| !keys.is_empty()))
         {
+            let refused = scan.refused.get_or_insert_with(listed);
+            let left = refused.len().saturating_sub(registration_page_rows());
+            let mut keys = refused.split_off(left);
             let bucket_visits = keys.len();
             keys.retain(|key| {
                 // One without a route has its refusal ended.
                 !scan.queued.contains(key) && table.iter_prefix(key).next().is_none()
             });
-            cursor.next_pass();
-            scan.discovery_finished = true;
+            if left == 0 && scan.cut.is_none() {
+                cursor.next_pass();
+                scan.discovery_finished = true;
+            }
             scan.repair_due = true;
             return RegistrationPage {
                 keys,

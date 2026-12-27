@@ -2271,5 +2271,7 @@ mod add_path_sources;
 mod held_change_beside_owed_table;
 mod orr_and_held_first_table;
 mod own_policy_first_table;
+mod rearmed_hold_histories;
 mod resend_at_release_end;
 mod slow_mark_own_table;
+mod stale_refusals;

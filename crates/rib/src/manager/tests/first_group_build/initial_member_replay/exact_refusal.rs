@@ -311,3 +311,59 @@ async fn a_refusal_of_a_withdrawn_route_ends_when_the_pages_start_over() {
         "stale refusal at End-of-RIB: {stale}; expected two distinct rejections, got {count}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn restarting_pages_retires_more_than_a_page_of_absent_refusals() {
+    use crate::manager::tests::exportability::message_too_long_rejections;
+
+    let (mut manager, _tx, _) = replay_fixture();
+    let peer = receiver(1);
+    let mut rx = member(&mut manager, peer, 1, false, false);
+    let first = first_page(&mut manager, &mut rx);
+    // State after the encoder refused these routes and their source withdrew
+    // them, before the pending repairs could retire their marks.
+    let keys = (3000..4025).map(|i| ExactExportKey::Unicast(prefixes(i)[0], 0));
+    let encoder = MockExactExportEncoder::accepting(1);
+    encoder.set_profile(2, keys.clone());
+    manager.peer_export_encoders.insert(peer, encoder);
+    for key in keys {
+        manager.set_exact_export_rejection(peer, key, true);
+    }
+    let (reply, result) = oneshot::channel();
+    manager.handle_update(RibUpdate::RefreshPeerOutbound {
+        peer,
+        reply,
+        done: None,
+    });
+    drop(first);
+    for _ in 0..1024 {
+        manager.wake_initial_member_replay();
+        let before = slice_timing::group_work()
+            .get("initial_member_replay_visits")
+            .copied()
+            .unwrap_or(0);
+        manager.advance_pending_initial_registration();
+        let after = slice_timing::group_work()
+            .get("initial_member_replay_visits")
+            .copied()
+            .unwrap_or(0);
+        assert!(after - before <= 1024);
+        while rx.try_recv().is_ok() {}
+        if !manager.is_initial_member_replay(peer) {
+            break;
+        }
+    }
+    assert!(!manager.is_initial_member_replay(peer));
+    result.await.unwrap().unwrap();
+    let stale = manager.peer_unexportable.get(&peer).map_or(0, HashSet::len);
+    manager.handle_update(test_routes_received(
+        peer_v4(SOURCE),
+        vec![route(prefixes(3000)[0], SOURCE, 200)],
+    ));
+    drain_route_chunks(&mut manager);
+    let count = message_too_long_rejections(&manager, peer, "ipv4_unicast");
+    assert!(
+        stale == 0 && (count - 1.0).abs() < f64::EPSILON,
+        "stale {stale}, new refusals {count}"
+    );
+}

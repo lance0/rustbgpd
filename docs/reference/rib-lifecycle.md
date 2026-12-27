@@ -749,9 +749,11 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   of a one-turn resync: it starts its own pass through the group table in
   prefix order, so neighboring routes with equal attributes can share an
   UPDATE. The same page limit and rules for refused routes and table growth
-  apply as on the shared scan below, with one difference: when the routes
-  that the member's encoder refused fit in one page, they follow the table
-  as a list and the pass skips the Loc-RIB. It checks each current row against
+  apply as on the shared scan below, with one difference: the prefixes that
+  the member's encoder refused are copied once, in one turn, when the pass
+  leaves the table, and are then read in pages. They include those of
+  routes that are gone, whose refusal ends. The pass then skips the Loc-RIB,
+  unless it left the table early. It checks each current row against
   what the member was sent, then sweeps the member's
   admitted keys in pages to withdraw those the table no longer holds.
   If one unicast family leaves the startup hold
