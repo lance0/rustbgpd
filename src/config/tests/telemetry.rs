@@ -97,8 +97,10 @@ fn bmp_unknown_monitor_value_rejected() {
 
 #[test]
 fn bmp_invalid_collector_address_rejected() {
-    let err = parse(&bmp_toml("").replace("127.0.0.1:11019", "not-a-socket-addr")).unwrap_err();
-    assert!(matches!(err, ConfigError::InvalidBmpCollector { .. }));
+    for bad in ["not-a-socket-addr", "collector.example:11019"] {
+        let err = parse(&bmp_toml("").replace("127.0.0.1:11019", bad)).unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidBmpCollector { .. }));
+    }
 }
 
 #[test]
