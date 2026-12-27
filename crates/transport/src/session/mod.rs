@@ -219,13 +219,11 @@ impl Drop for SessionTelemetryMetricLease {
             // An Established actor that disappears without its ordinary
             // SessionDown action is the sole defensive `unknown` path. A
             // preclassified cause survives here and remains truthful.
-            let crashed_established = self.established_epoch_open;
             self.record_down();
-            if crashed_established {
-                // The ordinary SessionDown path records this transition and
-                // flap in the FSM; a crashed task never gets there, so count
-                // the teardown here. A teardown that already recorded both
-                // closed the epoch first and is not counted twice.
+            if self.state == SessionState::Established {
+                // The FSM's transition out of Established records itself and
+                // the flap; a crashed task never gets there, even when it
+                // had begun its SessionDown, so count the teardown here.
                 self.metrics.record_state_transition(
                     &self.peer,
                     SessionState::Established.as_str(),

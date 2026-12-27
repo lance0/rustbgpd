@@ -4165,9 +4165,6 @@ impl PeerManager {
             .await_session_sweep(super::bounded_fan_out(shutdowns))
             .await;
 
-        // A stopped session may have queued only a lifecycle transition,
-        // with no lossless notice to trigger a drain before unregistering.
-        self.drain_ready_session_lifecycle_notifications();
         let mut removed = Vec::with_capacity(settlements.len());
         for ((settlement, pending_session_id, primary_session_id), (shutdown, purged)) in
             settlements.into_iter().zip(shutdowns)
