@@ -655,8 +655,8 @@ enum Command {
         /// active runtime-config settlement owner, unavailable or denied
         /// evidence, and a candidate/live RFC 8212 posture mismatch are red
         /// with the operator action to take. Read-only: nothing is confirmed,
-        /// aborted, rewritten, or stopped. A green result is an observation
-        /// at one instant, not a fence; follow it with the coordinated stop.
+        /// aborted, rewritten, or stopped. Samples are taken separately,
+        /// not atomically. Follow a green result with the coordinated stop.
         #[arg(long, value_name = "CONFIG")]
         pre_upgrade: Option<PathBuf>,
     },
@@ -3206,6 +3206,20 @@ fn validate_rib_route_view_action(command: &Command) -> Result<(), CliError> {
                 "--page-token is only valid for best, received, or advertised routes".into(),
             ));
         }
+        Some(
+            RibAction::Vpn {
+                family: view_family,
+                ..
+            }
+            | RibAction::Labeled {
+                family: view_family,
+                ..
+            }
+            | RibAction::BgpLs {
+                family: view_family,
+                ..
+            },
+        ) => reject_duplicate_route_view_option("--family", family, view_family)?,
         Some(_) => {}
     }
     Ok(())

@@ -1963,6 +1963,11 @@ When comparing reports across the upgrade from v0.90.4 or earlier:
 
 ### Upgrade
 
+When upgrading from v0.90.4 or earlier, a stale neighbor can now report nonzero
+lifetime message totals in text and JSON. Use `stale`, not a zero message
+count, to detect a missing session snapshot. Pass the address family only
+once on VPN, labeled and BGP-LS route listings.
+
 1. Read the target release's CHANGELOG section and verify the downloaded
    package against its release checksum. Config compatibility is not assumed
    across minor releases.
@@ -2017,11 +2022,14 @@ When comparing reports across the upgrade from v0.90.4 or earlier:
    runtime-config settlement owner is still settling, when the file resolves
    to a different RFC 8212 epoch/posture than the live daemon runs, and
    whenever the evidence is unavailable or denied. It never confirms, aborts,
-   rewrites, or stops anything. A green result is an observation at one
-   instant (human output says `Pre-upgrade observation as of unix <t>`; JSON
-   carries `observed_at_unix_seconds`), not a fence: a transaction can still
-   start after it, which is why step 3 stops the daemon and then repeats these
-   checks. See
+   rewrites, or stops anything. The checks run at different times. A transaction
+   can start after its status check but before the last check finishes. JSON
+   now includes `observation_started_at_unix_seconds`; the existing
+   `observed_at_unix_seconds` marks the end of the checks, not an atomic
+   snapshot. A known panic report fails doctor (exit 2) even without an
+   attachment. An unknown inventory alone warns (exit 0). Check the bundle's
+   `sections.crashes` and `sections.session_events` for incomplete evidence.
+   Stop the daemon as in step 3 and repeat the offline checks. See
    [the check reference](../reference/operations.md#pre-upgrade-checks).
 
    When the installed release is v0.64.0 or earlier, also clear retired

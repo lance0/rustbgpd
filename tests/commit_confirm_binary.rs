@@ -2424,10 +2424,13 @@ fn doctor_pre_upgrade_stops_on_pending_confirmation_and_passes_after_settlement(
     let (code, report) = doctor("pre-upgrade-1.tar.gz");
     assert_eq!(code, Some(0), "green pre-upgrade run: {report}");
     assert_eq!(report["pre_upgrade"]["ok"], true, "{report}");
-    assert!(
-        report["pre_upgrade"]["observed_at_unix_seconds"].is_u64(),
-        "{report}"
-    );
+    let start = report["pre_upgrade"]["observation_started_at_unix_seconds"]
+        .as_u64()
+        .unwrap();
+    let end = report["pre_upgrade"]["observed_at_unix_seconds"]
+        .as_u64()
+        .unwrap();
+    assert!(start <= end, "{report}");
     for name in [
         "upgrade.transaction",
         "upgrade.settlement",
@@ -2436,8 +2439,8 @@ fn doctor_pre_upgrade_stops_on_pending_confirmation_and_passes_after_settlement(
         let (status, detail) = check(&report, name);
         assert_eq!(status, "ok", "{name}: {detail}");
         assert!(
-            detail.contains("as of unix"),
-            "{name} must be dated: {detail}"
+            detail.contains(&format!("from unix {start} through unix {end}")),
+            "{name} must identify its observation window: {detail}"
         );
     }
 

@@ -218,6 +218,7 @@ pub(crate) struct MockState {
     pub(crate) config_effective_toml: Mutex<Option<String>>,
     pub(crate) metrics_text: Mutex<Option<String>>,
     pub(crate) session_events: Mutex<Vec<server_proto::BgpEvent>>,
+    pub(crate) session_events_evicted: Mutex<u64>,
     pub(crate) policy_events: Mutex<Vec<server_proto::BgpEvent>>,
     pub(crate) evpn_events: Mutex<Vec<server_proto::BgpEvent>>,
     pub(crate) evpn_event_page_size: Mutex<Option<usize>>,
@@ -398,6 +399,7 @@ pub(crate) struct MockState {
     // Policy / neighbor-set / chain captures used by the policy.rs +
     // neighbor_set.rs CLI tests.
     pub(crate) last_set_policy: Mutex<Option<server_proto::SetPolicyRequest>>,
+    pub(crate) policy_definition: Mutex<server_proto::PolicyDefinition>,
     pub(crate) last_delete_policy: Mutex<Option<server_proto::DeletePolicyRequest>>,
     pub(crate) last_explain_import: Mutex<Option<server_proto::ExplainImportPolicyRequest>>,
     // LAN-320: when set, `explain_import_policy` answers with one
@@ -2335,7 +2337,7 @@ impl rustbgpd_api::proto::event_service_server::EventService for MockEventServic
         }
         Ok(Response::new(server_proto::ListSessionEventsResponse {
             events: self.state.session_events.lock().await.clone(),
-            evicted_total: 0,
+            evicted_total: *self.state.session_events_evicted.lock().await,
             oldest_retained_unix_ms: 0,
         }))
     }
@@ -3096,7 +3098,7 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
     ) -> Result<Response<server_proto::GetPolicyResponse>, Status> {
         Ok(Response::new(server_proto::GetPolicyResponse {
             name: request.into_inner().name,
-            definition: Some(server_proto::PolicyDefinition::default()),
+            definition: Some(self.state.policy_definition.lock().await.clone()),
         }))
     }
 

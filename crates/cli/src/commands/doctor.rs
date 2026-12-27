@@ -174,7 +174,7 @@ enum SessionHistoryEvidence {
     /// still be absent because the 256-event fleet-wide window did not retain
     /// this peer.
     Retained {
-        last_transition_unix: Option<u64>,
+        since_unix: Option<u64>,
         last_loss_unix: Option<u64>,
         latest_admin_state: Option<RetainedAdminState>,
     },
@@ -371,7 +371,16 @@ impl From<&BfdSession> for BfdSnapshot {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static INVENTORY_CLOCK: std::cell::Cell<u64>;
+}
+
 fn now_unix_seconds() -> u64 {
+    #[cfg(test)]
+    if let Ok(now) = INVENTORY_CLOCK.try_with(std::cell::Cell::get) {
+        return now;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -930,10 +939,16 @@ fn session_evidence_age(
 ) -> (CheckStatus, String) {
     match session_evidence {
         SessionHistoryEvidence::Retained {
-            last_transition_unix: Some(ts),
+            since_unix: Some(ts),
             ..
         } => {
-            let elapsed = now.saturating_sub(ts);
+            let Some(elapsed) = now.checked_sub(ts) else {
+                return (
+                    CheckStatus::Warn,
+                    "for an unknown duration (event timestamp is in the future; check clock skew)"
+                        .to_string(),
+                );
+            };
             let status = if elapsed >= STUCK_PEER_SECS {
                 CheckStatus::Fail
             } else {
@@ -942,12 +957,11 @@ fn session_evidence_age(
             (status, format!("for {}", output::format_duration(elapsed)))
         }
         SessionHistoryEvidence::Retained {
-            last_transition_unix: None,
-            ..
+            since_unix: None, ..
         } => (
             CheckStatus::Warn,
             format!(
-                "for an unknown duration (no transition retained in the bounded {EVENT_HISTORY_LIMIT}-event fleet history)"
+                "for an unknown duration (no reliable start time in the bounded {EVENT_HISTORY_LIMIT}-event fleet history)"
             ),
         ),
         SessionHistoryEvidence::Unavailable => (
@@ -1013,7 +1027,11 @@ fn peer_checks(
         Some(Check {
             name: format!("peer.{address}.session"),
             status,
-            detail: format!("{state_prefix} ({latch}) {since}{cause}"),
+            detail: if matches!(reported, Some(ReportedAdminState::SessionCrashLatched)) {
+                format!("peer {address} {latch} {since}{state_suffix}{cause}")
+            } else {
+                format!("{state_prefix} ({latch}) {since}{cause}")
+            },
         })
     } else {
         // A session busy enough to leave its stop waiting may not answer the
@@ -1120,8 +1138,7 @@ fn peer_checks(
             SessionHistoryEvidence::Unavailable => None,
         };
         let recent_loss_age = last_loss_unix
-            .filter(|ts| *ts <= now)
-            .map(|ts| now.saturating_sub(ts))
+            .and_then(|ts| now.checked_sub(ts))
             .filter(|age| *age < RECENT_FLAP_SECS);
         let (status, evidence) = if let Some(age) = recent_loss_age {
             (
@@ -1130,6 +1147,11 @@ fn peer_checks(
                     "; retained history shows a session loss {} ago",
                     output::format_duration(age)
                 ),
+            )
+        } else if last_loss_unix.is_some_and(|ts| ts > now) {
+            (
+                CheckStatus::Warn,
+                "; recent correlation is unknown because the loss timestamp is in the future; check clock skew".to_string(),
             )
         } else {
             let evidence = match session_evidence {
@@ -1711,9 +1733,91 @@ fn linkstate_bound_key(family: &str) -> Option<&'static str> {
     }
 }
 
-/// Most recent session-event timestamp per peer, for time-in-state.
-fn last_transition_by_peer(events: &[serde_json::Value]) -> HashMap<String, u64> {
-    last_event_by_peer(events, |_| true)
+/// Fold in history order, including ties. An incompatible newer transition
+/// supersedes the old one even when only the old state matches the snapshot.
+fn last_transition_by_peer(
+    events: &[serde_json::Value],
+    evicted: bool,
+) -> HashMap<&str, (&str, u64)> {
+    let mut transitions = HashMap::new();
+    for event in events {
+        let Some(peer) = event["peer_address"].as_str() else {
+            continue;
+        };
+        if event["session_role"] == "inbound_candidate" {
+            // Older daemons kept this role after promotion. The preceding
+            // primary's timestamp cannot date a possible replacement.
+            transitions.remove(peer);
+            continue;
+        }
+        let kind = event["event_type"].as_str();
+        // Retry transitions are evicted oldest first, ahead of lifecycle
+        // rows. A retained retry therefore covers later retries, whereas a
+        // retained Lost or Added row can have a gap after it.
+        match kind {
+            Some("session_state_changed") => {}
+            Some("session_lost" | "session_established" | "peer_added") if !evicted => {}
+            Some(
+                "session_lost"
+                | "session_established"
+                | "peer_added"
+                | "peer_removed"
+                | "peer_enabled"
+                | "peer_disabled",
+            ) => {
+                transitions.remove(peer);
+                continue;
+            }
+            _ => continue,
+        }
+        let time = event["timestamp"].as_str().and_then(|s| s.parse().ok());
+        if let (Some(state), Some(time)) = (event["new_state"].as_str(), time) {
+            transitions.insert(peer, (state, time));
+        } else {
+            transitions.remove(peer);
+        }
+    }
+    transitions
+}
+
+fn state_entry_time(transition: Option<&(&str, u64)>, state: &str) -> Option<u64> {
+    let &(entered, time) = transition?;
+    let expected = match state {
+        "OpenSent" => "open_sent",
+        "OpenConfirm" => "open_confirm",
+        "Stale" | "Unknown" => return None,
+        other => other,
+    };
+    entered.eq_ignore_ascii_case(expected).then_some(time)
+}
+
+/// A crash hold can outlive the session. Its replacement may never leave
+/// Idle. Only a matching manager disable dates the hold, not an FSM event
+/// or a subsequent ordinary disable.
+fn crash_holds_by_peer(events: &[serde_json::Value]) -> HashMap<&str, (&str, u64)> {
+    let mut holds = HashMap::new();
+    for event in events {
+        let Some(peer) = event["peer_address"].as_str() else {
+            continue;
+        };
+        match event["event_type"].as_str() {
+            Some("peer_disabled") => {
+                if let Some(reason) = event["reason"].as_str()
+                    && reason.starts_with("session task crashed at unix time ")
+                    && reason.contains("; peer latched disabled;")
+                    && !reason.contains("[REDACTED]")
+                    && let Some(time) = event["timestamp_unix_seconds"].as_u64()
+                {
+                    holds.insert(peer, (reason, time));
+                }
+            }
+            Some("peer_added" | "peer_removed" | "peer_enabled") => {
+                holds.remove(peer);
+            }
+            _ => {}
+        }
+    }
+    holds
 }
 
 /// Most recent retained session-loss timestamp per peer, used to
@@ -1993,7 +2097,7 @@ fn interface_only_checks(
     } else if let Some(latch) = latch {
         // Severity as for any peer held by a latch: red once it has been
         // stuck past the bound.
-        let (status, since) = match last_event_unix.map(|ts| now.saturating_sub(ts)) {
+        let (status, since) = match last_event_unix.and_then(|ts| now.checked_sub(ts)) {
             Some(elapsed) => (
                 if elapsed >= STUCK_PEER_SECS {
                     CheckStatus::Fail
@@ -2077,7 +2181,7 @@ fn interface_only_checks(
         "awaiting_discovery" => {
             let since = last_event_unix.max(evidence.daemon_started_unix);
             let bound = 3 * evidence.ra_interval_secs;
-            match since.map(|since| now.saturating_sub(since)) {
+            match since.and_then(|since| now.checked_sub(since)) {
                 Some(waited) if waited < bound => Some((
                     CheckStatus::Ok,
                     format!(
@@ -2085,11 +2189,14 @@ fn interface_only_checks(
                         output::format_duration(waited)
                     ),
                 )),
-                waited => {
-                    let waited = waited.map_or_else(
-                        || "for an unknown duration".to_string(),
-                        |waited| format!("for {}", output::format_duration(waited)),
-                    );
+                None => Some((
+                    CheckStatus::Warn,
+                    format!(
+                        "interface-only neighbor on {interface}: waiting for the peer's Router Advertisement for an unknown duration"
+                    ),
+                )),
+                Some(waited) => {
+                    let waited = output::format_duration(waited);
                     let own = if evidence.router_advertisements {
                         ""
                     } else {
@@ -2098,7 +2205,7 @@ fn interface_only_checks(
                     Some((
                         CheckStatus::Warn,
                         format!(
-                            "interface-only neighbor on {interface}: no peer address learned {waited}, more than three RA intervals ({bound}s). The peer may send no Router Advertisements: on FRR, check for `no bgp ipv6-auto-ra`, and use `neighbor {interface} interface v6only` so FRR does not prefer an IPv4 /30 or /31 session{own}"
+                            "interface-only neighbor on {interface}: no peer address learned for {waited}, at least three RA intervals ({bound}s). The peer may send no Router Advertisements: on FRR, check for `no bgp ipv6-auto-ra`, and use `neighbor {interface} interface v6only` so FRR does not prefer an IPv4 /30 or /31 session{own}"
                         ),
                     ))
                 }
@@ -2479,28 +2586,71 @@ fn last_event_by_peer(
     map
 }
 
-/// Sweep bounded panic reports (written by the daemon's panic hook under
-/// `<runtime_state_dir>/crash/`) into the bundle. Returns the collected
-/// file names, newest first.
-fn sweep_crash_reports(crash_dir: &Path, bundle: &mut Bundle) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(crash_dir) else {
-        return Vec::new();
+/// Count every detected report, even if its contents cannot go in the bundle.
+fn sweep_crash_reports(crash_dir: &Path, bundle: &mut Bundle) -> (CheckStatus, String) {
+    let entries = match fs::read_dir(crash_dir) {
+        Ok(entries) => entries,
+        // The daemon creates crash/ on the first panic.
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && !crash_dir.is_symlink()
+                && crash_dir.parent().is_some_and(Path::is_dir) =>
+        {
+            return (
+                CheckStatus::Ok,
+                format!("no panic reports in {}", crash_dir.display()),
+            );
+        }
+        Err(e) => {
+            return (
+                CheckStatus::Warn,
+                format!(
+                    "panic report inventory unknown in {}: {e}",
+                    crash_dir.display()
+                ),
+            );
+        }
     };
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.starts_with("panic-") && n.ends_with(".toml"))
-        .collect();
+    let mut partial = false;
+    let mut names = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            partial = true;
+            continue;
+        };
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
+        if bytes.starts_with(b"panic-") && bytes.ends_with(b".toml") {
+            names.push(name);
+        }
+    }
+    let found = names.len();
+    if found == 0 {
+        return if partial {
+            (
+                CheckStatus::Warn,
+                format!(
+                    "panic report inventory unknown: incomplete listing of {}",
+                    crash_dir.display()
+                ),
+            )
+        } else {
+            (
+                CheckStatus::Ok,
+                format!("no panic reports in {}", crash_dir.display()),
+            )
+        };
+    }
     // Timestamped names: lexicographic sort is chronological. Newest first.
-    names.sort_by(|a, b| b.cmp(a));
+    names.sort_unstable_by(|a, b| b.cmp(a));
     names.truncate(MAX_CRASH_REPORTS);
-    let mut collected = Vec::new();
+    let mut attached = 0;
     for name in names {
-        let path = crash_dir.join(&name);
-        if path
-            .metadata()
-            .map(|m| m.len() > MAX_CRASH_BYTES)
-            .unwrap_or(true)
+        let Some(name) = name.to_str() else { continue };
+        let path = crash_dir.join(name);
+        if !path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= MAX_CRASH_BYTES)
         {
             continue;
         }
@@ -2509,10 +2659,21 @@ fn sweep_crash_reports(crash_dir: &Path, bundle: &mut Bundle) -> Vec<String> {
                 &format!("crashes/{name}"),
                 redact_text(&contents).into_bytes(),
             );
-            collected.push(name);
+            attached += 1;
         }
     }
-    collected
+    let qualifier = if partial {
+        "partial inventory: at least "
+    } else {
+        ""
+    };
+    (
+        CheckStatus::Fail,
+        format!(
+            "{qualifier}{found} panic report(s) found in {}; {attached} attached",
+            crash_dir.display()
+        ),
+    )
 }
 
 // ---- first-deploy probes (LAN-482) ----------------------------------
@@ -2876,9 +3037,9 @@ fn rpki_cache_record_limit_checks(
             name: format!("rpki.cache.{configured}.record_limit"),
             status: CheckStatus::Warn,
             detail: format!(
-                "RTR session refused for exceeding the RPKI record limit: {}; the last \
-                 accepted data is retained and the next connection asks for a full table \
-                 (see bgp_rpki_rtr_record_limit_refusals_total)",
+                "RTR transfers refused since daemon start for exceeding the RPKI record limit: {}; \
+                 see the cache session check for current retention \
+                 (bgp_rpki_rtr_record_limit_refusals_total)",
                 parts.join(", ")
             ),
         });
@@ -4742,19 +4903,15 @@ struct PreUpgradeEvidence<'a> {
 /// Wording every green pre-upgrade check carries: a live observation is not
 /// quiescence and grants no permission to mutate later.
 const PRE_UPGRADE_NOT_A_FENCE: &str =
-    "this is an observation at one instant, not a fence: a transaction can start after it";
+    "separate samples, not a fence: a transaction can start during or after collection";
 const INCOMPLETE_EVIDENCE: &str = "evidence incomplete, never a green upgrade verdict";
 const SETTLEMENT_ACTIVE_METRIC: &str = "bgp_runtime_config_settlement_active";
 
-fn pre_upgrade_checks(
-    candidate_path: &Path,
-    evidence: &PreUpgradeEvidence<'_>,
-    observed_at: u64,
-) -> Vec<Check> {
+fn pre_upgrade_checks(candidate_path: &Path, evidence: &PreUpgradeEvidence<'_>) -> Vec<Check> {
     vec![
-        upgrade_transaction_check(evidence.transaction, observed_at),
-        upgrade_settlement_check(evidence.metrics, observed_at),
-        upgrade_posture_check(candidate_path, evidence.effective_config, observed_at),
+        upgrade_transaction_check(evidence.transaction),
+        upgrade_settlement_check(evidence.metrics),
+        upgrade_posture_check(candidate_path, evidence.effective_config),
     ]
 }
 
@@ -4764,7 +4921,6 @@ fn pre_upgrade_checks(
 /// with the confirm/abort/wait action spelled out.
 fn upgrade_transaction_check(
     status: Option<&Result<ConfigTransactionStatusResponse, tonic::Status>>,
-    observed_at: u64,
 ) -> Check {
     let name = "upgrade.transaction";
     let fail = |detail: String| Check {
@@ -4821,8 +4977,7 @@ fn upgrade_transaction_check(
         Confirmation::None if id.is_empty() => (
             CheckStatus::Ok,
             format!(
-                "no confirmed config transaction is pending as of unix {observed_at}; \
-                 {PRE_UPGRADE_NOT_A_FENCE}"
+                "status reported no pending confirmed config transaction; {PRE_UPGRADE_NOT_A_FENCE}"
             ),
         ),
         Confirmation::None => (
@@ -4860,8 +5015,8 @@ fn upgrade_transaction_check(
         Confirmation::Confirmed | Confirmation::Aborted | Confirmation::AutoReverted => (
             CheckStatus::Ok,
             format!(
-                "last confirmed transaction {id} is terminal ({label}); nothing is pending as \
-                 of unix {observed_at}; {PRE_UPGRADE_NOT_A_FENCE}"
+                "status reported last confirmed transaction {id} terminal ({label}); \
+                 nothing pending; {PRE_UPGRADE_NOT_A_FENCE}"
             ),
         ),
         Confirmation::Unspecified => (
@@ -4884,7 +5039,7 @@ fn upgrade_transaction_check(
 /// scrape doctor already collects. The daemon emits the gauge only while an
 /// owner is live or recovery-fenced, so an absent series on a successful
 /// scrape is the idle state; a failed scrape is missing evidence.
-fn upgrade_settlement_check(metrics: Result<&str, &str>, observed_at: u64) -> Check {
+fn upgrade_settlement_check(metrics: Result<&str, &str>) -> Check {
     let name = "upgrade.settlement".to_string();
     let text = match metrics {
         Ok(text) => text,
@@ -4914,7 +5069,7 @@ fn upgrade_settlement_check(metrics: Result<&str, &str>, observed_at: u64) -> Ch
             (
                 CheckStatus::Fail,
                 format!(
-                    "a runtime-config settlement owner is active as of unix {observed_at} \
+                    "metrics showed an active runtime-config settlement owner \
                      (kind={}, phase={}, fence_reason={}): a config transaction, neighbor or \
                      FIB change, or SIGHUP reload has not settled; wait until \
                      {SETTLEMENT_ACTIVE_METRIC} clears and rerun this check — a fence_reason \
@@ -4929,7 +5084,7 @@ fn upgrade_settlement_check(metrics: Result<&str, &str>, observed_at: u64) -> Ch
         None => (
             CheckStatus::Ok,
             format!(
-                "no runtime-config settlement owner is active as of unix {observed_at} (the \
+                "metrics showed no active runtime-config settlement owner (the \
                  daemon emits {SETTLEMENT_ACTIVE_METRIC} only while an owner is live or \
                  fenced); {PRE_UPGRADE_NOT_A_FENCE}"
             ),
@@ -4948,7 +5103,6 @@ fn upgrade_settlement_check(metrics: Result<&str, &str>, observed_at: u64) -> Ch
 fn upgrade_posture_check(
     candidate_path: &Path,
     effective_config: Result<&toml::Value, &str>,
-    observed_at: u64,
 ) -> Check {
     let name = "upgrade.posture".to_string();
     let path = candidate_path.display();
@@ -5002,8 +5156,8 @@ fn upgrade_posture_check(
             name,
             status: CheckStatus::Ok,
             detail: format!(
-                "candidate {path} resolves to {candidate}; the live daemon runs {live} — \
-                 effective posture matches as of unix {observed_at}; nothing was rewritten"
+                "candidate {path} resolves to {candidate}; the daemon reported {live} — \
+                 effective posture matches the sample; nothing was rewritten"
             ),
         }
     } else {
@@ -5026,11 +5180,11 @@ fn upgrade_posture_check(
     }
 }
 
-/// Machine-readable tail of a `--pre-upgrade` run: the instant the
-/// observation was taken and the verdict for that instant.
+/// The interval covering the separate evidence samples, not an atomic snapshot.
 #[derive(Serialize)]
 struct PreUpgradeSummary {
     candidate_config: String,
+    observation_started_at_unix_seconds: u64,
     observed_at_unix_seconds: u64,
     ok: bool,
 }
@@ -5051,7 +5205,8 @@ impl PreUpgradeSummary {
             )
         };
         format!(
-            "Pre-upgrade observation as of unix {}: {}; {PRE_UPGRADE_NOT_A_FENCE}.\n  {next}",
+            "Pre-upgrade samples from unix {} through unix {}: {}; {PRE_UPGRADE_NOT_A_FENCE}.\n  {next}",
+            self.observation_started_at_unix_seconds,
             self.observed_at_unix_seconds,
             if self.ok { "no red checks" } else { "FAIL" }
         )
@@ -5087,6 +5242,7 @@ pub(crate) async fn run(
         READ_RPC_TIMEOUT,
         EFFECTIVE_CONFIG_RPC_TIMEOUT,
         HEALTH_RETRY_DELAY,
+        now_unix_seconds(),
     )
     .await
 }
@@ -5097,8 +5253,8 @@ async fn run_with_deadlines(
     read_budget: Duration,
     effective_config_budget: Duration,
     health_retry_delay: Duration,
+    started_at: u64,
 ) -> Result<i32, CliError> {
-    let now = now_unix_seconds();
     let mut reporter = Reporter {
         json: opts.json,
         checks: Vec::new(),
@@ -5113,7 +5269,7 @@ async fn run_with_deadlines(
     let mut effective_toml: Option<String> = None;
     let mut effective_config: Option<toml::Value> = None;
     let mut metrics_text: Option<String> = None;
-    let mut daemon_uptime_seconds: Option<u64> = None;
+    let mut daemon_started_unix = None;
     let mut metrics_error: Option<String> = None;
     let mut effective_config_error: Option<String> = None;
     let mut transaction_status: Option<Result<ConfigTransactionStatusResponse, tonic::Status>> =
@@ -5195,7 +5351,7 @@ async fn run_with_deadlines(
                     if !health.daemon_version.is_empty() {
                         daemon_version = Some(health.daemon_version.clone());
                     }
-                    daemon_uptime_seconds = Some(health.uptime_seconds);
+                    daemon_started_unix = now_unix_seconds().checked_sub(health.uptime_seconds);
                     let check = daemon_healthy_check(Ok(&health), health_first_miss.as_ref());
                     reporter.record(check.name, check.status, check.detail)?;
                     bundle.add_json(
@@ -5372,11 +5528,6 @@ async fn run_with_deadlines(
                             for check in evpn_auto_esi_checks(&document, metrics_text.as_deref()) {
                                 reporter.record(check.name, check.status, check.detail)?;
                             }
-                            for check in
-                                evpn_core_isolation_checks(&document, metrics_text.as_deref())
-                            {
-                                reporter.record(check.name, check.status, check.detail)?;
-                            }
                             if let Some(check) = authz_enforcement_check(&document) {
                                 reporter.record(check.name, check.status, check.detail)?;
                             }
@@ -5416,6 +5567,15 @@ async fn run_with_deadlines(
                     );
                     effective_config_error = Some(format!("effective-config RPC failed: {e}"));
                 }
+            }
+
+            // Release failures remain actionable even without a current binding.
+            let no_bindings = toml::Value::Table(toml::Table::new());
+            for check in evpn_core_isolation_checks(
+                effective_config.as_ref().unwrap_or(&no_bindings),
+                metrics_text.as_deref(),
+            ) {
+                reporter.record(check.name, check.status, check.detail)?;
             }
 
             // --pre-upgrade only: the same RPC as `rbgp config status`, so
@@ -5577,7 +5737,7 @@ async fn run_with_deadlines(
                     None
                 }
             };
-            let (session_events, session_history_available) = match rpc_with_timeout(
+            let (session_events, session_evictions) = match rpc_with_timeout(
                 "ListSessionEvents",
                 read_budget,
                 events.list_session_events(ListSessionEventsRequest {
@@ -5588,19 +5748,22 @@ async fn run_with_deadlines(
             )
             .await
             {
-                Ok(resp) => (
+                Ok(resp) => {
+                    let history = resp.into_inner();
                     // Scoped as `rbgp events` prints them, so a link-local
                     // neighbor's events match its scoped identity.
-                    resp.into_inner()
-                        .events
-                        .into_iter()
-                        .map(|mut e| {
-                            super::watch::scope_bgp_event(&mut e);
-                            bgp_event_json_value(&e).map(redact_event)
-                        })
-                        .collect::<Result<Vec<_>, _>>()?,
-                    true,
-                ),
+                    (
+                        history
+                            .events
+                            .into_iter()
+                            .map(|mut e| {
+                                super::watch::scope_bgp_event(&mut e);
+                                bgp_event_json_value(&e).map(redact_event)
+                            })
+                            .collect::<Result<Vec<_>, _>>()?,
+                        Some(history.evicted_total),
+                    )
+                }
                 Err(e) => {
                     let check = collection_check(
                         "session_events",
@@ -5618,12 +5781,20 @@ async fn run_with_deadlines(
                             redact_text(&e.to_string())
                         ),
                     );
-                    (Vec::new(), false)
+                    (Vec::new(), None)
                 }
             };
-            sections
-                .entry("session_events")
-                .or_insert_with(|| "collected".to_string());
+            // Earlier RPCs can take minutes. Date the history at its read,
+            // before any further collection delays can age a recent loss.
+            let now = now_unix_seconds();
+            let evicted = session_evictions.is_some_and(|count| count > 0);
+            sections.entry("session_events").or_insert_with(|| {
+                if evicted {
+                    "collected (retry transitions may have been evicted)".to_string()
+                } else {
+                    "collected".to_string()
+                }
+            });
             let policy_events = match rpc_with_timeout(
                 "ListPolicyEvents",
                 read_budget,
@@ -5698,13 +5869,14 @@ async fn run_with_deadlines(
                         .and(effective_config.as_ref())
                         .map(gtsm_inventory);
                     let md5_peers = effective_config.as_ref().map(md5_configured_peers);
-                    let transitions = last_transition_by_peer(&session_events);
+                    let transitions = last_transition_by_peer(&session_events, evicted);
+                    let crash_holds = crash_holds_by_peer(&session_events);
                     let losses = last_loss_by_peer(&session_events);
                     let admin_states = latest_admin_state_by_peer(&session_events);
                     let mut records = Vec::with_capacity(neighbors.len());
                     let unnumbered = UnnumberedEvidence::new(
                         effective_config.as_ref(),
-                        daemon_uptime_seconds.map(|uptime| now.saturating_sub(uptime)),
+                        daemon_started_unix,
                         metrics_text.as_deref(),
                     );
                     let mut interface_only = false;
@@ -5894,9 +6066,22 @@ async fn run_with_deadlines(
                                 .discovery_state
                                 .is_none_or(|discovery| discovery == "bound")
                     }) {
-                        let session_evidence = if session_history_available {
+                        let session_evidence = if session_evictions.is_some() {
+                            let peer = record.identity.as_str();
+                            let since_unix = match record.support.admin_state {
+                                Some("session_crash_latched") => {
+                                    crash_holds.get(peer).and_then(|&(reason, time)| {
+                                        (reason == record.support.last_error).then_some(time)
+                                    })
+                                }
+                                // The breach ended an Established session and
+                                // no other can start until an enable, so the
+                                // last retained loss dates the hold.
+                                Some("max_prefix_latched") => losses.get(peer).copied(),
+                                _ => state_entry_time(transitions.get(peer), &record.support.state),
+                            };
                             SessionHistoryEvidence::Retained {
-                                last_transition_unix: transitions.get(&record.identity).copied(),
+                                since_unix,
                                 last_loss_unix: losses.get(&record.identity).copied(),
                                 latest_admin_state: admin_states.get(&record.identity).copied(),
                             }
@@ -6196,9 +6381,7 @@ async fn run_with_deadlines(
     }
 
     // ---- pre-upgrade diagnostics (opt-in, read-only) --------------------
-    let mut pre_upgrade_observed_at = None;
-    if let Some(candidate) = opts.pre_upgrade {
-        let observed_at = now_unix_seconds();
+    let upgrade_checks = opts.pre_upgrade.map(|candidate| {
         let unreachable = "daemon unreachable";
         let evidence = PreUpgradeEvidence {
             transaction: transaction_status.as_ref(),
@@ -6209,15 +6392,8 @@ async fn run_with_deadlines(
                 .as_deref()
                 .ok_or(metrics_error.as_deref().unwrap_or(unreachable)),
         };
-        for check in pre_upgrade_checks(candidate, &evidence, observed_at) {
-            reporter.record(check.name, check.status, check.detail)?;
-        }
-        sections.insert(
-            "pre_upgrade",
-            format!("collected (observed at unix {observed_at}; an observation, not a fence)"),
-        );
-        pre_upgrade_observed_at = Some(observed_at);
-    }
+        pre_upgrade_checks(candidate, &evidence)
+    });
 
     // Checks and probes above only borrow the potentially large document;
     // transfer its allocation directly into the bundle after the last read.
@@ -6259,11 +6435,6 @@ async fn run_with_deadlines(
         _ => PathBuf::from(state_dir.as_deref().unwrap_or(DEFAULT_STATE_DIR)),
     }
     .join("crash");
-    let crash_reports = if matches!(local_dir, Some(Ok(_))) {
-        sweep_crash_reports(&crash_dir, &mut bundle)
-    } else {
-        Vec::new()
-    };
     if let Some(Err(reason)) = &local_dir {
         if !opts.json {
             outln!("skip  state-dir and crash checks: {reason}")?;
@@ -6282,34 +6453,17 @@ async fn run_with_deadlines(
              checks"
                 .to_string(),
         );
-    } else if crash_reports.is_empty() {
-        reporter.record(
-            "crashes.recent",
-            CheckStatus::Ok,
-            format!("no panic reports in {}", crash_dir.display()),
-        )?;
-        sections.insert(
-            "crashes",
-            format!("collected (0 reports in {})", crash_dir.display()),
-        );
     } else {
-        reporter.record(
-            "crashes.recent",
-            CheckStatus::Fail,
-            format!(
-                "{} panic report(s) collected from {} — the daemon has crashed recently",
-                crash_reports.len(),
-                crash_dir.display()
-            ),
-        )?;
-        sections.insert(
-            "crashes",
-            format!(
-                "collected ({} reports from {})",
-                crash_reports.len(),
-                crash_dir.display()
-            ),
-        );
+        let (status, detail) = sweep_crash_reports(&crash_dir, &mut bundle);
+        #[cfg(test)]
+        let _ = INVENTORY_CLOCK.try_with(|clock| clock.set(clock.get() + 1));
+        let section = match status {
+            CheckStatus::Ok => "collected",
+            CheckStatus::Warn => "unavailable",
+            CheckStatus::Fail => "detected",
+        };
+        sections.insert("crashes", format!("{section}: {detail}"));
+        reporter.record("crashes.recent", status, detail)?;
     }
 
     // ---- logs/ -----------------------------------------------------------
@@ -6352,6 +6506,25 @@ async fn run_with_deadlines(
         }
     }
 
+    // Local checks, including the crash inventory, also contribute to the verdict.
+    let mut pre_upgrade_observed_at = None;
+    if let Some(checks) = upgrade_checks {
+        let observed_at = now_unix_seconds();
+        let window = format!("samples from unix {started_at} through unix {observed_at}");
+        for check in checks {
+            reporter.record(
+                check.name,
+                check.status,
+                format!("{}; {window}", check.detail),
+            )?;
+        }
+        sections.insert(
+            "pre_upgrade",
+            format!("collected ({window}; {PRE_UPGRADE_NOT_A_FENCE})"),
+        );
+        pre_upgrade_observed_at = Some(observed_at);
+    }
+
     // ---- manifest.json + tarball ------------------------------------
     let mut files: Vec<String> = bundle.files.iter().map(|(p, _)| p.clone()).collect();
     files.push("manifest.json".to_string());
@@ -6361,7 +6534,7 @@ async fn run_with_deadlines(
         "manifest.json",
         &ManifestV2 {
             format: 2,
-            generated_at_unix_seconds: now,
+            generated_at_unix_seconds: started_at,
             cli_version: env!("CARGO_PKG_VERSION"),
             daemon_version,
             daemon_address: opts.daemon_address,
@@ -6382,7 +6555,7 @@ async fn run_with_deadlines(
     let bundle_path = opts.output.map_or_else(
         || {
             default_bundle_dir(Path::new("."), state_dir.as_deref())
-                .join(format!("rustbgpd-doctor-{now}.tar.gz"))
+                .join(format!("rustbgpd-doctor-{started_at}.tar.gz"))
         },
         PathBuf::from,
     );
@@ -6393,7 +6566,7 @@ async fn run_with_deadlines(
         .and_then(|n| n.to_str())
         .map(|n| n.trim_end_matches(".tar.gz").trim_end_matches(".tgz"))
         .filter(|n| !n.is_empty())
-        .map_or_else(|| format!("rustbgpd-doctor-{now}"), str::to_string);
+        .map_or_else(|| format!("rustbgpd-doctor-{started_at}"), str::to_string);
     bundle.write_tar_gz(&bundle_path, &root)?;
 
     let failed = reporter.any_fail();
@@ -6402,6 +6575,7 @@ async fn run_with_deadlines(
             .zip(pre_upgrade_observed_at)
             .map(|(candidate, observed_at)| PreUpgradeSummary {
                 candidate_config: candidate.display().to_string(),
+                observation_started_at_unix_seconds: started_at,
                 observed_at_unix_seconds: observed_at,
                 ok: !failed,
             });
@@ -6885,12 +7059,16 @@ address = "192.0.2.1"
         );
     }
 
+    fn production_source() -> &'static str {
+        include_str!("doctor.rs")
+            .split_once("\nmod tests {")
+            .unwrap()
+            .0
+    }
+
     #[test]
     fn gtsm_admin_metric_inventory_is_built_once_outside_the_peer_loop() {
-        let production = include_str!("doctor.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap();
+        let production = production_source();
         assert_eq!(
             production
                 .matches(".and_then(admin_enabled_inventory)")
@@ -6923,8 +7101,7 @@ address = "192.0.2.1"
     /// production half and makes this structural allocation fence red.
     #[test]
     fn effective_config_is_borrowed_for_probes_then_moved_into_bundle() {
-        let source = include_str!("doctor.rs");
-        let production = source.split("#[cfg(test)]").next().unwrap();
+        let production = production_source();
 
         assert_eq!(production.matches("toml_text.clone()").count(), 0);
         assert_eq!(production.matches("effective_toml.clone()").count(), 0);
@@ -7171,19 +7348,19 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
     }
 
     fn retained_session_evidence(
-        last_transition_unix: Option<u64>,
+        since_unix: Option<u64>,
         last_loss_unix: Option<u64>,
     ) -> SessionHistoryEvidence {
-        retained_session_evidence_with_admin(last_transition_unix, last_loss_unix, None)
+        retained_session_evidence_with_admin(since_unix, last_loss_unix, None)
     }
 
     fn retained_session_evidence_with_admin(
-        last_transition_unix: Option<u64>,
+        since_unix: Option<u64>,
         last_loss_unix: Option<u64>,
         latest_admin_state: Option<RetainedAdminState>,
     ) -> SessionHistoryEvidence {
         SessionHistoryEvidence::Retained {
-            last_transition_unix,
+            since_unix,
             last_loss_unix,
             latest_admin_state,
         }
@@ -7325,13 +7502,13 @@ remote_asn = 65003
                 Some(admin_state),
             );
             assert_eq!(checks[0].status, CheckStatus::Fail, "{admin_state}");
-            assert_eq!(
-                checks[0].detail,
-                format!(
-                    "peer 10.0.0.2 in Idle ({latch}) for {}; last error: {error}",
-                    output::format_duration(1_000_000 - 1)
-                ),
-            );
+            let duration = output::format_duration(1_000_000 - 1);
+            let expected = if admin_state == "session_crash_latched" {
+                format!("peer 10.0.0.2 {latch} for {duration} (state Idle); last error: {error}")
+            } else {
+                format!("peer 10.0.0.2 in Idle ({latch}) for {duration}; last error: {error}")
+            };
+            assert_eq!(checks[0].detail, expected);
         }
         // An armed max-prefix countdown cannot lift a crash latch, so it does
         // not turn the peer into an intentional hold that restarts itself.
@@ -8182,6 +8359,16 @@ remote_asn = 65003
         // Mutation-red: warning at once flags every link that just came up.
         let early = checks("awaiting_discovery", Some(1_995), &quiet, 2_000);
         assert_eq!(early[0].1, CheckStatus::Ok, "{early:?}");
+        let undated = UnnumberedEvidence {
+            daemon_started_unix: None,
+            ..unnumbered_evidence(None)
+        };
+        for event in [None, Some(2_001)] {
+            let unknown = checks("awaiting_discovery", event, &undated, 2_000);
+            assert_eq!(unknown[0].1, CheckStatus::Warn);
+            assert!(unknown[0].2.contains("unknown duration"));
+            assert!(!unknown[0].2.contains("three RA intervals"), "{unknown:?}");
+        }
         let late = checks("awaiting_discovery", Some(1_900), &quiet, 2_000);
         assert_eq!(late[0].1, CheckStatus::Warn);
         assert!(late[0].2.contains("no bgp ipv6-auto-ra"), "{late:?}");
@@ -8669,6 +8856,31 @@ remote_asn = 65003
         assert!(checks[0].status == CheckStatus::Warn);
         assert!(checks[0].detail.contains("unknown duration"));
         assert!(checks[0].detail.contains("bounded 256-event fleet history"));
+    }
+
+    #[test]
+    fn future_loss_is_unknown_not_absent() {
+        let checks = peer_checks(
+            "10.0.0.2",
+            "10.0.0.2",
+            "Connect",
+            false,
+            None,
+            false,
+            "",
+            0,
+            FLAP_REPORT_THRESHOLD,
+            retained_session_evidence(Some(101), Some(101)),
+            100,
+            "",
+            None,
+        );
+        assert!(checks[1].detail.contains("unknown"), "{}", checks[1].detail);
+        assert!(
+            checks[0].detail.contains("unknown duration"),
+            "{}",
+            checks[0].detail
+        );
     }
 
     /// Load-bearing mutation proof: making every daemon-lifetime count red
@@ -9334,6 +9546,22 @@ remote_asn = 65003
     }
 
     #[test]
+    fn candidate_transition_cannot_date_a_replacement_primary() {
+        let events = ["primary", "inbound_candidate"].map(|role| {
+            serde_json::json!({
+                "peer_address": "10.0.0.2", "session_role": role,
+                "event_type": "session_state_changed", "new_state": "open_sent",
+                "timestamp": if role == "primary" { "100" } else { "300" }
+            })
+        });
+        let transitions = last_transition_by_peer(&events, false);
+        assert_eq!(
+            state_entry_time(transitions.get("10.0.0.2"), "OpenSent"),
+            None
+        );
+    }
+
+    #[test]
     fn session_evidence_maps_keep_latest_transition_and_latest_actual_loss() {
         let events = vec![
             serde_json::json!({
@@ -9344,18 +9572,31 @@ remote_asn = 65003
             serde_json::json!({
                 "peer_address": "10.0.0.2",
                 "timestamp": "250",
-                "event_type": "session_established"
+                "event_type": "session_established",
+                "new_state": "established"
             }),
             serde_json::json!({
                 "peer_address": "10.0.0.3",
                 "timestamp": "50",
-                "event_type": "session_state_changed"
+                "event_type": "session_state_changed",
+                "new_state": "open_sent"
             }),
             serde_json::json!({"peer_address": "", "timestamp": "999"}),
         ];
-        let transitions = last_transition_by_peer(&events);
-        assert_eq!(transitions.get("10.0.0.2"), Some(&250));
-        assert_eq!(transitions.get("10.0.0.3"), Some(&50));
+        let transitions = last_transition_by_peer(&events, false);
+        assert_eq!(
+            state_entry_time(transitions.get("10.0.0.2"), "Established"),
+            Some(250)
+        );
+        assert_eq!(
+            state_entry_time(transitions.get("10.0.0.3"), "OpenSent"),
+            Some(50)
+        );
+        let after_eviction = last_transition_by_peer(&events, true);
+        assert_eq!(
+            state_entry_time(after_eviction.get("10.0.0.3"), "OpenSent"),
+            Some(50)
+        );
 
         let losses = last_loss_by_peer(&events);
         // Load-bearing mutation proof: dropping the event-type filter makes
@@ -9715,6 +9956,8 @@ paths = ["x"]
         let checks = rpki_cache_record_limit_checks(&caches, Some(metrics));
         assert_eq!(checks.len(), 2);
         assert_eq!(checks[0].name, "rpki.cache.192.0.2.1:8282.record_limit");
+        assert!(checks[0].detail.contains("since daemon start"));
+        assert!(!checks[0].detail.contains("is retained"));
         assert_eq!(checks[0].status, CheckStatus::Warn);
         assert!(
             checks[0]
@@ -11664,8 +11907,7 @@ paths = ["x"]
 
     #[test]
     fn validation_posture_doctor_has_one_dedicated_rpc_evidence_source() {
-        let source = include_str!("doctor.rs");
-        let production = source.split("#[cfg(test)]").next().unwrap();
+        let production = production_source();
         assert_eq!(
             production
                 .matches(".get_validation_policy_posture(")
@@ -11858,6 +12100,7 @@ paths = ["x"]
             Duration::from_millis(250),
             Duration::from_secs(2),
             HEALTH_RETRY_DELAY,
+            now_unix_seconds(),
         )
         .await
         .unwrap();
@@ -11939,6 +12182,7 @@ paths = ["x"]
             Duration::from_secs(5),
             Duration::from_secs(5),
             Duration::ZERO,
+            now_unix_seconds(),
         )
         .await
         .unwrap();
@@ -11989,6 +12233,7 @@ paths = ["x"]
                 Duration::from_secs(5),
                 Duration::from_secs(5),
                 Duration::ZERO,
+                now_unix_seconds(),
             )
             .await
             .unwrap();
@@ -12141,6 +12386,7 @@ paths = ["x"]
             Duration::from_secs(1),
             Duration::from_millis(20),
             HEALTH_RETRY_DELAY,
+            now_unix_seconds(),
         )
         .await
         .unwrap();
@@ -13161,6 +13407,13 @@ paths = ["x"]
                 peer_address: "fe80::1%eth0".to_string(),
                 event_type: rustbgpd_api::proto::BgpEventType::SessionStateChanged as i32,
                 summary: "transitioned to Idle".to_string(),
+                payload: Some(rustbgpd_api::proto::bgp_event::Payload::Session(
+                    rustbgpd_api::proto::SessionEvent {
+                        new_state: "idle".into(),
+                        session_role: "primary".into(),
+                        ..Default::default()
+                    },
+                )),
                 ..Default::default()
             },
         ];
@@ -13872,6 +14125,13 @@ paths = ["x"]
                 peer_address: "10.0.0.9".to_string(),
                 event_type: rustbgpd_api::proto::BgpEventType::SessionStateChanged as i32,
                 summary: "old transition".to_string(),
+                payload: Some(rustbgpd_api::proto::bgp_event::Payload::Session(
+                    rustbgpd_api::proto::SessionEvent {
+                        new_state: "connect".into(),
+                        session_role: "primary".into(),
+                        ..Default::default()
+                    },
+                )),
                 ..Default::default()
             },
         ];
@@ -14110,16 +14370,73 @@ paths = ["x"]
         }
     }
 
+    #[tokio::test]
+    async fn doctor_fails_for_oversized_panic_even_without_attachment() {
+        let (server, dir, _) = green_pre_upgrade_lab().await;
+        let crash = dir.path().join("crash");
+        fs::create_dir(&crash).unwrap();
+        fs::write(
+            crash.join("panic-123.toml"),
+            format!("#{}\n", "x".repeat(65536)),
+        )
+        .unwrap();
+        let path = dir.path().join("bundle.tar.gz");
+        let (code, manifest) = run_doctor(&server.addr, &path, None).await;
+        assert_eq!(code, 2);
+        assert_eq!(
+            manifest_check(&manifest, "crashes.recent")["status"],
+            "fail"
+        );
+        assert!(
+            manifest["sections"]["crashes"]
+                .as_str()
+                .unwrap()
+                .contains("0 attached")
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_cannot_enumerate_crashes_is_unknown() {
+        let (server, dir, _) = green_pre_upgrade_lab().await;
+        fs::write(dir.path().join("crash"), "not a directory").unwrap();
+        let (_, manifest) = run_doctor(&server.addr, &dir.path().join("bundle.tar.gz"), None).await;
+        assert_eq!(
+            manifest_check(&manifest, "crashes.recent")["status"],
+            "warn"
+        );
+        assert!(
+            manifest["sections"]["crashes"]
+                .as_str()
+                .unwrap()
+                .contains("unknown")
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_isolation_failure_survives_unavailable_config() {
+        let (server, dir, _) = green_pre_upgrade_lab().await;
+        *server.state.config_effective_error.lock().await =
+            Some((tonic::Code::Internal, "failed".into()));
+        *server.state.metrics_text.lock().await = Some(
+            "evpn_es_core_isolation_state{interface=\"bond0\",state=\"action_failed\"} 1\n".into(),
+        );
+        let (code, manifest) =
+            run_doctor(&server.addr, &dir.path().join("bundle.tar.gz"), None).await;
+        assert_eq!(code, 2);
+        assert_eq!(
+            manifest_check(&manifest, "evpn.es.bond0.core_isolation")["status"],
+            "fail"
+        );
+    }
     #[test]
     fn pre_upgrade_transaction_check_fails_closed_on_every_nonterminal_or_unavailable_state() {
         use ConfigTransactionConfirmationStatus as S;
         let quiet = "No confirmed config transaction is pending.";
-        // Green: an empty "none" record or a terminal outcome, always dated
-        // and never claiming quiescence.
+        // Green: an empty "none" record or a terminal outcome, never claiming quiescence.
         for (response, fragment) in [
             (
                 status_response(S::None, "", 0, quiet),
-                "no confirmed config transaction is pending as of unix 1700",
+                "no pending confirmed config transaction",
             ),
             (
                 status_response(S::Confirmed, "deploy-1", 0, "confirmed"),
@@ -14134,7 +14451,7 @@ paths = ["x"]
                 "terminal (auto_reverted)",
             ),
         ] {
-            let check = upgrade_transaction_check(Some(&response), 1700);
+            let check = upgrade_transaction_check(Some(&response));
             assert_eq!(check.status, CheckStatus::Ok, "{}", check.detail);
             assert_detail_mentions(&check, &[fragment, "not a fence"]);
         }
@@ -14227,16 +14544,16 @@ paths = ["x"]
             ),
         ];
         for (response, fragments) in &cases {
-            let check = upgrade_transaction_check(Some(response), 1700);
+            let check = upgrade_transaction_check(Some(response));
             assert_eq!(check.status, CheckStatus::Fail, "{}", check.detail);
             assert_detail_mentions(&check, fragments);
         }
         // Red: missing evidence is incomplete, never green.
-        let unreachable = upgrade_transaction_check(None, 1700);
+        let unreachable = upgrade_transaction_check(None);
         assert_eq!(unreachable.status, CheckStatus::Fail);
         assert_detail_mentions(&unreachable, &["daemon unreachable", "never a green"]);
         let empty: Result<_, tonic::Status> = Ok(ConfigTransactionStatusResponse::default());
-        let no_record = upgrade_transaction_check(Some(&empty), 1700);
+        let no_record = upgrade_transaction_check(Some(&empty));
         assert_eq!(no_record.status, CheckStatus::Fail);
         assert_detail_mentions(&no_record, &["no confirmation record", "never a green"]);
         for (error, fragments) in [
@@ -14264,7 +14581,7 @@ paths = ["x"]
             ),
         ] {
             let failed: Result<ConfigTransactionStatusResponse, _> = Err(error);
-            let check = upgrade_transaction_check(Some(&failed), 1700);
+            let check = upgrade_transaction_check(Some(&failed));
             assert_eq!(check.status, CheckStatus::Fail, "{}", check.detail);
             assert_detail_mentions(&check, &fragments);
         }
@@ -14273,24 +14590,18 @@ paths = ["x"]
     #[test]
     fn pre_upgrade_settlement_check_reads_the_watchdog_gauge() {
         let idle = "# HELP bgp_peers_total peers\nbgp_peers_total 3\n";
-        let check = upgrade_settlement_check(Ok(idle), 1700);
+        let check = upgrade_settlement_check(Ok(idle));
         assert_eq!(check.status, CheckStatus::Ok, "{}", check.detail);
         assert_detail_mentions(
             &check,
-            &[
-                "no runtime-config settlement owner is active as of unix 1700",
-                "not a fence",
-            ],
+            &["no active runtime-config settlement owner", "not a fence"],
         );
 
         let zero = "bgp_runtime_config_settlement_active{fence_reason=\"none\",kind=\"apply\",phase=\"settled\",response_attached=\"attached\"} 0\n";
-        assert_eq!(
-            upgrade_settlement_check(Ok(zero), 1700).status,
-            CheckStatus::Ok
-        );
+        assert_eq!(upgrade_settlement_check(Ok(zero)).status, CheckStatus::Ok);
 
         let reload = "bgp_runtime_config_settlement_active{fence_reason=\"none\",kind=\"sighup_reload\",phase=\"mutating\",response_attached=\"detached\"} 1\n";
-        let check = upgrade_settlement_check(Ok(reload), 1700);
+        let check = upgrade_settlement_check(Ok(reload));
         assert_eq!(check.status, CheckStatus::Fail, "{}", check.detail);
         assert_detail_mentions(
             &check,
@@ -14303,18 +14614,18 @@ paths = ["x"]
         );
 
         let fenced = "bgp_runtime_config_settlement_active{fence_reason=\"known_divergence\",kind=\"apply\",phase=\"mutating\",response_attached=\"attached\"} 1\nbgp_runtime_config_settlement_fail_stops_total{fence_reason=\"known_divergence\",kind=\"apply\",phase=\"mutating\",response_attached=\"attached\"} 1\n";
-        let check = upgrade_settlement_check(Ok(fenced), 1700);
+        let check = upgrade_settlement_check(Ok(fenced));
         assert_eq!(check.status, CheckStatus::Fail);
         assert_detail_mentions(&check, &["fence_reason=known_divergence", "exit 70"]);
 
         // A different series sharing the prefix is not the gauge.
         let lookalike = "bgp_runtime_config_settlement_active_total 1\n";
         assert_eq!(
-            upgrade_settlement_check(Ok(lookalike), 1700).status,
+            upgrade_settlement_check(Ok(lookalike)).status,
             CheckStatus::Ok
         );
 
-        let check = upgrade_settlement_check(Err("metrics RPC failed: status: Unavailable"), 1700);
+        let check = upgrade_settlement_check(Err("metrics RPC failed: status: Unavailable"));
         assert_eq!(check.status, CheckStatus::Fail);
         assert_detail_mentions(&check, &["metrics RPC failed", "never a green"]);
     }
@@ -14386,8 +14697,7 @@ paths = ["x"]
         // the policy route and the offline pin, and the file is untouched.
         let staged = "config_epoch = 2\n\n[global]\nasn = 65000\n";
         fs::write(&candidate, staged).unwrap();
-        let check =
-            upgrade_posture_check(&candidate, Ok(&toml::from_str(live_legacy).unwrap()), 1700);
+        let check = upgrade_posture_check(&candidate, Ok(&toml::from_str(live_legacy).unwrap()));
         assert_eq!(check.status, CheckStatus::Fail, "{}", check.detail);
         assert_detail_mentions(
             &check,
@@ -14411,14 +14721,13 @@ paths = ["x"]
 
         // Legacy omission on disk matches a materialized epoch-1 daemon.
         fs::write(&candidate, "[global]\nasn = 65000\n").unwrap();
-        let check =
-            upgrade_posture_check(&candidate, Ok(&toml::from_str(live_legacy).unwrap()), 1700);
+        let check = upgrade_posture_check(&candidate, Ok(&toml::from_str(live_legacy).unwrap()));
         assert_eq!(check.status, CheckStatus::Ok, "{}", check.detail);
         assert_detail_mentions(
             &check,
             &[
                 "legacy_omission",
-                "matches as of unix 1700",
+                "matches the sample",
                 "nothing was rewritten",
             ],
         );
@@ -14432,14 +14741,12 @@ paths = ["x"]
         let live_optout =
             "config_epoch = 2\n\n[global]\nasn = 65000\nebgp_requires_policy = false\n";
         assert_eq!(
-            upgrade_posture_check(&candidate, Ok(&toml::from_str(live_optout).unwrap()), 1700)
-                .status,
+            upgrade_posture_check(&candidate, Ok(&toml::from_str(live_optout).unwrap())).status,
             CheckStatus::Ok
         );
 
         // Missing or unreadable evidence is red, never green.
-        let check =
-            upgrade_posture_check(&candidate, Err("effective-config RPC failed: denied"), 1700);
+        let check = upgrade_posture_check(&candidate, Err("effective-config RPC failed: denied"));
         assert_eq!(check.status, CheckStatus::Fail);
         assert_detail_mentions(
             &check,
@@ -14448,14 +14755,12 @@ paths = ["x"]
         let check = upgrade_posture_check(
             &candidate,
             Err("invalid effective-config TOML; source text omitted"),
-            1700,
         );
         assert_eq!(check.status, CheckStatus::Fail);
         assert_detail_mentions(&check, &["invalid effective-config TOML"]);
         let check = upgrade_posture_check(
             &dir.path().join("absent.toml"),
             Ok(&toml::from_str(live_legacy).unwrap()),
-            1700,
         );
         assert_eq!(check.status, CheckStatus::Fail);
         assert_detail_mentions(
@@ -14467,8 +14772,7 @@ paths = ["x"]
             ],
         );
         fs::write(&candidate, "config_epoch = 3\n").unwrap();
-        let check =
-            upgrade_posture_check(&candidate, Ok(&toml::from_str(live_legacy).unwrap()), 1700);
+        let check = upgrade_posture_check(&candidate, Ok(&toml::from_str(live_legacy).unwrap()));
         assert_eq!(check.status, CheckStatus::Fail);
         assert_detail_mentions(&check, &["must be 1 or 2", "rustbgpd --check --strict"]);
     }
@@ -14488,8 +14792,7 @@ paths = ["x"]
             .unwrap();
             let live =
                 format!("config_epoch = {epoch}\n[global]\nebgp_requires_policy = {policy}\n");
-            let check =
-                upgrade_posture_check(&candidate, Ok(&toml::from_str(&live).unwrap()), 1700);
+            let check = upgrade_posture_check(&candidate, Ok(&toml::from_str(&live).unwrap()));
             assert_eq!(check.status, CheckStatus::Fail);
             match (epoch, policy) {
                 (1, false) => assert!(
@@ -14565,10 +14868,15 @@ paths = ["x"]
 
         let summary = PreUpgradeSummary {
             candidate_config: "/etc/rustbgpd/config.toml".to_string(),
+            observation_started_at_unix_seconds: 1600,
             observed_at_unix_seconds: 1700,
             ok: true,
         };
         let report = json_report(bundle, false, &checks, &sections, Some(&summary)).unwrap();
+        assert_eq!(
+            report["pre_upgrade"]["observation_started_at_unix_seconds"],
+            1600
+        );
         assert_eq!(report["pre_upgrade"]["observed_at_unix_seconds"], 1700);
         assert_eq!(
             report["pre_upgrade"]["candidate_config"],
@@ -14576,7 +14884,7 @@ paths = ["x"]
         );
         assert_eq!(report["pre_upgrade"]["ok"], true);
         let text = summary.human_text();
-        assert!(text.contains("as of unix 1700"), "{text}");
+        assert!(text.contains("from unix 1600 through unix 1700"), "{text}");
         assert!(text.contains("not a fence"), "{text}");
         assert!(text.contains("coordinated stop"), "{text}");
         assert!(!text.to_lowercase().contains("safe to upgrade"), "{text}");
@@ -14627,6 +14935,241 @@ paths = ["x"]
         )
         .unwrap();
         (server, dir, candidate)
+    }
+
+    #[tokio::test]
+    async fn doctor_window_includes_local_panic_inventory() {
+        let (server, dir, candidate) = green_pre_upgrade_lab().await;
+        let crash = dir.path().join("crash");
+        fs::create_dir(&crash).unwrap();
+        fs::write(crash.join("panic-123.toml"), "# panic").unwrap();
+        let path = dir.path().join("bundle.tar.gz");
+        let (code, manifest) = INVENTORY_CLOCK
+            .scope(
+                std::cell::Cell::new(1000),
+                run_doctor(&server.addr, &path, Some(&candidate)),
+            )
+            .await;
+        assert_eq!(code, 2);
+        assert_eq!(
+            manifest_check(&manifest, "crashes.recent")["status"],
+            "fail"
+        );
+        let window = "samples from unix 1000 through unix 1001";
+        let section = &manifest["sections"]["pre_upgrade"];
+        assert!(section.as_str().unwrap().contains(window), "{section}");
+        for (_, _, detail) in upgrade_checks(&manifest) {
+            assert!(detail.contains(window), "{detail}");
+        }
+    }
+
+    #[tokio::test]
+    async fn doctor_dates_only_the_matching_scoped_crash_hold() {
+        use rustbgpd_api::proto::{
+            BgpEvent, BgpEventType, NeighborAdminState, SessionEvent, bgp_event::Payload,
+        };
+        let (server, dir, _) = green_pre_upgrade_lab().await;
+        let reason = "session task crashed at unix time 1 (panic), 3 times in 10 minutes; peer latched disabled; run 'rbgp neighbor fe80::1%eth0 enable' to restart it";
+        let event = |kind: BgpEventType, interface: &str, reason: &str| BgpEvent {
+            timestamp_unix_ms: 1000,
+            peer_address: "fe80::1".into(),
+            event_type: kind as i32,
+            payload: Some(Payload::Session(SessionEvent {
+                peer_interface: interface.into(),
+                reason: reason.into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let disabled = BgpEventType::PeerDisabled;
+        let latch = event(disabled, "eth0", reason);
+        let redacted = reason.replace("panic", "secret-value");
+        let mut transition = event(BgpEventType::SessionStateChanged, "eth0", "");
+        if let Some(Payload::Session(session)) = &mut transition.payload {
+            session.new_state = "idle".into();
+        }
+        let mut later = event(disabled, "eth0", "peer disabled");
+        later.timestamp_unix_ms = i64::try_from(now_unix_seconds()).unwrap() * 1000;
+        let path = dir.path().join("bundle.tar.gz");
+        for (case, error, events, expected) in [
+            (
+                "other scope",
+                reason,
+                vec![event(disabled, "eth1", reason)],
+                0,
+            ),
+            (
+                "different crash",
+                reason,
+                vec![event(
+                    disabled,
+                    "eth0",
+                    &reason.replace("panic", "cancelled"),
+                )],
+                0,
+            ),
+            (
+                "redacted",
+                redacted.as_str(),
+                vec![event(disabled, "eth0", &redacted)],
+                0,
+            ),
+            (
+                "enabled",
+                reason,
+                vec![latch.clone(), event(BgpEventType::PeerEnabled, "eth0", "")],
+                0,
+            ),
+            (
+                "removed",
+                reason,
+                vec![latch.clone(), event(BgpEventType::PeerRemoved, "eth0", "")],
+                0,
+            ),
+            (
+                "replacement",
+                reason,
+                vec![latch.clone(), event(BgpEventType::PeerAdded, "eth0", "")],
+                0,
+            ),
+            ("ordinary disable", reason, vec![latch, later], 2),
+            ("Idle alone", reason, vec![transition], 0),
+        ] {
+            {
+                let mut rows = server.state.list_neighbors_response.lock().await;
+                rows[0].admin_state = NeighborAdminState::SessionCrashLatched as i32;
+                error.clone_into(&mut rows[0].last_error);
+            }
+            *server.state.session_events.lock().await = events;
+            let (code, manifest) = run_doctor(&server.addr, &path, None).await;
+            let check = manifest_check(&manifest, "peer.fe80::1%eth0.session");
+            assert_eq!(code, expected, "{case}: {check}");
+            assert_eq!(
+                check["status"],
+                if expected == 2 { "fail" } else { "warn" },
+                "{case}"
+            );
+            let detail = check["detail"].as_str().unwrap();
+            assert_eq!(
+                detail.contains("unknown duration"),
+                expected == 0,
+                "{case}: {detail}"
+            );
+            if expected == 2 {
+                assert!(!detail.contains("in Idle"), "{case}: {detail}");
+            }
+            if case == "redacted" {
+                let files = extract_bundle(&path);
+                assert!(!find(&files, "peers/events.json").contains("secret-value"));
+                assert!(!detail.contains("secret-value"));
+            }
+        }
+    }
+
+    /// Ring eviction and a later disable leave no usable state transition,
+    /// but the loss that the breach caused still dates the hold.
+    #[tokio::test]
+    async fn doctor_dates_a_max_prefix_hold_from_its_loss() {
+        use rustbgpd_api::proto::{BgpEvent, BgpEventType, NeighborAdminState};
+        let (server, dir, _) = green_pre_upgrade_lab().await;
+        let peer = "10.0.0.9";
+        let mut row = neighbor(peer, 1, 1, "");
+        row.admin_state = NeighborAdminState::MaxPrefixLatched as i32;
+        *server.state.list_neighbors_response.lock().await = vec![row];
+        *server.state.session_events_evicted.lock().await = 1;
+        let event = |kind: BgpEventType, seconds: u64| BgpEvent {
+            timestamp_unix_ms: i64::try_from(seconds).unwrap() * 1000,
+            peer_address: peer.into(),
+            event_type: kind as i32,
+            ..Default::default()
+        };
+        let now = now_unix_seconds();
+        let path = dir.path().join("bundle.tar.gz");
+        for (loss, status) in [(Some(1000), "fail"), (Some(now), "warn"), (None, "warn")] {
+            let mut events: Vec<_> = loss
+                .map(|loss| event(BgpEventType::SessionLost, loss))
+                .into_iter()
+                .collect();
+            events.push(event(BgpEventType::PeerDisabled, now));
+            *server.state.session_events.lock().await = events;
+            let (code, manifest) = run_doctor(&server.addr, &path, None).await;
+            let check = manifest_check(&manifest, "peer.10.0.0.9.session");
+            assert_eq!(check["status"], status, "{loss:?}: {check}");
+            assert_eq!(code, if status == "fail" { 2 } else { 0 }, "{loss:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn doctor_counts_a_loss_after_collection_started() {
+        use rustbgpd_api::proto::{BgpEvent, BgpEventType};
+        let (server, dir, _) = green_pre_upgrade_lab().await;
+        let peer = "10.0.0.9";
+        let loss = now_unix_seconds();
+        *server.state.list_neighbors_response.lock().await =
+            vec![neighbor(peer, 6, FLAP_REPORT_THRESHOLD, "")];
+        *server.state.session_events.lock().await = vec![BgpEvent {
+            timestamp_unix_ms: i64::try_from(loss).unwrap() * 1000,
+            peer_address: peer.into(),
+            event_type: BgpEventType::SessionLost as i32,
+            ..Default::default()
+        }];
+        let path = dir.path().join("bundle.tar.gz");
+        let code = run_with_deadlines(
+            connect(&server.addr, None).await,
+            &DoctorOptions {
+                output: Some(&path),
+                log_file: None,
+                daemon_address: &server.addr,
+                token_file_configured: false,
+                json: true,
+                pre_upgrade: None,
+            },
+            READ_RPC_TIMEOUT,
+            EFFECTIVE_CONFIG_RPC_TIMEOUT,
+            HEALTH_RETRY_DELAY,
+            loss - 1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 2);
+        let files = extract_bundle(&path);
+        let manifest = serde_json::from_str(find(&files, "manifest.json")).unwrap();
+        assert_eq!(
+            manifest_check(&manifest, "peer.10.0.0.9.flaps")["status"],
+            "fail"
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_does_not_date_connect_from_an_old_loss() {
+        use rustbgpd_api::proto::{BgpEvent, BgpEventType, SessionEvent, bgp_event::Payload};
+        let (server, dir, _) = green_pre_upgrade_lab().await;
+        let peer = "10.0.0.9";
+        *server.state.list_neighbors_response.lock().await = vec![neighbor(peer, 2, 0, "")];
+        for (state, evicted) in [("idle", 0), ("idle", 1), ("connect", 1)] {
+            *server.state.session_events_evicted.lock().await = evicted;
+            *server.state.session_events.lock().await = vec![BgpEvent {
+                timestamp_unix_ms: 1000,
+                peer_address: peer.into(),
+                event_type: BgpEventType::SessionLost as i32,
+                payload: Some(Payload::Session(SessionEvent {
+                    new_state: state.into(),
+                    session_role: "primary".into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }];
+            let (_, manifest) =
+                run_doctor(&server.addr, &dir.path().join("bundle.tar.gz"), None).await;
+            let check = manifest_check(&manifest, "peer.10.0.0.9.session");
+            assert_eq!(check["status"], "warn", "{check}");
+            assert!(
+                check["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("unknown duration")
+            );
+        }
     }
 
     #[tokio::test]
@@ -14806,7 +15349,12 @@ paths = ["x"]
                 "before the coordinated stop",
             ],
         );
-        assert_upgrade_check(&manifest, "upgrade.settlement", "ok", &["as of unix"]);
+        assert_upgrade_check(
+            &manifest,
+            "upgrade.settlement",
+            "ok",
+            &["samples from unix"],
+        );
         assert_upgrade_check(
             &manifest,
             "upgrade.posture",
@@ -14821,7 +15369,7 @@ paths = ["x"]
             manifest["sections"]["pre_upgrade"]
                 .as_str()
                 .unwrap()
-                .contains("an observation, not a fence")
+                .contains("separate samples, not a fence")
         );
     }
 
@@ -14973,20 +15521,28 @@ paths = ["x"]
         let first = dir.path().join("first.tar.gz");
         let second = dir.path().join("second.tar.gz");
 
-        // A green observation at one instant...
+        // A green collection cannot establish an atomic point-in-time result.
         let (code, manifest) = run_doctor(&server.addr, &first, Some(&candidate)).await;
+        let section = manifest["sections"]["pre_upgrade"].as_str().unwrap();
+        assert!(
+            section.contains("from unix") && section.contains("through unix"),
+            "{section}"
+        );
+        for (_, _, detail) in upgrade_checks(&manifest) {
+            assert!(
+                !detail.contains("as of unix") && !detail.contains("one instant"),
+                "{detail}"
+            );
+        }
         assert_eq!(code, 0, "{:?}", manifest["checks"]);
         assert_upgrade_check(
             &manifest,
             "upgrade.transaction",
             "ok",
-            &[
-                "no confirmed config transaction is pending as of unix",
-                "not a fence",
-            ],
+            &["no pending confirmed config transaction", "not a fence"],
         );
         assert_upgrade_check(&manifest, "upgrade.settlement", "ok", &["not a fence"]);
-        assert_upgrade_check(&manifest, "upgrade.posture", "ok", &["matches as of unix"]);
+        assert_upgrade_check(&manifest, "upgrade.posture", "ok", &["matches the sample"]);
 
         // ...grants nothing: a transaction that starts afterwards makes the
         // same command red, so the earlier observation is stale.
