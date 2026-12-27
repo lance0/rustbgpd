@@ -2334,6 +2334,15 @@ mod tests {
         let retained = mgr.cache_list().rows.pop().unwrap();
         assert!(!retained.connected);
         assert!(retained.accepted.is_some());
+        let prefix = rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+            Ipv4Addr::new(192, 0, 2, 0),
+            24,
+        ));
+        let table = mgr.current_table.as_ref().unwrap();
+        assert_eq!(
+            table.validate(&prefix, 64_496),
+            rustbgpd_wire::RpkiValidation::Valid
+        );
 
         mgr.handle_enhanced_update(EnhancedVrpUpdate::Connected { server: server1() })
             .await;

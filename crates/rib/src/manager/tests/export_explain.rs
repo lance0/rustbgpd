@@ -692,6 +692,53 @@ async fn rr_gate_names_non_client_to_non_client_suppression() {
 }
 
 #[tokio::test]
+async fn reflection_to_client_does_not_filter_on_remote_cluster_id() {
+    let (tx, rx) = mpsc::channel(64);
+    let cluster = Some(Ipv4Addr::new(10, 0, 0, 100));
+    let manager = RibManager::new(rx, dummy_query_rx(), None, cluster, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+    let source_ip = Ipv4Addr::new(10, 0, 0, 1);
+    let source = peer_v4(source_ip);
+    let client_ip = Ipv4Addr::new(10, 0, 0, 2);
+    let client = peer_v4(client_ip);
+    let _source_rx = explain_peer_up(
+        &tx,
+        source,
+        ipv4_sendable(),
+        false,
+        false,
+        None,
+        vec![],
+        vec![],
+    )
+    .await;
+    let mut outbound = explain_peer_up(
+        &tx,
+        client,
+        ipv4_sendable(),
+        false,
+        true,
+        None,
+        vec![],
+        vec![],
+    )
+    .await;
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let mut route = make_route(prefix, source_ip);
+    route.origin_type = crate::route::RouteOrigin::Ibgp;
+    AttrSet::edit(&mut route.attributes, |attrs| {
+        attrs.push(PathAttribute::ClusterList(vec![client_ip]));
+    });
+    feed_routes(&tx, source, vec![route]).await;
+    let explain = query_explain_advertised_route(&tx, client, Prefix::V4(prefix)).await;
+    assert_eq!(explain.decision, crate::update::ExplainDecision::Advertise);
+    let update = fixture_update(outbound.recv()).await;
+    assert_eq!(update.announce[0].prefix, Prefix::V4(prefix));
+    drop(tx);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
 async fn llgr_gate_stops_stale_route_toward_non_llgr_ebgp_peer() {
     let (tx, rx) = mpsc::channel(64);
     let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());

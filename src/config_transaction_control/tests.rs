@@ -14048,6 +14048,17 @@ async fn assert_confirmed_pre_effect_read_deadline(site: PreEffectRead, block_se
         let Some(PeerManagerCommand::RuntimeConfigSnapshot { reply }) = peer_rx.recv().await else {
             panic!("expected the confirmed prior snapshot read");
         };
+        // The apply cannot have committed: its prior snapshot is still held.
+        let applying = controller.status().await.unwrap().confirmation.unwrap();
+        assert_eq!(
+            applying.status(),
+            proto::ConfigTransactionConfirmationStatus::Pending
+        );
+        assert_eq!(applying.confirm_id, "stalled-read");
+        assert_eq!(applying.deadline_unix_seconds, 0);
+        assert_eq!(applying.timeout_seconds, 0);
+        assert_eq!(applying.runtime_snapshot_token, "");
+        assert_eq!(applying.committed_sections, Vec::<String>::new());
         if block_send && matches!(site, PreEffectRead::PublicPlan) {
             peer_slot = Some(peer_tx.clone().reserve_owned().await.unwrap());
         }

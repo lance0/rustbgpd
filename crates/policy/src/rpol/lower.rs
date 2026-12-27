@@ -973,6 +973,12 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 Stmt::Action(action) => {
+                    if let Some(fallback) = self.ipv6_fallback(action, &pending) {
+                        out.push((
+                            MatchExpr::FamilyIs(crate::engine::RouteFamily::Ipv6Unicast),
+                            fallback,
+                        ));
+                    }
                     let mut call_binds = Vec::new();
                     self.apply_action(&mut pending, action, env, lets, &mut call_binds);
                     for bind in call_binds {
@@ -1046,7 +1052,7 @@ impl<'a> Lowerer<'a> {
         let push_flat_body = |out: &mut Lowered,
                               guard: &MatchExpr,
                               binds: Vec<TermAction>,
-                              tail: Vec<TermAction>,
+                              tail: Vec<(TermAction, bool)>,
                               empty_placeholder: bool,
                               branch_span: Option<Span>| {
             let mark_bind_idx = if branch_span.is_some() && tail.is_empty() && !empty_placeholder {
@@ -1076,16 +1082,21 @@ impl<'a> Lowerer<'a> {
                     branch: branch_span.map(LoweredBranch::Own),
                 });
             }
-            for (idx, action) in tail.into_iter().enumerate() {
+            let mut branch = branch_span.map(LoweredBranch::Own);
+            for (action, ipv6_only) in tail {
                 out.terms.push(LoweredTerm {
-                    guard: guard.clone(),
+                    guard: if ipv6_only {
+                        conjoin(
+                            Some(guard),
+                            MatchExpr::FamilyIs(crate::engine::RouteFamily::Ipv6Unicast),
+                        )
+                    } else {
+                        guard.clone()
+                    },
                     action,
                     suffix: None,
                     anchor: out.stmt,
-                    branch: (idx == 0)
-                        .then_some(branch_span)
-                        .flatten()
-                        .map(LoweredBranch::Own),
+                    branch: if ipv6_only { None } else { branch.take() },
                 });
             }
         };
@@ -1634,6 +1645,24 @@ impl<'a> Lowerer<'a> {
             Some(PolicyArg::Community(value)) => *value,
             _ => unreachable!("typechecked: `u32` or `community` parameter in scope"),
         }
+    }
+
+    /// An IPv4 write cannot replace a usable IPv6-unicast action. Emit
+    /// that earlier choice under its family guard only: an overwritten
+    /// `self` must not disqualify an explicit-only family at attachment.
+    fn ipv6_fallback(&self, action: &ActionStmt, mods: &RouteModifications) -> Option<TermAction> {
+        let ActionStmt::SetNextHop(arg, _) = action else {
+            return None;
+        };
+        let previous = mods.set_next_hop.as_ref()?;
+        let ipv4 =
+            |hop: &NextHopAction| matches!(hop, NextHopAction::Specific(addr) if addr.is_ipv4());
+        (!ipv4(previous) && ipv4(&self.next_hop_action(arg))).then(|| {
+            TermAction::Continue(RouteModifications {
+                set_next_hop: Some(previous.clone()),
+                ..Default::default()
+            })
+        })
     }
 
     /// A `set next-hop` operand, with an `ip` parameter resolved.
@@ -2214,6 +2243,29 @@ fn flush_pending(out: &mut Lowered, pending: &mut RouteModifications) {
     }
 }
 
+fn flush_flat(tail: &mut Vec<(TermAction, bool)>, mods: &mut RouteModifications) {
+    if !mods.is_empty() {
+        tail.push((TermAction::Continue(std::mem::take(mods)), false));
+    }
+}
+
+/// Adjacent strip-all forms share one action so a guarded body evaluates
+/// its condition once for the whole removal.
+fn push_flat_removal(tail: &mut Vec<(TermAction, bool)>, kind: super::ast::CommunityKind) {
+    let attribute = community_attribute(kind);
+    match tail.last_mut() {
+        Some((TermAction::RemoveAllCommunities { attributes }, _)) => {
+            attributes.insert(attribute);
+        }
+        _ => tail.push((
+            TermAction::RemoveAllCommunities {
+                attributes: attribute.into(),
+            },
+            false,
+        )),
+    }
+}
+
 /// Lower a flat `if` body (actions only) to its `let` bindings
 /// (LAN-302 — [`TermAction::Bind`]s the caller emits ahead of the
 /// action terms, guarded by the branch condition; function-call binds
@@ -2230,44 +2282,40 @@ impl Lowerer<'_> {
         body: &[Stmt],
         env: &HashMap<&str, u32>,
         lets: &mut LetEnv,
-    ) -> (Vec<TermAction>, Vec<TermAction>) {
+    ) -> (Vec<TermAction>, Vec<(TermAction, bool)>) {
         // Flat bodies only (the caller checked `IfStmt::is_flat`).
         let actions = body.iter().filter_map(|stmt| match stmt {
             Stmt::Action(action) => Some(action),
-            Stmt::If(_) | Stmt::For(_) | Stmt::Call(_) => None,
+            _ => None,
         });
         let mut binds = Vec::new();
-        let mut tail: Vec<TermAction> = Vec::new();
+        let mut tail = Vec::new();
         let mut mods = RouteModifications::default();
-        let flush = |tail: &mut Vec<TermAction>, mods: &mut RouteModifications| {
-            if !mods.is_empty() {
-                tail.push(TermAction::Continue(std::mem::take(mods)));
-            }
-        };
+
         for action in actions {
             match action {
                 ActionStmt::Accept(_) => {
-                    tail.push(TermAction::Permit(mods));
+                    tail.push((TermAction::Permit(mods), false));
                     return (binds, tail);
                 }
                 ActionStmt::Done(_) => {
-                    tail.push(TermAction::Done(mods));
+                    tail.push((TermAction::Done(mods), false));
                     return (binds, tail);
                 }
                 ActionStmt::Reject(_) => {
-                    tail.push(TermAction::Deny);
+                    tail.push((TermAction::Deny, false));
                     return (binds, tail);
                 }
                 // Loop control (LAN-303): staged modifications still
                 // apply, then the branch is terminal.
                 ActionStmt::Break(_) => {
-                    flush(&mut tail, &mut mods);
-                    tail.push(TermAction::Break);
+                    flush_flat(&mut tail, &mut mods);
+                    tail.push((TermAction::Break, false));
                     return (binds, tail);
                 }
                 ActionStmt::Continue(_) => {
-                    flush(&mut tail, &mut mods);
-                    tail.push(TermAction::ContinueLoop);
+                    flush_flat(&mut tail, &mut mods);
+                    tail.push((TermAction::ContinueLoop, false));
                     return (binds, tail);
                 }
                 ActionStmt::Let { name, init, .. } => {
@@ -2286,53 +2334,58 @@ impl Lowerer<'_> {
                     arg: CommunityArg::LargeAdminWildcard(global),
                     ..
                 } => {
-                    flush(&mut tail, &mut mods);
-                    tail.push(TermAction::RemoveLargeCommunityAdmin {
-                        global_admin: global.node,
-                    });
+                    flush_flat(&mut tail, &mut mods);
+                    tail.push((
+                        TermAction::RemoveLargeCommunityAdmin {
+                            global_admin: global.node,
+                        },
+                        false,
+                    ));
                 }
                 ActionStmt::Community {
                     kind,
                     arg: CommunityArg::InSet { set, negate },
                     ..
                 } => {
-                    flush(&mut tail, &mut mods);
-                    tail.extend(self.remove_in_set(*kind, set, *negate));
+                    flush_flat(&mut tail, &mut mods);
+                    tail.extend(
+                        self.remove_in_set(*kind, set, *negate)
+                            .into_iter()
+                            .map(|action| (action, false)),
+                    );
                 }
                 ActionStmt::Community {
                     kind,
                     arg: CommunityArg::All(_),
                     ..
                 } => {
-                    flush(&mut tail, &mut mods);
-                    // Adjacent strip-all forms share one action, so a guarded
-                    // body evaluates its condition once (the NLNOG shape).
-                    let attribute = community_attribute(*kind);
-                    match tail.last_mut() {
-                        Some(TermAction::RemoveAllCommunities { attributes }) => {
-                            attributes.insert(attribute);
-                        }
-                        _ => tail.push(TermAction::RemoveAllCommunities {
-                            attributes: attribute.into(),
-                        }),
-                    }
+                    flush_flat(&mut tail, &mut mods);
+                    push_flat_removal(&mut tail, *kind);
                 }
                 ActionStmt::Community {
                     add,
                     arg: CommunityArg::Var(name),
                     ..
                 } if lets.lookup(&name.node).is_some() => {
-                    flush(&mut tail, &mut mods);
-                    tail.push(TermAction::CommunityVar {
-                        add: *add,
-                        slot: lets.lookup(&name.node).expect("checked above"),
-                        name: name.node.clone().into_boxed_str(),
-                    });
+                    flush_flat(&mut tail, &mut mods);
+                    tail.push((
+                        TermAction::CommunityVar {
+                            add: *add,
+                            slot: lets.lookup(&name.node).expect("checked above"),
+                            name: name.node.clone().into_boxed_str(),
+                        },
+                        false,
+                    ));
                 }
-                other => self.apply_action(&mut mods, other, env, lets, &mut binds),
+                other => {
+                    if let Some(fallback) = self.ipv6_fallback(other, &mods) {
+                        tail.push((fallback, true));
+                    }
+                    self.apply_action(&mut mods, other, env, lets, &mut binds);
+                }
             }
         }
-        flush(&mut tail, &mut mods);
+        flush_flat(&mut tail, &mut mods);
         (binds, tail)
     }
 

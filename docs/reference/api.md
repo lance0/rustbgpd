@@ -2669,8 +2669,10 @@ policy that prepends `2.5` three times and then `666.5` twice reports
 `[43646981, 43646981, 131077, 131077, 131077]`. It replaced the
 `as_path_prepend_asn` / `as_path_prepend_count` pair, whose field numbers and
 names are reserved, because one ASN and count cannot represent that sequence.
-Route-server control prepends are separate from the policy action. Use
-`ListAdvertisedRoutes` to see the resulting path.
+Route-server control prepends are separate from the policy action. When
+one applies, the `rs_control_prepend` step shows the resulting `AS_PATH`,
+including the member copies before any policy prepend. Compare it with
+`ListAdvertisedRoutes`.
 
 For an IPv4/IPv6 unicast peer with negotiated Add-Path send, set the optional
 presence-bearing `source` message to explain one exact Adj-RIB-In candidate:

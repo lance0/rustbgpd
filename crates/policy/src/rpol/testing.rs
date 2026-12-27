@@ -674,10 +674,13 @@ fn check_assertion(
             let present = match lit.node {
                 CommunityLit::Standard(value) => fixture.communities.contains(&value),
                 CommunityLit::Large(value) => fixture.large_communities.contains(&value),
-                CommunityLit::Ext { .. } | CommunityLit::ExtRaw(_) => fixture
-                    .extended_communities
-                    .iter()
-                    .any(|ec| lit.node.to_match().matches_ec(ec)),
+                CommunityLit::Ext { .. } | CommunityLit::ExtRaw(_) => {
+                    let key = ext_community_identity(ext_value(&lit.node));
+                    fixture
+                        .extended_communities
+                        .iter()
+                        .any(|ec| ext_community_identity(*ec) == key)
+                }
             };
             if present {
                 community_listed(&lit.node, mods, false).then(|| {
@@ -803,18 +806,16 @@ fn discard_asserted(assertion: &WithAssertion, fixture: &Fixture, mods: &mut Rou
                     &mut mods.large_communities_remove
                 }
                 .retain(|v| *v != value),
-                CommunityLit::Ext { .. } | CommunityLit::ExtRaw(_) => if add {
-                    &mut mods.extended_communities_add
-                } else {
-                    &mut mods.extended_communities_remove
-                }
-                .retain(|v| {
+                CommunityLit::Ext { .. } | CommunityLit::ExtRaw(_) => {
+                    let expected = ext_value(&lit.node);
                     if add {
-                        *v != ext_value(&lit.node)
+                        mods.extended_communities_add.retain(|v| *v != expected);
                     } else {
-                        !lit.node.to_match().matches_ec(v)
+                        let key = ext_community_identity(expected);
+                        mods.extended_communities_remove
+                            .retain(|v| ext_community_identity(*v) != key);
                     }
-                }),
+                }
             }
         }
         WithAssertion::NotRemoved(_)
@@ -860,9 +861,10 @@ fn community_listed(
             if added {
                 mods.extended_communities_add.contains(&ext_value(lit))
             } else {
+                let key = ext_community_identity(ext_value(lit));
                 mods.extended_communities_remove
                     .iter()
-                    .any(|ec| lit.to_match().matches_ec(ec))
+                    .any(|ec| ext_community_identity(*ec) == key)
             }
         }
     }

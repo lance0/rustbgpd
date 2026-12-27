@@ -13108,6 +13108,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_best_routes_rejects_decimal_page_offset() {
+        let err = make_service()
+            .list_best_routes(Request::new(proto::ListRoutesRequest {
+                page_size: 2,
+                page_token: "2".to_owned(),
+                ..list_routes_request()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(err.message().contains("page_token"));
+    }
+
+    #[tokio::test]
     async fn list_best_routes_rejects_neighbor_address() {
         let (tx, mut rx) = mpsc::channel(4);
         tokio::spawn(async move {

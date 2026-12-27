@@ -190,6 +190,17 @@ async fn rfc_fix_serial_epoch_expires_during_connected_admission() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn retained_data_expiry_shortens_the_retry_sleep() {
+    let (tx, _updates) = updates(8);
+    let mut client = zero_retry_client("127.0.0.1:323".parse().unwrap(), tx);
+    client.commit_end_of_data((60, 100, 600), 0, 7, 100);
+    advance(Duration::from_secs(595)).await;
+    let start = tokio::time::Instant::now();
+    client.handle_disconnected_session(false).await;
+    assert_eq!(start.elapsed(), Duration::from_secs(5));
+}
+
+#[tokio::test(start_paused = true)]
 async fn rfc_fix_retry_waking_at_expiry_cannot_resume_serial() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server = listener.local_addr().unwrap();

@@ -6513,7 +6513,7 @@ pub fn diff_config_with(
             .map(|n| NeighborAddSummary {
                 address: n.address.clone(),
                 interface: n.interface.clone(),
-                remote_asn: n.remote_asn.resolve(new.global.asn),
+                remote_asn: n.remote_asn.resolve(reload_new.global.asn),
                 remote_asn_mode: n.remote_asn.mode(),
             })
             .collect(),
@@ -6616,8 +6616,7 @@ pub fn diff_config_with(
         policy,
         honor_graceful_shutdown_changed: old.global.honor_graceful_shutdown
             != new.global.honor_graceful_shutdown,
-        honor_blackhole_changed: old.global.honor_blackhole != new.global.honor_blackhole
-            && !blackhole_fib_discard_changed,
+        honor_blackhole_changed: old.global.honor_blackhole != reload_new.global.honor_blackhole,
         global_changed: !global_changes.is_empty(),
         global_changes,
         neighbor_tcp_ao_pinned: !neighbor_tcp_ao_held.is_empty(),

@@ -32,7 +32,7 @@
 //! otherwise "announce to none" suppresses unless a target-specific
 //! "announce to" overrides it; otherwise the route is announced.
 //! Prepending applies only to announced routes and prepends the
-//! path's leftmost ASN (the announcing client — the transparent RS
+//! path's leftmost ASN before export policy (the announcing client; the RS
 //! never inserts its own ASN). The largest target-specific count wins;
 //! only when none exists may a global target-zero count apply.
 //!
@@ -96,6 +96,21 @@ pub(super) fn rs_control_export_suppressed(
         return !(has_std(rs_asn, peer_asn) || has_large(1, peer_asn));
     }
     false
+}
+
+/// Group staging precedes target selection. Only source communities can
+/// request a prepend, even if policy removes the tag before fan-out.
+pub(super) fn may_request_prepend(attrs: &AttrSet) -> bool {
+    attrs
+        .iter()
+        .find_map(rustbgpd_wire::PathAttribute::large_communities)
+        .is_some_and(|tags| {
+            tags.iter().any(|tag| {
+                PREPEND_FUNCTIONS
+                    .iter()
+                    .any(|&(function, _)| function == tag.local_data1)
+            })
+        })
 }
 
 /// Prepend count toward `peer_asn`: the largest matching
@@ -442,14 +457,19 @@ fn scrub_lists(
     (std_remove, large_remove)
 }
 
-/// Leftmost ASN of the path — the announcing client of a transparent
-/// route server. `None` for an empty path or a path led by an
-/// `AS_SET` (nonstandard; prepending is skipped rather than guessed).
-fn leftmost_asn(as_path: Option<&AsPath>) -> Option<u32> {
-    match as_path?.segments.first()? {
-        AsPathSegment::AsSequence(asns) => asns.first().copied(),
-        AsPathSegment::AsSet(_) => None,
+/// Skip export prepends, which may share a sequence with the source
+/// or occupy a separate segment. Never guess through an `AS_SET`.
+fn announcing_asn(as_path: Option<&AsPath>, mut skip: usize) -> Option<u32> {
+    for segment in &as_path?.segments {
+        let AsPathSegment::AsSequence(seq) = segment else {
+            return None;
+        };
+        if skip < seq.len() || skip == 0 {
+            return seq.get(skip).copied();
+        }
+        skip -= seq.len();
     }
+    None
 }
 
 /// Apply the outbound control-community actions to a staged per-peer
@@ -460,16 +480,16 @@ fn leftmost_asn(as_path: Option<&AsPath>) -> Option<u32> {
 /// attribute `Arc`s (shared `ExportMemo`, group-table shells)
 /// copy-on-write — only TAGGED routes pay a per-target attribute
 /// clone; untagged routes never reach this rewrite on the grouped
-/// emit-filter path (LAN-474).
+/// emit-filter path (LAN-474). Returns whether a prepend took effect.
 pub(in crate::manager) fn apply_rs_control_egress(
     route: &mut crate::route::Route,
     rs_asn: u32,
     prepend: u8,
-) {
+) -> bool {
     let (communities_remove, large_communities_remove) =
         scrub_lists(route.communities(), route.large_communities(), rs_asn);
     let as_path_prepend: Vec<_> = (prepend > 0)
-        .then(|| leftmost_asn(route.as_path()))
+        .then(|| announcing_asn(route.as_path(), route.attributes.export_prepend_len()))
         .flatten()
         .map(|asn| rustbgpd_policy::AsPathPrepend::asn(asn, prepend))
         .into_iter()
@@ -478,8 +498,9 @@ pub(in crate::manager) fn apply_rs_control_egress(
         && large_communities_remove.is_empty()
         && as_path_prepend.is_empty()
     {
-        return;
+        return false;
     }
+    let prepended = !as_path_prepend.is_empty();
     let mods = RouteModifications {
         communities_remove,
         large_communities_remove,
@@ -487,6 +508,7 @@ pub(in crate::manager) fn apply_rs_control_egress(
         ..RouteModifications::default()
     };
     AttrSet::apply_export_modifications(&mut route.attributes, &mods);
+    prepended
 }
 
 #[cfg(test)]
@@ -846,20 +868,31 @@ mod tests {
     }
 
     #[test]
-    fn leftmost_asn_shapes() {
-        assert_eq!(leftmost_asn(None), None);
+    fn announcing_asn_shapes() {
+        assert_eq!(announcing_asn(None, 0), None);
         let empty = AsPath { segments: vec![] };
-        assert_eq!(leftmost_asn(Some(&empty)), None);
+        assert_eq!(announcing_asn(Some(&empty), 0), None);
         let seq = AsPath {
             segments: vec![AsPathSegment::AsSequence(vec![PEER_A, 64999])],
         };
-        assert_eq!(leftmost_asn(Some(&seq)), Some(PEER_A));
+        assert_eq!(announcing_asn(Some(&seq), 0), Some(PEER_A));
         let set_led = AsPath {
             segments: vec![
                 AsPathSegment::AsSet(vec![PEER_A]),
                 AsPathSegment::AsSequence(vec![64999]),
             ],
         };
-        assert_eq!(leftmost_asn(Some(&set_led)), None);
+        assert_eq!(announcing_asn(Some(&set_led), 0), None);
+        assert_eq!(announcing_asn(Some(&seq), 1), Some(64999));
+        assert_eq!(announcing_asn(Some(&seq), 2), None);
+        let mut split = seq;
+        split
+            .segments
+            .insert(0, AsPathSegment::AsSequence(vec![65000; 255]));
+        assert_eq!(announcing_asn(Some(&split), 255), Some(PEER_A));
+        let mut set = set_led;
+        set.segments
+            .insert(0, AsPathSegment::AsSequence(vec![65000]));
+        assert_eq!(announcing_asn(Some(&set), 1), None);
     }
 }
