@@ -4602,6 +4602,36 @@ fn receive_vpn(
     });
 }
 
+#[test]
+fn grouped_vpn_explain_visits_only_the_requested_identity() {
+    use crate::manager::queries::VPN_EXPLAIN_ROWS;
+
+    for count in [8, 32] {
+        let (mut manager, mut receiver) = capacity_one_vpn_member();
+        let routes = (1..=count).map(|n| vpn_route(n, OTHER1)).collect();
+        receive_vpn(&mut manager, OTHER1, routes, vec![]);
+        let sent = receiver.try_recv().unwrap();
+        assert_eq!(sent.vpn_announce.len(), usize::from(count));
+        let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 210, 7, 0), 24));
+        for (rd, expected) in [(7, 1), (8, 0)] {
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            VPN_EXPLAIN_ROWS.set(0);
+            manager.handle_explain_advertised_route(
+                MEMBER,
+                prefix,
+                Some(vpn_key(rd).route_distinguisher),
+                false,
+                None,
+                tx,
+            );
+            let explain = rx.try_recv().unwrap().unwrap();
+            assert!(explain.update_group_id.is_some());
+            assert_eq!(explain.already_advertised, expected == 1);
+            assert_eq!(VPN_EXPLAIN_ROWS.get(), expected);
+        }
+    }
+}
+
 /// Fold the member's queued updates onto `advertised`; returns the
 /// withdrawn identities.
 fn fold_vpn_wire(
