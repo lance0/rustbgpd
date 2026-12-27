@@ -800,7 +800,10 @@ mod tests {
         /// read. `/proc/<pid>/cmdline` is still empty right after `spawn`.
         pub(crate) fn capture_for_test(pid: u32) -> Option<Self> {
             let cmdline = format!("/proc/{pid}/cmdline");
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
             while fs::read(&cmdline).is_ok_and(|arguments| arguments.is_empty()) {
+                // A child that has ended keeps an empty list.
+                assert!(std::time::Instant::now() < deadline, "no arguments: {pid}");
                 std::thread::yield_now();
             }
             Self::capture(pid)
