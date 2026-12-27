@@ -179,16 +179,18 @@ Notice ==
 
 \* resolve_collision, for the OPEN of session Top.i, or for none yet (0). The
 \* identifiers choose between a connection from each side. Of two that the
-\* neighbor opened, the newer one replaces the older with its own OPEN.
+\* neighbor opened, the newer one replaces the older with its own OPEN. So it
+\* does when we opened the older one and got no OPEN on it for 5 s. The model
+\* has no clock: any dial without an OPEN may be that late.
 Resolve ==
     /\ Doing("resolve") /\ Answers(s.m.pri)
-    /\ Step("Resolve",
+    /\ \E late \in IF Alive(s, s.m.pri) /\ ~s.ses[s.m.pri].acc /\ Pri = "sent" THEN BOOLEAN ELSE {FALSE} : Step("Resolve",
          IF ~Alive(s, s.m.pri) \/ Pri \in NoLink THEN (IF s.m.on THEN Promote(Popped) ELSE DropCand(Popped))
          ELSE IF Pri = "up"
          THEN (IF Top.k = "gr" /\ s.m.on /\ Admitted(s) THEN Do(Popped, Claim("gr")) ELSE DropCand(Popped))
-         ELSE IF s.ses[s.m.pri].acc /\ Rule("same-side")
+         ELSE IF (s.ses[s.m.pri].acc /\ Rule("same-side")) \/ (late /\ Rule("unanswered-dial"))
          THEN (IF Top.i = s.m.pend THEN Do(Popped, Claim("dump")) ELSE Popped)
-         ELSE IF s.wins THEN DropCand([Popped EXCEPT !.barred = @ \/ (s.ses[s.m.pri].acc /\ Top.i = s.m.pend)])
+         ELSE IF s.wins THEN DropCand([Popped EXCEPT !.barred = @ \/ ((s.ses[s.m.pri].acc \/ late) /\ Top.i = s.m.pend)])
          ELSE Do(Popped, Claim("dump")))
 \* The primary went Idle while a candidate waits.
 Back ==

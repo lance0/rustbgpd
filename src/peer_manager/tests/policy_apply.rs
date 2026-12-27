@@ -31,6 +31,7 @@ fn sequenced_policy_state_handle(
                     let _ = reply.send(PeerSessionState {
                         fsm_state: state,
                         connection_accepted: false,
+                        open_unanswered: false,
                         peer_ip: peer_addr,
                         peer_asn: None,
                         prefix_count: 0,
@@ -110,6 +111,7 @@ fn export_fails_once_policy_handle(peer_addr: IpAddr, state: SessionState) -> Pe
                     let _ = reply.send(PeerSessionState {
                         fsm_state: state,
                         connection_accepted: false,
+                        open_unanswered: false,
                         peer_ip: peer_addr,
                         peer_asn: None,
                         prefix_count: 0,
@@ -286,6 +288,7 @@ fn route_refresh_failing_handle(peer_addr: IpAddr, state: SessionState) -> PeerH
                     let _ = reply.send(PeerSessionState {
                         fsm_state: state,
                         connection_accepted: false,
+                        open_unanswered: false,
                         peer_ip: peer_addr,
                         peer_asn: None,
                         prefix_count: 0,
@@ -358,6 +361,7 @@ fn route_refresh_failing_after_first_handle(peer_addr: IpAddr, state: SessionSta
                     let _ = reply.send(PeerSessionState {
                         fsm_state: state,
                         connection_accepted: false,
+                        open_unanswered: false,
                         peer_ip: peer_addr,
                         peer_asn: None,
                         prefix_count: 0,
@@ -1923,6 +1927,7 @@ async fn back_to_back_updates_do_not_lose_pending_refresh() {
                     let _ = reply.send(PeerSessionState {
                         fsm_state: state,
                         connection_accepted: false,
+                        open_unanswered: false,
                         peer_ip: addr,
                         peer_asn: None,
                         prefix_count: 0,
@@ -2047,6 +2052,7 @@ async fn peer_deletion_after_failed_update_drops_pending_retry_cleanly() {
                     let _ = reply.send(PeerSessionState {
                         fsm_state: SessionState::Established,
                         connection_accepted: false,
+                        open_unanswered: false,
                         peer_ip: addr,
                         peer_asn: None,
                         prefix_count: 0,

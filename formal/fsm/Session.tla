@@ -134,18 +134,20 @@ Deliver(i, e) ==
     /\ UNCHANGED localHigher
 
 \* Protect an established primary, otherwise use identifier order only
-\* for live collisions. A pending dial is retired regardless of order.
+\* for live collisions. A pending dial is retired regardless of order, and so
+\* is one that the peer has not answered in time. The model has no clock, so
+\* any dial without the peer's OPEN may be that late.
 Resolve ==
-    LET keep == IF Promote THEN "in"
-                ELSE IF conn["out"].phase = "established" \/ localHigher THEN "out" ELSE "in"
-        candidate == conn["in"]
+    LET candidate == conn["in"]
         promoted == Apply(candidate, "promote", candidate.phase, candidate.held)
-    IN  /\ Verdict
+    IN \E keep \in IF Promote THEN {"in"}
+                   ELSE IF conn["out"].phase = "established" THEN {"out"}
+                   ELSE IF ~localHigher THEN {"in"}
+                   ELSE IF conn["out"].phase = "open_sent" THEN Slots ELSE {"out"} :
+        /\ Verdict
         /\ conn' = [i \in Slots |-> IF i # keep THEN Idle
                                    ELSE IF i = "in" THEN promoted ELSE conn[i]]
-        /\ survivor' = IF conn["out"].phase = "established" \/
-                          (localHigher /\ conn["out"].tcp)
-                       THEN "out" ELSE "in"
+        /\ survivor' = keep
         /\ mustRelease' = {}
         /\ UNCHANGED localHigher
 

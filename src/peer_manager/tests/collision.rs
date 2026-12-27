@@ -185,6 +185,7 @@ async fn simultaneous_active_open_runs_inbound_candidate_before_primary_idle() {
                     let _ = reply.send(PeerSessionState {
                         fsm_state: SessionState::OpenSent,
                         connection_accepted: false,
+                        open_unanswered: false,
                         peer_ip: peer_addr,
                         peer_asn: None,
                         prefix_count: 0,
@@ -421,6 +422,7 @@ async fn max_prefix_latch_arriving_during_idle_query_blocks_inbound_replace() {
                     let _ = reply.send(PeerSessionState {
                         fsm_state: SessionState::Idle,
                         connection_accepted: false,
+                        open_unanswered: false,
                         peer_ip: peer_addr,
                         peer_asn: Some(65002),
                         prefix_count: 0,
@@ -5873,55 +5875,174 @@ async fn accepted_primary_that_goes_on_outlives_a_newer_inbound() {
     }
 }
 
-/// A session that was accepted once and dials after a loss has a connection
-/// from our side: with one from the neighbor it is a collision again.
+/// A session that was accepted once, lost its connection and dialed the
+/// neighbor: the primary is in `OpenSent` on a connection that we opened.
+async fn dialed_primary(
+    local: Ipv4Addr,
+) -> (
+    PeerManager,
+    mpsc::Receiver<RibUpdate>,
+    mpsc::Sender<rustbgpd_rib::OutboundRouteUpdate>,
+    (TcpStream, u64),
+) {
+    let (mut mgr, _rib_tx, mut rib_rx) = replacement_residual_manager(SessionState::Idle);
+    mgr.router_id = local;
+    let peer = key(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let transport = &mut mgr.peers.get_mut(&peer).unwrap().transport_config;
+    transport.remote_addr = listener.local_addr().unwrap();
+    transport.peer.connect_retry_secs = 1;
+    let (accepted, outbound) = establish_inbound(&mut mgr, &mut rib_rx, peer.address).await;
+    let primary_id = mgr.peers[&peer].session_id();
+    drop(accepted);
+    let (mut dialed, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .expect("the session dials after the loss")
+        .unwrap();
+    assert!(matches!(
+        read_bgp_message(&mut dialed, &mut BytesMut::new()).await,
+        Message::Open(_)
+    ));
+    let idle = residual_notification(&mut mgr, primary_id, true).await;
+    mgr.handle_session_notification(idle).await;
+    (mgr, rib_rx, outbound, (dialed, primary_id))
+}
+
+/// Let `secs` pass at once for every session timer.
+async fn pass_time(secs: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(secs)).await;
+    tokio::time::resume();
+}
+
+/// One connection from each side is a collision, and the neighbor answers on
+/// both: the identifiers choose, in whichever order the two OPENs arrive.
 #[tokio::test]
 async fn redialed_primary_collides_by_identifier() {
+    let peer = key(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let neighbor_open = Message::Open(mock_open(Ipv4Addr::new(10, 0, 0, 2)));
     for (local, primary_stays) in BOTH_ID_ORDERS.into_iter().zip([true, false]) {
-        let (mut mgr, _rib_tx, mut rib_rx) = replacement_residual_manager(SessionState::Idle);
-        mgr.router_id = local;
-        let peer = key(IpAddr::V4(Ipv4Addr::LOCALHOST));
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let transport = &mut mgr.peers.get_mut(&peer).unwrap().transport_config;
-        transport.remote_addr = listener.local_addr().unwrap();
-        transport.peer.connect_retry_secs = 1;
-        let (accepted, _outbound) = establish_inbound(&mut mgr, &mut rib_rx, peer.address).await;
-        let primary_id = mgr.peers[&peer].session_id();
-        drop(accepted);
-        let (mut dialed, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
-            .await
-            .expect("the session dials after the loss")
-            .unwrap();
-        assert!(matches!(
-            read_bgp_message(&mut dialed, &mut BytesMut::new()).await,
-            Message::Open(_)
-        ));
-        let idle = residual_notification(&mut mgr, primary_id, true).await;
-        mgr.handle_session_notification(idle).await;
+        for primary_first in [false, true] {
+            let (mut mgr, mut rib_rx, _outbound, (mut dialed, primary_id)) =
+                dialed_primary(local).await;
+            let mut inbound = accept_residual_connection(&mut mgr).await;
+            let candidate_id = mgr.peers[&peer]
+                .pending_inbound
+                .as_ref()
+                .unwrap()
+                .session_id;
+            for primary in [primary_first, !primary_first] {
+                let (stream, session) = if primary {
+                    (&mut dialed, primary_id)
+                } else {
+                    (&mut inbound, candidate_id)
+                };
+                let managed = &mgr.peers[&peer];
+                if managed.pending_inbound.is_none() && managed.session_id() != session {
+                    continue; // The first OPEN decided against it.
+                }
+                send_bgp_message(stream, &neighbor_open).await;
+                let open = residual_notification(&mut mgr, session, false).await;
+                mgr.handle_session_notification(open).await;
+            }
 
+            let managed = &mgr.peers[&peer];
+            assert!(managed.pending_inbound.is_none());
+            let (winner, winner_id, loser) = if primary_stays {
+                (&mut dialed, primary_id, &mut inbound)
+            } else {
+                (&mut inbound, candidate_id, &mut dialed)
+            };
+            assert_eq!(managed.session_id(), winner_id, "local {local}");
+            expect_cease(loser, &mut BytesMut::new(), 7, &[]).await;
+            send_bgp_message(winner, &Message::Keepalive).await;
+            residual_peer_up(&mut rib_rx, winner_id).await;
+        }
+    }
+}
+
+/// The neighbor vanished before it answered on the connection that we opened,
+/// and connects again. Once our OPEN there is 5 s old, the neighbor's own OPEN
+/// replaces it. Before that the identifiers choose, so the neighbor may need
+/// one more attempt.
+#[tokio::test]
+async fn inbound_open_replaces_a_dialed_primary_without_an_answer() {
+    let peer = key(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    for (local, passed, attempts) in [
+        (BOTH_ID_ORDERS[0], 5, 1),
+        (BOTH_ID_ORDERS[0], 0, 2),
+        (BOTH_ID_ORDERS[1], 5, 1),
+        (BOTH_ID_ORDERS[1], 0, 1),
+    ] {
+        let (mut mgr, mut rib_rx, _outbound, (mut dialed, primary_id)) =
+            dialed_primary(local).await;
+        pass_time(passed).await;
+        for attempt in 1..=attempts {
+            let case = format!("local {local}, {passed} s, attempt {attempt}");
+            let mut inbound = accept_residual_connection(&mut mgr).await;
+            let candidate_id = mgr.peers[&peer]
+                .pending_inbound
+                .as_ref()
+                .unwrap()
+                .session_id;
+            assert_eq!(
+                mgr.peers[&peer].session_id(),
+                primary_id,
+                "{case}: a connection without an OPEN replaces nothing"
+            );
+            let open = Message::Open(mock_open(Ipv4Addr::new(10, 0, 0, 2)));
+            send_bgp_message(&mut inbound, &open).await;
+            let open = residual_notification(&mut mgr, candidate_id, false).await;
+            mgr.handle_session_notification(open).await;
+
+            let managed = &mgr.peers[&peer];
+            assert!(managed.pending_inbound.is_none(), "{case}");
+            if attempt < attempts {
+                assert_eq!(managed.session_id(), primary_id, "{case}");
+                expect_cease(&mut inbound, &mut BytesMut::new(), 7, &[]).await;
+                pass_time(5).await;
+                continue;
+            }
+            assert_eq!(managed.session_id(), candidate_id, "{case}");
+            send_bgp_message(&mut inbound, &Message::Keepalive).await;
+            residual_peer_up(&mut rib_rx, candidate_id).await;
+            expect_cease(&mut dialed, &mut BytesMut::new(), 7, &[]).await;
+        }
+    }
+}
+
+/// An invalid OPEN proves nothing: the connection that we opened stays, also
+/// after 5 s without an answer, and can still establish.
+#[tokio::test]
+async fn invalid_inbound_open_keeps_a_dialed_primary_without_an_answer() {
+    let peer = key(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    for local in BOTH_ID_ORDERS {
+        let (mut mgr, mut rib_rx, _outbound, (mut dialed, primary_id)) =
+            dialed_primary(local).await;
+        pass_time(5).await;
         let mut inbound = accept_residual_connection(&mut mgr).await;
         let candidate_id = mgr.peers[&peer]
             .pending_inbound
             .as_ref()
             .unwrap()
             .session_id;
+        let mut open = mock_open(Ipv4Addr::new(10, 0, 0, 2));
+        open.my_as = 65003;
+        open.capabilities.pop();
+        send_bgp_message(&mut inbound, &Message::Open(open)).await;
+        let idle = residual_notification(&mut mgr, candidate_id, true).await;
+        mgr.handle_session_notification(idle).await;
+
+        let managed = &mgr.peers[&peer];
+        assert_eq!(managed.session_id(), primary_id);
+        assert!(managed.pending_inbound.is_none());
         send_bgp_message(
-            &mut inbound,
+            &mut dialed,
             &Message::Open(mock_open(Ipv4Addr::new(10, 0, 0, 2))),
         )
         .await;
-        let open = residual_notification(&mut mgr, candidate_id, false).await;
-        mgr.handle_session_notification(open).await;
-
-        let managed = &mgr.peers[&peer];
-        assert!(managed.pending_inbound.is_none());
-        let (winner, loser) = if primary_stays {
-            (primary_id, &mut inbound)
-        } else {
-            (candidate_id, &mut dialed)
-        };
-        assert_eq!(managed.session_id(), winner, "local {local}");
-        expect_cease(loser, &mut BytesMut::new(), 7, &[]).await;
+        send_bgp_message(&mut dialed, &Message::Keepalive).await;
+        residual_peer_up(&mut rib_rx, primary_id).await;
     }
 }
 

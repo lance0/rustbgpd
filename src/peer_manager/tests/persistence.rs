@@ -28,6 +28,7 @@ fn persistence_probe_handle(peer_addr: IpAddr) -> PeerHandle {
                     let _ = reply.send(PeerSessionState {
                         fsm_state: SessionState::Established,
                         connection_accepted: false,
+                        open_unanswered: false,
                         peer_ip: peer_addr,
                         peer_asn: Some(65002),
                         prefix_count: 17,

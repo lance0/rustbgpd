@@ -52,6 +52,13 @@ impl Timers {
         }
     }
 
+    /// How long the hold timer has been running, if it is.
+    pub(crate) fn hold_running_for(&self) -> Option<Duration> {
+        let whole = Duration::from_secs(self.last_hold_secs?.into());
+        let left = self.hold.as_ref()?.deadline() - tokio::time::Instant::now();
+        Some(whole.saturating_sub(left))
+    }
+
     /// Stop all timers.
     pub fn stop_all(&mut self) {
         self.connect_retry = None;

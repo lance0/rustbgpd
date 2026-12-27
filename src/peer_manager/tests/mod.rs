@@ -783,6 +783,7 @@ fn established_export_policy_test_session_with_queries(
                     let _ = reply.send(PeerSessionState {
                         fsm_state: SessionState::Established,
                         connection_accepted: false,
+                        open_unanswered: false,
                         peer_ip: addr,
                         peer_asn: Some(65002),
                         prefix_count: 0,
@@ -866,6 +867,7 @@ fn rollback_ordering_policy_session(
                     let _ = reply.send(PeerSessionState {
                         fsm_state: SessionState::Established,
                         connection_accepted: false,
+                        open_unanswered: false,
                         peer_ip: addr,
                         peer_asn: Some(65002),
                         prefix_count: 0,
@@ -955,6 +957,7 @@ fn stalled_export_policy_test_session(
                     let _ = reply.send(PeerSessionState {
                         fsm_state: SessionState::Established,
                         connection_accepted: false,
+                        open_unanswered: false,
                         peer_ip: addr,
                         peer_asn: Some(65002),
                         prefix_count: 0,
@@ -1257,6 +1260,7 @@ fn fake_peer_handle_with_route_refresh_reply(
                     let _ = reply.send(PeerSessionState {
                         fsm_state: state,
                         connection_accepted: false,
+                        open_unanswered: false,
                         peer_ip: peer_addr,
                         peer_asn: None,
                         prefix_count: 0,
@@ -1951,6 +1955,7 @@ fn acking_counted_policy_handle(peer_addr: IpAddr, counters: Arc<FakePeerCounter
                     let _ = reply.send(PeerSessionState {
                         fsm_state: SessionState::Established,
                         connection_accepted: false,
+                        open_unanswered: false,
                         peer_ip: peer_addr,
                         peer_asn: None,
                         prefix_count: 0,
@@ -2011,6 +2016,7 @@ fn policy_test_peer_state(peer_addr: IpAddr, state: SessionState) -> PeerSession
     PeerSessionState {
         fsm_state: state,
         connection_accepted: false,
+        open_unanswered: false,
         peer_ip: peer_addr,
         peer_asn: None,
         prefix_count: 0,
@@ -2063,6 +2069,7 @@ fn acking_policy_handle(peer_addr: IpAddr, state: SessionState) -> PeerHandle {
                     let _ = reply.send(PeerSessionState {
                         fsm_state: state,
                         connection_accepted: false,
+                        open_unanswered: false,
                         peer_ip: peer_addr,
                         peer_asn: None,
                         prefix_count: 0,

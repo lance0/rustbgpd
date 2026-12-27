@@ -680,6 +680,7 @@ async fn promoted_dynamic_max_prefix_latch_survives_idle_until_explicit_enable()
                     let _ = reply.send(PeerSessionState {
                         fsm_state: SessionState::Idle,
                         connection_accepted: false,
+                        open_unanswered: false,
                         peer_ip: addr,
                         peer_asn: Some(65002),
                         prefix_count: 0,

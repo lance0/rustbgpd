@@ -1680,6 +1680,9 @@ pub struct PeerSessionState {
     pub fsm_state: SessionState,
     /// Whether the neighbor opened this session's latest TCP connection.
     pub connection_accepted: bool,
+    /// Whether the session has been in `OpenSent` for 5 s or longer: the
+    /// neighbor has not answered our OPEN.
+    pub open_unanswered: bool,
     /// Remote peer IP address.
     pub peer_ip: IpAddr,
     /// Peer's ASN learned from OPEN negotiation, if available.

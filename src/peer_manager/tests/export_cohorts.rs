@@ -105,6 +105,7 @@ async fn content_equal_policy_fanout_skips_unaffected_peers() {
                         let _ = reply.send(PeerSessionState {
                             fsm_state: SessionState::Established,
                             connection_accepted: false,
+                            open_unanswered: false,
                             peer_ip: addr,
                             peer_asn: None,
                             prefix_count: 0,

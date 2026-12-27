@@ -168,6 +168,7 @@ fn established_policy_handle(peer: IpAddr, acks: EstablishedPolicyPeerAcks) -> P
                     let _ = reply.send(PeerSessionState {
                         fsm_state: SessionState::Established,
                         connection_accepted: false,
+                        open_unanswered: false,
                         peer_ip: peer,
                         peer_asn: None,
                         prefix_count: 0,

@@ -492,6 +492,16 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   identifier in the inbound connection's OPEN as that knowledge, as
   [`bgp_collision_detect` in FRR 10.7.1](https://github.com/FRRouting/frr/blob/frr-10.7.1/bgpd/bgp_packet.c#L1555-L1630)
   does.
+- In OpenSent the comparison ends once our OPEN has gone unanswered for 5
+  seconds. The neighbor can have vanished without closing TCP before it
+  answered, so its next connection with a valid OPEN then replaces ours, for
+  either order of the identifiers. Ours gets Cease 6/7. An answer takes one
+  round trip, or about 3 seconds more when TCP has to send a segment three
+  times. If our identifier is the higher one, a neighbor that returns within
+  the 5 seconds gets Cease 6/7 and succeeds with its first attempt after them.
+  A live neighbor that is slower than 5 seconds and connects to us meanwhile
+  can keep our connection by the identifiers while we keep its own. Both then
+  close, also just after Established, and a later attempt brings the session up.
 - Two connections that the neighbor opened are not a collision. RFC 4271
   §6.8 defines one by the addresses: "the source IP address used by one of
   these connections is the same as the destination IP address used by the
@@ -514,9 +524,10 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
     received its OPEN gives way as soon as the neighbor connects again. It
     has not proven anything yet, and the configured session is not affected.
 
-  This does not cover a neighbor that vanished on a connection that we opened.
-  Its next connection collides with that one, so with the higher identifier on
-  our side it gets Cease 6/7 until the hold timer of ours ends.
+  Neither rule covers a neighbor that vanished after its OPEN on a connection
+  that we opened, before its KEEPALIVE. In OpenConfirm the RFC requires the
+  comparison, so with the higher identifier on our side its next connection
+  gets Cease 6/7 until the negotiated hold timer of ours ends.
 
   FRR 10.7.1 ends the older inbound connection already at accept, or by the
   identifiers once that connection has become the configured peer's. BIRD
