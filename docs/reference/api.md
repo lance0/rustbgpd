@@ -4448,6 +4448,9 @@ the prefix filters of listings, explains and `WatchEvents` do the same.
 An IPv4 prefix takes either next-hop family (RFC 8950). An IPv6 prefix requires
 an IPv6 next hop; an IPv4 `next_hop` is rejected with `INVALID_ARGUMENT`.
 Multicast and broadcast next hops are rejected.
+A next hop that is the address of an iBGP peer or route-server client is
+accepted, and that client gets the route too; see
+[known issues](known-issues.md#open-issues) for how to withhold it.
 `path_id` defaults to `0` (default path) when omitted.
 
 **Repeating a call:** `AddPath`, `AddFlowSpec` and their leased forms report
