@@ -1759,8 +1759,10 @@ paths: it always re-evaluates and distributes in one turn
   ([`tests/pcb_reload/denials.rs`](../../crates/rib/src/manager/tests/pcb_reload/denials.rs)).
   An occupied destination already has its table. A later batch of the same
   clients shares it, unless a dataset that either policy reads has changed
-  since the tables were last evaluated. An authoritative batch
-  adopts a prepared table handed over from a classified single-group clean
+  since the tables were last evaluated. While route selection of one of
+  their families is held, no table of a policy that reads a dataset is shared
+  this way: a changed dataset reaches the held rows in the release. An
+  authoritative batch adopts a prepared table handed over from a classified single-group clean
   fallback instead of rebuilding it, retiring an emptied source table in pages
   when the whole cohort moves together; the paced per-member walk also adopts
   that table when the batch hands all members back (for example, after

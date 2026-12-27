@@ -11189,16 +11189,17 @@ impl RibManager {
             return false;
         }
         // Dataset handles keep their identity when content is restored.
-        // Until dependent re-evaluation runs, either staged view can still
-        // describe the other generation. An occupied group cannot be rebuilt
-        // here without emitting its incumbents' deltas, so such a view keeps
-        // the authoritative per-member path.
+        // Until dependent re-evaluation runs, and a held family is released,
+        // either staged view can still describe the other generation. An
+        // occupied group cannot be rebuilt here without emitting its
+        // incumbents' deltas, so such a view keeps the authoritative
+        // per-member path.
         if destination_owned
             && [source, destination]
                 .iter()
                 .inspect(|_| self.replacement_checkpoint(false))
                 .filter_map(|gid| self.group_ribs.get(gid))
-                .any(|group| !group.datasets_current())
+                .any(|group| !self.group_datasets_current(group))
         {
             self.note_authoritative_cohort_refusal(PacedFallbackCause::IneligibleShape);
             receipt.cohort_precheck_us = receipt
