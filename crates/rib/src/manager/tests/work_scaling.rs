@@ -1546,100 +1546,234 @@ fn restoring_an_untouched_ungrouped_member_costs_no_resync() {
     );
 }
 
-/// A pair whose target chain reads a dataset shares only its first batch.
-/// That batch builds the destination group; a later batch finds it occupied,
-/// and the batched transition does not read an occupied group's staged view
-/// across a dataset reference, so the RIB hands those members back and the
-/// paced walk moves each one with a resync of its own. Every member still
-/// ends in the one destination group with its table re-exported.
-#[test]
-fn dataset_pair_batches_after_the_first_go_to_the_paced_walk() {
-    const OLD: u32 = 0xFC00_0001;
-    const NEW: u32 = 0xFC00_0011;
-    const BATCH: usize = 2;
-    let arm = ResidualArm::MixedDestinations;
-    // An empty dataset: the chain rejects nothing and tags every row.
-    let (next, _dataset) = super::local_route_export::allowed_dataset_chain(
-        "policy p {\n\
-         term drop { if route.prefix in allowed { reject } }\n\
-         term tag { add community 64512:17; accept }\n\
-         }",
-        false,
-    );
-    let (_tx, mut manager) = manager();
-    manager.paced_elapsed_for_test = Some(Duration::ZERO);
-    let all: Vec<PeerId> = (0..2 * BATCH).map(member).collect();
-    let mut receivers: Vec<_> = (0..all.len())
-        .map(|index| {
-            let (outbound_tx, receiver) = mpsc::channel(4096);
-            let mut up = test_peer_up(member(index), 1, outbound_tx);
-            if let RibUpdate::PeerUp {
-                export_policy,
-                peer_asn,
-                sendable_families,
-                ..
-            } = &mut up
-            {
-                *export_policy = Some(arm.chain(OLD));
-                *peer_asn = 65_100 + u32::try_from(index).unwrap();
-                *sendable_families = arm.families();
-            }
-            manager.handle_update(up);
-            receiver
-        })
-        .collect();
-    arm.seed(&mut manager);
-    assert_eq!(
-        tagged_per_member(&mut receivers, |_| OLD),
-        vec![RESIDUAL_ROWS; all.len()]
-    );
-    let replacements = |peers: &[PeerId]| -> Vec<crate::PeerExportPolicyReplacement> {
-        peers
-            .iter()
-            .map(|peer| crate::PeerExportPolicyReplacement {
-                original_registration: None,
-                peer: *peer,
-                export_policy: Some(next.clone()),
+const DATASET_OLD: u32 = 0xFC00_0001;
+const DATASET_NEW: u32 = 0xFC00_0011;
+
+/// Unicast members of one group whose next policy reads a dataset.
+struct DatasetPair {
+    manager: RibManager,
+    receivers: Vec<mpsc::Receiver<OutboundRouteUpdate>>,
+    next: rustbgpd_policy::PolicyChain,
+    dataset: Arc<rustbgpd_policy::datasets::DatasetHandle>,
+}
+
+impl DatasetPair {
+    fn new(size: usize) -> Self {
+        let arm = ResidualArm::MixedDestinations;
+        // An empty dataset: the chain rejects nothing and tags every row.
+        let (next, dataset) = super::local_route_export::allowed_dataset_chain(
+            "policy p {\n\
+             term drop { if route.prefix in allowed { reject } }\n\
+             term tag { add community 64512:17; accept }\n\
+             }",
+            false,
+        );
+        let (_tx, mut manager) = manager();
+        let receivers = (0..size)
+            .map(|index| {
+                let (outbound_tx, receiver) = mpsc::channel(4096);
+                let mut up = test_peer_up(member(index), 1, outbound_tx);
+                if let RibUpdate::PeerUp {
+                    export_policy,
+                    peer_asn,
+                    sendable_families,
+                    ..
+                } = &mut up
+                {
+                    *export_policy = Some(arm.chain(DATASET_OLD));
+                    *peer_asn = 65_100 + u32::try_from(index).unwrap();
+                    *sendable_families = arm.families();
+                }
+                manager.handle_update(up);
+                receiver
             })
-            .collect()
+            .collect();
+        arm.seed(&mut manager);
+        let mut pair = Self {
+            manager,
+            receivers,
+            next,
+            dataset,
+        };
+        assert_eq!(
+            tagged_per_member(&mut pair.receivers, |_| DATASET_OLD),
+            vec![RESIDUAL_ROWS; size]
+        );
+        pair
+    }
+
+    /// Move `members` in one batch, then the ones that it hands back in the
+    /// paced walk. Returns how many it handed back.
+    fn move_to_next(&mut self, members: std::ops::Range<usize>) -> usize {
+        let replacements = |peers: Vec<PeerId>| {
+            peers
+                .into_iter()
+                .map(|peer| crate::PeerExportPolicyReplacement {
+                    original_registration: None,
+                    peer,
+                    export_policy: Some(self.next.clone()),
+                })
+                .collect()
+        };
+        let (reply, mut response) = oneshot::channel();
+        self.manager
+            .handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                replacements: replacements(members.map(member).collect()),
+                reply,
+            });
+        let mut pending = response.try_recv().unwrap().unwrap();
+        let handed_back = pending.len();
+        while !pending.is_empty() {
+            let (reply, mut response) = oneshot::channel();
+            self.manager
+                .handle_update(RibUpdate::ApplyPacedExportPolicies {
+                    replacements: replacements(pending),
+                    cost: None,
+                    reply,
+                });
+            pending = response.try_recv().unwrap().unwrap().pending;
+        }
+        handed_back
+    }
+
+    /// List the first route in the dataset, or none. The returned swap is for
+    /// the re-evaluation.
+    fn publish(&self, listed: bool) -> crate::DatasetSwap {
+        use rustbgpd_policy::datasets::DatasetData;
+        use rustbgpd_policy::sets::{PrefixSet, PrefixSetEntry};
+        let prior = self.dataset.pin();
+        let first = PrefixSetEntry {
+            prefix: Prefix::V4(prefix(1, 0)),
+            ge: None,
+            le: None,
+        };
+        self.dataset
+            .refresh(DatasetData::Prefix(PrefixSet::new(listed.then_some(first))))
+            .expect("changed contents");
+        crate::DatasetSwap {
+            handle: Arc::clone(&self.dataset),
+            prior,
+        }
+    }
+
+    fn reevaluate(&mut self, swap: Option<crate::DatasetSwap>) {
+        let (reply, mut response) = oneshot::channel();
+        self.manager
+            .handle_update(RibUpdate::ReevaluatePeerExportPolicies {
+                peers: (0..self.receivers.len()).map(member).collect(),
+                swaps: swap.map(|swap| vec![swap]),
+                reply,
+            });
+        response.try_recv().unwrap().unwrap();
+    }
+}
+
+/// A pair of more than one batch whose target chain reads a dataset builds
+/// one table. The first batch builds it, and a later batch shares it however
+/// many members it has: no member is handed back for a resync of its own.
+#[test]
+fn a_later_batch_shares_the_table_of_a_policy_that_reads_a_dataset() {
+    let measure = |size: usize| {
+        let mut pair = DatasetPair::new(2 + size);
+        assert_eq!(pair.move_to_next(0..2), 0, "the first batch is shared");
+        let mut handed_back = 0;
+        let work = checkpoints_in(|| handed_back = pair.move_to_next(2..2 + size))[ALL];
+        assert_eq!(
+            tagged_per_member(&mut pair.receivers, |_| DATASET_NEW),
+            vec![RESIDUAL_ROWS; 2 + size],
+            "re-exported tables"
+        );
+        let group = pair.manager.grouped_member_of(member(0));
+        assert!(group.is_some());
+        assert!((0..2 + size).all(|at| pair.manager.grouped_member_of(member(at)) == group));
+        (work, handed_back)
     };
-    let mut deferred = Vec::new();
-    for batch in all.chunks(BATCH) {
-        let (reply, mut response) = oneshot::channel();
-        manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
-            replacements: replacements(batch),
-            reply,
-        });
-        deferred.push(response.try_recv().unwrap().unwrap());
-    }
-    assert_eq!(
-        deferred,
-        vec![Vec::new(), all[BATCH..].to_vec()],
-        "the first batch commits shared; the second finds the dataset destination occupied \
-         and is handed back whole"
-    );
-    let mut pending = deferred.pop().unwrap();
-    while !pending.is_empty() {
-        let (reply, mut response) = oneshot::channel();
-        manager.handle_update(RibUpdate::ApplyPacedExportPolicies {
-            replacements: replacements(&pending),
-            cost: None,
-            reply,
-        });
-        pending = response.try_recv().unwrap().unwrap().pending;
-    }
-    let destination = manager.grouped_member_of(all[0]);
+    let (small, large) = (measure(SMALL), measure(LARGE));
+    // LOAD-BEARING: a resync of its own costs a member the whole table.
     assert!(
-        destination.is_some()
-            && all
-                .iter()
-                .all(|peer| manager.grouped_member_of(*peer) == destination),
-        "batched and paced members share one destination group"
+        large.0 - small.0 < (LARGE - SMALL) * RESIDUAL_ROWS / 4,
+        "each member walks the table: {small:?} -> {large:?} (checkpoints, handed back)"
+    );
+    assert_eq!((small.1, large.1), (0, 0), "nobody is handed back");
+}
+
+/// A published dataset leaves the table of its readers behind until their
+/// re-evaluation. No batch may share the table in between, and a bounded
+/// re-evaluation of one publication does not stand for an earlier one.
+#[test]
+fn a_batch_shares_a_refreshed_table_only_after_its_reevaluation() {
+    for missed in [false, true] {
+        let mut pair = DatasetPair::new(8);
+        assert_eq!(pair.move_to_next(0..2), 0);
+        let mut swap = pair.publish(true);
+        assert_eq!(pair.move_to_next(2..4), 2, "published, not re-evaluated");
+        if missed {
+            swap = pair.publish(false);
+        }
+        pair.reevaluate(Some(swap));
+        let handed_back = pair.move_to_next(4..6);
+        assert_eq!(handed_back, if missed { 2 } else { 0 }, "missed: {missed}");
+        pair.reevaluate(None);
+        assert_eq!(pair.move_to_next(6..8), 0, "a full pass applies them all");
+        let rows = RESIDUAL_ROWS - usize::from(!missed);
+        for at in 0..8 {
+            let count = pair.manager.grouped_advertised_count(member(at));
+            assert_eq!(count, Some(rows), "member {at}, missed: {missed}");
+        }
+    }
+}
+
+/// A full pass for a dataset that a group does not read leaves its table as it
+/// was, and still behind the dataset that it does read.
+#[test]
+fn a_pass_for_another_dataset_leaves_a_table_behind() {
+    use super::conditional_advertisement_export::{data, dataset_chain};
+    let mut pair = DatasetPair::new(8);
+    let other = Arc::new(rustbgpd_policy::datasets::DatasetHandle::new(
+        "other",
+        rustbgpd_policy::datasets::DatasetKind::Prefix,
+        data(None),
+    ));
+    // An installed condition rules out the pass per group.
+    let set = crate::ConditionalAdvertisementSet {
+        definitions: vec![crate::ConditionalAdvertisement {
+            name: Arc::from("cond"),
+            advertise_policy: dataset_chain("other", &other, " { accept } reject"),
+            advertise_if: crate::ConditionalAdvertiseIf::Present,
+            condition_prefixes: vec![rustbgpd_policy::sets::PrefixSetEntry::exact(Prefix::V4(
+                prefix(1, 0),
+            ))],
+            condition_policy: None,
+            settle_time: Duration::from_secs(1),
+            retiring: false,
+        }],
+        attachments: std::collections::BTreeMap::new(),
+    };
+    pair.manager = pair.manager.with_conditional_advertisements(set);
+    assert_eq!(pair.move_to_next(0..3), 0);
+    let _missed = pair.publish(true);
+    let prior = other.pin();
+    other.refresh(data(Some(prefix(1, 1)))).unwrap();
+    let (reply, mut response) = oneshot::channel();
+    pair.manager
+        .handle_update(RibUpdate::ReevaluatePeerExportPolicies {
+            peers: vec![member(0)],
+            swaps: Some(vec![crate::DatasetSwap {
+                handle: Arc::clone(&other),
+                prior,
+            }]),
+            reply,
+        });
+    response.try_recv().unwrap().unwrap();
+    assert_eq!(
+        pair.manager.grouped_advertised_count(member(0)),
+        Some(RESIDUAL_ROWS),
+        "the pass left this table as it was"
     );
     assert_eq!(
-        tagged_per_member(&mut receivers, |_| NEW),
-        vec![RESIDUAL_ROWS; all.len()],
-        "re-exported tables"
+        pair.move_to_next(3..5),
+        2,
+        "a table that is behind is not shared"
     );
 }
 
