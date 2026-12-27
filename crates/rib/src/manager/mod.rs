@@ -7254,19 +7254,16 @@ impl RibManager {
                 // The session seeded these zero series when it started; an
                 // earlier identity's deletion handled since then reaped them
                 // with the rest of the label's exact-export series.
+                let label = peer.label();
                 self.metrics.initialize_exact_export_rejection_series(
-                    &peer.label(),
+                    &label,
                     context
                         .exact_export_families
                         .iter()
                         .filter_map(|&(afi, safi)| rustbgpd_wire::family_label(afi, safi)),
                 );
-                // Same ordering guarantee for the RIB-written outbound-drop
-                // event counter: seeded at 0 so its `increase(...) > 0`
-                // alert sees the first event, and re-seeded here because an
-                // earlier identity's deletion may have reaped the label
-                // since this session started.
-                self.metrics.seed_rib_outbound_route_drops(&peer.label());
+                // Seed in RIB order, after any earlier deletion of this label.
+                self.metrics.seed_rib_peer_event_counters(&label);
                 self.pending_peer_source_context
                     .insert((peer, session_id), context);
             }

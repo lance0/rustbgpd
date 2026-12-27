@@ -2304,6 +2304,13 @@ Disconnected clients stop their active connect or backoff wait, and every BMP
 client shares one aggregate two-second drain budget; a stalled collector cannot
 multiply daemon shutdown latency by the number of configured collectors.
 
+The RIB can still process departing peers after the BMP manager stops.
+These last Loc-RIB changes can increment `bmp_loc_rib_source_drops_total`
+with `reason="channel_closed"` even on a prepared restart. If a drop
+coincides with shutdown, check for Loc-RIB Peer Down and Termination,
+then compare the fresh dump after reconnect with the current RIB. A
+closed channel during normal operation needs investigation.
+
 ### gNMI dial-out collector unreachable
 
 Each `[gnmi_dialout]` target dials independently, retries with capped exponential backoff (`backoff_initial`, doubling to `backoff_max`), logs one `warn` per outage and one `info` on connect, and never affects BGP operation when down; repeated retries log at `debug`.
@@ -4496,7 +4503,7 @@ counters, using a 15-minute increase window:
 |--------|-------------------|
 | `bgp_gr_active_peers` | Peers currently in GR stale-route state |
 | `bgp_gr_stale_routes` | Routes currently held stale (GR-stale or LLGR-stale); falls as the peer re-advertises or withdraws them before End-of-RIB |
-| `bgp_gr_timer_expired_total` | GR timers that expired (routes swept) |
+| `bgp_gr_timer_expired_total` | GR timer expirations, including promotion to LLGR. The final LLGR sweep does not increment this counter |
 | `bgp_gr_eor_grace_released_total{peer,reason}` | Planned-restart End-of-RIB grace windows that ended and released any held End-of-RIB toward the peer (an End-of-RIB that another hold still keeps, or whose table is still owed to the peer, stays pending until that hold ends or the resync ticks send the table; the release log names it in `pending_families`); `reason` is `deadline` (the window's deadline passed) or `replay_complete` (every controller listed in [`gr_eor_replay_owners`](configuration.md#planned-restart-end-of-rib-grace-window) signaled replay complete first); see [`gr_eor_grace_time`](configuration.md#planned-restart-end-of-rib-grace-window) |
 | `bgp_selection_deferral_active{family}` | Planned-restart family convergence/release gate (1 = active); it remains active while collision failback waits for EoRR even after route selection is staged, and with no waiter left until the pages of the last source are done |
 | `bgp_selection_deferral_waiters{family}` | Frozen-roster peers still blocking family convergence/release, including an `awaiting_refresh` survivor after route selection is staged |
@@ -4717,7 +4724,7 @@ per-cache readiness metrics and RTR logs for those questions.
 | `evpn_duplicate_mac_threshold_exceeded_total{vni,mac,action}` | RFC 7432 §15.1 M/N threshold crossings. `action` is `detect` or `suppress_local` from the per-instance config |
 | `evpn_duplicate_mac_quarantine_active{vni,mac}` | `1` while `action = "suppress_local"` is actively suppressing local Type 2 originations for that key; returns to `0` after timed recovery |
 | `evpn_ip_vrf_observed_routes{vrf}` | Kernel routes currently eligible for Type 5 origination from each configured IP-VRF |
-| `evpn_ip_vrf_observed_routes_filtered_total{vrf,reason}` | Kernel routes rejected by the bounded IP-VRF observation classifier |
+| `evpn_ip_vrf_observed_routes_filtered_total{vrf,reason}` | Filtered kernel route observations. Each scan counts the routes it rejects, even if the list has not changed |
 | `evpn_ip_vrf_origination_suppressed_total{vrf,reason}` | Type 5 candidates withheld because the IP-VRF is not ready, the address family does not match, or the overlay index (interface-less, GW-IP or ESI form) is invalid |
 | `evpn_ip_vrf_originated_routes{vrf}` | Locally originated Type 5 routes currently advertised from each IP-VRF |
 | `evpn_ip_vrf_installed_routes{vrf}` | Our remote Type 5 routes in each IP-VRF kernel table. A route that the kernel has lost does not count until it is back |
@@ -4742,6 +4749,12 @@ rather than the L3VNI. The observed and installed gauges are removed when the
 IP-VRF leaves the configuration; `evpn_ip_vrf_observed_routes_filtered_total` is
 a counter and keeps its last value, so a deleted VRF's old label remains until
 restart and a re-add under a new name starts a new series.
+
+For `self_originated` drops, the daemon checks the next hop against local
+VTEP addresses before it checks route targets. When several IP-VRFs share
+a VTEP address, the first match gets the count. That label does not
+identify the originating tenant. Select **All** in the EVPN dashboard to
+include `_unscoped` drops that have no corresponding IP-VRF in the CLI.
 
 For an instance with `duplicate_ip_detection.enabled = true`, investigate an
 increase in `evpn_duplicate_ip_threshold_exceeded_total` alongside the
@@ -4909,8 +4922,10 @@ records for a later outage.
    | Collision Resolution (6/7), BFD Down (6/10) | Use the base interval without changing either count. |
    | Prefix limit (6/1), Out of Resources (6/8), unknown or malformed Hard Reset | Count as an error, with the usual 300 s cap. |
 
-   From the second error in the streak, the daemon closes inbound connections
-   during the wait without sending an OPEN. It increments
+   The streak belongs to the primary session. An error on a competing
+   connection that never becomes primary does not add to it. From the
+   second error in the streak, the daemon closes inbound connections
+   during the Idle reconnect wait without sending an OPEN. It increments
    `bgp_inbound_connections_dropped_total{reason="notification_backoff"}`,
    logs the count and remaining wait at a limited rate, and drops a pending
    collision candidate instead of promoting it. An accepted inbound connection
@@ -5226,11 +5241,18 @@ addresses only, never copied into the bundle.
 contract. Green means the separate samples passed, not that they all held
 at once. Missing evidence is red. Doctor takes no maintenance lock.
 
+Run the target release's `rustbgpd --check --strict CONFIG` before stopping.
+Doctor reads TOML for the RFC 8212 settings. It can report a match even if
+the target rejects a neighbor field or a port outside the valid range.
+Conversely, an ordinary doctor failure, such as a peer stuck down after a
+prefix-limit breach, makes `pre_upgrade.ok` false even when all three
+`upgrade.*` checks pass.
+
 | Check | Evidence | Red when |
 |-------|----------|----------|
 | `upgrade.transaction` | `GetConfigTransactionStatus`, the same RPC as `rbgp config status` | A confirmed transaction is applying (wait and recheck), awaiting confirmation (`rbgp config confirm <id>` or `rbgp config abort <id>` before the deadline), overdue (wait for rollback), rollback-failed (retry abort, confirm, or restart to boot-revert), or ambiguous (restart to boot-revert); the RPC is denied, unimplemented, or fails. The detail quotes the daemon's status text, which names the coordinator wait after ten minutes overdue. Green only for an empty "none" record or a terminal `confirmed` / `aborted` / `auto_reverted` outcome |
 | `upgrade.settlement` | `bgp_runtime_config_settlement_active` from the metrics doctor already collects; the daemon emits it only while an owner is live or recovery-fenced | any series is `1` (wait for the transaction, neighbor or FIB change, or SIGHUP reload to settle; a `fence_reason` other than `none` means an exit-70 restart is coming); the metrics RPC failed |
-| `upgrade.posture` | `CONFIG` and the daemon's effective config, both resolved with the `config_epoch` omitted-versus-explicit rules | the effective epoch/posture pair differs (restarting on the file changes RFC 8212 behavior: keep it only with explicit policy on every eBGP direction, or restore the live tuple after the stop: `pin-legacy` writes `(1, false)`, `prepare-secure` writes `(2, true)`; other tuples require setting `config_epoch` and `[global] ebgp_requires_policy` explicitly. Repeat candidate `--check --strict` after any rewrite); `CONFIG` is unreadable or invalid; the effective config is unavailable |
+| `upgrade.posture` | `CONFIG` and the daemon's effective config, both resolved with the `config_epoch` omitted-versus-explicit rules | the effective epoch/posture pair differs (restarting on the file changes RFC 8212 behavior: keep it only with explicit policy on every eBGP direction, or restore the live tuple after the stop: `pin-legacy` writes `(1, false)`, `prepare-secure` writes `(2, true)`; other tuples require setting `config_epoch` and `[global] ebgp_requires_policy` explicitly. Repeat candidate `--check --strict` after any rewrite); doctor cannot read `CONFIG`, parse its TOML or resolve its posture; the effective config is unavailable |
 
 In `--json`, the `pre_upgrade` object includes `candidate_config`, `ok`,
 `observation_started_at_unix_seconds` and `observed_at_unix_seconds`. The

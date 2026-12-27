@@ -537,8 +537,13 @@ fn a_superseded_speakers_gr_expiry_leaves_a_restarting_successors_gauges() {
         .gather()
         .into_iter()
         .find(|family| family.name() == "bgp_gr_timer_expired_total")
-        .map_or(0, |family| family.get_metric().len());
-    assert_eq!(expiries, 0, "the old speaker's expiry is not the label's");
+        .is_some_and(|family| {
+            family
+                .get_metric()
+                .iter()
+                .any(|metric| metric.get_counter().get_value() > 0.0)
+        });
+    assert!(!expiries, "the old speaker's expiry is not the label's");
     manager.handle_update(RibUpdate::PeerDeleted {
         peer: old,
         label: None,

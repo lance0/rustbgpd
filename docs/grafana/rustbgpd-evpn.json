@@ -141,10 +141,13 @@
       "id": 5,
       "type": "timeseries",
       "title": "Type-5 filtering, suppression, and projection drops",
-      "description": "Classifier and readiness suppressions are event rates. Remote projection drops are current gauges, including _unscoped rows that could not be tied to a configured IP-VRF.",
+      "description": "Filtered observations and suppressed originations per second. Each kernel scan can count the same filtered route again. Remote projection drops are current counts. Select All to include _unscoped drops.",
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "gridPos": {"h": 8, "w": 24, "x": 0, "y": 8},
-      "fieldConfig": {"defaults": {"unit": "short", "min": 0}, "overrides": []},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}, "overrides": [
+          {"matcher": {"id": "byFrameRefID", "options": "A"}, "properties": [{"id": "unit", "value": "ops"}]},
+          {"matcher": {"id": "byFrameRefID", "options": "B"}, "properties": [{"id": "unit", "value": "ops"}]}
+        ]},
       "targets": [
         {
           "datasource": {"type": "prometheus", "uid": "${datasource}"},
@@ -388,7 +391,10 @@
       "description": "Current backup-retargeted groups plus backup-swap and ordered-teardown event rates.",
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "gridPos": {"h": 8, "w": 12, "x": 12, "y": 41},
-      "fieldConfig": {"defaults": {"unit": "short", "min": 0}, "overrides": []},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}, "overrides": [
+          {"matcher": {"id": "byFrameRefID", "options": "B"}, "properties": [{"id": "unit", "value": "ops"}]},
+          {"matcher": {"id": "byFrameRefID", "options": "C"}, "properties": [{"id": "unit", "value": "ops"}]}
+        ]},
       "targets": [
         {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (evpn_single_active_backup_active{instance=~\"$instance\"})", "legendFormat": "{{instance}} backup active", "refId": "A"},
         {"datasource": {"type": "prometheus", "uid": "${datasource}"}, "expr": "sum by (instance) (rate(evpn_single_active_backup_swaps_total{instance=~\"$instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} swaps/s", "refId": "B"},

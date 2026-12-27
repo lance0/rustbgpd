@@ -614,9 +614,9 @@ groups:
       - alert: RpkiCacheResyncPending
         # After the VRP manager loses one of a cache's updates to a panic it
         # keeps the cache's last applied data and waits for a full table,
-        # which the client requests after its retry interval. Still waiting
-        # after 15 minutes means the cache is not answering or the manager
-        # keeps losing its table; the held data leaves at its own expire.
+        # which the client requests after its retry interval or sooner on
+        # refresh or Serial Notify. A long retry and refresh can put the
+        # first request after this alert. Held data expires independently.
         expr: bgp_rpki_cache_resync_pending == 1
         for: 15m
         labels:
@@ -1242,8 +1242,8 @@ groups:
     interval: 1h
     rules:
       - alert: BgpMaxPrefixLimitTooHigh
-        # The doctor check peers.high_prefix_limits against the 30-day peak:
-        # the limit is more than 10 times the peak, peaks below 100 count as
+        # Use the 30-day peak instead of the current count used by doctor.
+        # The limit is more than 10 times the peak, peaks below 100 count as
         # 100, and a peer that never reached 10 routes is left out. Both
         # thresholds are project choices. Usage and limit are absent while the
         # session is down, so the hold restarts when a peer returns.
@@ -1262,5 +1262,5 @@ groups:
             The {{ $labels.family }} ({{ $labels.stage }}) max-prefix limit of
             {{ $labels.peer }} on {{ $labels.instance }} is {{ $value }}, more
             than 10 times the highest usage of the last 30 days. A large route
-            leak could stay under it. rbgp neighbor prefix-limits suggests a
-            lower value.
+            leak could stay under it. Compare the peak with current usage
+            in rbgp neighbor prefix-limits before lowering the limit.

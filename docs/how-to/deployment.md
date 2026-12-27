@@ -2049,9 +2049,12 @@ once on VPN, labeled and BGP-LS route listings.
    delete one only after proving the transaction terminal and the current
    config intended. v0.65.0 and every later release otherwise refuse boot and
    leave the authority untouched.
-3. A runtime `rbgp neighbor <addr> disable` or `rbgp gshut` does not survive
-   the restart. Set `admin_down = true` in the config for every neighbor that
-   must stay down.
+3. Check which neighbors must stay down. A restart clears runtime
+   `rbgp neighbor <addr> disable`, `rbgp gshut`, max-prefix and session-crash
+   latches, and any max-prefix restart countdown. A peer still over its
+   limit can reconnect and trip the limit again. Set `admin_down = true`
+   in the boot config for each neighbor that must stay down, then repeat
+   the preflight checks. Reapply any required drains after startup.
 
    Prepare the restart, stop the running daemon cleanly, and confirm it is down:
 
@@ -2207,15 +2210,30 @@ If either release rejects the config, use a saved v0.64.0 config and reconcile
 later changes. Run the v0.64.0 binary's `--check --strict` on the rollback
 file before installing it.
 
-For the package rollback, stop the daemon, move history aside if required
-above, and install the selected older package:
+For the package rollback, prepare the **running** daemon as in upgrade
+step 3. A plain Graceful Restart neighbor drops routes on an unprepared
+stop. Use the running release's CLI even when the rollback target lacks
+`prepare-restart`. If preparation fails, resolve the error before stopping.
+Allow time for installation and reconvergence within the shortest printed
+retention time.
+
+If the running release is v0.90.0 or earlier, the target cannot read the
+restart marker, or the work will outlast that time, drain traffic first
+and use `sudo systemctl stop rustbgpd` alone in place of the first command
+below. Check the stopped daemon's transaction files as above before installing.
+
+```sh
+sudo rbgp prepare-restart && sudo systemctl stop rustbgpd
+systemctl is-active rustbgpd # expected: inactive
+```
+
+Continue only if the service is inactive and the offline checks passed.
+Remove the retired v3 files as described above. Preserve and move
+`config-history/` aside if the target cannot read it. Install the previous
+package with the command for your distribution:
 
 ```sh
 previous_pkg=/path/to/rustbgpd_W.X.Y_amd64.deb # or the .rpm
-sudo systemctl stop rustbgpd
-# Delete commit-confirm-v3-prior.toml and commit-confirm-v3-metadata.json from
-# runtime_state_dir here, after checking that no locator exists.
-# Preserve and move config-history/ aside here if the target cannot read it.
 sudo apt-get install -y --allow-downgrades "$previous_pkg" # Debian / Ubuntu
 sudo dnf install -y "$previous_pkg"                       # RHEL / Rocky / Alma
 ```

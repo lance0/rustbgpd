@@ -3125,14 +3125,8 @@ fn session_peer_scope_reads_only_the_active_session() {
 }
 
 #[test]
-fn source_context_seeds_outbound_route_drop_counter_for_increase_alerts() {
-    // `increase()` cannot see the increment that creates a series, so the
-    // RIB-written bgp_outbound_route_drops_total pages through
-    // BgpOutboundRouteDrops only if the series exists at 0 before the first
-    // writer-unavailable event. The RIB seeds it when it binds the
-    // session's source context — the same point it re-seeds the
-    // exact-export series — because an earlier identity's deletion handled
-    // in between reaps the label's series.
+fn source_context_seeds_rib_counters_before_the_first_drop_or_gr_expiry() {
+    // Prometheus cannot see a counter increment that creates the series.
     use crate::update::PeerSourceContext;
     use rustbgpd_telemetry::metrics::BgpMetrics;
     let (_tx, rx) = mpsc::channel(64);
@@ -3152,12 +3146,12 @@ fn source_context_seeds_outbound_route_drop_counter_for_increase_alerts() {
         session_id: 1,
         context,
     });
-    let seeded = |metrics: &BgpMetrics| {
-        metrics
+    let counter = |name: &str| {
+        metrics_view
             .registry()
             .gather()
             .into_iter()
-            .find(|family| family.name() == "bgp_outbound_route_drops_total")
+            .find(|family| family.name() == name)
             .and_then(|family| {
                 family.get_metric().iter().find_map(|metric| {
                     metric
@@ -3168,12 +3162,18 @@ fn source_context_seeds_outbound_route_drop_counter_for_increase_alerts() {
                 })
             })
     };
-    assert_eq!(seeded(&metrics_view), Some(0.0));
+    let drops = "bgp_outbound_route_drops_total";
+    let expiries = "bgp_gr_timer_expired_total";
+    assert_eq!(counter(drops), Some(0.0));
+    assert_eq!(counter(expiries), Some(0.0));
+    metrics_view.record_gr_timer_expired("192.0.2.9");
+    assert_eq!(counter(expiries), Some(1.0));
 
     // An earlier identity's deletion reaps the label's RIB series; a new
     // session's source context binds after that and must seed again.
     metrics_view.reap_rib_peer_series("192.0.2.9");
-    assert_eq!(seeded(&metrics_view), None);
+    assert_eq!(counter(drops), None);
+    assert_eq!(counter(expiries), None);
     manager.handle_update(RibUpdate::SetPeerSourceContext {
         peer,
         session_id: 2,
@@ -3185,7 +3185,8 @@ fn source_context_seeds_outbound_route_drop_counter_for_increase_alerts() {
             route_server_client: false,
         }),
     });
-    assert_eq!(seeded(&metrics_view), Some(0.0));
+    assert_eq!(counter(drops), Some(0.0));
+    assert_eq!(counter(expiries), Some(0.0));
 }
 
 #[tokio::test]

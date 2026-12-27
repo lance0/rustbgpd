@@ -48,7 +48,13 @@ other reason; logs and the service manager remain authoritative.
 
 ## Prometheus scrape config
 
+Copy `examples/prometheus/rustbgpd-alerts.yml` next to `prometheus.yml`
+(`share/monitoring/` in the release tarball). Include both sections:
+
 ```yaml
+rule_files:
+  - rustbgpd-alerts.yml
+
 scrape_configs:
   - job_name: rustbgpd
     scrape_interval: 15s
@@ -56,18 +62,33 @@ scrape_configs:
       - targets: ["127.0.0.1:9179"]
 ```
 
+Loopback works only when Prometheus and rustbgpd share a network namespace.
+For separate containers, bind `prometheus_addr` to the daemon's private
+address and put that address and port in `targets`. Keep the listener off
+public networks. In Grafana, add a Prometheus data source using the URL
+Grafana can reach (port 9090 by default). Set its scrape interval to 15s
+to match the job, so `$__rate_interval` covers enough samples.
+
+Check `up{job="rustbgpd"}` in Prometheus. Expect one `1` per daemon.
+Keep a distinct, stable `instance` label per daemon (by default, the target
+address and port). Reusing a label can merge peers or break identity joins.
+If you rename the job, update `RustbgpdDown`, `RustbgpdRestarted` and
+`MrtDumpStale` in the rule file. Check **Alerts** after reloading Prometheus.
+
 ## Import the dashboard
 
 1. Grafana → **Dashboards → New → Import**.
 2. Upload `docs/grafana/rustbgpd-overview.json` or the Alpha
    `docs/grafana/rustbgpd-evpn.json` (or paste its contents).
-3. Pick your Prometheus data source when prompted (the dashboard uses a
-   `datasource` template variable, so it binds at import time).
+3. Select your Prometheus source in **Data source** on the dashboard.
+   You can change it there even if Grafana shows no import prompt.
 
 Template variables:
 
 - **Instance** — Prometheus `instance` label, populated from
   `bgp_rib_outbound_registered_peers` (always exported, even at zero).
+  Choose **All** to compare daemons. Totals and the top ten policies
+  appear per instance, including when two daemons share a peer.
 - **Peer** (`$peer`) — the `peer` label, populated from
   `bgp_peer_admin_enabled`, so configured peers appear even before their first
   FSM transition. Per-peer metric families use the same identity: a bare
@@ -75,7 +96,8 @@ Template variables:
   IPv6 link-local neighbor (`fe80::1%eth0`), or a stable `interface:<name>`
   label for an interface-only neighbor. Its learned address is separate
   `bgp_unnumbered_peer_address_info` metadata. One selector drives every
-  per-peer panel and `by (peer)` joins across families match. Supports multiple
+  per-peer panel. Group by `(instance, peer)` to keep the same neighbor
+  on different daemons separate. Supports multiple
   values and All. The selector value stays that neighbor's label; the member's ASN,
   description, and peer group live on the
   `bgp_peer_info{peer,interface,remote_asn,description,peer_group}` identity
@@ -220,9 +242,12 @@ the last increment ages out:
   lost, while `state_query_timeout` and `no_stats_available` mean one periodic
   report was omitted and will be retried on the next tick. An increment alone does not prove that the
   Route Monitoring stream diverged or reset; `bmp_stream_diverged` is the
-  authoritative per-peer divergence signal. A dropped Loc-RIB event leaves
-  Loc-RIB collectors stale until their next reconnect, and a collector-side
-  drop leaves that collector incomplete until it reconnects. Inspect source
+  authoritative per-peer divergence signal. A lost Loc-RIB update can
+  leave collectors stale until they reconnect. At shutdown, `channel_closed`
+  can also count changes after the BMP manager has stopped. Check the
+  fresh dump after reconnect. An `encode_error` can recur on every dump
+  until the selected route changes. A collector-side drop affects only
+  that collector. Inspect source
   pressure, session responsiveness, `bmp_collector_drops_total`, and the
   `bmp_loc_rib_dump_live_buffer_*` gauges.
 
@@ -265,6 +290,14 @@ inside the bounded window does.
   simply missing from the joined one. `description` falls back to the
   neighbor address when none is configured; free-text labels are scrubbed of
   control characters and bounded to 128 characters.
+- **Adj-RIB-Out paths per peer** includes VPN paths. For a VPN-only peer,
+  compare the VPN panel with `rbgp --json rib vpn advertised PEER`, not
+  the unicast `prefixes_sent` count in `rbgp --json neighbor`.
+- The graceful restart panel can show zero timer expirations before the
+  first restart window. The active and stale gauges can stay at zero after
+  the window closes. A rate needs at least two scrapes. For counters that
+  first appear on an event, check the raw total as well: the first sample
+  alone cannot show an increase.
 - Exact-export rejection and malformed-UPDATE disposition rates share the
   `$peer` selector, like every other per-peer panel.
   Outbound route-drop and RFC 9687 send-hold alerts preserve that same `peer`
@@ -305,7 +338,7 @@ inside the bounded window does.
   rejection rate for each selected scrape instance.
 - **Inbound connection drops by reason** plots the non-zero accept-path drop
   rate by `reason`. `notification_backoff` means a configured neighbor keeps
-  dialling in during its escalated NOTIFICATION reconnect wait;
+  dialing in during its escalated NOTIFICATION reconnect wait;
   `BgpInboundNotificationBackoffDrops` alerts on it.
 - **Readiness probe failures** plots the non-zero rate of `/readyz` `503`
   responses by the failing component (`reason`). Successful but slow probes
@@ -340,10 +373,11 @@ inside the bounded window does.
   the distribution-plane count. Current configured-peer health is the
   administrative/session truth panel above; state history remains available
   via `bgp_session_state_transitions_total`.
-- Panels for optional subsystems (BFD, BMP, RPKI/ASPA, update groups,
-  graceful restart) stay empty until the corresponding
-  feature is configured; vector metrics only emit series once a label
-  combination is touched.
+- Some gauges start at zero even with the feature off. Others, such as
+  **BMP divergence repair**, have no series until the first event. Check
+  `rbgp metrics` for the underlying labels and allow at least two scrapes
+  for a rate. With no IP-VRF configured, leave **VRF** on **All** to see
+  any `_unscoped` projection drops.
 - The "Memory (jemalloc)" panel is populated on every default build:
   `jemalloc` is the default allocator feature (release image, tarballs,
   and a plain `cargo build --release`). Only a stock-glibc

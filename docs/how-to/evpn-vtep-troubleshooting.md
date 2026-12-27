@@ -806,7 +806,7 @@ row graphs both gauges. The alert pack mirrors the doctor verdicts:
 |-------|------------------------|
 | `startup_hold` / `recovering` | Held until EVPN has been synced for `hold_after_sync_seconds`, or until `backstop_seconds`; check `rbgp neighbor` for EVPN sessions and End-of-RIB |
 | `isolated` | No EVPN session (and none GR-retained), or every uplink without carrier; `evpn_core_isolated{signal}` says which |
-| `backstop_released` | Released before EVPN synced; the CE may send traffic this PE has no routes for. Clears once sync is observed |
+| `backstop_released` | Released before EVPN synced; the CE may send traffic this PE has no routes for. Sync clears this state. If isolation continues without a previously seen peer, the next check can report `suppressed_no_peer` instead |
 | `suppressed_no_peer` | Isolated, but no remote PE advertised this ESI while the core was up, so the links stay up |
 | `overridden` | Another writer raised a held member. Check systemd-networkd (`ActivationPolicy=manual` for members), NetworkManager, and manual `ip link` use |
 | `ownership_ambiguous` | A receipt entry no longer matches its link (renamed, recreated, removed from the bond, or in another namespace). The link is left down. Raise it (or delete it) by hand. The entry is dropped once nothing it names is left down: by the stop hook (`rustbgpd --release-core-isolation --runtime-state-dir DIR`, with the daemon stopped) or at the next start. An entry whose link still exists and is down is kept |
