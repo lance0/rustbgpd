@@ -1899,13 +1899,20 @@ impl PeerManager {
                     .as_ref()
                     .is_some_and(|p| p.session_id == session_id)
         });
-        if !matches_current {
+        if matches_current {
+            if let Some(old) = old {
+                self.note_unnumbered_session_state(&peer_key, *old, *new);
+            }
+        } else if self.retiring_sessions.get(&session_id) != Some(&peer_key)
+            || (*old != Some(rustbgpd_fsm::SessionState::Established)
+                && *new != rustbgpd_fsm::SessionState::Established)
+        {
             debug!(peer = %peer_addr, session_id, ?role, "ignoring stale StateChanged lifecycle notification");
             return;
         }
-        if let Some(old) = old {
-            self.note_unnumbered_session_state(&peer_key, *old, *new);
-        }
+        // A detached session still owns its final loss, and the establishment
+        // before it if that was still queued, but no longer controls discovery
+        // state for the interface or its replacement.
         self.publish_state_lifecycle_event(&peer_key, role, *old, *new, teardown_cause.as_deref());
     }
 
