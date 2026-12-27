@@ -22,6 +22,14 @@ pub const SESSION_EVENT_HISTORY_CAPACITY: usize = 4096;
 /// Maximum number of recent policy mutation events retained in memory.
 pub const POLICY_EVENT_HISTORY_CAPACITY: usize = 4096;
 
+/// Start of a neighbor's last error after its session task crashed, followed
+/// by the time. `rbgp doctor` matches this and [`SESSION_CRASH_LATCHED`] to
+/// date the hold.
+pub const SESSION_CRASHED_AT: &str = "session task crashed at unix time ";
+
+/// The part of that error that says the neighbor is now held down.
+pub const SESSION_CRASH_LATCHED: &str = "; peer latched disabled;";
+
 /// Stable identity for a configured BGP peer.
 ///
 /// Numbered peers use only `address`. IPv6 link-local peers must also carry
