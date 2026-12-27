@@ -724,7 +724,10 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   turn uses the client's interest then, including any interest retained
   across a restart. Empty interest sends no VPN routes. VPN End-of-RIB waits
   for the peer's RT-Constrain End-of-RIB or the 60-second cap when
-  membership is not yet known, not for unicast. A client with a family that
+  membership is not yet known, not for unicast. If the cap passes while
+  a restart selection hold keeps RT-Constrain, VPN End-of-RIB comes before
+  the routes of targets that the client asked for in the hold; they follow
+  its release. A client with a family that
   a restart selection hold may still hold gets its available families in one
   turn. Recovery of a client with VPN is always a one-turn resync. It
   replaces the pages if a turn starts when the client was sent more than

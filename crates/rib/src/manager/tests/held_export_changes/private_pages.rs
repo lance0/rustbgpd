@@ -160,6 +160,8 @@ impl History {
             let policy = h.rng.next(2);
             let reader = h.connect(Ipv4Addr::new(10, 0, 1, at), 1, interest, policy, false);
             h.readers.push(reader);
+            // Its End-of-RIB is checked against the policy and interest of now.
+            h.read(at.into());
         }
         h
     }

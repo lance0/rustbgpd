@@ -6,9 +6,9 @@
 
 use super::add_path_first_table::records;
 use super::orr_and_held_first_table::{
-    CLUSTER_ID, ORR_FEED, PageSizeGuard, Reader, Rng, V4, V6, flipped_square_topology, ibgp_route,
-    install_limits, join_pages, orr_nh_x, orr_nh_y, orr_vantage_b, received, register_rr_source,
-    rr_client_peer_up, v4_prefix, v6_prefix,
+    CLUSTER_ID, ORR_FEED, PageSizeGuard, Reader, Rng, V4, V6, eor, flipped_square_topology,
+    ibgp_route, install_limits, join_pages, orr_nh_x, orr_nh_y, orr_vantage_b, received,
+    register_rr_source, rr_client_peer_up, setting, v4_prefix, v6_prefix, waiter_up,
 };
 use super::update_groups::deny_statement;
 use super::*;
@@ -27,6 +27,8 @@ const SOURCES: [Ipv4Addr; 3] = [
     Ipv4Addr::new(10, 255, 1, 3),
 ];
 const EVPN: (Afi, Safi) = (Afi::L2Vpn, Safi::Evpn);
+/// The restarting neighbors that a selection hold of IPv6 waits for.
+const RESTARTING: [Ipv4Addr; 2] = [Ipv4Addr::new(10, 255, 2, 1), Ipv4Addr::new(10, 255, 2, 2)];
 /// The prefixes that policies name.
 const NAMED: usize = 24;
 
@@ -199,6 +201,9 @@ struct World {
     clients: Vec<Client>,
     source_sessions: [u64; 3],
     transaction: u64,
+    /// The live session of each restarting neighbor, and the last one of any.
+    restarting: [Option<u64>; 2],
+    last_restart: u64,
 }
 
 impl World {
@@ -233,6 +238,8 @@ impl World {
             clients: Vec::new(),
             source_sessions: [1; 3],
             transaction: 0,
+            restarting: [None; 2],
+            last_restart: 0,
         };
         for source in 0..2 {
             for start in (0..routes).step_by(4096) {
@@ -335,6 +342,103 @@ impl World {
         self.read();
     }
 
+    fn configure(&mut self, with: impl FnOnce(RibManager) -> RibManager) {
+        let (rx, metrics) = (mpsc::channel(1).1, BgpMetrics::new());
+        let empty = RibManager::new(rx, dummy_query_rx(), None, None, metrics);
+        self.manager = with(std::mem::replace(&mut self.manager, empty));
+    }
+
+    /// IPv6 is held once a restarting neighbor connects. IPv4 stays live.
+    fn allow_hold(&mut self) {
+        let waiters = RESTARTING.map(|address| SelectionDeferralWaiterConfig {
+            peer: peer_v4(address).into(),
+            families: vec![V6],
+        });
+        self.configure(|manager| {
+            manager.with_selection_deferral(SelectionDeferralConfig {
+                timeout: Duration::from_mins(5),
+                waiters: waiters.into(),
+            })
+        });
+    }
+
+    /// Whether IPv6 is held, may be again, or is being released.
+    fn may_hold(&self) -> bool {
+        let selection = self.manager.selection_deferral.as_ref();
+        selection.is_some_and(|selection| selection.may_hold_family(V6))
+    }
+
+    fn held(&self) -> bool {
+        self.manager.selection_deferred(V6)
+    }
+
+    fn amid_reload(&self) -> bool {
+        let mut clients = 0..self.clients.len();
+        clients.any(|client| self.manager.loc_rib.private_reload_open(self.peer(client)))
+    }
+
+    /// A restarting neighbor connects, also amid the release that a lost
+    /// collision began: IPv6 is held until its End-of-RIB.
+    fn hold(&mut self, neighbor: usize) {
+        self.last_restart += 1;
+        let session = self.last_restart;
+        waiter_up(&mut self.manager, RESTARTING[neighbor], session, V6);
+        if let Some(session_id) = self.restarting[neighbor].replace(session) {
+            self.manager.handle_update(RibUpdate::PeerDown {
+                peer: peer_v4(RESTARTING[neighbor]),
+                session_id,
+            });
+        }
+    }
+
+    /// A second session of a restarting neighbor is lost. The first one is
+    /// asked for its routes again, and the release begins before they are in.
+    fn collide(&mut self, neighbor: usize) {
+        if self.restarting[neighbor].is_none() {
+            return;
+        }
+        self.last_restart += 1;
+        let session_id = self.last_restart;
+        waiter_up(&mut self.manager, RESTARTING[neighbor], session_id, V6);
+        self.manager.handle_update(RibUpdate::PeerDown {
+            peer: peer_v4(RESTARTING[neighbor]),
+            session_id,
+        });
+    }
+
+    /// The restarting neighbors sent all their routes.
+    fn end_hold(&mut self) {
+        for (address, session) in RESTARTING.into_iter().zip(self.restarting) {
+            let Some(session_id) = session else { continue };
+            let (peer, (afi, safi)) = (peer_v4(address), V6);
+            for update in [
+                eor(address, session_id, V6),
+                RibUpdate::BeginRouteRefresh {
+                    peer,
+                    session_id,
+                    afi,
+                    safi,
+                },
+                RibUpdate::EndRouteRefresh {
+                    peer,
+                    session_id,
+                    afi,
+                    safi,
+                },
+            ] {
+                self.manager.handle_update(update);
+            }
+        }
+    }
+
+    /// The actor takes no command while a page of a release is on its way.
+    fn finish_delivery(&mut self) {
+        while self.manager.release_delivery_pending() {
+            self.manager.advance_unicast_release();
+            self.read();
+        }
+    }
+
     /// As if the daemon had just restarted: every client comes back and waits
     /// for its End-of-RIB until the grace ends.
     fn start_grace(&mut self) {
@@ -343,17 +447,7 @@ impl World {
         for client in clients.clone() {
             self.disconnect(client);
         }
-        let manager = std::mem::replace(
-            &mut self.manager,
-            RibManager::new(
-                mpsc::channel(1).1,
-                dummy_query_rx(),
-                None,
-                None,
-                BgpMetrics::new(),
-            ),
-        );
-        self.manager = manager.with_eor_grace(super::eor_grace::grace(&peers));
+        self.configure(|manager| manager.with_eor_grace(super::eor_grace::grace(&peers)));
         self.grace = true;
         for client in clients {
             self.connect(client);
@@ -579,12 +673,22 @@ impl World {
             let state = &mut self.clients[client];
             let (rule, step) = (state.rule, self.listed_step);
             while let Ok(update) = state.output.try_recv() {
+                assert!(
+                    behind
+                        || !self.manager.selection_deferred(V6)
+                        || !(update.announce.iter()).any(|r| matches!(r.prefix, Prefix::V6(_))),
+                    "an IPv6 route to {peer} amid the hold"
+                );
                 state.updates += usize::from(
                     !update.announce.is_empty() || update.unicast_withdrawals().next().is_some(),
                 );
                 state.evpn += update.evpn_announce.len();
                 let (manager, touched) = (&self.manager, &state.touched);
                 state.wire.take(&update, &|family, wire| {
+                    assert!(
+                        behind || !manager.selection_convergence_held(family),
+                        "End-of-RIB to {peer} amid the hold"
+                    );
                     if behind || may_withhold || family.1 != Safi::Unicast {
                         return;
                     }
@@ -620,6 +724,9 @@ impl World {
         if self.manager.source_departure.is_some() {
             self.manager.advance_source_departure();
         }
+        if self.manager.unicast_release_runnable() {
+            self.manager.advance_unicast_release();
+        }
         if self.pending() {
             let _ = self.manager.resync_dirty_peers(true);
         }
@@ -638,10 +745,14 @@ impl World {
             client.stopped = false;
         }
         for steps in 0..20_000 {
-            if self.manager.source_departure.is_none() && !self.pending() {
+            if self.manager.source_departure.is_none()
+                && !self.pending()
+                && !self.manager.unicast_release_runnable()
+            {
                 self.read();
                 assert!((0..self.clients.len()).all(|client| !self.open(client)));
-                assert_eq!(self.manager.outbound_convergence().pending_peers, 0);
+                // A change of policy stays pending until IPv6 follows it.
+                assert!(self.held() || self.manager.outbound_convergence().pending_peers == 0);
                 return steps;
             }
             self.step();
@@ -1547,18 +1658,88 @@ const EVENTS: [&str; 16] = [
     "outbound route filter",
 ];
 
+/// What came amid the pages of a reload that a selection hold met.
+const AMID_HOLD: [&str; 5] = [
+    "the hold begins again",
+    "a reload in the hold",
+    "an undo in the hold",
+    "End-of-RIB ends the hold",
+    "the timer ends the hold",
+];
+
+/// The hold begins, begins again or ends on both arms, or a reload in it is
+/// undone, most often amid the pages of one.
+fn hold_event(arms: &mut [World; 2], holds: &mut Rng, met: &mut BTreeMap<&'static str, usize>) {
+    let all: Vec<_> = (0..arms[0].clients.len()).collect();
+    let (event, neighbor) = (holds.next(10), holds.next(2));
+    let n = holds.next(9);
+    if !arms[0].amid_reload() && holds.next(4) != 0 {
+        let rule = [
+            Rule::Med(u32::try_from(n).unwrap()),
+            Rule::DenyEach(1 + n % 4),
+        ][n % 2];
+        // One that was connected before the hold reloads in one turn.
+        let again = arms[0].held() && holds.next(4) != 0;
+        for world in &mut *arms {
+            for client in all.iter().copied().filter(|_| again) {
+                world.disconnect(client);
+                world.connect(client);
+            }
+            // Not to the end: a policy reload hold can keep a table back.
+            (0..if again { 60 } else { 0 }).for_each(|_| world.step());
+            world.reload(&all, rule);
+        }
+        *met.entry(AMID_HOLD[1]).or_default() +=
+            usize::from(arms[0].held() && arms[0].amid_reload());
+    }
+    // A lost collision begins a release, and the next session holds it again.
+    let events = if matches!(event, 0..=3) { 2 } else { 1 };
+    for at in 0..events {
+        let steps = [0, 1, 1, 4][holds.next(4)];
+        for world in &mut *arms {
+            (0..steps).for_each(|_| world.step());
+            world.finish_delivery();
+        }
+        let (amid, was) = (arms[0].amid_reload(), arms[0].held());
+        for world in &mut *arms {
+            match event {
+                0..=3 if at == 0 => world.collide(neighbor),
+                0..=4 => world.hold(neighbor),
+                5..=7 => world.undo(&all),
+                8 => world.end_hold(),
+                _ => world.manager.expire_selection_deferral(),
+            }
+            world.read();
+            world.assert_status_is_true();
+        }
+        let what = match (event, was, arms[0].held()) {
+            (0..=4, false, true) => 0,
+            (5..=7, true, true) => 2,
+            (8, true, false) => 3,
+            (9, true, false) => 4,
+            _ => continue,
+        };
+        *met.entry(AMID_HOLD[what]).or_default() += usize::from(amid);
+    }
+}
+
 /// One random history on both arms. `met` counts the events that came amid
-/// the pages of a reload.
+/// the pages of a reload. `beside_hold`: selection of IPv6 is held for
+/// restarting neighbors, which connect, collide and send End-of-RIB in between.
 #[expect(
     clippy::too_many_lines,
     reason = "one random history with every event, on both arms"
 )]
-fn history(seed: u64, met: &mut BTreeMap<&'static str, usize>) {
+fn history(seed: u64, beside_hold: bool, met: &mut BTreeMap<&'static str, usize>) {
     let kind = KINDS[usize::try_from(seed % 3).unwrap()];
     let mut rng = Rng::new(seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
     let number = [1, 2, 3, 4][rng.next(4)];
     let clients = usize::from(number);
-    let families: &[_] = if rng.next(2) == 0 { &[V4] } else { &[V4, V6] };
+    let families: &[_] = if rng.next(2) == 0 && !beside_hold {
+        &[V4]
+    } else {
+        &[V4, V6]
+    };
     let mut arms = [true, false].map(|paged| World::new(kind, number, paged, families, 20));
     // Takes effect when a client connects again.
     arms[0].channel = [1, 2, 4096][rng.next(3)];
@@ -1589,11 +1770,28 @@ fn history(seed: u64, met: &mut BTreeMap<&'static str, usize>) {
             world.start_grace();
         }
     }
+    let mut holds = Rng::new(seed.wrapping_mul(0x5851_f42d_4c95_7f2d));
+    if beside_hold {
+        for world in &mut arms {
+            world.allow_hold();
+            world.hold(0);
+        }
+    }
     let (mut square, mut step, mut held) = (true, 2, false);
+    let mut rest = 5;
     let mut slow = vec![false; clients];
     for _ in 0..24 {
         for _ in 0..rng.next(4) {
             arms.iter_mut().for_each(World::step);
+        }
+        arms.iter_mut().for_each(World::finish_delivery);
+        // A few more events behind the hold are enough.
+        rest -= usize::from(beside_hold && !arms.iter().any(World::may_hold));
+        if rest == 0 {
+            break;
+        }
+        if beside_hold && holds.next(2) == 0 {
+            hold_event(&mut arms, &mut holds, met);
         }
         let client = rng.next(clients);
         let some: Vec<_> = (0..clients).filter(|_| rng.next(3) != 0).collect();
@@ -1616,10 +1814,7 @@ fn history(seed: u64, met: &mut BTreeMap<&'static str, usize>) {
             0, 0, 0, 1, 1, 2, 2, 2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 14, 15, 15, 15,
         ][rng.next(if filters { 25 } else { 22 })];
         let end_grace = more.next(8) == 0;
-        let amid = (0..clients).any(|client| {
-            let peer = arms[0].peer(client);
-            arms[0].manager.loc_rib.private_reload_open(peer)
-        });
+        let amid = arms[0].amid_reload();
         *met.entry(EVENTS[event]).or_default() += usize::from(amid);
         for world in &mut arms {
             let peer = world.peer(client);
@@ -1723,7 +1918,45 @@ fn history(seed: u64, met: &mut BTreeMap<&'static str, usize>) {
         world.end_grace();
         world.settle();
     }
+    if beside_hold {
+        if arms.iter().all(World::held) {
+            let [pages, turn] = &arms;
+            for (pages, turn) in pages.clients.iter().zip(&turn.clients) {
+                assert_eq!(
+                    pages.wire.paths(&[V4]),
+                    turn.wire.paths(&[V4]),
+                    "seed {seed} {kind:?}, {} in the hold",
+                    pages.address
+                );
+            }
+        }
+        for world in &mut arms {
+            if seed % 2 == 0 {
+                world.end_hold();
+            }
+            world.manager.expire_selection_deferral();
+            world.settle();
+        }
+    }
     arms[0].assert_same(&arms[1], &format!("seed {seed} {kind:?}"));
+    if beside_hold {
+        for client in 0..clients {
+            let wire = &arms[0].clients[client].wire;
+            let markers = [V4, V6].map(|family| wire.markers.get(&family).copied());
+            assert_eq!(markers, [Some(1); 2], "seed {seed}, client {client}");
+            // A new session has none of what came before.
+            if !filters {
+                arms[1].disconnect(client);
+                arms[1].connect(client);
+            }
+        }
+        arms[1].settle();
+        for client in 0..clients {
+            // The routes only: a group does not record its denials by client.
+            let [pages, new] = [0, 1].map(|arm| arms[arm].sent(client).rows);
+            assert_eq!(pages, new, "seed {seed} {kind:?}, new session {client}");
+        }
+    }
 }
 
 /// Whatever happens before, between and behind its pages, each client ends
@@ -1735,9 +1968,25 @@ fn random_histories_match_one_turn_reloads() {
     // In 1760 a route leaves that was denied to a client before its first page.
     // In 2337 a grace period ends between the pages of a reload.
     for seed in (0..600).chain([1760, 2337]) {
-        history(seed, &mut met);
+        history(seed, false, &mut met);
     }
     for event in EVENTS {
         assert!(met[event] >= 20, "too few amid a reload: {met:?}");
     }
+}
+
+/// The same while IPv6 is held for a restarted neighbor and IPv4 is not. A
+/// long run chooses the histories: `HOLD_FIRST=1000 HOLD_SEEDS=3000`.
+#[test]
+fn random_histories_beside_a_hold_match_one_turn_reloads() {
+    let _guard = PageSizeGuard::set(3, 12);
+    let mut met = BTreeMap::new();
+    let first = setting("HOLD_FIRST", 0);
+    let seeds = setting("HOLD_SEEDS", 100);
+    (first..first + seeds).for_each(|seed| history(seed, true, &mut met));
+    for event in AMID_HOLD {
+        let count = met.get(event).copied().unwrap_or(0);
+        assert!(count >= 20 || seeds < 100, "too few amid a reload: {met:?}");
+    }
+    eprintln!("{met:?}");
 }
