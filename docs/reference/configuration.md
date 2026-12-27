@@ -821,6 +821,21 @@ daemon account `rustbgpd` and an existing `bgp-operators` group:
 sudo install -d -o rustbgpd -g bgp-operators -m 2750 /run/rustbgpd-api
 ```
 
+With the packaged `rustbgpd.service`, also allow writes to this directory.
+The unit's `ProtectSystem=strict` otherwise prevents the bind even when
+`rustbgpd --check` accepts the path. Add this drop-in with
+`sudo systemctl edit rustbgpd`:
+
+```ini
+[Service]
+ReadWritePaths=/run/rustbgpd-api
+```
+
+`/run` is temporary. To recreate the directory at boot, put
+`d /run/rustbgpd-api 2750 rustbgpd bgp-operators -` in
+`/etc/tmpfiles.d/rustbgpd-api.conf`. Create the directory now as above
+and apply the drop-in at the next planned restart.
+
 The setgid directory makes a socket at `/run/rustbgpd-api/grpc.sock` inherit
 `bgp-operators`; configure socket mode `0o660` and the intended principal/role.
 All ancestors must also permit those clients to search the path. Without a
@@ -1182,7 +1197,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `slow_peer_duration`   | u32      | no       | 30      | How long (seconds) the backlog must persist above the threshold before the peer is flagged slow (neighbor status flag, warn log, `bgp_peer_slow` metric). 0 disables detection. Purely observational unless `slow_peer_isolation` is set |
 | `slow_peer_isolation`  | bool     | no       | false   | Move a flagged-slow peer onto its own per-peer update path so it stops holding back its update-group's shared encode; it regroups automatically when the flag clears. Only some moves are paged; the others resync the peer's whole table in one RIB turn, which delays other peers on a large table; see [Slow peers](operations.md#slow-peers-detection-and-isolation). Requires detection (`slow_peer_duration > 0`) |
 | `fast_external_failover` | bool  | no       | true    | Close this session at once when the kernel confirms the interface carrying it is down, instead of waiting for the hold timer. Applies only to eBGP sessions proven directly connected; see [Fast external failover](#fast-external-failover). Inherits from the peer group, then `[global]` |
-| `max_prefixes`         | u32      | no       | --      | Maximum prefixes accepted from the peer, all families together. Crossing it applies `max_prefix_action`: `shutdown` (default) tears the session down with Cease/1 and latches it off until explicit enable, unless `max_prefix_restart_seconds` is set; `warning` logs and keeps accepting. `block` applies only to the per-family bounds and is rejected while this is set |
+| `max_prefixes`         | u32      | no       | --      | Maximum prefixes accepted from the peer, all families together. Crossing it applies `max_prefix_action`: `shutdown` (default) tears the session down with Cease/1 and latches it off until explicit enable or daemon restart, unless `max_prefix_restart_seconds` is set; `warning` logs and keeps accepting. `block` applies only to the per-family bounds and is rejected while this is set |
 | `max_prefixes_ipv4_unicast`    | u32      | no       | --      | Maximum unique IPv4-unicast prefixes accepted (after import policy) before `max_prefix_action` applies; under the default `shutdown`, a latched teardown. Without Notification GR, Cease/1 carries RFC 4486 AFI/SAFI/bound data; with the N-bit, RFC 8538 Cease/9 encapsulates that complete Cease/1. Enforced independently of `max_prefixes` — each configured bound applies to its own count, the aggregate stays a global backstop (ADR-0108) |
 | `max_prefixes_ipv6_unicast`    | u32      | no       | --      | IPv6-unicast sibling of `max_prefixes_ipv4_unicast` (ADR-0108) |
 | `max_prefixes_received_ipv4_unicast` | u32 | no      | --      | Maximum unique IPv4-unicast prefixes the peer may announce, counted **before** import policy: every prefix the peer currently announces counts once whether policy accepts or rejects it, Add-Path identities share one slot, and an explicit withdrawal or an enhanced-route-refresh sweep releases it. Same latched Cease/1 teardown, RFC 4486 data, Notification GR encapsulation, and `max_prefix_restart_seconds` contract as `max_prefixes_ipv4_unicast`, enforced independently of it. Rejected identities are tracked only while this bound is set; enabling it on an Established session requests a route refresh so the peer's existing rejections are recounted; rejected routes kept by `retain_pre_policy` or `[rpki] local_revalidation` count at once, so with `"shutdown"` a bound below that count closes the session at the change. Inherits from the peer group when omitted; a neighbor value overrides the group value (ADR-0108 amendment) |
@@ -1201,7 +1216,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `max_prefix_warning_percent` | u8 | no      | --      | Warning threshold as a percentage (1..=100) of every finite max-prefix bound, independent of `max_prefix_action`. Crossing it (usage ≥ percent of the bound) emits one warn log line and increments `bgp_max_prefix_warning_total`. A queued `max_prefix_warning` session event can report several crossings of the same bound; the latch re-arms when usage falls back under the threshold. Never a teardown. Inherits from the peer group |
 | `max_prefixes_out_ipv4_unicast` | non-zero u32 | no | -- | Maximum distinct IPv4-unicast prefixes advertised **to** this peer (ADR-0113). Excess prefixes are withheld while the session stays Established; no NOTIFICATION is sent. Counts prefixes, not paths: every Add-Path identity for one NLRI shares a slot |
 | `max_prefixes_out_ipv6_unicast` | non-zero u32 | no | -- | IPv6-unicast sibling of `max_prefixes_out_ipv4_unicast` (ADR-0113) |
-| `max_prefix_restart_seconds` | non-zero u32 | no | unset | Opt in to one timed restart attempt after max-prefix teardown. Omit to retain the indefinite fail-closed latch until explicit enable; failure to deliver the timed session `Start` command consumes the attempt and stays latched off. A dynamic peer is removed instead of dialed (see [`[[dynamic_neighbors]]`](#dynamic_neighbors)) |
+| `max_prefix_restart_seconds` | non-zero u32 | no | unset | Opt in to one timed restart attempt after max-prefix teardown. Without a timer the latch lasts until explicit enable or daemon restart. Failure to deliver the timed session `Start` command consumes the attempt and leaves the latch in place. A dynamic peer is removed instead of dialed (see [`[[dynamic_neighbors]]`](#dynamic_neighbors)) |
 | `md5_password`         | string   | no       | --      | TCP MD5 authentication password (RFC 2385, Linux only; 1..=80 bytes, the kernel `TCP_MD5SIG` key limit). Also accepted on a peer group with the same bound |
 | `tcp_ao`               | table or array | no | -- | Ordered TCP-AO keyring for static neighbors (RFC 5925; Linux; append a non-preferred successor, then select it in a later observation-gated SIGHUP generation) |
 | `bfd`                  | table    | no       | --      | BFD attachment referencing a `[[bfd_profiles]]` entry (RFC 5880/5881/5882; `multihop = true` selects RFC 5883; static neighbors only; attachment changes apply on SIGHUP, profile definitions require restart) |
