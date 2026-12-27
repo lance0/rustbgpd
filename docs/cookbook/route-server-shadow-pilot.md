@@ -119,8 +119,9 @@ they are not a daemon input.
 Complete and validated (`rustbgpd --check --strict` exit 0 on the exact
 text below). It is [`examples/route-server/config.toml`](../../examples/route-server/config.toml)
 reshaped for the pilot: keep your intended production import hygiene;
-only the listener and the export posture differ. Substitute addresses,
-ASNs, and your real member filter set.
+only the listener and the export posture differ. Put
+[`hygiene.rpol`](../../examples/route-server/hygiene.rpol) beside it.
+Substitute addresses, ASNs, and your real member filter set.
 
 ```toml
 # Shadow-pilot route server: non-authoritative, receive-only.
@@ -191,8 +192,12 @@ set_local_pref = 100
 default_action = "deny"
 
 [policy]
+rpol_files = ["hygiene.rpol"]
 import_chain = [
     "reject-rpki-invalid",
+    "ixp-hygiene",
+    "reject-special-purpose",
+    "reject-outside-routing-table",
     "reject-long-prefixes",
     "prefer-rpki-valid",
 ]

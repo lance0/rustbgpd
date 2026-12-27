@@ -164,7 +164,14 @@ fi
                     time.sleep(.02)
             except ProcessLookupError:
                 pass
-        for proc in self.processes:
-            proc.terminate()
-            proc.wait(timeout=5)
         self.log.close()
+        for proc in self.processes:
+            end = (self.root / 'log').stat().st_size
+            proc.terminate()
+            try:
+                proc.wait(timeout=30)
+            except sp.TimeoutExpired:
+                print('STOP TOO SLOW', (self.root / 'log').read_text()[end:], sep='\n')
+                raise
+            finally:
+                proc.kill()  # the next exchange needs the port

@@ -67,6 +67,24 @@ foreach (['server', 'collector'] as $kind) {
         }
     }
 }
+// The renderer rejects the same prefixes; its own test compares it with this list.
+$martians = json_decode(
+    file_get_contents(__DIR__ . '/contract.json'), true, 512, JSON_THROW_ON_ERROR
+)['martian_prefixes'];
+foreach (['bird2', 'bird2-2025'] as $tree) {
+    $source = file_get_contents("$ixp/resources/views/api/v4/router/server/$tree/header.foil.php");
+    // The template has the IPv6 list first.
+    if (!is_string($source)
+        || preg_match_all('/martians = \[(.*?)\];/s', $source, $blocks) !== 2) {
+        $fail('pinned BIRD martian list shape drifted');
+    }
+    foreach ([6, 4] as $position => $family) {
+        $rows = preg_replace('/#.*|\s+/', '', $blocks[1][$position]);
+        if (preg_split('/,(?![^{]*})/', $rows) !== $martians[$family]) {
+            $fail("pinned BIRD IPv$family martian list drifted in $tree");
+        }
+    }
+}
 $birdTransit = static function (string $config) use ($fail): array {
     if (preg_match('/define TRANSIT_ASNS = \[\s*([0-9, ]+)\s*\];/', $config, $match)) {
         $asns = array_map('intval', preg_split('/,\s*/', trim($match[1])));

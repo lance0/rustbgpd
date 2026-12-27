@@ -302,6 +302,7 @@ fn generated_reason_policies_execute_at_exact_boundaries_and_terms() {
         "ixp-manager-hygiene",
         &[
             "reject-too-specific",
+            "reject-bogon",
             "reject-as-path-too-short",
             "reject-as-path-too-long",
             "reject-rpki-invalid",
@@ -384,6 +385,114 @@ test authorized-fallthrough {
 }
 "#,
     );
+}
+
+/// The rendered list is the one in IXP Manager v7.4's BIRD templates: the
+/// contract holds it in BIRD's notation, and the pinned-contract gate compares
+/// the contract with the templates themselves.
+#[test]
+fn martian_prefixes_are_those_of_ixp_manager() {
+    let contract: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/compat/ixp-manager-birdseye/contract.json"
+    ))
+    .unwrap();
+    let mut v6 = value();
+    v6["router"]["protocol"] = 6.into();
+    v6["router"]["peering_ip"] = "2001:db8::1".into();
+    v6["clients"][0]["address"] = "2001:db8::2".into();
+    v6["clients"][0]["peering_ips"] = serde_json::json!(["2001:db8::2"]);
+    v6["clients"][0]["prefixes"] = serde_json::json!(["2001:db8:1::/48"]);
+    v6["policy"]["minimum_prefix_length"] = 48.into();
+    for (family, bits, input, rejected, accepted) in [
+        (
+            "4",
+            32,
+            value(),
+            &[
+                "0.0.0.0/0",
+                "12.0.0.0/7",
+                "224.0.0.0/3",
+                "128.0.0.0/1",
+                "10.9.0.0/16",
+            ][..],
+            &["45.0.0.0/8", "45.1.1.0/24", "223.0.0.0/8"][..],
+        ),
+        (
+            "6",
+            128,
+            v6,
+            &[
+                "::/0",
+                "200::/16",
+                "3ffe:1::/32",
+                "fec0:1::/32",
+                "64:ff9b::/48",
+                "2002:a00::/24",
+                "2002:a01::/32",
+                "2002:c0a8:1::/48",
+            ][..],
+            &[
+                "2400::/11",
+                "2000::/3",
+                "100::/48",
+                "4000::/16",
+                "2600::/32",
+                "2002:b00::/24",
+            ][..],
+        ),
+    ] {
+        let expected = contract["martian_prefixes"][family]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|pattern| {
+                let pattern = pattern.as_str().unwrap();
+                let (address, length) = pattern.split_once('/').unwrap();
+                let address: std::net::IpAddr = address.parse().unwrap();
+                match length {
+                    // 0.0.0.0 at every length; the rest of 0.0.0.0/8 is special-purpose.
+                    "32-" => format!("{address}/8 le 32"),
+                    "0{0,7}" => format!("{address}/0 le 7"),
+                    _ => length.strip_suffix('+').map_or_else(
+                        || format!("{address}/{length}"),
+                        |length| format!("{address}/{length} le {bits}"),
+                    ),
+                }
+            })
+            .collect::<Vec<_>>();
+        let hygiene = &rendered(&input).unwrap().files["policy/ixp-hygiene.rpol"];
+        let rendered = hygiene
+            .split_once("prefix-set ixp-manager-martians {")
+            .unwrap()
+            .1
+            .split_once('}')
+            .unwrap()
+            .0
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| {
+                let (address, length) = entry.split_once('/').unwrap();
+                format!("{}/{length}", address.parse::<std::net::IpAddr>().unwrap())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(rendered, expected, "IPv{family}");
+        for (prefixes, verdict, terms) in [
+            (rejected, "reject", &["reject-bogon"][..]),
+            (accepted, "accept", &[][..]),
+        ] {
+            for prefix in prefixes {
+                let test = format!(
+                    "test martian {{ route {{ prefix {prefix}; as-path \"42\" }} expect ixp-manager-hygiene == {verdict} }}"
+                );
+                assert_eq!(
+                    matched_terms(hygiene, "ixp-manager-hygiene", &test),
+                    terms,
+                    "{prefix}"
+                );
+            }
+        }
+    }
 }
 
 /// Load-bearing: IXP Manager v7.4 accepts an RPKI-valid route after its
@@ -698,7 +807,7 @@ fn v1_and_v2_dispatch_are_strict_and_v1_output_stays_schema_specific() {
         ),
         (
             "policy/ixp-hygiene.rpol",
-            "af8c627c0a3635204495137b61ad9d3241fd45b6026b77e799c1b88458f4ab3a",
+            "ec045c4e9782abb578e2672d3b9358a3fbf7f2196b5fd748d9106dd07f250b27",
         ),
     ] {
         assert_eq!(content_digest(&v1.files[name]), expected, "{name} drifted");
@@ -776,7 +885,7 @@ fn v2_filter_policies_preserve_order_direction_and_reachability() {
     let full = rendered_v2(&v2_value(V2_FILTERS)).unwrap().files;
     assert_eq!(
         content_digest(&full.values().map(String::as_str).collect::<String>()),
-        "9a76296f4a0c59aac086a7ea40ac56893cc2700b3ad1f69e52488600d897b9e4"
+        "3ebe854add441c01aa7e61f5b7f9bffb141effc098b21b9a4fa649ad60557cbc"
     );
     let import = &full["policy/client-1.rpol"];
     assert_terms(
@@ -1835,6 +1944,8 @@ fn multi_connection_member_renders_two_neighbors_and_passes_strict_check() {
     let bin = rustbgpd_bin();
     if bin.is_file() {
         let temp = tempfile::tempdir().unwrap();
+        // The strict check refuses a gRPC socket below a group-writable directory.
+        set_mode(temp.path(), 0o700);
         let input_path = temp.path().join("input.json");
         fs::write(&input_path, serde_json::to_vec_pretty(&input).unwrap()).unwrap();
         set_mode(&input_path, 0o600);
@@ -1925,6 +2036,8 @@ fn irrdb_disabled_member_renders_clean_policy_without_irr_terms() {
     let bin = rustbgpd_bin();
     if bin.is_file() {
         let temp = tempfile::tempdir().unwrap();
+        // The strict check refuses a gRPC socket below a group-writable directory.
+        set_mode(temp.path(), 0o700);
         let input_path = temp.path().join("input.json");
         fs::write(&input_path, serde_json::to_vec_pretty(&input).unwrap()).unwrap();
         set_mode(&input_path, 0o600);

@@ -28,12 +28,13 @@ function requested(int asn) -> int {{
 }}
 function hygiene(int asn; ip hop) -> bool {{
     if net.len > {longest} && !marked() then return false;
-    if net ~ [ {bogon}+ ] then return false;
+    if {bogon} then return false;
     if bgp_path.first != asn || bgp_path ~ [ {rs}, 174, 3356 ] then return false;
     if bgp_next_hop != hop then return false;
     # Built-in checks would drop these before the received-prefix limit counts them.
     if defined(bgp_otc) || bgp_path.last != bgp_path.last_nonaggregated then return false;
-    if {ar} && (net.len < {shortest} || bgp_path.len > 32
+    if bgp_path.len > {hops} then return false;
+    if {ar} && (net.len < {shortest}
         || bgp_path ~ [ 0, 23456, 64496..65551, 4200000000..4294967295 ]) then return false;
     preference = 100;
     if roa_check(RPKI) = ROA_VALID then preference = 120;
@@ -101,6 +102,17 @@ def flag(value):
     return str(value).lower()
 
 
+# What IXP Manager's own template lists.
+MARTIANS = {
+    4: '0.0.0.0/32-, 0.0.0.0/0{0,7}, 10.0.0.0/8+, 100.64.0.0/10+, 127.0.0.0/8+, 169.254.0.0/16+, 172.16.0.0/12+,'
+       ' 192.0.0.0/24+, 192.0.2.0/24+, 192.168.0.0/16+, 198.18.0.0/15+, 198.51.100.0/24+, 203.0.113.0/24+,'
+       ' 224.0.0.0/4+, 240.0.0.0/4+',
+    6: '::/0, 0000::/8+, 0200::/7+, 3ffe::/16+, 2001:db8::/32+, 2002:e000::/20+, 2002:7f00::/24+, 2002:0000::/24+,'
+       ' 2002:ff00::/24+, 2002:0a00::/24+, 2002:ac10::/28+, 2002:c0a8::/32+, fc00::/7+, fe80::/10+, fec0::/10+,'
+       ' ff00::/8+',
+}
+
+
 def prefix_set(prefixes, suffix=''):
     return 'net ~ [ ' + ', '.join(p + suffix for p in sorted(prefixes)) + ' ]'
 
@@ -112,8 +124,9 @@ def render(c):
     shared = dict(v=c.v, rs=RS, ar=flag(not c.ixp), ixp=flag(c.ixp), local=server(c.v))
     text = HEAD.format(
         id=server(4), roas='\n'.join(f'    route {p} max {n} as {asn};' for p, n, asn in sorted(c.roas)),
-        shortest=(8, 12)[c.v == 6], longest=(24, 48)[c.v == 6],
-        bogon=('10.0.0.0/8', 'fc00::/7')[c.v == 6], **shared)
+        hops=64 if c.ixp else 32, shortest=(8, 12)[c.v == 6], longest=(24, 48)[c.v == 6],
+        bogon=f'net ~ [ {MARTIANS[c.v]} ]' if c.ixp else
+        ('net ~ [ 10.0.0.0/8+ ]', '!(net ~ [ 2000::/3+ ])')[c.v == 6], **shared)
     if hasattr(c, 'bird_header'):
         text += c.bird_header(c)
     for m in c.members:

@@ -9,6 +9,11 @@
 
 asn-set rs-invalid-asns { 0, 23456, 64496..65551, 4200000000..4294967295 }
 asn-set rs-transit-free-asns { 174, 3356 }
+prefix-set rs-v6-not-global-unicast {
+    ::/3 le 128,
+    4000::/2 le 128,
+    8000::/1 le 128,
+}
 prefix-set rs-bogon-prefixes {
     10.0.0.0/8 le 32,  # RFC 1918
     192.168.0.0/16 le 32,  # RFC 1918
@@ -52,6 +57,8 @@ policy rs-hygiene {
     # PeeringDB never-via-route-servers networks.
     term reject-never-via-rs { if route.as-path matches "_(39999)_" { reject } }
     term reject-long-as-path { if route.as-path.len >= 33 { reject } }
+    # Only the IPv6 global unicast space, 2000::/3, is accepted.
+    term reject-v6-not-global-unicast { if route.prefix in rs-v6-not-global-unicast { reject } }
     term reject-bogon-prefix { if route.prefix in rs-bogon-prefixes { reject } }
     term reject-black-list-prefix { if route.prefix in rs-black-list-prefixes { reject } }
     # Accepted v4 prefix lengths: 8-24.
@@ -76,6 +83,10 @@ test private-32bit-asn-in-path-is-rejected {
 }
 test overlong-as-path-is-rejected {
     route { prefix 203.0.113.0/24; as-path "3333 3333 3333 3333 3333 3333 3333 3333 3333 3333 3333 3333 3333 3333 3333 3333 3333 3333 3333 3333 3333 3333 3333 3333 3333 3333 3333 3333 3333 3333 3333 3333 3333" }
+    expect rs-hygiene == reject
+}
+test v6-outside-global-unicast-is-rejected {
+    route { prefix 4000::/16 }
     expect rs-hygiene == reject
 }
 test v4-default-route-is-rejected {

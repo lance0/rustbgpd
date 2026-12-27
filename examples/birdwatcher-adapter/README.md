@@ -293,7 +293,7 @@ conservative:
 | Retained cause | IXP Manager reason id | Bird's Eye display |
 |---|---:|---|
 | `.rpol` term `ixp-manager-hygiene:reject-too-specific` | 1 | PREFIX LENGTH TOO LONG |
-| `.rpol` term `reject-special-purpose:reject-non-global` | 3 | BOGON |
+| `.rpol` term `reject-special-purpose:reject-non-global` or `ixp-manager-hygiene:reject-bogon` | 3 | BOGON |
 | `.rpol` term `ixp-manager-hygiene:reject-as-path-too-long` | 5 | AS PATH TOO LONG |
 | `.rpol` term `ixp-manager-hygiene:reject-as-path-too-short`, or first-AS treat-as-withdraw on an empty AS_PATH | 6 | AS PATH TOO SHORT |
 | first-AS mismatch: treat-as-withdraw, or generated `client-<id>:reject-first-as-not-peer-as` | 7 | FIRST AS NOT PEER AS |

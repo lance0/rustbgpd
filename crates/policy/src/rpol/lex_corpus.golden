@@ -183,7 +183,7 @@ docs/perf/artifacts/route-server-1000-2026-07/gen-a.rpol 48 faf50c281c6045e3
 docs/perf/artifacts/route-server-1000-2026-07/gen-b.rpol 48 faf50c281c6045e3
 docs/perf/artifacts/route-server-1000-2026-07/member.rpol 48 faf50c281c6045e3
 examples/manrs-action1/member-a-irr.rpol 86 73ff724b11676353
-examples/route-server/hygiene.rpol 352 0f7c9a79fe593d02
+examples/route-server/hygiene.rpol 550 35c0ffcd35ee32de
 tests/fixtures/v1-stable/v0.50.0/route-server/hygiene.rpol 167 cb735e65acc840ac
 tests/fixtures/v1-stable/v0.51.0/route-server/hygiene.rpol 189 34d50a185ba65509
 tests/fixtures/v1-stable/v0.60.0/route-server/hygiene.rpol 489 bd02944d349b87c7
@@ -214,4 +214,4 @@ tests/interop/configs/rustbgpd-m80-policy-lp150.rpol 463 7f23c783ec34ca2a
 tests/interop/configs/rustbgpd-m80-policy.rpol 463 7f23c783ec34ca2a
 tools/rs-config-render/tests/golden/client-as197000-1.rpol 86 84e056708e0617fb
 tools/rs-config-render/tests/golden/client-as4242-1.rpol 86 f28ecac9937e803a
-tools/rs-config-render/tests/golden/rs-hygiene.rpol 396 614b153cbefa4cb2
+tools/rs-config-render/tests/golden/rs-hygiene.rpol 438 1754a11b56aec602

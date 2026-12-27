@@ -132,9 +132,10 @@ address = "127.0.0.1:3323"       # Routinator, rpki-client, StayRTR, etc.
 
 # --- Import hygiene, applied to every member ---
 # reject-rpki-invalid, reject-long-prefixes, and prefer-rpki-valid are TOML
-# policies. ixp-hygiene plus the dated dual-stack reject-special-purpose
-# starter live in hygiene.rpol. rpol and TOML policies share one namespace
-# and compose in one chain — see examples/route-server/ for the prefix sets.
+# policies. ixp-hygiene, the dated dual-stack reject-special-purpose starter
+# and reject-outside-routing-table live in hygiene.rpol. rpol and TOML
+# policies share one namespace and compose in one chain — see
+# examples/route-server/ for the prefix sets.
 [policy.definitions.reject-rpki-invalid]
 [[policy.definitions.reject-rpki-invalid.statements]]
 match_rpki_validation = "invalid"
@@ -174,6 +175,7 @@ import_chain = [
     "reject-rpki-invalid",
     "ixp-hygiene",
     "reject-special-purpose",
+    "reject-outside-routing-table",
     "reject-long-prefixes",
     "prefer-rpki-valid",
 ]

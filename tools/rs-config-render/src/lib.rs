@@ -12,9 +12,9 @@
 //!   per-client import policy chain);
 //! - `policy/rs-hygiene.rpol` — the shared hygiene policy (scrub
 //!   route-server-only communities, then invalid-ASN / transit-free /
-//!   never-via-RS path terms, AS_PATH length cap, bogon and
-//!   black-list prefix rejects, prefix-length windows, RPKI origin
-//!   validation);
+//!   never-via-RS path terms, AS_PATH length cap, IPv6 outside
+//!   2000::/3, bogon and black-list prefix rejects, prefix-length
+//!   windows, RPKI origin validation);
 //! - `policy/client-<id>.rpol` per client — the IRR-derived
 //!   prefix-set and origin asn-set with a default-reject tail;
 //! - `render-receipt.json` — timestamp, context fingerprint, per-client
@@ -3830,6 +3830,19 @@ fn render_hygiene(ctx: &Context, fingerprint: &str) -> String {
             "test overlong-as-path-is-rejected {{\n    route {{ prefix 203.0.113.0/24; as-path \"{long_path}\" }}\n    expect rs-hygiene == reject\n}}\n"
         );
     }
+
+    // arouteserver's BIRD template has this check for every IPv6 session, ahead
+    // of the site's own lists: only 2000::/3 is accepted, blackhole requests
+    // included.
+    sets.push_str(
+        "prefix-set rs-v6-not-global-unicast {\n    ::/3 le 128,\n    4000::/2 le 128,\n    8000::/1 le 128,\n}\n",
+    );
+    terms.push_str(
+        "    # Only the IPv6 global unicast space, 2000::/3, is accepted.\n    term reject-v6-not-global-unicast { if route.prefix in rs-v6-not-global-unicast { reject } }\n",
+    );
+    tests.push_str(
+        "test v6-outside-global-unicast-is-rejected {\n    route { prefix 4000::/16 }\n    expect rs-hygiene == reject\n}\n",
+    );
 
     if !ctx.bogons.is_empty() {
         let refs: Vec<&PrefixEntry> = ctx.bogons.iter().collect();

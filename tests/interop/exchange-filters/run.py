@@ -29,7 +29,7 @@ def compare(peers, tables, expected):
                         yield name, ip, net, *pair
 
 
-async def check(lab, c, peers, first, expected):
+async def check(lab, c, peers, expected):
     deadline = time.monotonic() + 8
     while True:
         await aio.sleep(.06)
@@ -38,10 +38,9 @@ async def check(lab, c, peers, first, expected):
         if not errors and time.monotonic() - max(p.changed for p in peers.values()) >= .05:
             break
         assert time.monotonic() < deadline, (len(errors), *errors[:8])
-    # Before the first End of Data the documentation allows more than the final rules.
     errors = [('passing announcement', port, ip, net, row) for (port, ip), peer in peers.items()
               for net, row in peer.seen if (ip, net, *signature(row)) not in expected[2]]
-    assert first or not errors, (len(errors), *errors[:8])
+    assert not errors, (len(errors), *errors[:8])
     for peer in peers.values():
         peer.seen.clear()
 
@@ -71,7 +70,7 @@ async def exchange(root, seed, cache):
                 await aio.wait([gone.task], timeout=5)
                 assert gone.task.done(), ('session still open', *key)
                 await gone.close()
-            await check(lab, c, peers, change == 'initial', expected)
+            await check(lab, c, peers, expected)
         return changes
     except Exception:
         log = [line for line in (root / 'log').read_text().splitlines() if 'grpc_authz' not in line]

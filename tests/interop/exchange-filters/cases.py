@@ -15,6 +15,14 @@ MARKERS = {'comm': 60001 << 16 | 666, 'large': [60001, 666, 0], 'ext': '0002ea61
 PUBLIC_ASNS = 101, 202, 303, 404, 505, 606, 707, 808, 200001
 BAD_ORIGIN, PRIVATE = 9999, 65100
 TRANSIT = 174, 3356
+# Prefixes at the edges of the reference's lists, both accepted and rejected.
+UNUSUAL = {
+    4: ('12.0.0.0/7', '64.0.0.0/6', '128.0.0.0/1', '224.0.0.0/3', '224.1.0.0/16', '240.1.0.0/16',
+        '45.0.0.0/8', '45.1.1.0/24', '45.1.1.1/32', '10.0.0.0/8', '10.1.0.0/16', '100.64.1.0/24'),
+    6: ('2400::/11', '2000::/3', '200::/16', '3ffe:1::/32', 'fec0:1::/32', '64:ff9b::/48', '64:ff9b::/96',
+        '100::/48', '4000::/16', '2600::/32', 'fc00::/7', 'fd99::/48', 'ff0e::/16', '2001:db8:1::/48',
+        '2002:a00::/24', '2002:a01::/32', '2002:c0a8:1::/48'),
+}
 
 
 def server(v, host=1):
@@ -117,16 +125,16 @@ class Generator:
             attrs['aset'] = [m.asn]
         elif fault == 'leak':  # already sent to a customer, RFC 9234
             attrs['unknown'] = [[0xC0, 35, '00000065']]
-        elif fault == 'long' and not c.ixp:
-            path += [m.asn] * (rng.choice((32, 33)) - len(path))
+        elif fault == 'long':
+            path += [m.asn] * (rng.choice((64, 65) if c.ixp else (32, 33)) - len(path))
         elif fault == 'longer':  # covered by the list, but not equal to an entry
             self.register(m, str(ip_network(p).supernet(new_prefix=(20, 44)[c.v == 6])), listed)
             listed = False
         elif fault == 'size':
-            p = rng.choice(('12.0.0.0/7', f'46.10.{self.nets}.0/25') if c.v == 4 else
-                           ('2400::/11', f'2600:1401:{self.nets:x}:8000::/49'))
+            p = f'46.10.{self.nets}.0/25' if c.v == 4 else f'2600:1401:{self.nets:x}:8000::/49'
         elif fault == 'special':
-            p = rng.choice(('10.0.0.0/8', '10.9.0.0/16') if c.v == 4 else ('fc00::/7', 'fd99::/48'))
+            # BIRD drops multicast routes before its received-prefix limit counts them.
+            p = rng.choice([p for p in UNUSUAL[c.v] if not (c.received and ip_network(p).is_multicast)])
         elif fault == 'blackhole':
             kind = rng.choice((*MARKERS, 'comm'))
             attrs[kind] = [rng.choice((BLACKHOLE, MARKERS[kind])) if kind == 'comm' else MARKERS[kind]]
@@ -164,7 +172,7 @@ class Generator:
         self.c.routes[m.ip][p] = {'origin': 0, 'path': path, 'nh': m.ip,
                                   'med': self.rng.choice((0, 10, 100)), **attrs}
         # Later RPKI changes are their own step: with new filters they would be two changes.
-        if not self.started and self.rng.random() < .4:
+        if not self.started and self.rng.random() < .4 and ip_network(p).prefixlen >= 8:
             self.roa(p, path[-1])
 
     def fixed(self, p):

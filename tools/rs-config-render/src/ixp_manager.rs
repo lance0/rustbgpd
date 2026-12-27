@@ -30,6 +30,53 @@ const MAX_COMPILED_RECEIVE_CELLS: usize = 4096;
 const MAX_PROTOCOL_ALIASES: usize = 4096;
 const BASE_HYGIENE: &str = include_str!("../../../examples/route-server/hygiene.rpol");
 
+/// The prefixes `avoid_martians` in IXP Manager v7.4's BIRD templates rejects,
+/// in the same order. Its `0.0.0.0/32-` (0.0.0.0 at every length) is written as
+/// all of 0.0.0.0/8, which `reject-special-purpose` rejects anyway.
+const MARTIANS_V4: &[&str] = &[
+    "0.0.0.0/8 le 32",
+    "0.0.0.0/0 le 7",
+    "10.0.0.0/8 le 32",
+    "100.64.0.0/10 le 32",
+    "127.0.0.0/8 le 32",
+    "169.254.0.0/16 le 32",
+    "172.16.0.0/12 le 32",
+    "192.0.0.0/24 le 32",
+    "192.0.2.0/24 le 32",
+    "192.168.0.0/16 le 32",
+    "198.18.0.0/15 le 32",
+    "198.51.100.0/24 le 32",
+    "203.0.113.0/24 le 32",
+    "224.0.0.0/4 le 32",
+    "240.0.0.0/4 le 32",
+];
+const MARTIANS_V6: &[&str] = &[
+    "::/0",
+    "::/96",
+    "::/128",
+    "::1/128",
+    "::ffff:0:0/96 le 128",
+    "::e000:0/100 le 128",
+    "::7f00:0/104 le 128",
+    "::/104 le 128",
+    "::ff00:0/104 le 128",
+    "::/8 le 128",
+    "200::/7 le 128",
+    "3ffe::/16 le 128",
+    "2001:db8::/32 le 128",
+    "2002:e000::/20 le 128",
+    "2002:7f00::/24 le 128",
+    "2002::/24 le 128",
+    "2002:ff00::/24 le 128",
+    "2002:a00::/24 le 128",
+    "2002:ac10::/28 le 128",
+    "2002:c0a8::/32 le 128",
+    "fc00::/7 le 128",
+    "fe80::/10 le 128",
+    "fec0::/10 le 128",
+    "ff00::/8 le 128",
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SchemaVersion {
     V1,
@@ -1003,6 +1050,9 @@ fn render_hygiene(document: &Document) -> String {
             "    term reject-too-specific {{ if route.prefix in ixp-manager-too-specific {{ reject }} }}"
         );
     }
+    out.push_str(
+        "    # IXP Manager's own list, also for members without registry filtering.\n    term reject-bogon { if route.prefix in ixp-manager-martians { reject } }\n",
+    );
     out.push_str("    term reject-as-path-too-short { if route.as-path.len == 0 { reject } }\n");
     out.push_str("    term reject-as-path-too-long { if route.as-path.len >= 65 { reject } }\n");
     if document.router.rpki {
@@ -1016,6 +1066,16 @@ fn render_hygiene(document: &Document) -> String {
             document.policy.minimum_prefix_length + 1
         );
     }
+    let _ = writeln!(
+        out,
+        "prefix-set ixp-manager-martians {{\n    {},\n}}",
+        if document.router.protocol == 4 {
+            MARTIANS_V4
+        } else {
+            MARTIANS_V6
+        }
+        .join(",\n    ")
+    );
     let _ = writeln!(
         out,
         "policy ixp-manager-own-as-export-scrub {{\n    term remove-own-as-large-communities {{ remove large-community {}:*:* }}\n    term accept-unmatched {{ accept }}\n}}",

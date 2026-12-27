@@ -106,8 +106,8 @@ rs-config-render --context /var/lib/rs/context.yml \
 
 This emits `config.toml` (one `[[neighbors]]` per client with
 per-family max-prefix ceilings and a per-client import chain),
-`policy/rs-hygiene.rpol` (the shared hygiene chain: bogons,
-transit-free, path-length cap, RPKI origin validation; an AS_SET
+`policy/rs-hygiene.rpol` (the shared hygiene chain: bogons, IPv6 outside
+`2000::/3`, transit-free, path-length cap, RPKI origin validation; an AS_SET
 announcement never reaches it, because the daemon treats it as withdrawn
 at decode),
 `policy/client-<id>.rpol` (the client's IRR-derived prefix/origin
