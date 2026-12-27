@@ -1,39 +1,39 @@
-# rpol decision corpus: 315 programs, 2338 cases. Regenerate with
+# rpol decision corpus: 316 programs, 2433 cases. Regenerate with
 # RPOL_DECISION_GOLDEN_BLESS=1 cargo test -p rustbgpd-policy --lib corpus_decisions_are_pinned
 
 ## constructs (cases exercising each)
-ast.policy.default-action 47
-ast.policy.parameters 37
-ast.stmt.if 717
-ast.stmt.else-if 31
+ast.policy.default-action 87
+ast.policy.parameters 39
+ast.stmt.if 750
+ast.stmt.else-if 35
 ast.stmt.else 76
 ast.stmt.nested-if 13
 ast.stmt.for 125
 ast.stmt.call 96
 ast.for.field 104
 ast.for.set 21
-ast.action.accept 1488
+ast.action.accept 1503
 ast.action.done 23
-ast.action.reject 588
-ast.action.set-local-pref 208
+ast.action.reject 589
+ast.action.set-local-pref 210
 ast.action.set-med 342
 ast.action.set-next-hop-self 3
 ast.action.set-next-hop-address 9
 ast.action.set-next-hop-parameter 1
-ast.action.community-literal 571
+ast.action.community-literal 572
 ast.action.large-community-admin-wildcard 22
 ast.action.community-all 77
 ast.action.community-binding 23
-ast.action.community-in-set 27
+ast.action.community-in-set 54
 ast.action.community-not-in-set 23
-ast.community.add 541
-ast.community.remove 175
-ast.community.kind.standard 590
-ast.community.kind.large 96
+ast.community.add 542
+ast.community.remove 202
+ast.community.kind.standard 602
+ast.community.kind.large 112
 ast.community.kind.extended 60
 ast.community.kind.any 2
-ast.literal.standard 528
-ast.literal.large 31
+ast.literal.standard 531
+ast.literal.large 35
 ast.literal.route-target 13
 ast.literal.route-origin 2
 ast.literal.route-target-ipv4 2
@@ -42,17 +42,17 @@ ast.literal.well-known-ext 35
 ast.literal.link-bandwidth 1
 ast.literal.color 1
 ast.literal.raw-ext 1
-ast.action.prepend 56
-ast.action.let 63
+ast.action.prepend 60
+ast.action.let 76
 ast.action.break 13
 ast.action.continue 3
 ast.expr.or 11
-ast.expr.and 45
+ast.expr.and 47
 ast.expr.not 5
-ast.expr.cmp 340
-ast.expr.in 163
+ast.expr.cmp 366
+ast.expr.in 166
 ast.expr.ident-in 49
-ast.expr.has 12
+ast.expr.has 19
 ast.expr.has-parameter 1
 ast.expr.exists 4
 ast.expr.matches 26
@@ -62,13 +62,13 @@ ast.contains.parameter 1
 ast.expr.value-cmp 155
 ast.expr.apply 1
 ast.call-arg.integer 43
-ast.call-arg.name 17
+ast.call-arg.name 19
 ast.call-arg.community 13
 ast.call-arg.ip 13
-ast.value.literal 520
+ast.value.literal 522
 ast.value.community 16
 ast.value.identifier 148
-ast.value.field 246
+ast.value.field 259
 ast.value.arithmetic 223
 ast.value.call 106
 ast.arith.add 127
@@ -76,19 +76,19 @@ ast.arith.sub 35
 ast.arith.mul 136
 ast.arith.div 11
 ast.arith.rem 11
-ast.cmp.eq 232
+ast.cmp.eq 258
 ast.cmp.ne 40
 ast.cmp.ge 255
 ast.cmp.le 4
-ast.rhs.integer 165
-ast.rhs.identifier 94
+ast.rhs.integer 167
+ast.rhs.identifier 111
 ast.rhs.ip 9
 ast.rhs.prefix 61
 ast.rhs.string 9
-ast.rhs.field 9
-ast.field.route.prefix 181
-ast.field.route.communities 80
-ast.field.route.large-communities 1
+ast.rhs.field 17
+ast.field.route.prefix 183
+ast.field.route.communities 83
+ast.field.route.large-communities 6
 ast.field.route.ext-communities 10
 ast.field.route.any-community 5
 ast.field.route.as-path 99
@@ -98,17 +98,17 @@ ast.field.route.as-path.unique-len 3
 ast.field.route.communities.len 4
 ast.field.route.large-communities.len 3
 ast.field.route.ext-communities.len 2
-ast.field.route.origin-as 73
+ast.field.route.origin-as 87
 ast.field.route.local-pref 96
 ast.field.route.med 324
-ast.field.route.next-hop 22
-ast.field.route.rpki 39
+ast.field.route.next-hop 30
+ast.field.route.rpki 43
 ast.field.route.aspa 14
 ast.field.route.route-type 5
 ast.field.route.evpn-route-type 7
 ast.field.route.family 36
-ast.field.peer.address 13
-ast.field.peer.asn 2
+ast.field.peer.address 21
+ast.field.peer.asn 16
 ast.field.peer.group 9
 ast.family.ipv4-unicast 40
 ast.family.ipv6-unicast 46
@@ -127,21 +127,21 @@ ast.family.bgp-ls-vpn 12
 ast.prepend.self 11
 ast.prepend.peer 11
 ast.prepend.origin 11
-ast.prepend.path-first 11
+ast.prepend.path-first 15
 ast.prepend.literal 33
 ast.prepend.parameter 1
-ast.prepend.count.literal 55
+ast.prepend.count.literal 59
 ast.prepend.count.parameter 1
 ast.param.u32 31
 ast.param.prefix-set 3
-ast.param.community-set 2
+ast.param.community-set 4
 ast.param.asn-set 3
 ast.param.community 2
 ast.param.ip 2
 ast.decl.import 20
-ast.decl.prefix-set 278
-ast.decl.prefix-set.ge-le 105
-ast.decl.community-set 169
+ast.decl.prefix-set 294
+ast.decl.prefix-set.ge-le 109
+ast.decl.community-set 197
 ast.decl.asn-set 141
 ast.decl.as-path-set 23
 ast.decl.dataset.prefix-set 2
@@ -149,73 +149,73 @@ ast.decl.dataset.asn-set 5
 ast.decl.dataset.community-set 6
 ast.decl.fn 51
 ast.decl.fn.let 41
-ast.decl.test 318
+ast.decl.test 343
 ast.set.community.standard 37
-ast.set.community.large 3
+ast.set.community.large 4
 ast.set.community.route-target 1
 ast.set.community.route-origin 1
 ast.set.community.well-known-ext 1
 ast.set.community.link-bandwidth 1
 ast.set.community.color 1
 ast.set.community.raw-ext 1
-ast.set.pattern.standard 1
-ast.set.pattern.large 7
+ast.set.pattern.standard 2
+ast.set.pattern.large 12
 ast.set.pattern.route-target 4
 ast.set.pattern.route-origin 1
-ast.set.pattern-field.range 10
+ast.set.pattern-field.range 16
 ast.set.pattern-field.private-as 1
 ast.set.asn.range 15
 ast.set.asn.private-as 1
 ast.test.dataset-override 11
-ast.test.route.prefix 298
-ast.test.route.communities 51
-ast.test.route.large-communities 16
+ast.test.route.prefix 308
+ast.test.route.communities 57
+ast.test.route.large-communities 23
 ast.test.route.ext-communities 19
-ast.test.route.as-path 93
-ast.test.route.next-hop 9
-ast.test.route.local-pref 10
+ast.test.route.as-path 105
+ast.test.route.next-hop 11
+ast.test.route.local-pref 12
 ast.test.route.med 44
-ast.test.route.rpki 9
+ast.test.route.rpki 13
 ast.test.route.aspa 7
 ast.test.route.route-type 3
 ast.test.route.evpn-route-type 8
 ast.test.route.family 36
-ast.test.peer.address 9
-ast.test.peer.asn 2
+ast.test.peer.address 12
+ast.test.peer.asn 10
 ast.test.peer.local-as 1
 ast.test.peer.group 4
 ast.test.expect.chain 8
-ast.test.expect.with-only 36
-ast.test.expect.accept 206
-ast.test.expect.reject 110
-ast.test.expect.error 2
-ast.test.with.local-pref 48
+ast.test.expect.with-only 45
+ast.test.expect.accept 219
+ast.test.expect.reject 121
+ast.test.expect.error 3
+ast.test.with.local-pref 49
 ast.test.with.med 56
 ast.test.with.next-hop 4
-ast.test.with.community 45
-ast.test.with.prepend 3
+ast.test.with.community 46
+ast.test.with.prepend 6
 ast.test.with.prepend-path 3
-ast.test.with.removes 22
+ast.test.with.removes 27
 ast.test.with.removes-large-admin 1
 ast.test.with.removes-all 2
 ast.test.with.not-removed 8
 ast.test.with.without-community 2
-ast.test.with.without.local-pref 5
+ast.test.with.without.local-pref 6
 ast.test.with.without.med 4
 ast.test.with.without.next-hop 1
-ast.test.with.without.prepend 1
-ir.guard.true 1685
-ir.guard.prefix-in-set 265
+ast.test.with.without.prepend 2
+ir.guard.true 1725
+ir.guard.prefix-in-set 281
 ir.guard.address-in-set 13
 ir.guard.prefix-eq 306
 ir.guard.prefix-ne 12
-ir.guard.community-contains 59
+ir.guard.community-contains 88
 ir.guard.community-in-set 25
-ir.guard.community-kind-in-set 85
+ir.guard.community-kind-in-set 87
 ir.guard.as-path-matches 129
 ir.guard.as-path-matches-set 23
 ir.guard.as-path-len 114
-ir.guard.origin-as-eq 21
+ir.guard.origin-as-eq 29
 ir.guard.origin-as-ne 9
 ir.guard.origin-as-in-set 53
 ir.guard.as-path-in-set 7
@@ -223,10 +223,10 @@ ir.guard.peer-as-in-set 10
 ir.guard.local-pref 16
 ir.guard.med 172
 ir.guard.next-hop-eq 13
-ir.guard.next-hop-eq-peer 12
+ir.guard.next-hop-eq-peer 25
 ir.guard.next-hop-ne 11
 ir.guard.next-hop-ne-peer 12
-ir.guard.neighbor-in 12
+ir.guard.neighbor-in 16
 ir.guard.neighbor-ne 12
 ir.guard.route-type-is 13
 ir.guard.route-type-ne 10
@@ -234,44 +234,44 @@ ir.guard.evpn-route-type-is 18
 ir.guard.evpn-route-type-ne 13
 ir.guard.family-is 101
 ir.guard.family-ne 12
-ir.guard.rpki-is 52
+ir.guard.rpki-is 66
 ir.guard.aspa-is 88
-ir.guard.value-cmp 328
+ir.guard.value-cmp 341
 ir.guard.exists 12
 ir.guard.local-in-asn-set 39
 ir.guard.local-in-community-set 15
 ir.guard.in-dataset 10
-ir.guard.and 324
+ir.guard.and 365
 ir.guard.or 15
-ir.guard.not 93
+ir.guard.not 108
 ir.value.const 369
 ir.value.community 16
-ir.value.field 279
-ir.value.local 233
+ir.value.field 292
+ir.value.local 246
 ir.value.binary 221
 ir.value.min 91
 ir.value.max 11
 ir.value.clamp 11
-ir.action.permit 1450
+ir.action.permit 1465
 ir.action.done 38
-ir.action.deny 542
-ir.action.continue 345
-ir.action.bind 200
+ir.action.deny 543
+ir.action.continue 351
+ir.action.bind 213
 ir.action.for-each 137
 ir.action.break 13
 ir.action.continue-loop 3
 ir.action.community-var 23
 ir.action.remove-large-community-admin 22
 ir.action.remove-all-communities 77
-ir.action.remove-communities-in-set 48
-ir.mod.set-local-pref 194
+ir.action.remove-communities-in-set 75
+ir.mod.set-local-pref 196
 ir.mod.set-local-pref-computed 62
 ir.mod.set-med 234
 ir.mod.set-med-computed 153
 ir.mod.set-next-hop 24
 ir.mod.prepend 34
-ir.mod.prepend-computed 22
-ir.mod.community-add 520
+ir.mod.prepend-computed 26
+ir.mod.community-add 521
 ir.mod.community-remove 35
 ir.mod.large-community-add 11
 ir.mod.large-community-remove 19
@@ -313,6 +313,7 @@ docs/reference/rpol-language.md#6812650d98349dee: does not compile (a deliberate
 docs/reference/rpol-language.md#89a8ba51caa72830: does not compile (a deliberate error, or datasets bound by config)
 docs/reference/rpol-language.md#4a6e0082b2480a03: does not compile (a deliberate error, or datasets bound by config)
 docs/reference/rpol-language.md#2ac261e5a1518fdd: does not compile (a deliberate error, or datasets bound by config)
+examples/policy-filters.rpol: policy suppress-to takes parameters (in-language tests only)
 tests/interop/configs/rustbgpd-m80-policy-lp150.rpol: policy customer-in takes parameters (in-language tests only)
 tests/interop/configs/rustbgpd-m80-policy.rpol: policy customer-in takes parameters (in-language tests only)
 tools/rs-config-render/tests/golden/client-as197000-1.rpol: policy client-as197000-1 probes a dataset (in-language tests only)
@@ -1003,6 +1004,20 @@ docs/reference/rpol-language.md#f78466098ad857e2 | strip-many-communities | row 
 docs/reference/rpol-language.md#f78466098ad857e2 | strip-many-communities | row strip-many-communities standard => #1 remove community *
 examples/manrs-action1/member-a-irr.rpol | member-a-irr | row member-a-irr accept-authorized => #1 accept
 examples/manrs-action1/member-a-irr.rpol | member-a-irr | row member-a-irr reject-unauthorized => #2 reject
+examples/policy-filters.rpol | blackhole-hosts | row blackhole-hosts agreed-host => #1 accept with add community 65535:65281
+examples/policy-filters.rpol | honor-drain | row honor-drain maintenance => #1 continue with set local-pref 0
+examples/policy-filters.rpol | member-next-hop | row member-next-hop own-address => #1 accept
+examples/policy-filters.rpol | member-prepend | row member-prepend consume => #1 remove large-community in prepend-requests
+examples/policy-filters.rpol | member-prepend | row member-prepend highest => #4 continue with prepend as path-first 1
+examples/policy-filters.rpol | member-prepend | row member-prepend highest.1 => #2 continue with prepend as path-first 3
+examples/policy-filters.rpol | member-prepend | row member-prepend highest.2 => #3 continue with prepend as path-first 2
+examples/policy-filters.rpol | scrub-private-marks | row scrub-private-marks untrusted => #1 remove community in private-marks
+examples/policy-filters.rpol | stub-origin | row stub-origin own-origin => #2 accept
+examples/policy-filters.rpol | stub-origin | row stub-origin own-origin.1 => #1 let origin = route.origin-as
+examples/policy-filters.rpol | suppress-to(block-65551) | row suppress-to(block-65551) consume => #2 remove large-community in suppress-requests
+examples/policy-filters.rpol | suppress-to(block-65551) | row suppress-to(block-65551) requested => #1 reject
+examples/policy-filters.rpol | validate-or-check-registration | row validate-or-check-registration registered => #2 accept
+examples/policy-filters.rpol | validate-or-check-registration | row validate-or-check-registration validated => #1 accept
 examples/route-server/hygiene.rpol | ixp-hygiene | row ixp-hygiene reject-aspa-invalid => #1 reject
 examples/route-server/hygiene.rpol | reject-outside-routing-table | row reject-outside-routing-table reject-listed => #1 reject
 examples/route-server/hygiene.rpol | reject-special-purpose | row reject-special-purpose preserve-active-parent-exception => #1 accept
@@ -3120,6 +3135,101 @@ examples/manrs-action1/member-a-irr.rpol | member-a-irr | m07-default => deny
 examples/manrs-action1/member-a-irr.rpol | member-a-irr | m08-host-routes => deny
 examples/manrs-action1/member-a-irr.rpol | member-a-irr | m09-evpn => deny
 examples/manrs-action1/member-a-irr.rpol | member-a-irr | m10-v6-bogon => deny
+examples/policy-filters.rpol | test own-hop | member-next-hop => permit
+examples/policy-filters.rpol | test third-party-hop | member-next-hop => deny
+examples/policy-filters.rpol | test missing-hop | member-next-hop => deny
+examples/policy-filters.rpol | test stub-prepended | stub-origin => permit
+examples/policy-filters.rpol | test transit-behind-stub | stub-origin => deny
+examples/policy-filters.rpol | test stub-missing-origin | stub-origin => deny
+examples/policy-filters.rpol | test registered-without-vrp | validate-or-check-registration => permit
+examples/policy-filters.rpol | test invalid-despite-registration | validate-or-check-registration => deny
+examples/policy-filters.rpol | test wrong-registered-origin | validate-or-check-registration => deny
+examples/policy-filters.rpol | test valid-without-registration | validate-or-check-registration => permit
+examples/policy-filters.rpol | test keep-customer-signal-and-foreign-tags | scrub-private-marks => permit with remove community 64496:49; remove community 64496:51
+examples/policy-filters.rpol | test authorized-v6-host | blackhole-hosts => permit with add community 65535:65281
+examples/policy-filters.rpol | test not-a-host | blackhole-hosts => deny
+examples/policy-filters.rpol | test other-customers-host | blackhole-hosts => deny
+examples/policy-filters.rpol | test ordinary-host | blackhole-hosts => deny
+examples/policy-filters.rpol | test unapproved-peer | blackhole-hosts => deny
+examples/policy-filters.rpol | test drain-overrides-preference | honor-drain => permit with set local-pref 0
+examples/policy-filters.rpol | test leave-usual-preference | honor-drain => permit
+examples/policy-filters.rpol | test take-largest-request | member-prepend => permit with prepend as 65551 3; remove large-community 64496:101:0; remove large-community 64496:103:0
+examples/policy-filters.rpol | test single-prepend | member-prepend => permit with prepend as 64497 1; remove large-community 64496:101:0
+examples/policy-filters.rpol | test double-prepend | member-prepend => permit with prepend as 64497 2; remove large-community 64496:102:0
+examples/policy-filters.rpol | test no-request | member-prepend => permit
+examples/policy-filters.rpol | test no-member-to-prepend | member-prepend => deny (error absent-prepend-operand)
+examples/policy-filters.rpol | test suppress-target | suppress-to(block-65551) => deny
+examples/policy-filters.rpol | test strip-other-target | suppress-to(block-65551) => permit with remove large-community 64496:0:64499
+examples/policy-filters.rpol | member-next-hop | m01-v4-transit => permit
+examples/policy-filters.rpol | member-next-hop | m02-v4-invalid-long => permit
+examples/policy-filters.rpol | member-next-hop | m03-v6-tagged => permit
+examples/policy-filters.rpol | member-next-hop | m04-bare => deny
+examples/policy-filters.rpol | member-next-hop | m05-internal => permit
+examples/policy-filters.rpol | member-next-hop | m06-local-as-set => deny
+examples/policy-filters.rpol | member-next-hop | m07-default => permit
+examples/policy-filters.rpol | member-next-hop | m08-host-routes => permit
+examples/policy-filters.rpol | member-next-hop | m09-evpn => deny
+examples/policy-filters.rpol | member-next-hop | m10-v6-bogon => permit
+examples/policy-filters.rpol | stub-origin | m01-v4-transit => deny
+examples/policy-filters.rpol | stub-origin | m02-v4-invalid-long => deny
+examples/policy-filters.rpol | stub-origin | m03-v6-tagged => deny
+examples/policy-filters.rpol | stub-origin | m04-bare => deny
+examples/policy-filters.rpol | stub-origin | m05-internal => deny
+examples/policy-filters.rpol | stub-origin | m06-local-as-set => deny
+examples/policy-filters.rpol | stub-origin | m07-default => permit
+examples/policy-filters.rpol | stub-origin | m08-host-routes => deny
+examples/policy-filters.rpol | stub-origin | m09-evpn => deny
+examples/policy-filters.rpol | stub-origin | m10-v6-bogon => deny
+examples/policy-filters.rpol | validate-or-check-registration | m01-v4-transit => permit
+examples/policy-filters.rpol | validate-or-check-registration | m02-v4-invalid-long => deny
+examples/policy-filters.rpol | validate-or-check-registration | m03-v6-tagged => deny
+examples/policy-filters.rpol | validate-or-check-registration | m04-bare => deny
+examples/policy-filters.rpol | validate-or-check-registration | m05-internal => permit
+examples/policy-filters.rpol | validate-or-check-registration | m06-local-as-set => deny
+examples/policy-filters.rpol | validate-or-check-registration | m07-default => deny
+examples/policy-filters.rpol | validate-or-check-registration | m08-host-routes => deny
+examples/policy-filters.rpol | validate-or-check-registration | m09-evpn => deny
+examples/policy-filters.rpol | validate-or-check-registration | m10-v6-bogon => deny
+examples/policy-filters.rpol | scrub-private-marks | m01-v4-transit => permit
+examples/policy-filters.rpol | scrub-private-marks | m02-v4-invalid-long => permit
+examples/policy-filters.rpol | scrub-private-marks | m03-v6-tagged => permit
+examples/policy-filters.rpol | scrub-private-marks | m04-bare => permit
+examples/policy-filters.rpol | scrub-private-marks | m05-internal => permit
+examples/policy-filters.rpol | scrub-private-marks | m06-local-as-set => permit
+examples/policy-filters.rpol | scrub-private-marks | m07-default => permit
+examples/policy-filters.rpol | scrub-private-marks | m08-host-routes => permit
+examples/policy-filters.rpol | scrub-private-marks | m09-evpn => permit
+examples/policy-filters.rpol | scrub-private-marks | m10-v6-bogon => permit
+examples/policy-filters.rpol | blackhole-hosts | m01-v4-transit => deny
+examples/policy-filters.rpol | blackhole-hosts | m02-v4-invalid-long => deny
+examples/policy-filters.rpol | blackhole-hosts | m03-v6-tagged => deny
+examples/policy-filters.rpol | blackhole-hosts | m04-bare => deny
+examples/policy-filters.rpol | blackhole-hosts | m05-internal => deny
+examples/policy-filters.rpol | blackhole-hosts | m06-local-as-set => deny
+examples/policy-filters.rpol | blackhole-hosts | m07-default => deny
+examples/policy-filters.rpol | blackhole-hosts | m08-host-routes => deny
+examples/policy-filters.rpol | blackhole-hosts | m09-evpn => deny
+examples/policy-filters.rpol | blackhole-hosts | m10-v6-bogon => deny
+examples/policy-filters.rpol | honor-drain | m01-v4-transit => permit
+examples/policy-filters.rpol | honor-drain | m02-v4-invalid-long => permit
+examples/policy-filters.rpol | honor-drain | m03-v6-tagged => permit
+examples/policy-filters.rpol | honor-drain | m04-bare => permit
+examples/policy-filters.rpol | honor-drain | m05-internal => permit with set local-pref 0
+examples/policy-filters.rpol | honor-drain | m06-local-as-set => permit
+examples/policy-filters.rpol | honor-drain | m07-default => permit
+examples/policy-filters.rpol | honor-drain | m08-host-routes => permit
+examples/policy-filters.rpol | honor-drain | m09-evpn => permit
+examples/policy-filters.rpol | honor-drain | m10-v6-bogon => permit
+examples/policy-filters.rpol | member-prepend | m01-v4-transit => permit
+examples/policy-filters.rpol | member-prepend | m02-v4-invalid-long => permit
+examples/policy-filters.rpol | member-prepend | m03-v6-tagged => permit
+examples/policy-filters.rpol | member-prepend | m04-bare => permit
+examples/policy-filters.rpol | member-prepend | m05-internal => permit
+examples/policy-filters.rpol | member-prepend | m06-local-as-set => permit
+examples/policy-filters.rpol | member-prepend | m07-default => permit
+examples/policy-filters.rpol | member-prepend | m08-host-routes => permit
+examples/policy-filters.rpol | member-prepend | m09-evpn => permit
+examples/policy-filters.rpol | member-prepend | m10-v6-bogon => permit
 examples/route-server/hygiene.rpol | test aspa-invalid-is-rejected | ixp-hygiene => deny
 examples/route-server/hygiene.rpol | test clean-route-falls-through | ixp-hygiene => permit
 examples/route-server/hygiene.rpol | test ipv4-default-is-rejected | reject-special-purpose => deny

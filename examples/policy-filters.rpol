@@ -1,0 +1,218 @@
+# Independent unicast filters. Pick the ones that fit the session, not the
+# whole file as one chain. Replace the example assignments before attaching.
+
+# Import from a member that must point to its own peering address.
+policy member-next-hop {
+    default-action reject
+    term own-address { if route.next-hop == peer.address { accept } }
+}
+
+test own-hop {
+    route { next-hop 2001:db8::1 }
+    peer { address 2001:db8::1 }
+    expect member-next-hop == accept
+}
+
+test third-party-hop {
+    route { next-hop 192.0.2.2 }
+    peer { address 192.0.2.1 }
+    expect member-next-hop == reject
+}
+
+test missing-hop {
+    route { prefix 192.0.2.0/24 }
+    peer { address 192.0.2.1 }
+    expect member-next-hop == reject
+}
+
+# Import from a stub that originates every route it sends. Prepending is OK.
+policy stub-origin {
+    default-action reject
+    term own-origin {
+        let origin = route.origin-as;
+        if peer.asn == origin { accept }
+    }
+}
+
+test stub-prepended {
+    route { as-path "65551 65551" }
+    peer { asn 65551 }
+    expect stub-origin == accept
+}
+
+test transit-behind-stub {
+    route { as-path "65551 64496" }
+    peer { asn 65551 }
+    expect stub-origin == reject
+}
+
+test stub-missing-origin {
+    route { as-path "" }
+    peer { asn 65551 }
+    expect stub-origin == reject
+}
+
+# Import after customer authorization. Fall back to registry matches
+# only if no VRP covers the route. Do not override an invalid result.
+prefix-set registered-64496 { 192.0.2.0/24, 2001:db8:1::/48 }
+
+policy validate-or-check-registration {
+    default-action reject
+    term validated { if route.rpki == valid { accept } }
+    term registered {
+        if route.rpki == not-found && route.origin-as == 64496 && route.prefix in registered-64496 {
+            accept
+        }
+    }
+}
+
+test registered-without-vrp {
+    route { prefix 2001:db8:1::/48; as-path "64496"; rpki not-found }
+    expect validate-or-check-registration == accept
+}
+
+test invalid-despite-registration {
+    route { prefix 192.0.2.0/24; as-path "64496"; rpki invalid }
+    expect validate-or-check-registration == reject
+}
+
+test wrong-registered-origin {
+    route { prefix 192.0.2.0/24; as-path "64497"; rpki not-found }
+    expect validate-or-check-registration == reject
+}
+
+test valid-without-registration {
+    route { prefix 198.51.100.0/24; as-path "64497"; rpki valid }
+    expect validate-or-check-registration == accept
+}
+
+# Import: of our own standard communities, customers may set only 64496:50.
+community-set private-marks { 64496:0..49, 64496:51..65535 }
+
+policy scrub-private-marks {
+    term untrusted { remove community in private-marks }
+}
+
+test keep-customer-signal-and-foreign-tags {
+    route { communities [64496:49, 64496:50, 64496:51, 64497:51, NO_EXPORT] }
+    expect scrub-private-marks == accept with only removes community 64496:49, removes community 64496:51
+}
+
+# Import on a dedicated blackhole session. No ordinary routes here.
+prefix-set authorized-hosts { 192.0.2.0/24 ge 32, 2001:db8:1::/48 ge 128 }
+
+policy blackhole-hosts {
+    default-action reject
+    term agreed-host {
+        if peer.asn == 64496 && route.communities has BLACKHOLE && route.prefix in authorized-hosts {
+            add community NO_EXPORT;
+            accept
+        }
+    }
+}
+
+test authorized-v6-host {
+    route { prefix 2001:db8:1::7/128; communities [BLACKHOLE] }
+    peer { asn 64496 }
+    expect blackhole-hosts == accept with only community NO_EXPORT
+}
+
+test not-a-host {
+    route { prefix 192.0.2.0/31; communities [BLACKHOLE] }
+    peer { asn 64496 }
+    expect blackhole-hosts == reject
+}
+
+test other-customers-host {
+    route { prefix 198.51.100.1/32; communities [BLACKHOLE] }
+    peer { asn 64496 }
+    expect blackhole-hosts == reject
+}
+
+test ordinary-host {
+    route { prefix 192.0.2.1/32 }
+    peer { asn 64496 }
+    expect blackhole-hosts == reject
+}
+
+test unapproved-peer {
+    route { prefix 192.0.2.1/32; communities [BLACKHOLE] }
+    peer { asn 64497 }
+    expect blackhole-hosts == reject
+}
+
+# Import last so a later customer preference cannot undo the drain.
+policy honor-drain {
+    term maintenance { if route.communities has GRACEFUL_SHUTDOWN { set local-pref 0 } }
+}
+
+test drain-overrides-preference {
+    route { communities [65535:0]; local-pref 200 }
+    expect honor-drain == accept with only local-pref 0
+}
+
+test leave-usual-preference {
+    route { local-pref 200 }
+    expect honor-drain == accept with only without local-pref
+}
+
+# Transparent route-server export: repeat the advertising member's ASN,
+# not the server's. Consume all three global signals, highest count wins.
+community-set prepend-requests { 64496:101..103:0 }
+
+policy member-prepend {
+    term consume { remove large-community in prepend-requests }
+    term highest {
+        if route.large-communities has 64496:103:0 {
+            prepend as path-first 3
+        } else if route.large-communities has 64496:102:0 {
+            prepend as path-first 2
+        } else if route.large-communities has 64496:101:0 {
+            prepend as path-first 1
+        }
+    }
+}
+
+test take-largest-request {
+    route { as-path "65551 64498"; large-communities [64496:101:0, 64496:103:0, 64497:103:0] }
+    expect member-prepend == accept with only prepend as 65551 3, removes large-community 64496:101:0, removes large-community 64496:103:0
+}
+
+test single-prepend {
+    route { as-path "64497"; large-communities [64496:101:0] }
+    expect member-prepend == accept with only prepend as 64497 1, removes large-community 64496:101:0
+}
+
+test double-prepend {
+    route { as-path "64497"; large-communities [64496:102:0] }
+    expect member-prepend == accept with only prepend as 64497 2, removes large-community 64496:102:0
+}
+
+test no-request {
+    route { as-path "64497"; large-communities [64497:101:0] }
+    expect member-prepend == accept with only without prepend
+}
+
+test no-member-to-prepend {
+    route { as-path ""; large-communities [64496:102:0] }
+    expect member-prepend == error absent-prepend-operand
+}
+
+# Export: attach suppress-to(block-65551) to the chain for AS 65551.
+community-set block-65551 { 64496:0:65551 }
+community-set suppress-requests { 64496:0:1..4294967295 }
+
+policy suppress-to(blocked: community-set) {
+    term requested { if route.large-communities in blocked { reject } }
+    term consume { remove large-community in suppress-requests }
+}
+
+test suppress-target {
+    route { large-communities [64496:0:65551] }
+    expect suppress-to(block-65551) == reject
+}
+
+test strip-other-target {
+    route { large-communities [64496:0:64499, 64497:0:65551] }
+    expect suppress-to(block-65551) == accept with only removes large-community 64496:0:64499
+}

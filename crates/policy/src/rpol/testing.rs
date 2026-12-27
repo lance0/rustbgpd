@@ -431,9 +431,10 @@ pub(super) fn run_tests_recording(
                     continue;
                 }
                 (ExpectVerdict::Accept | ExpectVerdict::Reject, Some(error)) => {
+                    let hint = fixture_hint(error.kind);
                     problems.push(format!(
                         "{call}: expected {}, got evaluation error: {error} \
-                         (use `== error {}` to pin the fail-closed rail)",
+                         ({hint}use `== error {}` to test the error)",
                         verdict(matches!(expect.verdict, ExpectVerdict::Accept)),
                         error.kind.label(),
                     ));
@@ -580,6 +581,21 @@ pub(super) fn override_data(
     }
 }
 
+fn fixture_hint(kind: crate::eval::EvalErrorKind) -> &'static str {
+    use crate::engine::PrependAs;
+    use crate::eval::EvalErrorKind::AbsentPrependOperand;
+    match kind {
+        AbsentPrependOperand(PrependAs::LocalAs) => {
+            "supply `peer { local-as 64496 }` for `prepend as self`; "
+        }
+        AbsentPrependOperand(PrependAs::PeerAs) => {
+            "supply `peer { asn 64497 }` for `prepend as peer`; "
+        }
+        AbsentPrependOperand(_) => "supply a nonempty `as-path` sequence in the route fixture; ",
+        _ => "",
+    }
+}
+
 fn verdict(accept: bool) -> &'static str {
     if accept { "accept" } else { "reject" }
 }
@@ -650,8 +666,17 @@ fn check_assertion(
         }
         WithAssertion::Community(lit) => (!community_listed(&lit.node, mods, true))
             .then(|| format!("expected community {} to be added", lit_text(&lit.node))),
-        WithAssertion::Removes(lit) => (!community_listed(&lit.node, mods, false))
-            .then(|| format!("expected community {} to be removed", lit_text(&lit.node))),
+        WithAssertion::Removes(lit) => (!community_listed(&lit.node, mods, false)).then(|| {
+            let mut message = format!("expected community {} to be removed", lit_text(&lit.node));
+            if let CommunityLit::Standard(value) = lit.node
+                && is_well_known_community(value)
+            {
+                message.push_str(
+                    "; `remove community *` keeps well-known values; name this one explicitly",
+                );
+            }
+            message
+        }),
         WithAssertion::RemovesLargeAdmin(global) => {
             let matching = fixture
                 .large_communities

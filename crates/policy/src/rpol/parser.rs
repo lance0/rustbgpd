@@ -134,13 +134,49 @@ impl Parser<'_> {
             Some(token) => (token.span, token.kind.describe().to_string()),
             None => (self.eof_span(), "end of file".to_string()),
         };
-        self.push_diag(Diagnostic::coded(
+        let mut diag = Diagnostic::coded(
             DiagnosticCode::Parse,
             span,
             format!("expected {what}, found {found}"),
             format!("expected {what} here"),
-        ));
+        );
+        if let Some(note) = self.unexpected_token_hint() {
+            diag = diag.with_note(note);
+        }
+        self.push_diag(diag);
         Fail
+    }
+
+    // Look back only on failure. An integer followed by an identifier can
+    // be two legal statements, e.g. `set med 20 done`.
+    fn unexpected_token_hint(&self) -> Option<&'static str> {
+        let prev = self.tokens.get(self.pos.checked_sub(1)?)?;
+        let token = self.peek()?;
+        match (prev.kind, token.kind) {
+            (Tok::Int, Tok::Ident) if prev.span.end == token.span.start => {
+                Some("write a plain integer without a unit suffix; separate statements with `;`")
+            }
+            (Tok::InKw, Tok::PrefixLit) | (Tok::PrefixLit, Tok::GeKw | Tok::LeKw) => Some(
+                "use `==` for an exact prefix or define `prefix-set nets { 192.0.2.0/24 le 32 }` \
+                 and test `route.prefix in nets`",
+            ),
+            (Tok::AcceptKw, Tok::Ident | Tok::PrependKw)
+                if self.pos >= 2 && self.tokens[self.pos - 2].kind == Tok::EqEq =>
+            {
+                Some("introduce test assertions with `with`, e.g. `expect p == accept with med 20`")
+            }
+            (Tok::StdCommunityLit | Tok::Int, Tok::Colon)
+                if self
+                    .peek_nth(1)
+                    .is_some_and(|t| matches!(t.kind, Tok::PeerKw | Tok::RouteKw)) =>
+            {
+                Some(
+                    "community fields cannot contain route or peer expressions; \
+                     pass a community-set with concrete values for each peer and match with `in`",
+                )
+            }
+            _ => None,
+        }
     }
 
     fn expect(&mut self, kind: Tok, what: &str) -> PResult<Token> {
@@ -447,18 +483,27 @@ impl Parser<'_> {
                     }
                 }
             }
-            Tok::CommunityPattern => {
+            Tok::CommunityPattern
+            | Tok::LargeCommunityWildcard
+            | Tok::LargeCommunityAllWildcard => {
+                let field = if text.starts_with("RT:") || text.starts_with("RO:") {
+                    "ext-communities"
+                } else if text.matches(':').count() >= 2 {
+                    "large-communities"
+                } else {
+                    "communities"
+                };
                 self.push_diag(
                     Diagnostic::coded(
                         DiagnosticCode::Parse,
                         span,
                         format!("community pattern `{text}` is not a community value"),
-                        "a pattern matches values; it cannot be added, removed, or tested with `has`",
+                        "a pattern matches values, not a single literal",
                     )
-                    .with_note(
-                        "make it a member of a `community-set` or dataset and test with `in`: \
-                         `community-set tagged { 65000:* }` then `route.communities in tagged`",
-                    ),
+                    .with_note(format!(
+                        "make it a member of a `community-set` and test with `in`: \
+                         `community-set tagged {{ {text} }}` then `route.{field} in tagged`"
+                    )),
                 );
                 return Err(Fail);
             }

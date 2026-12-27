@@ -248,6 +248,36 @@ grouping, and parameterized instantiations like `customer-in(150)` vs
 `customer-in(200)` on the *import* side are free. Keep peer-context
 matches out of widely shared export chains on a big reflector.
 
+## Eight filters to adapt
+
+[Download the filters and tests](../../examples/policy-filters.rpol).
+Run them from the repository root:
+
+```console
+$ rbgp policy check --fail-on-empty examples/policy-filters.rpol
+```
+
+Choose a filter for **one** job on a unicast session. These are independent
+examples, not a chain. Replace the example ASNs, prefixes and communities
+in the policies **and** their tests. Add a route you expect to reject before
+trying the dry run in step 3.
+
+| Direction | Filter | When to use it |
+|---|---|---|
+| Import | `member-next-hop` | Require the member's session address as next hop. An absent hop fails too. Don't use this where you allow third-party next hops or receive an IPv6 next hop over IPv4. |
+| Import | `stub-origin` | Require the **last** AS to be the neighbor. This allows prepends but excludes downstream origins. It does not replace a first-AS check. |
+| Import | `validate-or-check-registration` | After authorizing the customer, accept a valid origin or check an exact prefix/origin pair for `not-found`. Reject invalid routes even if registered. Replace the example pair of prefixes with current registry data. |
+| Import | `scrub-private-marks` | Reserve your own standard community range except one customer signal. Preserve other networks' tags and `NO_EXPORT` ([RFC 7454 §11](https://www.rfc-editor.org/rfc/rfc7454#section-11)). |
+| Import | `blackhole-hosts` | On a dedicated, agreed [BLACKHOLE session](https://www.rfc-editor.org/rfc/rfc7999#section-3), accept only authorized tagged hosts and add `NO_EXPORT`. This does **not** install a discard route. Check your forwarding setup and whether earlier length or validation filters block those hosts. |
+| Import | `honor-drain` | Set local preference to zero for [GRACEFUL_SHUTDOWN](https://www.rfc-editor.org/rfc/rfc8326#section-4.1). Put it after other preference changes. |
+| Export | `member-prepend` | On a transparent route server, repeat the first path ASN one to three times. Check the member's first ASN on ingress. The largest request wins. |
+| Export | `suppress-to(block-65551)` | Omit a route for one destination member. Define a matching set per destination. This example handles only per-member blocks, not global blocks or allow overrides. |
+
+The last two filters use separate large-community ranges. Both consume their
+control tags before export. Guards read the **received** communities, so
+`member-prepend` can still find the request after staging its removal.
+Use these conventions only where members have agreed on their meaning.
+
 ## Failure modes
 
 **`--check` fails after an `.rpol` edit but the daemon is still
