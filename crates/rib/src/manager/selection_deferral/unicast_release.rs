@@ -608,8 +608,27 @@ impl RibManager {
             self.unicast_release
                 .jobs
                 .retain(|job| job.afi != family.0 || job.terminal.is_some());
+            // Members of one group share a walk of its table.
+            let waiting = self.waiting_forced_resyncs(family);
+            self.capture_group_admitted_keys_batch_for_send(&waiting);
             while self.wake_forced_resync(family) {}
         }
+    }
+
+    /// Clients of `family` with a forced resync that no resync tick will run.
+    fn waiting_forced_resyncs(&self, family: (Afi, Safi)) -> Vec<PeerId> {
+        self.force_outbound_peers
+            .iter()
+            .copied()
+            .filter(|peer| {
+                !self.dirty_peers.contains(peer) && !self.selection_partial_caught_up(*peer)
+            })
+            .filter(|peer| {
+                self.peer_sendable_families
+                    .get(peer)
+                    .is_some_and(|families| families.contains(&family))
+            })
+            .collect()
     }
 
     /// A forced resync that began after its peer's enrollment waited for this
@@ -621,15 +640,7 @@ impl RibManager {
     /// which reads the table of its group. One call makes one record. Returns
     /// whether others can be left.
     fn wake_forced_resync(&mut self, family: (Afi, Safi)) -> bool {
-        let waiting: Vec<_> = self
-            .force_outbound_peers
-            .iter()
-            .copied()
-            .filter(|peer| {
-                !self.dirty_peers.contains(peer) && !self.selection_partial_caught_up(*peer)
-            })
-            .collect();
-        for peer in waiting {
+        for peer in self.waiting_forced_resyncs(family) {
             let needs_record =
                 self.grouped_member_of(peer).is_some() && self.group_capture_fresh(peer);
             self.wake_unicast_release_resync(peer, family);

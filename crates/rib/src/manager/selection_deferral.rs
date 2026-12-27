@@ -7,7 +7,7 @@
 
 use super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use crate::PeerId;
-use crate::fast_hash::ShardedMap;
+use crate::fast_hash::{FastMap, ShardedMap};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::mem::size_of;
@@ -1688,11 +1688,17 @@ impl RibManager {
             self.orr_rebuild_owed_updates = self.orr_rebuild_owed_updates.max(1);
         }
         self.with_selection_readiness(|manager| {
+            // Clients that wait for a resync are dirty after the next step.
+            let woken: FastMap<_, _> = manager
+                .force_outbound_peers
+                .iter()
+                .filter_map(|&peer| Some((peer, manager.clean_admitted_counts(peer)?)))
+                .collect();
             for &family in &families {
                 manager.cancel_rearmed_release(family);
             }
             manager.suspend_conditional_advertisement_families(&families);
-            manager.retain_selection_group_admission(&families);
+            manager.retain_selection_group_admission(&families, &woken);
             let readiness = manager.replacement_readiness.clone();
             let mut checkpoint =
                 || super::replacement_readiness_checkpoint_at(&readiness, "selection_arm", false);

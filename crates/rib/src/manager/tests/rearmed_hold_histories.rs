@@ -127,6 +127,8 @@ impl World {
     }
 
     pub(super) fn connect(&mut self, i: usize, policy: Option<PolicyChain>) {
+        // The actor takes no registration while the pages of a departure run.
+        drain_source_departure(&mut self.m);
         let (tx, rx) = mpsc::channel(self.capacity);
         self.rx[i] = Some(rx);
         self.readers[i] = Reader::default();
@@ -535,9 +537,6 @@ fn history_from(seed: u64, turns: Option<usize>) -> usize {
                     w.clients[i].filter = None;
                 }
                 if !was || rng.next(3) != 0 {
-                    if rng.next(2) == 0 {
-                        drain_source_departure(&mut w.m);
-                    }
                     w.clients[i].up = true;
                     w.clients[i].session += 1;
                     w.connect(i, policies[w.clients[i].policy].clone());

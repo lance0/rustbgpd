@@ -1,7 +1,8 @@
 //! Resends that wait for the end of a collision release: each of its last
 //! turns records what one group member was sent, and anything can arrive
-//! between two of them.
+//! between two of them. A hold that begins again records all members at once.
 
+use super::exportability::refuse_odd_preferences;
 use super::orr_and_held_first_table::{
     CLUSTER_ID, LATE_WAITER, PageSizeGuard, Reader, SRC_X, V4, V6, V6_WAITER, ibgp_route,
     install_limits_of, orr_nh_x, received, register_rr_source, rr_client_peer_up, v4_prefix,
@@ -12,58 +13,126 @@ use super::*;
 use rustbgpd_policy::PolicyChain;
 
 const ROUTES: usize = 24;
+const VPN: (Afi, Safi) = (Afi::Ipv4, Safi::MplsVpn);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Shape {
+    Plain,
+    /// It has an outbound prefix limit.
+    Limited,
+    /// Its writer refuses routes with an odd preference.
+    Refuses,
+    /// It takes VPN routes too.
+    Vpn,
+    /// A route-server client that gets its own best path.
+    OwnBest,
+    /// The same, of a daemon whose role withholds routes with an OTC.
+    OwnBestWithRole,
+}
 
 struct Fleet {
     m: RibManager,
     clients: Vec<PeerId>,
     outputs: Vec<mpsc::Receiver<OutboundRouteUpdate>>,
     readers: Vec<Reader>,
+    vpn: Vec<BTreeMap<String, String>>,
 }
 
 impl Fleet {
     /// Members of one group during a hold of IPv4, with the IPv6 table.
     fn new(clients: u8, limited: bool) -> Self {
+        let shape = if limited {
+            Shape::Limited
+        } else {
+            Shape::Plain
+        };
+        Self::of(&vec![shape; usize::from(clients)], true)
+    }
+
+    fn of(shapes: &[Shape], held: bool) -> Self {
         let (_tx, rx) = mpsc::channel(64);
         let waiter = |addr| SelectionDeferralWaiterConfig {
             peer: peer_v4(addr).into(),
             families: vec![V4],
         };
         let metrics = BgpMetrics::new();
-        let mut m = RibManager::new(rx, dummy_query_rx(), None, Some(CLUSTER_ID), metrics)
-            .with_selection_deferral(SelectionDeferralConfig {
+        let mut m = RibManager::new(rx, dummy_query_rx(), None, Some(CLUSTER_ID), metrics);
+        if held {
+            m = m.with_selection_deferral(SelectionDeferralConfig {
                 timeout: Duration::from_mins(5),
                 waiters: vec![waiter(V6_WAITER), waiter(LATE_WAITER)],
             });
+        }
         m.flush_poll_budget = Duration::ZERO;
         register_rr_source(&mut m, SRC_X, 1);
-        waiter_up(&mut m, V6_WAITER, 1, V4);
+        if held {
+            waiter_up(&mut m, V6_WAITER, 1, V4);
+        }
         let mut fleet = Self {
             m,
             clients: Vec::new(),
             outputs: Vec::new(),
             readers: Vec::new(),
+            vpn: Vec::new(),
         };
         let all = (0..ROUTES).flat_map(|i| [v4_prefix(i), v6_prefix(i)]);
         fleet.receive(all.collect(), Vec::new());
-        for i in 1..=clients {
+        for (i, &shape) in (1..).zip(shapes) {
             let addr = Ipv4Addr::new(10, 212, 0, i);
-            let (tx, rx) = mpsc::channel(64);
-            let up = rr_client_peer_up(addr, 1, tx, vec![V4, V6], None, Vec::new(), None);
-            fleet.m.handle_update(up);
+            fleet.connect(addr, shape);
             assert!(fleet.m.pending_initial_registrations.is_empty());
             assert!(fleet.m.grouped_member_of(peer_v4(addr)).is_some());
-            fleet.clients.push(peer_v4(addr));
-            fleet.outputs.push(rx);
-            fleet.readers.push(Reader::default());
             fleet.read();
         }
-        if limited {
-            install_limits_of(&mut fleet.m, 1, &fleet.clients, 1_000, 1_000);
+        let limited = fleet.clients.iter().zip(shapes);
+        let limited = limited.filter(|(_, shape)| **shape == Shape::Limited);
+        let limited: Vec<_> = limited.map(|(peer, _)| *peer).collect();
+        if !limited.is_empty() {
+            install_limits_of(&mut fleet.m, 1, &limited, 1_000, 1_000);
             let limits = &fleet.m.outbound_prefix_limits;
-            assert!(fleet.clients.iter().all(|peer| limits.contains_key(peer)));
+            assert!(limited.iter().all(|peer| limits.contains_key(peer)));
         }
         fleet.settle();
         fleet
+    }
+
+    fn connect(&mut self, addr: Ipv4Addr, shape: Shape) {
+        let (tx, rx) = mpsc::channel(64);
+        let mut up = rr_client_peer_up(addr, 1, tx, vec![V4, V6], None, Vec::new(), None);
+        let RibUpdate::PeerUp {
+            peer,
+            peer_asn,
+            sendable_families,
+            is_ebgp,
+            route_reflector_client,
+            per_client_best,
+            ..
+        } = &mut up
+        else {
+            unreachable!()
+        };
+        let peer = *peer;
+        match shape {
+            Shape::Plain | Shape::Limited => {}
+            Shape::Refuses => self.m.handle_update(refuse_odd_preferences(peer, 1)),
+            Shape::Vpn => sendable_families.push(VPN),
+            Shape::OwnBest | Shape::OwnBestWithRole => {
+                *peer_asn = 64_600 + u32::from(addr.octets()[3]);
+                (*is_ebgp, *route_reflector_client) = (true, false);
+                *per_client_best = true;
+                self.m.handle_update(RibUpdate::SetPeerExportContext {
+                    peer,
+                    session_id: 1,
+                    local_role: (shape == Shape::OwnBestWithRole)
+                        .then_some(rustbgpd_wire::BgpRole::Peer),
+                });
+            }
+        }
+        self.m.handle_update(up);
+        self.clients.push(peer);
+        self.outputs.push(rx);
+        self.readers.push(Reader::default());
+        self.vpn.push(BTreeMap::new());
     }
 
     fn receive(&mut self, come: Vec<Prefix>, go: Vec<Prefix>) {
@@ -77,10 +146,22 @@ impl Fleet {
     /// Returns the number of routes read.
     fn read(&mut self) -> usize {
         let mut rows = 0;
-        for (output, reader) in self.outputs.iter_mut().zip(&mut self.readers) {
-            while let Ok(update) = output.try_recv() {
+        for (i, output) in self.outputs.iter_mut().enumerate() {
+            while let Ok(mut update) = output.try_recv() {
+                // The writer leaves out what the client itself announced.
+                if let Some(own) = update.announce_source_exclusion {
+                    let rows = update.announce.iter().filter(|r| r.peer != own).cloned();
+                    update.announce = Arc::new(rows.collect());
+                }
                 rows += update.announce.len();
-                reader.take(&update, &|_, _| ());
+                self.readers[i].take(&update, &|_, _| ());
+                for key in &update.vpn_withdraw {
+                    self.vpn[i].remove(&format!("{key:?}"));
+                }
+                for route in update.vpn_announce.iter() {
+                    let row = format!("{:?} {:?}", route.peer, route.attributes);
+                    self.vpn[i].insert(format!("{:?}", route.key()), row);
+                }
             }
         }
         rows
@@ -104,14 +185,20 @@ impl Fleet {
     /// A fleet before the last turn of the release, in which every client is
     /// to be sent its routes again.
     fn at_the_end(clients: u8, limited: bool) -> Self {
-        let mut trial = Self::new(clients, limited);
+        let fleet = Self::near_the_end(|| Self::new(clients, limited));
+        assert_eq!(fleet.waiting().len(), usize::from(clients));
+        fleet
+    }
+
+    fn near_the_end(new: impl Fn() -> Self) -> Self {
+        let mut trial = new();
         trial.collide();
         let mut turns = 0;
         while trial.m.unicast_release_in_progress(Afi::Ipv4) {
             trial.turn();
             turns += 1;
         }
-        let mut fleet = Self::new(clients, limited);
+        let mut fleet = new();
         fleet.collide();
         for _ in 1..turns {
             fleet.turn();
@@ -125,7 +212,6 @@ impl Fleet {
             });
         }
         assert_eq!(fleet.read(), 0, "sent during the release");
-        assert_eq!(fleet.waiting().len(), usize::from(clients));
         fleet
     }
 
@@ -144,8 +230,8 @@ impl Fleet {
     }
 
     fn settle(&mut self) {
-        for _ in 0..2_000 {
-            run_jobs(&mut self.m, self.clients[0]);
+        for n in 0..2_000 {
+            run_jobs(&mut self.m, self.clients[n % self.clients.len()]);
             drain_route_chunks(&mut self.m);
             self.read();
             if !self.m.resync_tick_pending()
@@ -379,4 +465,207 @@ fn a_reload_commits_between_two_records() {
 #[test]
 fn a_route_leaves_between_two_records() {
     at_every_record(Between::Withdrawn);
+}
+
+/// Another restarting neighbor starts the hold again. Returns the rows of
+/// group tables that were read for the records, the number of records, and all
+/// items that the step looked at.
+fn hold_again(fleet: &mut Fleet) -> [usize; 3] {
+    let work = |fleet: &Fleet| {
+        let stats = &fleet.m.adj_rib_out_commit_stats;
+        [
+            stats.group_capture_projections,
+            stats.group_table_captures,
+            super::super::slice_timing::checkpoint_count(),
+        ]
+    };
+    let before = work(fleet);
+    waiter_up(&mut fleet.m, LATE_WAITER, 1, V4);
+    assert!(fleet.m.selection_deferred(V4));
+    let after = work(fleet);
+    std::array::from_fn(|i| after[i] - before[i])
+}
+
+/// A fleet after a release that ended with nothing left to do.
+fn at_rest(mut fleet: Fleet) -> Fleet {
+    fleet.collide();
+    fleet.settle();
+    assert!(!fleet.m.selection_deferred(V4));
+    fleet
+}
+
+/// The step that starts the hold again reads the table of a group once for
+/// all its members, and walks no record of a single member.
+#[test]
+fn a_hold_that_begins_again_reads_the_group_table_once() {
+    const MORE: usize = 240;
+    const ROWS: usize = 2 * ROUTES + MORE;
+    let _guard = PageSizeGuard::set(4, 64);
+    let work = [8, 32].map(|clients| {
+        let new = || {
+            let mut fleet = Fleet::new(clients, false);
+            fleet.receive((100..100 + MORE).map(v4_prefix).collect(), Vec::new());
+            fleet.settle();
+            fleet
+        };
+        let mut near_the_end = Fleet::near_the_end(new);
+        assert_eq!(near_the_end.waiting().len(), usize::from(clients));
+        [
+            hold_again(&mut near_the_end),
+            hold_again(&mut at_rest(new())),
+        ]
+    });
+    for (i, when) in (0..).zip(["near the end of a release", "at rest"]) {
+        let [few, many] = work.map(|work| work[i]);
+        // One walk counts the rows, and one records them.
+        assert_eq!([few[0], many[0]], [2 * ROWS; 2], "rows read {when}");
+        assert_eq!([few[1], many[1]], [8, 32], "records {when}");
+        // A client has a bit for each row, set 64 at a time.
+        let each = (many[2] - few[2]) / 24;
+        assert!(each < ROWS / 4, "{each} items for each client {when}");
+    }
+}
+
+/// What the clients of [`MIXED`] are sent beside the common routes.
+fn mixed_routes(fleet: &mut Fleet, changed: bool) {
+    // Host routes are counted apart, so some of each kind are.
+    let prefix = |i: usize| match i {
+        10 | 12 | 32..=34 => Prefix::V4(Ipv4Prefix::new(
+            Ipv4Addr::new(192, 0, 2, u8::try_from(i).unwrap()),
+            32,
+        )),
+        _ => v4_prefix(i),
+    };
+    let route = |i, lp, communities| ibgp_route(prefix(i), SRC_X, orr_nh_x(), lp, communities);
+    // One writer refuses these; one of them changes to a form it takes.
+    let mut come: Vec<_> = (30..34).map(|i| route(i, 101, Vec::new())).collect();
+    let mut otc = route(34, 100, Vec::new());
+    AttrSet::edit(&mut otc.attributes, |attrs| {
+        attrs.push(PathAttribute::OnlyToCustomer(64_512));
+    });
+    come.push(otc);
+    come.extend([10, 12].map(|i| route(i, 100, Vec::new())));
+    if changed {
+        come[1] = route(31, 110, Vec::new());
+        come[2] = route(32, 111, vec![7]);
+    }
+    fleet.m.handle_update(received(SRC_X, 1, come, Vec::new()));
+    drain_route_chunks(&mut fleet.m);
+    // The clients with their own best path announce a route that has another.
+    for (i, peer) in (0..).zip(fleet.clients.clone()) {
+        if !matches!(MIXED[i], Shape::OwnBest | Shape::OwnBestWithRole) {
+            continue;
+        }
+        let IpAddr::V4(addr) = peer.addr() else {
+            unreachable!()
+        };
+        let mut own = ibgp_route(prefix(i), addr, IpAddr::V4(addr), 120, Vec::new());
+        own.origin_type = crate::route::RouteOrigin::Ebgp;
+        let (come, go) = if changed && i % 2 == 0 {
+            (Vec::new(), vec![(own.prefix, 0)])
+        } else {
+            (vec![own], Vec::new())
+        };
+        fleet.m.handle_update(received(addr, 1, come, go));
+        drain_route_chunks(&mut fleet.m);
+    }
+    let labels = if changed { [2, 3] } else { [1, 2] };
+    let vpn = labels.map(|n| make_vpn_rib_route(SRC_X, n, 100 + u32::from(n), 100));
+    let gone = make_vpn_rib_route(SRC_X, 1, 101, 100).key();
+    fleet.m.handle_update(RibUpdate::VpnRoutesReceived {
+        peer: peer_v4(SRC_X),
+        session_id: 1,
+        announced: vpn.to_vec(),
+        withdrawn: changed.then_some(gone).into_iter().collect(),
+    });
+    drain_route_chunks(&mut fleet.m);
+    fleet.settle();
+}
+
+const MIXED: [Shape; 13] = [
+    Shape::Plain,
+    Shape::Plain,
+    Shape::Plain,
+    Shape::Limited,
+    Shape::Limited,
+    Shape::Refuses,
+    Shape::Refuses,
+    Shape::Vpn,
+    Shape::Vpn,
+    Shape::OwnBest,
+    Shape::OwnBest,
+    Shape::OwnBestWithRole,
+    Shape::OwnBestWithRole,
+];
+
+/// Clients whose record needs its own walk stand beside clients that share
+/// one. Routes of all kinds change in the renewed hold, and one client changes
+/// its group. In it and after it, each client has the routes of a client of a
+/// daemon that never held any.
+#[test]
+fn mixed_clients_keep_their_routes_when_the_hold_begins_again() {
+    let _guard = PageSizeGuard::set(4, 64);
+    let new = |held| {
+        let mut fleet = Fleet::of(&MIXED, held);
+        mixed_routes(&mut fleet, false);
+        fleet
+    };
+    let change = |fleet: &mut Fleet| {
+        fleet.receive(
+            Vec::new(),
+            GONE.map(|i| [v4_prefix(i), v6_prefix(i)]).concat(),
+        );
+        fleet.m.handle_update(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
+            peer: fleet.clients[0],
+            export_policy: Some(deny_prefixes_chain(&[v4_prefix(5), v6_prefix(5)])),
+            reply: oneshot::channel().0,
+        });
+        mixed_routes(fleet, true);
+    };
+    let mut never_held = new(false);
+    change(&mut never_held);
+    for near_the_end in [true, false] {
+        let mut fleet = if near_the_end {
+            Fleet::near_the_end(|| new(true))
+        } else {
+            at_rest(new(true))
+        };
+        let refused = |fleet: &Fleet| {
+            let refused = |peer| fleet.m.peer_unexportable.get(peer).map_or(0, HashSet::len);
+            fleet.clients.iter().map(refused).collect::<Vec<_>>()
+        };
+        assert_eq!(refused(&fleet)[5..7], [4, 4]);
+        for (peer, shape) in fleet.clients.iter().zip(MIXED) {
+            assert_eq!(
+                fleet.m.shared_capture_group(*peer).is_some(),
+                matches!(shape, Shape::Plain | Shape::OwnBest),
+                "{shape:?}"
+            );
+        }
+        assert_eq!(hold_again(&mut fleet)[1], MIXED.len());
+        change(&mut fleet);
+        for (families, when) in [(&[V6][..], "in the hold"), (&[V4, V6], "after it")] {
+            if when == "after it" {
+                fleet.m.expire_selection_deferral();
+                fleet.settle();
+                assert_eq!(refused(&fleet), refused(&never_held));
+            }
+            for (i, shape) in MIXED.iter().enumerate() {
+                let case = format!("near the end {near_the_end}, {when}: client {i} {shape:?}");
+                assert_eq!(
+                    fleet.readers[i].paths(families),
+                    never_held.readers[i].paths(families),
+                    "{case}"
+                );
+                assert_eq!(fleet.vpn[i], never_held.vpn[i], "{case}");
+                assert_eq!(fleet.vpn[i].is_empty(), *shape != Shape::Vpn, "{case}");
+                assert!(!fleet.m.resync_pending(fleet.clients[i]), "{case}");
+            }
+        }
+        for reader in &fleet.readers {
+            let sent = [V4, V6].map(|family| reader.markers.get(&family).copied());
+            assert_eq!(sent, [Some(1); 2], "End-of-RIB");
+        }
+    }
 }
