@@ -189,7 +189,11 @@ sudo systemctl start rustbgpd
 
 ### Per-peer log filtering
 
-Set `log_level` on any neighbor or peer group to override the global log level:
+Set `log_level` on a neighbor or peer group to see more detail for its
+sessions. The daemon logs events that either `RUST_LOG` or the peer level
+enables. A peer level of `error` cannot silence global `info` events. For
+debugging one peer, start with a quiet base such as `RUST_LOG=warn` and
+set that peer to `debug`:
 
 ```toml
 [[neighbors]]
@@ -200,6 +204,8 @@ log_level = "debug"
 
 A peer group's level applies to each member without a level of its own,
 including the clients of a [dynamic range](configuration.md#dynamic_neighbors).
+A reload updates peer levels on existing sessions. To change the `RUST_LOG`
+filter, restart the daemon.
 
 Or filter via `RUST_LOG` using the per-peer tracing span:
 
@@ -535,11 +541,21 @@ operation remains nonterminal and config mutations stay blocked; failure only
 in the later exact metadata/raw cleanup or pending-directory `fsync` is
 warning-only.
 
-`rbgp config status` reports the lifecycle outcome: `pending` (timer running),
-`confirmed`, `aborted`, `auto_reverted` (timer expired and the pre-commit
-snapshot was re-applied), or one of the two rollback-failure states,
-`auto_revert_failed` / `abort_failed` — these mean the daemon could not
-re-apply the pre-commit snapshot. The transaction then stays pending and the
+`rbgp config status` reports `pending` both while Apply runs and after it
+commits. Check the ID and deadline before confirming:
+
+- While the status says the transaction is applying, wait and check again.
+  `rbgp --json config status` shows the confirm ID, zero `timeout_seconds`
+  and `deadline_unix_seconds`, no committed sections and an empty runtime
+  snapshot token.
+- After commit, verify the change and confirm before the reported deadline.
+  If the deadline has passed, `pending` can mean automatic rollback is
+  waiting for the coordinator. Check status again for the outcome.
+
+The terminal outcomes are `confirmed`, `aborted` and `auto_reverted` (the
+timer expired and the daemon restored the pre-commit snapshot).
+`auto_revert_failed` and `abort_failed` mean the daemon could not restore
+that snapshot. The transaction then stays pending and the
 mutation fence stays closed (the revert journal is retained, so a mutation
 accepted on top of the inconsistency would be clobbered by a boot revert);
 resolve it by retrying the abort, confirming the candidate, or restarting the
@@ -2026,10 +2042,10 @@ RIB manager failure instead.
 A panic in one cache's RTR client is not fatal. The client logs
 `RTR client panicked; restarting its session with the held data retained`,
 leaves a panic report, and handles the panic as an ordinary loss of that RTR
-session: the cache's VRPs and ASPAs stay in use until the effective expire,
-and the client reconnects with a Reset Query after the effective retry
-interval. The cache supplies that interval in End of Data. Until then the
-client uses `retry_interval`. BGP sessions and the other caches are not touched.
+session. The cache's VRPs and ASPAs stay in use until expiry or replacement.
+The client reconnects with a Reset Query on the
+[ordinary retry schedule](#rpki-cache-unreachable). BGP sessions and the
+other caches are not touched.
 `bgp_rpki_rtr_client_restarts_total{cache}` counts these restarts; a cache
 whose client keeps restarting shows `bgp_rpki_cache_connected` at `0` and
 loses its data at the expire like any unreachable cache.
@@ -2092,8 +2108,9 @@ counts in `bgp_rpki_task_restarts_total{task}` (`vrp_forwarder` or
 forwards the latest table to the RIB and the sessions again. Until then they
 keep the table they last received; the forwarder keeps accepting newer tables
 from the manager during the backoff, so the manager is not held up. Because the forwarder cannot know whether
-the interrupted table arrived, that one pass revalidates every route; states
-change only where the table really differs. The shipped `RpkiTaskRestarted`
+the interrupted table arrived, it requests a full revalidation. Routes without
+an ASPA source context keep their stored ASPA verdict, as described in
+[known issues](known-issues.md). The shipped `RpkiTaskRestarted`
 rule fires on any increase of the counter, and `RpkiCacheResyncPending` when a
 cache stays pending for 15 minutes. `rbgp doctor` flags these panic reports
 too, as described above. A panic in the restart-counter observer costs only
@@ -2162,11 +2179,14 @@ change validation or keep withdrawn records.
 
 ### RPKI cache unreachable
 
-Each RTR client reconnects independently after a fixed `retry_interval`
-(default 600s). If no fresh `EndOfData` arrives before the effective expire
-(the cache-advertised expire, `expire_interval` (default 7200s) until one
-arrives, both capped by `max_expire_interval` when set), cached VRPs for that
-server are discarded. Routes are re-validated against the remaining VRP table.
+Each RTR client retries independently. If a cache refuses RTR v2 during
+negotiation, the client tries v1 immediately. For ordinary retries it waits
+for the effective retry interval or until retained data expires, whichever
+comes first.
+The client starts with `retry_interval` (default 600 seconds) and
+`expire_interval` (default 7200 seconds). Nonzero timers in End of Data
+replace these values, subject to protocol limits and the configured
+`max_expire_interval` ceiling on expiry.
 
 A cache that sends more records than `max_records_per_cache` allows, or
 that would take all caches past `max_records_total`, is refused the same way:
@@ -2175,18 +2195,17 @@ its last accepted data stays, and it reconnects to ask for a full table. See
 `bgp_rpki_rtr_record_limit_refusals_total{cache,limit}` and `rbgp doctor`
 flags the cache with the limit name.
 
-When all caches are down, the VRP table is empty and all routes have
-validation state `NotFound`. If your policy denies `NotFound` routes, this
-will cause route drops. The recommended policy is to deny `Invalid` and
-prefer `Valid`, leaving `NotFound` as a neutral fallback.
+Even if all RTR sessions are down, validation still uses each cache's last
+accepted VRPs and ASPAs until replacement, expiry or flush. An ordinary
+disconnect or Cache Reset leaves that data and the cache's End-of-Data
+readiness intact. A fatal Error Report (for example Cache Shutdown) or a
+corrupt Prefix PDU flushes that cache's contribution at once and clears
+its readiness.
 
-An ordinary loss of the RTR session (a TCP failure, a closed connection, or a
-non-fatal Error Report) does not change the validation table until the
-effective expire passes, so readiness and the VRP count stay green through the
-outage. A flush is different: a fatal Error Report (for example Cache Shutdown)
-or a corrupt Prefix PDU drops the cache's contribution at once, and readiness
-falls to `0` with the session. A Cache Reset is not a flush; the held data stays
-until the full table that follows replaces it. Watch the session itself:
+Origin validation can still return `Valid` or `Invalid` during an outage.
+Once no retained VRP covers a prefix, the result is `NotFound`. A policy
+that denies `NotFound` can then drop routes. Prefer `Valid`, deny `Invalid`
+and leave `NotFound` as a neutral fallback. Watch the session itself:
 
 - `bgp_rpki_cache_connected{cache}` is `1` while the daemon has an RTR session
   to that configured cache and `0` otherwise, including at startup and while
@@ -2282,10 +2301,10 @@ Session exit aborts that session's transport tasks; every (re)connection restart
 
 The output directory is created lazily when a dump is due. If it cannot be
 prepared as a directory, the manager fails that dump before requesting a
-full-table RIB snapshot. If the directory is not writable, or encode/write
-fails later, a periodic dump logs the error and skips that cycle. An on-demand
-`TriggerMrtDump` failure is returned to its caller while the RPC remains
-connected; only write failures also emit a manager error log. Periodic dumps
+full-table RIB snapshot. The manager logs failures at each stage (`preflight`,
+`snapshot`, `encode`, `write`) for both periodic and on-demand dumps. A
+connected `TriggerMrtDump` caller also receives the error. Count the RPC
+error and the matching log entry as one failure. Periodic dumps
 continue on the next interval without replaying missed intervals in a catch-up
 burst. The daemon does not crash on MRT failures. Dump health is exported as
 the `mrt_*` metrics (see the MRT table under Metrics below):
@@ -2928,6 +2947,9 @@ ranges. Further updates of either kind wait for the last batch.
 Different prefixes can reflect
 different snapshots during the scan, but before choosing a best path the
 RIB checks competing paths for that prefix against the same tables.
+One exception affects ASPA: after the warning `route source context table
+is full`, paths from new source combinations keep their stored ASPA verdict
+on cache updates. See [known issues](known-issues.md#limitations-by-design-not-bugs).
 
 | `job` | Paced work |
 |-------|------------|
@@ -3867,7 +3889,7 @@ the rule uses the samples it has.
 | Metric | What it tells you |
 |--------|-------------------|
 | `bgp_session_event_source_dropped_total{kind,reason}` | Session `state_change` or `notification` events dropped before peer-manager publication because the bounded source channel was `channel_full` or `channel_closed`. All four bounded series exist at zero from startup. |
-| `bgp_session_event_history_evicted_total` | Session lifecycle events evicted from the bounded `ListSessionEvents` ring (4096 events, all peers). Repeated pre-Established `state_change` rows go first, so a rise means rows were dropped and retry rows can be missing; other event types newer than `oldest_retained_unix_ms` in the `ListSessionEvents` response are retained |
+| `bgp_session_event_history_evicted_total` | Session lifecycle events evicted from the bounded `ListSessionEvents` ring (4096 events, all peers). The oldest `state_changed` row goes first, even if it was the only such event for that peer. With none left, the oldest event goes. Other event types newer than `oldest_retained_unix_ms` in the response are retained |
 | `bgp_event_stream_lagged_total{service,source}` | Events missed by a live subscriber or by a shared FIB or BFD bridge. Bridge losses count once, regardless of watcher count. `service` is `watch_events`; `source` is `route`, `session`, `policy`, `evpn`, `dataplane`, `dataplane_route`, or `bfd` where applicable |
 | `bgp_event_stream_subscribers{service,source}` | Current live stream subscriber count by service/source |
 | `bgp_route_event_history_depth` | Current number of unicast route events retained for `ListRouteEvents` / `rbgp events` history queries |
@@ -3940,7 +3962,7 @@ drop that already recovered.
 | `mrt_last_dump_success_timestamp_seconds` | Unix time the last periodic or on-demand dump was published successfully; 0 until the first success after start. A failed dump does not advance it, so `time() - <this>` is the age of the newest dump file |
 | `mrt_last_dump_duration_milliseconds` | Wall-clock duration of the last successful dump from trigger to published file (RIB snapshot, encode, write, rename) |
 | `mrt_dump_bytes_written_total` | Bytes of dump files published on disk (after compression) |
-| `mrt_dump_failures_total{stage}` | Failed dumps by bounded stage: `preflight` (output directory), `snapshot` (RIB actor query), `encode`, `write`. A caller-canceled on-demand dump is not counted; a periodic failure also logs at error level, an on-demand failure is returned to its caller |
+| `mrt_dump_failures_total{stage}` | Failed dumps by bounded stage: `preflight` (output directory), `snapshot` (RIB actor query), `encode`, `write`. The manager logs each failure at error level and returns on-demand failures to the connected caller. Cancellation does not count as a failure |
 
 ## Delayed outbound registration
 
@@ -4618,7 +4640,7 @@ batches run between messages.
 | `bgp_rpki_cache_effective_expire_seconds{cache}` | Effective RTR expire per cache (`IP:port`): the cache-advertised expire after the RFC 8210 two-day maximum and the configured `max_expire_interval` ceiling. Set at client start and after every End of Data |
 | `bgp_rpki_cache_end_of_data_ready{cache}` | Per-cache retained End-of-Data readiness: `0` at startup and after flush/expiry; `1` after validated End of Data, including an empty table, and through reconnect/resync |
 | `bgp_rpki_cache_connected{cache}` | Per-cache RTR session state: `1` while a session to that configured cache is established, `0` at startup and whenever it is down, whether or not a contribution is still retained (compare `bgp_rpki_cache_end_of_data_ready`) |
-| `bgp_rpki_rtr_client_restarts_total{cache}` | Times that cache's RTR client panicked and restarted its session. `0` from startup for each configured cache. Each restart is an ordinary session loss: retained data stays in use until the effective expire and the client reconnects after `retry_interval` with a Reset Query |
+| `bgp_rpki_rtr_client_restarts_total{cache}` | Times that cache's RTR client panicked and restarted its session. `0` from startup for each configured cache. The client retains data as for an ordinary disconnect and sends a Reset Query on the [ordinary retry schedule](#rpki-cache-unreachable) |
 | `bgp_rpki_rtr_record_limit_refusals_total{cache,limit}` | Times that cache's RTR session was refused for exceeding `max_records_per_cache` (`limit="per_cache"`) or `max_records_total` (`limit="total"`). The last accepted data stays until replaced or expired; `0` from startup for each configured cache and limit. `rbgp doctor` warns per cache and names the limit |
 | `bgp_rpki_task_restarts_total{task}` | Panics the VRP manager (`vrp_manager`) or a validation-table forwarder (`vrp_forwarder`, `aspa_forwarder`) recovered from in place. All three series are `0` from startup. BGP sessions are not affected and the validation tables in use are kept; see [RPKI subsystem task exits unexpectedly](#rpki-subsystem-task-exits-unexpectedly). `RpkiTaskRestarted` fires on any increase |
 | `bgp_rpki_cache_resync_pending{cache}` | `1` while the VRP manager waits for a full table from that cache after losing one of its updates to a recovered panic, `0` otherwise and from startup. While `1`, until its expire, validation uses the cache's last applied VRPs and ASPAs, unrefreshed (`bgp_rpki_cache_end_of_data_age_seconds{cache}` is their age); after it the cache contributes nothing and the gauge stays `1` until the full table is applied. `RpkiCacheResyncPending` fires after 15 minutes |
@@ -4776,7 +4798,7 @@ rustbgpd uses structured logging: JSON under `log_format = "json"` (the
 | `RIB manager exited unexpectedly` | ERROR | Fatal — coordinated shutdown follows |
 | `peer manager task exited unexpectedly` | ERROR | Fatal — coordinated shutdown follows |
 | `RPKI subsystem task exited unexpectedly` | ERROR | Fatal — coordinated shutdown follows |
-| `RTR client panicked; restarting its session with the held data retained` | ERROR | One cache's RTR client panicked (`server`); it reconnects after `retry_interval` and the cache's data stays in use until it expires. Not fatal |
+| `RTR client panicked; restarting its session with the held data retained` | ERROR | One cache's RTR client panicked (`server`). It retries when the retry interval ends or retained data expires, whichever comes first. Not fatal |
 | `VRP manager panicked handling a message; continuing with its state as before it` | ERROR | The VRP manager lost one message (`what`, `server`) to a panic; validation data is as before it, and a cache whose data update was lost resynchronizes with a Reset Query. Not fatal |
 | `validation-table forwarder panicked; forwarding the latest table again in full` | ERROR | A validation-table forwarder panicked; after `restart_in_ms` it forwards the latest table again and the RIB revalidates once. Not fatal |
 | `data held for a cache awaiting resynchronization reached its expiry` | WARN | A resync-pending cache (`server`) delivered no full table before its held data expired; that data now leaves the tables |
@@ -5179,7 +5201,7 @@ at once. Missing evidence is red. Doctor takes no maintenance lock.
 
 | Check | Evidence | Red when |
 |-------|----------|----------|
-| `upgrade.transaction` | `GetConfigTransactionStatus`, the same RPC as `rbgp config status` | a confirmed transaction is pending or applying (confirm or abort it: `rbgp config confirm <id>` / `rbgp config abort <id>`), rollback-failed (retry abort, confirm, or restart to boot-revert), or ambiguous (restart to boot-revert); the RPC is denied, unimplemented, or fails. Each pending, applying, rollback-failed, or ambiguous detail quotes the daemon's status text as `rbgp config status` prints it, so an overdue automatic rollback shows that it is waiting for the runtime-config coordinator. Green only for an empty "none" record or a terminal `confirmed` / `aborted` / `auto_reverted` outcome |
+| `upgrade.transaction` | `GetConfigTransactionStatus`, the same RPC as `rbgp config status` | A confirmed transaction is applying (wait and recheck), awaiting confirmation (`rbgp config confirm <id>` or `rbgp config abort <id>` before the deadline), overdue (wait for rollback), rollback-failed (retry abort, confirm, or restart to boot-revert), or ambiguous (restart to boot-revert); the RPC is denied, unimplemented, or fails. The detail quotes the daemon's status text, which names the coordinator wait after ten minutes overdue. Green only for an empty "none" record or a terminal `confirmed` / `aborted` / `auto_reverted` outcome |
 | `upgrade.settlement` | `bgp_runtime_config_settlement_active` from the metrics doctor already collects; the daemon emits it only while an owner is live or recovery-fenced | any series is `1` (wait for the transaction, neighbor or FIB change, or SIGHUP reload to settle; a `fence_reason` other than `none` means an exit-70 restart is coming); the metrics RPC failed |
 | `upgrade.posture` | `CONFIG` and the daemon's effective config, both resolved with the `config_epoch` omitted-versus-explicit rules | the effective epoch/posture pair differs (restarting on the file changes RFC 8212 behavior: keep it only with explicit policy on every eBGP direction, or restore the live tuple after the stop: `pin-legacy` writes `(1, false)`, `prepare-secure` writes `(2, true)`; other tuples require setting `config_epoch` and `[global] ebgp_requires_policy` explicitly. Repeat candidate `--check --strict` after any rewrite); `CONFIG` is unreadable or invalid; the effective config is unavailable |
 
@@ -5731,9 +5753,9 @@ rbgp gshut --neighbor 10.0.0.2 --clear
 rbgp neighbor 10.0.0.2 enable
 ```
 
-Disabling first sends Cease / Hard Reset before downstream routers reconverge,
-dropping packets in flight; `rbgp gshut --neighbor` drains outbound routes to
-the peer first. See
+Disabling first can drop packets while downstream routers reconverge.
+`rbgp gshut --neighbor` asks the peer to prefer alternate routes. Verify
+that traffic has shifted before disabling the session. See
 [RFC 8326 graceful-shutdown community](#rfc-8326-graceful-shutdown-community-planned-maintenance)
 for emptying routes learned *from* the peer as well before taking its link or
 router down.
@@ -6048,6 +6070,12 @@ rbgp rib received 10.0.0.2 --age
 rbgp rib received 10.0.0.2 --count
 ```
 
+With `rbgp rib received 10.0.0.2 --pre-policy`, human output streams the
+routes kept before import policy as each page arrives. If a later page
+fails, discard the rows already printed. Check the exit status and the
+closing family summaries before relying on the list. `--json` waits until
+the requested pages succeed before printing any routes.
+
 ### View best routes (Loc-RIB)
 
 ```bash
@@ -6091,10 +6119,18 @@ rbgp rib advertised PEER --large-community 64496:1:100
 
 The parent spelling (`rbgp rib --prefix CIDR received PEER`) remains accepted
 for compatibility. On a continuously changing full table, use a selective
-filter or `--limit 1..1000`. A limited query is exactly one mutation-fenced
-RPC and reports whether the exact matching total was truncated. An unbounded
-query continues to require a version-consistent walk of every page and returns
-an error if the table changes; the CLI does not emit a torn snapshot.
+filter or `--limit 1..1000`. For best, received (post-policy) and advertised
+unicast routes, a limited query reads one page. Continue with the same
+filters and output mode.
+
+Human listings read live pages. The table can change between pages, even
+though the CLI waits for the requested pages before printing the rows.
+Use `--json` or `--json-lines` for a consistent view. A change that
+invalidates the walk stops it with an error. For received routes from one
+peer, unrelated churn at other peers need not interrupt the walk. Start
+again without `--page-token` after an invalidation. JSON Lines streams
+rows as they arrive; require a successful exit and an `end` record before
+using them. With `--limit`, check `complete` for more pages.
 
 During startup selection release, a limited unicast route page in text or JSON
 can show the rows committed so far. Text names the releasing families after
@@ -6527,9 +6563,13 @@ The neighbor's own limits can be shorter.
   neighbors would remove the routes that aren't back yet.
 - `rbgp shutdown` always sends the Cease, prepared or not. So does a stop after
   a failed component.
-- The restart marker is written early in the stop and again right before the
-  sessions close, so that its time starts there. If either write fails, every
-  neighbor gets the Cease and the log has a WARN.
+- The daemon publishes a restart marker early in the stop and renews it
+  just before the sessions close. If the initial write with a checkpoint
+  generation fails, it retries without the generation. A marker visible
+  despite a directory sync error still counts. If the daemon cannot confirm
+  a visible marker at either step, it logs a warning and sends every
+  neighbor a Cease. Look for `prepared restart: the restart marker was not
+  written` to distinguish that outcome from a successful fallback.
 - The daemon decides again at the stop, for the sessions that are up then.
 - A neighbor that doesn't take the queued updates or close its side within the
   usual closing time (half a second) is closed anyway, with a WARN. It may keep
@@ -6553,10 +6593,11 @@ The neighbor's own limits can be shorter.
 Distinct from the daemon-shutdown RPC above. RFC 8326 lets you drain
 traffic ahead of a planned EBGP session shutdown by tagging outbound
 paths with the well-known `GRACEFUL_SHUTDOWN` community
-(`65535:0` / `0xFFFF_0000`); receivers that honor the community
-demote `LOCAL_PREF` to `0` so any non-shutting alternate becomes
-preferred. By the time you actually close the session, traffic has
-already moved.
+(`65535:0` / `0xFFFF_0000`). A rustbgpd receiver that honors the community
+sets `LOCAL_PREF` to `0` on accepted eBGP routes carrying it. The draining
+route can still win: unicast selection compares staleness and RPKI and ASPA
+validation before `LOCAL_PREF`, and another path at zero can lose on AS path
+length. Verify that traffic has moved before you close the session.
 
 **Initiator (the side going down for maintenance):**
 
@@ -6567,9 +6608,7 @@ rbgp gshut --neighbor 10.0.0.2
 # Or drain every peer at once
 rbgp gshut --all
 
-# Wait for traffic to shift (operator-defined, typically 30s-5min
-# depending on convergence in the upstream AS), then proceed with
-# the actual maintenance — restart, config edit, etc.
+# Check the receiver's best paths and traffic counters before maintenance.
 
 # Clear the community when maintenance ends
 rbgp gshut --neighbor 10.0.0.2 --clear
@@ -6583,8 +6622,9 @@ terminals; `-y`/`--yes` skips it. `rbgp gshut` without `--all` or
 `rbgp gshut --neighbor <peer>` tags only outbound routes advertised *to*
 `<peer>`. To empty traffic in the reverse direction (routes learned *from*
 `<peer>`) before taking its link or router offline, have `<peer>` send
-`GRACEFUL_SHUTDOWN` (`65535:0`) with `honor_graceful_shutdown = true`, or
-temporarily lower `local_pref` on `<peer>`'s import policy, and wait for both
+`GRACEFUL_SHUTDOWN` (`65535:0`) and set `honor_graceful_shutdown = true`
+locally, or temporarily lower `local_pref` in your import policy for
+`<peer>`. Wait for traffic in both
 directions to shift before running `rbgp neighbor <peer> disable`.
 
 The toggle is **operator-runtime state**, not config — it lives on
@@ -6659,10 +6699,8 @@ authoritative checks are:
 <!-- rbgp-cli-conformance -->
 ```bash
 # Receiver-side: routes from a draining peer that honor the community
-# show explicit local_pref_attr = 0 in the RIB (proves the implicit
-# chain-tail rule fired). EBGP-received routes have no LOCAL_PREF on
-# the wire, so look at local_pref_attr (explicit) rather than
-# local_pref (proto3 default).
+# show explicit local_pref_attr = 0 in the RIB. Other import rules can
+# also set zero. Check the community and the selected path as well.
 rbgp --json rib received <draining-peer> | jq '.[] | {prefix, local_pref_attr, communities}'
 
 # Initiator-side: confirm the local desired advertisement state.

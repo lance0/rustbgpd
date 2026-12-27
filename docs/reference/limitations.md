@@ -24,6 +24,9 @@ out of alpha.
   non-BGP route-manager scope.
 - VPNv4 / VPNv6 support is route-reflector / controller-feed only. VRF import,
   MPLS label forwarding, and CE-facing attachment are out of scope.
+  Use a single label for VPN and labeled-unicast reflection. The daemon
+  stores [multi-label routes](rfc-notes.md#rfc-8277--label-stacks-on-labeled-unicast-and-vpn-routes)
+  but withholds them from every peer, even without RT-Constrain.
 - BGP-LS support is receive, reflection, API export, and ORR topology input.
   rustbgpd does not synthesize local BGP-LS objects. ORR computes only the
   RFC 9552 default topology: non-default MT-ID and malformed topology inputs
@@ -78,7 +81,9 @@ out of alpha.
   asks, the change would take the shape of an opt-in preference for the
   existing external path; see the RFC 4271 §9.1.2.2 notes in
   [`docs/reference/rfc-notes.md`](rfc-notes.md).
-- Transparent route-server export preserves the accepted route's next hop.
+- Transparent route-server export preserves the accepted unicast next hop
+  unless policy rewrites it. [Link-local scope](rfc-notes.md#link-local-next-hop-capability--draft-ietf-idr-linklocal-capability-06)
+  can prevent export to another interface.
   Operators can opt into fail-closed pre-policy ownership validation with
   `next_hop_ownership = "strict_peer"`, which accepts unicast announcements
   only when the complete wire next-hop identity is the advertising session's

@@ -133,6 +133,11 @@ rbgp config confirm rr1-edit-...   # keep it
 rbgp config abort rr1-edit-...     # or roll back now
 ```
 
+`pending` with a confirm ID but no timeout or deadline means the daemon
+is still applying the change. Before confirming, check the ID, wait for a
+future `Confirm deadline` and verify the running change. If the deadline
+has passed, check status again for the rollback outcome.
+
 `rbgp config plan` exits `2` when committable (`0` noop, `3` rejected, `1`
 error), so capture the exit code under `set -e`. Changing only a neighbor's own
 policy chain is refused as `mixed transaction families` (edit the policy

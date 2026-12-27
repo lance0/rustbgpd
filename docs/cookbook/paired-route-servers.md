@@ -177,12 +177,10 @@ semantics and verification in
    starting maintenance while the survivor is degraded.
 2. **Drain RS1:** `rbgp gshut --all` (on a terminal it asks for
    confirmation; `--yes` skips the prompt). Outbound paths get the
-   `GRACEFUL_SHUTDOWN` community; members honoring it demote those
-   paths, so the RS2-learned copies win *before* anything closes.
-3. **Wait for the shift** (operator-defined; verify on a member:
-   the RS1-learned paths show demoted preference, best paths point at
-   RS2-learned copies).
-4. **Do the maintenance.** Members stay converged via RS2. For a brief daemon
+   `GRACEFUL_SHUTDOWN` community. Members honoring it demote those paths.
+3. **Verify the shift** on member routers before stopping RS1. Check
+   that the RS2 copies win, not just that RS1's preference dropped.
+4. **Do the maintenance.** For a brief daemon
    restart or upgrade, run `sudo rbgp prepare-restart` before
    `sudo systemctl stop rustbgpd` (or `restart`) so plain-GR members that did
    not honor `GRACEFUL_SHUTDOWN` also keep RS1's routes across the stop; see
@@ -194,12 +192,11 @@ semantics and verification in
    maintenance, step 6 is a no-op, but run it when the daemon kept
    running). Re-run the consistency check.
 
-The honest caveat: the drain only moves members that honor
-`GRACEFUL_SHUTDOWN` (rustbgpd receivers opt in via
-`honor_graceful_shutdown`; support varies across member stacks).
-Members that ignore it still reconverge onto RS2 when the sessions
-close — the drain turns that reconvergence from break-before-make into
-make-before-break for everyone who participates.
+Members that ignore `GRACEFUL_SHUTDOWN` may keep selecting RS1 until
+the session closes. Even a rustbgpd receiver with `honor_graceful_shutdown`
+enabled only sets LOCAL_PREF to zero on tagged eBGP routes. It compares
+LLGR staleness and validation first, and another zero-preference path
+can lose on AS_PATH length.
 
 ### Taking a member router offline when Graceful Restart is enabled
 

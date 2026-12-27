@@ -58,7 +58,7 @@ For crate dependency graph, runtime model, ownership model, data flow, lifecycle
 
 **Path attribute representation:** The wire crate uses a typed + raw hybrid model. Known attributes (ORIGIN, AS_PATH, NEXT_HOP, etc.) are decoded into typed Rust enums. Unknown attributes are preserved as `RawAttribute { flags, type_code, data: Bytes }` alongside typed ones. This is a hard architectural requirement — the daemon must re-emit unknown optional transitive attributes byte-for-byte with the Partial bit set correctly. Dropping unknown transitive attributes is a protocol correctness bug.
 
-**RIB query model:** Paginated gRPC queries run as bounded reads inside the RIB actor; an unfiltered page clones only the requested rows plus one lookahead. No server-side snapshot is retained: a page token binds one of two daemon-wide versions, one shared by every received and best listing and one shared by every advertised listing. Route ingest from any peer advances both, as do peer up/down and RPKI or ASPA table updates; export-policy changes advance the advertised version. Any such change between pages, including one for another peer or another listing, fails the next request with `ABORTED` (see [RIB Query Model](#rib-query-model) below).
+**RIB query model:** Paginated gRPC queries run as bounded reads inside the RIB actor; an unfiltered page clones only the requested rows plus one lookahead. The daemon keeps no server-side snapshot. For unicast, Received and Best share one version and Advertised has its own. A fenced walk of one peer's received routes can finish while other peers change. Its success says nothing about the stability of the rest of the table. See [RIB Query Model](#rib-query-model) below.
 
 Linux dataplane reconcilers use a separate internal live-walk contract: an
 opt-in ordered prefix index serves bounded best-route and ECMP pages, exact
@@ -153,7 +153,7 @@ service ControlService {
 
 ### RIB Query Model
 
-**Paginated unary (default).** `ListRoutesRequest` includes a `page_size` (max results per page, capped server-side) and an opaque `page_token` (cursor). Unfiltered listings resume directly from ordered route indices and clone only the requested page plus one lookahead row; `ListReceivedRoutes` without a peer performs a bounded k-way merge over the per-peer indices. A grouped advertised iterator can inspect additional underlying rows while applying member-local split horizon and exact-export rejection, but it does not restart or materialize the group view per page. API-filtered listings retain a full scan so `total_count` and filter semantics remain exact. Tokens are process-local and bind the last route key to the exact RPC scope, a fixed-size digest of canonical filter semantics, and a conservative manager-owned generation. Received and Best share the table generation so clients can atomically join the views; Advertised is independent. Reusing a token with a changed scope or filter fails with gRPC `INVALID_ARGUMENT`; `page_size` may change safely. Any mutation in the same scope class between pages makes the next request fail with gRPC `ABORTED`; this can conservatively abort a peer-specific advertised walk after an unrelated peer changes. A walk of one peer's received routes is the exception: each source records the table generation of its last write, and the walk keeps its first page's generation and aborts only after a write to that source or a selection-release edge of a family it shows. Clients must restart with an empty token. This fail-closed contract avoids serving a torn listing without retaining server-side snapshots or cursor registries. Setting `live_paging` opts out of it: the walk continues in the live table and never returns `ABORTED` for a table change, but can miss a row added behind the cursor.
+**Paginated unary (default).** `ListRoutesRequest` includes a `page_size` (max results per page, capped server-side) and an opaque `page_token` (cursor). Unfiltered listings normally resume from ordered route indices and clone only the requested page plus one lookahead row; `ListReceivedRoutes` without a peer performs a bounded k-way merge over the per-peer indices. A grouped advertised iterator can inspect additional underlying rows while applying member-local split horizon and exact-export rejection, but it does not restart or materialize the group view per page. Exact-prefix filters narrow the lookup; family-only pages seek into ordered indices. Other filters can scan the scope for exact totals. A dirty grouped Advertised baseline scans admitted rows even without filters. Tokens are process-local and bind the last route key to the exact RPC scope, a fixed-size digest of canonical filter semantics, and a conservative manager-owned generation. Received and Best share the table generation so clients can atomically join the views; Advertised is independent. Reusing a token with a changed scope or filter fails with gRPC `INVALID_ARGUMENT`; `page_size` may change safely. Any mutation in the same scope class between pages makes the next request fail with gRPC `ABORTED`; this can conservatively abort a peer-specific advertised walk after an unrelated peer changes. A walk of one peer's received routes is the exception: each source records the table generation of its last write, and the walk keeps its first page's generation and aborts only after a write to that source or a selection-release edge of a family it shows. Clients must restart with an empty token. This fail-closed contract avoids serving a torn listing without retaining server-side snapshots or cursor registries. Setting `live_paging` opts out of it: the walk continues in the live table and never returns `ABORTED` for a table change, but can miss a row added behind the cursor.
 
 ```protobuf
 // Abridged: proto/rustbgpd.proto is authoritative (fields 5-15 omitted).
@@ -301,13 +301,14 @@ is never dropped. The common path follows
    Writer-owned KEEPALIVEs keep sessions live during the bounded attempts
    independently of a session task blocked on RIB delivery
    ([ADR-0078](../adr/0078-inbound-rib-backpressure.md)).
-5. Write the restart marker again, because its time counts from the write and
-   the neighbors count from the close of their session. The first marker stays
-   if this fails, and covers a daemon that is killed before this step. Then send
+5. If step 2 reported a visible marker, try to renew it now. Its time counts
+   from the write and the neighbors count from the close of their session.
+   If renewal fails before replacement, the first marker expires earlier. Then send
    the sole PeerManager shutdown command, which initiates
    Cease/Administrative Shutdown (subcode 2), and await peer teardown. After
    [`rbgp prepare-restart`](../reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors),
-   neighbors with plain Graceful Restart are closed without the Cease.
+   neighbors with plain Graceful Restart are closed without the Cease only
+   if renewal succeeded. Otherwise the daemon sends Cease to all neighbors.
 6. Drain local-only BLACKHOLE and general-FIB state, BFD sessions, and EVPN
    Linux dataplane state, followed by the remaining daemon services.
 
@@ -478,7 +479,7 @@ Inject and withdraw routes via gRPC (`AddPath` / `DeletePath`). Build Adj-RIB-Ou
 - Outbound UPDATEs bypass the pure FSM — consistent with inbound pattern.
 - Injected routes stored under sentinel peer `0.0.0.0` in standard Adj-RIB-In, participating in normal best-path selection and distribution.
 - `UpdateMessage::build()` high-level constructor for outbound UPDATEs.
-- eBGP outbound: prepend local ASN to AS_PATH, set NEXT_HOP to the session's local socket address (reachable, never the router ID), strip LOCAL_PREF. An IPv6 session without Extended Next Hop has no local IPv4 address, so an IPv4 route that needs one is refused unless export policy sets its next hop.
+- Ordinary eBGP unicast export prepends the local ASN to AS_PATH, strips LOCAL_PREF and defaults to next-hop self. For IPv6, `local_ipv6_nexthop` takes precedence over the local socket address. An IPv6 session without Extended Next Hop has no local IPv4 address, so an IPv4 route that needs one is refused unless export policy sets its next hop. Transparent route-server export preserves the received next hop by default and omits the server's ASN prepend.
 - iBGP outbound: ensure LOCAL_PREF present (default 100), pass NEXT_HOP through.
 - TCP MD5 and GTSM require `socket2::Socket` for pre-connect `setsockopt` calls (ADR-0016). The `unsafe` this needs is isolated to the `socket_opts` module — one of the project's four scoped `unsafe` modules, and the only one in the transport path. `SECURITY.md` carries the full inventory.
 - Policy engine: first-match-wins evaluation with match conditions (prefix, community, AS_PATH regex) and route modifications (LOCAL_PREF, MED, communities, AS_PATH prepend, next-hop). Separate import/export policies.

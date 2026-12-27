@@ -562,7 +562,10 @@ tcp_ao = { key = "secret", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)" 
         "hold_time = 90\nmd5_password = \"legacy\"",
     );
     let err = parse(&source).unwrap_err();
-    assert!(err.to_string().contains("never inherited"));
+    assert!(
+        err.to_string()
+            .contains("md5_password inherited from peer group")
+    );
 }
 
 #[test]
