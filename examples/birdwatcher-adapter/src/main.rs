@@ -1452,11 +1452,13 @@ impl TableRouteSet {
             return Err(invalid_table_snapshot());
         }
         if let Some((existing, installed)) = self.routes.get_mut(&key) {
+            // An unchanged reannouncement refreshes Adj-RIB-In's receive
+            // time without replacing the selected route. Keep the received
+            // row's age and take only the primary marker from Loc-RIB.
             let mut actual = route;
-            actual.best = false;
-            let mut expected = existing.clone();
-            expected.best = false;
-            if actual != expected {
+            actual.best = existing.best;
+            actual.received_at_epoch_seconds = existing.received_at_epoch_seconds;
+            if actual != *existing {
                 return Err(invalid_table_snapshot());
             }
             *installed |= best;
@@ -5703,7 +5705,9 @@ mod tests {
         changed.generation += 1;
         assert!(set.check_version(Some(&changed)).is_err());
         insert(&mut set, inactive.clone(), false, 3).unwrap();
-        insert(&mut set, winner.clone(), false, 3).unwrap();
+        let mut replay = winner.clone();
+        replay.received_at_epoch_seconds = 1_767_323_045;
+        insert(&mut set, replay, false, 3).unwrap();
         insert(&mut set, winner.clone(), true, 3).unwrap();
         assert!(insert(&mut set, inactive.clone(), true, 3).is_err());
         insert(&mut set, best_only, true, 3).unwrap();
@@ -5716,6 +5720,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [true, false, true]
         );
+        assert_eq!(rows[0]["age"], "2026-01-02 03:04:05");
         assert_eq!(rows[1]["learnt_from"], "198.51.100.0");
         let mut bad = TableRouteSet::default();
         insert(&mut bad, winner.clone(), false, 1).unwrap();
