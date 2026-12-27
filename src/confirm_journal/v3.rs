@@ -230,9 +230,7 @@ impl LaunchIdentity {
             (file, None)
         } else {
             let backup_suffix = backup_suffix(&metadata_bytes);
-            let backup_name = append_name(&target.name, backup_suffix.as_bytes())?;
-            step(BootStep::CandidateSave)?;
-            save_candidate_aside(&target, &backup_name, &backup_suffix, raw_toml.as_bytes())?;
+            save_candidate_aside(&target, &backup_suffix, raw_toml.as_bytes(), &mut step)?;
             step(BootStep::ConfigRestore)?;
             let (_, file) = target.replace_retaining_file(raw_toml.as_bytes())?;
             (file, Some(backup_suffix))
@@ -507,6 +505,7 @@ pub(crate) struct BootRevertNotice {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BootStep {
     CandidateSave,
+    BackupDirectorySync,
     ConfigRestore,
     LocatorUnlink,
     LocatorDirectorySync,
@@ -1457,15 +1456,21 @@ fn backup_suffix(metadata_bytes: &[u8]) -> String {
 /// the candidate or the backup is touched.
 fn save_candidate_aside(
     target: &Entry,
-    backup_name: &OsStr,
     backup_suffix: &str,
     prior: &[u8],
+    step: &mut impl FnMut(BootStep) -> io::Result<()>,
 ) -> io::Result<()> {
     use nix::fcntl::AtFlags;
     use nix::sys::stat::fstatat;
     use nix::unistd::{UnlinkatFlags, linkat, unlinkat};
 
-    let unlink_target = || {
+    let backup_name = append_name(&target.name, backup_suffix.as_bytes())?;
+    step(BootStep::CandidateSave)?;
+    let mut unlink_target = || {
+        // The backup name must survive even if the unlink reaches disk first.
+        // A same-inode retry can also follow a stop before this sync.
+        step(BootStep::BackupDirectorySync)?;
+        target.directory.file.sync_all()?;
         unlinkat(
             &target.directory.file,
             Path::new(&target.name),
@@ -1478,7 +1483,7 @@ fn save_candidate_aside(
         &target.directory.file,
         Path::new(&target.name),
         &target.directory.file,
-        Path::new(backup_name),
+        Path::new(&backup_name),
         AtFlags::empty(),
     ) {
         Ok(()) => unlink_target(),
@@ -1494,7 +1499,7 @@ fn save_candidate_aside(
                 .map(|stat| (stat.st_dev, stat.st_ino))
                 .map_err(errno)
             };
-            if identity(&target.name)? == identity(backup_name)? {
+            if identity(&target.name)? == identity(&backup_name)? {
                 return unlink_target();
             }
             let (current, _) = target.read_bounded(MAX_RAW_BYTES)?;
@@ -2583,6 +2588,40 @@ log_format = "json"
             .is_err()
         );
         assert!(rustbgpd_policy::datasets::read_regular_file_bounded(&alias, 1024 * 1024).is_ok());
+    }
+
+    #[test]
+    fn failed_backup_sync_keeps_the_candidate_at_both_names_until_retry() {
+        let f = fixture();
+        f.launch
+            .publish(&f.state, "backup-sync", 9, &f.prior)
+            .unwrap();
+        fs::write(&f.config, b"candidate").unwrap();
+
+        // First attempt creates the link; the second finds the same inode.
+        for _ in 0..2 {
+            let result = f.launch.boot_revert_check_io_with(|step| {
+                if step == BootStep::BackupDirectorySync {
+                    return Err(io::Error::other("backup sync failed"));
+                }
+                Ok(())
+            });
+            assert!(result.is_err());
+            assert!(f.launch.locator_path().exists());
+            assert_eq!(fs::read(&f.config).unwrap(), b"candidate");
+            let backups = unconfirmed_backups(&f.config);
+            assert_eq!(backups.len(), 1);
+            assert_eq!(fs::read(&backups[0]).unwrap(), b"candidate");
+        }
+        assert!(f.launch.boot_revert_check().unwrap().is_some());
+        assert_eq!(
+            fs::read(&f.config).unwrap(),
+            f.prior.normalized_toml().as_bytes()
+        );
+        assert_eq!(
+            fs::read(&unconfirmed_backups(&f.config)[0]).unwrap(),
+            b"candidate"
+        );
     }
 
     #[test]
