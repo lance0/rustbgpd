@@ -2070,16 +2070,19 @@ impl RibManager {
     /// goes before the next page, unless a hold still keeps it. True if the
     /// writer has no room for that page in this turn.
     fn vpn_marker_filled_writer(&mut self, peer: PeerId) -> bool {
-        let mut afis = [Afi::Ipv4, Afi::Ipv6].into_iter();
-        if !afis.any(|afi| self.eor_retry_ready(peer, (afi, Safi::MplsVpn))) {
-            return false;
+        for family in [Afi::Ipv4, Afi::Ipv6].map(|afi| (afi, Safi::MplsVpn)) {
+            if !self.eor.owes(peer, family) || !self.eor_retry_ready(peer, family) {
+                continue;
+            }
+            #[cfg(test)]
+            super::slice_timing::record_work("vpn_marker_offers", 1);
+            self.settle_free_family_eor(peer, family, None);
+            if self.outbound_channel_full(peer) {
+                self.initial_member_replays.blocked.push_back(peer);
+                return true;
+            }
         }
-        self.settle_free_eor(peer);
-        let full = self.outbound_channel_full(peer);
-        if full {
-            self.initial_member_replays.blocked.push_back(peer);
-        }
-        full
+        false
     }
 
     /// Complete once nothing is left to send. A page that drains the last
