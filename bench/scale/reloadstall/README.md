@@ -4,6 +4,56 @@ Deliberate manual performance harness: CI compiles, lints, and unit-tests it, bu
 
 Route-server-scale policy-reload UPDATE-stall driver.
 
+## Random histories on real sessions
+
+From the workspace root on Linux:
+
+```sh
+cargo build --locked --release --bin rustbgpd --bin rbgp
+cargo build --locked --profile scale -p reloadstall
+python3 tests/interop/large-histories/run.py
+python3 tests/interop/large-histories/run.py --seed 1 --clients 40 --histories 20 --cycles 6 --restart
+```
+
+The first run is one cycle with 20 clients. The second keeps one daemon
+and roster for 20 histories, then restarts it twice. Use the same starting
+seed, client count and cycle count to repeat a run. The seed selects the
+roster and event order, not TCP scheduling. Keep stdout and stderr: the
+driver prints the roster, history seeds, stages, progress at each observed
+overlap, settled resident pages, cumulative fallback counters and a matrix
+including zeroes. A pair means the next event was triggered on partial
+wire delivery. It does not establish which actor turn was running. A
+completed delivery at the first observation earns no overlap.
+
+Three sources feed a reflector with 50,000 IPv4 routes, 1,024 IPv6 routes,
+20,000 VPNv4 routes, 10,000 EVPN IMET routes and 256 IPv4 FlowSpec rules.
+Each prefix has one path. ORR has no topology feed and uses the standard
+best path. The conditional gate stays open and the outbound limit changes
+without excluding the probe. The RTC receiver requests nothing; it gets
+the reflector's default membership but no VPN or EVPN routes.
+
+The receiver checks keys, MEDs, path continuity and initial family markers
+against the generated inventories. Policy transitions allow the union of
+old and new permissions until the exact new inventory arrives. The probe
+changes MED between events. Both its delivery to reading clients and the
+removal of all 25,000 routes from the non-restarting source have a
+10-second deadline from dispatch. This is a lab failure threshold, not a
+protocol timer: twice the flagship single-change allowance to include a
+queued table replay. The source stays down through a second probe. The
+other IPv4 source returns with graceful restart. In the first cycle it
+replays 20,000 keys, waits until 5,000 are still stale and disconnects
+again. Only those 5,000 must disappear. A complete replay and End-of-RIB
+must clear retention before another cycle starts.
+
+Each history ends with full best-table key comparisons, neighbor counts,
+wire inventories, reload convergence and a memory sample. Three consecutive
+settled RSS samples more than 20% above the high mark of histories 3–6
+fail the run from history 10 onward. This catches sustained growth above
+that threshold, not every leak. During restart recovery the daemon can
+refuse a second `prepare-restart`; the driver reports this and performs a
+coordinated stop with Cease instead. It checks fresh tables after restart,
+not forwarding continuity.
+
 ## Full-table mass-dirty recovery qualification
 
 `run-recovery-mass-dirty.sh` compares the exact candidate daemon against a

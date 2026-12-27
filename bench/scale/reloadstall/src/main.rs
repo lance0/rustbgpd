@@ -232,6 +232,7 @@ use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{mpsc, watch};
 
 mod flagship;
+mod histories;
 mod neighbor_churn;
 mod pacing_windows;
 mod recovery_mass_dirty;
@@ -4667,6 +4668,9 @@ fn convergence_integrity_valid(
 )]
 fn main() {
     let mut a: Vec<String> = std::env::args().collect();
+    if a.get(1).is_some_and(|arg| arg == "--histories") {
+        return histories::run(a[2].parse().unwrap());
+    }
     if a.get(1).is_some_and(|arg| arg == "--recovery-mass-dirty") {
         recovery_mass_dirty::main(&a[2..]);
         return;
