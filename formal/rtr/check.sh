@@ -73,6 +73,8 @@ start reject silent-first-query Settles '"silence-refuses"' "$settles"
 start reject late-manager NothingExpired '"manager-checks-expiry"'
 start reject wrong-length FatalFlushes '"flush-wrong-length"'
 start reject conflicting-response FatalFlushes '"flush-conflict"'
+start reject same-query-after-refusal AnsweringCacheKeepsData '"full-after-refusal"'
+start reject version-1-after-reset KeepsVersion '"keep-version-on-reset"'
 start reject flush-on-error-0 NoNeedlessGap '"retain-on-error-0"'
 start reject stuck-at-version-1 Settles '"hourly-probe"' "$settles"
 

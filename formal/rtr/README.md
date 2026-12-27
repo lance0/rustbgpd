@@ -6,7 +6,7 @@ Use Java (tested with OpenJDK 21), Bash and GNU coreutils. The recipe downloads 
 
 ## Where the rules come from
 
-The rules come from RFC 8210 and draft-ietf-sidrops-8210bis-31, which defines version 2.
+The rules come from RFC 8210 and draft-ietf-sidrops-8210bis-31, which defines version 2. Revision 32 moves its §10 to §11, §11 to §12 and §12 to §13 and makes error 10 non-fatal; the model has that.
 Only our documentation specifies fallback on close or silence, the hourly probe and the exceptions to flushing a cache.
 
 | Rule | Source |
@@ -15,29 +15,31 @@ Only our documentation specifies fallback on close or silence, the hourly probe 
 | Ignore startup notifications. The model starts at the highest version, handles error 4 by trying the lower version and can resume there until the next probe. | Both §7 for notifications; draft §7 for highest-first negotiation and error 4. RFC 8210 permits retry at version 0; the model uses versions 1 and 2 |
 | A Serial Query names the session of the data in hand. Otherwise the router sends a Reset Query. | §8.1 of both |
 | After a Cache Reset the router asks for the whole table. | §8.3 of both |
+| After an incremental update that it refused, the client asks for the whole table. | Ours. §8.1 of both allows a Reset Query whenever the router "fears that it has otherwise lost its way" |
 | After "no data available" it keeps asking with Reset Queries. | §8.4 of both |
 | A fatal error drops the session. The draft adds that the router flushes everything it learned from that cache. | §12 of both |
 | Later updates change only the data of the cache that sent them. | §10 of both |
 | ASPA records exist only in version 2. | §5.12 of the draft |
 | `NoNeedlessGap` | §10 of both recommends keeping data after disconnect; see [RPKI cache unreachable](../../docs/reference/operations.md#rpki-cache-unreachable) |
-| `AnsweringCacheKeepsData`, `Settles` | Internal checks under the delivery and fairness assumptions below |
+| `AnsweringCacheKeepsData`, `KeepsVersion`, `Settles` | Internal checks under the delivery and fairness assumptions below |
 
-The daemon departs from the draft's flush rule in two documented ways, and the model follows it. It handles a received error 0 like a Cache Reset, because StayRTR sends that error after a restart. It keeps the last complete table after a fatal error that it finds itself, except for a corrupt Prefix PDU or a conflicting session ID in an unsolicited or duplicate response. The [RFC notes](../../docs/reference/rfc-notes.md#rfc-6811--rpki-origin-validation--rfc-8210--rtr) have the reasons.
+The daemon departs from the draft's flush rule in two documented ways, and the model follows it. It handles a received error 0 like a Cache Reset, because StayRTR sends that error after a restart. It keeps the last complete table after a fatal error that it finds itself, except for a corrupt Prefix PDU or a conflicting session ID in an unsolicited or duplicate response. If that error was in an incremental update, the next query is a Reset Query. The [RFC notes](../../docs/reference/rfc-notes.md#rfc-6811--rpki-origin-validation--rfc-8210--rtr) have the reasons.
 
-Two rules are only in our own documentation, the [conformance table](../../docs/reference/aspa-conformance.md#aspa-transport-over-rtr-v2-draft-ietf-sidrops-8210bis-31). The draft lowers the version only after error 4. A connection that closes, or a query that gets no answer, before the cache accepts version 2 counts as a refusal too, unless the client still has a version 2 session and serial. After a fallback the client asks for version 2 again on a new connection, at the first refresh after an hour. Section 7 of the draft permits a new negotiation that way but sets no time.
+Two rules are only in our own documentation, the [conformance table](../../docs/reference/aspa-conformance.md#aspa-transport-over-rtr-v2-draft-ietf-sidrops-8210bis-31). The draft lowers the version only after error 4. A connection that closes, or a query that gets no answer, before the cache accepts version 2 counts as a refusal too, unless the client still has version 2 data. That stays so after a Cache Reset, a changed session or anything else that makes the next query a Reset Query. After a fallback the client asks for version 2 again on a new connection, at the first refresh after an hour. Section 7 of the draft permits a new negotiation that way but sets no time.
 
 ## What is checked
 
-A cache has a session, a serial and a table for each pair of them. It speaks version 2, or only version 1; then it answers a version 2 query with error 4, closes the connection or says nothing. It may publish a new serial, restart with a new session and another version, have no data for a while, go down, hang and come back. The connection may be cut or stall after any PDU, and a wrong-length Prefix PDU, a Cache Reset or error 0, 12 or 13 may cut into a table. The manager may fall behind and may lose an update to a panic.
+A cache has a session, a serial and a table for each pair of them. It speaks version 2, or only version 1; then it answers a version 2 query with error 4, closes the connection or says nothing. It may publish a new serial, with or without a PDU in the update that the client refuses each time, restart with a new session and another version, have no data for a while, go down, hang and come back. The connection may be cut or stall after any PDU, and a wrong-length Prefix PDU, a Cache Reset or error 0, 12 or 13 may cut into a table. The manager may fall behind and may lose an update to a panic.
 
 | Property | Meaning |
 |---|---|
 | `NothingExpired` | The manager never installs an expired table. Published data may outlive expiry while any update for that cache is in flight; the model puts no time bound on that delay. |
 | `AnsweringCacheKeepsData` | Data expires only if the cache was of no use to the client for at least one tick since the last End of Data. A refused, closed or unanswered version 2 probe is not a reason. |
 | `NoNeedlessGap` | Data is removed without a replacement only when it expires or after a fatal error. A cache restart is neither. |
+| `KeepsVersion` | While the client has version 2 data, a closed connection or silence does not move it to version 1. Only error 4 does. |
 | `WholeTables` | The manager holds exactly one table that the cache had: never a part of one, a mix of two, or ASPA records from a version 1 session. |
 | `EpochMatches` | A queued Serial Query names the client's current session, serial and version. When delivery has drained and no full update is pending, the manager agrees with that live epoch. |
-| `FatalFlushes` | After a wrong-length Prefix PDU, a conflicting unsolicited or duplicate response, or a fatal Error Report, the client clears the serial state and the manager drops that cache's records. |
+| `FatalFlushes` | After a wrong-length Prefix PDU, a conflicting unsolicited or duplicate response, or a fatal Error Report, the client clears the epoch and the manager drops that cache's records. |
 | `Union` | The published records are the union of what the caches hold. A record that two caches have survives the loss of one, and a dead cache's own records go. |
 | `Settles` | Once events stop, the manager holds the cache's latest table, by session and serial, at the best version the cache speaks, and keeps it. |
 
@@ -45,7 +47,7 @@ TLC explores one cache through two events, and two caches with a common record t
 
 Time runs in ticks: refresh 2, retry 1, transaction deadline 1, version 2 probe 3, expire 9, or 4 with two caches. The order of the first four matches the defaults. The refresh and retry timers start once the last message to the manager is in its queue, as in the client; expiry and the probe do not wait for a slow manager. Nine ticks are enough for a refresh, an unanswered probe and the retries that two events can cost.
 
-The recipe then removes one rule at a time through `Dropped`. TLC must report the named property and exit with status 12, or 13 for `Settles`, so a parse error, a timeout or another violation fails the run. The first eight were shipped bugs:
+The recipe then removes one rule at a time through `Dropped`. TLC must report the named property and exit with status 12, or 13 for `Settles`, so a parse error, a timeout or another violation fails the run. The first ten were shipped bugs:
 
 | Rule removed | Violates |
 |---|---|
@@ -54,6 +56,8 @@ The recipe then removes one rule at a time through `Dropped`. TLC must report th
 | An unanswered version 2 query counts as a refusal | `Settles` |
 | The manager checks the expiry of an update before it installs it | `NothingExpired` |
 | A wrong-length Prefix PDU flushes the cache's data | `FatalFlushes` |
+| After a refused incremental update the client asks for the whole table | `AnsweringCacheKeepsData` |
+| A reset keeps the version of the data in hand | `KeepsVersion` |
 | Error 0 keeps the data | `NoNeedlessGap` |
 | A version 1 session probes version 2 again | `Settles` |
 | A conflicting unsolicited or duplicate response flushes the cache's data | `FatalFlushes` |
@@ -75,6 +79,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 |---|---|
 | `Dial` | `prepare_fresh_connection_attempt`, `take_resync_request`, `v2_reprobe_due`, `dial`; the start of `connect_and_run` and `run_v1_fallback_session`, then the expiry check in `run_session` and `flush_data` |
 | `Fetch`, `Query`, `Ask` | `run_session`, `current_query_kind`, `build_query_pdu`, `send_query` |
+| `Void` | `require_full_table`, and the refusal in `run_session` |
 | `Receive` in phase `fetch`, `StartOver` | `fetch_until_end_of_data`; `next_pdu` for wrong lengths, early notifies and conflicting duplicate responses |
 | `Receive` in phase `wait`, `Requery` | `handle_idle_pdus`, `next_pdu` for conflicting unsolicited responses, `wait_for_next_query`; the loop in `run_session` |
 | `Commit` | `commit_end_of_data` and the update sent after it |
@@ -94,7 +99,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 - Expire Intervals too short for an unanswered probe: a refresh and the transaction deadline must fit. The draft only requires Expire to be larger than Refresh and Retry.
 - A Cache Reset that answers no query, or a second one for the same query. PDUs do not name their query, so if one crosses a Serial Query, the client takes the answer to that query as the answer to its Reset Query. Caches send Cache Reset only in response to a Serial Query (§5.6 of the draft).
 - A version 2 cache replaced by a version 1 cache that does not send error 4. The client keeps its version 2 state and data until they expire, and the model accepts that expiry.
-- PDUs of another version, malformed PDUs other than a Prefix PDU of the wrong length, and unordered ASPA providers. The client ends the session and keeps its data, as it does for a lost connection. The codec tests cover the PDUs themselves.
+- The kinds of malformed PDU. A Prefix PDU of the wrong length flushes; `malformed` stands for the others in an incremental update, such as an unordered ASPA provider list or a PDU of another version. A refused whole table is left out: the client keeps its data and asks again, as after a lost connection. The codec and client tests cover the PDUs themselves.
 - Two provider lists for one customer. An ASPA record is a single element here; the unit tests in `crates/rpki/src/aspa.rs` cover replacement and merging.
 - Record, byte and total budgets, timers that change with an End of Data, and a session ID that a cache uses again for other data.
 - Panics in the client and in a removal. Connections that hang while they are being set up; the model fails them at once.
