@@ -3333,26 +3333,27 @@ pub fn diff_neighbors(old: &[Neighbor], new: &[Neighbor]) -> NeighborDiff {
     let key = |n: &Neighbor| (n.address.clone(), n.interface.clone());
     let old_map: std::collections::HashMap<(String, Option<String>), &Neighbor> =
         old.iter().map(|n| (key(n), n)).collect();
-    let new_map: std::collections::HashMap<(String, Option<String>), &Neighbor> =
-        new.iter().map(|n| (key(n), n)).collect();
+    let new_keys: std::collections::HashSet<(String, Option<String>)> =
+        new.iter().map(key).collect();
 
+    // In file order, so reports and session starts do not change between runs.
     let mut added = Vec::new();
     let mut changed = Vec::new();
-    for (addr, new_n) in &new_map {
-        match old_map.get(addr) {
-            None => added.push((*new_n).clone()),
+    for new_n in new {
+        match old_map.get(&key(new_n)) {
+            None => added.push(new_n.clone()),
             Some(old_n) => {
                 if !neighbor_runtime_equal(old_n, new_n) {
-                    changed.push((*new_n).clone());
+                    changed.push(new_n.clone());
                 }
             }
         }
     }
 
-    let removed: Vec<rustbgpd_api::peer_types::PeerKey> = old_map
+    let removed: Vec<rustbgpd_api::peer_types::PeerKey> = old
         .iter()
-        .filter(|(key, _)| !new_map.contains_key(key))
-        .filter_map(|((_addr, _interface), neighbor)| {
+        .filter(|neighbor| !new_keys.contains(&key(neighbor)))
+        .filter_map(|neighbor| {
             neighbor.address.parse::<IpAddr>().ok().map(|address| {
                 rustbgpd_api::peer_types::PeerKey::new(address, neighbor.interface.clone())
             })

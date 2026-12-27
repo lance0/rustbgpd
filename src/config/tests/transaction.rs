@@ -1577,8 +1577,10 @@ fn transaction_v1_commits_next_session_settings() {
     }
     let diff = diff_config(&old, &new);
     let note = mixed_transaction_note(&diff, &class.unsupported_sections);
-    assert!(note.contains("10.0.1.0 (added)"), "{note}");
-    assert!(note.contains("; and 2 more\n"), "{note}");
+    // The first ten in file order.
+    let first = (0..10).map(|port| format!("10.0.1.{port} (added)"));
+    let first = first.collect::<Vec<_>>().join("; ");
+    assert!(note.contains(&format!("{first}; and 2 more\n")), "{note}");
     assert!(note.contains("Apply them one after the other"), "{note}");
     assert_eq!(mixed_transaction_note(&diff, &[]), "");
 }
