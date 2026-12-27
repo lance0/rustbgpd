@@ -1,24 +1,13 @@
 #!/usr/bin/env bash
-# Soak: route-reflector flagship — 1000 real iBGP route-reflector-client
-# sessions x 100 routes each (100k total) against a bare-host rustbgpd
-# route reflector, driven by the bench/scale/reloadstall engine's
-# iBGP-RR mode with its steady churn running throughout.
-#
-# No injections: this receipt's job is the flagship-RR shape + churn +
-# stability (SIGHUP reloads and max-prefix trips are receipt 1 —
-# run-soak-rs-flagship.sh). The window is paced by the engine's
-# RELOADSTALL_IBGP_RR_HOLD_SECS knob; at the end of the hold the engine
-# runs the terminal reflected-delivery verification: every observer
-# re-requests the daemon's Adj-RIB-Out with a Normal ROUTE_REFRESH and
-# must complete its full-table-minus-own-slice bitmap exactly
-# (99,900 non-self prefixes per observer at the flagship shape).
+# Soak: 1,000 iBGP sessions, two non-clients, one Add-Path receiver.
+# Live tables, recovery and replay under churn, then fleet-wide refresh.
 #
 # Precommitted gates: docs/soaks/soak-acceptance-gates.md (scenario 11).
 # Analyzer: tests/soak/analyze-soak-rr-flagship.py.
 #
 # Usage:
 #   bash tests/soak/run-soak-rr-flagship.sh                  # 24 h flagship
-#   SOAK_PEERS=12 SOAK_ROUTES_PER_PEER=20 SOAK_SECONDS=300 \
+#   SOAK_PEERS=16 SOAK_ROUTES_PER_PEER=20 SOAK_SECONDS=300 \
 #   WARMUP_SEC=30 SAMPLE_INTERVAL=10 \
 #   bash tests/soak/run-soak-rr-flagship.sh                  # smoke
 #
@@ -63,8 +52,10 @@ EXPECTED_NONSELF=$((TOTAL_PREFIXES - SOAK_ROUTES_PER_PEER))
 # drift and send backpressure under load (same rationale as the
 # inject-churn soak's 0.5x window floor).
 CHURN_CYCLE_FLOOR=$((SOAK_SECONDS * 64 / 2))
-if ((SOAK_PEERS <= 8)); then
-    echo "SOAK_PEERS must exceed 8 (the engine's churner count)" >&2
+LIVE_ROUNDS=$(((SOAK_SECONDS + 1799) / 1800))
+((LIVE_ROUNDS >= 3)) || LIVE_ROUNDS=3
+if ((SOAK_PEERS < 16 || SOAK_ROUTES_PER_PEER < 2)); then
+    echo "live recovery needs at least 16 peers and two routes per peer" >&2
     exit 2
 fi
 if ((SOAK_SECONDS < 60)); then
@@ -219,7 +210,7 @@ tree_rss_mb() {
 # the engine log is diagnostic only.
 handle_line() {
     local line=$1
-    if [[ $line == rr_hold\ * || $line == rr_terminal\ refresh\ * ||
+    if [[ $line == live_* || $line == rr_hold\ * || $line == rr_terminal\ refresh\ * ||
         $line == rr_terminal_receipt,* ]]; then
         cycle_log "$line"
     fi
@@ -307,6 +298,7 @@ write_run_json() {
         printf '  "run_id": "%s",\n' "$RUN_ID"
         printf '  "git_head": "%s",\n' "${SOURCE_COMMIT:-unknown}"
         printf '  "peers": %d,\n' "$SOAK_PEERS"
+        printf '  "live_rounds": %d,\n' "$LIVE_ROUNDS"
         printf '  "routes_per_peer": %d,\n' "$SOAK_ROUTES_PER_PEER"
         printf '  "total_prefixes": %d,\n' "$TOTAL_PREFIXES"
         printf '  "expected_nonself": %d,\n' "$EXPECTED_NONSELF"
@@ -342,20 +334,25 @@ main() {
     fi
 
     log "route-reflector flagship soak starting"
-    log "  shape:            ${SOAK_PEERS} iBGP RR clients x ${SOAK_ROUTES_PER_PEER} routes (${TOTAL_PREFIXES} total, ${EXPECTED_NONSELF} non-self/observer)"
+    log "  shape:            ${SOAK_PEERS} sessions (two non-clients) x ${SOAK_ROUTES_PER_PEER} routes (${TOTAL_PREFIXES} total)"
     log "  window:           ${SOAK_SECONDS}s hold under churn, then terminal refresh verification"
     log "  churn floor:      ${CHURN_CYCLE_FLOOR} cycles"
     log "  output:           $RUN_DIR"
 
-    log "building daemon + rbgp (--release) and reloadstall (--profile scale), locked"
-    SOURCE_COMMIT="$(soak_source_commit)"
-    (cd "$REPO_ROOT" && cargo build --release --locked --target-dir target -p rustbgpd -p rustbgpctl) \
-        >"$RUN_DIR/build-root.log" 2>&1
-    (cd "$REPO_ROOT" && cargo build --profile scale --locked --target-dir target -p reloadstall) \
-        >"$RUN_DIR/build-reloadstall.log" 2>&1
-    DAEMON="$REPO_ROOT/target/release/rustbgpd"
-    RBGP="$REPO_ROOT/target/release/rbgp"
-    HARNESS="$REPO_ROOT/target/scale/reloadstall"
+    export RELOADSTALL_FLAGSHIP=1 RELOADSTALL_LIVE_ROUNDS=$LIVE_ROUNDS
+    # Only this script's own build names a commit; prebuilt binaries stay unknown.
+    SOURCE_COMMIT=unknown
+    if [[ -z ${SOAK_BIN_DIR:-} ]]; then
+        log "building daemon + rbgp (--release) and reloadstall (--profile scale), locked"
+        SOURCE_COMMIT="$(soak_source_commit)"
+        (cd "$REPO_ROOT" && cargo build --release --locked --target-dir target -p rustbgpd -p rustbgpctl) \
+            >"$RUN_DIR/build-root.log" 2>&1
+        (cd "$REPO_ROOT" && cargo build --profile scale --locked --target-dir target -p reloadstall) \
+            >"$RUN_DIR/build-reloadstall.log" 2>&1
+    fi
+    DAEMON="${SOAK_BIN_DIR:-$REPO_ROOT/target/release}/rustbgpd"
+    RBGP="${SOAK_BIN_DIR:-$REPO_ROOT/target/release}/rbgp"
+    HARNESS="${SOAK_BIN_DIR:-$REPO_ROOT/target/scale}/reloadstall"
     sha256sum "$DAEMON" "$RBGP" "$HARNESS" >"$RUN_DIR/binaries.sha256"
 
     # Fresh scenario per run, never reused; /tmp keeps the gRPC UDS under
@@ -438,8 +435,10 @@ main() {
     # terminal refresh avalanche the daemon may fail closed (503) while
     # saturated, but must serve 200 within 250 ms again no later than
     # 60 s after the terminal receipt.
-    local recover_start recovered readyz code seconds
-    recover_start=$(date +%s%3N)
+    local recover_start recovered readyz code seconds receipt
+    receipt=$(grep '^rr_terminal_receipt,' "$RELOADSTALL_LOG")
+    [[ $receipt =~ ,wall_us=([0-9]+)$ ]] || abort "missing terminal receipt time"
+    recover_start=$((BASH_REMATCH[1] / 1000))
     recovered=""
     while :; do
         readyz=$(curl -sS -o /dev/null --max-time 5 -w '%{http_code} %{time_total}' \
@@ -448,6 +447,7 @@ main() {
         if [[ $code == 200 ]] &&
             awk -v t="$seconds" 'BEGIN { exit !(t * 1000 <= 250) }'; then
             recovered=$(($(date +%s%3N) - recover_start))
+            ((recovered >= 0 && recovered <= 60000)) || abort "readyz recovery outside receipt window"
             break
         fi
         (($(date +%s%3N) - recover_start < 60000)) ||

@@ -102,6 +102,21 @@ def smoke_cycles(reload4=(200, 205), *, neighbor_churn=False):
     return lines
 
 
+def live_cycles():
+    lines = []
+    for n, (start, replay) in enumerate(((45, "full"), (90, "partial"),
+                                         (135, "empty"), (210, "full")), 1):
+        wall = (int(T0.timestamp()) + start) * 1_000_000
+        for peer in (2, 3, 7):
+            for state in ("down", "up"):
+                lines.append(cline(start + 6, f"live_{state} round={n} peer={peer} wall_us={wall}"))
+                wall += 1_000_000
+        lines.append(cline(start + 6, f"live_round round={n} peers=16 replay={replay} "
+                                      "slow_bytes=1 stopped_bytes=2 queued_bytes=0 "
+                                      "wait_us=1000000 settle_us=5000000"))
+    return lines
+
+
 def smoke_rows():
     rows = []
     for i, elapsed in enumerate(range(0, 241, 30)):
@@ -385,6 +400,63 @@ class RsFlagshipAnalyzerContracts(unittest.TestCase):
         self.assertIn("not evaluated",
                       payload["gates"]["rss_late_slope_per_hour"]["note"])
 
+    def test_live_flaps_add_to_trips_without_relaxing_other_gates(self):
+        meta = smoke_meta(peers=16, total_prefixes=800, live_rounds=4, neighbor_churn=True)
+        cycles = smoke_cycles(neighbor_churn=True) + live_cycles()
+        rows = smoke_rows()
+        for row in rows:
+            age = int(row["elapsed_sec"])
+            row["established"] = "15" if age in (60, 210) else "16"
+            losses = sum(age >= start + offset for start in (45, 90, 135, 210)
+                         for offset in (0, 2, 4))
+            row["flaps_total"] = str(int(row["flaps_total"]) + losses)
+        result, payload = run_analyzer(rows, cycles, meta)
+        self.assertEqual(result.returncode, 0, (result.stderr, payload))
+        self.assertEqual(payload["gates"]["flap_budget"]["limit"], 14)
+        for delta in (13, 15):
+            rows[-1]["flaps_total"] = str(delta)
+            _, payload = run_analyzer(rows, cycles, meta)
+            self.assert_only_failure(payload, "flap_budget")
+
+    def test_live_evidence_must_match_the_ordered_plan(self):
+        rows = smoke_rows()
+        for row in rows:
+            row["established"] = "16"
+        rows[-1]["flaps_total"] = "14"
+        live = live_cycles()
+
+        def check(lines, **over):
+            meta = smoke_meta(peers=16, **over)
+            cycles = analyzer.parse_cycles(smoke_cycles() + lines)
+            result = analyzer.analyze(rows, cycles, meta, 3600)
+            self.assertEqual(result["verdict"], "fail")
+            self.assertFalse(result["gates"]["live_rounds"]["pass"])
+
+        check(live)
+        for rounds in (0, -1, None, True, "4", 3, 5):
+            with self.subTest(rounds=rounds):
+                check(live, live_rounds=rounds)
+        for lines in ([], live[:-1], live[1:], live + live[-1:], live[:2] + live[:2] + live[4:],
+                      [live[1], live[0], *live[2:]]):
+            check(lines, live_rounds=4)
+        for i, old, new in (
+            (0, "wall_us=", "wall_us=-"), (1, "peer=2", "peer=3"),
+            (0, "wall_us=", "wall_us=" + "9" * 400),
+            (2, live[2].split("=")[-1], live[0].split("=")[-1]),
+            (4, "round=1", "round=2"), (6, "peers=16", "peers=15"),
+            (13, "partial", "full"), (20, "empty", "partial"), (27, "full", "empty"),
+            (6, "slow_bytes=1", "slow_bytes=0"), (6, "stopped_bytes=2", "stopped_bytes=0"),
+            (6, "settle_us=5000000", "settle_us=5000001"), (6, " settle_us=5000000", ""),
+            (6, "wait_us=1000000", "wait_us=1000001"), (6, "wait_us=1000000", "wait_us="),
+            (6, "wait_us=", "wait_ms="), (6, "wait_us=", "wait_us=0 wait_us="),
+        ):
+            with self.subTest(i=i, new=new):
+                broken = live.copy()
+                broken[i] = broken[i].replace(old, new)
+                check(broken, live_rounds=4)
+        # At scale a stopped reader must also fill the daemon's writer.
+        check(live, live_rounds=4, total_prefixes=400_000)
+
     def test_each_reload_requires_one_complete_churn_cycle_in_order(self):
         meta = smoke_meta(neighbor_churn=True)
         lines = smoke_cycles(neighbor_churn=True)
@@ -622,6 +694,14 @@ class RsFlagshipAnalyzerContracts(unittest.TestCase):
         result, payload = run_analyzer(rows, smoke_cycles(), smoke_meta())
         self.assertEqual(result.returncode, 1)
         self.assertFalse(payload["gates"]["rss_peak_mb"]["pass"])
+
+    def test_reestablish_before_the_holddown_ends_fails(self):
+        base = [line for line in smoke_cycles() if " trip 2 " not in line]
+        for held, clean in ((20, True), (19, True), (18, False), (10, False)):
+            with self.subTest(held=held):
+                cycles = base + trip_block(2, 150, holddown=held)
+                _, payload = run_analyzer(smoke_rows(), cycles, smoke_meta())
+                self.assertEqual(payload["gates"]["trip_accounting"]["pass"], clean)
 
     def test_reestablish_over_bound_fails(self):
         cycles = []

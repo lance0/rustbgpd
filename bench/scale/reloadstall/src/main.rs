@@ -115,7 +115,7 @@
 //! iBGP-RR extensions (route-reflector flagship soak) — additive env
 //! vars; absent, the frozen eBGP route-server contract is untouched:
 //! - `RELOADSTALL_IBGP_RR_ASN`: 1..=65535 switches the stubs to iBGP
-//!   route-reflector-client mode: every stub OPENs with this shared
+//!   reflector mode (two non-clients): every stub OPENs with this shared
 //!   local AS (the daemon's ASN), announces with an EMPTY AS_PATH plus
 //!   LOCAL_PREF 100 (real-world iBGP origination; the daemon's
 //!   validator mandates only ORIGIN+AS_PATH inbound), and the initial
@@ -126,11 +126,9 @@
 //!   the fleet under the steady churn for this many seconds (the 24 h
 //!   soak window), with per-UPDATE event recording disabled to bound
 //!   memory, then run the terminal reflected-delivery verification:
-//!   every stub sends a Normal ROUTE_REFRESH and must complete its
-//!   full-table-minus-own-slice bitmap exactly from the daemon's
-//!   re-sent Adj-RIB-Out. Fail-closed throughout (any session drop or
-//!   parse error during the hold aborts). Requires
-//!   `RELOADSTALL_IBGP_RR_ASN`.
+//!   every stub requests its eligible table again. `RELOADSTALL_FLAGSHIP=1`
+//!   enables the shared inventory and scripted recoveries on both the
+//!   generator and driver, and is mandatory with `RELOADSTALL_IBGP_RR_ASN`.
 //!
 //! UPDATE-packing extension (small-message input shape) — additive env
 //! vars; absent, every stub keeps the frozen `NLRI_PER_MSG` packing:
@@ -233,6 +231,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{mpsc, watch};
 
+mod flagship;
 mod neighbor_churn;
 mod pacing_windows;
 mod recovery_mass_dirty;
@@ -999,6 +998,8 @@ struct Event {
 }
 
 struct Obs {
+    live: Mutex<flagship::Table>,
+    backlog: AtomicU32,
     events: Mutex<Vec<Event>>,
     /// cumulative base-space announced NLRI
     base_ann_total: AtomicU64,
@@ -1087,6 +1088,8 @@ async fn arm_reader_pacing(ctx: &Ctx, count: usize, pacing: ReaderPacing) {
 impl Obs {
     fn new() -> Self {
         Self {
+            live: Mutex::default(),
+            backlog: AtomicU32::new(0),
             events: Mutex::new(Vec::with_capacity(1 << 14)),
             base_ann_total: AtomicU64::new(0),
             established: AtomicBool::new(false),
@@ -1309,6 +1312,8 @@ async fn finish_fleet(
 }
 
 async fn finish_or_exit(stubs: Vec<Stub>, churn_tasks: Vec<tokio::task::JoinHandle<()>>) {
+    // Sessions now close one by one, and the rest see each source leave.
+    flagship::CLOSING.store(true, Ordering::Release);
     if let Err(error) = finish_fleet(stubs, churn_tasks, FLEET_FINISH_TIMEOUT).await {
         eprintln!("FAIL: final BGP fleet cleanup failed: {error}");
         std::process::exit(1);
@@ -2142,6 +2147,16 @@ fn replay_messages(ctx: &Ctx, i: u32, ipv6: bool) -> Vec<(Message, u32)> {
     if let (false, Some(tags)) = (ipv6, rs_control_tags::TAGS.get()) {
         return tags.announcements(ctx, i);
     }
+    if ipv6 && flagship::enabled() {
+        return if i == flagship::V6_SOURCE {
+            announce6_msgs(i, &[base_prefix6(0)])
+                .into_iter()
+                .map(|msg| (msg, 1))
+                .collect()
+        } else {
+            Vec::new()
+        };
+    }
     let (messages, sizes): (Vec<_>, Vec<_>) = if ipv6 {
         let prefixes = own_slice6(ctx, i);
         (
@@ -2361,6 +2376,7 @@ fn missing_family(open: &OpenMessage, required: &[(Afi, Safi)]) -> Option<(Afi, 
 /// Socket options a stub applies before connecting.
 #[derive(Clone, Copy, Default)]
 struct StubSocket {
+    flagship_peer: Option<u32>,
     receive_buffer: Option<usize>,
     require_extended: bool,
     /// Clamps the stub's own send segments (`TCP_MAXSEG`).
@@ -2414,6 +2430,14 @@ async fn open_stub_stream(
                 let mut b = buf.split_to(usize::from(total)).freeze();
                 match decode_message(&mut b, MAX_MESSAGE_LEN) {
                     Ok(Message::Open(peer_open)) => {
+                        if options
+                            .flagship_peer
+                            .is_some_and(|i| !flagship::negotiated(i, &peer_open))
+                        {
+                            return Err(StubOpenError::Fatal(format!(
+                                "flagship capability mismatch: {peer_open:?}"
+                            )));
+                        }
                         // An un-negotiated family is fatal, not retryable:
                         // its delivery could never be observed, so the run
                         // must not pretend the session counts.
@@ -2452,9 +2476,18 @@ async fn open_stub_stream(
                 )));
             }
         }
+        // Do not consume a coalesced first table or EOR after the OPEN.
         let mut tmp = [0u8; 4096];
+        let size = if options.flagship_peer.is_some() {
+            peek_message_length(&buf, MAX_MESSAGE_LEN)
+                .unwrap()
+                .map_or(HEADER_LEN, usize::from)
+                - buf.len()
+        } else {
+            tmp.len()
+        };
         let n = stream
-            .read(&mut tmp)
+            .read(&mut tmp[..size])
             .await
             .map_err(|e| StubOpenError::Retryable(format!("read: {e}")))?;
         if n == 0 {
@@ -2574,7 +2607,11 @@ async fn establish_stub(ctx: Arc<Ctx>, i: u32, rejoin: bool) -> Result<(Stub, u3
         0 => stub_asn(i),
         shared => shared,
     };
-    let mut open = stub_open(i, open_asn, dualstack());
+    let live = flagship::enabled();
+    let mut open = stub_open(i, open_asn, dualstack() || live);
+    if live {
+        flagship::open(&mut open, i, rejoin);
+    }
     let extended = ctx.pacing.as_ref().is_some_and(|f| f.extended_source(i));
     if extended {
         open.capabilities.push(Capability::ExtendedMessage);
@@ -2590,14 +2627,21 @@ async fn establish_stub(ctx: Arc<Ctx>, i: u32, rejoin: bool) -> Result<(Stub, u3
         &bytes,
         &ka,
         CONNECT_WINDOW,
-        required_families(dualstack()),
+        required_families(dualstack() || live),
         StubSocket {
+            flagship_peer: live.then_some(i),
+            // Loopback's 64 KiB segments let the kernel take a whole table. A
+            // small window and segment on the two slow readers push their
+            // backlog into the daemon's own writer.
+            receive_buffer: (live && matches!(i, 1 | 8)).then_some(16 * 1024),
+            segment_size: (live && matches!(i, 1 | 8)).then_some(1400),
             require_extended: extended,
-            ..Default::default()
         },
     )
     .await?;
-    if rejoin {
+    if live {
+        *ctx.obs[i as usize].live.lock().unwrap() = flagship::Table::new(&ctx, i, rejoin);
+    } else if rejoin {
         let sent_us = u64::try_from(open_sent.duration_since(ctx.t0).as_micros()).unwrap();
         *ctx.obs[i as usize].rejoin.lock().unwrap() = Some(RejoinProgress::new(&ctx, i, sent_us));
     }
@@ -2605,7 +2649,7 @@ async fn establish_stub(ctx: Arc<Ctx>, i: u32, rejoin: bool) -> Result<(Stub, u3
         .established
         .store(true, Ordering::Relaxed);
 
-    let track_rejoin = rejoin || ctx.converged_rejoin;
+    let track_rejoin = !live && (rejoin || ctx.converged_rejoin);
     Ok((start_stub(ctx, i, stream, track_rejoin), retries))
 }
 
@@ -2663,9 +2707,12 @@ fn start_stub(ctx: Arc<Ctx>, i: u32, stream: TcpStream, track_rejoin: bool) -> S
                         }
                         if let Some(churner) = churner_index(writer_ctx.n_peers, i) {
                             let written_at = now_us(&writer_ctx);
-                            if writer_ctx.churn_writes.lock().unwrap().is_some() {
+                            if flagship::enabled() || writer_ctx.churn_writes.lock().unwrap().is_some() {
                                 let family = churn_family(&msg, churner);
                                 if family != 0 {
+                                    if flagship::enabled() {
+                                        writer_ctx.churn_cycles.fetch_add(1, Ordering::Relaxed);
+                                    }
                                     if let Some(writes) = writer_ctx.churn_writes.lock().unwrap().as_mut() {
                                         writes.push((written_at, family));
                                     }
@@ -2715,6 +2762,24 @@ fn start_stub(ctx: Arc<Ctx>, i: u32, stream: TcpStream, track_rejoin: bool) -> S
                 result = async {
                     if !pacing.delay.is_zero() {
                         tokio::time::sleep_until(next_read).await;
+                        if flagship::enabled() {
+                            // The first bytes may be just BoRR. Re-sample without
+                            // consuming them until a stopped reader has a backlog.
+                            loop {
+                                let bytes = reader.peek(&mut tmp).await?;
+                                if bytes == 0 {
+                                    return Ok(0);
+                                }
+                                if pacing.bytes != 0 || bytes > 128 {
+                                    rctx.obs[i as usize].backlog.fetch_max(bytes as u32, Ordering::Release);
+                                    if pacing.bytes == 0 {
+                                        std::future::pending::<()>().await;
+                                    }
+                                    break;
+                                }
+                                tokio::time::sleep(pacing.delay).await;
+                            }
+                        }
                     }
                     reader.read(&mut tmp[..pacing.bytes]).await
                 } => result,
@@ -2783,7 +2848,7 @@ fn start_stub(ctx: Arc<Ctx>, i: u32, stream: TcpStream, track_rejoin: bool) -> S
                         // it and fail the run rather than silently skipping the
                         // UPDATE — a silent skip looks exactly like the daemon
                         // under-delivery this harness measures.
-                        let parsed = match u.parse(true, false, &[]) {
+                        let parsed = match u.parse(true, flagship::add_path(i), &[]) {
                             Ok(p) => p,
                             Err(e) => {
                                 eprintln!("stub {i} decode error on daemon UPDATE: {e}");
@@ -2791,6 +2856,16 @@ fn start_stub(ctx: Arc<Ctx>, i: u32, stream: TcpStream, track_rejoin: bool) -> S
                                 continue;
                             }
                         };
+                        if flagship::enabled() {
+                            rctx.obs[i as usize]
+                                .live
+                                .lock()
+                                .unwrap()
+                                .apply(&rctx, i, &parsed, ipv4_eor);
+                            if ibgp_rr_asn() != 0 && !rctx.record_events.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                        }
                         let [total_prefixes, total_prefixes6] = rctx.totals;
                         let mut nlri = split_unicast_families(&parsed);
                         if let Some(probe) = &rctx.wait_probe {
@@ -3031,12 +3106,23 @@ fn start_stub(ctx: Arc<Ctx>, i: u32, stream: TcpStream, track_rejoin: bool) -> S
                         }
                     }
                     Message::RouteRefresh(refresh) => {
+                        if flagship::enabled()
+                            && refresh.subtype() != rustbgpd_wire::RouteRefreshSubtype::Normal
+                        {
+                            rctx.obs[i as usize]
+                                .live
+                                .lock()
+                                .unwrap()
+                                .marker(&rctx, i, &refresh);
+                            continue;
+                        }
                         // Answer off-thread so the reader never blocks on a full
                         // writer channel while the daemon floods us. Bound it to
                         // one outstanding response per peer and family: a refresh
                         // storm must not spawn overlapping full-slice floods that
                         // duplicate announcements and skew the measurement.
-                        let ipv6 = dualstack() && refresh.afi_raw == Afi::Ipv6 as u16;
+                        let ipv6 = (dualstack() || flagship::enabled())
+                            && refresh.afi_raw == Afi::Ipv6 as u16;
                         if !admit_refresh(&rctx.obs[i as usize], ipv6) {
                             continue;
                         }
@@ -4100,6 +4186,7 @@ async fn run_trip_cycle(
     for observer in &ctx.obs {
         observer.expected_community.store(0, Ordering::Release);
     }
+    flagship::gone(Some(TRIP_MEMBER));
     // Arm withdraw tracking before the breach so no withdrawal is missed.
     arm_survivors(ctx, 1, ctx.per_peer, total, FLAP_TRACK_WITHDRAWS);
     println!(
@@ -4148,6 +4235,7 @@ async fn run_trip_cycle(
         .filter_map(|i| completion_us(ctx, i))
         .max()
         .map_or(f64::NAN, |tc| tc.saturating_sub(t_down) as f64 / 1e6);
+    flagship::gone(None);
     // Re-arm announce tracking before any reconnect can succeed so no
     // re-announce is missed.
     arm_survivors(ctx, 1, ctx.per_peer, total, FLAP_TRACK_ANNOUNCES);
@@ -4230,15 +4318,8 @@ async fn run_trip_cycle(
     println!("trip {trip} complete wall_us={} rss_mib={rss}", wall_us());
 }
 
-/// iBGP-RR soak phase (`RELOADSTALL_IBGP_RR_ASN` +
-/// `RELOADSTALL_IBGP_RR_HOLD_SECS`): hold the fleet under the steady
-/// churn for the whole window (fail-closed integrity check + one
-/// `rr_hold` status line per minute), then verify terminal reflected
-/// delivery: every observer re-requests the daemon's Adj-RIB-Out with a
-/// Normal ROUTE_REFRESH and must complete its full-table-minus-own-slice
-/// bitmap exactly. Churn prefixes (172.16+.x) sit outside the base
-/// space, so in-flight churn cannot advance or pollute the bitmaps.
-async fn run_ibgp_rr_soak(ctx: &Arc<Ctx>, stubs: &[Stub], hold_secs: u64, pid: i32) {
+/// Exercise recovery throughout the hold, then refresh the whole fleet.
+async fn run_ibgp_rr_soak(ctx: &Arc<Ctx>, stubs: &mut [Stub], hold_secs: u64, pid: i32) {
     let n_peers = ctx.n_peers;
     let total = n_peers * ctx.per_peer;
     let expected = u64::from(total - ctx.per_peer);
@@ -4253,6 +4334,10 @@ async fn run_ibgp_rr_soak(ctx: &Arc<Ctx>, stubs: &[Stub], hold_secs: u64, pid: i
     }
     let hold_start = Instant::now();
     let hold = Duration::from_secs(hold_secs);
+    let rounds =
+        u32::try_from(env_u64("RELOADSTALL_LIVE_ROUNDS", hold_secs.div_ceil(1800))).unwrap();
+    assert!(rounds > 0);
+    let mut completed = 0;
     loop {
         let elapsed = hold_start.elapsed();
         let up = ctx
@@ -4275,53 +4360,29 @@ async fn run_ibgp_rr_soak(ctx: &Arc<Ctx>, stubs: &[Stub], hold_secs: u64, pid: i
             ctx.churn_cycles.load(Ordering::Relaxed),
             rss_mib(pid)
         );
-        if elapsed >= hold {
+        let next = hold * completed / rounds;
+        if completed < rounds && elapsed >= next {
+            completed += 1;
+            flagship::round(ctx, stubs, completed).await;
+        } else if elapsed >= hold {
             break;
-        }
-        tokio::time::sleep((hold - elapsed).min(Duration::from_secs(60))).await;
-    }
-    // Terminal verification: re-arm the initial-convergence bitmap shape
-    // and ask the daemon to re-send its Adj-RIB-Out to every observer.
-    disarm_survivors(ctx, 0);
-    let mode = FLAP_TRACK_ANNOUNCES;
-    for (i, observer) in ctx.obs.iter().enumerate() {
-        let own_start = u32::try_from(i).unwrap() * ctx.per_peer;
-        let mut generation = observer.generation.lock().unwrap();
-        generation.reset(total, expected, own_start, ctx.per_peer);
-        drop(generation);
-        observer.flap_mode.store(mode, Ordering::Release);
-    }
-    println!("rr_terminal refresh wall_us={}", wall_us());
-    for (i, stub) in stubs.iter().enumerate() {
-        let msg = Message::RouteRefresh(RouteRefreshMessage::new(Afi::Ipv4, Safi::Unicast));
-        if stub.tx.send(msg.into()).await.is_err() {
-            eprintln!("FAIL: rr terminal refresh send failed for stub {i}");
-            std::process::exit(1);
+        } else {
+            tokio::time::sleep((next - elapsed).min(Duration::from_secs(60))).await;
         }
     }
-    wait_flap_completion(ctx, 0, 1, "rr-terminal").await;
-    let (up, parse_errors, min_unique, max_unique) = convergence_integrity(ctx);
-    if !convergence_integrity_valid(
-        n_peers as usize,
-        expected,
-        up,
-        parse_errors,
-        min_unique,
-        max_unique,
-    ) {
-        eprintln!(
-            "FAIL: rr terminal integrity check failed: unique={min_unique}..{max_unique} \
-             expected={expected}, sessions_up={up}/{n_peers}, parse_errors={parse_errors}"
-        );
+    let (min_unique, max_unique) = flagship::terminal(ctx, stubs, rounds).await;
+    let (up, parse_errors, _, _) = convergence_integrity(ctx);
+    if up != n_peers as usize || parse_errors != 0 {
+        eprintln!("FAIL: RR terminal sessions={up} parse_errors={parse_errors}");
         std::process::exit(1);
     }
-    disarm_survivors(ctx, 0);
     println!(
         "rr_terminal_receipt,peers={n_peers},prefixes={total},per_peer={},expected={expected},\
          min_unique={min_unique},max_unique={max_unique},sessions_up={up},\
-         parse_errors={parse_errors},churn_cycles={}",
+         parse_errors={parse_errors},churn_cycles={},wall_us={}",
         ctx.per_peer,
-        ctx.churn_cycles.load(Ordering::Relaxed)
+        ctx.churn_cycles.load(Ordering::Relaxed),
+        wall_us()
     );
 }
 
@@ -4417,6 +4478,10 @@ fn start_churn(no_churn: bool, stubs: &[Stub], ctx: &Arc<Ctx>) -> Vec<tokio::tas
             let mut announced = false;
             loop {
                 tick.tick().await;
+                if flagship::enabled() && flagship::held(c, announced) {
+                    announced = false;
+                    continue;
+                }
                 let msg = if announced {
                     withdraw_msg(&block)
                 } else {
@@ -4443,7 +4508,9 @@ fn start_churn(no_churn: bool, stubs: &[Stub], ctx: &Arc<Ctx>) -> Vec<tokio::tas
                         return;
                     }
                 }
-                cctx.churn_cycles.fetch_add(1, Ordering::Relaxed);
+                if !flagship::enabled() {
+                    cctx.churn_cycles.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }));
     }
@@ -4740,6 +4807,20 @@ fn main() {
         std::process::exit(2);
     });
     let ibgp_hold_secs = env_u64("RELOADSTALL_IBGP_RR_HOLD_SECS", 0);
+    let live = env_u64("RELOADSTALL_FLAGSHIP", 0) == 1;
+    assert!(
+        live || ibgp_rr.is_none(),
+        "RR soak requires RELOADSTALL_FLAGSHIP=1"
+    );
+    if live {
+        assert!(
+            n_peers >= 16
+                && total_all / n_peers >= 2
+                && total_all.is_multiple_of(n_peers)
+                && !no_churn
+        );
+        flagship::ENABLED.store(true, Ordering::Relaxed);
+    }
     if let Some(shared_as) = ibgp_rr {
         IBGP_RR_ASN.store(u32::from(shared_as), Ordering::Relaxed);
     }
@@ -5178,7 +5259,9 @@ fn main() {
         // exclude their extra announced prefixes (a member never depends on
         // receiving what it announces; grouped mode may legitimately
         // suppress those toward the best-path announcer).
-        let targets: Vec<u64> = ctx
+        let targets: Vec<u64> = if live {
+            (0..n_peers).map(|i| u64::from(flagship::expected(&ctx, i))).collect()
+        } else { ctx
             .extras
             .iter()
             .enumerate()
@@ -5188,14 +5271,13 @@ fn main() {
                 target - ctx.denied_to(i as u32).len() as u64
                     - rs_control_tags::TAGS.get().map_or(0, |tags| tags.suppressed[i].len() as u64)
             })
-            .collect();
+            .collect() };
         let targets6: Vec<u64> = (0..n_peers)
             .map(|i| u64::from(total6 - member_slice(total6, n_peers, i).1))
             .collect();
         let exact_initial = convergence_only || needs_first_exact_bitmap(reloads, flapstorm); // FIRST_EXACT_ARM:
-        // The iBGP-RR soak gates its initial convergence on the same
-        // exact bitmap (its terminal verification re-arms it later).
-        let exact_initial = exact_initial || ibgp_rr.is_some();
+        // Live flagships use the inventory, not the arrival-only tracker.
+        let exact_initial = exact_initial && !live;
         // Dual-stack always gates on the exact per-family bitmaps: a
         // combined announcement count could be met by one family alone.
         let exact_initial = exact_initial || dualstack();
@@ -5230,7 +5312,15 @@ fn main() {
                     stubs[i as usize].tx.send(m.into()).await.unwrap();
                 }
             }
-            if converged_rejoin {
+            if live && i == flagship::V6_SOURCE {
+                for msg in announce6_msgs(i, &[base_prefix6(0)]) {
+                    stubs[i as usize].tx.send(msg.into()).await.unwrap();
+                }
+            }
+            if live && i != 2 {
+                stubs[i as usize].tx.send(withdraw6_msg(&[]).into()).await.unwrap();
+            }
+            if converged_rejoin || (live && i != 2) {
                 stubs[i as usize].tx.send(withdraw_msg(&[]).into()).await.unwrap();
             }
         }
@@ -5243,7 +5333,9 @@ fn main() {
                 .obs
                 .iter()
                 .map(|observer| {
-                    if exact_initial {
+                    if live {
+                        observer.live.lock().unwrap().count()
+                    } else if exact_initial {
                         observer.generation.lock().unwrap().unique
                     } else {
                         observer.base_ann_total.load(Ordering::Relaxed)
@@ -5375,8 +5467,12 @@ fn main() {
                 rss_mib(pid)
             );
         } else {
+        if live {
+            flagship::full(&ctx, 0).await;
+        }
         println!(
-            "converged (>= {expected}/observer) at {:.1}s rss_mib={}",
+            "converged (>= {}/observer) at {:.1}s rss_mib={}",
+            targets.iter().min().unwrap(),
             ctx.t0.elapsed().as_secs_f64(),
             rss_mib(pid)
         );
@@ -5529,7 +5625,7 @@ fn main() {
 
         // --- iBGP-RR soak mode: churn hold + terminal refresh verify. ---
         if ibgp_rr.is_some() {
-            run_ibgp_rr_soak(&ctx, &stubs, ibgp_hold_secs, pid).await;
+            run_ibgp_rr_soak(&ctx, &mut stubs, ibgp_hold_secs, pid).await;
             println!("done rss_mib={}", rss_mib(pid));
             let parse_errors = ctx.parse_errors.load(Ordering::Relaxed);
             if parse_errors > 0 {
@@ -5719,6 +5815,7 @@ fn main() {
                     .expected_community
                     .store(expected_community, Ordering::Release);
             }
+            let parked = live.then(|| tokio::spawn(flagship::park_in_reload(r)));
             let expected_stable = usize::try_from(n_peers - changed_peers).unwrap();
             if let Some(cmd) = &reload_cmd {
                 // Matrix cells (BIRD/OpenBGPD) reload via a command, e.g.
@@ -6231,9 +6328,15 @@ fn main() {
                     exit_after_actor_rows(None, run_actor_max_us, Some(marker)).await;
                 }
             }
-            // Quiesce between cycles (soak mode overrides the historical 20 s
-            // to self-pace the whole window).
-            tokio::time::sleep(Duration::from_secs(cycle_quiesce_secs)).await;
+            let next_cycle = tokio::time::Instant::now() + Duration::from_secs(cycle_quiesce_secs);
+            if let Some(parked) = parked {
+                parked.await.unwrap();
+                for observer in &ctx.obs {
+                    observer.expected_community.store(0, Ordering::Release);
+                }
+                flagship::round(&ctx, &mut stubs, r).await;
+            }
+            tokio::time::sleep_until(next_cycle).await;
             if is_trip_slot(r, trip_every) {
                 // The trip resets survivor trackers. Disarm, then fail on
                 // anything this cycle latched after its last check.
@@ -6257,6 +6360,9 @@ fn main() {
                     trip_reestablish,
                 )
                 .await;
+                if live {
+                    flagship::full(&ctx, r).await;
+                }
             }
         }
 

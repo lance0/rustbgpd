@@ -6,13 +6,11 @@ run-soak-rr-flagship.sh and emits a JSON verdict against the
 precommitted gates in docs/soaks/soak-acceptance-gates.md (scenario 11):
 
   - minimum sample count (>= 0.9 x soak_seconds / sample_interval)
-  - session floor: every post-warmup sample fully Established (this
-    scenario has no deliberate teardowns, so there are no exceptions)
-  - flap budget exact: session-flap delta over the run == 0
-  - terminal reflected-delivery exact: the engine's
-    rr_terminal_receipt shows min_unique == max_unique == expected ==
-    run.json expected_nonself, all sessions up, zero parse errors —
-    the load-bearing correctness gate
+  - session floor: fully Established after warmup except one planned
+    teardown inside a recovery window
+  - flap budget exact: three per live round, otherwise zero
+  - terminal reflected-delivery exact: expected_nonself routes (one
+    source fewer for live non-clients), all sessions up, zero parse errors
   - churn-cycle floor: final churn_cycles >= run.json churn_cycle_floor
   - max-prefix flat: bgp_max_prefix_exceeded_total stays 0 (no bounds
     are configured; any latch is a spurious enforcement)
@@ -50,6 +48,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from flagship_daemon_log import analyze_daemon_log
+from flagship_live import session_gates
 
 REQUIRED = {
     "timestamp", "elapsed_sec", "rss_mb", "intern_size", "established",
@@ -135,6 +134,7 @@ def parse_cycles(lines: list[str]) -> dict:
     """Structured view of cycles.log: hold trace, terminal-window start
     marker, terminal receipt, readyz recovery record, abort records."""
     holds: list[dict[str, int]] = []
+    live = []
     receipts: list[dict[str, int]] = []
     aborts: list[str] = []
     terminal_start: Optional[float] = None
@@ -144,6 +144,9 @@ def parse_cycles(lines: list[str]) -> dict:
         if not m:
             continue
         body = m.group("body")
+        if body.startswith("live_"):
+            live.append(body)
+            continue
         if body.startswith("ABORT:"):
             aborts.append(body)
             continue
@@ -161,7 +164,7 @@ def parse_cycles(lines: list[str]) -> dict:
         r = RECEIPT_RE.match(body)
         if r:
             receipts.append(parse_receipt(r.group("fields")))
-    return {"holds": holds, "receipts": receipts, "aborts": aborts,
+    return {"holds": holds, "receipts": receipts, "aborts": aborts, "live": live,
             "terminal_start": terminal_start, "recoveries": recoveries}
 
 
@@ -179,7 +182,7 @@ def check_receipt(receipts: list[dict[str, int]], meta: dict) -> list[str]:
         "prefixes": meta["total_prefixes"],
         "per_peer": meta["routes_per_peer"],
         "expected": expected,
-        "min_unique": expected,
+        "min_unique": expected - (meta["routes_per_peer"] if "live_rounds" in meta else 0),
         "max_unique": expected,
         "sessions_up": meta["peers"],
         "parse_errors": 0,
@@ -209,25 +212,15 @@ def registration_wait_gate(rows: list[dict[str, str]],
 
 def analyze(rows: list[dict[str, str]], cycles: dict, meta: dict,
             min_slope_seconds: float) -> dict:
-    peers = meta["peers"]
-    warmup = meta["warmup_sec"]
-
     # Per-row series.
     elapsed = [float(r["elapsed_sec"]) for r in rows]
     rss = [float(r["rss_mb"]) for r in rows]
     intern = [int(r["intern_size"]) for r in rows]
-    established = [int(r["established"]) for r in rows]
-    flaps = [int(r["flaps_total"]) for r in rows]
+    stamps = [parse_ts(r["timestamp"]) for r in rows]
     msgs = [int(r["msgs_sent_total"]) for r in rows]
     exceeded = [int(r["max_prefix_exceeded_total"]) for r in rows]
     readyz_code = [int(r["readyz_code"]) for r in rows]
     readyz_ms = [float(r["readyz_ms"]) for r in rows]
-
-    floor_violations = [
-        {"elapsed_sec": row_elapsed, "established": established[i]}
-        for i, row_elapsed in enumerate(elapsed)
-        if row_elapsed >= warmup and established[i] != peers
-    ]
 
     receipt_defects = check_receipt(cycles["receipts"], meta)
 
@@ -263,8 +256,7 @@ def analyze(rows: list[dict[str, str]], cycles: dict, meta: dict,
     # recovered_ms line.
     terminal_start = cycles["terminal_start"]
     in_terminal = [
-        terminal_start is not None and parse_ts(r["timestamp"]) >= terminal_start
-        for r in rows
+        terminal_start is not None and stamp >= terminal_start for stamp in stamps
     ]
     readyz_hold_bad = sum(
         1 for i, (code, ms) in enumerate(zip(readyz_code, readyz_ms))
@@ -298,16 +290,7 @@ def analyze(rows: list[dict[str, str]], cycles: dict, meta: dict,
             "limit": expected_samples,
             "pass": len(rows) >= expected_samples,
         },
-        "session_floor": {
-            "value": {"violations": len(floor_violations),
-                      "first": floor_violations[:5]},
-            "pass": not floor_violations,
-        },
-        "flap_budget": {
-            "value": (flaps[-1] - flaps[0]) if flaps else None,
-            "limit": 0,
-            "pass": bool(flaps) and flaps[-1] - flaps[0] == 0,
-        },
+        **session_gates(meta, cycles["live"], rows, elapsed, stamps),
         "terminal_delivery_exact": {
             "value": {"receipt": cycles["receipts"][:1],
                       "defects": receipt_defects},

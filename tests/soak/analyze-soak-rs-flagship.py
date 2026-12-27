@@ -8,14 +8,14 @@ precommitted gates in docs/soaks/soak-acceptance-gates.md (scenario 10):
 
   - minimum sample count (>= 0.9 x soak_seconds / sample_interval)
   - session floor: every post-warmup sample fully Established, except the
-    designated member inside declared trip windows
+    one planned teardown inside a trip or recovery window
   - reload accounting exact: issued == barrier-verified complete,
     complete >= 0.9 x planned
   - trip accounting exact: executed == planned, full evidence chain per
     cycle (breach counter, hold-down countdown, bounded re-establish,
     headroom sanity), zero unexpected latch-offs
   - exceeded-counter exact: final bgp_max_prefix_exceeded_total == trips
-  - flap budget exact: session-flap delta == trips (one per teardown)
+  - flap budget exact: session-flap delta == trips + 3 per live round
   - counter monotonicity: bgp_messages_sent_total never decreases
   - readyz availability: fewer than 3 consecutive samples that miss
     200 within 250 ms; counts and first 20 breaches reported either way;
@@ -84,6 +84,7 @@ from pathlib import Path
 from typing import Optional
 
 from flagship_daemon_log import analyze_daemon_log
+from flagship_live import session_gates
 from management_plane_load import doctor_failed_checks
 
 REQUIRED = {
@@ -115,6 +116,8 @@ REGISTRATION_WAIT_LIMIT_SEC = 300
 # The endpoint remains unchanged; isolated breaches are still reported.
 READYZ_CONSECUTIVE_LIMIT = 3
 REESTABLISH_GRACE_SEC = 60
+# cycles.log stamps are whole seconds, so a full hold-down can read 1 s short.
+HOLDDOWN_STAMP_SEC = 1
 MANAGEMENT_OPERATIONS = (
     "metrics", "neighbor", "policy_stats", "rib_prefix", "doctor",
 )
@@ -831,6 +834,7 @@ def parse_cycles(lines: list[str]) -> dict:
     reload_complete: dict[int, float] = {}
     # Keep the order and multiplicity that the timestamp maps discard.
     reload_events: list[str] = []
+    live = []
     trips: dict[int, dict] = {}
     aborts: list[str] = []
     sample_scrape_failures = 0
@@ -840,6 +844,9 @@ def parse_cycles(lines: list[str]) -> dict:
             continue
         ts = parse_ts(m.group("ts"))
         body = m.group("body")
+        if body.startswith("live_"):
+            live.append(body)
+            continue
         if body.startswith("sample scrape failed"):
             sample_scrape_failures += 1
             continue
@@ -893,6 +900,7 @@ def parse_cycles(lines: list[str]) -> dict:
         "reload_issued": reload_issued,
         "reload_complete": reload_complete,
         "reload_events": reload_events,
+        "live": live,
         "trips": trips,
         "aborts": aborts,
         "sample_scrape_failures": sample_scrape_failures,
@@ -921,6 +929,8 @@ def check_trip(n: int, trip: dict, meta: dict) -> list[str]:
         bound = meta["trip_restart_seconds"] + REESTABLISH_GRACE_SEC
         if held > bound:
             defects.append(f"re-establish took {held:.0f}s > {bound}s bound")
+        if held < meta["trip_restart_seconds"] - HOLDDOWN_STAMP_SEC:
+            defects.append(f"re-established after {held:.0f}s, before the hold-down ended")
     if "usage" in trip:
         if trip["usage"] != meta["routes_per_peer"]:
             defects.append(f"usage={trip['usage']} != routes_per_peer")
@@ -950,8 +960,6 @@ def registration_wait_gate(rows: list[dict[str, str]],
 
 def analyze(rows: list[dict[str, str]], cycles: dict, meta: dict,
             min_slope_seconds: float) -> dict:
-    peers = meta["peers"]
-    warmup = meta["warmup_sec"]
     planned_reloads = meta["planned_reloads"]
     planned_trips = meta["planned_trips"]
     grace = meta["sample_interval_sec"]
@@ -968,28 +976,11 @@ def analyze(rows: list[dict[str, str]], cycles: dict, meta: dict,
     elapsed = [float(r["elapsed_sec"]) for r in rows]
     rss = [float(r["rss_mb"]) for r in rows]
     intern = [int(r["intern_size"]) for r in rows]
-    established = [int(r["established"]) for r in rows]
-    flaps = [int(r["flaps_total"]) for r in rows]
     msgs = [int(r["msgs_sent_total"]) for r in rows]
     exceeded = [int(r["max_prefix_exceeded_total"]) for r in rows]
     readyz_code = [int(r["readyz_code"]) for r in rows]
     readyz_ms = [float(r["readyz_ms"]) for r in rows]
     stamps = [parse_ts(r["timestamp"]) for r in rows]
-
-    def in_trip_window(ts: float) -> bool:
-        return any(lo <= ts <= hi for lo, hi in trip_windows)
-
-    floor_violations = []
-    for i, row_elapsed in enumerate(elapsed):
-        if row_elapsed < warmup:
-            continue
-        if established[i] == peers:
-            continue
-        if established[i] == peers - 1 and in_trip_window(stamps[i]):
-            continue
-        floor_violations.append(
-            {"elapsed_sec": row_elapsed, "established": established[i]}
-        )
 
     issued = len(cycles["reload_issued"])
     complete = len(cycles["reload_complete"])
@@ -1060,11 +1051,8 @@ def analyze(rows: list[dict[str, str]], cycles: dict, meta: dict,
             "limit": expected_samples,
             "pass": len(rows) >= expected_samples,
         },
-        "session_floor": {
-            "value": {"violations": len(floor_violations),
-                      "first": floor_violations[:5]},
-            "pass": not floor_violations,
-        },
+        **session_gates(meta, cycles["live"], rows, elapsed, stamps,
+                        trips=len(executed_trips), trip_windows=trip_windows),
         "reload_accounting": {
             "value": {"issued": issued, "complete": complete,
                       "planned": planned_reloads},
@@ -1080,11 +1068,6 @@ def analyze(rows: list[dict[str, str]], cycles: dict, meta: dict,
             "value": exceeded[-1] if exceeded else None,
             "limit": len(executed_trips),
             "pass": bool(exceeded) and exceeded[-1] == len(executed_trips),
-        },
-        "flap_budget": {
-            "value": (flaps[-1] - flaps[0]) if flaps else None,
-            "limit": len(executed_trips),
-            "pass": bool(flaps) and flaps[-1] - flaps[0] == len(executed_trips),
         },
         "msgs_sent_monotone": {
             "value": {"breaks": monotone_breaks},
