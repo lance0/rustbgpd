@@ -34,8 +34,8 @@ for affected operators and needs migration guidance.
 | **Stable** | `route-server-unicast` — IPv4/IPv6 unicast route server | Control-plane route-server operation, RFC 7947 transparency, Add-Path and proven per-client-best path-hiding mitigation, RPKI/ASPA policy, Roles/OTC, policy explain/test/stats, and the inventoried management/observability surfaces. |
 | **Stable** | `route-reflector-unicast` — IPv4/IPv6 unicast route reflector | Control-plane reflection, Add-Path where negotiated, ORR where configured, policy, and the inventoried management/observability surfaces. |
 | **Scoped RR-only** | `route-reflector-bgp-ls` — BGP-LS / BGP-LS VPN | Receive, reflect, query, and ORR topology input. No local topology origination or general link-state controller promise. |
-| **Scoped RR-only** | `route-reflector-l3vpn` — VPNv4/VPNv6 | Route reflection and controller-feed use only. No PE VRF import, CE attachment, MPLS forwarding, or dataplane programming promise. |
-| **Scoped RR-only** | `route-reflector-labeled-unicast` — IPv4/IPv6 labeled-unicast | Receive, reflect, and query. Labels are not installed in a forwarding plane. |
+| **Scoped RR-only** | `route-reflector-l3vpn` — VPNv4/VPNv6 | Single-label reflection and controller-feed use only. No PE VRF import, CE attachment, MPLS forwarding, or dataplane programming promise. |
+| **Scoped RR-only** | `route-reflector-labeled-unicast` — IPv4/IPv6 labeled-unicast | Receive, query, and [single-label reflection](rfc-notes.md#rfc-8277--label-stacks-on-labeled-unicast-and-vpn-routes). Labels are not installed in a forwarding plane. |
 | **Scoped RR-only** | `route-reflector-rtc` — RT-Constrain | Receive, reflect, query, and VPN export membership within the RR boundary. |
 | **Scoped RR-only** | `route-reflector-evpn` — EVPN Types 1–5 | Receive, reflect, and query through the [type-filtered best and peer views](#evpn-route-reflector-boundary). No local EVI, Ethernet segment, VTEP, IRB, or dataplane promise. |
 | **Stable** | `flowspec-controller` — IPv4/IPv6 FlowSpec controller backend | Local origination, retained local-intent reconciliation, selected routes, and committed post-export-policy advertised views through the inventoried controller RPCs (`AddFlowSpec`, `DeleteFlowSpec`, `ListFlowSpecRoutes`), plus the lease and guarded-mutation RPCs in [Injection lease lifecycle](#injection-lease-lifecycle) and [Guarded FlowSpec mutations](#guarded-flowspec-mutations). Receive-side validation and dataplane enforcement remain outside this role. |
@@ -302,6 +302,10 @@ destination. Best permits only `source_peer_filter`, selecting the winner's
 source; an unknown source returns an empty page, while an unknown received or
 advertised neighbor returns `NOT_FOUND`. Labeled-unicast remains separate
 from unicast `ListRoutesRequest`.
+
+To inspect a peer's RT-Constrain membership, use `RECEIVED` for that peer
+and follow the page tokens. An accepted membership counts even if another
+peer won `BEST` for that NLRI.
 
 These calls and the bounded EVPN calls below default `page_size` to 100 and
 clamp values above 1000 to 1000. They clone only the page's rows, but still

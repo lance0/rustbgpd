@@ -372,7 +372,7 @@
           "default": "refuse"
         },
         "reconnect_interval": {
-          "description": "Seconds between reconnect attempts. Default 30.",
+          "description": "Maximum retry delay in seconds. Default 30.",
           "type": "integer",
           "format": "uint64",
           "default": 30,

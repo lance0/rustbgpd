@@ -5,11 +5,10 @@
 This recipe builds a control-plane-only VPNv4/VPNv6 route reflector.
 
 **When this is you:** Your PE fleet exchanges VPNv4/VPNv6 routes.
-These use SAFI 128, and you want the reflector out of the
-vendor-appliance business — reflect with RD, MPLS label stack, next-hop,
-and Route Targets preserved verbatim, and only send each PE the routes
-whose RTs it actually imports (RFC 4684 RT-Constrain). Scope honesty up
-front: this is the **route-reflector / controller-feed slice only**
+The reflector exports single-label VPN routes (SAFI 128) with their RD,
+MPLS label, next hop and Route Targets. Use RT-Constrain (RFC 4684) to
+limit each PE's feed to its advertised interests. This recipe covers
+**route reflection and controller feeds only**
 ([ADR-0077](../adr/0077-mpls-vpn-bgpls-address-family-boundary.md)).
 rustbgpd does no VRF import, no MPLS label forwarding, no CE-facing
 attachment circuits — the PEs keep their dataplane; the RR moves
@@ -20,7 +19,7 @@ routes.
 family/peer-scoped API and sink views, field-equal NLRI, and same-path RFC
 4456 attributes vs GoBGP), M75 (RT-Constrain filtering: strict
 empty-membership, widen/narrow without session reset, and the
-non-RTC-peer full-table rule), M77 (GR/LLGR stale preservation for the
+absence of RT filtering for a non-RTC peer), M77 (GR/LLGR stale preservation for the
 VPN and RTC families — RTC membership survives a PE restart, so no
 VPN blackout at re-establish), and the
 [VPN scale receipt](../perf/scale-receipt-2026-07.md) (Scenario E):
@@ -83,9 +82,8 @@ remote_asn = 65000
 description = "pe-2"
 peer_group = "pe-clients"
 
-# A consumer WITHOUT "rtc" on purpose: a peer that has not negotiated
-# SAFI 132 must receive the full unfiltered VPN table (RFC 4684 rule;
-# M75 pins it). This is the controller/analytics-feed shape.
+# A controller without SAFI 132 skips RT filtering. Other export
+# checks still apply, including the single-label limit.
 [[neighbors]]
 address = "10.0.0.100"
 remote_asn = 65000
@@ -114,10 +112,15 @@ The VPN table and the membership driving the filter:
 ```console
 $ rbgp rib vpn                          # VPNv4/VPNv6: RD, prefix, label, RTs
 $ rbgp rib vpn -a vpnv6                 # VPNv6 only
-$ rbgp rib rtc                          # RT-Constrain NLRIs per peer
-$ rbgp rib rtc --neighbor 10.0.0.11     # what pe-1 says it imports
+$ rbgp rib rtc                          # selected RT-Constrain routes
+$ rbgp rib rtc received 10.0.0.11       # accepted memberships from pe-1
 $ rbgp rib vpn advertised 10.0.0.12 -a vpnv4   # committed VPNv4 export toward pe-2
 ```
+
+For `received` and `advertised`, repeat the command with `--page-token TOKEN`
+for each next page token until none remains. `--neighbor` on the best view
+filters winners by source. Two PEs can advertise the same membership and
+both receive matching routes even though only one wins.
 
 The committed VPN export toward a PE is `rbgp rib vpn advertised PEER`
 (narrow it with `-a vpnv4|vpnv6` and `--rd`); the unicast
@@ -129,12 +132,17 @@ RT-membership gate:
 $ rbgp rib --prefix 10.1.0.0/24 advertised 10.0.0.12 --explain --rd 65000:1
 ```
 
-Toward an RTC peer the route passes `rt_membership` only when its RTs
-intersect that peer's membership; toward `controller-feed`, which did not
-negotiate RT-Constrain, the gate reports `n/a` and export is unfiltered.
-Matching uses the RT prefix bits independently of the membership's origin
-AS. A /32 membership accepts any RT; only the default /0 also accepts a
-route with no RT. Empty membership accepts no routes.
+For an RTC peer, `rt_membership` checks for a matching RT prefix,
+ignoring the membership's origin AS. A /32 matches any RT. The default
+/0 passes every route, even one with no RT. Empty membership passes
+nothing. For `controller-feed`, the gate reports `n/a`: only RT filtering
+is skipped.
+
+rustbgpd does not negotiate Multiple Labels. It withholds routes with
+more than one label from all peers, including `controller-feed`. If a
+multi-label route replaces a previously advertised route, the reflector
+withdraws the old copy. Compare `rbgp rib vpn received PEER` at the source
+with the advertised view toward the destination.
 For the full outbound view, capture a BMP `rib_out_post` stream
 ([monitoring feed](monitoring-feed.md)).
 
@@ -158,29 +166,29 @@ track table growth as VPNs are provisioned.
 ## Failure modes
 
 **A PE gets no VPN routes although its session is Established.**
-First suspect: empty RTC membership — strict fail-closed is the
-designed behavior, not a bug. Check what the PE has advertised:
+Check `Negotiated Families` for the VPN family and `rtc`, then inspect
+the memberships the RR accepted from this PE:
 
 ```console
-$ rbgp rib rtc --neighbor 10.0.0.11
+$ rbgp neighbor 10.0.0.11
+$ rbgp rib rtc received 10.0.0.11
 ```
 
-Empty output = the PE negotiated SAFI 132 but announced no RT
-membership; fix the PE's VRF import config (or its RTC default-route
-origination). Confirm with the VPN export ladder, which includes the
-RT-membership gate:
+If the PE negotiated RTC but the RR holds no accepted memberships,
+check the PE's VRF import settings, RTC origination and the RR's import
+policy. Without RTC, look at the other export checks:
 
 ```console
 $ rbgp rib --prefix 10.1.0.0/24 advertised 10.0.0.11 --explain --rd 65000:1
 ```
 
-A STOP at `rt_membership` names exactly this condition. The VPN ladder runs
+A STOP at `rt_membership` means no membership matched this route. The VPN ladder runs
 `family → best_route → llgr → rt_membership → split_horizon → rr_reflection →
 export_policy → adj_rib_out`; a well-known-community suppression stops
 before `export_policy`.
 
-**The controller feed receives "too much".** By design: no SAFI 132
-negotiated → full table. If the consumer should be filtered, negotiate
+**The controller feed receives "too much".** Without SAFI 132 the RR
+does not filter by RT. To limit the feed, negotiate
 `rtc` on that peer and advertise membership from its side.
 
 **Stale VPN routes after a PE restart.** Bounded by the GR window then
@@ -190,7 +198,7 @@ resumes without a blackout when the PE returns (M77). If a PE never
 returns, both the routes and its membership expire with LLGR.
 
 **A VRF is torn down on a PE but its routes linger on other PEs.**
-Check what the RR still holds from that PE with `rbgp rib vpn --neighbor <pe>`
+Check what the RR still holds from that PE with `rbgp rib vpn received <pe>`
 (`-a vpnv4` or `-a vpnv6` to narrow). VPN routes have no route-event history,
 so confirm the withdraw arrived with a BMP `rib_in_pre` collector or the PE's
 logs.

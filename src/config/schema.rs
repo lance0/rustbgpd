@@ -629,7 +629,7 @@ pub struct BmpConfig {
 pub struct BmpCollector {
     /// Collector endpoint as `host:port`.
     pub address: String,
-    /// Seconds between reconnect attempts. Default 30.
+    /// Maximum retry delay in seconds. Default 30.
     #[serde(default = "default_bmp_reconnect")]
     #[schemars(range(min = 1))]
     pub reconnect_interval: u64,

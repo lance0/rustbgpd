@@ -184,16 +184,15 @@ export_chain = ["rs-transparent-export"]
 # Add-Path-capable member: receives up to the eight best export-permitted
 # candidates, subject to configured and negotiated Paths-Limit, and runs
 # its own best-path selection (the preferred path-hiding mitigation).
-# Add-Path send places the member on the per-peer distribution path
-# (the add_path_send fallback reason); per_client_best members and
-# members using neither mitigation share update groups (ADR-0126).
+# Negotiated Add-Path send uses per-peer distribution. Without it,
+# otherwise eligible members group by selection mode (ADR-0126).
 [[neighbors]]
 address = "198.51.100.2"
 remote_asn = 64501
 description = "member-alpha"
 hold_time = 90
 families = ["ipv4_unicast"]
-route_server_client = true     # transparent: no AS prepend, NEXT_HOP preserved
+route_server_client = true     # no automatic RS ASN prepend or NEXT_HOP rewrite
 # Optional member-compatibility boundary: discard MED after safety checks and
 # before import policy. Watch bgp_path_attribute_discarded_total{type_code="4"};
 # a config change purge-resets the session so no old-normalized route survives.
@@ -259,11 +258,21 @@ implementation choice, not an RFC requirement.
 Evaluation follows the deny-specific ladder: a target-specific "do not
 announce" always suppresses; otherwise "announce to no one" suppresses
 unless a target-specific "announce to" overrides it; otherwise the
-route is announced. Prepending inserts the *announcing member's* own
-leftmost ASN (the RS stays transparent and never inserts its own). The
-largest target-specific count wins; only when no target-specific prepend
-exists does the largest global target-zero count apply. Acted-on control
-communities are scrubbed from the outbound announcement: standard communities
+route is announced. The largest target-specific prepend count wins.
+If none applies, use the largest global target-zero count.
+
+Control prepends repeat the announcing member's leftmost ASN from
+before export policy. Those copies come first, followed by any explicit
+export-policy prepend and then the original path. For an incoming path
+`65010 64510` toward AS 65001:
+
+| Prepend request | Outgoing AS_PATH |
+|---|---|
+| Export policy adds `64496` | `64496 65010 64510` |
+| Member sends `RS:102:65001` | `65010 65010 65010 64510` |
+| Both | `65010 65010 64496 65010 64510` |
+
+The server strips control communities from the announcement: standard communities
 administered by `0` or `RS` (the `0xFFFF____` well-known space is
 never touched) and large communities `RS:{0,1,101,102,103}:*`.
 Informational large communities under the RS ASN with other function
@@ -459,7 +468,7 @@ Prometheus (`prometheus_addr`, `/metrics`; dashboards in
 | `sum without (afi) (bgp_rpki_vrps)` | per-target IPv4 + IPv6 total; non-zero once the RTR cache syncs (`rbgp doctor` warns when configured caches have no visible VRPs) |
 | `bgp_update_group_fallback_peers` | ≥ your Add-Path send member count (Add-Path distributes per-peer; shareable-chain unicast-only `per_client_best` members group instead, ADR-0126) |
 | `bgp_update_group_runner_up_entries` | tracks announcement overlap across per-client-best groups (O(overlapped prefixes)); a climb toward the table size means heavy overlap, never member-count growth |
-| `bgp_rib_outbound_registered_peers` | = established member count |
+| `bgp_rib_outbound_registered_peers` | outbound registrations; expect the established peer count in steady state, including non-members |
 | `bgp_policy_generation_loaded_timestamp_seconds` | recent — ages past your render/SIGHUP cadence when the filter pipeline is stuck; see "Policy artifact freshness" in [`operations.md`](../reference/operations.md) for the alert expressions |
 
 Groups of one are the silent degradation shape: distinct per-member
@@ -539,12 +548,12 @@ member's own export policy denies the single best path. In `single-best`
 mode this is correct RFC 7947 behavior — the prefix is legitimately
 withheld. If the member can't do Add-Path and you want it to see the
 next-best permitted candidate instead, set `per_client_best = true` on
-it (with a shareable export chain and a unicast-only session it stays
-update-grouped, shown as `group:N`; VPN/RTC sessions keep the
-`per_client_best` fallback reason).
+it. Shareable unicast-only sessions can group (`group:N`); VPN/RTC
+sessions use per-peer export. The detail view gives one fallback reason:
+`policy_peer_context`, for example, takes precedence over `per_client_best`.
 
-**A member's AS or your route-server ASN shows up in an AS_PATH.**
-Transparency broke. Confirm `route_server_client = true` on the member —
+**Unexpected prepends in AS_PATH.** Check the member's control communities
+and your export policy first. Confirm `route_server_client = true` on the member —
 without it, the route server prepends its own ASN and rewrites NEXT_HOP
 like an ordinary eBGP speaker. Some stacks also reject the transparent
 first-AS (the neighbor AS isn't first in the path); disable first-AS

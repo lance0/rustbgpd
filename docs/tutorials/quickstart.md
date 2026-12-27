@@ -339,8 +339,8 @@ rbgp reload
 # bundle and marks daemon.reachable as failed.
 rbgp doctor
 
-# Graceful shutdown: writes the GR marker and notifies peers. On a terminal
-# it asks for confirmation first; --yes skips the prompt.
+# Shut down and notify peers. With GR enabled, the daemon tries to write
+# a restart marker. On a terminal, --yes skips the confirmation prompt.
 rbgp shutdown --yes
 
 # Remove the test peer.

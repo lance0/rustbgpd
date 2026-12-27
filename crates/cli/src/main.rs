@@ -552,6 +552,10 @@ enum Command {
     },
 
     /// Manage FlowSpec routes
+    ///
+    /// Listings request 1,000 rules per page. If a rule change interrupts
+    /// the walk, the CLI starts over (three attempts total). A failed
+    /// walk prints no rules.
     Flowspec {
         #[command(subcommand)]
         action: Option<FlowspecAction>,
@@ -889,6 +893,9 @@ enum ConfigAction {
     },
 
     /// Show pending or last confirmed-transaction lifecycle state
+    ///
+    /// Pending with a zero timeout and deadline means the daemon is still
+    /// applying the change. Wait for the confirmation window before confirming.
     Status,
 
     /// Show the latest process-local SIGHUP outcome and bounded effect receipt
@@ -1882,8 +1889,8 @@ enum RibAction {
         /// filtered-route view; [policy.reject_retention])
         #[arg(long, conflicts_with = "count")]
         rejected: bool,
-        /// Show every unicast route import policy was given, accepted or
-        /// rejected, with its received attributes (needs retain_pre_policy)
+        /// Show retained unicast routes before import policy, including rejects (requires retain_pre_policy).
+        /// Human output streams pages. Discard partial output on error, or use --json to wait for all pages.
         #[arg(long, conflicts_with_all = ["count", "age", "rejected"])]
         pre_policy: bool,
         /// Return at most this many routes without walking the full table (1-1000)
@@ -2049,7 +2056,7 @@ enum RibAction {
     /// Show RT-Constrain routes (RFC 4684, single IPv4 family)
     #[command(name = "rtc")]
     Rtc {
-        /// Neighbor IP address filter
+        /// Filter best routes by source. Use `rtc received PEER` for the peer's subscriptions.
         #[arg(long = "neighbor", value_name = "NEIGHBOR")]
         peer: Option<String>,
         #[command(subcommand)]
@@ -2313,7 +2320,7 @@ struct FamilyPageArgs {
     /// Maximum rows in the page (default 100 for peer views and filtered queries).
     #[arg(long = "limit", global = true, value_parser = clap::value_parser!(u32).range(1..=1000))]
     page_size: Option<u32>,
-    /// Opaque continuation token; restart after a route table change.
+    /// Opaque token from the previous page. Continue with the same filters on the live table.
     #[arg(id = "family_page_token", long = "page-token", global = true)]
     page_token: Option<String>,
 }
@@ -2411,7 +2418,7 @@ struct EvpnPeerViewArgs {
         value_parser = clap::value_parser!(u32).range(1..=1000)
     )]
     page_size: u32,
-    /// Opaque continuation token from the preceding page; restart after a table change.
+    /// Opaque token from the previous live page. Keep the same peer and filters.
     #[arg(long)]
     page_token: Option<String>,
 }

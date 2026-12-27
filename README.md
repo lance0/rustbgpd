@@ -42,8 +42,9 @@ are covered by the narrow v1 contract.
 ### Route reflector
 
 IPv4/IPv6 unicast under the narrow v1 contract. VPN, labeled-unicast,
-RT-Constrain, and BGP-LS reflection have separate, scoped support. EVPN
-Types 1–5 reflection has a
+RT-Constrain, and BGP-LS reflection have separate, scoped support. For VPN
+and labeled-unicast reflection, use a single label. The daemon withholds
+routes with multiple labels from all peers. EVPN Types 1–5 reflection has a
 [scoped RR-only v1 role](docs/reference/v1-stable-contract.md#evpn-route-reflector-boundary);
 Type 6 SMET relay, VTEP, IRB, and multi-homing remain alpha.
 

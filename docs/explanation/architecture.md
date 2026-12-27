@@ -404,14 +404,17 @@ Daemon restart-required fields stay pinned to their live values on every route.
 1. SIGINT, SIGTERM, the `Shutdown` gRPC RPC, or an unexpected supervised
    component exit triggers shutdown. Mutation admission closes and any owned
    runtime-config operation settles first.
-2. The optional warm checkpoint and GR restart marker are published.
+2. The daemon attempts the optional warm checkpoint and, when Graceful
+   Restart is enabled, writes a restart marker. If a write naming a checkpoint
+   fails, it tries again without the checkpoint reference.
 3. The RIB sends the withdrawals its clients are still owed; the daemon waits
    up to five seconds for it to accept the request.
 4. EVPN originators drain and locally originated IMET routes are swept while
    BGP sessions are still up.
-5. The restart marker is written again, so that its time starts now. The
-   PeerManager `Shutdown` command sends NOTIFICATION/Cease (Administrative
-   Shutdown) and tears the peer sessions down.
+5. If the daemon saw a new marker at step 2, it tries to renew it before
+   closing sessions. PeerManager sends Cease (Administrative Shutdown)
+   except to plain GR neighbors on a prepared restart with a renewed marker.
+   Without renewal, even a prepared restart sends Cease to all neighbors.
 6. BLACKHOLE discard routes, general FIB routes, BFD sessions, and the EVPN
    Linux dataplane drain.
 7. The BMP manager sends Termination messages to collectors and drains.

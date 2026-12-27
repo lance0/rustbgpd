@@ -1289,6 +1289,25 @@ resolved.
 
 ## Limitations (by design, not bugs)
 
+- **ASPA revalidation and scoped route lookups share a process limit.**
+  The daemon remembers up to 65,535 route source contexts, including the
+  default. Each distinct combination of neighbor ASN, local BGP role and
+  (for a scoped neighbor) interface uses one entry. Disconnecting or
+  deleting a neighbor does not free it. Existing combinations still work
+  when the table fills.
+
+  On the first combination that does not fit, rustbgpd logs
+  `route source context table is full` once. For these new combinations,
+  ingress still checks ASPA, but the RIB keeps the stored verdict when
+  cache data changes. A path can still rank as `Valid` after a provider
+  authorization is withdrawn. Routes from affected IPv6 link-local
+  neighbors also lack the source interface, so scoped selectors miss them.
+
+  **What to do:** restart the daemon to clear the table and relearn the
+  routes. A session reset alone does not free entries. If the active
+  combinations exceed the limit, split the neighbors across daemon
+  processes. See [ASPA re-evaluation](aspa-conformance.md#received-path-and-import-policy).
+
 - **A new RTBH route can reach a peer in recovery fallback only at the end of
   selection deferral.** This needs an active RFC 4724 selection deferral in
   an IPv4 or IPv6 unicast family the peer negotiated, a peer in update-group
@@ -1441,6 +1460,10 @@ resolved.
   tail demotion rule fires only on EBGP peers. The current EBGP gate
   compares the configured `remote_asn` with the local ASN; clients of an
   accept-any dynamic range always count as EBGP.
+  The rule sets `LOCAL_PREF` to zero. A draining path can still win:
+  LLGR staleness and validation come first, and another path can also
+  have zero preference. Check the selected paths and the traffic shift
+  before disabling the session.
   This is correct for traditional EBGP/iBGP topologies (which is all
   rustbgpd supports today). RFC 5065 support is rejected under the
   current roadmap. If a future recorded decision revives confederations,
@@ -1661,14 +1684,17 @@ resolved.
   foreign neighbor entry to clear the wait.
 - **Family scope is still limited.** MP-BGP supports AFI/SAFI negotiation,
   but rustbgpd currently implements IPv4/IPv6 unicast (AFI 1/2, SAFI 1),
-  IPv4/IPv6 FlowSpec (AFI 1/2, SAFI 133), L2VPN/EVPN (AFI 25, SAFI
+  IPv4/IPv6 FlowSpec (AFI 1/2, SAFI 133), controller-originated VPN
+  FlowSpec (AFI 1/2, SAFI 134), L2VPN/EVPN (AFI 25, SAFI
   70) RR-mode forwarding (ADR-0050, RFC 7432), BGP-LS / BGP-LS VPN
   (AFI 16388, SAFI 71/72) receive + reflection + API export (ADR-0077,
   RFC 9552; local topology production remains deferred), and VPNv4/VPNv6
   (AFI 1/2, SAFI 128) route-reflection (RFC 4364 / RFC 4659 —
-  RR/controller-feed only: RD, MPLS label stack, next-hop, and Route
-  Targets are preserved verbatim; no VRF import, no MPLS FIB install;
-  Add-Path per RFC 7911 is supported for SAFI 128), and
+  RR/controller-feed only, with Add-Path per RFC 7911; no VRF import or
+  MPLS FIB install). Use a single label for reflection. rustbgpd stores
+  multi-label VPN routes but withholds them from every peer, even without
+  RT-Constrain. A multi-label replacement withdraws the previously
+  advertised single-label copy. The reflector also supports
   RT-Constrain (AFI 1, SAFI 132) per RFC 4684 (strict per-peer VPN and
   EVPN reflection filtering with self-originated default membership,
   §3.2(i) local-AS client `ORIGINATOR_ID` and local-session next-hop

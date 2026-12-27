@@ -960,21 +960,23 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 ### Test 2: ListBestRoutes Pagination
 
 ```sh
-# Page 1 (size 2)
-grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
-  -H "authorization: Bearer $TOKEN" \
-  -d '{"page_size": 2}' \
-  <rustbgpd-mgmt-ip>:50051 rustbgpd.v1.RibService/ListBestRoutes
+GRPC_ADDR="<rustbgpd-mgmt-ip>:50051"
+TOKEN=$(cat tests/fixtures/grpc-test-only-operator.token)
+best_page() {
+  grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
+    -H "authorization: Bearer $TOKEN" -d "$1" \
+    "$GRPC_ADDR" rustbgpd.v1.RibService/ListBestRoutes
+}
 
-# Page 2
-grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
-  -H "authorization: Bearer $TOKEN" \
-  -d '{"page_size": 2, "page_token": "2"}' \
-  <rustbgpd-mgmt-ip>:50051 rustbgpd.v1.RibService/ListBestRoutes
+first=$(best_page '{"page_size": 2}')
+printf '%s\n' "$first"
+next=$(printf '%s\n' "$first" | jq -er '.nextPageToken | select(length > 0)') &&
+  best_page "$(jq -nc --arg token "$next" '{page_size: 2, page_token: $token}')"
 ```
 
-**Pass criteria:** Page 1 returns 2 routes with `nextPageToken: "2"`,
-page 2 returns 1 route with empty `nextPageToken`.
+**Pass criteria:** Page 1 returns 2 routes and a nonempty `nextPageToken`.
+Pass that opaque token unchanged. Page 2 returns the remaining route and
+an empty or absent `nextPageToken`.
 
 ### Test 3: M1 Regression (all existing tests still pass)
 
@@ -2320,12 +2322,9 @@ members and one non-ENHE FRR member on one IPv6 peering LAN. Driver:
 
 ## M34 Test Procedures (SIGHUP policy soft-reset auto-fire)
 
-Validates the automatic Route Refresh path inside
-`PeerManager::update_runtime_policies` introduced in v0.12.0. A
-permit→deny edit on an established peer's effective import chain
-must (a) not tear the BGP session, and (b) cause the affected prefix
-to drop from rustbgpd's RIB while other prefixes from the same peer
-remain.
+Check that an import policy edit removes the newly denied prefix from
+the accepted routes without interrupting the session or removing the
+other prefixes from that peer.
 
 **Topology:** `tests/interop/m34-policy-soft-reset-frr.clab.yml` —
 single-peer plain BGP, FRR advertises three prefixes
@@ -2336,15 +2335,18 @@ kernel features required.
 **Sequence:**
 
 1. Wait for the rustbgpd↔FRR session to reach Established and all
-   three FRR-originated prefixes to appear in rustbgpd's Loc-RIB.
-2. Capture FRR's `bgpTimerUpEstablishedEpoch` for flap detection.
+   three FRR-originated prefixes to appear in `ListReceivedRoutes`.
+2. Call rustbgpd's `GetNeighborState` for `10.0.0.2`. Record `flapCount`
+   (zero if omitted) and `uptimeSeconds`, which must be positive.
+   FRR's establishment epoch can vary by a second due to rounding.
 3. Replace the running config with a deny variant (same chain,
    same `[[neighbors]]`, but the named policy gains a deny rule
-   for 192.168.1.0/24) via `docker cp`, then SIGHUP the daemon.
-4. Wait ~6 s for SIGHUP processing + Route Refresh + re-import.
-5. Assertions: post-SIGHUP epoch matches pre-SIGHUP (no flap),
-   192.168.1.0/24 absent from RIB, both other prefixes still
-   present.
+   for 192.168.1.0/24) by copying `config.deny.toml` over `config.toml`
+   inside the container, then send SIGHUP to the daemon.
+4. Wait 6 s for reload and re-import.
+5. Repeat `GetNeighborState`. Require an unchanged `flapCount` and
+   `uptimeSeconds` at least as high as before. Check `ListReceivedRoutes`:
+   192.168.1.0/24 must be absent and both other prefixes present.
 
 CI-gated alongside M29 / M30 (`.github/workflows/interop.yml`).
 

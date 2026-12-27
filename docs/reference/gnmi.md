@@ -386,15 +386,19 @@ and connection state, bounded response-queue depth, resync count, and the last
 transport-handoff timestamp are exported as `gnmi_dialout_*{target}` metrics.
 Full field reference: `docs/reference/configuration.md` `[gnmi_dialout]`;
 operational behavior: `docs/reference/operations.md`.
-A dial-out subscription that ends with an error status, such as a render over
-the 65,536-update bound, ends its stream as a dial-in one does. The target logs
-the status once at `warn`, counts a resync, and reconnects with growing backoff
-while the subscription keeps failing before it hands data to the outbound
-stream; a subscription error after the stream received a response restarts
-the backoff. Other endings restart the retry delay and warning when the
-outbound stream received a response and the session lasted longer than the
-preceding delay; response headers remain optional, and a session that never
-connects is a failed connection, not a resync.
+
+A subscription error, such as exceeding the 65,536-update bound, ends the
+stream and triggers a retry. Check the logs even if
+`gnmi_dialout_resync_total{target}` stays flat. Only sessions marked connected
+before they end count as resyncs. The daemon marks a session connected when
+it receives Publish response headers or at the first 250 ms observation tick
+after it hands a response to the outbound stream, whichever comes first.
+An initial snapshot can fail before either happens.
+
+The first failure logs at `warn`, repeated failures at `debug`. A subscription
+error resets the retry delay and warning if the outbound stream received a
+response. Other endings also require the session to have lasted longer than
+the preceding delay. Otherwise the delay doubles up to the configured cap.
 
 ## Supported Paths
 
