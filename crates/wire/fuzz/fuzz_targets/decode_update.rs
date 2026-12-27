@@ -2,6 +2,35 @@
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
 
+fn validate_parsed(parsed: &rustbgpd_wire::ParsedUpdate) {
+    use rustbgpd_wire::UpdateValidationOptions;
+    use rustbgpd_wire::validate::{
+        validate_as_path_ceiling, validate_update_attributes_with_options,
+    };
+
+    let strict = UpdateValidationOptions::default();
+    let mut relaxed = UpdateValidationOptions::default();
+    relaxed.allow_ipv4_link_local_mp_reach_next_hop = true;
+    relaxed.link_local_next_hop = true;
+    relaxed.allow_scoped_unspecified_link_local_next_hop = true;
+    for is_ebgp in [true, false] {
+        // (has_nlri, has_body_nlri): body NLRI, MP-only NLRI, and withdrawal-only.
+        for (has_nlri, has_body_nlri) in [(true, true), (true, false), (false, false)] {
+            for options in [strict, relaxed] {
+                let _ = validate_update_attributes_with_options(
+                    &parsed.attributes,
+                    has_nlri,
+                    has_body_nlri,
+                    is_ebgp,
+                    options,
+                );
+            }
+        }
+        let _ = validate_as_path_ceiling(&parsed.attributes, 0);
+        let _ = validate_as_path_ceiling(&parsed.attributes, 4);
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     // The session decoder admits an UPDATE body only after framing the full
     // message under the RFC 8654 limit. Keep this body-only harness on that
@@ -44,6 +73,12 @@ fuzz_target!(|data: &[u8]| {
         // All-families Add-Path: exercises the path-ID-prefixed decode
         // branches for every MP family (VPN, labeled-unicast, BGP-LS, RTC).
         use rustbgpd_wire::{Afi, Safi};
+        if let Ok(parsed) = update.parse(true, false, &[]) {
+            validate_parsed(&parsed);
+        }
+        if let Ok(revised) = update.parse_revised(true, false, false, &[]) {
+            validate_parsed(&revised.update);
+        }
         let _ = update.parse(
             true,
             true,

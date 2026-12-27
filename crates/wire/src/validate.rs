@@ -1253,6 +1253,42 @@ mod tests {
         assert!(TreatAsWithdraw > AttributeDiscard);
     }
     #[test]
+    fn malformed_attr_disposition_covers_every_type_code() {
+        use ErrorDisposition::{AttributeDiscard, SessionReset, TreatAsWithdraw};
+        for code in 0..=u8::MAX {
+            let expected_external = match code {
+                attr_type::MP_REACH_NLRI | attr_type::MP_UNREACH_NLRI => SessionReset,
+                attr_type::ATOMIC_AGGREGATE
+                | attr_type::AGGREGATOR
+                | attr_type::AS4_PATH
+                | attr_type::AS4_AGGREGATOR
+                | attr_type::BGP_LS
+                | attr_type::BFD_DISCRIMINATOR
+                | attr_type::NHC
+                | attr_type::PREFIX_SID
+                | attr_type::BIER
+                | attr_type::LOCAL_PREF
+                | attr_type::ORIGINATOR_ID
+                | attr_type::CLUSTER_LIST => AttributeDiscard,
+                _ => TreatAsWithdraw,
+            };
+            assert_eq!(
+                malformed_attr_disposition(code, false),
+                expected_external,
+                "external code {code}"
+            );
+            let expected_internal = match code {
+                attr_type::LOCAL_PREF | attr_type::ORIGINATOR_ID | attr_type::CLUSTER_LIST => {
+                    TreatAsWithdraw
+                }
+                _ => expected_external,
+            };
+            let disposition = malformed_attr_disposition(code, true);
+            assert_eq!(disposition, expected_internal, "internal code {code}");
+            assert_ne!(disposition.as_str(), "");
+        }
+    }
+    #[test]
     fn validation_errors_carry_rfc7606_dispositions() {
         // Missing mandatory well-known attribute (§3 (d)) → treat-as-withdraw.
         let attrs = vec![

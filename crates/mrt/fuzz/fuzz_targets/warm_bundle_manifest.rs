@@ -9,7 +9,8 @@ use libfuzzer_sys::fuzz_target;
 use rustbgpd_mrt::warm_bundle::{
     WARM_BUNDLE_MANIFEST_FILE, WARM_BUNDLE_POLICY_DIGEST_VERSION, WarmBundleDirectory,
     WarmBundleError, WarmBundleExpectedV1, WarmBundleFamilyV1, WarmBundleFreshnessV1,
-    WarmBundlePolicyDigestV1, WarmBundleViewKindV1, WarmBundleViewV1, load_warm_bundle,
+    WarmBundleIdentityV1, WarmBundlePolicyDigestV1, WarmBundleViewKindV1, WarmBundleViewV1,
+    load_warm_bundle, write_warm_bundle,
 };
 
 const SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -34,6 +35,23 @@ fn expected() -> WarmBundleExpectedV1 {
             family: WarmBundleFamilyV1::Ipv4Unicast,
             add_path_receive: false,
         }],
+    }
+}
+
+fn snapshot_identity() -> WarmBundleIdentityV1 {
+    WarmBundleIdentityV1 {
+        checkpoint_generation: "fuzz-generation-1".to_string(),
+        created_at_utc_seconds: CREATED_AT_UTC_SECONDS,
+        snapshot_revision: 1,
+        local_asn: 64_500,
+        local_router_id: Ipv4Addr::new(10, 255, 0, 1),
+        peer_index_table_view: "fuzz-generation-1".to_string(),
+        config_sha256: SHA256.to_string(),
+        resolved_import_policy: WarmBundlePolicyDigestV1 {
+            version: WARM_BUNDLE_POLICY_DIGEST_VERSION,
+            sha256: SHA256.to_string(),
+        },
+        views: expected().views,
     }
 }
 
@@ -65,6 +83,18 @@ fuzz_target!(|data: &[u8]| {
                     if source.kind() == io::ErrorKind::NotFound
             ),
             "canonical manifest must reach the absent snapshot lookup: {result:?}"
+        );
+    }
+
+    // Also exercise the snapshot semantic validator by publishing these bytes
+    // as a content-addressed MRT snapshot under the same identity.
+    let _ = fs::remove_file(&manifest);
+    if write_warm_bundle(&directory, snapshot_identity(), data).is_ok() {
+        let loaded = load_warm_bundle(&directory, &expected(), freshness())
+            .expect("published warm bundle must reload");
+        assert_eq!(
+            loaded.snapshot, data,
+            "warm bundle snapshot bytes changed on reload"
         );
     }
 });
