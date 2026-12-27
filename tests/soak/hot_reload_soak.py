@@ -11,6 +11,7 @@ samples.csv. analyze-soak-hot-reload.py applies the gates.
 """
 
 import argparse
+from collections import Counter
 import copy
 import csv
 import fcntl
@@ -512,6 +513,7 @@ class Soak(ch.History):
         self.announced, self.to_deny = set(), {}
         self.busy, self.stopping = threading.Event(), threading.Event()  # busy: routes and clients may change
         self.moving = None  # the family of a table that a client gets right now
+        self.returns = Counter()  # by kind of client
 
     # records
 
@@ -654,7 +656,9 @@ class Soak(ch.History):
             p.want = False
         time.sleep(r.choice([0.3, 1, 3]))
         # Changes of the routes that the client is about to get: a table that goes out in pages leaves room for them.
-        family = self.moving = r.choice([peers[0].offers[0], *peers[0].offers]) if kind != "source" else None
+        # In turn, so that each family of a kind gets its share in a short run too.
+        self.returns[kind] += 1
+        family = self.moving = peers[0].offers[(self.returns[kind] - 1) % len(peers[0].offers)] if kind != "source" else None
         for p in peers:
             p.want = True
 
