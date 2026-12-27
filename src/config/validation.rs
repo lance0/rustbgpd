@@ -2656,6 +2656,13 @@ fn sends_ordinary_ipv6_route_with_self(neighbor: &super::ResolvedNeighbor) -> bo
     if chain.policies.iter().any(|member| member.rpol.is_some()) {
         return false;
     }
+    // Every sample walks the chain, which costs entries × prefixes.
+    if chain
+        .set_next_hop_self_reaching(rustbgpd_policy::RouteFamily::Ipv6Unicast)
+        .is_none()
+    {
+        return false;
+    }
     let peer = &neighbor.transport_config;
     let as_path = rustbgpd_wire::AsPath {
         segments: vec![rustbgpd_wire::AsPathSegment::AsSequence(vec![ORIGIN])],
