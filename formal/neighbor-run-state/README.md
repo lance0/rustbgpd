@@ -164,6 +164,7 @@ Session paths are relative to `crates/transport/src`. The BFD functions the mana
 - Failures that fence the daemon, such as an undo whose `Start` finds no room. The daemon exits, so the trace ends there. Whether every such failure is reported as one is not checked.
 - Routes and policy contents. An import change is one bit with no routes behind it. A breach can happen whenever the session is up. A neighbor stopped because an import policy that was undone let in more routes counts as a genuine prefix-limit stop: rustbgpd names it in the rejection and does not restart it.
 - Other neighbors. A reload that changes only others can still fail and be undone.
+- The config file of a neighbor that a failed replacement took away. If a settled change leaves it out of the file, its hold ends. Tests cover this.
 - Edits to a neighbor's BFD settings other than strict mode, and the BFD scope of link-local neighbors.
 - Links. A link that goes down stops a neighbor that is enabled and has `fast_external_failover` on. A reload can disable the neighbor or turn that setting off, and is then undone: a link lost in between was not acted on. So the undo asks the session it kept to check its link. `a_link_down_during_an_undone_reload_ends_the_session` in `disable_timeout.rs` tests both.
 - Dynamic and interface-only neighbors, inbound connections and collisions, dampening, and graceful restart.

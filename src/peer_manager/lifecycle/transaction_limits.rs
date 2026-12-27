@@ -482,6 +482,7 @@ impl PeerManager {
         if !restore {
             self.limit_trial = None;
             self.settle_trial_deleted_ports();
+            self.end_holds_without_neighbor();
             return String::new();
         }
         // The stage can have committed before the run loop rebinds a port.
@@ -495,6 +496,7 @@ impl PeerManager {
         }
         let trial = self.limit_trial.take().expect("matching trial");
         self.settle_trial_deleted_ports();
+        self.end_holds_without_neighbor();
         self.settle_trial_limits(&trial, None).await
     }
 
