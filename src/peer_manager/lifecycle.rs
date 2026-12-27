@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::net::IpAddr;
 
-use futures::{FutureExt as _, StreamExt as _};
+use futures::FutureExt as _;
 use rustbgpd_api::peer_types::{
     ConfigEvent, DynamicPeerBounceOutcome, DynamicRangeTarget, OutboundRefreshError, PeerKey,
     PeerLifecycleError, PeerManagerNeighborConfig, PeerReconfigureError,
@@ -5317,7 +5317,6 @@ impl PeerManager {
             commands: managed.handle().commands_sender(),
             configured_families: managed.transport_config.peer.families.clone(),
             replay_retained: true,
-            at_once: false,
             keeps_input: managed.transport_config.retain_pre_policy,
         })
     }
@@ -5330,11 +5329,6 @@ pub(super) struct SoftResetTarget {
     commands: tokio::sync::mpsc::Sender<PeerCommand>,
     configured_families: Vec<(Afi, Safi)>,
     replay_retained: bool,
-    /// Queue every family's request before the first answer, for a caller
-    /// that stops waiting and leaves them queued (as many as the session's
-    /// command channel holds). Otherwise a family is asked for only after the
-    /// previous one was answered.
-    pub(super) at_once: bool,
     /// With `retain_pre_policy` each family may be replayed from kept input,
     /// so a peer without Route Refresh can refuse one and accept the next.
     keeps_input: bool,
@@ -5360,28 +5354,17 @@ impl SoftResetTarget {
 
         let mut refreshed = Vec::with_capacity(target_families.len());
         let mut unsupported: Vec<(Afi, Safi)> = Vec::new();
-        let window = if self.at_once {
-            target_families.len().max(1)
-        } else {
-            1
-        };
-        let commands = &self.commands;
-        let mut answers = futures::stream::iter(target_families)
-            .map(|(afi, safi)| async move {
-                let answer = PeerHandle::send_route_refresh_with(
-                    commands.clone(),
-                    afi,
-                    safi,
-                    self.replay_retained,
-                    deadline.map_or(PEER_LIFECYCLE_COMMAND_TIMEOUT, |end| {
-                        end.saturating_duration_since(tokio::time::Instant::now())
-                    }),
-                )
-                .await;
-                ((afi, safi), answer)
-            })
-            .buffered(window);
-        while let Some((family, answer)) = answers.next().await {
+        for family in target_families {
+            let answer = PeerHandle::send_route_refresh_with(
+                self.commands.clone(),
+                family.0,
+                family.1,
+                self.replay_retained,
+                deadline.map_or(PEER_LIFECYCLE_COMMAND_TIMEOUT, |end| {
+                    end.saturating_duration_since(tokio::time::Instant::now())
+                }),
+            )
+            .await;
             match answer {
                 Ok(()) => refreshed.push(family),
                 // ADR-0112: "everything" is bounded by the *negotiated* set,

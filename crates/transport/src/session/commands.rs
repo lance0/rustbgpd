@@ -184,6 +184,17 @@ fn sorted_family_limits<T>(
     limits
 }
 
+/// What settled an inbound refresh of one family.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RefreshAnswer {
+    /// The kept routes are evaluated again instead of asking the peer.
+    KeptRoutes,
+    /// The peer is asked for its routes.
+    Requested,
+    /// The family is never requested.
+    NothingToSend,
+}
+
 impl PeerSession {
     /// Returns whether this put routes under `"shutdown"`, by changing the action
     /// or by counting kept ones: the path limit then has to be enforced too.
@@ -522,7 +533,7 @@ impl PeerSession {
         afi: Afi,
         safi: Safi,
         replay_retained: bool,
-    ) -> Result<(), PeerCommandError> {
+    ) -> Result<RefreshAnswer, PeerCommandError> {
         if self.fsm.state() != SessionState::Established {
             return Err(PeerCommandError::NotEstablished);
         }
@@ -533,7 +544,7 @@ impl PeerSession {
                 return Err(PeerCommandError::FamilyNotNegotiated { afi, safi });
             }
             if self.replay_retained_family((afi, safi)) {
-                return Ok(());
+                return Ok(RefreshAnswer::KeptRoutes);
             }
         }
         // A family that is never requested needs no capability.
@@ -553,7 +564,64 @@ impl PeerSession {
         if safi == Safi::Unicast {
             self.import_replay_left_to_peer(afi);
         }
-        Ok(())
+        Ok(if requests_route_refresh((afi, safi)) {
+            RefreshAnswer::Requested
+        } else {
+            RefreshAnswer::NothingToSend
+        })
+    }
+
+    /// Do what [`crate::PeerHandle::owed_import_refresh`] asks for.
+    pub(super) fn settle_owed_import_refresh(&mut self) {
+        if self.fsm.state() != SessionState::Established {
+            return;
+        }
+        // The slot does not say what changed. A change without a list
+        // re-evaluates every kept route under both validation tables.
+        let answer = if self.config.local_revalidation {
+            self.revalidate_import(&crate::ValidationDelta::Rpki(None))
+        } else {
+            crate::ImportRevalidation::Incomplete
+        };
+        let families = match answer {
+            crate::ImportRevalidation::Local { refresh_families } => {
+                info!(
+                    peer = %self.peer_label,
+                    "checking the kept routes again after a change this session was too busy to take"
+                );
+                refresh_families
+            }
+            _ => self.negotiated_families().to_vec(),
+        };
+        for (afi, safi) in families {
+            match self.answer_route_refresh(afi, safi, true) {
+                Ok(RefreshAnswer::KeptRoutes) => info!(
+                    peer = %self.peer_label,
+                    ?afi,
+                    ?safi,
+                    "checking the kept routes again after a change this session was too busy to take"
+                ),
+                Ok(RefreshAnswer::Requested) => info!(
+                    peer = %self.peer_label,
+                    ?afi,
+                    ?safi,
+                    "requested an inbound refresh after a change this session was too busy to take"
+                ),
+                Ok(RefreshAnswer::NothingToSend) => info!(
+                    peer = %self.peer_label,
+                    ?afi,
+                    ?safi,
+                    "nothing to send after a change this session was too busy to take"
+                ),
+                Err(error) => warn!(
+                    peer = %self.peer_label,
+                    ?afi,
+                    ?safi,
+                    %error,
+                    "could not refresh received routes after a change this session was too busy to take"
+                ),
+            }
+        }
     }
 
     /// Enqueue one plain ROUTE-REFRESH for a negotiated family.
@@ -2369,7 +2437,8 @@ impl PeerSession {
                 reply,
                 ..
             } => {
-                let _ = reply.send(self.answer_route_refresh(afi, safi, replay_retained));
+                let answer = self.answer_route_refresh(afi, safi, replay_retained);
+                let _ = reply.send(answer.map(|_| ()));
                 ControlFlow::Continue(())
             }
             PeerCommand::RevalidateImport { delta, reply } => {

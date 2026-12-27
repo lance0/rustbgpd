@@ -840,7 +840,8 @@ impl PeerSession {
                 reply,
             } => {
                 if ticket.claim() {
-                    let _ = reply.send(self.answer_route_refresh(afi, safi, replay_retained));
+                    let answer = self.answer_route_refresh(afi, safi, replay_retained);
+                    let _ = reply.send(answer.map(|_| ()));
                 } else {
                     tracing::info!(
                         peer = %self.peer_label,
