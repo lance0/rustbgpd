@@ -1752,12 +1752,13 @@ scaling out.
    ```sh
    sudo rbgp prepare-restart
    # The FRR peer's "Keeps routes" column must show a time, not "no".
-   # Restart within the time printed on the first line (5 minutes).
+   # Begin the stop within 5 minutes of preparation.
    sudo systemctl restart rustbgpd
    ```
 
-   Check that FRR retains the routes during the restart window, that rustbgpd
-   advertises R=1 on its next OPEN and that the peer reconverges within the GR timer.
+   Compare FRR's routes before, during and after the restart. Check for R=1
+   on rustbgpd's next OPEN. The time beside the peer starts at disconnect.
+   Check when the session returns and when the expected routes return.
 
 7. **Observability sanity-check.** Read at least one Prometheus counter
    and one neighbor field:
@@ -2083,10 +2084,12 @@ once on VPN, labeled and BGP-LS route listings.
    ```
 
    If `rbgp prepare-restart` fails, the daemon keeps running; fix the cause first.
-   Run it before the stop on every normal restart: it is
-   harmless for neighbors that already keep routes or cannot keep them, while a
-   stop without it costs seconds of traffic with a neighbor that has plain
-   graceful restart. Leave out `rbgp prepare-restart` when the host is staying
+   Run it before each normal restart. Without it, a neighbor with plain
+   graceful restart removes the routes on receipt of the shutdown notification.
+   Its retry delay and the time to replay the routes determine how long
+   they are missing. Even after preparation, a second failure during replay
+   can cost routes. Check the neighbor's table before the next stop.
+   Leave out `rbgp prepare-restart` when the host is staying
    down rather than restarting within the printed deadline. See
    [Planned restart](../reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors)
    and [Graceful shutdown](../reference/operations.md#graceful-shutdown-daemon-exit).

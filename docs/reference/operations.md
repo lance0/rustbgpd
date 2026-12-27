@@ -4942,7 +4942,7 @@ rustbgpd uses structured logging: JSON under `log_format = "json"` (the
 | `config reload stopped at this step; settling the acknowledged partial runtime authority before another reload may begin` | ERROR | A reload step failed after the coordinator established the resulting authority; inspect the structured `bucket`, `target`, and `error` fields |
 | `GR restart marker` | INFO | Restart marker written or read |
 | `neither publication attempt made a new GR restart marker visible` | WARN | An otherwise orderly stop still exits 0. The next start may not advertise the Graceful Restart state bit. Check the marker path and the preceding write errors. |
-| `the GR restart marker could not be written again before the sessions close` | WARN | The marker from the start of the stop is still there, but its time began before the sessions closed. Start the daemon again soon, and check the `error` field and the marker path. After `rbgp prepare-restart`, every neighbor is sent a Cease. |
+| `the GR restart marker could not be written again before the sessions close` | WARN | The first marker is still there, but its time began before the sessions closed. Start the daemon again soon, and check the `error` field and the marker path. After `rbgp prepare-restart`, every neighbor is sent a Cease. |
 | `prepared restart: the restart marker was not written, so every neighbor is sent a Cease` | WARN | With Graceful Restart disabled on all neighbors, expect this warning after `prepare-restart`: there is no restart window to record. Otherwise check the preceding marker errors before counting on route retention. |
 | `the prepared restart had run out, so every neighbor is sent the ordinary Cease` | WARN | `rbgp prepare-restart` was run more than 5 minutes before this SIGTERM or SIGINT, and was neither repeated nor canceled. Neighbors with plain graceful restart remove the routes. |
 | `published GR restart marker with wall-clock fallback because boottime protection was unavailable` | WARN | Clock-domain sampling or representation failed; a complete bounded v1/v2 marker was selected. Check `publication_durability` on the final publication log for directory-sync status. |
@@ -6649,8 +6649,8 @@ declined prompt exits `1` without changing anything.
 rbgp shutdown
 ```
 
-`rbgp shutdown` and SIGTERM close every established session with a Cease /
-Administrative Shutdown notification, write the graceful-restart marker and
+`rbgp shutdown` and an unprepared SIGTERM try to write the graceful-restart
+marker, send Cease / Administrative Shutdown to established neighbors and
 exit. On a terminal, `rbgp shutdown` names the endpoint and asks `[y/N]`
 first; `-y`/`--yes` skips the prompt. Non-interactive runs never prompt.
 
@@ -6679,10 +6679,12 @@ rbgp prepare-restart && systemctl restart rustbgpd
 
 A neighbor with plain graceful restart (RFC 4724) keeps rustbgpd's routes only
 if the connection ends without a NOTIFICATION. `rbgp prepare-restart` prepares
-the running daemon for that. For 5 minutes, the next SIGTERM or SIGINT sends
-these neighbors every update that is already queued and then closes the
-connection without the Cease. The command lists each neighbor, how long it
-keeps the routes, and why:
+the running daemon for that. For 5 minutes, the next SIGTERM or SIGINT
+tries to send these neighbors the queued updates and close without a Cease.
+Preparation does not cancel a session error. For example, if the session
+cannot deliver a committed export and has raised Cease / Out of Resources,
+it sends that notification instead. The command lists each neighbor, how
+long it can keep the routes, and why:
 
 | Reason | Keeps the routes | How the session closes |
 |--------|------------------|------------------------|
@@ -6709,6 +6711,14 @@ prepare a stop that isn't a restart: `systemctl stop` is a SIGTERM too. One of t
 lines gives the time left for the neighbor with the shortest time in the list.
 The neighbor's own limits can be shorter.
 
+Allow time for the neighbor to accept a new connection and learn the routes
+again. A neighbor that receives a Cease can delay its next connection attempt
+or refuse yours, especially after repeated stops. Check the routes as well
+as the session state before restarting again. If the session drops a second
+time before End-of-RIB, plain Graceful Restart removes routes still stale
+from the first drop. [Long-lived Graceful Restart](rfc-notes.md#rfc-9494-42--consecutive-restarts-with-llgr)
+has a different rule. Check retention with the neighbors you deploy.
+
 - Neighbors also keep FlowSpec rules. A rule that is withdrawn while the daemon
   is down stays active at the neighbor until the daemon's End-of-RIB, or until
   the restart time is over.
@@ -6725,8 +6735,12 @@ The neighbor's own limits can be shorter.
   neighbors would remove the routes that aren't back yet.
 - `rbgp shutdown` always sends the Cease, prepared or not. So does a stop after
   a failed component.
-- The daemon publishes a restart marker early in the stop and renews it
-  just before the sessions close. If the initial write with a checkpoint
+- The daemon waits for pending configuration work to settle and attempts
+  any configured warm checkpoint before writing the restart marker. It
+  renews the marker just before closing sessions. If a service manager
+  kills the daemon before the first write, the next start is cold unless
+  a [valid marker from an earlier stop](configuration.md#planned-restart-window)
+  remains. If the initial write with a checkpoint
   generation fails, it retries without the generation. A marker visible
   despite a directory sync error still counts. If the daemon cannot confirm
   a visible marker at either step, it logs a warning and sends every
