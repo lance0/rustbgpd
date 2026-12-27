@@ -147,7 +147,8 @@ Gone(c) == [c |-> c, kind |-> "gone", add |-> {}, del |-> {}, at |-> <<0, 0, 0>>
 \* A step returns the client, its query, whether the connection stays, and
 \* its message to the manager.
 Stay(s) == [s |-> s, ask |-> <<>>, keep |-> TRUE, msg |-> <<>>]
-Ask(s) == [s |-> s, ask |-> <<[q |-> s.q, ver |-> s.ver, sid |-> s.es, ser |-> s.en]>>,
+Ask(s) == [s |-> s, ask |-> <<[q |-> s.q, ver |-> s.ver, sid |-> s.es,
+                               ser |-> IF s.q = "serial" /\ ~Rule("query-serial") THEN s.en+1 ELSE s.en]>>,
            keep |-> TRUE, msg |-> <<>>]
 Again(s) == [s |-> [Clean(s) EXCEPT !.ph = "dial", !.timer = 0], ask |-> <<>>, keep |-> FALSE, msg |-> <<>>]
 
@@ -396,7 +397,10 @@ WholeTables == \A c \in Caches : mgr[c].exp # Off =>
 \* End of Data that holds no ASPA records.
 EpochMatches == \A c \in Caches :
     LET s == client[c]
-    IN  s.ev # 0 /\ ~InFlight(c) /\ ~mgr[c].pending => mgr[c].at = <<s.es, s.en, s.ev>> /\ mgr[c].exp # Off
+    IN  /\ s.ev # 0 /\ ~InFlight(c) /\ ~mgr[c].pending =>
+               mgr[c].at = <<s.es, s.en, s.ev>> /\ mgr[c].exp # Off
+        /\ \A i \in 1..Len(ask[c]) : LET a == ask[c][i] IN
+               a.q = "serial" => s.ev # 0 /\ <<a.sid, a.ser, a.ver>> = <<s.es, s.en, s.ev>>
 FatalFlushes == \A c \in Caches : client[c].fatal =>
     client[c].ev = 0 /\ (~InFlight(c) => mgr[c].held = {})
 \* A cache affects only its own records.

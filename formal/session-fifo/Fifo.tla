@@ -36,7 +36,7 @@ VARIABLES
     order,    \* accepted, unsettled commands in arrival order
     passed,   \* <<x, y>>: x settled while y was still ahead of it
     wasted,   \* owned work stopped with neither a live close nor a full queue
-    wire      \* open, ceased, or late for a frame admitted after the close
+    wire      \* open, ceased, late after close, or sent despite withdrawal
 
 commands == <<live, held, gone, spent, order, passed, wasted>>
 output == <<encode, pend, retiring, env, writer, replay, up, wire>>
@@ -61,7 +61,9 @@ Q == [live |-> live, held |-> held, gone |-> gone, order |-> order,
 SetQ(q) == /\ live' = q.live /\ held' = q.held /\ gone' = q.gone
            /\ order' = q.order /\ passed' = q.passed /\ wasted' = q.wasted
 
-Put(w) == IF w = "open" THEN w ELSE "late"
+Put(w) == IF w = "ceased" THEN "late" ELSE w
+\* Observe the ticket at turn entry, before queue service clears it.
+PutRefresh(w) == IF "refresh" \in gone THEN "withdrawn" ELSE Put(w)
 
 \* Drop abandoned commands without counting them as answered.
 Discard(q, xs) == [q EXCEPT !.order = Without(@, xs), !.gone = @ \ xs]
@@ -72,7 +74,8 @@ Settle(q, x) ==
         ahead == {q.order[i] : i \in 1..(at - 1)} \ (q.gone \cap Cancelable)
     IN [Discard(q, {x}) EXCEPT
             !.passed = @ \cup {<<x, y>> : y \in ahead},
-            !.wire = IF x = "refresh" /\ up THEN Put(@) ELSE @]
+            !.wire = IF x = "refresh" /\ up /\ x \notin q.gone
+                     THEN PutRefresh(@) ELSE @]
 
 \* serve_control_head: an abandoned snapshot is dropped, a read is answered.
 Dropped(q, x) == x \in q.gone \cap Cancelable
@@ -132,7 +135,7 @@ Send(x) == /\ pc # "exited"
            /\ spent' = IF x \in Once THEN spent \cup {x} ELSE spent
            /\ UNCHANGED <<held, gone, passed, wasted, output, pc, closing>>
 
-CallerLeaves(x) == /\ x \in (Cancelable \cup Withdrawable) \cap Range(order)
+CallerLeaves(x) == /\ x \in Range(order)
                    /\ x \notin gone
                    /\ gone' = gone \cup {x}
                    /\ UNCHANGED <<live, held, spent, order, passed, wasted, output,
@@ -355,7 +358,12 @@ Next == \/ Step /\ Seen("Step")
         \/ PeerReads /\ Seen("PeerReads")
         \/ Reconnect /\ Seen("Reconnect")
         \/ (\E x \in Callers : Send(x)) /\ Seen("Send")
-        \/ (\E x \in Callers : CallerLeaves(x)) /\ Seen("CallerLeaves")
+        \/ (\E x \in Callers \cap (Cancelable \cup Withdrawable) : CallerLeaves(x))
+           /\ Seen("CallerLeaves")
+
+\* Only the small run races the caller's deadline against the session's
+\* synchronous claim and send. A settled refresh is no longer in order.
+RefreshNext == Next \/ CallerLeaves("refresh")
 
 \* Weak fairness only, one condition per select arm or continuation.
 \* Each line is WF_vars(A) with ENABLED A written as the guard of A, because
@@ -400,6 +408,7 @@ ReadsFollowBarriers == \A p \in passed : ~(p[1] \in Eligible /\ p[2] \in Barrier
 \* A barrier runs after every live command that arrived before it.
 BarriersInOrder == \A p \in passed : p[1] \notin Barriers
 NothingAfterClose == wire # "late"
+NoRefreshAfterWithdrawal == wire # "withdrawn"
 \* Owned work never suspends while a live close, or a full queue, is held. An
 \* encode inside a close drain is already closing; that drain's budget ends it.
 CloseEndsOwnedWork == (pc = "admission" \/ (pc = "encode" /\ ~closing)) =>

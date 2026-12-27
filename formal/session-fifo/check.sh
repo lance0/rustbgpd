@@ -29,6 +29,18 @@ for config in Guards Liveness; do
     check_model 300s 2
 done
 
+# Exercise live and deferred refreshes without adding ticket states to the large runs.
+refresh='
+    s/^NEXT Next$/NEXT RefreshNext/
+    s/^    Callers = .*/    Callers = {"refresh", "replay"}/
+    s/^INVARIANT NothingAfterClose$/&\nINVARIANT NoRefreshAfterWithdrawal/
+'
+sed "$refresh" "$model.cfg" >"$work/Fifo.cfg"
+echo "Refresh timeout:"
+check_model
+reject refresh-after-timeout NoRefreshAfterWithdrawal \
+    "$refresh"'/x = "refresh"/s/ \/\\ x \\notin q.gone//'
+
 # Shipped bugs. A shared encode inside a close drain answered reads queued
 # behind that close, and a held CloseForGracefulRestart did not end owned work.
 # The first fix for the second one stopped for a withdrawn close as well.

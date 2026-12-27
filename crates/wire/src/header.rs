@@ -197,18 +197,33 @@ fn check_type_length(message_type: MessageType, length: u16) -> Result<(), Decod
 mod proofs {
     use super::*;
 
-    // Any complete header and any negotiated limit: both readers agree,
-    // and encoding an accepted header reproduces all 19 octets.
     #[kani::proof]
     fn header_agreement() {
-        let bytes: [u8; 19] = kani::any();
-        let limit = kani::any();
+        check_header(kani::any(), kani::any());
+    }
+
+    fn check_header(bytes: [u8; 19], limit: u16) {
+        // RFC 4271 §§4, 6.1 and RFC 8654 §4, independent of both readers.
+        // Type 5 body length is checked after framing (RFC 7313 §5).
+        let length = u16::from_be_bytes([bytes[16], bytes[17]]);
+        let expected = match bytes[18] {
+            1 if (29..=4096).contains(&length) => Some(MessageType::Open),
+            2 if length >= 23 => Some(MessageType::Update),
+            3 if length >= 21 => Some(MessageType::Notification),
+            4 if length == 19 => Some(MessageType::Keepalive),
+            5 if length >= 19 => Some(MessageType::RouteRefresh),
+            _ => None,
+        };
+        let valid = bytes[..16] == [0xff; 16] && length <= limit && expected.is_some();
+
         let peek = peek_message_length(&bytes, limit);
         let mut input = bytes.as_slice();
         let decoded = BgpHeader::decode(&mut input, limit);
         kani::cover!(decoded.is_ok(), "accepted header");
+        assert!(decoded.is_ok() == valid, "header violates framing rules");
         match (peek, decoded) {
             (Ok(Some(len)), Ok(header)) => {
+                assert!(Some(header.message_type) == expected && header.length == length);
                 assert!(len == header.length && len <= limit);
                 assert!(input.is_empty());
                 let mut encoded = [0; 19];
@@ -218,6 +233,24 @@ mod proofs {
             (Err(_), Err(_)) => {}
             _ => panic!("header readers disagree"),
         }
+    }
+
+    // Negative control: both readers treat 19 as a minimum for KEEPALIVE.
+    fn keepalive_minimum(kind: MessageType, length: u16) -> Result<(), DecodeError> {
+        assert!(kind == MessageType::Keepalive);
+        if length >= 19 {
+            Ok(())
+        } else {
+            Err(DecodeError::InvalidKeepaliveLength { length })
+        }
+    }
+
+    #[kani::proof]
+    #[kani::stub(super::check_type_length, keepalive_minimum)]
+    fn long_keepalive() {
+        let mut bytes = [0xff; 19];
+        bytes[16..].copy_from_slice(&[0, 20, 4]);
+        check_header(bytes, 4096);
     }
 }
 

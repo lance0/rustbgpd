@@ -59,6 +59,19 @@ Again ==
     /\ undo' = NoUndo /\ clock' = "armed"
     /\ g' = History(n, IF n.latch THEN g.uses ELSE 0)
 
+\* A trial deletes a running or operator-disabled static peer. Only its
+\* saved runtime toggle, not the configured default, decides the re-add.
+TrialDelete ==
+    /\ pc = "ready" /\ n.place = "peer" /\ ~prior.down /\ ~n.latch /\ candidate = prior
+    /\ pc' = "deleted" /\ undo' = [NoUndo EXCEPT !.was = n.enabled]
+    /\ n' = [n EXCEPT !.place = "absent", !.enabled = FALSE, !.hold = "none"]
+    /\ UNCHANGED <<prior, candidate, incident, carried, clock, result, g>>
+AbortDelete ==
+    /\ pc = "deleted" /\ pc' = "undone" /\ undo' = NoUndo
+    /\ LET on == undo.was IN
+        n' = [n EXCEPT !.place = "peer", !.enabled = on, !.hold = IF on THEN "none" ELSE "disable"]
+    /\ UNCHANGED <<prior, candidate, incident, carried, clock, result, g>>
+
 \* A static replacement cancels the earlier timer and saves the deadline
 \* for compensation. A port adopts a changed duration at commit instead.
 Retime(t, old, new) == IF t = Off \/ old = new THEN t ELSE Delay(new)
@@ -122,7 +135,8 @@ Breach ==
                 !.exclude = IF @ = "none" /\ incident.count > 0 THEN "repeat" ELSE @]
         /\ g' = [g EXCEPT !.last = "limit", !.fits = count <= prior.limit,
                           !.stops = IF @ = 0 THEN 1 ELSE 2, !.uses = 0,
-                          !.expected = IF Undoing THEN Delay(n.cfg.every) ELSE @,
+                          !.expected = IF pc \in {"saving", "refused"} THEN Delay(candidate.every)
+                                       ELSE IF Undoing THEN Delay(n.cfg.every) ELSE @,
                           !.saved = IF pc = "staged" THEN Delay(n.cfg.every) ELSE Off,
                           !.new = (pc = "replaced"),
                           !.room = (pc = "replaced" /\ count <= candidate.limit)]
@@ -249,7 +263,7 @@ Expected ==
       [] g.last = "earlier" /\ g.original = Off -> Off
       [] g.last \notin {"limit", "earlier"} -> Off
       [] pc = "refused" /\ g.last = "earlier" -> g.original
-      [] pc = "refused" /\ prior.every = candidate.every /\ n.left # Off -> n.left
+      [] pc = "refused" /\ prior.every = candidate.every -> g.expected
       [] OTHER -> prior.every
 Undo ==
     /\ (pc = "refused" \/ Restored) /\ pc' = "undone"
@@ -339,12 +353,13 @@ Next ==
     \/ Unbind \/ Bind \/ Tick \/ TimedSuccess \/ TimedFailure \/ TimedBlocked
     \/ Refuse \/ Abort \/ Timeout \/ Rearm \/ Confirm \/ Undo \/ Again \/ Resume \/ Done
     \/ Replace \/ Adopt \/ Fail \/ Continue \/ Reboot
+    \/ TrialDelete \/ AbortDelete
 
 ----
 Recover == g.last = "limit" /\ g.stops = 1 /\ g.fits /\ ~g.manual /\ ~prior.down
            /\ g.original = Off
 Undone == pc = "undone" =>
-    /\ n.cfg = prior
+    /\ n.cfg = prior /\ n.place # "absent"
     /\ (result # "none" <=> Recover)
     /\ (result = "wait" <=> Recover /\ n.place = "held")
     /\ (n.enabled <=> \/ g.last = "run" /\ (~prior.down \/ g.ran)

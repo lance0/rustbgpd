@@ -691,8 +691,14 @@ inductive As4Segment where
   | confed (asns : List Nat)
 deriving DecidableEq
 
-/-- §6: AS_CONFED_SEQUENCE and AS_CONFED_SET in an AS4_PATH: the receiver "MUST
-discard these path segments". -/
+/-- §6: discard AS_CONFED_SEQUENCE and AS_CONFED_SET, retaining every other
+segment in order, including those after a confederation segment. -/
+def survivingPath (p : List As4Segment) : List Segment :=
+  p.filterMap fun
+    | .path s => some s
+    | .confed _ => none
+
+/-- Model: skip confederation segments while walking AS4_PATH. -/
 def discardConfed : List As4Segment → List Segment
   | [] => []
   | .path s :: rest => s :: discardConfed rest
@@ -761,7 +767,7 @@ structure IsReconciled (r : Received) (path : List Segment) (aggregator : Option
   /-- Otherwise the path is constructed "as in all other cases". -/
   built : ∀ p, r.old = true → r.as4Path = some p →
     (∀ a, r.aggregator = some a → r.as4Aggregator ≠ none → a.asn = asTrans) →
-    IsReconstructed r.asPath (discardConfed p) path
+    IsReconstructed r.asPath (survivingPath p) path
   absent : r.as4Path = none → path = r.asPath
 
 /-- Model: the first `k` counted positions, keeping segment boundaries. -/
@@ -842,11 +848,17 @@ theorem reconstruct_valid (asPath as4Path : List Segment) :
     rw [asCount_eq, e, List.length_append, List.length_take, ← asCount_eq, ← asCount_eq]
     omega
 
+theorem discardConfed_eq (p : List As4Segment) : discardConfed p = survivingPath p := by
+  unfold survivingPath
+  induction p with
+  | nil => rfl
+  | cons s rest ih => cases s <;> simp [discardConfed, ih]
+
 theorem reconcile_valid (r : Received) :
     IsReconciled r (reconcile r).1 (reconcile r).2 := by
   obtain ⟨old, asPath, as4Path, aggregator, as4Aggregator⟩ := r
   cases old <;> cases as4Path <;> cases aggregator <;> cases as4Aggregator <;>
-    constructor <;> simp +contextual [reconcile, reconstruct_valid] <;> split <;> rfl
+    constructor <;> simp +contextual [reconcile, discardConfed_eq, reconstruct_valid] <;> split <;> rfl
 
 /-! Axioms used by the results. `check.sh` accepts only Lean's standard three. -/
 
@@ -858,6 +870,7 @@ theorem reconcile_valid (r : Received) :
 #print axioms encodeComponent_valid
 #print axioms reserved_dscp_bits_unclean
 #print axioms decode_encodeTerms
+#print axioms discardConfed_eq
 #print axioms reconcile_valid
 
 end Wire

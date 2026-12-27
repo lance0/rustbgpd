@@ -102,10 +102,12 @@ not perpetual replacement, closed writers or starvation by other actor lanes.
   during the burst. Two steps per key fit and finish; four per key need
   not. `FairShare` counts actual borrowed turns and requires at least
   that many normal turns before borrowing again after exhaustion.
-* **Reload:** the same four-page suffix with one input page per poll at most.
+* **Reload:** the same four-page suffix with zero or one ordinary input page per poll,
+  or a selection release larger than the repair log.
   Closing discovery seals intake (empty residual frontier here); 64 behind
   turns cause counted retirement and fallback. An overflow starts the scan
-  over with no behind turns, at most three times. All paths finish. One page
+  over with no behind turns. With the original source still available,
+  the fourth overflow hands off to a whole pass, not the first. All paths finish. One page
   of repairs covers a full chunk of input at any number of paths per prefix:
   the candidate limit of per-client-best pages ends only discovery pages,
   which come before this suffix and are more with it. The build
@@ -131,10 +133,11 @@ log charges. For replays it removes the catch-up, offers it only to the
 front of the queue, stops counting unfinished turns, or takes away
 the share of the pass. Shortening the
 normal interval must violate `FairShare` (exit 12).
+Handing off a reload on its first overflow must violate `Recorded`.
 
 ## Where the rules come from
 
-All rules of both models are internal consistency; there is no outside source.
+Only our documentation specifies `DirtyAge`, `FallbackRecorded`, `Recorded`, `FairShare` and the completion bounds; the scaled schedules are internal checks.
 BGP does not say how an implementation divides its work. The
 [RIB lifecycle](../../docs/reference/rib-lifecycle.md) and the list of
 [paced-job fallbacks](../../docs/reference/operations.md#paced-job-fallbacks)

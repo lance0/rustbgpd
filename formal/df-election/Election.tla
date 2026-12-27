@@ -72,7 +72,7 @@ Operational(r, c, p, recovering) ==
 Stopped == [pc |-> "down", seen |-> [cfg |-> Mod, drained |-> FALSE, bind |-> FALSE],
             op |-> Admin(Mod), wait |-> FALSE, due |-> FALSE, note |-> FALSE,
             es |-> FALSE, ead |-> FALSE, evi |-> {}, todo |-> {}, cand |-> NoRoles,
-            dirty |-> FALSE, roles |-> NoRoles]
+            dirty |-> FALSE, recoveryOK |-> TRUE, roles |-> NoRoles]
 
 Put(p, r) == s' = [s EXCEPT ![p] = r]
 Idle(r) == [r EXCEPT !.pc = "idle", !.cand = NoRoles, !.todo = {}]
@@ -147,6 +147,14 @@ Finish(r) ==
     LET todo == Vni \ r.evi
     IN IF todo = {} THEN [Idle(r) EXCEPT !.roles = r.cand]
        ELSE [r EXCEPT !.pc = "evi", !.todo = todo]
+\* RFC 9785 section 4.3: sample the remote offers at recovery, before
+\* another delivery can change the reference. Equal preference also yields.
+RecoveryOK(r, p, op) ==
+    LET others == {q \in PE \ {p} : view[p][q] # None}
+    IN r.wait /\ r.seen.cfg.dp /\ (\A j \in others : view[p][j].alg = "high") =>
+       \A q \in others : LET a == view[p][q] IN
+          a.dp /\ r.seen.cfg.pref >= a.pref /\ (\A j \in others : view[p][j].pref <= a.pref)
+          => op = [pref |-> a.pref, dp |-> FALSE]
 Queried(p) ==
     LET r == s[p] IN
     /\ r.pc = "query"
@@ -154,7 +162,8 @@ Queried(p) ==
        ELSE LET c0 == Candidates(r, p)
                 op == Operational(r, c0, p, r.wait)
                 now == [r EXCEPT !.op = op]
-                a == [now EXCEPT !.wait = FALSE, !.due = FALSE,
+                a == [now EXCEPT !.recoveryOK = RecoveryOK(r, p, op),
+                                 !.wait = FALSE, !.due = FALSE,
                                  !.cand = Roles([c0 EXCEPT ![p] = Local(now)], p)]
             IN IF op # r.op \/ (r.wait /\ r.seen.cfg.dp)
                THEN Put(p, [a EXCEPT !.pc = "refresh", !.es = TRUE])
@@ -376,13 +385,26 @@ HonestReady ==
     \A p \in PE : Ready(p) /\ link[p] =>
         \A v \in Vni :
             RowReady(p, v) = ((kern[p][v] = "flood") = (s[p].roles[v] = "df"))
+\* Check the result without calling the election code. PE numbers are in
+\* originator address order. A preference tie first eliminates non-DP
+\* candidates if a DP candidate remains, then all but the lowest address.
+ShouldForward(c, p, v) ==
+    LET present == {q \in PE : c[q] # None}
+        top == {q \in present : \A j \in present : c[j].pref <= c[q].pref}
+        protected == {q \in top : c[q].dp}
+        finalists == IF protected = {} THEN top ELSE protected
+    IN IF \A q \in present : c[q].alg = "high"
+       THEN p \in finalists /\ \A q \in finalists : p <= q
+       ELSE Cardinality({q \in present : q < p}) = v % Cardinality(present)
+
 \* Once the actor has handled the last change, its roles follow from the
 \* candidates it holds now, without help from the periodic sweep.
 RoleFresh ==
     \A p \in PE : LET r == s[p] IN
         /\ r.pc = "idle" /\ Current(p) /\ ~r.dirty /\ ~r.note
         /\ ~r.wait /\ ~r.seen.drained
-        => r.roles = Roles(Candidates(r, p), p)
+        => LET c == Candidates(r, p) IN
+           \A v \in Vni : r.roles[v] = (IF ShouldForward(c, p, v) THEN "df" ELSE "ndf")
 \* An edge that waits or is drained claims nothing, whichever timer is late.
 WaitIsSilent ==
     \A p \in PE : LET r == s[p] IN
@@ -398,8 +420,10 @@ Complete ==
         adv[p] = [t4 |-> Local(s[p]), ead |-> TRUE, evi |-> Vni]
 \* An inherited preference never wins.
 InheritedYields ==
-    \A p \in PE : Ready(p) /\ ~s[p].seen.drained /\ s[p].op # Admin(s[p].seen.cfg)
-        => s[p].roles = NonDf
+    \A p \in PE :
+        /\ s[p].recoveryOK
+        /\ Ready(p) /\ ~s[p].seen.drained /\ s[p].op # Admin(s[p].seen.cfg)
+            => s[p].roles = NonDf
 
 \* Not a property. Its counterexample shows an overlap the protocol allows.
 NeverTwo ==

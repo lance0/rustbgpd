@@ -13,19 +13,23 @@ TLC checks the model. It does not run the Rust code. The recipe also checks that
 | `ReadsFollowBarriers` | No read is answered while a barrier that arrived before it has yet to take effect. |
 | `BarriersInOrder` | A barrier takes effect only after every live command that arrived before it. |
 | `NothingAfterClose` | The session admits no frame to a connection after that connection's close. |
+| `NoRefreshAfterWithdrawal` | A queued refresh sends no frame if the caller wins the ticket at timeout. |
 | `CloseEndsOwnedWork` | A shared encode or replay wait never suspends while it holds a live close or a full queue. |
 | `OnlyCloseEndsOwnedWork` | Held commands stop that work for no other reason. A close its caller withdrew does not count. |
 | `OutboundProgress` | A waiting envelope is taken, every cursor moves, and every shared encode ends. |
 | `ControlProgress` | Every accepted command is answered, applied or dropped with its caller told. |
 | `WaitsEnd` | Every replay wait and close drain ends. |
 
-The first five are invariants. The last three are temporal properties. A replay takes effect for `ReadsFollowBarriers` when its admission wait starts, not when it is acknowledged: the session answers reads during that wait on purpose, because the wait changes nothing they report. A mutation or close takes effect when it completes.
+The first six are invariants. The last three are temporal properties. A replay takes effect for `ReadsFollowBarriers` when its admission wait starts, not when it is acknowledged: the session answers reads during that wait on purpose, because the wait changes nothing they report. A mutation or close takes effect when it completes.
 
 ## Where the rules come from
 
+`ReadsFollowBarriers`, `BarriersInOrder` and `NoRefreshAfterWithdrawal` rely only on our documentation.
+
 | Rule | Source |
 |---|---|
-| `ReadsFollowBarriers`, `BarriersInOrder` | Our own documentation only: [ADR-0132](../../docs/adr/0132-operator-read-path.md). Command channels are in order, and only canceled reads are dropped |
+| `ReadsFollowBarriers`, `BarriersInOrder` | [ADR-0132](../../docs/adr/0132-operator-read-path.md): command channels are in order, and only canceled reads are dropped |
+| `NoRefreshAfterWithdrawal` | [Changelog](../../CHANGELOG.md): a `SoftResetIn` that times out in the queue sends no later ROUTE-REFRESH |
 | `NothingAfterClose` | RFC 4271 §4.5: the connection is closed right after a NOTIFICATION |
 | `CloseEndsOwnedWork`, `OnlyCloseEndsOwnedWork`, `OutboundProgress`, `ControlProgress`, `WaitsEnd` | Internal consistency; no outside source |
 
@@ -36,6 +40,8 @@ The first five are invariants. The last three are temporal properties. A replay 
 `Fairness` is weak fairness on `Step`, `Precheck`, `Postcheck`, `Receive`, `EncodeSlice`, `AdmissionExpires`, `EndClose`, `RunHeld`, `TakeLive`, `AdmissionEnds` and `ReplayEnds`. Callers, the RIB, the peer's reading and reconnection have none. Neither do `DrainStep`, `DrainReceive`, `AdmissionPull` and `AdmissionWake`, because a deadline ends those waits. The guards stand in for `ENABLED`, which TLC evaluates slowly here; `Guards.cfg` checks that they agree with it on a smaller model.
 
 The liveness run allows one replay and one stop per trace. If they repeat forever, each one can interrupt the run loop just when an outbound arm is ready, so weak fairness is not enough. TLC finds that trace when `Once` is empty. In the code, progress then rests on the random branch order of `tokio::select!`. The safety run lets both repeat.
+
+The `RefreshNext` run uses only `refresh` and `replay` and adds `NoRefreshAfterWithdrawal` to the safety checks. It lets `CallerLeaves` withdraw a refresh in either queue. Once the session claims the ticket, it sends and settles in the same turn. A lost reply alone does not withdraw the command.
 
 ## Seeded mutations
 
@@ -50,12 +56,13 @@ Each edit must fail with the named property and TLC's exit status for it: 12 for
 | `live-before-held`: the loop takes a live command before a held one | `BarriersInOrder` | 12 |
 | `send-after-close`: the cursor keeps sending after a close | `NothingAfterClose` | 12 |
 | `refresh-after-close`: a refresh ignores the closed session | `NothingAfterClose` | 12 |
+| `refresh-after-timeout` (shipped): a refresh ignores the caller's ticket claim | `NoRefreshAfterWithdrawal` | 12 |
 | `unbounded-reads`: the check after a slice repeats while it answers reads | `OutboundProgress` | 13 |
 | `no-writer-deadline`: a blocked writer has no deadline | `OutboundProgress` | 13 |
 | `no-replay-deadline`: a replay wait has no deadline | `ControlProgress` | 13 |
 | `no-close-deadline`: a close drain has no deadline | `WaitsEnd` | 13 |
 
-Two of them reproduce shipped bugs. A query behind a Stop could still report Established, and a held `CloseForGracefulRestart` did not end a replay wait. Unit tests in `control_checkpoint.rs` and `replay.rs` cover both, and the withdrawn close.
+A query behind a Stop could still report Established, and a held `CloseForGracefulRestart` did not end a replay wait. Unit tests in `control_checkpoint.rs` and `replay.rs` cover both, and the withdrawn close. `exact_export.rs` covers a queued refresh that timed out.
 
 ## Commands
 
@@ -64,7 +71,7 @@ Eligible reads may run between outbound slices and inside owned work, once they 
 | Class | Model caller | Variants |
 |---|---|---|
 | Eligible, cancelable | `read` | `QueryState`, `QueryImportPolicyTermHits`, `ExplainImportPolicy`, `ListRejectedRoutes`, `ListPrePolicyRoutes` |
-| Eligible, may send a frame | `refresh` | `SendRouteRefresh` |
+| Eligible, withdrawable | `refresh` | `SendRouteRefresh` |
 | Barrier, cancelable | `snapshot` | `ConfirmDownImport`, `QueryWarmCheckpointState` |
 | Barrier with its own wait | `replay` | `ReplayOutbound` |
 | Barrier, close | `stop` | `Stop`, `StopForReconnect`, `BfdDown`, `Shutdown`, `ShutdownForRestart`, `ShutdownForReplacement`, `PurgeReset`, `AdministrativeReset`, `CollisionDump`, `ResetTcpAoAfterFailedMutation`, `ResetEvpnRecoverySession` |
@@ -76,7 +83,7 @@ Eligible reads may run between outbound slices and inside owned work, once they 
 
 `refresh` models the frame that `SendRouteRefresh` can send. When `answer_route_refresh` can replay retained input instead, it queues that work without sending the frame. The command still has the same place in the queue.
 
-The callers of `SendRouteRefresh`, `UpdateImportPolicy`, `UpdateExportPolicy`, `UpdateRuntimeConfig` and `UpdateGracefulShutdown` withdraw the command when their deadline passes first. It then sends no frame and changes no policy or setting, but keeps its place in the queue, which is all the model tracks for these classes.
+The callers of `UpdateImportPolicy`, `UpdateExportPolicy`, `UpdateRuntimeConfig` and `UpdateGracefulShutdown` also withdraw the command when their deadline passes first. It then changes no policy or setting, but keeps its place in the queue, which is all the model tracks for these mutations.
 
 Five mutations can end the session as a side effect. `UpdateRuntimeConfig` can lower a prefix limit below the current count. `UpdateImportPolicy` can install limits with the policy, acknowledge the change and then stop the session when it enforces the limits. The three `ApplyTcpAo*` commands can leave a key change half applied in the kernel. These are mutations, so owned work does not stop for them.
 

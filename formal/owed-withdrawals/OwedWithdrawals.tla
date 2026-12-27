@@ -186,8 +186,9 @@ Answer(c, p) ==
     /\ LET rows == IF Omit = "projection" /\ p.dirty /\ p.exact
                    THEN Table(rib, p.group) ELSE View(c, p.group, rib)
            old == IF p.exact THEN p.proof ELSE Present(p.own)
-           sent == Send(p, rows, Present(rows), old \ Present(rows))
-       IN Set(c, [sent EXCEPT !.answerOK = (sent.wire = Allowed(c, p)),
+           send == IF Omit = "empty-answer" THEN {} ELSE Present(rows)
+           sent == Send(p, rows, send, old \ Present(rows))
+       IN Set(c, [sent EXCEPT !.answerOK = (send = Present(Allowed(c, p)) /\ sent.wire = Allowed(c, p)),
                      !.request = FALSE, !.keyed = {}, !.whole = FALSE,
                      !.proof = IF p.exact THEN Present(rows) ELSE @])
 

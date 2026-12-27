@@ -45,17 +45,17 @@ All but `Restarts` are invariants. `Restarts` is a temporal property and relies 
 
 ## Where the rules come from
 
-Only the BFD rules have an outside source. The others are rustbgpd's own operator contract.
+Only rustbgpd's documentation specifies the administrative decisions, stop ordering, restart deadlines and transaction outcomes.
 
 | Rule | Source |
 |---|---|
 | `Gated` | RFC 5882 §4.1, and the [BFD settings](../../docs/reference/configuration.md#bfd-rfc-5880--5881--5882--5883) |
 | `Failed` | RFC 5882 §4.2, and the BFD settings. Routes that Graceful Restart keeps are not modeled. The daemon [removes them](../../docs/reference/rfc-notes.md#rfc-9384--bfd-down-cease-subcode) at a BFD failure, which RFC 4724 §4.2 permits. RFC 5882 §4.3.2 advises against it if BFD shares fate with the control plane |
-| `Enabled`, `StaysStopped` | Our own documentation only: [administrative state](../../docs/reference/reload-matrix.md#administrative-state) |
-| `OneAttempt`, `Restarts` | Our own documentation only: `max_prefix_action` and `max_prefix_restart_seconds` under [neighbors](../../docs/reference/configuration.md#neighbors) |
-| `Undone` | Our own documentation only: [inbound limits and import policy](../../docs/reference/reload-matrix.md#inbound-limits-and-import-policy) |
-| All invariants for [config transactions](#config-transactions) | Our own documentation only: both parts of the reload matrix above, and [ADR-0076](../../docs/adr/0076-config-transaction-model.md) |
-| `Runs`, `StopFirst`, `ExitHeld`, `ExitReturned`, `ImportOriginal` | Internal consistency; no outside source |
+| `Enabled`, `StaysStopped`, `StopFirst` | [Administrative state](../../docs/reference/reload-matrix.md#administrative-state) |
+| `OneAttempt`, `Restarts` | `max_prefix_action` and `max_prefix_restart_seconds` under [neighbors](../../docs/reference/configuration.md#neighbors) |
+| `Undone` | [Inbound limits and import policy](../../docs/reference/reload-matrix.md#inbound-limits-and-import-policy) |
+| [Config transaction](#config-transactions) outcomes | Both parts of the reload matrix above, [operations](../../docs/reference/operations.md) and [ADR-0076](../../docs/adr/0076-config-transaction-model.md) |
+| `Runs`, `ExitHeld`, `ExitReturned`, `ImportOriginal`, intermediate replay steps and the two-tick progress checks | Internal consistency; no outside source |
 
 ## Bounds
 
@@ -230,11 +230,13 @@ One static or interface-only neighbor, initially running, configured down, disab
 
 `Again` starts another trial on a running or prefix-latched neighbor without a separate hold. It carries the latch, remaining time and attempts spent on that stop. Neither transactions nor events have a fixed count. The history distinguishes zero, one and two or more trial stops. A crash means reaching the session-crash latch, which the idle session of a neighbor that the trial disabled can also do. An unbound port carries its state across a change of address. Its clock can run, but a timed start needs a binding.
 
-The static transaction replaces the session, which can run before the save succeeds. A port adopts the settings at commit and keeps a running deadline if the interval stays the same. In the daemon the port takes them shortly after the commit, and a session can start with the old settings in between. That gap is not modeled; `a_restored_admin_down_ends_the_countdown_of_a_late_trial_session` tests it. Events can arrive at any point of an undo except inside one step: replacing the neighbor, putting the trial back, and settling. A notice that the old session sends while its replacement is under way counts as sent before it. An undo can fail and be retried any number of times. A trial whose own save is refused is taken back in one step, and one that cannot be taken back ends in a restart. The model assumes a matching receipt and a notice from the current or retiring primary. It omits neighbors that the trial adds or deletes, dynamic neighbors, BFD, queues and path limits. See the [transaction model](../config-transaction/README.md) for persistence and recovery.
+The static transaction replaces the session, which can run before the save succeeds. A port adopts the settings at commit and keeps a running deadline if the interval stays the same. In the daemon the port takes them shortly after the commit, and a session can start with the old settings in between. That gap is not modeled; `a_restored_admin_down_ends_the_countdown_of_a_late_trial_session` tests it. Events can arrive at any point of an undo except inside one step: replacing the neighbor, putting the trial back, and settling. A notice that the old session sends while its replacement is under way counts as sent before it. An undo can fail and be retried any number of times. A trial whose own save is refused is taken back in one step, and one that cannot be taken back ends in a restart. The model assumes a matching receipt and a notice from the current or retiring primary.
+
+The only deletion case is a trial that deletes a running or operator-disabled static neighbor and then aborts. The neighbor must return with its runtime toggle. The model omits trial additions, dynamic neighbors, BFD, queues and path limits. See the [transaction model](../config-transaction/README.md) for persistence and recovery.
 
 ### Transaction defects
 
-The recipe checks all eight invariants over 1,233,902 distinct states. It requires every action to run and each of the 56 seeded defects to violate the named invariant in isolation. It prints the counterexample actions.
+The recipe checks all eight invariants. It requires every action to run and each of the 59 seeded defects to violate the named invariant in isolation. It prints the counterexample actions.
 
 | Faults | Invariant |
 |---|---|
@@ -244,6 +246,7 @@ The recipe checks all eight invariants over 1,233,902 distinct states. It requir
 | `late-retirement`: a disabled port gets a deadline during retirement, then restarts after abort and rebind | `Disabled` |
 | `indefinite`: a stop that had no countdown acquires one | `OneAttempt` |
 | `reset-refused`, `lose-canceled`: compensation moves a saved deadline or abort fails to restore a canceled countdown | `OneAttempt` |
+| `restart-refused`: compensation restarts an unchanged interval instead of preserving time elapsed since the breach | `OneAttempt` |
 | `refused-retime`: a new stop keeps the trial interval after a refused save restores a different one | `OneAttempt` |
 | `retain-disabled`: after an operator enable and a breach, a refused save restores `admin_down` but leaves the countdown running | `OneAttempt` |
 | `held-timer`: an unbound port misses its restored interval | `OneAttempt` |
@@ -259,6 +262,8 @@ The recipe checks all eight invariants over 1,233,902 distinct states. It requir
 | `stay-down`: taking back `admin_down` leaves the neighbor disabled | `Undone` |
 | `forget-enable`, `forget-disable` | `OperatorWins` |
 | `keep-trial`: confirm clears the stop | `Confirmed` |
+| `skip-readd`: abort leaves a deleted neighbor absent | `Undone` |
+| `enable-deleted`: abort uses the configured default instead of the operator's disable | `Disabled` |
 
 These break an undo that fails, or the trial after it. The number is the rule above.
 
@@ -292,6 +297,7 @@ This hand-written map relates the model to Rust. TLC does not check the mapping 
 | Action | Implementation |
 |---|---|
 | `Apply`, `Save` | `stage_transaction_config`, `begin_limit_trial`, `CommitConfigSnapshotStage` and publication of the configured owners |
+| `TrialDelete`, `AbortDelete` | `note_trial_deletion`, `with_trial_deletion` in `src/peer_manager/lifecycle/transaction_limits.rs` |
 | `Refuse`, `Abort`, `Timeout` | Save compensation, `abort_locked` and `auto_revert` in `src/config_transaction_control.rs` |
 | `Confirm` | `confirm_locked` calls `finish_transaction_limits` without restoration |
 | `Breach` | `MaxPrefixExceeded` in `notifications.rs`, `install_max_prefix_latch`, `note_trial_breach` |

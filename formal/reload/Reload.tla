@@ -395,7 +395,12 @@ CanSend(s) == sess[s].live /\ sess[s].up /\ s \notin holds
 
 \* Any route change, dataset publication or resync can run the exporter in
 \* any state, so a session that can send must already run one configuration.
-Paired == \A s \in Sess : CanSend(s) => \E i \in 1..Len(cfgs) : Matches(s, cfgs[i])
+Paired == \A s \in Sess : CanSend(s) =>
+    /\ \E i \in 1..Len(cfgs) : Matches(s, cfgs[i])
+    \* A continuing static sender changing chains must pass both gates.
+    /\ (pc = "chain" /\ Static(s) /\ Old(s).live /\ s \in Next1.roster
+        /\ Old(s).shape = Set(s, Next1, "shape") /\ Old(s).chain # Next1.chain)
+       => {G(s, Now), G(s, Next1)} \subseteq gate[s]
 
 \* Holds and gates do not cover what a session accepts, so an export policy
 \* and the contents it reads must belong together even while its export is

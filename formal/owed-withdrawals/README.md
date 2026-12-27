@@ -28,8 +28,8 @@ tombstones, hidden slots and the keys it carried from earlier moves.
 - `Recorded`: even before retry, the sender can name every route the client
   still holds but should lose. Outside a dirty resync, a key or a whole-family
   obligation covers each difference. A request for a refresh is not proof.
-- `AnswerComplete`: compare the receiver with its own policy at the end
-  of a ROUTE-REFRESH answer, before a later resync can hide a mistake.
+- `AnswerComplete`: check that a ROUTE-REFRESH answer reannounces every permitted key,
+  including unchanged routes, and leaves the receiver with exactly that view.
 - `HeldRemoval`: a retry sends live injected routes and withdraws removed
   ones. Elsewhere it preserves learned routes the client already had,
   without sending any new learned replacements.
@@ -58,11 +58,13 @@ at the loss of the record and after the client catches up. Further controls
 drop carried keys on force, bypass the peer-refresh barrier, miss a build
 repair, drop the queued session end entirely, clear a sibling's tombstones
 or discard an overflowing set. Others commit before repair, answer with
-the unfiltered group table, send a learned replacement early or withdraw
-a learned row during the hold. Each requires the named invariant and TLC
+the unfiltered group table or no announcements at all, send a learned replacement
+early or withdraw a learned row during the hold. Each requires the named invariant and TLC
 exit 12, not a timeout or parse error.
 
 ## Where the rules come from
+
+Only our documentation requires `BuildReady` and the exception for injected routes in `HeldRemoval`.
 
 | Rule | Source |
 |---|---|
@@ -78,17 +80,17 @@ Paths below start at `crates/rib/src/manager/`. The mapping is manual.
 
 | Action or state | Rust implementation |
 |---|---|
-| `Init`, `Join`, `Leave` | `peer_lifecycle.rs:2688` `handle_peer_up`, `:749` `peer_down_teardown_inner`; `update_groups.rs:5719` `leave_group_keeping_table` |
-| `Change`, `Stage`, `Pass` | `distribution/mod.rs:14493` `distribute_changes`, `:16306` grouped output; `update_groups.rs:4594` `defer_unsent_outbound_pass` |
-| `SourceDown`, `ReplayDown` | `source_departure.rs:476` `start_source_departure`; `first_group_order.rs:547` `reload_route_intake` holds session ends |
-| Writer full, credit returns, `Send` | `outbound_owing.rs:2054` `owing_gate`; `distribution/mod.rs:5502` `try_send_and_commit_outbound_update` |
-| `Capture`, `Tidy` | `update_groups.rs:3206` `group_capture_fresh`, `:3560` fallible capture, `:5422` `clear_grouped_member_synced` |
-| `Mark`, `Drain` | `outbound_owing.rs:2131` `mark_owed_inner`, `:2829` `owing_drain_step`, `:3198` `owing_keyed_step` |
-| `Move`, `Carry`, `Moved` | `update_groups/membership.rs:62,399,588` actual baseline, tombstones and earlier moves; `update_groups.rs:1888` `visit_suppressed_rows` |
-| `Begin`, `Repair`, `Commit` | `first_group_build.rs:313,1470,1614` open, stage and commit; `../loc_rib.rs:212,230` register and drain repairs |
-| Force, `Retry`, `Candidates`, `Reconcile` | `distribution/mod.rs:12528` `handle_refresh_peer_outbound`; `initial_member_replay.rs:1186` clean-only shortcut; `mod.rs:5478` dirty tick; `update_groups/views.rs:241,280,353` hidden slots and admitted proof |
-| Peer request, `Answer` | `route_refresh.rs:653,1188,1269,2085` request, proofless barrier and admitted withdrawals; `outbound_owing.rs:3971` absorption |
-| `Arm`, `Partial`, `Release` | `selection_deferral.rs:797,2235` classify and release; `distribution/mod.rs:13769,13796` `replaced_exempt_rows` and `filter_deferred_unicast_recovery` |
+| `Init`, `Join`, `Leave` | `peer_lifecycle.rs` `handle_peer_up`, `peer_down_teardown_inner`; `update_groups.rs` `leave_group_keeping_table` |
+| `Change`, `Stage`, `Pass` | `distribution/mod.rs` `distribute_changes`, `distribute_changes_with_readiness` for grouped output; `update_groups.rs` `defer_unsent_outbound_pass` |
+| `SourceDown`, `ReplayDown` | `source_departure.rs` `start_source_departure`; `first_group_order.rs` `reload_route_intake` queues session ends; plain unicast from another session can pass |
+| Writer full, credit returns, `Send` | `outbound_owing.rs` `owing_gate`; `distribution/mod.rs` `try_send_and_commit_outbound_update` |
+| `Capture`, `Tidy` | `update_groups.rs` `group_capture_fresh`, `capture_begun_group_admitted_keys`, `clear_grouped_member_synced` |
+| `Mark`, `Drain` | `outbound_owing.rs` `mark_owed_inner`, `owing_drain_step`, `owing_keyed_step` |
+| `Move`, `Carry`, `Moved` | `update_groups/membership.rs` `regroup_baseline_is_actual`, `recompute_update_group_inner` for tombstones and earlier moves; `update_groups.rs` `visit_suppressed_rows` |
+| `Begin`, `Repair`, `Commit` | `first_group_build.rs` `open_first_group_scan`, `stage_first_group_non_pcb_page`, `commit_authoritative_reload`, `finish_first_group_build`; `../loc_rib.rs` `record` and `take_repairs` |
+| Force, `Retry`, `Candidates`, `Reconcile` | `distribution/mod.rs` `handle_refresh_peer_outbound`; `initial_member_replay.rs` `try_paged_refresh` for the clean-only shortcut; `mod.rs` `resync_dirty_peers`; `update_groups/views.rs` `assemble_group_resync` for hidden slots and admitted proof |
+| Peer request, `Answer` | `route_refresh.rs` `handle_route_refresh_request`, `refresh_waits_for_group_withdrawals`, `send_route_refresh_response_with_readiness` for the barrier and admitted withdrawals; `outbound_owing.rs` `absorb_owed_family` |
+| `Arm`, `Partial`, `Release` | `selection_deferral.rs` `classify_session`, `recompute_released_selection_family`; `distribution/mod.rs` `replaced_exempt_rows` and `filter_deferred_unicast_recovery` |
 
 ## Limits
 

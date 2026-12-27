@@ -17,7 +17,7 @@ When a reload accepts a waiting edit, the accepted file can differ from the runn
 | `Agrees` | When nothing is in progress, no change is half applied, and an unedited file is the accepted one with the same live part as the running configuration. The restart part may wait in the file. |
 | `Allowed` | The file is one that the answers so far permit. After success it is what the client asked for, including an edit that waits for a restart. After an abort, a timeout or a restart without confirmation it is the file from before, except that an invalid waiting edit whose error differs from the running configuration, or whose check did not finish, is replaced by the running configuration; matching errors keep the accepted file. If the daemon stopped before it answered, the old or the new file is allowed, never a mix. |
 | `Refused` | After "nothing changed", the running configuration, the file and the locator are what they were. |
-| `Undoable` | A transaction that waits for confirmation has a locator and a journal that hold its prior file. |
+| `Undoable` | At the pending reply, the durable locator names a journal with the independently chosen prior. The accepted document is the intended candidate; a later external edit may change the file. |
 | `Starts` | A start never finds a locator without its journal, or no config file. |
 | `Kept` | Recovery keeps every file that it moves away. |
 
@@ -25,12 +25,16 @@ An outcome that cannot be known gets no answer: the model goes to `fenced` and t
 
 TLC explores three requests, two failures and one edit (283,102 distinct states), and four requests, two failures and two edits (9,805,441). A smaller run with one failure and `PendingChecks = TRUE` exercises the four validation outcomes for a waiting edit. The recipe fails if any action is never taken. There is no trace-length cutoff.
 
+A separate run (`TakeBackNext`) reloads a restart-only edit and applies the running document without changing live state. `Allowed` checks that the file no longer contains the edit at success and after a process or power failure and restart.
+
 The recipe then removes one rule at a time and checks only the named invariant. TLC must report it and exit with status 12, so a parse error, a timeout or another violation fails the run.
 
 | Rule removed | Violates |
 |---|---|
 | `pending-gate`: other changes wait for the confirmation | `Undoable` |
 | `journal`: the journal precedes every other change | `Undoable` |
+| `save-prior`: the journal and pending record save the prior document, not the candidate | `Undoable` |
+| `take-back`: applying the running document removes a waiting restart-only edit from the file | `Allowed` |
 | `sync-before-tidy`: an earlier locator is durably gone before its journal is deleted | `Starts` |
 | `sync-journal`: the journal is durable before the locator names it | `Starts` |
 | `drop-locator`: a refused transaction removes its locator | `Refused` |
@@ -48,16 +52,16 @@ The recipe then removes one rule at a time and checks only the named invariant. 
 | `boot-revert`: a start undoes an unconfirmed transaction | `Allowed` |
 | `own-copy`: each recovery saves the candidate under its own name | `Kept` |
 
-The daemon has broken five of these rules in the past: `set-on-file` and `prior-is-file` (an edit that waited for a restart was lost from the file), `unread-edit`, `own-copy` and `sync-before-tidy`. The last one was found with this model. `prior-is-file` still catches accidental loss of a valid waiting edit; the three fallback rules separate the intended fallback to running from that loss.
+The daemon has broken `take-back` (the edit stayed in the file), `set-on-file` and `prior-is-file` (a waiting edit was lost), `unread-edit`, `own-copy` and `sync-before-tidy` in the past. The last one was found with this model. `prior-is-file` still catches accidental loss of a valid waiting edit; the three fallback rules separate the intended fallback to running from that loss.
 
 ## Where the rules come from
 
-No RFC defines these rules. Every source here is our own documentation, for both models.
+All ten invariants in these two models rely solely on our documentation.
 
 | Rule | Source |
 |---|---|
-| `Agrees`, `Allowed`, `Refused`, `Undoable` | [ADR-0076](../../docs/adr/0076-config-transaction-model.md) and its amendments |
-| `Starts`, `Kept` | ADR-0076 and [ADR-0121](../../docs/adr/0121-config-history-external-policy-provenance.md#10-commit-confirm-uses-the-same-immutable-provenance). ADR-0076 compares the undo at a start with RFC 6241 §8.4, where a lost session cancels a confirmed commit |
+| `Agrees`, `Allowed`, `Refused`, `Undoable` | [ADR-0076](../../docs/adr/0076-config-transaction-model.md) and its amendments; [operations](../../docs/reference/operations.md) under “Edits that wait for a restart” |
+| `Starts`, `Kept` | ADR-0076 and [ADR-0121](../../docs/adr/0121-config-history-external-policy-provenance.md#10-commit-confirm-uses-the-same-immutable-provenance). ADR-0076 compares the undo at a start with RFC 6241 §8.4, where a lost session cancels a confirmed commit unless it used `persist`. The model covers restart, not NETCONF sessions |
 | An unknown outcome gets no answer, and the process exits | The [settlement contract](../../docs/how-to/settlement-watchdog.md) |
 | `UndoWorks`, `Restored`, `Explained` | [Commit-confirm](../../docs/reference/operations.md#config-diff-dry-run-reload), and the paragraph on a missing interface under [neighbors](../../docs/reference/configuration.md#neighbors) |
 | `TablesServed` | [FIB tables](../../docs/reference/configuration.md#fib_tables) |
@@ -69,12 +73,13 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | Model action | Implementation |
 |---|---|
 | `Apply` | `apply_with_context`, `apply_locked` |
+| `TakeBack` | `finish_config_transaction_plan` and `file_only_sections` in `src/peer_manager/reconcile.rs` |
 | `Set` | `apply_gnmi_set_with_context`; `apply_transaction_to_config` in `src/gnmi_set_bridge.rs` |
 | `Crud` | `run_config_bridge_accepted` in `src/reload.rs`; `persist` in `src/config_persister.rs` |
 | `Confirmed` | `apply_confirmed_locked`, `refuse_changed_sources`, `accepted_prior_snapshot`, `revertible_document`, `check_revertible` |
 | `Confirm` | `confirm_locked` |
 | `Abort`, `Timeout` | `abort_locked`, `auto_revert`, `rollback_pending_locked`, `revertible_document` |
-| `Reload`, `Adopt`, `AdoptUnclear` | the SIGHUP path in `src/reload.rs`; `replace_ack` in `src/config_persister.rs` |
+| `Reload`, `Adopt`, `AdoptUnclear` | `run_config_bridge_accepted` in `src/reload.rs`; `ConfigMutation::AdoptReloadSnapshot` in `src/config_persister.rs` acknowledges adoption without rewriting the file |
 | `Tidy`, `WriteJournal`, `SyncJournal`, `WriteLocator`, `SyncLocator`, `JournalFails`, `LocatorUnclear` | `LaunchIdentity::publish_with` and `Entry::publish_with` in `src/confirm_journal/v3.rs` |
 | `Stage`, `StageFails` | `stage_candidate_config`; `stage` in `src/config_persister.rs` |
 | `Half`, `Live`, `LiveFails`, `HalfFails`, `LiveUnclear` | `commit_apply_family` and the function of each family that it calls |
@@ -87,7 +92,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `Boot`, `Restore`, `SyncRestore`, `Clear`, `SyncClear` | `boot_revert_check_io_with` in `src/confirm_journal/v3.rs`; boot restores the journaled prior, which `revertible_document` chose when the transaction started. Outside this model, boot keeps the file of an undo that chose another document, if the journal metadata holds its digest |
 | `Save`, `SyncSave` | `save_candidate_aside` in `src/confirm_journal/v3.rs` |
 | `Load` | `main` in `src/main.rs` |
-| `Edit`, `Crash` | the operator, the kernel; `Edit` also selects the validation outcome when `PendingChecks` is on |
+| `Edit`, `Crash`, `CrashAfterApply` | the operator, the kernel; `Edit` also selects the validation outcome when `PendingChecks` is on |
 
 ## Files, tables and interfaces
 
@@ -129,7 +134,7 @@ Left out: refused changes (they have no effect here), edits of the configuration
 
 - What a configuration contains and how it is planned. `Half` stands for any partly applied change.
 - A runtime change that fails and cannot be restored. The code fences, which is the same as `LiveUnclear`.
-- A reload that stops partway and keeps the parts it applied, and a `Set` that touches the part that waits for a restart. In both cases a `Set` can match the running configuration and still have to change the file. The model has no such request. The [reload model](../reload/README.md) covers a failed generation.
+- A reload that stops partway and keeps the parts it applied, and a `Set` that touches the part that waits for a restart. In both cases a `Set` can match the running configuration and still have to change the file. `TakeBackNext` covers only native apply. The [reload model](../reload/README.md) covers a failed generation.
 - Filesystems that reorder changes within one directory. If the unlink of a candidate can become durable without the link that saved it, a second failure during a start can leave only the saved copy and no config file.
 - An editor that does not sync its file, an edit during a start, and an edit between the last check and the rename.
 - A change that arrives before the configured neighbors are registered. The API layer refuses it before anything is saved (`startup_refusal` in `crates/api/src/authz_runtime/layer.rs`).

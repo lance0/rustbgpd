@@ -70,7 +70,7 @@ writer at a time: no receiver can read another receiver's outbound markers.
 | `refresh` | A dual-stack source and an added helper, with or without a missing IPv4 source. Either family can finish first. The writer can refuse data and the helper can request both tables again. |
 | `mutual` | Two speakers return with Restart State set. Each also has a missing neighbor. Neither should need a timer to send to the other. |
 | `host`, `rule` | A helper can read an injected host route or FlowSpec rule, disconnect, and return after deletion or reinjection. Replay grace can end before or after the source wait. |
-| `flowspec` | `[flowspec] validation = "rfc9117"` (`EorFlowSpec.tla`): a unicast source, a FlowSpec source (with or without unicast in the startup roster), and a FlowSpec-only client (helper or plain). Covers unicast coupling, async validation, withdrawals, cover loss, and explicit marker wakeups. |
+| `flowspec` | `[flowspec] validation = "rfc9117"` (`EorFlowSpec.tla`): a unicast source (optional in the startup roster), a FlowSpec source and a FlowSpec-only client (helper or plain). Covers unicast coupling, async validation, withdrawals, cover loss and marker wakeups, but not two armed gates together. |
 | `deleted-rule` | `flowspec`, with an injected rule that the helper reads and that is deleted while it is away. |
 | `mutual-flowspec` | Two speakers return with Restart State set while both validate FlowSpec under RFC 9117, exchanging unicast and FlowSpec with an optional missing source and pending local validation. Neither may need a timer to send either marker. |
 
@@ -78,17 +78,16 @@ writer at a time: no receiver can read another receiver's outbound markers.
   marker. It also catches a later announcement from a still-awaited source
   to an already marked helper. This second check catches the empty-table
   case even though no row was available when the marker went out.
-- `SelectionResumes` checks that selection stops only for a session that
-  still owes its own table, not for a collision survivor's refresh.
+- `SelectionResumes` requires some source with an eligible OPEN while
+  selection is frozen. It excludes a survivor's refresh but does not check
+  that the table is still owed: `End` leaves the OPEN mode unchanged.
 - `Once` detects a second initial marker. Each session starts with fresh
   marker debt. Disconnect cancels that session's undelivered debt.
-- `Eventually` is a bounded obligation. From every state after the deadline,
-  and earlier whenever the holds clear, the next successful service of a
-  live family must leave it marked. Service drains the outstanding data and
-  has room for one marker. It can also drain just the data and refuse the
-  marker. No bound is claimed on failed attempts. Progress requires timers
-  to fire and the session to stay up for a successful service; it does not
-  require a source to finish or stop flapping.
+- `Eventually` checks one successful service, not eventual delivery. Once
+  the holds clear, or at `Deadline` in `EorWait` and `GraceEnd` in
+  `EorFlowSpec`, draining the data with room for a marker must leave the
+  family marked. FlowSpec also requires a wakeup for an owed marker.
+  The check puts no bound on failed attempts or time until service.
 - `RosterOnly` checks each transition: opening or closing a helper outside
   the source roster leaves selection unchanged, even before any source opens.
 - `StartupWait` checks that editing the missing source leaves its FlowSpec
@@ -100,15 +99,15 @@ writer at a time: no receiver can read another receiver's outbound markers.
 - `NoCycle` offers both speakers a turn in either order, without advancing
   time. The incoming selection exclusion and outgoing helper test matter
   independently.
-- `RemovedGone` inspects the result of data service **before** the marker
-  sweeps stale keys. Connected clients need a withdrawal. On reconnect a
-  carried deletion needs one while a hold applies. If no service succeeds
-  until all holds end, a stale key can instead leave at End-of-RIB.
+- In `EorWait`, `RemovedGone` inspects the receiver **before** the marker
+  sweeps stale keys. Connected clients need a withdrawal, as do reconnecting
+  helpers served during a hold. In `EorFlowSpec` it checks only that the
+  sender keeps the deletion while the marker is owed and held. Service
+  clears the record without checking delivery of a withdrawal.
 
-`waiting` keeps every table still owed under RFC 4724, whether or not the
-daemon waits for it (`Awaited`). `RoutesFirst` can therefore see a table that
-the daemon ignores. An earlier version of this model took both from one rule,
-in which the list ruled the source out, and could not find that fault.
+Within the startup wait, `waiting` tracks source obligations separately
+from the tables the model waits for (`Awaited`). `RoutesFirst` can thus
+detect a table wrongly ignored because of the source's GR family list.
 
 The controls remove the source hold (the behavior before the wait existed),
 rule a source out by an empty GR family list (`listed`) or for a family its
@@ -156,8 +155,8 @@ which, and it can't see a rule that is wrong in both. An invariant that does
 not take the daemon's rule for granted, such as `RoutesFirst`, has to find
 that. [EorCases](EorCases.tla) lets the RIB finish its work after each event,
 so an event during a paged release, a full writer or a refresh request is
-not covered. The `refresh`, `mutual`, `host` and `rule` runs are not replayed,
-and IPv6 unicast stands for FlowSpec.
+not covered. Only the three runs above are replayed. IPv6 unicast stands
+for FlowSpec in `families`; the replay does not exercise `EorFlowSpec`.
 
 Conditional advertisements are not modeled. Their wait uses the same hold,
 deadline and wakeups as FlowSpec validation, and has a test with random
@@ -166,15 +165,17 @@ histories in the
 
 ## Where the rules come from
 
+Only our documentation defines the startup roster, helper wait limits, validation grace and which injections bypass the hold.
+
 | Rule | Source |
 |---|---|
-| `RoutesFirst` | RFC 4724 §4.1 and §4.2: a helper deletes at End-of-RIB what is still stale. FlowSpec also waits for unicast, because RFC 8955 §6, revised by RFC 9117 §4.1, checks a rule against the unicast routes |
+| `RoutesFirst` | RFC 4724 §§4.1–4.2: a helper deletes at End-of-RIB what is still stale. RFC 8955 §6, revised by RFC 9117 §4.1, requires validation against unicast routes, not a marker hold or its extra 10 seconds. |
 | `SelectionResumes` | RFC 4724 §4.1. That selection does not wait for a neighbor without a session: our own [ADR-0141](../../docs/adr/0141-injection-owner-lease.md#amendment-wait-for-re-established-gr-peers-2026-10-27) only |
-| `Once` | RFC 4724 §2: End-of-RIB marks the end of the initial update |
-| `NoCycle` | RFC 4724 §4.1, which exempts a peer that restarts too |
-| `RefreshProgress` | RFC 7313 §4: no BoRR before End-of-RIB |
+| `Once` | RFC 4724 §2 defines the marker; uniqueness per session and family is an internal check. |
+| `NoCycle` | RFC 4724 §4.1 exempts a peer that restarts too. The model requires both sides to send on successful offers without a timer. |
+| `RefreshProgress` | RFC 7313 §4: no BoRR before End-of-RIB. Answering on the first successful retry once sendable families catch up is a model bound. |
 | `RemovedGone` | RFC 4271 §9.1.3. Which injected routes pass the hold: our own ADR-0141 only |
-| `RosterOnly`, `StartupWait`, the 30 seconds, disabled and deleted neighbors | Our own documentation only: the [wait for returning neighbors](../../docs/reference/configuration.md#planned-restart-wait-for-returning-neighbors) |
+| `RosterOnly`, `StartupWait`, the 30 seconds, disabled and deleted neighbors, FlowSpec marker hold | [Wait for returning neighbors](../../docs/reference/configuration.md#planned-restart-wait-for-returning-neighbors) |
 | The deadline | RFC 4724 §4.1 for selection. That it also ends the wait for sources and the [grace window](../../docs/reference/configuration.md#planned-restart-end-of-rib-grace-window): our own documentation only |
 | `Eventually` | Internal consistency; no outside source |
 
@@ -208,15 +209,21 @@ All Rust paths below are relative to `crates/rib/src/manager/` unless noted.
 
 | Model | Rust operation |
 | --- | --- |
-| `Init`, `Open`, `Close` | `src/main.rs` (workspace root) builds the startup roster. `peer_lifecycle.rs` registers the active session, classifies teardown and finishes deletion. `eor_sources.rs` updates each family. |
-| `Reload` | `src/peer_manager/reconcile.rs` (workspace root) keeps the same handle for a changed neighbor. The edit sends no deletion to `eor_sources.rs`. |
-| `Request`, `Refuse`, `Retry` | `route_refresh.rs` queues answers. `refresh_rides_resync` distinguishes outstanding data from a caught-up peer waiting only for a sibling gate. |
-| `Selection`, `Release` | `selection_deferral.rs` classifies the OPEN and evaluates the current waiters. |
+| `Init`, `Open`, `Close` | `planned_restart` in the workspace `src/main.rs` builds the rosters; `eor_grace_config` builds grace windows. `peer_lifecycle.rs` registers and retires sessions. `eor_sources.rs` updates each family. |
+| `Reload` | `src/peer_manager/reconcile.rs` and `lifecycle.rs` replace the actor but keep the RIB slot. The missing source gets no deletion event. |
+| `Request`, `Refuse`, `Retry` | `route_refresh.rs::refresh_rides_resync` uses `update_groups.rs::selection_partial_caught_up` to distinguish outstanding data from a peer waiting only for a sibling gate. |
+| `Selection`, `Release` | In `selection_deferral.rs`, `classify_session` skips families whose roster lacks the peer, and `evaluate_family` never releases an unarmed gate. |
 | `Announce`, `End` | `mod.rs` accepts current-session input, processes the table and selection transition, then completes the source. |
 | `Failback` | `fail_over_registration` in `peer_lifecycle.rs`, with `Awaited::Refresh` in `eor_sources.rs` and `await_collision_failback_refresh` in `selection_deferral.rs`. |
 | `Limit`, `Deadline`, `ReplayComplete` | `expire_eor_sources`, `expire_eor_holds`, selection expiry and `eor_grace.rs`. Replay completion changes grace only. |
 | `ValidateDone`, `WithdrawFlow`, `WakeFlow` | `flowspec_validation.rs` (`flowspec_validation_pending_for`, `flowspec_validation_eor_held`, `release_settled_flowspec_validation_eor`, `sync_flowspec_validation`, `process_flowspec_validation_chunk`), `eor_hold.rs::flowspec_validation_unicast_family`, `selection_deferral.rs::complete_selection_family`, `selection_deferral/unicast_release.rs::begin_release_markers`, `eor_sources.rs::change_eor_sources`, and `mod.rs::expire_eor_holds`. In `EorFlowSpec`, `Deadline` ends the source and selection holds and `GraceEnd` the validation hold 10 seconds later; `EorWait` has no validation and needs no grace. |
 | `Data`, `Marker` | `peer_lifecycle.rs` flushes carried deletions. `eor_hold.rs` tests the holds on each offer, sends after the data and retires the obligation. |
+
+`EorFlowSpec` differs from Rust when both sources start on the roster.
+`Open("a", "gr")` arms unicast, but `Release` drops the empty FlowSpec
+gate from `DOMAIN selecting`. `Open("b", "gr")` cannot restore it.
+Reversing the order loses the unicast gate instead. `RosterOnly` checks
+changes by non-sources, so it misses both orders.
 
 A service stands for ordered delivery, not one actor turn or TCP write. The
 model covers a collision in one step, only for a source and only for one

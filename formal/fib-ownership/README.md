@@ -25,9 +25,9 @@ The daemon marks its routes with `proto bgp`, but FRR and BIRD do the same, so t
 | Property | Meaning |
 |---|---|
 | `KeepsForeign` | The daemon never replaces or deletes another program's row. The limits below name the exceptions. |
-| `RowsRecorded` | Every row that the daemon installed is in its list on disk. So a crash strands none. |
-| `CleanStop` | A clean stop leaves none of the daemon's rows, if the kernel answered and nothing else wrote meanwhile. A table row stays if its delete could hit another program's row. |
-| `Converged` | Once nothing is left to do, the kernel has the wanted row and no other row of the daemon. Another program's row at the key can keep it out. |
+| `RowsRecorded` | The receipt on disk covers the daemon's rows, including a possible in-flight value in `FibTables`. |
+| `CleanStop` | Cleanup is best effort. With a complete read, successful deletes and no competing writes, only conflicting table rows may remain. `Discards` checks confirmed ownership with no unanswered request, not pending adoption. |
+| `Converged` | At rest, `FibTables` requires the exact target only without foreign rows. With no demand, only conflicting rows of ours may remain. `Discards` requires a nonempty key on demand and no discard of ours otherwise. |
 | `HonestStatus` | A row that the last read did not show, and that was not installed since, is not reported as installed. |
 | `NothingStuck` | Until everything is settled, some step can go on. |
 | `Settles` | Once no new event comes, everything settles. This relies on the fairness stated in the modules: work that can go on does. |
@@ -36,13 +36,12 @@ All but `Settles` are invariants. `ours` on a row and the last fields of the sta
 
 ## Where the rules come from
 
-No RFC says who owns a kernel route.
+Only our documentation specifies kernel ownership, receipts, cleanup, convergence and status; the two progress checks are internal.
 
 | Rule | Source |
 |---|---|
-| In `FibTables`: `KeepsForeign`, `RowsRecorded`, `CleanStop`, `Converged`, `HonestStatus` | Our own documentation only: [ADR-0061](../../docs/adr/0061-opt-in-unicast-linux-fib-integration.md#8-ownership-and-foreign-routes) §8 and §9, and [FIB tables](../../docs/reference/configuration.md#fib_tables) |
-| The same five in `Discards` | Our own documentation only: [ADR-0060](../../docs/adr/0060-rfc-7999-blackhole.md#5-kernel-discard-is-a-second-explicit-opt-in) §5 and [BLACKHOLE discards](../../docs/reference/operations.md#rfc-7999-blackhole-discards) |
-| `NothingStuck`, `Settles` | Internal consistency; no outside source |
+| In `FibTables`: `KeepsForeign`, `RowsRecorded`, `CleanStop`, `Converged`, `HonestStatus` | [ADR-0061](../../docs/adr/0061-opt-in-unicast-linux-fib-integration.md#8-ownership-and-foreign-routes) §8 and §9, and [FIB tables](../../docs/reference/configuration.md#fib_tables) |
+| The same five in `Discards` | [ADR-0060](../../docs/adr/0060-rfc-7999-blackhole.md#5-kernel-discard-is-a-second-explicit-opt-in) §5 and [BLACKHOLE discards](../../docs/reference/operations.md#rfc-7999-blackhole-discards) |
 
 ## Bounds
 
@@ -94,7 +93,7 @@ The model found the first three, and the eleventh and twelfth. The regression te
 
 ## Action map
 
-TLC checks the models, not the Rust code. This table was made by hand from reading the code, and nothing checks it. Review it when these functions change.
+TLC checks the models, not the Rust code. [functions.txt](functions.txt) tracks changes to selected Rust functions, not the correspondence below.
 
 | `FibTables` | `src/fib_runtime.rs`, or `src/fib.rs` where marked |
 |---|---|
@@ -109,8 +108,10 @@ TLC checks the models, not the Rust code. This table was made by hand from readi
 | `Kernel`, `Hit` | the Linux kernel, for the messages of `build_route_message` |
 | `EndPass`, `Shown` | `persist_owned_state`, `build_statuses` |
 | `Change`, `Reload`, `EndChange` | the `OwnedReplaceTables` command in `run_loop`, `merge_pending_transition_tables` |
-| `Publish` | `src/fib_table_control.rs` |
+| `Publish` | `owned_fib_mutation_body` in `src/fib_table_control.rs`. The model undoes definite nonpublication. Rust fences ambiguous durability or a lost commit acknowledgement; neither case is modeled. |
 | `Drain`, `Stopped` | `drain_owned_with_events`, `drain_shown` |
+
+Both `Match` and `contains_owned` exclude nexthop objects. With our inline row first and a BGP object showing the same target second, `Diff` allows deletion or replacement; Rust blocks both. Conversely, `Conflict` blocks deletion for any earlier object, even one with a different IPv4 gateway that Rust can skip. `CleanStop` and `Converged` use that same `Conflict` to excuse leftovers. Both checks and `RowsRecorded` skip an entire table once it enters `lost`, not just the affected row.
 
 | `Discards` | `src/blackhole.rs`; `OwnershipState` is in `src/blackhole/owned_state.rs` |
 |---|---|
@@ -120,9 +121,10 @@ TLC checks the models, not the Rust code. This table was made by hand from readi
 | `Sweep`, `Reap` | the adoption at the first dump there, `reap_or_report_adopted` |
 | `Count`, `miss` | `count_missed_rows` |
 | `Decide` | the candidate loop in `reconcile_once_with_shutdown`, `withdraw_undesired`, `reap_or_report_adopted` |
-| `Apply` | `install_eligible`, `remove_then_release_until` |
+| `Apply` | `install_eligible`, `remove_then_release_until`. The model covers failed saves but not a failed `verify_authority` check, which stops Rust from sending a delete. |
+| `Reached`, `Other` | `LinuxBlackholeFib::discard_request` names loopback on IPv6 deletes. The model selects a marker if present and cannot put a foreign unicast row on another device ahead of our discard at the same metric. |
 | `Save` | `OwnershipState::flush` |
-| `Drain` | `drain_owned_until`, `drain_shown` |
+| `Drain` | One observation stands for up to three dumps in `drain_owned_until` and `drain_shown`. |
 
 ## What the models leave out
 

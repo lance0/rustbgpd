@@ -23,7 +23,7 @@ Start(g) == [phase |-> "waiting", grace |-> g,
              learned |-> {}, selectedFlow |-> FALSE, frozen |-> FALSE]
 Session == [up |-> TRUE, sent |-> Empty, wire |-> Empty, stale |-> {},
             queue |-> {}, marker |-> "owed", log |-> {}, carry |-> {}, replaced |-> {},
-            keepFlow |-> FALSE]
+            keepFlow |-> FALSE, early |-> FALSE]
 
 \* filter_deferred_unicast_recovery / replaced_exempt_rows and
 \* select_validated_flowspec_keys. Freeze ordinary admissions during
@@ -62,11 +62,19 @@ Admit(r, p) ==
 \* send_eor_markers / retry_eor_markers. The marker takes a separate
 \* writer slot behind the table. A grace window blocks only the marker.
 Busy(p) == p.queue # {} \/ p.marker = "queued"
+\* At admission, stale rows are not refreshed rows. Compare the receiver
+\* before the marker can purge them. Subsequent changes need not have arrived.
+InitialComplete(r, p) ==
+    /\ r.phase \in {"waiting", "released"} /\ ~r.grace
+    /\ \A k \in Keys :
+        (IF k \in p.stale THEN "absent" ELSE p.wire[k]) =
+        (IF IsLocal(r.local[k]) THEN r.local[k]
+         ELSE IF k \in r.learned THEN "learned" ELSE "absent")
 Pump(r, p) ==
     IF ~p.up \/ Busy(p) THEN p
     ELSE LET a == Admit(r, p)
          IN IF a.marker = "owed" /\ ~Held(r) /\ a.queue = {}
-            THEN [a EXCEPT !.marker = "queued"] ELSE a
+            THEN [a EXCEPT !.marker = "queued", !.early = @ \/ ~InitialComplete(r, p)] ELSE a
 
 \* Receiver, not RIB state: apply only the keys in this envelope. An
 \* End-of-RIB clears stale rows only (RFC 4724 section 4.2). A missing
@@ -202,7 +210,8 @@ ReplayComplete == \A p \in Settled : rib.phase = "released" /\ ~rib.grace =>
     /\ p.stale = {} /\ p.marker = "read"
     /\ p.wire = [k \in Keys |-> IF IsLocal(rib.local[k]) THEN rib.local[k]
                                   ELSE IF k \in rib.learned THEN "learned" ELSE "absent"]
-MarkerLast == helper.marker = "queued" => helper.queue = {}
+MarkerLast == /\ ~helper.early /\ ~slow.view.early
+              /\ helper.marker = "queued" => helper.queue = {}
 LearnedKept == helper.keepFlow => helper.wire["flow"] = "learned"
 SpareKept == \A k \in Keys \ Moving :
     /\ slow.view.wire[k] = "red"

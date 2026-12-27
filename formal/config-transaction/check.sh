@@ -30,13 +30,13 @@ run_tlc() {
         -XX:ParallelGCThreads=2 -cp "$jar" tlc2.TLC -workers 4 -cleanup -coverage 60 -config "$module.cfg" "$module") \
         >"$work/$1/log" 2>&1
 }
-# accept NAME CFG-EDIT. Coverage counts every action of Next as new:generated;
+# accept NAME CFG-EDIT [CRASH-ACTION]. Coverage counts actions as new:generated;
 # each must have been taken.
 accept() {
-    local log=$work/$1/log untaken
+    local log=$work/$1/log untaken crash=${3:-Crash}
     run_tlc "$1" "$2" || { cat "$log"; echo "$1: failed" >&2; exit 1; }
     untaken=$(sed -En 's/^<([A-Z][A-Za-z]*) line .*>: [0-9]+:0$/\1/p' "$log" | sort -u)
-    if [[ -n $untaken ]] || ! grep -q '^<Crash line .*>: [0-9]*:[1-9]' "$log"; then
+    if [[ -n $untaken ]] || ! grep -q "^<$crash line .*>: [0-9]*:[1-9]" "$log"; then
         echo "$1: never taken:" "${untaken:-no coverage reported}" >&2
         exit 1
     fi
@@ -65,11 +65,15 @@ drop() {
 }
 
 pending_checks='s/MaxCrashes = 2/MaxCrashes = 1/;s/PendingChecks = FALSE/PendingChecks = TRUE/'
+take_back='s/MaxRequests = 3/MaxRequests = 2/;s/MaxCrashes = 2/MaxCrashes = 1/;s/^NEXT Next$/NEXT TakeBackNext/'
 start accept two-failures ''
 start accept four-requests 's/MaxRequests = 3/MaxRequests = 4/;s/MaxEdits = 1/MaxEdits = 2/'
 start accept pending-checks "$pending_checks"
+start accept take-back-edit "$take_back" CrashAfterApply
 start drop pending-gate Undoable
 start drop journal Undoable
+start drop save-prior Undoable
+start drop take-back Allowed "$take_back"
 start drop sync-before-tidy Starts
 start drop sync-journal Starts
 start drop drop-locator Refused
