@@ -475,9 +475,14 @@ rbgp config apply /tmp/new-config.toml \
 allowance covers the effective-config copy collected by `rbgp doctor`; other
 config RPCs retain the ordinary 4 MiB client decode limit.
 
-`rbgp config plan` and `config apply` stream the candidate in bounded frames;
-they are not limited by tonic's 4,194,304-byte unary-message ceiling. The
-streamed ingress spools the candidate beneath `<runtime_state_dir>/stream-plan-v1`;
+`rbgp config diff` sends a unary request. The whole encoded request, including
+the protobuf fields, must fit in 4 MiB. For a larger candidate use
+`rbgp config plan`. Both `config plan` and `config apply` stream up to 384 MiB
+of input in chunks of at most 1 MiB. This does not raise the 64 MiB limits
+on the main config file read at startup or reload and on normalized TOML
+written by a transaction.
+
+The daemon spools the candidate beneath `<runtime_state_dir>/stream-plan-v1`;
 a write failure names that folder and the operating-system cause. If the
 runtime-state directory is unusable at startup and repaired later, the next
 request retries preparation without restarting the daemon. The plan
@@ -834,6 +839,16 @@ can evict old rollback-capable rows; successful eviction counts appear in the
 daemon log. Recording failure warns and leaves the accepted config authoritative.
 A directory containing over twenty recognized finals fails listing before any
 payload decode; a subsequent successful writer can repair the old roster.
+
+For a payload row, the external-source manifest must fit in 16 MiB, with at
+most 4,096 `.rpol` compilation units and 65,536 datasets. Count top-level
+`policy.rpol_files` entries, not policy definitions. For example, two files
+per member plus one shared file use 4,001 units at 2,000 members. Exceeding
+a manifest limit prevents recording that payload, even if the config loads.
+Check the log and `config history` before relying on a rollback index.
+A confirmed apply needs the **prior** configuration's manifest for recovery,
+even if history retained only metadata. Keep that manifest within the same
+limits before using confirmed apply.
 
 Metadata-only rows always refuse rollback before payload or external-source
 access, planning, confirmed-commit authority, or mutation. Their hashes cannot
@@ -5247,6 +5262,9 @@ time before using `/proc` evidence and refreshes identity on reconnect. Config
 paths and freshness markers are read through that process's filesystem view. Other
 `rustbgpd` instances on the host do not contribute these checks or limits files.
 TCP connections and unavailable local identity leave process limits unavailable.
+`daemon.rlimit.nofile.<pid>` fails when the soft limit is below 4,096.
+A pass does not guarantee room for all peer sockets, reconnects and other
+open files. See [deployment](../how-to/deployment.md) for service settings.
 When effective config cannot be read, doctor uses the verified local peer's
 config path; an unreachable Unix socket can still use the packaged default file
 as local first-deploy input. TCP does not fall back to a CLI-host config file.

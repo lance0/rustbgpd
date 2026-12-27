@@ -1185,13 +1185,11 @@ impl Config {
         // path), kind conflicts rejected. Iterate registry entries
         // deduped by owning file (entries share `Arc<RpolFile>`).
         let mut declared: HashMap<String, (DatasetKind, String)> = HashMap::new();
-        let mut seen_files: Vec<*const rustbgpd_policy::rpol::RpolFile> = Vec::new();
+        let mut seen_files = HashSet::new();
         for (_, entry) in sorted_by_name(&self.policy.rpol.policies) {
-            let ptr = Arc::as_ptr(&entry.file);
-            if seen_files.contains(&ptr) {
+            if !seen_files.insert(Arc::as_ptr(&entry.file)) {
                 continue;
             }
-            seen_files.push(ptr);
             for (name, kind) in entry.file.dataset_decls() {
                 match declared.get(name) {
                     Some((existing, owner)) if *existing != kind => {

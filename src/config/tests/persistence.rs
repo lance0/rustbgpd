@@ -282,6 +282,35 @@ fn raw_bounded_fixture(
 }
 
 #[test]
+fn many_short_policies_keep_their_own_statements_and_literal_marker_text() {
+    let mut config = raw_bounded_fixture(true, 1, None, None);
+    config.neighbors[0].description = Some("rustbgpd_bounded_writer_sentinel_one_0_end".into());
+    let seed = config.policy.definitions["quoted.\"policy\".雪"].clone();
+    for index in (0..128).rev() {
+        let mut policy = seed.clone();
+        policy.statements[0].set_med = Some(index);
+        config
+            .policy
+            .definitions
+            .insert(format!("client.{index}"), policy);
+    }
+    let original = config.clone();
+    assert_eq!(
+        super::canonical::render_raw_bounded(&mut config).unwrap().0,
+        toml::to_string_pretty(&original).unwrap()
+    );
+    assert_eq!(
+        persisted_config_document_bounded(&mut config).unwrap(),
+        persisted_config_document(&original).unwrap()
+    );
+    assert_eq!(
+        config.effective_redacted_toml().unwrap(),
+        super::canonical::render_effective(&original.effective_redacted()).unwrap()
+    );
+    assert_eq!(config, original);
+}
+
+#[test]
 fn bounded_raw_matches_legacy_for_every_lane_boundary_key_and_posture() {
     use sha2::{Digest as _, Sha256};
 

@@ -329,13 +329,47 @@ struct LaneTemplate {
     separator: String,
 }
 
-fn lane_template(skeleton: &str, lane: &ExtractedLane) -> Result<LaneTemplate, toml::ser::Error> {
-    let first = skeleton
-        .find(&lane.first_sentinel)
-        .ok_or_else(|| serialization_error("missing first statement sentinel"))?;
-    let second = skeleton
-        .find(&lane.second_sentinel)
-        .ok_or_else(|| serialization_error("missing second statement sentinel"))?;
+fn lane_templates(
+    skeleton: &str,
+    lanes: &[ExtractedLane],
+) -> Result<Vec<(usize, LaneTemplate)>, toml::ser::Error> {
+    const ACTION: &str = "\naction = \"";
+    if lanes.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Extraction order can differ from serialized map order. Index the
+    // action lines once; a description or key can also contain marker text.
+    let mut positions = HashMap::with_capacity(2 * lanes.len());
+    for (offset, _) in skeleton.match_indices(ACTION) {
+        let start = offset + ACTION.len();
+        if let Some(action) = skeleton[start..]
+            .lines()
+            .next()
+            .and_then(|line| line.strip_suffix('"'))
+            && (action.starts_with(SENTINEL_ONE) || action.starts_with(SENTINEL_TWO))
+            && positions.insert(action, start).is_some()
+        {
+            return Err(serialization_error("duplicate statement sentinel"));
+        }
+    }
+    let mut templates = Vec::with_capacity(lanes.len());
+    for (index, lane) in lanes.iter().enumerate() {
+        let first = positions
+            .get(lane.first_sentinel.as_str())
+            .ok_or_else(|| serialization_error("missing first statement sentinel"))?;
+        let second = positions
+            .get(lane.second_sentinel.as_str())
+            .ok_or_else(|| serialization_error("missing second statement sentinel"))?;
+        templates.push((index, lane_template(skeleton, *first, *second)?));
+    }
+    Ok(templates)
+}
+
+fn lane_template(
+    skeleton: &str,
+    first: usize,
+    second: usize,
+) -> Result<LaneTemplate, toml::ser::Error> {
     let header_start = skeleton[..first]
         .rfind("[[")
         .ok_or_else(|| serialization_error("missing first statement header"))?;
@@ -355,7 +389,7 @@ fn lane_template(skeleton: &str, lane: &ExtractedLane) -> Result<LaneTemplate, t
         .find('\n')
         .map_or(skeleton.len(), |index| second + index + 1);
     let header = skeleton[header_start..first_body].to_string();
-    if header != skeleton[second_header..second_body] {
+    if first_end > second_header || header != skeleton[second_header..second_body] {
         return Err(serialization_error(
             "statement sentinel headers are not byte-identical",
         ));
@@ -602,12 +636,7 @@ fn render_extraction_bounded(
             OptionalSections::OmitDefaults,
         ))?,
     };
-    let mut templates = extraction
-        .lanes
-        .iter()
-        .enumerate()
-        .map(|(index, lane)| Ok((index, lane_template(&skeleton, lane)?)))
-        .collect::<Result<Vec<_>, toml::ser::Error>>()?;
+    let mut templates = lane_templates(&skeleton, &extraction.lanes)?;
     templates.sort_by_key(|(_, template)| template.range.start);
     if templates
         .windows(2)

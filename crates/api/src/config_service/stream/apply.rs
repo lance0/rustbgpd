@@ -276,20 +276,7 @@ async fn receive_chunk(
     length: &mut u64,
     chunk: Vec<u8>,
 ) -> Result<(), Status> {
-    if chunk.is_empty() {
-        return Err(Status::invalid_argument(
-            "candidate chunks must be non-empty",
-        ));
-    }
-    if chunk.len() > state.limits.max_chunk_bytes {
-        return Err(super::candidate_limit("candidate chunk exceeds limit"));
-    }
-    let chunk_len = u64::try_from(chunk.len())
-        .map_err(|_| super::candidate_limit("candidate exceeds limit"))?;
-    *length = length
-        .checked_add(chunk_len)
-        .filter(|value| *value <= state.limits.max_candidate_bytes)
-        .ok_or_else(|| super::candidate_limit("candidate exceeds limit"))?;
+    *length = state.limits.next_length(*length, chunk.len())?;
     timeout_at(deadline, spool.file.write_all(&chunk))
         .await
         .map_err(|_| Status::deadline_exceeded("streamed config apply exceeded total deadline"))?

@@ -189,7 +189,15 @@ fn record_with_parent(
     if rows.len() > super::HISTORY_LIMIT {
         evict_to(&directory, &mut rows, super::HISTORY_LIMIT, &mut step)?;
     }
-    decode_rows(&directory, &mut rows);
+    // Only the newest row can deduplicate a write. In this newest-first
+    // roster an equal sequence is adjacent; leave duplicates unreadable.
+    if let [newest, older @ ..] = rows.as_mut_slice()
+        && older
+            .first()
+            .is_none_or(|row| row.sequence != newest.sequence)
+    {
+        decode_rows(&directory, std::slice::from_mut(newest));
+    }
     if let Some(newest) = rows.first()
         && newest.status != StoredStatus::Unreadable
         && open_and_decode(&directory, newest, true).is_ok_and(|(payload, identity)| {
@@ -962,7 +970,7 @@ pub(super) fn decode_envelope(bytes: &[u8]) -> io::Result<Envelope> {
         return Err(limit("envelope", MAX_ENVELOPE));
     }
     let envelope: Envelope = serde_json::from_slice(bytes).map_err(invalid)?;
-    validate(&envelope)?;
+    // Canonical encoding validates the envelope, including both digests.
     if encode_envelope(&envelope)? != bytes {
         return Err(invalid("non-canonical v2 envelope"));
     }
@@ -994,7 +1002,10 @@ fn validate(envelope: &Envelope) -> io::Result<()> {
 
 pub(crate) fn validate_manifest(manifest: &Manifest) -> io::Result<()> {
     if manifest.rpol_units.len() > MAX_UNITS {
-        return Err(limit("RPOL units", MAX_UNITS));
+        return Err(invalid(format!(
+            "source manifest has {} RPOL units; reduce policy.rpol_files to at most {MAX_UNITS} entries",
+            manifest.rpol_units.len()
+        )));
     }
     for unit in &manifest.rpol_units {
         if unit.modules.is_empty() || unit.modules.len() > MAX_MODULES {
@@ -1014,7 +1025,10 @@ pub(crate) fn validate_manifest(manifest: &Manifest) -> io::Result<()> {
         }
     }
     if manifest.datasets.len() > MAX_DATASETS {
-        return Err(limit("datasets", MAX_DATASETS));
+        return Err(invalid(format!(
+            "source manifest has {} datasets; reduce policy.datasets to at most {MAX_DATASETS} entries",
+            manifest.datasets.len()
+        )));
     }
     let mut prior: Option<&[u8]> = None;
     for dataset in &manifest.datasets {
@@ -1080,13 +1094,13 @@ fn dataset_kind_name(kind: DatasetKind) -> &'static str {
 }
 
 pub(crate) fn encode_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
-            let _ = write!(out, "{byte:02x}");
-            out
-        })
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn decode_hex(value: &str) -> Result<Vec<u8>, &'static str> {
@@ -1407,7 +1421,10 @@ mod tests {
             modules: vec![module.clone()],
         });
         reseal(&mut envelope);
-        assert_error(encode_envelope(&envelope), "RPOL units");
+        assert_error(
+            encode_envelope(&envelope),
+            "4097 RPOL units; reduce policy.rpol_files to at most 4096 entries",
+        );
 
         envelope = sample();
         envelope.manifest.rpol_units[0].modules = vec![module.clone(); MAX_MODULES];
@@ -1443,7 +1460,10 @@ mod tests {
             ..dataset
         });
         reseal(&mut envelope);
-        assert_error(encode_envelope(&envelope), "datasets exceeds");
+        assert_error(
+            encode_envelope(&envelope),
+            "65537 datasets; reduce policy.datasets to at most 65536 entries",
+        );
     }
 
     #[test]
@@ -2783,14 +2803,15 @@ mod tests {
         write_private(&dir.path().join(v2_name(&v2)), b"bad");
         assert_error(scan_mixed(dir.path()), "twenty recognized");
         assert_eq!(DECODE_OPENS.with(std::cell::Cell::get), 0);
-        // Writer repairs by name before opening the bounded survivor roster.
+        // After repair, only the newest row and its identity recheck need
+        // opening. Decoding older rows made each write cost a full listing.
         assert!(
             record_with(dir.path(), Pending::V3(metadata(0)), |_| Ok(()))
                 .unwrap()
                 .1
                 > 0
         );
-        assert!(DECODE_OPENS.with(std::cell::Cell::get) <= 21);
+        assert!(DECODE_OPENS.with(std::cell::Cell::get) <= 2);
         assert_eq!(scan_mixed(dir.path()).unwrap().len(), 20);
     }
 

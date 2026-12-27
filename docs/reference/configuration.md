@@ -7933,8 +7933,8 @@ otherwise use your own copy.
 
 The reload changes nothing in the running config; it tells the daemon that the
 file is the accepted one again. Use your own paths if `runtime_state_dir` or
-the config file is somewhere else. An entry larger than 10 MiB is not kept, so
-a config of that size needs your own copy.
+the config file is somewhere else. When normalized TOML exceeds 10 MiB,
+history keeps only metadata. To restore that config you need your own copy.
 
 ### SIGHUP Reload
 
