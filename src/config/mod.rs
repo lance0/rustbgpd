@@ -329,6 +329,77 @@ impl RetainedConfigLoadError {
     }
 }
 
+/// Why a config file did not load.
+#[derive(Clone, Debug)]
+pub(crate) struct LoadFailure {
+    /// For the log and `--check`; it can quote the config and policy files.
+    pub(crate) text: String,
+    /// For an API answer: positions and messages, with no source text and no
+    /// value of the file. Empty when the failure has no such form.
+    pub(crate) located: String,
+}
+
+impl LoadFailure {
+    /// A failure whose text names only the file.
+    fn plain(text: String) -> Self {
+        Self {
+            located: text.clone(),
+            text,
+        }
+    }
+}
+
+impl<T: Into<String>> From<T> for LoadFailure {
+    fn from(text: T) -> Self {
+        Self {
+            text: text.into(),
+            located: String::new(),
+        }
+    }
+}
+
+impl std::ops::Deref for LoadFailure {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl std::fmt::Display for LoadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// How a load error describes the config text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ErrorText {
+    /// Quotes the source line (the log and `--check`).
+    Source,
+    /// Line number and message, for stored documents.
+    Summary,
+    /// `path:line:column: message` without any value ([`LoadFailure::located`]).
+    Located,
+}
+
+impl ErrorText {
+    /// A rejected document or one of its files, with the source line unless
+    /// the form is [`Self::Located`].
+    fn render(self, content: &str, source_name: &str, error: &ConfigError) -> String {
+        if self == Self::Located {
+            return diagnostic::render_location(content, source_name, error);
+        }
+        diagnostic::render_diagnostic(content, source_name, error).unwrap_or_else(|| {
+            if matches!(error, ConfigError::InvalidRpolFile { .. }) {
+                format!("error: {error}")
+            } else {
+                format!("error: {source_name}: {error}")
+            }
+        })
+    }
+}
+
 /// How a config load treats the `.rpol`, policy-root and dataset paths it
 /// reads.
 #[derive(Clone, Copy)]
@@ -703,7 +774,7 @@ impl Config {
             prior_manifest,
             accepted_datasets,
             sources,
-            false,
+            ErrorText::Source,
         )
         .map_err(RetainedConfigLoadError::into_string)
     }
@@ -711,24 +782,29 @@ impl Config {
     fn parse_toml_source(
         content: &str,
         source_name: &str,
-        redacted_config_errors: bool,
+        error_text: ErrorText,
     ) -> Result<Self, RetainedConfigLoadError> {
         toml::from_str(content).map_err(|e| {
             // Retired config syntax fails typed deserialization. Replace the
             // bare serde diagnostic with a migration pointer when the exact
             // semantic path is responsible for the failure.
             if let Some(migration) = retired_key_error(content) {
-                return RetainedConfigLoadError::InvalidConfig(if redacted_config_errors {
-                    migration
-                } else {
-                    format!("error: {migration}")
+                return RetainedConfigLoadError::InvalidConfig(match error_text {
+                    ErrorText::Source => format!("error: {migration}"),
+                    ErrorText::Summary => migration,
+                    ErrorText::Located => format!("{source_name}: {migration}"),
                 });
             }
-            RetainedConfigLoadError::InvalidConfig(if redacted_config_errors {
-                diagnostic::toml_error_summary(content, &e)
-            } else {
-                diagnostic::render_diagnostic(content, source_name, &ConfigError::Parse(e.clone()))
-                    .unwrap_or_else(|| format!("error: {source_name}: {e}"))
+            RetainedConfigLoadError::InvalidConfig(match error_text {
+                ErrorText::Source => {
+                    let error = ConfigError::Parse(e.clone());
+                    diagnostic::render_diagnostic(content, source_name, &error)
+                        .unwrap_or_else(|| format!("error: {source_name}: {e}"))
+                }
+                ErrorText::Summary => diagnostic::toml_error_summary(content, &e),
+                ErrorText::Located => {
+                    diagnostic::render_location(content, source_name, &ConfigError::Parse(e))
+                }
             })
         })
     }
@@ -747,27 +823,19 @@ impl Config {
         prior_manifest: Option<&source_provenance::SourceManifest>,
         accepted_datasets: Option<&rustbgpd_policy::datasets::DatasetBindings>,
         sources: SourceRules<'_>,
-        redacted_config_errors: bool,
+        error_text: ErrorText,
     ) -> Result<Self, RetainedConfigLoadError> {
         let load_started = std::time::Instant::now();
-        let render_error = |error: ConfigError| {
-            diagnostic::render_diagnostic(content, source_name, &error).unwrap_or_else(|| {
-                if matches!(error, ConfigError::InvalidRpolFile { .. }) {
-                    format!("error: {error}")
-                } else {
-                    format!("error: {source_name}: {error}")
-                }
-            })
-        };
+        let render_error = |error: ConfigError| error_text.render(content, source_name, &error);
         let external = |error| RetainedConfigLoadError::ExternalSource(render_error(error));
         let invalid = |error: ConfigError| {
-            RetainedConfigLoadError::InvalidConfig(if redacted_config_errors {
+            RetainedConfigLoadError::InvalidConfig(if error_text == ErrorText::Summary {
                 error.to_string()
             } else {
                 render_error(error)
             })
         };
-        let mut config = Self::parse_toml_source(content, source_name, redacted_config_errors)?;
+        let mut config = Self::parse_toml_source(content, source_name, error_text)?;
         let toml_parse_ms = elapsed_ms(load_started);
         if let SourceRules::Api(Some(limits)) = sources
             && let Some(path) = config
@@ -6390,7 +6458,7 @@ fn write_rfc8212_tuple_changes(out: &mut String, diff: &ConfigDiff) {
 /// Render the exact tuple transition that accompanies an otherwise supported
 /// transaction.
 pub(crate) fn format_rfc8212_transaction_materialization(diff: &ConfigDiff) -> String {
-    let mut out = String::from("Informational transaction materialization:\n");
+    let mut out = String::from("Also written to the config file, with unchanged values:\n");
     write_rfc8212_tuple_changes(&mut out, diff);
     out.push_str("Route behavior is unchanged.\n");
     out

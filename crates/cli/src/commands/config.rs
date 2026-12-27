@@ -20,6 +20,7 @@ use crate::proto::{
 };
 use prost::Message;
 use sha2::{Digest as _, Sha256};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -134,7 +135,18 @@ pub async fn preview_rollback(
     if json {
         print_json(plan_to_json(&response, None))?;
     } else {
-        print_plan_human(&response)?;
+        // What `config diff FILE` prints; the plan repeats it in its own words
+        // and adds something only when the rollback would be refused.
+        let diff = response.diff.as_ref().map_or("", |diff| &diff.human_text);
+        output::print_text(diff)?;
+        if diff.is_empty() || status_label(response.status) != "committable" {
+            print_plan_human(&response)?;
+        } else {
+            if let Some(line) = update_group_line(response.update_group_impact.as_ref()) {
+                outln!("{line}")?;
+            }
+            outln!("next: rbgp config rollback {index}")?;
+        }
     }
     transaction_exit_code(response.status, diff_exit_code(true))
 }
@@ -196,10 +208,80 @@ pub async fn plan(
         if let Some(line) =
             next_apply_line(&resp, plan_token.as_deref(), connection_options, from_file)
         {
-            outln!("{line}")?;
+            if is_live_config(&connection, from_file) {
+                outln!("{}", live_file_note(connection_options, from_file))?;
+            } else {
+                outln!("{line}")?;
+            }
         }
     }
     transaction_exit_code(resp.status, PLAN_EXIT_CHANGES)
+}
+
+/// Whether `from_file` is the config file of the connected local daemon.
+fn is_live_config(connection: &Connection, from_file: &str) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let identity = |metadata: std::fs::Metadata| (metadata.dev(), metadata.ino());
+    let candidate = std::fs::metadata(from_file).map(identity);
+    let live = super::doctor::open_local_config(connection)
+        .and_then(|(_, file)| file.metadata().ok())
+        .map(identity);
+    live.is_some() && candidate.ok() == live
+}
+
+/// `config apply` never writes over an edit that the daemon has not read, and
+/// here the candidate is that edit.
+fn live_file_note(connection_options: &str, from_file: &str) -> String {
+    format!(
+        "note: {from_file} is the daemon's own config file, so `config apply` refuses it as \
+         changed on disk; a reload applies this edit\n\
+         next: rbgp{connection_options} reload"
+    )
+}
+
+/// The first change through the daemon replaces a config file that a person
+/// wrote. The daemon starts its own files with a header.
+pub(crate) struct FirstRewrite {
+    connection: Connection,
+}
+
+impl FirstRewrite {
+    /// `None` when the daemon wrote the file, or this user cannot read it.
+    pub(crate) fn before(connection: &Connection) -> Option<Self> {
+        let (_, file) = super::doctor::open_local_config(connection)?;
+        (!is_daemon_written(&file).ok()?).then(|| Self {
+            connection: connection.clone(),
+        })
+    }
+
+    pub(crate) fn report(self) {
+        if let Some((path, file)) = super::doctor::open_local_config(&self.connection)
+            // The new file is owner-only, so a reader of the old one can be
+            // locked out by the change itself.
+            && is_daemon_written(&file)
+                .unwrap_or_else(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            rustbgpctl::report_err!("{}", first_rewrite_note(&path));
+        }
+    }
+}
+
+fn first_rewrite_note(path: &std::path::Path) -> String {
+    format!(
+        "note: the daemon now writes {}: the comments and layout of your file are gone, and its \
+         mode is 0600; keep an annotated copy elsewhere",
+        path.display()
+    )
+}
+
+fn is_daemon_written(file: &std::fs::File) -> std::io::Result<bool> {
+    use std::io::Read as _;
+    const HEADER: &[u8] = b"# This file is maintained by rustbgpd.";
+    let mut start = Vec::new();
+    std::fs::File::open(super::doctor::descriptor_path(file))?
+        .take(HEADER.len() as u64)
+        .read_to_end(&mut start)?;
+    Ok(start == HEADER)
 }
 
 /// The command that applies this plan, ready to copy. With the plan token it
@@ -669,7 +751,7 @@ pub async fn confirm(connection: Connection, confirm_id: &str, json: bool) -> Re
         print_json(confirm_to_json(&resp))?;
     } else {
         output::print_text(&resp.human_text)?;
-        print_confirmation(resp.confirmation.as_ref())?;
+        print_confirmation(resp.confirmation.as_ref(), "")?;
     }
     crate::output::print_next_step(
         json,
@@ -699,7 +781,7 @@ pub async fn abort(connection: Connection, confirm_id: &str, json: bool) -> Resu
         if !resp.runtime_snapshot_token.is_empty() {
             outln!("Runtime snapshot token: {}", resp.runtime_snapshot_token)?;
         }
-        print_confirmation(resp.confirmation.as_ref())?;
+        print_confirmation(resp.confirmation.as_ref(), &resp.runtime_snapshot_token)?;
     }
     crate::output::print_next_step(
         json,
@@ -722,7 +804,7 @@ pub async fn status(connection: Connection, json: bool) -> Result<(), CliError> 
         print_json(status_to_json(&resp))?;
     } else {
         output::print_text(&resp.human_text)?;
-        print_confirmation(resp.confirmation.as_ref())?;
+        print_confirmation(resp.confirmation.as_ref(), "")?;
     }
     Ok(())
 }
@@ -995,14 +1077,21 @@ fn last_reload_human(
         ),
     ];
     if !record.reason_code.is_empty() {
-        lines.push(format!(
-            "Reason: {} at {} {}",
-            record.reason_code, record.failure_bucket, record.failure_target
-        ));
-        // The record never carries text from the file.
+        if record.failure_detail.is_empty() {
+            lines.push(format!(
+                "Reason: {} at {} {}",
+                record.reason_code, record.failure_bucket, record.failure_target
+            ));
+        } else {
+            lines.push(format!(
+                "Reason: the config file did not load, so nothing changed\n{}",
+                record.failure_detail.trim_end()
+            ));
+        }
+        // The record never quotes the file, and an older daemon sends no error.
         if record.failure_bucket == "parse.preflight" {
             lines.push(
-                "hint: run `rustbgpd --check` on the daemon's config file to see the error"
+                "hint: run `rustbgpd --check` on the daemon's config file to see the line"
                     .to_string(),
             );
         }
@@ -1545,38 +1634,26 @@ fn update_group_impact_to_json(plan: Option<&UpdateGroupImpactPlan>) -> serde_js
     })
 }
 
-fn print_update_group_impact(plan: Option<&UpdateGroupImpactPlan>) -> Result<(), CliError> {
-    let Some(plan) = plan else {
-        return Ok(());
+/// The neighbors whose routes the change computes again. The rows about groups
+/// and sessions that have not negotiated yet are only in `--json`.
+fn update_group_line(plan: Option<&UpdateGroupImpactPlan>) -> Option<String> {
+    const SHOWN: usize = 10;
+    let peers: BTreeSet<&str> = (plan?.entries.iter())
+        .filter(|row| row.local_resync || row.remote_route_refresh)
+        .map(|row| row.peer.as_str())
+        .collect();
+    if peers.is_empty() {
+        return None;
+    }
+    let shown: Vec<_> = peers.iter().copied().take(SHOWN).collect();
+    let more = match peers.len() - shown.len() {
+        0 => String::new(),
+        more => format!(" and {more} more (--json lists all)"),
     };
-    if let Some(rollup) = &plan.rollup {
-        outln!(
-            "update_group_impact_v{}: affected_peers={} affected_families={} shared_groups={} private_views={} capacity={} ({})",
-            plan.schema_version,
-            rollup.affected_peers,
-            rollup.affected_families,
-            rollup.projected_shared_groups,
-            rollup.projected_private_views,
-            plan.capacity_class,
-            plan.capacity_basis
-        )?;
-    }
-    for row in &plan.entries {
-        if row.transition != "no_op" {
-            outln!(
-                "  {} afi/safi {}/{}: {} -> {} [{}; local_resync={}; route_refresh={}]",
-                row.peer,
-                row.afi,
-                row.safi,
-                row.current,
-                row.candidate,
-                row.transition,
-                row.local_resync,
-                row.remote_route_refresh
-            )?;
-        }
-    }
-    Ok(())
+    Some(format!(
+        "The routes sent to these neighbors are computed again: {}{more}",
+        shown.join(", ")
+    ))
 }
 
 fn confirmation_to_json(confirmation: Option<&ConfigTransactionConfirmation>) -> serde_json::Value {
@@ -1616,19 +1693,14 @@ fn status_to_json(resp: &ConfigTransactionStatusResponse) -> serde_json::Value {
     })
 }
 
+/// `human_text` holds the result and the sections; only the token is not in it.
 fn print_plan_human(resp: &ConfigTransactionPlanResponse) -> Result<(), CliError> {
     output::print_text(&resp.human_text)?;
     print_transaction_tail(
         resp.status,
         &resp.runtime_snapshot_token,
-        &[
-            ("Supported sections", &resp.supported_sections),
-            ("Unsupported sections", &resp.unsupported_sections),
-            ("Restart-required sections", &resp.restart_required_sections),
-        ],
-    )?;
-    print_update_group_impact(resp.update_group_impact.as_ref())?;
-    Ok(())
+        resp.update_group_impact.as_ref(),
+    )
 }
 
 fn print_apply_human(resp: &ConfigTransactionApplyResponse) -> Result<(), CliError> {
@@ -1636,15 +1708,15 @@ fn print_apply_human(resp: &ConfigTransactionApplyResponse) -> Result<(), CliErr
     print_transaction_tail(
         resp.status,
         &resp.runtime_snapshot_token,
-        &[("Committed sections", &resp.committed_sections)],
+        resp.update_group_impact.as_ref(),
     )?;
-    print_confirmation(resp.confirmation.as_ref())?;
-    print_update_group_impact(resp.update_group_impact.as_ref())?;
-    Ok(())
+    print_confirmation(resp.confirmation.as_ref(), &resp.runtime_snapshot_token)
 }
 
+/// `shown_token` is the token that the caller has printed already.
 fn print_confirmation(
     confirmation: Option<&ConfigTransactionConfirmation>,
+    shown_token: &str,
 ) -> Result<(), CliError> {
     let Some(confirmation) = confirmation else {
         return Ok(());
@@ -1665,7 +1737,9 @@ fn print_confirmation(
             format_unix_utc_or_seconds(confirmation.deadline_unix_seconds)
         )?;
     }
-    if !confirmation.runtime_snapshot_token.is_empty() {
+    if !confirmation.runtime_snapshot_token.is_empty()
+        && confirmation.runtime_snapshot_token != shown_token
+    {
         outln!(
             "Confirmation runtime snapshot token: {}",
             confirmation.runtime_snapshot_token
@@ -1683,16 +1757,17 @@ fn print_confirmation(
 fn print_transaction_tail(
     status: i32,
     runtime_snapshot_token: &str,
-    sections: &[(&str, &Vec<String>)],
+    impact: Option<&UpdateGroupImpactPlan>,
 ) -> Result<(), CliError> {
-    outln!("Status: {}", status_label(status))?;
+    // A known status is what `human_text` starts with.
+    if status_label(status) == "unspecified" {
+        outln!("Status: unspecified")?;
+    }
+    if let Some(line) = update_group_line(impact) {
+        outln!("{line}")?;
+    }
     if !runtime_snapshot_token.is_empty() {
         outln!("Runtime snapshot token: {runtime_snapshot_token}")?;
-    }
-    for (label, values) in sections {
-        if !values.is_empty() {
-            outln!("{label}: {}", values.join(", "))?;
-        }
     }
     Ok(())
 }
@@ -1825,6 +1900,7 @@ mod tests {
             reason_code: "step_rejected".to_string(),
             failure_bucket: "neighbors.reconcile".to_string(),
             failure_target: "192.0.2.1".to_string(),
+            failure_detail: String::new(),
             applied_count: 33,
             applied: vec![crate::proto::SighupReloadEffect {
                 bucket: "policy.add".to_string(),
@@ -1876,13 +1952,108 @@ mod tests {
         assert!(
             rendered("parse.preflight").contains(
                 "Reason: step_rejected at parse.preflight [config]\n\
-                 hint: run `rustbgpd --check` on the daemon's config file to see the error\n"
+                 hint: run `rustbgpd --check` on the daemon's config file to see the line\n"
             ),
             "{}",
             rendered("parse.preflight")
         );
+        let explained = SighupReloadRecord {
+            outcome: "rejected_no_effect".to_string(),
+            reason_code: "step_rejected".to_string(),
+            failure_bucket: "parse.preflight".to_string(),
+            failure_target: "[config]".to_string(),
+            failure_detail: "config.toml:2:1: unknown field `asnn`\n".to_string(),
+            ..Default::default()
+        };
+        let text = last_reload_human(Some(&explained), None);
+        assert!(
+            text.contains(
+                "Reason: the config file did not load, so nothing changed\n\
+                 config.toml:2:1: unknown field `asnn`\nhint: run `rustbgpd --check` on \
+                 the daemon's config file to see the line\nApplied"
+            ),
+            "{text}"
+        );
+        assert!(
+            last_reload_to_json(&explained)
+                .get("failure_detail")
+                .is_none()
+        );
         // Another step's failure is not in what `--check` reports.
         assert!(!rendered("neighbors.reconcile").contains("hint:"));
+    }
+
+    #[test]
+    fn a_plan_names_each_neighbor_that_is_sent_its_routes_again() {
+        use crate::proto::UpdateGroupFamilyImpact;
+        let row = |peer: String, transition: &str, local_resync| UpdateGroupFamilyImpact {
+            peer,
+            transition: transition.to_string(),
+            candidate: "indeterminate_session_negotiation".to_string(),
+            local_resync,
+            ..Default::default()
+        };
+        let line = |entries| {
+            update_group_line(Some(&UpdateGroupImpactPlan {
+                entries,
+                ..Default::default()
+            }))
+        };
+        assert_eq!(update_group_line(None), None);
+        assert_eq!(
+            line(vec![
+                row("192.0.2.1".into(), "indeterminate", false),
+                row("192.0.2.2".into(), "no_op", false),
+            ]),
+            None
+        );
+        // One row per family, one name per neighbor.
+        assert_eq!(
+            line(vec![
+                row("192.0.2.1".into(), "regroup", true),
+                row("192.0.2.1".into(), "private_resync", true),
+                row("192.0.2.3".into(), "indeterminate", false),
+            ])
+            .unwrap(),
+            "The routes sent to these neighbors are computed again: 192.0.2.1"
+        );
+        let many = (10..22).map(|n| row(format!("192.0.2.{n}"), "regroup", true));
+        let text = line(many.collect()).unwrap();
+        assert!(
+            text.ends_with("192.0.2.19 and 2 more (--json lists all)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_plan_of_the_live_file_names_the_reload() {
+        assert_eq!(
+            live_file_note(" -s unix:///run/g.sock", "/etc/rustbgpd/config.toml"),
+            "note: /etc/rustbgpd/config.toml is the daemon's own config file, so `config apply` \
+             refuses it as changed on disk; a reload applies this edit\n\
+             next: rbgp -s unix:///run/g.sock reload"
+        );
+    }
+
+    #[test]
+    fn only_a_file_with_the_daemon_header_counts_as_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let written = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            is_daemon_written(&std::fs::File::open(&path).unwrap()).unwrap()
+        };
+        assert!(!written("# my notes\n[global]\n"));
+        assert!(!written(""));
+        // The header is the daemon's own constant.
+        let daemon = include_str!("../../../../src/config/mod.rs");
+        let header = daemon
+            .split_once("pub const PERSISTED_CONFIG_HEADER: &str = \"\\\n")
+            .unwrap()
+            .1;
+        assert!(written(header));
+        let note = first_rewrite_note(std::path::Path::new("/etc/rustbgpd/config.toml"));
+        assert!(note.contains("comments") && note.contains("0600"), "{note}");
     }
 
     #[test]

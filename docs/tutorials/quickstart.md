@@ -28,7 +28,7 @@ sudo useradd --system --home-dir /var/lib/rustbgpd \
   --shell /usr/sbin/nologin rustbgpd 2>/dev/null || true
 sudo install -m 0644 share/systemd/rustbgpd.service \
   /etc/systemd/system/rustbgpd.service
-sudo install -d -m 0755 /etc/rustbgpd
+sudo install -d -o rustbgpd -g rustbgpd -m 0755 /etc/rustbgpd
 rustbgpd --init-config edge | \
   sudo tee /etc/rustbgpd/config.toml >/dev/null
 sudo chmod 0640 /etc/rustbgpd/config.toml
@@ -329,8 +329,11 @@ rbgp rib recv 172.31.254.2
 rbgp rib sent 172.31.254.2
 rbgp policy counters --direction both
 
-# Reload config after editing the file.
-kill -HUP $(pidof rustbgpd)
+# Change an existing neighbor: edit its [[neighbors]] entry in the config
+# file, for example add `hold_time = 30`, then load the file. `neighbor add`
+# only adds; there is no command that edits a neighbor.
+$EDITOR config.toml
+rbgp reload
 
 # If the daemon is unreachable, doctor still writes a partial support
 # bundle and marks daemon.reachable as failed.

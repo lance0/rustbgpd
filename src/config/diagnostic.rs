@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::ops::Range;
 
@@ -23,6 +24,108 @@ pub fn render_diagnostic(source: &str, path: &str, error: &ConfigError) -> Optio
     Some(render_snippet(source, path, span, &heading, &label))
 }
 
+/// The error as `path:line:column: message`, for a reader who may not see the
+/// file: no source text, and no value of the file in the message. The names of
+/// unknown keys stay, with the suggested key.
+pub(super) fn render_location(source: &str, path: &str, error: &ConfigError) -> String {
+    let spanned = error_span_and_label(source, error);
+    let message = match (error, &spanned) {
+        (ConfigError::Parse(_), Some((_, label))) => hide_quoted(&redact_label(label)),
+        (ConfigError::Parse(error), None) => hide_quoted(&redact_label(error.message())),
+        // The path is the entry in `rpol_files`; the reason names positions.
+        (ConfigError::InvalidRpolFile { path, reason }, _) => {
+            format!("rpol policy file {path}: {}", hide_quoted(reason))
+        }
+        _ => hide_quoted(&error.to_string()),
+    };
+    match spanned {
+        Some((span, _)) => {
+            let (line, column) = line_and_column(source, span.start);
+            format!("{path}:{line}:{column}: {message}")
+        }
+        None => format!("{path}: {message}"),
+    }
+}
+
+/// One-based line and byte column of a byte offset.
+fn line_and_column(source: &str, offset: usize) -> (usize, usize) {
+    let before = &source[..offset.min(source.len())];
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    (
+        before.matches('\n').count() + 1,
+        before.len() - line_start + 1,
+    )
+}
+
+/// Replace what stands in double quotes: messages quote the values of the
+/// file that way. A quote that is never closed hides the rest.
+fn hide_quoted(message: &str) -> String {
+    let mut out = String::new();
+    let mut quoted = false;
+    let mut chars = message.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                out.push_str(if quoted { "\"..." } else { "\"" });
+            }
+            '\\' if quoted => {
+                chars.next();
+            }
+            _ if quoted => {}
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Every key of the config schema.
+fn known_keys() -> BTreeSet<String> {
+    fn collect(schema: &serde_json::Value, keys: &mut BTreeSet<String>) {
+        match schema {
+            serde_json::Value::Object(map) => {
+                if let Some(serde_json::Value::Object(properties)) = map.get("properties") {
+                    keys.extend(properties.keys().cloned());
+                }
+                for value in map.values() {
+                    collect(value, keys);
+                }
+            }
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    collect(value, keys);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut keys = BTreeSet::new();
+    collect(schemars::schema_for!(super::Config).as_value(), &mut keys);
+    keys
+}
+
+/// Whether a diagnostic may show this line: one `key = value` whose key the
+/// schema has and does not name a secret. Any other line can hold one, such as
+/// a misspelled key, a comment or a line of another daemon's config.
+fn shows_no_secret(line: &str) -> bool {
+    let Some((key, value)) = line.split_once('=') else {
+        return false;
+    };
+    let (key, value) = (key.trim(), value.trim());
+    let one_value = match value.chars().next() {
+        Some(quote @ ('"' | '\'')) => value[1..]
+            .find(quote)
+            .is_some_and(|at| at + 2 == value.len()),
+        Some('[') => value.ends_with(']') && !value.contains(['#', '=', '{']),
+        _ => !value.contains(|c: char| c.is_whitespace() || "\"'#=,[{".contains(c)),
+    };
+    one_value
+        && !["passw", "secret", "md5", "key", "token"]
+            .iter()
+            .any(|marker| key.contains(marker))
+        && known_keys().contains(key)
+}
+
 /// Map a `ConfigError` to (byte span, underline label) using the TOML source.
 #[expect(
     clippy::too_many_lines,
@@ -33,6 +136,7 @@ fn error_span_and_label(source: &str, error: &ConfigError) -> Option<(Range<usiz
         ConfigError::Parse(e) => {
             let span = e.span()?;
             let label = unknown_field_label(source, span.start, e.message())
+                .or_else(|| empty_list_label(source, span.clone(), e.message()))
                 .unwrap_or_else(|| e.message().to_string());
             Some((span, label))
         }
@@ -226,6 +330,25 @@ fn unknown_field_label(source: &str, offset: usize, message: &str) -> Option<Str
     Some(label)
 }
 
+/// A file that the daemon wrote holds `fib_tables = []` for an unused list, so
+/// a `[[fib_tables]]` entry added to it is a duplicate key.
+fn empty_list_label(source: &str, span: Range<usize>, message: &str) -> Option<String> {
+    if !message.starts_with("duplicate key") {
+        return None;
+    }
+    let key = source.get(span)?.trim();
+    let empty = source.lines().any(|line| {
+        line.split_once('=')
+            .is_some_and(|(name, value)| name.trim() == key && value.trim() == "[]")
+    });
+    empty.then(|| {
+        format!(
+            "{message}\nhelp: the file already has the empty list `{key} = []`; \
+             delete that line to add `{key}` entries"
+        )
+    })
+}
+
 /// The nearest TOML table header (`[global]`, `[[neighbors]]`, ...) above
 /// `offset`, for naming which table an unknown key sits in. `None` for keys
 /// at the document root.
@@ -244,48 +367,9 @@ fn enclosing_table(source: &str, offset: usize) -> Option<&str> {
         // a header would require a quoted key, which no schema key uses.
         .map(|line| line.split('#').next().unwrap_or(line).trim())
         .find(|line| line.starts_with('[') && line.ends_with(']'))
-}
-
-/// True when a source line may carry secret material and must not be echoed
-/// in a diagnostic. Keep in sync with the fields `Config::effective_redacted`
-/// masks: `md5_password` and TCP-AO `key` material (which renders either on a
-/// line mentioning `tcp_ao` or as a bare `key = "..."` line inside a
-/// `tcp_ao` table).
-fn line_mentions_secret(line: &str) -> bool {
-    if line.contains("md5_password") || line.contains("tcp_ao") {
-        return true;
-    }
-    // A comment cannot itself fail to parse; skip it so ordinary words
-    // (`# extra options` normalizes to `extraoptions`) do not mask the
-    // error on the next line.
-    if line.trim_start().starts_with('#') {
-        return false;
-    }
-    // Typo'd or aliased secret keys (`md5password`, `md5_passwd`, `Key`,
-    // `tcpao`) fail deny_unknown_fields and would otherwise be echoed
-    // verbatim, secret value and all. Normalize each key-ish segment
-    // (separator/quote characters dropped, lowercased) and redact when one
-    // carries a secret marker. Every `=`-separated segment but the last ends
-    // in a key, so a later key on the line counts too (`a = 1, key = "s"`,
-    // or the same with a missing comma). A line with no `=`, such as a
-    // `password "s3cr3t";` pasted from another daemon, is checked whole.
-    // Text after the last `=` is not inspected, so ordinary lines
-    // (`hold_time = 90`, `holdtime = 90`) keep echoing.
-    let mut segments: Vec<&str> = line.split('=').collect();
-    if segments.len() > 1 {
-        segments.pop();
-    }
-    segments.iter().any(|segment| {
-        let key: String = segment
-            .chars()
-            .filter(|c| !matches!(c, '_' | '-' | '.' | '"' | '\'' | ' ' | '\t'))
-            .map(|c| c.to_ascii_lowercase())
-            .collect();
-        // Not `pass`: it would match `passive`.
-        ["passw", "secret", "md5", "key", "ao"]
-            .iter()
-            .any(|marker| key.contains(marker))
-    })
+        // An array line such as `["value"]` looks like a header, but no value
+        // may end up in a message.
+        .filter(|line| !line.contains(['"', '\'']))
 }
 
 /// The line that opened a multi-line string (`"""` or `'''`) still open at
@@ -384,9 +468,8 @@ fn render_snippet(
 ) -> String {
     let start = span.start.min(source.len());
 
-    let line_num = source[..start].matches('\n').count() + 1;
-    let line_start = source[..start].rfind('\n').map_or(0, |i| i + 1);
-    let col = start - line_start + 1;
+    let (line_num, col) = line_and_column(source, start);
+    let line_start = start + 1 - col;
 
     let line_end = source[start..]
         .find('\n')
@@ -399,39 +482,12 @@ fn render_snippet(
     let line_num_width = line_num.to_string().len();
     let pad = " ".repeat(line_num_width);
 
-    // A parse error's span can land on the line after the secret it belongs
-    // to (an unterminated quote on `md5_password = "...` reports at the next
-    // line), so check the immediately preceding line too and redact
-    // conservatively.
-    let prev_text = if line_start == 0 {
-        ""
-    } else {
-        let prev_end = line_start - 1;
-        let prev_start = source[..prev_end].rfind('\n').map_or(0, |i| i + 1);
-        &source[prev_start..prev_end]
-    };
-    // A secret inside a multi-line string (`md5_password = """` with the
-    // value on later lines) puts the error span two or more lines past the
-    // keyword, defeating both checks above. Redact when the reported line
-    // sits inside a multi-line string whose opening line names a secret.
-    let redact = line_mentions_secret(line_text)
-        || line_mentions_secret(prev_text)
-        || open_multiline_string_opener(source, line_start).is_some_and(line_mentions_secret);
-
     let mut out = String::new();
     let _ = writeln!(out, "error: {heading}");
     let _ = writeln!(out, "{pad} --> {path}:{line_num}:{col}");
     let _ = writeln!(out, "{pad} |");
-    if redact {
-        // Never echo the source line; a caret run sized to the span would
-        // reveal the secret's length, so collapse the underline too. The
-        // line:column in the arrow line keeps the error actionable.
-        let _ = writeln!(
-            out,
-            "{line_num} | <line contains sensitive material, redacted>"
-        );
-        let _ = write!(out, "{pad} | ^ {}", redact_label(label));
-    } else {
+    // A line inside a multi-line string belongs to the key that opened it.
+    if shows_no_secret(line_text) && open_multiline_string_opener(source, line_start).is_none() {
         let _ = writeln!(out, "{line_num} | {line_text}");
         let _ = write!(
             out,
@@ -439,6 +495,10 @@ fn render_snippet(
             " ".repeat(col - 1),
             "^".repeat(underline_len),
         );
+    } else {
+        // One caret: an underline would show the length of a value.
+        let _ = writeln!(out, "{line_num} | <line redacted, possibly sensitive>");
+        let _ = write!(out, "{pad} | ^ {}", hide_quoted(&redact_label(label)));
     }
     out
 }
@@ -687,6 +747,139 @@ mod tests {
     }
 
     #[test]
+    fn a_load_error_for_an_api_answer_holds_no_value() {
+        let located = |body: &str| {
+            let source = format!("{SECRET_TEST_HEAD}{body}");
+            let error = super::super::Config::load_from_toml_source_classified(
+                &source,
+                "config.toml",
+                None,
+                None,
+                super::super::DatasetBindMode::Stage,
+                None,
+                None,
+                None,
+                super::super::SourceRules::Api(None),
+                super::super::ErrorText::Located,
+            )
+            .expect_err(body)
+            .into_string();
+            assert!(!error.contains("S3CR3T"), "{body}: {error}");
+            error
+        };
+        let typo = located("hold_tme = \"S3CR3T\"\n");
+        assert!(
+            typo.starts_with("config.toml:12:1: unknown field `hold_tme`"),
+            "{typo}"
+        );
+        assert!(typo.contains("did you mean `hold_time`?"), "{typo}");
+        for (body, expected) in [
+            ("hold_time = \"S3CR3T\"\n", "invalid type: expected u16"),
+            ("peer_group = \"S3CR3T\"\n", "undefined peer_group \"...\""),
+            (
+                "local_ipv6_nexthop = \"S3CR3T\"\n",
+                "local_ipv6_nexthop \"...\"",
+            ),
+        ] {
+            let error = located(body);
+            assert!(error.starts_with("config.toml:12:"), "{error}");
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn hide_quoted_drops_escaped_and_open_quotes() {
+        assert_eq!(hide_quoted(r#"a "b\"c" d "e"#), r#"a "..." d "..."#);
+        assert_eq!(hide_quoted("no quotes"), "no quotes");
+    }
+
+    /// The log and `--check` echo a line only if it is one setting that the
+    /// schema has and that names no secret. Any other line can hold one.
+    #[test]
+    fn only_a_plain_known_setting_is_echoed() {
+        for line in [
+            "token = \"S3CR3T\"",
+            "psk = S3CR3T",
+            "token \"S3CR3T\";",
+            "\"token\" \"S3CR3T\"",
+            "$token = \"S3CR3T\"",
+            "- token = \"S3CR3T\"",
+            "[x] token = \"S3CR3T\"",
+            "[[neighbors]] token = \"S3CR3T\"",
+            "hold_time = x # S3CR3T",
+            "hold_time = 90 token = \"S3CR3T\"",
+            "hold_time = 90 S3CR3T",
+            "hold_time = \"x\" S3CR3T\"",
+            "hold_time = { token = \"S3CR3T\" }",
+            "hold_time = [\"x\"] token = [\"S3CR3T\"]",
+            "md5_password = [\n  \"x\",\n  \"S3CR3T\"\nhold_time = 90",
+            "token = [\n  \"x\",\n  \"S3CR3T=\" x\n]",
+            "md5_password = \"\"\"\nhold_time = S3CR3T\\q\n\"\"\"",
+            "token = \"\"\"\nx S3CR3T= \\q\n\"\"\"",
+            "S3CR3T",
+            "= S3CR3T",
+            "hold_time = \"S3CR3T",
+        ] {
+            let rendered = render_secret_test(&format!("{line}\n"));
+            assert!(!rendered.contains("S3CR3T"), "{line}: {rendered}");
+        }
+        for line in ["hold_time = \"abc\"", "hold_time = abc", "hold_time = \""] {
+            assert_eq!(shows_no_secret(line), !line.ends_with("= \""), "{line}");
+        }
+        for line in [
+            "hold_time = \"a b\"",
+            "  asn =",
+            "asn = 0",
+            "router_id = '1.2.3'",
+            "families = [\"x\", \"y\"]",
+        ] {
+            assert!(shows_no_secret(line), "{line}");
+        }
+        for line in [
+            "",
+            "=",
+            "asn",
+            "[global]",
+            "# asn = 1",
+            "token_file = \"x\"",
+            "key = 1",
+        ] {
+            assert!(!shows_no_secret(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_table_added_after_a_written_empty_list_names_the_line_to_delete() {
+        for (source, key) in [
+            (
+                "fib_tables = []\n\n[global]\nasn = 65000\n\n[[fib_tables]]\nname = \"main\"\n",
+                "fib_tables",
+            ),
+            (
+                "[policy.definitions.edge]\nstatements = []\n\n\
+                 [[policy.definitions.edge.statements]]\naction = \"permit\"\n",
+                "statements",
+            ),
+        ] {
+            let error =
+                ConfigError::Parse(toml::from_str::<crate::config::Config>(source).unwrap_err());
+            let rendered = render_diagnostic(source, "config.toml", &error).unwrap();
+            assert!(
+                rendered.contains(&format!(
+                    "duplicate key\nhelp: the file already has the empty list `{key} = []`; \
+                     delete that line to add `{key}` entries"
+                )),
+                "{rendered}"
+            );
+        }
+        let source = "[global]\nasn = 1\nasn = 2\n";
+        let error =
+            ConfigError::Parse(toml::from_str::<crate::config::Config>(source).unwrap_err());
+        let rendered = render_diagnostic(source, "config.toml", &error).unwrap();
+        assert!(!rendered.contains("help:"), "{rendered}");
+    }
+
+    #[test]
     fn render_invalid_hold_time() {
         let source = "\
 [global]
@@ -758,7 +951,7 @@ hold_time = 2
                 "{field}: {rendered}"
             );
             assert!(
-                rendered.contains("<line contains sensitive material, redacted>"),
+                rendered.contains("<line redacted, possibly sensitive>"),
                 "{field}: {rendered}"
             );
             assert!(rendered.contains("| ^"), "{field}: {rendered}");
@@ -950,8 +1143,6 @@ hold_time = 90
         assert!(!rendered.contains("next-secret"), "got: {rendered}");
         assert!(rendered.contains("redacted"), "got: {rendered}");
         assert!(rendered.contains("--> config.toml:14:"), "got: {rendered}");
-        assert!(line_mentions_secret("a = 1, b = 2, key = \"s\""));
-        assert!(line_mentions_secret("a = \"x\" key = \"s\""));
     }
 
     #[test]
@@ -969,10 +1160,6 @@ hold_time = 90
             assert!(rendered.contains("redacted"), "got: {rendered}");
             assert!(rendered.contains("--> config.toml:12:"), "got: {rendered}");
         }
-        // `pass` alone is not a marker: `passive` keys keep echoing.
-        assert!(!line_mentions_secret("passive = true"));
-        assert!(!line_mentions_secret("hold_time = 90"));
-        assert!(!line_mentions_secret("[[neighbors]]"));
     }
 
     #[test]
@@ -1035,14 +1222,10 @@ hold_time = 90
 
     #[test]
     fn comment_line_does_not_mask_the_next_error() {
-        // `# extra options` normalizes to `extraoptions`, which holds `ao`.
         let rendered = render_secret_test("# extra options\nhold_time = \"abc\"\n");
         assert!(!rendered.contains("redacted"), "got: {rendered}");
         assert!(rendered.contains("hold_time = \"abc\""), "got: {rendered}");
         assert!(rendered.contains("string \"abc\""), "got: {rendered}");
-        assert!(!line_mentions_secret("  # extra options"));
-        // A commented-out secret still counts.
-        assert!(line_mentions_secret("# md5_password = \"x\""));
     }
 
     #[test]
@@ -1162,36 +1345,6 @@ hunter2-multiline\\qsecret
     }
 
     #[test]
-    fn unknown_field_snippet_echoes_non_secret_line() {
-        // A typo'd non-secret key must keep the ordinary echoed snippet —
-        // the redaction heuristic only fires on secret-shaped keys.
-        let source = "\
-[global]
-asn = 65000
-router_id = \"1.2.3.4\"
-listen_port = 179
-
-[global.telemetry]
-prometheus_addr = \"0.0.0.0:9179\"
-log_format = \"json\"
-
-[security.grpc]
-enforcement = \"tier\"
-
-[[neighbors]]
-address = \"10.0.0.1\"
-remote_asn = 65001
-holdtime = 90
-";
-        let err: ConfigError = toml::from_str::<super::super::Config>(source)
-            .unwrap_err()
-            .into();
-        let rendered = render_diagnostic(source, "config.toml", &err).unwrap();
-        assert!(rendered.contains("holdtime = 90"), "got: {rendered}");
-        assert!(!rendered.contains("redacted"), "got: {rendered}");
-    }
-
-    #[test]
     fn unknown_neighbor_field_full_message_golden() {
         let source = "\
 [global]
@@ -1218,8 +1371,8 @@ route_server_clint = true
 error: failed to parse config
    --> config.toml:13:1
    |
-13 | route_server_clint = true
-   | ^^^^^^^^^^^^^^^^^^ unknown field `route_server_clint` in [[neighbors]]; \
+13 | <line redacted, possibly sensitive>
+   | ^ unknown field `route_server_clint` in [[neighbors]]; \
 did you mean `route_server_client`?"
         );
     }

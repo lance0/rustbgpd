@@ -82,14 +82,15 @@ closest valid key(s):
 error: failed to parse config
    --> /etc/rustbgpd/config.toml:13:1
    |
-13 | route_server_clint = true
-   | ^^^^^^^^^^^^^^^^^^ unknown field `route_server_clint` in [[neighbors]]; did you mean `route_server_client`?
+13 | <line redacted, possibly sensitive>
+   | ^ unknown field `route_server_clint` in [[neighbors]]; did you mean `route_server_client`?
 ```
 
 If no valid key is close enough, the error lists the full set of keys
-accepted at that position instead. Lines carrying secret material
-(`md5_password`, `tcp_ao` keys) stay redacted in these excerpts even
-when the key itself is the typo.
+accepted at that position instead. These excerpts show a source line only
+if it is one `key = value` setting that the config has and that holds no
+secret. Any other line can hold one, for example a misspelled
+`md5_password` or a comment, so only its position and the reason are shown.
 
 To see what a **running** daemon is actually using — the post-defaults
 config, with peer-group inheritance and computed defaults (`hold_time`,
@@ -263,7 +264,13 @@ the retained directory, resolves through a new symlink, or the directory's
 ownership or mode is unsafe.
 
 The **directory holding the config file** must also be writable by the
-rustbgpd process if you use runtime mutation. Every accepted `rbgp neighbor
+rustbgpd process if you use runtime mutation; write access to the file alone
+is not enough. For the packaged service, that is
+`sudo chown rustbgpd:rustbgpd /etc/rustbgpd`. A confirmed apply
+(`--confirm-id`) also needs a directory that belongs to the daemon's user and
+is not group- or world-writable (`0755`, not `0775`). `rbgp doctor` reports
+both as `config_dir.writable`. A directory that is mounted read-only for the
+daemon is fine: then only editing the file and `rbgp reload` change the config. Every accepted `rbgp neighbor
 add` / `delete`, policy or peer-group edit, dynamic-range change, gNMI `Set`,
 and `rbgp config apply` is written back to the config file with a temp-file +
 rename, which creates `<config>.tmp` alongside it. Without a writable
@@ -6552,6 +6559,10 @@ restart to enable the subsystem.
 Operators can drive the workflow through `rbgp config plan <config.toml>`
 and `rbgp config apply <config.toml> --expected-runtime-snapshot-token`;
 `--json` returns the same status, section, and token fields for automation.
+Without `--json`, the output is a summary: the changed sections, the neighbors
+whose outgoing routes are computed again, and the token.
+When the candidate is the daemon's own config file, `config plan` says that
+`config apply` refuses it and names `rbgp reload` instead.
 Plan and apply responses also carry `update_group_impact` schema version 1.
 It projects each established peer and negotiated AFI/SAFI through the same
 groupability classifier used by live update-group registration, assigns
@@ -7784,7 +7795,13 @@ equivalent canonical rendering:
   daemon user at mode `0600`, whatever the previous file's owner and mode were.
 
 The rewritten file starts with a header saying the same thing, so a later
-reader of the file is not surprised by it.
+reader of the file is not surprised by it. On the daemon host, the `rbgp`
+command that causes the first rewrite says so too.
+
+A list that you do not use stays in the rewritten file as an empty one, such
+as `fib_tables = []`, `dynamic_neighbors = []`, or `statements = []` in a named
+policy. Delete that line before you add the table form (`[[fib_tables]]`);
+TOML reads both together as a duplicate key.
 
 This is deliberate: a full canonical write is what makes the update atomic and
 crash-safe, and what lets the daemon guarantee that a concurrent SIGHUP sees
@@ -7795,6 +7812,43 @@ If you want an annotated config, keep the annotated copy under version control
 and treat the daemon's file as generated output. Operators who never mutate at
 runtime — file edits plus SIGHUP only — keep their comments, because SIGHUP
 alone never writes the file.
+
+### Undo an edit of the config file
+
+After an edit that the daemon has not read, every change by command is refused
+until the edit is loaded (`rbgp reload`) or undone. `rbgp config rollback` is
+refused in the same way, and `rbgp config effective` prints `<redacted>` in
+place of the secrets, so neither restores the file. Put your own copy of the
+file back, or take the last accepted config from the config history. The newest
+entry holds it in the daemon's canonical form, without your comments but with
+its secrets, so it is readable only for root and the daemon's user. These
+commands need `jq`:
+
+```bash
+sudo sh -c 'umask 077
+  file=/etc/rustbgpd/config.toml
+  trap "rm -f \"$file.undo\"" EXIT
+  cd /var/lib/rustbgpd/config-history &&
+    newest=$(ls v*.json | sort -t - -k 2 | tail -n 1) &&
+    jq -er .normalized_toml "$newest" > "$file.undo" &&
+    rustbgpd --check "$file.undo" &&
+    rbgp config diff "$file.undo" &&
+    cat "$file.undo" > "$file"' &&
+  sudo rbgp reload
+```
+
+When a step fails, the edited file stays as it is and nothing is reloaded.
+`rbgp config diff` compares the entry with the running config before the entry
+replaces your edit. It must find no change: the daemon writes the history as a
+best effort, so the newest entry can be older than the running config. When it
+prints a change, the commands stop there. If the change is only a setting that
+waits for a restart, take the `rbgp config diff` line out and run them again;
+otherwise use your own copy.
+
+The reload changes nothing in the running config; it tells the daemon that the
+file is the accepted one again. Use your own paths if `runtime_state_dir` or
+the config file is somewhere else. An entry larger than 10 MiB is not kept, so
+a config of that size needs your own copy.
 
 ### SIGHUP Reload
 

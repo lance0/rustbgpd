@@ -1983,10 +1983,22 @@ pub(crate) fn log_config_advisories(config: &Config, prior: Option<&Config>) {
 fn print_config_load_error(diagnostic: &str, config_path: &str) {
     eprintln!("{diagnostic}");
     if matches!(Path::new(config_path).try_exists(), Ok(false)) {
-        eprintln!(
-            "  hint: put a config at this path, or mount one there; \
-             `rustbgpd --init-config lab` prints one to start from"
-        );
+        let in_container = ["/.dockerenv", "/run/.containerenv"]
+            .iter()
+            .any(|marker| Path::new(marker).exists());
+        eprintln!("  hint: {}", missing_config_hint(in_container));
+    }
+}
+
+/// A container that exited cannot run a command, so there the command starts a
+/// new one.
+fn missing_config_hint(in_container: bool) -> &'static str {
+    if in_container {
+        "put a config at this path: mount its directory into the container; \
+         `docker run --rm IMAGE rustbgpd --init-config lab > config.toml` prints one to start \
+         from, with the IMAGE of this container"
+    } else {
+        "put a config at this path; `rustbgpd --init-config lab` prints one to start from"
     }
 }
 
@@ -4657,7 +4669,7 @@ async fn load_sighup_config_for_reload(
     path: String,
     prior_accepted: Arc<AcceptedConfigSnapshot>,
     live_bindings: rustbgpd_policy::datasets::DatasetBindings,
-) -> Result<AcceptedConfigSnapshot, String> {
+) -> Result<AcceptedConfigSnapshot, config::LoadFailure> {
     tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         if let Some(hook) = SIGHUP_CONFIG_READ_HOOK
@@ -4850,7 +4862,7 @@ fn sighup_failure(
             } else {
                 match &failure.error {
                     ReloadStepError::NotAccepted(_) => "step_not_accepted",
-                    ReloadStepError::Rejected(_) => "step_rejected",
+                    ReloadStepError::Rejected(_) | ReloadStepError::NotLoaded(_) => "step_rejected",
                     ReloadStepError::AcknowledgementLost => "acknowledgement_lost",
                 }
             };
@@ -4868,6 +4880,21 @@ fn sighup_effect_proto(effect: &SighupEffect) -> rustbgpd_api::proto::SighupRelo
         bucket: effect.bucket.to_string(),
         target: safe_sighup_target(effect.bucket, &effect.target, &SighupReloadTrace::default()),
     }
+}
+
+/// The load error of a rejected config file, in the form without source text or
+/// values. Other failures keep their closed codes.
+fn sighup_load_error(
+    outcome: &Result<Result<SighupAuthority, SighupReloadError>, tokio::task::JoinError>,
+) -> String {
+    let Ok(Err(SighupReloadError::Failed(failure))) = outcome else {
+        return String::new();
+    };
+    let ReloadStepError::NotLoaded(failure) = &failure.error else {
+        return String::new();
+    };
+    let end = failure.located.floor_char_boundary(4096);
+    failure.located[..end].replace(|c: char| c.is_control() && c != '\n', " ")
 }
 
 fn last_sighup_record(
@@ -4905,6 +4932,7 @@ fn last_sighup_record(
             .iter()
             .cloned()
             .collect(),
+        failure_detail: sighup_load_error(outcome),
         failure_bucket,
         failure_target,
         applied_count,
@@ -7969,7 +7997,7 @@ async fn run<T>(
                         Ok(snapshot) => Arc::new(snapshot),
                         Err(diagnostic) => {
                             return OwnedRuntimeConfigOutcome::CleanNoEffect(Err(
-                                SighupReloadError::preflight("parse.preflight", diagnostic.clone()),
+                                SighupReloadError::preflight("parse.preflight", diagnostic),
                             ));
                         }
                     };
@@ -10738,6 +10766,178 @@ mod tests {
             &failure_trace.lock().unwrap(),
         );
         assert_eq!(ordered_record.failure_bucket, "evpn_runtime.apply");
+    }
+
+    #[test]
+    fn the_missing_config_hint_works_where_the_daemon_runs() {
+        assert!(
+            missing_config_hint(true)
+                .contains("`docker run --rm IMAGE rustbgpd --init-config lab > config.toml`")
+        );
+        assert!(!missing_config_hint(false).contains("docker"));
+    }
+
+    #[test]
+    fn a_config_file_that_does_not_load_is_recorded_with_its_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert_eq!(
+            recorded_load_error(&path, "[global]\nasnn = 65000\n"),
+            format!(
+                "{}:2:1: unknown field `asnn` in [global]; did you mean `asn`?",
+                path.display()
+            )
+        );
+        let recorded = |failure: config::LoadFailure| {
+            last_sighup_record(
+                SystemTime::now(),
+                &Ok(Err(SighupReloadError::preflight(
+                    "parse.preflight",
+                    failure,
+                ))),
+                &SighupReloadTrace::default(),
+            )
+            .failure_detail
+        };
+        // Only a text that is made for it is served.
+        assert_eq!(recorded("the text of the log".into()), "");
+        let long = config::LoadFailure {
+            text: String::new(),
+            located: "é".repeat(4096),
+        };
+        assert_eq!(recorded(long).len(), 4096);
+    }
+
+    /// The load error of a file, as `GetLastSighupReload` serves it.
+    fn recorded_load_error(path: &std::path::Path, text: &str) -> String {
+        std::fs::write(path, text).unwrap();
+        let diagnostic = AcceptedConfigSnapshot::load(path, None)
+            .err()
+            .unwrap_or_else(|| panic!("this file loads: {text}"));
+        last_sighup_record(
+            SystemTime::now(),
+            &Ok(Err(SighupReloadError::preflight(
+                "parse.preflight",
+                diagnostic,
+            ))),
+            &SighupReloadTrace::default(),
+        )
+        .failure_detail
+    }
+
+    #[test]
+    fn a_recorded_load_error_holds_no_secret_of_the_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let head = "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\n\
+                    [global.telemetry]\nprometheus_addr = \"127.0.0.1:9179\"\nlog_format = \"json\"\n\n";
+        let peer = "[[neighbors]]\naddress = \"192.0.2.1\"\nremote_asn = 65002\n";
+        let mut leaks = Vec::new();
+        for (case, body) in [
+            ("unquoted md5", format!("{peer}md5_password = S3CR3T\n")),
+            (
+                "open quote",
+                format!("{peer}md5_password = \"S3CR3T\nhold_time = 90\n"),
+            ),
+            (
+                "array md5",
+                format!("{peer}md5_password = [\n  \"x\",\n  \"S3CR3T\",\n]\n"),
+            ),
+            (
+                "open array md5",
+                format!("{peer}md5_password = [\n  \"x\",\n  \"S3CR3T\"\nhold_time = 90\n"),
+            ),
+            (
+                "multi-line md5",
+                format!("{peer}md5_password = \"\"\"\nx\ny\\q S3CR3T\n\"\"\"\n"),
+            ),
+            (
+                "table md5",
+                format!("{peer}md5_password = {{ value = \"S3CR3T\" }}\n"),
+            ),
+            (
+                "ao key type",
+                format!("{peer}[neighbors.tcp_ao]\nkey = [\"S3CR3T\"]\n"),
+            ),
+            (
+                "ao key typo",
+                format!("{peer}[neighbors.tcp_ao]\nkye = \"S3CR3T\"\n"),
+            ),
+            (
+                "misspelled password",
+                format!("{peer}pasword = \"S3CR3T\"\n"),
+            ),
+            (
+                "comment after a bad value",
+                format!("{peer}hold_time = x # old md5 S3CR3T\n"),
+            ),
+            (
+                "long md5",
+                format!("{peer}md5_password = \"S3CR3T{}\"\n", "x".repeat(90)),
+            ),
+            (
+                "tcp token in the file",
+                "[global.telemetry.grpc_tcp]\naddress = \"127.0.0.1:50051\"\ntoken = \"S3CR3T\"\n"
+                    .into(),
+            ),
+            (
+                "token in place of its path",
+                "[global.telemetry.grpc_tcp]\naddress = \"127.0.0.1:50051\"\n\
+                 token_file = \"S3CR3T\"\n"
+                    .into(),
+            ),
+            (
+                "bearer token in the file",
+                "[global.telemetry.grpc_tcp]\nbearer_token = \"S3CR3T\"\n".into(),
+            ),
+        ] {
+            let detail = recorded_load_error(&path, &format!("{head}{body}"));
+            if detail.contains("S3CR3T") {
+                leaks.push(format!("{case}:\n{detail}"));
+            }
+        }
+        assert!(leaks.is_empty(), "{}", leaks.join("\n\n"));
+    }
+
+    /// An API error never quotes a policy or dataset file (`SourceRules::Api`).
+    #[test]
+    fn a_recorded_load_error_quotes_no_file_outside_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let policy = dir.path().join("site.rpol");
+        let list = dir.path().join("list.txt");
+        let config = |datasets: &str| {
+            crate::test_support::tier_authorized_uds_test_config(&format!(
+                "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\n\
+                 [global.telemetry]\nprometheus_addr = \"127.0.0.1:9179\"\nlog_format = \"json\"\n\n\
+                 [policy]\nrpol_files = [{policy:?}]\n{datasets}"
+            ))
+        };
+        let mut leaks = Vec::new();
+        std::fs::write(&policy, "root:S3CR3T:20000:0:99999:7:::\n").unwrap();
+        let detail = recorded_load_error(&path, &config(""));
+        assert!(detail.contains("site.rpol"), "{detail}");
+        if detail.contains("S3CR3T") {
+            leaks.push(detail);
+        }
+        std::fs::write(
+            &policy,
+            "dataset prefix-set bogons\npolicy p { term t { if route.prefix in bogons { reject } } term rest { accept } }\n",
+        )
+        .unwrap();
+        std::fs::write(&list, "S3CR3T\n").unwrap();
+        let detail = recorded_load_error(
+            &path,
+            &config(&format!("[policy.datasets.bogons]\npath = {list:?}\n")),
+        );
+        assert!(
+            detail.contains("list.txt") || detail.contains("bogons"),
+            "{detail}"
+        );
+        if detail.contains("S3CR3T") {
+            leaks.push(detail);
+        }
+        assert!(leaks.is_empty(), "{}", leaks.join("\n\n"));
     }
 
     #[tokio::test(flavor = "current_thread")]

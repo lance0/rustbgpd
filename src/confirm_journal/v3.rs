@@ -993,6 +993,11 @@ impl Directory {
     }
 }
 
+/// The path as one shell word, or `None` when it cannot be printed exactly.
+pub(super) fn shell_path(path: &Path) -> Option<String> {
+    Some(format!("'{}'", path.to_str()?.replace('\'', r"'\''")))
+}
+
 /// Why the directory cannot hold a pending transaction, and what to do.
 fn unsafe_directory(path: &Path, mode: u32, owner: u32, daemon: u32) -> Option<String> {
     if owner == daemon && mode & 0o022 == 0 {
@@ -1001,9 +1006,9 @@ fn unsafe_directory(path: &Path, mode: u32, owner: u32, daemon: u32) -> Option<S
     // No command for a directory of another user or with the sticky bit: it
     // can be a shared one, such as /tmp. None either for a path that cannot
     // be printed exactly.
-    let fix = match path.to_str() {
+    let fix = match shell_path(path) {
         Some(exact) if owner == daemon && mode & 0o1000 == 0 => {
-            format!("run `chmod go-w '{}'`", exact.replace('\'', r"'\''"))
+            format!("run `chmod go-w {exact}`")
         }
         _ => format!("use a directory that uid {daemon} owns and no other user writes to"),
     };
@@ -2496,7 +2501,7 @@ log_format = "json"
         };
         assert!(!error.contains("supersecret"), "{error}");
         assert!(
-            error.contains("<line contains sensitive material, redacted>"),
+            error.contains("<line redacted, possibly sensitive>"),
             "{error}"
         );
     }

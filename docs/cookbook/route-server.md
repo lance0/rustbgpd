@@ -337,7 +337,9 @@ $ rbgp summary                           # both members Established
 An FRR member that is Established but shows `PfxRcd` 0 needs
 `no neighbor <route-server> enforce-first-as` in its own config: a transparent
 route server is not the first AS in the path, and FRR drops such routes
-without an error. See [Failure modes](#failure-modes).
+without an error. The count stays 0 after that change until the routes are sent
+again: run `rbgp neighbor <member> refresh-out` on the route server. See
+[Failure modes](#failure-modes).
 
 Distribution mode per member — the mitigation each one uses is visible in
 the detail view (`single_best` / `add_path` / `per_client_best`):
@@ -560,8 +562,10 @@ the member's `PfxRcd` stays 0, and neither side logs an error. `rbgp rib
 advertised` and the `already_advertised` explain gate report local
 send-side state — BGP carries no acceptance signal, so neither can see
 the member discarding them. Confirm the per-neighbor
-`no neighbor <route-server> enforce-first-as` is present on the member
-and re-check its received count.
+`no neighbor <route-server> enforce-first-as` is present on the member,
+send the routes again with `rbgp neighbor <member> refresh-out`, and re-check
+its received count. Without a resend the count stays 0: the member has
+already dropped the routes.
 
 **A member leaks transit routes back into the fabric.** The RFC 9234
 role guards this: with `role = "route_server"` the route server attaches
