@@ -330,7 +330,8 @@ refresh that flips it together with member or IRR-data changes is rejected
 before any effect, so make that site change when nothing else changes, or
 restart. The [SIGHUP reload
 routes](../reference/reload-matrix.md#sighup-reload-routes) table lists every
-combination.
+combination. Routes that members announced earlier meet the new import rules
+[a little later](#when-new-rules-reach-existing-routes).
 
 Rendered `[rpki]` changes need a daemon restart. They come from enabling RPKI
 or ASPA for the site, from changing `--rtr-cache`, and from the first member
@@ -375,6 +376,21 @@ daemon-side signal is `bgp_policy_generation_loaded_timestamp_seconds`
 ("Policy artifact freshness" in [operations.md](../reference/operations.md)),
 which deliberately stays frozen when a reload is rejected — file
 mtimes can lie about what the daemon actually accepted.
+
+### When new rules reach existing routes
+
+New export rules apply to the stored routes during the reload. New import rules
+apply to a route only when the member sends it again, which the daemon requests
+with a Route Refresh as part of the reload. A finished reload means that the
+request was accepted, not that every member has answered. Until a member has
+answered, usually within seconds:
+
+- a route that the new lists reject is still announced to the other members,
+  under the new export rules;
+- a route that the new lists allow for the first time is still missing.
+
+If a connected member has not negotiated Route Refresh, a reload that changes
+its import rules [is refused](../reference/operations.md#configuration-reload-sighup).
 
 ## 4. Verify member sessions and filters
 

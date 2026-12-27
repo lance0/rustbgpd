@@ -1410,9 +1410,18 @@ fn render_inner(
             );
         }
         if let Some(blackhole) = &rc.blackhole {
+            let cover = render_blackhole_cover_dataset(rc, blackhole.ipv6);
+            if cover.trim().is_empty() {
+                warnings.push(format!(
+                    "client {}: no registered {} prefix, so every blackhole request from this \
+                     client will be rejected",
+                    rc.client.id,
+                    if blackhole.ipv6 { "IPv6" } else { "IPv4" }
+                ));
+            }
             files.insert(
                 format!("datasets/client-{}-blackhole-cover.list", rc.slug),
-                render_blackhole_cover_dataset(rc, blackhole.ipv6),
+                cover,
             );
         }
     }
