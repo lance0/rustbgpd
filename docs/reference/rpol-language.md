@@ -413,7 +413,10 @@ operator-maintained file instead of source text — the shape of
 "data the daemon doesn't have": bogon feeds, IX participant lists,
 customer origin sets, tag feeds produced by external automation. The
 declaration carries only the name and kind; the daemon config binds
-the name to a snapshot file:
+the name to a snapshot file. Each `rpol_files` entry and its imports
+form one compilation unit. A unit with at least one policy contributes
+all its declarations, including those in dataset-only imports. A unit
+with no policies contributes none and needs no `[policy.datasets]` entry:
 
 ```toml
 [policy]

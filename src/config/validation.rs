@@ -1001,10 +1001,10 @@ impl Config {
             validate_grpc_principal(cfg.principal.as_deref(), "grpc_uds.principal")?;
         }
 
-        if (telemetry.grpc_tcp.is_some() || telemetry.grpc_uds.is_some())
-            && tcp.is_none()
-            && uds.is_none()
-        {
+        // With no explicit grpc_uds table, Config::grpc_listeners() adds the
+        // implicit owner-only local socket. Only an explicit grpc_uds table
+        // with enabled = false can leave no listener when TCP is also off.
+        if telemetry.grpc_uds.is_some() && tcp.is_none() && uds.is_none() {
             return Err(ConfigError::InvalidGrpcConfig {
                 reason: "at least one gRPC listener must be enabled".to_string(),
             });
@@ -1330,6 +1330,12 @@ impl Config {
             {
                 return Err(ConfigError::InvalidSlowPeerThreshold { value });
             }
+            validate_slow_peer_isolation(
+                &neighbor.label(),
+                neighbor.slow_peer_isolation,
+                neighbor.slow_peer_duration,
+                group,
+            )?;
 
             if let Some(mode) = neighbor.remove_private_as.as_deref() {
                 validate_remove_private_as_mode(mode, None)?;
@@ -1872,6 +1878,21 @@ impl Config {
                     reason: format!(
                         "dynamic_neighbors[{i}] prefix {:?} via peer_group {:?}: \
                          link_local_next_hop requires an interface-bound neighbor",
+                        dn.prefix, dn.peer_group
+                    ),
+                });
+            }
+
+            let slow_isolation = group.slow_peer_isolation.unwrap_or(false);
+            let slow_duration = group
+                .slow_peer_duration
+                .unwrap_or(rustbgpd_transport::DEFAULT_SLOW_PEER_DURATION_SECS);
+            if slow_isolation && slow_duration == 0 {
+                return Err(ConfigError::InvalidDynamicNeighbor {
+                    reason: format!(
+                        "dynamic_neighbors[{i}] prefix {:?} via peer_group {:?}: \
+                         slow_peer_isolation requires slow_peer_duration > 0 \
+                         (effective slow_peer_duration = 0)",
                         dn.prefix, dn.peer_group
                     ),
                 });
@@ -3985,6 +4006,11 @@ fn validate_peer_group(
         });
     }
     EffectiveHoldTimers::for_peer_group(group).validate()?;
+    if let Some(value) = group.slow_peer_threshold_pct
+        && !(1..=100).contains(&value)
+    {
+        return Err(ConfigError::InvalidSlowPeerThreshold { value });
+    }
 
     if group.ttl_security_hops.is_some() && group.ttl_security != Some(true) {
         return Err(ConfigError::InvalidNeighborConfig {
@@ -4133,21 +4159,33 @@ fn validate_peer_group(
     Ok(())
 }
 
-fn validate_inbound_admission(cfg: &InboundAdmissionConfig) -> Result<(), ConfigError> {
-    if !cfg.enabled {
+fn validate_slow_peer_isolation(
+    record: &str,
+    isolation: Option<bool>,
+    duration: Option<u32>,
+    group: Option<&PeerGroupConfig>,
+) -> Result<(), ConfigError> {
+    let isolation = isolation
+        .or_else(|| group.and_then(|g| g.slow_peer_isolation))
+        .unwrap_or(false);
+    if !isolation {
         return Ok(());
     }
+    let duration = duration
+        .or_else(|| group.and_then(|g| g.slow_peer_duration))
+        .unwrap_or(rustbgpd_transport::DEFAULT_SLOW_PEER_DURATION_SECS);
+    if duration == 0 {
+        return Err(ConfigError::InvalidNeighborConfig {
+            address: record.to_string(),
+            field: "slow_peer_isolation".to_string(),
+            reason: "requires slow_peer_duration > 0; effective slow_peer_duration is 0"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
 
-    if cfg.rate_per_minute == 0 {
-        return Err(ConfigError::InvalidInboundAdmissionConfig {
-            reason: "rate_per_minute must be > 0".to_string(),
-        });
-    }
-    if cfg.burst == 0 {
-        return Err(ConfigError::InvalidInboundAdmissionConfig {
-            reason: "burst must be > 0".to_string(),
-        });
-    }
+fn validate_inbound_admission(cfg: &InboundAdmissionConfig) -> Result<(), ConfigError> {
     if !(8..=32).contains(&cfg.v4_aggregation_len) {
         return Err(ConfigError::InvalidInboundAdmissionConfig {
             reason: format!(
@@ -4162,6 +4200,20 @@ fn validate_inbound_admission(cfg: &InboundAdmissionConfig) -> Result<(), Config
                 "v6_aggregation_len = {} out of range; expected 16..=128",
                 cfg.v6_aggregation_len
             ),
+        });
+    }
+    if !cfg.enabled {
+        return Ok(());
+    }
+
+    if cfg.rate_per_minute == 0 {
+        return Err(ConfigError::InvalidInboundAdmissionConfig {
+            reason: "rate_per_minute must be > 0".to_string(),
+        });
+    }
+    if cfg.burst == 0 {
+        return Err(ConfigError::InvalidInboundAdmissionConfig {
+            reason: "burst must be > 0".to_string(),
         });
     }
     if !(64..=65536).contains(&cfg.table_capacity) {
