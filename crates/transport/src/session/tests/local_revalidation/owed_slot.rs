@@ -82,7 +82,7 @@ async fn the_slot_asks_for_what_the_pass_would_ask_for() {
         let (_commands, command_rx) = mpsc::channel(8);
         f.session.commands = command_rx;
         for _ in 0..3 {
-            f.session.owed_import_refresh.notify_one();
+            f.session.owed_import_refresh.ask(false);
         }
         let run = tokio::time::timeout(Duration::from_millis(150), f.session.run()).await;
         assert!(run.is_err(), "the session stays up");
@@ -155,12 +155,12 @@ async fn session_with_many_routes() -> Fixture {
 async fn a_change_during_the_re_evaluation_reaches_every_route() {
     let mut f = session_with_many_routes().await;
     f.validation.send_replace(covering_table(false));
-    f.session.settle_owed_import_refresh();
+    f.session.settle_owed_import_refresh(false);
     f.session.advance_revalidation().await;
     assert!(f.session.revalidation_pending(), "a part is left");
     f.rib_routes();
     f.validation.send_replace(covering_table(true));
-    f.session.settle_owed_import_refresh();
+    f.session.settle_owed_import_refresh(false);
     let mut gone = std::collections::HashSet::new();
     while f.session.revalidation_pending() {
         f.session.advance_revalidation().await;
@@ -206,7 +206,7 @@ async fn a_slot_that_is_always_full_starves_nothing() {
     let actor = tokio::spawn(async move { session.run().await });
     for turn in 0..400 {
         validation.send_replace(covering_table(turn % 2 == 0));
-        slot.notify_one();
+        slot.ask(false);
         if turn % 20 == 0 {
             let state =
                 crate::PeerHandle::query_state_with(commands.clone(), Duration::from_secs(2));
@@ -216,7 +216,7 @@ async fn a_slot_that_is_always_full_starves_nothing() {
     }
     for invalid in [false, true] {
         validation.send_replace(covering_table(invalid));
-        slot.notify_one();
+        slot.ask(false);
     }
     let (accepted, updates) = judge.await.unwrap();
     assert!(updates > 0);
@@ -241,11 +241,11 @@ async fn a_parked_session_keeps_what_the_slot_asked_for() {
     f.validation.send_replace(vrps(vec![vrp(VALID, 65099)]));
     let (_commands, command_rx) = mpsc::channel(8);
     f.session.commands = command_rx;
-    f.session.owed_import_refresh.notify_one();
+    f.session.owed_import_refresh.ask(false);
     let run = tokio::time::timeout(Duration::from_millis(100), f.session.run()).await;
     assert!(run.is_err());
     assert_eq!(f.session.rib_backlog.len(), 1, "still parked");
-    assert!(!std::pin::pin!(f.session.owed_import_refresh.notified()).enable());
+    assert!(f.session.owed_import_refresh.take().is_none());
     f.rib_routes();
     let run = tokio::time::timeout(Duration::from_millis(100), f.session.run()).await;
     assert!(run.is_err());
@@ -269,7 +269,7 @@ async fn incomplete_kept_input_asks_the_peer() {
     store.set_reject_limit(1);
     f.announce(VALID).await;
     f.announce(INVALID).await;
-    f.session.settle_owed_import_refresh();
+    f.session.settle_owed_import_refresh(false);
     let refresh = tokio::time::timeout(
         Duration::from_secs(1),
         read_single_bgp_message(&mut f.server),
@@ -299,7 +299,7 @@ async fn kept_input_settles_the_slot_without_route_refresh() {
     f.announce(VALID).await;
     f.rib_routes();
     f.validation.send_replace(vrps(vec![vrp(VALID, 65099)]));
-    f.session.settle_owed_import_refresh();
+    f.session.settle_owed_import_refresh(false);
     while f.session.revalidation_pending() {
         f.session.advance_revalidation().await;
     }
@@ -329,4 +329,81 @@ async fn the_answer_says_what_settled_a_family() {
         .session
         .answer_route_refresh(Afi::Ipv4, Safi::Unicast, true);
     assert_eq!(answer, Ok(KeptRoutes));
+}
+
+/// A route that the policy before refused whatever its validation state was
+/// not kept. If that policy change still owes its refresh, the slot applies the
+/// validation change to the kept routes and asks the peer for the rest, once.
+#[tokio::test]
+async fn an_owed_policy_refresh_asks_the_peer_as_well() {
+    let mut refused = deny_invalid_statement(true);
+    refused.match_rpki_validation = None;
+    refused.prefix = Some(Prefix::V4(prefix(OTHER)));
+    let older = import_chain(vec![refused, deny_invalid_statement(true)]);
+    for owed in [false, true] {
+        let mut f = fixture(vrps(vec![vrp(VALID, 65002)]), older.clone()).await;
+        let mut negotiated = negotiated_session(65002, false);
+        negotiated.peer_route_refresh = true;
+        install_test_negotiated_session(&mut f.session, negotiated);
+        f.announce(VALID).await;
+        f.announce(OTHER).await;
+        assert_eq!(f.rib_routes().0, vec![Prefix::V4(prefix(VALID))]);
+        assert_eq!(f.retained(OTHER), None);
+        f.session.install_import_policy(Some(deny_invalid(true)));
+        f.validation.send_replace(vrps(vec![vrp(VALID, 65099)]));
+
+        f.session.owed_import_refresh.ask(owed);
+        f.session.owed_import_refresh.ask(false);
+        let (_commands, command_rx) = mpsc::channel(8);
+        f.session.commands = command_rx;
+        let run = tokio::time::timeout(Duration::from_millis(150), f.session.run()).await;
+        assert!(run.is_err(), "the session stays up");
+
+        assert_eq!(f.rib_routes(), (vec![], vec![Prefix::V4(prefix(VALID))]));
+        if owed {
+            let refresh = tokio::time::timeout(
+                Duration::from_secs(1),
+                read_single_bgp_message(&mut f.server),
+            )
+            .await
+            .expect("the slot asks for the family");
+            assert!(
+                matches!(&refresh, Message::RouteRefresh(refresh) if (refresh.afi_raw, refresh.safi_raw) == (1, 1)),
+                "{refresh:?}"
+            );
+        }
+        f.assert_wire_silent().await;
+    }
+}
+
+async fn asks_in(f: &mut Fixture) -> usize {
+    let (_commands, command_rx) = mpsc::channel(8);
+    f.session.commands = command_rx;
+    let run = tokio::time::timeout(Duration::from_millis(150), f.session.run()).await;
+    assert!(run.is_err(), "the session stays up");
+    let mut asked = 0;
+    while let Ok(message) = tokio::time::timeout(
+        Duration::from_millis(50),
+        read_single_bgp_message(&mut f.server),
+    )
+    .await
+    {
+        asked += usize::from(matches!(message, Message::RouteRefresh(_)));
+    }
+    asked
+}
+
+/// The request for every family is for one turn, and for one connection.
+#[tokio::test]
+async fn the_slot_forgets_every_family_once_it_is_emptied() {
+    let mut f = session_with(true, true).await;
+    f.session.owed_import_refresh.ask(true);
+    assert_eq!(asks_in(&mut f).await, 4);
+    f.session.owed_import_refresh.ask(false);
+    assert_eq!(asks_in(&mut f).await, 1, "only FlowSpec, which is not kept");
+
+    f.session.owed_import_refresh.ask(true);
+    assert_eq!(f.session.owed_import_refresh.take(), Some(true));
+    f.session.owed_import_refresh.ask(false);
+    assert_eq!(asks_in(&mut f).await, 1, "taken by a new connection");
 }

@@ -664,6 +664,22 @@ remote_asn = 65030
 }
 
 #[test]
+fn gtsm_distance_edit_needs_reload_not_a_daemon_restart() {
+    let old = format!(
+        "{}\nttl_security = true\nttl_security_hops = 1\n",
+        valid_toml()
+    );
+    let new = old.replace("ttl_security_hops = 1", "ttl_security_hops = 2");
+    let plan =
+        classify_config_transaction_v1(&diff_config(&parse(&old).unwrap(), &parse(&new).unwrap()));
+    assert_eq!(
+        plan.unsupported_sections,
+        ["listener MD5/GTSM authentication (apply via SIGHUP reload)"]
+    );
+    assert_eq!(plan.restart_required_sections, Vec::<String>::new());
+}
+
+#[test]
 fn transaction_v1_classifies_static_peer_group_reassignment_as_session_reshape() {
     let config = |group: &str| {
         format!(

@@ -278,6 +278,10 @@ fn is_daemon_written(file: &std::fs::File) -> std::io::Result<bool> {
     use std::io::Read as _;
     const HEADER: &[u8] = b"# This file is maintained by rustbgpd.";
     let mut start = Vec::new();
+    // Opening a FIFO waits for a writer.
+    if !file.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
     std::fs::File::open(super::doctor::descriptor_path(file))?
         .take(HEADER.len() as u64)
         .read_to_end(&mut start)?;
@@ -2032,6 +2036,27 @@ mod tests {
             "note: /etc/rustbgpd/config.toml is the daemon's own config file, so `config apply` \
              refuses it as changed on disk; a reload applies this edit\n\
              next: rbgp -s unix:///run/g.sock reload"
+        );
+    }
+
+    /// Opened for its start, a FIFO would block a command until a writer comes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_config_path_that_is_a_fifo_is_not_opened() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRUSR).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_PATH)
+            .open(&path)
+            .unwrap();
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(is_daemon_written(&file).is_err()));
+        assert_eq!(
+            result.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(true)
         );
     }
 

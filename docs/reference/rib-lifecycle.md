@@ -1489,8 +1489,10 @@ sending ORFs is withheld at session start until its first plain or
   [`tests/orf_helper_initial_eor.rs`](../../crates/rib/src/manager/tests/orf_helper_initial_eor.rs)).
   A selection, RT-Constrain or grace hold can still delay it after that.
 
-**RT-Constrain.** RT-Constrain routes from a peer set its route-target
-membership. After the route input that changed them, outside an
+**RT-Constrain.** All accepted RT-Constrain routes from a peer set its
+[route-target membership](rfc-notes.md#rfc-4684--rt-constrain-membership-matching),
+including paths that lost best-path selection. After the route input
+that changed them, outside an
 RT-Constrain selection hold, the RIB rebuilds the membership
 (`rebuild_rtc_membership_and_restage_vpn` in
 [`manager/mod.rs`](../../crates/rib/src/manager/mod.rs)); an unchanged
@@ -2088,7 +2090,10 @@ the release has a selection in progress, which can hold a copy of a path from
 before the entry, that prefix is selected again. A route that the neighbor
 sends back during the hold goes through selection. During an RPKI or ASPA validation walk,
 a returning unicast route also goes through selection. Otherwise, the walk
-updates a retained route's verdict when it reaches that route.
+updates a retained route's verdict when it reaches that route. An ASPA
+check needs the [stored source context](aspa-conformance.md#received-path-and-import-policy).
+These checks can change selection while the peer is down. They do not
+rerun the disconnected peer's import policy.
 
 The RIB still selects and distributes changes when entry deletes a path,
 when a path is missing at End-of-RIB, or when the restart timer expires.

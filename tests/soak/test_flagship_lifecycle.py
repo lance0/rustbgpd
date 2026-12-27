@@ -243,7 +243,7 @@ class FlagshipLifecycleContracts(unittest.TestCase):
                 done
                 cat <<'EOF'
                 bgp_rib_attr_intern_global_size 1
-                bgp_peer_session_established 9
+                bgp_peer_session_established 16
                 bgp_session_flaps_total 0
                 bgp_messages_sent_total 1
                 bgp_max_prefix_exceeded_total 0
@@ -302,9 +302,9 @@ class FlagshipLifecycleContracts(unittest.TestCase):
         environment = os.environ | {
             "PATH": f"{fake_bin}:{os.environ['PATH']}",
             "RUSTBGPD_HOST_LOCK": str(directory / "host.lock"),
-            "SOAK_PEERS": "9",
-            "SOAK_ROUTES_PER_PEER": "1",
-            "SOAK_SECONDS": "60",
+            "SOAK_PEERS": "16",
+            "SOAK_ROUTES_PER_PEER": "2",
+            "SOAK_SECONDS": "180",
             "RELOAD_INTERVAL_SEC": "60",
             "TRIP_INTERVAL_SEC": "60",
             "TRIP_RESTART_SECONDS": "10",
@@ -436,7 +436,7 @@ class FlagshipLifecycleContracts(unittest.TestCase):
                     with gzip.open(run_dir / "metrics-snapshots.txt.gz", "rt", encoding="utf-8") as retained:
                         snapshot = retained.read()
                     self.assertRegex(snapshot, r"\A# snapshot \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ elapsed_sec=\d+\n")
-                    self.assertIn("\nbgp_peer_session_established 9\n", snapshot)
+                    self.assertIn("\nbgp_peer_session_established 16\n", snapshot)
                     self.assertEqual(
                         (run_dir / "cleanup.complete").read_text().splitlines()[0],
                         "status=interrupted",

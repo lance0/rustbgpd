@@ -104,26 +104,33 @@ fn known_keys() -> BTreeSet<String> {
     keys
 }
 
-/// Whether a diagnostic may show this line: one `key = value` whose key the
-/// schema has and does not name a secret. Any other line can hold one, such as
-/// a misspelled key, a comment or a line of another daemon's config.
-fn shows_no_secret(line: &str) -> bool {
-    let Some((key, value)) = line.split_once('=') else {
+/// Whether a diagnostic may show this line of the file: one setting of the
+/// schema with a plain value, where neither the key nor its table names a
+/// secret. A file that is not valid TOML shows no line, because a secret can
+/// be in any of them.
+fn shows_no_secret(source: &str, line: Range<usize>) -> bool {
+    const SECRET: [&str; 6] = ["passw", "secret", "md5", "key", "token", "tcp_ao"];
+    let names_secret = |name: &str| SECRET.iter().any(|marker| name.contains(marker));
+    let text = source[line.clone()].trim_end();
+    // A line inside a string or an array leaves the text before it open.
+    if text.contains('#') || parse_im(source).is_none() || parse_im(&source[..line.start]).is_none()
+    {
+        return false;
+    }
+    let Some(setting) = parse_im(text) else {
         return false;
     };
-    let (key, value) = (key.trim(), value.trim());
-    let one_value = match value.chars().next() {
-        Some(quote @ ('"' | '\'')) => value[1..]
-            .find(quote)
-            .is_some_and(|at| at + 2 == value.len()),
-        Some('[') => value.ends_with(']') && !value.contains(['#', '=', '{']),
-        _ => !value.contains(|c: char| c.is_whitespace() || "\"'#=,[{".contains(c)),
-    };
-    one_value
-        && !["passw", "secret", "md5", "key", "token"]
-            .iter()
-            .any(|marker| key.contains(marker))
-        && known_keys().contains(key)
+    let plain = |value: &toml_edit::Value| !value.is_inline_table() && !value.is_array();
+    setting.iter().next().is_some_and(|(key, item)| {
+        let one_value = match item.as_array() {
+            Some(values) => values.iter().all(plain),
+            None => item.as_value().is_some_and(plain),
+        };
+        one_value
+            && !names_secret(key)
+            && !enclosing_header(source, line.start).is_some_and(names_secret)
+            && known_keys().contains(key)
+    })
 }
 
 /// Map a `ConfigError` to (byte span, underline label) using the TOML source.
@@ -360,68 +367,25 @@ fn enclosing_table(source: &str, offset: usize) -> Option<&str> {
     if source[line_start..].trim_start().starts_with('[') {
         return None;
     }
-    source[..upto]
+    // A quoted name is text of the file, which no message may hold.
+    enclosing_header(source, upto).filter(|header| !header.contains(['"', '\'']))
+}
+
+/// The table header above `offset` in a file that is valid TOML.
+fn enclosing_header(source: &str, offset: usize) -> Option<&str> {
+    let above = &source[..offset];
+    above
         .lines()
         .rev()
+        .find(|line| {
+            // A line inside a string or an array can look like a header, but
+            // it leaves the text before it open.
+            line.trim_start().starts_with('[')
+                && parse_im(&above[..line.as_ptr() as usize - above.as_ptr() as usize]).is_some()
+        })
         // Drop trailing comments (`[global] # core settings`); a '#' inside
         // a header would require a quoted key, which no schema key uses.
         .map(|line| line.split('#').next().unwrap_or(line).trim())
-        .find(|line| line.starts_with('[') && line.ends_with(']'))
-        // An array line such as `["value"]` looks like a header, but no value
-        // may end up in a message.
-        .filter(|line| !line.contains(['"', '\'']))
-}
-
-/// The line that opened a multi-line string (`"""` or `'''`) still open at
-/// byte `end` of `source`, if any. A small TOML string scan: comments and
-/// one-line strings are skipped, a delimiter of the other kind inside an open
-/// string does not close it, and a string closed on its own line is not open.
-fn open_multiline_string_opener(source: &str, end: usize) -> Option<&str> {
-    let bytes = &source.as_bytes()[..end];
-    // (opener offset, true for a basic `"""` string)
-    let mut open: Option<(usize, bool)> = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        let rest = &bytes[i..];
-        match open {
-            Some((_, basic)) => {
-                if basic && rest[0] == b'\\' {
-                    i += 2;
-                } else if rest.starts_with(if basic { b"\"\"\"" } else { b"'''" }) {
-                    // A closing run may be four or five quotes long; the
-                    // extra ones are content, not the start of a new string.
-                    open = None;
-                    i += rest.iter().take(5).take_while(|&&b| b == rest[0]).count();
-                } else {
-                    i += 1;
-                }
-            }
-            None if rest.starts_with(b"\"\"\"") || rest.starts_with(b"'''") => {
-                open = Some((i, rest[0] == b'"'));
-                i += 3;
-            }
-            None => {
-                let quote = rest[0];
-                i += 1;
-                if matches!(quote, b'#' | b'"' | b'\'') {
-                    // Skip a comment or a one-line string to its end.
-                    while i < bytes.len() && bytes[i] != b'\n' {
-                        let byte = bytes[i];
-                        i += 1;
-                        if quote == b'"' && byte == b'\\' {
-                            i += 1;
-                        } else if quote != b'#' && byte == quote {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let (at, _) = open?;
-    let start = source[..at].rfind('\n').map_or(0, |i| i + 1);
-    let stop = source[at..].find('\n').map_or(source.len(), |i| at + i);
-    Some(&source[start..stop])
 }
 
 /// serde quotes the offending value in `invalid type`, `invalid value` and
@@ -486,8 +450,7 @@ fn render_snippet(
     let _ = writeln!(out, "error: {heading}");
     let _ = writeln!(out, "{pad} --> {path}:{line_num}:{col}");
     let _ = writeln!(out, "{pad} |");
-    // A line inside a multi-line string belongs to the key that opened it.
-    if shows_no_secret(line_text) && open_multiline_string_opener(source, line_start).is_none() {
+    if shows_no_secret(source, line_start..line_end) {
         let _ = writeln!(out, "{line_num} | {line_text}");
         let _ = write!(
             out,
@@ -819,33 +782,68 @@ mod tests {
             "S3CR3T",
             "= S3CR3T",
             "hold_time = \"S3CR3T",
+            "hold_time = S3CR3T",
+            "families = [\"x\"] password [\"S3CR3T\"]",
+            "tcp_ao = \"S3CR3T\"",
+            "[neighbors.tcp_ao]\nalgorithm = \"S3CR3T\"",
+            "md5_password = [\nhold_time = \"S3CR3T\"",
+            "md5_password = [\nhold_time = \"S3CR3T\"\n]",
         ] {
             let rendered = render_secret_test(&format!("{line}\n"));
             assert!(!rendered.contains("S3CR3T"), "{line}: {rendered}");
         }
-        for line in ["hold_time = \"abc\"", "hold_time = abc", "hold_time = \""] {
-            assert_eq!(shows_no_secret(line), !line.ends_with("= \""), "{line}");
-        }
+        let shown = |head: &str, line: &str| {
+            shows_no_secret(
+                &format!("{head}{line}\n"),
+                head.len()..head.len() + line.len(),
+            )
+        };
         for line in [
             "hold_time = \"a b\"",
-            "  asn =",
-            "asn = 0",
+            "  asn = 0",
             "router_id = '1.2.3'",
             "families = [\"x\", \"y\"]",
+            "families = []\r",
         ] {
-            assert!(shows_no_secret(line), "{line}");
+            assert!(shown("", line), "{line}");
+            assert!(shown("[neighbors] # x\n", line), "{line}");
+            assert!(!shown("[neighbors.tcp_ao]\n", line), "{line}");
+            assert!(!shown("[g.\"a\".tcp_ao]\nx = 1\n", line), "{line}");
+            assert!(!shown("x = \n", line), "{line}");
         }
         for line in [
             "",
-            "=",
-            "asn",
             "[global]",
             "# asn = 1",
             "token_file = \"x\"",
             "key = 1",
+            "tcp_ao = \"S3CR3T\"",
+            "tcp_ao.algorithm = \"S3CR3T\"",
+            "asn.asn = 1",
+            "asn = 1 # x",
+            "families = [[\"x\"]]",
+            "families = [{ asn = 1 }]",
+            "unheard_of = 1",
         ] {
-            assert!(!shows_no_secret(line), "{line}");
+            assert!(!shown("", line), "{line}");
         }
+        for (open, close) in [("[", "]"), ("\"\"\"", "\"\"\""), ("{", "}")] {
+            let head = format!("md5_password = {open}\n");
+            let source = format!("{head}hold_time = \"S3CR3T\"\n{close}\n");
+            let end = head.len() + "hold_time = \"S3CR3T\"".len();
+            assert!(!shows_no_secret(&source, head.len()..end), "{source}");
+        }
+    }
+
+    /// Text in a string can look like a table header.
+    #[test]
+    fn only_a_real_header_names_the_table_of_an_unknown_key() {
+        let rendered = render_secret_test("description = \"\"\"\n[S3CR3T]\n\"\"\"\nhold_tme = 1\n");
+        assert!(
+            rendered.contains("in [[neighbors]]; did you mean"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("S3CR3T"), "{rendered}");
     }
 
     #[test]
@@ -1024,7 +1022,7 @@ listen_port = 179
 
     #[test]
     fn render_snippet_format() {
-        let source = "aaa\nbbb\nhold_time = 2\nccc\n";
+        let source = "a = 1\nb = 1\nhold_time = 2\nc = 3\n";
         let offset = source.find("= 2").unwrap() + 2;
         let output = render_snippet(
             source,
@@ -1178,36 +1176,10 @@ hold_time = 90
         );
         assert!(!rendered.contains("redacted"), "got: {rendered}");
         assert!(rendered.contains("hold_time = \"abc\""), "got: {rendered}");
-
-        assert_eq!(
-            open_multiline_string_opener("a = \"\"\"x\"\"\"\nb = '''\ny", 21),
-            Some("b = '''")
-        );
-        assert_eq!(
-            open_multiline_string_opener("a = \"'''\" # \"\"\"\nb = 1\n", 22),
-            None
-        );
     }
 
     #[test]
-    fn multiline_closing_quote_run_keeps_the_scan_in_step() {
-        // A multi-line string may close with four or five quotes, the extra
-        // one or two being content. A leftover quote must not start a
-        // one-line string that swallows the next opener.
-        for (delim, close) in [
-            ("\"\"\"", "\"\"\"\""),
-            ("\"\"\"", "\"\"\"\"\""),
-            ("'''", "''''"),
-            ("'''", "'''''"),
-        ] {
-            let opener = format!("a = {delim}label{close}, b = {delim}");
-            let source = format!("{opener}\npadding\nx");
-            assert_eq!(
-                open_multiline_string_opener(&source, source.len()),
-                Some(opener.as_str()),
-                "{source}"
-            );
-        }
+    fn a_line_in_a_string_inside_an_array_is_redacted() {
         let source = "neighbors = [{ address = \"10.0.0.1\", remote_asn = 65001, \
                       description = \"\"\"label\"\"\"\", md5_password = \"\"\"\n\
                       padding\nhunter2\\q\n\"\"\" }]\n\

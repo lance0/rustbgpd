@@ -21,7 +21,7 @@
 #
 # Usage:
 #   bash tests/soak/run-soak-rs-flagship.sh                  # 24 h flagship
-#   SOAK_PEERS=12 SOAK_ROUTES_PER_PEER=50 SOAK_SECONDS=300 \
+#   SOAK_PEERS=16 SOAK_ROUTES_PER_PEER=50 SOAK_SECONDS=300 \
 #   RELOAD_INTERVAL_SEC=60 TRIP_INTERVAL_SEC=120 \
 #   TRIP_RESTART_SECONDS=20 WARMUP_SEC=30 SAMPLE_INTERVAL=10 \
 #   bash tests/soak/run-soak-rs-flagship.sh                  # smoke
@@ -142,8 +142,8 @@ if ((RELOADS < 1 || PLANNED_TRIPS < 1)); then
     echo "shape yields no reloads or no trips (reloads=$RELOADS trips=$PLANNED_TRIPS)" >&2
     exit 2
 fi
-if ((SOAK_PEERS <= 8)); then
-    echo "SOAK_PEERS must exceed 8 (the engine's churner count; stub 0 must not churn)" >&2
+if ((SOAK_PEERS < 16 || SOAK_ROUTES_PER_PEER < 2)); then
+    echo "live recovery needs at least 16 peers and two routes per peer" >&2
     exit 2
 fi
 if ((TRIP_RESTART_SECONDS < 10)); then
@@ -457,7 +457,7 @@ handle_line() {
                     cycle_log "churn $round flowspec $step" || exit 1
                 done || abort "reload $round FlowSpec controller cycle failed"
         fi
-    elif [[ $line == "churn "* ]]; then
+    elif [[ $line == "churn "* || $line == live_* ]]; then
         cycle_log "$line"
     elif [[ $line =~ ^FAIL:\ reload\ ([0-9]+)\ (.*)$ ]]; then
         abort "reload ${BASH_REMATCH[1]} failed: ${BASH_REMATCH[2]}"
@@ -602,8 +602,9 @@ write_run_json() {
     {
         echo "{"
         printf '  "run_id": "%s",\n' "$RUN_ID"
-        printf '  "git_head": "%s",\n' "$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+        printf '  "git_head": "%s",\n' "${SOURCE_COMMIT:-unknown}"
         printf '  "peers": %d,\n' "$SOAK_PEERS"
+        printf '  "live_rounds": %d,\n' "$RELOADS"
         printf '  "routes_per_peer": %d,\n' "$SOAK_ROUTES_PER_PEER"
         printf '  "total_prefixes": %d,\n' "$TOTAL_PREFIXES"
         printf '  "soak_seconds": %d,\n' "$SOAK_SECONDS"
@@ -669,14 +670,20 @@ main() {
     log "  trip member:      $DESIGNATED_ADDR max_prefixes=$MAX_PREFIXES restart=${TRIP_RESTART_SECONDS}s"
     log "  output:           $RUN_DIR"
 
-    log "building daemon + rbgp (--release) and reloadstall (--profile scale), locked"
-    (cd "$REPO_ROOT" && cargo build --release --locked -p rustbgpd -p rustbgpctl) \
-        >"$RUN_DIR/build-root.log" 2>&1
-    (cd "$REPO_ROOT" && cargo build --profile scale --locked -p reloadstall) \
-        >"$RUN_DIR/build-reloadstall.log" 2>&1
-    DAEMON="$REPO_ROOT/target/release/rustbgpd"
-    RBGP="$REPO_ROOT/target/release/rbgp"
-    HARNESS="$REPO_ROOT/target/scale/reloadstall"
+    export RELOADSTALL_FLAGSHIP=1
+    # Only this script's own build names a commit; prebuilt binaries stay unknown.
+    SOURCE_COMMIT=unknown
+    if [[ -z ${SOAK_BIN_DIR:-} ]]; then
+        log "building daemon + rbgp (--release) and reloadstall (--profile scale), locked"
+        SOURCE_COMMIT="$(soak_source_commit)"
+        (cd "$REPO_ROOT" && cargo build --release --locked --target-dir target -p rustbgpd -p rustbgpctl) \
+            >"$RUN_DIR/build-root.log" 2>&1
+        (cd "$REPO_ROOT" && cargo build --profile scale --locked --target-dir target -p reloadstall) \
+            >"$RUN_DIR/build-reloadstall.log" 2>&1
+    fi
+    DAEMON="${SOAK_BIN_DIR:-$REPO_ROOT/target/release}/rustbgpd"
+    RBGP="${SOAK_BIN_DIR:-$REPO_ROOT/target/release}/rbgp"
+    HARNESS="${SOAK_BIN_DIR:-$REPO_ROOT/target/scale}/reloadstall"
     sha256sum "$DAEMON" "$RBGP" "$HARNESS" >"$RUN_DIR/binaries.sha256"
 
     # Fresh scenario per run, never reused; /tmp keeps the gRPC UDS under

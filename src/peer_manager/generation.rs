@@ -875,7 +875,7 @@ impl PeerManager {
         // 3. Hot updates in place: knobs only, policies already match. The
         //    policy snapshot's priors name the sessions that took a step of
         //    this generation before their limits.
-        let after_policy_step: BTreeSet<_> = applied
+        let mut after_policy_step: BTreeSet<_> = applied
             .policy_priors
             .iter()
             .flatten()
@@ -1085,11 +1085,17 @@ impl PeerManager {
             })
             .collect();
         changed_groups.sort();
+        let mut sessions = BTreeSet::new();
         for (name, purge) in &changed_groups {
-            if *purge && let Err(error) = self.purge_dynamic_group_inheritors(name).await {
-                return ReloadGenerationOutcome::CompensationAmbiguous(format!(
-                    "purge dynamic inheritors of peer group {name:?}: {error}"
-                ));
+            if *purge {
+                match self.purge_dynamic_group_inheritors(name).await {
+                    Ok(reset) => sessions.extend(reset),
+                    Err(error) => {
+                        return ReloadGenerationOutcome::CompensationAmbiguous(format!(
+                            "purge dynamic inheritors of peer group {name:?}: {error}"
+                        ));
+                    }
+                }
             }
             self.sync_dynamic_max_prefix_restart_for_group(name);
         }
@@ -1124,7 +1130,23 @@ impl PeerManager {
             }
         }
         self.metrics.record_policy_generation_loaded();
-        self.publish_reload_generation_events(&prior_config, receipt.policy_updated);
+        // Retirement pins protect old readers, not installs of new policy.
+        // Replacements and additions take their final chains on session creation.
+        after_policy_step.retain(|key| !resolved.retiring.contains(key));
+        for config in applied.reshape_priors.iter().flatten() {
+            let key = PeerKey::new(config.address, config.interface.clone());
+            sessions.insert(key.clone());
+            after_policy_step.insert(key);
+        }
+        sessions.extend(applied.added.iter().cloned());
+        after_policy_step.extend(applied.added);
+        sessions.extend(
+            applied
+                .hot_priors
+                .into_iter()
+                .map(|(config, _)| PeerKey::new(config.address, config.interface)),
+        );
+        self.publish_reload_generation_events(&prior_config, &after_policy_step, &sessions);
         ReloadGenerationOutcome::Applied(receipt)
     }
 
@@ -1605,8 +1627,13 @@ impl PeerManager {
     /// Publish the same catalog events the targeted mutation paths publish,
     /// one per changed definition, so event consumers see one reload
     /// generation as the mutations it contains.
-    fn publish_reload_generation_events(&mut self, prior: &Config, affected_peers: usize) {
-        let next = self.current_config.clone();
+    fn publish_reload_generation_events(
+        &mut self,
+        prior: &Config,
+        installs: &BTreeSet<PeerKey>,
+        sessions: &BTreeSet<PeerKey>,
+    ) {
+        let next = &self.current_config;
         let policy = crate::config::diff_policy(&prior.policy, &next.policy);
         let groups = crate::config::diff_peer_groups(&prior.peer_groups, &next.peer_groups);
         let mut events = Vec::new();
@@ -1615,7 +1642,7 @@ impl PeerManager {
             .iter()
             .chain(&policy.neighbor_sets_changed)
         {
-            if let Some(definition) = policy_admin::named_neighbor_set_from_config(&next, name) {
+            if let Some(definition) = policy_admin::named_neighbor_set_from_config(next, name) {
                 events.push(ConfigEvent::SetNeighborSet {
                     name: name.clone(),
                     definition,
@@ -1628,7 +1655,7 @@ impl PeerManager {
             .iter()
             .chain(&policy.definitions_changed)
         {
-            if let Some(definition) = policy_admin::named_policy_from_config(&next, name) {
+            if let Some(definition) = policy_admin::named_policy_from_config(next, name) {
                 events.push(ConfigEvent::SetPolicy {
                     name: name.clone(),
                     definition,
@@ -1637,7 +1664,7 @@ impl PeerManager {
             }
         }
         for name in groups.added.iter().chain(&groups.changed) {
-            if let Some(definition) = policy_admin::named_peer_group_from_config(&next, name) {
+            if let Some(definition) = policy_admin::named_peer_group_from_config(next, name) {
                 events.push(ConfigEvent::SetPeerGroup {
                     name: name.clone(),
                     definition,
@@ -1683,8 +1710,9 @@ impl PeerManager {
                 ack: None,
             });
         }
-        for event in &events {
-            self.publish_policy_config_event(event, affected_peers);
+        let counts = self.reload_event_counts(prior, &events, installs, sessions);
+        for (event, count) in events.iter().zip(counts) {
+            self.publish_policy_config_event(event, count);
         }
     }
 }

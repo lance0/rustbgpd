@@ -894,6 +894,8 @@ fn a_load_error_shows_no_secret_of_the_config_file() {
         "\"\"\"\nx\nS3CR3T==\\q\n\"\"\"",
         "\"https://user:S3CR3T@192.0.2.9:1/x\"",
         "1 S3CR3T",
+        "[\"x(S3CR3T\"]",
+        "[\"x\"] password [\"S3CR3T\"]",
     ];
     const LINES: &[&str] = &[
         "token = \"S3CR3T\"",
@@ -967,7 +969,9 @@ fn a_load_error_shows_no_secret_of_the_config_file() {
                 };
                 errors += 1;
                 let shown = load(&text, SourceRules::OnDisk, ErrorText::Source).unwrap();
-                let secret = key.is_empty() || matches!(key, "md5_password" | "key");
+                let secret = key.is_empty()
+                    || matches!(key, "md5_password" | "key")
+                    || form.contains("password");
                 if (key != "rpol_files" && recorded.contains("S3CR3T"))
                     || (secret && shown.contains("S3CR3T"))
                 {

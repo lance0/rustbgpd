@@ -99,13 +99,16 @@ fn saturating_u32(len: usize) -> u32 {
 
 /// An immutable path-attribute list plus its [`SelectionSummary`].
 ///
-/// Routes hold it as `Arc<AttrSet>`. Equality and hashing cover the
-/// attribute list and whether export policy set MED. Both affect outbound
-/// encoding even when the two MED values happen to be equal.
+/// Equality and hashing include export provenance: equal attributes can
+/// still encode different MEDs or identify different announcing ASNs for
+/// a route-server control prepend.
 pub struct AttrSet {
     attrs: Vec<PathAttribute>,
     summary: SelectionSummary,
     export_policy_med: bool,
+    // Number of leading ASNs added on export. A shared staged row may
+    // have lost its control communities to policy before a member reads it.
+    export_prepend_len: u8,
     // Allocation provenance only, never part of equality or the cached hash.
     export_lifetime: Option<rustbgpd_telemetry::metrics::LiveExportAttrSet>,
     /// The attribute list's hash, so a sharded intern lookup (shard choice
@@ -122,6 +125,7 @@ impl Clone for AttrSet {
             attrs: self.attrs.clone(),
             summary: self.summary,
             export_policy_med: self.export_policy_med,
+            export_prepend_len: self.export_prepend_len,
             export_lifetime: None,
             hash: self.hash,
         }
@@ -152,6 +156,7 @@ impl AttrSet {
             attrs,
             summary,
             export_policy_med: false,
+            export_prepend_len: 0,
             export_lifetime: None,
             hash,
         })
@@ -201,13 +206,28 @@ impl AttrSet {
         self.export_policy_med
     }
 
+    pub(crate) fn export_prepend_len(&self) -> usize {
+        usize::from(self.export_prepend_len)
+    }
+
     /// Apply an outbound policy result, retaining the provenance needed at
     /// the eBGP encoding boundary. Import policy edits use ordinary `edit`.
     pub fn apply_export_modifications(
         this: &mut Arc<Self>,
         mods: &rustbgpd_policy::RouteModifications,
     ) -> Option<rustbgpd_policy::NextHopAction> {
+        Self::stage_export(this, mods, 0)
+    }
+
+    /// Only a staged source with a control prepend needs its path boundary.
+    /// Final egress rewrites discard it so equal wire paths compare equal.
+    pub(crate) fn stage_export(
+        this: &mut Arc<Self>,
+        mods: &rustbgpd_policy::RouteModifications,
+        export_prepend_len: u8,
+    ) -> Option<rustbgpd_policy::NextHopAction> {
         let set = Arc::make_mut(this);
+        set.export_prepend_len = export_prepend_len;
         let next_hop = set.edit_attrs(|attrs| rustbgpd_policy::apply_modifications(attrs, mods));
         set.export_policy_med |= mods.set_med.is_some();
         if !mods.is_empty() {
@@ -257,6 +277,7 @@ impl PartialEq for AttrSet {
     fn eq(&self, other: &Self) -> bool {
         self.hash == other.hash
             && self.export_policy_med == other.export_policy_med
+            && self.export_prepend_len == other.export_prepend_len
             && self.attrs == other.attrs
     }
 }
@@ -271,7 +292,11 @@ impl PartialEq<Vec<PathAttribute>> for AttrSet {
 
 impl std::hash::Hash for AttrSet {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write_u64(self.hash ^ u64::from(self.export_policy_med));
+        state.write_u64(
+            self.hash
+                ^ u64::from(self.export_policy_med)
+                ^ (u64::from(self.export_prepend_len) << 1),
+        );
     }
 }
 

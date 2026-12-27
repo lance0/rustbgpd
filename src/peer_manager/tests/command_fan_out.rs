@@ -710,7 +710,7 @@ fn validation_dependents() -> (PeerManager, mpsc::Sender<PeerManagerReadinessQue
 fn assert_each_owes_a_refresh(mgr: &PeerManager) {
     for (peer, managed) in &mgr.peers {
         let slot = managed.handle().owed_import_refresh();
-        assert!(std::pin::pin!(slot.notified()).enable(), "{peer}");
+        assert!(slot.take().is_some(), "{peer}");
     }
 }
 

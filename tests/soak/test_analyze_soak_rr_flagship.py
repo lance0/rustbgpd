@@ -213,6 +213,55 @@ class RrFlagshipAnalyzerContracts(unittest.TestCase):
         self.assertIn("not evaluated",
                       payload["gates"]["rss_late_slope_per_hour"]["note"])
 
+    def test_live_windows_flaps_and_nonclient_delivery(self):
+        meta = smoke_meta(peers=16, total_prefixes=320, expected_nonself=300, live_rounds=3)
+        receipt = dict(peers=16, sessions_up=16, prefixes=320, expected=300,
+                       min_unique=280, max_unique=300)
+        rows = smoke_rows()
+        for row in rows:
+            age = int(row["elapsed_sec"])
+            row["established"] = "15" if age in (30, 60, 210) else "16"
+            row["flaps_total"] = "14" if age >= 210 else "8" if age >= 60 else "5"
+
+        # Log collection lags the events. Use the engine clock, not the log stamp.
+        live = []
+        for peer, down, up in ((2, 56, 57), (3, 58, 59), (7, 60, 180)):
+            for state, age in (("down", down), ("up", up)):
+                wall = (int(T0.timestamp()) + age) * 1_000_000
+                live.append(cline(220, f"live_{state} round=1 peer={peer} wall_us={wall}"))
+        live.append(cline(220, "live_round round=1 peers=16 replay=full "
+                               "slow_bytes=42 stopped_bytes=1 queued_bytes=0 wait_us=0 settle_us=9"))
+        for n, kind in ((2, "partial"), (3, "empty")):
+            for peer in (2, 3, 7):
+                for state in ("down", "up"):
+                    wall = (int(T0.timestamp()) + 180 + n) * 1_000_000
+                    live.append(cline(220, f"live_{state} round={n} peer={peer} wall_us={wall}"))
+            live.append(cline(220, f"live_round round={n} peers=16 replay={kind} "
+                                   "slow_bytes=400 stopped_bytes=600 queued_bytes=0 "
+                                   "wait_us=10000 settle_us=9"))
+        cycles = live + smoke_cycles(receipt)
+        result, payload = run_analyzer(rows, cycles, meta)
+        self.assertEqual(result.returncode, 0, (result.stderr, payload))
+        for index, field, value, gate in (
+            (2, "established", "14", "session_floor"),
+            (-1, "established", "15", "session_floor"),
+            (-1, "flaps_total", "15", "flap_budget"),
+        ):
+            with self.subTest(index=index, field=field):
+                broken = rows.copy()
+                broken[index] = {**rows[index], field: value}
+                result, payload = run_analyzer(broken, cycles, meta)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertFalse(payload["gates"][gate]["pass"])
+        for minimum in (279, 300):
+            bad = live + smoke_cycles({**receipt, "min_unique": minimum})
+            _, payload = run_analyzer(rows, bad, meta)
+            self.assertFalse(payload["gates"]["terminal_delivery_exact"]["pass"])
+        for bad in (smoke_cycles(receipt), cycles[:5] + [cycles[5][:-1] + "1"] + cycles[6:]):
+            result, payload = run_analyzer(rows, bad, meta)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertFalse(payload["gates"]["live_rounds"]["pass"])
+
     def test_any_post_warmup_session_dip_fails(self):
         rows = smoke_rows()
         rows[-2]["established"] = "11"

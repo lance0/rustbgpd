@@ -212,12 +212,12 @@ pub(super) fn load_dataset_captured(
     };
     let canonical_path = match checked {
         Some(checked) => checked.to_path_buf(),
-        None => path
-            .canonicalize()
-            .map_err(|error| failure(format!("cannot stat {}: {error}", path.display())))?,
+        None => path.canonicalize().map_err(|error| {
+            failure(format!("cannot stat {:?}: {error}", path.to_string_lossy()))
+        })?,
     };
     let bytes = read_regular_file_bounded_protected(&canonical_path, MAX_DATASET_BYTES, protection)
-        .map_err(|error| failure(format!("cannot read {}: {error}", path.display())))?;
+        .map_err(|error| failure(format!("cannot read {:?}: {error}", path.to_string_lossy())))?;
     let source = DatasetFileFingerprint {
         canonical_path,
         raw_len: u64::try_from(bytes.len()).expect("bounded source length fits u64"),
@@ -243,7 +243,7 @@ pub(super) fn load_dataset_captured(
     }
 
     let text = String::from_utf8(bytes).map_err(|error| CapturedDatasetError {
-        reason: format!("cannot read {}: {error}", path.display()),
+        reason: format!("cannot read {:?}: {error}", path.to_string_lossy()),
         source: Some(source.clone()),
         source_rebound,
     })?;

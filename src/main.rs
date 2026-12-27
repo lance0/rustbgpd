@@ -8543,9 +8543,8 @@ async fn run<T>(
     if let (Some(store), Some((duration, generation))) =
         (gr_restart_marker_store.as_ref(), written_marker)
     {
-        marker_renewed = renew_gr_restart_marker(store, duration, generation)
-            .await
-            .is_ok();
+        let renewed = renew_gr_restart_marker(store, duration, generation).await;
+        marker_renewed = renewed.is_ok();
     }
     // Without the marker the next start is not a restart to the neighbors, so
     // they must not keep routes for it.
@@ -10926,16 +10925,44 @@ mod tests {
         )
         .unwrap();
         std::fs::write(&list, "S3CR3T\n").unwrap();
-        let detail = recorded_load_error(
-            &path,
-            &config(&format!("[policy.datasets.bogons]\npath = {list:?}\n")),
+        for list in [list.as_path(), std::path::Path::new("S3CR3T")] {
+            let detail = recorded_load_error(
+                &path,
+                &config(&format!("[policy.datasets.bogons]\npath = {list:?}\n")),
+            );
+            assert!(detail.contains("dataset bogons: cannot load"), "{detail}");
+            if detail.contains("S3CR3T") {
+                leaks.push(detail);
+            }
+        }
+        std::fs::write(
+            &policy,
+            "policy p { term t { accept } }\n\
+             test S3CR3T { route { prefix 192.0.2.0/24 } expect p == reject }\n",
+        )
+        .unwrap();
+        let certificate = dir.path().join("server.pem");
+        std::fs::write(
+            &certificate,
+            "-----BEGIN S3CR3T-----\n-----END S3CR3T-----\n",
+        )
+        .unwrap();
+        let failing_test = config("require_passing_tests = true\n");
+        let bad_certificate = format!(
+            "{}\n[global.telemetry.grpc_tcp]\naddress = \"127.0.0.1:50051\"\n\
+             tls_cert_file = {certificate:?}\ntls_key_file = {certificate:?}\n\
+             tls_client_ca_file = {certificate:?}\n",
+            config("")
         );
-        assert!(
-            detail.contains("list.txt") || detail.contains("bogons"),
-            "{detail}"
-        );
-        if detail.contains("S3CR3T") {
-            leaks.push(detail);
+        for (text, reason) in [
+            (failing_test, "1 of 1 in-language tests failed"),
+            (bad_certificate, "no PEM block of expected kind"),
+        ] {
+            let detail = recorded_load_error(&path, &text);
+            assert!(detail.contains(reason), "{detail}");
+            if detail.contains("S3CR3T") {
+                leaks.push(detail);
+            }
         }
         assert!(leaks.is_empty(), "{}", leaks.join("\n\n"));
     }

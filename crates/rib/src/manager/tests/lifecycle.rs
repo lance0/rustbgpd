@@ -2362,6 +2362,23 @@ fn registration_wait_gauges(metrics: &BgpMetrics) -> (f64, f64) {
     )
 }
 
+#[tokio::test]
+async fn registered_peer_gauge_counts_empty_sessions_without_a_monitoring_feed() {
+    let (_tx, rx) = mpsc::channel(8);
+    let metrics = BgpMetrics::new();
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, metrics.clone());
+    let registered = || gauge_metric_value(&metrics, "bgp_rib_outbound_registered_peers", &[]);
+    let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
+    let (out, _rx) = mpsc::channel(16);
+    manager.handle_update(test_peer_up(peer, 1, out));
+    assert!((registered() - 1.0).abs() < f64::EPSILON);
+    manager.handle_update(RibUpdate::PeerDown {
+        peer,
+        session_id: 1,
+    });
+    assert!(registered().abs() < f64::EPSILON);
+}
+
 /// A deferred registration is counted and ages from its `PeerUp`; completing
 /// it, or the session going down while deferred, clears both gauges.
 #[tokio::test(start_paused = true)]

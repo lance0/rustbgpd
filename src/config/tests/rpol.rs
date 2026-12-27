@@ -1031,7 +1031,7 @@ fn require_passing_tests_refuses_a_unit_whose_own_test_fails() {
         .expect_err("a failing in-language test must fail the load");
     assert!(error.contains("core.rpol"), "{error}");
     assert!(error.contains("1 of 1 in-language tests failed"), "{error}");
-    assert!(error.contains("test edge-in-drops-loopback"), "{error}");
+    assert!(error.contains("test \"edge-in-drops-loopback\""), "{error}");
     assert!(error.contains("expected reject, got accept"), "{error}");
 
     // Default off: the same file loads exactly as before.

@@ -652,6 +652,14 @@ mod tests {
         handle.replace(&pairs(&[("10.0.0.9", "debug")])).unwrap();
         assert_eq!(emitted(&session, tracing::Level::DEBUG), 1, "unchanged");
 
+        handle.replace(&pairs(&[("10.0.0.9", "error")])).unwrap();
+        assert_eq!(emitted(&session, tracing::Level::DEBUG), 0);
+        assert_eq!(
+            emitted(&session, tracing::Level::INFO),
+            1,
+            "base still applies"
+        );
+
         handle.replace(&[]).unwrap();
         assert_eq!(emitted(&session, tracing::Level::DEBUG), 0, "removed");
         assert_eq!(emitted(&session, tracing::Level::INFO), 1, "base kept");

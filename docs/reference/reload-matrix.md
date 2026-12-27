@@ -42,7 +42,8 @@ print the conflict, and `rbgp config apply` refuses the candidate: make both
 changes with a restart. A reload also changes EVPN before `[[fib_tables]]`, so
 it refuses to give a kernel table of a running `[[fib_tables]]` entry to a new
 `[[evpn_ip_vrfs]]` entry: move or remove the FIB table in one reload and add
-the IP-VRF in the next one. See
+the IP-VRF in the next one. If the daemon started without an IP-VRF, the first
+one needs a restart. See
 [Rejected configurations](#rejected-configurations-parse-time)
 and [Validation-only constraints](#validation-only-constraints).
 
@@ -551,8 +552,8 @@ Confirming the change keeps the trial limit and does not restart the neighbor.
 
 | Field | Class | Notes |
 |---|---|---|
-| `address` | restart-required (identity) | Part of the diff key. Edit = delete + add. To change the peer address in place, delete the old neighbor (gRPC or remove from config + reload), then add the new one. |
-| `interface` | restart-required (identity) | Part of the diff key. Same as `address`. Used by IPv6 link-local + BGP unnumbered peering. |
+| `address` | live (delete + add) | Change the address and reload. The old neighbor is removed and the new one starts fresh. The address change itself needs no daemon restart. |
+| `interface` | live (delete + add) | Changing the interface changes the neighbor's identity. Reload as for `address`; for an unnumbered neighbor without an address, see [Interface-only neighbors](#interface-only-neighbors). |
 | `remote_asn` | live (session reset, identity) | Not part of the diff key: on SIGHUP the reconciler rebuilds the session immediately with the new ASN. Equivalent to delete + add of the neighbor — no daemon restart needed. Annotated "session reset: peer re-established with new ASN" by `rustbgpd --diff`. |
 | `description` | live | Metadata only; hot-applied in place — session task untouched, also by a config transaction. |
 | `admin_down` | live | Hot-applied in place through the operator disable/enable path; see [Administrative state](#administrative-state). Setting it sends Cease/Administrative Shutdown with `admin_down_reason`; clearing it starts the session unless a max-prefix latch, a session-crash latch or a dampening capacity block holds the peer, which stays down until an explicit enable. Mixed with a session-reset edit, the peer is rebuilt once and comes back in the new state; a rebuild that takes the peer down also sends `admin_down_reason`. A reload that fails and is compensated restores each peer's prior administrative state, including a runtime toggle. |
@@ -590,7 +591,7 @@ Confirming the change keeps the trial limit and does not restart the neighbor.
 | `bfd` | reload-applied | SIGHUP adds, removes, enables, or disables the member's BFD session, including the first BFD session after startup. New sockets are prepared before peer changes; the actor acknowledges the new session set before the runtime snapshot advances. Strict mode can withhold BGP until BFD permits it. A runtime neighbor create or delete registers or removes the session its own or peer-group `bfd` resolves to; the first session in a socket family opens that family before the peer is added. A session that cannot be derived (for example, its interface scope no longer resolves) or a family that cannot open rejects the create with no effect; if the family open is unacknowledged, the create reports an ambiguous outcome and BFD is fenced as after an uncertain reload. A strict member is withheld until its session is Up. Profile definitions remain restart-required; config transactions that change BFD membership are rejected (apply them through SIGHUP). |
 | `tcp_mss` | restart-required | `TCP_MAXSEG` is installed when sockets are created. Active opens use the neighbor's effective value; each bound passive listener socket carries the smallest effective value across resolved static neighbors of its own address family, and every accepted child inherits its family's clamp. A family whose resolved static neighbors set no clamp is left unclamped, so an IPv4 tunnel constraint no longer down-clamps IPv6 sessions. SIGHUP keeps the startup values. |
 | `ttl_security` | live (effective next session) | On SIGHUP the reconciler rebuilds the static session and replaces the listener selector; GTSM takes effect on the replacement TCP connection. |
-| `ttl_security_hops` | live (effective next session) | Inherited GTSM distance; a static session is rebuilt and the listener's inbound minimum is replaced by the SIGHUP coordinator. Runtime transactions remain restart-required because they cannot update the listener inventory. |
+| `ttl_security_hops` | live (effective next session) | Use SIGHUP to change the effective GTSM distance. The daemon rebuilds the static session and replaces the listener's inbound minimum. Config transactions cannot update the listener; no daemon restart is needed. |
 | `families` | live (effective next session) | Address families to negotiate in OPEN. On SIGHUP the reconciler rebuilds the session immediately to negotiate the new set. |
 | `required_families` | live (effective next session) | OPEN-time minimum negotiated family set. Static peers are rebuilt; accepted dynamic sessions keep their running config until reconnect unless a committed config transaction bounces the affected enabled range after persistence. |
 | `graceful_restart` | live (effective next session) | GR capability advertised in OPEN. On SIGHUP the reconciler rebuilds the session immediately; route retention follows the [session-establishment caveat](#session-establishment-caveat). |
@@ -618,7 +619,7 @@ Confirming the change keeps the trial limit and does not restart the neighbor.
 | `retain_pre_policy` | live | Hot-applied; no session reset. Turned on for a connected peer, the kept routes are complete once a route refresh with an end marker (RFC 7313) has re-sent them, which the daemon requests, or after the session resets. Until then import policy changes use Route Refresh. Turned off, the kept routes are freed after any re-evaluation still under way. See [the setting](configuration.md#keep-pre-policy-routes-retain_pre_policy). |
 | `discard_path_attributes` | live (purge session reset) | Effective-list changes purge-reset the primary and any inbound collision candidate before rebuilding the static peer. Ordinary GR retention is bypassed: Cease/4 is sent normally, or RFC 8538 Cease/9 wraps Administrative Reset when Notification GR is negotiated. Previously accepted routes disappear before the replacement session can relearn them. None and an explicit empty list are effective-equivalent. |
 | `add_path` | live (effective next session) | RFC 7911 Add-Path send/receive modes and experimental Paths-Limit `receive_max` are negotiated in OPEN. On SIGHUP the reconciler rebuilds the session immediately; a lowered receive cap starts with fresh path accounting on the replacement session. |
-| `log_level` | live | Per-peer tracing level, replaced on SIGHUP without a restart. Each event in a session's span is checked against the current levels, so an edit reaches sessions already running as well as new ones, and an unchanged reload keeps them. A config transaction saves an edit, but it takes effect at the next SIGHUP or restart. The global `RUST_LOG` filter, including any span directives written there, stays restart-required (read once at startup). |
+| `log_level` | live | SIGHUP updates tracing for running and new sessions. The peer level can add events but cannot silence events enabled by `RUST_LOG`. A config transaction saves an edit, but it takes effect at the next SIGHUP or restart. Changing `RUST_LOG`, including its span directives, requires a restart. |
 | `import_policy` | live | Inline import statements. An Established peer must have negotiated Route Refresh, or keep all its routes under `retain_pre_policy`, to accept a changed chain; otherwise disable the neighbor (withdrawing its routes), apply the edit, then enable it. See [Import replay and graceful restart](#import-replay-and-graceful-restart) for disconnect behavior. When `[global] ebgp_requires_policy` is on, a transition between explicit policy and the ADR-0112 reserved deny requires Route Refresh qualification before any peer is modified. An Established peer without the capability, or a down peer with GR/LLGR-retained routes, rejects the whole transition. |
 | `export_policy` | live | Inline export statements; re-evaluated against the Adj-RIB-Out on next distribution. |
 | `import_policy_chain` | live | Named-chain reference; same re-evaluation behavior, including the Route Refresh and policy-presence qualifications above. |
@@ -1096,8 +1097,12 @@ pinned per ADR-0057.
 
 ### `[global.telemetry.grpc_tcp]` and `[global.telemetry.grpc_uds]`
 
-Pinned by the reload path — both transports stand up once and don't
-rebind on reload.
+Both transports bind at startup. Reload keeps the running listener settings.
+Validation checks the listener's principal, token file and socket path only
+when that listener is enabled. Check the enabled configuration before you
+restart; a disabled listener can hide an invalid setting.
+API candidates below `operator_only` can name only credential files in
+the running configuration, even for a disabled listener.
 
 | Field | Class | Notes |
 |---|---|---|
@@ -1123,7 +1128,7 @@ chains all add/change/remove cleanly via reload.
 | `import_chain` (named) | live | Reorder, add, or remove named imports. Removing the last entry while eBGP peers inherit it is a fleet-wide ADR-0112 policy-presence transition: it is qualified for Route Refresh across every affected peer first, and rejected whole if any peer cannot converge it. |
 | `export_chain` (named) | live | Reorder, add, or remove named exports. |
 | `[policy.route_flap_dampening]` | live (generation route only, disabled-only schema) | Validate the parameters and adopt the disabled block with the generation snapshot. Effective eligible enablement is refused in both modes. Incompatible sequential edits are rejected; there is no RIB install or route effect yet. |
-| `[policy.conditional_advertisements]` | live (generation route only) | Add, remove, or edit named conditional-advertisement definitions (ADR-0137). A definition must name defined policies and a nonempty set of exact unicast condition prefixes. Edits commit with the reload generation; the sequential route rejects a candidate that changes a definition. Unchanged content (mode, prefixes, `settle_time`, and both compiled policies) keeps its state and resyncs nothing; new or changed content, including an edit to a referenced policy, is evaluated immediately and resyncs the attached neighbors. A failed generation restores the prior applied state and settle deadlines. |
+| `[policy.conditional_advertisements]` | live (generation route only) | Add, remove, or edit named conditional-advertisement definitions (ADR-0137). Each definition must reference defined policies and list at least one unicast condition prefix. A bare prefix matches exactly. To let more-specific routes satisfy the condition, specify a range with `ge`, `le` or both. Edits commit with the reload generation; the sequential route rejects a candidate that changes a definition. Unchanged content (mode, prefixes, `settle_time`, and both compiled policies) keeps its state and resyncs nothing; new or changed content, including an edit to a referenced policy, is evaluated immediately and resyncs the attached neighbors. A failed generation restores the prior applied state and settle deadlines. |
 | `rpol_files` | live | SIGHUP recompiles the referenced `.rpol` files and hot-applies materially changed chains to exactly the affected peers (Route Refresh for changed import chains). Config transactions reject a candidate whose compiled `.rpol` registry changed as unsupported — the files live outside the candidate TOML (`src/config/mod.rs`, transaction classification) — so apply `.rpol` changes via SIGHUP. |
 | `rpol_roots` | live | Extra `import` resolution roots; a change takes effect through the same SIGHUP recompile path (it matters only when it changes the resolved module graph's content, which reloads as an rpol content change). |
 | `rpol_max_graph_bytes` | live | Read from the incoming config on every load (`load_rpol_files` consumes it before compiling each unit), so the value in the reloaded file governs that same SIGHUP's recompile — no restart, no second reload. A candidate/reloaded config whose units exceed its own budget is rejected whole; the running generation is untouched. |
@@ -1253,9 +1258,11 @@ reject changes to this section.
 
 The per-source accept-rate limiter is built once by the accept-path
 owner at startup; hot-applying an aggregation-length or capacity change
-would invalidate every live bucket and re-open a fresh burst allowance
-v1 pins every field as restart-required and surfaces the change as an
-`ERROR`-level log line during reload.
+would invalidate every live bucket and re-open a fresh burst allowance.
+Every change requires a restart and logs an `ERROR` during reload.
+Validation checks both aggregation lengths even when the limiter is off.
+Only an enabled limiter requires a positive rate and burst and a table
+capacity in the range below.
 
 | Field | Class | Notes |
 |---|---|---|

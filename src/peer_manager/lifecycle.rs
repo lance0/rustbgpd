@@ -3495,15 +3495,26 @@ impl PeerManager {
     /// keep for session-shaping dynamic peer-group edits). Admin-disabled
     /// dynamic peers are skipped: they have no running session, and `BackToIdle`
     /// deliberately keeps them un-reaped.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one sweep: member selection, per-member purge-or-stop ordering, and outcome reporting"
-    )]
     pub(super) async fn bounce_dynamic_peers_for_ranges(
         &mut self,
         ranges: &[DynamicRangeTarget],
         purge_ranges: &[DynamicRangeTarget],
         sessions_before: u64,
+    ) -> DynamicPeerBounceOutcome {
+        self.bounce_dynamic_peers_recording(ranges, purge_ranges, sessions_before, |_| {})
+            .await
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sweep: member selection, per-member purge-or-stop ordering, and outcome reporting"
+    )]
+    pub(super) async fn bounce_dynamic_peers_recording(
+        &mut self,
+        ranges: &[DynamicRangeTarget],
+        purge_ranges: &[DynamicRangeTarget],
+        sessions_before: u64,
+        mut on_reset: impl FnMut(PeerKey),
     ) -> DynamicPeerBounceOutcome {
         let mut outcome = DynamicPeerBounceOutcome::default();
         if ranges.is_empty() {
@@ -3646,6 +3657,7 @@ impl PeerManager {
                          re-accepts under the committed config on reconnect"
                     );
                     outcome.signaled += 1;
+                    on_reset(peer_key);
                 }
                 Err(error) => {
                     warn!(

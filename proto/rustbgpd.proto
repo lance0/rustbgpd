@@ -440,6 +440,10 @@ message ConfigTransactionApplyResponse {
 enum ConfigTransactionConfirmationStatus {
   CONFIG_TRANSACTION_CONFIRMATION_STATUS_UNSPECIFIED = 0;
   CONFIG_TRANSACTION_CONFIRMATION_STATUS_NONE = 1;
+  // While applying, only confirm_id and human_text accompany this status:
+  // timeout and deadline are zero, sections and token empty. Confirm only
+  // after commit and before the deadline. Rollback can still be waiting
+  // after expiry.
   CONFIG_TRANSACTION_CONFIRMATION_STATUS_PENDING = 2;
   CONFIG_TRANSACTION_CONFIRMATION_STATUS_CONFIRMED = 3;
   CONFIG_TRANSACTION_CONFIRMATION_STATUS_ABORTED = 4;
@@ -602,7 +606,7 @@ message NeighborConfig {
   // Canonical address-family labels: ipv4_unicast, ipv6_unicast,
   // ipv4_flowspec, ipv6_flowspec, l2vpn_evpn, linkstate, linkstate_vpn,
   // l3vpn_ipv4_unicast, l3vpn_ipv6_unicast, ipv4_labeled_unicast,
-  // ipv6_labeled_unicast, or rtc.
+  // ipv6_labeled_unicast, rtc, l3vpn_ipv4_flowspec, l3vpn_ipv6_flowspec.
   // On create, unmasked empty inherits; masked empty is invalid. Without
   // a group, or when the group sets no families, IPv4 peers default to
   // IPv4 unicast and IPv6 peers to both unicast families. Reads report
@@ -783,7 +787,7 @@ message NeighborState {
   // Export policy evaluations that denied a route (same scope).
   uint64 export_policy_routes_denied = 21;
   // Live outbound update-group membership: "group:N" for shared staging, or
-  // the private-path reason
+  // one applicable private-path reason
   // ("policy_peer_context", "add_path_send", "per_client_best",
   // "orr_vantage", "orf_installed", "conditional_advertisement", "slow_peer").
   // Empty when the peer has no outbound registration. Diagnostic and
@@ -2972,12 +2976,13 @@ message ListRoutesRequest {
   uint32 page_size = 3;
   // Opaque, process-local continuation returned by next_page_token. The token
   // is bound to this RPC's exact route scope, canonical filter semantics,
-  // live_paging mode, and shared Received/Best table or independent
-  // Advertised generation. A changed scope, filter or live_paging mode returns
-  // INVALID_ARGUMENT. Without live_paging, any mutation in the same class
-  // returns ABORTED, including an unrelated peer change; restart with an
-  // empty token. Never parse or synthesize a token. page_size may change
-  // between pages.
+  // and live_paging mode. Changing any of these returns INVALID_ARGUMENT.
+  // Without live_paging, a change to the shared Received/Best generation
+  // or the independent Advertised generation aborts a walk in that class.
+  // Exception: a one-source Received walk (including local routes) checks
+  // only that source's routes and visible startup selection-release changes.
+  // Other peers' updates do not abort it. On ABORTED restart with an empty
+  // token. Never parse or synthesize a token. page_size may change between pages.
   string page_token = 4;
 
   // Route filters — all are optional; when set, only matching routes are returned.
@@ -3036,7 +3041,7 @@ enum RouteAspaValidation {
 // Process-local consistency fence for one route-page response. Both values
 // are opaque to clients: compare the pair only for equality across one
 // logical capture. Received and Best share one table-mutation generation;
-// Advertised is independent. A unicast walk of one peer's received routes
+// Advertised is independent. A fenced unicast walk of one peer's received routes
 // reports its first page's pair on every page and is aborted only by a change
 // to that peer's routes or a startup selection-release start or finish of an
 // address family the response shows. Never treat this as a producer snapshot
@@ -3258,8 +3263,9 @@ message ExplainAdvertisedRouteResponse {
   // 0x plus 16 hex digits. Empty for unicast.
   string rd = 16;
   // Echo of the requested Adj-RIB-In source identity. Absent for a
-  // winner-oriented query (no request source). `path_id` above remains the independently
-  // assigned outbound Add-Path rank (0 when the source is not selected).
+  // winner-oriented query (no request source). `path_id` above is the
+  // independently assigned outbound Add-Path ID, not a rank. It is zero
+  // before assignment; a later egress denial can retain the attempted ID.
   RouteSourceIdentity source = 17;
   // Scope of the target peer_address (echoed from the request) and of
   // route_peer_address (recorded with the selected route); empty for
@@ -3293,10 +3299,11 @@ message ExplainBestPathRequest {
   // effective `add_path_send_max`, and is not withheld at commit by
   // RFC 9234 OTC egress or the outbound prefix limit, gets a non-zero
   // `advertised_path_id`: the outbound Add-Path path ID the peer
-  // has or would get. A path keeps its ID while it is sent, so IDs
-  // follow no rank order and need not be contiguous; the selected
-  // winner (in `best_route`) is not repeated in `candidates`, so
-  // its ID is absent from that list.
+  // has or would get. IDs normally survive rank changes, but a replacement
+  // BLACKHOLE path can take the old discard ID. IDs freed in this update
+  // are reused before older gaps. IDs need not follow rank or be contiguous.
+  // The winner (in `best_route`) is not repeated in `candidates`, so its
+  // ID is absent from that list.
   // Everything else stays at `advertised_path_id = 0`. Empty =
   // global view, the v0.7.0
   // behavior. Unknown peer → NOT_FOUND. Named `peer_address`
@@ -3344,8 +3351,8 @@ message BestPathCandidate {
   string multipath = 6;
   // Set on responses scoped to a peer with Add-Path send mode
   // (`add_path_send_max > 0`). Non-zero = the outbound Add-Path
-  // path ID this candidate has or would get (a stable key, not a
-  // rank). Zero = filtered (RFC 5291 §6 refresh gate, family
+  // path ID this candidate has or would get, not a rank or permanent
+  // source identity. Zero = filtered (RFC 5291 §6 refresh gate, family
   // mismatch, Address-Prefix ORF filter, split-horizon, iBGP /
   // RFC 4456 route-reflector suppression, RFC 1997, route-server
   // control, LLGR export restriction, conditional advertisement,
@@ -3641,11 +3648,15 @@ message Route {
   repeated uint64 extended_communities = 11;
   // Format: "global_admin:local_data1:local_data2" (e.g. "65001:100:200").
   repeated string large_communities = 12;
-  // Add-Path path identifier (RFC 7911). 0 = no Add-Path.
+  // Add-Path path identifier (RFC 7911). Zero is also a valid received ID.
+  // Check negotiation for the family and direction to tell whether Add-Path applies.
   uint32 path_id = 13;
   // RPKI validation state: "valid", "invalid", or "not_found".
   string validation_state = 14;
   // ASPA path verification state: "valid", "invalid", or "unknown".
+  // After the process fills its 65,535 session contexts (including the
+  // default), eBGP paths from new ASN/role/interface combinations keep
+  // their stored verdict on ASPA changes and lack a source interface.
   string aspa_state = 15;
   // Distinguishes "explicit LOCAL_PREF attribute set on the wire or by
   // policy" (Some(value)) from "no LOCAL_PREF attribute" (absent).
@@ -3723,7 +3734,8 @@ message RouteEvent {
   reserved 6;
   reserved "timestamp";
   string previous_peer_address = 7;
-  // Add-Path path identifier (RFC 7911). 0 = no Add-Path.
+  // Add-Path path identifier (RFC 7911). Zero is also a valid received ID.
+  // Check negotiation for the family and direction to tell whether Add-Path applies.
   uint32 path_id = 8;
   // Monotonic process-local route event identifier. Resets on daemon restart.
   uint64 event_id = 9;
@@ -3892,9 +3904,8 @@ message ListSessionEventsRequest {
 message ListSessionEventsResponse {
   repeated BgpEvent events = 1;
   // Session events evicted from the bounded history since daemon start, all
-  // peers. A nonzero value means rows were dropped. state_change retry rows
-  // can be missing at any time; every other event type is dropped only once
-  // no state_change rows remain, oldest first.
+  // peers. The oldest STATE_CHANGED row goes first, even if unique.
+  // When none remain, the oldest row of any type goes first.
   uint64 evicted_total = 2;
   // Timestamp of the oldest retained event across all peers, before any
   // request filter or limit; 0 when the history is empty. Events other than
@@ -4007,10 +4018,10 @@ message PolicyEvent {
   // Peer address when this mutation is scoped to one peer. Empty for
   // global policy / peer-group / neighbor-set mutations.
   string peer_address = 5;
-  // Peers counted by the runtime update, saturated at uint32 max. A reload
-  // generation repeats its policy-update count on every catalog event, not a
-  // count specific to the target. A peer-group edit can omit peers reset by a
-  // purge or updated separately. Zero is a count, not unknown.
+  // Distinct managed neighbors whose policy or session the named edit
+  // updated, including members signaled to reset. Zero means none; saturates
+  // at uint32 max. A neighbor can count in several events in one reload.
+  // Do not sum these counts to obtain a reload total.
   uint32 affected_peer_count = 6;
   // 7 was the decimal-string Unix-seconds timestamp; use timestamp_unix_ms.
   reserved 7;
@@ -5644,8 +5655,8 @@ message BgpLsRouteEntry {
 }
 
 // VPNv4/VPNv6 route entry in the RIB (RFC 4364 / RFC 4659, SAFI 128).
-// Reflected route-reflector state: the Route Distinguisher, MPLS label
-// stack, and next-hop are preserved verbatim (ADR-0077) — no VRF import.
+// Route-reflector state, no VRF import (ADR-0077). Received and best rows
+// can show a label stack; export requires a single label even without RTC.
 message VpnRouteEntry {
   // "l3vpn_ipv4_unicast" or "l3vpn_ipv6_unicast".
   string afi_safi = 1;
@@ -5681,8 +5692,8 @@ message VpnRouteEntry {
 }
 
 // IPv4/IPv6 labeled-unicast route entry in the RIB (RFC 8277, SAFI 4).
-// Reflected route-reflector state: the MPLS label stack and next-hop are
-// preserved verbatim (ADR-0077) — no label allocation or FIB programming.
+// Route-reflector state, no label allocation or FIB programming (ADR-0077).
+// Received and best rows can show a label stack; export requires a single label.
 message LabeledRouteEntry {
   // "ipv4_labeled_unicast" or "ipv6_labeled_unicast".
   string afi_safi = 1;
@@ -5791,6 +5802,8 @@ message ListLabeledRibRoutesResponse {
 }
 
 message ListRtcRibRoutesRequest {
+  // Use RECEIVED for a neighbor's memberships. BEST shows winners only;
+  // nonwinning received paths still count toward membership.
   FamilyRouteView view = 1;
   // Required source/destination neighbor for received/advertised; invalid for best.
   string neighbor_address = 2;

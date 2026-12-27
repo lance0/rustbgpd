@@ -713,7 +713,7 @@ async fn a_group_purge_leaves_a_retained_member_waiting() {
     let (mut mgr, rib_tx, rib_task) = manager_with_rib();
     let peer = retained_member(&mut mgr, &rib_tx, THEIRS).await;
     let signaled = mgr.purge_dynamic_group_inheritors("ix-members").await;
-    assert_eq!(signaled, Ok(0));
+    assert!(signaled.unwrap().is_empty());
     assert!(mgr.retained_dynamic.contains_key(&key(MEMBER)));
     assert_eq!(retention(&rib_tx, peer).await.stale_routes, 3);
     rib_task.abort();

@@ -27,7 +27,7 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
 | Graceful restart | RFC 4724 (GR helper), RFC 9494 (LLGR) | Stale retention across all RR families; ordinary GR keeps normal best-path rank, LLGR-stale and received `LLGR_STALE` are least preferred; role-derived forwarding-state bits |
 | VPN / MPLS families (RR / controller-feed only, ADR-0077) | RFC 4364/4659 VPNv4/v6 (SAFI 128), RFC 4684 RT-Constrain (SAFI 132), RFC 8277 labeled-unicast (SAFI 4), RFC 9552 BGP-LS (SAFI 71/72) | RD, label value, next hop and RT preserved (reserved label bits ignored on input and sent as zero; a received IPv6 link-local next hop only toward its own link; for BGP-LS only the global IPv6 next hop is kept, displayed and sent); routes with more than one label are not reflected (no RFC 8277 Multiple Labels Capability); no VRF import, no MPLS FIB, no local BGP-LS production |
 | EVPN (Types 1–5 reflection scoped RR-only v1; Type 6 and Linux/VXLAN VTEP alpha) | RFC 7432, RFC 9135/9136 (symmetric IRB), RFC 9012/8365 (VXLAN encap), RFC 9251 (SMET relay) | Route types 1–6; Type 6 SMET relay only; RR + VTEP + multi-homing building blocks; RFC 9721 §5.1/§6.2 local-move cascade (partial) |
-| Origin / path security | RFC 6811 + RFC 8210 (RPKI/RTR), RFC 9324 (opt-in), ASPA, RFC 9234 (Roles + OTC, ADR-0071) | Origin validation, AS-path verification, leak prevention; local VRP/ASPA re-evaluation without Route Refresh when `[rpki] local_revalidation` is set |
+| Origin / path security | RFC 6811 + RFC 8210 (RPKI/RTR), RFC 9324 (opt-in), ASPA, RFC 9234 (Roles + OTC, ADR-0071) | Origin validation, AS-path verification, leak prevention; `[rpki] local_revalidation` replays retained unicast input locally, with Route Refresh as a fallback |
 | Transport security | RFC 5925 (TCP-AO), TCP MD5, RFC 5082 (GTSM) | TCP-AO: static-neighbor and direct dynamic-prefix keyrings on Linux; add-only successor installation, observation-gated successor selection/deprecation, then deprecated unselected-MKT deletion on separate SIGHUP generations; RPKI cache (RTR) sockets take the same MD5 or TCP-AO material |
 | FlowSpec / blackhole | RFC 8955/8956 (SAFI 133/134), RFC 9117 (global FlowSpec), RFC 7999 (BLACKHOLE) | Global FlowSpec feasibility is opt-in; VPN FlowSpec is controller origination only; opt-in BLACKHOLE Linux FIB discard |
 | Liveness | RFC 5880/5881/5882/5883 (BFD), RFC 9384 (BFD Down Cease subcode), RFC 9687 (Send Hold Timer) | Single-hop and multihop async BFD for static neighbors, single-hop for dynamic-range sessions; typed Cease/10 teardown on a genuine BFD Down |
@@ -1045,6 +1045,10 @@ Interpretation decisions:
   it, and the session address is used. Over IPv6 transport there is no IPv4
   address to stand in, so body NLRI without NEXT_HOP is a missing well-known
   attribute (3/3) and is treat-as-withdraw under RFC 7606.
+- Not implemented: "A route originated by a BGP speaker SHALL NOT be advertised
+  to a peer using an address of that peer as NEXT_HOP." rustbgpd does not check
+  this for injected unicast routes, nor for injected EVPN routes. See
+  [known issues](known-issues.md#open-issues) for the effect and what to do.
 
 ### §5.1.4 — MULTI_EXIT_DISC (MED) Attribute
 
@@ -1078,9 +1082,11 @@ Interpretation decisions:
 ### §9.1 — Adj-RIB-In
 
 - Per-peer `AdjRibIn` stores routes keyed by `(Prefix, u32)` (prefix + path_id for Add-Path support).
-- Insert replaces existing route for the same prefix.
-- Withdraw removes by prefix, returns whether the route existed.
-- PeerDown clears all routes for that peer.
+- Announcements replace and withdrawals remove the matching prefix and
+  path ID. Without Add-Path the ID is zero. A peer can also send ID zero
+  with Add-Path, so check the negotiated receive direction for the family.
+- On disconnect, graceful restart can retain stale routes. Otherwise the
+  RIB removes the peer's routes.
 - Single `RibManager` tokio task owns all Adj-RIB-In state (ADR-0013).
 
 ### §9.1.2.2 — Decision Process tie-breaking
@@ -1175,11 +1181,16 @@ does not make retained routes' stale next hops reachable.
   Target bits, so it also covers every Route Target. A longer partial prefix
   compares every covered Route Target bit. Lengths 1–31 cannot cover the
   origin-AS field and are rejected as malformed on decode.
-- Route Target extended communities match, and so does the EVPN ES-Import RT
-  (type 0x06, subtype 0x02) under RFC 7432 §7.6. Route Origin and other
-  extended communities never match, even against the default membership.
-- The outbound RT membership gate applies this to VPN and EVPN advertisements
-  toward a peer that negotiated RT-Constrain.
+- For a peer that negotiated RT-Constrain, the default `/0` admits any
+  VPN or EVPN route through the membership filter, even a route with no
+  Route Target. Every other membership, including `/32`, needs a matching
+  Route Target or EVPN ES-Import RT (type 0x06, subtype 0x02, RFC 7432
+  §7.6). Route Origin and other extended communities do not count.
+- All accepted memberships from that peer count, including paths that
+  lost best-path selection. Check `rbgp rib rtc received PEER` and follow
+  page tokens. `rbgp rib rtc --neighbor PEER` shows only winners from that
+  peer. Other export checks still apply, including the single-label limit
+  on VPN routes.
 - §6 says "The exchange of VPN NLRI should follow the receipt of the
   End-of-RIB markers" and that a speaker delaying VPN advertisement for that
   marker "MUST limit that delay to an upper bound. By default, a 60 second
@@ -1345,7 +1356,8 @@ every [IANA AFI/SAFI assignment](https://www.iana.org/assignments/address-family
 
 ### Outbound UPDATE Splitting
 
-- IPv4 routes use body NLRI (WITHDRAWN + NLRI fields in the UPDATE body).
+- IPv4 unicast normally uses body NLRI. See [Extended Next Hop](#rfc-8950--extended-next-hop)
+  for the multiprotocol form and scoped link-local sessions.
 - IPv6 routes use `MP_REACH_NLRI` / `MP_UNREACH_NLRI` in the path
   attributes with empty body NLRI.
 - A single UPDATE carries only one address family.
@@ -1354,9 +1366,16 @@ every [IANA AFI/SAFI assignment](https://www.iana.org/assignments/address-family
 
 ### eBGP NEXT_HOP for IPv6
 
-- eBGP next-hop rewrite: `MpReachNlri.next_hop` is set to the local socket's
-  IPv6 address (same pattern as IPv4 eBGP next-hop rewrite).
-- iBGP: next-hop passed through unchanged.
+- For IPv6 unicast, ordinary eBGP uses `local_ipv6_nexthop` when set,
+  otherwise the socket's local IPv6 address. Without a usable address it
+  withholds the route. Configure `local_ipv6_nexthop` for IPv4 transport.
+- iBGP and transparent route-server export keep the route's next hop by
+  default. Next-hop self uses the same local address selection as eBGP
+  but falls back to the route's next hop if no local address is usable.
+- An explicit IPv6 export-policy next hop takes precedence in either
+  case. An unspecified next hop cannot go on the wire. The
+  [link-local scope rules](#link-local-next-hop-capability--draft-ietf-idr-linklocal-capability-06)
+  still apply.
 
 ---
 
@@ -2177,19 +2196,24 @@ or finite.
 
 - Capability code 69. Per-family Send/Receive/Both modes.
 - Adj-RIB-In/Out keyed by `(Prefix, u32)` for multi-path storage.
-- Multi-path send: rank picks the `send_max` paths. A unicast path keeps its
-  path ID while it is sent and a new path takes the lowest free ID, so neither
-  a local path nor a received path (matched by source peer and inbound path ID)
-  is renumbered when ranks shift or a same-peer sibling leaves. Each Add-Path
-  update sends its blackholing rows (deferral-exempt or carrying BLACKHOLE)
-  before any ordinary row. VPN and labeled-unicast send still number paths by
-  rank (best=1, ...).
+- Multi-path send: rank selects the paths to send. VPN and labeled-unicast
+  number paths by rank (best=1, ...). **Unicast outbound IDs are neither
+  ranks nor permanent source identifiers.** A local path or received path
+  (source peer plus inbound ID) keeps its ID across rank changes and the
+  withdrawal of a sibling. A replacement can reuse a departing path's ID
+  before a lower vacant ID. For example, if 1 is vacant and 2 leaves in
+  the same pass that adds a path, the new path can take 2.
+- To keep discard coverage during replacement, a new blackholing path
+  gets first claim on a departing blackholing path's ID. A path switching
+  between ordinary and blackholing can therefore change IDs. Unicast
+  announcements for blackholing paths (deferral-exempt or carrying
+  BLACKHOLE) precede ordinary announcements in the same batch.
 - `send_max` caps paths per prefix per peer.
 - Both IPv4 body NLRI and IPv6 MP_REACH/MP_UNREACH supported.
-- A received path identifier carries no preference (§2). Unicast, VPN, and
-  labeled-unicast selection compares it only as the last step, after the
-  peer address, so otherwise-equal routes from one peer rank the same
-  whatever order they arrived in.
+- A received path identifier carries no preference (§2). Unicast, VPN and
+  labeled-unicast compare the lower ID after the peer address and interface.
+  If both the endpoint and ID tie across two instances of a neighbor,
+  the immutable peer handle breaks the tie.
 - See ADR-0033.
 
 ---
@@ -2405,7 +2429,7 @@ or finite.
   negotiated family to each Established peer whose import policy matches
   validation state, and routes dropped by validation are recovered only by
   that replay.
-- **Opt-in: conforming for IPv4/IPv6 unicast.** With
+- **Opt-in: conforming for IPv4/IPv6 unicast within the retention limits below.** With
   `local_revalidation = true` (one global control, as Section 4 requires),
   sessions with a validation-dependent import policy keep their pre-policy
   unicast input: accepted routes and the rejects some other validation outcome
@@ -2419,14 +2443,17 @@ or finite.
   (`bgp_validation_import_refreshes_total{outcome="fallback_refresh"}` plus a
   warning). When retention starts mid-session, it falls back the same way
   until an enhanced Route Refresh (RFC 7313) has replayed every negotiated
-  unicast family. FlowSpec routes are not retained, so negotiated FlowSpec families
+  unicast family. A pending import-policy refresh also forces a fallback.
+  FlowSpec routes are not retained, so negotiated FlowSpec families
   keep Route Refresh on a VRP change. IRR and other dataset swaps are outside
   RFC 9324 and keep Route Refresh.
 - ASPA: the normative MUSTs in Sections 4 and 5 name ROV. ASPA appears in
   Section 3 and in Section 4's ordering requirement as a future RPKI-based
   policy; the ASPA verification draft (Section 5.7 of -34) points to
   RFC 9324 for keeping ASPA-invalid routes. The opt-in store covers ASPA on
-  that basis. See [ASPA conformance](aspa-conformance.md).
+  that basis. Separate from import replay, the RIB rechecks affected
+  admitted paths, including GR and LLGR paths, unless it could not store
+  their [source context](aspa-conformance.md#received-path-and-import-policy).
 
 ---
 

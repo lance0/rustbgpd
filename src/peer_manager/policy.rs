@@ -74,32 +74,49 @@ fn record_definition_work(units: usize) {
 #[cfg(not(test))]
 fn record_definition_work(_: usize) {}
 
-fn effective_chain_matches(
-    changed: &BTreeSet<String>,
-    matches: &mut BTreeSet<String>,
-    neighbor_chain: &[String],
-    neighbor_inline_empty: bool,
-    group_chain: &[String],
-    group_inline_empty: bool,
-    global: &[String],
-) {
-    let chain = if !neighbor_chain.is_empty() {
-        neighbor_chain
-    } else if !neighbor_inline_empty {
-        return;
-    } else if !group_chain.is_empty() {
-        group_chain
-    } else if !group_inline_empty {
-        return;
-    } else {
-        global
-    };
-    for name in chain {
-        record_definition_work(1);
-        if changed.contains(name) {
-            matches.insert(name.clone());
+/// The catalog inputs of one effective direction, before implicit tails.
+struct PolicySource<'a> {
+    names: &'a [String],
+    inline: &'a [crate::config::PolicyStatementConfig],
+    inherits_group: bool,
+    inherits_global: bool,
+}
+
+type Assignment<'a> = (&'a [String], &'a [crate::config::PolicyStatementConfig]);
+
+fn policy_sources<'a>(
+    neighbor: Option<&'a crate::config::Neighbor>,
+    group: Option<&'a crate::config::PeerGroupConfig>,
+    config: &'a Config,
+) -> [PolicySource<'a>; 2] {
+    fn source<'a>(
+        neighbor: Option<Assignment<'a>>,
+        group: Option<Assignment<'a>>,
+        global: &'a [String],
+    ) -> PolicySource<'a> {
+        let assigned = |(names, inline): &Assignment<'_>| !names.is_empty() || !inline.is_empty();
+        let direct = neighbor.filter(assigned);
+        let effective = direct.or_else(|| group.filter(assigned));
+        let (names, inline) = effective.unwrap_or((global, &[]));
+        PolicySource {
+            names,
+            inline,
+            inherits_group: direct.is_none(),
+            inherits_global: effective.is_none(),
         }
     }
+    [
+        source(
+            neighbor.map(|n| (n.import_policy_chain.as_slice(), n.import_policy.as_slice())),
+            group.map(|g| (g.import_policy_chain.as_slice(), g.import_policy.as_slice())),
+            &config.policy.import_chain,
+        ),
+        source(
+            neighbor.map(|n| (n.export_policy_chain.as_slice(), n.export_policy.as_slice())),
+            group.map(|g| (g.export_policy_chain.as_slice(), g.export_policy.as_slice())),
+            &config.policy.export_chain,
+        ),
+    ]
 }
 
 struct PolicyNeighborIndex<'a> {
@@ -1484,16 +1501,17 @@ enum ValidationPass {
 pub(super) async fn refresh_validation_dependent(
     peer_key: &PeerKey,
     target: super::lifecycle::SoftResetTarget,
-    owed: &tokio::sync::Notify,
+    owed: &rustbgpd_transport::OwedImportRefresh,
     families: Vec<(rustbgpd_wire::Afi, rustbgpd_wire::Safi)>,
     dependency: ImportValidationDependency,
 ) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + PEER_POLICY_UPDATE_TIMEOUT;
+    let every_family = families.is_empty();
     let Err(failure) = target.send(families, Some(deadline)).await else {
         return Ok(());
     };
     if failure.unanswered == Some(super::lifecycle::Unanswered::Withdrawn) {
-        owed.notify_one();
+        owed.ask(every_family);
     }
     let error = failure.error;
     warn!(
@@ -6573,9 +6591,10 @@ impl PeerManager {
             let Ok(target) = self.soft_reset_target(peer_key) else {
                 continue;
             };
-            let handle = self.peers[peer_key].handle();
-            let commands = handle.commands_sender();
-            let owed = handle.owed_import_refresh();
+            let managed = &self.peers[peer_key];
+            let commands = managed.handle().commands_sender();
+            let owed = managed.handle().owed_import_refresh();
+            let pending_refresh = managed.pending_refresh;
             let peer = peer_key.clone();
             passes.push(async move {
                 match rustbgpd_transport::PeerHandle::query_state_outcome_with(
@@ -6604,7 +6623,7 @@ impl PeerManager {
                         ValidationPass::NotEstablished
                     }
                     StateQueryOutcome::TimedOut => {
-                        owed.notify_one();
+                        owed.ask(pending_refresh);
                         ValidationPass::Unanswered
                     }
                 }
@@ -6754,7 +6773,7 @@ impl PeerManager {
                     Err(_elapsed) => {
                         // Also when the command got in: it may find the kept
                         // input incomplete, with nobody left to ask the peer.
-                        owed.notify_one();
+                        owed.ask(pending_refresh);
                         return ValidationPass::Unanswered;
                     }
                     Ok(None | Some(rustbgpd_transport::ImportRevalidation::NotEstablished)) => {
@@ -8369,10 +8388,132 @@ impl PeerManager {
                 }
                 self.metrics.record_policy_generation_loaded();
                 self.reap_retired_policy_routes(&prior);
-                (OwnedCatalogMutationOutcome::Success, priors.len())
+                // A deletion validates the whole roster. Only a TOML to
+                // rpol migration can change a still-referenced definition.
+                let count = migrated_policy.as_deref().map_or(0, |name| {
+                    priors
+                        .iter()
+                        .filter(|prior| {
+                            [&prior.import_policy, &prior.export_policy]
+                                .into_iter()
+                                .flatten()
+                                .any(|chain| {
+                                    chain
+                                        .policies
+                                        .iter()
+                                        .any(|p| p.name.as_deref() == Some(name))
+                                })
+                        })
+                        .count()
+                });
+                (OwnedCatalogMutationOutcome::Success, count)
             }
             Err(failure) => (failure.into_owned_outcome(), 0),
         }
+    }
+
+    /// Match committed work to catalog entries in one pass over the peers.
+    /// Each target stores the last peer ordinal counted, so repeated names,
+    /// two directions and a simultaneous session edit count only once.
+    pub(super) fn reload_event_counts(
+        &self,
+        prior: &Config,
+        events: &[ConfigEvent],
+        installs: &BTreeSet<PeerKey>,
+        sessions: &BTreeSet<PeerKey>,
+    ) -> Vec<usize> {
+        let mut counts = vec![0; events.len()];
+        if events.is_empty() {
+            return counts;
+        }
+        let mut targets = BTreeMap::new();
+        let mut sets = false;
+        for (index, event) in events.iter().enumerate() {
+            let key = match event {
+                ConfigEvent::SetPolicy { name, .. } => ("policy", name.as_str()),
+                ConfigEvent::SetNeighborSet { name, .. } => {
+                    sets = true;
+                    ("neighbor_set", name.as_str())
+                }
+                ConfigEvent::SetPeerGroup { name, .. } => ("peer_group", name.as_str()),
+                ConfigEvent::SetGlobalImportChain { .. }
+                | ConfigEvent::ClearGlobalImportChain { .. } => ("import", ""),
+                ConfigEvent::SetGlobalExportChain { .. }
+                | ConfigEvent::ClearGlobalExportChain { .. } => ("export", ""),
+                // Removed objects have no installed references. A detachment
+                // belongs to the assignment that replaced them.
+                _ => continue,
+            };
+            targets.insert(key, index);
+        }
+        let mut last = vec![None; events.len()];
+        let config = &self.current_config;
+        let neighbors = PolicyNeighborIndex::new(config);
+        for (ordinal, key) in installs.union(sessions).enumerate() {
+            let Some(managed) = self.peers.get(key) else {
+                continue;
+            };
+            let mut count = |kind: &str, name: &str| {
+                if let Some(&index) = targets.get(&(kind, name))
+                    && last[index].replace(ordinal) != Some(ordinal)
+                {
+                    counts[index] += 1;
+                }
+            };
+            let group_name = managed.peer_group.as_deref();
+            let neighbor = neighbors.record(key);
+            if let Some(name) = group_name
+                && sessions.contains(key)
+                && targets.contains_key(&("peer_group", name))
+                && neighbor
+                    .as_deref()
+                    .is_none_or(|n| crate::config::group_changes_session(prior, config, n))
+            {
+                count("peer_group", name);
+            }
+            if !installs.contains(key) {
+                continue;
+            }
+            let group = group_name.and_then(|name| config.peer_groups.get(name));
+            let [import, export] = policy_sources(neighbor.as_deref(), group, config);
+            if let (Some(name), Some(group)) = (group_name, group) {
+                let old = prior.peer_groups.get(name);
+                if old.is_none_or(|old| {
+                    (import.inherits_group
+                        && (old.import_policy_chain != group.import_policy_chain
+                            || old.import_policy != group.import_policy))
+                        || (export.inherits_group
+                            && (old.export_policy_chain != group.export_policy_chain
+                                || old.export_policy != group.export_policy))
+                }) {
+                    count("peer_group", name);
+                }
+            }
+            for (direction, source) in [("import", import), ("export", export)] {
+                if source.inherits_global {
+                    count(direction, "");
+                }
+                for name in source.names {
+                    count("policy", name);
+                }
+                if sets {
+                    let named = source
+                        .names
+                        .iter()
+                        .filter_map(|name| config.policy.definitions.get(name));
+                    for statement in source
+                        .inline
+                        .iter()
+                        .chain(named.flat_map(|p| &p.statements))
+                    {
+                        if let Some(name) = &statement.match_neighbor_set {
+                            count("neighbor_set", name);
+                        }
+                    }
+                }
+            }
+        }
+        counts
     }
 
     fn policy_definition_dependents(
@@ -8389,44 +8530,15 @@ impl PeerManager {
                 None => managed.peer_group.as_deref(),
             };
             let group = group_name.and_then(|name| config.peer_groups.get(name));
-            let (neighbor_import, neighbor_import_empty, neighbor_export, neighbor_export_empty) =
-                match neighbor.as_deref() {
-                    Some(neighbor) => (
-                        neighbor.import_policy_chain.as_slice(),
-                        neighbor.import_policy.is_empty(),
-                        neighbor.export_policy_chain.as_slice(),
-                        neighbor.export_policy.is_empty(),
-                    ),
-                    None => (&[][..], true, &[][..], true),
-                };
-            let (group_import, group_import_empty, group_export, group_export_empty) = match group {
-                Some(group) => (
-                    group.import_policy_chain.as_slice(),
-                    group.import_policy.is_empty(),
-                    group.export_policy_chain.as_slice(),
-                    group.export_policy.is_empty(),
-                ),
-                None => (&[][..], true, &[][..], true),
-            };
             let mut matches = BTreeSet::new();
-            effective_chain_matches(
-                changed,
-                &mut matches,
-                neighbor_import,
-                neighbor_import_empty,
-                group_import,
-                group_import_empty,
-                &config.policy.import_chain,
-            );
-            effective_chain_matches(
-                changed,
-                &mut matches,
-                neighbor_export,
-                neighbor_export_empty,
-                group_export,
-                group_export_empty,
-                &config.policy.export_chain,
-            );
+            for source in policy_sources(neighbor.as_deref(), group, config) {
+                for name in source.names {
+                    record_definition_work(1);
+                    if changed.contains(name) {
+                        matches.insert(name.clone());
+                    }
+                }
+            }
             if !matches.is_empty() {
                 dependents.insert(peer_key.clone(), matches);
             }
@@ -8518,7 +8630,19 @@ impl PeerManager {
             .await
         {
             Ok(applied) => {
-                self.publish_policy_config_event(&event, applied.len());
+                // Some edits re-resolve the entire roster. A captured prior
+                // alone does not mean that either chain actually changed.
+                let count = applied
+                    .iter()
+                    .filter(|prior| {
+                        let key = PeerKey::new(prior.address, prior.interface.clone());
+                        self.peers.get(&key).is_some_and(|peer| {
+                            prior.import_policy != peer.import_policy
+                                || prior.export_policy != peer.export_policy
+                        })
+                    })
+                    .count();
+                self.publish_policy_config_event(&event, count);
                 OwnedCatalogMutationOutcome::Success
             }
             Err(failure) => failure.into_owned_outcome(),
@@ -9724,11 +9848,25 @@ impl PeerManager {
                 Ok(priors) => priors,
                 Err(failure) => return failure.into_owned_outcome(),
             };
+            // The hot cohort excludes interface-only bindings; these priors
+            // are exactly the bound ports that took a separate policy step.
+            // The cohort also has members that set every edited field themselves.
+            let mut comparison = crate::config::NeighborComparison::default();
+            let (old, new) = (&self.current_config, &next_config);
+            let masked = cohort
+                .iter()
+                .filter_map(|(next, _)| {
+                    new.neighbor_record(&PeerKey::new(next.address, next.interface.clone()))
+                })
+                .filter(|neighbor| comparison.unchanged(old, neighbor, new, neighbor))
+                .count();
+            let members = cohort.len() - masked + policy_priors.len();
             let outcome = self
-                .apply_peer_group_hot_change(event, next_config, &name, cohort)
+                .apply_peer_group_hot_change(next_config, &name, cohort)
                 .await;
             let outcome = self.settle_group_policies(policy_priors, outcome).await;
             if matches!(outcome, OwnedCatalogMutationOutcome::Success) {
+                self.publish_policy_config_event(&event, members);
                 self.members_left_running(|group| group == name);
             }
             return outcome;
@@ -9881,12 +10019,34 @@ impl PeerManager {
         };
 
         self.replace_current_config(next_config);
-        if let Some(group) = purge_dynamic_group.as_deref()
-            && let Err(error) = self.purge_dynamic_group_inheritors(group).await
-        {
-            return OwnedCatalogMutationOutcome::CompensationAmbiguous(
-                CatalogMutationError::internal(error),
-            );
+        self.finish_group_reshape(event, purge_dynamic_group, policy_priors, priors.len())
+            .await
+    }
+
+    async fn finish_group_reshape(
+        &mut self,
+        event: ConfigEvent,
+        purge_group: Option<String>,
+        policies: Vec<ResolvedPeerPolicy>,
+        replacements: usize,
+    ) -> OwnedCatalogMutationOutcome {
+        // Static replacements never take the separate policy step. A dynamic
+        // member already running the new discard list can take that step and
+        // still be reset because the catalog's discard list changed.
+        let mut members = replacements + policies.len();
+        if let Some(group) = purge_group {
+            let mut reset = match self.purge_dynamic_group_inheritors(&group).await {
+                Ok(reset) => reset,
+                Err(error) => {
+                    return OwnedCatalogMutationOutcome::CompensationAmbiguous(
+                        CatalogMutationError::internal(error),
+                    );
+                }
+            };
+            for policy in policies {
+                reset.remove(&PeerKey::new(policy.address, policy.interface));
+            }
+            members += reset.len();
         }
         if let ConfigEvent::SetPeerGroup { name, .. } = &event {
             self.sync_dynamic_max_prefix_restart_for_group(name);
@@ -9897,9 +10057,7 @@ impl PeerManager {
             self.members_left_running(|group| group == name);
         }
         self.reconcile_stale_dynamic_max_prefix_restarts();
-        // The two sets are disjoint: the reshape skips both kinds of member
-        // that took their policies above.
-        self.publish_policy_config_event(&event, policy_priors.len() + priors.len());
+        self.publish_policy_config_event(&event, members);
         OwnedCatalogMutationOutcome::Success
     }
 
@@ -9945,7 +10103,7 @@ impl PeerManager {
     pub(super) async fn purge_dynamic_group_inheritors(
         &mut self,
         group: &str,
-    ) -> Result<usize, String> {
+    ) -> Result<BTreeSet<PeerKey>, String> {
         let mut ranges = self
             .current_config
             .dynamic_neighbors
@@ -9962,11 +10120,14 @@ impl PeerManager {
             })
             .collect::<Vec<_>>();
         ranges.sort_by_key(|range| (range.addr, range.prefix_len));
+        let mut reset = BTreeSet::new();
         let outcome = self
-            .bounce_dynamic_peers_for_ranges(&ranges, &ranges, u64::MAX)
+            .bounce_dynamic_peers_recording(&ranges, &ranges, u64::MAX, |peer| {
+                reset.insert(peer);
+            })
             .await;
         if outcome.failures.is_empty() {
-            Ok(outcome.signaled)
+            Ok(reset)
         } else {
             Err(format!(
                 "failed to purge-reset {} dynamic peer-group inheritor(s): {}",
@@ -10000,7 +10161,6 @@ impl PeerManager {
     /// the new effective values up without waiting for a reconnect.
     async fn apply_peer_group_hot_change(
         &mut self,
-        event: ConfigEvent,
         next_config: Config,
         group: &str,
         cohort: Vec<(PeerManagerNeighborConfig, PeerManagerNeighborConfig)>,
@@ -10021,7 +10181,7 @@ impl PeerManager {
                 ),
             };
         }
-        let outcome = Box::pin(self.apply_hot_cohort(event, next_config, group, cohort)).await;
+        let outcome = Box::pin(self.apply_hot_cohort(next_config, group, cohort)).await;
         if held
             && !matches!(
                 outcome,
@@ -10040,7 +10200,6 @@ impl PeerManager {
 
     async fn apply_hot_cohort(
         &mut self,
-        event: ConfigEvent,
         next_config: Config,
         group: &str,
         cohort: Vec<(PeerManagerNeighborConfig, PeerManagerNeighborConfig)>,
@@ -10144,7 +10303,6 @@ impl PeerManager {
         self.replace_current_config(next_config);
         self.sync_dynamic_max_prefix_restart_for_group(group);
         self.reconcile_stale_dynamic_max_prefix_restarts();
-        self.publish_policy_config_event(&event, members);
         info!(
             group,
             members, "hot-applied peer-group change in place (no session reshape)"

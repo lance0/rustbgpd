@@ -4215,9 +4215,21 @@ fn config_dir_write_check(
     let named = directory
         .file_name()
         .is_some_and(|name| name.to_string_lossy().contains("rustbgpd"));
-    let fix = |command: String| match directory.to_str() {
+    let fix = match directory.to_str() {
         Some(exact) if (owner == *uid || named) && mode & 0o1000 == 0 => {
-            format!("run `{command} '{}'`", exact.replace('\'', r"'\''"))
+            let exact = exact.replace('\'', r"'\''");
+            let chown = (owner != *uid).then(|| format!("sudo chown {uid}:{gid} '{exact}'"));
+            // The daemon as the owner needs these, and `--confirm-id` refuses
+            // the others.
+            let chmod = match (mode & 0o300 != 0o300, mode & 0o022 != 0) {
+                (true, true) => Some("u+wx,go-w"),
+                (true, false) => Some("u+wx"),
+                (false, true) => Some("go-w"),
+                (false, false) => None,
+            }
+            .map(|change| format!("sudo chmod {change} '{exact}'"));
+            let commands: Vec<_> = chown.into_iter().chain(chmod).collect();
+            format!("run `{}`", commands.join(" && "))
         }
         _ => {
             "keep the config file in a directory of its own that the daemon's user owns".to_string()
@@ -4238,13 +4250,8 @@ fn config_dir_write_check(
         (
             CheckStatus::Warn,
             format!(
-                "the daemon (uid {uid}, gid {gid}) cannot write {facts}, so {refused}; {}; \
-                 {on_purpose}",
-                if owner == *uid {
-                    fix("sudo chmod u+wx".to_string())
-                } else {
-                    fix(format!("sudo chown {uid}:{gid}"))
-                }
+                "the daemon (uid {uid}, gid {gid}) cannot write {facts}, so {refused}; {fix}; \
+                 {on_purpose}"
             ),
         )
     } else if owner != *uid {
@@ -4252,8 +4259,7 @@ fn config_dir_write_check(
             CheckStatus::Warn,
             format!(
                 "`rbgp config apply --confirm-id` refuses {facts}, because it does not belong to \
-                 the daemon (uid {uid}); {}",
-                fix(format!("sudo chown {uid}:{gid}"))
+                 the daemon (uid {uid}); {fix}"
             ),
         )
     } else if mode & 0o022 != 0 {
@@ -4261,8 +4267,7 @@ fn config_dir_write_check(
             CheckStatus::Warn,
             format!(
                 "`rbgp config apply --confirm-id` refuses {facts}, because other users can write \
-                 it; {}",
-                fix("sudo chmod go-w".to_string())
+                 it; {fix}"
             ),
         )
     } else {
@@ -9461,10 +9466,16 @@ remote_asn = 65003
         for (facts, reason, command) in [
             ((0, 0, 0o755), "cannot write", "sudo chown 999:998"),
             ((999, 998, 0o555), "cannot write", "sudo chmod u+wx"),
+            ((0, 60, 0o755), "cannot write", "sudo chown 999:998"),
             (
                 (0, 60, 0o775),
                 "--confirm-id` refuses",
-                "sudo chown 999:998",
+                "sudo chown 999:998 '/etc/rustbgpd' && sudo chmod go-w",
+            ),
+            (
+                (0, 0, 0o575),
+                "cannot write",
+                "sudo chown 999:998 '/etc/rustbgpd' && sudo chmod u+wx,go-w",
             ),
             (
                 (999, 998, 0o775),

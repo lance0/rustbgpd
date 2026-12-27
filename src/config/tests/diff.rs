@@ -2025,6 +2025,29 @@ fn diff_config_identical_has_no_changes() {
 }
 
 #[test]
+fn added_internal_neighbor_preview_uses_running_asn_until_restart() {
+    let old = parse(valid_toml()).unwrap();
+    let mut candidate = valid_toml().replace("asn = 65001", "asn = 65003");
+    candidate.push_str(
+        r#"
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = "internal"
+"#,
+    );
+    let new = parse(&candidate).unwrap();
+    let diff = super::diff_config(&old, &new);
+    assert!(diff.has_restart_required_changes());
+    assert_eq!(diff.neighbors.added[0].remote_asn, old.global.asn);
+    assert!(super::format_config_diff(&diff).contains("10.0.0.3 (AS 65001)"));
+    let document = super::config_diff_json_value(&diff);
+    assert_eq!(
+        document["reload_applied"]["neighbors"]["added"][0]["remote_asn"],
+        65001
+    );
+}
+
+#[test]
 fn diff_config_neighbor_added() {
     let old = parse(valid_toml()).unwrap();
     let new_toml = r#"

@@ -17,9 +17,10 @@
   `failure_detail` for it. This text never quotes the file and
   shows a quoted value as `"..."`.
 - For a config file that does not load, the log and `rustbgpd --check` show
-  the source line only if it is one `key = value` setting that the config has
-  and that holds no secret. For any other line, such as `token = "..."` or a
-  setting with a comment, they print the position and the reason.
+  the source line only if the file is valid TOML and the line is one
+  `key = value` setting that the config has and that holds no secret. For any
+  other line, such as `token = "..."` or a setting with a comment, they print
+  the position and the reason.
 - `rbgp config plan` of the daemon's own config file says that
   `config apply` would refuse it and names `rbgp reload`.
 - `rbgp config diff --history N` shows the same readable diff as

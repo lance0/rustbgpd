@@ -133,8 +133,9 @@ impl From<tonic::Status> for CliError {
             let hint =
                 if message.contains("config persistence") || message.contains("failed to write") {
                     "the daemon replaces that file, so its user must be able to write the \
-                 directory, not only the file; chown the directory to that user, or add it to the \
-                 systemd unit's ReadWritePaths="
+                 directory, not only the file; keep it in a directory of its own that this user \
+                 owns, or, if systemd makes the directory read-only, add it to the unit's \
+                 ReadWritePaths="
                 } else {
                     "the daemon's user cannot access that path; check its ownership \
                  and mode, and the systemd unit's filesystem protections"
@@ -280,8 +281,9 @@ mod tests {
     #[test]
     fn unwritable_persistence_path_adds_one_ownership_hint() {
         let hint = "\n  hint: the daemon replaces that file, so its user must be able to write \
-                    the directory, not only the file; chown the directory to that user, or add it \
-                    to the systemd unit's ReadWritePaths=";
+                    the directory, not only the file; keep it in a directory of its own that \
+                    this user owns, or, if systemd makes the directory read-only, add it to the \
+                    unit's ReadWritePaths=";
         let named = "config persistence failed: failed to write /etc/rustbgpd/config.toml: \
                      Permission denied (os error 13); the file is replaced through a rename, so \
                      uid 999 (gid 999) must be able to write its directory /etc/rustbgpd, not only \

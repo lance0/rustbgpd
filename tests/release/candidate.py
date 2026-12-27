@@ -1,0 +1,531 @@
+#!/usr/bin/env python3
+"""Check the clean candidate at the current repository root (Linux, Python 3.11+).
+
+Use a fresh output directory outside the checkout. CANDIDATE_PREFIX prefixes
+check commands (each Java invocation for TLC-only recipes). CANDIDATE_CARGO_PREFIX
+replaces it for Cargo, including inside formal recipes. Preload the images
+shown by --list. The exit status is 0 only if every check has passed for this
+commit in this output directory; --only repeats a part of them.
+"""
+
+import argparse
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+
+HERE = Path(__file__).resolve().parent
+SHOWS_WORK = runpy.run_path(str(HERE.parents[1] / "scripts/run-formal-models.py"))["shows_work"]
+PY = [sys.executable, "-B"]
+OLD = ("0.80.0", "0.85.0", "0.88.0", "0.89.1", "0.90.4")
+COMPARE = Path("tests/interop/daemon-comparison/compare.py")
+PREFIX = shlex.split(os.getenv("CANDIDATE_PREFIX", ""))
+CARGO = shlex.split(os.environ["CANDIDATE_CARGO_PREFIX"]) if "CANDIDATE_CARGO_PREFIX" in os.environ else PREFIX
+
+
+def output(*args):
+    return subprocess.check_output(args, text=True, timeout=30).strip()
+
+
+def clean(commit):
+    if output("git", "rev-parse", "HEAD") != commit or output("git", "rev-parse", "--show-prefix"):
+        raise ValueError(f"run from the root of the checkout at {commit} (full SHA required)")
+    if HERE.parents[1] != Path.cwd():
+        raise ValueError(f"use the candidate's own tests/release/candidate.py, not {HERE}")
+    if changes := output("git", "status", "--porcelain", "--untracked-files=all"):
+        raise ValueError(f"dirty candidate: {changes.splitlines()[0]}")
+
+
+def run(log, argv, *, seconds=865, cwd=None, env=None, prefix=PREFIX):
+    cmd = [*(CARGO if argv[0] == "cargo" else prefix), *map(str, argv)]
+    with log.open("w") as stream:
+        print("+", shlex.join(cmd), file=stream, flush=True)
+        with subprocess.Popen(cmd, stdout=stream, stderr=subprocess.STDOUT, cwd=cwd,
+                              env=env, start_new_session=True) as proc:
+            try:
+                status = proc.wait(timeout=seconds)
+            except BaseException as exc:
+                # Some model scripts create additional process groups.
+                subprocess.run(["pkill", "-KILL", "-s", str(proc.pid)], check=False)
+                if isinstance(exc, subprocess.TimeoutExpired):
+                    raise ValueError(f"timeout after {seconds}s: {log.name}") from exc
+                raise
+    text = log.read_text(errors="replace")
+    if status:
+        raise ValueError(f"exit {status}: {log.name}: {text.splitlines()[-1][:200]}")
+    return text
+
+
+def require(text, pattern, label):
+    if not re.search(pattern, text, re.M):
+        raise ValueError(f"no completed {label}")
+
+
+def promises():
+    tests = defaultdict(set)
+    rows = set()
+    for line in (HERE / "promises.md").read_text().splitlines():
+        if line.startswith("| ") and line[2].isdigit():
+            number, _, names = map(str.strip, line.strip("|").split("|"))
+            for entry in names.split("<br>"):
+                target, test = entry.strip(" `").split()
+                tests[target].add(test)
+            if number in rows:
+                raise ValueError(f"duplicate promise {number}")
+            rows.add(number)
+    sizes = (13, 8, 37, 23, 6, 18, 15, 15, 7, 5)
+    expected = {f"{area}.{i+1}" for area, n in enumerate(sizes, 1) for i in range(n)}
+    if rows != expected:
+        raise ValueError(f"promise table mismatch: {sorted(rows ^ expected)}")
+    return tests, len(rows)
+
+
+def build(root, tests, binaries):
+    # Integration targets make Cargo emit both real executables alongside
+    # the test harnesses. Use this invocation's artifacts, never a target glob.
+    targets = [key.split(":") for key in tests if not key.startswith("py:") and key != "inventory"]
+    args = ["cargo", "test", "--locked", "--no-run", "--message-format=json-render-diagnostics"]
+    for package in sorted({parts[0] for parts in targets}):
+        args.extend(["-p", package])
+    for flags in sorted({tuple(["--" + kind, *name]) for _, kind, *name in targets}):
+        args.extend(flags)
+    for line in run(root / "build.log", args).splitlines():
+        if not line.startswith("{"):
+            continue
+        item = json.loads(line)
+        if item.get("reason") != "compiler-artifact" or not item["executable"]:
+            continue
+        target = item["target"]
+        kind, name = target["kind"][0], target["name"]
+        if item["profile"]["test"]:
+            package = tomllib.loads(Path(item["manifest_path"]).read_text())["package"]["name"]
+            key = f"{package}:{kind}" + ("" if kind == "lib" else f":{name}")
+        elif kind == "bin":
+            key = name
+        else:
+            continue
+        binaries[key] = (Path(item["executable"]), Path(item["manifest_path"]).parent)
+    for name in ("rustbgpd", "rbgp"):
+        if name not in binaries or not binaries[name][0].is_file():
+            raise ValueError(f"missing build artifact: {name}")
+    return "rustbgpd, rbgp and test executables"
+
+
+def contract(root, tests, count, binaries):
+    errors = []
+    text = "docs/reference/v1-stable-contract.md"
+    if output("git", "hash-object", text) not in (HERE / "promises.md").read_text():
+        errors.append(f"{text} changed: review promises.md, then record the new hash there")
+    for target, names in tests.items():
+        log = root / (target.replace(":", "-") + ".log")
+        try:
+            if target == "inventory":
+                text = run(log, [*PY, "scripts/check-v1-stable-surface.py"])
+                require(text, "^v1 stable-surface inventory: OK$", "inventory check")
+                passed = {"check-v1-stable-surface.py"}
+            elif target.startswith("py:"):
+                module = "scripts." + target.split(":")[1]
+                filters = [word for test in sorted(names) for word in ("-k", test)]
+                text = run(log, [*PY, "-m", "unittest", "-v", *filters, module])
+                passed = set(re.findall(r"^\w+ \(([^)]+)\) \.\.\. ok$", text, re.M))
+                passed = {name.removeprefix(module + ".") for name in passed}
+            else:
+                path, cwd = binaries[target]
+                with tempfile.TemporaryDirectory() as tmp:
+                    listing = run(log.with_suffix(".list"), [path, "--list"], cwd=cwd)
+                    available = re.findall(r"^(\S+): test$", listing, re.M)
+                    exact = []
+                    for name in sorted(names):
+                        hits = [test for test in available if test == name or test.endswith("::" + name)]
+                        if len(hits) != 1:
+                            errors.append(f"{target}: {len(hits)} matches for {name}")
+                        else:
+                            exact.extend(hits)
+                    if not exact:
+                        continue
+                    text = run(log, [path, "--test-threads=4", "--exact", *exact], cwd=cwd,
+                               env=tool_environment(tmp, "cargo", CARGO))
+                passed = set(re.findall(r"^test (\S+) \.\.\. ok$", text, re.M))
+            for name in sorted(names):
+                if not any(test == name or test.endswith(("::" + name, "." + name)) for test in passed):
+                    errors.append(f"{target}: no pass for {name}")
+        except (ValueError, OSError, KeyError) as exc:
+            errors.append(f"{target}: {exc}")
+    (root / "contract.log").write_text("\n".join(errors))
+    if errors:
+        raise ValueError(f"{errors[0]} (see contract.log)")
+    return f"{count} promises, {sum(map(len, tests.values()))} named tests"
+
+
+@contextmanager
+def socket_work(root, name):
+    # The output directory can have shared ancestors or exceed AF_UNIX's
+    # path limit. Start daemons only in a short private tree.
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        work = Path(tmp) / name
+        try:
+            yield work
+        finally:
+            if work.exists():
+                shutil.move(work, root / name)
+
+
+def histories(root, folder):
+    with socket_work(root, "history") as work:
+        text = run(root / "histories.log", [*PY, "tests/support/config_histories.py", "--bin", folder,
+                                            "--work", work, "--grpc-edits", "--count", "12"])
+    require(text, r"^12 histories, 0 with findings,", "histories")
+    require(text, r"^\s*[1-9]\d* gRPC \w+ ok$", "gRPC edits")
+    return "12 histories with gRPC edits"
+
+
+def image(ref, images):
+    item, = json.loads(output("docker", "image", "inspect", ref))
+    images[ref] = item["Id"]
+    return item
+
+
+def upgrade(root, folder, version, images):
+    ref = f"ghcr.io/lance0/rustbgpd:{version}"
+    item = image(ref, images)
+    tag = output("git", "rev-parse", f"refs/tags/v{version}^{{commit}}")
+    if item["Config"]["Labels"]["org.opencontainers.image.revision"] != tag:
+        raise ValueError(f"{ref} does not match v{version}")
+    with socket_work(root, f"v{version}") as work:
+        old = work.parent
+        container = output("docker", "create", item["Id"])
+        try:
+            for binary in ("rustbgpd", "rbgp"):
+                output("docker", "cp", f"{container}:/usr/local/bin/{binary}", str(old))
+                if (found := output(str(old / binary), "--version")) != f"{binary} {version}":
+                    raise ValueError(f"{ref} contains {found}")
+        finally:
+            output("docker", "rm", "-v", container)
+        text = run(root / f"upgrade-{version}.log", [*PY, HERE / "upgrade.py", "--old", old,
+                                                    "--bin", folder, "--work", work])
+    require(text, "^PASS old -> candidate -> old$", "round trip")
+    return f"v{version} -> candidate -> v{version}"
+
+
+def comparison_images():
+    sys.path.insert(0, str(COMPARE.parent.resolve()))
+    try:
+        return runpy.run_path(str(COMPARE))["IMAGES"]
+    finally:
+        sys.path.pop(0)
+
+
+def compare(root, binary, role, mode, images):
+    name = f"{mode}-{role}"
+    session = mode == "sessions"
+    for peer, (ref, _) in comparison_images().items():
+        if role != "vpn" or not peer.startswith("bird"):
+            image(ref, images)
+    image("python:3.12-slim", images)
+    path = root / name
+    args = [*PY, COMPARE, role, path, "--binary", binary, "--strict"]
+    if session:
+        # Clear F, returning peer, policy reload and LLGR respectively.
+        seed = {"rr": 52003, "rs": 52006, "add": 52008, "vpn": 52005}[role]
+        args.extend(["--sessions", "--seed", str(seed)])
+    try:
+        text = run(root / f"{name}.log", args, seconds=480)
+    finally:
+        # On timeout the driver's finally blocks cannot remove Docker resources.
+        if (path / "network").exists():
+            network = (path / "network").read_text().strip()
+            if re.fullmatch(r"bgp-diff-[0-9a-f]{10}", network):
+                ids = output("docker", "ps", "-aq", "--filter", f"network={network}").split()
+                if ids:
+                    output("docker", "rm", "-f", *ids)
+                if output("docker", "network", "ls", "-q", "--filter", f"name=^{network}$"):
+                    output("docker", "network", "rm", network)
+    require(text, r"^lane 0: 1 histories complete, \d+ known, 0 unexpected differences$", name)
+    return "1 history, no unexpected differences"
+
+
+# The analyzers take these from run.json, so a lighter run would pass its gates.
+MANAGEMENT = {"management_metrics_interval_sec": 1, "management_cli_interval_sec": 5,
+              "management_doctor_interval_sec": 600, "management_timeout_sec": 5}
+SOAKS = {
+    "soak-rs-flagship": {"peers": 1000, "routes_per_peer": 400, "warmup_sec": 300, "sample_interval_sec": 30,
+                         "reload_interval_sec": 1800, "trip_interval_sec": 14400, **MANAGEMENT},
+    "soak-rr-flagship": {"peers": 1000, "routes_per_peer": 100, "warmup_sec": 300, "sample_interval_sec": 30},
+    "soak-evpn-rr": {"peers": 150, "type2_per_client": 200, "type5_per_client": 50, "warmup_sec": 300,
+                     "sample_interval_sec": 30, "epoch_sec": 60, "shift2_per_epoch": 20, "shift5_per_epoch": 5,
+                     "converge_cap_sec": 60, "reestablish_cap_sec": 120, **MANAGEMENT},
+    "soak-hot-reload": {"gap_sec": 20, "round_limit_sec": 580, "sample_interval_sec": 60, "driver_args": ""},
+}
+PACKAGE = "release-install-contract.yml"
+
+
+def manual_commands(commit, out):
+    commands = {"package-install": (
+        f'test "$(git rev-parse HEAD)" = {commit} && gh workflow run {PACKAGE} '
+        '--ref "$(git symbolic-ref -q --short HEAD || git describe --tags --exact-match HEAD)"'
+    )}
+    for name in SOAKS:
+        commands[name] = (f"RUN_DIR_OVERRIDE={shlex.quote(str(out / name))} SOAK_SECONDS=86400 "
+                          f"bash tests/soak/run-{name}.sh")
+    return commands
+
+
+def package_result(commit):
+    # A successful workflow can still have skipped the installation jobs.
+    try:
+        runs = json.loads(output("gh", "run", "list", "--workflow", PACKAGE, "--commit", commit,
+                                 "--json", "databaseId,status,event"))
+        # A pull request run has this head SHA but tests its merge with main.
+        runs = [run for run in runs if run["event"] != "pull_request"]
+        if not runs or runs[0]["status"] != "completed":
+            return "NOT RUN", "no completed package workflow for candidate"
+        receipt = json.loads(output("gh", "run", "view", str(runs[0]["databaseId"]),
+                                    "--json", "headSha,status,conclusion,jobs,url"))
+    except (OSError, subprocess.SubprocessError) as exc:
+        return "NOT RUN", f"could not read package workflow: {exc}"
+    if receipt["headSha"] != commit or receipt["status"] != "completed" or receipt["conclusion"] != "success":
+        return "FAIL", f"wrong commit or unsuccessful run: {receipt['url']}"
+    needed = {"packages": {"Exercise the deb lifecycle under the runner's systemd",
+                            "Assert real native package payloads"},
+              "runtime-image": {"Assert production image runs the adapter"}}
+    for job in receipt["jobs"]:
+        passed = {step["name"] for step in job["steps"] if step["conclusion"] == "success"}
+        if job["name"] in needed and job["conclusion"] == "success" and needed[job["name"]] <= passed:
+            del needed[job["name"]]
+    if needed:
+        return "FAIL", f"missing successful package checks: {', '.join(needed)}"
+    return "PASS", receipt["url"]
+
+
+def manual_result(name, commit, out):
+    if name == "package-install":
+        return package_result(commit)
+    path = out / name
+    if not path.exists():
+        return "NOT RUN", f"missing {path}"
+    try:
+        meta = json.loads((path / "run.json").read_text())
+        if meta["git_head"] != commit:
+            return "FAIL", f"different commit: {meta['git_head']}"
+        changed = [key for key, value in SOAKS[name].items() if meta[key] != value]
+        if meta["soak_seconds"] < 86400 or changed:
+            return "FAIL", f"not the full 24-hour scenario: {', '.join(changed) or 'soak_seconds'}"
+        if (path / "cleanup.complete").read_text().splitlines() != ["status=normal", "exit_status=0"]:
+            return "FAIL", "unclean shutdown"
+        saved = json.loads((path / "verdict.json").read_text())
+        if saved["verdict"] != "pass" or not saved["gates"]:
+            return "FAIL", "missing or failed gates"
+        # Recompute with the candidate's own analyzer instead of duplicating
+        # gate lists or accepting a verdict copied from another directory.
+        fresh = json.loads(output(*PY, f"tests/soak/analyze-{name}.py", str(path)))
+        if fresh != saved or not all(g["pass"] is True for g in fresh["gates"].values()):
+            return "FAIL", "analyzer and saved verdict disagree"
+        return "PASS", f"{len(saved['gates'])} gates on {commit}"
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError) as exc:
+        return "FAIL", f"invalid soak receipt: {exc}"
+
+
+def formal_recipes():
+    workflow = Path(".github/workflows/formal-models.yml").read_text()
+    driver = runpy.run_path("scripts/run-formal-models.py")
+    groups = driver["GROUPS"]
+    if (f"group: [{', '.join(groups)}]" not in workflow
+            or 'python3 scripts/run-formal-models.py --group "$GROUP"' not in workflow):
+        raise ValueError("workflow no longer runs the expected formal groups")
+    checks = driver["find_checks"](Path("."))
+    recipes = re.findall(r"^(check-[\w-]+):\n    (?:bash|python3) (formal/\S+/check\S*)$",
+                         Path("justfile").read_text(), re.M)
+    if (not checks or {group for group, _ in checks.values()} != set(groups)
+            or sorted(Path(path) for _, path in recipes) != sorted(path for _, path in checks.values())
+            or {path.parent for _, path in checks.values()} != {d for d in Path("formal").iterdir() if d.is_dir()}):
+        raise ValueError("formal workflow, model directories and just recipes disagree")
+    code = {path for group, path in checks.values() if group == "code"}
+    return {name: Path(path) in code for name, path in recipes}
+
+
+def tool_environment(tmp, tool, prefix):
+    # Recipes invoke the tools themselves. Restore PATH before entering the
+    # real command so subprocesses cannot recursively wrap themselves.
+    env = os.environ.copy()
+    if prefix:
+        launcher = Path(tmp) / tool
+        launcher.write_text(f"#!/bin/sh\nexport PATH={shlex.quote(env['PATH'])}\n"
+                            f'exec {shlex.join([*prefix, tool])} "$@"\n')
+        launcher.chmod(0o700)
+        env["PATH"] = f"{tmp}:{env['PATH']}"
+        if tool == "cargo":
+            env["CARGO"] = str(launcher)
+    return env
+
+
+def model(root, name, *, java_only=False):
+    log = root / f"{name}.log"
+    with tempfile.TemporaryDirectory() as tmp:
+        if java_only:
+            # One recipe can schedule dozens of independently timed TLC runs.
+            # Apply admission to each run and CI's 90-minute limit to the batch.
+            text = run(log, ["just", name], env=tool_environment(tmp, "java", PREFIX),
+                       prefix=(), seconds=90 * 60)
+        else:
+            text = run(log, ["just", name], env=tool_environment(tmp, "cargo", CARGO))
+    if not any(SHOWS_WORK(line) for line in text.splitlines()):
+        raise ValueError(f"{name} ran nothing")
+    return "completed"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--commit", required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--only", help="one check, failed, models, labs, upgrades, tables, sessions or manual")
+    parser.add_argument("--list", action="store_true", help="show commands and outstanding receipts; do not run")
+    args = parser.parse_args()
+    out = args.out.resolve()
+    # Cargo can take another checkout's artifacts in a shared directory as fresh.
+    os.environ.pop("CARGO_TARGET_DIR", None)
+    try:
+        clean(args.commit)
+        tags = output("git", "tag", "--no-contains", "HEAD", "--sort=-v:refname").splitlines()
+        newest = next(tag for tag in tags if re.fullmatch(r"v\d+\.\d+\.\d+", tag))
+        if newest[1:] not in OLD:
+            raise ValueError(f"add the newest release, {newest}, to OLD")
+        tests, count = promises()
+        recipes = formal_recipes()
+    except (ValueError, OSError, StopIteration, subprocess.SubprocessError) as exc:
+        parser.error(str(exc) or "no release tags; fetch them")
+    manual = manual_commands(args.commit, out)
+    upgrades = {f"upgrade-{v}": v for v in OLD}
+    comparisons = {f"{mode}-{role}": (role, mode) for mode in ("tables", "sessions")
+                   for role in ("rr", "rs", "add", "vpn")}
+    groups = {"models": ["check-model-functions", *recipes], "manual": list(manual), "upgrades": list(upgrades),
+              **{mode: [key for key, (_, m) in comparisons.items() if m == mode] for mode in ("tables", "sessions")}}
+    groups["labs"] = ["histories", *upgrades, *comparisons]
+    labs = ["contract", *groups["labs"]]
+    names = ["build", *labs, *groups["models"], *manual]
+    summary = out / "summary.json"
+    rows = {name: dict(result="NOT RUN", reason="not selected", seconds=0) for name in names}
+    binaries, images = {}, {}
+    if summary.is_file():
+        prior = json.loads(summary.read_text())
+        if prior["commit"] != args.commit:
+            parser.error("output belongs to another commit")
+        if args.only or args.list:
+            rows, images = rows | prior["checks"], prior["images"]
+    if args.only == "failed":
+        groups["failed"] = [key for key in names
+                            if rows[key]["result"] == "FAIL" or rows[key]["reason"] == "build failed"]
+        if not groups["failed"]:
+            parser.error("no failed checks to repeat")
+    selected = groups.get(args.only, [args.only]) if args.only else names
+    if not set(selected) <= set(names):
+        parser.error("unknown check; use --list")
+    if set(selected).intersection(labs) and "build" not in selected:
+        selected = ["build", *selected]
+    if args.list:
+        if set(selected).intersection(comparisons):
+            print("Comparison images:", *(ref for ref, _ in comparison_images().values()), "python:3.12-slim")
+        if set(selected).intersection(upgrades):
+            print("Release images:", *(f"ghcr.io/lance0/rustbgpd:{v}" for v in OLD))
+        incomplete = False
+        for name in selected:
+            if name in manual:
+                status, reason = manual_result(name, args.commit, out)
+                print(f"{name}: {status} ({reason})")
+                if status != "PASS":
+                    print("  " + manual[name])
+            else:
+                status = rows[name]["result"]
+                print(f"{name}: {status}")
+            incomplete |= status != "PASS"
+        return int(incomplete)
+
+    if out.is_relative_to(Path.cwd()) and subprocess.run(
+            ["git", "check-ignore", "-q", str(out / "summary.json")]).returncode:
+        parser.error("use an output directory outside the checkout or under target/")
+    out.mkdir(mode=0o700, parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="checks-", dir=out))
+    for name in selected:
+        rows[name] = dict(result="NOT RUN", reason="pending", seconds=0)
+
+    def save():
+        report = dict(commit=args.commit, model_checks=len(recipes), images=images, checks=rows)
+        (root / "summary.tmp").write_text(json.dumps(report, indent=2) + "\n")
+        (root / "summary.tmp").replace(summary)
+
+    # An interrupted run must not leave the results of the run before it.
+    save()
+
+    def record(name, fn, *params):
+        start = time.monotonic()
+        try:
+            result = fn(*params)
+            status, reason = result if isinstance(result, tuple) else ("PASS", result)
+        except Exception as exc:
+            status, reason = "FAIL", f"{type(exc).__name__}: {exc}".splitlines()[0]
+        elapsed = round(time.monotonic() - start, 2)
+        rows[name] = dict(result=status, reason=reason, seconds=elapsed, logs=root.name)
+        print(f"{name}: {status} ({reason}, {elapsed}s)", flush=True)
+
+    def functions():
+        text = run(root / "check-model-functions.log", ["just", "check-model-functions"])
+        require(text, r"^[1-9]\d* models: no listed function changed$", "model reviews")
+        return text.strip().splitlines()[-1]
+
+    # As in CI, Java-only jobs may overlap. All Cargo work stays serial.
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        java = [key for key in selected if recipes.get(key) is False]
+        java.sort(key=lambda key: key not in ("check-kept-routes", "check-update-groups"))
+        def tlc(name):
+            return model(root, name, java_only=True)
+
+        jobs = [workers.submit(record, key, tlc, key) for key in java]
+        if "build" in selected:
+            record("build", build, root, tests, binaries)
+        for name in selected:
+            if name in labs:
+                if rows["build"]["result"] != "PASS":
+                    rows[name]["reason"] = "build failed"
+                    continue
+                binary = binaries["rustbgpd"][0]
+                if name == "contract":
+                    record(name, contract, root, tests, count, binaries)
+                elif name == "histories":
+                    record(name, histories, root, binary.parent)
+                elif name in upgrades:
+                    record(name, upgrade, root, binary.parent, upgrades[name], images)
+                else:
+                    record(name, compare, root, binary, *comparisons[name], images)
+            elif name == "check-model-functions":
+                record(name, functions)
+            elif recipes.get(name):
+                record(name, model, root, name)
+            elif name in manual:
+                record(name, manual_result, name, args.commit, out)
+                rows[name]["command"] = manual[name]
+        for job in jobs:
+            job.result()
+    try:
+        clean(args.commit)
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        print(exc)
+        for name in selected:
+            rows[name].update(result="FAIL", reason=f"checkout changed during the run: {exc}")
+    save()
+    passed = sum(row["result"] == "PASS" for row in rows.values())
+    print(f"{passed} of {len(rows)} checks passed for {args.commit}: {summary}")
+    return int(passed != len(rows))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
