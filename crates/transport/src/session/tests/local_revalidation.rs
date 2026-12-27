@@ -7,6 +7,7 @@ use crate::{ImportRevalidation, ValidationDelta};
 use rustbgpd_rpki::{AspaRecord, AspaTable, ValidationSnapshot, VrpEntry, VrpTable};
 use tokio::sync::watch;
 
+mod owed_slot;
 mod pre_policy;
 
 const VALID: [u8; 4] = [192, 0, 2, 0];
@@ -1104,6 +1105,51 @@ async fn run_loop_answers_then_replays_queued_work() {
     .await;
     assert!(next.is_err(), "unexpected message to the peer: {next:?}");
     actor.abort();
+}
+
+/// The slot re-evaluates every kept route under the tables in use, and needs
+/// neither a command nor a peer that can send its routes again.
+#[tokio::test]
+async fn an_owed_refresh_re_evaluates_kept_input() {
+    let mut f = fixture(vrps(vec![vrp(INVALID, 65099)]), deny_invalid(true)).await;
+    f.announce(INVALID).await;
+    f.rib_routes();
+    f.validation
+        .send_replace(vrps(vec![vrp(INVALID, 65099), vrp(INVALID, 65002)]));
+    f.session.owed_import_refresh.notify_one();
+    let (_commands, command_rx) = mpsc::channel(8);
+    f.session.commands = command_rx;
+    let announced = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = f.session.run() => panic!("run() ended: {result:?}"),
+            update = async {
+                loop {
+                    let update = f.rib_rx.recv().await.unwrap();
+                    if let RibUpdate::RoutesReceived { announced, .. } = update.unmetered() {
+                        break announced[0].prefix;
+                    }
+                }
+            } => update,
+        }
+    })
+    .await
+    .expect("the kept route is evaluated again");
+    assert_eq!(announced, Prefix::V4(prefix(INVALID)));
+    f.assert_wire_silent().await;
+}
+
+/// Every route of a new connection is judged as it arrives, so a refresh owed
+/// on the one before it must not ask for them twice.
+#[tokio::test]
+async fn a_new_connection_drops_an_owed_refresh() {
+    let mut f = fixture(vrps(vec![]), deny_invalid(true)).await;
+    f.session.owed_import_refresh.notify_one();
+    f.session.drive_fsm(Event::TcpConnectionFails).await;
+    assert_eq!(f.session.fsm.state(), SessionState::Idle);
+    let (client, _server) = connected_stream_pair().await;
+    f.session.test_install_stream(client);
+    establish_test_session(&mut f.session, 65002).await;
+    assert!(!std::pin::pin!(f.session.owed_import_refresh.notified()).enable());
 }
 
 /// Queued re-evaluation sends routes to the RIB, so it waits behind a spent

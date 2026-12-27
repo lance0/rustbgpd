@@ -707,8 +707,15 @@ fn validation_dependents() -> (PeerManager, mpsc::Sender<PeerManagerReadinessQue
     (mgr, readiness_tx)
 }
 
+fn assert_each_owes_a_refresh(mgr: &PeerManager) {
+    for (peer, managed) in &mgr.peers {
+        let slot = managed.handle().owed_import_refresh();
+        assert!(std::pin::pin!(slot.notified()).enable(), "{peer}");
+    }
+}
+
 /// An RTR delta asks every RPKI-dependent session to re-evaluate locally
-/// (RFC 9324) at once; each wedged one falls back to a pending refresh.
+/// (RFC 9324) at once; each wedged one is left a refresh to do later.
 #[tokio::test(start_paused = true)]
 async fn rtr_delta_revalidates_wedged_dependents_in_one_window() {
     let (mut mgr, readiness_tx) = validation_dependents();
@@ -726,10 +733,7 @@ async fn rtr_delta_revalidates_wedged_dependents_in_one_window() {
         error.contains("failed for 4 of 4 eligible peers"),
         "{error}"
     );
-    assert!(
-        mgr.peers.values().all(|managed| managed.pending_refresh),
-        "an unanswered dependent keeps a pending refresh"
-    );
+    assert_each_owes_a_refresh(&mgr);
 }
 
 /// Without local re-evaluation, every dependent's state probe shares one
@@ -750,7 +754,35 @@ async fn rtr_delta_probes_wedged_dependents_in_one_window() {
         error.contains("failed for 4 of 4 eligible peers"),
         "{error}"
     );
-    assert!(mgr.peers.values().all(|managed| managed.pending_refresh));
+    assert_each_owes_a_refresh(&mgr);
+}
+
+/// Stuck sessions cost the pass one window per 64 of them, and each is still
+/// left its refresh.
+#[tokio::test(start_paused = true)]
+async fn rtr_delta_waits_one_window_per_64_wedged_dependents() {
+    for (local, window) in [(false, PEER_QUERY_TIMEOUT), (true, WINDOW)] {
+        let mut mgr = test_peer_manager();
+        for index in 0..130 {
+            let addr = IpAddr::V4(Ipv4Addr::new(10, 9, 0, index));
+            insert_test_managed_peer(&mut mgr, addr, wedged_session(), false);
+            mgr.peers.get_mut(&key(addr)).unwrap().import_policy =
+                Some(validation_policy_chain(ImportValidationDependency::Rpki));
+        }
+        let started = tokio::time::Instant::now();
+        let result = if local {
+            mgr.revalidate_import_validation_dependents(rustbgpd_transport::ValidationDelta::Rpki(
+                None,
+            ))
+            .await
+        } else {
+            mgr.soft_reset_import_validation_dependents(ImportValidationDependency::Rpki)
+                .await
+        };
+        assert!(result.unwrap_err().contains("130 of 130"), "local={local}");
+        assert_eq!(started.elapsed(), window * 3, "local={local}");
+        assert_each_owes_a_refresh(&mgr);
+    }
 }
 
 /// A session that reads every command and answers none.

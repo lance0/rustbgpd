@@ -1717,6 +1717,9 @@ impl PeerSession {
                     self.advertise_graceful_shutdown = self
                         .desired_graceful_shutdown
                         .load(std::sync::atomic::Ordering::Acquire);
+                    // A refresh owed before this connection is moot: every
+                    // route is still to come.
+                    let _ = std::pin::pin!(self.owed_import_refresh.notified()).enable();
                     let export_profile = self.publish_export_profile();
                     // Once per session, like the IPv6 family suppression
                     // above: the RIB logs each refused route at DEBUG only,

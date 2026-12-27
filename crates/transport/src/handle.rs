@@ -18,7 +18,7 @@ use rustbgpd_rib::{PeerId, RetainedEnd, RibUpdate};
 use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_wire::{Afi, BgpRole, Prefix, Safi};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 
@@ -2716,6 +2716,7 @@ pub struct PeerHandle {
     gr_retained_connection: RetainedConnectionState,
     established: EstablishedPublication,
     desired_graceful_shutdown: Arc<AtomicBool>,
+    owed_import_refresh: Arc<Notify>,
 }
 
 /// Channel buffer size for peer commands.
@@ -2895,6 +2896,7 @@ impl PeerHandle {
             gr_retained_connection: RetainedConnectionState::default(),
             established: EstablishedPublication::default(),
             desired_graceful_shutdown: Arc::new(AtomicBool::new(false)),
+            owed_import_refresh: Arc::default(),
         }
     }
 
@@ -2913,6 +2915,7 @@ impl PeerHandle {
             gr_retained_connection: RetainedConnectionState::default(),
             established: EstablishedPublication::default(),
             desired_graceful_shutdown: Arc::new(AtomicBool::new(false)),
+            owed_import_refresh: Arc::default(),
         }
     }
 
@@ -3137,6 +3140,8 @@ impl PeerHandle {
         let publisher = EstablishedPublisher(established.clone());
         let desired_graceful_shutdown = Arc::new(AtomicBool::new(advertise_graceful_shutdown));
         let session_desired_gshut = Arc::clone(&desired_graceful_shutdown);
+        let owed_import_refresh = Arc::<Notify>::default();
+        let session_owed_refresh = Arc::clone(&owed_import_refresh);
         let span = peer_session_span(&config);
         let exit = SessionTaskExitNotice::new(
             session_notify_tx.clone(),
@@ -3166,6 +3171,7 @@ impl PeerHandle {
                 session.gr_retained_connection = retained_connection;
                 session.established = publisher;
                 session.desired_graceful_shutdown = session_desired_gshut;
+                session.owed_import_refresh = session_owed_refresh;
                 let result = session.run().await;
                 // The session's drop queues its hand-off before the notice.
                 drop(session);
@@ -3180,6 +3186,7 @@ impl PeerHandle {
             gr_retained_connection,
             established,
             desired_graceful_shutdown,
+            owed_import_refresh,
         }
     }
 
@@ -3337,6 +3344,8 @@ impl PeerHandle {
         let publisher = EstablishedPublisher(established.clone());
         let desired_graceful_shutdown = Arc::new(AtomicBool::new(advertise_graceful_shutdown));
         let session_desired_gshut = Arc::clone(&desired_graceful_shutdown);
+        let owed_import_refresh = Arc::<Notify>::default();
+        let session_owed_refresh = Arc::clone(&owed_import_refresh);
         let span = peer_session_span(&config);
         let exit = SessionTaskExitNotice::new(
             session_notify_tx.clone(),
@@ -3369,6 +3378,7 @@ impl PeerHandle {
                 session.gr_retained_connection = retained_connection;
                 session.established = publisher;
                 session.desired_graceful_shutdown = session_desired_gshut;
+                session.owed_import_refresh = session_owed_refresh;
                 let result = session.run().await;
                 // The session's drop queues its hand-off before the notice.
                 drop(session);
@@ -3383,6 +3393,7 @@ impl PeerHandle {
             gr_retained_connection,
             established,
             desired_graceful_shutdown,
+            owed_import_refresh,
         }
     }
 
@@ -4739,6 +4750,19 @@ impl PeerHandle {
                 deadline,
             }),
         }
+    }
+
+    /// The slot that makes this session run its received routes through its
+    /// import policy again when it next has a turn: locally with
+    /// `[rpki] local_revalidation`, else as an inbound refresh of every
+    /// negotiated family. `notify_one` fills it. It is for a caller the
+    /// session is too busy to answer: it needs no room in the command queue,
+    /// waits for nothing, and holds one request however often it is filled.
+    /// A session that is not Established empties it and does nothing, since
+    /// its next connection sends every route anew.
+    #[must_use]
+    pub fn owed_import_refresh(&self) -> Arc<Notify> {
+        Arc::clone(&self.owed_import_refresh)
     }
 
     /// Store the desired RFC 8326 graceful-shutdown state for this session

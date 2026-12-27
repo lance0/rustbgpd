@@ -9,6 +9,7 @@
 //! that merely stayed empty.
 
 mod api_pairing;
+mod busy_validation;
 mod candidate_rollback;
 mod command_before_crash_notice;
 mod crashed_replacement;

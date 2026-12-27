@@ -1460,7 +1460,8 @@ fn import_validation_dependency_label(dependency: ImportValidationDependency) ->
 
 /// One validation-dependent peer's part of a cache-update pass.
 enum ValidationPass {
-    /// The session did not admit or answer the request in time.
+    /// The session did not admit or answer the request in time. It owes the
+    /// refresh from then on, so the peer manager has nothing to repeat.
     Unanswered,
     NotEstablished,
     /// Re-evaluated locally (RFC 9324) with nothing left to refresh.
@@ -1478,42 +1479,30 @@ enum ValidationPass {
 /// empty = every negotiated family), bounded by the policy-update timeout.
 ///
 /// Nothing repeats this request before the cache changes again, so a session
-/// too busy to answer in time must still send it later, for every family. The
-/// commands get a deadline this wait never reaches, however late it is polled:
-/// when it ends, the queued requests stay queued and nobody withdraws them.
+/// too busy to answer in time gets it through `owed`
+/// ([`rustbgpd_transport::PeerHandle::owed_import_refresh`]).
 pub(super) async fn refresh_validation_dependent(
     peer_key: &PeerKey,
-    mut target: super::lifecycle::SoftResetTarget,
+    target: super::lifecycle::SoftResetTarget,
+    owed: &tokio::sync::Notify,
     families: Vec<(rustbgpd_wire::Afi, rustbgpd_wire::Safi)>,
     dependency: ImportValidationDependency,
 ) -> Result<(), String> {
-    const NEVER_WITHDRAWN: std::time::Duration = std::time::Duration::from_hours(24 * 365);
-    target.at_once = true;
-    let deadline = tokio::time::Instant::now() + NEVER_WITHDRAWN;
-    let request = target.send(families, Some(deadline));
-    match tokio::time::timeout(PEER_POLICY_UPDATE_TIMEOUT, request).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(failure)) => {
-            let error = failure.error;
-            warn!(
-                peer = %peer_key,
-                ?dependency,
-                error = %error,
-                "failed to refresh validation-dependent import policy after cache update"
-            );
-            Err(format!("{peer_key}: {error}"))
-        }
-        Err(_) => {
-            let error = format!("route refresh timed out after {PEER_POLICY_UPDATE_TIMEOUT:?}");
-            warn!(
-                peer = %peer_key,
-                ?dependency,
-                error = %error,
-                "timed out refreshing validation-dependent import policy after cache update"
-            );
-            Err(format!("{peer_key}: {error}"))
-        }
+    let deadline = tokio::time::Instant::now() + PEER_POLICY_UPDATE_TIMEOUT;
+    let Err(failure) = target.send(families, Some(deadline)).await else {
+        return Ok(());
+    };
+    if failure.unanswered == Some(super::lifecycle::Unanswered::Withdrawn) {
+        owed.notify_one();
     }
+    let error = failure.error;
+    warn!(
+        peer = %peer_key,
+        ?dependency,
+        error = %error,
+        "failed to refresh validation-dependent import policy after cache update"
+    );
+    Err(format!("{peer_key}: {error}"))
 }
 
 /// The validation cache a delta belongs to.
@@ -6584,7 +6573,9 @@ impl PeerManager {
             let Ok(target) = self.soft_reset_target(peer_key) else {
                 continue;
             };
-            let commands = self.peers[peer_key].handle().commands_sender();
+            let handle = self.peers[peer_key].handle();
+            let commands = handle.commands_sender();
+            let owed = handle.owed_import_refresh();
             let peer = peer_key.clone();
             passes.push(async move {
                 match rustbgpd_transport::PeerHandle::query_state_outcome_with(
@@ -6602,6 +6593,7 @@ impl PeerManager {
                             result: refresh_validation_dependent(
                                 &peer,
                                 target,
+                                &owed,
                                 Vec::new(),
                                 dependency,
                             )
@@ -6611,7 +6603,10 @@ impl PeerManager {
                     StateQueryOutcome::State(_) | StateQueryOutcome::SessionGone => {
                         ValidationPass::NotEstablished
                     }
-                    StateQueryOutcome::TimedOut => ValidationPass::Unanswered,
+                    StateQueryOutcome::TimedOut => {
+                        owed.notify_one();
+                        ValidationPass::Unanswered
+                    }
                 }
             });
             peers.push(peer_key);
@@ -6631,9 +6626,6 @@ impl PeerManager {
                 ValidationPass::NotEstablished => skipped_not_established += 1,
                 ValidationPass::Unanswered => {
                     skipped_state_unknown += 1;
-                    if let Some(managed) = self.peers.get_mut(peer_key) {
-                        managed.pending_refresh = true;
-                    }
                     failures.push(format!(
                         "{peer_key}: state query timed out after {PEER_QUERY_TIMEOUT:?}"
                     ));
@@ -6741,6 +6733,7 @@ impl PeerManager {
             };
             let managed = &self.peers[peer_key];
             let commands = managed.handle().commands_sender();
+            let owed = managed.handle().owed_import_refresh();
             // An unfired import-policy refresh means routes received before
             // the policy change were never re-evaluated under it, so the
             // retained input is not authoritative: refresh.
@@ -6758,7 +6751,12 @@ impl PeerManager {
                 })
                 .await;
                 let (local, refresh_families) = match answer {
-                    Err(_elapsed) => return ValidationPass::Unanswered,
+                    Err(_elapsed) => {
+                        // Also when the command got in: it may find the kept
+                        // input incomplete, with nobody left to ask the peer.
+                        owed.notify_one();
+                        return ValidationPass::Unanswered;
+                    }
                     Ok(None | Some(rustbgpd_transport::ImportRevalidation::NotEstablished)) => {
                         return ValidationPass::NotEstablished;
                     }
@@ -6790,8 +6788,14 @@ impl PeerManager {
                 ValidationPass::Refreshed {
                     local,
                     full,
-                    result: refresh_validation_dependent(&peer, target, refresh_families, dependency)
-                        .await,
+                    result: refresh_validation_dependent(
+                        &peer,
+                        target,
+                        &owed,
+                        refresh_families,
+                        dependency,
+                    )
+                    .await,
                 }
             });
             peers.push(peer_key);
@@ -6805,12 +6809,7 @@ impl PeerManager {
         for (peer_key, pass) in peers.into_iter().zip(passes) {
             match pass {
                 ValidationPass::Unanswered => {
-                    // The command may still run; a pending refresh is the
-                    // conservative recovery if it never does.
                     skipped_state_unknown += 1;
-                    if let Some(managed) = self.peers.get_mut(peer_key) {
-                        managed.pending_refresh = true;
-                    }
                     failures.push(format!(
                         "{peer_key}: local re-evaluation request timed out after {PEER_POLICY_UPDATE_TIMEOUT:?}"
                     ));

@@ -106,6 +106,7 @@ Paths are relative to `crates/transport/src`.
 
 - Real time. Deadlines are fair actions, so the model says that a wait ends, not how soon.
 - Inbound work: TCP reads, revalidation, timers, RIB backlog parking and the refusals it causes.
+- `PeerHandle::owed_import_refresh`, a slot beside the queue. The run loop empties it between turns, never inside owned work, and may then send a refresh frame.
 - What a read or mutation contains. Order stands in for state: an answer is stale if a barrier ahead of it has not taken effect.
 - Waiting for chunks from another member's shared encode. The model assumes they arrive or the stream fails.
 - The writer task. `NothingAfterClose` covers what the session hands to it, not the order of frames on the socket.
