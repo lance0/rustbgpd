@@ -56,10 +56,19 @@ def until(fn):
     return answer
 
 
+def exact(sock, size):
+    # MSG_WAITALL can still return early on a socket with a timeout.
+    data = b''
+    while len(data) < size:
+        part = sock.recv(size - len(data))
+        assert part, ('connection closed', data)
+        data += part
+    return data
+
+
 def frame(sock):
-    head = sock.recv(19, socket.MSG_WAITALL)
-    assert len(head) == 19, head
-    return wire.parse_msg(head + sock.recv(int.from_bytes(head[16:18]) - 19, socket.MSG_WAITALL))
+    head = exact(sock, 19)
+    return wire.parse_msg(head + exact(sock, int.from_bytes(head[16:18]) - 19))
 
 
 class Daemon:
@@ -137,7 +146,7 @@ class Daemon:
                 stream, _ = self.collector.accept()
             self.collector = stream
             stream.settimeout(3)
-            assert stream.recv(6, socket.MSG_WAITALL)[5] == 4  # BMP Initiation
+            assert exact(stream, 6)[5] == 4  # BMP Initiation
 
     def stop(self):
         if self.collector:

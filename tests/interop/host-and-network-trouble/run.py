@@ -34,7 +34,13 @@ class Lab:
         self.fallback = fallback
         self.peers, self.services = Peers(), Services()
         await self.services.start()
-        self.reader, self.writer = await asyncio.open_unix_connection('/run/lab/control', limit=4 << 20)
+        async with asyncio.timeout(10):  # the supervisor starts in its own container
+            while True:
+                try:
+                    self.reader, self.writer = await asyncio.open_unix_connection('/run/lab/control', limit=4 << 20)
+                    break
+                except (FileNotFoundError, ConnectionRefusedError):
+                    await asyncio.sleep(.05)
         certificates()
         self.base = BASE + self.services.config + self.peers.config
         self.text = self.base + self.range(240, 65001)
@@ -100,7 +106,7 @@ class Lab:
 
     async def ready(self):
         self.peers.check()
-        return self.peers.exact() and await self.services.healthy() and await self.api.recovered(self.peers)
+        return self.peers.exact() and await self.services.healthy(self.api) and await self.api.recovered(self.peers)
 
     async def probe(self, name):
         async def health():
@@ -113,7 +119,7 @@ class Lab:
         async def scrape():
             try:
                 text = await asyncio.to_thread(metrics, .6)
-                assert 'bgp_rpki_vrps{afi="ipv4"} 1' in text
+                assert 'bgp_rpki_vrps{afi="ipv4"} 1\n' in text
                 if name == 'stream':
                     assert 'bgp_event_stream_subscribers{service="watch_events",source="route"} 1' in text
                 return 'bgp_messages_received_total' in text
@@ -125,6 +131,8 @@ class Lab:
         if name == 'threads':  # the controller cannot fork inside this cgroup
             return {'http': http, 'doctor': 'no fork'}
         assert http == (name not in ('stop', 'address', 'down', 'fds')), (name, http)
+        if name in ('slow-rtr', 'restart-rtr'):
+            await self.api.origin()
         doctor = await self.command('doctor', .25 if name == 'stop' else 2, self.fallback and name == 'full')
         if not doctor.startswith('{'):
             assert name in ('stop', 'fds', 'cpu', 'memory', 'oneway') and doctor == 'timeout', doctor[-500:]
@@ -168,9 +176,11 @@ remote_asn = {asn}
         if f'192.0.{octet}.0/24' in self.text:
             octet += 1  # Replacing the same matcher's ASN is a session reshape.
         candidate = self.base + self.range(octet, 64512 + seed % 900)
-        pending = name == 'clock' or crash and seed % 2 == 0
-        if name not in ('full', 'readonly', 'slow'):
-            await api.apply(candidate, f'test-{seed}' if pending else '')
+        early = name not in ('full', 'readonly', 'slow')  # apply before the fault
+        pending = early and (name == 'clock' or crash and seed % 2 == 0)
+        if early:
+            # A crash must interrupt the trial, so it may not expire before the kill.
+            await api.apply(candidate, f'test-{seed}' if pending else '', timeout=600 if crash else 3)
             if not pending:
                 self.text, self.saved = candidate, await self.command('saved')
         if name == 'clock':
@@ -180,6 +190,7 @@ remote_asn = {asn}
         if name == 'threads':
             await asyncio.to_thread(metrics)
         before = await self.command('sample')
+        event = await api.last_event()
         service = None
         if name in SERVICES:
             service = self.services.fault(name)
@@ -188,7 +199,7 @@ remote_asn = {asn}
             await self.command(name, value)
         onset = time.monotonic()
         p.change(rng, burst=name in BURST, reset=name == 'reset')
-        if name in ('full', 'readonly', 'slow'):
+        if not early:
             await api.apply(candidate, refuse=name != 'slow')
             if name == 'slow':
                 assert time.monotonic() - onset >= value / 1000
@@ -202,7 +213,7 @@ remote_asn = {asn}
                 raise AssertionError('unprivileged daemon recreated directory under /')
         if name == 'clock':
             await asyncio.sleep(.1)
-            await api.shifted(value)
+            await api.shifted(value, event)
             breached = time.monotonic()
             p.overflow()
             p.all[0].reconnect.clear()
@@ -238,7 +249,11 @@ remote_asn = {asn}
         if crash:
             await self.command('restart')
             await self.connect()
+            if pending:
+                assert 'bgp_config_transaction_lifecycle_total{operation="boot_revert",outcome="success"} 1' in (
+                    await asyncio.to_thread(metrics)), 'no boot revert'
         await until(self.ready, 35)
+        await self.api.origin()
         if name == 'removed':
             await self.api.control.TriggerMrtDump(pb.TriggerMrtDumpRequest())
         if name == 'clock':
@@ -260,9 +275,12 @@ remote_asn = {asn}
         scrape = await asyncio.to_thread(metrics)
         assert len(re.findall(r'^bgp_peer_session_state\{.*state="established".*\} 1$', scrape, re.M)) == 4
         assert re.findall(r'^bgp_outbound_route_drops_total\{.*\} (.+)$', scrape, re.M) == ['0'] * 4
-        assert 'bgp_rpki_vrps{afi="ipv4"} 1' in scrape
+        assert 'bgp_rpki_vrps{afi="ipv4"} 1\n' in scrape
         if name == 'stream' and not crash:
-            assert 'bgp_event_stream_subscribers{service="watch_events",source="route"} 0' in scrape
+            async def released():  # the daemon drops the watch after the client is gone
+                text = await asyncio.to_thread(metrics)
+                return 'bgp_event_stream_subscribers{service="watch_events",source="route"} 0\n' in text
+            await until(released, 5)
         logs = await self.command('logs')
         if crash:
             await self.warm()

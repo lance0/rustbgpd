@@ -46,6 +46,41 @@ fn diff_neighbors_detects_changed() {
 }
 
 #[test]
+fn diff_neighbors_follows_file_order() {
+    let list = |rows: &[(u8, u32)]| -> Vec<Neighbor> {
+        rows.iter()
+            .map(|(host, asn)| test_neighbor(&format!("10.0.0.{host}"), *asn))
+            .collect()
+    };
+    let old = list(&[
+        (9, 1),
+        (3, 1),
+        (7, 1),
+        (1, 1),
+        (8, 1),
+        (2, 1),
+        (6, 1),
+        (4, 1),
+    ]);
+    // The new file keeps four neighbors in another order, with a new ASN.
+    let new = list(&[(5, 1), (2, 2), (8, 2), (0, 1), (3, 2), (7, 2)]);
+    let diff = super::diff_neighbors(&old, &new);
+    let hosts =
+        |rows: &[Neighbor]| -> Vec<String> { rows.iter().map(|n| n.address.clone()).collect() };
+    let removed: Vec<_> = diff
+        .removed
+        .iter()
+        .map(|key| key.address.to_string())
+        .collect();
+    assert_eq!(removed, ["10.0.0.9", "10.0.0.1", "10.0.0.6", "10.0.0.4"]);
+    assert_eq!(hosts(&diff.added), ["10.0.0.5", "10.0.0.0"]);
+    assert_eq!(
+        hosts(&diff.changed),
+        ["10.0.0.2", "10.0.0.8", "10.0.0.3", "10.0.0.7"]
+    );
+}
+
+#[test]
 fn diff_neighbors_no_changes() {
     let peers = vec![
         test_neighbor("10.0.0.1", 65001),

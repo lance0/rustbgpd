@@ -28,7 +28,10 @@ def _peer(p): return p.get("peer", {})
 def _edge(p): return p.get("peer_groups", {}).get("edge", {})
 def _eq(got, want): assert got == want, (got, want)
 def _val(obj, path, default=None):
-    return default if not path or not isinstance(obj, dict) or path[0] not in obj else _val(obj[path[0]], path[1:], default)
+    for key in path:
+        if not isinstance(obj, dict) or key not in obj: return default
+        obj = obj[key]
+    return obj
 def _terms(d, direction):
     rows = d.rpc("GetPolicyStats", peer_address="127.0.0.2", direction=direction).chains
     return [t for r in rows if r.direction == direction for t in r.terms]

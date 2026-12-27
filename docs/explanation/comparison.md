@@ -437,7 +437,7 @@ member individually.
     [Alice-LG](https://github.com/alice-lg/alice-lg) has backends for
     BIRD (birdwatcher), GoBGP (gRPC), and OpenBGPD (`bgplgd` /
     `openbgpd-state-server`), and
-    [hyperglass](https://hyperglass.dev/platforms) drives FRR, BIRD, and
+    [hyperglass](https://hyperglass.dev/configure/devices/) drives FRR, BIRD, and
     OpenBGPD over SSH.
 
 [^dyn-openbgpd]: Prefix-template neighbors: `neighbor 10.0.0.0/8` in

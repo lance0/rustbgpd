@@ -149,7 +149,7 @@ def sample(m, op):
         assert route['prefix'] == l.received and route['next_hop'].split('%')[0] == l.peer, route
         assert route['peer_address'] == l.peer + ('%eth0' if l.scoped else ''), route
         assert route['best'] and not route.get('stale') and route['as_path'][0] == l.remote, route
-    elif m.bfd_down or not m.present:
+    elif m.bfd_down or not m.present or not m.enabled:
         assert not rib, rib
     if not m.frozen and m.listening:
         l.vendor.check(l, m.up)

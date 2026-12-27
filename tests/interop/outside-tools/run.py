@@ -2,6 +2,7 @@
 import argparse
 import copy
 import importlib
+import ipaddress
 import json
 import random
 import select
@@ -230,7 +231,15 @@ export_policy_chain = ["outbound"]
             data[1] = json.dumps(row | {'med': row['med'] + 1})
             dump.write_text('\n'.join(data) + '\n')
             result = sp.run([*self.command, '-j', *diff], capture_output=True, timeout=15)
-            assert result.returncode == 1 and b'attribute_changed' in result.stdout, result
+            assert result.returncode == 1, result
+            report = json.loads(result.stdout)
+            net = ipaddress.ip_network(row['prefix'])
+            assert [(e['class'], e['nlri'], e['attribute_deltas']) for e in report['entries']] == [(
+                'attribute_changed', dict(type='prefix', addr=str(net.network_address), len=net.prefixlen),
+                [dict(attribute='med', incumbent=row['med'] + 1, rustbgpd=row['med'])])], report
+            counts = [k for k in report['summaries'][0] if k not in ('peer', 'family', 'matched')]
+            assert {k: sum(s[k] for s in report['summaries']) for k in counts} == {
+                k: int(k == 'attribute_changed') for k in counts}, report['summaries']
             print('rejected advertised MED', flush=True)
 
     @staticmethod

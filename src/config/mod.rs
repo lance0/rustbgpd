@@ -7536,6 +7536,10 @@ fn refuse_md5_loss_under_first_keys(
     current: &Config,
     first_keys: &[((IpAddr, u8), &String)],
 ) -> Result<(), String> {
+    if first_keys.is_empty() {
+        return Ok(());
+    }
+    let kept: HashSet<_> = new_config.neighbors.iter().map(neighbor_key).collect();
     let group_has_md5 = |name: &String| {
         (current.peer_groups.get(name)).is_some_and(|group| group.md5_password.is_some())
     };
@@ -7546,8 +7550,7 @@ fn refuse_md5_loss_under_first_keys(
         .filter(|neighbor| {
             (neighbor.md5_password.is_some()
                 || neighbor.peer_group.as_ref().is_some_and(group_has_md5))
-                && !(new_config.neighbors.iter())
-                    .any(|kept| neighbor_key(kept) == neighbor_key(neighbor))
+                && !kept.contains(&neighbor_key(neighbor))
         })
         .filter_map(|neighbor| {
             let address = neighbor.address.parse::<IpAddr>().ok()?;

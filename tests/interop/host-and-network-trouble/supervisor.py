@@ -48,7 +48,17 @@ def clock(seconds):
         os.close(fd)
 
 
+def new_lines(offset):
+    # The daemon can be writing. Leave an incomplete last line for the next read.
+    with log.open('rb') as f:
+        f.seek(offset)
+        data = f.read()
+    data = data[:data.rfind(b'\n') + 1]
+    return data.decode(), offset + len(data)
+
+
 def serve(conn):
+    offset = 0
     faults = contextlib.ExitStack()
     with faults, conn.makefile('r') as requests:
         config.write_text(json.loads(next(requests))[1])
@@ -64,8 +74,7 @@ def serve(conn):
             if cmd == 'sample':
                 result = sample(child)
             elif cmd == 'logs':
-                result = log.read_text()
-                log.write_bytes(b'')
+                result, offset = new_lines(offset)
             elif cmd == 'saved':
                 result = config.read_text()
             elif cmd == 'kill':

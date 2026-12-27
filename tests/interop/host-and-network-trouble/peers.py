@@ -65,6 +65,8 @@ gr_peer_restart_time_max = 2
         return out
 
     def send(self, keys, withdraw=False):
+        if not self.writer:  # reconnecting announces the desired routes
+            return
         rows = [(key, 0) for key in sorted(keys)]
         if not withdraw:
             self.seen.update(keys)

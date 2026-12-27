@@ -11,7 +11,7 @@ def _net(text):
     try: return str(ipaddress.ip_network(text, strict=False))
     except ValueError: return None
 def _run(argv):
-    p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
     assert p.returncode == 0, f"{Path(argv[0]).name}: {p.stderr[-300:]}"
     return p.stdout
 class Reader:
@@ -198,17 +198,17 @@ class Reader:
             assert b["msg_type"] == ("MessageAs4Addpath" if sub == 9 else "MessageAs4")
             assert (b["peer_ip"], b["peer_asn"], b["local_ip"], b["local_asn"]) == (
                 a_ip, a_asn, local_ip, local_asn)
-            kit_ops += self._kit_ops(b["bgp_message"]["Update"])
+            kit_ops += [(sec, usec, *op) for op in self._kit_ops(b["bgp_message"]["Update"])]
         dump_ops = []
-        timestamps = set(times)
         for f in self._bgpdump(path, updates=True):
             assert f[0] == ("BGP4MP_ET_AP" if sub == 9 else "BGP4MP_ET")
             sec, usec = f[1].split(".")
-            assert (int(sec), int(usec)) in timestamps and (f[3], int(f[4])) == (a_ip, a_asn)
+            assert (f[3], int(f[4])) == (a_ip, a_asn)
             assert f[2] in ("A", "W")
-            dump_ops.append((f[2], _net(f[5]), int(f[6]) if sub == 9 else 0))
-        expected = [('W' if attrs is None else 'A', prefix, pid)
-                    for frame in frames for _, prefix, pid, attrs in wire.parse_update(frame[19:], add)]
+            dump_ops.append((int(sec), int(usec), f[2], _net(f[5]), int(f[6]) if sub == 9 else 0))
+        # Each operation carries the time of its own frame.
+        expected = [(*when, 'W' if attrs is None else 'A', prefix, pid)
+                    for when, frame in zip(times, frames) for _, prefix, pid, attrs in wire.parse_update(frame[19:], add)]
         assert sorted(dump_ops) == sorted(kit_ops) == sorted(expected), (dump_ops, kit_ops, expected)
         ops = []
         for rec, (sec, usec) in zip(mrtparse.Reader(str(path)), times, strict=True):
@@ -222,7 +222,7 @@ class Reader:
             assert msg["type"] == {2: "UPDATE"}
             for part in [msg] + [a['value'] for a in msg['path_attributes'] if 14 in a['type'] or 15 in a['type']]:
                 for op, key in [('A', 'nlri'), ('W', 'withdrawn_routes')]:
-                    ops.extend((op, f"{r['prefix']}/{r['length']}", r.get('path_id', 0)) for r in part.get(key, []))
+                    ops.extend((sec, usec, op, f"{r['prefix']}/{r['length']}", r.get('path_id', 0)) for r in part.get(key, []))
         assert sorted(ops) == sorted(expected), (ops, expected)
     def check(self, state):
         path, before, after = self._trigger()
@@ -236,8 +236,11 @@ class Reader:
         state = self.lab.state
         before = time.time()
         with subprocess.Popen([*self.lab.command, '-j', 'mrt-dump'], stdout=subprocess.PIPE) as dump:
-            self.lab.send([key], med)
-            output, _ = dump.communicate(timeout=15)
+            try:
+                self.lab.send([key], med)
+                output, _ = dump.communicate(timeout=15)
+            finally:
+                dump.kill()  # only reaches a dump that still runs; leaving the block reaps it
             assert dump.returncode == 0
         path = Path(json.loads(output)['file_path'])
         self._dumps.append(path.name)
