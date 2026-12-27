@@ -2759,6 +2759,22 @@ fn global_field_values_escape_control_characters() {
     assert!(!rendered.contains('\n'), "{rendered}");
 }
 
+#[test]
+fn worker_threads_zero_and_omission_need_no_restart() {
+    let unset = parse(valid_toml()).unwrap();
+    let mut zero = unset.clone();
+    zero.global.worker_threads = Some(0);
+    let mut fixed = unset.clone();
+    fixed.global.worker_threads = Some(2);
+    for (old, new) in [(&unset, &zero), (&zero, &unset)] {
+        let diff = super::diff_config(old, new);
+        assert!(!diff.has_actionable_changes());
+        assert!(super::classify_config_transaction_v1(&diff).is_noop());
+        assert!(super::diff_config(old, &fixed).has_restart_required_changes());
+        assert!(super::diff_config(&fixed, new).has_restart_required_changes());
+    }
+}
+
 /// The diff and the SIGHUP reload ERROR share one `[global]` comparator, and
 /// it leaves out the knobs reported on their own terms. Each row
 /// edits one field: a restart-required one must be named by the comparator;
