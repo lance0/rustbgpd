@@ -6,7 +6,7 @@ use super::{
     error, info, warn,
 };
 use crate::config::TransportConfig;
-use rustbgpd_wire::{AddressPrefixOrf, OrfAction, OrfEntries, OrfMatch, OrfType};
+use rustbgpd_wire::{AddressPrefixOrf, OrfAction, OrfEntries, OrfMatch, OrfType, WhenToRefresh};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -105,8 +105,9 @@ impl PeerSession {
 
     /// Handle the ORF section of an inbound ROUTE-REFRESH (RFC 5291/5292).
     ///
-    /// Returns `true` once a negotiated ORF is submitted or queued for ordered
-    /// RIB admission. The RIB owns the filter, gate, resync and End-of-RIB.
+    /// Returns `true` when no plain refresh should follow: a negotiated ORF
+    /// was submitted or queued, or all groups were ignored under DEFER.
+    /// The RIB owns the filter, gate, resync and End-of-RIB.
     /// The session does not wait for the outcome, which the RIB logs: the
     /// update spends the session's ingest budget, so no further input is
     /// processed until the RIB has finished it, while commands keep running.
@@ -119,6 +120,9 @@ impl PeerSession {
         let Some(orf) = &rr.orf else {
             return false;
         };
+        // RFC 5291 §6: ignoring every type does not cancel DEFER. A plain
+        // refresh would release the initial-advertisement gate.
+        let deferred = orf.when_to_refresh == WhenToRefresh::Defer;
         let negotiated = self
             .negotiated
             .as_ref()
@@ -134,7 +138,7 @@ impl PeerSession {
                     "ignoring ORF entries — ORF not negotiated for this family"
                 );
             }
-            return false;
+            return deferred;
         }
         // One message is one RIB command: its negotiated-type groups travel
         // together in wire order, so a peer cannot multiply RIB work by
@@ -165,7 +169,7 @@ impl PeerSession {
             });
         }
         if groups.is_empty() {
-            return false;
+            return deferred;
         }
         if self
             .deliver_routes_to_rib(RibUpdate::PeerOrfUpdate {
@@ -1154,8 +1158,6 @@ impl PeerSession {
                                         has_orf = rr.orf.is_some(),
                                         "received ROUTE-REFRESH"
                                     );
-                                    // Only a refresh not submitted as an ORF
-                                    // takes the plain re-advertisement path.
                                     if !self.process_inbound_orf(afi, safi, &rr) {
                                         self.queue_route_refresh_request(afi, safi);
                                     }

@@ -527,7 +527,29 @@ impl Config {
             &self.global.router_id,
             prefix,
         )
-        .map_err(PeerModeViolation::reason)
+        .map_err(PeerModeViolation::reason)?;
+        if let Some(codes) = &group.discard_path_attributes {
+            self.validate_effective_discard(codes, group.route_server_client.unwrap_or(false))?;
+        }
+        Ok(())
+    }
+
+    fn validate_effective_discard(
+        &self,
+        codes: &std::collections::BTreeSet<u8>,
+        route_server_client: bool,
+    ) -> Result<(), String> {
+        if !codes.is_empty() && !route_server_client {
+            return Err("discard_path_attributes requires route_server_client = true".into());
+        }
+        // RFC 7999 §3.1: discard runs before the BLACKHOLE import rule.
+        if self.global.honor_blackhole && codes.contains(&8) {
+            return Err(
+                "honor_blackhole conflicts with discard_path_attributes containing Communities (8)"
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     /// Refuse effective dynamic-peer enablement until received-route hooks exist.
@@ -1394,21 +1416,15 @@ impl Config {
             if let Some(codes) = discard_path_attributes
                 && !codes.is_empty()
             {
-                validate_discard_path_attributes(codes).map_err(|reason| {
-                    ConfigError::InvalidNeighborConfig {
+                validate_discard_path_attributes(codes)
+                    .and_then(|()| {
+                        self.validate_effective_discard(codes, modes.route_server_client)
+                    })
+                    .map_err(|reason| ConfigError::InvalidNeighborConfig {
                         address: neighbor.label(),
                         field: "discard_path_attributes".to_string(),
                         reason,
-                    }
-                })?;
-                if !modes.route_server_client {
-                    return Err(ConfigError::InvalidNeighborConfig {
-                        address: neighbor.label(),
-                        field: "discard_path_attributes".to_string(),
-                        reason: "discard_path_attributes requires route_server_client = true"
-                            .to_string(),
-                    });
-                }
+                    })?;
             }
 
             // Validate families if explicitly configured
@@ -1866,20 +1882,6 @@ impl Config {
                         dn.peer_group
                     ),
                 })?;
-            if group
-                .discard_path_attributes
-                .as_ref()
-                .is_some_and(|codes| !codes.is_empty())
-                && !group.route_server_client.unwrap_or(false)
-            {
-                return Err(ConfigError::InvalidDynamicNeighbor {
-                    reason: format!(
-                        "dynamic_neighbors[{i}] prefix {:?} via peer_group {:?}: \
-                         discard_path_attributes requires route_server_client = true",
-                        dn.prefix, dn.peer_group
-                    ),
-                });
-            }
             if group.link_local_next_hop.unwrap_or(false) {
                 return Err(ConfigError::InvalidDynamicNeighbor {
                     reason: format!(

@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn rfc_fix_flowspec_rate_additions_at_policy_load() {
+    for (kind, label) in [
+        ("8006", "traffic-rate-bytes"),
+        ("800c", "traffic-rate-packets"),
+    ] {
+        let load = |action: &str, bits: &str| {
+            let source = format!(
+                "policy p {{ term t {{ {action} ext-community 0x{kind}fde8{bits}; accept }} }}"
+            );
+            load_dir(&rpol_directional_config_dir(&source, "", "\"p\""))
+        };
+        load("add", "00000000").expect("explicit discard");
+        load("add", "3f800000").expect("positive rate");
+        load("remove", "bf800000").expect("received rates can still be removed");
+        for bits in ["bf800000", "7fc00000"] {
+            let error = load("add", bits).unwrap_err();
+            assert!(error.contains(label), "{error}");
+        }
+    }
+}
+
+#[test]
 fn non_directory_parent_of_rpol_file_is_not_recorded_as_a_file_root() {
     let dir = tempfile::tempdir().expect("tempdir");
     let plain = dir.path().join("plain");

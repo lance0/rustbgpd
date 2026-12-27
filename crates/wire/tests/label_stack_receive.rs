@@ -101,6 +101,63 @@ fn route(
 }
 
 #[test]
+fn rfc_fix_label_reserved_bits_do_not_change_route_data_or_withdrawal_key() {
+    for (afi, safi) in FAMILIES {
+        for add_path in [false, true] {
+            let family = [(afi, safi)];
+            let families = if add_path { &family[..] } else { &[] };
+            let attributes = |labels: &[u8], withdraw| {
+                let bytes = nlri(afi, safi, labels, true);
+                let parsed = update(afi, safi, &bytes, withdraw, add_path)
+                    .parse_revised(true, true, false, families)
+                    .unwrap();
+                assert!(parsed.malformed.is_empty());
+                parsed.update.attributes
+            };
+            assert_eq!(
+                attributes(&[0, 6, 0x4e, 0, 12, 0x8f], false),
+                attributes(&[0, 6, 0x40, 0, 12, 0x81], false)
+            );
+            for first in [0x80, 0] {
+                assert_eq!(
+                    attributes(&[first, 0, 0x0e], true),
+                    attributes(&[first, 0, 0], true)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rfc_fix_label_encoder_clears_only_reserved_bits_on_each_entry() {
+    use rustbgpd_wire::{
+        LabeledAddressFamily, decode_labeled_nlri, decode_vpnv4_nlri, encode_labeled_nlri,
+        encode_vpnv4_nlri,
+    };
+
+    let stack = [0xab, 0xcd, 0xe0, 0x12, 0x34, 0x51];
+    let labeled = nlri(Afi::Ipv4, Safi::LabeledUnicast, &stack, true);
+    let vpn = nlri(Afi::Ipv4, Safi::MplsVpn, &stack, true);
+    let family = LabeledAddressFamily::V4;
+    let mut lu_routes = decode_labeled_nlri(&labeled, family).unwrap();
+    let mut vpn_routes = decode_vpnv4_nlri(&vpn).unwrap();
+    // A caller can set these even when the receiver always clears them.
+    for label in lu_routes[0]
+        .labels
+        .iter_mut()
+        .chain(&mut vpn_routes[0].labels)
+    {
+        label.traffic_class = 7;
+    }
+    let mut encoded = Vec::new();
+    encode_labeled_nlri(&lu_routes, family, &mut encoded).unwrap();
+    assert_eq!(encoded, labeled);
+    encoded.clear();
+    encode_vpnv4_nlri(&vpn_routes, &mut encoded).unwrap();
+    assert_eq!(encoded, vpn);
+}
+
+#[test]
 fn single_label_with_bos_and_real_two_label_stack_preserve_the_route_key() {
     for (afi, safi) in FAMILIES {
         for add_path in [false, true] {

@@ -3573,6 +3573,7 @@ dependencies = [
  "rustbgpd-wire",
  "rustc-hash 2.1.4",
  "smallvec",
+ "socket2",
  "thiserror 2.0.21",
  "tikv-jemallocator",
  "tokio",

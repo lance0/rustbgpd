@@ -59,6 +59,39 @@ async fn inbound_orf_ignores_legacy_type_128() {
 }
 
 #[tokio::test]
+async fn rfc_fix_ignored_orf_types_respect_defer() {
+    for orf_type in [
+        OrfType::AddressPrefix,
+        OrfType::AddressPrefixLegacy,
+        OrfType::Unknown(9),
+    ] {
+        let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+        establish_with_orf(&mut session);
+        if orf_type == OrfType::AddressPrefix {
+            Arc::make_mut(session.negotiated.as_mut().unwrap())
+                .negotiated_orf_recv
+                .clear();
+        }
+        for when in [WhenToRefresh::Defer, WhenToRefresh::Immediate] {
+            let rr = orf_rr_with_when(when, orf_type, one_permit_entry());
+            let frame = rustbgpd_wire::encode_message(&Message::RouteRefresh(rr)).unwrap();
+            session.read_buf.buf.extend_from_slice(&frame);
+            session.process_read_buffer().await;
+            if when == WhenToRefresh::Immediate {
+                assert!(matches!(
+                    rib_rx.try_recv(),
+                    Ok(RibUpdate::RouteRefreshRequest { .. })
+                ));
+            }
+            assert!(
+                matches!(rib_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+                "unexpected RIB command for {orf_type:?} {when:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn inbound_orf_malformed_group_resets_via_remove_all() {
     let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
     let mut neg = negotiated_session(65002, false);

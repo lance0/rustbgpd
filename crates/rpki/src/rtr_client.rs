@@ -10,8 +10,8 @@
 //! triggers a full resynchronization (Reset Query), never a splice.
 //! Validated data is retained through reconnects and Cache Reset until a
 //! full replacement completes or the expire interval passes — except on
-//! fatal evidence the cache epoch is invalid (a session-ID mismatch or a
-//! received fatal Error Report such as Cache Shutdown), which flushes
+//! fatal evidence the cache epoch is invalid (a conflicting unsolicited
+//! or duplicate response, or a fatal Error Report), which flushes
 //! this cache's data from the merged tables immediately (see
 //! `SessionEndDisposition`). Where 8210bis calls for it, an Error
 //! Report is sent best-effort before the session is dropped — never in
@@ -292,6 +292,16 @@ enum QueryKind {
     Reset,
     Serial,
 }
+
+#[derive(Clone, Copy)]
+enum ResponsePhase {
+    Idle(Option<u16>),
+    Fetch(Option<u16>),
+}
+
+// Unlike a stale answer to a query, this contradicts an established
+// identity outside the response sequence. Keep the frame for §5.1.
+const CONFLICTING_RESPONSE: &str = "conflicting session ID in unexpected RTR response";
 
 /// Disposition of the cache's held data when a session ends
 /// (8210bis §12).
@@ -749,10 +759,12 @@ impl RtrClient {
 
     async fn dial(&self) -> std::io::Result<TcpStream> {
         let connect = async {
-            match &self.dialer {
+            let stream = match &self.dialer {
                 Some(dial) => dial(self.config.server_addr).await,
                 None => TcpStream::connect(self.config.server_addr).await,
-            }
+            }?;
+            socket2::SockRef::from(&stream).set_keepalive(true)?;
+            Ok(stream)
         };
         // §6: held data MUST NOT be kept past its expire interval. A
         // connection attempt that hangs past that instant ends there, and
@@ -1044,6 +1056,23 @@ impl RtrClient {
         }
     }
 
+    async fn flush_data(&mut self, disconnect: bool) {
+        let server = self.config.server_addr;
+        self.send_enhanced(if disconnect {
+            EnhancedVrpUpdate::Disconnected {
+                server,
+                flush: true,
+            }
+        } else {
+            EnhancedVrpUpdate::Expired { server }
+        })
+        .await;
+        self.epoch = None;
+        self.last_end_of_data_at = None;
+        self.data_expires_at = None;
+        self.release_held_records();
+    }
+
     /// Handle a lost or failed session.
     ///
     /// Validated data is RETAINED through reconnect: an expiry or flush
@@ -1064,20 +1093,7 @@ impl RtrClient {
         let now = TokioInstant::now();
         let expired = flush_now || self.data_expires_at.is_some_and(|at| now >= at);
         if expired {
-            let server = self.config.server_addr;
-            self.send_enhanced(if flush_now {
-                EnhancedVrpUpdate::Disconnected {
-                    server,
-                    flush: true,
-                }
-            } else {
-                EnhancedVrpUpdate::Expired { server }
-            })
-            .await;
-            self.epoch = None;
-            self.last_end_of_data_at = None;
-            self.data_expires_at = None;
-            self.release_held_records();
+            self.flush_data(flush_now).await;
             // Data expiry is the deliberate v2 re-probe point: with
             // nothing held there is no retention to protect, so try the
             // preferred version again in case the cache gained v2
@@ -1130,7 +1146,11 @@ impl RtrClient {
     ///
     /// The version guard only applies once §7 negotiation has completed:
     /// until then, Serial Notify frames are discarded before it runs.
-    fn next_pdu(&mut self, parse_buf: &mut Vec<u8>) -> Result<Option<RtrPdu>, RtrError> {
+    fn next_pdu(
+        &mut self,
+        parse_buf: &mut Vec<u8>,
+        phase: ResponsePhase,
+    ) -> Result<Option<RtrPdu>, RtrError> {
         loop {
             if parse_buf.len() < 8 {
                 return Ok(None);
@@ -1219,6 +1239,20 @@ impl RtrClient {
                 });
             }
             let (pdu, consumed) = RtrPdu::decode(parse_buf).map_err(RtrError::Decode)?;
+            // Check before dispatch ignores an unsolicited PDU or rejects
+            // a duplicate. The first response to Reset may bind a new ID.
+            match (phase, &pdu) {
+                (
+                    ResponsePhase::Idle(Some(expected)) | ResponsePhase::Fetch(Some(expected)),
+                    RtrPdu::CacheResponse { session_id },
+                )
+                | (ResponsePhase::Idle(Some(expected)), RtrPdu::EndOfData { session_id, .. })
+                    if *session_id != expected =>
+                {
+                    return Err(RtrError::ProtocolViolation(CONFLICTING_RESPONSE));
+                }
+                _ => {}
+            }
             parse_buf.drain(..consumed);
             // §7: the cache's first (non-Notify) PDU at the attempted
             // version — normally the Cache Response that opens the
@@ -1370,6 +1404,14 @@ impl RtrClient {
     async fn run_session(&mut self, stream: &mut TcpStream) -> Result<(), RtrError> {
         // Every transport connection restarts §7 version negotiation.
         self.negotiation_complete = false;
+        // Admission of Connected can block past expiry on either dial
+        // path. Remove the stale table before writing even a ready query.
+        if self
+            .data_expires_at
+            .is_some_and(|at| TokioInstant::now() >= at)
+        {
+            self.flush_data(false).await;
+        }
         let mut read_buf = vec![0u8; 8192];
         let mut parse_buf = Vec::new();
         let mut next_query = self.current_query_kind();
@@ -1452,7 +1494,11 @@ impl RtrClient {
     fn handle_idle_pdus(&mut self, parse_buf: &mut Vec<u8>) -> Result<Option<QueryKind>, RtrError> {
         let mut next_query = None;
 
-        while let Some(pdu) = self.next_pdu(parse_buf)? {
+        // A Cache Reset clears the epoch for the PDUs behind it in the buffer.
+        while let Some(pdu) = self.next_pdu(
+            parse_buf,
+            ResponsePhase::Idle(self.epoch.map(|e| e.session_id)),
+        )? {
             match pdu {
                 RtrPdu::SerialNotify { session_id, serial } => {
                     debug!(
@@ -1665,7 +1711,9 @@ impl RtrClient {
             check_deadlines()?;
 
             loop {
-                while let Some(pdu) = self.next_pdu(parse_buf)? {
+                while let Some(pdu) =
+                    self.next_pdu(parse_buf, ResponsePhase::Fetch(pending_session))?
+                {
                     // A ready read can carry PDUs past the captured expiry
                     // or transaction deadline.
                     check_deadlines()?;
@@ -2005,7 +2053,9 @@ impl RtrClient {
                             // resynchronizes with a full Reset Query
                             // instead of retrying the same rejected query
                             // until the data expires.
-                            if matches!(query, QueryKind::Serial) {
+                            // §8.4: No Data also requires Reset retries
+                            // when a changed-ID Notify prompted a full load.
+                            if matches!(query, QueryKind::Serial) || code == 2 {
                                 self.epoch = None;
                             }
                             return Err(RtrError::ServerError { code, text });
@@ -2105,6 +2155,9 @@ fn teardown_report(
     match error {
         // §5.1: session-ID mismatch → Error Code 0 ("Corrupt Data").
         RtrError::SessionIdMismatch { pdu, .. } => Some((0, pdu.clone(), "session ID mismatch")),
+        RtrError::ProtocolViolation(CONFLICTING_RESPONSE) => {
+            Some((0, offending_pdu_bytes(parse_buf), "session ID mismatch"))
+        }
         // §5.12: invalid ASPA provider list → Error Code 9.
         RtrError::AspaProviderList { pdu } => Some((9, pdu.clone(), "ASPA provider list error")),
         // 8210bis §9 / §12 code 10 ("Transport Failure") is only defined from
@@ -2286,13 +2339,14 @@ impl RtrError {
     /// ends the session. See [`SessionEndDisposition`].
     fn disposition(&self) -> SessionEndDisposition {
         match self {
-            // §6 expiry and §12 fatal corrupt Prefix PDUs (reported as
-            // code 0) both flush the cache's data and clear the epoch
-            // before the next Reset Query.
-            RtrError::Expired | RtrError::Decode(RtrDecodeError::InvalidPrefix) => {
+            // §6 expiry, conflicting unsolicited or duplicate PDUs (§5.1)
+            // and corrupt Prefix PDUs (§12) invalidate the cache's data.
+            RtrError::Expired
+            | RtrError::ProtocolViolation(CONFLICTING_RESPONSE)
+            | RtrError::Decode(RtrDecodeError::InvalidPrefix) => {
                 SessionEndDisposition::FlushAndDrop
             }
-            // A session-identity failure voids the epoch, not the data.
+            // A mismatch in a solicited reply voids the epoch, not the data.
             // §5.3 names the cache's signal for a Serial Query bearing
             // "a session ID [that] designates a session that is no
             // longer available to the cache": a Cache Reset PDU, which
@@ -2352,6 +2406,8 @@ mod tests {
 
     use super::*;
     use crate::vrp_manager::CacheInventoryAttachment;
+
+    mod rfc_fixes;
 
     fn test_config(
         server_addr: SocketAddr,

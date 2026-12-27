@@ -1450,9 +1450,9 @@ pub(crate) fn decode_path_attributes_revised_observed(
                 // RFC 7606 §3 (c): an Optional/Transitive flag conflict is
                 // treat-as-withdraw for every attribute — the §7.6/§7.7
                 // attribute-discard covers length malformations only. A
-                // Partial-only ORIGINATOR_ID/CLUSTER_LIST conflict instead
-                // retains the §7.9/§7.10 neighbor-specific disposition:
-                // attribute-discard on eBGP, treat-as-withdraw on iBGP.
+                // Partial-only conflict retains the §7.9/§7.10 neighbor-
+                // specific disposition for ORIGINATOR_ID/CLUSTER_LIST or
+                // attribute-discard for BGP-LS (RFC 9552 §8.2.2).
                 // max() keeps MP_REACH/MP_UNREACH at session-reset (§5.3
                 // lists inconsistent flags among what makes the MP attribute
                 // itself incorrect).
@@ -1463,9 +1463,9 @@ pub(crate) fn decode_path_attributes_revised_observed(
                     disposition = disposition.max(ErrorDisposition::TreatAsWithdraw);
                 }
                 let received_class = flags & (attr_flags::OPTIONAL | attr_flags::TRANSITIVE);
-                let partial_only_rr_attribute_error = matches!(
+                let partial_only_discard_eligible = matches!(
                     type_code,
-                    attr_type::ORIGINATOR_ID | attr_type::CLUSTER_LIST
+                    attr_type::ORIGINATOR_ID | attr_type::CLUSTER_LIST | attr_type::BGP_LS
                 ) && received_class == attr_flags::OPTIONAL
                     && flags & attr_flags::PARTIAL != 0;
                 if type_code == attr_type::AIGP && (flags & attr_flags::TRANSITIVE) != 0 {
@@ -1476,7 +1476,7 @@ pub(crate) fn decode_path_attributes_revised_observed(
                     &error,
                     DecodeError::UpdateAttributeError { subcode, .. }
                         if *subcode == update_subcode::ATTRIBUTE_FLAGS_ERROR
-                ) && !partial_only_rr_attribute_error
+                ) && !partial_only_discard_eligible
                 {
                     disposition = disposition.max(ErrorDisposition::TreatAsWithdraw);
                 }
@@ -7957,11 +7957,21 @@ mod tests {
     /// Load-bearing flag proof: removing Attribute 29 from `expected_flags`,
     /// or omitting its Partial-bit check, accepts one of these fixtures.
     #[test]
-    fn revised_bgpls_attribute_enforces_exact_flags() {
+    fn rfc_fix_bgpls_attribute_enforces_exact_flags() {
         let value = [0x04, 0x47, 0, 1, 7]; // IGP Metric TLV, 1-byte value
-        for bad_flags in [
-            attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
-            attr_flags::OPTIONAL | attr_flags::PARTIAL,
+        for (bad_flags, expected) in [
+            (
+                attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
+                ErrorDisposition::TreatAsWithdraw,
+            ),
+            (
+                attr_flags::OPTIONAL | attr_flags::PARTIAL,
+                ErrorDisposition::AttributeDiscard,
+            ),
+            (
+                attr_flags::OPTIONAL | attr_flags::TRANSITIVE | attr_flags::PARTIAL,
+                ErrorDisposition::TreatAsWithdraw,
+            ),
         ] {
             let decoded = decode_path_attributes_revised(
                 &attr_bytes(bad_flags, attr_type::BGP_LS, &value),
@@ -7973,10 +7983,7 @@ mod tests {
             assert_eq!(decoded.attributes.len(), 0);
             assert_eq!(decoded.malformed.len(), 1);
             assert_eq!(decoded.malformed[0].type_code, attr_type::BGP_LS);
-            assert_eq!(
-                decoded.malformed[0].disposition,
-                ErrorDisposition::TreatAsWithdraw
-            );
+            assert_eq!(decoded.malformed[0].disposition, expected);
             assert!(matches!(
                 decoded.malformed[0].error,
                 DecodeError::UpdateAttributeError {

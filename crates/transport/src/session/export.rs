@@ -13,7 +13,7 @@ use super::{
     RtcRibRouteKey, Safi, TransportConfig, UpdateMessage, VpnRibRoute, VpnRibRouteKey,
     is_ipv6_link_local, is_private_asn,
 };
-use rustbgpd_wire::{RouteDistinguisher, VpnFlowSpecRule};
+use rustbgpd_wire::{RouteDistinguisher, VpnFlowSpecRule, constants::attr_type};
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -784,6 +784,8 @@ impl SessionExportProfile {
                     }
                 }
                 PathAttribute::MpReachNlri(_) | PathAttribute::MpUnreachNlri(_) => {}
+                // RFC 9552 §5.3: body NLRI may share attributes with LS MP_REACH.
+                PathAttribute::Unknown(raw) if raw.type_code == attr_type::BGP_LS => {}
                 PathAttribute::OriginatorId(_) | PathAttribute::ClusterList(_) if is_ebgp => {}
                 PathAttribute::ExtendedCommunities(_)
                 | PathAttribute::ExtendedCommunitiesPartial(_)
@@ -907,6 +909,8 @@ impl SessionExportProfile {
                 PathAttribute::NextHop(_)
                 | PathAttribute::MpReachNlri(_)
                 | PathAttribute::MpUnreachNlri(_) => {}
+                PathAttribute::Unknown(raw)
+                    if raw.type_code == attr_type::BGP_LS && family.0 != Afi::BgpLs => {}
                 PathAttribute::Med(_) if !self.advertise_med(origin_type, attributes) => {}
                 PathAttribute::LocalPref(_) => {
                     if !is_ebgp {

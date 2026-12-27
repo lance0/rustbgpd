@@ -21,7 +21,8 @@ vars == <<cache, client, net, ask, out, queue, mgr, pub, late, left>>
 
 Off == 99       \* a timer that does not run
 None == 99      \* no session
-AllBreaks == {<<"stall">>, <<"closed">>, <<"length">>, <<"reset">>, <<"error", 0>>, <<"error", 12>>, <<"error", 13>>}
+AllBreaks == {<<"stall">>, <<"closed">>, <<"length">>, <<"reset">>, <<"conflict">>, <<"changed">>,
+              <<"error", 0>>, <<"error", 2>>, <<"error", 12>>, <<"error", 13>>}
 Rule(name) == name \notin Dropped
 Min(a, b) == IF a < b THEN a ELSE b
 Down(t) == IF t \in {0, Off} THEN t ELSE t - 1
@@ -107,6 +108,20 @@ Break(c) ==
             [] b = <<"reset">> -> /\ client[c].got # None /\ net[c] # <<>> /\ Head(net[c]) # <<"reset">>
                                   /\ \E rest \in {<<>>, net[c]} : net' = [net EXCEPT ![c] = <<<<"reset">>>> \o rest]
                                   /\ UNCHANGED ask
+            \* Unsolicited response or End of Data, or a second response.
+            [] b = <<"conflict">> ->
+                \/ /\ client[c].ph = "wait" /\ client[c].ev # 0
+                   /\ \E k \in {"response", "end"} : Cut(c, <<<<k, client[c].es + 1>>>>)
+                \/ /\ client[c].got # None
+                   /\ Cut(c, <<<<"response", client[c].got + 1>>>>)
+            \* A changed-ID Notify prompts a Reset. The cache can then
+            \* answer No Data even though the client holds an old epoch.
+            [] b = <<"changed">> ->
+                /\ client[c].ph = "wait" /\ client[c].ev # 0 /\ net[c] = <<>>
+                /\ Cut(c, <<<<"notify", client[c].es + 1>>>>)
+            [] b = <<"error", 2>> ->
+                /\ client[c].ph = "fetch" /\ client[c].q = "reset" /\ client[c].ev # 0
+                /\ Cut(c, <<b>>)
             [] OTHER -> Cut(c, <<b>>)
     /\ UNCHANGED <<cache, client, out, queue, mgr, pub, late>>
 
@@ -150,7 +165,7 @@ Disconnect(c, s, flush) ==
 
 \* The draft makes these fatal and requires a flush. Error 0 is the
 \* exception that the README describes.
-Fatal(e) == \/ e[1] = "length"
+Fatal(e) == \/ e[1] \in {"length", "conflict"}
             \/ e[1] = "error" /\ e[2] \notin {0, 2, 4, 12}
 Refused(s, e) ==
     /\ s.ver = 2
@@ -165,6 +180,7 @@ End(c, s, e) ==
         THEN [s |-> [Clean(v) EXCEPT !.ph = "redial", !.timer = 0], ask |-> <<>>, keep |-> FALSE, msg |-> <<>>]
         ELSE Disconnect(c, t, \/ e[1] = "expired"
                               \/ e[1] = "length" /\ Rule("flush-wrong-length")
+                              \/ e[1] = "conflict" /\ Rule("flush-conflict")
                               \/ e[1] = "error" /\ Fatal(e) /\ Rule("flush-fatal-report")
                               \/ zero /\ ~Rule("retain-on-error-0"))
 
@@ -173,7 +189,13 @@ Dial(c, s) ==
         b == IF a.ev # 0 THEN [a EXCEPT !.ver = IF Rule("resume-at-v1") THEN a.ev ELSE 2] ELSE a
         d == IF ProbeDue(b) THEN [b EXCEPT !.ver = 2] ELSE b
         t == IF s.ph = "redial" THEN s ELSE d
-    IN  IF t.exp = 0 \/ ~cache[c].up THEN Disconnect(c, t, FALSE)
+    IN  IF ~cache[c].up THEN Disconnect(c, t, FALSE)
+        ELSE IF t.exp = 0 THEN
+            \* Connected admission completed at expiry. Remove the old
+            \* table and open with Reset on the already connected socket.
+            LET gone == Disconnect(c, t, TRUE)
+                fresh == [gone.s EXCEPT !.ver = t.ver, !.rep = t.rep]
+            IN  [Ask(Fetch(fresh, Query(fresh), FALSE)) EXCEPT !.msg = gone.msg]
         ELSE Ask(Fetch(t, Query(t), FALSE))
 Wake(s) ==
     LET failed == s.ver = 2 /\ s.rep # Off /\ s.exp \notin {0, Off} /\ Rule("rearm-after-probe")
@@ -195,7 +217,7 @@ Commit(c, s, e) ==
 
 Receive(c, s, e) ==
     LET r == [s EXCEPT !.neg = TRUE]
-        voided == s.ph = "fetch" /\ s.q = "serial" /\ Rule("resync-on-error-0")
+        voided == s.ph = "fetch" /\ ((s.q = "serial" /\ Rule("resync-on-error-0")) \/ e = <<"error", 2>>)
     IN  CASE e[1] \in {"closed", "length"} ->
                 IF e[1] = "closed" /\ s.got # None /\ ~Rule("whole-response")
                 THEN Commit(c, s, <<"end", s.got, s.en>>) ELSE End(c, s, e)
@@ -203,9 +225,11 @@ Receive(c, s, e) ==
           [] e[1] = "notify" -> IF s.ph = "fetch" THEN Stay(s)
                                 ELSE Requery(s, IF s.ev # 0 /\ s.es = e[2] THEN Query(s) ELSE "reset")
           [] e[1] = "reset" -> IF s.ph = "wait" THEN Requery(NoEpoch(s), "reset") ELSE StartOver(c, r)
-          [] e[1] \notin {"closed", "length", "error", "notify", "reset"} /\ s.ph = "wait" -> Stay(s)
+          [] e[1] \notin {"closed", "length", "error", "notify", "reset"} /\ s.ph = "wait" ->
+                IF e[1] \in {"response", "end"} /\ s.ev # 0 /\ s.es # e[2]
+                THEN End(c, r, <<"conflict">>) ELSE Stay(s)
           [] e[1] = "response" /\ s.ph = "fetch" ->
-                IF s.got # None THEN End(c, r, <<"violation">>)
+                IF s.got # None THEN End(c, r, IF s.got # e[2] THEN <<"conflict">> ELSE <<"violation">>)
                 ELSE IF s.q = "serial" /\ s.es # e[2] THEN End(c, r, <<"mismatch">>)
                 ELSE Stay([r EXCEPT !.got = e[2]])
           [] e[1] \in {"add", "del"} /\ s.ph = "fetch" ->

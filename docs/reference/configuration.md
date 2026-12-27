@@ -2495,6 +2495,10 @@ Communities (32) also removes the member's
 [route-server control communities](#route-server-control-communities-rfc-7947-232--rfc-8195-rs_control_communities),
 so they have no effect even with `rs_control_communities = true`.
 
+With `[global] honor_blackhole = true`, keep Communities (8) out of the
+effective discard list. Otherwise the filter would remove `BLACKHOLE` before
+the import rule sees it. Check inherited lists as well as neighbor overrides.
+
 Type code 0 and route-safety/framing attributes 1, 2, 3, 6, 7, 14, 15, 17,
 18, 33, and 35 are protected and rejected at config validation. The feature
 requires effective `route_server_client = true`. Malformed attributes already

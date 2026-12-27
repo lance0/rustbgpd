@@ -27,7 +27,7 @@ pub const MPLS_VPN_SAFI: u8 = 128;
 pub const ROUTE_DISTINGUISHER_LEN: usize = 8;
 /// Route Distinguisher length in bits.
 pub const ROUTE_DISTINGUISHER_BITS: u8 = 64;
-/// One MPLS label-stack entry is a 20-bit label, 3-bit TC, and S bit.
+/// One RFC 8277 entry is a 20-bit label, three reserved bits, and the S bit.
 pub const MPLS_LABEL_ENTRY_BITS: u8 = 24;
 /// One MPLS label-stack entry length in octets.
 pub const MPLS_LABEL_ENTRY_LEN: usize = 3;
@@ -35,6 +35,10 @@ pub const MPLS_LABEL_ENTRY_LEN: usize = 3;
 pub const MAX_MPLS_LABEL: u32 = 0x000F_FFFF;
 /// Maximum 3-bit MPLS traffic-class value.
 pub const MAX_MPLS_TRAFFIC_CLASS: u8 = 0x07;
+
+// RFC 8277 §2.2 reserves the TC bits of the last octet in BGP NLRI.
+// Keep the raw MPLS conversion helpers lossless outside the NLRI codec.
+const LABEL_RESERVED_BITS: u8 = 0x0e;
 
 /// VPN address family carried by a VPNv4/VPNv6 NLRI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -77,7 +81,7 @@ impl fmt::Display for VpnAddressFamily {
 pub struct MplsLabelEntry {
     /// The 20-bit MPLS label value.
     pub label: u32,
-    /// The 3-bit traffic-class field.
+    /// The 3-bit traffic-class field. RFC 8277 NLRI decode and encode it as zero.
     pub traffic_class: u8,
     /// Bottom-of-stack bit.
     pub bottom_of_stack: bool,
@@ -615,9 +619,8 @@ pub const VPN_WITHDRAW_COMPATIBILITY: [u8; MPLS_LABEL_ENTRY_LEN] = [0x80, 0x00, 
 /// Per RFC 8277 §2.4 a withdrawn VPN NLRI carries a single 3-octet
 /// compatibility field in the label position — but `GoBGP` (and any stack
 /// without a dedicated withdraw encoder) echoes the announced BOS-terminated
-/// label stack instead, so the label position is dispatched per
-/// the shared `split_withdraw_label_field` dispatch: an exact compatibility value (0x800000 or
-/// 0x000000) is one field, anything else is S-bit-walked like announce mode.
+/// label stack instead. Ignoring reserved bits, 0x800000 and 0x000000
+/// denote one field; other values are S-bit-walked like announce mode.
 /// Labels are ignored either way; decoded entries have an empty `labels` vec.
 ///
 /// # Errors
@@ -888,7 +891,7 @@ pub(crate) fn decode_label_stack(
 
         let raw = (u32::from(value[offset]) << 16)
             | (u32::from(value[offset + 1]) << 8)
-            | u32::from(value[offset + 2]);
+            | u32::from(value[offset + 2] & !LABEL_RESERVED_BITS);
         let label = MplsLabelEntry::from_raw(raw);
         labels.push(label);
         offset += MPLS_LABEL_ENTRY_LEN;
@@ -910,8 +913,8 @@ pub(crate) fn decode_label_stack(
 /// BOS-terminated stack in the label position, and assuming a single field
 /// mis-computes the prefix length (M79: NOTIFICATION 3/10, session reset).
 /// Match `GoBGP`'s own decoder (`MPLSLabelStack.DecodeFromBytes` special-cases
-/// `WITHDRAW_LABEL` 0x800000 and `ZERO_LABEL` 0x000000): an exact
-/// compatibility value is one 3-octet field; anything else is walked like an
+/// `WITHDRAW_LABEL` 0x800000 and `ZERO_LABEL` 0x000000): ignoring reserved
+/// bits, either value is one 3-octet field; anything else is walked like an
 /// announce-mode stack. Residual theoretical ambiguity: a lone non-compat
 /// entry with S=0 is rejected as missing its bottom-of-stack marker —
 /// unreachable from compliant (single compat field) or stack-echoing
@@ -925,7 +928,9 @@ pub(crate) fn split_withdraw_label_field(
     match value.get(..MPLS_LABEL_ENTRY_LEN) {
         // 0x800000 (RFC 8277 §2.4) or 0x000000 (GoBGP's ZERO_LABEL; seen
         // from stacks that zero the withdraw label field).
-        Some([0x80 | 0x00, 0x00, 0x00]) => Ok((MPLS_LABEL_ENTRY_LEN, MPLS_LABEL_ENTRY_BITS)),
+        Some([0x80 | 0x00, 0x00, last]) if last & !LABEL_RESERVED_BITS == 0 => {
+            Ok((MPLS_LABEL_ENTRY_LEN, MPLS_LABEL_ENTRY_BITS))
+        }
         // Echoed announce-mode label stack: S-bit walk. The decoded label
         // values are discarded — withdraw identity is RD/prefix only.
         _ => decode_label_stack(value, total_len_bits, family, field_start)
@@ -999,7 +1004,7 @@ pub(crate) fn encode_label_stack(
         let raw = label.raw_value()?;
         buf.push(((raw >> 16) & 0xFF) as u8);
         buf.push(((raw >> 8) & 0xFF) as u8);
-        buf.push((raw & 0xFF) as u8);
+        buf.push((raw & 0xFF) as u8 & !LABEL_RESERVED_BITS);
     }
     Ok(())
 }

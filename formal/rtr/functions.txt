@@ -1,4 +1,4 @@
-reviewed: a15d7a66ac2eda6c
+reviewed: e5275056e6d3d30c
 crates/rpki/src/rtr_client.rs RtrClient::take_resync_request 2075402846f0adc2
 crates/rpki/src/rtr_client.rs RtrClient::prepare_fresh_connection_attempt adc18fd55ddb2362
 crates/rpki/src/rtr_client.rs RtrClient::v2_reprobe_due 3710590d14df097a
@@ -6,14 +6,16 @@ crates/rpki/src/rtr_client.rs RtrClient::end_session 4fbfc7df5de4570b
 crates/rpki/src/rtr_client.rs RtrClient::should_fallback_to_v1 a2c8ae8102b55f35
 crates/rpki/src/rtr_client.rs RtrClient::select_v1_until_reprobe 0de47d37c06d6505
 crates/rpki/src/rtr_client.rs RtrClient::run_v1_fallback_session 3a089f981ff9236d
-crates/rpki/src/rtr_client.rs RtrClient::handle_disconnected_session d1c2f4eb3e91b7cf
+crates/rpki/src/rtr_client.rs RtrClient::handle_disconnected_session 224bf9991639212f
+crates/rpki/src/rtr_client.rs RtrClient::flush_data b279fec43ac7d8f6
+crates/rpki/src/rtr_client.rs RtrClient::next_pdu 41f22f2c69cacf37
 crates/rpki/src/rtr_client.rs RtrClient::current_query_kind 8443a14746c009e9
 crates/rpki/src/rtr_client.rs RtrClient::commit_end_of_data db404e48a9f2a5a9
-crates/rpki/src/rtr_client.rs RtrClient::run_session 7e94870d312b9443
-crates/rpki/src/rtr_client.rs RtrClient::handle_idle_pdus c125045510b6e6b6
+crates/rpki/src/rtr_client.rs RtrClient::run_session 13af0a6714c8cf13
+crates/rpki/src/rtr_client.rs RtrClient::handle_idle_pdus 140011c7c2d59775
 crates/rpki/src/rtr_client.rs RtrClient::wait_for_next_query 329ccd9d1c2e45ae
-crates/rpki/src/rtr_client.rs RtrClient::fetch_until_end_of_data d9cb29e9a0eeb08b
-crates/rpki/src/rtr_client.rs RtrError::disposition 563215812d0ec6a1
+crates/rpki/src/rtr_client.rs RtrClient::fetch_until_end_of_data a2c1eacc2cf6b4b9
+crates/rpki/src/rtr_client.rs RtrError::disposition 5b935200839c409c
 crates/rpki/src/vrp_manager.rs VrpManager::pending_expiry db071bc064ed3abd
 crates/rpki/src/vrp_manager.rs VrpManager::receive 66f5d1c38acd59db
 crates/rpki/src/vrp_manager.rs VrpManager::record_fault e903833cc8d77872
