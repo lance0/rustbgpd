@@ -1,0 +1,88 @@
+# Older BGP neighbors
+
+These 22 releases exchanged IPv4 and IPv6 unicast routes as members of a
+rustbgpd route server and as clients of a rustbgpd route reflector. The
+manual lab used Linux containers on one Ethernet segment on 2026-12-27.
+It tested the control plane, not forwarding, scale or every release in a series.
+
+## Results by release
+
+**Yes** means the OPENs allowed the feature in this configuration. **–** means
+not offered here, not necessarily absent from the software. Refresh shows
+basic or enhanced. Role means the member offered RS-Client to our RS.
+Add-Path was bidirectional where offered. ENH means the peer offered an IPv6
+next hop for IPv4 unicast. The last column reports route tests, not just OPENs.
+
+| Neighbor | Extended messages | Add-Path | Role | GR / long-lived GR | Refresh | ENH | Other families reflected |
+|---|---|---|---|---|---|---|---|
+| FRR 7.5 | – | Yes | – | Yes / – | Basic | – | VPN, EVPN, FlowSpec |
+| FRR 8.1 | Yes | Yes | – | Yes / – | Enhanced | – | VPN, EVPN, FlowSpec |
+| FRR 8.4, 9.1, 10.0, 10.7.1 | Yes | Yes | Yes | Yes / Yes | Enhanced | – | VPN, EVPN, FlowSpec |
+| BIRD 1.6.8 | Yes | Yes | – | Yes / Yes | Enhanced | – | – |
+| BIRD 2.0.8 | Yes | Yes | – | Yes / Yes | Enhanced | Yes | VPN, FlowSpec |
+| BIRD 2.0.12, 2.13, 2.15, 2.20.1, 3.4.1 | Yes | Yes | Yes | Yes / Yes | Enhanced | Yes | VPN, FlowSpec |
+| GoBGP 2.34.0, 3.0.0, 3.20.0 | – | – | – | Yes / Yes | Basic | Yes | VPN, EVPN, FlowSpec |
+| GoBGP 4.12.0 | Yes | – | – | Yes / Yes | Basic | Yes | VPN, EVPN, FlowSpec |
+| OpenBGPD portable 7.5 | – | – | Yes | Helper / – | Basic | – | VPN |
+| OpenBGPD portable 8.1 | – | – | Yes | Helper / – | Basic | – | VPN, FlowSpec |
+| OpenBGPD portable 9.3 | – | – | Yes | Helper / – | Basic | – | VPN, EVPN, FlowSpec |
+| ExaBGP 4.2.25 | Yes | Yes | – | Yes / – | Limited | – | VPN, EVPN, FlowSpec |
+| ExaBGP 5.0.9 | Yes | Yes | – | Yes / – | Enhanced | – | VPN, EVPN, FlowSpec |
+
+All sessions agreed on 30 seconds and four-octet ASN support. The route
+server used two-octet ASNs; the reflector used AS 4200000001 with AS_TRANS
+in the OPEN. OpenBGPD offered GR without restart families. We checked the
+OPENs and session state, not long-lived expiry, maximum message size,
+multiple paths to one prefix or forwarding over an extended next hop.
+
+## Limits that affect configuration
+
+- BIRD 1.6.8 uses separate IPv4 and IPv6 processes. OpenBGPD 7.5 and 8.1
+  used separate transports on the route server and an explicit IPv6 next hop
+  on the reflector. With automatic selection over IPv4, rustbgpd rejected a
+  loopback IPv6 next hop. [OpenBGPD 8.3 changed interface selection](https://github.com/openbgpd-portable/openbgpd-openbsd/commit/c2fe5102928c).
+- All route-server sessions used GTSM. TCP MD5 worked except in the tested
+  OpenBGPD 7.5 and 8.1 images: TCP did not establish, so those runs omitted
+  MD5. [Portable 8.5 changed MD5 detection on Alpine](https://github.com/openbgpd-portable/openbgpd-portable/commit/5d1c8b0c85).
+- ExaBGP 4.2.25 reset the connection on enhanced refresh without a
+  NOTIFICATION. We disabled refresh for that release and still checked
+  export policy reload. [5.0.0 sends separate refresh markers](https://github.com/Exa-Networks/exabgp/blob/5.0.0/src/exabgp/rib/outgoing.py);
+  5.0.9 stayed connected in the lab.
+- Supply the origin AS when injecting a route into a [transparent route
+  server](../adr/0039-transparent-route-server.md). It does not prepend its
+  own AS. [GoBGP 4.12.0](https://github.com/osrg/gobgp/blob/v4.12.0/pkg/packet/bgp/validate.go)
+  treated an empty eBGP AS path as a withdrawal.
+
+## Repeat the lab
+
+Use Linux x86-64, Docker with IPv6, Python 3.10 or newer and the debug
+binaries. The first run downloads pinned images or builds upstream packages.
+The [driver](../../tests/interop/older-neighbors/run.py) runs outside CI.
+
+```sh
+cargo build --locked --bin rustbgpd --bin rbgp
+python3 -B tests/interop/older-neighbors/run.py
+python3 -B tests/interop/older-neighbors/run.py --full frr7.5
+```
+
+Use `frr`, `bird`, `gobgp`, `openbgp` or `exa` followed by the version above.
+Use `frr10.7` for 10.7.1 and omit GoBGP's final `.0`. The default checks
+BIRD 2.0.12 and FRR 8.4 through policy restoration in both roles.
+
+One neighbor originates 200 prefixes with four MEDs. The other receives
+through rustbgpd. A filter removes 50, the source gets a refresh request
+when offered, and removing the filter restores all 200. `--full` disables
+and enables the source, restarts it with one withdrawal and changed MEDs,
+then restarts rustbgpd normally and with `prepare-restart`. Six 30-step
+histories per role add, replace and delete locally injected routes (seeds
+4711–4722). Each step compares expected prefixes with best, advertised and
+received routes, and checks MED on best routes. ExaBGP's receive events
+stand in for a table. Lowering the family limit to 50 checks the diagnostic
+and Cease 6/1, including AFI, SAFI and limit, inside Hard Reset when negotiated.
+
+For VPNv4, VPNv6, EVPN type 2 and IPv4 and IPv6 FlowSpec, the reflector
+adds, changes and withdraws one route per listed family. With two GoBGP
+clients the lab checks both directions in the receiving tables. For other
+clients it compares the GoBGP input and reflected NLRI and community on the
+wire and checks rustbgpd's table. That does not establish installation at
+the receiver or extend the [stability contract](stability.md).

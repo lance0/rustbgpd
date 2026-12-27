@@ -17,6 +17,10 @@ manual-only rows are called out explicitly.
 
 ## Tested clients
 
+See [Older BGP neighbors](reference/older-neighbors.md) for the manual
+route-server and reflector tests with FRR, BIRD, GoBGP, OpenBGPD and
+ExaBGP, including release-specific configuration limits.
+
 On 2026-12-27 we ran rustbgpd 0.90.4 (`0069a91b9`) on one Ethernet
 segment with Nokia SR Linux 25.10.1 (7220 IXR-D2L), cJunos Evolved
 25.2R1.8-EVO (PTX10002-36QDD) and FRR 10.7.1. These are control-plane
