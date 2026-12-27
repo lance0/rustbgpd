@@ -16302,3 +16302,107 @@ async fn refused_group_move_that_moved_a_gate_is_fully_compensated() {
         "{outcome:?}"
     );
 }
+
+/// `PlanConfigTransaction` and `ApplyConfigTransaction` (`rbgp config apply`)
+/// must refuse a candidate whose live edit conflicts with a restart-required
+/// setting pinned to its running value, naming the restart-waiting setting and
+/// telling the operator to change both with a restart.
+#[tokio::test]
+async fn apply_config_transaction_refuses_pinned_honor_blackhole_with_discard_communities() {
+    let make_toml = |honor_blackhole: bool, extra: &str| {
+        format!(
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+             install_blackhole_discard = true\nhonor_blackhole = {honor_blackhole}\n\
+             [global.telemetry]\nlog_format = \"json\"\n\
+             [[neighbors]]\naddress = \"192.0.2.2\"\nremote_asn = 65002\n\
+             route_server_client = true\n{extra}"
+        )
+    };
+    let current = Config::load_toml_with_diagnostics(&make_toml(true, ""), "current").unwrap();
+    let candidate_toml = make_toml(false, "discard_path_attributes = [8]\n");
+
+    let (rib_tx, rib_rx) = mpsc::channel(16);
+    let (_query_tx, query_rx) = mpsc::channel(1);
+    let rib_task = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new()).run(),
+    );
+    let (peer_tx, peer_rx) = mpsc::channel(16);
+    let (_internal_tx, internal_rx) = mpsc::channel(1);
+    let peer_manager = crate::peer_manager::PeerManager::new_with_config(
+        peer_rx,
+        internal_rx,
+        current.global.asn,
+        current.global.router_id.parse().unwrap(),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx.clone(),
+        None,
+        None,
+        current,
+    );
+    let peer_task = tokio::spawn(peer_manager.run());
+
+    let planned = plan_candidate(&peer_tx, candidate_toml.clone(), String::new(), true)
+        .await
+        .expect("planner must return a plan");
+    assert_eq!(planned.status, RuntimeConfigTransactionStatus::Rejected);
+    assert_eq!(planned.supported_sections, Vec::<String>::new());
+    let expected = [
+        "honor_blackhole",
+        "waits for a restart",
+        "Communities (8)",
+        "change both with a restart",
+    ];
+    assert!(
+        planned.unsupported_sections.iter().any(|section| {
+            section.starts_with("reload.validate:")
+                && expected.iter().all(|detail| section.contains(detail))
+        }),
+        "{:?}",
+        planned.unsupported_sections
+    );
+    for detail in expected {
+        assert!(
+            planned.human_text.contains(detail),
+            "{}",
+            planned.human_text
+        );
+    }
+    assert!(
+        !planned
+            .human_text
+            .contains("To apply the rest now, keep their running values"),
+        "{}",
+        planned.human_text
+    );
+
+    let (config_tx, mut config_rx) = mpsc::channel(4);
+    let controller = ConfigTransactionController::new(
+        deps_value(None, peer_tx.clone(), Some(config_tx), Vec::new()),
+        BgpMetrics::new(),
+    );
+    let response = controller
+        .apply(proto::ApplyConfigTransactionRequest {
+            candidate_toml,
+            expected_runtime_snapshot_token: planned.runtime_snapshot_token,
+            comment: String::new(),
+            confirm_timeout_seconds: 0,
+            confirm_id: String::new(),
+            client_request_id: "pinned-honor-blackhole-discard-8".to_string(),
+        })
+        .await
+        .expect("rejected plan returns an explicit Rejected apply response");
+    assert_eq!(
+        response.status,
+        proto::ConfigTransactionPlanStatus::Rejected as i32,
+        "{response:?}"
+    );
+    assert_eq!(response.committed_sections, Vec::<String>::new());
+    assert!(config_rx.try_recv().is_err(), "must not persist");
+
+    peer_tx.send(PeerManagerCommand::Shutdown).await.unwrap();
+    peer_task.await.unwrap();
+    drop(rib_tx);
+    rib_task.await.unwrap();
+}

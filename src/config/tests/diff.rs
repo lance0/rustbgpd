@@ -3607,3 +3607,75 @@ fn whole_config_passes_read_each_neighbor_for_the_cluster_id_at_most_once() {
         ([2 * (8 + 1), 0, 0, 0, 0, 0], [2 * (32 + 1), 0, 0, 0, 0, 0])
     );
 }
+
+#[test]
+fn diff_config_refuses_pinned_honor_blackhole_with_discard_communities() {
+    let old = parse(
+        r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+install_blackhole_discard = true
+honor_blackhole = true
+
+[global.telemetry]
+log_format = "json"
+
+[[neighbors]]
+address = "192.0.2.2"
+remote_asn = 65002
+route_server_client = true
+"#,
+    )
+    .unwrap();
+    let new = parse(
+        r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+install_blackhole_discard = true
+honor_blackhole = false
+
+[global.telemetry]
+log_format = "json"
+
+[[neighbors]]
+address = "192.0.2.2"
+remote_asn = 65002
+route_server_client = true
+discard_path_attributes = [8]
+"#,
+    )
+    .unwrap();
+
+    let diff = super::diff_config(&old, &new);
+    let error = diff
+        .reload_validation_error
+        .as_deref()
+        .expect("pinned honor_blackhole + discard_path_attributes = [8] must fail validation");
+    for detail in [
+        "honor_blackhole",
+        "waits for a restart",
+        "Communities (8)",
+        "change both with a restart",
+    ] {
+        assert!(error.contains(detail), "expected {detail:?} in {error:?}");
+    }
+    assert!(matches!(
+        &diff.sighup_route,
+        super::SighupReloadRoute::Rejected { reasons }
+            if reasons.iter().any(|reason| reason.starts_with("reload.validate:"))
+    ));
+    let rendered = super::format_config_diff(&diff);
+    assert!(
+        !rendered.contains("Reload-applied changes:"),
+        "refused candidate must not list reload-applied changes: {rendered}"
+    );
+    assert!(rendered.contains("reload.validate"), "{rendered}");
+
+    let json = super::config_diff_json_value(&diff);
+    assert_eq!(json["reload_applied"], serde_json::json!({}));
+    assert_eq!(json["sighup_reload"]["route"], "rejected");
+}

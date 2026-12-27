@@ -988,7 +988,9 @@ What happens:
 1. The daemon re-reads the TOML config file and its `.rpol` and dataset
    files from disk, pins restart-required fields to the live values, and
    classifies the candidate before any credential, listener, session, or
-   catalog effect. `rustbgpd --diff` and `rbgp config diff` print the route
+   catalog effect. A live edit that conflicts with a pinned field refuses the
+   reload: make both changes with a restart. `rustbgpd --diff` and
+   `rbgp config diff` print the route
    for changes visible to the config diff as `SIGHUP reload route`. The diff
    reports dataset bindings; SIGHUP also checks staged dataset contents and
    loader errors when choosing the actual route.
