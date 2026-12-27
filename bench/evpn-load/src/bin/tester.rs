@@ -10,7 +10,7 @@
 
 #![deny(clippy::all)]
 #![warn(clippy::pedantic)]
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
@@ -596,11 +596,6 @@ fn chunk_end(start: u32, count: u32, chunk_size: u32) -> u32 {
 
 fn scheduled_within_deadline(events: u64, rate: u32, total: Duration) -> bool {
     pacing_offset(events, rate) <= total
-}
-
-#[allow(dead_code)]
-fn _unused_ipaddr() -> IpAddr {
-    IpAddr::V4(Ipv4Addr::UNSPECIFIED)
 }
 
 #[cfg(test)]

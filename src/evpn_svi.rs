@@ -133,13 +133,7 @@ impl EvpnSviHandle {
     /// Replace the effective L2VNI table the SVI task uses for
     /// dataplane-report reconciliation. Returns `false` if the actor
     /// has already exited.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "ADR-0063 coordinator wiring will call this command; this slice adds the actor command surface first"
-        )
-    )]
+    #[cfg(test)]
     #[must_use]
     pub fn replace_evpn_instances(&self, instances: Arc<EvpnInstanceTable>) -> bool {
         self.runtime_control().replace_evpn_instances(instances)

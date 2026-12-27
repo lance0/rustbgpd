@@ -1,7 +1,7 @@
 //! [`InMemoryDataplane`] — the test fake.
 //!
-//! Implements [`Dataplane`] without touching netlink. Phase 3's
-//! reconcile actor tests drive this implementation end-to-end:
+//! Implements [`Dataplane`] without touching netlink. The reconcile
+//! actor tests drive this implementation end-to-end:
 //!
 //! - kernel state lives in a `Mutex<KernelSnapshot>` the test can
 //!   pre-load with foreign entries before the actor starts;
@@ -11,7 +11,7 @@
 //! - kernel events are pumped through an mpsc the test owns.
 //!
 //! This is the fake the `compute_diff` tests don't need (those are
-//! pure), but Phase 3 will need to drive a complete actor lifecycle.
+//! pure); the actor lifecycle tests use it directly.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::collections::{HashMap, VecDeque};

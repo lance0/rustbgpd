@@ -2006,10 +2006,6 @@ impl Config {
     /// rooted in `runtime_state_dir` keeps ownership, deployment, and marker
     /// binding unambiguous. No boot-side restore exists yet.
     #[must_use]
-    #[allow(
-        dead_code,
-        reason = "wired by the shutdown warm-checkpoint coordinator"
-    )]
     pub fn warm_bundle_dir(&self) -> PathBuf {
         self.runtime_state_dir().join("warm-bundle-v1")
     }
@@ -3617,28 +3613,27 @@ pub struct ConfigDiff {
     pub mrt_changed: bool,
     pub mrt_changes: Vec<FieldChange>,
     /// `[[evpn_instances]]` blocks added/removed/modified between old and
-    /// new. Surfaced as restart-required today — the Phase-2 foundation
-    /// slice has no SIGHUP reconcile path; mutation lands with kernel
-    /// reconciliation. Flagging here ensures `--diff` operators don't
-    /// silently miss schema edits.
+    /// new. Classified by [`Self::evpn_runtime_change_class`]: supported
+    /// ADR-0063 shapes hot-apply through the EVPN runtime coordinator,
+    /// while rejected shapes are restart-required.
     pub evpn_instances_changed: bool,
     /// `[[evpn_ip_vrfs]]` blocks added/removed/modified between old
-    /// and new. Gate 9's foundation slice validates this schema at
-    /// startup but has no runtime swap/reconcile surface, so edits are
-    /// restart-required and must remain visible across SIGHUPs.
+    /// and new. Classified by [`Self::evpn_runtime_change_class`]:
+    /// supported ADR-0063 shapes hot-apply through the EVPN runtime
+    /// coordinator, while identity changes and rejected shapes are
+    /// restart-required.
     pub evpn_ip_vrfs_changed: bool,
-    /// `[[ethernet_segments]]` blocks added/removed/modified between
-    /// old and new. The segment orchestrator resolves this table once
-    /// at startup, so edits are restart-required until a runtime swap
-    /// surface exists.
+    /// `[[ethernet_segments]]` blocks added/removed/modified between old
+    /// and new. Classified by [`Self::evpn_runtime_change_class`]:
+    /// supported ADR-0063 shapes hot-apply through the EVPN runtime
+    /// coordinator, while rejected shapes are restart-required.
     pub ethernet_segments_changed: bool,
     /// `[evpn_core_isolation]` changed (ADR-0140). Hot-applied through the
     /// EVPN runtime commit, which republishes the hold's configuration.
     pub evpn_core_isolation_changed: bool,
-    /// `[managed_netdevs]` changed. ADR-0091 v1 reads this table at
-    /// startup and reports status from the Linux dataplane actor; live
-    /// lifecycle changes are restart-required until the managed-netdev
-    /// executor lands.
+    /// `[managed_netdevs]` changed. ADR-0091 resolves this table at
+    /// startup and reconciles it through the Linux dataplane actor; live
+    /// lifecycle changes are restart-required.
     pub managed_netdevs_changed: bool,
     /// `[security.grpc]` (enforcement mode / principal roles) changed.
     /// The authorization context is built once per listener at startup,
@@ -4114,15 +4109,12 @@ impl ConfigDiff {
             || self.flowspec_changed
     }
 
-    /// Changes detected but not applied by current SIGHUP. Empty
-    /// post the policy / peer-group / chain reload work — kept on
-    /// the public surface as a stable predicate so external diff
-    /// consumers don't break, and as a hook for future "detected but
-    /// not yet applied" buckets (e.g., when a future TOML field
-    /// lands ahead of its reload wiring).
+    /// Changes detected but not applied by current SIGHUP. Always false
+    /// since the policy, peer-group, and chain reload work; kept on the
+    /// public surface as a stable predicate for external diff consumers.
     #[expect(
         clippy::unused_self,
-        reason = "method preserved on the public surface for external --diff consumers; will gain logic when a future field lands ahead of its reload wiring"
+        reason = "method preserved on the public surface for external --diff consumers"
     )]
     pub const fn has_informational_changes(&self) -> bool {
         false

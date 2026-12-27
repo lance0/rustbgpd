@@ -83,11 +83,10 @@
 //!
 //! # Sticky bit (RFC 7432 §15.4)
 //!
-//! [`OriginationAction::Inject::sticky`] is plumbed through but the
-//! operator-facing static-MAC config schema is deferred to a follow-up
-//! ADR. Phase A keeps the field wire-correct so tests can exercise it;
-//! the daemon driver in Phase C always passes `sticky = false` until
-//! that schema lands.
+//! [`OriginationAction::Inject::sticky`] is set from the instance's
+//! operator-facing `sticky_macs` list (ADR-0056); the daemon resolves
+//! that config onto `EvpnInstance` and passes the per-MAC bit on each
+//! local MAC/IP origination.
 //!
 //! # Withdraw key
 //!

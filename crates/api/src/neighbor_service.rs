@@ -2169,7 +2169,7 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
             crate::list_page::decode_string_cursor,
         )?;
         // Query the current dynamic neighbor ranges from PeerManager.
-        // For now, return the ranges configured in the running config.
+        // Return the ranges configured in the running config.
         let ranges = peer_manager_read(&self.peer_mgr_tx, |reply| {
             PeerManagerCommand::ListDynamicRanges { reply }
         })

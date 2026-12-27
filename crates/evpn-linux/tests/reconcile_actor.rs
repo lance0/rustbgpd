@@ -1590,8 +1590,8 @@ async fn shutdown_drain_preserves_foreign_static_entry() {
     // and we asserted the foreign survival pre-drain. The structural
     // guarantee in compute_diff + apply ensures the drain itself only
     // touches owned keys, so post-drain it still survives — the
-    // explicit kernel inspection after shutdown is a separate
-    // architectural check we leave to phase 4's netns test.)
+    // explicit kernel inspection after shutdown lives in the netns
+    // tests.)
 }
 
 // 5. Periodic full dump fires on the configured cadence and produces

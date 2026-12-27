@@ -137,7 +137,7 @@ pub struct Config {
     #[serde(default)]
     pub mrt: Option<MrtConfig>,
     /// Local EVPN instances on this VTEP. Empty by default — only set
-    /// when this daemon is acting as a leaf VTEP (Phase 2). Route
+    /// when this daemon is acting as a leaf VTEP. Route
     /// reflector deployments leave this list empty; reflection has no
     /// dependency on local EVI state.
     #[serde(default)]
@@ -3477,9 +3477,7 @@ pub struct AsPathPrependConfig {
 ///
 /// This is the *operator-facing* shape; resolution into the runtime
 /// [`rustbgpd_evpn::EvpnInstance`] domain type happens in
-/// [`Config::resolve_evpn_instances`]. Phase-2 fields (e.g. inbound
-/// MAC-mobility knobs, IRB router-mac) will be added here without
-/// reshaping the existing surface.
+/// [`Config::resolve_evpn_instances`].
 ///
 /// Field semantics:
 ///
@@ -3646,9 +3644,9 @@ pub struct EvpnInstanceConfig {
 ///   MAC. `aa:bb:cc:dd:ee:ff` form.
 /// - `vrf_device` — Linux VRF device name. Observe-only.
 /// - `l3vxlan_device` — Linux L3 VXLAN device name. Observe-only.
-/// - `table_id` — VRF route table id. The follow-on Linux readiness
-///   probe will cross-check it against `vrf_device`'s
-///   `IFLA_VRF_TABLE`. Observe-only.
+/// - `table_id` — VRF route table id. Cross-checked against
+///   `vrf_device`'s `IFLA_VRF_TABLE` by the Linux readiness probe.
+///   Observe-only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EvpnIpVrfConfig {

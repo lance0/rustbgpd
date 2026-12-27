@@ -803,11 +803,11 @@ pub struct KernelFloodEntry {
 
 /// Coarse-grained FDB-entry ownership flags.
 ///
-/// The Phase 4 netlink impl populates these from the netlink
+/// The netlink implementation populates these from the netlink
 /// `NeighbourFlags` (`NTF_*`) and `NeighbourState` (`NUD_*`) fields.
-/// Phase 2 wires only what the diff loop reads. Each field maps 1:1 to
-/// a kernel flag bit, so refactoring into a state enum would lose the
-/// direct correspondence we need at the netlink boundary.
+/// Each field maps 1:1 to a kernel flag bit, so refactoring into a
+/// state enum would lose the direct correspondence we need at the
+/// netlink boundary.
 #[allow(
     clippy::struct_excessive_bools,
     reason = "FDB flags mirror independent kernel flag bits"
