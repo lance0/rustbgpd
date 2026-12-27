@@ -1603,16 +1603,25 @@ impl DatasetPair {
         pair
     }
 
+    fn move_to_next(&mut self, members: std::ops::Range<usize>) -> usize {
+        let next = self.next.clone();
+        self.move_to(&next, members)
+    }
+
     /// Move `members` in one batch, then the ones that it hands back in the
     /// paced walk. Returns how many it handed back.
-    fn move_to_next(&mut self, members: std::ops::Range<usize>) -> usize {
+    fn move_to(
+        &mut self,
+        chain: &rustbgpd_policy::PolicyChain,
+        members: std::ops::Range<usize>,
+    ) -> usize {
         let replacements = |peers: Vec<PeerId>| {
             peers
                 .into_iter()
                 .map(|peer| crate::PeerExportPolicyReplacement {
                     original_registration: None,
                     peer,
-                    export_policy: Some(self.next.clone()),
+                    export_policy: Some(chain.clone()),
                 })
                 .collect()
         };
@@ -1637,23 +1646,31 @@ impl DatasetPair {
         handed_back
     }
 
-    /// List the first route in the dataset, or none. The returned swap is for
-    /// the re-evaluation.
+    /// List the first route in the dataset, or none.
     fn publish(&self, listed: bool) -> crate::DatasetSwap {
+        self.publish_prefixes(&[Prefix::V4(prefix(1, 0))][..usize::from(listed)])
+    }
+
+    /// List `prefixes` in the dataset. The returned swap is for the
+    /// re-evaluation.
+    fn publish_prefixes(&self, prefixes: &[Prefix]) -> crate::DatasetSwap {
         use rustbgpd_policy::datasets::DatasetData;
         use rustbgpd_policy::sets::{PrefixSet, PrefixSetEntry};
         let prior = self.dataset.pin();
-        let first = PrefixSetEntry {
-            prefix: Prefix::V4(prefix(1, 0)),
-            ge: None,
-            le: None,
-        };
+        let entries = prefixes.iter().copied().map(PrefixSetEntry::exact);
         self.dataset
-            .refresh(DatasetData::Prefix(PrefixSet::new(listed.then_some(first))))
+            .refresh(DatasetData::Prefix(PrefixSet::new(entries)))
             .expect("changed contents");
         crate::DatasetSwap {
             handle: Arc::clone(&self.dataset),
             prior,
+        }
+    }
+
+    /// Bring the routes that each client holds up to date.
+    fn read(&mut self, clients: &mut [HashSet<Prefix>]) {
+        for (receiver, held) in self.receivers.iter_mut().zip(clients) {
+            read_held(receiver, held);
         }
     }
 
@@ -1740,63 +1757,120 @@ fn a_batch_shares_a_refreshed_table_only_after_its_reevaluation() {
     }
 }
 
+fn read_held(receiver: &mut mpsc::Receiver<OutboundRouteUpdate>, held: &mut HashSet<Prefix>) {
+    while let Ok(update) = receiver.try_recv() {
+        for (prefix, _) in update.unicast_withdrawals() {
+            held.remove(prefix);
+        }
+        held.extend(update.announce.iter().map(|route| route.prefix));
+    }
+}
+
 /// A table whose dataset is refreshed while best-path selection is held, or
 /// between two pages of the release, is shared again once the release is done:
 /// no later batch walks the table for each member. Until then its rows can be
-/// older, so no batch shares it. A hold of a family that the table does not
-/// have changes nothing.
+/// older, so no batch shares it, nor moves clients `back` from it to a table
+/// without a dataset. A hold of a family that the table does not have changes
+/// nothing.
 #[test]
 fn a_table_refreshed_in_a_hold_is_shared_after_the_release() {
     const IPV4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
     const IPV6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
     const PAGE: usize = RESIDUAL_ROWS / 4;
     crate::loc_rib::TEST_PAGE_ROWS.set(PAGE);
-    let measure = |size: usize, held: (Afi, Safi), pages: Option<usize>| {
+    let all: HashSet<_> = (0..RESIDUAL_ROWS)
+        .map(|index| Prefix::V4(prefix(1, index)))
+        .collect();
+    let measure = |size: usize, held: (Afi, Safi), pages: Option<usize>, back: bool| {
         let mut pair = DatasetPair::new(6 + size);
-        assert_eq!(pair.move_to_next(0..2), 0);
+        let target = if back {
+            assert_eq!(pair.move_to_next(2..6 + size), 0);
+            ResidualArm::MixedDestinations.chain(DATASET_OLD)
+        } else {
+            assert_eq!(pair.move_to_next(0..2), 0);
+            pair.next.clone()
+        };
         let mut pair = pair.hold(held);
+        let mut clients = vec![all.clone(); 6 + size];
+        let mut released = HashSet::new();
         if let Some(pages) = pages {
+            // The release sends each row again, under the old contents for
+            // the first `pages` pages.
+            let source = external();
+            let mut update = routes_from(source, 0, 1, RESIDUAL_ROWS);
+            if let RibUpdate::RoutesReceived { announced, .. } = &mut update {
+                for route in announced {
+                    crate::attr_set::AttrSet::edit(&mut route.attributes, |attributes| {
+                        attributes.push(PathAttribute::Med(7));
+                    });
+                }
+            }
+            pair.manager.handle_update(update);
+            drain_route_chunks(&mut pair.manager);
+            read_held(&mut pair.receivers[0], &mut released);
+            released.clear();
             pair.manager.expire_selection_deferral();
-            // The first `pages` pages of rows go out under the old contents.
-            let staged = || {
-                let work = slice_timing::group_work();
-                work.get("group_staged_key").copied().unwrap_or(0)
-            };
-            let until = staged() + pages * PAGE;
-            while staged() < until || pair.manager.release_delivery_pending() {
+            while released.len() < pages * PAGE {
                 pair.manager.advance_unicast_release();
-                assert!(pair.manager.unicast_release_in_progress(held.0));
+                read_held(&mut pair.receivers[0], &mut released);
             }
             assert!(pair.manager.unicast_release_in_progress(held.0));
+            assert_eq!(released.len(), pages * PAGE);
         }
-        let swap = pair.publish(true);
+        // Deny a route on each side of the pause.
+        let denied = [
+            (released.iter().min()).or(all.iter().min()),
+            all.difference(&released).max(),
+        ];
+        let denied = denied.map(|prefix| *prefix.unwrap());
+        let swap = pair.publish_prefixes(&denied);
         pair.reevaluate(Some(swap));
         if held == IPV4 {
-            assert_eq!(pair.move_to_next(2..4), 2, "held: {pages:?}");
+            let context = format!("{pages:?} back: {back}");
+            assert_eq!(pair.move_to(&target, 2..4), 2, "held: {context}");
             pair.manager.expire_selection_deferral();
-            assert_eq!(pair.move_to_next(4..6), 2, "in release: {pages:?}");
+            assert_eq!(pair.move_to(&target, 4..6), 2, "in release: {context}");
             drain_unicast_release(&mut pair.manager);
-            drain_resync_ticks(&mut pair.manager);
+            // A client that was moved alone gets its next answer once it has
+            // read the one before.
+            for _ in 0..4 {
+                pair.read(&mut clients);
+                drain_resync_ticks(&mut pair.manager);
+            }
         }
         let mut handed_back = 0;
-        let work = checkpoints_in(|| handed_back = pair.move_to_next(6..6 + size))[ALL];
+        let work = checkpoints_in(|| handed_back = pair.move_to(&target, 6..6 + size))[ALL];
+        let mut want = all.clone();
+        if !back {
+            want.retain(|prefix| !denied.contains(prefix));
+        }
+        pair.read(&mut clients);
         let group = pair.manager.grouped_member_of(member(0));
         // The other hold goes on, and the four clients before keep their policy.
         for at in (0..6 + size).filter(|at| held == IPV4 || !(2..6).contains(at)) {
+            let context = format!("{held:?} {pages:?} back: {back} {at}");
             assert_eq!(pair.manager.grouped_member_of(member(at)), group);
             let count = pair.manager.grouped_advertised_count(member(at));
-            assert_eq!(count, Some(RESIDUAL_ROWS - 1), "{held:?} {pages:?} {at}");
+            assert_eq!(count, Some(want.len()), "{context}");
+            assert!(clients[at] == want, "{context}");
         }
         (work, handed_back)
     };
     for (held, pages) in [(IPV6, None), (IPV4, None), (IPV4, Some(0)), (IPV4, Some(2))] {
-        let (small, large) = (measure(SMALL, held, pages), measure(LARGE, held, pages));
-        // LOAD-BEARING: a resync of its own costs a member the whole table.
-        assert!(
-            large.0 - small.0 < (LARGE - SMALL) * RESIDUAL_ROWS / 4,
-            "{held:?} {pages:?}: each member walks the table: {small:?} -> {large:?}"
-        );
-        assert_eq!((small.1, large.1), (0, 0), "{held:?} {pages:?}");
+        for back in [false, true] {
+            let [small, large] = [SMALL, LARGE].map(|size| measure(size, held, pages, back));
+            // LOAD-BEARING: a resync of its own costs a member the whole table.
+            assert!(
+                large.0 - small.0 < (LARGE - SMALL) * RESIDUAL_ROWS / 4,
+                "{held:?} {pages:?} back: {back}: each member walks the table: \
+                 {small:?} -> {large:?}"
+            );
+            assert_eq!(
+                (small.1, large.1),
+                (0, 0),
+                "{held:?} {pages:?} back: {back}"
+            );
+        }
     }
 }
 

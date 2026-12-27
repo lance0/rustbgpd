@@ -697,6 +697,35 @@ impl RibManager {
         self.apply_group_replay_counters(peer, gid, family, [false; 2]);
     }
 
+    /// [`Self::apply_group_join_counters`] for only the unicast `prefixes`.
+    pub(in crate::manager) fn apply_group_recovery_counters(
+        &mut self,
+        peer: PeerId,
+        gid: usize,
+        prefixes: &[Prefix],
+    ) {
+        let Some(group) = self.group_ribs.get(&gid) else {
+            return;
+        };
+        let mut rows = Vec::new();
+        for prefix in prefixes {
+            self.replacement_checkpoint(false);
+            if let Some(adv) = group.adv_entry(peer, prefix, 0) {
+                bump_counter_row(&mut rows, adv.policy_label, PolicyAction::Permit);
+            }
+            let Some(denials) = group.policy_filtered.get(prefix) else {
+                continue;
+            };
+            for (&(source, _), denial) in denials.iter() {
+                self.replacement_checkpoint(false);
+                if source != peer {
+                    bump_counter_row(&mut rows, denial.label.as_ref(), PolicyAction::Deny);
+                }
+            }
+        }
+        self.bump_export_counters(peer, &rows);
+    }
+
     pub(in crate::manager) fn apply_group_replay_counters(
         &mut self,
         peer: PeerId,
