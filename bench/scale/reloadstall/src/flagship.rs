@@ -303,8 +303,10 @@ impl Table {
             } else if self.returning && !self.complete(ctx, i) {
                 fail(format!("peer {i}: incomplete returning table at EOR"))
             }
+            if !self.eor {
+                self.excused = Some(Instant::now());
+            }
             self.eor = true;
-            self.excused = Some(Instant::now());
             return;
         }
         let n = ctx.totals[0];
@@ -723,6 +725,24 @@ async fn replayed(ctx: &Ctx) {
     .await;
 }
 
+/// Let paused readers read again. Their own 5 s start here, not at the end of
+/// their replay: that may take up to 60 s, which would hide a late change.
+async fn resume(ctx: &Ctx, readers: [usize; 2]) {
+    let readers = readers.map(|i| &ctx.obs[i]);
+    excuse(readers);
+    let since = Instant::now();
+    for ob in readers {
+        ob.reader_pacing.send_replace(ReaderPacing::default());
+    }
+    promptly("IPv6 withdrawal after a pause", since, || {
+        readers
+            .iter()
+            .all(|ob| ob.live.lock().unwrap().v6.is_none())
+    })
+    .await;
+    replayed(ctx).await;
+}
+
 pub(super) async fn round(ctx: &Arc<Ctx>, stubs: &mut [Stub], round: u32) {
     ROUND.store(round, Ordering::Release);
     SLOWEST_US.store(0, Ordering::Relaxed);
@@ -782,17 +802,7 @@ pub(super) async fn round(ctx: &Arc<Ctx>, stubs: &mut [Stub], round: u32) {
         (0..ctx.obs.len()).all(|i| readers.contains(&i) || gone6(i))
     })
     .await;
-    for i in readers {
-        ctx.obs[i]
-            .reader_pacing
-            .send_replace(ReaderPacing::default());
-    }
-    replayed(ctx).await;
-    excuse(readers.map(|i| &ctx.obs[i]));
-    promptly("IPv6 withdrawal after a pause", Instant::now(), || {
-        readers.into_iter().all(gone6)
-    })
-    .await;
+    resume(ctx, readers).await;
     let prefix = base_prefix6(u32::from(plant("ipv6")));
     V6_LIVE.store(true, Ordering::Release);
     let source = &stubs[V6_SOURCE as usize];
@@ -841,6 +851,54 @@ mod tests {
         assert_eq!(lateness(at(0), at(9), at(6)), Duration::ZERO);
         // A churner never receives its own block.
         assert_eq!(lateness(at(0), at(0), None), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_refresh_end_of_rib_forgives_no_late_change() {
+        let ctx = crate::tests::finish_test_ctx();
+        let Message::Update(eor) = withdraw_msg(&[]) else {
+            unreachable!("an End-of-RIB is an UPDATE")
+        };
+        let eor = eor.parse(true, false, &[]).unwrap();
+        let mut table = Table::new(&ctx, 1, false);
+        table.excused = None;
+        table.apply(&ctx, 1, &eor, true);
+        let first = table.excused;
+        assert!(first.is_some(), "the first table is the receiver's own");
+        let mut replay = Bits::new(ctx.totals[0]);
+        for k in (0..ctx.totals[0]).filter(|&k| k != 1) {
+            table.present.set(k as usize, true);
+            replay.set(k as usize, true);
+        }
+        table.replay = Some(replay);
+        table.inside = true;
+        table.apply(&ctx, 1, &eor, true);
+        assert!(!table.inside);
+        assert_eq!(table.excused, first);
+    }
+
+    #[tokio::test]
+    async fn a_paused_reader_is_timed_from_its_resume() {
+        let ctx = crate::tests::finish_test_ctx();
+        let reader = Arc::clone(&ctx);
+        {
+            let mut table = ctx.obs[1].live.lock().unwrap();
+            table.v6 = Some(0);
+            table.replay = Some(Bits::new(ctx.totals[0]));
+        }
+        // The withdrawal comes 200 ms after the resume, then the replay ends.
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            reader.obs[1].live.lock().unwrap().v6 = None;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            reader.obs[1].live.lock().unwrap().replay = None;
+        });
+        let start = Instant::now();
+        resume(&ctx, [1, 7]).await;
+        task.await.unwrap();
+        let late = ctx.obs[1].live.lock().unwrap().excused.unwrap() - start;
+        assert!(late < Duration::from_millis(200), "excused {late:?}");
+        assert!(SLOWEST_US.load(Ordering::Relaxed) >= 200_000);
     }
 
     #[test]

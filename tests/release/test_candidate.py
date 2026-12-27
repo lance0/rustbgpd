@@ -112,15 +112,20 @@ class CandidateTests(unittest.TestCase):
             subprocess.run(["git", *args], check=True)
         head = candidate.output("git", "-C", str(repo), "rev-parse", "HEAD")
 
-        def recorded(run_dir=self.root / "run"):
+        def recorded(run_dir=self.root / "run", start="."):
             return candidate.output("bash", "-c", 'source tests/soak/flagship-lifecycle.sh; REPO_ROOT="$1"; '
-                                    'RUN_DIR="$2"; soak_source_commit', "bash", str(repo), str(run_dir))
+                                    'RUN_DIR="$2"; cd "$1/$3"; soak_source_commit', "bash", str(repo),
+                                    str(run_dir), start)
         self.assertEqual(recorded(), head)
         # The run's own directory may be in the checkout; any other new file counts.
         own = repo / "out" / "run"
         own.mkdir(parents=True)
         (own / "soak.log").touch()
         self.assertEqual(recorded(own), head)
+        for run_dir, start in (("out/run", "."), ("./out/run/", "."), ("run", "out"), ("../run", "out/run")):
+            self.assertEqual(recorded(run_dir, start), head, (run_dir, start))
+        for run_dir, start in (("run", "."), (".", "."), ("../run", "."), ("", "out")):
+            self.assertEqual(recorded(run_dir, start), head + "-untracked", (run_dir, start))
         self.assertEqual(recorded(), head + "-untracked")
         (repo / "build.rs").touch()
         self.assertEqual(recorded(own), head + "-untracked")
