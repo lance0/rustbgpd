@@ -3919,9 +3919,10 @@ async fn l2_moved_instance_leaves_no_rows() {
             )
             .await;
             foreign(&other, "add");
-            let mut monitor = Command::new("bridge")
+            let mut monitor = tokio::process::Command::new("bridge")
                 .args(["monitor", "fdb"])
-                .stdout(std::fs::File::create(&log).unwrap())
+                .stdout(std::fs::File::create_new(&log).unwrap())
+                .kill_on_drop(true)
                 .spawn()
                 .unwrap();
             after_refusal(&format!("{case}: silent monitor"), || monitor_read(&first)).await;
@@ -3930,9 +3931,9 @@ async fn l2_moved_instance_leaves_no_rows() {
             actor.intent_tx.send(intent).unwrap();
             let _ = actor.refused(2, "fdb").await;
             after_refusal(&format!("{case}: slow monitor"), || monitor_read(&last)).await;
-            monitor.kill().unwrap();
-            monitor.wait().unwrap();
+            monitor.kill().await.unwrap();
             let changes = std::fs::read_to_string(&log).unwrap();
+            std::fs::remove_file(&log).unwrap();
             assert!(changes.contains("Deleted "), "{case}: {changes}");
             // The flood row of a device with one VNI doesn't depend on the VLAN.
             let kept = to
@@ -3963,8 +3964,6 @@ async fn l2_moved_instance_leaves_no_rows() {
             }
         }
     }
-
-    std::fs::remove_file(&log).unwrap();
 
     // Another program's row that replaced ours just before the reload stays.
     let actor = RefusalActor::spawn().await;
