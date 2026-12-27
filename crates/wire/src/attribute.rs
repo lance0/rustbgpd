@@ -8453,6 +8453,51 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn prohibited_as_set_does_not_hide_an_independent_error() {
+        // Only a second report of the same segment is coalesced.
+        for (name, flags, value, expected) in [
+            (
+                "flags conflict",
+                attr_flags::OPTIONAL,
+                &[1, 1, 0, 0, 0xFD, 0xEA][..],
+                update_subcode::ATTRIBUTE_FLAGS_ERROR,
+            ),
+            (
+                "AS 0 in the set",
+                attr_flags::TRANSITIVE,
+                &[1, 1, 0, 0, 0, 0][..],
+                update_subcode::MALFORMED_AS_PATH,
+            ),
+            (
+                "truncated sequence after the set",
+                attr_flags::TRANSITIVE,
+                &[1, 1, 0, 0, 0xFD, 0xEA, 2, 2, 0, 0][..],
+                update_subcode::MALFORMED_AS_PATH,
+            ),
+        ] {
+            let wire = attr_bytes(flags, attr_type::AS_PATH, value);
+            let decoded = decode_path_attributes_revised(&wire, true, false, &[]).unwrap();
+            let [set, independent] = decoded.malformed.as_slice() else {
+                panic!("{name}: expected both causes, got {:?}", decoded.malformed);
+            };
+            assert!(matches!(
+                set.error,
+                DecodeError::ProhibitedAsSet { segment_type: 1, ref data }
+                    if data == &wire
+            ));
+            assert!(
+                matches!(
+                    &independent.error,
+                    DecodeError::UpdateAttributeError { subcode, data, .. }
+                        if *subcode == expected && data == &wire
+                ),
+                "{name}: {:?}",
+                independent.error
+            );
+        }
+    }
     /// Load-bearing duplicate proof: moving the RFC 9774 inspection below
     /// duplicate discard leaves only `AttributeDiscard` and fails this test.
     #[test]
@@ -8576,32 +8621,51 @@ mod tests {
     fn revised_flag_conflict_on_aggregator_is_treat_as_withdraw() {
         // RFC 7606 §3 (c): a flag conflict is treat-as-withdraw for every
         // attribute — §7.6/§7.7 attribute-discard covers length
-        // malformations only. AGGREGATOR expects Optional|Transitive; send
-        // Transitive only, with a CORRECT length.
-        let buf = valid_attrs_plus(&attr_bytes(
-            attr_flags::TRANSITIVE,
-            attr_type::AGGREGATOR,
-            &[0, 0, 0xFD, 0xE9, 10, 0, 0, 1],
-        ));
-        let decoded = decode_path_attributes_revised(&buf, true, false, &[]).unwrap();
-        assert_eq!(decoded.malformed.len(), 1);
-        assert_eq!(decoded.malformed[0].type_code, attr_type::AGGREGATOR);
-        assert_eq!(
-            decoded.malformed[0].disposition,
-            ErrorDisposition::TreatAsWithdraw
-        );
-        // Flag conflict AND bad length: §3 (h) — the stronger action
-        // (treat-as-withdraw) still wins over the length discard.
-        let buf = valid_attrs_plus(&attr_bytes(
-            attr_flags::TRANSITIVE,
-            attr_type::AGGREGATOR,
-            &[0, 0, 0xFD],
-        ));
-        let decoded = decode_path_attributes_revised(&buf, true, false, &[]).unwrap();
-        assert_eq!(
-            decoded.malformed[0].disposition,
-            ErrorDisposition::TreatAsWithdraw
-        );
+        // malformations only. §3 (h): the stronger action still wins when
+        // the length is also bad.
+        for (type_code, flags, value) in [
+            (
+                attr_type::AGGREGATOR,
+                attr_flags::TRANSITIVE,
+                &[0, 0, 0xFD, 0xE9, 10, 0, 0, 1][..],
+            ),
+            (
+                attr_type::AGGREGATOR,
+                attr_flags::TRANSITIVE,
+                &[0, 0, 0xFD][..],
+            ),
+            (attr_type::AGGREGATOR, 0, &[0, 0, 0xFD][..]),
+            (
+                attr_type::ATOMIC_AGGREGATE,
+                attr_flags::OPTIONAL,
+                &[0xAB][..],
+            ),
+        ] {
+            let wire = attr_bytes(flags, type_code, value);
+            let decoded = decode_path_attributes_revised(&wire, true, false, &[]).unwrap();
+            assert!(
+                decoded.attributes.is_empty(),
+                "type {type_code} flags {flags:#04x}"
+            );
+            let [malformed] = decoded.malformed.as_slice() else {
+                panic!("type {type_code} flags {flags:#04x}: expected one malformation");
+            };
+            assert_eq!(malformed.type_code, type_code);
+            assert_eq!(
+                malformed.disposition,
+                ErrorDisposition::TreatAsWithdraw,
+                "type {type_code} flags {flags:#04x}"
+            );
+            assert!(
+                matches!(
+                    &malformed.error,
+                    DecodeError::UpdateAttributeError { subcode, data, .. }
+                        if *subcode == update_subcode::ATTRIBUTE_FLAGS_ERROR && data == &wire
+                ),
+                "type {type_code} flags {flags:#04x}: {:?}",
+                malformed.error
+            );
+        }
     }
     #[test]
     fn revised_zero_length_communities_are_treat_as_withdraw() {

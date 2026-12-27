@@ -4129,6 +4129,11 @@ fn path_fields_missing_and_empty_are_distinct() {
         ));
         assert!(text.contains("asn-set"), "{text}");
     }
+    let unequal = reject_if("route.as-path.first != 7");
+    for (asn, expected) in [(7, PolicyAction::Permit), (8, PolicyAction::Deny)] {
+        let ctx = path_first_ctx(vec![AsSequence(vec![asn])]);
+        assert_eq!(unequal.evaluate(&ctx).action, expected);
+    }
     let first = reject_if("exists route.as-path.first || route.as-path.first != 7");
     for ctx in [
         empty,
@@ -7715,6 +7720,92 @@ policy peer-guard {
             .expect("bindings complete");
         assert!(peer_chain.requires_peer_context());
         assert!(!chain.requires_peer_context());
+    }
+
+    /// Peer-ASN, path-binding ASN, community-binding, and community-parameter
+    /// dataset probes decide membership against the pinned dataset: a member
+    /// takes the guarded branch, a nonmember does not.
+    #[test]
+    fn binding_parameter_and_peer_dataset_probes_decide_membership() {
+        let report = run_rpol_tests(
+            r#"
+dataset asn-set peers
+dataset community-set tags
+
+policy peer-guard {
+    term t { if peer.asn in peers { accept } }
+    term rest { reject }
+}
+
+policy path-asn-guard {
+    term t { for asn in route.as-path { if asn in peers { accept } } }
+    term rest { reject }
+}
+
+policy community-binding-guard {
+    term t { for tag in route.communities { if tag in tags { reject } } }
+    term rest { accept }
+}
+
+policy community-constant-guard(tag: community) {
+    term t { if tag in tags { reject } }
+    term rest { accept }
+}
+
+test peer-member {
+    dataset peers { 64500 }
+    route { prefix 192.0.2.0/24 }
+    peer { asn 64500 }
+    expect peer-guard == accept
+}
+
+test peer-nonmember {
+    dataset peers { 64500 }
+    route { prefix 192.0.2.0/24 }
+    peer { asn 64501 }
+    expect peer-guard == reject
+}
+
+test path-binding-member {
+    dataset peers { 64500 }
+    route { prefix 192.0.2.0/24; as-path "64501 64500" }
+    expect path-asn-guard == accept
+}
+
+test path-binding-nonmember {
+    dataset peers { 64500 }
+    route { prefix 192.0.2.0/24; as-path "64501 64502" }
+    expect path-asn-guard == reject
+}
+
+test community-binding-member {
+    dataset tags { 65000:1 }
+    route { prefix 192.0.2.0/24; communities [65000:1] }
+    expect community-binding-guard == reject
+}
+
+test community-binding-nonmember {
+    dataset tags { 65000:1 }
+    route { prefix 192.0.2.0/24; communities [65000:2] }
+    expect community-binding-guard == accept
+}
+
+test community-constant-member {
+    dataset tags { 65000:1 }
+    route { prefix 192.0.2.0/24 }
+    expect community-constant-guard(65000:1) == reject
+}
+
+test community-constant-nonmember {
+    dataset tags { 65000:1 }
+    route { prefix 192.0.2.0/24 }
+    expect community-constant-guard(65000:2) == accept
+}
+"#,
+        )
+        .expect("compiles");
+        assert_eq!(report.total, 8);
+        assert!(report.all_passed(), "{:?}", report.failures);
     }
 
     /// The Decision 8.5 core: a content swap is visible to the

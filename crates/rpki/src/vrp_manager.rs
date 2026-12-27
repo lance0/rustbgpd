@@ -1709,6 +1709,22 @@ mod tests {
         mgr.apply(full(0)).await;
         mgr.apply(VrpUpdate::ServerDown { server }).await;
         mgr.apply(full(1)).await;
+
+        // 48 IPv4 VRPs and one ASPA customer stay fixed. Losing two
+        // IPv6 VRPs trips the alert; losing one of 50 is exactly 2%.
+        for v6_count in [2, 0, 2, 1, 0] {
+            let mut entries: Vec<_> = (0..48).map(host).collect();
+            for i in 0..v6_count {
+                let addr = Ipv6Addr::new(0x2001, 0xdb8, i, 0, 0, 0, 0, 0);
+                entries.push(entry_v6(addr, 48, 48, 65001));
+            }
+            mgr.apply(VrpUpdate::FullTable {
+                server,
+                entries,
+                aspa_records: vec![aspa(65001, &[65002])],
+            })
+            .await;
+        }
         assert_eq!(
             *seen.lock().unwrap(),
             [
@@ -1720,6 +1736,11 @@ mod tests {
                 (Some(0), true),
                 (None, false),
                 (Some(1), false),
+                (Some(48), false),
+                (Some(48), true),
+                (Some(48), false),
+                (Some(48), false),
+                (Some(48), false),
             ]
         );
     }

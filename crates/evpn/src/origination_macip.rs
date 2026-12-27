@@ -808,6 +808,13 @@ mod tests {
         // No remote contender → seq stays at 0; sticky now true →
         // extcomm is emitted (rendered_seq enables it for sticky=true).
         assert_inject(&actions[0], Some(0), true);
+
+        // Unpinning must not lower the adopted sequence to a stale
+        // contender's sequence plus one.
+        o.adopt_peer_sequence(mac(0xAA), 9);
+        let peer = remote(Some(3));
+        let actions = o.on_local_ip_learned(peer.mac, peer.ip, false, Some(&peer));
+        assert_inject(&actions[0], Some(9), false);
     }
 
     // --- u32::MAX boundary (sequence saturation policy) ---

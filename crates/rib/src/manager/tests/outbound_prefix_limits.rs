@@ -554,6 +554,74 @@ fn export_explain_allows_existing_add_path_slots_at_outbound_limit() {
 }
 
 #[test]
+fn saved_add_path_ranks_free_capacity_only_on_the_last_withdrawal() {
+    use crate::manager::update_groups::admitted_recovery::Key;
+
+    let old = v4(1);
+    let replacement = v4(2);
+    for (withdrawals, admit) in [
+        (&[(old, 2)][..], false),
+        (&[(old, 1)][..], false),
+        (&[(old, 1), (old, 2)][..], true),
+    ] {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let peer = peer_v4(Ipv4Addr::new(10, 113, 0, 9));
+        set_ipv4_limit(&mut manager, peer, 1);
+
+        // During a private handoff the prefix set accounts for the slot,
+        // but only the saved keys say how many paths the receiver holds.
+        manager
+            .outbound_prefix_limits
+            .get_mut(&peer)
+            .unwrap()
+            .grouped_extend(Afi::Ipv4, [old]);
+        let proof = &mut manager.pending_group_admitted;
+        proof
+            .begin_capture_with_checkpoint(peer, &mut |_| {})
+            .unwrap();
+        for rank in [1, 2] {
+            proof.push_capture(peer, Key::Unicast(old, rank)).unwrap();
+        }
+        proof.seal_capture(peer).unwrap();
+
+        // Open a blocking episode before replacing the old prefix.
+        let source = Ipv4Addr::new(192, 0, 2, 1);
+        let mut blocked = Arc::new(source_routes(source, &[3]));
+        assert!(manager.enforce_outbound_prefix_limits(
+            peer,
+            false,
+            None,
+            &mut blocked,
+            &mut Arc::new(vec![None]),
+            &mut Vec::new(),
+            &mut std::borrow::Cow::Borrowed(&[]),
+            None,
+        ));
+        assert!(blocked.is_empty());
+
+        let mut announce = Arc::new(source_routes(source, &[2]));
+        manager.enforce_outbound_prefix_limits(
+            peer,
+            false,
+            None,
+            &mut announce,
+            &mut Arc::new(vec![None]),
+            &mut Vec::new(),
+            &mut std::borrow::Cow::Borrowed(withdrawals),
+            None,
+        );
+        assert_eq!(!announce.is_empty(), admit, "{withdrawals:?}");
+        let limits = &manager.outbound_prefix_limits[&peer];
+        assert_eq!(limits.grouped_contains(&old), !admit);
+        assert_eq!(limits.grouped_contains(&replacement), admit);
+        // A replacement fills the slot in this batch. There is no
+        // headroom to retry the blocked prefix.
+        assert_eq!(manager.outbound_limit_recovery_for(peer), [] as [Afi; 0]);
+    }
+}
+
+#[test]
 fn source_excluded_route_does_not_consume_grouped_capacity() {
     let (_tx, rx) = mpsc::channel(1);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());

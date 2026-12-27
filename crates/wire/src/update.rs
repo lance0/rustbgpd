@@ -1399,7 +1399,7 @@ mod tests {
             assert_eq!(parsed.malformed, Vec::new());
         };
         let broadcast = ext(&[ROUTE_TARGET, rmac([0xff; 6])]);
-        for type5 in [v4, v6] {
+        for type5 in [v4.clone(), v6] {
             let label_at = type5.len() - 3;
             assert_withdraw(&evpn_update(true, &type5));
             for before in [true, false] {
@@ -1446,6 +1446,34 @@ mod tests {
             assert_clean(&with(evpn_update(false, &labelled), &broadcast, false));
         }
         assert_clean(&with(evpn_update(true, &type2(48)), &broadcast, false));
+
+        // Router's MAC rules still run beside another malformed attribute,
+        // and do not add a second MP_REACH report when one already exists.
+        let bad_med = [0x80, 4, 3, 0, 0, 1];
+        let both = with(
+            with(evpn_update(true, &v4), &bad_med, false),
+            &broadcast,
+            false,
+        );
+        let parsed = both
+            .parse_revised(true, false, false, &[])
+            .expect("Type 5 Router's MAC rules must not be session-reset");
+        assert_eq!(
+            parsed
+                .malformed
+                .iter()
+                .map(|m| (m.type_code, m.disposition))
+                .collect::<Vec<_>>(),
+            [
+                (4, crate::ErrorDisposition::TreatAsWithdraw),
+                (14, crate::ErrorDisposition::TreatAsWithdraw),
+            ]
+        );
+
+        let mut esi_gw = v4.clone();
+        esi_gw[19] = 1;
+        esi_gw[29..33].copy_from_slice(&[192, 0, 2, 1]);
+        assert_withdraw(&with(evpn_update(true, &esi_gw), &broadcast, false));
     }
 
     #[test]

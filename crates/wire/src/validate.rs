@@ -1015,6 +1015,19 @@ mod tests {
         assert_eq!(err.subcode, update_subcode::INVALID_NEXT_HOP);
     }
     #[test]
+    fn advertised_ipv4_next_hop_requires_a_usable_address() {
+        assert!(is_valid_ipv4_nexthop(&Ipv4Addr::new(192, 0, 2, 1)));
+        for addr in [
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(224, 0, 0, 1),
+            Ipv4Addr::BROADCAST,
+        ] {
+            assert!(!is_valid_ipv4_nexthop(&addr), "{addr}");
+        }
+    }
+
+    #[test]
     fn is_valid_ipv6_nexthop_accepts_global() {
         assert!(super::is_valid_ipv6_nexthop(
             &"2001:db8::1".parse().unwrap()
