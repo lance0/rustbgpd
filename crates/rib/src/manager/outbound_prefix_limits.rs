@@ -72,6 +72,12 @@ pub(in crate::manager) struct FamilyAdmission {
     /// A first limit installed without the receiver's sent keys. Until a
     /// complete replay, a blocked replacement can hide an old advertisement.
     pub(in crate::manager) rebuilding: bool,
+    /// The place in the Loc-RIB where the last recovery stopped. Most routes
+    /// before it are on the peer.
+    recovery_place: (usize, usize),
+    /// Later checks refused routes that the last recovery offered, and none
+    /// was withheld. Only a recovery of the whole family can tell if one is.
+    recover_whole: bool,
 }
 
 impl FamilyAdmission {
@@ -1724,6 +1730,7 @@ impl RibManager {
             .and_then(|limits| limits.family_mut(afi))
         {
             family.rechecking = false;
+            family.recover_whole = false;
         }
         let remove_peer = self
             .outbound_limit_control
@@ -1739,6 +1746,60 @@ impl RibManager {
         if self.outbound_limit_control.recovery.is_empty() {
             self.outbound_limit_control.recovery_cursor = None;
         }
+    }
+
+    /// How many prefixes a recovery can add to those that `peer` was sent.
+    /// `None` if it must cover the whole family: the maximum was removed, or
+    /// what the peer was sent is not known in full.
+    pub(super) fn recovery_room(&self, peer: PeerId, afi: Afi) -> Option<usize> {
+        let limits = self.outbound_prefix_limits.get(&peer)?;
+        let family = limits.family(afi)?;
+        let grouped = self.grouped_member_of(peer).is_some();
+        // While a set is rebuilt, or kept after the peer left its group, a
+        // resync is due. A forced resync or a selection hold leaves the peer
+        // dirty or with a record.
+        let whole = family.removed
+            || family.recover_whole
+            || self.dirty_peers.contains(&peer)
+            || self.pending_group_admitted.contains_record(peer);
+        let used = self.outbound_family_usage(peer, afi, grouped);
+        (!whole).then_some((family.limit?.get() as usize).saturating_sub(used))
+    }
+
+    /// The prefixes that `peer` was not sent, from the place where the last
+    /// recovery stopped.
+    pub(super) fn unsent_prefixes(
+        &self,
+        peer: PeerId,
+        afi: Afi,
+    ) -> impl Iterator<Item = ((usize, usize), Prefix)> {
+        let limits = &self.outbound_prefix_limits[&peer];
+        let place = limits.family(afi).map(|family| family.recovery_place);
+        let table = self.adj_ribs_out.get(&peer);
+        let grouped = self.grouped_member_of(peer).is_some();
+        self.loc_rib
+            .prefixes_around(place.unwrap_or_default())
+            .inspect(|_| self.replacement_checkpoint_at("limit_recovery_scan", false))
+            .filter(move |(_, prefix)| {
+                let sent = if grouped {
+                    limits.grouped_contains(prefix)
+                } else {
+                    table.is_some_and(|table| table.iter_prefix(prefix).next().is_some())
+                };
+                prefix_family(prefix).0 == afi && !sent
+            })
+    }
+
+    /// Note where a committed recovery stopped with a route more than its
+    /// room.
+    pub(super) fn stop_limit_recovery(&mut self, peer: PeerId, afi: Afi, place: (usize, usize)) {
+        let limits = self.outbound_prefix_limits.get_mut(&peer);
+        if let Some(family) = limits.and_then(|limits| limits.family_mut(afi)) {
+            family.recovery_place = place;
+            family.recover_whole = !family.blocking;
+            family.blocking = true;
+        }
+        self.refresh_outbound_limit_gauges(peer);
     }
 
     /// Run at most one live family-scoped recovery resync.
@@ -1767,6 +1828,7 @@ impl RibManager {
             return true;
         }
         let started = std::time::Instant::now();
+        let whole = self.recovery_room(peer, afi).is_none();
         let outcome = self.send_route_refresh_response_inner(
             peer,
             afi,
@@ -1775,6 +1837,13 @@ impl RibManager {
         );
         if outcome != super::route_refresh::FamilyReplayOutcome::Committed {
             return false;
+        }
+        let limits = self.outbound_prefix_limits.get(&peer);
+        if !whole
+            && (limits.and_then(|limits| limits.family(afi)))
+                .is_some_and(|family| family.recover_whole)
+        {
+            return true;
         }
         self.complete_outbound_limit_recovery(peer, afi);
         if !self.outbound_blocking(peer, afi) {

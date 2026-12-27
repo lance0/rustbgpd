@@ -287,15 +287,23 @@ impl ValidationState {
         if self.local_as.is_none() || affected.is_empty() {
             return;
         }
-        let retired = if affected.len() == 1 {
-            let key = affected.iter().next().expect("one affected rule");
-            if key.rd.is_some() {
-                return;
+        // A few rules are looked up one by one. A table with Add-Path rows
+        // has no lookup by rule, so each rule reads all of it.
+        let ribs_with_rules = ribs.values().filter(|rib| rib.flowspec_len() > 0);
+        let flowspec_ribs: Vec<_> = ribs_with_rules.collect();
+        let (mut per_rule, mut rows) = (0, 0);
+        for rib in &flowspec_ribs {
+            let len = rib.flowspec_len();
+            per_rule += if rib.flowspec_add_path_seen() { len } else { 1 };
+            rows += len;
+        }
+        let retired = if per_rule * affected.len() <= rows {
+            let mut retired = false;
+            for key in affected.iter().filter(|key| key.rd.is_none()) {
+                let rows = Self::retained_paths(key, &flowspec_ribs, checkpoint);
+                retired |= self.sync_rule(key, &rows, loc, checkpoint);
             }
-            let flowspec_ribs: Vec<_> =
-                ribs.values().filter(|rib| rib.flowspec_len() > 0).collect();
-            let rows = Self::retained_paths(key, &flowspec_ribs, checkpoint);
-            self.sync_rule(key, &rows, loc, checkpoint)
+            retired
         } else {
             self.sync_batch(affected, ribs, loc, checkpoint)
         };
@@ -1721,6 +1729,119 @@ mod tests {
         );
         assert_eq!(read(&manager, &missing), (vec![], 503));
         assert_eq!(inventory(&manager).0, [0, 7]);
+    }
+
+    /// The rule of `flow` with this destination port, from `peer`.
+    fn on_port(flow: &FlowSpecRoute, peer: PeerId, port: u16, path_id: u32) -> FlowSpecRoute {
+        use rustbgpd_wire::{FlowSpecComponent, NumericMatch};
+
+        let mut route = flow.clone();
+        (route.peer, route.path_id) = (peer, path_id);
+        route
+            .rule
+            .components
+            .push(FlowSpecComponent::DestinationPort(vec![NumericMatch {
+                end_of_list: true,
+                and_bit: false,
+                lt: false,
+                gt: false,
+                eq: true,
+                value: u64::from(port),
+            }]));
+        route
+    }
+
+    /// An UPDATE with a few rules looks each up. The size of the table does
+    /// not matter.
+    #[test]
+    fn flowspec_validation_reads_the_rules_of_an_update_only() {
+        use std::cell::Cell;
+
+        let work = [100, 1000].map(|rules| {
+            let (mut manager, _tx, flow, _cover) = fixture();
+            let rib = manager.ribs.get_mut(&flow.peer).unwrap();
+            for port in 0..rules {
+                rib.insert_flowspec(on_port(&flow, flow.peer, port, 0));
+            }
+            let affected = (1..=20).map(|port| on_port(&flow, flow.peer, port, 0).selection_key());
+            let affected = affected.collect();
+            let visits = Cell::new(0);
+            let checkpoint = || visits.set(visits.get() + 1);
+            let (ribs, loc) = (&manager.ribs, &manager.loc_rib);
+            let state = &mut manager.flowspec_validation;
+            state.sync_rules(&affected, ribs, loc, &checkpoint);
+            assert_eq!(state.candidates.len(), 21);
+            visits.get()
+        });
+        assert_eq!(work[0], work[1]);
+    }
+
+    /// Few or many rules at once: the inventory is the same as after one read
+    /// of the whole table.
+    #[test]
+    fn flowspec_validation_lookups_and_table_reads_agree() {
+        for seed in 0..200_u64 {
+            let mut state = seed;
+            let mut below = |bound: u16| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                u16::try_from((state >> 33) % u64::from(bound)).unwrap()
+            };
+            let (mut manager, _tx, flow, _cover) = fixture();
+            let peers = [
+                flow.peer,
+                crate::test_support::peer_v4(Ipv4Addr::new(192, 0, 2, 77)),
+            ];
+            manager.ribs.insert(peers[1], AdjRibIn::new(peers[1]));
+            let mut whole = ValidationState {
+                local_as: Some(65000),
+                ..ValidationState::default()
+            };
+            whole.sync_batch(
+                &HashSet::from([flow.selection_key()]),
+                &manager.ribs,
+                &manager.loc_rib,
+                &|| {},
+            );
+            let add_path = below(3) == 0;
+            for _ in 0..30 {
+                let mut affected = HashSet::new();
+                for _ in 0..=below(8) {
+                    let peer = peers[usize::from(below(2))];
+                    let path_id = if add_path { u32::from(below(2)) } else { 0 };
+                    let mut route = on_port(&flow, peer, below(12), path_id);
+                    if below(3) == 0 {
+                        route.attributes = AttrSet::new(vec![PathAttribute::Med(below(9).into())]);
+                    }
+                    affected.insert(route.selection_key());
+                    let rib = manager.ribs.get_mut(&peer).unwrap();
+                    if below(3) == 0 {
+                        rib.withdraw_flowspec(&route.key());
+                    } else {
+                        rib.insert_flowspec(route);
+                    }
+                }
+                let (ribs, loc) = (&manager.ribs, &manager.loc_rib);
+                manager
+                    .flowspec_validation
+                    .sync_rules(&affected, ribs, loc, &|| {});
+                whole.sync_batch(&affected, ribs, loc, &|| {});
+                let rows = |state: &ValidationState| {
+                    let mut rows: Vec<_> = (state.candidates.iter())
+                        .flat_map(|(key, rows)| {
+                            rows.iter().map(move |(id, row)| {
+                                let row = (&row.attributes, row.completed, row.pending);
+                                format!("{key:?} {id:?} {row:?}")
+                            })
+                        })
+                        .collect();
+                    rows.sort_unstable();
+                    rows
+                };
+                assert_eq!(rows(&manager.flowspec_validation), rows(&whole), "{seed}");
+            }
+        }
     }
 
     #[test]

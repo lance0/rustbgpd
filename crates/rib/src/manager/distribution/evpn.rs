@@ -48,7 +48,7 @@ impl RibManager {
                     affected.insert(key);
                     if evpn_refresh_active
                         && let Some(stale) = self.refresh_stale_evpn.get_mut(&peer)
-                        && stale.remove(&key).is_some()
+                        && stale.remove(&key)
                     {
                         removed_stale_count += 1;
                     }
@@ -123,7 +123,7 @@ impl RibManager {
                 // the stale set so EoRR's sweep doesn't withdraw it.
                 if evpn_refresh_active
                     && let Some(stale) = self.refresh_stale_evpn.get_mut(&peer)
-                    && stale.remove(&key).is_some()
+                    && stale.resent((Afi::L2Vpn, Safi::Evpn), &key)
                 {
                     removed_stale_count += 1;
                 }

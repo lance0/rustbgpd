@@ -51,9 +51,9 @@ mod pending_session;
 mod queries;
 mod replacement_summaries;
 use crate::PeerId;
-use crate::fast_hash::ShardedMap;
 use peer_lifecycle::{PeerUpRegistration, SessionTeardownDisposition};
 use pending_session::PendingSessionMap;
+use route_refresh::RefreshStale;
 mod private_departure;
 mod retained_suppliers;
 mod retention_deadlines;
@@ -1327,20 +1327,20 @@ pub struct RibManager {
     /// Per-peer/per-family deadlines for active enhanced route refresh windows.
     refresh_deadlines: graceful_restart::DeadlineMap<(PeerId, Afi, Safi)>,
     /// Unicast routes still awaiting replacement during an inbound refresh.
-    refresh_stale_routes: HashMap<PeerId, ShardedMap<(Prefix, u32), ()>>,
+    refresh_stale_routes: HashMap<PeerId, RefreshStale<(Prefix, u32)>>,
     /// `FlowSpec` routes still awaiting replacement during an inbound refresh.
-    refresh_stale_flowspec: HashMap<PeerId, ShardedMap<crate::route::FlowSpecRouteKey, ()>>,
+    refresh_stale_flowspec: HashMap<PeerId, RefreshStale<crate::route::FlowSpecRouteKey>>,
     /// EVPN routes still awaiting replacement during an inbound refresh.
-    refresh_stale_evpn: HashMap<PeerId, ShardedMap<rustbgpd_wire::EvpnRouteKey, ()>>,
+    refresh_stale_evpn: HashMap<PeerId, RefreshStale<rustbgpd_wire::EvpnRouteKey>>,
     /// BGP-LS routes still awaiting replacement during an inbound refresh.
-    refresh_stale_bgpls: HashMap<PeerId, ShardedMap<crate::route::BgpLsRouteKey, ()>>,
+    refresh_stale_bgpls: HashMap<PeerId, RefreshStale<crate::route::BgpLsRouteKey>>,
     /// VPNv4/VPNv6 routes still awaiting replacement during an inbound refresh.
-    refresh_stale_vpn: HashMap<PeerId, ShardedMap<crate::route::VpnRibRouteKey, ()>>,
+    refresh_stale_vpn: HashMap<PeerId, RefreshStale<crate::route::VpnRibRouteKey>>,
     /// Labeled-unicast route keys marked stale by an in-progress RFC 7313
     /// enhanced route refresh (the SAFI 4 sibling of `refresh_stale_vpn`).
-    refresh_stale_labeled: HashMap<PeerId, ShardedMap<crate::route::LabeledRibRouteKey, ()>>,
+    refresh_stale_labeled: HashMap<PeerId, RefreshStale<crate::route::LabeledRibRouteKey>>,
     /// RT-Constrain routes still awaiting replacement during an inbound refresh.
-    refresh_stale_rtc: HashMap<PeerId, ShardedMap<crate::route::RtcRibRouteKey, ()>>,
+    refresh_stale_rtc: HashMap<PeerId, RefreshStale<crate::route::RtcRibRouteKey>>,
     /// O(1) per-peer/per-family stale-entry counts for refresh observability.
     refresh_stale_counts: HashMap<(PeerId, Afi, Safi), usize>,
     /// Peers currently undergoing graceful restart, keyed by peer address.
@@ -8987,7 +8987,7 @@ impl RibManager {
                 }
                 if active_refresh.contains(&family)
                     && let Some(stale) = self.refresh_stale_bgpls.get_mut(&peer)
-                    && stale.remove(&key).is_some()
+                    && stale.remove(&key)
                 {
                     *removed_stale_counts.entry(family).or_default() += 1;
                 }
@@ -9017,7 +9017,7 @@ impl RibManager {
                 displaced += usize::from(rib.insert_bgpls(route));
                 if active_refresh.contains(&family)
                     && let Some(stale) = self.refresh_stale_bgpls.get_mut(&peer)
-                    && stale.remove(&key).is_some()
+                    && stale.resent(family, &key)
                 {
                     *removed_stale_counts.entry(family).or_default() += 1;
                 }
@@ -9075,7 +9075,7 @@ impl RibManager {
                 }
                 if active_refresh.contains(&family)
                     && let Some(stale) = self.refresh_stale_vpn.get_mut(&peer)
-                    && stale.remove(&key).is_some()
+                    && stale.remove(&key)
                 {
                     *removed_stale_counts.entry(family).or_default() += 1;
                 }
@@ -9100,7 +9100,7 @@ impl RibManager {
                 displaced += usize::from(rib.insert_vpn(route));
                 if active_refresh.contains(&family)
                     && let Some(stale) = self.refresh_stale_vpn.get_mut(&peer)
-                    && stale.remove(&key).is_some()
+                    && stale.resent(family, &key)
                 {
                     *removed_stale_counts.entry(family).or_default() += 1;
                 }
@@ -9162,7 +9162,7 @@ impl RibManager {
                 }
                 if active_refresh.contains(&family)
                     && let Some(stale) = self.refresh_stale_labeled.get_mut(&peer)
-                    && stale.remove(&key).is_some()
+                    && stale.remove(&key)
                 {
                     *removed_stale_counts.entry(family).or_default() += 1;
                 }
@@ -9187,7 +9187,7 @@ impl RibManager {
                 displaced += usize::from(rib.insert_labeled(route));
                 if active_refresh.contains(&family)
                     && let Some(stale) = self.refresh_stale_labeled.get_mut(&peer)
-                    && stale.remove(&key).is_some()
+                    && stale.resent(family, &key)
                 {
                     *removed_stale_counts.entry(family).or_default() += 1;
                 }
@@ -9244,7 +9244,7 @@ impl RibManager {
                 }
                 if active_refresh
                     && let Some(stale) = self.refresh_stale_rtc.get_mut(&peer)
-                    && stale.remove(&key).is_some()
+                    && stale.remove(&key)
                 {
                     removed_stale += 1;
                 }
@@ -9253,7 +9253,7 @@ impl RibManager {
                 let key = route.key();
                 if active_refresh
                     && let Some(stale) = self.refresh_stale_rtc.get_mut(&peer)
-                    && stale.remove(&key).is_some()
+                    && stale.resent((Afi::Ipv4, Safi::RtConstrain), &key)
                 {
                     removed_stale += 1;
                 }

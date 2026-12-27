@@ -222,7 +222,8 @@ fn two_raises_recover_only_the_blocked_family() {
             PeerId::from_addr(IpAddr::V6(source)),
             source_v6_routes(source, segments),
         );
-        assert_eq!(wire_prefixes(&mut rx).len(), 4);
+        let mut sent = wire_prefixes(&mut rx);
+        assert_eq!(sent.len(), 4);
         install(&mut m, 2, config(3));
         install(&mut m, 3, config(4));
         assert_eq!(m.outbound_limit_recovery_for(peer), [blocked]);
@@ -237,7 +238,11 @@ fn two_raises_recover_only_the_blocked_family() {
                 }
             })
             .collect();
-        assert_eq!(wire_prefixes(&mut rx), expected);
+        let recovered = wire_prefixes(&mut rx);
+        assert_eq!(recovered.len(), 2);
+        assert!(recovered.is_subset(&expected));
+        sent.extend(recovered);
+        assert!(sent.is_superset(&expected));
     }
 }
 

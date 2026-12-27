@@ -657,6 +657,10 @@ fn run_with_readiness_observations(
         let pending = Arc::clone(&pending);
         let observations = Arc::clone(&observations);
         move |stage| {
+            // These two only mark the ends of a unit; no query is answered.
+            if stage.ends_with("_before") || stage.ends_with("_after") {
+                return;
+            }
             if let Some((previous, mut reply)) = pending.lock().unwrap().take() {
                 let count = reply
                     .try_recv()
@@ -2047,7 +2051,7 @@ const REFRESH_FINISHES: [RefreshFinish; 3] = [
 ];
 
 /// The finish's key-collection, withdrawal and intern-cleanup units.
-const REFRESH_FINISH_UNITS: [&str; 3] = ["eorr_inventory", "eorr_sweep", "eorr_intern_cleanup"];
+const REFRESH_FINISH_UNITS: [&str; 3] = ["eorr_inventory", "eorr_sweep", "peer_attribute_gc"];
 
 /// Open a refresh window over `routes` routes of `family`, re-advertise
 /// nothing, and close it through `finish`'s actual caller under the

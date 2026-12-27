@@ -1583,6 +1583,28 @@ impl LocRib {
         })
     }
 
+    /// The prefixes of the best routes with their places `(shard, bucket)`,
+    /// once around the table from `place`. A place from before the table
+    /// grew is only a worse start.
+    pub(crate) fn prefixes_around(
+        &self,
+        place: (usize, usize),
+    ) -> impl Iterator<Item = ((usize, usize), Prefix)> {
+        let shards = self.routes.shards();
+        (0..=shards.len()).flat_map(move |step| {
+            let at = (place.0 + step) % shards.len();
+            let buckets = shards[at].num_buckets();
+            let start = if step == 0 { place.1 } else { 0 };
+            let end = if step < shards.len() {
+                buckets
+            } else {
+                place.1.min(buckets)
+            };
+            let row = move |bucket| Some(((at, bucket), shards[at].get_bucket(bucket)?.0));
+            (start..end).filter_map(row)
+        })
+    }
+
     /// Every prefix with a unicast best route, each exactly once (the
     /// table's own keys).
     #[cfg(test)]
