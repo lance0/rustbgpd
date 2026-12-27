@@ -98,21 +98,6 @@ pub(super) fn rs_control_export_suppressed(
     false
 }
 
-/// Group staging precedes target selection. Only source communities can
-/// request a prepend, even if policy removes the tag before fan-out.
-pub(super) fn may_request_prepend(attrs: &AttrSet) -> bool {
-    attrs
-        .iter()
-        .find_map(rustbgpd_wire::PathAttribute::large_communities)
-        .is_some_and(|tags| {
-            tags.iter().any(|tag| {
-                PREPEND_FUNCTIONS
-                    .iter()
-                    .any(|&(function, _)| function == tag.local_data1)
-            })
-        })
-}
-
 /// Prepend count toward `peer_asn`: the largest matching
 /// `RS:101|102|103:PEER` (target-specific), otherwise the largest
 /// `RS:10x:0` (every target) large community, `0` when none match.
@@ -507,7 +492,7 @@ pub(in crate::manager) fn apply_rs_control_egress(
         as_path_prepend,
         ..RouteModifications::default()
     };
-    AttrSet::apply_export_modifications(&mut route.attributes, &mods);
+    AttrSet::apply_control_modifications(&mut route.attributes, &mods);
     prepended
 }
 
