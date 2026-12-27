@@ -80,16 +80,28 @@ impl RibManager {
     /// of these the new policy denies or changes: a table that is built in the
     /// hold has none of them.
     pub(in crate::manager) fn pend_held_policy(&mut self, peer: PeerId, index: usize) {
-        let rib = self.adj_ribs_out.get(&peer);
-        let sources = rib.into_iter().flat_map(AdjRibOut::local_export_sources);
-        let exempt = sources.filter(|((prefix, _), source)| {
-            source.deferral_exempt && usize::from(matches!(prefix, Prefix::V6(_))) == index
-        });
         let sent = self.initial_group_admitted_counts(peer);
-        if sent.is_none_or(|sent| sent[index] > exempt.count()) {
+        if sent.is_none_or(|sent| sent[index] > self.sent_local_exempt(peer, index)) {
             let since = self.held_policy_since.entry(peer).or_default();
             since[index].get_or_insert_with(tokio::time::Instant::now);
         }
+    }
+
+    /// How many injected routes that no hold freezes `peer` was sent.
+    fn sent_local_exempt(&mut self, peer: PeerId, index: usize) -> usize {
+        self.with_ingest_readiness(|manager| {
+            let rib = manager.adj_ribs_out.get(&peer);
+            let sources = rib.into_iter().flat_map(AdjRibOut::local_export_sources);
+            let exempt = sources.filter(|((prefix, _), source)| {
+                crate::manager::counted_checkpoint(
+                    &manager.replacement_readiness,
+                    "held_policy_local_route",
+                    false,
+                );
+                source.deferral_exempt && usize::from(matches!(prefix, Prefix::V6(_))) == index
+            });
+            exempt.count()
+        })
     }
 
     /// Since when `peer` waits for a hold to get the rest of its new policy.
@@ -101,15 +113,15 @@ impl RibManager {
         since.iter().flatten().min().copied()
     }
 
-    /// Those clients, except any that a resync or reload in pages counts.
+    /// Those clients, and whether a resync or reload in pages counts them too.
     pub(in crate::manager) fn held_policies(
         &self,
-    ) -> impl Iterator<Item = (PeerId, tokio::time::Instant)> + '_ {
+    ) -> impl Iterator<Item = (PeerId, tokio::time::Instant, bool)> + '_ {
         self.held_policy_since.iter().filter_map(|(&peer, since)| {
             let paged = self.resync_reconcile_since(peer);
             let paged = paged.or_else(|| self.private_reload_since(peer));
             let since = since.iter().flatten().min().copied()?;
-            paged.is_none().then_some((peer, since))
+            Some((peer, since, paged.is_some()))
         })
     }
 

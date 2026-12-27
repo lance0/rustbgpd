@@ -5313,19 +5313,22 @@ impl RibManager {
         peer: PeerId,
         initial_proof: Option<bool>,
     ) -> crate::update::OutboundResyncState {
-        let reconciling = self
-            .resync_reconcile_since(peer)
-            .or_else(|| self.private_reload_since(peer));
-        let resyncing = self.dirty_peers.contains(&peer) || reconciling.is_some();
+        let paged = [
+            self.resync_reconcile_since(peer),
+            self.private_reload_since(peer),
+        ];
+        let dirty = self.dirty_peers.contains(&peer);
+        let resyncing = dirty || paged.iter().any(Option::is_some);
         // The record of what the client was sent keeps the count right here.
         let held = self.held_policy_since(peer);
-        let pending = resyncing || held.is_some();
+        // `dirty_since` outlives its episode.
+        let marked = self.dirty_since.get(&peer).filter(|_| dirty);
+        let reasons = paged.into_iter().chain([held, marked.map(|e| e.since)]);
         crate::update::OutboundResyncState {
-            pending,
-            dirty_secs: reconciling
-                .or(held)
-                .or_else(|| self.dirty_since.get(&peer).map(|episode| episode.since))
-                .filter(|_| pending)
+            pending: resyncing || held.is_some(),
+            dirty_secs: reasons
+                .flatten()
+                .min()
                 .map(|since| since.elapsed().as_secs()),
             advertised_count_pending: self.owes_unicast_withdrawals(peer)
                 || self.private_unicast_admission_incomplete(peer)

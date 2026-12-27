@@ -1396,6 +1396,58 @@ fn a_stopped_reader_falls_off_the_change_log() {
     arms[0].assert_same(&arms[1], "off the log");
 }
 
+/// A full resync that replaces a reload keeps its age.
+#[tokio::test(start_paused = true)]
+async fn a_resync_in_place_of_a_reload_is_as_old_as_the_reload() {
+    let _guard = PageSizeGuard::set(256, 1024);
+    let mut ages = Vec::new();
+    for way in ["off the log", "refused", "joins a group"] {
+        let mut world = World::new(Kind::OwnPolicy, 1, true, &[V4], 1000);
+        world.reload(&[0], Rule::DenyEach(3));
+        world.step();
+        assert!(world.open(0));
+        tokio::time::advance(Duration::from_secs(7)).await;
+        let peer = world.peer(0);
+        // The client does not read, so what it needs cannot go out at once.
+        let _spent = crate::OutboundCharge::new(
+            &world.manager.outbound_credit_handle(peer),
+            world.manager.outbound_row_credit(),
+        );
+        match way {
+            "off the log" => {
+                for round in 10..50 {
+                    world.announce(2, round * 1000..(round + 1) * 1000, 100);
+                    world.withdraw(2, round * 1000..(round + 1) * 1000);
+                }
+            }
+            "refused" => {
+                let failure =
+                    crate::manager::distribution::OutboundCommitFailure::WriterUnavailable;
+                world.manager.owing_fallback(peer, failure);
+            }
+            _ => {
+                let writer = world.manager.outbound_peers[&peer].clone();
+                while writer.try_send(OutboundRouteUpdate::default()).is_ok() {}
+                let (reply, _result) = oneshot::channel();
+                world
+                    .manager
+                    .handle_update(RibUpdate::ReplacePeerExportPolicy {
+                        peer,
+                        expected_registration: None,
+                        export_policy: None,
+                        reply,
+                    });
+                assert!(world.manager.grouped_member_of(peer).is_some());
+            }
+        }
+        assert!(world.manager.dirty_peers.contains(&peer), "{way}");
+        assert_eq!(world.manager.private_reload_since(peer), None, "{way}");
+        let status = world.manager.neighbor_rib_snapshot(peer).outbound_resync;
+        ages.push(status.dirty_secs);
+    }
+    assert_eq!(ages, [Some(7); 3]);
+}
+
 /// A helper was sent no rows under the old policy. Its new table waits
 /// behind a second client, but the delta log already drains.
 #[tokio::test(start_paused = true)]

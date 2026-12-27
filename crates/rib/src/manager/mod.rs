@@ -5715,8 +5715,9 @@ impl RibManager {
         // waits for the pages to take it. So is a client whose policy changed
         // while a selection hold freezes what it was sent.
         let paged = self.resync_reconciles().chain(self.private_reloads());
-        for (peer, since) in paged.chain(self.held_policies()) {
-            pending_peers += usize::from(!self.dirty_peers.contains(&peer));
+        let paged = paged.map(|(peer, since)| (peer, since, false));
+        for (peer, since, counted) in paged.chain(self.held_policies()) {
+            pending_peers += usize::from(!counted && !self.dirty_peers.contains(&peer));
             oldest = Some(oldest.map_or(since, |oldest| oldest.min(since)));
         }
         crate::update::OutboundConvergence {

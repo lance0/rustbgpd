@@ -4265,12 +4265,13 @@ impl RibManager {
         }
         // A regrouped receiver must capture its group's table on the recovery tick.
         if self.grouped_member_of(peer).is_none() {
+            let since = self.private_reload_since(peer);
             self.pass_on_resend(peer);
             self.owing_peers.remove(&peer);
             drop(self.take_owing(peer));
             self.stop_vpn_tables(peer);
             self.loc_rib.stop_first_table_scan(peer);
-            if !self.mark_outbound_dirty(peer) {
+            if !self.mark_outbound_dirty_since(peer, since) {
                 return;
             }
         }
@@ -4484,12 +4485,30 @@ impl RibManager {
     /// A drain refused for anything but capacity or credit (a missing
     /// encoder, EVPN recovery, a selection gate): owed state cannot make
     /// progress, so the peer resyncs instead.
-    fn owing_fallback(&mut self, peer: PeerId, failure: OutboundCommitFailure) {
+    pub(super) fn owing_fallback(&mut self, peer: PeerId, failure: OutboundCommitFailure) {
         debug!(%peer, reason = failure.as_str(), "owed keys cannot drain — peer resyncs");
+        let since = self.private_reload_since(peer);
         self.pass_on_resend(peer);
         self.drop_peer_owing(peer);
         self.note_paced_fallback(PacedJob::OwedRows, failure.paced_fallback_cause(), peer);
-        self.mark_outbound_dirty(peer);
+        self.mark_outbound_dirty_since(peer, since);
+    }
+
+    /// Mark `peer` dirty. If the resync replaces a policy reload, the client
+    /// has been pending `since` the start of that reload.
+    pub(super) fn mark_outbound_dirty_since(
+        &mut self,
+        peer: PeerId,
+        since: Option<tokio::time::Instant>,
+    ) -> bool {
+        let marked = self.mark_outbound_dirty(peer);
+        if marked
+            && let Some(since) = since
+            && let Some(episode) = self.dirty_since.get_mut(&peer)
+        {
+            episode.since = episode.since.min(since);
+        }
+        marked
     }
 
     /// Run `drain` through the distribution member body.

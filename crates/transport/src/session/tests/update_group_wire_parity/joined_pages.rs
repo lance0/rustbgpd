@@ -42,14 +42,25 @@ async fn count(mut socket: TcpStream, row: usize, seen: Arc<[AtomicUsize; 2]>) {
 
 /// Encode what the RIB sends until `rows` routes were sent. Returns the
 /// UPDATE messages, and those of one envelope with the same routes.
-async fn messages(run: &mut Run, wire: &[AtomicUsize; 2], rows: usize) -> (usize, usize) {
+async fn messages(
+    run: &mut Run,
+    (wire, reader): (&[AtomicUsize; 2], &tokio::task::JoinHandle<()>),
+    rows: usize,
+) -> (usize, usize) {
     let session = &mut run.receivers[1].session;
     let mut whole = empty_outbound_update();
     let written = |goal: usize| async move {
-        while wire[1].load(Relaxed) < goal {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        assert_eq!(wire[1].swap(0, Relaxed), goal);
+        let all = async {
+            while wire[1].load(Relaxed) < goal && !reader.is_finished() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let end = match tokio::time::timeout(Duration::from_secs(60), all).await {
+            Ok(()) if reader.is_finished() => "the wire reader stopped",
+            Ok(()) => "the wire reader ran",
+            Err(_) => "no more came for 60 s",
+        };
+        assert_eq!(wire[1].swap(0, Relaxed), goal, "routes on the wire: {end}");
         wire[0].swap(0, Relaxed)
     };
     let (mut announce, mut next_hops) = (Vec::new(), Vec::new());
@@ -120,7 +131,7 @@ async fn pages_of_one_turn_share_update_messages() {
         let socket = std::mem::replace(&mut run.receivers[1].wire, dummy);
         let row = if client == Client::AddPath { 8 } else { 4 };
         let reader = tokio::spawn(count(socket, row, Arc::clone(&wire)));
-        let first = messages(&mut run, &wire, rows).await;
+        let first = messages(&mut run, (&wire, &reader), rows).await;
         let mut entries = vec![statement(
             PolicyAction::Permit,
             None,
@@ -157,7 +168,7 @@ async fn pages_of_one_turn_share_update_messages() {
             reply,
         })
         .await;
-        let reload = messages(&mut run, &wire, rows).await;
+        let reload = messages(&mut run, (&wire, &reader), rows).await;
         done.await.unwrap().unwrap();
         reader.abort();
         for (what, (paged, whole)) in [("first table", first), ("reload", reload)] {

@@ -5207,6 +5207,8 @@ impl RibManager {
                 #[cfg(not(any(test, feature = "bench-internals")))]
                 let group_pass = true;
                 let mut full_pass = None;
+                // Every client that the pass below serves, named or not.
+                let mut served = None;
                 let result = match bounded {
                     Some(bound) => {
                         // The Loc-RIB best is unchanged, so the VPN identities
@@ -5223,6 +5225,7 @@ impl RibManager {
                         if !bound.prefixes.is_empty() {
                             manager.distribute_changes_to_targets(&bound.prefixes, &bound.targets);
                         }
+                        served = Some(bound.targets);
                         Ok(())
                     }
                     None => {
@@ -5232,6 +5235,7 @@ impl RibManager {
                         {
                             full_pass = Some("group");
                             manager.reevaluate_full_pass_by_group(&targets);
+                            served = Some(targets);
                             Ok(())
                         } else {
                             full_pass = Some("member");
@@ -5239,7 +5243,8 @@ impl RibManager {
                         }
                     }
                 };
-                for &peer in peers {
+                let served = served.unwrap_or_else(|| peers.iter().copied().collect());
+                for peer in served {
                     manager.unsettle(peer);
                 }
                 if result.is_ok() {

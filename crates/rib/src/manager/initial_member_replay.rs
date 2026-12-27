@@ -886,7 +886,7 @@ impl RibManager {
         #[cfg(test)]
         super::slice_timing::record_work("paged_initial_replays", 1);
         self.set_initial_group_admitted_counts(peer, [0; 8]);
-        self.start_initial_replay_policy(peer, gid);
+        self.with_ingest_readiness(|manager| manager.start_initial_replay_policy(peer, gid));
         #[cfg(feature = "bench-internals")]
         self.observe_initial_replay(peer, BenchReplayEvent::Enrolled);
         let families = self.peer_sendable_families[&peer]
@@ -1782,7 +1782,7 @@ impl RibManager {
         self.initial_member_replays.ready.push_back(peer);
         // The export counters a one-turn resync replays, synthesized from
         // the group as a join's are.
-        self.start_initial_replay_policy(peer, gid);
+        self.with_ingest_readiness(|manager| manager.start_initial_replay_policy(peer, gid));
         self.refresh_group_recovery_gauges();
         self.refresh_eor_retry(peer);
         self.send_rules_beside_pages(peer);
@@ -2039,7 +2039,7 @@ impl RibManager {
         {
             return;
         }
-        if self.complete_initial_member_replay(peer) {
+        if self.complete_initial_member_replay(peer) || self.vpn_marker_filled_writer(peer) {
             return;
         }
         let ready = self.replay_scan_status(peer) == RegistrationScanStatus::Ready;
@@ -2064,6 +2064,22 @@ impl RibManager {
             self.count_repair_page(peer);
             self.send_initial_member_page(peer, gid, operation);
         }
+    }
+
+    /// The VPN table can have taken the last slot of the writer. Its marker then
+    /// goes before the next page, unless a hold still keeps it. True if the
+    /// writer has no room for that page in this turn.
+    fn vpn_marker_filled_writer(&mut self, peer: PeerId) -> bool {
+        let mut afis = [Afi::Ipv4, Afi::Ipv6].into_iter();
+        if !afis.any(|afi| self.eor_retry_ready(peer, (afi, Safi::MplsVpn))) {
+            return false;
+        }
+        self.settle_free_eor(peer);
+        let full = self.outbound_channel_full(peer);
+        if full {
+            self.initial_member_replays.blocked.push_back(peer);
+        }
+        full
     }
 
     /// Complete once nothing is left to send. A page that drains the last
@@ -2219,9 +2235,16 @@ impl RibManager {
                         manager.replacement_checkpoint(false);
                         a.cmp(b)
                     });
-                    manager
-                        .pending_group_admitted
-                        .extend_initial_replay_universe(handle, vpn.into_iter())
+                    vpn.chunks(registration_page_rows()).all(|page| {
+                        super::counted_checkpoint(
+                            &manager.replacement_readiness,
+                            "vpn_universe_page",
+                            true,
+                        );
+                        manager
+                            .pending_group_admitted
+                            .extend_initial_replay_universe(handle, page.iter().copied())
+                    })
                 })
             {
                 self.recover_initial_member_replay(peer, PacedFallbackCause::MissingProof);

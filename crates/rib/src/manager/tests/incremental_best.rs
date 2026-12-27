@@ -1074,3 +1074,25 @@ proptest! {
         }
     }
 }
+
+/// The larger set stays in place, whichever side it is on: the join allocates
+/// no new table and inserts the keys of the smaller one only.
+#[test]
+fn joining_sets_moves_the_smaller_one() {
+    let keys = |range: std::ops::Range<u32>, room: usize| {
+        let mut set = HashSet::with_capacity(room);
+        set.extend(range.map(|n| Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(n), 32))));
+        set
+    };
+    for swapped in [false, true] {
+        let (large, small) = (keys(0..4_000, 20_000), keys(3_990..4_010, 0));
+        let room = large.capacity();
+        let joined = if swapped {
+            super::super::distribution::join_sets(small, large)
+        } else {
+            super::super::distribution::join_sets(large, small)
+        };
+        assert_eq!(joined, keys(0..4_010, 0));
+        assert_eq!(joined.capacity(), room, "swapped={swapped}");
+    }
+}

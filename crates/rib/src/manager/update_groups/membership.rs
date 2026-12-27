@@ -115,9 +115,10 @@ impl RibManager {
                 peer,
             );
         }
+        let since = self.private_reload_since(peer);
         self.pass_on_resend(peer);
         if self.drop_peer_owing(peer) || replaying {
-            let marked = self.mark_outbound_dirty(peer);
+            let marked = self.mark_outbound_dirty_since(peer, since);
             if marked && replaying {
                 self.restore_resync_episode(peer);
             }
