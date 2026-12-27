@@ -1,6 +1,7 @@
 """Run with python3 -m unittest discover -s tests/release."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -50,6 +51,40 @@ class CandidateTests(unittest.TestCase):
         self.assertGreater(len(checks), 40)
         self.assertEqual({row["result"] for row in checks.values()}, {"NOT RUN"})
 
+    def test_failed_attempt_survives_a_successful_repeat(self):
+        name = "check-model-functions"
+        _, checks = self.main("--only", name, run=mock.Mock(side_effect=ValueError("changed model")))
+        receipt = self.root / checks[name]["logs"] / "summary.json"
+        _, repeated = self.main("--only", "failed", run=mock.Mock(return_value="1 models: no listed function changed"))
+        self.assertEqual(repeated[name]["result"], "PASS")
+        failed = json.loads(receipt.read_text())["checks"][name]
+        self.assertEqual(failed["result"], "FAIL")
+        self.assertIn("changed model", failed["reason"])
+
+    def test_long_receipt_path_preserves_failed_session_evidence(self):
+        import socket
+
+        root = self.root / ("long-output-" * 12)
+        root.mkdir()
+        for name, nested in (("sessions-rr", ""), ("clear-f", "comparison")):
+            with self.assertRaisesRegex(ValueError, "failed session"):
+                with candidate.comparison_work(root, name) as work:
+                    lane = work / nested / "0"
+                    lane.mkdir(parents=True)
+                    with socket.socket(socket.AF_UNIX) as control:
+                        control.bind(str(lane / "control"))
+                        (lane / "tables.jsonl").write_text("evidence")
+                        raise ValueError("failed session")
+            saved = root / name / nested / "0"
+            self.assertEqual((saved / "tables.jsonl").read_text(), "evidence")
+            self.assertFalse((saved / "control").exists())
+
+    def test_partial_boundary_run_cannot_pass_on_successful_exit(self):
+        with mock.patch.object(candidate, "run", return_value="partial.py case_one\n"), \
+                mock.patch.object(candidate, "image"):
+            with self.assertRaisesRegex(ValueError, "incomplete documented limits"):
+                candidate.lab(self.root, "documented-limits", self.root, {})
+
     def test_interrupted_repeat_does_not_leave_the_old_result(self):
         reviewed = mock.Mock(return_value="1 models: no listed function changed")
         self.main("--only", "check-model-functions", run=reviewed)
@@ -83,6 +118,26 @@ class CandidateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "review promises.md"):
                 candidate.contract(self.root, {}, 0, {})
         self.assertEqual(candidate.contract(self.root, {}, 0, {}), "0 promises, 0 named tests")
+
+    def test_create_timeout_recovers_only_the_labeled_container(self):
+        containers = {"unrelated": "another-attempt"}
+        def output(*args):
+            if args[0] == "git":
+                return SHA
+            if args[1] == "create":
+                containers["orphan"] = args[args.index("--label") + 1]
+                raise subprocess.TimeoutExpired(args, 30)
+            if args[1] == "ps":
+                label = args[args.index("--filter") + 1].removeprefix("label=")
+                return " ".join(key for key, value in containers.items() if value == label)
+            if args[1] == "rm":
+                for key in args[3:]:
+                    del containers[key]
+        item = {"Id": "id", "Config": {"Labels": {"org.opencontainers.image.revision": SHA}}}
+        with mock.patch.multiple(candidate, output=output, image=mock.Mock(return_value=item)):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                candidate.upgrade(self.root, self.root, "0.90.4", {})
+        self.assertEqual(containers, {"unrelated": "another-attempt"})
 
     def test_release_image_with_another_version_is_refused(self):
         def output(*args):
@@ -152,6 +207,19 @@ class CandidateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exit 7: check.log: unsuccessful"):
             candidate.run(self.log, ["sh", "-c", "echo unsuccessful >&2; exit 7"])
         self.assertEqual(self.log.read_text().splitlines()[-1], "unsuccessful")
+
+    def test_lab_cannot_run_with_assertions_disabled(self):
+        with mock.patch.dict(os.environ, PYTHONOPTIMIZE="1"), mock.patch("sys.stderr") as err:
+            with self.assertRaises(SystemExit):
+                self.main("--only", "reload-matrix")
+        self.assertIn("assertions", str(err.write.call_args_list))
+
+    def test_lab_timeout_allows_cleanup_before_forced_exit(self):
+        marker = self.root / "cleanup"
+        with self.assertRaisesRegex(ValueError, "timeout"):
+            candidate.run(self.log, ["bash", "-c", 'trap "touch $1" EXIT; sleep 60', "lab", marker],
+                          prefix=[], seconds=0.5)
+        self.assertTrue(marker.exists())
 
     def test_hung_child_cannot_finish_later(self):
         with self.assertRaisesRegex(ValueError, "timeout"):
