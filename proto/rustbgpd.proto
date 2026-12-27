@@ -4021,7 +4021,9 @@ message PolicyEvent {
   string peer_address = 5;
   // Distinct managed neighbors whose policy or session the named edit
   // updated, including members signaled to reset. Zero means none; saturates
-  // at uint32 max. A neighbor can count in several events in one reload.
+  // at uint32 max. On a generation-route reload, policy and neighbor-set
+  // events count users before or after the change, including removed
+  // neighbors. A neighbor can count in several events in one reload.
   // Do not sum these counts to obtain a reload total.
   uint32 affected_peer_count = 6;
   // 7 was the decimal-string Unix-seconds timestamp; use timestamp_unix_ms.

@@ -21,7 +21,8 @@ SPEC.loader.exec_module(checker)
 class OperatorNameTests(unittest.TestCase):
     def test_missing_names_point_to_operator_pages_and_excluded_edges_do_not_count(self):
         inventory = {
-            "grpc": {"explicitly_unstable_message_fields": ["Reply.preview"]},
+            "grpc": {"explicitly_unstable_message_fields": ["Reply.preview"],
+                     "resource_exhausted_reasons": ["STREAM_LIMIT"]},
             "cli": {
                 "stable_command_paths": ["neighbor delete", "neighbor enable"],
                 "scoped_rr_only_command_paths": [],
@@ -45,12 +46,12 @@ class OperatorNameTests(unittest.TestCase):
         args = inventory, services, definitions, methods
         with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
             checker.check_operator_names(*args, text)
-        for diagnostic in ("api.md: NewRead, new_field", "operations.md: new_total",
+        for diagnostic in ("api.md: NewRead, STREAM_LIMIT, new_field", "operations.md: new_total",
                            "configuration.md: new_setting", "README.md (example): new_key",
                            "README.md: neighbor delete"):
             self.assertIn(diagnostic, stderr.getvalue())
         checker.check_operator_names(
-            *args, text + " NewRead new_field new_total new_setting new_key neighbor <addr> delete"
+            *args, text + " NewRead STREAM_LIMIT new_field new_total new_setting new_key neighbor <addr> delete"
         )
 
 

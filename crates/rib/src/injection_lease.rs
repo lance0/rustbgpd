@@ -259,9 +259,10 @@ pub(crate) fn log_generation_started(tag: &InjectionTag, lease_seconds: u32) {
 pub enum LeaseRejection {
     /// A new owner would exceed [`MAX_LIVE_OWNERS`].
     OwnerCap,
-    /// A new window would exceed [`MAX_LIVE_WINDOWS_PER_OWNER`] or
-    /// [`MAX_LIVE_WINDOWS`].
+    /// A new window would exceed [`MAX_LIVE_WINDOWS_PER_OWNER`].
     WindowCap,
+    /// A new window would exceed [`MAX_LIVE_WINDOWS`].
+    TotalWindowCap,
     /// A guarded add's window is unknown, expired, another owner's or another
     /// process's.
     WindowNotLive,
@@ -680,9 +681,8 @@ impl InjectionLeases {
     ///
     /// # Errors
     ///
-    /// [`LeaseRejection::WindowCap`] when `owner` already holds
-    /// [`MAX_LIVE_WINDOWS_PER_OWNER`] live windows or the table holds
-    /// [`MAX_LIVE_WINDOWS`]; nothing changes.
+    /// [`LeaseRejection::TotalWindowCap`] when the table is full, otherwise
+    /// [`LeaseRejection::WindowCap`] when `owner` has no slots left.
     pub fn issue_window(
         &self,
         owner: &str,
@@ -707,7 +707,10 @@ impl InjectionLeases {
             .fold((0, 0), |(total, held), window| {
                 (total + 1, held + usize::from(window.owner == owner))
             });
-        if total >= MAX_LIVE_WINDOWS || held >= MAX_LIVE_WINDOWS_PER_OWNER {
+        if total >= MAX_LIVE_WINDOWS {
+            return Err(LeaseRejection::TotalWindowCap);
+        }
+        if held >= MAX_LIVE_WINDOWS_PER_OWNER {
             return Err(LeaseRejection::WindowCap);
         }
         state.windows.retain(|_, window| now < window.expiry);
@@ -1059,10 +1062,13 @@ mod tests {
                 table.issue_window(&format!("o{owner}"), 30).unwrap();
             }
         }
-        assert_eq!(
-            table.issue_window("late", 30),
-            Err(LeaseRejection::WindowCap)
-        );
+        // The table limit wins for an owner that is also at its own.
+        for owner in ["late", "ctl"] {
+            assert_eq!(
+                table.issue_window(owner, 30),
+                Err(LeaseRejection::TotalWindowCap)
+            );
+        }
         assert_eq!(table.lock().windows.len(), MAX_LIVE_WINDOWS);
         tokio::time::advance(Duration::from_secs(30)).await;
         table.issue_window("late", 30).unwrap();

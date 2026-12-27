@@ -17,7 +17,7 @@ pb, rpc = grpc.protos_and_services('rustbgpd.proto')
 from lab import Lab, free_port
 from model import key, rule
 from observe import LOCAL, eventually
-from refusals import check_refusals, _reason
+from refusals import check_limits, check_refusals, _reason
 
 
 def history(seed):
@@ -145,6 +145,16 @@ def run(args, seed, steps):
     else:
         routers = contextlib.nullcontext()
     try:
+        if seed == args.seed:
+            limits = path / 'limits'
+            limits.mkdir(mode=0o700)
+            with (limits / 'updates').open('w') as log:
+                probe = Lab(limits, args.bin_dir, free_port(), None, log)
+                try:
+                    probe.start(connect_peers=False)
+                    print(json.dumps(check_limits(probe.controllers[0], probe.service)), flush=True)
+                finally:
+                    probe.stop()
         with routers as pair, (path / 'updates').open('w') as log:
             lab = Lab(path, args.bin_dir, port, pair, log)
             try:

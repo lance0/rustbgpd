@@ -369,6 +369,19 @@ is not an RPC error.
 | `CONFIG_ACCESS_DENIED` | Use an authenticated listener that is not read-only and a principal authorized for the operation. |
 | `WALK_INVALIDATED` | On `ABORTED` from a paged listing or policy dry run, discard partial results and restart at the first page. |
 
+For these `RESOURCE_EXHAUSTED` refusals, injection calls and `WatchEvents`
+return a `rustbgpd` `google.rpc.ErrorInfo` with the decimal limit in
+`metadata["limit"]`. No mutation or subscription took effect. The gNMI,
+policy dry-run and import-policy explain limits carry no reason.
+
+| Reason | Limit | Client action |
+|---|---:|---|
+| `LEASE_OWNER_LIMIT` | 64 | Wait for a live injection lease to expire before adding a new owner. |
+| `LEASE_KEY_LIMIT` | 16,384 | Release keys held by this owner. Unicast and FlowSpec share the allowance, including keys awaiting expiry. |
+| `OWNER_WINDOW_LIMIT` | 64 | Reuse a live mutation window for this owner or wait for one to expire. |
+| `GLOBAL_WINDOW_LIMIT` | 4,096 | Wait for a mutation window to expire across the daemon. This reason takes precedence when both window limits apply. |
+| `WATCH_EVENTS_STREAM_LIMIT` | 64 | Close an unused `WatchEvents` stream on any listener. |
+
 Older daemons, transport failures and lost replies may provide no reason.
 Neither does a request that the daemon refuses before `ConfigService` sees it:
 failed authentication, a role or listener tier that is too low
@@ -4027,14 +4040,20 @@ fields are removed, and their numbers and names are reserved.
 | `PolicyEvent.event_type`, `PolicyEvent.target_type` | Always `BGP_EVENT_TYPE_POLICY_CHANGED`. `target_type` identifies the edited object: `policy`, `neighbor_set`, `peer_group`, `global_import_chain`, `global_export_chain`, `neighbor_import_chain`, `neighbor_export_chain`, or `neighbor_peer_group`. A neighbor-scoped target can be `interface NAME` without a peer address. |
 | `PolicyEvent.affected_peer_count` | Distinct managed neighbors whose policy or session the named edit updated, not routes or update steps. Zero means none. The wire count saturates at 4,294,967,295. |
 
-A policy or neighbor-set event counts the neighbors that took a chain using
-that definition or set, including inherited references. A global chain event
-counts peers that took that direction's global assignment or its removal;
-a neighbor chain or group assignment counts only the named neighbor. A
-peer-group event counts members updated in place, replaced, added with the
-group's settings or signaled to reset. Bound interface members count when
-their policy changes; unbound ports and members left on their old settings
-do not. A deletion with no remaining users reports zero.
+On a [generation-route](reload-matrix.md#sighup-reload-routes) reload, a
+policy or neighbor-set event counts each updated, added, or removed neighbor
+whose effective import or export chain used that definition or set before or
+after the change. A sequential-route reload and a direct edit count only the
+neighbors that the step itself updated, so their deletions normally report
+zero. A neighbor's own assignment overrides its group's, and either overrides
+the global chain in that direction. A deleted definition can therefore have a
+nonzero count on the generation route. A global chain event counts peers that
+took that direction's global assignment or its removal; a neighbor chain or
+group assignment counts only the named neighbor. A peer-group event counts
+members updated in place, replaced, added with the group's settings or
+signaled to reset. Bound interface members count when their policy changes;
+unbound ports and members left on their old settings do not. An unused
+definition reports zero.
 
 Each event counts a neighbor once, even if both directions changed or the
 same edit updated policy and reset the session. One neighbor can appear in
@@ -5008,8 +5027,8 @@ lag from the deadline, and counts it in
 | `owner` | 1-64 bytes of `[A-Za-z0-9._-]`, else `INVALID_ARGUMENT` |
 | `lease_seconds` | 5-3600, else `INVALID_ARGUMENT` |
 | Leased add, owner has a live lease | Joins it; the deadline becomes `max(current, now + lease_seconds)` and never moves earlier |
-| Leased add, no live lease | Starts a new generation; at most 64 live owners, else `RESOURCE_EXHAUSTED` |
-| Leased add of a key the owner does not hold | At most 16,384 keys per owner, unicast and FlowSpec together, else `RESOURCE_EXHAUSTED`; keys awaiting expiry still count |
+| Leased add, no live lease | Starts a new generation; at most 64 live owners, else `RESOURCE_EXHAUSTED` (`LEASE_OWNER_LIMIT`) |
+| Leased add of a key the owner does not hold | At most 16,384 keys per owner, unicast and FlowSpec together, else `RESOURCE_EXHAUSTED` (`LEASE_KEY_LIMIT`); keys awaiting expiry still count |
 | `RenewLease(owner, generation, lease_seconds)` | Sets the deadline to exactly `now + lease_seconds`, which may shorten it; `FAILED_PRECONDITION` (`GENERATION_NOT_LIVE`) unless `generation` is the owner's live lease |
 | Leased add on a key held by another owner | `FAILED_PRECONDITION` (`OWNER_MISMATCH`) |
 | Leased add on a key held by no owner | `FAILED_PRECONDITION` (`KEY_UNOWNED`); delete the unowned entry first, or add under another `path_id` |
@@ -5286,7 +5305,7 @@ written with: `FlowSpecRouteEntry.admission_revision` and
 | Present rule at another revision, or at the same revision with another payload; delete of another revision | `FAILED_PRECONDITION`, `REVISION_MISMATCH` |
 | Rule held by another owner, guarded or not, or by no owner | `FAILED_PRECONDITION`, `OWNER_MISMATCH` or `KEY_UNOWNED` |
 | Renewal of a generation that is not live | `FAILED_PRECONDITION`, `GENERATION_NOT_LIVE` |
-| Window cap reached | `RESOURCE_EXHAUSTED` |
+| Window cap reached | `RESOURCE_EXHAUSTED`, `OWNER_WINDOW_LIMIT` or `GLOBAL_WINDOW_LIMIT` |
 
 These refusals, and `UNIMPLEMENTED` or `PERMISSION_DENIED`, are definitive:
 the request changed nothing. Any other outcome, such as `DEADLINE_EXCEEDED`,

@@ -5233,7 +5233,7 @@ impl PeerManager {
                 RibCommandError::Internal(message)
                 | RibCommandError::FailedPrecondition(_, message)
                 | RibCommandError::PreconditionFailed(message)
-                | RibCommandError::ResourceExhausted(message),
+                | RibCommandError::ResourceExhausted(_, message),
             ) => Err(OutboundRefreshError::Internal(message)),
         }
     }

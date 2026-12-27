@@ -14,7 +14,7 @@ use crate::injection_lease::{
 };
 use crate::route::FlowSpecKey;
 use crate::test_support::peer_v4;
-use crate::update::{InjectOutcome, RibCommandError, RoutePage};
+use crate::update::{InjectOutcome, InjectionLimit, RibCommandError, RoutePage};
 
 const TARGET: PeerId = peer_v4(Ipv4Addr::new(192, 0, 2, 70));
 
@@ -945,7 +945,10 @@ async fn owner_cap_is_resource_exhausted() {
     }
     assert!(matches!(
         leased_route(&h.tx, local_route(200), "late", 30).await,
-        Err(RibCommandError::ResourceExhausted(_))
+        Err(RibCommandError::ResourceExhausted(
+            InjectionLimit::Owners,
+            _
+        ))
     ));
     assert!(!local_prefixes(&h.tx).await.contains(&host(200)));
     h.stop().await;
@@ -1096,7 +1099,10 @@ async fn refused_leased_adds_leave_the_intern_table_alone() {
         route.attributes = AttrSet::new(vec![PathAttribute::Med(med)]);
         assert!(matches!(
             manager.inject_local_route(route, Some(("late", 30))),
-            Err(RibCommandError::ResourceExhausted(_))
+            Err(RibCommandError::ResourceExhausted(
+                InjectionLimit::Owners,
+                _
+            ))
         ));
     }
     assert_eq!(manager.attr_intern.len(), interned);
@@ -1185,7 +1191,10 @@ async fn an_owner_holds_at_most_the_key_cap() {
     let extra = route(MAX_KEYS_PER_OWNER);
     assert!(matches!(
         manager.inject_local_route(extra.clone(), Some(("a", 30))),
-        Err(RibCommandError::ResourceExhausted(_))
+        Err(RibCommandError::ResourceExhausted(
+            InjectionLimit::KeysPerOwner,
+            _
+        ))
     ));
     assert_eq!(manager.ribs[&LOCAL_PEER].len(), held);
 
@@ -1281,7 +1290,10 @@ async fn scoped_flowspec_siblings_share_the_owner_key_cap() {
     for (afi, rd) in scopes {
         assert!(matches!(
             add(&mut manager, rule(afi, rd, 443), 300),
-            Err(RibCommandError::ResourceExhausted(_))
+            Err(RibCommandError::ResourceExhausted(
+                InjectionLimit::KeysPerOwner,
+                _
+            ))
         ));
         assert_eq!(
             snapshot(&manager),

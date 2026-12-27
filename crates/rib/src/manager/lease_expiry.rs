@@ -131,9 +131,10 @@ impl RibManager {
                 .get(owner)
                 .is_some_and(|keys| keys.len() >= MAX_KEYS_PER_OWNER) =>
             {
-                return Err(RibCommandError::ResourceExhausted(format!(
-                    "owner {owner:?} already holds {MAX_KEYS_PER_OWNER} injected keys"
-                )));
+                return Err(RibCommandError::ResourceExhausted(
+                    crate::update::InjectionLimit::KeysPerOwner,
+                    format!("owner {owner:?} already holds {MAX_KEYS_PER_OWNER} injected keys"),
+                ));
             }
             _ => {}
         }
@@ -155,14 +156,11 @@ impl RibManager {
             mut tag,
             live_owners,
             started,
-        } = self
-            .injection_leases
-            .admit_with(
-                owner,
-                lease_seconds,
-                guarded.map(|guarded| guarded.fence.window),
-            )
-            .map_err(super::distribution::lease_rejection)?;
+        } = self.injection_leases.admit_with(
+            owner,
+            lease_seconds,
+            guarded.map(|guarded| guarded.fence.window),
+        )?;
         tag.revision = guarded.map(|guarded| guarded.fence.revision);
         self.owner_keys
             .entry(Arc::clone(&tag.owner))

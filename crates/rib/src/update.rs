@@ -1808,6 +1808,15 @@ impl LocalEvpnOrigin {
     }
 }
 
+/// The injection limit reached at admission, independent of the diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InjectionLimit {
+    Owners,
+    KeysPerOwner,
+    WindowsPerOwner,
+    Windows,
+}
+
 /// Typed error for API-visible RIB command replies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RibCommandError {
@@ -1825,7 +1834,34 @@ pub enum RibCommandError {
     PreconditionFailed(String),
     /// A bounded resource, such as the live lease owners, is full; nothing
     /// changed.
-    ResourceExhausted(String),
+    ResourceExhausted(InjectionLimit, String),
+}
+
+impl From<crate::injection_lease::LeaseRejection> for RibCommandError {
+    fn from(rejection: crate::injection_lease::LeaseRejection) -> Self {
+        use crate::injection_lease::{
+            LeaseConflict, LeaseRejection, MAX_LIVE_OWNERS, MAX_LIVE_WINDOWS,
+            MAX_LIVE_WINDOWS_PER_OWNER,
+        };
+        match rejection {
+            LeaseRejection::OwnerCap => Self::ResourceExhausted(
+                InjectionLimit::Owners,
+                format!("at most {MAX_LIVE_OWNERS} owners can hold a live injection lease"),
+            ),
+            LeaseRejection::WindowCap => Self::ResourceExhausted(
+                InjectionLimit::WindowsPerOwner,
+                format!("at most {MAX_LIVE_WINDOWS_PER_OWNER} live mutation windows per owner"),
+            ),
+            LeaseRejection::TotalWindowCap => Self::ResourceExhausted(
+                InjectionLimit::Windows,
+                format!("at most {MAX_LIVE_WINDOWS} live mutation windows in total"),
+            ),
+            LeaseRejection::WindowNotLive => Self::FailedPrecondition(
+                LeaseConflict::WindowNotLive,
+                "the mutation window is not live for this owner".to_string(),
+            ),
+        }
+    }
 }
 
 impl RibCommandError {
@@ -1852,7 +1888,7 @@ impl std::fmt::Display for RibCommandError {
             | Self::Internal(message)
             | Self::FailedPrecondition(_, message)
             | Self::PreconditionFailed(message)
-            | Self::ResourceExhausted(message) => f.write_str(message),
+            | Self::ResourceExhausted(_, message) => f.write_str(message),
         }
     }
 }
