@@ -1525,6 +1525,52 @@ mod tests {
         assert_eq!(view.live, 1);
     }
 
+    /// The same for the routes outside the windows, at each receiver.
+    #[test]
+    fn only_fixture_routes_that_the_step_removes_may_be_withdrawn() {
+        use fixtures::Stage;
+        let withdrawal = |message| {
+            let Message::Update(update) = message else {
+                unreachable!("both build UPDATE messages")
+            };
+            update.parse(true, false, &[]).unwrap().attributes
+        };
+        let moving = |me, stage| {
+            let mut rows = fixtures::expected(me, stage);
+            rows.retain(|r| r.mobility.is_some());
+            rows.pop().map(|r| r.route)
+        };
+        let route = moving(4, Stage::Home).unwrap();
+        let fixed = fixtures::expected(4, Stage::Home).swap_remove(0).route;
+        let vpn = || withdrawal(secondary::vpn(false));
+        let receive = |me, state: &inventory::State, attrs: Vec<PathAttribute>| {
+            let mut tracking = inventory::Tracking::new(None);
+            tracking.keep(me, state);
+            tracking.receive(&mut View::new(shape()), me, shape(), &attrs)
+        };
+        let row = |route: &EvpnRoute| withdrawal(build_update(1, vec![], vec![route.clone()]));
+        let away = inventory::State {
+            stage: Stage::Away,
+            vpn: true,
+            ..Default::default()
+        };
+        // The route moved to client 3, which alone loses it.
+        receive(3, &away, row(&route)).unwrap();
+        for (me, attrs) in [(4, row(&route)), (4, row(&fixed)), (6, vpn())] {
+            let error = receive(me, &away, attrs).unwrap_err().to_string();
+            assert!(error.contains("must stay"), "{error}");
+        }
+        let limited = inventory::State {
+            denied: true,
+            uninterested: true,
+            ..away
+        };
+        receive(5, &limited, row(&fixed)).unwrap();
+        receive(6, &limited, row(&fixed)).unwrap();
+        receive(6, &limited, vpn()).unwrap();
+        receive(4, &limited, row(&fixed)).unwrap_err();
+    }
+
     #[test]
     fn reflected_routes_must_match_every_originated_field() {
         let s = shape();

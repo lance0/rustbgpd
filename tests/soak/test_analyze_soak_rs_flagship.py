@@ -6,6 +6,8 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -402,7 +404,10 @@ class RsFlagshipAnalyzerContracts(unittest.TestCase):
 
     def test_live_flaps_add_to_trips_without_relaxing_other_gates(self):
         meta = smoke_meta(peers=16, total_prefixes=800, live_rounds=4, neighbor_churn=True)
-        cycles = smoke_cycles(neighbor_churn=True) + live_cycles()
+        # A current run's trips carry the engine's own times.
+        cycles = [re.sub(r"( trip \d (?:announce_over|torn_down|reestablished|reannounced))$",
+                         lambda m, line=line: f"{m[1]} wall_us={int(analyzer.parse_ts(line[1:21]) * 1_000_000)}",
+                         line) for line in smoke_cycles(neighbor_churn=True)] + live_cycles()
         rows = smoke_rows()
         for row in rows:
             age = int(row["elapsed_sec"])
@@ -439,6 +444,11 @@ class RsFlagshipAnalyzerContracts(unittest.TestCase):
         for lines in ([], live[:-1], live[1:], live + live[-1:], live[:2] + live[:2] + live[4:],
                       [live[1], live[0], *live[2:]]):
             check(lines, live_rounds=4)
+        # The recoveries of another run: a day early or a day late.
+        for shift in (-86_400, 86_400):
+            shifted = [re.sub("(?<= wall_us=)[0-9]+", lambda m, shift=shift: str(int(m[0]) + shift * 1_000_000), line)
+                       for line in live]
+            check(shifted, live_rounds=4)
         for i, old, new in (
             (0, "wall_us=", "wall_us=-"), (1, "peer=2", "peer=3"),
             (0, "wall_us=", "wall_us=" + "9" * 400),
@@ -702,6 +712,35 @@ class RsFlagshipAnalyzerContracts(unittest.TestCase):
                 cycles = base + trip_block(2, 150, holddown=held)
                 _, payload = run_analyzer(smoke_rows(), cycles, smoke_meta())
                 self.assertEqual(payload["gates"]["trip_accounting"]["pass"], clean)
+
+    def test_holddown_is_measured_by_the_engine(self):
+        meta = smoke_meta(peers=16, total_prefixes=800, live_rounds=4)
+        rows = smoke_rows()
+
+        def trip_defects(held, *, timed=True):
+            down = (int(T0.timestamp()) + 60) * 1_000_000
+            times = {"announce_over": down - 1, "torn_down": down,
+                     "reestablished": down + held * 1_000_000, "reannounced": down + held * 1_000_000 + 1}
+            engine = [f"trip 1 {event} wall_us={int(wall)} after_s=0.050" for event, wall in times.items()]
+            with tempfile.TemporaryDirectory() as run_dir:
+                # The runner itself copies the engine's lines, all of them late.
+                subprocess.run(["bash", "-c", 'source "$1"; shift; TRIP_COUNTDOWN_SEEN=1\n'
+                                'for line; do handle_line "$line"; TRIP_COUNTDOWN_SEEN=1; done', "bash",
+                                str(HERE / "run-soak-rs-flagship.sh"), *engine],
+                               check=True, env={**os.environ, "RUN_DIR_OVERRIDE": run_dir})
+                copied = (Path(run_dir) / "cycles.log").read_text().splitlines()
+            if not timed:
+                copied = [line.split(" wall_us=")[0] for line in copied]
+            evidence = [line for line in trip_block(1, 60) if any(
+                word in line for word in ("exceeded_total", "countdown_ms", "complete"))]
+            cycles = analyzer.parse_cycles(
+                [line for line in smoke_cycles() if " trip 1 " not in line] + copied + evidence)
+            defects = analyzer.analyze(rows, cycles, meta, 3600)["gates"]["trip_accounting"]["value"]["defects"]
+            return defects.get(1, [])
+        self.assertEqual(trip_defects(20), [])
+        self.assertEqual(trip_defects(19.95), [])
+        self.assertIn("before the hold-down ended", trip_defects(18.9)[0])
+        self.assertIn("missing the engine's own time", trip_defects(20, timed=False)[0])
 
     def test_reestablish_over_bound_fails(self):
         cycles = []

@@ -399,7 +399,7 @@ trip_begin() {
     TRIP_REEST_SEEN=0
     TRIP_HEADROOM_PENDING=0
     TRIP_DEADLINE_EPOCH=$(($(date +%s) + 60 + TRIP_RESTART_SECONDS + TRIP_REESTABLISH_SEC + 120))
-    cycle_log "trip $TRIP_N announce_over"
+    cycle_log "trip $TRIP_N announce_over $2"
 }
 
 trip_evidence_tick() {
@@ -461,19 +461,19 @@ handle_line() {
         cycle_log "$line"
     elif [[ $line =~ ^FAIL:\ reload\ ([0-9]+)\ (.*)$ ]]; then
         abort "reload ${BASH_REMATCH[1]} failed: ${BASH_REMATCH[2]}"
-    elif [[ $line =~ ^trip\ ([0-9]+)\ announce_over\  ]]; then
-        trip_begin "${BASH_REMATCH[1]}"
-    elif [[ $line =~ ^trip\ ([0-9]+)\ torn_down\  ]]; then
+    elif [[ $line =~ ^trip\ ([0-9]+)\ announce_over\ (wall_us=[0-9]+) ]]; then
+        trip_begin "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+    elif [[ $line =~ ^trip\ ([0-9]+)\ torn_down\ (wall_us=[0-9]+) ]]; then
         TRIP_TORN_SEEN=1
-        cycle_log "trip ${BASH_REMATCH[1]} torn_down"
-    elif [[ $line =~ ^trip\ ([0-9]+)\ reestablished\  ]]; then
+        cycle_log "trip ${BASH_REMATCH[1]} torn_down ${BASH_REMATCH[2]}"
+    elif [[ $line =~ ^trip\ ([0-9]+)\ reestablished\ (wall_us=[0-9]+) ]]; then
         TRIP_REEST_SEEN=1
-        cycle_log "trip ${BASH_REMATCH[1]} reestablished"
+        cycle_log "trip ${BASH_REMATCH[1]} reestablished ${BASH_REMATCH[2]}"
         if ((TRIP_COUNTDOWN_SEEN == 0)); then
             abort "trip ${BASH_REMATCH[1]} re-established before a hold-down countdown was observed"
         fi
-    elif [[ $line =~ ^trip\ ([0-9]+)\ reannounced ]]; then
-        cycle_log "trip ${BASH_REMATCH[1]} reannounced"
+    elif [[ $line =~ ^trip\ ([0-9]+)\ reannounced\ (wall_us=[0-9]+) ]]; then
+        cycle_log "trip ${BASH_REMATCH[1]} reannounced ${BASH_REMATCH[2]}"
     elif [[ $line =~ ^trip\ ([0-9]+)\ complete\  ]]; then
         if ((TRIP_TORN_SEEN == 0 || TRIP_REEST_SEEN == 0 || TRIP_COUNTDOWN_SEEN == 0 || TRIP_EXCEEDED_SEEN == 0)); then
             abort "trip ${BASH_REMATCH[1]} completed with missing evidence (exceeded=$TRIP_EXCEEDED_SEEN countdown=$TRIP_COUNTDOWN_SEEN torn=$TRIP_TORN_SEEN reest=$TRIP_REEST_SEEN)"

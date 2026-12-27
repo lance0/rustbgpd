@@ -1,8 +1,8 @@
 //! A received bulk bit means both key and content matched. Keep the few
 //! competing paths separately: their expected source changes during a round.
 use super::{
-    Client, ENCAP_VXLAN, ExtendedCommunity, IpAddr, Ipv4Addr, Origin, PathAttribute, ROUTE_TARGET,
-    Safi, Shape, View, classify, fixtures, next_hop, refresh, router_id, secondary,
+    Client, ENCAP_VXLAN, EvpnRoute, ExtendedCommunity, IpAddr, Ipv4Addr, Origin, PathAttribute,
+    ROUTE_TARGET, Safi, Shape, View, classify, fixtures, next_hop, refresh, router_id, secondary,
 };
 use fixtures::{Row, Stage};
 use rustbgpd_wire::{COMMUNITY_LLGR_STALE, COMMUNITY_NO_EXPORT};
@@ -80,6 +80,9 @@ pub(super) struct Tracking {
     /// other key has lost a route its source still wants, even if the
     /// reflector sends it again before the next table check.
     pub(super) leaving: Arc<HashSet<usize>>,
+    /// Fixture routes that must be here after the current step, so none of
+    /// them may leave during it.
+    keep: Vec<Row>,
     pub(super) refresh: refresh::Refresh,
     pub(super) error: Option<String>,
     secondary: secondary::Secondary,
@@ -91,6 +94,21 @@ impl Tracking {
             initial,
             ..Self::default()
         }
+    }
+
+    /// Name what the current step leaves at this receiver.
+    pub(super) fn keep(&mut self, me: u32, state: &State) {
+        self.keep = state.rows(me);
+        self.secondary.keep = secondary::expected(me, !state.uninterested, state.vpn);
+    }
+
+    fn withdraw_fixture(&mut self, route: &EvpnRoute) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.keep.iter().any(|r| fixtures::key_eq(&r.route, route)),
+            "withdrawal of a route that must stay: {route:?}"
+        );
+        self.rows.retain(|r| !fixtures::key_eq(&r.route, route));
+        Ok(())
     }
 
     pub(super) fn exact(&self, me: u32, state: &State) -> bool {
@@ -210,7 +228,7 @@ impl Tracking {
                             self.stale.remove(&bit);
                             view.apply(me, shape, route, false);
                         } else {
-                            self.rows.retain(|r| !fixtures::key_eq(&r.route, route));
+                            self.withdraw_fixture(route)?;
                         }
                     }
                 }

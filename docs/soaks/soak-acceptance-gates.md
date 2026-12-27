@@ -360,8 +360,10 @@ Only completed rounds count. Missing, extra or out-of-order evidence fails.
   first, a withdrawal in odd rounds and an announcement in even ones, and every
   receiver must hold that change before the block moves again.
 - Each single change must settle on every receiver within 5 s: a churn block, a
-  special or IPv6 route, a lost source, and the source's return. `settle_us` is
-  the slowest one of the round.
+  special or IPv6 route, a lost source, and the source's return. The time runs
+  from just before the change was sent, not from the later check. A receiver
+  that was itself reloading, restarting or not reading has 5 s from the end of
+  that. `settle_us` is the slowest one of the round.
 - On the RS, two sources compete. Require the alternative for the client that
   rejects the winner, selective suppression, and no control tags on export.
   On the RR, two non-clients cannot reflect to each other; one Add-Path
@@ -382,7 +384,7 @@ Only completed rounds count. Missing, extra or out-of-order evidence fails.
   Peer 3's IPv6 route is retained, replayed and swept with its IPv4 routes.
   Allow 60 s for a full replay or a timed promotion and 120 s overall per
   returning peer (the connection deadline). Require one `live_down`/`live_up`
-  pair per peer followed by `live_round` with the right replay, receiver count,
+  pair per peer, timed inside the measured run, followed by `live_round` with the right replay, receiver count,
   positive backlogs and bounded wait. A recovery window spans the pair's
   wall times plus one sample interval either side for scrape alignment.
   Windows never authorize two missing peers. No other losses are permitted.
@@ -479,7 +481,7 @@ never as silent green.
 |------|--------------------|----------|------------------------------|
 | Session floor | 1,000 after warmup; 999 allowed only in a recovery window or a trip (`announce_over` to `reestablished` ± one interval) | CSV `established` and `cycles.log` | Only the scheduled member may disconnect. |
 | Reload accounting exact | issued == barrier-verified complete; complete ≥ 0.9 × planned | `cycles.log` `reload N issued` (engine SIGHUP marker) / `reload N complete` (only after the engine's completion + marker barriers and integrity check pass) | Every reload cycle appends both lines; a reload whose barrier never completes stalls the engine's fail-closed watchdog. |
-| Trip accounting exact | executed == planned; per cycle the full evidence chain: breach counter reaches exactly N, hold-down countdown observed via `rbgp neighbor -j` (`max_prefix_restart_remaining_millis`, action `restart`), re-Established no earlier than `max_prefix_restart_seconds` after teardown (less 1 s for whole-second log stamps) and at most 60 s after that, post-recovery `usage == routes`, `limit == max_prefixes`, `usage + headroom == limit`; zero unexpected latch-offs | `cycles.log` trip lines; `bgp_max_prefix_exceeded_total`, `bgp_max_prefix_usage/limit/headroom` (scope `aggregate`) | Each trip cycle drives breach → teardown → countdown → timed restart → compliant re-announce; the runner polls the CLI and metrics inside every window and fails closed on any missing link. |
+| Trip accounting exact | executed == planned; per cycle the full evidence chain: breach counter reaches exactly N, hold-down countdown observed via `rbgp neighbor -j` (`max_prefix_restart_remaining_millis`, action `restart`), re-Established no earlier than `max_prefix_restart_seconds` after teardown (both by the engine's own clock, less 1 s; older receipts have only whole-second log stamps) and at most 60 s after that, post-recovery `usage == routes`, `limit == max_prefixes`, `usage + headroom == limit`; zero unexpected latch-offs | `cycles.log` trip lines; `bgp_max_prefix_exceeded_total`, `bgp_max_prefix_usage/limit/headroom` (scope `aggregate`) | Each trip cycle drives breach → teardown → countdown → timed restart → compliant re-announce; the runner polls the CLI and metrics inside every window and fails closed on any missing link. |
 | Exceeded-counter exact | final `bgp_max_prefix_exceeded_total` == executed trips | CSV `max_prefix_exceeded_total` | Incremented once per deliberate breach; any spurious latch-off breaks the equality. |
 | Session-flap budget exact | executed trips + 3 × planned live rounds | CSV `flaps_total` delta | One flap per planned teardown, none from reload itself. |
 | Peak RSS | < 3072 MB (rationale above) | daemon process-tree RSS → CSV `rss_mb` | Full-table re-advertisement on every reload; teardown/re-announce churn on every trip. |
@@ -614,13 +616,17 @@ changes. At rest each client must hold exactly 37,250 other clients' routes.
 The 24 h target is eight CPUs and 15 GiB. No container or dataplane is needed.
 
 `reflector_version = 1` requires 18 ordered checks per round. Each uses the
-same table built from received UPDATEs and may take 10 s to settle. The
-stopped reader has another 10 s to take its whole table after it resumes. The
+same table built from received UPDATEs and may take 10 s to settle. During
+churn those 10 s start when the stopped reader resumes, and cover both the
+refresh replies and its whole table. The four resets and two reloads must each
+come just before the step that checks them. The
 driver compares membership and contents, including RT, encapsulation,
 labels, ESI, gateway, mobility, unchanged next hop, originator and cluster.
 A bad path on an ordinary route fails even if a later update replaces it.
 So does the withdrawal of a route that its source has not given up, during
 any step: a restart, a refresh or a reload may not interrupt a kept route.
+The same holds for the RT 200 and VPNv4 routes below. Each step names what
+every client may lose.
 
 * During churn, clients 4 and 8 request plain and enhanced refresh. Each
   must receive all unchanged keys again before the end marker. Those keys
@@ -643,8 +649,9 @@ any step: a restart, a refresh or a reload may not interrupt a kept route.
 * Two SIGHUPs deny and restore the RT 200 slice at client 5. Commit the
   same deny with a ten-second confirmation window (long enough to check
   the pending table inside the round), then require `auto_reverted`, the
-  permitted table and no configuration drift. The undo must be complete
-  between 9 s and 20 s after the apply returns. Withdraw the fixtures.
+  permitted table and no configuration drift. The undo, including those
+  checks, must be complete between 9 s and 20 s after the apply returns.
+  Withdraw the fixtures.
 * Clients 1 and 2 lose TCP without a Cease, one at a time. Verify the
   stale count, including LLGR promotion on the wire for client 2, then
   reconnect with forwarding preserved. Client 1 has a 30 s restart time, so
@@ -688,7 +695,7 @@ their verdicts stand. Scenarios 10 and 11 keep the RSS slope gate.
 |------|--------------------|----------|------------------------------|
 | Sessions | `SOAK_CLIENTS + 2` after warmup, except one down within one sample of its flap window; exactly four flaps per round (11, 6, 1, 2), each back within 120 s; exact flap delta | `established`, `flaps_total`, `evpn_flap` | Baseline and final samples with all sessions held |
 | Policy | Two complete SIGHUPs per round, no other outcome, pending deny and automatic undo | `reload`, `evpn_step` | Check both directions on the wire |
-| Tables and coverage | All 18 steps above, then exact windows on all clients; no invalid, self-reflected or unparseable routes, no withdrawal of a kept route; each check within 10 s, the stopped reader's refresh within 10 s | `evpn_step`, `evpn_epoch` | Every round, with replay mode rotating over three rounds |
+| Tables and coverage | All 18 steps above, then exact windows on all clients; no invalid, self-reflected or unparseable routes, no withdrawal of a kept route; each check within 10 s, the undo 9 s to 20 s after the apply | `evpn_step`, `evpn_epoch` | Every round, with replay mode rotating over three rounds |
 | Progress | Full requested duration, no gap between completed rounds or at either end over `EPOCH_SEC + 60` | Driver check times and sampler times | One nominal round plus one convergence allowance |
 | Unrelated update and readiness | Maximum 1 s each, update p99 ≤ 250 ms, no loss or unseen update, no gap > 10 s | `probe.jsonl` | Scenario 2's independent probe and wait limits; a longer gap means that the probe stopped |
 | Liveness and counters | `/livez` 200 within 1 s, zero dropped logs, no refresh-stale entries at the end | CSV | Liveness must answer within the readiness limit; lost logs invalidate evidence and completed refreshes leave no debt |

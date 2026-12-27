@@ -112,9 +112,20 @@ class CandidateTests(unittest.TestCase):
             subprocess.run(["git", *args], check=True)
         head = candidate.output("git", "-C", str(repo), "rev-parse", "HEAD")
 
-        def recorded():
-            return candidate.output("bash", "-c", 'source tests/soak/flagship-lifecycle.sh; REPO_ROOT="$1" '
-                                    "soak_source_commit", "bash", str(repo))
+        def recorded(run_dir=self.root / "run"):
+            return candidate.output("bash", "-c", 'source tests/soak/flagship-lifecycle.sh; REPO_ROOT="$1"; '
+                                    'RUN_DIR="$2"; soak_source_commit', "bash", str(repo), str(run_dir))
+        self.assertEqual(recorded(), head)
+        # The run's own directory may be in the checkout; any other new file counts.
+        own = repo / "out" / "run"
+        own.mkdir(parents=True)
+        (own / "soak.log").touch()
+        self.assertEqual(recorded(own), head)
+        self.assertEqual(recorded(), head + "-untracked")
+        (repo / "build.rs").touch()
+        self.assertEqual(recorded(own), head + "-untracked")
+        (repo / "build.rs").unlink()
+        (repo / ".git" / "info" / "exclude").write_text("out/\n")
         self.assertEqual(recorded(), head)
         (repo / "file").write_text("two")
         self.assertEqual(recorded(), head + "-dirty")

@@ -120,6 +120,12 @@ pub(super) struct Secondary {
     rtc: RtcDump,
     vpn_eor: bool,
     vpn_live: bool,
+    /// The current step leaves the `VPNv4` route in place.
+    pub(super) keep: bool,
+}
+
+pub(super) fn expected(me: u32, interest: bool, vpn: bool) -> bool {
+    me == RTC_CLIENT && interest && vpn
 }
 
 // Both announcements carry MP_REACH, ORIGIN, AS_PATH and LOCAL_PREF. Only
@@ -203,6 +209,10 @@ impl Secondary {
                                     if entry.path_id == 0 && entry.nlri.key() == vpn_key()),
                                 "client {me}: unexpected VPNv4 withdrawal: {mp:?}"
                             );
+                            anyhow::ensure!(
+                                !self.keep,
+                                "withdrawal of a VPNv4 route that must stay"
+                            );
                             self.vpn_live = false;
                         }
                     }
@@ -217,6 +227,6 @@ impl Secondary {
     pub(super) fn exact(&self, me: u32, interest: bool, vpn: bool) -> bool {
         (me != RTC_CLIENT || self.rtc == RtcDump::Complete)
             && self.vpn_eor == matches!(me, RTC_CLIENT | VPN_SOURCE)
-            && self.vpn_live == (me == RTC_CLIENT && interest && vpn)
+            && self.vpn_live == expected(me, interest, vpn)
     }
 }

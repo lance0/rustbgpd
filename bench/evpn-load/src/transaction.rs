@@ -119,6 +119,8 @@ pub(super) async fn expired(args: &Args, epoch: u32, started: Instant) -> anyhow
                 _ => anyhow::bail!("{id}: expected auto_reverted, got {status}"),
             }
         }
+        // The analyzer applies the upper limit again to the `expired` step,
+        // which ends only after the checks below and every table's check.
         let took = started.elapsed();
         ensure!(
             took >= Duration::from_secs(CONFIRM_SECS - 1) && took <= EXPIRED_CAP,

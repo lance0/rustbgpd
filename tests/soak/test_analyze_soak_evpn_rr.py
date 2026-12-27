@@ -579,7 +579,8 @@ def reflector_cycles(checks=(40, 120, 200)):
                 "llgr_replay": f" stale=50 replay={replay} eor=1",
             }.get(name, "")
             lines.append(cline(copied, f"evpn_step n={n} step={name} receivers={PEERS} "
-                               f"check_wall_us={wall_us(check) - (18 - i) * 1000} converge_ms=1{extra}"))
+                               f"check_wall_us={wall_us(check) - (18 - i) * 1000} "
+                               f"converge_ms={10_500 if name == 'expired' else 1}{extra}"))
         lines.append(cline(copied, epoch_line(n, check_wall_us=wall_us(check), flap_client=11,
                                               reload=2 * n, churn_events=20 * PEERS)))
     lines.append(cline(240, receipt_line(epochs=3, converged_epochs=3, flaps=12, reloads=6)))
@@ -654,6 +655,16 @@ class ReflectorContracts(unittest.TestCase):
         lines[i], lines[i + 1] = lines[i + 1], lines[i]
         self.failure("evpn_steps", cycles=lines)
 
+    def test_flaps_and_reloads_must_run_before_the_step_that_checks_them(self):
+        # Each kind of record stays in its own order here.
+        for event, step in (("n=5 client=11 up", "n=2 step=late "), ("n=5 client=11 down", "n=2 step=churn "),
+                            ("reload 3 complete", "n=2 step=deny "), ("reload 4 issued", "n=2 step=deny ")):
+            with self.subTest(event=event):
+                lines = reflector_cycles()
+                a, b = (next(i for i, line in enumerate(lines) if text in line) for text in (event, step))
+                lines.insert(b, lines.pop(a))
+                self.failure("evpn_steps", cycles=lines)
+
     def test_step_evidence_is_checked_each_round(self):
         for which, before, after in (
                 ("n=1 step=churn ", "plain=1", "plain=0"),
@@ -663,6 +674,9 @@ class ReflectorContracts(unittest.TestCase):
                 ("n=1 step=churn ", "writer_bytes=1", "writer_bytes=0"),
                 ("n=3 step=churn ", "writer_bytes=1", ""),
                 ("n=2 step=churn ", "refreshed_ms=1", "refreshed_ms=10001"),
+                ("n=3 step=churn ", "refreshed_ms=1", "refreshed_ms=2"),
+                ("n=1 step=expired ", "converge_ms=10500", "converge_ms=8999"),
+                ("n=2 step=expired ", "converge_ms=10500", "converge_ms=20001"),
                 ("n=1 step=churn ", "refreshed_ms=1", ""),
                 ("n=3 step=late ", "eor=1", "eor=0"),
                 ("n=2 step=rtc_return ", "eor=1", ""),
