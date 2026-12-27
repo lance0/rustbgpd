@@ -739,7 +739,7 @@ enum Command {
 
     /// Manage policy definitions and import/export chains
     ///
-    /// Manages named `[policy.definitions.NAME]` entries and the global /
+    /// Manages named `[[policy_definitions]]` entries and the global /
     /// per-neighbor import/export chains.
     Policy {
         #[command(subcommand)]
@@ -3704,49 +3704,12 @@ fn with_command_tip(mut error: clap::Error) -> clap::Error {
         );
         return error;
     }
-    if error.kind() == ErrorKind::MissingRequiredArgument {
-        let token = matches!(
-            error.get(ContextKind::InvalidArg),
-            Some(ContextValue::Strings(missing))
-                if missing.iter().any(|arg| arg.starts_with("--expected-runtime-snapshot-token"))
-        );
-        if token {
-            let tip = "`rbgp config plan CANDIDATE` prints the token, and the whole \
-                       `config apply` command with it";
-            error.insert(
-                ContextKind::Suggested,
-                ContextValue::StyledStrs(vec![tip.into()]),
-            );
-        }
-        return error;
-    }
     if error.kind() != ErrorKind::UnknownArgument {
         return error;
     }
     let Some(ContextValue::String(argument)) = error.get(ContextKind::InvalidArg) else {
         return error;
     };
-    let neighbor_action = matches!(
-        error.get(ContextKind::Usage),
-        Some(ContextValue::StyledStr(usage)) if usage.to_string().contains("rbgp neighbor [")
-    );
-    let change = commands::neighbor::CHANGE_EXISTING;
-    let tip = match argument.as_str() {
-        _ if !neighbor_action => None,
-        "set" | "change" | "edit" | "modify" | "update" => Some(change.to_string()),
-        // `rbgp neighbor set 192.0.2.1`: the command was read as the address.
-        address if address.parse::<std::net::IpAddr>().is_ok() => Some(format!(
-            "the address comes first, as in `rbgp neighbor {address} COMMAND`; {change}"
-        )),
-        _ => None,
-    };
-    if let Some(tip) = tip {
-        error.insert(
-            ContextKind::Suggested,
-            ContextValue::StyledStrs(vec![tip.into()]),
-        );
-        return error;
-    }
     let flag = argument
         .split_once('=')
         .map_or(argument.as_str(), |(flag, _)| flag);
@@ -5102,11 +5065,8 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
         None => connect.await?,
     };
     let json = cli.json;
-    let first_rewrite = (!json && may_rewrite_config(&cli.command))
-        .then(|| commands::config::FirstRewrite::before(&connection))
-        .flatten();
 
-    let result = match cli.command {
+    match cli.command {
         Command::Global => commands::global::run(connection, json).await,
 
         Command::Bfd { action } => match action {
@@ -5187,9 +5147,6 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
                     json,
                 )
                 .await;
-                if let Some(first_rewrite) = first_rewrite {
-                    first_rewrite.report();
-                }
                 std::process::exit(flush_stdout_result(&mut std::io::stdout(), result)?);
             }
             ConfigAction::Confirm { confirm_id } => {
@@ -5222,9 +5179,6 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
                     json,
                 )
                 .await;
-                if let Some(first_rewrite) = first_rewrite {
-                    first_rewrite.report();
-                }
                 std::process::exit(flush_stdout_result(&mut std::io::stdout(), result)?);
             }
             ConfigAction::Effective => commands::config::effective(connection, json).await,
@@ -6578,29 +6532,7 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
         Command::Man => unreachable!("handled before connect"),
 
         Command::Diff { .. } => unreachable!("handled before connect"),
-    };
-    if let Some(first_rewrite) = first_rewrite {
-        first_rewrite.report();
     }
-    result
-}
-
-/// The command groups with a change that the daemon also writes to its config
-/// file.
-fn may_rewrite_config(command: &Command) -> bool {
-    matches!(
-        command,
-        Command::Config {
-            action: ConfigAction::Apply { .. } | ConfigAction::Rollback { .. }
-        } | Command::Neighbor {
-            action: Some(_),
-            ..
-        } | Command::Policy { .. }
-            | Command::NeighborSet { .. }
-            | Command::PeerGroup { .. }
-            | Command::DynamicNeighbor { .. }
-            | Command::FibTable { .. }
-    )
 }
 
 #[cfg(test)]
@@ -11533,33 +11465,6 @@ printf '%s\n' "${COMPREPLY[@]}"
                 );
             }
         }
-    }
-
-    #[test]
-    fn changing_a_neighbor_and_a_missing_token_name_the_working_command() {
-        let rendered = |args: &[&str]| match cli_command("rbgp").try_get_matches_from(args) {
-            Ok(_) => panic!("parsed: {args:?}"),
-            Err(error) => with_command_tip(error).to_string(),
-        };
-        for action in ["set", "change", "edit", "modify", "update"] {
-            let text = rendered(&["rbgp", "neighbor", "192.0.2.1", action]);
-            assert!(text.contains("rbgp reload"), "{text}");
-            assert!(text.contains("rbgp config plan"), "{text}");
-        }
-        let text = rendered(&["rbgp", "neighbor", "set", "192.0.2.1", "hold-time", "30"]);
-        assert!(
-            text.contains("`rbgp neighbor 192.0.2.1 COMMAND`; to change"),
-            "{text}"
-        );
-        let other = rendered(&["rbgp", "config", "set"]);
-        assert!(!other.contains("rbgp reload"), "{other}");
-        let apply = ["rbgp", "config", "apply", "new.toml", "--confirm-id", "a"];
-        let text = rendered(&apply);
-        assert!(text.contains("--expected-runtime-snapshot-token"), "{text}");
-        assert!(
-            text.contains("`rbgp config plan CANDIDATE` prints"),
-            "{text}"
-        );
     }
 
     #[test]

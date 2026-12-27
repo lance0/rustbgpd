@@ -147,41 +147,6 @@ async fn dynamic_tcp_ao_range_discards_wrong_owner_inventory_observably() {
     .await;
 }
 
-/// `rbgp doctor` probes the listener from the same host. The drop counts and
-/// uses its own throttled line, not the warning that suggests a neighbor.
-#[tokio::test(start_paused = true)]
-async fn a_connection_from_this_host_has_its_own_throttled_line() {
-    let (_tx, rx) = mpsc::channel(16);
-    let (rib_tx, _rib_rx) = mpsc::channel(64);
-    let metrics = BgpMetrics::new();
-    let mut config = make_dynamic_manager_config();
-    config.dynamic_neighbors.clear();
-    let mut mgr = PeerManager::new_with_config(
-        rx,
-        mpsc::channel(1).1,
-        65001,
-        Ipv4Addr::new(10, 0, 0, 1),
-        None,
-        None,
-        metrics.clone(),
-        rib_tx,
-        None,
-        None,
-        config,
-    );
-    for _ in 0..3 {
-        let (server_stream, client_stream) = localhost_inbound_stream().await;
-        let source = client_stream.local_addr().unwrap();
-        mgr.handle_inbound(server_stream, source, None, None).await;
-    }
-    assert!(mgr.peers.is_empty());
-    assert_eq!(inbound_drop_metric(&metrics, "unconfigured"), Some(3.0));
-    tokio::time::advance(LOG_THROTTLE_INTERVAL).await;
-    assert_eq!(mgr.own_host_log.should_log(), Some(2));
-    // A warning would have used this throttle.
-    assert_eq!(mgr.unknown_peer_log.should_log(), Some(0));
-}
-
 /// Load-bearing unconfigured-source accounting proof (ADR-0120): the
 /// pre-existing unmatched-source drop must count under the bounded
 /// drop-reason vocabulary even with the limiter disabled (the default).

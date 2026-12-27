@@ -126,15 +126,10 @@ impl From<tonic::Status> for CliError {
         // often config persistence under ProtectSystem=strict; a read (an
         // unreadable `.rpol` during `config plan`) gets the neutral one.
         if message.contains("(os error 13)") || message.contains("(os error 30)") {
-            // The daemon names the directory and the command itself.
-            if message.contains("must be able to write its directory") {
-                return CliError::Rpc(format!("{prefix}: {message}"));
-            }
             let hint =
                 if message.contains("config persistence") || message.contains("failed to write") {
-                    "the daemon replaces that file, so its user must be able to write the \
-                 directory, not only the file; chown the directory to that user, or add it to the \
-                 systemd unit's ReadWritePaths="
+                    "the daemon's user cannot write that path; chown it to that user, \
+                 or add its directory to the systemd unit's ReadWritePaths="
                 } else {
                     "the daemon's user cannot access that path; check its ownership \
                  and mode, and the systemd unit's filesystem protections"
@@ -279,17 +274,8 @@ mod tests {
     /// shows it stays specific to EACCES and EROFS.
     #[test]
     fn unwritable_persistence_path_adds_one_ownership_hint() {
-        let hint = "\n  hint: the daemon replaces that file, so its user must be able to write \
-                    the directory, not only the file; chown the directory to that user, or add it \
-                    to the systemd unit's ReadWritePaths=";
-        let named = "config persistence failed: failed to write /etc/rustbgpd/config.toml: \
-                     Permission denied (os error 13); the file is replaced through a rename, so \
-                     uid 999 (gid 999) must be able to write its directory /etc/rustbgpd, not only \
-                     the file: run `sudo chown 999:999 '/etc/rustbgpd'`";
-        assert_eq!(
-            CliError::from(Status::failed_precondition(named)).to_string(),
-            format!("precondition failed: {named}")
-        );
+        let hint = "\n  hint: the daemon's user cannot write that path; chown it to that user, \
+                    or add its directory to the systemd unit's ReadWritePaths=";
         for (status, expected) in [
             (
                 Status::failed_precondition(
