@@ -228,7 +228,9 @@ Supported operations:
 - `update` / `replace` `.../config/prefix`. The value must match the
   `dynamic-neighbor-prefix[prefix=P]` key.
 - `update` / `replace` `.../config/peer-group`, referencing an existing native
-  peer group.
+  peer group. Creating a range with a peer group, or sending the value the range
+  already has, works; changing an existing range to a different peer group is
+  refused by the transaction planner (see below).
 - Delete a whole dynamic-neighbor-prefix list entry by deleting
   `.../dynamic-neighbor-prefix[prefix=P]`. Per gNMI, deleting a missing entry
   is silently accepted.
