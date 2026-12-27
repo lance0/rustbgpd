@@ -443,7 +443,7 @@ fn history(seed: u64) {
                     peer_restart_state: false,
                     peer_gr_helper: true,
                     peer_restart_time: 120,
-                    peer_gr_families: vec![EVPN],
+                    peer_gr_families: preserved([EVPN]),
                     peer_enhanced_refresh: false,
                     peer_llgr_families: vec![],
                     local_llgr_stale_time: 0,

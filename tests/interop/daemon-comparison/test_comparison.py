@@ -61,8 +61,8 @@ def change(peer, pid=0, *, key=KEY, **attrs):
 
 
 class KnownDifferences(unittest.TestCase):
-    def lose_with_cleared_forwarding(self, scenario):
-        run = start(SessionRun, "rr", "frr", scenario)
+    def test_paths_kept_after_cleared_forwarding_are_reported(self):
+        run = start(SessionRun, "rr", "frr", "no-f")
         run.change(change("a", med=1))
         kept = canonical(run.routes["a"]["v4", KEY, 0])
         for s in run.select("xyz"):
@@ -71,22 +71,7 @@ class KnownDifferences(unittest.TestCase):
         # FRR removes the path. rustbgpd keeps it on all three receivers.
         for s in run.sessions["frr"].values():
             s.table.clear()
-        labels = {"rust-clear-f": "test"}
-        with patch("speaker.KNOWN", labels):
-            self.assertEqual(step(run, ["recover", "a", "none", "no-f"]), (3, 3))
-            self.assertEqual(step(run, change("b", key="10.1.2.0/24")), (0, 0))
-            yield run
-
-    def test_kept_paths_are_reported_again_after_expiry(self):
-        for scenario in ("no-f", "llgr"):
-            with self.subTest(scenario=scenario):
-                for run in self.lose_with_cleared_forwarding(scenario):
-                    self.assertEqual(step(run, ["expire", "a", "gr"]), (3, 0))
-
-    def test_kept_paths_are_reported_again_after_end_of_rib(self):
-        for run in self.lose_with_cleared_forwarding("no-f"):
-            self.assertEqual(step(run, ["eor", "a", "v6"]), (0, 0))
-            self.assertEqual(step(run, ["eor", "a", "v4"]), (3, 0))
+        self.assertEqual(step(run, ["recover", "a", "none", "no-f"]), (3, 0))
 
     def test_denied_replacement_is_known_until_the_source_withdraws_it(self):
         run = start(SessionRun, "add", "go", "reload")

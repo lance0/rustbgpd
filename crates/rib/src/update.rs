@@ -3920,8 +3920,9 @@ pub enum RibUpdate {
         /// still count as listed.
         peer_restart_time: u16,
         /// Negotiated families in the peer's GR capability, for retaining
-        /// its stale routes on its restart, not for waiting on ours.
-        peer_gr_families: Vec<(Afi, Safi)>,
+        /// its stale routes on its restart, not for waiting on ours. The
+        /// Forwarding State bit is about the restart before this session.
+        peer_gr_families: Vec<rustbgpd_wire::GracefulRestartFamily>,
         /// Peer negotiated both basic and enhanced route refresh (RFC 7313), so a
         /// collision-failback convergence wait on `BoRR`/`EoRR` is
         /// fulfillable.

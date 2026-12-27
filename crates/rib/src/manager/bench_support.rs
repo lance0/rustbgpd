@@ -2074,7 +2074,11 @@ impl RibManager {
                 peer_gr_families: gate_families
                     .iter()
                     .filter(|family| sendable.contains(family) || withheld.contains(family))
-                    .copied()
+                    .map(|&(afi, safi)| rustbgpd_wire::GracefulRestartFamily {
+                        afi,
+                        safi,
+                        forwarding_preserved: true,
+                    })
                     .collect(),
                 peer_enhanced_refresh: true,
                 peer_llgr_families: Vec::new(),

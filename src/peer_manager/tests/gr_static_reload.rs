@@ -236,7 +236,7 @@ fn graceful_open(asn: u32) -> OpenMessage {
                 families: vec![rustbgpd_wire::GracefulRestartFamily {
                     afi: Afi::Ipv4,
                     safi: Safi::Unicast,
-                    forwarding_preserved: false,
+                    forwarding_preserved: true,
                 }],
             },
         ],
@@ -268,7 +268,7 @@ fn graceful_open_llgr(asn: u32) -> OpenMessage {
             Capability::LongLivedGracefulRestart(vec![rustbgpd_wire::LlgrFamily {
                 afi: Afi::Ipv4,
                 safi: Safi::Unicast,
-                forwarding_preserved: false,
+                forwarding_preserved: true,
                 stale_time: 300,
             }]),
         ],

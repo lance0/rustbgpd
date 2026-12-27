@@ -281,7 +281,7 @@ fn llgr_families(mask: u8, stale_time: u32) -> Vec<rustbgpd_wire::LlgrFamily> {
         .map(|(afi, safi)| rustbgpd_wire::LlgrFamily {
             afi,
             safi,
-            forwarding_preserved: false,
+            forwarding_preserved: true,
             stale_time,
         })
         .collect()
@@ -304,7 +304,7 @@ fn context(peer: usize, session_id: u64, gr: &Gr, times: (u16, u32)) -> RibUpdat
         peer_restart_state: gr.restarting,
         peer_gr_helper: gr.helper,
         peer_restart_time: times.0,
-        peer_gr_families: wire(gr.families),
+        peer_gr_families: preserved(wire(gr.families)),
         peer_enhanced_refresh: gr.enhanced,
         peer_llgr_families: if gr.llgr {
             llgr_families(gr.families, times.1)

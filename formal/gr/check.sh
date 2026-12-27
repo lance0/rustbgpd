@@ -12,12 +12,15 @@ done
 reject late-omission OmittedGone 's/unlisted == c.llst .*/unlisted == {}/'
 # A family dropped from GR alone lost its LLGR-stale paths too.
 reject gr-omission ListedRetained 's/keep == (grOmitted .*/keep == {}/'
+# A listed family kept its stale paths although its bit was clear.
+reject clear-gr-bit OmittedGone 's/grOmitted == Set(r.grw) \\ GrKept(o)/grOmitted == Set(r.grw) \\ o.gr/'
+reject clear-llgr-bit OmittedGone 's/tuples == LlgrKept(o)/tuples == Listed(o)/'
 # After a zero stale time the peer stayed in LLGR with nothing to wait for.
 reject zero-llst WaitersMatch \
     's/THEN FinishExpiry(EnterLlgr/THEN Publish(EnterLlgr/; s/IF waiting = {} THEN b ELSE/IF FALSE THEN b ELSE/'
 # An empty GR family list does not erase an all-zero LLGR listing.
 reject strip-zero ListedRetained \
-    's/tuples == Listed(o)/tuples == IF o.gr = {} \/\\ Long(o.llgr) = {} THEN {} ELSE Listed(o)/'
+    's/tuples == LlgrKept(o)/tuples == IF o.gr = {} \/\\ Long(o.llgr) = {} THEN {} ELSE LlgrKept(o)/'
 # Replacing a running timer is wrong even when the set of timers is unchanged.
 reject restart-zero OriginalDeadline \
     's/^Arm(r, F, cfg) == \(.*\)/Arm(r, F, cfg) == (\1) \\cup {f \\in F \\cap r.llst : cfg[f] = "zero"}/'
@@ -53,7 +56,8 @@ reject replaced-timer StaleBounded \
 reject replaced-waiter OmittedGone \
     's/gr == ph.gr$/gr == ph.gr \\ Set(r.llw)/; s/kept == .*/kept == gr \\cup ph.only \\cup Set(r.llw)/; s/settled == Settle(marked.*/settled == [Settle(marked, gr, ph.only, cfg) EXCEPT !.llw = Set(@) \\cup Set(r.llw), !.llst = @ \\cup r.llst]/'
 # A family still waiting for LLGR lost its refreshed paths with its LLGR ones.
-reject stale-llgr-waiter ListedRetained 's/settled == Settle(a, .*/settled == [Settle(a, ph.gr, ph.only, ph.llgr) EXCEPT !.llw = IF s.llw = Absent THEN @ ELSE Set(@) \\cup s.llw, !.llst = s.llst]/'
+# It takes the most steps, so its OPENs all have the forwarding bits.
+reject stale-llgr-waiter ListedRetained 's/grBit : BOOLEAN, llgrBit : BOOLEAN/grBit : {TRUE}, llgrBit : {TRUE}/; s/settled == Settle(a, .*/settled == [Settle(a, ph.gr, ph.only, ph.llgr) EXCEPT !.llw = IF s.llw = Absent THEN @ ELSE Set(@) \\cup s.llw, !.llst = s.llst]/'
 # A withdrawn family kept its LLST.
 reject orphan-llst WaitersMatch 's/!.llst = @ \\cap (gr \\cup only), //'
 # Ending retention held only by an LLST kept the LLGR parameters.

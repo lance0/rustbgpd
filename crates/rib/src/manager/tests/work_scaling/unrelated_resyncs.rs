@@ -446,7 +446,7 @@ fn gr_entry(m: &mut RibManager, source: PeerId, llgr: bool) {
             vec![rustbgpd_wire::LlgrFamily {
                 afi: EVPN.0,
                 safi: EVPN.1,
-                forwarding_preserved: false,
+                forwarding_preserved: true,
                 stale_time: 600,
             }]
         } else {
@@ -490,7 +490,7 @@ fn owned_evpn(event: EvpnEvent, count: usize) -> usize {
             peer_restart_state: true,
             peer_gr_helper: true,
             peer_restart_time: 120,
-            peer_gr_families: vec![EVPN],
+            peer_gr_families: preserved([EVPN]),
             peer_enhanced_refresh: true,
             peer_llgr_families: vec![],
             local_llgr_stale_time: 0,

@@ -823,3 +823,74 @@ async fn denied_replacement_is_removed_before_eorr_and_cannot_survive_gr() {
     drop(rib_tx);
     manager_handle.await.unwrap();
 }
+
+async fn check_forwarding_state_on_reconnect(long_lived: bool) {
+    let peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    for preserved in [true, false] {
+        let (mut session, rib_rx) = make_test_session_with_rib(65001, 65002);
+        let (_, query_rx) = mpsc::channel(1);
+        let manager =
+            rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new());
+        let task = tokio::spawn(manager.run());
+        session.config.peer.graceful_restart = true;
+        let mut open = negotiated_session(65002, false);
+        open.peer_gr_capable = true;
+        open.peer_restart_time = if long_lived { 0 } else { 120 };
+        open.peer_gr_families = vec![rustbgpd_wire::GracefulRestartFamily {
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+            forwarding_preserved: false,
+        }];
+        if long_lived {
+            session.config.llgr_stale_time = 120;
+            open.peer_llgr_capable = true;
+            open.peer_llgr_families = vec![rustbgpd_wire::LlgrFamily {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                forwarding_preserved: false,
+                stale_time: 120,
+            }];
+        }
+        session
+            .execute_actions(vec![Action::SessionEstablished(Box::new(open.clone()))])
+            .await;
+        let prefix = v4_prefix(1);
+        session
+            .process_update(retention_update(&[prefix], &[]))
+            .await;
+        session.execute_actions(vec![Action::SessionDown]).await;
+        let stale = query_received_routes(&session.rib_tx, peer).await;
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].prefix, Prefix::V4(prefix));
+        assert!(stale[0].is_stale || stale[0].is_llgr_stale);
+        assert_eq!(stale[0].is_llgr_stale, long_lived);
+
+        open.peer_restart_state = true;
+        if long_lived {
+            open.peer_gr_families[0].forwarding_preserved = true;
+            open.peer_llgr_families[0].forwarding_preserved = preserved;
+        } else {
+            open.peer_gr_families[0].forwarding_preserved = preserved;
+        }
+        session
+            .execute_actions(vec![Action::SessionEstablished(Box::new(open))])
+            .await;
+        // Same RIB queue as PeerUp, before any UPDATE or End-of-RIB.
+        let retained = query_received_routes(&session.rib_tx, peer).await;
+        assert_eq!(retained.len(), usize::from(preserved), "F={preserved}");
+        drop(session);
+        task.await.unwrap();
+    }
+}
+
+/// RFC 4724 §4.2: only the returning OPEN's F bit decides retention.
+#[tokio::test]
+async fn gr_reconnect_sweeps_stale_routes_when_forwarding_state_is_clear() {
+    check_forwarding_state_on_reconnect(false).await;
+}
+
+/// RFC 9494 §4.2: GR F=1 cannot save an LLGR-stale path with LLGR F=0.
+#[tokio::test]
+async fn llgr_reconnect_sweeps_stale_routes_when_forwarding_state_is_clear() {
+    check_forwarding_state_on_reconnect(true).await;
+}

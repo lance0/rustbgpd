@@ -387,10 +387,13 @@ impl RibManager {
                 let Some(cause) = refusal else {
                     // `EndOfRib` advanced the table version first.
                     self.stamp_received_write(peer);
-                    let family = (afi, safi);
-                    let gr = is_gr_peer;
-                    let expiry = false;
-                    self.start_paged_end_of_rib(peer, EndOfRibSweep { family, gr, expiry });
+                    let sweep = EndOfRibSweep {
+                        family: (afi, safi),
+                        gr: is_gr_peer,
+                        llgr: true,
+                        expiry: false,
+                    };
+                    self.start_paged_end_of_rib(peer, sweep);
                     return;
                 };
                 self.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);
@@ -737,7 +740,7 @@ impl RibManager {
         if sweep.expiry {
             self.finish_llgr_expiry(peer, false);
         } else {
-            self.settle_resolved_family(peer, sweep.family, sweep.gr, false);
+            self.settle_resolved_family(peer, sweep.family, sweep.gr, !sweep.llgr);
         }
     }
 

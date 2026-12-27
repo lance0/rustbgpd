@@ -598,7 +598,7 @@ fn long_lived_family() -> rustbgpd_wire::LlgrFamily {
     rustbgpd_wire::LlgrFamily {
         afi: Afi::Ipv4,
         safi: Safi::Unicast,
-        forwarding_preserved: false,
+        forwarding_preserved: true,
         stale_time: 900,
     }
 }
@@ -730,7 +730,7 @@ impl Side {
                 peer_restart_state: false,
                 peer_gr_helper: true,
                 peer_restart_time: if long_lived { 0 } else { 600 },
-                peer_gr_families: vec![V4],
+                peer_gr_families: preserved([V4]),
                 peer_enhanced_refresh: true,
                 local_llgr_stale_time: if long_lived { 900 } else { 0 },
                 peer_llgr_families: long_lived.then(long_lived_family).into_iter().collect(),

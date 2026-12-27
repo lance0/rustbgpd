@@ -214,7 +214,7 @@ fn long_lived_families() -> Vec<rustbgpd_wire::LlgrFamily> {
         .map(|afi| rustbgpd_wire::LlgrFamily {
             afi,
             safi: Safi::Unicast,
-            forwarding_preserved: false,
+            forwarding_preserved: true,
             stale_time: 1000,
         })
         .into()
@@ -271,7 +271,7 @@ fn come_back_with_both(
         peer_restart_state: true,
         peer_gr_helper: true,
         peer_restart_time: 120,
-        peer_gr_families: vec![FAMILY, V6],
+        peer_gr_families: preserved([FAMILY, V6]),
         peer_enhanced_refresh: true,
         local_llgr_stale_time: 1000,
         peer_llgr_families: long_lived_families(),
@@ -783,7 +783,7 @@ fn restart_helper(session_id: u64, address: Ipv4Addr) -> RibUpdate {
         peer_restart_state: false,
         peer_gr_helper: true,
         peer_restart_time: 120,
-        peer_gr_families: ipv4_sendable(),
+        peer_gr_families: preserved(ipv4_sendable()),
         peer_enhanced_refresh: true,
         local_llgr_stale_time: 0,
         peer_llgr_families: Vec::new(),

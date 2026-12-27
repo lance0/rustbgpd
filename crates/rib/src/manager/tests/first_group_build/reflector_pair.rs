@@ -58,7 +58,7 @@ fn source_up(manager: &mut RibManager, source: Ipv4Addr, session: u64, client: b
         peer_restart_state: session > 1,
         peer_gr_helper: true,
         peer_restart_time: 120,
-        peer_gr_families: V4.to_vec(),
+        peer_gr_families: preserved(V4.to_vec()),
         peer_enhanced_refresh: false,
         peer_llgr_families: vec![],
         local_llgr_stale_time: 0,

@@ -135,7 +135,7 @@ fn session(peer: PeerId, session_id: u64, open: Open) -> ([RibUpdate; 2], Output
                 peer_restart_state: open.restarting,
                 peer_gr_helper: open.gr.is_some(),
                 peer_restart_time: 120,
-                peer_gr_families: open.gr.unwrap_or_default(),
+                peer_gr_families: preserved(open.gr.unwrap_or_default()),
                 peer_enhanced_refresh: open.enhanced_refresh,
                 peer_llgr_families: vec![],
                 local_llgr_stale_time: 0,

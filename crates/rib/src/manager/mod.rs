@@ -2989,7 +2989,7 @@ struct PeerSelectionDeferralContext {
     peer_gr_helper: bool,
     /// Zero skips the GR phase when the session is lost (RFC 9494 §4.2).
     peer_restart_time: u16,
-    peer_gr_families: Vec<(Afi, Safi)>,
+    peer_gr_families: Vec<rustbgpd_wire::GracefulRestartFamily>,
     /// Peer negotiated both basic and enhanced route refresh (RFC 7313). Collision
     /// failback only arms a `BoRR`/`EoRR` convergence wait when the
     /// survivor can actually produce the pair.
@@ -2998,6 +2998,24 @@ struct PeerSelectionDeferralContext {
     /// a peer that re-establishes during retention.
     peer_llgr_families: Vec<rustbgpd_wire::LlgrFamily>,
     local_llgr_stale_time: u32,
+}
+
+impl PeerSelectionDeferralContext {
+    /// Whether this OPEN lets us keep the routes of `family` that the restart
+    /// before it left GR-stale: it lists the family with the Forwarding State
+    /// bit (RFC 4724 §4.2). The bit does not count for the next restart.
+    fn keeps_gr_stale(&self, family: (Afi, Safi)) -> bool {
+        self.peer_gr_families
+            .iter()
+            .any(|f| (f.afi, f.safi) == family && f.forwarding_preserved)
+    }
+
+    /// The same for LLGR-stale routes and the F bit (RFC 9494 §4.2).
+    fn keeps_llgr_stale(&self, family: (Afi, Safi)) -> bool {
+        self.peer_llgr_families
+            .iter()
+            .any(|f| (f.afi, f.safi) == family && f.forwarding_preserved)
+    }
 }
 
 const ROUTES_RECEIVED_CHUNK_SIZE: usize = 1024;

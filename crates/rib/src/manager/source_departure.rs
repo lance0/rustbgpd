@@ -609,8 +609,8 @@ impl RibManager {
     /// Resolve in pages the routes that `source`, connected again, did not
     /// send before its End-of-RIB.
     pub(super) fn start_paged_end_of_rib(&mut self, source: PeerId, sweep: EndOfRibSweep) {
-        let owed =
-            (self.ribs.get(&source)).is_some_and(|rib| rib.owes_end_of_rib(sweep.family, sweep.gr));
+        let owed = (self.ribs.get(&source))
+            .is_some_and(|rib| rib.owes_end_of_rib(sweep.family, sweep.gr, sweep.llgr));
         self.start_retention_pages(source, RetentionPages::for_end_of_rib(sweep, owed));
     }
 
@@ -1551,6 +1551,13 @@ impl RibManager {
         if retirement_page && self.source_departure.is_some() {
             self.advance_first_group_build_during_departure();
         }
+    }
+}
+
+#[cfg(test)]
+impl SourceDeparture {
+    pub(super) fn whole_table(&self) -> bool {
+        self.retention.is_none() && self.had_input
     }
 }
 

@@ -1956,7 +1956,7 @@ fn random_two_family_limit_edits_converge_before_a_hold_ends() {
                     peer_restart_state: false,
                     peer_gr_helper: true,
                     peer_restart_time: 120,
-                    peer_gr_families: vec![DUAL[held]],
+                    peer_gr_families: preserved([DUAL[held]]),
                     peer_enhanced_refresh: true,
                     peer_llgr_families: vec![],
                     local_llgr_stale_time: 0,

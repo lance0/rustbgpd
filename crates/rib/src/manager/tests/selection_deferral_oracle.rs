@@ -828,7 +828,7 @@ impl Harness {
                 peer_gr_helper: self.helper,
                 peer_restart_time: 120,
                 peer_gr_families: if self.gr_families {
-                    vec![FAMILY]
+                    preserved([FAMILY])
                 } else {
                     vec![]
                 },

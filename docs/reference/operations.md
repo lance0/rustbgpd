@@ -4566,6 +4566,14 @@ A strict admission hold alone stops a new connection attempt but preserves
 the previous session's retained routes. For example, this happens when the
 remote peer leaves `AdminDown` and BFD enters `Init`.
 
+If stale routes go away as soon as a peer is back, before it announces them
+again, its new OPEN did not confirm that forwarding survived: it omits the
+family, or its Forwarding State bit (F bit for LLGR) is clear. The log has a
+`peer did not preserve` line with the peer. `rbgp neighbor` does not show the
+bit; a BMP Peer Up message or a packet capture has the whole OPEN. If the peer
+is a control-plane speaker whose forwarding does survive, configure it to set
+the bit, for example `bgp graceful-restart preserve-fw-state` in FRR.
+
 The RIB tracks stale-route counts per family, so the neighbor list
 (`rbgp neighbor`, `--json` included) and `rbgp doctor` report them too
 without scanning any peer's received routes during a mass restart event. The

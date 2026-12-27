@@ -1143,7 +1143,7 @@ async fn eorr_preserves_llgr_stale_routes_awaiting_eor() {
         peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
-            forwarding_preserved: false,
+            forwarding_preserved: true,
             stale_time: 3600,
         }],
         llgr_stale_time: 3600,

@@ -151,7 +151,7 @@ fn graceful_restart(peer: PeerId, llgr: bool) -> RibUpdate {
     let llgr_family = |(afi, safi)| rustbgpd_wire::LlgrFamily {
         afi,
         safi,
-        forwarding_preserved: false,
+        forwarding_preserved: true,
         stale_time: 3600,
     };
     RibUpdate::PeerGracefulRestart {

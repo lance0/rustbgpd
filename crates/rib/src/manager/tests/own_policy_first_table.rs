@@ -993,7 +993,7 @@ async fn a_condition_holds_end_of_rib_behind_the_pages() {
             peer_restart_state: false,
             peer_gr_helper: true,
             peer_restart_time: 120,
-            peer_gr_families: vec![V4],
+            peer_gr_families: preserved([V4]),
             peer_enhanced_refresh: true,
             peer_llgr_families: Vec::new(),
             local_llgr_stale_time: 0,

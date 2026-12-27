@@ -43,8 +43,6 @@ plus a JSON event list. Silence can miss late updates. This is not a scale test.
 
 ## Known observations
 
-- rustbgpd 0.90.4 keeps unreplayed paths after a returning OPEN clears F,
-  until family EOR or expiry (RFC 4724 §4.2, RFC 9494 §4.2).
 - BIRD 2.19.3 and 3.3.3 omit a learned route via its recipient (RFC 4271
   §5.1.3). BIRD 3 also omits the route with unknown non-transitive attribute
   242, where rustbgpd omits the attribute (RFC 4271 §5, RFC 7606 §3(c)).

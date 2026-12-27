@@ -127,20 +127,31 @@ SweepLlgr(r, F, ended, expiredLive) ==
 \* The new session's OPEN
 
 Listed(o) == {f \in Fam : o.llgr[f] # "no"}
+\* `grBit` and `llgrBit` are the Forwarding State bit and the F bit of every
+\* listed family. They are about the restart before this OPEN only. An omitted
+\* family stands for one whose bit alone is clear.
 Opens == {o \in [gr : SUBSET Fam, zeroRestart : BOOLEAN, local : BOOLEAN,
-                 llgr : [Fam -> {"no", "zero", "long"}]] :
+                 llgr : [Fam -> {"no", "zero", "long"}],
+                 grBit : BOOLEAN, llgrBit : BOOLEAN] :
             \* GR may list no families. Even a zero-only LLGR listing
             \* matters when deciding what survived a previous restart.
             \* Skip fields that cannot matter.
             /\ o.zeroRestart => o.gr # {}
+            /\ o.grBit \/ o.gr # {}
+            /\ o.llgrBit \/ Listed(o) # {}
+            \* What a clear bit removes depends on neither of these.
+            /\ (o.grBit /\ o.llgrBit) \/ (o.local /\ ~o.zeroRestart)
             /\ o.local \/ (Listed(o) # {} /\ Listed(o) = Long(o.llgr))}
+GrKept(o) == IF o.grBit THEN o.gr ELSE {}
+LlgrKept(o) == IF o.llgrBit THEN Listed(o) ELSE {}
 LlgrConfig(o) == IF o.local /\ Listed(o) # {} THEN o.llgr ELSE NoLlgr
 
 \* register_active_session: rearm the wait, fold the LLGR waiters into it,
-\* then remove what the OPEN omits.
+\* then remove what the OPEN omits or lists with a clear bit. A large table
+\* leaves in pages before the wait is rearmed, with the same result.
 Register(r, o) ==
-    LET tuples == Listed(o)
-        grOmitted == Set(r.grw) \ o.gr
+    LET tuples == LlgrKept(o)
+        grOmitted == Set(r.grw) \ GrKept(o)
         llgrOmitted == Set(r.llw) \ tuples
         keep == (grOmitted \cap tuples) \ llgrOmitted
         a == IF r.grw # Absent
@@ -189,21 +200,29 @@ Init == s = [up |-> FALSE, open |-> NoOpen, grw |-> Absent, llw |-> Absent,
              path |-> [f \in Fam |-> [p \in Paths |-> "none"]],
              gauge |-> 0, active |-> FALSE, failed |-> {}]
 
-\* An OPEN removes exactly the stale paths it omits. `r` is the state after
-\* the old session's reset.
+\* An OPEN removes exactly the stale paths it omits or lists with a clear bit.
+\* `r` is the state after the old session's reset.
 UpChecks(r, t, o) ==
-    {<<"omitted", \E f \in Fam : \/ f \notin o.gr /\ Kept(t, f, "gr") # {}
-                                 \/ f \notin Listed(o) /\ Kept(t, f, "llgr") # {}>>,
+    {<<"omitted", \E f \in Fam : \/ f \notin GrKept(o) /\ Kept(t, f, "gr") # {}
+                                 \/ f \notin LlgrKept(o) /\ Kept(t, f, "llgr") # {}>>,
      <<"listed", \E f \in Fam :
-        \/ f \in o.gr /\ Kept(r, f, "gr") # Kept(t, f, "gr")
-        \/ f \in Listed(o) /\ Kept(r, f, "llgr") # Kept(t, f, "llgr")>>}
+        \/ f \in GrKept(o) /\ Kept(r, f, "gr") # Kept(t, f, "gr")
+        \/ f \in LlgrKept(o) /\ Kept(r, f, "llgr") # Kept(t, f, "llgr")>>}
+
+\* Skip a clear bit that no family retained by `r` reads.
+BitsMatter(r, o) ==
+    LET gr == Set(r.grw)
+        llgr == gr \cup Set(r.llw) \cup r.llst
+    IN (~o.grBit => o.gr \cap gr # {}) /\ (~o.llgrBit => Listed(o) \cap llgr # {})
 
 PeerUp(o) ==
     /\ ~s.up
+    /\ BitsMatter(s, o)
     /\ LET t == PublishIfMoved(s, Register(s, o)) IN Step("PeerUp", t, UpChecks(s, t, o))
 
 ReplacingPeerUp(o) ==
     /\ s.up
+    /\ BitsMatter(Retire(s), o)
     /\ LET r == Retire(s)
            t == PublishIfMoved(s, Register(r, o))
            ph == Phases(s)
@@ -297,9 +316,10 @@ Next == \/ \E o \in Opens : PeerUp(o)
         \/ \E due \in SUBSET Fam : Llst(due)
 
 ----------------------------------------------------------------------------
-\* PeerUp leaves no stale path of a kind whose capability omits the family.
+\* PeerUp leaves no stale path of a kind whose capability omits the family or
+\* has its bit clear.
 OmittedGone == "omitted" \notin s.failed
-\* PeerUp keeps the stale paths whose capability still lists the family.
+\* PeerUp keeps the stale paths whose capability lists the family with the bit.
 ListedRetained == "listed" \notin s.failed
 \* A new zero listing permits an existing timer, never a new LLST.
 OriginalDeadline == "zero" \notin s.failed

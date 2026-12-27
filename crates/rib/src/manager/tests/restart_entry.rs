@@ -648,7 +648,7 @@ fn partial_replay_before_second_restart_retires_deleted_refusal() {
                     peer_restart_state: id == 2,
                     peer_gr_helper: true,
                     peer_restart_time: 60,
-                    peer_gr_families: ipv4_sendable(),
+                    peer_gr_families: preserved(ipv4_sendable()),
                     peer_enhanced_refresh: true,
                     local_llgr_stale_time: 10,
                     peer_llgr_families: peer_llgr_families.clone(),

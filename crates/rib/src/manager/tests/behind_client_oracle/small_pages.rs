@@ -95,7 +95,7 @@ pub(super) fn keep_routes_across_a_restart(registration: &mut RibUpdate) {
     {
         *peer_gr_helper = true;
         *peer_restart_time = RESTART_SECONDS;
-        *peer_gr_families = retained_families();
+        *peer_gr_families = preserved(retained_families());
     }
 }
 

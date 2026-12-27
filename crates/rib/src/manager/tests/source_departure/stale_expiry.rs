@@ -653,7 +653,7 @@ fn gr_llgr_source_with_observer(
         *peer_llgr_families = vec![rustbgpd_wire::LlgrFamily {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
-            forwarding_preserved: false,
+            forwarding_preserved: true,
             stale_time: 10,
         }];
         *llgr_stale_time = 10;

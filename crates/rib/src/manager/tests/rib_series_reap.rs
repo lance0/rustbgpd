@@ -464,7 +464,7 @@ fn session_with_routes(
                 vec![rustbgpd_wire::LlgrFamily {
                     afi: Afi::Ipv4,
                     safi: Safi::Unicast,
-                    forwarding_preserved: false,
+                    forwarding_preserved: true,
                     stale_time: 3600,
                 }]
             } else {

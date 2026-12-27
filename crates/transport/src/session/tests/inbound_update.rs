@@ -2118,7 +2118,7 @@ async fn rr_client_after(
                 ..
             } => {
                 *restart_state = session_id == 2;
-                families[0].forwarding_preserved = *restart_state;
+                families[0].forwarding_preserved = *restart_state || prior.is_some();
             }
             _ => {}
         }

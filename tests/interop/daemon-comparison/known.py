@@ -21,7 +21,6 @@ KNOWN = {
     "rtc-sender": "RFC 4684 §3.2(i)",
     "frr-no-rtc": "RFC 4684 §§5–6",
     "frr-type2": "RFC 7432 §15",
-    "rust-clear-f": "RFC 4724 §4.2; RFC 9494 §4.2",
     "frr-llgr-originator": "RFC 4456 §8; RFC 9494 §4.6",
     "go-denied-replacement": "RFC 4271 §9.2; RFC 7911 §5",
 }
@@ -33,15 +32,6 @@ def canonical(value):
 
 def session_difference(run, event, row):
     daemon, _, family, key, expected, received = row
-    if daemon == "rust" and run.phase == "no-f":
-        # Only paths from before the loss, until their own family's EOR.
-        retained = [
-            attrs
-            for f, k, attrs in run.stale_paths(run.sessions["rust"])
-            if (f, k) == (family, key)
-        ]
-        if retained and received == sorted(expected + retained):
-            return "rust-clear-f"
     if daemon == "frr" and run.role != "rs" and run.long_stale and event == ["expire", "a", "gr"]:
         paths = [json.loads(p) for p in expected]
         if paths and all(

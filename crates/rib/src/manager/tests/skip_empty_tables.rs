@@ -193,7 +193,7 @@ fn restart(random: &mut Random, peer: PeerId, session_id: u64) -> RibUpdate {
     let long_lived = |&(afi, safi): &(Afi, Safi)| rustbgpd_wire::LlgrFamily {
         afi,
         safi,
-        forwarding_preserved: false,
+        forwarding_preserved: true,
         stale_time: 3600,
     };
     RibUpdate::PeerGracefulRestart {
