@@ -42,7 +42,8 @@ print the conflict, and `rbgp config apply` refuses the candidate: make both
 changes with a restart. A reload also changes EVPN before `[[fib_tables]]`, so
 it refuses to give a kernel table of a running `[[fib_tables]]` entry to a new
 `[[evpn_ip_vrfs]]` entry: move or remove the FIB table in one reload and add
-the IP-VRF in the next one. See
+the IP-VRF in the next one. If the daemon started without an IP-VRF, the first
+one needs a restart. See
 [Rejected configurations](#rejected-configurations-parse-time)
 and [Validation-only constraints](#validation-only-constraints).
 

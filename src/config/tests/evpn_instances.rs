@@ -613,6 +613,40 @@ fn evpn_runtime_diff_uses_only_the_domain_plan_shape_classifier() {
     );
 }
 
+/// A reload keeps the running ASN, so an ASN edit does not change the route
+/// targets that it derives.
+#[test]
+fn evpn_diff_beside_an_asn_edit_derives_route_targets_from_the_running_asn() {
+    let ip_vrf = r#"
+[[evpn_ip_vrfs]]
+name = "tenant-blue"
+vni = 5000
+rd = "10.0.0.100:5000"
+auto_derive_route_target = true
+local_vtep_ip = "10.0.0.100"
+router_mac = "02:00:00:00:00:01"
+vrf_device = "vrf-blue"
+table_id = 5000
+l3vxlan_device = "vni5000"
+"#;
+    let instance = r#"
+[[evpn_instances]]
+vni = 100
+rd = "10.0.0.100:100"
+route_targets = ["65000:100"]
+local_vtep_ip = "10.0.0.100"
+"#;
+    let old = parse(&evpn_toml_with(ip_vrf)).unwrap();
+    let mut new = parse(&evpn_toml_with(&format!("{ip_vrf}{instance}"))).unwrap();
+    new.global.asn = old.global.asn + 1;
+    let diff = diff_config(&old, &new);
+    assert!(diff.global_changed);
+    assert_eq!(
+        diff.evpn_runtime_change_class,
+        EvpnRuntimeChangeClass::ReloadApplied
+    );
+}
+
 #[test]
 fn evpn_instance_single_add_diff_marks_reload_applied() {
     let without_evi = parse(&evpn_toml_with("")).unwrap();
