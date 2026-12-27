@@ -591,7 +591,7 @@ async fn a_dataset_change_does_not_wait_for_end_of_rib() {
     assert!(!f.session.import_replay_available());
     assert!(matches!(
         f.install(both()).await,
-        Err(PeerCommandError::RouteRefreshUnsupported)
+        Err(PeerCommandError::AwaitingEndOfRib)
     ));
     assert!(!f.session.revalidation_pending());
 }

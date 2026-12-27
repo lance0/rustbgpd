@@ -701,7 +701,9 @@ unqualified peer rejects the whole edit:
   rejected, unless [`retain_pre_policy`](#keep-pre-policy-routes-retain_pre_policy)
   keeps all its routes. Bounce the session (`rbgp neighbor <addr> disable --reason
   "rfc8212 policy transition"` then `rbgp neighbor <addr> enable`) or let it
-  reconnect — it relearns everything under the new chain — then reapply.
+  reconnect — it relearns everything under the new chain — then reapply. If
+  the neighbor just came back by graceful restart and only its End-of-RIB is
+  missing for the kept routes, the message says to wait for that instead.
 - a peer that is down while the RIB still holds its graceful-restart or
   long-lived-graceful-restart stale routes is deferred, so those routes stay
   paired with the verdict they were accepted under. Retry once retention
@@ -3809,6 +3811,9 @@ are three exceptions:
   run at once over the routes the peer has sent since. If it was already asked
   to send its routes again for a new policy, it is asked for the data change
   too. The older routes stay as they are until End-of-RIB or the restart timer.
+  A new import policy for a peer without Route Refresh is refused until that
+  End-of-RIB. The message says to wait for it and try again. If the peer never
+  sends one, disable the neighbor, apply the change and enable it.
 
 | Situation | Complete again |
 |---|---|

@@ -1770,6 +1770,7 @@ impl PeerSession {
                     add_path_receive_families,
                     peer_route_refresh: negotiated.peer_route_refresh,
                     import_replay_available: self.import_replay_available(),
+                    import_replay_awaits_end_of_rib: self.import_replay_awaits_end_of_rib(),
                     import_data_replay_available: self.import_data_replay_available(),
                     peer_enhanced_route_refresh: negotiated.peer_enhanced_route_refresh,
                     peer_extended_message: negotiated.peer_extended_message,
@@ -2478,7 +2479,11 @@ impl PeerSession {
                     self.import_replay_available(),
                     changes_chain,
                 ) {
-                    let _ = reply.send(Err(PeerCommandError::RouteRefreshUnsupported));
+                    let _ = reply.send(Err(if self.import_replay_awaits_end_of_rib() {
+                        PeerCommandError::AwaitingEndOfRib
+                    } else {
+                        PeerCommandError::RouteRefreshUnsupported
+                    }));
                     return ControlFlow::Continue(());
                 }
                 if changes_chain {
