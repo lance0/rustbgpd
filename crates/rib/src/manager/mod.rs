@@ -7652,6 +7652,7 @@ impl RibManager {
                     sort(families.into_iter().flatten().copied().collect())
                 };
                 let _ = reply.send(crate::update::OutboundOwed {
+                    registering: self.pending_initial_registrations.contains(&peer),
                     resync: self.dirty_peers.contains(&peer)
                         || self.force_outbound_peers.contains(&peer),
                     refresh: sorted(self.pending_refresh.get(&peer)),
