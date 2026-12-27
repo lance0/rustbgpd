@@ -55,6 +55,12 @@ The example expects these files on the Envoy host:
 - `/etc/envoy/certs/server.crt`
 - `/etc/envoy/certs/server.key`
 
+This sample advertises HTTP/2 (`h2`) over ALPN and uses static TLS files.
+Replace the complete set, then restart Envoy. Replacing the files alone
+leaves even new connections on the old certificate. A daemon SIGHUP cannot
+refresh the proxy's credentials. Monitor these files separately from the
+daemon's native TLS expiry gauges.
+
 Remote operators need a client certificate and key signed by the same CA. The
 client call below runs on the operator host with the CA certificate and the
 operator certificate and key installed under `/etc/controller/`.

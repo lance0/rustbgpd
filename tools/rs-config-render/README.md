@@ -245,8 +245,10 @@ sudo -u rustbgpd /usr/bin/rs-config-render ixp-manager-lifecycle run \
 Supply a new absent or empty mode-0700 candidate directory for each run. The
 absolute runtime, activation, and shared host-state directories must already
 exist at mode 0700 and remain owned by
-the `rustbgpd` identity. The API-key path must be absolute, regular,
-non-symlink, mode 0600, and at most 4 KiB. The value appears only in the
+the `rustbgpd` identity. Use an absolute path to a regular mode-0600 API-key
+file of at most 4 KiB, with no symlink or additional hard links. Replace the
+file between runs. A running command keeps the key it read at startup,
+including for lock release. The value appears only in the
 `X-IXP-Manager-API-Key` request header: it is not accepted in argv or the
 environment and is not retained in the lifecycle journal, render receipt,
 capture, output, or diagnostics.

@@ -559,7 +559,7 @@ impl DaemonEndpoint {
     }
 }
 
-/// Parse the adapter's two endpoint families: complete HTTP(S) TCP endpoints
+/// Parse the adapter's two endpoint families: complete HTTP TCP endpoints
 /// and an absolute Unix-domain socket path. Tonic's lazy channel
 /// owns the actual connector and retries it on later requests, which lets the
 /// adapter start before either endpoint exists.
@@ -591,15 +591,12 @@ fn parse_daemon_endpoint(addr: &str) -> Result<DaemonEndpoint, std::io::Error> {
         ));
     }
 
-    if !(addr.starts_with("http://") || addr.starts_with("https://")) {
+    if !addr.starts_with("http://") {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "invalid gRPC endpoint: expected http://, https://, or unix:///absolute/path",
+            "invalid gRPC endpoint: expected http:// or unix:///absolute/path; the adapter does not support TLS",
         ));
     }
-
-    // Preserve the existing TCP contract: callers supply a complete HTTP(S)
-    // URI and tonic remains the authority for URI validation.
     Endpoint::from_shared(addr.to_string()).map_err(|error| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -3636,8 +3633,12 @@ mod tests {
             ),
             ("unix:grpc.sock", "use unix:///absolute/path"),
             (
+                "https://127.0.0.1:50051",
+                "the adapter does not support TLS",
+            ),
+            (
                 "ftp://127.0.0.1:50051",
-                "expected http://, https://, or unix:///absolute/path",
+                "expected http:// or unix:///absolute/path",
             ),
         ] {
             let error = parse_daemon_endpoint(endpoint).unwrap_err().to_string();

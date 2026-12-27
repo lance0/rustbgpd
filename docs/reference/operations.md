@@ -301,7 +301,7 @@ these are things to look at, not failures. These conditions are counted today:
    `config_epoch = 2` with `ebgp_requires_policy = true`;
 3. `orr_vantage` configured while no neighbor negotiates the `linkstate`
    family, so the optimal-route-reflection topology feed stays empty;
-4. a native gRPC TLS certificate (`server_leaf`, `server_bundle_min` or
+4. a native gRPC TLS expiry value (`server_leaf`, `server_bundle_min` or
    `client_ca_bundle_min`) whose `notAfter`, including a past date, falls
    within a positive `tls_expiry_warning_seconds` window. The window is `0`
    (off) by default; see [Native gRPC certificate expiry](#native-grpc-certificate-expiry);
@@ -336,10 +336,11 @@ these are things to look at, not failures. These conditions are counted today:
     when `tls_client_crl_file` is set. The daemon treats it as a trust anchor,
     which a CRL cannot revoke.
 
-`<n>` counts one warning per eBGP boundary in condition 1, per certificate in
-conditions 4 and 11, per file in condition 5, per interface finding in
-condition 9 and per peer group or neighbor in condition 10; conditions 2, 3, 6,
-7 and 8 count once each, however many neighbors they name.
+`<n>` counts one warning per eBGP boundary in condition 1, per expiry kind in
+condition 4, per file in condition 5, per interface finding in condition 9,
+per peer group or neighbor in condition 10 and per certificate in condition 11.
+A single server certificate can trigger both `server_leaf` and `server_bundle_min`.
+Conditions 2, 3, 6, 7 and 8 count once each, however many neighbors they name.
 
 All are legitimate configurations and none is rejected; none should reach
 production unnoticed.
@@ -1584,6 +1585,12 @@ publication keeps the previous credential generation active and settles as
 the receipt. The API result includes neither raw error text nor credential
 paths; the existing credential reload metric and log also report failure.
 
+Config validation runs before publication. For example, a truncated PEM
+block rejects the reload at `parse.preflight` (`rejected_no_effect`) before
+the credential counter changes. A complete certificate with the wrong
+private key passes that first check and fails at `grpc_credentials.reload`.
+Check `rbgp config last-reload` after SIGHUP to distinguish the two.
+
 `bgp_sighup_reload_outcomes_total{outcome}` is process-global and
 preinitializes five bounded outcomes: `complete` includes a clean no-op;
 `known_partial` means the retained task settled with an authoritative partial
@@ -2321,7 +2328,10 @@ End-of-Data readiness; it names configured caches whose readiness is `0`
 separately from caches missing from the metric snapshot. Doctor also probes
 every configured cache from the `rbgp` process
 (`rpki.cache.<addr>.reachable_from_cli`); that raw connect reflects only the
-CLI's network vantage and warns on failure.
+CLI's network vantage and warns on failure. It sends no TCP MD5 or TCP-AO
+credentials. A cache that requires them can drop this probe even while the
+daemon's authenticated session is healthy. Check `.session` before treating
+the warning as an outage.
 
 `bgp_rpki_cache_end_of_data_ready{cache}` is `0` at startup, becomes `1` only
 after an accepted, complete, validated End of Data (including an empty table),
@@ -3301,13 +3311,14 @@ expose RIB actor, scheduler, update-group and recovery internals. They are
 diagnostic, carry no compatibility promise, and can change in any release. See
 the [v1 contract](v1-stable-contract.md#stable-surfaces).
 
-Two fail-signal counters outside that pack also deserve an alert:
+These counters outside that pack also deserve an alert:
 `evpn_runtime_decomposed_fail_stops_total` increments when a decomposed
 `ApplyEvpnRuntime` sequence leaves unrestored effects and pins the coordinator
 (see [EvpnService](api.md#evpnservice)), and
 `bgp_grpc_credential_reloads_total{outcome="failure"}` counts gRPC credential
-rotations that kept the last-known-good generation (see
-[security.md](security.md)).
+publication failures. Also alert on
+`bgp_sighup_reload_outcomes_total{outcome="rejected_no_effect"}` for
+earlier failures such as a missing key file (see [security.md](security.md)).
 
 ### gRPC calls by method
 
@@ -5039,7 +5050,9 @@ records for a later outage.
    - **Capability mismatch:** Check address family negotiation in OPEN logs
    - **MD5 mismatch:** Linux TCP-MD5 silently drops mismatched segments, so the
      session stays in `Connect` with no BGP NOTIFICATION or TCP RST; check both
-     sides' passwords and kernel `TcpExtTCPMD5Failure` (`nstat -az TcpExtTCPMD5Failure`)
+     sides' passwords and kernel `TcpExtTCPMD5Failure` (`nstat -az TcpExtTCPMD5Failure`).
+     The `rbgp doctor` MD5 advisory covers static neighbors only. On a dynamic
+     range the kernel can reject the SYN before there is a neighbor to report.
    - **TTL security:** Both GTSM speakers must transmit TTL / Hop Limit 255.
      With `ttl_security_hops = N`, rustbgpd accepts packets at or above
      `255 - (N - 1)` (`256 - N`); the knob changes only this receive floor and

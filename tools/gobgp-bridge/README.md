@@ -53,6 +53,11 @@ rustbgpd-gobgp-bridge \
 | `--allow-non-loopback` | Serve on a non-loopback address. Read the security section first. |
 | `--reconcile-interval-secs N` | Seconds between reconcile passes (default 30). See [restart behaviour](#restart-behaviour). |
 
+The bridge reads `--token-file` once. After a daemon token change, requests
+and withdrawal retries using the old token fail. Restart the bridge with the
+new token and reconcile outstanding bans: a [bridge restart](#restart-behaviour)
+loses tracking but does not remove the routes from the daemon.
+
 The bridge starts while the daemon is down and connects on the next request.
 It logs each applied or refused request to stderr, with the daemon's outcome
 (for example `Created`, `Unchanged`, `Deleted` or `NotPresent`), since

@@ -758,8 +758,10 @@ impl AcceptedConfigSnapshot {
             .clone_from(&self.config.source_file_target);
         config.policy.rpol = rpol;
         config.policy.dataset_bindings = live_bindings.clone();
+        // The running baseline already passed validation. Reopening its files
+        // would prevent SIGHUP from retiring a target whose CA has disappeared.
         config
-            .validate()
+            .validate_structure()
             .map_err(|error| format!("invalid runtime config snapshot: {error}"))?;
         Ok(config)
     }
@@ -1442,6 +1444,55 @@ import_policy_chain = ["inbound"]
             snapshot.derive_config(changed_roster).is_err(),
             "a source-free mutation must not relabel changed external inventory"
         );
+    }
+
+    #[test]
+    fn dialout_target_can_be_retired_after_its_ca_disappears() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let ca = dir.path().join("collector.pem");
+        fs::write(
+            &ca,
+            "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let retired = tier_authorized_uds_test_config(
+            r#"
+[global]
+asn = 65000
+router_id = "192.0.2.1"
+listen_port = 179
+[global.telemetry]
+log_format = "json"
+"#,
+        );
+        let target = format!(
+            "{retired}\n[[gnmi_dialout.targets]]\nname = \"collector\"\naddress = \"192.0.2.9:50051\"\n\
+             tls_ca_file = {ca:?}\n\
+             paths = [\"network-instances/network-instance[name=DEFAULT]/protocols/protocol[identifier=BGP][name=BGP]/bgp/global/state/as\"]\n"
+        );
+        fs::write(&path, &target).unwrap();
+        let accepted = AcceptedConfigSnapshot::load(&path, None).unwrap();
+        fs::remove_file(&ca).unwrap();
+
+        let bindings = accepted.policy.dataset_bindings.clone();
+        let running = accepted
+            .runtime_config_without_sources(
+                accepted.normalized_toml(),
+                &[],
+                rustbgpd_policy::rpol::RpolPolicySet::default(),
+                &bindings,
+            )
+            .expect("the running baseline must not reopen credential files");
+        assert_eq!(running.gnmi_dialout, accepted.config_ref().gnmi_dialout);
+
+        let error = AcceptedConfigSnapshot::load_for_reload(&path, &accepted, &bindings)
+            .err()
+            .expect("a candidate that names the missing CA must be refused");
+        assert!(error.contains("gnmi_dialout.tls_ca_file"), "{error}");
+        fs::write(&path, &retired).unwrap();
+        let desired = AcceptedConfigSnapshot::load_for_reload(&path, &accepted, &bindings).unwrap();
+        assert!(desired.config_ref().gnmi_dialout.is_none());
     }
 
     #[test]
