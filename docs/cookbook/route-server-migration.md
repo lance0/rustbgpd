@@ -195,9 +195,7 @@ Notes:
   the member holds zero routes, and neither side logs an error. `rbgp rib
   advertised` on the route server still shows the routes sent — it reports
   local send-side state, not what the member accepted. Check `PfxRcd` on the
-  member. After the fix on the member, run `rbgp neighbor <member> refresh-out`
-  on the route server: the routes that FRR dropped do not come back by
-  themselves.
+  member.
 - FRR route-maps map naturally to TOML policy definitions for simple match/set
   chains, or to `.rpol` for reusable hygiene logic. The M80 receipt proves
   route-for-route parity between `.rpol` and FRR route-maps for the core

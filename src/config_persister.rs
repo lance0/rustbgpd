@@ -528,20 +528,8 @@ impl ConfigPersister {
 
     fn config_changed_on_disk(&self) -> std::io::Error {
         warn!(path = %self.config_path.display(), "refusing to overwrite a config file edit the daemon has not adopted");
-        let copy = self.history_dir().map_or_else(
-            || "the daemon keeps no copy, so an undo needs your own".to_string(),
-            |dir| {
-                format!(
-                    "to undo it, the newest file in {} holds the last accepted config with its \
-                     secrets (see \"Undo an edit of the config file\" in \
-                     docs/reference/configuration.md)",
-                    dir.display()
-                )
-            },
-        );
         std::io::Error::other(format!(
-            "{CONFIG_CHANGED_ON_DISK}; the edit was left in place — adopt it with `rbgp reload` \
-             (SIGHUP) or undo it, then retry; {copy}"
+            "{CONFIG_CHANGED_ON_DISK}; the edit was left in place — adopt it with SIGHUP (or undo it), then retry"
         ))
     }
 
@@ -1837,104 +1825,6 @@ log_format = "json"
     /// from the stage acknowledgement, not a sleep. Once SIGHUP adopts the
     /// edit, the next write lands again.
     #[tokio::test]
-    async fn a_refusal_over_an_edit_names_the_copy_that_undoes_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        std::fs::write(
-            &path,
-            crate::test_support::tier_authorized_uds_test_config(
-                "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\n\
-                 [global.telemetry]\nprometheus_addr = \"0.0.0.0:9179\"\nlog_format = \"json\"\n",
-            ),
-        )
-        .unwrap();
-        let booted = Arc::new(AcceptedConfigSnapshot::load(&path, None).unwrap());
-        let state = dir.path().join("state");
-        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
-            .create(&state)
-            .unwrap();
-        let (_tx, rx) = mpsc::channel(1);
-        let persister = ConfigPersister::new_accepted(rx, path, booted, Some(state.clone()));
-        let error = persister.config_changed_on_disk().to_string();
-        let history = state.join("config-history");
-        assert!(error.contains(CONFIG_CHANGED_ON_DISK), "{error}");
-        assert!(error.contains("`rbgp reload`"), "{error}");
-        assert!(
-            error.contains(&format!("newest file in {}", history.display())),
-            "{error}"
-        );
-        // The section that the message names exists.
-        assert!(
-            include_str!("../docs/reference/configuration.md")
-                .contains("\n### Undo an edit of the config file\n")
-        );
-    }
-
-    /// Runs the documented undo command with stub programs. When a step fails,
-    /// the edit is still in the file, so the reload must not run and load it.
-    #[test]
-    fn the_documented_undo_never_loads_the_edit_when_a_step_fails() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let block = include_str!("../docs/reference/configuration.md")
-            .split_once("\n### Undo an edit of the config file\n")
-            .and_then(|(_, rest)| rest.split_once("```bash\n"))
-            .and_then(|(_, rest)| rest.split_once("```"))
-            .unwrap()
-            .0;
-        let accepted = "printf 'accepted\\n'";
-        for (jq, check, diff, reloads) in [
-            (accepted, 0, 0, true),
-            ("exit 127", 0, 0, false),
-            // The newest entry has no payload.
-            ("echo null; exit 1", 0, 0, false),
-            (accepted, 1, 0, false),
-            // The entry is not the running config.
-            (accepted, 0, 1, false),
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            let at = |name: &str| root.path().join(name);
-            for dir in ["bin", "etc", "history"] {
-                std::fs::create_dir(at(dir)).unwrap();
-            }
-            for (name, body) in [
-                ("sudo", "exec \"$@\"".to_string()),
-                ("jq", jq.to_string()),
-                ("rustbgpd", format!("exit {check}")),
-                (
-                    "rbgp",
-                    format!(
-                        "[ \"$1\" = config ] && exit {diff}\ntouch {}",
-                        at("reloaded").display()
-                    ),
-                ),
-            ] {
-                let path = at("bin").join(name);
-                std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
-            std::fs::write(at("history").join("v2-1-1-a.json"), "{}").unwrap();
-            std::fs::write(at("etc").join("config.toml"), "edit\n").unwrap();
-            let script = block
-                .replace("/etc/rustbgpd", at("etc").to_str().unwrap())
-                .replace(
-                    "/var/lib/rustbgpd/config-history",
-                    at("history").to_str().unwrap(),
-                );
-            let path = format!("{}:/usr/bin:/bin", at("bin").display());
-            let status = std::process::Command::new("bash")
-                .args(["-c", &script])
-                .env("PATH", path)
-                .status()
-                .unwrap();
-            assert_eq!(status.success(), reloads, "jq: {jq}");
-            assert!(!at("etc").join("config.toml.undo").exists(), "jq: {jq}");
-            let file = std::fs::read_to_string(at("etc").join("config.toml")).unwrap();
-            assert_eq!(file, if reloads { "accepted\n" } else { "edit\n" });
-            assert_eq!(at("reloaded").exists(), reloads, "jq: {jq}");
-        }
-    }
-
-    #[tokio::test]
     async fn staged_commit_refuses_to_overwrite_an_unadopted_edit() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -1991,7 +1881,6 @@ log_format = "json"
             panic!("the commit must not publish over the edit: {outcome:?}");
         };
         assert!(error.contains(CONFIG_CHANGED_ON_DISK), "{error}");
-        assert!(error.contains("keeps no copy"), "{error}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
         let mut temp = path.clone().into_os_string();
         temp.push(".tmp");

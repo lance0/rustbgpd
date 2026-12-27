@@ -7,13 +7,12 @@ use crate::output::{
 };
 use crate::pager;
 use crate::proto::injection_service_client::InjectionServiceClient;
-use crate::proto::neighbor_service_client::NeighborServiceClient;
 use crate::proto::policy_service_client::PolicyServiceClient;
 use crate::proto::rib_service_client::RibServiceClient;
 use crate::proto::{
     AddPathRequest, AddressFamily, BgpLsRouteEntry, BlackholeDiscardState, DeletePathRequest,
     ExplainAdvertisedRouteRequest, ExplainBestPathRequest, ExplainBestPathResponse,
-    ExplainDecision, ExportGateVerdict, FibRouteState, GetNeighborStateRequest, LabeledRouteEntry,
+    ExplainDecision, ExportGateVerdict, FibRouteState, LabeledRouteEntry,
     ListBgpLsRibRoutesRequest, ListBlackholeDiscardsRequest, ListFibRoutesRequest,
     ListFibRoutesResponse, ListLabeledRibRoutesRequest, ListPrePolicyRoutesRequest,
     ListPrePolicyRoutesResponse, ListRejectedRoutesRequest, ListRejectedRoutesResponse,
@@ -2749,35 +2748,7 @@ pub async fn received(
         filters.limit,
     )
     .await?;
-    print_route_listing(&listing, show_age, json, pager_mode)?;
-    if !json
-        && listing.routes.is_empty()
-        && !listing.continued
-        && let Some(note) = rejected_note(connection, address).await
-    {
-        rustbgpctl::report_err!("{note}");
-    }
-    Ok(())
-}
-
-/// Why a neighbor that sends routes has none here. The session keeps the
-/// count, so this reads no table; a failed read says nothing.
-async fn rejected_note(connection: Connection, address: &str) -> Option<String> {
-    let (address, interface) = crate::commands::neighbor::split_scoped_address(address);
-    let mut client =
-        NeighborServiceClient::with_interceptor(connection.channel(), connection.interceptor());
-    let state = read_rpc(
-        "GetNeighborState",
-        client.get_neighbor_state(GetNeighborStateRequest {
-            address,
-            interface,
-            ..Default::default()
-        }),
-    )
-    .await
-    .ok()?
-    .into_inner();
-    crate::commands::neighbor::rejected_only_note(&state)
+    print_route_listing(&listing, show_age, json, pager_mode)
 }
 
 pub async fn count_received(
