@@ -273,3 +273,32 @@ async fn rfc_fix_repeated_conflicts_are_paced_by_the_retry_interval() {
     );
     task.abort();
 }
+
+/// A Cache Reset voids the session ID for what follows in the same read, so
+/// a new one behind it is no conflict and must not flush the held data.
+#[tokio::test(start_paused = true)]
+async fn rfc_fix_cache_reset_ends_the_old_identity_within_one_read() {
+    for next in [
+        RtrPdu::CacheResponse { session_id: 8 },
+        RtrPdu::EndOfData {
+            session_id: 8,
+            serial: 1,
+            refresh: 60,
+            retry: 5,
+            expire: 3600,
+        },
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = listener.local_addr().unwrap();
+        let (tx, mut updates) = updates(8);
+        let task = tokio::spawn(zero_retry_client(server, tx).run());
+        let mut stream = establish_v1_epoch(&listener, &mut updates, 3600).await;
+        write_pdus_version(&mut stream, &[RtrPdu::CacheReset, next], RTR_VERSION).await;
+        assert_eq!(
+            read_pdu_with_version(&mut stream).await,
+            (RTR_VERSION, RtrPdu::ResetQuery)
+        );
+        assert!(updates.try_recv().is_err(), "the held data must stay");
+        task.abort();
+    }
+}
