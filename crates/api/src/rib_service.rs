@@ -1139,6 +1139,8 @@ impl RouteFilters {
     }
 
     fn matches(&self, route: &Route) -> bool {
+        #[cfg(test)]
+        ROUTE_FILTER_VISITS.with(|visits| visits.set(visits.get() + 1));
         if let Some(ref filter_prefix) = self.prefix {
             if self.longer {
                 if !prefix_contains(filter_prefix, &route.prefix) {
@@ -1283,6 +1285,7 @@ pub(crate) struct FibRouteFilters {
 #[cfg(test)]
 thread_local! {
     static FIB_FILTER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ROUTE_FILTER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FIB_UNPAGED_REORDER_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -2558,7 +2561,7 @@ fn decode_route_page_token(token: &str) -> Result<RoutePageCursor, Status> {
 /// the actor skips per-route predicate calls entirely.
 fn build_route_query_filter(
     afi_safi: i32,
-    filters: RouteFilters,
+    mut filters: RouteFilters,
     known_total: Option<u64>,
 ) -> Option<RouteQueryFilter> {
     if filters.is_empty() && family_filter_is_noop(afi_safi) {
@@ -2571,6 +2574,15 @@ fn build_route_query_filter(
             Afi::Ipv6
         };
         return Some(ordered_route_query_filter(Some(family), known_total));
+    }
+    // Host routes have no more-specifics. Narrow the scan after token
+    // validation so this optimization cannot change the query identity.
+    if filters.longer {
+        filters.longer = match filters.prefix {
+            Some(Prefix::V4(p)) => p.len < 32,
+            Some(Prefix::V6(p)) => p.len < 128,
+            None => false,
+        };
     }
     let prefix = filters.prefix.filter(|_| !filters.longer);
     let prefix_only = filters.is_exact_prefix_only()
@@ -12053,11 +12065,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ready.await.unwrap(), 4);
+        for (addr, length, total) in [
+            ("10.0.0.1", 32, 1),
+            ("192.0.2.255", 32, 0),
+            ("2001:db8::1", 128, 1),
+            ("2001:db8::2", 128, 0),
+        ] {
+            ROUTE_FILTER_VISITS.set(0);
+            let page = typed
+                .list_best_routes(Request::new(proto::ListRoutesRequest {
+                    prefix_filter: addr.to_string(),
+                    prefix_filter_length: length,
+                    longer_prefixes: true,
+                    community_filter: vec![42],
+                    ..list_routes_request()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(page.total_count, total);
+            assert_eq!(ROUTE_FILTER_VISITS.get() as u64, total, "{addr}");
+        }
         for best in [false, true] {
             for (prefix, length, afi_safi, longer) in [
                 ("0.0.0.0", 0, 0, false),
                 ("::", 0, 0, false),
                 ("192.0.2.255", 32, 0, false),
+                ("10.0.0.1", 32, 0, true),
+                ("2001:db8::1", 128, 0, true),
                 (
                     "0.0.0.0",
                     0,
@@ -12113,6 +12148,8 @@ mod tests {
             ("0.0.0.0", 0, 0, false),
             ("::", 0, 0, false),
             ("192.0.2.255", 32, 0, false),
+            ("10.0.0.1", 32, 0, true),
+            ("2001:db8::1", 128, 0, true),
             (
                 "0.0.0.0",
                 0,
