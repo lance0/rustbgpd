@@ -331,8 +331,9 @@ resolved.
   client's sent table) holds at most 1,024 FlowSpec rules, with the FlowSpec
   rules sent in one update when the pages start; above 1,024 rules, replay
   takes one step and `bgp_rib_paced_fallback_total` counts `ineligible_shape`.
-  Private clients (Add-Path, ORR, or own export policy) still require an empty
-  FlowSpec table for paged first tables. The earlier
+  Private clients (Add-Path, ORR, or own export policy) also receive unicast
+  in pages. If one connects while route updates are queued and the RIB holds
+  FlowSpec rules, its first table waits for a gap in the queue. The earlier
   [99–107 ms wait](../perf/rib-pacing-waits-2026-12.md#unicast-and-flowspec-join)
   for an unrelated UPDATE on `bdc880276` was for 32 joiners, 10,000 IPv4
   routes and no rules. It does not measure the paged path.
@@ -1535,7 +1536,8 @@ resolved.
   limits or `max_prefix_action` (even on different peers), or import policy
   alongside inbound route checks (`discard_path_attributes`,
   `accept_origin_validation_state`, or `next_hop_ownership`) on an affected
-  peer or peer group. See
+  peer or peer group. One edit of the same neighbor or peer group may change
+  its import policy and these checks together. See
   [SIGHUP reload routes](reload-matrix.md#sighup-reload-routes).
 - **First `[[fib_tables]]` entry and derived `cluster_id` route reflection
   require a restart.** Adding the first `[[fib_tables]]` entry to a daemon
