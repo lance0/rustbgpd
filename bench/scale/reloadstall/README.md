@@ -982,39 +982,19 @@ max-prefix trip cycles:
 `max_prefixes` / `max_prefix_restart_seconds` to neighbor 0; absent, the
 emitted config is byte-for-byte the historical one.
 
-### iBGP-RR extensions (env vars, all additive)
+### Flagship recovery and iBGP reflection
 
-The route-reflector flagship soak (`tests/soak/run-soak-rr-flagship.sh`)
-switches the stubs to iBGP route-reflector-client mode. Both knobs
-absent reproduces the frozen eBGP route-server contract exactly:
+Both flagship runners set `RELOADSTALL_FLAGSHIP=1` for generation and
+execution. Use at least 16 peers and two routes per peer. The route server
+runs a recovery round per reload. The reflector requires the same switch,
+`GEN_IBGP_RR_ASN` on the generator and `RELOADSTALL_IBGP_RR_ASN` on the
+driver (same two-octet AS). Use zero reloads and no trips or overlap.
+`RELOADSTALL_IBGP_RR_HOLD_SECS` sets the hold; `RELOADSTALL_LIVE_ROUNDS`
+spreads the requested rounds across it. The runner requests at least three.
 
-- `RELOADSTALL_IBGP_RR_ASN` — 1..=65535: every stub OPENs with this
-  shared local AS (the daemon's ASN, so it must be u16-representable),
-  announces with an EMPTY `AS_PATH` plus `LOCAL_PREF 100` (real-world
-  iBGP origination), and initial convergence gates on the exact
-  per-observer bitmap. Requires the zero-reload shape: `reloads = 0`,
-  no flapstorm / reload command / convergence-only, no overlap or
-  evidence files, no trip cycles, all-peer `changed_peers`.
-- `RELOADSTALL_IBGP_RR_HOLD_SECS` — after the control window, hold the
-  fleet under the steady churn for this long (one fail-closed
-  `rr_hold elapsed_s=… churn_cycles=… sessions_up=… rss_mib=…` status
-  line per minute; any session drop or decode error aborts), with
-  per-UPDATE event recording disabled to bound 24 h memory. Then the
-  terminal reflected-delivery verification runs: every stub sends a
-  Normal ROUTE_REFRESH, the daemon re-sends its Adj-RIB-Out, and every
-  observer must complete its full-table-minus-own-slice bitmap exactly
-  (min == max == expected across the fleet), emitting one
-  `rr_terminal_receipt,peers=…,prefixes=…,per_peer=…,expected=…,min_unique=…,max_unique=…,sessions_up=…,parse_errors=…,churn_cycles=…`
-  record. Requires `RELOADSTALL_IBGP_RR_ASN`.
-
-`gen-scenario.py` grows the matching additive knob: `GEN_IBGP_RR_ASN`
-emits the iBGP route-reflector scenario (`asn = <value>`,
-`cluster_id = "10.0.0.1"`, every neighbor `remote_asn = <value>` +
-`route_reflector_client = true`, and no `[policy]` section — iBGP is
-outside RFC 8212's default-deny and the RR soak runs zero reloads; the
-`.rpol` files are still written to satisfy the harness's positional arg
-contract). Mutually exclusive with the `GEN_TRIP_*` knobs; absent, the
-emitted config is byte-for-byte the historical one.
+See the [live-table gates](../../../docs/soaks/soak-acceptance-gates.md#shared-live-table-gates-scenarios-10-and-11)
+for peer roles and limits. `rr_terminal_receipt` reports the minimum
+(non-client) and maximum (client) live base counts after fleet refresh.
 
 ### Small-UPDATE packing (env vars, all additive)
 

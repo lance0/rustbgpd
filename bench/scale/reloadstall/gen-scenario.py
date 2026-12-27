@@ -168,7 +168,8 @@ if trip_max_prefixes is not None:
     trip_restart_seconds = int(trip_restart_seconds)
     if trip_max_prefixes < 1 or trip_restart_seconds < 1:
         sys.exit("GEN_TRIP_MAX_PREFIXES and GEN_TRIP_RESTART_SECONDS must be positive")
-dualstack = os.environ.get("GEN_DUALSTACK") == "1"
+flagship = os.environ.get("RELOADSTALL_FLAGSHIP") == "1"
+dualstack = flagship or os.environ.get("GEN_DUALSTACK") == "1"
 filter_count = int(os.environ.get("GEN_FILTER_COUNT", "0"))
 if filter_count < 0:
     sys.exit("GEN_FILTER_COUNT must be non-negative")
@@ -194,7 +195,8 @@ neighbor_churn = os.environ.get("RELOADSTALL_NEIGHBOR_CHURN", "0")
 if neighbor_churn not in ("0", "1"):
     sys.exit("RELOADSTALL_NEIGHBOR_CHURN must be 0 or 1")
 neighbor_churn = neighbor_churn == "1"
-if neighbor_churn and (trip_max_prefixes is None or dualstack or update_wait or n_peers >= 51200):
+if neighbor_churn and (trip_max_prefixes is None or (dualstack and not flagship)
+                       or update_wait or n_peers >= 51200):
     sys.exit("neighbor churn needs IPv4 trip mode and one free stub address")
 # Defaults to the harness knob, so one variable configures both sides.
 quiet_probe = os.environ.get("GEN_QUIET_PROBE", os.environ.get("RELOADSTALL_QUIET_PROBE", "0"))
@@ -361,6 +363,14 @@ policy stable-out {
     term tag { add community 65400:9000; accept }
 }
 """ if mixed_export_only else ""
+    if flagship and ibgp_rr_asn is None:
+        stable_policy += f"""
+prefix-set contested {{ 198.19.0.0/24, 198.19.1.0/24 }}
+policy selective-out {{
+    term deny-winner {{ if route.prefix in contested && route.origin-as == {stub_asn(4)} {{ reject }} }}
+    term tag {{ add community {community}; accept }}
+}}
+"""
     probe_policies = ""
     if update_wait:
         probe_policies = """
@@ -472,14 +482,26 @@ for i in range(n_peers):
         "[[neighbors]]",
         f'address = "{stub_addr(i)}"',
         f"remote_asn = {stub_asn(i) if ibgp_rr_asn is None else ibgp_rr_asn}",
-        "route_server_client = true"
-        if ibgp_rr_asn is None
+        "route_server_client = true" if ibgp_rr_asn is None
+        else "route_reflector_client = false" if flagship and i in (4, 5)
         else "route_reflector_client = true",
         'families = ["l2vpn_evpn"]' if evpn
         else 'families = ["ipv4_unicast", "ipv6_unicast"]' if dualstack
         else 'families = ["ipv4_unicast"]',
         "hold_time = 180",
     ]
+    if flagship:
+        if i == 2:
+            neighbor.append("graceful_restart = false")
+        else:
+            neighbor += ["graceful_restart = true", "gr_peer_restart_time_max = 30",
+                         "gr_stale_routes_time = 60", f"llgr_stale_time = {0 if i == 3 else 60}"]
+        if ibgp_rr_asn is None and i in (6, 9):
+            neighbor.append("per_client_best = true")
+            if i == 6:
+                neighbor.append('export_policy_chain = ["selective-out"]')
+        if ibgp_rr_asn is not None and i == 6:
+            neighbor.append("add_path = { send = true, send_max = 2 }")
     if evpn:
         neighbor.append(f'description = "evpn-rr-client-{i} gen-a"')
     if converged_rejoin:
