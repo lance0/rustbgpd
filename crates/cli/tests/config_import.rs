@@ -25,6 +25,59 @@ fn skip_lines(report: &rustbgpctl::importer::Report) -> Vec<(Option<usize>, Stri
 // ---------------------------------------------------------------------------
 
 #[test]
+fn bird_literal_constants_and_explicit_restart_survive_template_inheritance() {
+    let source = "define MY_AS=64500; define RID = 192.0.2.1; router id RID;\n\
+                  define PEER = 2001:db8::2; define THEIR_AS = 4200000001;\n\
+                  template bgp base { local as MY_AS; graceful restart off; ipv6; }\n\
+                  template bgp child from base { }\n\
+                  protocol bgp a from child { neighbor PEER as THEIR_AS; }\n\
+                  protocol bgp b from child { neighbor 2001:db8::3 as 64501; \
+                  graceful restart on; graceful restart time 0; }";
+    let imported = import_source(SourceFormat::Bird, "source", source).unwrap();
+    let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+    assert_eq!(doc["global"]["asn"].as_integer(), Some(64500));
+    assert_eq!(doc["global"]["router_id"].as_str(), Some("192.0.2.1"));
+    assert_eq!(
+        doc["peer_groups"]["child"]["graceful_restart"].as_bool(),
+        Some(false)
+    );
+    let a = &doc["neighbors"][0];
+    assert_eq!(a["address"].as_str(), Some("2001:db8::2"));
+    assert_eq!(a["remote_asn"].as_integer(), Some(4_200_000_001));
+    assert!(a.get("graceful_restart").is_none());
+    assert_eq!(
+        doc["neighbors"][1]["graceful_restart"].as_bool(),
+        Some(true)
+    );
+    assert!(
+        imported
+            .report
+            .skipped
+            .iter()
+            .any(|s| s.stanza.ends_with("graceful restart time 0"))
+    );
+}
+
+#[test]
+fn bird_does_not_expand_expressions_strings_or_ambiguous_definitions() {
+    for definition in [
+        "define ASN = 64500 + 1;",
+        "define ASN = \"hidden-value\";",
+        "define ASN = 64500; define ASN = 64501;",
+        "define ASN = 4294967296;",
+        "define ASN = [ 64500 ];",
+        "",
+    ] {
+        let source = format!(
+            "{definition} protocol bgp a {{ local as ASN; neighbor 192.0.2.2 as 64501; ipv4; }} define ASN=64502;"
+        );
+        let err = import_source(SourceFormat::Bird, "source", &source).unwrap_err();
+        assert_eq!(err.exit_code(), 3);
+        assert!(!err.to_string().contains("hidden-value"));
+    }
+}
+
+#[test]
 fn bird_golden_translation() {
     let imported = import_source(SourceFormat::Bird, "bird.conf", BIRD).expect("translates");
     assert_eq!(
@@ -255,6 +308,43 @@ fn bird_includes_are_reported_from_every_parser_context() {
 }
 
 #[test]
+fn frr_external_is_not_an_unresolved_or_numeric_as() {
+    let source = "router bgp 64500\n bgp router-id 192.0.2.1\n\
+                  bgp bestpath as-path multipath-relax\n\
+                  neighbor edge peer-group\n neighbor edge remote-as external\n\
+                  neighbor 192.0.2.2 peer-group edge\n neighbor 192.0.2.3 remote-as external\n\
+                  neighbor 192.0.2.4 remote-as internal\n neighbor 192.0.2.5 remote-as 0\n\
+                  neighbor 192.0.2.6 remote-as 1.2\n";
+    let imported = import_source(SourceFormat::Frr, "source", source).unwrap();
+    let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+    assert_eq!(doc["global"]["multipath_relax"].as_bool(), Some(true));
+    assert_eq!(doc["global"]["ebgp_requires_policy"].as_bool(), Some(true));
+    let peers = doc["neighbors"].as_array().unwrap();
+    assert_eq!(peers.len(), 4);
+    assert_eq!(peers[0]["remote_asn"].as_str(), Some("external"));
+    assert_eq!(peers[1]["remote_asn"].as_str(), Some("external"));
+    assert_eq!(peers[2]["remote_asn"].as_integer(), Some(64500));
+    assert_eq!(peers[3]["remote_asn"].as_integer(), Some(0));
+    assert!(
+        imported
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("remote AS 0"))
+    );
+    assert!(
+        imported
+            .report
+            .skipped
+            .iter()
+            .any(|s| s.guidance.contains("ASDOT"))
+    );
+    let reset = format!("{source} no bgp bestpath as-path multipath-relax\n");
+    let imported = import_source(SourceFormat::Frr, "source", &reset).unwrap();
+    assert!(!imported.config_toml.contains("multipath_relax = true"));
+}
+
+#[test]
 fn frr_report_lists_skipped_stanzas_with_lines() {
     let report = import_source(SourceFormat::Frr, "frr.conf", FRR)
         .expect("translates")
@@ -274,6 +364,11 @@ fn frr_report_lists_skipped_stanzas_with_lines() {
         skips
             .iter()
             .any(|(l, s)| *l == Some(10) && s.starts_with("route-map UPSTREAM-OUT"))
+    );
+    assert!(
+        skips
+            .iter()
+            .any(|(l, s)| *l == Some(12) && s == "route-map UPSTREAM-OUT deny 20")
     );
     assert!(
         skips
@@ -574,6 +669,52 @@ fn exit_2_translated_with_warning_only() {
     assert!(imported.report.skipped.is_empty());
     assert!(!imported.report.warnings.is_empty());
     assert_eq!(imported.report.exit_code, 2);
+}
+
+#[test]
+fn refusals_explain_unsupported_instances_without_echoing_source_values() {
+    for (format, source, expected) in [
+        (SourceFormat::Frr, "router bgp 1.10\n", "ASDOT"),
+        (
+            SourceFormat::Frr,
+            "router bgp 64500\nrouter bgp 64500 vrf blue\n neighbor 192.0.2.1 password hidden-value\n",
+            "line 2: BGP VRF/view instance",
+        ),
+        (
+            SourceFormat::Gobgp,
+            "[bgp.global.config]\nas = 64500\nsecret = 'hidden-value'\n",
+            "[bgp.*] wrapper",
+        ),
+    ] {
+        let error = import_source(format, "source", source).unwrap_err();
+        assert_eq!(error.exit_code(), 3);
+        let message = error.to_string();
+        assert!(message.contains(expected), "{message}");
+        assert!(!message.contains("hidden-value"));
+    }
+}
+
+#[test]
+fn frr_adjacent_top_level_policy_and_router_origination_are_reported() {
+    let source = "router bgp 64500\n neighbor 192.0.2.1 remote-as 64501\n network 192.0.2.0/24\n\
+                  route-map OUT deny 10\n match ip address prefix-list BLOCK\n\
+                  ip prefix-list BLOCK permit 192.0.2.0/24\n";
+    let report = import_source(SourceFormat::Frr, "source", source)
+        .unwrap()
+        .report;
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|s| s.line == Some(3) && s.guidance.contains("rbgp rib add"))
+    );
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|s| s.line == Some(6) && s.stanza.starts_with("ip prefix-list"))
+    );
+    assert!(!report.skipped.iter().any(|s| s.line == Some(5)));
 }
 
 #[test]

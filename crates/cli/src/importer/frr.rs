@@ -12,7 +12,7 @@ use std::net::IpAddr;
 
 use super::{
     FamilyLimit, FamilySource, GENERIC_GUIDANCE, Group, LimitNote, MaxPrefixAction, Model,
-    Neighbor, RPOL_GUIDANCE, Skip,
+    Neighbor, RPOL_GUIDANCE, RemoteAsn, Skip,
 };
 
 /// Top-level daemon boilerplate with no BGP-structural content.
@@ -73,7 +73,7 @@ enum Block {
 }
 
 /// Per-group metadata carried into neighbor finalization.
-type GroupInfo = (bool, Vec<String>, Option<u32>, Option<u16>);
+type GroupInfo = (bool, Vec<String>, Option<RemoteAsn>, Option<u16>);
 
 /// One peer or group's active address families and source ordering.
 #[derive(Clone, Default)]
@@ -296,7 +296,11 @@ pub fn parse(input: &str) -> Model {
         }
 
         if swallow_top {
-            continue; // body of an already-reported top-level stanza
+            if raw.starts_with(char::is_whitespace) {
+                continue;
+            }
+            // Adjacent route-map entries need not have a `!` separator.
+            swallow_top = false;
         }
         if BENIGN_TOP.iter().any(|p| text.starts_with(p)) {
             continue;
@@ -519,12 +523,29 @@ fn bgp_line(model: &mut Model, line: usize, text: &str, af: Option<&Af>, state: 
             skip(model, line, text.to_owned(), super::DYNAMIC_GUIDANCE);
             return;
         }
+        ["bgp", "bestpath", "as-path", "multipath-relax"] if af.is_none() => {
+            model.multipath_relax = true;
+            return;
+        }
+        ["no", "bgp", "bestpath", "as-path", "multipath-relax"] if af.is_none() => {
+            model.multipath_relax = false;
+            return;
+        }
+        ["no", "bgp", "network", "import-check"] => {
+            skip(
+                model,
+                line,
+                text.to_owned(),
+                "injected routes do not require a matching kernel route; review origination separately",
+            );
+            return;
+        }
         ["bgp", "cluster-id", ..] => {
             skip(model, line, text.to_owned(), super::RR_GUIDANCE);
             return;
         }
-        // The report already explains the importer's eBGP policy gate.
-        ["no", "bgp", "ebgp-requires-policy"] => return,
+        // Session changes are logged by default. The report explains the eBGP gate.
+        ["bgp", "log-neighbor-changes"] | ["no", "bgp", "ebgp-requires-policy"] => return,
         ["timers", "bgp", keepalive, hold] => {
             if let Ok(hold) = hold.parse::<u16>() {
                 warn_keepalive(model, "instance default", keepalive, hold);
@@ -534,14 +555,13 @@ fn bgp_line(model: &mut Model, line: usize, text: &str, af: Option<&Af>, state: 
         }
         _ => {}
     }
-    if af.is_some() && (words.first() == Some(&"network") || words.first() == Some(&"redistribute"))
-    {
+    if matches!(words.first(), Some(&"network" | &"redistribute")) {
         skip(
             model,
             line,
             text.to_owned(),
-            "route origination/redistribution: declare the routes on the rustbgpd side \
-             by hand (policy or FIB import)",
+            "originate routes with `rbgp rib add` or InjectionService; arrange withdrawals \
+             separately. Export policy does not originate routes",
         );
         return;
     }
@@ -800,10 +820,13 @@ fn neighbor_line(
 
     match attr.as_slice() {
         ["remote-as", value] => match value.parse::<u32>() {
-            Ok(asn) => entry(model, state, &peer, line).remote_asn(asn),
+            Ok(asn) => entry(model, state, &peer, line).remote_asn(RemoteAsn::Number(asn)),
+            Err(_) if *value == "external" => {
+                entry(model, state, &peer, line).remote_asn(RemoteAsn::External);
+            }
             Err(_) if *value == "internal" => {
                 if let Some(local) = model.local_asn {
-                    entry(model, state, &peer, line).remote_asn(local);
+                    entry(model, state, &peer, line).remote_asn(RemoteAsn::Number(local));
                 } else {
                     skip(model, line, text.to_owned(), GENERIC_GUIDANCE);
                 }
@@ -812,8 +835,7 @@ fn neighbor_line(
                 model,
                 line,
                 text.to_owned(),
-                "`remote-as external` carries no ASN; rustbgpd requires an explicit \
-                 remote_asn — fill it in by hand",
+                "use a decimal remote AS number (not ASDOT), `internal`, or `external`",
             ),
         },
         ["description", ..] => {
@@ -849,6 +871,18 @@ fn neighbor_line(
                 skip(model, line, text.to_owned(), GENERIC_GUIDANCE);
             }
         }
+        ["update-source", ..] => skip(
+            model,
+            line,
+            text.to_owned(),
+            "no per-peer source binding; [global] listen_addresses also changes inbound listeners",
+        ),
+        ["next-hop-self", ..] => skip(
+            model,
+            line,
+            text.to_owned(),
+            "review `set next-hop self` in export policy; ordinary eBGP already rewrites the next hop",
+        ),
         ["route-reflector-client"] => skip(model, line, text.to_owned(), super::RR_GUIDANCE),
         ["route-server-client"] => skip(model, line, text.to_owned(), RS_CLIENT),
         ["local-role", "rs-server", "strict-mode"] => {
@@ -968,7 +1002,7 @@ fn entry<'a>(model: &'a mut Model, state: &mut ParseState, peer: &str, line: usi
 }
 
 impl Entry<'_> {
-    fn remote_asn(self, asn: u32) {
+    fn remote_asn(self, asn: RemoteAsn) {
         match self {
             Entry::Group(g) => g.remote_asn = Some(asn),
             Entry::Neighbor(n) => n.remote_asn = Some(asn),
