@@ -3550,6 +3550,26 @@ fn frr_router_level_maximum_prefix_uses_the_ipv4_counter() {
 }
 
 #[test]
+fn frr_force_warns_about_the_counter_change_only_for_the_effective_limit() {
+    let source = "router bgp 65000\n\
+                  bgp router-id 192.0.2.10\n\
+                  neighbor 192.0.2.1 remote-as 64501\n\
+                  neighbor 192.0.2.1 soft-reconfiguration inbound\n\
+                  neighbor 192.0.2.1 maximum-prefix 100 force\n";
+    let result = import_source(SourceFormat::Frr, "limits.conf", source).unwrap();
+    assert!(result.report.warnings.iter().any(|w| {
+        w.contains("filtered routes")
+            && w.contains("accepted routes")
+            && w.contains("max_prefixes_received_ipv4_unicast")
+    }));
+    let replaced = format!("{source}neighbor 192.0.2.1 maximum-prefix 200 restart 5\n");
+    let result = import_source(SourceFormat::Frr, "limits.conf", &replaced).unwrap();
+    let warnings = result.report.warnings;
+    assert!(warnings.iter().any(|w| w.contains("restart 5")));
+    assert!(warnings.iter().all(|w| !w.contains("filtered")));
+}
+
+#[test]
 fn frr_route_server_requires_transparency_and_separate_role_settings() {
     for (mode, strict) in [(" strict-mode", true), ("", false)] {
         let source = format!(
@@ -3728,6 +3748,23 @@ fn bird_no_channel_warns_only_when_not_inherited() {
         .unwrap()
         .report;
     assert_eq!(report.exit_code, 0);
+}
+
+#[test]
+fn bird_evpn_only_is_an_unsupported_channel_not_an_absent_one() {
+    for (template, member) in [("evpn;", ""), ("", "evpn { import all; };")] {
+        let source = format!(
+            "router id 192.0.2.10;\n\
+             template bgp base {{ local as 65000; {template} }}\n\
+             protocol bgp member from base {{ neighbor 192.0.2.1 as 65000; {member} }}"
+        );
+        let report = import_source(SourceFormat::Bird, "evpn.conf", &source)
+            .unwrap()
+            .report;
+        assert_eq!(report.warnings.len(), 1, "{report:?}");
+        assert!(report.warnings[0].contains("no supported ipv4/ipv6 unicast channel"));
+        assert!(!report.warnings[0].contains("cannot establish"));
+    }
 }
 
 #[test]

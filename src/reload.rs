@@ -5569,6 +5569,7 @@ async fn restore_partial_outbound_limits(
         // entries, each later session gets the right maximum.
         Err(error) => {
             error!(
+                bucket = "prefix_limit.activate",
                 error = %error,
                 "live sessions keep the outbound maxima of the reload that stopped until they \
                  restart"

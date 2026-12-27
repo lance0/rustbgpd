@@ -387,7 +387,7 @@ fn bgp_open(model: &mut Model, acc: &mut BgpAcc, line: usize, header: &str) -> F
         _ => {
             if matches!(
                 words.first().copied(),
-                Some("ipv4" | "ipv6" | "vpn4" | "vpn6" | "flow4" | "flow6")
+                Some("ipv4" | "ipv6" | "vpn4" | "vpn6" | "flow4" | "flow6" | "evpn")
             ) {
                 acc.unsupported_channel = true;
             }
@@ -497,7 +497,7 @@ fn bgp_stmt(model: &mut Model, acc: &mut BgpAcc, line: usize, text: &str) {
         _ => {
             if matches!(
                 words.first().copied(),
-                Some("ipv4" | "ipv6" | "vpn4" | "vpn6" | "flow4" | "flow6")
+                Some("ipv4" | "ipv6" | "vpn4" | "vpn6" | "flow4" | "flow6" | "evpn")
             ) {
                 acc.unsupported_channel = true;
             }

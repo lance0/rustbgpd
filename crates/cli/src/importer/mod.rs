@@ -128,7 +128,7 @@ pub struct FamilyLimit {
     /// 1-based source line of the limiting statement (0 when unknown).
     pub line: usize,
     /// `Some(action)` when the source sets or defaults an explicit action (all
-    /// BIRD `import limit` statements, FRR `warning-only` / `restart`, `GoBGP`).
+    /// BIRD `import limit` statements, FRR `warning-only`, `GoBGP`).
     /// `None` when the source sets a count whose action inherits from the same
     /// family on its peer group (FRR `maximum-prefix <N>` without
     /// `warning-only`), defaulting to `Shutdown` if no group sets one.
@@ -993,10 +993,17 @@ fn emit_limit_note(
             ));
         }
         LimitNote::FrrExtraOptions { line, dropped } => {
+            let counter = if dropped.split_whitespace().any(|option| option == "force") {
+                ". FRR `force` includes filtered routes; the emitted limit counts accepted routes \
+                 only. Review `max_prefixes_received_ipv4_unicast` or \
+                 `max_prefixes_received_ipv6_unicast` for the affected family"
+            } else {
+                ""
+            };
             warnings.push(format!(
                 "{scope}: line {line}: `maximum-prefix` option(s) `{dropped}` are outside the \
                  structural subset; dropped — emitted with `{}` action; review max-prefix \
-                 thresholds/restart settings by hand",
+                 thresholds/restart settings by hand{counter}",
                 emitted.as_str()
             ));
         }
