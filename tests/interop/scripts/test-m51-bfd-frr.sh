@@ -43,6 +43,16 @@ RELOAD_CONFIG="/tmp/rustbgpd-m51-reload.toml"
 RELOAD_LOG="/tmp/rustbgpd-m51-reload.log"
 
 resolve_grpc_addr
+# Extra EUI-64 addresses can change the source selected after bfdd restarts.
+for node in "$RUSTBGPD" "$FRR1"; do
+    expected=$LL_PEER
+    if [ "$node" = "$RUSTBGPD" ]; then expected=$FRR_LL_BFD_PEER; fi
+    observed=$(docker exec "$node" ip -6 -o addr show dev "$LL_INTERFACE" scope link | awk '{print $4}')
+    if [ "$observed" != "$expected/64" ]; then
+        fail "$node: expected only $expected/64 on $LL_INTERFACE, got $observed"
+        exit 1
+    fi
+done
 docker exec "$RUSTBGPD" cp /etc/rustbgpd/config.toml "$RELOAD_CONFIG"
 start_rustbgpd "exec /usr/local/bin/rustbgpd $RELOAD_CONFIG >$RELOAD_LOG 2>&1"
 

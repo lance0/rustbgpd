@@ -1,4 +1,4 @@
-# M99 — RFC 9072 extended OPEN against stock FRR 10.3.1.
+# M99 — RFC 9072 extended OPEN against stock FRR 10.7.1.
 #
 # The first peer enables every production capability attachment so its OPEN is
 # the fleet maximum pinned by crates/fsm: 313 capability octets and 348 bytes

@@ -59,7 +59,7 @@ EOF
     # Sink unrouted probes locally: a withdrawal must neither stop ping with
     # ENETUNREACH nor leak test traffic through Docker's default gateway.
     docker run -d --name "$name-frr" --network "$net" --ip "$base.3" --cap-add NET_ADMIN \
-        --cap-add SYS_ADMIN -v "$out/peers-frr.conf:/etc/frr/frr.conf:ro" quay.io/frrouting/frr:10.7.1 sh -ec '
+        --cap-add SYS_ADMIN -v "$out/peers-frr.conf:/etc/frr/frr.conf:ro" quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2 sh -ec '
         ip addr add 192.0.2.3/32 dev lo
         ip link add sink type dummy
         ip link set sink up
@@ -68,7 +68,7 @@ EOF
         sed -i "s/^bgpd=no/bgpd=yes/" /etc/frr/daemons
         exec /usr/lib/frr/docker-start' >/dev/null || return 1
     docker run -d --name "$name-bird" --network "$net" --ip "$base.4" --cap-add NET_ADMIN \
-        -v "$out/peers-bird.conf:/bird.conf:ro" bird:v2.19.3-m104 sh -ec '
+        -v "$out/peers-bird.conf:/bird.conf:ro" bird:v2.20.1-m104 sh -ec '
         ip addr add 198.51.100.4/32 dev lo
         ip route del default
         exec bird -f -c /bird.conf' >/dev/null

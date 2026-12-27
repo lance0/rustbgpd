@@ -53,7 +53,7 @@ protocol bgp dut {
 }
 EOF
     docker run -d --name "$name-states" --network "$net" --ip "$base.7" \
-        -v "$out/states-bird.conf:/tmp/bird.conf:ro" bird:v2.19.3-m104 \
+        -v "$out/states-bird.conf:/tmp/bird.conf:ro" bird:v2.20.1-m104 \
         bird -f -c /tmp/bird.conf -s /tmp/bird.ctl >/dev/null || return 1
     for _ in {1..60}; do
         peer=$(dx rbgp -j neighbor "$base.7") || return 1

@@ -1,7 +1,7 @@
 # Controlled SRv6 L2 reflection
 
 M112 checks one MAC-only EVPN Type2 service form from a controlled raw source,
-through a rustbgpd route reflector, to a GoBGP 3.37.0 observer.
+through a rustbgpd route reflector, to a GoBGP 4.12.0 observer.
 
 The [2026-09-06 local receipt](../../../docs/artifacts/interop/m112-srv6-l2-20260906T192025Z/README.md)
 records a passing run with typed visibility required. CI runs the offline
@@ -76,14 +76,12 @@ Replay its packet capture with `m112_capture_oracle.py wire payloads.tsv
 
 ## Observer boundary
 
-GoBGP's pinned [wire decoder](https://github.com/osrg/gobgp/blob/v3.37.0/pkg/packet/bgp/prefix_sid.go#L114)
-recognizes L2 Service TLV6 and its
-[server API conversion](https://github.com/osrg/gobgp/blob/v3.37.0/pkg/apiutil/attribute.go#L408)
-exposes the received service. Its ordinary CLI reverse conversion rejects
-that typed L2 object and can display `attrs: null`. Therefore the driver calls
-`ListPath` directly with `enable_only_binary`, using a small
-[read-only schema](../configs/gobgp-m112-listpath.proto) matching the pinned
-API field numbers. It verifies the returned NLRI and path-attribute bytes,
+GoBGP's [wire decoder](https://github.com/osrg/gobgp/blob/v4.12.0/pkg/packet/bgp/prefix_sid.go#L157)
+recognizes L2 Service TLV6. To inspect the bytes rather than the CLI's
+attribute rendering, the driver calls `ListPath` with `enable_only_binary`.
+Its [read-only schema](../configs/gobgp-m112-listpath.proto) uses the field
+numbers from the [GoBGP 4.12 API](https://github.com/osrg/gobgp/blob/v4.12.0/proto/api/gobgp.proto).
+It verifies the returned NLRI and path-attribute bytes,
 best-path status, source identity, and each phase's complete route set.
 
 Packet captures remain the wire-preservation evidence: GoBGP's binary output
@@ -138,7 +136,7 @@ Offline checks require no containers:
 python3 tests/interop/scripts/test_m112_capture_oracle.py
 bash -n tests/interop/scripts/test-m112-srv6-l2-reflection.sh
 shellcheck -x tests/interop/scripts/test-m112-srv6-l2-reflection.sh
-grpcurl -import-path tests/interop/configs -proto gobgp-m112-listpath.proto describe apipb.GobgpApi
+grpcurl -import-path tests/interop/configs -proto gobgp-m112-listpath.proto describe api.GoBgpService
 ```
 
 This is a controlled-source reflection and malformed-input proof with an

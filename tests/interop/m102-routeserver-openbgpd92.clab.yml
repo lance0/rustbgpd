@@ -27,7 +27,7 @@ topology:
 
     openbgpd:
       kind: linux
-      image: openbgpd/openbgpd@sha256:8f4b44f25796beaecb72ab7f099a3914961ac444a9de094ffca6a4614e741412
+      image: openbgpd/openbgpd@sha256:376cbae443397809c6325e23b4292ed7cd22a297db6bc52136b4e2f74da09e9b
       cmd: sleep infinity
       binds:
         - ./configs/bgpd-m102-member.conf:/etc/bgpd.conf:ro
@@ -42,7 +42,7 @@ topology:
 
     frr:
       kind: linux
-      image: quay.io/frrouting/frr@sha256:f90d26a9fd5c14fc5795a73b4254ac88bc3186c45bbeb220a225fb6182de812c
+      image: quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2
       cmd: sleep infinity
       binds:
         - ./configs/frr-daemons:/etc/frr/daemons:ro

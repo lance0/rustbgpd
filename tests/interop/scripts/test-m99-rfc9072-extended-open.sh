@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M99 interop test — RFC 9072 extended Optional Parameters against FRR 10.3.1.
+# M99 interop test — RFC 9072 extended Optional Parameters against FRR 10.7.1.
 #
 # The driver starts host tshark inside rustbgpd's network namespace before the
 # daemon starts. It exports only raw TCP payload plus sequence/flow metadata;

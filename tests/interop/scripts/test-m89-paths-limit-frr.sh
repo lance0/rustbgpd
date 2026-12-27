@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M89: experimental Paths-Limit capability 76 against FRR 10.3.1.
+# M89: experimental Paths-Limit capability 76 against FRR 10.7.1.
 # Three independent source ASes originate one v4 and one v6 NLRI. FRR's
 # receive preferences cap rustbgpd Add-Path export at 2 and 3 respectively.
 
@@ -9,8 +9,8 @@ INTEROP_TEST_OPERATOR_AUTH=1
 export INTEROP_TEST_OPERATOR_AUTH
 source "$SCRIPT_DIR/test-lib.sh"
 
-FRR_IMAGE="quay.io/frrouting/frr@sha256:f90d26a9fd5c14fc5795a73b4254ac88bc3186c45bbeb220a225fb6182de812c"
-FRR_VERSION="bgpd version 10.3.1_git"
+FRR_IMAGE="quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2"
+FRR_VERSION="bgpd version 10.7.1_git"
 SINK_ADDR="10.89.4.2"
 V4_PREFIX="192.0.2.89/32"
 V6_PREFIX="2001:db8:89::/48"
@@ -58,7 +58,7 @@ assert_frr_identity() {
             fail "$container image ID '$image_id' (want '$expected_image_id')"
         fi
         if [ "$version" = "$FRR_VERSION" ]; then
-            ok "$container runtime is exactly FRR 10.3.1_git"
+            ok "$container runtime is exactly FRR 10.7.1_git"
         else
             fail "$container runtime version '$version' (want '$FRR_VERSION')"
         fi

@@ -151,7 +151,7 @@ main() {
     docker exec "$FRR" /usr/lib/frr/bgpd --version >"$ARTIFACT_DIR/frr-version.txt"
     grep -q '^bgpd version 10\.7\.1' "$ARTIFACT_DIR/frr-version.txt"
     docker exec "$SINK" gobgpd --version >"$ARTIFACT_DIR/gobgp-version.txt"
-    grep -qx 'gobgpd version 3\.37\.0' "$ARTIFACT_DIR/gobgp-version.txt"
+    grep -qx 'gobgpd version 4\.12\.0' "$ARTIFACT_DIR/gobgp-version.txt"
     docker exec "$RUSTBGPD" rustbgpd --version >"$ARTIFACT_DIR/rustbgpd-version.txt"
     start_capture
     docker exec -d "$SINK" sh -c 'gobgpd -f /config/gobgp.toml >/tmp/m111-gobgp.log 2>&1'

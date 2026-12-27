@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # M104 — current-daemon sibling of the immutable M90 ARouteServer filtering
 # differential. The exact M90 site/config fixtures remain read-only; only the
-# daemon boundary moves to BIRD 2.19.3, GoBGP 4.11.0, and the checked-out
+# daemon boundary moves to BIRD 2.20.1, GoBGP 4.12.0, and the checked-out
 # rustbgpd SHA. The unchanged 11-row corpus must finish at 74 passed / 0 failed.
 
 set -euo pipefail
@@ -39,14 +39,14 @@ readonly ARS_127_MANIFEST_DIGEST="sha256:1e65330ac82821004912d0fce2e2fcbe93ffd4e
 readonly ARS_127_IMAGE="pierky/arouteserver@$ARS_127_MANIFEST_DIGEST"
 readonly ARS_127_CONFIG_DIGEST="sha256:f50b6ada96a9b5022201727ea6b6a4d54297bd180cb5b62f367730930065ef8c"
 readonly ARS_127_VERSION="1.27.0"
-readonly BIRD_IMAGE="bird:v2.19.3-m104"
-readonly BIRD_VERSION="BIRD version 2.19.3"
+readonly BIRD_IMAGE="bird:v2.20.1-m104"
+readonly BIRD_VERSION="BIRD version 2.20.1"
 readonly BIRD_TARGET_VERSION="2.16"
-readonly GOBGP_IMAGE="gobgp:v4.11.0-m104"
-readonly GOBGP_VERSION="gobgp version 4.11.0"
-readonly GOBGPD_VERSION="gobgpd version 4.11.0"
-readonly GOBGP_BINARY_SHA256="f2a64916729cb019a6b1b8e1ff83cbf2653d93eae1c5ece498e586bf26afab93"
-readonly GOBGPD_BINARY_SHA256="58127efa0ff1aaeadfbb802c771b18134c401c8c16229b6d3d2ab30935f288b2"
+readonly GOBGP_IMAGE="gobgp:v4.12.0-m104"
+readonly GOBGP_VERSION="gobgp version 4.12.0"
+readonly GOBGPD_VERSION="gobgpd version 4.12.0"
+readonly GOBGP_BINARY_SHA256="5b7f14a7c4f70ccb77f2e253ee95e002f30f2c94aa819b3251b9d34be618792c"
+readonly GOBGPD_BINARY_SHA256="cb0cf8fcc7876f3194f5e20af976276581f8e2fad32b33e83039235b03efd898"
 
 ARS_WORK=""
 RENDER_DIR=""
@@ -377,10 +377,10 @@ render_bird_config() {
     fi
     docker cp "$ARS_WORK/out/bird.conf" "$BIRD":/etc/bird/bird.conf
     docker exec "$BIRD" bird -p -c /etc/bird/bird.conf >/dev/null 2>&1 || {
-        echo "ERROR: exact BIRD 2.19.3 rejected the ARouteServer 2.16 target" >&2
+        echo "ERROR: exact BIRD 2.20.1 rejected the ARouteServer 2.16 target" >&2
         return 1
     }
-    log "Exact BIRD 2.19.3 accepted the generated config with bird -p"
+    log "Exact BIRD 2.20.1 accepted the generated config with bird -p"
 }
 
 render_rustbgpd_config() {
@@ -448,7 +448,7 @@ render_rustbgpd_config() {
 }
 
 start_daemons() {
-    log "Starting BIRD 2.19.3 after successful bird -p..."
+    log "Starting BIRD 2.20.1 after successful bird -p..."
     docker exec "$BIRD" sh -c \
         'mkdir -p /run/bird && (bird -d -c /etc/bird/bird.conf >>/tmp/bird.log 2>&1 &)'
 
@@ -469,7 +469,7 @@ start_daemons() {
         return 1
     fi
 
-    log "Starting exact GoBGP 4.11.0 members..."
+    log "Starting exact GoBGP 4.12.0 members..."
     local member
     for member in member1 member2 member3; do
         docker exec -d "$(member_container "$member")" sh -c \
@@ -828,10 +828,10 @@ render_127_configs() {
     fi
     docker cp "$ARS_WORK/out/bird.conf" "$BIRD":/etc/bird/bird.conf
     docker exec "$BIRD" bird -p -c /etc/bird/bird.conf >/dev/null 2>&1 || {
-        echo "ERROR: exact BIRD 2.19.3 rejected the ARouteServer 1.27 config" >&2
+        echo "ERROR: exact BIRD 2.20.1 rejected the ARouteServer 1.27 config" >&2
         return 1
     }
-    log "Exact BIRD 2.19.3 accepted the generated 1.27 config with bird -p"
+    log "Exact BIRD 2.20.1 accepted the generated 1.27 config with bird -p"
 
     if docker run --rm -v "$ARS_WORK:/site" "$ARS_127_IMAGE" \
         arouteserver template-context --cfg /site/arouteserver.yml \
@@ -1044,10 +1044,10 @@ render_aspa_configs() {
     docker cp "$ARS_WORK/out/bird.conf" "$BIRD":/etc/bird/bird.conf
     docker cp "$ARS_WORK/rpki_rtr_config.local" "$BIRD":/etc/bird/rpki_rtr_config.local
     docker exec "$BIRD" bird -p -c /etc/bird/bird.conf >/dev/null 2>&1 || {
-        echo "ERROR: exact BIRD 2.19.3 rejected the ARouteServer 1.27 ASPA config" >&2
+        echo "ERROR: exact BIRD 2.20.1 rejected the ARouteServer 1.27 ASPA config" >&2
         return 1
     }
-    log "Exact BIRD 2.19.3 accepted the generated ASPA config with bird -p"
+    log "Exact BIRD 2.20.1 accepted the generated ASPA config with bird -p"
 
     if docker run --rm -v "$ARS_WORK:/site" "$ARS_127_IMAGE" \
         arouteserver template-context --cfg /site/arouteserver.yml \

@@ -168,25 +168,25 @@ assert_refused() {
 }
 
 pe1_add_type5() {
-    pe1_rib add -a evpn prefix "$TARGET_PREFIX" "${ESI_GOBGP[@]}" etag 0 label "$L3VNI" \
+    pe1_rib add -a evpn prefix "$TARGET_PREFIX" "${ESI_GOBGP[@]}" gw 0.0.0.0 etag 0 label "$L3VNI" \
         rd "$RD_L3" rt "$RT_L3" encap vxlan router-mac "$TYPE5_ROUTER_MAC" \
         nexthop "$PE1_IP"
 }
 
 pe1_del_type5() {
-    pe1_rib del -a evpn prefix "$TARGET_PREFIX" "${ESI_GOBGP[@]}" etag 0 label "$L3VNI" \
+    pe1_rib del -a evpn prefix "$TARGET_PREFIX" "${ESI_GOBGP[@]}" gw 0.0.0.0 etag 0 label "$L3VNI" \
         rd "$RD_L3" 2>/dev/null || true
 }
 
 add_ordinary() {
     local pe=${1:?} prefix=${2:?} rd=${3:?} mac=${4:?} ip=${5:?}
-    "$pe" add -a evpn prefix "$prefix" etag 0 label "$L3VNI" \
+    "$pe" add -a evpn prefix "$prefix" gw 0.0.0.0 etag 0 label "$L3VNI" \
         rd "$rd" rt "$RT_L3" encap vxlan router-mac "$mac" nexthop "$ip"
 }
 
 del_ordinary() {
     local pe=${1:?} prefix=${2:?} rd=${3:?}
-    "$pe" del -a evpn prefix "$prefix" etag 0 label "$L3VNI" rd "$rd" 2>/dev/null || true
+    "$pe" del -a evpn prefix "$prefix" gw 0.0.0.0 etag 0 label "$L3VNI" rd "$rd" 2>/dev/null || true
 }
 
 add_ead_per_es_all_active() {

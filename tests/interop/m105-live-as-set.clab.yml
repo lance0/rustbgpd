@@ -54,7 +54,7 @@ topology:
 
     openbgpd:
       kind: linux
-      image: openbgpd/openbgpd@sha256:b2e94bd1538102a89cff96867993eabb6dbb27720de4ab7b588860880e3e3bf9
+      image: openbgpd/openbgpd@sha256:376cbae443397809c6325e23b4292ed7cd22a297db6bc52136b4e2f74da09e9b
       cmd: sleep infinity
       binds:
         - ./configs/bgpd-m105-receiver.conf:/etc/bgpd.conf:ro
@@ -64,7 +64,7 @@ topology:
 
     gobgp:
       kind: linux
-      image: gobgp:v4.8.0-m103
+      image: gobgp:v4.12.0-m104
       cmd: sleep infinity
       binds:
         - ./configs/gobgp-m105-receiver.toml:/config/gobgp.toml:ro
@@ -74,7 +74,7 @@ topology:
 
     frr:
       kind: linux
-      image: quay.io/frrouting/frr@sha256:f90d26a9fd5c14fc5795a73b4254ac88bc3186c45bbeb220a225fb6182de812c
+      image: quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2
       cmd: sleep infinity
       binds:
         - ./configs/frr-daemons:/etc/frr/daemons:ro

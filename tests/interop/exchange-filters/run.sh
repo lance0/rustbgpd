@@ -12,7 +12,7 @@ v4=10.77.$lane.
 v6=fd77:$lane::
 docker network create --internal --subnet "${v4}0/24" --gateway "${v4}254" \
     --ipv6 --subnet "${v6}/64" --gateway "${v6}fe" "$lab" >/dev/null
-docker create --name "$lab-image" bird:v2.19.3-m104 >/dev/null
+docker create --name "$lab-image" bird:v2.20.1-m104 >/dev/null
 for f in bird birdc; do docker cp "$lab-image:/usr/sbin/$f" "$tmp/"; done
 common=(--network "$lab" -v "$PWD/tests:/tests:ro" -w /tests/interop/exchange-filters
     -e LAN4="$v4" -e LAN6="$v6"

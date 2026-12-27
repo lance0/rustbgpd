@@ -22,6 +22,16 @@ def read(directory, name):
     return json.loads((directory / name).read_text())
 
 
+def check_mac_pair(selected, tag):
+    master = [r for r in selected if "master" in r and "vlan" in r
+              and r[r.index("master") + 1] == "brbundle"
+              and r[r.index("vlan") + 1] == str(tag) and "extern_learn" in r]
+    tunnel = [r for r in selected if "self" in r and "dst" in r
+              and r[r.index("dst") + 1] == REMOTE_VTEP and "extern_learn" in r]
+    require(len(selected) == 2 and len(master) == len(tunnel) == 1,
+            f"tag {tag} lacks its VLAN master and VXLAN destination")
+
+
 def fdb(text, tags=(10, 20)):
     rows = [line.lower().split() for line in text.splitlines()]
     remote = [r for r in rows if r and r[0] == REMOTE_MAC]
@@ -33,13 +43,7 @@ def fdb(text, tags=(10, 20)):
     for tag in tags:
         dev = f"vxlan{10000 + tag}"
         selected = [r for r in remote if "dev" in r and r[r.index("dev") + 1] == dev]
-        master = [r for r in selected if "master" in r and "vlan" in r
-                  and r[r.index("master") + 1] == "brbundle"
-                  and r[r.index("vlan") + 1] == str(tag) and "extern_learn" in r]
-        tunnel = [r for r in selected if "self" in r and "dst" in r
-                  and r[r.index("dst") + 1] == REMOTE_VTEP and "extern_learn" in r]
-        require(len(selected) == 2 and len(master) == len(tunnel) == 1,
-                f"tag {tag} lacks its VLAN master and VXLAN destination")
+        check_mac_pair(selected, tag)
         owned = [r for r in flood if "dev" in r and r[r.index("dev") + 1] == dev
                  and "dst" in r and r[r.index("dst") + 1] == REMOTE_VTEP
                  and "self" in r and "extern_learn" in r]

@@ -6,7 +6,7 @@ histories, including ordinary Add-Path, topology changes and session recovery.
 This lab adds paired and hierarchical reflectors and feature combinations.
 
 On Linux with TCP-AO, TCP MD5, Docker and Python 3.11+, load `python:3-slim`
-and `bird:v2.19.3-m104`. Run from the repository root:
+and `bird:v2.20.1-m104`. Run from the repository root:
 
 ```sh
 cargo build --locked --release --bin rustbgpd --bin rbgp

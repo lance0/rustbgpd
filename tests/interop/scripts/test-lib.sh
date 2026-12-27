@@ -36,6 +36,12 @@ RUSTBGPD="${RUSTBGPD:-clab-${TOPO}-rustbgpd}"
 source "$(dirname "${BASH_SOURCE[0]}")/source-id-guard.sh"
 check_lab_source_ids "$TOPO" "$RUSTBGPD" || exit 1
 
+# Validate the integrated config grammar before starting FRR. With neighbors
+# configured, bgpd -C in 10.7.1 reaches keepalive handling before threads start.
+frr_config_check() {
+    docker exec "${1:?container required}" vtysh -C -f /etc/frr/frr.conf
+}
+
 # Ordinary interop slices can opt into the shared, deliberately public
 # test-only operator credential by setting this to 1 before sourcing the
 # library. Dedicated authentication tests keep their own identities and

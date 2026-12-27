@@ -7,8 +7,7 @@
 # starts with only the 65001:100 VRF and receives only blue, while gobgp-sink2
 # does NOT negotiate RTC and receives both tenants. Widening/narrowing sink's
 # membership drives route announcements/withdrawals without a session reset.
-# iBGP-only: GoBGP's eBGP RTC handling is broken upstream
-# (gobgp #2427).
+# This topology exercises iBGP reflection only.
 #
 # Usage:
 #   docker build --target dev -t rustbgpd:dev .

@@ -35,7 +35,7 @@ The member roster covers three distinct outcomes:
 
 ```bash
 docker build --target dev -t rustbgpd:dev .
-docker build -t bird:2-bookworm -f tests/interop/Dockerfile.bird tests/interop
+docker build -t bird:v2.20.1-m87 -f tests/interop/Dockerfile.bird2 tests/interop
 docker build -t gobgp:interop -f tests/interop/Dockerfile.gobgp tests/interop
 containerlab deploy -t tests/interop/m90-differential.clab.yml
 bash tests/interop/scripts/test-m90-differential.sh

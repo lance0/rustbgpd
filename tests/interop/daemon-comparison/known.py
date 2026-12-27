@@ -4,7 +4,7 @@ from ipaddress import IPv4Address
 import json
 
 from histories import ROUTER, RT
-from lifecycle import LLGR_STALE, TAG
+from lifecycle import LLGR_STALE
 import wire
 
 # Only listed labels affect --strict. Keep observations in tables.jsonl.
@@ -15,7 +15,6 @@ KNOWN = {
     "go-partial": "RFC 4271 §§5, 9",
     "go-rs-nontransitive": "RFC 4271 §§5, 9",
     "go-as-set": "RFC 9774 §3",
-    "go-nonclient-switch": "RFC 4456 §6; RFC 4271 §9.1.3",
     "rtc-next-hop": "RFC 4684 §3.2(i)",
     "rtc-default": "RFC 4684 §4",
     "rtc-sender": "RFC 4684 §3.2(i)",
@@ -23,12 +22,11 @@ KNOWN = {
     "frr-type2": "RFC 7432 §15",
     "frr-llgr-originator": "FRR 10.7.1; RFC 4456 §8; RFC 9494 §4.6",
     "frr-labeled-gr": "FRR 10.7.1; RFC 4724 §4.2; RFC 9494 §4.2",
-    "bird3-secondary-refresh": "BIRD 3.3.3; RFC 2918 §4; RFC 7947 §2.3.2",
-    "bird3-secondary-withdraw": "BIRD 3.3.3; RFC 2918 §4; RFC 7313 §4.2",
-    "bird3-secondary-reload": "BIRD 3.3.3; RFC 4271 §9.1.3; RFC 7947 §2.3.2",
+    "bird3-secondary-refresh": "BIRD 3.4.1; RFC 2918 §4; RFC 7947 §2.3.2",
+    "bird3-secondary-withdraw": "BIRD 3.4.1; RFC 2918 §4; RFC 7313 §4.2",
+    "bird3-secondary-reload": "BIRD 3.4.1; RFC 4271 §9.1.3; RFC 7947 §2.3.2",
     "frr-prior-rov": "FRR 10.7.1; RFC 6811 §4",
-    "bird2-retired-aspa": "BIRD 2.19.3; RFC 8210 §5.4; draft-ietf-sidrops-8210bis-30 §§5.4, 5.12",
-    "go-denied-replacement": "RFC 4271 §9.2; RFC 7911 §5",
+
 }
 
 
@@ -60,14 +58,7 @@ def session_difference(run, event, row):
             old = run.expected(run.sessions[daemon], peer, at_import=True)
             if old.get((family, key), []) == received:
                 return "frr-prior-rov"
-        if daemon == "bird2" and len(expected) == 1 and not received:
-            attrs = json.loads(expected[0])
-            if "oid" not in attrs:
-                path = attrs["path"]
-                for provider, customer in zip(path, path[1:]):
-                    previous = run.cache.retired.get(customer)
-                    if previous and provider != customer and provider not in previous:
-                        return "bird2-retired-aspa"
+
     if run.role == "pcb" and daemon == "bird3" and expected:
         if event == ["refresh", peer, family]:
             if not received and (family, key, 0) not in run.sessions[daemon][peer].seen:
@@ -101,13 +92,6 @@ def session_difference(run, event, row):
         ):
             if received == sorted(canonical(dict(p, oid="0.0.0.0")) for p in paths):
                 return "frr-llgr-originator"
-    if daemon == "go" and run.role == "add" and run.deny and event[0] == "change":
-        # Only while the denied replacement is still the source's route.
-        for (peer, *route), old in run.replaced.items():
-            held = run.routes[peer].get(tuple(route), {})
-            if route[:2] == [family, key] and TAG in held.get("comm", ()):
-                if received == sorted([*expected, old]):
-                    return "go-denied-replacement"
     return None
 
 
@@ -190,18 +174,6 @@ def table_difference(run, event, row):
     peers = run.settings["peers"]
     rs = run.role == "rs"
     identity = (family, key, int(run.role == "add"))
-    if daemon == "go" and run.role == "rr" and peer == "y" and not ours:
-        # The former client may have withdrawn or replaced the route. Match
-        # its last full advertisement, not merely a previously seen prefix.
-        winner = run.sessions["rust"]["x"].table.get(identity)
-        if (
-            winner
-            and winner == run.sessions["go"]["x"].table.get(identity)
-            and json.loads(winner).get("oid") == peers["c"]
-            and theirs.get("oid") in (peers["a"], peers["b"])
-            and right == [run.previous_y.get(identity)]
-        ):
-            return "go-nonclient-switch"
     for source in "abc":
         session = run.sessions["rust"][source]
         attrs = session.sent.get(identity)
@@ -240,6 +212,7 @@ def table_difference(run, event, row):
         if attrs.get("unknown") == [[0xC0, 241, "1100ff"]]:
             if (
                 daemon == "go"
+                and rs
                 and theirs == path
                 and ours == dict(path, unknown=[[0xE0, 241, "1100ff"]])
             ):

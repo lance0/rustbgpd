@@ -58,7 +58,7 @@ as well as for the white lists.
 
 ```bash
 docker build --target dev -t rustbgpd:dev .
-docker build -t bird:2-bookworm -f tests/interop/Dockerfile.bird tests/interop
+docker build -t bird:v2.20.1-m87 -f tests/interop/Dockerfile.bird2 tests/interop
 docker build -t gobgp:interop -f tests/interop/Dockerfile.gobgp tests/interop
 containerlab deploy -t tests/interop/m106-rs-white-list-control-differential.clab.yml
 bash tests/interop/scripts/test-m106-rs-white-list-control-differential.sh

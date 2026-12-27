@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # M77 interop test — GR/LLGR stale preservation for the RR families
-# (RFC 4724 / RFC 9494) against checksum-built GoBGP v4.11.0.
+# (RFC 4724 / RFC 9494) against checksum-built GoBGP v4.12.0.
 #
 # rustbgpd is the RECEIVING speaker: a GoBGP PE (VPNv4 + VPNv6 + RTC, GR
 # restart-time 60 + LLGR 30 per family) is killed and relaunched with
@@ -51,9 +51,9 @@
 #
 # Prerequisites:
 #   - docker build --target dev -t rustbgpd:dev .
-#   - docker build --build-arg TARGETARCH=amd64 --build-arg GOBGP_VERSION=4.11.0 \
-#       --build-arg GOBGP_SHA256=b45eefb6f8cb662740efa99631f14bac23c9ea8cca158843293a3ecb5cbc72b6 \
-#       -t gobgp:v4.11.0-m77 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
+#   - docker build --build-arg TARGETARCH=amd64 --build-arg GOBGP_VERSION=4.12.0 \
+#       --build-arg GOBGP_SHA256=d8c13378acab82f2c962b1dc865b431f0c3f111cd027099f3b8da3f0a5ec6e8c \
+#       -t gobgp:v4.12.0-m77 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
 #   - containerlab deployed:
 #       containerlab deploy -t tests/interop/m77-gr-llgr-rr-gobgp.clab.yml
 
@@ -67,11 +67,11 @@ GOBGP_CLIENT="clab-${TOPO}-gobgp-client"
 GOBGP_LS="clab-${TOPO}-gobgp-ls"
 GOBGP_IBGP="clab-${TOPO}-gobgp-ibgp"
 GOBGP_EBGP="clab-${TOPO}-gobgp-ebgp"
-readonly GOBGP_IMAGE="gobgp:v4.11.0-m77"
-readonly GOBGP_VERSION="gobgp version 4.11.0"
-readonly GOBGPD_VERSION="gobgpd version 4.11.0"
-readonly GOBGP_BINARY_SHA256="f2a64916729cb019a6b1b8e1ff83cbf2653d93eae1c5ece498e586bf26afab93"
-readonly GOBGPD_BINARY_SHA256="58127efa0ff1aaeadfbb802c771b18134c401c8c16229b6d3d2ab30935f288b2"
+readonly GOBGP_IMAGE="gobgp:v4.12.0-m77"
+readonly GOBGP_VERSION="gobgp version 4.12.0"
+readonly GOBGPD_VERSION="gobgpd version 4.12.0"
+readonly GOBGP_BINARY_SHA256="5b7f14a7c4f70ccb77f2e253ee95e002f30f2c94aa819b3251b9d34be618792c"
+readonly GOBGPD_BINARY_SHA256="cb0cf8fcc7876f3194f5e20af976276581f8e2fad32b33e83039235b03efd898"
 
 PE_ADDR="10.0.1.2"
 CLIENT_ADDR="10.0.0.2"
@@ -109,37 +109,8 @@ require_exact() {
     fi
 }
 
-count_exact_default_rtc_rows() {
-    local rr=${1:?}
-    jq -er --arg rr "$rr" '
-        [to_entries[]
-         | select(.key == "default" or .key == "0:0:0/0")
-         | .key as $prefix
-         | .value[]?
-         | select(
-             .Family == 0
-             and .nlri.prefix == $prefix
-             and .best == false
-             and .stale == false
-             and .["peer-address"] == $rr
-             and (.attrs | length) == 4
-             and ([.attrs[]? | select(.type == 1 and .value == 0)] | length) == 1
-             and ([.attrs[]? | select(.type == 2 and .as_paths == [])] | length) == 1
-             and ([.attrs[]? | select(.type == 5 and .value == 100)] | length) == 1
-             and ([.attrs[]? | select(
-                 .type == 14
-                 and .nexthop == $rr
-                 and .afi == 1
-                 and .safi == 132
-                 and (.value | type) == "array"
-                 and (.value | length) == 1
-                 and .value[0].NLRI.prefix == $prefix
-                 and .value[0].ID == 0
-             )] | length) == 1
-         )]
-        | length
-    '
-}
+# shellcheck source=tests/interop/scripts/gobgp-rtc.sh
+source "$SCRIPT_DIR/gobgp-rtc.sh"
 
 default_rtc_fixture() {
     local prefix=${1:?} peer=${2:?} nexthop=${3:?}
@@ -167,7 +138,7 @@ self_test_default_rtc_parser() {
     v48=$(default_rtc_fixture 0:0:0/0 "$rr" "$rr")
 
     require_exact "$(count_exact_default_rtc_rows "$rr" <<<"$v46")" 1 \
-        "GoBGP 4.6 default RTC rendering"
+        "GoBGP 4.12 default RTC rendering"
     require_exact "$(count_exact_default_rtc_rows "$rr" <<<"$v48")" 1 \
         "GoBGP 4.8 canonical default RTC rendering"
     require_exact "$(default_rtc_fixture default 10.0.1.9 "$rr" \
@@ -220,7 +191,7 @@ preflight_gobgp_identity() {
         require_exact "$(docker exec "$container" sha256sum /usr/local/bin/gobgpd | cut -d' ' -f1)" \
             "$GOBGPD_BINARY_SHA256" "$container gobgpd binary SHA-256"
     done
-    log "Verified exact GoBGP 4.11.0 image, amd64 runtime, and binary identities"
+    log "Verified exact GoBGP 4.12.0 image, amd64 runtime, and binary identities"
 }
 
 # The M76 square: vantage A (10.0.8.1) is a node with cost-1 and cost-10
@@ -400,22 +371,6 @@ assert_gr_cap_family() {
 # m75 wire pin: GoBGP must ACCEPT the RR's self-originated default RTC NLRI
 # into adj-in — it is what defeats GoBGP's outbound RTC filter toward the
 # RR, so the PE's VPN routes flow at all.
-wait_default_rtc_accepted() {
-    local container=${1:?} rr=${2:?} label=${3:?} count json
-    log "Waiting for $label to accept the RR's default RTC NLRI..."
-    for i in $(seq 1 30); do
-        if json=$(gobgp "$container" neighbor "$rr" adj-in -a rtc -j) \
-            && count=$(count_exact_default_rtc_rows "$rr" <<<"$json") \
-            && [ "$count" = 1 ]; then
-            ok "$label accepted the RR's default RTC NLRI (attempt $i)"
-            return 0
-        fi
-        sleep 2
-    done
-    fail "$label never accepted the RR's default RTC NLRI"
-    gobgp "$container" neighbor "$rr" adj-in -a rtc -j | jq . || true
-    return 1
-}
 
 flap_count() {
     rustbgpd_neighbor_json "${1:?}" | jq -r '.flap_count'

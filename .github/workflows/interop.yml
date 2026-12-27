@@ -41,7 +41,7 @@ name: Interop
 #     two upstreams + one client). Wire-level path_id encoding +
 #     capability-negotiation fragility.
 #   - M99 (~15 s test): RFC 9072 extended OPEN framing against stock
-#     FRR 10.3.1. A host-tshark raw TCP capture proves FRR's forced-small
+#     FRR 10.7.1. A host-tshark raw TCP capture proves FRR's forced-small
 #     extended form, rustbgpd's exact 348-byte maximum production OPEN,
 #     and a parallel exact 49-byte classic control. The oracle reassembles
 #     the TCP streams itself and does not trust tshark's BGP dissector.
@@ -440,7 +440,7 @@ jobs:
 
   m17:
     needs: [prime_dev_image]
-    name: M17/M89 — Add-Path + experimental Paths-Limit (FRR 10.7.1, M89 on 10.3.1)
+    name: M17/M89 — Add-Path + experimental Paths-Limit (FRR 10.7.1)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -494,21 +494,29 @@ jobs:
       - name: Build rustbgpd:dev
         uses: ./.github/actions/build-rustbgpd-dev
 
-      - name: Stage verified GoBGP 4.6.0 archive
+      - name: Stage verified GoBGP 4.12.0 archive
         uses: ./.github/actions/stage-gobgp-artifact
         id: gobgp_archive
         with:
-          version: "4.6.0"
+          version: "4.12.0"
 
       - name: Build gobgp:bgpls
         run: >-
           docker build --build-arg TARGETARCH=amd64
-          --build-arg GOBGP_VERSION=4.6.0
+          --build-arg GOBGP_VERSION=4.12.0
           --build-arg GOBGP_SHA256="${{ steps.gobgp_archive.outputs.sha256 }}"
           -t gobgp:bgpls -f tests/interop/Dockerfile.gobgp-v47 tests/interop
 
-      - name: Build bird:2-bookworm
-        run: docker build -t bird:2-bookworm -f tests/interop/Dockerfile.bird tests/interop
+      - name: Stage verified BIRD 2.20.1 archive for M87
+        uses: ./.github/actions/stage-bird3-artifact
+        id: bird_archive
+        with:
+          version: "2.20.1"
+
+      - name: Build bird:v2.20.1-m87
+        run: >-
+          docker build --build-arg BIRD_SHA256="${{ steps.bird_archive.outputs.sha256 }}"
+          -t bird:v2.20.1-m87 -f tests/interop/Dockerfile.bird2 tests/interop
 
       - name: Run M73 (deploy + test + destroy with retry)
         uses: ./.github/actions/run-interop-test
@@ -600,7 +608,7 @@ jobs:
 
   m76:
     needs: [prime_dev_image]
-    name: M76 — ORR divergent-best (GoBGP 4.11.0)
+    name: M76 — ORR divergent-best (GoBGP 4.12.0)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -619,18 +627,18 @@ jobs:
       - name: Build rustbgpd:dev
         uses: ./.github/actions/build-rustbgpd-dev
 
-      - name: Stage verified GoBGP 4.11.0 archive
+      - name: Stage verified GoBGP 4.12.0 archive
         uses: ./.github/actions/stage-gobgp-artifact
         id: gobgp_archive
         with:
-          version: "4.11.0"
+          version: "4.12.0"
 
-      - name: Build gobgp:v4.11.0-m76
+      - name: Build gobgp:v4.12.0-m76
         run: |
           docker build --build-arg TARGETARCH=amd64 \
-          --build-arg GOBGP_VERSION=4.11.0 \
+          --build-arg GOBGP_VERSION=4.12.0 \
           --build-arg GOBGP_SHA256="${{ steps.gobgp_archive.outputs.sha256 }}" \
-          -t gobgp:v4.11.0-m76 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
+          -t gobgp:v4.12.0-m76 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
 
       - name: Run M76 (deploy + test + destroy with retry)
         uses: ./.github/actions/run-interop-test
@@ -641,7 +649,7 @@ jobs:
 
   m77:
     needs: [prime_dev_image]
-    name: M77 — VPNv4/VPNv6/RTC GR+LLGR + BGP-LS GR (GoBGP 4.11.0)
+    name: M77 — VPNv4/VPNv6/RTC GR+LLGR + BGP-LS GR (GoBGP 4.12.0)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -660,18 +668,18 @@ jobs:
       - name: Build rustbgpd:dev
         uses: ./.github/actions/build-rustbgpd-dev
 
-      - name: Stage verified GoBGP 4.11.0 archive
+      - name: Stage verified GoBGP 4.12.0 archive
         uses: ./.github/actions/stage-gobgp-artifact
         id: gobgp_archive
         with:
-          version: "4.11.0"
+          version: "4.12.0"
 
-      - name: Build gobgp:v4.11.0-m77
+      - name: Build gobgp:v4.12.0-m77
         run: |
           docker build --build-arg TARGETARCH=amd64 \
-          --build-arg GOBGP_VERSION=4.11.0 \
+          --build-arg GOBGP_VERSION=4.12.0 \
           --build-arg GOBGP_SHA256="${{ steps.gobgp_archive.outputs.sha256 }}" \
-          -t gobgp:v4.11.0-m77 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
+          -t gobgp:v4.12.0-m77 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
 
       - name: Run M77 (deploy + test + destroy with retry)
         uses: ./.github/actions/run-interop-test
@@ -682,7 +690,7 @@ jobs:
 
   m78:
     needs: [prime_dev_image]
-    name: M78 — Multi-cluster ORR + inter-RR Add-Path (GoBGP 4.6.0)
+    name: M78 — Multi-cluster ORR + inter-RR Add-Path (GoBGP 4.12.0)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -701,16 +709,16 @@ jobs:
       - name: Build rustbgpd:dev
         uses: ./.github/actions/build-rustbgpd-dev
 
-      - name: Stage verified GoBGP 4.6.0 archive
+      - name: Stage verified GoBGP 4.12.0 archive
         uses: ./.github/actions/stage-gobgp-artifact
         id: gobgp_archive
         with:
-          version: "4.6.0"
+          version: "4.12.0"
 
       - name: Build gobgp:bgpls
         run: >-
           docker build --build-arg TARGETARCH=amd64
-          --build-arg GOBGP_VERSION=4.6.0
+          --build-arg GOBGP_VERSION=4.12.0
           --build-arg GOBGP_SHA256="${{ steps.gobgp_archive.outputs.sha256 }}"
           -t gobgp:bgpls -f tests/interop/Dockerfile.gobgp-v47 tests/interop
 
@@ -723,7 +731,7 @@ jobs:
 
   m79:
     needs: [prime_dev_image]
-    name: M79 — Labeled-unicast route reflection + GR (GoBGP 4.6.0)
+    name: M79 — Labeled-unicast route reflection + GR (GoBGP 4.12.0)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -742,16 +750,16 @@ jobs:
       - name: Build rustbgpd:dev
         uses: ./.github/actions/build-rustbgpd-dev
 
-      - name: Stage verified GoBGP 4.6.0 archive
+      - name: Stage verified GoBGP 4.12.0 archive
         uses: ./.github/actions/stage-gobgp-artifact
         id: gobgp_archive
         with:
-          version: "4.6.0"
+          version: "4.12.0"
 
       - name: Build gobgp:bgpls
         run: >-
           docker build --build-arg TARGETARCH=amd64
-          --build-arg GOBGP_VERSION=4.6.0
+          --build-arg GOBGP_VERSION=4.12.0
           --build-arg GOBGP_SHA256="${{ steps.gobgp_archive.outputs.sha256 }}"
           -t gobgp:bgpls -f tests/interop/Dockerfile.gobgp-v47 tests/interop
 
@@ -928,7 +936,7 @@ jobs:
 
   m83:
     needs: [prime_dev_image]
-    name: M83 — route-server profile, multi-stack (BIRD 2.19.3 + GoBGP 4.11.0 + FRR 10.7.0 + RTR)
+    name: M83 — route-server profile, multi-stack (BIRD 2.20.1 + GoBGP 4.12.0 + FRR 10.7.1 + RTR)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -948,14 +956,14 @@ jobs:
       - name: Build rustbgpd:dev
         uses: ./.github/actions/build-rustbgpd-dev
 
-      - name: Stage verified BIRD 2.19.3 archive
+      - name: Stage verified BIRD 2.20.1 archive
         uses: ./.github/actions/stage-bird3-artifact
         id: bird_archive
         with:
-          version: "2.19.3"
+          version: "2.20.1"
 
-      - name: Build bird:v2.19.3-m83
-        # BIRD 2.19.3 + tshark: the member stack that carries the byte-level
+      - name: Build bird:v2.20.1-m83
+        # BIRD 2.20.1 + tshark: the member stack that carries the byte-level
         # RFC 7947 transparency / OTC / EoR wire assertions.
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
@@ -963,25 +971,25 @@ jobs:
           file: tests/interop/Dockerfile.bird2
           build-args: BIRD_SHA256=${{ steps.bird_archive.outputs.sha256 }}
           load: true
-          tags: bird:v2.19.3-m83
-          cache-from: type=gha,scope=bird2193
-          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=bird2193,ignore-error=true' || '' }}
+          tags: bird:v2.20.1-m83
+          cache-from: type=gha,scope=bird2201
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=bird2201,ignore-error=true' || '' }}
 
-      - name: Stage verified GoBGP 4.11.0 archive
+      - name: Stage verified GoBGP 4.12.0 archive
         uses: ./.github/actions/stage-gobgp-artifact
         id: gobgp_archive
         with:
-          version: "4.11.0"
+          version: "4.12.0"
 
-      - name: Build gobgp:v4.11.0-m83
+      - name: Build gobgp:v4.12.0-m83
         run: >-
           docker build --build-arg TARGETARCH=amd64
-          --build-arg GOBGP_VERSION=4.11.0
+          --build-arg GOBGP_VERSION=4.12.0
           --build-arg GOBGP_SHA256="${{ steps.gobgp_archive.outputs.sha256 }}"
-          -t gobgp:v4.11.0-m83 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
+          -t gobgp:v4.12.0-m83 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
 
-      - name: Pull digest-pinned FRR 10.7.0 image
-        run: .github/scripts/retry-docker-image.sh docker pull quay.io/frrouting/frr@sha256:a0ed0e4f8727631c8303dd9a4e8199b47464a17a5253135a2c622286aeaec46b
+      - name: Pull digest-pinned FRR 10.7.1 image
+        run: .github/scripts/retry-docker-image.sh docker pull quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2
 
       - name: Run M83 (deploy + test + destroy with retry)
         uses: ./.github/actions/run-interop-test
@@ -1001,7 +1009,7 @@ jobs:
 
   m85:
     needs: [prime_dev_image]
-    name: M85/M93/M95 — RR core, required families, and RFC 8212 presence transitions against BIRD 2.19.3
+    name: M85/M93/M95 — RR core, required families, and RFC 8212 presence transitions against BIRD 2.20.1
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -1021,22 +1029,22 @@ jobs:
       - name: Build rustbgpd:dev
         uses: ./.github/actions/build-rustbgpd-dev
 
-      - name: Stage verified BIRD 2.19.3 archive
+      - name: Stage verified BIRD 2.20.1 archive
         uses: ./.github/actions/stage-bird3-artifact
         id: bird_archive
         with:
-          version: "2.19.3"
+          version: "2.20.1"
 
-      - name: Build bird:v2.19.3-m85
+      - name: Build bird:v2.20.1-m85
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: tests/interop
           file: tests/interop/Dockerfile.bird2
           build-args: BIRD_SHA256=${{ steps.bird_archive.outputs.sha256 }}
           load: true
-          tags: bird:v2.19.3-m85
-          cache-from: type=gha,scope=bird2193
-          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=bird2193,ignore-error=true' || '' }}
+          tags: bird:v2.20.1-m85
+          cache-from: type=gha,scope=bird2201
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=bird2201,ignore-error=true' || '' }}
 
       - name: Run M85 (deploy + test + destroy with retry)
         uses: ./.github/actions/run-interop-test
@@ -1085,8 +1093,8 @@ jobs:
       - name: Build rustbgpd:dev
         uses: ./.github/actions/build-rustbgpd-dev
 
-      - name: Pull pinned ExaBGP 5.0.9 source
-        run: .github/scripts/retry-docker-image.sh docker pull ghcr.io/exa-networks/exabgp@sha256:5554ac053766e66ca3b99eb6b66e83e32113913729a184dcbaf0cc4abd2f4244
+      - name: Pull pinned ExaBGP 5.0.15 source
+        run: .github/scripts/retry-docker-image.sh docker pull ghcr.io/exa-networks/exabgp@sha256:0b15f2422da6a4345580e905ebd64691bad18a6effab13f4d3aa76ebbb6bc28a
 
       - name: Run M94 (AS4 migration wire oracle)
         # Load-bearing: the two independent OLD-speaker witnesses make this red
@@ -1099,7 +1107,7 @@ jobs:
 
   m86:
     needs: [prime_dev_image]
-    name: M86 — RR core reflection + GR truth against OpenBGPD 9.1 clients
+    name: M86 — RR core reflection + GR truth against OpenBGPD 9.3 clients
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -1119,16 +1127,16 @@ jobs:
       - name: Build rustbgpd:dev
         uses: ./.github/actions/build-rustbgpd-dev
 
-      - name: Verify and pull digest-pinned OpenBGPD 9.1
+      - name: Verify and pull digest-pinned OpenBGPD 9.3
         # Pin the multi-platform index used by the topology, then prove the
         # hosted linux/amd64 runner resolves the reviewed leaf and config.
         # The OpenBGPD entrypoint execs any non-bgpd command; the topology
         # therefore holds each container with sleep until the driver has
         # preflighted its local image identity and exact runtime version.
         env:
-          OPENBGPD_IMAGE: openbgpd/openbgpd@sha256:b3d4413662098070d5643a0473a5a866f2922069ee9c75132c1cea3ac5914fa4
-          OPENBGPD_AMD64_MANIFEST: sha256:85c443bcb16b1e1b2c6ea6bddcd540352d280f1eaed66b7a7cd0ea1122c866e6
-          OPENBGPD_CONFIG: sha256:b38add7d3ec1a0d3caea8eb5dc799fda1925e60fb7689dc532cbada6551ee1a8
+          OPENBGPD_IMAGE: openbgpd/openbgpd@sha256:376cbae443397809c6325e23b4292ed7cd22a297db6bc52136b4e2f74da09e9b
+          OPENBGPD_AMD64_MANIFEST: sha256:3ef74ee6844de165351e6d3b21c28b88bc5621eac1a3769e140c902b0b00c888
+          OPENBGPD_CONFIG: sha256:c99eab5e9694b719a25ea83d3b4087dc9e245e7193d84fb82f942a3d3de12617
         run: |
           index_json=$(.github/scripts/retry-docker-image.sh docker buildx imagetools inspect --raw "$OPENBGPD_IMAGE")
           amd64_manifest=$(jq -er '
@@ -1602,7 +1610,7 @@ jobs:
 
   m99:
     needs: [prime_dev_image]
-    name: M99 — RFC 9072 extended OPEN against FRR 10.3.1
+    name: M99 — RFC 9072 extended OPEN against FRR 10.7.1
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -1675,8 +1683,8 @@ jobs:
       - name: Pull exact receiver images
         run: |
           .github/scripts/retry-docker-image.sh docker pull ghcr.io/lance0/rustbgpd@sha256:cc6207fe950ee15f6793ca0119d531067c7b358b6c6193b0fda929495714c9da
-          .github/scripts/retry-docker-image.sh docker pull openbgpd/openbgpd@sha256:b2e94bd1538102a89cff96867993eabb6dbb27720de4ab7b588860880e3e3bf9
-          .github/scripts/retry-docker-image.sh docker pull quay.io/frrouting/frr@sha256:f90d26a9fd5c14fc5795a73b4254ac88bc3186c45bbeb220a225fb6182de812c
+          .github/scripts/retry-docker-image.sh docker pull openbgpd/openbgpd@sha256:376cbae443397809c6325e23b4292ed7cd22a297db6bc52136b4e2f74da09e9b
+          .github/scripts/retry-docker-image.sh docker pull quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2
 
       - name: Run M100 offline diagnostic contract
         run: python3 tests/interop/scripts/m100_partial_raw_peer.py --self-test
@@ -1744,11 +1752,11 @@ jobs:
             BIRD_SHA256=${{ steps.bird_archive.outputs.sha256 }}
           load: true
           tags: bird:m101
-          cache-from: type=gha,scope=bird332-m101
-          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=bird332-m101,ignore-error=true' || '' }}
+          cache-from: type=gha,scope=bird341-m101
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=bird341-m101,ignore-error=true' || '' }}
 
-      - name: Pull digest-pinned FRR 10.3.1 image
-        run: .github/scripts/retry-docker-image.sh docker pull quay.io/frrouting/frr@sha256:f90d26a9fd5c14fc5795a73b4254ac88bc3186c45bbeb220a225fb6182de812c
+      - name: Pull digest-pinned FRR 10.7.1 image
+        run: .github/scripts/retry-docker-image.sh docker pull quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2
 
       - name: Run M101 (single-attempt real-wire proof)
         uses: ./.github/actions/run-interop-test
@@ -1780,9 +1788,9 @@ jobs:
 
       - name: Verify and pull digest-pinned OpenBGPD 9.3 image
         env:
-          OPENBGPD_IMAGE: openbgpd/openbgpd@sha256:8f4b44f25796beaecb72ab7f099a3914961ac444a9de094ffca6a4614e741412
-          OPENBGPD_AMD64_MANIFEST: sha256:2e2fcc5185aac421aa42f865aeb93eac801d411cd88cd0557ceccdad6d2be913
-          OPENBGPD_CONFIG: sha256:91457bd753c880e0594d7ebd95aca8b3461de4b5d62ff997c2b536a02a0646eb
+          OPENBGPD_IMAGE: openbgpd/openbgpd@sha256:376cbae443397809c6325e23b4292ed7cd22a297db6bc52136b4e2f74da09e9b
+          OPENBGPD_AMD64_MANIFEST: sha256:3ef74ee6844de165351e6d3b21c28b88bc5621eac1a3769e140c902b0b00c888
+          OPENBGPD_CONFIG: sha256:c99eab5e9694b719a25ea83d3b4087dc9e245e7193d84fb82f942a3d3de12617
         run: |
           index_json=$(.github/scripts/retry-docker-image.sh docker buildx imagetools inspect --raw "$OPENBGPD_IMAGE")
           amd64_manifest=$(jq -er '
@@ -1798,8 +1806,8 @@ jobs:
           test "$(jq -er '.config.digest' <<<"$manifest_json")" = "$OPENBGPD_CONFIG"
           .github/scripts/retry-docker-image.sh docker pull "$OPENBGPD_IMAGE"
 
-      - name: Pull digest-pinned FRR 10.3.1 image
-        run: .github/scripts/retry-docker-image.sh docker pull quay.io/frrouting/frr@sha256:f90d26a9fd5c14fc5795a73b4254ac88bc3186c45bbeb220a225fb6182de812c
+      - name: Pull digest-pinned FRR 10.7.1 image
+        run: .github/scripts/retry-docker-image.sh docker pull quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2
 
       - name: Run M102 (single-attempt route-server member proof)
         env:
@@ -1951,35 +1959,35 @@ jobs:
             'import importlib.metadata; print(importlib.metadata.version("arouteserver"))')" = \
             1.27.0
 
-      - name: Stage verified BIRD 2.19.3 archive
+      - name: Stage verified BIRD 2.20.1 archive
         uses: ./.github/actions/stage-bird3-artifact
         id: bird_archive
         with:
-          version: "2.19.3"
+          version: "2.20.1"
 
-      - name: Build bird:v2.19.3-m104
+      - name: Build bird:v2.20.1-m104
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: tests/interop
           file: tests/interop/Dockerfile.bird2
           build-args: BIRD_SHA256=${{ steps.bird_archive.outputs.sha256 }}
           load: true
-          tags: bird:v2.19.3-m104
-          cache-from: type=gha,scope=bird2193
-          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=bird2193,ignore-error=true' || '' }}
+          tags: bird:v2.20.1-m104
+          cache-from: type=gha,scope=bird2201
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=bird2201,ignore-error=true' || '' }}
 
-      - name: Stage verified GoBGP 4.11.0 archive
+      - name: Stage verified GoBGP 4.12.0 archive
         uses: ./.github/actions/stage-gobgp-artifact
         id: gobgp_archive
         with:
-          version: "4.11.0"
+          version: "4.12.0"
 
-      - name: Build gobgp:v4.11.0-m104
+      - name: Build gobgp:v4.12.0-m104
         run: >-
           docker build --build-arg TARGETARCH=amd64
-          --build-arg GOBGP_VERSION=4.11.0
+          --build-arg GOBGP_VERSION=4.12.0
           --build-arg GOBGP_SHA256="${{ steps.gobgp_archive.outputs.sha256 }}"
-          -t gobgp:v4.11.0-m104 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
+          -t gobgp:v4.12.0-m104 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
 
       - name: Run M104 offline destructive contract
         run: >-
@@ -2072,18 +2080,18 @@ jobs:
       - name: Build rustbgpd:dev
         uses: ./.github/actions/build-rustbgpd-dev
 
-      - name: Stage verified GoBGP 4.11.0 archive
+      - name: Stage verified GoBGP 4.12.0 archive
         uses: ./.github/actions/stage-gobgp-artifact
         id: gobgp_archive
         with:
-          version: "4.11.0"
+          version: "4.12.0"
 
-      - name: Build gobgp:v4.11.0-m107
+      - name: Build gobgp:v4.12.0-m107
         run: >-
           docker build --build-arg TARGETARCH=amd64
-          --build-arg GOBGP_VERSION=4.11.0
+          --build-arg GOBGP_VERSION=4.12.0
           --build-arg GOBGP_SHA256="${{ steps.gobgp_archive.outputs.sha256 }}"
-          -t gobgp:v4.11.0-m107 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
+          -t gobgp:v4.12.0-m107 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
 
       - name: Run M107 (RFC 8950 uniform fleet, strict_peer, transparent export)
         uses: ./.github/actions/run-interop-test
@@ -2251,7 +2259,7 @@ jobs:
 
   m118:
     needs: [prime_dev_image]
-    name: M118 — VLAN-aware bundle VTEP origination and receive (GoBGP 4.11.0)
+    name: M118 — VLAN-aware bundle VTEP origination and receive (GoBGP 4.12.0)
     runs-on: ubuntu-latest
     # 20 min of lab work plus the 600 s VRF-required module fetch budget.
     timeout-minutes: 30
@@ -2283,18 +2291,18 @@ jobs:
       - name: Build rustbgpd:dev
         uses: ./.github/actions/build-rustbgpd-dev
 
-      - name: Stage verified GoBGP 4.11.0 archive
+      - name: Stage verified GoBGP 4.12.0 archive
         uses: ./.github/actions/stage-gobgp-artifact
         id: gobgp_archive
         with:
-          version: "4.11.0"
+          version: "4.12.0"
 
-      - name: Build gobgp:v4.11.0-m118
+      - name: Build gobgp:v4.12.0-m118
         run: >-
           docker build --build-arg TARGETARCH=amd64
-          --build-arg GOBGP_VERSION=4.11.0
+          --build-arg GOBGP_VERSION=4.12.0
           --build-arg GOBGP_SHA256="${{ steps.gobgp_archive.outputs.sha256 }}"
-          -t gobgp:v4.11.0-m118 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
+          -t gobgp:v4.12.0-m118 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
 
       - name: Run M118 (single-attempt synthetic bundle VTEP proof)
         env:
@@ -2316,7 +2324,7 @@ jobs:
 
   m122:
     needs: [prime_dev_image]
-    name: M122 — EVPN Types 1–5 RR GR/EoR/LLGR (GoBGP 4.11.0)
+    name: M122 — EVPN Types 1–5 RR GR/EoR/LLGR (GoBGP 4.12.0)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:

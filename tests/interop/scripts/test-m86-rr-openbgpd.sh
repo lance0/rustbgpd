@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# M86 interop test — rustbgpd RR + OpenBGPD 9.1 clients (RFC 4456 + RFC 4724)
+# M86 interop test — rustbgpd RR + OpenBGPD 9.3 clients (RFC 4456 + RFC 4724)
 #
 # Topology: rustbgpd RR (AS 65001, cluster-id 10.86.0.1) with three RR
-# clients — obgp1, obgp2 (OpenBGPD 9.1), and a rustbgpd client. Both
+# clients — obgp1, obgp2 (OpenBGPD 9.3), and a rustbgpd client. Both
 # OpenBGPD sessions carry ipv4+ipv6 unicast over v4 transport.
 #
 # Asserts:
@@ -46,8 +46,8 @@ fi
 OBGP1="clab-${TOPO}-obgp1"
 OBGP2="clab-${TOPO}-obgp2"
 CLIENT="clab-${TOPO}-client"
-OPENBGPD_IMAGE="openbgpd/openbgpd@sha256:b3d4413662098070d5643a0473a5a866f2922069ee9c75132c1cea3ac5914fa4"
-OPENBGPD_VERSION="OpenBGPD 9.1"
+OPENBGPD_IMAGE="openbgpd/openbgpd@sha256:376cbae443397809c6325e23b4292ed7cd22a297db6bc52136b4e2f74da09e9b"
+OPENBGPD_VERSION="OpenBGPD 9.3"
 OPENBGPD_IDENTITY_PREFLIGHTED=0
 
 OBGP1_ADDR="10.86.1.2"
@@ -116,7 +116,7 @@ preflight_openbgpd_identity() {
     done
 
     OPENBGPD_IDENTITY_PREFLIGHTED=1
-    log "OpenBGPD clients match the pinned local image and exact 9.1 runtime"
+    log "OpenBGPD clients match the pinned local image and exact 9.3 runtime"
 }
 
 kill_bgpd() {
@@ -470,7 +470,7 @@ self_test_diagnostics() {
 # Main
 # ---------------------------------------------------------------------------
 main() {
-    log "M86 interop test: rustbgpd RR + OpenBGPD 9.1 clients (RFC 4456 + RFC 4724)"
+    log "M86 interop test: rustbgpd RR + OpenBGPD 9.3 clients (RFC 4456 + RFC 4724)"
     log "Topology: $TOPO"
 
     resolve_grpc_addr

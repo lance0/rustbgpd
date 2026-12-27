@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M87 interop test — exact-export rejection against GoBGP 4.6 + BIRD 2.0.12.
+# M87 interop test — exact-export rejection against GoBGP 4.12 + BIRD 2.20.1.
 #
 # The source first advertises a small route that reaches BIRD, then implicitly
 # replaces it with an RFC-legal 4,095-byte UPDATE containing only ORIGIN,
@@ -48,13 +48,13 @@ gobgp() {
 }
 
 start_gobgpd() {
-    log "Starting GoBGP 4.6 source..."
+    log "Starting GoBGP 4.12 source..."
     docker exec -d "$GOBGP_SOURCE" sh -c \
         'nohup gobgpd -f /config/gobgp.toml >/tmp/gobgpd.log 2>&1'
 }
 
 start_bird() {
-    log "Starting BIRD 2.0.12 sink..."
+    log "Starting BIRD 2.20.1 sink..."
     docker exec -d "$BIRD_SINK" sh -c \
         'bird -d -c /etc/bird/bird.conf >/tmp/bird.log 2>&1'
 }
@@ -267,14 +267,14 @@ start_bird
 
 log "Waiting for all three independent-stack sessions..."
 if wait_gobgp_established; then
-    ok "GoBGP 4.6 source session Established"
+    ok "GoBGP 4.12 source session Established"
 else
     fail "GoBGP source session did not establish"
     docker exec "$GOBGP_SOURCE" cat /tmp/gobgpd.log >&2 2>/dev/null || true
     exit 1
 fi
 if wait_bird_established; then
-    ok "BIRD 2.0.12 sink session Established"
+    ok "BIRD 2.20.1 sink session Established"
 else
     fail "BIRD sink session did not establish"
     docker exec "$BIRD_SINK" cat /tmp/bird.log >&2 2>/dev/null || true

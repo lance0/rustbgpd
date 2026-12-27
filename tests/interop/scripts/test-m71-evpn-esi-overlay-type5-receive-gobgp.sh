@@ -201,17 +201,17 @@ assert_refused() {
 }
 
 # Inject / withdraw the ESI overlay-index Type 5 from the PE. Non-zero
-# ESI, Router-MAC extcomm, Gateway Address 0.0.0.0 (the `gw` arg
-# omitted defaults to the unspecified address), L3VNI 100 in the label
+# ESI, Router-MAC extcomm, explicit unspecified Gateway Address 0.0.0.0,
+# L3VNI 100 in the label
 # slot, RT 65000:100.
 pe_add_type5() {
-    pe_rib add -a evpn prefix "$TARGET_PREFIX" "${ESI_GOBGP[@]}" etag 0 label "$L3VNI" \
+    pe_rib add -a evpn prefix "$TARGET_PREFIX" "${ESI_GOBGP[@]}" gw 0.0.0.0 etag 0 label "$L3VNI" \
         rd "$RD_L3" rt "$RT_L3" encap vxlan router-mac "$TYPE5_ROUTER_MAC" \
         nexthop "$PE_IP"
 }
 
 pe_del_type5() {
-    pe_rib del -a evpn prefix "$TARGET_PREFIX" "${ESI_GOBGP[@]}" etag 0 label "$L3VNI" \
+    pe_rib del -a evpn prefix "$TARGET_PREFIX" "${ESI_GOBGP[@]}" gw 0.0.0.0 etag 0 label "$L3VNI" \
         rd "$RD_L3" 2>/dev/null || true
 }
 
@@ -249,13 +249,13 @@ pe_del_ead_per_evi() {
 }
 
 pe_add_ordinary() {
-    pe_rib add -a evpn prefix "${1:?}" etag 0 label "$L3VNI" \
+    pe_rib add -a evpn prefix "${1:?}" gw 0.0.0.0 etag 0 label "$L3VNI" \
         rd "$ORDINARY_RD" rt "$RT_L3" encap vxlan router-mac "$ORDINARY_ROUTER_MAC" \
         nexthop "$PE_IP"
 }
 
 pe_del_ordinary() {
-    pe_rib del -a evpn prefix "${1:?}" etag 0 label "$L3VNI" \
+    pe_rib del -a evpn prefix "${1:?}" gw 0.0.0.0 etag 0 label "$L3VNI" \
         rd "$ORDINARY_RD" 2>/dev/null || true
 }
 

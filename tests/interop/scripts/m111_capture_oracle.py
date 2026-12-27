@@ -162,7 +162,10 @@ def compare_attributes(source: dict, reflected: dict, *, announcement: bool) -> 
     need(source.keys() == reflected.keys(), "reflected attribute set differs")
     for code, (flags, value) in source.items():
         output_flags, output_value = reflected[code]
-        need(value == output_value, f"reflected attribute {code} value differs")
+        # mp_attribute validates every MP_REACH field; the caller compares
+        # the next hop and NLRI with the permitted reflection changes.
+        if code != 14:
+            need(value == output_value, f"reflected attribute {code} value differs")
         flags &= ~0x10
         output_flags &= ~0x10
         need(output_flags == flags or (code == 40 and output_flags == flags | 0x20),
@@ -204,8 +207,16 @@ def analyze(lines: list[str]) -> dict[str, object]:
                  f"{name} {prefix}: withdrawal precedes announcement")
         for kind in ("announce", "withdraw"):
             incoming, outgoing = original[kind][0], reflected[kind][0]
-            need(incoming["nlri"] == outgoing["nlri"], f"{prefix}: {kind} VPN NLRI changed")
-            need(incoming["next_hop"] == outgoing["next_hop"], f"{prefix}: next hop changed")
+            source, sink = incoming["nlri"], outgoing["nlri"]
+            if kind == "announce" and source != sink:
+                # One label after the length byte. RFC 8277 §2.2 permits
+                # clearing Rsrv; keep the 20-bit label and bottom bit exact.
+                source = source[:3] + bytes([source[3] & 0xF1]) + source[4:]
+            need(source == sink, f"{prefix}: {kind} VPN NLRI changed")
+            # Pre-scope captures include the companion on both links. Current
+            # reflectors omit it across interfaces, never the global next hop.
+            hop = incoming["next_hop"]
+            need(outgoing["next_hop"] in (hop, hop[:24]), f"{prefix}: next hop changed")
             compare_attributes(incoming["attrs"], outgoing["attrs"], announcement=kind == "announce")
         announcement = original["announce"][0]
         families[f"vpnv{4 if afi == 1 else 6}"] = {

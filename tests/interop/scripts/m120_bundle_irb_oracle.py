@@ -129,7 +129,7 @@ def device(row):
     return row[row.index("dev") + 1] if "dev" in row else None
 
 
-def kernel_fdb(text, remote_mac):
+def kernel_fdb(text, remote_mac, irb_macs):
     rows = [line.lower().split() for line in text.splitlines() if line.strip()]
     layer3 = [r for r in rows if device(r) == DEVICE]
     destinations = [r for r in layer3 if "dst" in r]
@@ -140,9 +140,21 @@ def kernel_fdb(text, remote_mac):
             "wrong or unowned L3VXLAN FDB destination")
     require([r for r in layer3 if "extern_learn" in r] == destinations,
             "unexpected managed L3VXLAN FDB row")
-    # The L3 device is independently checked above. Pass every other row to
-    # M119 so its managed-row census also rejects unrelated extra MACs.
-    subset = [r for r in rows if device(r) != DEVICE]
+    # An advertised IRB MAC may be dynamically learned or programmed as a
+    # managed pair. Validate each managed pair before the host/flood census.
+    irb = {f"vxlan{10000 + tag}": (tag, mac) for tag, mac in irb_macs.items()}
+    pairs = {}
+    subset = []
+    for row in rows:
+        dev = device(row)
+        if dev == DEVICE:
+            continue
+        if dev in irb and row[0] == irb[dev][1] and "extern_learn" in row:
+            pairs.setdefault(irb[dev][0], []).append(row)
+        else:
+            subset.append(row)
+    for tag, pair in pairs.items():
+        l2.check_mac_pair(pair, tag)
     l2.fdb("\n".join(" ".join(r) for r in subset))
 
 
@@ -388,7 +400,9 @@ def vendor_l3_fib(tenant_observation, default_observation):
                 and terminal["tunnel"] == {"ip-prefix": resolver["ip-prefix"], "type": "vxlan",
                                            "owner": "vxlan_mgr", "tunnel-id": resolver["tunnel-id"],
                                            "network-instance": "default"}
-                and terminal["vxlan-encapsulation"] == {"vni": 0, "destination-mac": "00:00:00:00:00:00"},
+                # SR Linux 26 omits the empty encapsulation on the underlay hop.
+                and ("vxlan-encapsulation" not in terminal or terminal["vxlan-encapsulation"] == {
+                    "vni": 0, "destination-mac": "00:00:00:00:00:00"}),
                 "resolved terminal tunnel identity differs")
     # Export-only withdrawal must leave the SR Linux endpoint and both shared
     # member subnets installed locally. It must not make the ping fail merely
@@ -521,7 +535,7 @@ def state(directory, mode="full"):
     daemon_l2(rows, read(directory, "instances.json"), irb_macs, local_host_ips=local_host_ips)
     kernel_routes(read(directory, "kernel-routes.json"), mode)
     kernel_neighbor(read(directory, "kernel-neighbors.json"), remote_mac)
-    kernel_fdb((directory / "fdb.txt").read_text(), remote_mac)
+    kernel_fdb((directory / "fdb.txt").read_text(), remote_mac, irb_macs)
     ip_vrf(read(directory, "ip-vrf.json"), mode)
     vendor_l3_state(directory, mode)
     vendor_l2_rib(read(directory, "srl-rib.json"), irb_macs, local_host_ips=local_host_ips)

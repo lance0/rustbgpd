@@ -39,8 +39,8 @@ jobs:
       - name: Install promtool (pinned)
         run: |
           set -euo pipefail
-          VERSION=3.4.1
-          SHA256=09203151c132f36b004615de1a3dea22117ad17e6d7a59962e34f3abf328f312
+          VERSION=3.17.0
+          SHA256=9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427
           curl -sSfL -o prometheus.tar.gz \
             --connect-timeout 10 --max-time 90 \
             --retry 5 --retry-all-errors --retry-delay 5 --retry-max-time 120 \

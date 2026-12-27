@@ -78,19 +78,15 @@ route before End-of-RIB (RFC 4724 §4.2).
   despite GR (RFC 4724 §4.2). On VRP changes it can keep the previous
   import decision, including when a rejected route becomes eligible again
   (RFC 6811 §4).
-- BIRD 2.19.3 can still reject a path based on an ASPA omitted from the
-  replacement cache image (RTR v2, draft-ietf-sidrops-8210bis-30 §5.4).
-  BIRD 3.3.3 with `secondary on` can withdraw the winner or advertise an
+- BIRD 3.4.1 with `secondary on` can withdraw the winner or advertise an
   alternate after refresh or export filter reload (RFC 2918 §4, RFC 4271 §9.1.3).
-- BIRD 2.19.3 and 3.3.3 omit a learned route via its recipient (RFC 4271
+- BIRD 2.20.1 and 3.4.1 omit a learned route via its recipient (RFC 4271
   §5.1.3). BIRD 3 also omits the route with unknown non-transitive attribute
   242, where rustbgpd omits the attribute (RFC 4271 §5, RFC 7606 §3(c)).
 - On RS sessions all four references relay NO_ADVERTISE; rustbgpd withholds
   it (RFC 1997, RFC 7947 §2.2.4).
-- GoBGP 4.11.0 retains a client path at `y` when a non-client wins (RFC 4456
-  §6) and a prior Add-Path export after a denied replacement (RFC 4271 §9.2,
-  RFC 7911 §5). It passes AS_SET (RFC 9774 §3), leaves Partial clear on 241
-  and relays 242 on RS sessions (RFC 4271 §§5, 9). RTC next hops are local.
+- GoBGP 4.12.0 passes AS_SET (RFC 9774 §3). On RS sessions it leaves Partial
+  clear on 241 and relays 242 (RFC 4271 §§5, 9). RTC next hops are local.
   GoBGP reflects default interest and echoes the sender's membership; rustbgpd
   originates a default and skips that echo (RFC 4684 §§3.2, 4).
 - FRR 10.7.1 sends RT-tagged routes without RTC interest (RFC 4684 §§5–6),

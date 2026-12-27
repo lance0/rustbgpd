@@ -5,10 +5,10 @@ withdraw blackholes through rustbgpd without client changes. It serves one
 GoBGP v3 method, `apipb.GobgpApi/AddPath`, and applies each request through
 rustbgpd's `InjectionService` as an ordinary authenticated gRPC client.
 
-**FastNetMon cut-over:** FastNetMon Community ≥ 1.2.10 includes a native
-rustbgpd action; FastNetMon < 1.2.10 uses `rustbgpd-gobgp-bridge`. The bridge
-remains maintained for older FastNetMon releases and other GoBGP-driven RTBH
-detectors.
+FastNetMon Community 1.2.10 adds a native rustbgpd action if built with
+`ENABLE_RUSTBGPD_SUPPORT`. The official Debian 12 package used in M126 does
+not include it. Use the bridge with that package, older FastNetMon releases
+and other GoBGP-driven RTBH detectors.
 
 It is a separate binary. It never links into the daemon and is outside the
 [v1 contract](../../docs/reference/stability.md): its flags, logs and
@@ -234,8 +234,7 @@ re-sending an unban that timed out.
 - Detector: the bridge request format is supported in FastNetMon Community
   1.2.10 (tag `v1.2.10`, commit `00ae2cf4e1`); its GoBGP client matches
   development commit `2436f447`, including its IPv6 MP_REACH_NLRI encoding.
-  The unit tests and the integration test replay those layouts. FastNetMon
-  Community ≥ 1.2.10 uses its native rustbgpd action instead of this bridge.
+  The unit tests and the integration test replay those layouts.
 - Real detector: the official FastNetMon Community 1.2.9 package bans and
   unbans an IPv4 /32 and an IPv6 /128 through the bridge to FRR 10.7.1, across
   rustbgpd and bridge restarts, in interop leg

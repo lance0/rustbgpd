@@ -1,6 +1,6 @@
 # M104 ASPA leg — arouteserver site policy (general.yml).
 #
-# Drives BIRD 2.19.3 (ARouteServer 1.27 target 2.16) and rustbgpd from the
+# Drives BIRD 2.20.1 (ARouteServer 1.27 target 2.16) and rustbgpd from the
 # same ARouteServer 1.27.0 site. ASPA verification is enabled in reject mode
 # from an RTR v2 server (the lab's in-repo Python fixture), with only
 # upstream verification rendered: route-server clients are lateral peers.

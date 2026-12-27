@@ -3,7 +3,7 @@
 import re
 from pathlib import Path
 
-IMAGE = 'bird:v3.3.3-m101'
+IMAGE = 'bird:v3.4.1-m101'
 
 
 def config(l, successor=False):

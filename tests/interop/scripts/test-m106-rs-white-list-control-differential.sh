@@ -49,9 +49,7 @@ RS_ADDR="192.0.2.9"
 # Pinned official image: pierky/arouteserver:latest as of 2026-07-18
 # (arouteserver 1.23.2), the same pin as M90. Override via M106_ARS_IMAGE.
 ARS_IMAGE="${M106_ARS_IMAGE:-pierky/arouteserver@sha256:ba0e9c0b541c63acf0765a08fd2e09c2bba9dc64af1f5bbdce7819e8d1c34d66}"
-# BIRD 2 target for arouteserver's renderer. Debian bookworm's bird2
-# package (the bird:2-bookworm image) is BIRD 2.0.12; 2.0.11 is the
-# nearest version `arouteserver bird --help` offers.
+# Keep the renderer target used for the original site; the runtime is BIRD 2.20.1.
 BIRD_TARGET_VERSION="${M106_BIRD_TARGET_VERSION:-2.0.11}"
 
 # ---------------------------------------------------------------------------

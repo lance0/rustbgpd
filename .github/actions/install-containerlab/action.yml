@@ -9,7 +9,7 @@ inputs:
   version:
     description: "containerlab release version (without leading v)."
     required: false
-    default: "0.74.3"
+    default: "0.83.0"
 runs:
   using: "composite"
   steps:

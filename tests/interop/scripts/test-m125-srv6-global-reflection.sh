@@ -159,7 +159,7 @@ main() {
     docker exec "$FRR" /usr/lib/frr/bgpd --version >"$ARTIFACT_DIR/frr-version.txt"
     grep -Eq '^bgpd version 10\.7\.1(_git)?$' "$ARTIFACT_DIR/frr-version.txt"
     docker exec "$SINK" gobgpd --version >"$ARTIFACT_DIR/gobgp-version.txt"
-    grep -qx 'gobgpd version 3\.37\.0' "$ARTIFACT_DIR/gobgp-version.txt"
+    grep -qx 'gobgpd version 4\.12\.0' "$ARTIFACT_DIR/gobgp-version.txt"
     docker exec "$RUSTBGPD" rustbgpd --version >"$ARTIFACT_DIR/rustbgpd-version.txt"
     docker exec "$RUSTBGPD" ip -j -6 route get 2001:db8:125:10::2 >"$ARTIFACT_DIR/frr-source-route.json"
     jq -e 'if length == 1 and .[0].prefsrc == "2001:db8:125:10::1" and .[0].dev == "eth1"

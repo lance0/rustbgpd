@@ -18,13 +18,15 @@ Use a fresh build directory outside the checkout. The build needs:
 
 - `protoc` 3.21.12 with the standard protobuf includes, matching the C++
   development files and compatible with the Java runtime in `pom.xml`;
-- Go 1.22 or newer with `protoc-gen-go` and `protoc-gen-go-grpc` on `PATH`;
+- Go 1.26 or newer with `protoc-gen-go` and `protoc-gen-go-grpc` on `PATH`;
 - Node.js 24 and npm;
 - JDK 21, Maven, and `protoc-gen-grpc-java` 1.86.0 on `PATH` (the Java client uses
   the Linux epoll transport in shaded Netty);
 - a C++17 compiler, `pkg-config`, protobuf and gRPC++ development files,
   and `grpc_cpp_plugin`;
-- Python with `grpcio` and `grpcio-tools` in the active environment.
+- Python with the pinned `grpcio` and `grpcio-tools` from `requirements.txt`
+  in the active environment (`python3 -m pip install -r
+  tests/interop/api-clients/requirements.txt`).
 
 From the repository root, set `SOCKET` to the daemon's absolute socket path:
 

@@ -33,9 +33,12 @@ so the bridge's replay-complete signal, not the timer, releases End-of-RIB.
 
 FastNetMon dials GoBGP at a hard-coded `localhost:50051`, so the detector and
 the bridge share a node, as FastNetMon and gobgpd do in a stock install.
-FastNetMon 1.2.9 speaks the GoBGP v3 API (`apipb.GobgpApi/AddPath`), the API
-the bridge serves; its GoBGP client source is identical to the one the bridge
-tests replay. Configuration: [fastnetmon.conf](fastnetmon.conf) (threshold
+FastNetMon 1.2.10 speaks the GoBGP v3 API (`apipb.GobgpApi/AddPath`), the API
+the bridge serves. The official 1.2.10 Debian 12 package is built without
+`ENABLE_RUSTBGPD_SUPPORT`, so the native rustbgpd action documented upstream
+is not present in that binary and the lab continues through the bridge; the
+shipped configuration only adds the inactive `rustbgpd` settings.
+Configuration: [fastnetmon.conf](fastnetmon.conf) (threshold
 1000 pps, `ban_time = 20`, community `65535:666`, next hop `0.0.0.0` and `::`,
 usage reports off), [rustbgpd.toml](rustbgpd.toml) (the bridge README's
 `rtbh-only` export policy, `local_ipv6_nexthop`, default Graceful Restart),
@@ -46,12 +49,14 @@ one UDP frame per victim; tcpreplay loops them at 10,000 frames per second.
 
 | Component | Version |
 |---|---|
-| FastNetMon Community | 1.2.9 (`394fbe06`, the `v1.2.9` tag), official Debian 12 package, SHA-256 `108585308b91b8478a06741dbae179164467cc5ca5e0e45143ac5ed70c032448` |
+| FastNetMon Community | 1.2.10 (release tag `00ae2cf4e1`; the package reports build `0b5c9ae5`), official Debian 12 package, SHA-256 `1fff8cfae46b32d3d1b69c256356d8d4960c6e5d78dbeba1c01e25c384cb6022` |
 | rustbgpd and the bridge | 0.79.0, built from the commit that adds this leg |
-| FRR | 10.7.1 (`quay.io/frrouting/frr:10.7.1`) |
+| FRR | 10.7.1 (`quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2`) |
 | tcpreplay | Debian 12 package |
 
-## Results (2026-10-20, three runs)
+## Results (2026-10-20, three runs on FastNetMon 1.2.9)
+
+The image now pins 1.2.10; the results below are the dated 1.2.9 run.
 
 | Phase | Observed at FRR |
 |---|---|
@@ -87,7 +92,8 @@ bridge's reconcile pass.
 - FRR as a default Graceful Restart helper. A peer without Graceful Restart
   withdraws the bans when rustbgpd stops; that case and an abrupt crash
   (SIGKILL, no restart marker) are not run here.
-- FastNetMon 1.2.9 does not keep an IPv6 ban for the whole attack. It logs
+- FastNetMon does not keep an IPv6 ban for the whole attack (unchanged in
+  1.2.9 and 1.2.10). It logs
   `Sorry, we do not support unban_only_if_attack_finished for IPv6`, lifts the
   IPv6 ban after `ban_time` while the attack continues, and bans it again on
   the next detection. IPv4 bans honour `unban_only_if_attack_finished`. The

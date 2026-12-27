@@ -26,7 +26,7 @@ topology:
 
     bird:
       kind: linux
-      image: bird:2-bookworm
+      image: bird:v2.20.1-m87
       binds:
         - ./configs/bird-m0.conf:/etc/bird/bird.conf:ro
       exec:

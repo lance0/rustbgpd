@@ -6,7 +6,7 @@ metrics. It is an example, not a package, and is not part of CI.
 
 ## Generate the stubs outside the checkout
 
-Start at the checkout root with Go 1.22 or newer, `protoc`, `protoc-gen-go`
+Start at the checkout root with Go 1.26 or newer, `protoc`, `protoc-gen-go`
 and `protoc-gen-go-grpc` on `PATH`. The generated files stay in a temporary
 module:
 
@@ -20,7 +20,7 @@ protoc -I "$CHECKOUT/proto" \
   --go_out=paths=source_relative:rustbgpdv1 \
   --go-grpc_out=paths=source_relative:rustbgpdv1 \
   "$CHECKOUT/proto/rustbgpd.proto"
-go get google.golang.org/grpc@v1.67.1 google.golang.org/protobuf@v1.36.6
+go get google.golang.org/grpc@v1.86.0 google.golang.org/protobuf@v1.36.12
 go build -o api-go .
 ```
 

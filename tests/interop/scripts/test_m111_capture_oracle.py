@@ -139,12 +139,14 @@ class CaptureOracleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reconnect"):
             oracle.analyze(capture)
 
-    def test_label_reserved_bits_and_link_local_next_hop_are_preserved(self):
+    def test_reflector_can_clear_reserved_bits_and_strip_link_local_companion(self):
         def mutate(name, afi, kind, attrs):
             if kind == "announce":
                 value = bytearray(attrs[14][1])
                 nlri_start = 5 + value[3]
-                value[nlri_start + 3] |= 2
+                if name != "source_to_rr":
+                    return
+                value[nlri_start + 3] |= 0x0E
                 link_local = bytes(8) + ipaddress.IPv6Address("fe80::1").packed
                 attrs[14] = (0x80, bytes(value[:4 + value[3]]) + link_local + bytes(value[4 + value[3]:]))
                 value = bytearray(attrs[14][1])

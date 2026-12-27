@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-readonly GNMIC_VERSION="0.46.0"
+readonly GNMIC_VERSION="0.50.0"
 GNMIC_SHA256="$("$(dirname -- "${BASH_SOURCE[0]}")/archive-pin.sh" "gnmic_${GNMIC_VERSION}_Linux_x86_64.tar.gz")"
 readonly GNMIC_SHA256
 readonly GNMIC_ASSET="gnmic_${GNMIC_VERSION}_Linux_x86_64.tar.gz"
@@ -132,12 +132,12 @@ self_test() (
 
     fixture_dir=$(mktemp -d)
     trap 'rm -rf -- "$fixture_dir"' EXIT
-    [[ "$GNMIC_VERSION" == "0.46.0" ]] || fail_self_test "version pin drifted"
-    [[ "$GNMIC_ASSET" == "gnmic_0.46.0_Linux_x86_64.tar.gz" ]] \
+    [[ "$GNMIC_VERSION" == "0.50.0" ]] || fail_self_test "version pin drifted"
+    [[ "$GNMIC_ASSET" == "gnmic_0.50.0_Linux_x86_64.tar.gz" ]] \
         || fail_self_test "archive name drifted"
     printf -v expected_url '%s%s' \
         'https://github.com/openconfig/gnmic/releases' \
-        '/download/v0.46.0/gnmic_0.46.0_Linux_x86_64.tar.gz'
+        '/download/v0.50.0/gnmic_0.50.0_Linux_x86_64.tar.gz'
     [[ "$GNMIC_URL" == "$expected_url" ]] \
         || fail_self_test "release URL drifted"
     [[ "$GNMIC_ATTEMPTS" -eq 3 ]] || fail_self_test "retry bound drifted"
@@ -146,7 +146,7 @@ self_test() (
     mkdir -p "$source_dir"
     cat >"$source_dir/gnmic" <<'EOF'
 #!/usr/bin/env sh
-printf '%s\n' 'version : 0.46.0'
+printf '%s\n' 'version : 0.50.0'
 EOF
     chmod +x "$source_dir/gnmic"
     valid_archive="$fixture_dir/valid.tar.gz"

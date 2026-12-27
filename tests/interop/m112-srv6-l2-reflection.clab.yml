@@ -10,13 +10,17 @@ topology:
       cmd: sleep infinity
       binds:
         - ./configs/rustbgpd-m112-srv6-rr.toml:/etc/rustbgpd/config.toml:ro
-        - ../fixtures/grpc-test-only-operator.token:/run/rustbgpd/grpc-test-only-operator.token:ro
+        - ../fixtures/grpc-test-only-operator.token:/run/rustbgpd-fixture/grpc-test-only-operator.token:ro
         - ./scripts/start-rustbgpd.sh:/usr/local/bin/start-rustbgpd.sh:ro
       exec:
-        - ip -6 addr add 2001:db8:112:10::1/64 dev eth1
+        - install -D -m 600 /run/rustbgpd-fixture/grpc-test-only-operator.token /run/rustbgpd/grpc-test-only-operator.token
+        - ip -6 addr add 2001:db8:112:10::1/64 dev eth1 nodad
         - ip link set eth1 up
-        - ip -6 addr add 2001:db8:112:20::1/64 dev eth2
+        - ip -6 addr add 2001:db8:112:20::1/64 dev eth2 nodad
         - ip link set eth2 up
+        # Use the configured session addresses even after router advertisements.
+        - ip -6 route replace 2001:db8:112:10::2/128 dev eth1 src 2001:db8:112:10::1
+        - ip -6 route replace 2001:db8:112:20::2/128 dev eth2 src 2001:db8:112:20::1
       env:
         RUST_LOG: info
         RUSTBGPD_TOKEN_FILE: /run/rustbgpd/grpc-test-only-operator.token
@@ -28,10 +32,13 @@ topology:
       binds:
         - ./scripts/m112_raw_peer.py:/m112_raw_peer.py:ro
         - ./scripts/m112_capture_oracle.py:/m112_capture_oracle.py:ro
+        - ./scripts/rbgp_extcomm.py:/rbgp_extcomm.py:ro
         - ./scripts/m105_capture_oracle.py:/m105_capture_oracle.py:ro
         - ./scripts/m94_as4_oracle.py:/m94_as4_oracle.py:ro
         - ./scripts/evpn_peer_sync_oracle.py:/evpn_peer_sync_oracle.py:ro
       exec:
+        # The raw peer binds immediately on this dedicated point-to-point link.
+        - sysctl -w net.ipv6.conf.eth1.accept_dad=0
         - ip -6 addr add 2001:db8:112:10::2/64 dev eth1
         - ip link set eth1 up
 

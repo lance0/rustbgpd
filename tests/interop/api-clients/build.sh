@@ -9,7 +9,7 @@ mkdir bin gen classes
 cp "$src"/{mix.ts,mix.go,package.json,pom.xml} .
 npm install --no-audit --no-fund
 go mod init comparison
-go get google.golang.org/grpc@v1.67.1 google.golang.org/protobuf@v1.36.6
+go get google.golang.org/grpc@v1.86.0 google.golang.org/protobuf@v1.36.12
 mvn -q dependency:copy-dependencies -DoutputDirectory="$PWD/lib"
 PATH="$PWD/node_modules/.bin:$PATH" protoc -I "$proto" \
     --go_out=paths=source_relative:gen --go-grpc_out=paths=source_relative:gen \

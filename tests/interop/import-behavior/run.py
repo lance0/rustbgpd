@@ -78,8 +78,8 @@ def accepted(name, container, peer, log, established):
     elif name == "frr":
         cmd = ["vtysh", "-d", "bgpd", "-c", "show bgp ipv4 unicast json"]
     elif name == "go":
-        # Route-server clients do not populate the global table. The JSON
-        # CLI path also bypasses the accepted/rejected filter in 4.11.0.
+        # Route-server clients do not populate the global table. GoBGP's JSON
+        # CLI path also bypasses the accepted/rejected filter.
         if established:
             cmd = ["gobgp", "neighbor", peer, "accepted", "-a", "ipv4"]
         else:
@@ -123,8 +123,8 @@ def differences(left, right):
             if a[key] != b[key]:
                 fields.append(f"{name}.{key}")
         if a["caps"] and b["caps"]:
-            for key in a["caps"]:
-                if a["caps"][key] != b["caps"][key]:
+            for key in sorted(a["caps"].keys() | b["caps"].keys()):
+                if key not in a["caps"] or key not in b["caps"] or a["caps"][key] != b["caps"][key]:
                     fields.append(f"{name}.{key}")
     if left["accepted"] != right["accepted"]:
         fields.append("accepted")

@@ -8,7 +8,7 @@ Use Linux, Python 3.11+, Docker and loopback IPv6. Put these binaries on `PATH`:
 
 - `rustbgpd`, `rbgp` and `birdwatcher-adapter` from `cargo build --locked --profile ci --bin rustbgpd --bin rbgp --bin birdwatcher-adapter` (`target/ci`).
 - `alice-lg` 6.2.0 from [the compatibility build](../../compat/ixp-manager-birdseye/Dockerfile.alice), revision `e9fa175d00eb192cb09fe1b460bb53a54398fc34`, `ALICE_VERSION=6.2.0`.
-- [gnmic 0.46.0](https://github.com/openconfig/gnmic/releases/tag/v0.46.0), `bgpdump` 1.6.2 and [bgpkit-parser 0.26.0](https://github.com/bgpkit/bgpkit-parser/releases/tag/v0.26.0). Install `mrtparse==2.2.0` in the Python environment. Docker pulls the two digests in [bmp.py](bmp.py) on first use. Each run creates an internal bridge without published ports.
+- [gnmic 0.50.0](https://github.com/openconfig/gnmic/releases/tag/v0.50.0), `bgpdump` 1.6.2 and [bgpkit-parser 0.26.0](https://github.com/bgpkit/bgpkit-parser/releases/tag/v0.26.0). Install `mrtparse==2.2.0` in the Python environment. Docker pulls the two digests in [bmp.py](bmp.py) on first use. Each run creates an internal bridge without published ports.
 
 ```sh
 lab=tests/interop/outside-tools/run.py

@@ -242,7 +242,7 @@ class NamespaceCleanupTests(unittest.TestCase):
             section = re.search(rf'(?ms)^    {node}:\n(.*?)(?=^    \S|\Z)', source).group(1)
             self.assertNotIn('entrypoint:', section)
             self.assertIn('      cmd: /bin/sleep infinity', section)
-            self.assertIn('      image: quay.io/frrouting/frr:10.7.1', section)
+            self.assertIn('      image: quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2', section)
 
     def test_parent_namespace_mount_is_initialized_before_sibling_handles(self):
         with tempfile.TemporaryDirectory() as directory, \

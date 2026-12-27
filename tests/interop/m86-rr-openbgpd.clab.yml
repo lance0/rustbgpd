@@ -1,7 +1,7 @@
 # Containerlab topology: rustbgpd RR ↔ OpenBGPD clients + rustbgpd client
 # (M86 — core route reflection against OpenBGPD, RFC 4456 + RFC 4724)
 #
-# Validates: rustbgpd as an iBGP route reflector for two OpenBGPD 9.1
+# Validates: rustbgpd as an iBGP route reflector for two OpenBGPD 9.3
 # clients and one rustbgpd client — IPv4+IPv6 unicast reflection between
 # the OpenBGPD clients (both families over one v4 transport session),
 # ORIGINATOR_ID / CLUSTER_LIST visible in bgpctl's view, no reflect-back
@@ -20,7 +20,7 @@
 # lesson: a tentative address at session establishment breaks the
 # initial v6 export).
 #
-# Image: openbgpd/openbgpd at the reviewed 9.1 multi-platform index digest
+# Image: openbgpd/openbgpd at the reviewed 9.3 multi-platform index digest
 # (Docker Hub, OpenBGPD portable project). The image entrypoint execs any
 # non-bgpd command, so
 # `cmd: sleep infinity` holds the container and the driver launches
@@ -28,7 +28,7 @@
 #
 # Usage:
 #   docker build --target dev -t rustbgpd:dev .
-#   docker pull openbgpd/openbgpd@sha256:b3d4413662098070d5643a0473a5a866f2922069ee9c75132c1cea3ac5914fa4
+#   docker pull openbgpd/openbgpd@sha256:376cbae443397809c6325e23b4292ed7cd22a297db6bc52136b4e2f74da09e9b
 #   containerlab deploy -t tests/interop/m86-rr-openbgpd.clab.yml
 #   bash tests/interop/scripts/test-m86-rr-openbgpd.sh
 #   containerlab destroy -t tests/interop/m86-rr-openbgpd.clab.yml
@@ -61,7 +61,7 @@ topology:
 
     obgp1:
       kind: linux
-      image: openbgpd/openbgpd@sha256:b3d4413662098070d5643a0473a5a866f2922069ee9c75132c1cea3ac5914fa4
+      image: openbgpd/openbgpd@sha256:376cbae443397809c6325e23b4292ed7cd22a297db6bc52136b4e2f74da09e9b
       cmd: sleep infinity
       binds:
         - ./configs/bgpd-m86-c1.conf:/etc/bgpd/bgpd.conf:ro
@@ -80,7 +80,7 @@ topology:
 
     obgp2:
       kind: linux
-      image: openbgpd/openbgpd@sha256:b3d4413662098070d5643a0473a5a866f2922069ee9c75132c1cea3ac5914fa4
+      image: openbgpd/openbgpd@sha256:376cbae443397809c6325e23b4292ed7cd22a297db6bc52136b4e2f74da09e9b
       cmd: sleep infinity
       binds:
         - ./configs/bgpd-m86-c2.conf:/etc/bgpd/bgpd.conf:ro

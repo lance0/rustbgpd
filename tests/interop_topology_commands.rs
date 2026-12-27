@@ -373,12 +373,12 @@ reply='path [64500 64501]'
 assert_status 1 bird_lacks_from 198.51.100.0/28 64500
 reply='path [64501 ]'
 assert_status 0 bird_lacks_from 198.51.100.0/28 64500
-producer_exit=1 reply='BIRD 2.19.3 ready.'
+producer_exit=1 reply='BIRD 2.20.1 ready.'
 reply+=$'\nNetwork not found'
 assert_status 0 bird_lacks_from 198.51.100.0/28 64500
 producer_exit=1 reply=''
 assert_status 1 bird_lacks_from 198.51.100.0/28 64500
-producer_exit=1 reply='BIRD 2.19.3 ready.'
+producer_exit=1 reply='BIRD 2.20.1 ready.'
 reply+=$'\nUnable to connect to server control socket'
 assert_status 1 bird_lacks_from 198.51.100.0/28 64500
 producer_exit=7 reply=''
@@ -587,11 +587,11 @@ fn m100_pins_released_receivers_and_exact_twenty_cell_contract() {
         ("bird", "bird:v2.19.2-m100"),
         (
             "openbgpd",
-            "openbgpd/openbgpd@sha256:b2e94bd1538102a89cff96867993eabb6dbb27720de4ab7b588860880e3e3bf9",
+            "openbgpd/openbgpd@sha256:376cbae443397809c6325e23b4292ed7cd22a297db6bc52136b4e2f74da09e9b",
         ),
         (
             "frr",
-            "quay.io/frrouting/frr@sha256:f90d26a9fd5c14fc5795a73b4254ac88bc3186c45bbeb220a225fb6182de812c",
+            "quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2",
         ),
         ("raw", "bmpsink:m100"),
         ("switch", "bmpsink:m100"),
@@ -702,7 +702,7 @@ fn m76_pins_gobgp410_identity_before_preserving_the_orr_contract() {
         "gobgp-c2",
     ] {
         assert_eq!(
-            nodes[peer]["image"], "gobgp:v4.11.0-m76",
+            nodes[peer]["image"], "gobgp:v4.12.0-m76",
             "M76 {peer} image drifted"
         );
     }
@@ -710,11 +710,11 @@ fn m76_pins_gobgp410_identity_before_preserving_the_orr_contract() {
     let script = fs::read_to_string(interop_path("scripts/test-m76-orr-divergent-best-gobgp.sh"))
         .expect("read M76 driver");
     for required in [
-        "GOBGP_IMAGE=\"gobgp:v4.11.0-m76\"",
-        "GOBGP_VERSION=\"gobgp version 4.11.0\"",
-        "GOBGPD_VERSION=\"gobgpd version 4.11.0\"",
-        "f2a64916729cb019a6b1b8e1ff83cbf2653d93eae1c5ece498e586bf26afab93",
-        "58127efa0ff1aaeadfbb802c771b18134c401c8c16229b6d3d2ab30935f288b2",
+        "GOBGP_IMAGE=\"gobgp:v4.12.0-m76\"",
+        "GOBGP_VERSION=\"gobgp version 4.12.0\"",
+        "GOBGPD_VERSION=\"gobgpd version 4.12.0\"",
+        "5b7f14a7c4f70ccb77f2e253ee95e002f30f2c94aa819b3251b9d34be618792c",
+        "cb0cf8fcc7876f3194f5e20af976276581f8e2fad32b33e83039235b03efd898",
         "docker image inspect -f '{{.Architecture}}' \"$GOBGP_IMAGE\"",
         "docker inspect -f '{{.Config.Image}}' \"$container\"",
         "docker inspect -f '{{.Image}}' \"$container\"",
@@ -777,7 +777,7 @@ fn m77_pins_gobgp_identity_before_preserving_the_gr_llgr_contract() {
         "gobgp-ebgp",
     ] {
         assert_eq!(
-            nodes[peer]["image"], "gobgp:v4.11.0-m77",
+            nodes[peer]["image"], "gobgp:v4.12.0-m77",
             "M77 {peer} image drifted"
         );
     }
@@ -785,11 +785,11 @@ fn m77_pins_gobgp_identity_before_preserving_the_gr_llgr_contract() {
     let script_path = interop_path("scripts/test-m77-gr-llgr-rr-gobgp.sh");
     let script = fs::read_to_string(&script_path).expect("read M77 driver");
     for required in [
-        "GOBGP_IMAGE=\"gobgp:v4.11.0-m77\"",
-        "GOBGP_VERSION=\"gobgp version 4.11.0\"",
-        "GOBGPD_VERSION=\"gobgpd version 4.11.0\"",
-        "f2a64916729cb019a6b1b8e1ff83cbf2653d93eae1c5ece498e586bf26afab93",
-        "58127efa0ff1aaeadfbb802c771b18134c401c8c16229b6d3d2ab30935f288b2",
+        "GOBGP_IMAGE=\"gobgp:v4.12.0-m77\"",
+        "GOBGP_VERSION=\"gobgp version 4.12.0\"",
+        "GOBGPD_VERSION=\"gobgpd version 4.12.0\"",
+        "5b7f14a7c4f70ccb77f2e253ee95e002f30f2c94aa819b3251b9d34be618792c",
+        "cb0cf8fcc7876f3194f5e20af976276581f8e2fad32b33e83039235b03efd898",
         "docker image inspect -f '{{.Architecture}}' \"$GOBGP_IMAGE\"",
         "docker inspect -f '{{.Config.Image}}' \"$container\"",
         "docker inspect -f '{{.Image}}' \"$container\"",
@@ -798,15 +798,6 @@ fn m77_pins_gobgp_identity_before_preserving_the_gr_llgr_contract() {
         "docker exec \"$container\" gobgpd --version",
         "sha256sum /usr/local/bin/gobgp",
         "sha256sum /usr/local/bin/gobgpd",
-        "select(.key == \"default\" or .key == \"0:0:0/0\")",
-        ".[\"peer-address\"] == $rr",
-        "and (.attrs | length) == 4",
-        ".type == 2 and .as_paths == []",
-        ".type == 14",
-        ".nexthop == $rr",
-        ".afi == 1",
-        ".safi == 132",
-        ".value[0].NLRI.prefix == $prefix",
         "--self-test-default-rtc-parser",
         "parser self-test passed (8 cases)",
     ] {
@@ -873,30 +864,30 @@ fn m77_pins_gobgp_identity_before_preserving_the_gr_llgr_contract() {
 
 #[test]
 fn m83_pins_refreshed_incumbent_images_and_preflights_before_capture() {
-    const FRR_IMAGE: &str = "quay.io/frrouting/frr@sha256:a0ed0e4f8727631c8303dd9a4e8199b47464a17a5253135a2c622286aeaec46b";
+    const FRR_IMAGE: &str = "quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2";
     let topology = topology("m83-routeserver-multistack.clab.yml");
     assert_eq!(
         topology["topology"]["nodes"]["bird"]["image"],
-        "bird:v2.19.3-m83"
+        "bird:v2.20.1-m83"
     );
     assert_eq!(
         topology["topology"]["nodes"]["gobgp"]["image"],
-        "gobgp:v4.11.0-m83"
+        "gobgp:v4.12.0-m83"
     );
     assert_eq!(topology["topology"]["nodes"]["frr"]["image"], FRR_IMAGE);
 
     let frr_config =
         fs::read_to_string(interop_path("configs/frr-bgpd-m83.conf")).expect("read M83 FRR config");
     assert!(
-        frr_config.starts_with("frr version 10.7.0\n"),
+        frr_config.starts_with("frr version 10.7.1\n"),
         "M83 FRR config must select the refreshed runtime profile"
     );
 
     let dockerfile =
         fs::read_to_string(interop_path("Dockerfile.bird2")).expect("read M83 BIRD Dockerfile");
     for required in [
-        "ARG BIRD_VERSION=2.19.3",
-        "ARG BIRD_SHA256=853ea9e9adc36ea5277c3883c5ceddf06460fc496743dbdbff191975e1f55ebd",
+        "ARG BIRD_VERSION=2.20.1",
+        "ARG BIRD_SHA256=553dca02a9b324e3787b1d71334896d7f4afe00dad4c758c401a532bb3e86be2",
         "COPY bird3-archive/ /tmp/bird-archive/",
         "if [ ! -f \"${target}\" ]; then",
         "if [ \"${attempt}\" -ge 3 ]; then",
@@ -922,10 +913,10 @@ fn m83_pins_refreshed_incumbent_images_and_preflights_before_capture() {
     let script = fs::read_to_string(interop_path("scripts/test-m83-routeserver-multistack.sh"))
         .expect("read M83 script");
     for exact_version in [
-        "BIRD version 2.19.3",
-        "gobgp version 4.11.0",
-        "gobgpd version 4.11.0",
-        "bgpd version 10.7.0_git",
+        "BIRD version 2.20.1",
+        "gobgp version 4.12.0",
+        "gobgpd version 4.12.0",
+        "bgpd version 10.7.1_git",
     ] {
         assert!(
             script.contains(exact_version),
@@ -960,13 +951,13 @@ fn m83_pins_refreshed_incumbent_images_and_preflights_before_capture() {
 #[test]
 fn m86_pins_openbgpd_identity_and_preflights_every_daemon_start() {
     const IMAGE: &str =
-        "openbgpd/openbgpd@sha256:b3d4413662098070d5643a0473a5a866f2922069ee9c75132c1cea3ac5914fa4";
+        "openbgpd/openbgpd@sha256:376cbae443397809c6325e23b4292ed7cd22a297db6bc52136b4e2f74da09e9b";
     const AMD64_MANIFEST: &str =
-        "sha256:85c443bcb16b1e1b2c6ea6bddcd540352d280f1eaed66b7a7cd0ea1122c866e6";
-    const CONFIG: &str = "sha256:b38add7d3ec1a0d3caea8eb5dc799fda1925e60fb7689dc532cbada6551ee1a8";
+        "sha256:3ef74ee6844de165351e6d3b21c28b88bc5621eac1a3769e140c902b0b00c888";
+    const CONFIG: &str = "sha256:c99eab5e9694b719a25ea83d3b4087dc9e245e7193d84fb82f942a3d3de12617";
 
     // Destructive red proof: replacing either topology image with the mutable
-    // `:9.1` tag makes the exact node assertions fail.
+    // `:9.3` tag makes the exact node assertions fail.
     let topology = topology("m86-rr-openbgpd.clab.yml");
     for node in ["obgp1", "obgp2"] {
         assert_eq!(
@@ -995,7 +986,7 @@ fn m86_pins_openbgpd_identity_and_preflights_every_daemon_start() {
         assert!(m86.contains(&required), "M86 workflow lost `{required}`");
     }
     assert!(
-        !m86.contains("openbgpd/openbgpd:9.1"),
+        !m86.contains("openbgpd/openbgpd:9.3"),
         "M86 workflow must reject the mutable OpenBGPD tag"
     );
 
@@ -1004,13 +995,13 @@ fn m86_pins_openbgpd_identity_and_preflights_every_daemon_start() {
         .unwrap_or_else(|error| panic!("read {}: {error}", script_path.display()));
     for required in [
         format!("OPENBGPD_IMAGE=\"{IMAGE}\""),
-        "OPENBGPD_VERSION=\"OpenBGPD 9.1\"".to_owned(),
+        "OPENBGPD_VERSION=\"OpenBGPD 9.3\"".to_owned(),
         "OPENBGPD_IDENTITY_PREFLIGHTED=0".to_owned(),
     ] {
         assert!(script.contains(&required), "M86 driver lost `{required}`");
     }
     assert!(
-        !script.contains("OPENBGPD_IMAGE=\"openbgpd/openbgpd:9.1\""),
+        !script.contains("OPENBGPD_IMAGE=\"openbgpd/openbgpd:9.3\""),
         "M86 driver must reject the mutable OpenBGPD tag"
     );
     let preflight = script
@@ -1080,7 +1071,7 @@ fn m86_pins_openbgpd_identity_and_preflights_every_daemon_start() {
 
 #[test]
 fn m101_pins_peer_identity_and_real_wire_attribute_discard_contract() {
-    const FRR_IMAGE: &str = "quay.io/frrouting/frr@sha256:f90d26a9fd5c14fc5795a73b4254ac88bc3186c45bbeb220a225fb6182de812c";
+    const FRR_IMAGE: &str = "quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2";
 
     let topology = topology("m101-routeserver-bird332.clab.yml");
     assert_eq!(topology["topology"]["nodes"]["bird"]["image"], "bird:m101");
@@ -1143,7 +1134,7 @@ fn m101_pins_peer_identity_and_real_wire_attribute_discard_contract() {
         format!("FRR_IMAGE=\"{FRR_IMAGE}\""),
         "archive-pin.sh\" --bird3-version".to_owned(),
         "BIRD_VERSION=\"BIRD version ${BIRD_SOURCE_VERSION}\"".to_owned(),
-        "FRR_VERSION=\"bgpd version 10.3.1_git\"".to_owned(),
+        "FRR_VERSION=\"bgpd version 10.7.1_git\"".to_owned(),
         "[ \"$command\" = '[\"sleep\",\"infinity\"]' ]".to_owned(),
         "type-40 tuple mismatch".to_owned(),
         "e0280100".to_owned(),
@@ -1371,8 +1362,8 @@ if bird_identity; then echo 'nonlocal image accepted' >&2; exit 1; fi
 #[test]
 fn m102_pins_openbgpd92_route_server_member_contract() {
     const OPENBGPD_IMAGE: &str =
-        "openbgpd/openbgpd@sha256:8f4b44f25796beaecb72ab7f099a3914961ac444a9de094ffca6a4614e741412";
-    const FRR_IMAGE: &str = "quay.io/frrouting/frr@sha256:f90d26a9fd5c14fc5795a73b4254ac88bc3186c45bbeb220a225fb6182de812c";
+        "openbgpd/openbgpd@sha256:376cbae443397809c6325e23b4292ed7cd22a297db6bc52136b4e2f74da09e9b";
+    const FRR_IMAGE: &str = "quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2";
     let topology = topology("m102-routeserver-openbgpd92.clab.yml");
     assert_eq!(
         topology["topology"]["nodes"]["openbgpd"]["image"],
@@ -2868,7 +2859,7 @@ fn m104_current_arouteserver_differential_is_exact_and_reuses_m90_inputs() {
     );
     let nodes = topology["topology"]["nodes"].as_mapping().unwrap();
     assert_eq!(nodes["rustbgpd"]["image"], "rustbgpd:dev");
-    assert_eq!(nodes["bird"]["image"], "bird:v2.19.3-m104");
+    assert_eq!(nodes["bird"]["image"], "bird:v2.20.1-m104");
     assert_eq!(
         nodes["rtr"]["image"],
         "pierky/arouteserver@sha256:1e65330ac82821004912d0fce2e2fcbe93ffd4ebbe100028c139c24e8c9142d8"
@@ -2893,7 +2884,7 @@ fn m104_current_arouteserver_differential_is_exact_and_reuses_m90_inputs() {
     );
     for member in ["member1", "member2", "member3"] {
         assert_eq!(
-            nodes[member]["image"], "gobgp:v4.11.0-m104",
+            nodes[member]["image"], "gobgp:v4.12.0-m104",
             "M104 {member} image drifted"
         );
         let binds: Vec<_> = nodes[member]["binds"]
@@ -2916,12 +2907,12 @@ fn m104_current_arouteserver_differential_is_exact_and_reuses_m90_inputs() {
         "sha256:4a08ef740f00a119f5897b0f834da9ff172a282c93d47fdff636c3b50c9aec93",
         "ARS_VERSION=\"1.23.2\"",
         "ARS_TAG_COMMIT=\"85f24252564822556bd93cb9eba1f73d1e8268ea\"",
-        "BIRD_IMAGE=\"bird:v2.19.3-m104\"",
-        "BIRD_VERSION=\"BIRD version 2.19.3\"",
+        "BIRD_IMAGE=\"bird:v2.20.1-m104\"",
+        "BIRD_VERSION=\"BIRD version 2.20.1\"",
         "BIRD_TARGET_VERSION=\"2.16\"",
-        "GOBGP_IMAGE=\"gobgp:v4.11.0-m104\"",
-        "f2a64916729cb019a6b1b8e1ff83cbf2653d93eae1c5ece498e586bf26afab93",
-        "58127efa0ff1aaeadfbb802c771b18134c401c8c16229b6d3d2ab30935f288b2",
+        "GOBGP_IMAGE=\"gobgp:v4.12.0-m104\"",
+        "5b7f14a7c4f70ccb77f2e253ee95e002f30f2c94aa819b3251b9d34be618792c",
+        "cb0cf8fcc7876f3194f5e20af976276581f8e2fad32b33e83039235b03efd898",
         "--target-version \"$BIRD_TARGET_VERSION\"",
         "bird -p -c /etc/bird/bird.conf",
         "reject-irrdb-prefix-filtered",

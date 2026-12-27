@@ -1,5 +1,5 @@
 # M122: EVPN Types 1–5 RR helper restart, EoR sweep and LLGR expiry.
-# Instrumented GoBGP 4.11.0 source and client; no VTEP or Linux dataplane configuration.
+# Instrumented GoBGP 4.12.0 source and client; no VTEP or Linux dataplane configuration.
 # Build rustbgpd:dev, gobgp:m122-fsm-trace and rustbgpd:m122-tools first.
 # Deploy this topology, then run scripts/test-m122-evpn-gr-rr-gobgp.sh.
 name: m122-evpn-gr-rr-gobgp

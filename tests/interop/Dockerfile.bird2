@@ -1,7 +1,7 @@
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
-ARG BIRD_VERSION=2.19.3
-ARG BIRD_SHA256=853ea9e9adc36ea5277c3883c5ceddf06460fc496743dbdbff191975e1f55ebd
+ARG BIRD_VERSION=2.20.1
+ARG BIRD_SHA256=553dca02a9b324e3787b1d71334896d7f4afe00dad4c758c401a532bb3e86be2
 # Defaults are the current BIRD 2 interop pin. The M100 control passes its
 # frozen BIRD 2.19.2 version and checksum as build arguments.
 

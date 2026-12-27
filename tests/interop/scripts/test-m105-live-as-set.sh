@@ -68,21 +68,21 @@ bird_identity() {
 }
 
 openbgpd_identity() {
-    local image='openbgpd/openbgpd@sha256:b2e94bd1538102a89cff96867993eabb6dbb27720de4ab7b588860880e3e3bf9'
+    local image='openbgpd/openbgpd@sha256:376cbae443397809c6325e23b4292ed7cd22a297db6bc52136b4e2f74da09e9b'
     configured_image_is_local "$OPENBGPD" "$image" \
-        && [ "$(docker exec "$OPENBGPD" bgpd -V 2>&1)" = "OpenBGPD 9.2" ]
+        && [ "$(docker exec "$OPENBGPD" bgpd -V 2>&1)" = "OpenBGPD 9.3" ]
 }
 
 gobgp_identity() {
-    configured_image_is_local "$GOBGP" gobgp:v4.8.0-m103 \
-        && [ "$(docker exec "$GOBGP" gobgpd --version 2>&1)" = "gobgpd version 4.8.0" ]
+    configured_image_is_local "$GOBGP" gobgp:v4.12.0-m104 \
+        && [ "$(docker exec "$GOBGP" gobgpd --version 2>&1)" = "gobgpd version 4.12.0" ]
 }
 
 frr_identity() {
-    local image='quay.io/frrouting/frr@sha256:f90d26a9fd5c14fc5795a73b4254ac88bc3186c45bbeb220a225fb6182de812c'
+    local image='quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2'
     configured_image_is_local "$FRR" "$image" \
         && [ "$(docker exec "$FRR" /usr/lib/frr/bgpd --version 2>&1 | sed -n 1p)" \
-            = "bgpd version 10.3.1_git" ]
+            = "bgpd version 10.7.1_git" ]
 }
 
 preflight_receivers() {
@@ -101,8 +101,7 @@ preflight_receivers() {
         docker exec "$OPENBGPD" bgpd -n -f /etc/bgpd.conf
     check "GoBGP accepts its M105 config" \
         docker exec "$GOBGP" gobgpd -d -f /config/gobgp.toml
-    check "FRR accepts its M105 config" \
-        docker exec "$FRR" /usr/lib/frr/bgpd -C -f /etc/frr/frr.conf
+    check "FRR accepts its M105 config" frr_config_check "$FRR"
 }
 
 write_identities() {

@@ -125,7 +125,7 @@ capture_start() {
     rm -f "$WORK/capture.jsonl" "$WORK/capture.ready" "$WORK/capture.stop"
     docker run -d --rm --name "$CAPTURE" --network "container:$SWITCH" \
         --cap-add NET_RAW -v "$WORK:/work" --entrypoint python3 \
-        quay.io/frrouting/frr:10.7.1 /work/packet.py capture eth2 \
+        quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2 /work/packet.py capture eth2 \
         /work/capture.jsonl /work/capture.ready /work/capture.stop >/dev/null
     local deadline=$((SECONDS + 10))
     until [ -f "$WORK/capture.ready" ]; do
@@ -140,7 +140,7 @@ capture_start() {
 send_ra() {
     local node=$1 source=$2 lifetime=$3
     docker run --rm --network "container:$node" --cap-add NET_RAW \
-        -v "$WORK:/work:ro" --entrypoint python3 quay.io/frrouting/frr:10.7.1 \
+        -v "$WORK:/work:ro" --entrypoint python3 quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2 \
         /work/packet.py send-ra eth1 "$source" "$lifetime"
 }
 

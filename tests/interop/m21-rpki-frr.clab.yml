@@ -36,7 +36,7 @@ topology:
 
     frr:
       kind: linux
-      image: quay.io/frrouting/frr:10.7.1
+      image: quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2
       binds:
         - ./configs/frr-daemons:/etc/frr/daemons:ro
         - ./configs/frr-bgpd-m21-rpki.conf:/etc/frr/frr.conf:ro
@@ -46,7 +46,7 @@ topology:
 
     stayrtr:
       kind: linux
-      image: rpki/stayrtr:latest
+      image: rpki/stayrtr@sha256:cdb93c0b661d97179a5525e00caf7d9e693a04da3b9002f7e24bebb194d9a77b
       binds:
         - ./configs/rpki-vrps-m21.json:/data/vrps.json:ro
       cmd: -cache /data/vrps.json -bind :3323 -checktime=false -protocol 1 -refresh 30 -log.verbose

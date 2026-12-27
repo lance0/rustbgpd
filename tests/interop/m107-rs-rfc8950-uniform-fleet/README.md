@@ -37,9 +37,9 @@ keeps demand-gated.
 
 ```bash
 docker build --target dev -t rustbgpd:dev .
-docker build --build-arg TARGETARCH=amd64 --build-arg GOBGP_VERSION=4.11.0 \
-  --build-arg GOBGP_SHA256=b45eefb6f8cb662740efa99631f14bac23c9ea8cca158843293a3ecb5cbc72b6 \
-  -t gobgp:v4.11.0-m107 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
+docker build --build-arg TARGETARCH=amd64 --build-arg GOBGP_VERSION=4.12.0 \
+  --build-arg GOBGP_SHA256=d8c13378acab82f2c962b1dc865b431f0c3f111cd027099f3b8da3f0a5ec6e8c \
+  -t gobgp:v4.12.0-m107 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
 containerlab deploy -t tests/interop/m107-rs-rfc8950-uniform-fleet.clab.yml
 bash tests/interop/scripts/test-m107-rs-rfc8950-uniform-fleet.sh
 containerlab destroy -t tests/interop/m107-rs-rfc8950-uniform-fleet.clab.yml
