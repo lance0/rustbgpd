@@ -628,7 +628,9 @@ impl PeerManager {
             );
             self.remove_max_prefix_latch(&peer_key);
             self.clear_session_crashes(&peer_key);
-            self.unregister_session(session_id);
+            // A disable does not wait for its stop, so this session may not
+            // have reported its loss yet.
+            self.retiring_sessions.insert(session_id, peer_key.clone());
             let pending = managed.pending_inbound.take().map(|pending| {
                 self.unregister_session(pending.session_id);
                 pending.handle
@@ -656,13 +658,16 @@ impl PeerManager {
                 )
                 .await;
             });
-            reaped.push(peer_key);
+            reaped.push((peer_key, session_id));
         }
         // Every reaped peer's sessions stop at once; a peer's metric series
         // go only after its sessions' last emission.
         self.await_session_sweep(super::bounded_fan_out(shutdowns))
             .await;
-        for peer_key in &reaped {
+        self.drain_ready_session_lifecycle_notifications();
+        for (peer_key, session_id) in &reaped {
+            self.retiring_sessions.remove(session_id);
+            self.unregister_session(*session_id);
             self.reap_deleted_peer_metric_series_for_key(peer_key);
             self.release_dynamic_bfd(peer_key.address);
             self.dynamic_peer_count = self.dynamic_peer_count.saturating_sub(1);

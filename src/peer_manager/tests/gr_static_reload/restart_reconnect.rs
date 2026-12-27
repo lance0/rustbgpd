@@ -188,6 +188,39 @@ async fn graceful_restart_reconnect_replaces_the_established_session() {
     );
     assert_ne!(old_session, candidate);
     fixture.rib_task.abort();
+    assert_session_rows(&mut fixture.mgr, 2).await;
+}
+
+/// `sessions` establishments, each but the last followed by its one loss.
+async fn assert_session_rows(mgr: &mut PeerManager, sessions: usize) {
+    use rustbgpd_api::peer_types::SessionLifecycleEventType::{Established, Lost};
+    mgr.drain_ready_session_lifecycle_notifications();
+    let kinds = BTreeSet::from([Established, Lost]);
+    let rows = query_session_event_history(mgr, Some(SOURCE), kinds, 0).await;
+    let types: Vec<_> = rows.iter().map(|row| row.event_type).collect();
+    let mut expected = [Established, Lost].repeat(sessions);
+    expected.pop();
+    assert_eq!(types, expected, "{rows:?}");
+}
+
+/// A changed setting rebuilds the neighbor. The old session's loss is in the
+/// history once, before the new session's establishment.
+#[tokio::test]
+async fn a_rebuilt_neighbor_reports_one_loss_before_its_new_session() {
+    let config = make_config(SOURCE, SOURCE_ASN);
+    let (mut fixture, _old) = established_source(config.clone(), plain_open()).await;
+
+    let mut changed = config;
+    changed.hold_time = Some(60);
+    let outcome = fixture
+        .mgr
+        .reconcile_peers(Vec::new(), Vec::new(), vec![changed])
+        .await;
+    assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    let _new = establish_source_with(&mut fixture.mgr, plain_open()).await;
+
+    fixture.rib_task.abort();
+    assert_session_rows(&mut fixture.mgr, 2).await;
 }
 
 /// RFC 9494 §4.1: a peer that lists no family for the ordinary phase still

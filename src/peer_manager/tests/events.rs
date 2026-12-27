@@ -1011,6 +1011,76 @@ async fn lost_row_summaries(mgr: &mut PeerManager) -> Vec<String> {
     .collect()
 }
 
+#[tokio::test]
+async fn a_released_disabled_member_reports_its_loss() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let remote = listener.local_addr().unwrap();
+    let mut mgr = test_peer_manager();
+    let _rib_rx = spawn_real_primary(&mut mgr, remote);
+    mgr.peers[&key(remote.ip())].handle().start().await.unwrap();
+    let (mut stream, _) = listener.accept().await.unwrap();
+    establish_real_session(&mgr, &mut stream).await;
+    let managed = mgr.peers.get_mut(&key(remote.ip())).unwrap();
+    managed.is_dynamic = true;
+    mgr.dynamic_peer_count = 1;
+
+    // The disable is acknowledged once its stop is queued, and no range
+    // admits the member any more.
+    mgr.disable_peer(key(remote.ip()), None).await.unwrap();
+    assert_eq!(mgr.release_unadmitted_idle_dynamic().await, 1);
+
+    let rows = lost_row_summaries(&mut mgr).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(mgr.retiring_sessions.is_empty());
+    assert!(mgr.peer_key_for_session(1).is_none());
+}
+
+/// The establishment can still be queued when its neighbor is deleted. The
+/// history then has both rows, before the removal.
+#[tokio::test]
+async fn a_deleted_neighbor_reports_establishment_loss_and_removal_in_order() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let remote = listener.local_addr().unwrap();
+    let mut mgr = test_peer_manager();
+    let _rib_rx = spawn_real_primary(&mut mgr, remote);
+    mgr.peers[&key(remote.ip())].handle().start().await.unwrap();
+    let (mut stream, _) = listener.accept().await.unwrap();
+    establish_real_session(&mgr, &mut stream).await;
+
+    mgr.delete_peer(key(remote.ip()), false).await.unwrap();
+
+    mgr.drain_ready_session_lifecycle_notifications();
+    let rows = query_session_event_history(&mgr, Some(remote.ip()), BTreeSet::new(), 0).await;
+    let types: Vec<_> = rows.iter().map(|row| row.event_type).collect();
+    assert_eq!(
+        types,
+        [
+            SessionLifecycleEventType::Established,
+            SessionLifecycleEventType::Lost,
+            SessionLifecycleEventType::PeerRemoved,
+        ],
+        "{rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn lost_row_survives_detach_before_session_shutdown() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let remote = listener.local_addr().unwrap();
+    let mut mgr = test_peer_manager();
+    let _rib_rx = spawn_real_primary(&mut mgr, remote);
+    mgr.peers[&key(remote.ip())].handle().start().await.unwrap();
+    let (mut stream, _) = listener.accept().await.unwrap();
+    establish_real_session(&mgr, &mut stream).await;
+    mgr.drain_ready_session_lifecycle_notifications();
+
+    mgr.delete_peer(key(remote.ip()), false).await.unwrap();
+
+    let rows = lost_row_summaries(&mut mgr).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].contains("established -> idle"), "{rows:?}");
+}
+
 const SHUTDOWN_LOST_ROW: &str = "session lost for peer 127.0.0.1: established -> idle; \
      received NOTIFICATION 6/2 (Administrative Shutdown): \"maint\\nwindow\"";
 

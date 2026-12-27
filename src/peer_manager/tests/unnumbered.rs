@@ -396,6 +396,40 @@ async fn a_binding_becomes_a_scoped_peer_and_session_state_reaches_discovery() {
     assert_eq!(h.drain(), [Command::SessionFailed("swp1".into())]);
 }
 
+/// The replaced session of a bound port reports its loss, but discovery keeps
+/// the binding of the session that took its place.
+#[tokio::test]
+async fn a_retiring_session_loss_leaves_the_bound_port_established() {
+    use rustbgpd_api::peer_types::SessionLifecycleEventType;
+    let mut h = harness(&["swp1"], &[("swp1", 7, true)]);
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    let key = swp1_key(2);
+    h.mgr
+        .note_unnumbered_session_state(&key, SessionState::OpenConfirm, SessionState::Established);
+    h.drain();
+    let retiring = h.mgr.allocate_session_id();
+    h.mgr.register_session(retiring, &key);
+    h.mgr.retiring_sessions.insert(retiring, key.clone());
+
+    h.mgr.handle_session_lifecycle_notification(
+        &rustbgpd_transport::SessionLifecycleNotification::StateChanged {
+            session_id: retiring,
+            role: rustbgpd_transport::SessionRole::Primary,
+            peer_addr: key.address,
+            peer_asn: None,
+            old: Some(SessionState::Established),
+            new: SessionState::Idle,
+            teardown_cause: Some("test cause".into()),
+        },
+    );
+
+    assert_eq!(h.drain(), []);
+    let row = h.mgr.session_event_history.back().unwrap();
+    assert_eq!(row.event_type, SessionLifecycleEventType::Lost);
+    assert_eq!(row.peer_label.as_deref(), Some(key.label().as_str()));
+    assert!(row.reason.ends_with("; test cause"), "{}", row.reason);
+}
+
 #[tokio::test]
 async fn an_address_change_replaces_the_peer_only_once_the_session_is_down() {
     let mut h = harness(&["swp1"], &[("swp1", 7, true)]);
