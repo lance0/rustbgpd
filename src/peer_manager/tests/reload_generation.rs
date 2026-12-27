@@ -1,5 +1,6 @@
 use super::*;
 
+mod event_dependencies;
 mod import_pairing_dynamic;
 mod import_repair;
 mod scoped_honor_identity;

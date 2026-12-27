@@ -1,8 +1,8 @@
-"""Documented FlowSpec refusal probes, run before any mutation.
+"""Documented FlowSpec refusal probes.
 
 Returns [(case, code, reason)]; code is the gRPC status or "OK"; reason is
 ErrorInfo.reason (domain rustbgpd) when sent, or the OK outcome / per-key code.
-Every probe is refused before mutation or reads only. Sources: docs/reference/
+Only the separate capacity fixture fills tables. Sources: docs/reference/
 api.md (FlowSpec injection, leased/guarded mutations, listings, read-back,
 paging) and proto comments.
 """
@@ -13,14 +13,18 @@ import rustbgpd_pb2 as pb
 V4, V6 = pb.ADDRESS_FAMILY_IPV4_FLOWSPEC, pb.ADDRESS_FAMILY_IPV6_FLOWSPEC
 VPN4, VPN6 = pb.ADDRESS_FAMILY_L3VPN_IPV4_FLOWSPEC, pb.ADDRESS_FAMILY_L3VPN_IPV6_FLOWSPEC
 
-def _reason(err):
+def _info(err):
     raw = dict(err.trailing_metadata() or ()).get("grpc-status-details-bin")
-    if not raw: return ""
+    if not raw: return None
     for d in status_pb2.Status.FromString(raw).details:
         if d.type_url.endswith("google.rpc.ErrorInfo"):
             info = error_details_pb2.ErrorInfo.FromString(d.value)
-            if info.domain == "rustbgpd": return info.reason
-    return ""
+            if info.domain == "rustbgpd": return info
+    return None
+
+def _reason(err):
+    info = _info(err)
+    return info.reason if info else ""
 
 def c(t, prefix="", value="", offset=0): return pb.FlowSpecComponent(type=t, prefix=prefix, value=value, offset=offset)
 def rule(comps=(), family=V4, actions=(), **kw): return pb.AddFlowSpecRequest(afi_safi=family, components=list(comps), actions=list(actions), **kw)
@@ -28,6 +32,62 @@ def vpn(comps, family=VPN4, **kw): return rule(comps, family, rd="65000:1", rout
 def dele(comps, family=V4, **kw): return pb.DeleteFlowSpecRequest(afi_safi=family, components=list(comps), **kw)
 rate = lambda v, f="traffic_rate": pb.FlowSpecAction(**{f: {"rate": v}})
 act = lambda field, **v: pb.FlowSpecAction(**{field: v})
+
+def check_limits(injection, events):
+    """Fill a disposable daemon. The lab already holds one session watch."""
+    seen = []
+
+    def check(case, call, reason, limit):
+        try:
+            call()
+        except grpc.RpcError as err:
+            info = _info(err)
+            assert err.code() == grpc.StatusCode.RESOURCE_EXHAUSTED, (case, err)
+            assert info and info.reason == reason and info.metadata.get("limit") == str(limit), (case, info)
+            seen.append((case, err.code().name, info.reason))
+        else:
+            raise AssertionError(f"{case}: unexpectedly admitted")
+
+    def watch():
+        return events.WatchEvents(pb.WatchEventsRequest(event_types=[11]), timeout=15)
+
+    streams = []
+    try:
+        for _ in range(63):
+            stream = watch()
+            streams.append(stream)
+            stream.initial_metadata()
+            assert stream.is_active()
+        check("watch-streams", lambda: next(watch()), "WATCH_EVENTS_STREAM_LIMIT", 64)
+    finally:
+        for stream in streams:
+            stream.cancel()
+
+    def add(owner, port):
+        req = pb.AddLeasedFlowSpecRequest(
+            rule=rule([c(1, "203.0.113.240/32"), c(4, value=f"={port}")]),
+            lease=pb.InjectionLease(owner=f"owner{owner}", lease_seconds=3600))
+        injection.AddLeasedFlowSpec(req, timeout=15)
+
+    for port in range(1, 16385):
+        add(0, port)
+    check("leased-keys", lambda: add(0, 16385), "LEASE_KEY_LIMIT", 16384)
+    for owner in range(1, 64):
+        add(owner, 16384 + owner)
+    check("live-owners", lambda: add(64, 16448), "LEASE_OWNER_LIMIT", 64)
+
+    def issue(owner):
+        injection.IssueMutationWindow(pb.IssueMutationWindowRequest(
+            owner=f"owner{owner}", window_seconds=120), timeout=15)
+
+    for owner in range(64):
+        for _ in range(64):
+            issue(owner)
+        if owner == 0:
+            check("owner-windows", lambda: issue(0), "OWNER_WINDOW_LIMIT", 64)
+    check("global-windows", lambda: issue(64), "GLOBAL_WINDOW_LIMIT", 4096)
+    check("both-window-limits", lambda: issue(0), "GLOBAL_WINDOW_LIMIT", 4096)
+    return seen
 
 def check_refusals(injection, rib):
     seen, failed = [], []

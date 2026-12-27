@@ -14,7 +14,9 @@ python "$driver" --replay "$dir/steps.json"
 python "$driver" --vendors
 ```
 
-Use `--bin-dir` for binaries outside `target/debug`. Each history starts an
+Use `--bin-dir` for binaries outside `target/debug`. Before the first history,
+a separate daemon with no connected peers fills each injection and watch
+limit and checks the status, reason, and limit metadata. Each history starts an
 isolated daemon with a private API socket and two loopback BGP receivers.
 The driver checks settled tables, not latency. It compares actual UPDATE
 bytes, selected, local and committed listings, export dispositions, a rotating

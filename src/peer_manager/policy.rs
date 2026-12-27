@@ -119,6 +119,57 @@ fn policy_sources<'a>(
     ]
 }
 
+/// The kind and name a reload event is counted under.
+fn event_target(event: &ConfigEvent) -> Option<(&str, &str)> {
+    Some(match event {
+        ConfigEvent::SetPolicy { name, .. } | ConfigEvent::DeletePolicy { name, .. } => {
+            ("policy", name)
+        }
+        ConfigEvent::SetNeighborSet { name, .. } | ConfigEvent::DeleteNeighborSet { name, .. } => {
+            ("neighbor_set", name)
+        }
+        ConfigEvent::SetPeerGroup { name, .. } => ("peer_group", name),
+        ConfigEvent::SetGlobalImportChain { .. } | ConfigEvent::ClearGlobalImportChain { .. } => {
+            ("import", "")
+        }
+        ConfigEvent::SetGlobalExportChain { .. } | ConfigEvent::ClearGlobalExportChain { .. } => {
+            ("export", "")
+        }
+        _ => return None,
+    })
+}
+
+/// The events whose policy or neighbor set `source` uses.
+fn used_events(
+    source: &PolicySource<'_>,
+    config: &Config,
+    targets: &BTreeMap<(&str, &str), usize>,
+    sets: bool,
+) -> Vec<usize> {
+    let mut events = Vec::new();
+    for name in source.names {
+        record_definition_work(1);
+        events.extend(targets.get(&("policy", name.as_str())));
+    }
+    if sets {
+        let named = source
+            .names
+            .iter()
+            .filter_map(|name| config.policy.definitions.get(name));
+        for statement in source
+            .inline
+            .iter()
+            .chain(named.flat_map(|p| &p.statements))
+        {
+            record_definition_work(1);
+            if let Some(name) = &statement.match_neighbor_set {
+                events.extend(targets.get(&("neighbor_set", name.as_str())));
+            }
+        }
+    }
+    events
+}
+
 struct PolicyNeighborIndex<'a> {
     addressed: BTreeMap<(&'a str, Option<&'a str>), &'a crate::config::Neighbor>,
     interface_only: BTreeMap<&'a str, &'a crate::config::Neighbor>,
@@ -7295,7 +7346,7 @@ impl PeerManager {
                 error @ (RibCommandError::Internal(_)
                 | RibCommandError::FailedPrecondition(..)
                 | RibCommandError::PreconditionFailed(_)
-                | RibCommandError::ResourceExhausted(_)),
+                | RibCommandError::ResourceExhausted(..)),
             )) => Err(DatasetRefreshFailure::Ambiguous(format!(
                 "dataset export re-evaluation: {error}"
             ))),
@@ -8436,15 +8487,17 @@ impl PeerManager {
         }
     }
 
-    /// Match committed work to catalog entries in one pass over the peers.
+    /// Group and global assignment events describe committed installs.
+    /// Definition and set events also include dependencies that went away.
     /// Each target stores the last peer ordinal counted, so repeated names,
-    /// two directions and a simultaneous session edit count only once.
+    /// two directions and both generations count one neighbor once.
     pub(super) fn reload_event_counts(
         &self,
         prior: &Config,
         events: &[ConfigEvent],
         installs: &BTreeSet<PeerKey>,
         sessions: &BTreeSet<PeerKey>,
+        displaced: &BTreeMap<PeerKey, Option<String>>,
     ) -> Vec<usize> {
         let mut counts = vec![0; events.len()];
         if events.is_empty() {
@@ -8453,86 +8506,91 @@ impl PeerManager {
         let mut targets = BTreeMap::new();
         let mut sets = false;
         for (index, event) in events.iter().enumerate() {
-            let key = match event {
-                ConfigEvent::SetPolicy { name, .. } => ("policy", name.as_str()),
-                ConfigEvent::SetNeighborSet { name, .. } => {
-                    sets = true;
-                    ("neighbor_set", name.as_str())
-                }
-                ConfigEvent::SetPeerGroup { name, .. } => ("peer_group", name.as_str()),
-                ConfigEvent::SetGlobalImportChain { .. }
-                | ConfigEvent::ClearGlobalImportChain { .. } => ("import", ""),
-                ConfigEvent::SetGlobalExportChain { .. }
-                | ConfigEvent::ClearGlobalExportChain { .. } => ("export", ""),
-                // Removed objects have no installed references. A detachment
-                // belongs to the assignment that replaced them.
-                _ => continue,
+            record_definition_work(1);
+            let Some(key) = event_target(event) else {
+                continue;
             };
+            sets |= key.0 == "neighbor_set";
             targets.insert(key, index);
         }
         let mut last = vec![None; events.len()];
-        let config = &self.current_config;
-        let neighbors = PolicyNeighborIndex::new(config);
+        let next = &self.current_config;
+        let records = [prior, next].map(PolicyNeighborIndex::new);
+        // A group or global chain is looked up once, not once per member.
+        let mut inherited = BTreeMap::new();
         for (ordinal, key) in installs.union(sessions).enumerate() {
-            let Some(managed) = self.peers.get(key) else {
-                continue;
-            };
-            let mut count = |kind: &str, name: &str| {
-                if let Some(&index) = targets.get(&(kind, name))
-                    && last[index].replace(ordinal) != Some(ordinal)
-                {
+            let managed = self.peers.get(key);
+            let mut count = |index: usize| {
+                if last[index].replace(ordinal) != Some(ordinal) {
                     counts[index] += 1;
                 }
             };
-            let group_name = managed.peer_group.as_deref();
-            let neighbor = neighbors.record(key);
-            if let Some(name) = group_name
+            let [old, neighbor] = records.each_ref().map(|index| index.record(key));
+            let dynamic_group = managed
+                .filter(|m| m.is_dynamic)
+                .map(|m| m.peer_group.as_deref());
+            let old_group = (old.as_deref().map(|n| n.peer_group.as_deref()))
+                .or_else(|| displaced.get(key).map(Option::as_deref))
+                .or(dynamic_group);
+            // None for a removed neighbor. The session of a deleted interface-only
+            // neighbor still runs.
+            let new_group = (neighbor.as_deref().map(|n| n.peer_group.as_deref()))
+                .filter(|_| managed.is_some())
+                .or(dynamic_group);
+            let group_event = new_group
+                .flatten()
+                .and_then(|name| targets.get(&("peer_group", name)));
+            if let Some(&index) = group_event
                 && sessions.contains(key)
-                && targets.contains_key(&("peer_group", name))
                 && neighbor
                     .as_deref()
-                    .is_none_or(|n| crate::config::group_changes_session(prior, config, n))
+                    .is_none_or(|n| crate::config::group_changes_session(prior, next, n))
             {
-                count("peer_group", name);
+                count(index);
             }
             if !installs.contains(key) {
                 continue;
             }
-            let group = group_name.and_then(|name| config.peer_groups.get(name));
-            let [import, export] = policy_sources(neighbor.as_deref(), group, config);
-            if let (Some(name), Some(group)) = (group_name, group) {
-                let old = prior.peer_groups.get(name);
-                if old.is_none_or(|old| {
-                    (import.inherits_group
-                        && (old.import_policy_chain != group.import_policy_chain
-                            || old.import_policy != group.import_policy))
-                        || (export.inherits_group
-                            && (old.export_policy_chain != group.export_policy_chain
-                                || old.export_policy != group.export_policy))
-                }) {
-                    count("peer_group", name);
+            for (config, record, group) in [
+                (prior, old.as_deref(), old_group),
+                (next, neighbor.as_deref(), new_group),
+            ] {
+                let Some(group) = group else { continue };
+                let is_next = std::ptr::eq(config, next);
+                let settings = group.and_then(|name| config.peer_groups.get(name));
+                let sources = policy_sources(record, settings, config);
+                if is_next
+                    && let (Some(&index), Some(name), Some(new)) = (group_event, group, settings)
+                    && prior.peer_groups.get(name).is_none_or(|old| {
+                        (sources[0].inherits_group
+                            && (old.import_policy_chain != new.import_policy_chain
+                                || old.import_policy != new.import_policy))
+                            || (sources[1].inherits_group
+                                && (old.export_policy_chain != new.export_policy_chain
+                                    || old.export_policy != new.export_policy))
+                    })
+                {
+                    count(index);
                 }
-            }
-            for (direction, source) in [("import", import), ("export", export)] {
-                if source.inherits_global {
-                    count(direction, "");
-                }
-                for name in source.names {
-                    count("policy", name);
-                }
-                if sets {
-                    let named = source
-                        .names
-                        .iter()
-                        .filter_map(|name| config.policy.definitions.get(name));
-                    for statement in source
-                        .inline
-                        .iter()
-                        .chain(named.flat_map(|p| &p.statements))
+                for (direction, source) in ["import", "export"].into_iter().zip(sources) {
+                    if is_next
+                        && source.inherits_global
+                        && let Some(&index) = targets.get(&(direction, ""))
                     {
-                        if let Some(name) = &statement.match_neighbor_set {
-                            count("neighbor_set", name);
-                        }
+                        count(index);
+                    }
+                    let direct;
+                    let used = if source.inherits_group {
+                        let group = group.filter(|_| !source.inherits_global);
+                        inherited
+                            .entry((is_next, direction, group.map(str::to_owned)))
+                            .or_insert_with(|| used_events(&source, config, &targets, sets))
+                    } else {
+                        direct = used_events(&source, config, &targets, sets);
+                        &direct
+                    };
+                    for &index in used {
+                        count(index);
                     }
                 }
             }

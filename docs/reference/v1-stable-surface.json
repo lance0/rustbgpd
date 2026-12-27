@@ -203,6 +203,13 @@
   },
   "grpc": {
     "proto": "proto/rustbgpd.proto",
+    "resource_exhausted_reasons": [
+      "GLOBAL_WINDOW_LIMIT",
+      "LEASE_KEY_LIMIT",
+      "LEASE_OWNER_LIMIT",
+      "OWNER_WINDOW_LIMIT",
+      "WATCH_EVENTS_STREAM_LIMIT"
+    ],
     "stable_method_sets": [
       {"service": "GlobalService", "methods": ["GetGlobal"], "signature_sha256": "8a308253bef28e75326be5eeac7554554b51d950ea5e52dd9dd8e4b1afdd6a56", "message_graph_sha256": "0267e79638d435cc64c7d39a73d78a913b494b96ce4144cc1ba5f3be43a6fe2a"},
       {"service": "ConfigService", "methods": ["DiffRuntimeConfig", "PlanConfigTransaction", "ApplyConfigTransaction", "ConfirmConfigTransaction", "AbortConfigTransaction", "GetConfigTransactionStatus", "GetEffectiveConfig"], "signature_sha256": "492da5fb3c49fbea39162a43b48b8184ea73554a313eab1abcbbe55b69938fb2", "message_graph_sha256": "012e55e57bbce378e414950a24d3bb562975ef8ff98f9260b90a1907bda62841"},

@@ -253,7 +253,9 @@ pub struct PolicyEvent {
     /// render as `address%interface`, matching lifecycle events so streams
     /// correlate.
     pub peer_label: Option<String>,
-    /// Number of currently managed peers the runtime mutation touched.
+    /// Distinct affected peers. On a generation-route reload, policies and
+    /// neighbor sets include dependencies from both generations, including
+    /// removed neighbors.
     pub affected_peer_count: usize,
     /// Event time in Unix epoch milliseconds, captured when the event is
     /// built.

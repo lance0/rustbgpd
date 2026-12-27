@@ -953,6 +953,7 @@ def check_operator_names(inventory, services, definitions, methods, text):
     for name in message_graph_names(rows, graph):
         if graph[name].startswith("message "):
             api.update(re.findall(r"\b(\w+)\s*=\s*\d+", graph[name]))
+    api.update(inventory["grpc"]["resource_exhausted_reasons"])
     require("docs/reference/api.md", api)
     keys = (key for item in inventory["config"]["stable_fields"] for key in item["fields"])
     require("docs/reference/configuration.md", keys)

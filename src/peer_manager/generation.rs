@@ -1025,9 +1025,14 @@ impl PeerManager {
             }
         }
 
-        // 6. Additions.
+        // 6. Additions. A displaced dynamic member's accepting group is
+        // not recoverable from either static neighbor catalog.
+        let mut displaced = BTreeMap::new();
         for config in resolved.add {
             let peer = PeerKey::new(config.address, config.interface.clone());
+            if let Some(member) = self.peers.get(&peer) {
+                displaced.insert(peer.clone(), member.peer_group.clone());
+            }
             applied.ended_members.insert(peer.clone());
             if let Err(error) = self.add_peer(config, false).await {
                 return self
@@ -1133,6 +1138,13 @@ impl PeerManager {
         // Retirement pins protect old readers, not installs of new policy.
         // Replacements and additions take their final chains on session creation.
         after_policy_step.retain(|key| !resolved.retiring.contains(key));
+        // Removed neighbors count for the policies they used. The session of a
+        // deleted interface-only neighbor ends only after this commit.
+        after_policy_step.extend(resolved.retiring.into_iter().filter(|key| {
+            self.peers.get(key).is_none_or(|managed| {
+                !managed.is_dynamic && self.current_config.neighbor_record(key).is_none()
+            })
+        }));
         for config in applied.reshape_priors.iter().flatten() {
             let key = PeerKey::new(config.address, config.interface.clone());
             sessions.insert(key.clone());
@@ -1146,7 +1158,12 @@ impl PeerManager {
                 .into_iter()
                 .map(|(config, _)| PeerKey::new(config.address, config.interface)),
         );
-        self.publish_reload_generation_events(&prior_config, &after_policy_step, &sessions);
+        self.publish_reload_generation_events(
+            &prior_config,
+            &after_policy_step,
+            &sessions,
+            &displaced,
+        );
         ReloadGenerationOutcome::Applied(receipt)
     }
 
@@ -1632,6 +1649,7 @@ impl PeerManager {
         prior: &Config,
         installs: &BTreeSet<PeerKey>,
         sessions: &BTreeSet<PeerKey>,
+        displaced: &BTreeMap<PeerKey, Option<String>>,
     ) {
         let next = &self.current_config;
         let policy = crate::config::diff_policy(&prior.policy, &next.policy);
@@ -1710,7 +1728,7 @@ impl PeerManager {
                 ack: None,
             });
         }
-        let counts = self.reload_event_counts(prior, &events, installs, sessions);
+        let counts = self.reload_event_counts(prior, &events, installs, sessions, displaced);
         for (event, count) in events.iter().zip(counts) {
             self.publish_policy_config_event(event, count);
         }

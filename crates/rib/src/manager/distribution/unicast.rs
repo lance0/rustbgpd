@@ -3751,28 +3751,6 @@ impl RibManager {
     }
 }
 
-/// Map an ADR-0141 or ADR-0144 lease table rejection to its command error.
-pub(in crate::manager) fn lease_rejection(
-    rejection: crate::injection_lease::LeaseRejection,
-) -> RibCommandError {
-    use crate::injection_lease::{LeaseConflict, LeaseRejection};
-    match rejection {
-        LeaseRejection::OwnerCap => RibCommandError::ResourceExhausted(format!(
-            "at most {} owners can hold a live injection lease",
-            crate::injection_lease::MAX_LIVE_OWNERS
-        )),
-        LeaseRejection::WindowCap => RibCommandError::ResourceExhausted(format!(
-            "at most {} live mutation windows per owner, {} in total",
-            crate::injection_lease::MAX_LIVE_WINDOWS_PER_OWNER,
-            crate::injection_lease::MAX_LIVE_WINDOWS
-        )),
-        LeaseRejection::WindowNotLive => RibCommandError::FailedPrecondition(
-            LeaseConflict::WindowNotLive,
-            "the mutation window is not live for this owner".to_string(),
-        ),
-    }
-}
-
 /// Outbound Add-Path keys for one prefix.
 ///
 /// RFC 7911 path identifiers only distinguish paths; the peer chooses among

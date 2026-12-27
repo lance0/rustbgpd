@@ -81,7 +81,7 @@ pub(in crate::manager) use export_memo::{
     ExportAdmission, ExportIntern, ExportMemo, PrestageBuffers, TypedExport,
 };
 pub(in crate::manager) use unicast::{
-    AddPathKeys, blackholing, exact_exportable, lease_rejection, multipath_candidate_suppressed,
+    AddPathKeys, blackholing, exact_exportable, multipath_candidate_suppressed,
 };
 
 /// The session a received UPDATE came from, for the VPN and labeled

@@ -17,14 +17,14 @@ use crate::server::read_only_rejection;
 use rustbgpd_rib::AttrSet;
 use rustbgpd_rib::injection_lease::{
     GUARDED_OWNER_PREFIX, GuardedFence, InjectedKey, InjectedKeyCursor, InjectionLeases,
-    LeaseConflict, LeaseGeneration, LeaseRejection, LeasedKeyRow, LeasedKeysPage, LeasedKeysResume,
-    MAX_LIVE_OWNERS, MAX_LIVE_WINDOWS, MAX_LIVE_WINDOWS_PER_OWNER, MutationWindowId, guarded_owner,
-    validate_lease, validate_owner, validate_window,
+    LeaseConflict, LeaseGeneration, LeasedKeyRow, LeasedKeysPage, LeasedKeysResume,
+    MAX_KEYS_PER_OWNER, MAX_LIVE_OWNERS, MAX_LIVE_WINDOWS, MAX_LIVE_WINDOWS_PER_OWNER,
+    MutationWindowId, guarded_owner, validate_lease, validate_owner, validate_window,
 };
 use rustbgpd_rib::manager::{LOCAL_ROUTE_EXPORT_MAX_KEYS, ROUTE_QUERY_MAX_PAGE_SIZE};
 use rustbgpd_rib::update::{
-    ExportDestination, PeerRouteExport, RouteExportCursor, RouteExportDisposition, RouteExportPage,
-    RouteExportPageError, RouteExportVersion,
+    ExportDestination, InjectionLimit, PeerRouteExport, RouteExportCursor, RouteExportDisposition,
+    RouteExportPage, RouteExportPageError, RouteExportVersion,
 };
 use rustbgpd_rib::{
     EvpnRibRoute, FlowSpecRoute, InjectOutcome, LocalEvpnOrigin, ReplayComplete, RibCommandError,
@@ -257,23 +257,6 @@ fn parse_window(window: Option<proto::MutationWindow>) -> Result<MutationWindowI
 fn parse_revision(revision: u64) -> Result<NonZeroU64, Status> {
     NonZeroU64::new(revision)
         .ok_or_else(|| Status::invalid_argument("admission_revision must be nonzero"))
-}
-
-/// The status of a refused lease-table operation.
-fn lease_rejection_status(rejection: LeaseRejection) -> Status {
-    match rejection {
-        LeaseRejection::WindowCap => Status::resource_exhausted(format!(
-            "at most {MAX_LIVE_WINDOWS_PER_OWNER} live mutation windows per owner, \
-             {MAX_LIVE_WINDOWS} in total"
-        )),
-        LeaseRejection::OwnerCap => Status::resource_exhausted(format!(
-            "at most {MAX_LIVE_OWNERS} owners can hold a live injection lease"
-        )),
-        LeaseRejection::WindowNotLive => lease_conflict_status(
-            LeaseConflict::WindowNotLive,
-            "the mutation window is not live for this owner".to_string(),
-        ),
-    }
 }
 
 /// Audit summary of a guarded call: the stored guarded owner, plus the
@@ -910,14 +893,15 @@ pub(crate) struct RpcStatus {
     pub(crate) details: Vec<prost_types::Any>,
 }
 
-/// `google.rpc.ErrorInfo` without `metadata`, which a lease conflict leaves
-/// empty.
+/// `google.rpc.ErrorInfo`. Only resource limits populate `metadata`.
 #[derive(Clone, PartialEq, prost::Message)]
 pub(crate) struct ErrorInfo {
     #[prost(string, tag = "1")]
     pub(crate) reason: String,
     #[prost(string, tag = "2")]
     pub(crate) domain: String,
+    #[prost(map = "string, string", tag = "3")]
+    metadata: std::collections::HashMap<String, String>,
 }
 
 /// `FAILED_PRECONDITION` for an ADR-0141 ownership or generation refusal,
@@ -941,11 +925,30 @@ pub(crate) fn walk_invalidated(message: impl Into<String>) -> Status {
 /// The detail repeats the message, and standard clients refuse the detail when
 /// the two differ, so a long message is cut here for both.
 pub(crate) fn status_with_reason(code: tonic::Code, reason: &str, message: String) -> Status {
+    status_with_metadata(code, reason, message, std::collections::HashMap::new())
+}
+
+pub(crate) fn limit_exhausted(reason: &str, limit: usize, message: String) -> Status {
+    status_with_metadata(
+        tonic::Code::ResourceExhausted,
+        reason,
+        message,
+        [("limit".to_string(), limit.to_string())].into(),
+    )
+}
+
+fn status_with_metadata(
+    code: tonic::Code,
+    reason: &str,
+    message: String,
+    metadata: std::collections::HashMap<String, String>,
+) -> Status {
     use prost::Message as _;
     let message = crate::authz_runtime::cut_error_message(message);
     let info = ErrorInfo {
         reason: reason.to_string(),
         domain: LEASE_ERROR_DOMAIN.to_string(),
+        metadata,
     };
     let details = RpcStatus {
         code: code as i32,
@@ -966,7 +969,17 @@ fn map_rib_command_error(operation: &str, error: RibCommandError) -> Status {
             lease_conflict_status(conflict, message)
         }
         RibCommandError::PreconditionFailed(message) => Status::failed_precondition(message),
-        RibCommandError::ResourceExhausted(message) => Status::resource_exhausted(message),
+        RibCommandError::ResourceExhausted(resource, message) => {
+            let (reason, limit) = match resource {
+                InjectionLimit::Owners => ("LEASE_OWNER_LIMIT", MAX_LIVE_OWNERS),
+                InjectionLimit::KeysPerOwner => ("LEASE_KEY_LIMIT", MAX_KEYS_PER_OWNER),
+                InjectionLimit::WindowsPerOwner => {
+                    ("OWNER_WINDOW_LIMIT", MAX_LIVE_WINDOWS_PER_OWNER)
+                }
+                InjectionLimit::Windows => ("GLOBAL_WINDOW_LIMIT", MAX_LIVE_WINDOWS),
+            };
+            limit_exhausted(reason, limit, message)
+        }
         RibCommandError::Internal(message) => Status::internal(format!("{operation}: {message}")),
     }
 }
@@ -1507,7 +1520,7 @@ impl proto::injection_service_server::InjectionService for InjectionService {
         let (window, lifetime) = self
             .leases
             .issue_window(&req.owner, req.window_seconds)
-            .map_err(lease_rejection_status)?;
+            .map_err(|error| map_rib_command_error("IssueMutationWindow", error.into()))?;
         if let Some(audit) = request.extensions().get::<GrpcAuditHandle>() {
             audit.set_summary(guarded_summary(&req.owner, Some(window), None, None));
         }
@@ -3099,6 +3112,18 @@ pub(crate) fn parse_route_target(s: &str) -> Result<ExtendedCommunity, Status> {
 /// client reads it.
 #[cfg(test)]
 pub(crate) fn error_info_reason(status: &Status, code: tonic::Code) -> String {
+    error_info(status, code).reason
+}
+
+#[cfg(test)]
+pub(crate) fn assert_limit(status: &Status, reason: &str, limit: &str) {
+    let info = error_info(status, tonic::Code::ResourceExhausted);
+    assert_eq!(info.reason, reason);
+    assert_eq!(info.metadata.get("limit").map(String::as_str), Some(limit));
+}
+
+#[cfg(test)]
+fn error_info(status: &Status, code: tonic::Code) -> ErrorInfo {
     use prost::Message as _;
     assert_eq!(status.code(), code, "{status:?}");
     let details = RpcStatus::decode(status.details()).expect("google.rpc.Status");
@@ -3110,7 +3135,7 @@ pub(crate) fn error_info_reason(status: &Status, code: tonic::Code) -> String {
     assert_eq!(any.type_url, "type.googleapis.com/google.rpc.ErrorInfo");
     let info = ErrorInfo::decode(any.value.as_slice()).expect("google.rpc.ErrorInfo");
     assert_eq!(info.domain, "rustbgpd");
-    info.reason
+    info
 }
 
 #[cfg(test)]
@@ -8856,6 +8881,57 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn guarded_add_reports_the_live_owner_limit() {
+        let rig = GuardedRig::start();
+        for i in 0..MAX_LIVE_OWNERS {
+            let owner = format!("owner{i}");
+            let window = rig.window(&owner).await;
+            rig.add(&format!("={}", i + 1), 0.0, &owner, Some(window), 1)
+                .await
+                .unwrap();
+        }
+        let window = rig.window("late").await;
+        let error = rig
+            .add("=443", 0.0, "late", Some(window), 1)
+            .await
+            .unwrap_err();
+        assert_limit(&error, "LEASE_OWNER_LIMIT", "64");
+        rig.stop().await;
+    }
+
+    #[test]
+    fn key_limit_is_distinct_from_the_owner_limit() {
+        let error = RibCommandError::ResourceExhausted(
+            InjectionLimit::KeysPerOwner,
+            "no space".to_string(),
+        );
+        assert_limit(
+            &map_rib_command_error("AddLeasedFlowSpec", error),
+            "LEASE_KEY_LIMIT",
+            "16384",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mutation_windows_report_the_global_limit() {
+        let rig = GuardedRig::start();
+        for i in 0..MAX_LIVE_WINDOWS {
+            rig.window(&format!("owner{}", i / MAX_LIVE_WINDOWS_PER_OWNER))
+                .await;
+        }
+        let error = rig
+            .svc
+            .issue_mutation_window(Request::new(proto::IssueMutationWindowRequest {
+                owner: "late".into(),
+                window_seconds: 30,
+            }))
+            .await
+            .unwrap_err();
+        assert_limit(&error, "GLOBAL_WINDOW_LIMIT", "4096");
+        rig.stop().await;
+    }
+
     /// Every ADR-0144 §1 definitive refusal of the four guarded RPCs, at the
     /// API boundary, against a real RIB: `INVALID_ARGUMENT` for malformed
     /// input, `FAILED_PRECONDITION` with `WINDOW_NOT_LIVE`,
@@ -9092,7 +9168,7 @@ mod tests {
             issue("ctl", 30).await.unwrap();
         }
         let exhausted = issue("ctl", 30).await.unwrap_err();
-        assert_eq!(exhausted.code(), tonic::Code::ResourceExhausted);
+        assert_limit(&exhausted, "OWNER_WINDOW_LIMIT", "64");
 
         // An absent rule is NOT_PRESENT; the guarded rule deletes at its
         // revision.

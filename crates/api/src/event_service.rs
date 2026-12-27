@@ -99,13 +99,17 @@ pub(crate) fn dataplane_event_broadcaster() -> DataplaneEventBroadcaster {
     Arc::new(Mutex::new(None))
 }
 
+const MAX_WATCH_EVENTS_STREAMS: usize = 64;
+
 /// One admission pool across all listeners and supervised server runs.
 #[derive(Clone)]
 pub struct WatchEventSlots(Arc<tokio::sync::Semaphore>);
 
 impl Default for WatchEventSlots {
     fn default() -> Self {
-        Self(Arc::new(tokio::sync::Semaphore::new(64)))
+        Self(Arc::new(tokio::sync::Semaphore::new(
+            MAX_WATCH_EVENTS_STREAMS,
+        )))
     }
 }
 
@@ -304,7 +308,13 @@ impl EventService {
             .0
             .clone()
             .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("all 64 WatchEvents streams are in use"))?;
+            .map_err(|_| {
+                crate::injection_service::limit_exhausted(
+                    "WATCH_EVENTS_STREAM_LIMIT",
+                    MAX_WATCH_EVENTS_STREAMS,
+                    format!("all {MAX_WATCH_EVENTS_STREAMS} WatchEvents streams are in use"),
+                )
+            })?;
 
         let route_stream: Pin<Box<dyn Stream<Item = Result<proto::BgpEvent, Status>> + Send>> =
             if filter.wants_route_events() {
@@ -884,7 +894,7 @@ mod tests {
         let Err(status) = listener.watch_events(route()).await else {
             panic!("pending admission did not count against the limit");
         };
-        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        crate::injection_service::assert_limit(&status, "WATCH_EVENTS_STREAM_LIMIT", "64");
         drop(pending);
         drop(held);
         assert_eq!(events.receiver_count(), 63);
@@ -892,7 +902,7 @@ mod tests {
         let Err(status) = listener.watch_events(route()).await else {
             panic!("admitted a 65th stream");
         };
-        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        crate::injection_service::assert_limit(&status, "WATCH_EVENTS_STREAM_LIMIT", "64");
         drop(streams.pop());
         drop(
             within_test_deadline(listener.watch_slots.0.acquire())

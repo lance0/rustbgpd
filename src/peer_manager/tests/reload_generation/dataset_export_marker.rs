@@ -102,7 +102,10 @@ impl Dispatch {
                 rustbgpd_rib::injection_lease::LeaseConflict::KeyUnowned,
                 failure,
             ),
-            Self::ResourceExhausted => RibCommandError::ResourceExhausted(failure),
+            Self::ResourceExhausted => RibCommandError::ResourceExhausted(
+                rustbgpd_rib::update::InjectionLimit::Owners,
+                failure,
+            ),
             Self::Dropped => return,
             Self::Closed | Self::Full | Self::FreedAtDeadline => {
                 panic!("FIXTURE: {self:?} must not be sent")
