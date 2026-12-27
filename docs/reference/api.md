@@ -4017,7 +4017,21 @@ fields are removed, and their numbers and names are reserved.
 | `NotificationEvent.event_type` | `BGP_EVENT_TYPE_NOTIFICATION_SENT` when the local writer accepts the frame (not confirmation of delivery), or `BGP_EVENT_TYPE_NOTIFICATION_RECEIVED` when the peer sends it. Live only. |
 | `SessionEvent.session_role`, `NotificationEvent.session_role` | `primary` for the managed session (including a candidate after promotion commits), `inbound_candidate` for a candidate before promotion. Lifecycle state changes and max-prefix warnings carry the role; peer added, removed, enabled and disabled events leave it empty. NOTIFICATION events always carry the source session's role. |
 | `PolicyEvent.event_type`, `PolicyEvent.target_type` | Always `BGP_EVENT_TYPE_POLICY_CHANGED`. `target_type` identifies the edited object: `policy`, `neighbor_set`, `peer_group`, `global_import_chain`, `global_export_chain`, `neighbor_import_chain`, `neighbor_export_chain`, or `neighbor_peer_group`. A neighbor-scoped target can be `interface NAME` without a peer address. |
-| `PolicyEvent.affected_peer_count` | A count of peers, not routes. Direct edits count the peers in the applied policy or peer-group update; a batch of policy definitions counts installed dependents separately for each definition. A reload generation repeats its policy-update count on every catalog event: it is not a per-object count and must not be summed. A peer-group edit can omit members reset by a purge or updated separately. Zero is a reported count, not an absent value; the wire count saturates at 4,294,967,295. |
+| `PolicyEvent.affected_peer_count` | Distinct managed neighbors whose policy or session the named edit updated, not routes or update steps. Zero means none. The wire count saturates at 4,294,967,295. |
+
+A policy or neighbor-set event counts the neighbors that took a chain using
+that definition or set, including inherited references. A global chain event
+counts peers that took that direction's global assignment or its removal;
+a neighbor chain or group assignment counts only the named neighbor. A
+peer-group event counts members updated in place, replaced, added with the
+group's settings or signaled to reset. Bound interface members count when
+their policy changes; unbound ports and members left on their old settings
+do not. A deletion with no remaining users reports zero.
+
+Each event counts a neighbor once, even if both directions changed or the
+same edit updated policy and reset the session. One neighbor can appear in
+several events. Do not sum the counts to get a reload total. A reset signal
+does not confirm that the peer has reconnected.
 
 ### Watch unified events
 

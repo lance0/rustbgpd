@@ -106,7 +106,7 @@ async fn check_catalog(harness: &mut GenerationHarness) {
     assert_eq!(event.operation, "delete");
     assert_eq!(event.target_type, "policy");
     assert_eq!(event.target, "spare");
-    assert_eq!(event.affected_peer_count, 2);
+    assert_eq!(event.affected_peer_count, 0, "spare has no users");
     assert_eq!(harness.mgr.current_config, projected);
     assert_installed(harness, 10);
     for (ip, expected) in [(FIRST, "committed"), (SECOND, "unchanged")] {
@@ -206,7 +206,7 @@ async fn unused_catalog_deletion_preserves_hot_permit_identity() {
                 event.operation,
                 event.affected_peer_count
             ),
-            (name, "delete", 2)
+            (name, "delete", 0)
         );
         assert!(!get_policy_exists(&mut harness.mgr, name).await);
     }

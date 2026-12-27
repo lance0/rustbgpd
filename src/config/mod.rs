@@ -5183,6 +5183,25 @@ fn resolved_session_change(
     )
 }
 
+/// Hold the member's own settings fixed. A simultaneous member edit can
+/// replace the session even when it overrides every changed group knob.
+pub(crate) fn group_changes_session(old: &Config, new: &Config, member: &Neighbor) -> bool {
+    let settings = |config: &Config| {
+        config.resolve_neighbor_pinned_with_store(
+            member,
+            false,
+            None,
+            resolution::LinkLocalScopeMode::Retain(Some(0)),
+        )
+    };
+    match (settings(old), settings(new)) {
+        (Ok(before), Ok(after)) => resolved_session_change(&before, &after).is_some(),
+        // A new group or settings incompatible with the old group cannot
+        // supply the committed session under the previous configuration.
+        _ => true,
+    }
+}
+
 /// Take over the settings a session reads when it next starts, so that a
 /// comparison does not see a session change in them.
 pub(crate) fn take_next_session_settings(

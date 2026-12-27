@@ -408,6 +408,51 @@ async fn a_collision_loser_does_not_name_the_members_as() {
     }
 }
 
+#[tokio::test]
+async fn direct_group_edit_counts_a_purged_range_member_once() {
+    for overlap in [true, false] {
+        let mut config = range_config("permit-all");
+        config
+            .peer_groups
+            .get_mut("edge")
+            .unwrap()
+            .route_server_client = Some(true);
+        let (mut f, socket) = Box::pin(range_client(config)).await;
+        let original = crate::policy_admin::config_peer_group_to_api(
+            &f.mgr.current_config.peer_groups["edge"],
+        );
+        let mut with_discard = original.clone();
+        with_discard.discard_path_attributes = vec![4];
+        let edit = |definition| OwnedCatalogMutation::SetPeerGroup {
+            name: "edge".into(),
+            definition: Box::new(definition),
+        };
+        let mut next = if overlap {
+            // With no readmitting range, this edit advances the catalog but leaves
+            // the session running its original discard list. Restore admission.
+            f.mgr.delete_dynamic_range("127.0.0.0/24").unwrap();
+            mutate(&mut f, edit(with_discard)).await;
+            f.mgr
+                .add_dynamic_range("127.0.0.0/24".into(), "edge".into(), SOURCE_ASN, None)
+                .unwrap();
+            original
+        } else {
+            with_discard
+        };
+        next.export_policy_chain = vec!["deny-target".into()];
+        let before = f.mgr.peers[&key(SOURCE)].export_policy.clone();
+        let mut events = f.mgr.policy_events_tx.subscribe();
+        mutate(&mut f, edit(next)).await;
+        assert_eq!(f.mgr.peers[&key(SOURCE)].export_policy != before, overlap);
+        ended(socket).await;
+        let event = events.try_recv().unwrap();
+        assert_eq!(event.target_type, "peer_group");
+        assert_eq!(event.target, "edge");
+        assert_eq!(event.affected_peer_count, 1, "policy overlap: {overlap}");
+        f.rib_task.abort();
+    }
+}
+
 /// A reload that changes the discard list resets a member whose range an
 /// earlier change narrowed. Until the old session ends, queries name the
 /// range that accepted it.
@@ -431,6 +476,7 @@ async fn a_reload_resets_a_member_of_a_narrowed_range() {
         crate::config::classify_sighup_reload(families),
         crate::config::SighupReloadRoute::Generation
     );
+    let mut events = f.mgr.policy_events_tx.subscribe();
     let actions = plan_reload_peer_actions(&f.mgr.current_config, &config).unwrap();
     let reload =
         f.mgr
@@ -443,6 +489,9 @@ async fn a_reload_resets_a_member_of_a_narrowed_range() {
     let info = f.mgr.get_peer_info(&key(SOURCE)).await.unwrap();
     assert_eq!(info.accepted_dynamic_range.unwrap().prefix_len, 24);
     ended(socket).await;
+    let event = events.try_recv().unwrap();
+    assert_eq!(event.target, "edge");
+    assert_eq!(event.affected_peer_count, 1);
     f.rib_task.abort();
 }
 
