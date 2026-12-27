@@ -1,9 +1,9 @@
 //! Keep published numeric schema bounds in sync with daemon validation.
 //!
-//! Check explicit ranges on direct `$defs` properties with a minimum.
-//! This is a consistency check, not an inventory: bounds missing from
-//! the schema, nested item and union bounds, and the integer types
-//! listed in `TYPE_ONLY` are outside this walk.
+//! Check explicit ranges on direct `$defs` properties, array `items`,
+//! and `anyOf` integer branches with a minimum. This is a consistency
+//! check, not an inventory: bounds missing from the schema and the
+//! integer types listed in `TYPE_ONLY` are outside this walk.
 
 use super::*;
 
@@ -153,9 +153,18 @@ fn config_for(definition: &str, field: &str, value: i64) -> Option<String> {
         ("Neighbor" | "PeerGroupConfig", "gr_restart_time") => {
             neighbor_or_group(definition, &format!("graceful_restart = false\n{line}"))
         }
-        ("Neighbor" | "PeerGroupConfig", "gr_eor_grace_time") => neighbor_or_group(
+        ("Neighbor", "remote_asn") => {
+            valid_toml().replacen("remote_asn = 65002", &format!("remote_asn = {value}"), 1)
+        }
+        ("Neighbor", "gr_eor_grace_time") => neighbor_lines(&format!(
+            "graceful_restart = true\ngr_restart_time = 4095\n{line}"
+        )),
+        ("PeerGroupConfig", "gr_eor_grace_time") => {
+            group_lines(&format!("graceful_restart = true\n{line}"))
+        }
+        ("Neighbor" | "PeerGroupConfig", "discard_path_attributes") => neighbor_or_group(
             definition,
-            &format!("graceful_restart = true\ngr_restart_time = 4095\n{line}"),
+            &format!("route_server_client = true\ndiscard_path_attributes = [{value}]"),
         ),
         (
             "Neighbor" | "PeerGroupConfig",
@@ -358,6 +367,15 @@ fn config_for(definition: &str, field: &str, value: i64) -> Option<String> {
              metric = 100\nfamilies = [\"ipv4_unicast\"]\n{line}\n",
             valid_toml()
         ),
+        ("EthernetSegmentConfig", "member_vnis") => format!(
+            "{}\n[[evpn_instances]]\nvni = {}\nrd = \"65000:100\"\n\
+             route_targets = [\"65000:100\"]\nlocal_vtep_ip = \"10.0.0.100\"\n\
+             [[ethernet_segments]]\n\
+             esi = \"00:00:00:00:00:00:00:00:00:01\"\n\
+             member_vnis = [{value}]\noriginator_ip = \"10.0.0.100\"\n",
+            evpn_toml_with(""),
+            value.clamp(1, 16_777_215)
+        ),
         ("EthernetSegmentConfig", "df_preference" | "recovery_delay_seconds") => format!(
             "{}\n[[evpn_instances]]\nvni = 100\nrd = \"65000:100\"\n\
              route_targets = [\"65000:100\"]\nlocal_vtep_ip = \"10.0.0.100\"\n\
@@ -421,6 +439,65 @@ fn assert_outside_range(definition: &str, field: &str, config: &str) {
     }
 }
 
+fn check_numeric_schema(definition: &str, field: &str, schema: &serde_json::Value) -> bool {
+    let Some(minimum) = schema.get("minimum").and_then(serde_json::Value::as_i64) else {
+        return false;
+    };
+    let maximum = schema.get("maximum").and_then(serde_json::Value::as_i64);
+    let excluded: Vec<i64> = schema
+        .get("not")
+        .and_then(|not| not.get("enum"))
+        .and_then(serde_json::Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(serde_json::Value::as_i64)
+                .collect()
+        })
+        .unwrap_or_default();
+    if maximum.is_none() && minimum == 0 && excluded.is_empty() {
+        return false;
+    }
+    if TYPE_ONLY.contains(&(definition, field)) {
+        return false;
+    }
+    let at_min = config_for(definition, field, minimum).unwrap_or_else(|| {
+        panic!("schema range field {definition}.{field} has no config builder in schema_ranges.rs")
+    });
+    accepts(definition, field, &at_min).unwrap_or_else(|error| {
+        panic!("{definition}.{field} minimum {minimum} must load: {error}\n{at_min}")
+    });
+    let below = config_for(definition, field, minimum - 1).unwrap_or_else(|| {
+        panic!("schema range field {definition}.{field} has no config builder in schema_ranges.rs")
+    });
+    assert_outside_range(definition, field, &below);
+    if let Some(maximum) = maximum {
+        let at_max = config_for(definition, field, maximum).unwrap_or_else(|| {
+            panic!(
+                "schema range field {definition}.{field} has no config builder in schema_ranges.rs"
+            )
+        });
+        accepts(definition, field, &at_max).unwrap_or_else(|error| {
+            panic!("{definition}.{field} maximum {maximum} must load: {error}\n{at_max}")
+        });
+        let above = config_for(definition, field, maximum + 1).unwrap_or_else(|| {
+            panic!(
+                "schema range field {definition}.{field} has no config builder in schema_ranges.rs"
+            )
+        });
+        assert_outside_range(definition, field, &above);
+    }
+    for value in excluded {
+        let forbidden = config_for(definition, field, value).unwrap_or_else(|| {
+            panic!(
+                "schema range field {definition}.{field} has no config builder in schema_ranges.rs"
+            )
+        });
+        assert_outside_range(definition, field, &forbidden);
+    }
+    true
+}
+
 #[test]
 fn schema_numeric_ranges_match_daemon_validation() {
     let schema: serde_json::Value = serde_json::from_str(&config_json_schema()).unwrap();
@@ -430,53 +507,88 @@ fn schema_numeric_ranges_match_daemon_validation() {
             continue;
         };
         for (field, property) in properties {
-            let Some(minimum) = property.get("minimum").and_then(serde_json::Value::as_i64) else {
-                continue;
-            };
-            let maximum = property.get("maximum").and_then(serde_json::Value::as_i64);
-            if maximum.is_none() && minimum == 0 {
-                continue;
+            if check_numeric_schema(definition, field, property) {
+                checked += 1;
             }
-            if TYPE_ONLY.contains(&(definition.as_str(), field.as_str())) {
-                continue;
+            if let Some(items) = property.get("items")
+                && check_numeric_schema(definition, field, items)
+            {
+                checked += 1;
             }
-            let at_min = config_for(definition, field, minimum).unwrap_or_else(|| {
-                panic!(
-                    "schema range field {definition}.{field} has no config builder in schema_ranges.rs"
-                )
-            });
-            accepts(definition, field, &at_min).unwrap_or_else(|error| {
-                panic!("{definition}.{field} minimum {minimum} must load: {error}\n{at_min}")
-            });
-            let below = config_for(definition, field, minimum - 1).unwrap_or_else(|| {
-                panic!(
-                    "schema range field {definition}.{field} has no config builder in schema_ranges.rs"
-                )
-            });
-            assert_outside_range(definition, field, &below);
-            if let Some(maximum) = maximum {
-                let at_max = config_for(definition, field, maximum).unwrap_or_else(|| {
-                    panic!(
-                        "schema range field {definition}.{field} has no config builder in schema_ranges.rs"
-                    )
-                });
-                accepts(definition, field, &at_max).unwrap_or_else(|error| {
-                    panic!("{definition}.{field} maximum {maximum} must load: {error}\n{at_max}")
-                });
-                let above = config_for(definition, field, maximum + 1).unwrap_or_else(|| {
-                    panic!(
-                        "schema range field {definition}.{field} has no config builder in schema_ranges.rs"
-                    )
-                });
-                assert_outside_range(definition, field, &above);
+            if let Some(branches) = property.get("anyOf").and_then(serde_json::Value::as_array) {
+                for branch in branches {
+                    if branch.get("type").and_then(serde_json::Value::as_str) == Some("integer")
+                        && check_numeric_schema(definition, field, branch)
+                    {
+                        checked += 1;
+                    }
+                }
             }
-            checked += 1;
         }
     }
     assert!(
-        checked >= 80,
-        "expected a broad range walk, checked {checked}"
+        checked >= 84,
+        "expected a broad range walk including list items and unions, checked {checked}"
     );
+}
+
+#[test]
+fn schema_and_daemon_agree_on_four_edge_values() {
+    let schema: serde_json::Value = serde_json::from_str(&config_json_schema()).unwrap();
+    let defs = &schema["$defs"];
+
+    // 1. Static neighbor remote_asn = 0 is refused; dynamic range keeps 0.
+    let neighbor_asn = defs["Neighbor"]["properties"]["remote_asn"]["anyOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|branch| branch["type"] == "integer")
+        .unwrap();
+    assert_eq!(neighbor_asn["minimum"], 1);
+    assert_eq!(
+        defs["DynamicNeighborConfig"]["properties"]["remote_asn"]["minimum"],
+        0
+    );
+    assert!(parse_strict(&config_for("Neighbor", "remote_asn", 0).unwrap()).is_err());
+
+    // 2. EthernetSegmentConfig.member_vnis rejects 0, > 16_777_215, and empty.
+    let member_vnis = &defs["EthernetSegmentConfig"]["properties"]["member_vnis"];
+    assert_eq!(member_vnis["minItems"], 1);
+    assert_eq!(member_vnis["items"]["minimum"], 1);
+    assert_eq!(member_vnis["items"]["maximum"], 16_777_215);
+    assert!(parse_strict(&config_for("EthernetSegmentConfig", "member_vnis", 0).unwrap()).is_err());
+
+    // 3. discard_path_attributes rejects reserved 0 and every protected code.
+    let protected = [1_i64, 2, 3, 6, 7, 14, 15, 17, 18, 33, 35];
+    for definition in ["Neighbor", "PeerGroupConfig"] {
+        let items = &defs[definition]["properties"]["discard_path_attributes"]["items"];
+        assert_eq!(items["minimum"], 4, "{definition}");
+        assert_eq!(items["maximum"], 255, "{definition}");
+        assert_eq!(
+            items["not"]["enum"],
+            serde_json::json!([6, 7, 14, 15, 17, 18, 33, 35]),
+            "{definition}"
+        );
+        for code in std::iter::once(0_i64).chain(protected) {
+            let cfg = config_for(definition, "discard_path_attributes", code).unwrap();
+            assert!(
+                parse_strict(&cfg).is_err(),
+                "{definition}.discard_path_attributes = [{code}] must be rejected"
+            );
+        }
+    }
+
+    // 4. Unused peer group without gr_restart_time rejects gr_eor_grace_time = 4096.
+    assert_eq!(
+        defs["PeerGroupConfig"]["properties"]["gr_eor_grace_time"]["maximum"],
+        4095
+    );
+    assert!(
+        parse_strict(&group_lines("gr_eor_grace_time = 4096")).is_err(),
+        "unused peer group without gr_restart_time must reject gr_eor_grace_time = 4096"
+    );
+    parse_strict(&group_lines("gr_eor_grace_time = 4095"))
+        .expect("unused peer group without gr_restart_time may still set 4095 for members with a high restart time");
 }
 
 #[test]
