@@ -135,7 +135,7 @@ Left out: refused changes (they have no effect here), edits of the configuration
 - What a configuration contains and how it is planned. `Half` stands for any partly applied change.
 - A runtime change that fails and cannot be restored. The code fences, which is the same as `LiveUnclear`.
 - A reload that stops partway and keeps the parts it applied, and a `Set` that touches the part that waits for a restart. In both cases a `Set` can match the running configuration and still have to change the file. `TakeBackNext` covers only native apply. The [reload model](../reload/README.md) covers a failed generation.
-- Filesystems that reorder changes within one directory. If the unlink of a candidate can become durable without the link that saved it, a second failure during a start can leave only the saved copy and no config file.
+- Filesystems that reorder changes within one directory. The model treats `Save` as one move. The daemon syncs the directory after linking the backup and again after removing the original name. A stop between those steps can leave both names for the same file.
 - An editor that does not sync its file, an edit during a start, and an edit between the last check and the rename.
 - A change that arrives before the configured neighbors are registered. The API layer refuses it before anything is saved (`startup_refusal` in `crates/api/src/authz_runtime/layer.rs`).
 - What a rollback does with neighbors that a prefix limit stopped. See the [neighbor model](../neighbor-run-state/README.md#config-transactions).

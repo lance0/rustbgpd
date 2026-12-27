@@ -708,10 +708,11 @@ later release refuse boot untouched. Finish before upgrading past v0.64.0,
 recover with rustbgpd v0.64.0, or delete only after proving it
 terminal/intended. Never delete a live v3 locator.
 
-The boot-revert save-aside moves the unconfirmed candidate to
-`<config>.unconfirmed-<id>` with an atomic hard-link + unlink, so it never
-clobbers an existing file. A restart that interrupted the same revert finds its
-own earlier save under the same name and continues. If a different file holds
+Boot revert creates a hard link to the unconfirmed candidate at
+`<config>.unconfirmed-<id>` and syncs the directory before removing the
+original name. If that sync fails, both names stay in place. Fix the storage
+error and restart: the daemon recognizes its own link, retries the sync and
+continues the revert. If a different file holds
 that name, boot is refused with the candidate, the file and the pending
 authority untouched. The daemon never deletes these copies: remove each one
 once you have recovered what you need from it. That needs the config file and its directory to be

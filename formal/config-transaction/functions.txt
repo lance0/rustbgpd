@@ -1,4 +1,4 @@
-reviewed: e4e1aad509885ae6
+reviewed: 23e91f01c6c7ce99
 src/config_transaction_control.rs check_revertible 05908669eba16feb
 src/config_transaction_control.rs ConfigTransactionController::revertible_document 0393527e4ea80adc
 src/config_transaction_control.rs ConfigTransactionController::refuse_changed_sources 66a27ca405296ec6
@@ -20,11 +20,11 @@ src/config_persister.rs ConfigPersister::persist 9813f565ecd1c419
 src/config_persister.rs ConfigPersister::verify_on_disk 4d9964db9c2fe1b5
 src/confirm_journal.rs StagedWrite::commit_if acf0ed43de571cee
 src/confirm_journal.rs StagedWrite::publish_with 1d7a3b0cc47530f2
-src/confirm_journal/v3.rs LaunchIdentity::boot_revert_check_io_with 3030826091e1d2bf
+src/confirm_journal/v3.rs LaunchIdentity::boot_revert_check_io_with 2887ccc262ba6f90
 src/confirm_journal/v3.rs LaunchIdentity::publish_with 4f229372a0c1fb81
 src/confirm_journal/v3.rs PendingFiles::remove_locator_authority 6c1d1ab3cf98485a
 src/confirm_journal/v3.rs Entry::publish_with 0a1b137c28d32b1a
-src/confirm_journal/v3.rs save_candidate_aside edccaa05968c1279
+src/confirm_journal/v3.rs save_candidate_aside 5901901c1788d1bc
 src/gnmi_set_bridge.rs apply_transaction_to_config daf659f8b0d03981
 src/config/mod.rs ConfigDiff::normalize_running_fib 7bb3a18a7fbf3166
 src/peer_manager/reconcile.rs PeerManager::verified_external_inputs b844e801dd673261
