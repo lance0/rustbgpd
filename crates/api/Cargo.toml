@@ -47,6 +47,9 @@ zeroize.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix.workspace = true
 
+[features]
+fuzz-support = []
+
 [build-dependencies]
 tonic-prost-build.workspace = true
 protoc-bin-vendored = "3"

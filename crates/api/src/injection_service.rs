@@ -1003,7 +1003,7 @@ fn parse_large_community(s: &str) -> Result<LargeCommunity, String> {
 }
 
 /// Build the local route an `AddPath` request describes.
-fn build_injected_route(req: proto::AddPathRequest) -> Result<Route, Status> {
+pub(crate) fn build_injected_route(req: proto::AddPathRequest) -> Result<Route, Status> {
     let (prefix, next_hop_ip) =
         parse_prefix_and_nexthop(&req.prefix, req.prefix_length, &req.next_hop)?;
 
@@ -1107,7 +1107,9 @@ fn build_injected_route(req: proto::AddPathRequest) -> Result<Route, Status> {
 }
 
 /// Build the local rule an `AddFlowSpec` request describes.
-fn build_injected_flowspec(req: proto::AddFlowSpecRequest) -> Result<FlowSpecRoute, Status> {
+pub(crate) fn build_injected_flowspec(
+    req: proto::AddFlowSpecRequest,
+) -> Result<FlowSpecRoute, Status> {
     let rustbgpd_rib::FlowSpecKey { afi, rd, rule } =
         parse_flowspec_key(req.afi_safi, &req.rd, &req.components)?;
     if rd.is_none() && !req.route_targets.is_empty() {

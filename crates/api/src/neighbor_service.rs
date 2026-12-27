@@ -780,7 +780,7 @@ const CREATE_ADD_PATH_PATHS: [&str; 4] = [
     clippy::too_many_lines,
     reason = "the closed mask parser keeps all presence checks in one auditable gate"
 )]
-fn parse_presence_aware_create(
+pub(crate) fn parse_presence_aware_create(
     intent: proto::NeighborCreateIntent,
 ) -> Result<Box<PresenceAwareNeighborCreate>, Status> {
     let config = intent

@@ -964,7 +964,7 @@ fn family_filter_is_noop(afi_safi: i32) -> bool {
 }
 
 /// Parsed route filters extracted from a `ListRoutesRequest`.
-struct RouteFilters {
+pub(crate) struct RouteFilters {
     /// Exact or covering prefix to match against.
     prefix: Option<Prefix>,
     /// If true, match any prefix that falls within `prefix` (longer-or-equal).
@@ -1031,7 +1031,7 @@ impl<'a> RouteFilterAttrs<'a> {
 }
 
 impl RouteFilters {
-    fn from_request(req: &proto::ListRoutesRequest) -> Result<Self, Status> {
+    pub(crate) fn from_request(req: &proto::ListRoutesRequest) -> Result<Self, Status> {
         let prefix = if req.prefix_filter.is_empty() {
             if req.prefix_filter_length != 0 {
                 return Err(Status::invalid_argument(
@@ -1268,7 +1268,7 @@ fn prefix_contains(container: &Prefix, candidate: &Prefix) -> bool {
     }
 }
 
-struct FibRouteFilters {
+pub(crate) struct FibRouteFilters {
     table_name: Option<String>,
     state: Option<proto::FibRouteState>,
     reason: Option<String>,
@@ -1287,7 +1287,7 @@ thread_local! {
 }
 
 impl FibRouteFilters {
-    fn from_request(
+    pub(crate) fn from_request(
         req: &proto::ListFibRoutesRequest,
         roster: Option<&ImportRosterReader>,
     ) -> Result<Self, Status> {
@@ -4561,7 +4561,7 @@ fn flowspec_scope_rt_to_proto(community: rustbgpd_wire::ExtendedCommunity) -> Op
     })
 }
 
-fn flowspec_route_to_proto(route: &FlowSpecRoute) -> proto::FlowSpecRouteEntry {
+pub(crate) fn flowspec_route_to_proto(route: &FlowSpecRoute) -> proto::FlowSpecRouteEntry {
     let mut as_path = Vec::new();
     let mut communities = Vec::new();
     let mut extended_communities = Vec::new();

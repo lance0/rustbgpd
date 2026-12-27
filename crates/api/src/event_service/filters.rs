@@ -14,7 +14,7 @@ use rustbgpd_rib::RouteEventType;
 use rustbgpd_wire::{Afi, Prefix, RouteDistinguisher};
 
 #[derive(Clone)]
-pub(super) struct WatchEventsFilter {
+pub(crate) struct WatchEventsFilter {
     categories: BTreeSet<i32>,
     event_types: BTreeSet<i32>,
     peer: Option<PeerKey>,
@@ -383,18 +383,18 @@ fn dataplane_bgp_event_type_has_route(event_type: proto::BgpEventType) -> bool {
     )
 }
 
-pub(super) struct SessionEventHistoryFilter {
+pub(crate) struct SessionEventHistoryFilter {
     pub(super) peer: Option<PeerKey>,
     pub(super) event_types: BTreeSet<SessionLifecycleEventType>,
     pub(super) limit: usize,
 }
 
-pub(super) struct PolicyEventHistoryFilter {
+pub(crate) struct PolicyEventHistoryFilter {
     pub(super) peer: Option<PeerKey>,
     pub(super) limit: usize,
 }
 
-pub(super) struct EvpnEventHistoryFilter {
+pub(crate) struct EvpnEventHistoryFilter {
     pub(super) peer: Option<PeerKey>,
     pub(super) event_types: BTreeSet<RouteEventType>,
     pub(super) route_type: Option<u8>,
@@ -686,7 +686,7 @@ pub(super) fn session_notification_event_type_to_bgp_event_type(
     }
 }
 
-pub(super) fn parse_watch_events_filter(
+pub(crate) fn parse_watch_events_filter(
     req: &proto::WatchEventsRequest,
     roster: Option<&ImportRosterReader>,
 ) -> Result<WatchEventsFilter, Status> {
@@ -779,7 +779,7 @@ fn live_event_type_mask(event_type: proto::BgpEventType) -> u8 {
 }
 
 // History names recorded endpoints, including neighbors absent from the current roster.
-pub(super) fn parse_list_session_events_filter(
+pub(crate) fn parse_list_session_events_filter(
     req: &proto::ListSessionEventsRequest,
 ) -> Result<SessionEventHistoryFilter, Status> {
     let event_types = parse_session_event_type_filter(&req.event_types)?;
@@ -793,7 +793,7 @@ pub(super) fn parse_list_session_events_filter(
     })
 }
 
-pub(super) fn parse_list_policy_events_filter(
+pub(crate) fn parse_list_policy_events_filter(
     req: &proto::ListPolicyEventsRequest,
 ) -> Result<PolicyEventHistoryFilter, Status> {
     parse_policy_event_type_filter(&req.event_types)?;
@@ -910,7 +910,7 @@ fn decode_evpn_events_page_token(token: &str, expected_identity: &str) -> Result
     Ok(seq)
 }
 
-pub(super) fn parse_list_evpn_events_filter(
+pub(crate) fn parse_list_evpn_events_filter(
     req: &proto::ListEvpnEventsRequest,
 ) -> Result<EvpnEventHistoryFilter, Status> {
     let event_types = parse_evpn_event_type_filter(&req.event_types)?;

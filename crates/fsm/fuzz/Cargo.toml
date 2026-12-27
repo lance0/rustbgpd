@@ -1,0 +1,25 @@
+[package]
+name = "rustbgpd-fsm-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.rustbgpd-fsm]
+path = ".."
+
+[dependencies.rustbgpd-wire]
+path = "../../wire"
+
+[[bin]]
+name = "open_negotiation"
+path = "fuzz_targets/open_negotiation.rs"
+test = false
+doc = false
+
+[workspace]

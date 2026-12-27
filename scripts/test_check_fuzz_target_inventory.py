@@ -48,10 +48,13 @@ class FuzzTargetInventoryTests(unittest.TestCase):
             actual["crates/mrt"],
             ("snapshot_reader_drain", "warm_bundle_manifest"),
         )
-        self.assertEqual(actual["crates/bfd"], ("decode_bfd_control",))
+        self.assertEqual(
+            actual["crates/bfd"], ("bfd_session", "decode_bfd_control")
+        )
         self.assertEqual(
             actual["crates/cli"],
             (
+                "api_ingress",
                 "config_diff",
                 "config_load",
                 "gnmi_path",
@@ -63,7 +66,10 @@ class FuzzTargetInventoryTests(unittest.TestCase):
                 "state_file",
             ),
         )
-        self.assertEqual(actual["crates/rpki"], ("decode_rtr_pdu",))
+        self.assertEqual(actual["crates/fsm"], ("open_negotiation",))
+        self.assertEqual(
+            actual["crates/rpki"], ("decode_rtr_pdu", "rtr_transaction")
+        )
 
     def test_every_single_manifest_target_omission_is_rejected(self) -> None:
         for crate, targets in inventory.EXPECTED_TARGETS.items():

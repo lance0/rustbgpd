@@ -14,6 +14,12 @@ libfuzzer-sys = "0.4"
 path = ".."
 
 [[bin]]
+name = "bfd_session"
+path = "fuzz_targets/bfd_session.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "decode_bfd_control"
 path = "fuzz_targets/decode_bfd_control.rs"
 test = false
