@@ -3100,11 +3100,10 @@ in its OPEN and waits as described here and in the next two sections.
   changes made at runtime. With `llgr_stale_time = 0`, the default, it is the
   largest `gr_restart_time`.
 - **How long the restart window lasts.** Until the marker expires, but at most
-  the largest `gr_restart_time` after the start, however large
-  `llgr_stale_time` is. A neighbor with `llgr_stale_time` counts with at least
-  30 seconds: `gr_restart_time` is often short there, because it only sets
-  when the routes lose preference. Without `llgr_stale_time` the window ends
-  `gr_restart_time` after the stop.
+  the largest `gr_restart_time` in the startup configuration after the start.
+  For this limit, count at least 30 seconds for a neighbor with a positive
+  `llgr_stale_time`. Changing the configuration while stopped can shorten
+  the window but cannot extend the marker's recorded expiration.
 - **What keeps the routes at the neighbor.** The marker cannot make a neighbor
   keep routes. An ordinary stop sends a NOTIFICATION, after which only
   neighbors that negotiated RFC 8538 keep them. For eligible neighbors
@@ -3117,9 +3116,10 @@ in its OPEN and waits as described here and in the next two sections.
   ends. If rustbgpd crashes or fails to start before that, the next start is a
   planned restart again with a new window, as long as the marker is valid:
   neighbors with LLGR must keep the routes across restarts in a row
-  (RFC 9494 §4.2). After the window the file is gone, and a crash is followed
-  by a cold start. To force a cold start, delete the file while rustbgpd is
-  stopped.
+  (RFC 9494 §4.2). The running daemon removes the file when the window
+  ends. If the marker expires while the daemon is down, the next start
+  is cold even if the file remains. To force a cold start, delete the file
+  while rustbgpd is stopped.
 - **Clocks.** After a host reboot only the wall clock can tell how long the
   stop took. If it is wrong at the start, the marker can expire early or late.
   The window keeps its limit in either case.
@@ -3242,9 +3242,10 @@ remote_asn = 65002
 gr_eor_grace_time = 25   # off by default
 ```
 
-- **Activation.** Only a valid planned restart (a usable GR restart marker)
-  starts a window; a cold boot or crash restart keeps the immediate
-  End-of-RIB. The window applies only while the neighbor's current session
+- **Activation.** A usable [restart marker](#planned-restart-window) starts
+  the grace window, even after a crash during an earlier restart. Without
+  one, `gr_eor_grace_time` adds no delay to End-of-RIB.
+  The window applies only while the neighbor's current session
   advertises a Graceful Restart capability, including a helper-only one with
   no families, without Restart State. It covers the families this daemon
   advertises in its own GR capability. A family advertised with the
