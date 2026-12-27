@@ -1445,7 +1445,13 @@ authoritative receipt records the exact successful peer effects, and the
 peer-manager snapshot, config bridge/persister, tracing projection, and gNMI
 dial-out targets all adopt that same complete or known-partial runtime state
 before the owner settles. The operator can then fix the failing TOML and
-reload again to converge. The generation route never produces a known-partial
+reload again to converge. The RIB also returns to the outbound maxima of that
+state: a neighbor that was not added, or that could not be added again after its
+removal, leaves none behind. If a live session already advertises more than the
+maximum it would return to, the live sessions keep the maxima from the file
+until they restart, and the daemon log has a `prefix_limit.activate` failure as
+well. `rbgp config last-reload` shows only the first failure of a reload. The
+generation route never produces a known-partial
 receipt: it settles the candidate or restores the prior generation. One
 sequential step does not halt: a `honor_graceful_shutdown` or
 `honor_blackhole` fan-out that leaves EBGP peers behind (an unacknowledged
