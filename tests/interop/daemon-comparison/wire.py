@@ -63,7 +63,17 @@ def parse_msg(frame):
 
 
 def open_msg(
-    asn, rid, families, add, *, restart=0, restarting=False, forwarding=(), llgr=0, enhanced=False
+    asn,
+    rid,
+    families,
+    add,
+    *,
+    restart=0,
+    restarting=False,
+    forwarding=(),
+    llgr=0,
+    enhanced=False,
+    hold=90,
 ):
     """Timers are in seconds. Either timer enables GR; forwarding sets F in both capabilities."""
     _need(type(restart) is int and 0 <= restart <= 0xFFF, "invalid GR restart time")
@@ -88,7 +98,7 @@ def open_msg(
             caps += b"\x47" + _block(b"".join(row + stale for row in rows))
     else:
         _need(not restarting and not forwarding, "restart flags without GR")
-    header = pack("!BHH4s", 4, asn if asn <= 65535 else 23456, 90, IPv4Address(rid).packed)
+    header = pack("!BHH4s", 4, asn if asn <= 65535 else 23456, hold, IPv4Address(rid).packed)
     return msg(1, header + _block(b"\x02" + _block(caps)))
 
 
@@ -105,6 +115,7 @@ def parse_open(body, details=False):
         width = 1
     _need(size == len(options.data) - options.pos, "OPEN parameter length mismatch")
     families, both = set(), set()
+    add_path = {}
     mp = refresh_ok = enhanced = False
     asn = gr_value = None
     llgr_values = []
@@ -133,8 +144,11 @@ def parse_open(body, details=False):
                 _need(value and len(value) % 4 == 0, "invalid Add-Path capability")
                 for afi, safi, mode in iter_unpack("!HBB", value):
                     _need(mode in (1, 2, 3), "invalid Add-Path direction")
-                    if mode == 3 and (afi, safi) in _NAMES:
-                        both.add(_NAMES[afi, safi])
+                    if (afi, safi) in _NAMES:
+                        family = _NAMES[afi, safi]
+                        add_path[family] = mode
+                        if mode == 3:
+                            both.add(family)
             elif code == 70:
                 _need(not value, "invalid Enhanced Route Refresh capability")
                 enhanced = True
@@ -164,7 +178,15 @@ def parse_open(body, details=False):
     result = asn, str(IPv4Address(rid)), families if mp else {"v4"}, both, refresh_ok
     if not details:
         return result
-    extra = dict(restart=restart, restarting=restarting, gr=gr, llgr=llgr, enhanced=enhanced)
+    extra = dict(
+        restart=restart,
+        restarting=restarting,
+        gr=gr,
+        llgr=llgr,
+        enhanced=enhanced,
+        hold=hold,
+        add_path=add_path,
+    )
     return (*result, extra)
 
 

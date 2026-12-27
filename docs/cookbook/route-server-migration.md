@@ -51,17 +51,47 @@ deliberately not translated — a wrong mechanical policy translation would
 be worse than the honest list; the sections below are the hand-translation
 map for exactly those stanzas.
 
-Two max-prefix behavior differences apply after import. BIRD's `block`
+Check prefix limits before enabling an imported peer. BIRD's `block`
 action stays blocked until the limit is reset, whereas rustbgpd's `block`
 resumes accepting routes once the count falls below the limit; BIRD's
 `warn` fires on the route after the limit, whereas rustbgpd warns when the
 limit is reached. FRR emits an early warning at 75 percent by default,
 whereas rustbgpd does not unless you set `max_prefix_warning_percent`.
+In GoBGP, a neighbor's own AFI-SAFI entry replaces the peer group's
+entry. If it omits the limit, rustbgpd still inherits the group limit.
+Move that neighbor to a group without the limit. Setting the limit to
+zero in rustbgpd would trip it on the first accepted prefix.
 
 Default hold times also differ: BIRD offers 240 seconds and FRR 180 seconds
 when no hold time is configured, while rustbgpd defaults to 90 seconds. BGP
 uses the lower value offered by each side, so set `hold_time` explicitly on
-imported peers when the incumbent's timer matters.
+imported peers when the incumbent's timer matters. rustbgpd derives the
+keepalive interval from the negotiated hold time. A separate BIRD
+`keepalive time` setting cannot override that ratio.
+For GoBGP `hold-time = 0`, the importer emits the 90 seconds observed
+in GoBGP 4.11.0. Check your source OPEN: `hold_time = 0` in rustbgpd
+disables both BGP timers.
+
+A BIRD peer without a channel cannot establish a session. An imported
+peer without `families` can. Check channels inherited from templates,
+and review iBGP exports: BIRD defaults to `export none`, whereas
+rustbgpd permits otherwise eligible iBGP routes without an export policy.
+
+A clean structural import does not guarantee the same BGP OPEN. Compare
+negotiated capabilities in the shadow trial, even for peers with no
+explicit capability settings:
+
+- FRR 10.7.1 offers Add-Path receive by default. To keep receiving more
+  than one path per prefix, set `receive = true` in `[neighbors.add_path]`.
+  Sending multiple paths is a separate choice.
+- rustbgpd advertises graceful restart with a 120-second restart time and
+  lists the configured families in its offer. BIRD 2.19.3, BIRD 3.3.3 and
+  FRR 10.7.1 can offer helper-only restart without family entries. FRR can
+  also advertise a zero LLGR stale time where rustbgpd omits LLGR. Review
+  `graceful_restart`, `gr_restart_time` and `llgr_stale_time` per peer.
+- GoBGP 4.11.0 defaults to plain route refresh without graceful restart.
+  rustbgpd also offers enhanced route refresh. Check that peers which
+  negotiate it handle the beginning and end markers during a refresh.
 
 GoBGP FlowSpec families are outside the importer's unicast subset. Add
 them manually and [check negotiation and export](../explanation/use-cases.md#1-ddos-mitigation-flowspec--rtbh)
@@ -160,13 +190,18 @@ Common FRR route-server member shape:
 router bgp 65500
  neighbor 198.51.100.2 remote-as 64501
  neighbor 198.51.100.2 route-server-client
- neighbor 198.51.100.2 local-role rs
- neighbor 198.51.100.2 strict-role
+ neighbor 198.51.100.2 local-role rs-server strict-mode
  neighbor 198.51.100.2 maximum-prefix 50000
  no bgp ebgp-requires-policy
 ```
 
-rustbgpd equivalent:
+Before enabling exports, add the three route-server settings by hand.
+`route_server_client` enables transparent BGP path advertisement for
+the whole neighbor. Check every family if FRR set it on only one.
+`role` advertises the local RFC 9234 role, and `strict_role` requires a
+compatible role from the member. Leave `strict_role` false if the source
+omits `strict-mode`. The importer translates the router-level limit as
+IPv4 unicast, not as a limit across all families.
 
 ```toml
 [[neighbors]]
@@ -175,7 +210,7 @@ remote_asn = 64501
 route_server_client = true
 role = "route_server"
 strict_role = true
-max_prefixes = 50000
+max_prefixes_ipv4_unicast = 50000
 ```
 
 Notes:

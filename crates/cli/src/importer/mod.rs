@@ -40,6 +40,15 @@ pub const RPOL_GUIDANCE: &str = "hand-translate to .rpol; see docs/reference/rpo
 /// Guidance for structural stanzas outside the bounded subset.
 pub const GENERIC_GUIDANCE: &str = "outside the structural subset; carry over by hand if needed";
 
+const DYNAMIC_GUIDANCE: &str = "declare [[dynamic_neighbors]] by hand. Copy any fixed peer-group \
+    AS to remote_asn on the range; the imported group does not store it and 0 is a wildcard";
+const RR_GUIDANCE: &str = "review route_reflector_client on iBGP neighbors and [global] cluster_id \
+    by hand; the importer does not enable reflection";
+const RS_GUIDANCE: &str = "review route_server_client on eBGP neighbors by hand; the importer \
+    does not enable transparent route serving";
+const RETAIN_GUIDANCE: &str = "to retain pre-policy unicast routes, review retain_pre_policy and \
+    received-prefix limits by hand (extra memory for operational state)";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SourceFormat {
@@ -286,15 +295,22 @@ impl Report {
             self.peer_group_count,
         );
         if self.ebgp_requires_policy {
-            let _ = writeln!(
-                out,
-                "\nfail-closed: the emitted [global] sets ebgp_requires_policy = true, which\n\
-                 the source config did not ask for. Policy is never translated, so without it\n\
-                 every eBGP session below would come up permit-all in both directions. With it,\n\
-                 each eBGP direction that resolves no explicit policy carries no routes at all\n\
-                 (RFC 8212 reserved deny) until you configure one. Remove the line from the\n\
-                 emitted config to run permit-all instead; it is startup-only, so changing it\n\
-                 later needs a daemon restart rather than a reload."
+            out.push_str(
+                "\nfail-closed: the importer sets ebgp_requires_policy = true even if\n\
+                 the source config did not ask for it. Configure policy in each eBGP\n\
+                 direction to pass routes (RFC 8212). Removing the setting permits all\n\
+                 routes by default and requires a restart.\n",
+            );
+        }
+        out.push_str(
+            "\nOPEN defaults: check negotiated capabilities before cutover. rustbgpd\n\
+             enables graceful restart (120s) and enhanced route refresh, but not\n\
+             long-lived graceful restart or Add-Path.\n",
+        );
+        if self.source_format == SourceFormat::Frr.name() {
+            out.push_str(
+                "FRR can receive multiple paths by default. To keep that behavior, set\n\
+                 receive = true in [neighbors.add_path] for each affected peer.\n",
             );
         }
         if !self.warnings.is_empty() {
@@ -520,24 +536,35 @@ fn finish(
         if format == SourceFormat::Gobgp
             && let Some((group_name, _, _, _, group_v4_limit, group_v6_limit)) = &group
         {
-            for (family, unlimited, group_limit) in [
+            // GoBGP replaces the entire AFI-SAFI entry. rustbgpd inherits
+            // limits separately, even when the member replaces `families`.
+            for (family, explicit_zero, own_limit, group_limit) in [
                 (
                     "ipv4_unicast",
                     neighbor.max_prefixes_ipv4_unlimited,
+                    &neighbor.ipv4_limit,
                     *group_v4_limit,
                 ),
                 (
                     "ipv6_unicast",
                     neighbor.max_prefixes_ipv6_unlimited,
+                    &neighbor.ipv6_limit,
                     *group_v6_limit,
                 ),
             ] {
-                if unlimited && group_limit {
+                if group_limit
+                    && own_limit.is_none()
+                    && neighbor.families.iter().any(|name| name == family)
+                {
+                    let setting = if explicit_zero {
+                        "max-prefixes = 0"
+                    } else {
+                        "an afi-safi without max-prefixes"
+                    };
                     model.warnings.push(format!(
-                        "neighbor {}: max-prefixes = 0 for {family} means unlimited in GoBGP, \
-                         but peer group {group_name} sets a {family} limit; the importer drops \
-                         the 0 so rustbgpd inherits the group limit and can shut the session \
-                         down — adjust the group limit by hand",
+                        "neighbor {}: {setting} for {family} means unlimited in GoBGP, but \
+                         rustbgpd inherits the limit from peer group {group_name} and can shut \
+                         the session down. Move this neighbor to a group without that limit",
                         neighbor.address
                     ));
                 }
@@ -645,6 +672,13 @@ fn finish(
                      not translated (got {keepalive}s); rustbgpd derives keepalive as \
                      hold_time/3",
                     neighbor.address
+                ));
+            } else {
+                model.warnings.push(format!(
+                    "neighbor {} (line {}): `keepalive time {keepalive}` from {keepalive_source} \
+                     has no explicit hold time and is not translated; review `hold_time` \
+                     (default 90s). rustbgpd derives keepalive as hold_time/3",
+                    neighbor.address, neighbor.source_line
                 ));
             }
         }
@@ -1165,6 +1199,24 @@ fn resolve_limits_and_families(
         } else {
             &neighbor.families
         };
+        if format == SourceFormat::Bird && active_families.is_empty() {
+            let scope = neighbor
+                .source_name
+                .as_deref()
+                .unwrap_or(neighbor.address.as_str());
+            let reason = if neighbor.family_source == FamilySource::UnsupportedOnly
+                || group.is_some_and(|g| g.family_source == FamilySource::UnsupportedOnly)
+            {
+                "source names no supported ipv4/ipv6 unicast channel"
+            } else {
+                "no BGP channel is configured, so BIRD cannot establish this session"
+            };
+            warnings.push(format!(
+                "{scope} (line {}): {reason}; rustbgpd enables default families when `families` \
+                 is omitted — configure the intended families or remove the peer by hand",
+                neighbor.source_line
+            ));
+        }
         let group_name = group.map(|g| g.name.as_str());
         let eff_v4 = if family_active_for(format, active_families, "ipv4_unicast") {
             effective_family_action(
@@ -1203,32 +1255,6 @@ fn resolve_limits_and_families(
         {
             if let Some(note) = &limit.note {
                 emit_limit_note(&scope, note, emitted, warnings);
-            }
-        }
-    }
-    if format == SourceFormat::Bird {
-        for neighbor in neighbors.iter() {
-            let group = neighbor
-                .peer_group
-                .as_ref()
-                .and_then(|name| groups.iter().find(|group| &group.name == name));
-            if !neighbor.families.is_empty()
-                || group.is_some_and(|group| !group.families.is_empty())
-            {
-                continue;
-            }
-            let group_unsupported =
-                group.is_some_and(|group| group.family_source == FamilySource::UnsupportedOnly);
-            if neighbor.family_source == FamilySource::UnsupportedOnly || group_unsupported {
-                let scope = neighbor
-                    .source_name
-                    .as_deref()
-                    .unwrap_or(neighbor.address.as_str());
-                warnings.push(format!(
-                    "{scope}: source names no supported ipv4/ipv6 unicast channel; rustbgpd \
-                     enables default families when `families` is omitted — activate the intended \
-                     families or remove the peer by hand"
-                ));
             }
         }
     }
