@@ -7,6 +7,17 @@ pushing a version tag.
 
 ---
 
+## 1.0 candidate
+
+From a clean checkout with release tags, run
+`python3 tests/release/candidate.py --commit "$(git rev-parse HEAD)" --out ../candidate`.
+Use Python 3.11+, Docker, just, gh, grpcurl, the [comparison images](../../tests/interop/daemon-comparison/README.md),
+the five old GHCR images and the [formal tools](../../.github/scripts/install-formal-tools.sh).
+Add `--list` for the package and soak commands. After those runs, repeat with
+`--only manual` to check their receipts. The candidate is good only when the last
+line says that all checks passed and the exit status is 0. Keep `summary.json` and
+the logs.
+
 ## Automated (CI)
 
 The core `.github/workflows/ci.yml` and `.github/workflows/interop.yml`

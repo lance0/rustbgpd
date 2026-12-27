@@ -104,13 +104,14 @@ main() {
     require_fd_headroom || exit $?
 
     log "building daemon + rbgp (--release), locked"
+    SOURCE_COMMIT="$(soak_source_commit)"
     (cd "$REPO_ROOT" && cargo build --release --locked --target-dir target -p rustbgpd -p rustbgpctl --bin rustbgpd --bin rbgp) \
         >"$RUN_DIR/build.log" 2>&1
     sha256sum "$REPO_ROOT"/target/release/{rustbgpd,rbgp} >"$RUN_DIR/binaries.sha256"
     cat >"$RUN_DIR/run.json" <<EOF
 {
   "run_id": "$RUN_ID",
-  "git_head": "$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)",
+  "git_head": "$SOURCE_COMMIT",
   "seed": $SEED,
   "soak_seconds": $SOAK_SECONDS,
   "gap_sec": $GAP_SEC,

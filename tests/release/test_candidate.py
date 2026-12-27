@@ -1,0 +1,162 @@
+"""Run with python3 -m unittest discover -s tests/release."""
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+import candidate
+
+SHA = "a" * 40
+
+
+class CandidateTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.log = self.root / "check.log"
+
+    def main(self, *args, **parts):
+        """Run the command with parts of it replaced; return its exit status and checks."""
+        parts = {"clean": mock.Mock(), "HERE": candidate.HERE} | parts
+        with mock.patch.multiple(candidate, **parts), mock.patch("builtins.print"), \
+                mock.patch.object(sys, "argv", ["candidate.py", "--commit", SHA, "--out", str(self.root), *args]):
+            status = candidate.main()
+        return status, self.checks()
+
+    def checks(self):
+        return json.loads((self.root / "summary.json").read_text())["checks"]
+
+    def soak(self, name, **changes):
+        run = self.root / name
+        run.mkdir(exist_ok=True)
+        meta = {"git_head": SHA, "soak_seconds": 86400, **candidate.SOAKS[name], **changes}
+        verdict = {"verdict": "pass", "gates": {"rss": {"pass": True}}}
+        (run / "run.json").write_text(json.dumps(meta))
+        (run / "verdict.json").write_text(json.dumps(verdict))
+        (run / "cleanup.complete").write_text("status=normal\nexit_status=0\n")
+        with mock.patch.object(candidate, "output", return_value=json.dumps(verdict)):
+            return candidate.manual_result(name, SHA, self.root)
+
+    def test_partial_run_does_not_qualify_the_candidate(self):
+        reviewed = mock.Mock(return_value="1 models: no listed function changed")
+        status, checks = self.main("--only", "check-model-functions", run=reviewed)
+        self.assertEqual(status, 1)
+        self.assertEqual(checks.pop("check-model-functions")["result"], "PASS")
+        self.assertGreater(len(checks), 40)
+        self.assertEqual({row["result"] for row in checks.values()}, {"NOT RUN"})
+
+    def test_interrupted_repeat_does_not_leave_the_old_result(self):
+        reviewed = mock.Mock(return_value="1 models: no listed function changed")
+        self.main("--only", "check-model-functions", run=reviewed)
+        with self.assertRaises(KeyboardInterrupt):
+            self.main("--only", "check-model-functions", run=mock.Mock(side_effect=KeyboardInterrupt))
+        self.assertEqual(self.checks()["check-model-functions"]["result"], "NOT RUN")
+
+    def test_unexpected_error_is_a_failed_check(self):
+        status, checks = self.main("--only", "check-model-functions", run=mock.Mock(side_effect=IndexError))
+        self.assertEqual((status, checks["check-model-functions"]["result"]), (1, "FAIL"))
+
+    def test_checkout_changed_during_the_run_fails_its_checks(self):
+        reviewed = mock.Mock(return_value="1 models: no listed function changed")
+        dirty = mock.Mock(side_effect=[None, ValueError("dirty candidate: M x")])
+        _, checks = self.main("--only", "check-model-functions", run=reviewed, clean=dirty)
+        self.assertEqual(checks["check-model-functions"]["result"], "FAIL")
+
+    def test_newest_release_must_be_in_the_upgrades(self):
+        with self.assertRaises(SystemExit), mock.patch("sys.stderr") as stderr:
+            self.main("--only", "manual", OLD=("0.80.0",))
+        self.assertIn("to OLD", str(stderr.write.call_args_list))
+
+    def test_runner_of_another_checkout_is_refused(self):
+        commit = candidate.output("git", "rev-parse", "HEAD")
+        with mock.patch.object(candidate, "HERE", self.root / "tests/release"):
+            with self.assertRaisesRegex(ValueError, "own tests/release"):
+                candidate.clean(commit)
+
+    def test_contract_edit_needs_a_new_review_of_the_promises(self):
+        with mock.patch.object(candidate, "output", return_value="b" * 40):
+            with self.assertRaisesRegex(ValueError, "review promises.md"):
+                candidate.contract(self.root, {}, 0, {})
+        self.assertEqual(candidate.contract(self.root, {}, 0, {}), "0 promises, 0 named tests")
+
+    def test_release_image_with_another_version_is_refused(self):
+        def output(*args):
+            if args[-1] == "--version":
+                return "rustbgpd 1.0.0"
+            return SHA
+        item = {"Id": "id", "Config": {"Labels": {"org.opencontainers.image.revision": SHA}}}
+        with mock.patch.multiple(candidate, output=output, image=mock.Mock(return_value=item)):
+            with self.assertRaisesRegex(ValueError, "contains rustbgpd 1.0.0"):
+                candidate.upgrade(self.root, self.root, "0.90.4", {})
+
+    def test_lighter_or_shorter_soak_does_not_qualify(self):
+        for name, scenario in candidate.SOAKS.items():
+            self.assertEqual(self.soak(name)[0], "PASS")
+            self.assertEqual(self.soak(name, soak_seconds=3600)[0], "FAIL")
+            for key in scenario:
+                status, reason = self.soak(name, **{key: "other"})
+                self.assertEqual(status, "FAIL")
+                self.assertIn(key, reason)
+
+    def test_soak_of_a_modified_checkout_does_not_qualify(self):
+        repo = self.root / "repo"
+        for args in (["init", "-q", repo], ["-C", repo, "add", "."],
+                     ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "t"]):
+            if "add" in args:
+                (repo / "file").write_text("one")
+            subprocess.run(["git", *args], check=True)
+        head = candidate.output("git", "-C", str(repo), "rev-parse", "HEAD")
+
+        def recorded():
+            return candidate.output("bash", "-c", 'source tests/soak/flagship-lifecycle.sh; REPO_ROOT="$1" '
+                                    "soak_source_commit", "bash", str(repo))
+        self.assertEqual(recorded(), head)
+        (repo / "file").write_text("two")
+        self.assertEqual(recorded(), head + "-dirty")
+
+    def test_package_run_of_a_pull_request_does_not_qualify(self):
+        runs = json.dumps([{"databaseId": 1, "status": "completed", "event": "pull_request"}])
+        with mock.patch.object(candidate, "output", return_value=runs) as output:
+            self.assertEqual(candidate.package_result(SHA)[0], "NOT RUN")
+        output.assert_called_once()
+
+    def test_wrong_commit_refused_before_any_work(self):
+        result = subprocess.run([sys.executable, candidate.HERE / "candidate.py", "--commit", "0" * 40,
+                                 "--out", self.root], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("full SHA", result.stderr)
+        self.assertFalse(list(self.root.iterdir()))
+
+    def test_failure_keeps_diagnostic(self):
+        with self.assertRaisesRegex(ValueError, "exit 7: check.log: unsuccessful"):
+            candidate.run(self.log, ["sh", "-c", "echo unsuccessful >&2; exit 7"])
+        self.assertEqual(self.log.read_text().splitlines()[-1], "unsuccessful")
+
+    def test_hung_child_cannot_finish_later(self):
+        with self.assertRaisesRegex(ValueError, "timeout"):
+            candidate.run(self.log, ["sh", "-c", "sleep 60 & wait"], seconds=0.2)
+
+    def test_empty_test_selection_cannot_support_a_promise(self):
+        with self.assertRaisesRegex(ValueError, "py:test_check_v1_stable_surface"):
+            candidate.contract(self.root, {"py:test_check_v1_stable_surface": {"missing_test"}}, 1, {})
+        self.assertIn("Ran 0 tests", (self.root / "py-test_check_v1_stable_surface.log").read_text())
+
+    def test_foreign_soak_does_not_qualify(self):
+        run = self.root / "soak-hot-reload"
+        run.mkdir()
+        (run / "run.json").write_text(json.dumps({"git_head": "a" * 40, "soak_seconds": 86400}))
+        (run / "verdict.json").write_text('{"verdict":"pass"}')
+        status, reason = candidate.manual_result(run.name, "b" * 40, self.root)
+        self.assertEqual(status, "FAIL")
+        self.assertIn("commit", reason)
+
+    def test_count_zero_refused_by_history_driver(self):
+        result = subprocess.run([sys.executable, "tests/support/config_histories.py", "--count", "0",
+                                 "--bin", self.root, "--work", self.root], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--count", result.stderr)

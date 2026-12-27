@@ -25,6 +25,12 @@ flagship_identity_matches() {
     [[ $start == "$current_start" ]] && kill -0 "$pid" 2>/dev/null
 }
 
+# Call this just before the build. A later read can name a commit that was
+# checked out during the run, and a plain SHA hides local changes.
+soak_source_commit() {
+    git -C "$REPO_ROOT" describe --always --dirty --abbrev=40 --exclude='*' 2>/dev/null || echo unknown
+}
+
 start_flagship_lifecycle() {
     local boot start identity_tmp coproc_input runner_pid=$BASHPID
     # shellcheck disable=SC2153 # both flagship runners assign RUN_DIR.

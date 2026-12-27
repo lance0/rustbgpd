@@ -49,6 +49,7 @@ jobs:
           read -ra tools <<<"$TOOLS"
           .github/scripts/install-formal-tools.sh "$RUNNER_TEMP/formal" "${tools[@]}" | tee -a "$GITHUB_PATH"
       - name: Run the models
+        if: inputs.model == '' || matrix.group == 'code'
         shell: bash
         env:
           CARGO_INCREMENTAL: "0"
@@ -59,4 +60,10 @@ jobs:
           # The largest check would start eight TLC runs at a time.
           TLC_TIMEOUT: 30m
           TLC_WORKERS: "4"
-        run: python3 scripts/run-formal-models.py --group "$GROUP" ${MODEL:+"$MODEL"}
+        run: |
+          if [[ -n "$MODEL" ]]; then
+            # Only the code runner has all tools. Other groups would be empty.
+            python3 scripts/run-formal-models.py "$MODEL"
+          else
+            python3 scripts/run-formal-models.py --group "$GROUP"
+          fi

@@ -58,9 +58,16 @@ class RunnerTests(unittest.TestCase):
         output = self.run_models(1)
         self.assertRegex(output, r"\| a \| passed \| 0:0\d \| 1,234 \|")
         self.assertRegex(output, r"\| b \| \*\*FAILED\*\* \(exit 3\) \| 0:0\d \| - \|")
-        self.assertRegex(output, r"\| c \| passed \| 0:0\d \| - \|")
+        self.assertRegex(output, r"\| c \| \*\*FAILED\*\* \(ran nothing\) \| 0:0\d \| - \|")
         self.assertIn("broken\n", output)
-        self.run_models(0, "a", "c")
+        self.run_models(0, "a")
+
+    def test_zero_work_success_is_a_failure(self) -> None:
+        self.check("zero-states", "echo '0 states generated, 0 distinct states found'")
+        self.check("zero-tests", "echo 'test result: ok. 0 passed; 0 failed; 0 ignored;'")
+        output = self.run_models(1, "zero-states", "zero-tests")
+        self.assertRegex(output, r"\| zero-states \| \*\*FAILED\*\* \(ran nothing\) \|")
+        self.assertRegex(output, r"\| zero-tests \| \*\*FAILED\*\* \(ran nothing\) \|")
 
     def test_slow_check_is_stopped(self) -> None:
         self.check("b", "sleep 60")
@@ -86,12 +93,22 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("| k | **FAILED**", output)
         self.assertNotIn("| b |", output)
 
+    def test_positive_signals_of_each_type_pass(self) -> None:
+        self.check("tlc", "echo '9 states generated, 1200 distinct states found'")
+        self.check("cargo", "echo 'test result: ok. 1 passed; 0 failed;'")
+        self.check("kani", "print('proof: proved, 2 covers, 0.12s')", "check.py")
+        self.check("replay", "echo 'checked 100000 cases, differed 0'")
+        output = self.run_models(0, "tlc", "cargo", "kani", "replay")
+        for model in ("tlc", "cargo", "kani", "replay"):
+            self.assertRegex(output, rf"\| {model} \| passed \|")
+
     def test_unknown_model_is_an_error(self) -> None:
         self.assertIn("unknown model; found: a b c", self.run_models(2, "a", "nowhere"))
         self.assertIn("found: none", self.run_models(2, "--repo", str(self.repo / "formal")))
 
-    def test_model_in_another_group_runs_nothing(self) -> None:
-        self.assertIn("None of the requested", self.run_models(0, "b", "--group", "code"))
+    def test_group_without_checks_is_a_failure(self) -> None:
+        output = self.run_models(1, "b", "--group", "code")
+        self.assertIn("| - | **FAILED** (no checks selected) |", output)
 
     def test_workflow_runs_every_group_and_finds_every_script(self) -> None:
         root = SCRIPT.parent.parent
