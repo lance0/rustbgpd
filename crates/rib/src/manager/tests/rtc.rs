@@ -1664,6 +1664,30 @@ async fn membership_rebuilt_from_all_adjribin_paths_not_locrib_best() {
     );
     assert_eq!(loser_vpn.vpn_announce[0].key(), key);
 
+    // Filtering best routes by source hides a valid subscription.
+    let best = query_rtc_routes(&tx).await;
+    assert!(best.iter().all(|route| route.peer != peer_v4(loser)));
+    let (reply, response) = oneshot::channel();
+    tx.send(RibUpdate::QueryRtcRoutesPage {
+        scope: RouteQueryScope::Received {
+            peer: Some(peer_v4(loser)),
+        },
+        filter: None,
+        after: None,
+        expected_version: None,
+        page_size: 10,
+        reply,
+    })
+    .await
+    .unwrap();
+    let received = response.await.unwrap().unwrap().routes;
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].peer, peer_v4(loser));
+    assert!(
+        best.iter()
+            .any(|route| route.peer == peer_v4(winner) && route.nlri == received[0].nlri)
+    );
+
     drop(tx);
     handle.await.unwrap();
 }

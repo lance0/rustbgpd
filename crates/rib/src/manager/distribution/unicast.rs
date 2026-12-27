@@ -19,6 +19,23 @@ use crate::PeerId;
 use crate::injection_lease::{InjectedKey, LeaseGeneration};
 use crate::update::InjectOutcome;
 
+/// The policy modification list describes the policy alone. Show the
+/// additional member copies and the resulting path on the export ladder.
+fn explain_control_prepend(route: &crate::Route, gates: &mut Vec<crate::update::ExportGateStep>) {
+    let path = route
+        .as_path()
+        .expect("control prepended to an AS sequence");
+    gates.push(crate::update::ExportGateStep {
+        gate: "rs_control_prepend",
+        code: "rs_control_prepend",
+        verdict: crate::update::ExportGateVerdict::Pass,
+        detail: format!(
+            "route-server control prepended the announcing member's ASN; AS_PATH: {}",
+            path.to_aspath_string()
+        ),
+    });
+}
+
 fn explained_next_hop(
     route: &crate::Route,
     action: Option<&rustbgpd_policy::NextHopAction>,
@@ -1714,19 +1731,21 @@ impl RibManager {
                 return explain;
             }
             explain.path_id = outbound_rank;
-            if let (Some(rs_asn), Some(peer_asn)) = (rs_control_asn, target_peer_asn) {
-                let prepend = super::rs_control::rs_control_prepend_count(
-                    best.large_communities(),
-                    rs_asn,
-                    peer_asn,
-                );
-                super::rs_control::apply_rs_control_egress(
-                    &mut post_policy_candidate,
-                    rs_asn,
-                    prepend,
-                );
-            }
             post_policy_candidate.path_id = outbound_rank;
+        }
+        if let (Some(rs_asn), Some(peer_asn)) = (rs_control_asn, target_peer_asn) {
+            let prepend = super::rs_control::rs_control_prepend_count(
+                best.large_communities(),
+                rs_asn,
+                peer_asn,
+            );
+            if super::rs_control::apply_rs_control_egress(
+                &mut post_policy_candidate,
+                rs_asn,
+                prepend,
+            ) {
+                explain_control_prepend(&post_policy_candidate, &mut explain.gates);
+            }
         }
         if super::otc_egress_blocked(&post_policy_candidate, target_local_role) {
             explain.decision = ExplainDecision::Deny;
@@ -1870,26 +1889,15 @@ impl RibManager {
                 ),
             );
         } else {
-            // Same modification application + equality the live tail
-            // uses (`ExportMemo::apply` + `routes_equal`).
-            let mut memo = super::ExportMemo::default();
-            let (mut modified, nh_action) = memo.apply(best, &result.modifications);
-            modified.path_id = 0;
-            // Compare the wire form, including ORR's per-target rewrite.
-            if let Some(control) = rs_control_asn.zip(target_peer_asn) {
-                super::rs_control::rs_control_route_rewrite(
-                    &mut modified,
-                    best.large_communities(),
-                    Some(control),
-                );
-            }
+            // Compare the exact same post-control form as the selected-source walk.
+            post_policy_candidate.path_id = 0;
             let existing = rib_out.and_then(|out| out.get(&prefix, 0));
             let in_sync = existing.is_some_and(|existing| {
                 unicast_routes_equal_for_profile(
                     existing,
                     rib_out.and_then(|out| out.next_hop_override(&prefix, 0)),
-                    &modified,
-                    nh_action.as_ref(),
+                    &post_policy_candidate,
+                    post_policy_action.as_ref(),
                     target_is_ebgp,
                     snapshot,
                 )
@@ -3336,7 +3344,11 @@ impl RibManager {
                 rs_asn,
                 peer_asn,
             );
-            super::rs_control::apply_rs_control_egress(&mut modified, rs_asn, prepend);
+            if super::rs_control::apply_rs_control_egress(&mut modified, rs_asn, prepend)
+                && let Some(trace) = target.trace()
+            {
+                explain_control_prepend(&modified, &mut trace.gates);
+            }
         }
 
         // RFC 9234 §5 egress enforcement belongs before the advertised-state

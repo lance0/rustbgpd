@@ -420,6 +420,52 @@ async fn cli_pre_policy_routes_page_and_name_the_fix() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_policy_failure_on_second_page_warns_only_for_streamed_rows() {
+    let server = test_support::spawn_mock_server(None).await;
+    for json in [true, false] {
+        let mut command = vec!["rib", "received", "198.51.100.1", "--pre-policy"];
+        if json {
+            command.push("--json");
+        }
+        let first = proto::ListPrePolicyRoutesResponse {
+            peer_address: "198.51.100.1".into(),
+            retention_enabled: true,
+            session_established: true,
+            routes: vec![proto::PrePolicyRoute {
+                route: Some(proto::Route {
+                    prefix: "203.0.113.1".into(),
+                    prefix_length: 32,
+                    ..Default::default()
+                }),
+                accepted: true,
+            }],
+            next_page_token: "more".into(),
+            ..Default::default()
+        };
+        server.state.pre_policy_requests.lock().await.clear();
+        *server.state.pre_policy_pages.lock().await = vec![first.clone(), first];
+        let out = run(&server.addr, &command);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("repeated page token"),
+            "{out:?}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if json {
+            assert!(out.stdout.is_empty(), "{out:?}");
+            assert!(!stderr.contains("pre-policy listing is incomplete"));
+        } else {
+            assert!(String::from_utf8_lossy(&out.stdout).contains("203.0.113.1/32"));
+            assert_eq!(
+                stderr.matches("pre-policy listing is incomplete").count(),
+                1,
+                "{out:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_rejected_routes_pages_35k_rows_past_4mib_message_cap() {
     use prost::Message;
 

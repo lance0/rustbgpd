@@ -1043,6 +1043,34 @@ mod tests {
     }
 
     #[test]
+    fn lower_med_wins_across_neighbor_asns_despite_higher_router_id() {
+        let a = with_as_path(base_route(Ipv4Addr::new(192, 0, 2, 2)), vec![64496]);
+        let b = with_as_path(base_route(Ipv4Addr::new(192, 0, 2, 1)), vec![64497]);
+        assert_eq!(best_path_cmp(&a, &b), Ordering::Greater);
+        assert_eq!(
+            best_path_cmp(&with_med(a, 10), &with_med(b, 20)),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn gshut_zero_preference_can_still_win() {
+        let mut draining = with_local_pref(base_route(Ipv4Addr::new(192, 0, 2, 2)), 0);
+        AttrSet::edit(&mut draining.attributes, |attrs| {
+            attrs.push(PathAttribute::Communities(vec![
+                rustbgpd_wire::COMMUNITY_GRACEFUL_SHUTDOWN,
+            ]));
+        });
+        let other = with_local_pref(base_route(Ipv4Addr::new(192, 0, 2, 1)), 0);
+        let alternate = with_as_path(other, vec![64497, 64498, 64499]);
+        assert_eq!(best_path_cmp(&draining, &alternate), Ordering::Less);
+        assert_eq!(
+            best_path_cmp(&draining, &with_local_pref(alternate, 1)),
+            Ordering::Greater
+        );
+    }
+
+    #[test]
     fn lower_peer_addr_tiebreaks() {
         // Parallel sessions to one neighbor router share its BGP
         // Identifier, so step (f) ties and the peer address decides.

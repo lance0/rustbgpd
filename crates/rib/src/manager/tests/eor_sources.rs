@@ -69,6 +69,28 @@ fn planned(sources: Vec<SelectionDeferralWaiterConfig>) -> RibManager {
     install(cold(), sources)
 }
 
+#[tokio::test(start_paused = true)]
+async fn restart_warning_counts_every_source_but_samples_names() {
+    let sources = (1..=17)
+        .map(|n| source(peer_v4(Ipv4Addr::new(192, 0, 2, n)), &[V4]))
+        .collect();
+    let mut manager = planned(sources);
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _guard = CaptureSubscriber {
+        level: tracing::Level::WARN,
+        events: Arc::clone(&events),
+    }
+    .scoped();
+    manager.expire_eor_sources(Instant::now() + LIMIT);
+    let events = events.lock().unwrap();
+    let warning = events
+        .iter()
+        .find(|e| e.0.contains_key("neighbors"))
+        .unwrap();
+    assert_eq!(warning.0["count"], "17");
+    assert_eq!(warning.0["neighbors"].split(',').count(), 16);
+}
+
 /// What one session's OPEN says about Graceful Restart.
 #[derive(Clone)]
 struct Open {

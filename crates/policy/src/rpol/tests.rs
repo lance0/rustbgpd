@@ -1772,6 +1772,59 @@ fn modification_actions_lower_to_route_modifications() {
 }
 
 #[test]
+fn inapplicable_same_term_next_hop_keeps_ipv6_rewrite() {
+    let actions = "set next-hop 2001:db8::9; set next-hop 192.0.2.9; accept";
+    for body in [
+        actions.to_owned(),
+        format!("if route.family == ipv6-unicast {{ {actions} }}"),
+    ] {
+        let failures = failures_of(&format!(
+            "policy p {{ term t {{ {body} }} }}
+             test v6 {{ route {{ prefix 2001:db8:1::/48; family ipv6-unicast }}
+                       expect p == accept with next-hop 2001:db8::9 }}"
+        ));
+        assert!(failures.is_empty(), "{body}: {failures:?}");
+    }
+    let failures = failures_of(&format!(
+        "policy p {{ term t {{ {actions} }} }}
+         test v4 {{ route {{ prefix 192.0.2.0/24; family ipv4-unicast }}
+                   expect p == accept with next-hop 192.0.2.9 }}"
+    ));
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn ipv6_next_hop_fallback_does_not_expand_family_reachability() {
+    use crate::engine::RouteFamily::{BgpLs, Evpn, Ipv6Unicast, RtConstrain};
+    for flat in [false, true] {
+        let chain = |actions: &str| {
+            let body = if flat {
+                format!("if route.as-path.len >= 1 {{ {actions} }}")
+            } else {
+                actions.to_owned()
+            };
+            compile_ok(&format!("policy p {{ term t {{ {body} }} }}"))
+        };
+        for address in ["192.0.2.9", "2001:db8::9"] {
+            let permit = chain(&format!(
+                "set next-hop self; set next-hop {address}; accept"
+            ));
+            for family in [RtConstrain, BgpLs] {
+                assert!(permit.set_next_hop_self_reaching(family).is_none());
+            }
+            assert_eq!(
+                permit.set_next_hop_self_reaching(Ipv6Unicast).is_some(),
+                address == "192.0.2.9"
+            );
+            let reject = chain(&format!(
+                "set next-hop self; set next-hop {address}; reject"
+            ));
+            assert!(reject.set_next_hop_reaching(Evpn).is_none());
+        }
+    }
+}
+
+#[test]
 fn set_next_hop_refuses_unspecified_and_multicast() {
     for addr in ["0.0.0.0", "::", "224.0.0.5", "ff02::1"] {
         let (_, rendered) = diagnostics_of(&format!(
@@ -9626,6 +9679,30 @@ fn not_removed_requires_a_fixture_value_and_rejects_overmatching_scrubs() {
             "{clean}test absent {{ route {{ }} expect scrub == accept with not removed {kind} {literal} }}"
         );
         assert!(failures_of(&absent)[0].contains("absent from the fixture"));
+    }
+}
+
+#[test]
+fn raw_rt_removal_assertions_recognize_equivalent_typed_removal() {
+    for (typed, raw) in [
+        ("RT:65000:1", "0x02020000fde80001"),
+        ("RO:65000:1", "0x02030000fde80001"),
+    ] {
+        for fixture in [typed, raw] {
+            let case = |action: &str, assertion: &str| {
+                failures_of(&format!(
+                    "policy p {{ term t {{ {action} accept }} }}
+                 test t {{ route {{ ext-communities [{fixture}] }}
+                 expect p == accept with {assertion} ext-community {raw} }}"
+                ))
+            };
+            let remove = format!("remove ext-community {typed};");
+            let failures = case(&remove, "not removed");
+            assert_eq!(failures.len(), 1);
+            assert!(failures[0].contains("not to be removed"), "{failures:?}");
+            assert_eq!(case(&remove, "only removes"), Vec::<String>::new());
+            assert_eq!(case("", "not removed"), Vec::<String>::new());
+        }
     }
 }
 

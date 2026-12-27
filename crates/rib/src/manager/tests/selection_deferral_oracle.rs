@@ -4336,6 +4336,8 @@ fn i2_catches_a_stale_blackhole_tag() {
             exclusive: false,
         });
         harness.drain().unwrap();
+        let before = (harness.wire[&(prefix(2), 1)], harness.wire[&(prefix(2), 2)]);
+        assert_eq!(before, (harness.local[&(2, 0)], harness.local[&(2, 1)]));
         harness.apply(&Op::Tag {
             prefix: 2,
             path: 1,
@@ -4343,6 +4345,10 @@ fn i2_catches_a_stale_blackhole_tag() {
             exclusive: true,
         });
         harness.drain().unwrap();
+        assert_eq!(
+            (harness.wire[&(prefix(2), 1)], harness.wire[&(prefix(2), 2)]),
+            (before.1, before.0)
+        );
         if stale {
             // Seed the old placement: the first path still tagged on the
             // wire, the second not.

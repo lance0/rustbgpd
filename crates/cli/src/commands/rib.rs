@@ -2970,9 +2970,21 @@ pub async fn pre_policy(
             "ListPrePolicyRoutes",
             client.list_pre_policy_routes(request.clone()),
         )
-        .await?
-        .into_inner();
-        check_page_token(&mut seen_tokens, &page.next_page_token)?;
+        .await
+        .map_err(CliError::from)
+        .and_then(|response| {
+            let page = response.into_inner();
+            check_page_token(&mut seen_tokens, &page.next_page_token)?;
+            Ok(page)
+        })
+        .inspect_err(|_| {
+            if !json && shown != 0 {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "WARNING: pre-policy listing is incomplete; discard the output and retry"
+                );
+            }
+        })?;
         scope_address(&mut page.peer_address, &page.peer_interface);
         // The rows are complete only if every page they came from was.
         for family in &mut page.families {

@@ -707,6 +707,8 @@ async fn neighbor_counters_survive_reconfigure_and_end_with_deletion() {
     mgr.add_peer_with_admin_state(make_config(address, 65002), false, false)
         .await
         .unwrap();
+    mgr.metrics.record_message_received("192.0.2.9", "update");
+    mgr.metrics.record_message_sent("192.0.2.9", "update");
     record_reset(&mgr, &peer);
     assert_eq!(neighbor_counter_row(&mgr, &peer).await, (1, 1));
 
@@ -719,10 +721,14 @@ async fn neighbor_counters_survive_reconfigure_and_end_with_deletion() {
         "a reconfigure is not a deletion"
     );
 
+    let row = mgr.get_peer_info(&peer).await.unwrap();
+    assert_eq!((row.messages_received, row.messages_sent), (1, 1));
     mgr.delete_peer(peer.clone(), false).await.unwrap();
     mgr.add_peer_with_admin_state(make_config(address, 65002), false, false)
         .await
         .unwrap();
+    let row = mgr.get_peer_info(&peer).await.unwrap();
+    assert_eq!((row.messages_received, row.messages_sent), (0, 0));
     assert_eq!(neighbor_counter_row(&mgr, &peer).await, (0, 0));
 }
 
