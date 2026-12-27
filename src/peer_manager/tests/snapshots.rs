@@ -618,6 +618,7 @@ async fn negotiated_snapshot_uses_only_fresh_established_actor_state() {
         add_path_receive_families: Vec::new(),
         peer_route_refresh: true,
         import_replay_available: true,
+        import_replay_awaits_end_of_rib: false,
         import_data_replay_available: true,
         peer_enhanced_route_refresh: true,
         peer_extended_message: true,

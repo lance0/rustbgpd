@@ -6385,6 +6385,7 @@ mod tests {
             add_path_receive_families: Vec::new(),
             peer_route_refresh: false,
             import_replay_available: false,
+            import_replay_awaits_end_of_rib: false,
             import_data_replay_available: false,
             peer_enhanced_route_refresh: false,
             peer_extended_message: false,

@@ -2417,6 +2417,13 @@ impl PeerSession {
         self.replay_available(Self::retained_input_covers)
     }
 
+    /// Whether a new import chain has to wait only for the peer's End-of-RIB:
+    /// the session keeps every route the peer sent on this connection.
+    pub(super) fn import_replay_awaits_end_of_rib(&self) -> bool {
+        !self.import_replay_available()
+            && self.replay_available(Self::retained_input_covers_session)
+    }
+
     /// Whether every route of this session can be evaluated again with new
     /// data: a dataset, or RPKI or ASPA tables.
     pub(super) fn import_data_replay_available(&self) -> bool {

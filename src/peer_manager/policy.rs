@@ -1029,6 +1029,16 @@ impl std::fmt::Display for PolicyRollbackFailure {
     }
 }
 
+/// The operator-facing refusal of an import `change` for a session that can
+/// take it once the peer's End-of-RIB is in.
+fn end_of_rib_refusal(peer_key: &PeerKey, change: &str) -> String {
+    format!(
+        "{peer_key}: cannot {change} yet: the Established session did not negotiate Route Refresh \
+         (RFC 2918), and routes from before the neighbor's graceful restart cannot be re-evaluated; \
+         wait for the neighbor's End-of-RIB and try again"
+    )
+}
+
 /// The operator-facing refusal of an import chain change for an Established
 /// session without Route Refresh, naming the neighbor exactly as `rbgp`
 /// addresses it (`address%interface` for a scoped link-local neighbor).
@@ -1059,6 +1069,7 @@ fn refused_unchanged(
         && matches!(
             result,
             Err(PeerCommandError::RouteRefreshUnsupported
+                | PeerCommandError::AwaitingEndOfRib
                 | PeerCommandError::PendingRibAdmission
                 | PeerCommandError::TimedOut { .. })
         )
@@ -1066,7 +1077,7 @@ fn refused_unchanged(
 
 /// The failure of an install that [`refused_unchanged`] reports, when nothing
 /// else of the neighbor's update has taken effect.
-fn install_refusal(
+pub(super) fn install_refusal(
     peer_key: &PeerKey,
     error: &rustbgpd_transport::PeerCommandError,
 ) -> PolicyApplyFailure {
@@ -1075,6 +1086,9 @@ fn install_refusal(
         code: RuntimeConfigPolicyFailureCode::PreflightRejected,
         message: match error {
             PeerCommandError::RouteRefreshUnsupported => import_refresh_refusal(peer_key),
+            PeerCommandError::AwaitingEndOfRib => {
+                end_of_rib_refusal(peer_key, "change the import policy")
+            }
             PeerCommandError::TimedOut { .. } => format!(
                 "{peer_key}: {error}: the session was busy and did not take the policy, \
                  so it keeps the policy it had; retry"
@@ -1675,7 +1689,7 @@ impl PeerManager {
     /// `AdjRibIn` to re-evaluate and converges naturally when it comes up under
     /// the new chain. The caller needs the distinction because an undelivered
     /// refresh is fatal for the first case and vacuous for the second.
-    async fn qualify_rfc8212_import_transition(
+    pub(super) async fn qualify_rfc8212_import_transition(
         &mut self,
         peer_key: &PeerKey,
         mut rib_budget: Option<&mut LazyRibBudget>,
@@ -1730,11 +1744,19 @@ impl PeerManager {
             }
         };
         if state.fsm_state == SessionState::Established {
-            if state
-                .negotiated_session
-                .is_some_and(|negotiated| negotiated.import_replay_available)
-            {
+            let negotiated = state.negotiated_session.as_ref();
+            if negotiated.is_some_and(|negotiated| negotiated.import_replay_available) {
                 return Ok(true);
+            }
+            if negotiated.is_some_and(|negotiated| negotiated.import_replay_awaits_end_of_rib) {
+                return Err(PolicyApplyFailure {
+                    code: RuntimeConfigPolicyFailureCode::PreflightRejected,
+                    message: end_of_rib_refusal(
+                        peer_key,
+                        "apply an RFC 8212 import policy-presence change",
+                    ),
+                    refresh_delivery_began: false,
+                });
             }
             return Err(PolicyApplyFailure {
                 code: RuntimeConfigPolicyFailureCode::PreflightRejected,
@@ -1897,14 +1919,16 @@ impl PeerManager {
                     }
                     return None;
                 }
-                state
-                    .negotiated_session
-                    .is_some_and(|negotiated| !negotiated.import_replay_available)
-                    .then(|| PolicyApplyFailure {
-                        code: RuntimeConfigPolicyFailureCode::PreflightRejected,
-                        message: import_refresh_refusal(peer_key),
-                        refresh_delivery_began: false,
-                    })
+                let negotiated = state.negotiated_session?;
+                (!negotiated.import_replay_available).then(|| PolicyApplyFailure {
+                    code: RuntimeConfigPolicyFailureCode::PreflightRejected,
+                    message: if negotiated.import_replay_awaits_end_of_rib {
+                        end_of_rib_refusal(peer_key, "change the import policy")
+                    } else {
+                        import_refresh_refusal(peer_key)
+                    },
+                    refresh_delivery_began: false,
+                })
             })
             .collect()
     }

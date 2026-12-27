@@ -621,3 +621,39 @@ async fn a_failed_reload_over_a_replaced_member_is_undone() {
         task.abort();
     }
 }
+
+/// After a graceful restart, a refused change names the End-of-RIB that ends
+/// the refusal. Without the kept routes only disabling the neighbor helps. The
+/// check before a change, the session itself and the RFC 8212 check agree.
+#[tokio::test]
+async fn a_refused_import_change_after_a_restart_names_what_ends_the_refusal() {
+    for retain in [false, true] {
+        let (mut f, source) = Box::pin(established(retain)).await;
+        drop(source);
+        await_retention(&f.rib_tx, f.source_peer, 1).await;
+        let (_source, _) =
+            Box::pin(establish_source_with(&mut f.mgr, graceful_open(SOURCE_ASN))).await;
+
+        let reload = Box::pin(reload(&mut f, retain, "block")).await;
+        let reads = OperatorReadAdmission::Served;
+        let presence = f
+            .mgr
+            .qualify_rfc8212_import_transition(&key(SOURCE), None, reads, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        let install = rustbgpd_transport::ImportPolicyInstall::Change;
+        let session = f.mgr.peers[&key(SOURCE)]
+            .handle()
+            .update_import_policy_timeout(None, install, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        let session = crate::peer_manager::policy::install_refusal(&key(SOURCE), &session);
+        for text in [format!("{reload:?}"), presence, session.to_string()] {
+            let wait = text.contains("wait for the neighbor's End-of-RIB and try again");
+            assert_eq!(wait, retain, "{text}");
+            assert_eq!(text.contains("disable"), !retain, "{text}");
+        }
+        f.rib_task.abort();
+    }
+}

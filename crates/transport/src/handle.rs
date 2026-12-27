@@ -38,7 +38,8 @@ pub enum ImportPolicyInstall {
     /// A forward change. An Established session that did not negotiate Route
     /// Refresh, and does not keep all its input under `retain_pre_policy`,
     /// refuses a chain that differs from the one it holds with
-    /// [`PeerCommandError::RouteRefreshUnsupported`]: the routes it already
+    /// [`PeerCommandError::RouteRefreshUnsupported`], or with
+    /// [`PeerCommandError::AwaitingEndOfRib`]: the routes it already
     /// accepted could never be re-evaluated, and every UPDATE judged under
     /// the new chain would stay accepted after a rollback. The check runs in
     /// the session, so no state change between a caller's probe and this
@@ -83,6 +84,10 @@ pub enum PeerCommandError {
     ReplayUnavailable(String),
     /// The peer did not negotiate Route Refresh.
     RouteRefreshUnsupported,
+    /// The peer did not negotiate Route Refresh, and routes from before its
+    /// graceful restart, which the session does not keep, can still be in the
+    /// RIB. A new import policy can be installed from its End-of-RIB on.
+    AwaitingEndOfRib,
     /// The requested AFI/SAFI is not negotiated on this session.
     FamilyNotNegotiated {
         /// Address Family Identifier.
@@ -120,6 +125,9 @@ impl fmt::Display for PeerCommandError {
             Self::ReplayUnavailable(message) => f.write_str(message),
             Self::NotEstablished => f.write_str("session not Established"),
             Self::RouteRefreshUnsupported => f.write_str("peer lacks Route Refresh capability"),
+            Self::AwaitingEndOfRib => {
+                f.write_str("the peer has not sent its End-of-RIB; retry the command after it")
+            }
             Self::FamilyNotNegotiated { afi, safi } => write!(f, "{afi:?}/{safi:?} not negotiated"),
             Self::SendFailed(error) => write!(f, "send failed: {error}"),
             Self::PendingRibAdmission => {
@@ -1605,6 +1613,9 @@ pub struct NegotiatedSessionState {
     /// received: the peer supports Route Refresh, or `retain_pre_policy` keeps
     /// all of them.
     pub import_replay_available: bool,
+    /// Whether only the peer's End-of-RIB after a graceful restart is missing
+    /// for that.
+    pub import_replay_awaits_end_of_rib: bool,
     /// The same for new data under the same chain: a dataset, or RPKI or ASPA
     /// tables. That can also run over the kept routes of a peer that has yet
     /// to send its End-of-RIB after a graceful restart.
