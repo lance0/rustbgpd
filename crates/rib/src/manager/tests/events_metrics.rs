@@ -1403,6 +1403,89 @@ fn graceful_restart_zeroes_all_adj_rib_out_family_gauges() {
     }
 }
 
+#[test]
+fn evpn_table_gauges_count_whole_table_including_type6_smet() {
+    let metrics = BgpMetrics::new();
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(
+        rx,
+        dummy_query_rx(),
+        None,
+        Some(Ipv4Addr::new(192, 0, 2, 254)),
+        metrics.clone(),
+    );
+    let src_ip = Ipv4Addr::new(10, 0, 0, 1);
+    let dst_ip = Ipv4Addr::new(10, 0, 0, 2);
+    let (source, receiver) = (peer_v4(src_ip), peer_v4(dst_ip));
+    let (src_tx, _src_rx) = mpsc::channel(8);
+    let (dst_tx, _dst_rx) = mpsc::channel(8);
+    for (peer, router_id, outbound_tx) in [(source, src_ip, src_tx), (receiver, dst_ip, dst_tx)] {
+        manager.handle_peer_up(
+            peer,
+            PeerUpRegistration {
+                supersedes: None,
+                session_id: 1,
+                peer_asn: 65_000,
+                peer_router_id: router_id,
+                outbound_tx,
+                export_policy: None,
+                sendable_families: evpn_sendable(),
+                is_ebgp: false,
+                route_reflector_client: true,
+                orr_vantage: None,
+                per_client_best: false,
+                interpret_rfc1997: true,
+                add_path_send_families: Vec::new(),
+                negotiated_orf_recv: Vec::new(),
+                negotiated_llgr_families: Vec::new(),
+            },
+        );
+    }
+
+    let assert_evpn_gauges = |expected: f64, phase: &str| {
+        for (metric, labels) in [
+            (
+                "bgp_rib_prefixes",
+                &[("peer", "10.0.0.1"), ("family", "l2vpn_evpn")][..],
+            ),
+            ("bgp_rib_loc_prefixes", &[("family", "l2vpn_evpn")][..]),
+            (
+                "bgp_rib_adj_out_prefixes",
+                &[("peer", "10.0.0.2"), ("family", "l2vpn_evpn")][..],
+            ),
+        ] {
+            let observed = gauge_metric_value(&metrics, metric, labels);
+            assert!(
+                (observed - expected).abs() < f64::EPSILON,
+                "{phase}: {metric} observed {observed}, expected {expected}"
+            );
+        }
+    };
+
+    let type2 =
+        super::evpn::make_evpn_macip(src_ip, [0x02, 0x00, 0x00, 0x00, 0x00, 0x01], None, false);
+    let type6 = make_evpn_smet(src_ip, 0xf2);
+    let keys = vec![type2.key(), type6.key()];
+    for (evpn_announced, evpn_withdrawn, expected, phase) in [
+        (vec![type2, type6], vec![], 2.0, "type2+type6 announced"),
+        (vec![], keys, 0.0, "type2+type6 withdrawn"),
+    ] {
+        manager.handle_update(RibUpdate::RoutesReceived {
+            session_id: 1,
+            peer: source,
+            announced: vec![],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced,
+            evpn_withdrawn,
+            validated_with: None,
+        });
+        drain_route_chunks(&mut manager);
+        assert_evpn_gauges(expected, phase);
+    }
+}
+
 #[tokio::test]
 #[expect(
     clippy::cast_possible_truncation,

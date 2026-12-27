@@ -755,6 +755,27 @@ async fn a_leased_key_walk_refuses_a_new_generation() {
     );
 }
 
+/// A walk started under a live generation refuses page 2 once that lease
+/// expires, even when the owner never adds a new generation (so `live_generation`
+/// is now `None`), instead of returning an empty `OK` page.
+#[tokio::test(start_paused = true)]
+async fn a_leased_key_walk_refuses_a_page_after_expiry_without_readd() {
+    let mut manager = manager_for_keys();
+    sync_leased(&mut manager, 1, "ctl", 5);
+    sync_leased(&mut manager, 2, "ctl", 5);
+    let walk = leased_keys(&mut manager, "ctl", 1);
+    assert!(walk.more && walk.generation.is_some());
+
+    tokio::time::advance(Duration::from_secs(6)).await;
+    let (expired, _) = manager.injection_leases().take_expired();
+    manager.handle_update(RibUpdate::ExpireInjectionLeases { leases: expired });
+    assert_eq!(manager.injection_leases().live_generation("ctl").0, None);
+    assert_eq!(
+        try_leased_keys(&mut manager, "ctl", Some(resume_after(&walk)), 1),
+        None
+    );
+}
+
 /// After a daemon restart an owner holds no keys, and the keys it adds
 /// again carry the new process's incarnation.
 #[tokio::test]

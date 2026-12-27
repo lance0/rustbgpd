@@ -256,7 +256,7 @@ async fn family_rpc_views_and_selectors_reject_before_actor_dispatch() {
         (advertised, "192.0.2.1", "192.0.2.2"),
         (best, "", "invalid"),
     ] {
-        for family in 0..3 {
+        for family in 0..4 {
             let result = match family {
                 0 => service
                     .list_vpn_rib_routes(Request::new(proto::ListVpnRibRoutesRequest {
@@ -276,8 +276,17 @@ async fn family_rpc_views_and_selectors_reject_before_actor_dispatch() {
                     }))
                     .await
                     .map(|_| ()),
-                _ => service
+                2 => service
                     .list_rtc_rib_routes(Request::new(proto::ListRtcRibRoutesRequest {
+                        view,
+                        neighbor_address: neighbor.into(),
+                        source_peer_filter: source.into(),
+                        ..Default::default()
+                    }))
+                    .await
+                    .map(|_| ()),
+                _ => service
+                    .list_bgp_ls_rib_routes(Request::new(proto::ListBgpLsRibRoutesRequest {
                         view,
                         neighbor_address: neighbor.into(),
                         source_peer_filter: source.into(),
