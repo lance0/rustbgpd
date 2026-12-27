@@ -274,7 +274,7 @@ fn member_replay_tracks_changed_keys_and_keeps_each_cursor_independent() {
         table.insert(route.clone());
     }
     loc.start_member_replay_scan(a, None);
-    let first = loc.take_member_replay_page(a, &table, false, || None);
+    let first = loc.take_member_replay_page(a, &table, false, Vec::new);
     assert_eq!(first.bucket_visits, REGISTRATION_PAGE_SIZE);
     let prefix = first.keys[0];
     let route = routes.iter_mut().find(|r| r.prefix == prefix).unwrap();
@@ -283,15 +283,15 @@ fn member_replay_tracks_changed_keys_and_keeps_each_cursor_independent() {
 
     loc.start_member_replay_scan(b, None);
     assert!(loc.recompute(prefix, std::iter::empty()));
-    let a_page = loc.take_member_replay_page(a, &table, false, || None);
+    let a_page = loc.take_member_replay_page(a, &table, false, Vec::new);
     assert_eq!(a_page.keys, [prefix]);
     assert!(a_page.displaced.is_empty());
     loc.stop_member_replay_scan(a);
     // Finishing a different member does not consume this member's repair.
-    let discovery = loc.take_member_replay_page(b, &table, false, || None);
+    let discovery = loc.take_member_replay_page(b, &table, false, Vec::new);
     assert_eq!(discovery.bucket_visits, REGISTRATION_PAGE_SIZE);
     assert!(!discovery.keys.contains(&prefix));
-    let repair = loc.take_member_replay_page(b, &table, false, || None);
+    let repair = loc.take_member_replay_page(b, &table, false, Vec::new);
     assert_eq!(repair.keys, [prefix]);
     assert!(repair.displaced.is_empty());
     loc.stop_member_replay_scan(b);
@@ -306,15 +306,58 @@ fn member_replay_tracks_changed_keys_and_keeps_each_cursor_independent() {
         loc.member_replay_scan_status(a),
         RegistrationScanStatus::Scanning
     );
-    let page = loc.take_member_replay_page(a, &table, false, || None);
+    let page = loc.take_member_replay_page(a, &table, false, Vec::new);
     assert_eq!(page.bucket_visits, REGISTRATION_PAGE_SIZE);
     assert_eq!(page.repairs, 0);
     assert!(!page.keys.contains(&prefix));
     let surviving = page.keys[0];
     loc.record_targeted_replay_changes(&[a].into(), &[], &[surviving].into());
-    let repair = loc.take_member_replay_page(a, &table, false, || None);
+    let repair = loc.take_member_replay_page(a, &table, false, Vec::new);
     assert_eq!(repair.keys, [surviving]);
     assert_eq!(repair.repairs, 1);
+}
+
+// The pass is cut, and more routes than one page are gone while the member is
+// still marked as refused: each of them must be named, to end its mark.
+#[test]
+fn a_cut_pass_names_every_refused_key_without_a_route() {
+    let peer = PeerId::LOCAL;
+    let rows = u32::try_from(2 * REGISTRATION_PAGE_SIZE).unwrap();
+    let mut loc = LocRib::new();
+    let mut table = AdjRibOut::new(peer);
+    let add = |loc: &mut LocRib, table: &mut AdjRibOut, n| {
+        let route = registration_route(n);
+        assert!(loc.recompute(route.prefix, [&route].into_iter()));
+        table.insert(route);
+    };
+    for n in 0..rows {
+        add(&mut loc, &mut table, 4 * n);
+    }
+    let gone: Vec<_> = (0..rows + 5)
+        .map(|n| registration_route(4 * rows + 4 * n + 3).prefix)
+        .collect();
+    loc.start_member_replay_scan(peer, None);
+    loc.take_member_replay_page(peer, &table, true, || gone.clone());
+    for n in rows / 2..rows {
+        for offset in [1, 2] {
+            add(&mut loc, &mut table, 4 * n + offset);
+        }
+    }
+    let (mut named, mut copies) = (FastSet::default(), 0);
+    for _ in 0..64 {
+        let page = loc.take_member_replay_page(peer, &table, true, || {
+            copies += 1;
+            gone.clone()
+        });
+        assert!(page.bucket_visits + page.repairs <= REGISTRATION_PAGE_SIZE);
+        named.extend(page.keys);
+        if loc.member_replay_scan_status(peer) == RegistrationScanStatus::Ready {
+            assert_eq!(copies, 1);
+            assert_eq!(gone.iter().filter(|key| !named.contains(*key)).count(), 0);
+            return;
+        }
+    }
+    panic!("the pass did not end");
 }
 
 // More rows appear ahead than the pass can visit. Even with no denials
@@ -336,7 +379,7 @@ fn private_rewind_cuts_a_growing_table_without_losing_its_suffix() {
     }
     loc.start_member_replay_scan(peer, None);
     let start = WALKED.get();
-    let first = loc.take_member_replay_page(peer, &table, false, || None);
+    let first = loc.take_member_replay_page(peer, &table, false, Vec::new);
     assert_eq!(first.keys.len(), REGISTRATION_PAGE_SIZE);
     let first: FastSet<_> = first.keys.into_iter().collect();
     let mut seen = first.clone();
@@ -351,7 +394,7 @@ fn private_rewind_cuts_a_growing_table_without_losing_its_suffix() {
     let buckets = REGISTRATION_VISITS.get().0;
     for _ in 0..64 {
         let before = WALKED.get();
-        let page = loc.take_member_replay_page(peer, &table, false, || None);
+        let page = loc.take_member_replay_page(peer, &table, false, Vec::new);
         assert!(page.bucket_visits + page.repairs <= REGISTRATION_PAGE_SIZE);
         assert!(WALKED.get() - before <= page.bucket_visits);
         // The buckets do not repeat what the table part sent.
@@ -949,14 +992,12 @@ impl Churned {
         use crate::prefix_map::WALKED;
 
         let denied = &self.denied;
-        let list = (denied.len() <= limit)
-            .then(|| denied.iter().map(|&n| churned_key(n)).collect::<Vec<_>>());
         let before = WALKED.get();
         let page = self
             .loc
             .take_member_replay_page(peer, &self.table, !denied.is_empty(), || {
-                ends[usize::from(list.is_some())] += 1;
-                list
+                ends[usize::from(denied.len() <= limit)] += 1;
+                denied.iter().map(|&n| churned_key(n)).collect()
             });
         assert!(WALKED.get() - before <= limit);
         page
@@ -968,6 +1009,7 @@ impl Churned {
 /// every row and every denied key as it is now. No page reads more keys than
 /// it may.
 #[test]
+#[expect(clippy::too_many_lines, reason = "one match arm per change")]
 fn random_changes_between_private_pages_reach_the_client() {
     use crate::loc_rib::TEST_PAGE_ROWS;
     use std::collections::BTreeMap;
@@ -1011,18 +1053,22 @@ fn random_changes_between_private_pages_reach_the_client() {
         state.loc.start_member_replay_scan(peer, None);
         let mut read: BTreeMap<u32, u32> = BTreeMap::new();
         let (mut pages, mut cursor) = (0, None);
+        let mut once_denied = std::collections::BTreeSet::<u32>::new();
         let busy = 1 + next(6);
         while state.loc.member_replay_scan_status(peer) != RegistrationScanStatus::Ready {
             pages += 1;
             assert!(pages < 60_000, "seed {seed}: the scan never ends");
+            once_denied.extend(&state.denied);
             let page = state.page(peer, limit, &mut ends);
             assert!(page.bucket_visits + page.repairs <= limit, "seed {seed}");
             assert!(page.keys.len() <= limit, "seed {seed}");
             for prefix in page.keys {
                 let n = names[&prefix];
                 if page.repairs == 0 {
-                    // The list also names denied keys without a route.
-                    let expected = state.live.contains_key(&n) || state.denied.contains(&n);
+                    // The list also names keys that were denied when it was
+                    // made. If the denial of a key without a route ended since,
+                    // the key has no row, no mark and nothing left to send.
+                    let expected = state.live.contains_key(&n) || once_denied.contains(&n);
                     assert!(expected, "seed {seed}: {n} is gone");
                     let queued = state.loc.member_replay_change_recorded(peer, prefix);
                     assert!(!queued, "seed {seed}: {n} waits for its repair");

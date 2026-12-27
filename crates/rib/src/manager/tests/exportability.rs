@@ -177,6 +177,69 @@ pub(super) fn refuse_prefixes(
     }
 }
 
+/// Refuses each unicast route with an odd local preference.
+struct OddPreferences;
+
+pub(super) fn refuse_odd_preferences(peer: PeerId, session_id: u64) -> RibUpdate {
+    RibUpdate::SetPeerExportEncoder {
+        peer,
+        session_id,
+        encoder: Arc::new(OddPreferences),
+    }
+}
+
+impl ExactExportSnapshot for OddPreferences {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn owner_id(&self) -> u64 {
+        2
+    }
+
+    fn generation(&self) -> u64 {
+        1
+    }
+
+    fn unicast_next_hop_actions_equal(
+        &self,
+        _: &Route,
+        old: Option<&rustbgpd_policy::NextHopAction>,
+        new: Option<&rustbgpd_policy::NextHopAction>,
+    ) -> bool {
+        old == new
+    }
+
+    fn probe_announcement(
+        &self,
+        candidate: ExactExportCandidate<'_>,
+    ) -> Result<ExactExportResult, ExactExportError> {
+        if let ExactExportCandidate::Unicast { route, .. } = candidate
+            && route.local_pref() % 2 == 1
+        {
+            return Err(ExactExportError::new(
+                ExactExportErrorCode::MessageTooLong,
+                "too long",
+            ));
+        }
+        Ok(ExactExportResult {
+            encoded_len: 64,
+            max_len: 65_535,
+            generation: 1,
+        })
+    }
+}
+
+impl ExactExportEncoder for OddPreferences {
+    fn owner_id(&self) -> u64 {
+        2
+    }
+
+    fn snapshot(&self) -> Arc<dyn ExactExportSnapshot> {
+        Arc::new(Self)
+    }
+}
+
 impl ExactExportEncoder for MockExactExportEncoder {
     fn owner_id(&self) -> u64 {
         1
