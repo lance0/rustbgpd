@@ -44,6 +44,7 @@ function hygiene(int asn; ip hop) -> bool {{
 
 MEMBER = """filter import{n} {{
     if !hygiene({asn}, {ip}) then reject;
+    {inbound}
     if marked() then {{
         if {origin} && {covered} then accept;
         reject;
@@ -54,6 +55,7 @@ MEMBER = """filter import{n} {{
     reject;
 }}
 filter export{n} {{
+    {outbound}
     if (65535, 65282) ~ bgp_community || ({ixp} && (65535, 65281) ~ bgp_community) then reject;
     if marked() && !{blackholes} then reject;
     if {deny} || ({rs}, 0, {asn}) ~ bgp_large_community then reject;
@@ -89,7 +91,7 @@ protocol bgp m{n} {{
         import filter import{n};
         export filter export{n};
         next hop keep on;
-        secondary on;
+        {selection}
     }};
 }}
 """
@@ -104,15 +106,23 @@ def prefix_set(prefixes, suffix=''):
 
 
 def render(c):
+    if getattr(c, 'event', None) in ('dual', 'extended'):
+        from dual2 import bird_render
+        return bird_render(c)
     shared = dict(v=c.v, rs=RS, ar=flag(not c.ixp), ixp=flag(c.ixp), local=server(c.v))
     text = HEAD.format(
         id=server(4), roas='\n'.join(f'    route {p} max {n} as {asn};' for p, n, asn in sorted(c.roas)),
         shortest=(8, 12)[c.v == 6], longest=(24, 48)[c.v == 6],
         bogon=('10.0.0.0/8', 'fc00::/7')[c.v == 6], **shared)
+    if hasattr(c, 'bird_header'):
+        text += c.bird_header(c)
     for m in c.members:
         short, longer = m.asn < 65536, '+' if c.longer else ''
+        inbound, outbound = c.bird(c, m) if hasattr(c, 'bird') else ('', '')
         text += MEMBER.format(
             n=host(m.ip), asn=m.asn, ip=m.ip, blackholes=flag(m.blackholes),
+            inbound=inbound, outbound=outbound,
+            selection='add paths tx;' if hasattr(m, 'cap') else 'secondary on;',
             origin=f'bgp_path.last ~ [ {", ".join(map(str, sorted(m.origins)))} ]',
             open=flag(c.ixp and m.open),
             listed='true' if m.open else prefix_set(m.prefixes, longer),

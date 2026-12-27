@@ -17,9 +17,12 @@ from inputs import context
 
 
 class Cache(RtrCache):
+    offline = False
+
     def session(self, stream):
         try:
-            super().session(stream)
+            if not self.offline:
+                super().session(stream)
         finally:
             with self.lock:
                 self.sessions = [s for s in self.sessions if s[0] is not stream]
@@ -27,6 +30,9 @@ class Cache(RtrCache):
 
     @staticmethod
     def prefix_pdu(version, announce, roa):
+        if len(roa) == 2:
+            from aspa2 import aspa_pdu
+            return aspa_pdu(version, announce, roa)
         prefix, size, asn = roa
         net = ipaddress.ip_network(prefix)
         addr = net.network_address.packed
@@ -64,11 +70,14 @@ class Lab:
         src = self.root / 'input.json'
         rtr = f'127.0.0.1:{self.cache.port}'
         data = context(c, rtr)
+        if hasattr(c, 'configure'):
+            c.configure(c, data)
         cmd = ['rs-config-render', '--context', src, '--out-dir', folder]
         if c.ixp:
             shared = ['--router-handle', self.handle, '--runtime-state-dir', self.runtime,
                       '--check-with', '/usr/local/bin/rustbgpd']
-            cmd += ['--input-format', 'ixp-manager-v2', '--max-prefix-restart-seconds', '300', *shared]
+            cmd += ['--input-format', 'ixp-manager-v2', '--max-prefix-restart-seconds',
+                    str(getattr(c, 'restart_seconds', 300)), *shared]
         else:
             cmd += ['--rtr-cache', rtr]
         src.write_text(json.dumps(data))
@@ -102,10 +111,14 @@ fi
                 run('rbgp', '-s', self.addr, 'reload')
 
     def configure(self, c, step):
-        if new_roas := c.roas != self.roas:
-            self.roas = c.roas
-            self.cache.publish(c.roas)
-        if step != 'rpki':
+        records = set(c.aspas.items()) if hasattr(c, 'aspas') else c.roas
+        if new_roas := records != self.roas:
+            self.roas = records
+            self.cache.publish(records)
+            self.cache.offline = False
+        if step.startswith('action-'):
+            c.action(self, c, step)
+        elif step != 'rpki':
             self.activate(c, step)
         if new_roas:
             # Limits depend on arrival order: load the objects before any session starts.

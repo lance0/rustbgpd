@@ -37,7 +37,7 @@ def private(asn):
 def accept(c, m, prefix, route):
     """Return the origin validation state of an accepted route, None for a rejected one."""
     net, path = ip_network(prefix), route['path']  # 'unknown' holds an Only to Customer attribute
-    shortest, longest = (8, 24) if c.v == 4 else (12, 48)
+    shortest, longest = (8, 24) if net.version == 4 else (12, 48)
     blackhole = not c.ixp and marked(route)
     if ('aset' in route or 'unknown' in route or path[0] != m.asn or RS in path or route['nh'] != m.ip
             or TRANSIT_FREE.intersection(path) or any(covers(b, net) for b in BOGONS)):

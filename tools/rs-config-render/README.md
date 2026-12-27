@@ -480,7 +480,7 @@ and against a live run of the pinned arouteserver image by
 | `policy/rs-hygiene.rpol` | Shared import hygiene: scrub every configured `*_validated_*` tag (`route_validated_via_white_list`, `prefix_validated_via_rpki_roas`, `prefix_validated_via_arin_whois_db_dump`, `prefix_validated_via_registrobr_whois_db_dump`) whether or not the renderer sets it, and every configured internal `rpki_bgp_origin_validation_valid`/`unknown`/`invalid`, `rpki_aspa_verification_valid`/`unknown`/`invalid`, or `reject_cause_map_*` community and every `custom_communities` entry (the renderer sets only the ASPA state tags when ASPA verification is enabled); reject invalid/private/reserved ASNs in the path, transit-free ASNs (only when `transit_free.action` is `reject`; a null or absent action disables the filter, as in arouteserver) and never-via-route-servers ASNs, AS_PATH length cap, bogon and black-list prefixes, prefix-length windows, and RPKI origin validation. RPKI-invalid routes are rejected when `rpki_bgp_origin_validation.reject_invalid` is true (the default). With `reject_invalid: false` they are accepted and kept in the Adj-RIB-In, visible to `rbgp rib received` and the explain surfaces, and ordinary RPKI-invalid routes are never announced: the file then also defines `rs-rpki-invalid-export`, which leads every client's export chain, ahead of site hooks and blackhole policy, and rejects them. The exception is an authorized blackhole request (accepted by client import and tagged BLACKHOLE, in a family with an active blackhole policy): as in arouteserver and per [RFC 7999 §3.3](https://www.rfc-editor.org/rfc/rfc7999.html#section-3.3), it is not origin-validated and follows each client's blackhole export policy, including `announce_to_client`. No RFC 8097 validation-state tag is added, because route-server-client export would pass it to every member |
 | `policy/client-<id>.rpol` | Dataset declarations for the client's IRR prefix/origin filters, an RPKI-valid accept term bound to the origin dataset when `irrdb.use_rpki_roas_as_route_objects` is enabled, ASPA state-tag and invalid-rejection terms when ASPA verification is enabled, one ordered accept term per `white_list_route` entry (optionally bound to `route.origin-as`, tagged when the site configures `route_validated_via_white_list` and `tag_as_set`), one accept term (`route.origin-as in … && route.prefix in …`), and an unconditional reject tail |
 | `datasets/client-<id>-origins.list` | Sorted, deduplicated origin ASNs (IRR members plus `white_list_asn`), one canonical entry per line |
-| `datasets/client-<id>-prefixes.list` | Sorted, deduplicated ordinary IRR prefix members plus `white_list_pref` entries (subtree unless bounded, as arouteserver reads them), one canonical entry per line |
+| `datasets/client-<id>-prefixes.list` | Sorted, deduplicated ordinary IRR prefix members plus `white_list_pref` entries, one canonical entry per line |
 | `datasets/client-<id>-blackhole-cover.list` | Present only for an active blackhole family; the same-family IRR cover with its effective lower bound and forced `le 32`/`le 128` |
 | `render-receipt.json` | Render timestamp, context fingerprint, per-client set cardinalities and white-listed route count, max-prefix ceilings and restart seconds, warnings |
 
@@ -658,6 +658,12 @@ With `irrdb.allow_longer_prefixes: True`, every more specific route below a
 registered prefix is accepted, up to the maximum length in `ipv4_pref_len` or
 `ipv6_pref_len`. With the default `False`, a route must equal a registered
 prefix.
+
+For `white_list_pref`, distinguish the site file from the resolved context.
+ARouteServer can turn a bare site prefix into a subtree by supplying
+`max_length` in the resolved entry. When writing a context directly, include
+the upper bound for a subtree. Without bounds, the entry matches only the
+prefix itself unless `allow_longer_prefixes` is on.
 
 IRR white lists render rather than refuse: `white_list_pref` and
 `white_list_asn` are extra members of the client's prefix and origin
