@@ -1396,6 +1396,32 @@ fn a_stopped_reader_falls_off_the_change_log() {
     arms[0].assert_same(&arms[1], "off the log");
 }
 
+/// A policy change is as old as a resync that is still owed, not as one that
+/// ended.
+#[tokio::test(start_paused = true)]
+async fn a_policy_change_does_not_take_the_age_of_an_ended_resync() {
+    let _guard = PageSizeGuard::set(256, 1024);
+    let mut world = World::new(Kind::OwnPolicy, 1, true, &[V4], 1000);
+    let peer = world.peer(0);
+    let ended = crate::manager::DirtyEpisode::start();
+    world.manager.dirty_since.insert(peer, ended);
+    tokio::time::advance(Duration::from_secs(7)).await;
+    world.reload(&[0], Rule::DenyEach(3));
+    assert!(world.manager.loc_rib.private_reload_open(peer));
+    let status = world.manager.neighbor_rib_snapshot(peer).outbound_resync;
+    assert_eq!(status.dirty_secs, Some(0));
+    world.settle();
+
+    world.disconnect(0);
+    world.connect(0);
+    assert!(world.open(0));
+    assert!(world.manager.mark_outbound_dirty(peer));
+    let owed = world.manager.dirty_since[&peer].since;
+    tokio::time::advance(Duration::from_secs(7)).await;
+    world.manager.unsettle(peer);
+    assert_eq!(world.manager.private_reload_since(peer), Some(owed));
+}
+
 /// A full resync that replaces a reload keeps its age.
 #[tokio::test(start_paused = true)]
 async fn a_resync_in_place_of_a_reload_is_as_old_as_the_reload() {

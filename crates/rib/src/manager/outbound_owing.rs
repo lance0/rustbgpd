@@ -1953,8 +1953,10 @@ impl RibManager {
     /// The policy of `peer` changed, and what it owes carries the difference.
     /// It is pending until that was sent, also when the client is not dirty.
     pub(super) fn unsettle(&mut self, peer: PeerId) {
-        let since = self.dirty_since.get(&peer).map(|episode| episode.since);
-        let since = since.unwrap_or_else(tokio::time::Instant::now);
+        // `dirty_since` outlives its episode.
+        let dirty = self.dirty_peers.contains(&peer);
+        let marked = self.dirty_since.get(&peer).filter(|_| dirty);
+        let since = marked.map_or_else(tokio::time::Instant::now, |episode| episode.since);
         self.pend_live_replay(peer, since);
         self.unsettle_since(peer, since);
     }

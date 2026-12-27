@@ -497,6 +497,11 @@ fn vpn_marker_follows_its_table_before_the_next_unicast_page() {
         if held {
             manager = hold_waiter(manager, VPN4);
         }
+        let offers = || {
+            let work = crate::manager::slice_timing::group_work();
+            work.get("vpn_marker_offers").copied().unwrap_or(0)
+        };
+        let before = offers();
         // The turns of the replay alone, without the tick that retries markers.
         let mut sent = Vec::new();
         for _ in 0..4 {
@@ -507,6 +512,7 @@ fn vpn_marker_follows_its_table_before_the_next_unicast_page() {
         }
         let pages = sent.iter().filter(|(rows, _)| *rows > 0).count();
         assert!(pages > 0, "held={held}: no unicast page: {sent:?}");
+        assert_eq!(offers() - before, usize::from(!held), "one per owed marker");
         if held {
             let mut ends = sent.iter().flat_map(|(_, ends)| ends);
             assert!(ends.all(|&family| family == V4), "{sent:?}");
@@ -831,6 +837,10 @@ fn dataset_change_withdraws_delivered_routes(named: PeerId) {
         .next()
         .expect("delivered unicast row");
     let denied_vpn = *delivered.vpn.keys().next().expect("delivered VPN row");
+    // An earlier resync of this session, which ended.
+    let mut ended = crate::manager::DirtyEpisode::start();
+    ended.since -= Duration::from_secs(3600);
+    manager.dirty_since.insert(peer, ended);
     let prior = dataset.pin();
     assert!(
         dataset
@@ -852,7 +862,11 @@ fn dataset_change_withdraws_delivered_routes(named: PeerId) {
     assert!(delivered.unicast.contains_key(&denied_unicast));
     while delivered.unicast.contains_key(&denied_unicast) || delivered.vpn.contains_key(&denied_vpn)
     {
-        assert!(manager.neighbor_rib_snapshot(peer).outbound_resync.pending);
+        let status = manager.neighbor_rib_snapshot(peer).outbound_resync;
+        assert!(
+            status.pending && status.dirty_secs < Some(3600),
+            "{status:?}"
+        );
         assert_eq!(manager.outbound_convergence().pending_peers, 1);
         advance_turn(&mut manager);
         delivered.read(&mut rx);
