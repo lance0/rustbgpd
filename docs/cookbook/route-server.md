@@ -232,6 +232,28 @@ Set an inbound prefix limit on each member or its peer group; `rbgp doctor`
 warns when an established eBGP member negotiates a family with no effective
 bound.
 
+### Before the first RPKI table arrives
+
+rustbgpd does not wait for the RPKI cache. Until the first table arrives, every
+route is `not_found`, so `reject-rpki-invalid` matches nothing and an invalid
+route can reach the other members. When the table arrives, rustbgpd checks the
+routes again and withdraws the invalid ones by itself. If the cache does not
+answer at the start, the next attempt comes after `retry_interval`, 600 seconds
+by default.
+
+To keep that time short:
+
+- Start the cache first, and start rustbgpd when the cache has data to serve.
+- Set a shorter `retry_interval`, for example `retry_interval = 30`, in
+  `[[rpki.cache_servers]]`, and configure a second cache.
+- After each start, run `rbgp rpki caches`. The cache is ready when it is
+  `connected` and shows its VRP counts. Until then, `rbgp doctor` warns.
+
+If no invalid route may pass at all, block the members' TCP port 179 until the
+cache is ready. A member without Route Refresh keeps its earlier result until it
+announces the route again or reconnects, unless you set
+[`local_revalidation`](../reference/configuration.md#local-re-evaluation-rfc-9324).
+
 <a id="member-set-control-communities-rfc-7947-232--rfc-8195"></a>
 ## Member-set control communities
 
@@ -423,7 +445,11 @@ configuration from its resolved data model with
 (`arouteserver template-context` → `rs-config-render` →
 `rustbgpd --check --strict` → swap → SIGHUP, fail-stale at every step). The
 end-to-end walkthrough — including the Alice-LG looking glass — is
-[ixp-filter-pipeline.md](ixp-filter-pipeline.md). Design and failure
+[ixp-filter-pipeline.md](ixp-filter-pipeline.md). If you write a member's
+filter by hand, repeat the shared policies in it: a neighbor's
+`import_policy_chain` replaces the global `import_chain`, it doesn't add to it.
+For example, `import_policy_chain = ["reject-rpki-invalid", "ixp-hygiene",
+"reject-special-purpose", "reject-long-prefixes", "member-alpha-irr"]`. Design and failure
 policy:
 [ADR-0110](../adr/0110-irr-peeringdb-filtering-pipeline.md).
 

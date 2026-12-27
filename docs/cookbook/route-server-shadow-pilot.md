@@ -222,6 +222,12 @@ role = "route_server"
 max_prefixes = 50000
 ```
 
+Until the first table from the RPKI cache arrives, every route is `not_found`,
+and the shadow accepts routes that production rejects. Check that
+`rbgp rpki caches` shows the cache `connected` with its VRP counts before you
+compare. See
+[Before the first RPKI table arrives](route-server.md#before-the-first-rpki-table-arrives).
+
 Volunteer taps can also be added and removed at runtime without a
 reload (`rbgp neighbor <addr> add ...` — see the
 [route-server cookbook](route-server.md)).

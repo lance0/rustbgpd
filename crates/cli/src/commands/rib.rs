@@ -1807,6 +1807,17 @@ fn export_gate_line(step: &crate::proto::ExportGateStep, deny_validation: &[Stri
     if step.gate == "export_policy" && step.code == "policy_denied" && !deny_validation.is_empty() {
         line.push_str(&format!(" ({})", deny_validation.join(", ")));
     }
+    // An rpol label (`policy:term`) names the term. A TOML policy's name does
+    // not say which statement matched.
+    if step.code == "policy_denied"
+        && let Some(policy) = step.detail.split('"').nth(1)
+        && policy != "inline"
+        && policy
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    {
+        line.push_str(&format!("; its statements: `rbgp policy get {policy}`"));
+    }
     line
 }
 
@@ -5052,6 +5063,26 @@ mod tests {
             ..step
         };
         assert!(!export_gate_line(&permitted, &codes).contains("rpki_invalid"));
+        for (label, hint) in [
+            ("transparent", true),
+            ("edge-out:reject-long", false),
+            ("inline", false),
+            ("chain_default_permit:block-doc", false),
+        ] {
+            let step = crate::proto::ExportGateStep {
+                gate: "export_policy".into(),
+                code: "policy_denied".into(),
+                verdict: ExportGateVerdict::Stop as i32,
+                detail: format!("export policy {label:?} denied this route"),
+            };
+            assert_eq!(
+                export_gate_line(&step, &[]).ends_with(&format!(
+                    "denied this route; its statements: `rbgp policy get {label}`"
+                )),
+                hint,
+                "{label}"
+            );
+        }
     }
 
     #[test]

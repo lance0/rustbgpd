@@ -20,6 +20,9 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   -unix /var/lib/rustbgpd/grpc.sock rustbgpd.v1.GlobalService/GetGlobal
 ```
 
+Run this in a source checkout. From a release archive, use
+`-import-path share/proto -proto rustbgpd.proto`.
+
 grpcurl 1.9.2 and 1.9.3 ignore `-unix` when dialing. On those versions,
 replace `-unix /var/lib/rustbgpd/grpc.sock` with
 `unix:///var/lib/rustbgpd/grpc.sock`, or upgrade to 1.9.4.
@@ -41,7 +44,9 @@ principal = "automation.example"
 ```
 
 For readability the examples omit the accompanying
-`-H "authorization: bearer <token>"` metadata header.
+`-H "authorization: Bearer <token>"` metadata header. A failed authentication
+is an HTTP 200 answer, so `curl` still exits 0: read `grpc-status` (16) and
+`grpc-message` in its headers.
 
 The proto definition lives at `proto/rustbgpd.proto`. Each tagged release
 also publishes that file as a release asset; see
@@ -139,7 +144,7 @@ The daemon supports three deployment patterns for the gRPC surface:
 | Pattern | Config | Auth |
 |---------|--------|------|
 | Unix domain socket | `[global.telemetry.grpc_uds]` with `path` + `mode` | File-system permissions on the socket path |
-| Plaintext TCP + bearer token | `[global.telemetry.grpc_tcp]` with `address` and optional `token_file` | Bearer token in the `authorization: bearer <value>` metadata header (when `token_file` is set) |
+| Plaintext TCP + bearer token | `[global.telemetry.grpc_tcp]` with `address` and optional `token_file` | Bearer token in the `authorization: Bearer <value>` metadata header (when `token_file` is set) |
 | **mTLS TCP** | `[global.telemetry.grpc_tcp]` with `tls_cert_file` + `tls_key_file` + `tls_client_ca_file` | Client certificate signed by the configured CA |
 
 The mTLS path is the recommended default for any non-loopback gRPC

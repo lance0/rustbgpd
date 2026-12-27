@@ -37,7 +37,8 @@ IPv4/IPv6 unicast, per-member policy, RPKI, and Add-Path. Inventoried surfaces
 are covered by the narrow v1 contract.
 
 [Evaluate](docs/explanation/ixp-evaluation.md) · [Deploy](docs/cookbook/route-server.md) ·
-[Shadow pilot](docs/cookbook/route-server-shadow-pilot.md)
+[Shadow pilot](docs/cookbook/route-server-shadow-pilot.md) ·
+[Migrate (`rbgp config import`)](docs/cookbook/route-server-migration.md)
 
 ### Route reflector
 
