@@ -697,33 +697,28 @@ impl RibManager {
         self.apply_group_replay_counters(peer, gid, family, [false; 2]);
     }
 
-    /// [`Self::apply_group_join_counters`] for only the unicast `prefixes`.
-    pub(in crate::manager) fn apply_group_recovery_counters(
-        &mut self,
+    /// Add to `rows` what [`Self::apply_group_join_counters`] counts for the
+    /// unicast `prefix`. The scan of a limit recovery calls this for each
+    /// prefix it passes, so that it keeps no list of them.
+    pub(in crate::manager) fn count_recovery_verdicts(
+        &self,
+        group: &GroupRibOut,
         peer: PeerId,
-        gid: usize,
-        prefixes: &[Prefix],
+        prefix: &Prefix,
+        rows: &mut Vec<(Option<String>, PolicyAction, u64)>,
     ) {
-        let Some(group) = self.group_ribs.get(&gid) else {
+        if let Some(adv) = group.adv_entry(peer, prefix, 0) {
+            bump_counter_row(rows, adv.policy_label, PolicyAction::Permit);
+        }
+        let Some(denials) = group.policy_filtered.get(prefix) else {
             return;
         };
-        let mut rows = Vec::new();
-        for prefix in prefixes {
-            self.replacement_checkpoint(false);
-            if let Some(adv) = group.adv_entry(peer, prefix, 0) {
-                bump_counter_row(&mut rows, adv.policy_label, PolicyAction::Permit);
-            }
-            let Some(denials) = group.policy_filtered.get(prefix) else {
-                continue;
-            };
-            for (&(source, _), denial) in denials.iter() {
-                self.replacement_checkpoint(false);
-                if source != peer {
-                    bump_counter_row(&mut rows, denial.label.as_ref(), PolicyAction::Deny);
-                }
+        for (&(source, _), denial) in denials.iter() {
+            self.replacement_checkpoint_at("limit_recovery_scan", false);
+            if source != peer {
+                bump_counter_row(rows, denial.label.as_ref(), PolicyAction::Deny);
             }
         }
-        self.bump_export_counters(peer, &rows);
     }
 
     pub(in crate::manager) fn apply_group_replay_counters(

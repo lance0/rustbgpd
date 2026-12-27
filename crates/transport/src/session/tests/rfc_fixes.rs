@@ -178,7 +178,92 @@ async fn rfc_fix_invalid_replacement_retires_policy_denial() {
     assert_eq!(entries[0].0, retention_key(prefix));
     assert_eq!(entries[0].1.reason, ImportRejectReason::TreatAsWithdraw);
     assert_eq!(entries[0].1.detail.as_deref(), Some("local_next_hop"));
-    assert_ne!(entries[0].1.next_hop, Some(session.peer_ip));
+    assert_eq!(
+        entries[0].1.next_hop,
+        Some("192.0.2.1".parse::<IpAddr>().unwrap())
+    );
+}
+
+/// The listing names the next hop that caused the rejection: of the body, of
+/// `MP_REACH_NLRI`, or its link-local companion. A multicast prefix with a
+/// good next hop keeps its own reason.
+#[tokio::test]
+async fn rfc_fix_rejected_routes_name_the_offending_next_hop() {
+    let body: IpAddr = "192.0.2.1".parse().unwrap();
+    let global: IpAddr = "2001:db8::1".parse().unwrap();
+    let companion: IpAddr = "fe80::1".parse().unwrap();
+    let peer: IpAddr = "10.0.0.2".parse().unwrap();
+    let group = Ipv4Prefix::new(Ipv4Addr::new(224, 0, 0, 0), 4);
+    let v6 = Prefix::V6(Ipv6Prefix::new("2001:db8::".parse().unwrap(), 32));
+    let group6 = Prefix::V6(Ipv6Prefix::new("ff00::".parse().unwrap(), 8));
+    let (local_hop, multicast) = ("local_next_hop", "multicast_destination");
+    for (local, body_hop, link_local, expected) in [
+        (
+            body,
+            body,
+            false,
+            vec![
+                (Prefix::V4(v4_prefix(9)), local_hop, body),
+                (Prefix::V4(group), local_hop, body),
+                (group6, multicast, global),
+            ],
+        ),
+        (
+            global,
+            peer,
+            false,
+            vec![
+                (Prefix::V4(group), multicast, peer),
+                (v6, local_hop, global),
+                (group6, local_hop, global),
+            ],
+        ),
+        (
+            companion,
+            peer,
+            true,
+            vec![
+                (Prefix::V4(group), multicast, peer),
+                (v6, local_hop, companion),
+                (group6, local_hop, companion),
+            ],
+        ),
+    ] {
+        let (mut session, _) = retention_session_with_chain(None, |_| {});
+        install_dual_stack_session(&mut session, false);
+        session.connection = Some(super::super::ConnectionStamp {
+            local: SocketAddr::new(local, 179),
+            remote: session.config.remote_addr,
+            carrier: None,
+        });
+        let IpAddr::V4(hop) = body_hop else {
+            panic!("an IPv4 body has an IPv4 next hop")
+        };
+        let mut attrs = rfc7606_attr_bytes(&[]);
+        attrs[16..20].copy_from_slice(&hop.octets());
+        let mut mp = rfc7606_mp_reach(&[32, 0x20, 1, 0x0d, 0xb8, 8, 0xff]);
+        if link_local {
+            let IpAddr::V6(companion) = companion else {
+                unreachable!()
+            };
+            mp[2] += 16;
+            mp[6] = 32;
+            mp.splice(23..23, companion.octets());
+        }
+        attrs.extend(mp);
+        session
+            .process_update(rfc7606_update(attrs, &[v4_prefix(9), group]))
+            .await;
+        let mut listed: Vec<_> = (session.rejected_routes.snapshot().into_iter())
+            .map(|(key, entry)| (key.prefix, entry.detail.unwrap(), entry.next_hop.unwrap()))
+            .collect();
+        let mut expected: Vec<_> = (expected.into_iter())
+            .map(|(prefix, detail, hop)| (prefix, detail.to_owned(), hop))
+            .collect();
+        listed.sort_by_key(|row| row.0.to_string());
+        expected.sort_by_key(|row| row.0.to_string());
+        assert_eq!(listed, expected, "local address {local}");
+    }
 }
 
 #[tokio::test]
