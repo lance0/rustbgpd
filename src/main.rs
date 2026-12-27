@@ -4919,8 +4919,8 @@ fn last_sighup_record(
         Ok(Ok(_)) => ("", String::new(), String::new()),
     };
     let unapplied: Vec<_> = trace.planned.difference(&trace.applied).collect();
-    let applied_count = u64::try_from(trace.applied.len()).unwrap_or(u64::MAX);
-    let unapplied_count = u64::try_from(unapplied.len()).unwrap_or(u64::MAX);
+    let applied_total = u64::try_from(trace.applied.len()).unwrap_or(u64::MAX);
+    let unapplied_total = u64::try_from(unapplied.len()).unwrap_or(u64::MAX);
     rustbgpd_api::proto::SighupReloadRecord {
         started_unix_millis: sighup_unix_millis(started),
         finished_unix_millis: sighup_unix_millis(SystemTime::now()),
@@ -4935,21 +4935,21 @@ fn last_sighup_record(
         failure_detail: sighup_load_error(outcome),
         failure_bucket,
         failure_target,
-        applied_count,
+        applied_total,
         applied: trace
             .applied
             .iter()
             .take(LAST_SIGHUP_EFFECT_LIMIT)
             .map(sighup_effect_proto)
             .collect(),
-        applied_omitted: applied_count.saturating_sub(LAST_SIGHUP_EFFECT_LIMIT as u64),
-        unapplied_count,
+        applied_omitted: applied_total.saturating_sub(LAST_SIGHUP_EFFECT_LIMIT as u64),
+        unapplied_total,
         unapplied: unapplied
             .into_iter()
             .take(LAST_SIGHUP_EFFECT_LIMIT)
             .map(sighup_effect_proto)
             .collect(),
-        unapplied_omitted: unapplied_count.saturating_sub(LAST_SIGHUP_EFFECT_LIMIT as u64),
+        unapplied_omitted: unapplied_total.saturating_sub(LAST_SIGHUP_EFFECT_LIMIT as u64),
         // The run loop stamps the reload's monotonic start when it publishes.
         started_monotonic_micros: 0,
     }
@@ -10657,10 +10657,10 @@ mod tests {
             "[redacted]"
         );
         let record = last_sighup_record(SystemTime::now(), &Ok(Ok(authority)), &trace);
-        assert_eq!(record.applied_count, 41);
+        assert_eq!(record.applied_total, 41);
         assert_eq!(record.applied.len(), LAST_SIGHUP_EFFECT_LIMIT);
         assert_eq!(record.applied_omitted, 9);
-        assert_eq!(record.unapplied_count, 40);
+        assert_eq!(record.unapplied_total, 40);
         assert_eq!(record.unapplied.len(), LAST_SIGHUP_EFFECT_LIMIT);
         assert_eq!(record.unapplied_omitted, 8);
         assert!(
@@ -10714,8 +10714,8 @@ mod tests {
             &success_trace.lock().unwrap(),
         );
         assert_eq!(success_record.outcome, "complete");
-        assert_eq!(success_record.applied_count, 1);
-        assert_eq!(success_record.unapplied_count, 0);
+        assert_eq!(success_record.applied_total, 1);
+        assert_eq!(success_record.unapplied_total, 0);
         assert_eq!(success_record.applied[0].bucket, "grpc_credentials.reload");
         assert_eq!(success_record.applied[0].target, "[global.telemetry]");
 
@@ -10740,8 +10740,8 @@ mod tests {
         assert_eq!(failure_record.reason_code, "step_rejected");
         assert_eq!(failure_record.failure_bucket, "grpc_credentials.reload");
         assert_eq!(failure_record.failure_target, "[global.telemetry]");
-        assert_eq!(failure_record.applied_count, 0);
-        assert_eq!(failure_record.unapplied_count, 1);
+        assert_eq!(failure_record.applied_total, 0);
+        assert_eq!(failure_record.unapplied_total, 1);
         assert!(!format!("{failure_record:?}").contains(&error));
 
         let mut prior_partial = authority;

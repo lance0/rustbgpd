@@ -8255,9 +8255,9 @@ local_vtep_ip = "10.0.0.1"
             assert_eq!(record.route, "sequential");
             assert_eq!(record.reason_code, "step_rejected");
             assert_eq!(record.failure_target, "[[evpn_instances]]");
-            assert_eq!(record.applied_count, 1);
+            assert_eq!(record.applied_total, 1);
             assert_eq!(record.applied[0].bucket, "honor_graceful_shutdown.apply");
-            assert_eq!(record.unapplied_count, 2);
+            assert_eq!(record.unapplied_total, 2);
             assert!(
                 record
                     .unapplied
@@ -11019,8 +11019,8 @@ hold_time = 90
                 "[rpki].cache_servers[].md5_password"
             ]
         );
-        assert_eq!(record.applied_count, 0);
-        assert_eq!(record.unapplied_count, 0);
+        assert_eq!(record.applied_total, 0);
+        assert_eq!(record.unapplied_total, 0);
         let state: crate::LastSighupReloadState = Arc::new(Mutex::new(None));
         crate::publish_last_sighup(&state, record.clone());
         assert_eq!(read_last_sighup_via_rpc(&state).await.unwrap(), record);
@@ -11053,8 +11053,8 @@ hold_time = 90
             published.pending_restart_required_fields,
             Vec::<String>::new()
         );
-        assert_eq!(published.applied_count, 0);
-        assert_eq!(published.unapplied_count, 0);
+        assert_eq!(published.applied_total, 0);
+        assert_eq!(published.unapplied_total, 0);
         std::fs::remove_file(path).unwrap();
     }
 
