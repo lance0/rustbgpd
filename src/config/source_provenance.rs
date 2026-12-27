@@ -121,6 +121,10 @@ impl SourceCapture {
         Ok(())
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.rpol_units.is_empty() && self.datasets.is_empty()
+    }
+
     pub(super) fn finish(mut self, toml_sha256: [u8; 32]) -> SourceManifest {
         self.datasets
             .sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
@@ -317,6 +321,7 @@ impl AcceptedConfigSnapshot {
         Self::load_retained_with_hook(content, config_path, || {})
     }
 
+    #[cfg(test)]
     pub(crate) fn load_retained_with_target(
         content: &str,
         config_path: &Path,
@@ -328,12 +333,15 @@ impl AcceptedConfigSnapshot {
             |_| Ok(target),
             || {},
             super::SourceRules::OnDisk,
+            None,
+            false,
         )
         .map(Arc::new)
+        .map_err(super::RetainedConfigLoadError::into_string)
     }
 
-    /// [`Self::load_retained_with_target`] for an API answer: its errors quote
-    /// no file text.
+    /// Load a retained normalized document for an API answer: its errors quote
+    /// no policy or dataset file text.
     pub(crate) fn load_retained_for_api(
         content: &str,
         config_path: &Path,
@@ -345,6 +353,31 @@ impl AcceptedConfigSnapshot {
             |_| Ok(target),
             || {},
             super::SourceRules::Api(None),
+            None,
+            false,
+        )
+        .map(Arc::new)
+        .map_err(super::RetainedConfigLoadError::into_string)
+    }
+
+    /// Load a retained history snapshot for rollback or rollback preview,
+    /// distinguishing external-source failures from config parse/validation
+    /// refusals and omitting TOML source lines so secrets never escape.
+    pub(crate) fn load_retained_for_rollback(
+        content: &str,
+        config_path: &Path,
+        target: Option<rustbgpd_policy::datasets::SourceFileTarget>,
+        expected_toml_sha256: [u8; 32],
+        expected_source_sha256: [u8; 32],
+    ) -> Result<Arc<Self>, super::RetainedConfigLoadError> {
+        Self::load_retained_with_authority(
+            content,
+            config_path,
+            |_| Ok(target),
+            || {},
+            super::SourceRules::Api(None),
+            Some((expected_toml_sha256, expected_source_sha256)),
+            true,
         )
         .map(Arc::new)
     }
@@ -365,7 +398,10 @@ impl AcceptedConfigSnapshot {
             |_| Ok(Some(target)),
             || {},
             super::SourceRules::OnDisk,
-        )?;
+            None,
+            false,
+        )
+        .map_err(super::RetainedConfigLoadError::into_string)?;
         snapshot.read_sha256 = Some(Sha256::digest(content.as_bytes()).into());
         Ok(snapshot)
     }
@@ -386,8 +422,11 @@ impl AcceptedConfigSnapshot {
             },
             after_capture,
             super::SourceRules::OnDisk,
+            None,
+            false,
         )
         .map(Arc::new)
+        .map_err(super::RetainedConfigLoadError::into_string)
     }
 
     fn load_retained_with_authority(
@@ -399,10 +438,13 @@ impl AcceptedConfigSnapshot {
             -> Result<Option<rustbgpd_policy::datasets::SourceFileTarget>, String>,
         after_capture: impl FnOnce(),
         sources: super::SourceRules<'_>,
-    ) -> Result<Self, String> {
-        let config_path = absolute_config_path(config_path)?;
+        expected_sources: Option<([u8; 32], [u8; 32])>,
+        redacted_config_errors: bool,
+    ) -> Result<Self, super::RetainedConfigLoadError> {
+        let config_path = absolute_config_path(config_path)
+            .map_err(super::RetainedConfigLoadError::ExternalSource)?;
         let mut capture = SourceCapture::default();
-        let mut config = Config::load_from_toml_source_with_capture(
+        let mut config = match Config::load_from_toml_source_classified(
             content,
             "retained config history snapshot",
             config_path.parent(),
@@ -412,15 +454,37 @@ impl AcceptedConfigSnapshot {
             None,
             None,
             sources,
-        )?;
-        config.source_file_target = target(&config_path)?.map(|target| target.fork());
+            redacted_config_errors,
+        ) {
+            Ok(config) => config,
+            Err(super::RetainedConfigLoadError::InvalidConfig(reason)) => {
+                // If an external policy or dataset file changed on disk (for
+                // instance removing a policy that validation then reports as
+                // undefined), classify it as an external-source mismatch.
+                if let Some((expected_toml_sha256, expected_source_sha256)) = expected_sources
+                    && !capture.is_empty()
+                    && capture.finish(expected_toml_sha256).source_sha256()
+                        != expected_source_sha256
+                {
+                    return Err(super::RetainedConfigLoadError::ExternalSource(reason));
+                }
+                return Err(super::RetainedConfigLoadError::InvalidConfig(reason));
+            }
+            Err(error) => return Err(error),
+        };
+        config.source_file_target = target(&config_path)
+            .map_err(super::RetainedConfigLoadError::ExternalSource)?
+            .map(|target| target.fork());
         config.file_path = Some(config_path);
         after_capture();
         config.policy.dataset_bindings = config.policy.dataset_bindings.detached_clone();
-        let normalized_toml = Arc::new(
-            persisted_config_document_bounded(&mut config)
-                .map_err(|error| format!("failed to normalize retained config: {error}"))?,
-        );
+        let normalized_toml = Arc::new(persisted_config_document_bounded(&mut config).map_err(
+            |error| {
+                super::RetainedConfigLoadError::ExternalSource(format!(
+                    "failed to normalize retained config: {error}"
+                ))
+            },
+        )?);
         let sha256 = Sha256::digest(normalized_toml.as_bytes()).into();
         let manifest = capture.finish(sha256);
         let source_sha256 = manifest.source_sha256();

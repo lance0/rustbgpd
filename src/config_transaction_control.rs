@@ -620,15 +620,30 @@ impl ConfigTransactionController {
                 manifest,
                 source_sha256,
             } => {
-                let snapshot = AcceptedConfigSnapshot::load_retained_with_target(
-                    &normalized_toml, config_path, config_target,
+                let external = || {
+                    ConfigTransactionApplyError::FailedPrecondition(
+                        "cannot restore retained external-source snapshot: a declared external source is missing, unreadable, or changed"
+                            .to_string(),
+                    )
+                };
+                let refused = |reason: &str| {
+                    ConfigTransactionApplyError::FailedPrecondition(format!(
+                        "cannot restore retained config snapshot: {reason}; nothing was changed"
+                    ))
+                };
+                let snapshot = AcceptedConfigSnapshot::load_retained_for_rollback(
+                    &normalized_toml,
+                    config_path,
+                    config_target,
+                    manifest.toml_sha256,
+                    source_sha256,
                 )
-                    .map_err(|_| {
-                        ConfigTransactionApplyError::FailedPrecondition(
-                            "cannot restore retained external-source snapshot: a declared external source is missing, unreadable, or changed"
-                                .to_string(),
-                        )
-                    })?;
+                .map_err(|error| match error {
+                    crate::config::RetainedConfigLoadError::ExternalSource(_) => external(),
+                    crate::config::RetainedConfigLoadError::InvalidConfig(reason) => {
+                        refused(&reason)
+                    }
+                })?;
                 crate::config_history::verify_retained_snapshot(
                     &snapshot,
                     &normalized_toml,
@@ -636,10 +651,14 @@ impl ConfigTransactionController {
                     source_sha256,
                 )
                 .map_err(|_| {
-                    ConfigTransactionApplyError::FailedPrecondition(
-                        "cannot restore retained external-source snapshot: a declared external source is missing, unreadable, or changed"
-                            .to_string(),
-                    )
+                    // The same files with other TOML bytes: the form of a
+                    // recorded config can change between releases.
+                    if crate::config_history::verify_retained_sources(&snapshot, &manifest).is_ok()
+                    {
+                        refused("this release would record this entry differently")
+                    } else {
+                        external()
+                    }
                 })?;
                 let plan = self
                     .plan_preloaded_snapshot(

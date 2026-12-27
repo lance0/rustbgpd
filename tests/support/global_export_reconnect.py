@@ -21,6 +21,46 @@ sys.modules["raw"] = raw
 SPEC.loader.exec_module(raw)
 TEST = "198.51.100.0/24"
 CONTROL = "198.51.101.0/24"
+SIGHUP_RELOADING = "SIGHUP received, reloading configuration"
+SIGHUP_QUEUED = "SIGHUP received during a reload;"
+FOLLOWUP_STARTED = "starting the follow-up reload"
+RELOAD_APPLIED = "reload generation applied"
+
+
+def wait_for_sighup_reload(send_sighup, read_log_from, wait_fn, deadline):
+    """Send one SIGHUP and wait for its reload (or queued follow-up) to apply.
+
+    When SIGHUP arrives while a previous reload is still settling (for example
+    during a slow config-history write), the daemon remembers one follow-up
+    reload and later logs ``starting the follow-up reload ...``. Resending
+    SIGHUP in a loop would keep hitting the running reload and starve itself.
+    """
+    offset = len(read_log_from(0))
+    send_sighup()
+    wait_fn(
+        lambda: (
+            SIGHUP_RELOADING in read_log_from(offset)
+            or SIGHUP_QUEUED in read_log_from(offset)
+        ),
+        "SIGHUP answer",
+        deadline,
+    )
+    chunk = read_log_from(offset)
+    if SIGHUP_RELOADING in chunk:
+        applied_from = offset + chunk.index(SIGHUP_RELOADING)
+    else:
+        wait_fn(
+            lambda: FOLLOWUP_STARTED in read_log_from(offset),
+            "SIGHUP follow-up start",
+            deadline,
+        )
+        chunk = read_log_from(offset)
+        applied_from = offset + chunk.index(FOLLOWUP_STARTED)
+    wait_fn(
+        lambda: RELOAD_APPLIED in read_log_from(applied_from),
+        "SIGHUP completion",
+        deadline,
+    )
 
 
 def prefixes(data):
@@ -215,21 +255,13 @@ action = "deny"
 
     def reload(name, expected):
         config_path.write_bytes((args.out / f"{name}.toml").read_bytes())
-        # One budget covers the whole reload. Durable config-history writes
-        # can keep the previous SIGHUP settling for seconds under I/O load,
-        # and the daemon ignores a SIGHUP that arrives before its main loop
-        # has seen that reload task finish, which can be after the
-        # settlement's own log line. Resend until the daemon logs that it
-        # accepted this SIGHUP, then wait for that reload to apply.
         deadline = time.monotonic() + 30
-        while True:
-            offset = log_path.stat().st_size
-            daemon.send_signal(signal.SIGHUP)
-            wait(lambda offset=offset: "SIGHUP received" in log_path.read_text()[offset:], "SIGHUP answer", deadline)
-            if "SIGHUP received, reloading configuration" in log_path.read_text()[offset:]:
-                break
-            drain(.2)
-        wait(lambda: "reload generation applied" in log_path.read_text()[offset:], "SIGHUP completion", deadline)
+        wait_for_sighup_reload(
+            lambda: daemon.send_signal(signal.SIGHUP),
+            lambda start: log_path.read_text()[start:],
+            wait,
+            deadline,
+        )
         observe(f"reload-{name}", expected, deadline)
 
     def reconnect(last, label, expected):

@@ -312,6 +312,23 @@ pub(crate) fn absolute_config_path(path: &std::path::Path) -> Result<PathBuf, St
         .map_err(|error| format!("error: failed to resolve {}: {error}", path.display()))
 }
 
+/// Failure classification when reloading a retained config snapshot.
+pub(crate) enum RetainedConfigLoadError {
+    /// A declared external `.rpol` or dataset file is missing, unreadable,
+    /// invalid, failed tests, or changed on disk.
+    ExternalSource(String),
+    /// The retained TOML itself failed parsing or config validation.
+    InvalidConfig(String),
+}
+
+impl RetainedConfigLoadError {
+    pub(super) fn into_string(self) -> String {
+        match self {
+            Self::ExternalSource(message) | Self::InvalidConfig(message) => message,
+        }
+    }
+}
+
 /// How a config load treats the `.rpol`, policy-root and dataset paths it
 /// reads.
 #[derive(Clone, Copy)]
@@ -671,11 +688,67 @@ impl Config {
         base_dir: Option<&std::path::Path>,
         prior_datasets: Option<&rustbgpd_policy::datasets::DatasetBindings>,
         dataset_bind_mode: DatasetBindMode,
-        mut capture: Option<&mut source_provenance::SourceCapture>,
+        capture: Option<&mut source_provenance::SourceCapture>,
         prior_manifest: Option<&source_provenance::SourceManifest>,
         accepted_datasets: Option<&rustbgpd_policy::datasets::DatasetBindings>,
         sources: SourceRules<'_>,
     ) -> Result<Self, String> {
+        Self::load_from_toml_source_classified(
+            content,
+            source_name,
+            base_dir,
+            prior_datasets,
+            dataset_bind_mode,
+            capture,
+            prior_manifest,
+            accepted_datasets,
+            sources,
+            false,
+        )
+        .map_err(RetainedConfigLoadError::into_string)
+    }
+
+    fn parse_toml_source(
+        content: &str,
+        source_name: &str,
+        redacted_config_errors: bool,
+    ) -> Result<Self, RetainedConfigLoadError> {
+        toml::from_str(content).map_err(|e| {
+            // Retired config syntax fails typed deserialization. Replace the
+            // bare serde diagnostic with a migration pointer when the exact
+            // semantic path is responsible for the failure.
+            if let Some(migration) = retired_key_error(content) {
+                return RetainedConfigLoadError::InvalidConfig(if redacted_config_errors {
+                    migration
+                } else {
+                    format!("error: {migration}")
+                });
+            }
+            RetainedConfigLoadError::InvalidConfig(if redacted_config_errors {
+                diagnostic::toml_error_summary(content, &e)
+            } else {
+                diagnostic::render_diagnostic(content, source_name, &ConfigError::Parse(e.clone()))
+                    .unwrap_or_else(|| format!("error: {source_name}: {e}"))
+            })
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared capture loader keeps reload and rollback validation identical"
+    )]
+    fn load_from_toml_source_classified(
+        content: &str,
+        source_name: &str,
+        base_dir: Option<&std::path::Path>,
+        prior_datasets: Option<&rustbgpd_policy::datasets::DatasetBindings>,
+        dataset_bind_mode: DatasetBindMode,
+        mut capture: Option<&mut source_provenance::SourceCapture>,
+        prior_manifest: Option<&source_provenance::SourceManifest>,
+        accepted_datasets: Option<&rustbgpd_policy::datasets::DatasetBindings>,
+        sources: SourceRules<'_>,
+        redacted_config_errors: bool,
+    ) -> Result<Self, RetainedConfigLoadError> {
         let load_started = std::time::Instant::now();
         let render_error = |error: ConfigError| {
             diagnostic::render_diagnostic(content, source_name, &error).unwrap_or_else(|| {
@@ -686,28 +759,25 @@ impl Config {
                 }
             })
         };
-        let mut config: Config = match toml::from_str(content) {
-            Ok(c) => c,
-            Err(e) => {
-                // Retired config syntax fails typed deserialization. Replace
-                // the bare serde diagnostic with a migration pointer when the
-                // exact semantic path is responsible for the failure.
-                if let Some(migration) = retired_key_error(content) {
-                    return Err(format!("error: {migration}"));
-                }
-                return Err(render_error(ConfigError::Parse(e)));
-            }
+        let external = |error| RetainedConfigLoadError::ExternalSource(render_error(error));
+        let invalid = |error: ConfigError| {
+            RetainedConfigLoadError::InvalidConfig(if redacted_config_errors {
+                error.to_string()
+            } else {
+                render_error(error)
+            })
         };
+        let mut config = Self::parse_toml_source(content, source_name, redacted_config_errors)?;
         let toml_parse_ms = elapsed_ms(load_started);
         if let SourceRules::Api(Some(limits)) = sources
             && let Some(path) = config
                 .grpc_credential_files()
                 .find(|path| !limits.credential_files.iter().any(|known| known == path))
         {
-            return Err(format!(
+            return Err(RetainedConfigLoadError::ExternalSource(format!(
                 "error: gRPC credential file {path:?} is not one the running config uses; \
                  below operator_only a candidate can name only those"
-            ));
+            )));
         }
         // Compile referenced .rpol files before validation: chain
         // references resolve against the combined TOML + rpol policy
@@ -719,11 +789,15 @@ impl Config {
             Some(capture) => config.load_rpol_files_capturing(base_dir, Some(capture), sources),
             None => config.load_rpol_files_capturing(base_dir, None, sources),
         };
-        rpol_result.map_err(render_error)?;
+        rpol_result.map_err(|error| match error {
+            // A setting outside its limits, found before any file is read.
+            ConfigError::InvalidPolicyEntry { .. } => invalid(error),
+            error => external(error),
+        })?;
         let rpol_load_ms = elapsed_ms(phase_started);
         let phase_started = std::time::Instant::now();
         if config.policy.require_passing_tests {
-            config.policy.verify_rpol_tests().map_err(render_error)?;
+            config.policy.verify_rpol_tests().map_err(external)?;
         }
         let rpol_test_ms = elapsed_ms(phase_started);
         // Bind dataset declarations to their snapshot files (LAN-305)
@@ -753,10 +827,18 @@ impl Config {
                 sources,
             ),
         };
-        let dataset_summary = dataset_result.map_err(render_error)?;
+        let dataset_summary = dataset_result.map_err(|error| {
+            // Only policy files declare datasets: without one, no dataset
+            // file is read either.
+            if config.policy.rpol_files.is_empty() {
+                invalid(error)
+            } else {
+                external(error)
+            }
+        })?;
         let dataset_bind_ms = elapsed_ms(phase_started);
         let phase_started = std::time::Instant::now();
-        config.validate().map_err(render_error)?;
+        config.validate().map_err(invalid)?;
         let validate_ms = elapsed_ms(phase_started);
         // LAN-888: phase-attributed load timing so the daemon log alone
         // answers where a slow config load (notably an IRR-scale SIGHUP
