@@ -57,7 +57,7 @@ pub async fn list_best_page(
     scope_routes(&mut response.routes, peer.as_deref());
     if json {
         output::print_json_pretty(&serde_json::json!({
-            "view": "best", "neighbor": peer, "routes": routes_to_json(&response.routes),
+            "view": "best", "neighbor": peer, "routes": JsonEvpnRoutes(&response.routes),
             "total_count": response.total_count, "next_page_token": response.next_page_token,
             "page_version": response.page_version.as_ref().map(|v| serde_json::json!({"epoch": v.epoch, "generation": v.generation})),
         }))?;
@@ -121,53 +121,64 @@ fn scope_routes<'a>(
     }
 }
 
-fn routes_to_json(routes: &[crate::proto::EvpnRouteEntry]) -> Vec<serde_json::Value> {
-    routes
-        .iter()
-        .map(|r| {
-            let mut row = serde_json::json!({
-                "route_type": r.route_type,
-                "route_type_name": route_type_label(r.route_type),
-                "rd": r.rd,
-                "esi": r.esi,
-                "ethernet_tag": r.ethernet_tag,
-                "mac": r.mac,
-                "ip": r.ip,
-                "prefix": r.prefix,
-                "gateway": r.gateway,
-                "label": r.label,
-                "label2": r.label2,
-                "tunnel_type": r.tunnel_type,
-                "next_hop": r.next_hop,
-                "peer_address": r.peer_address,
-                "as_path": r.as_path,
-                "communities": r
-                    .communities
-                    .iter()
-                    .map(|c| output::format_community(*c))
-                    .collect::<Vec<_>>(),
-                "extended_communities": rustbgpctl::extcomm::strings(&r.extended_communities),
-            });
-            if let Some(view) = &r.prefix_sid {
-                row["prefix_sid"] = output::prefix_sid_json(view);
-            }
-            if let Some(view) = &r.smet {
-                row["smet"] = smet_json(view);
-            }
-            if r.stale {
-                row["stale"] = serde_json::json!(true);
-            }
-            if r.llgr_stale {
-                row["llgr_stale"] = serde_json::json!(true);
-            }
-            row
-        })
-        .collect()
+#[cfg(test)]
+thread_local! {
+    static PROJECTED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct JsonEvpnRoutes<'a>(&'a [crate::proto::EvpnRouteEntry]);
+
+impl serde::Serialize for JsonEvpnRoutes<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // The full listing already owns the decoded routes. Project one row at a time.
+        serializer.collect_seq(self.0.iter().map(route_to_json))
+    }
+}
+
+fn route_to_json(r: &crate::proto::EvpnRouteEntry) -> serde_json::Value {
+    #[cfg(test)]
+    PROJECTED_ROWS.set(PROJECTED_ROWS.get() + 1);
+    let mut row = serde_json::json!({
+        "route_type": r.route_type,
+        "route_type_name": route_type_label(r.route_type),
+        "rd": r.rd,
+        "esi": r.esi,
+        "ethernet_tag": r.ethernet_tag,
+        "mac": r.mac,
+        "ip": r.ip,
+        "prefix": r.prefix,
+        "gateway": r.gateway,
+        "label": r.label,
+        "label2": r.label2,
+        "tunnel_type": r.tunnel_type,
+        "next_hop": r.next_hop,
+        "peer_address": r.peer_address,
+        "as_path": r.as_path,
+        "communities": r
+            .communities
+            .iter()
+            .map(|c| output::format_community(*c))
+            .collect::<Vec<_>>(),
+        "extended_communities": rustbgpctl::extcomm::strings(&r.extended_communities),
+    });
+    if let Some(view) = &r.prefix_sid {
+        row["prefix_sid"] = output::prefix_sid_json(view);
+    }
+    if let Some(view) = &r.smet {
+        row["smet"] = smet_json(view);
+    }
+    if r.stale {
+        row["stale"] = serde_json::json!(true);
+    }
+    if r.llgr_stale {
+        row["llgr_stale"] = serde_json::json!(true);
+    }
+    row
 }
 
 fn print_routes(routes: &[crate::proto::EvpnRouteEntry], json: bool) -> Result<(), CliError> {
     if json {
-        output::print_json_pretty(&routes_to_json(routes))?;
+        output::print_json_pretty(&JsonEvpnRoutes(routes))?;
     } else if routes.is_empty() {
         outln!("No EVPN routes")?;
     } else {
@@ -318,7 +329,7 @@ fn peer_page_to_json(
     serde_json::json!({
         "view": if received { "received" } else { "advertised" },
         "neighbor": peer,
-        "routes": routes_to_json(&response.routes),
+        "routes": JsonEvpnRoutes(&response.routes),
         "next_page_token": response.next_page_token,
         "total_count": response.total_count,
         "page_version": response.page_version.as_ref().map(|version| serde_json::json!({
@@ -474,11 +485,6 @@ fn selector_to_json(key: &crate::proto::EvpnRouteSelector) -> serde_json::Value 
     value
 }
 
-fn explain_route_to_json(route: &crate::proto::EvpnRouteEntry) -> serde_json::Value {
-    let mut rows = routes_to_json(std::slice::from_ref(route));
-    rows.remove(0)
-}
-
 fn export_decision(decision: i32) -> &'static str {
     use crate::proto::ExplainDecision;
     match ExplainDecision::try_from(decision) {
@@ -519,7 +525,7 @@ fn srv6_argument_status(status: i32) -> &'static str {
 fn srv6_argument_to_json(argument: &crate::proto::ExplainSrv6Argument) -> serde_json::Value {
     let mut value = serde_json::json!({
         "companion_key": argument.companion_key.as_ref().map(selector_to_json),
-        "companion": argument.companion.as_ref().map(explain_route_to_json),
+        "companion": argument.companion.as_ref().map(route_to_json),
         "scope": argument.scope,
         "scope_peer": argument.scope_peer,
         "status": srv6_argument_status(argument.status),
@@ -536,10 +542,10 @@ fn explain_to_json(response: &crate::proto::ExplainEvpnRouteResponse) -> serde_j
     let mut value = serde_json::json!({
         "key": response.key.as_ref().map(selector_to_json),
         "received_from": response.received_from,
-        "received": response.received.as_ref().map(explain_route_to_json),
-        "best": response.best.as_ref().map(explain_route_to_json),
-        "selection_best": response.selection_best.as_ref().map(explain_route_to_json),
-        "compared": response.compared.as_ref().map(explain_route_to_json),
+        "received": response.received.as_ref().map(route_to_json),
+        "best": response.best.as_ref().map(route_to_json),
+        "selection_best": response.selection_best.as_ref().map(route_to_json),
+        "compared": response.compared.as_ref().map(route_to_json),
         "candidate_count": response.candidate_count,
         "selection_reason": response.selection_reason.as_ref().map(reason_to_json),
         "selection_deferred": response.selection_deferred,
@@ -551,8 +557,8 @@ fn explain_to_json(response: &crate::proto::ExplainEvpnRouteResponse) -> serde_j
                 "gate": gate.gate, "code": gate.code, "verdict": gate_verdict(gate.verdict), "detail": gate.detail,
             })).collect::<Vec<_>>(),
             "modifications": export.modifications.as_ref().map(|mods| super::rib::modifications_to_json(Some(mods))),
-            "staged": export.staged.as_ref().map(explain_route_to_json),
-            "advertised": export.advertised.as_ref().map(explain_route_to_json),
+            "staged": export.staged.as_ref().map(route_to_json),
+            "advertised": export.advertised.as_ref().map(route_to_json),
             "already_advertised": export.already_advertised,
             "outbound_dirty": export.outbound_dirty,
         })),
@@ -2141,7 +2147,7 @@ mod tests {
             let expected = serde_json::json!({
                 "source": source, "group": group, "originator_ip": originator, "flags": 229
             });
-            let row = super::explain_route_to_json(&route);
+            let row = super::route_to_json(&route);
             assert_eq!(row["route_type_name"], "smet");
             assert_eq!(row["smet"], expected);
             for received in [true, false] {
@@ -2180,7 +2186,7 @@ mod tests {
             );
         }
         assert!(
-            super::explain_route_to_json(&crate::proto::EvpnRouteEntry::default())
+            super::route_to_json(&crate::proto::EvpnRouteEntry::default())
                 .get("smet")
                 .is_none()
         );
@@ -2327,7 +2333,7 @@ mod tests {
             peer_address: peer.into(),
             ..Default::default()
         };
-        let row = |peer: &str| super::explain_route_to_json(&route(peer));
+        let row = |peer: &str| super::route_to_json(&route(peer));
         let mut page = crate::proto::ListPeerEvpnRoutesResponse {
             routes: vec![route("first"), route("second")],
             next_page_token: "opaque".into(),
@@ -2869,6 +2875,20 @@ mod tests {
     }
 
     #[test]
+    fn evpn_json_projects_only_rows_the_serializer_reaches() {
+        for count in [8, 32] {
+            let routes = vec![crate::proto::EvpnRouteEntry::default(); count];
+            super::PROJECTED_ROWS.set(0);
+            // Allow the sequence and first object to open, then fail the writer.
+            let mut bytes = [0; 2];
+            let error =
+                serde_json::to_writer(&mut bytes[..], &super::JsonEvpnRoutes(&routes)).unwrap_err();
+            assert!(error.is_io());
+            assert_eq!(super::PROJECTED_ROWS.get(), 1);
+        }
+    }
+
+    #[test]
     fn route_json_covers_proto_fields() {
         use prost::Message;
         let prefix_sid = crate::proto::PrefixSidView::decode(
@@ -2906,13 +2926,9 @@ mod tests {
             },
             crate::proto::EvpnRouteEntry::default(),
         ];
-        let rows = super::routes_to_json(&routes);
-        assert_eq!(
-            crate::test_support::extended_community_strings(&serde_json::Value::Array(
-                rows.clone()
-            )),
-            2
-        );
+        let rows = serde_json::to_value(super::JsonEvpnRoutes(&routes)).unwrap();
+        assert_eq!(crate::test_support::extended_community_strings(&rows), 2);
+        let rows = rows.as_array().unwrap();
         assert_eq!(
             rows[0],
             serde_json::json!({
@@ -2945,7 +2961,7 @@ mod tests {
         assert!(rows[1].get("stale").is_none());
         assert!(rows[1].get("llgr_stale").is_none());
         for (route, row) in routes.iter().zip(rows) {
-            assert_eq!(super::explain_route_to_json(route), row);
+            assert_eq!(&super::route_to_json(route), row);
         }
     }
 

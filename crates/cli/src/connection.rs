@@ -1777,7 +1777,8 @@ mod tests {
         let mut total_ctors = 0;
         let mut total_rpcs = 0;
         for (name, source, expect_ctors, expect_rpcs) in surfaces {
-            let code = source.split("#[cfg(test)]").next().unwrap();
+            // Test-only counters can precede the test module.
+            let code = source.split("\nmod tests {").next().unwrap();
             let ctors = code.matches(".rib_listing_client()").count()
                 + code.matches(".policy_listing_client()").count();
             let rpcs: usize = LISTING_RPCS
