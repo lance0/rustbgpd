@@ -81,12 +81,15 @@
 //! the loser of a MAX-vs-MAX tie, so it is quiet, not a churn loop.
 //! [`crate::origination_macip`] follows the same policy.
 //!
-//! # Sticky bit (RFC 7432 §15.4)
+//! # Sticky bit (RFC 7432 §15.2)
 //!
 //! [`OriginationAction::Inject::sticky`] is set from the instance's
 //! operator-facing `sticky_macs` list (ADR-0056); the daemon resolves
 //! that config onto `EvpnInstance` and passes the per-MAC bit on each
 //! local MAC/IP origination.
+//!
+//! A MAC listed in `sticky_macs` advertises sequence zero. Keep the
+//! learned sequence separately so a later dynamic learn retains history.
 //!
 //! # Withdraw key
 //!
@@ -220,8 +223,7 @@ pub enum OriginationAction {
         /// first advertisement with no contender has no extcomm).
         /// `Some(n)` means emit the extcomm with sequence `n`.
         mobility_seq: Option<u32>,
-        /// Sticky bit (RFC 7432 §15.4) — defer-flag in Gate 7b+1, but
-        /// plumbed for ADR-following completeness.
+        /// Static MAC flag (RFC 7432 §15.2). When set, `mobility_seq` is `Some(0)`.
         sticky: bool,
         /// NLRI key. The daemon constructs the full path attribute
         /// vector from instance config and this key.
@@ -261,6 +263,16 @@ struct LocalMacOriginationState {
     yielded_to: Option<YieldedTo>,
 }
 
+/// RFC 7432 §15.2 fixes the advertised sequence of a static MAC at zero,
+/// even when peer synchronization has raised the local mobility counter.
+pub(crate) fn advertised_sequence(sticky: bool, observed_remote: bool, seq: u32) -> Option<u32> {
+    if sticky {
+        Some(0)
+    } else {
+        (observed_remote || seq > 0).then_some(seq)
+    }
+}
+
 impl LocalMacOriginationState {
     /// Should the rendered Inject carry a MAC Mobility extcomm?
     ///
@@ -280,11 +292,11 @@ impl LocalMacOriginationState {
     /// `on_remote_changed` (because `remote_seq < our_seq`) nor a fresh
     /// re-Learn would correct the wire-visible state.
     fn rendered_seq(&self) -> Option<u32> {
-        if self.last_seen_remote_seq.is_some() || self.sticky || self.our_seq > 0 {
-            Some(self.our_seq)
-        } else {
-            None
-        }
+        advertised_sequence(
+            self.sticky,
+            self.last_seen_remote_seq.is_some(),
+            self.our_seq,
+        )
     }
 }
 
@@ -718,7 +730,8 @@ mod tests {
         o.on_local_learned(mac(0xAA), 7, true, None);
         let actions = o.adopt_peer_sequence(mac(0xAA), 3);
         assert_eq!(actions.len(), 1);
-        assert_inject(&actions[0], Some(3), true);
+        assert_inject(&actions[0], Some(0), true);
+        assert_eq!(o.sequence_for_mac(mac(0xAA)), Some(3));
         assert_eq!(o.adopt_peer_sequence(mac(0xAA), 3).len(), 0);
         assert_eq!(o.adopt_peer_sequence(mac(0xAA), 2).len(), 0);
         assert_eq!(o.by_mac[&mac(0xAA)].last_seen_remote_seq, None);
@@ -727,7 +740,7 @@ mod tests {
         assert_eq!(o.sequence_for_mac(mac(0xAA)), Some(u32::MAX));
         assert_eq!(o.advertised_count(), 0);
         let actions = o.on_local_learned(mac(0xAA), 7, true, None);
-        assert_inject(&actions[0], Some(u32::MAX), true);
+        assert_inject(&actions[0], Some(0), true);
     }
 
     #[test]
@@ -1137,6 +1150,8 @@ mod tests {
         // Sticky forces the extcomm even at seq=0 (sticky bit lives in
         // the extcomm so we MUST emit it).
         assert_inject(&actions[0], Some(0), true);
+        let moved = o.on_local_learned(mac(0xAA), 11, true, None);
+        assert_inject(&moved[0], Some(0), true);
     }
 
     #[test]

@@ -6800,7 +6800,7 @@ local_vtep_ip = "10.0.0.1"
 bridge = "br100"                       # Linux bridge name (optional — RR-only deployments omit)
 bridge_vlan = 100                      # local Linux VLAN selector for ADR-0089 VLAN-aware bridge attribution
 advertise_svi_mac = false              # originate Type 2 for the bridge's own MAC (RFC 9135 §6.1)
-sticky_macs = ["aa:bb:cc:dd:ee:01"]    # set the RFC 7432 §15.4 sticky bit on these MACs once learned locally (ADR-0056)
+sticky_macs = ["aa:bb:cc:dd:ee:01"]    # advertise locally learned static MACs with sequence zero (RFC 7432 §15.2)
 ip_vrf = "vrf1"                        # link this L2VNI to a declared [[evpn_ip_vrfs]] entry (Gate 9 / ADR-0058)
 apply_aliasing_ecmp = true             # program FDB nexthop groups for multi-homed Type 2 (ADR-0059)
 duplicate_mac_detection = { action = "detect", window_seconds = 180, threshold = 5, recovery_seconds = 540 }
@@ -6818,7 +6818,7 @@ duplicate_mac_detection = { action = "detect", window_seconds = 180, threshold =
 | `bridge`              | string   | no       | --      | Linux bridge name for kernel reconciliation. Omit for RR-only deployments. Without `bridge_vlan`, a `Ready` L2VNI requires a non-VLAN-aware bridge with exactly one VXLAN port carrying `nolearning`; with `bridge_vlan`, it requires a traditional `vlan_filtering=1` bridge whose matching VXLAN member carries the configured VLAN |
 | `bridge_vlan`         | u32      | no       | --      | Local Linux bridge VLAN selector (`1..=4094`) for ADR-0089 VLAN-aware bridge attribution. Valid only with `bridge`; this is **not** an EVPN Ethernet Tag (routes use `ethernet_tag`, `0` for `vlan_based` rows), and FDB writes plus AF_BRIDGE local-MAC observations for this instance are scoped with `NDA_VLAN` |
 | `advertise_svi_mac`   | bool     | no       | `false` | Originate a Type 2 route for the bridge's own MAC (RFC 9135 §6.1) while the bridge binding is ready |
-| `sticky_macs`         | string[] | no       | `[]`    | MAC addresses whose Type 2 routes carry the RFC 7432 §15.4 sticky bit when they are originated: MACs the local kernel learns, and the SVI MAC under `advertise_svi_mac`. This is not a static FDB and originates nothing by itself; a listed MAC that is never learned locally (and is not the SVI MAC) has no effect (ADR-0056) |
+| `sticky_macs`         | string[] | no       | `[]`    | Local Type 2 MAC and MAC/IP routes for these addresses carry the sticky bit and sequence zero, even after a port move or peer synchronization (RFC 7432 §15.2). Applies to MACs the kernel learns and the SVI MAC under `advertise_svi_mac`. The list does not create FDB entries or originate routes by itself (ADR-0056) |
 | `ip_vrf`              | string   | no       | --      | Name of an `[[evpn_ip_vrfs]]` entry to link this L2VNI to (Gate 9 IRB binding) |
 | `apply_aliasing_ecmp` | bool     | no       | `true`  | Program ADR-0059 FDB nexthop groups for multi-homed Type 2 routes (aliasing-ECMP via `NDA_NH_ID` + `NHA_FDB`). Flip to `false` to roll this L2VNI back to single-dst FDB rows at the primary VTEP. Single-homed Type 2 entries are unaffected |
 | `duplicate_mac_detection` | table | no | `{ action = "detect", window_seconds = 180, threshold = 5, recovery_seconds = 540 }` | RFC 7432 §15.1 duplicate-MAC M/N detector. `action = "detect"` records threshold crossings only; `action = "suppress_local"` additionally withdraws/suppresses locally-originated Type 2 MAC-only and MAC+IP routes for the offending `(VNI, MAC)` until `recovery_seconds` elapses |
