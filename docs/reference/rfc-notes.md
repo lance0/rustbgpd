@@ -1045,6 +1045,10 @@ Interpretation decisions:
   it, and the session address is used. Over IPv6 transport there is no IPv4
   address to stand in, so body NLRI without NEXT_HOP is a missing well-known
   attribute (3/3) and is treat-as-withdraw under RFC 7606.
+- Not implemented: "A route originated by a BGP speaker SHALL NOT be advertised
+  to a peer using an address of that peer as NEXT_HOP." rustbgpd does not check
+  this for injected unicast routes, nor for injected EVPN routes. See
+  [known issues](known-issues.md#open-issues) for the effect and what to do.
 
 ### §5.1.4 — MULTI_EXIT_DISC (MED) Attribute
 
