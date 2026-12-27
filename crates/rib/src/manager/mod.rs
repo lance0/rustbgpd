@@ -1533,6 +1533,7 @@ pub struct RibManager {
     /// (no collector monitors `loc_rib`) costs one `is_some()` check
     /// per recompute.
     bmp_tx: Option<mpsc::Sender<rustbgpd_bmp::BmpEvent>>,
+    bmp_loc_rib_loss: Option<Arc<tokio::sync::Notify>>,
     metrics: BgpMetrics,
     rx: mpsc::Receiver<RibUpdate>,
     /// Priority channel for read-only queries (gRPC).
@@ -4123,6 +4124,7 @@ impl RibManager {
             evpn_route_event_history: VecDeque::new(),
             next_evpn_route_event_seq: 1,
             bmp_tx: None,
+            bmp_loc_rib_loss: None,
             metrics,
             rx,
             query_rx,
@@ -4591,6 +4593,13 @@ impl RibManager {
         self
     }
 
+    /// Pair the Loc-RIB tap with the manager's out-of-band resync signal.
+    #[must_use]
+    pub fn with_bmp_loc_rib_loss(mut self, loss: Arc<tokio::sync::Notify>) -> Self {
+        self.bmp_loc_rib_loss = Some(loss);
+        self
+    }
+
     /// Install the startup-frozen RFC 4724 restarting-speaker waiter roster.
     /// Called before the actor starts; cold starts leave the gate absent.
     #[must_use]
@@ -4880,6 +4889,9 @@ impl RibManager {
             };
             self.metrics
                 .record_bmp_loc_rib_source_drop("route_monitoring", reason);
+            if let Some(loss) = &self.bmp_loc_rib_loss {
+                loss.notify_one();
+            }
             warn!(error = %e, "BMP event channel full or closed, dropping Loc-RIB route monitoring");
         }
     }

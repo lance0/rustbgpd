@@ -3613,12 +3613,18 @@ impl PeerSession {
             peer = %self.peer_label,
             "BMP event channel full; Peer Down queued behind it without delaying the close"
         );
-        self.bmp_epoch = epoch;
+        self.bmp_epoch.clone_from(&epoch);
         let (metrics, peer) = (self.metrics.clone(), self.peer_label.clone());
         self.bmp_peer_down_handoff = Some(tokio::spawn(async move {
-            if tx.send(event).await.is_err() {
+            let Ok(permit) = tx.reserve().await else {
                 metrics.record_bmp_source_drop(&peer, "channel_closed");
                 debug!(peer = %peer, "BMP event channel closed");
+                return;
+            };
+            if let Some(epoch) = epoch {
+                epoch.send_down(permit, event);
+            } else {
+                permit.send(event);
             }
         }));
     }
@@ -3639,20 +3645,19 @@ impl PeerSession {
     /// send: delivered later, it could follow a successor's `PeerUp` and
     /// mark a live peer down. Counted as a full-channel drop.
     fn abandon_bmp_peer_down(&mut self) {
-        // On a multi-thread runtime the task can be mid-poll on another
-        // worker while `is_finished()` reads false. `Sender::send` has no
-        // await between the permit and the push, so that poll still delivers
-        // the Peer Down, which is then counted and warned here too: an
-        // accepted overcount. Order holds: the push precedes any successor's
-        // Peer Up, which first needs a TCP and OPEN exchange.
+        // Abort cannot interrupt a poll already running on another worker.
+        // The epoch decides whether that poll or the BMP manager sends the
+        // Peer Down.
         let Some(handoff) = self.bmp_peer_down_handoff.take() else {
             return;
         };
         let epoch = self.bmp_epoch.take();
         if !handoff.is_finished() {
             handoff.abort();
-            if let Some(epoch) = epoch {
-                epoch.abandon();
+            if let Some(epoch) = epoch
+                && !epoch.abandon()
+            {
+                return;
             }
             self.metrics
                 .record_bmp_source_drop(&self.peer_label, "channel_full");

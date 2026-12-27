@@ -924,10 +924,12 @@ impl RibManager {
                     if installed_at > started_at {
                         continue;
                     }
-                    if let Some(pdu) = bmp_sync::synthesize_unicast_announce(route) {
-                        let status = bmp_sync::unicast_path_status(route, None);
-                        messages.push((pdu, installed_at, Some(status)));
-                    }
+                    let (Some(pdu), status) = bmp_sync::unicast_best(route, None, &self.metrics)
+                    else {
+                        // Even the withdrawal failed. Do not certify this dump.
+                        return;
+                    };
+                    messages.push((pdu, installed_at, status));
                 }
                 match keys.last() {
                     Some(&last) if keys.len() == BMP_DUMP_CHUNK_SIZE => Some(Cursor::Unicast(last)),
@@ -950,10 +952,10 @@ impl RibManager {
                     if installed_at > started_at {
                         continue;
                     }
-                    if let Some(pdu) = bmp_sync::synthesize_vpn_announce(route) {
-                        let status = bmp_sync::vpn_path_status(route);
-                        messages.push((pdu, installed_at, Some(status)));
-                    }
+                    let (Some(pdu), status) = bmp_sync::vpn_best(route, &self.metrics) else {
+                        return;
+                    };
+                    messages.push((pdu, installed_at, status));
                 }
                 match keys.last() {
                     Some(&last) if keys.len() == BMP_DUMP_CHUNK_SIZE => {

@@ -119,20 +119,46 @@ impl BmpReplay {
 /// The event queue may be full, so eviction cannot use that queue.
 #[derive(Debug, Default)]
 pub struct BmpPeerEpoch {
+    sent: std::sync::Mutex<bool>,
     abandoned: std::sync::atomic::AtomicBool,
     wake: std::sync::OnceLock<Option<std::sync::Arc<tokio::sync::Notify>>>,
 }
 
 impl BmpPeerEpoch {
-    /// Invalidate just this Peer Up, never a successor on the same neighbor.
-    pub fn abandon(&self) {
-        self.abandoned
-            .store(true, std::sync::atomic::Ordering::Release);
+    /// Serialize cancellation with the enqueue, not just with reservation:
+    /// a permit holds capacity, not a FIFO position. No wait for channel
+    /// space or collector progress occurs inside this critical section.
+    pub fn send_down(&self, permit: tokio::sync::mpsc::Permit<'_, BmpEvent>, event: BmpEvent) {
+        let mut sent = self
+            .sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.abandoned() {
+            permit.send(event);
+            *sent = true;
+        }
+    }
+
+    /// Invalidate just this Peer Up, unless its Down is already in the queue.
+    pub fn abandon(&self) -> bool {
+        let sent = self
+            .sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *sent
+            || self
+                .abandoned
+                .swap(true, std::sync::atomic::Ordering::Release)
+        {
+            return false;
+        }
+        drop(sent);
         // Either the manager registered first and gets the wake, or it
         // observes the abandonment when it processes the queued Peer Up.
         if let Some(wake) = self.wake.get_or_init(|| None) {
             wake.notify_one();
         }
+        true
     }
 
     pub(crate) fn register(&self, wake: &std::sync::Arc<tokio::sync::Notify>) {
@@ -274,8 +300,7 @@ pub struct BmpLocRibConfig {
     /// Local BGP router ID → Peer BGP ID field (global instance).
     pub router_id: Ipv4Addr,
     /// Fabricated BGP OPEN PDU (including 19-byte header) carrying the
-    /// 4-octet-ASN capability plus an MP capability for every AFI/SAFI
-    /// streamed on the Loc-RIB view (RFC 9069 §5.2.1). Used verbatim as
+    /// capabilities for the Loc-RIB view (RFC 9069 §5.2.1). Used verbatim as
     /// both the sent and received OPEN in the Peer Up notification.
     pub open_pdu: Bytes,
 }

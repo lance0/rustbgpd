@@ -42,13 +42,20 @@ pub struct OfflineImport {
     live: Option<Live>,
     /// The AS number and graceful restart capabilities of a recorded OPEN, for
     /// the session that its first UPDATE establishes.
-    open: Option<(u32, Vec<Capability>)>,
+    open: Option<PendingOpen>,
     ignored_routes: u64,
     misplaced_routes: u64,
     session_ends: u64,
     /// What the session handed the RIB, for the comparison with a live one.
     #[cfg(test)]
     pub(super) to_rib: Vec<RibUpdate>,
+}
+
+struct PendingOpen {
+    asn: u32,
+    capabilities: Vec<Capability>,
+    /// A refresh marker can establish the message width before any UPDATE.
+    marker_width: Option<bool>,
 }
 
 struct Live {
@@ -66,6 +73,12 @@ struct Live {
     early_refresh: HashSet<(Afi, Safi)>,
     /// Routes such a refresh removed, although the session may ignore it.
     uncertain_removals: usize,
+}
+
+impl Live {
+    fn matches_peer(&self, peer_asn: u32, four_octet_as: bool) -> bool {
+        self.peer_asn == peer_asn && self.four_octet_as == four_octet_as
+    }
 }
 
 /// The unicast routes one UPDATE names, decoded apart from the session to
@@ -238,10 +251,12 @@ impl OfflineImport {
         // fixed for a session's lifetime. A change means the file holds
         // another session.
         if (self.live.as_ref()).is_none_or(|live| {
-            (live.peer_asn, live.four_octet_as) != (peer_asn, four_octet_as)
+            !live.matches_peer(peer_asn, four_octet_as)
                 || (families.iter()).any(|afi| live.add_path.get(afi) == Some(&!add_path))
         }) {
-            let open = self.take_open(peer_asn).map(|(_, recorded)| recorded);
+            let open = self
+                .take_open(peer_asn, four_octet_as)
+                .map(|open| open.capabilities);
             self.end_session();
             match self.establish(peer_asn, four_octet_as, open).await {
                 Ok(live) => self.live = Some(live),
@@ -269,16 +284,25 @@ impl OfflineImport {
     }
 
     /// Process a recorded begin or end marker of an enhanced route refresh.
-    /// Before the first UPDATE there is nothing it could remove.
+    /// The AS number and its width identify the session, but a marker says
+    /// nothing about path IDs. Before the first UPDATE there is nothing to remove.
     ///
     /// # Panics
     ///
     /// As [`Self::update`].
-    pub async fn refresh_marker(&mut self, peer_asn: u32, message: &[u8]) -> OfflineUpdate {
-        if (self.live.as_ref()).is_some_and(|live| live.peer_asn != peer_asn) {
+    pub async fn refresh_marker(
+        &mut self,
+        peer_asn: u32,
+        four_octet_as: bool,
+        message: &[u8],
+    ) -> OfflineUpdate {
+        if (self.live.as_ref()).is_some_and(|live| !live.matches_peer(peer_asn, four_octet_as)) {
             self.end_session();
         }
-        self.open = self.take_open(peer_asn);
+        self.open = self.take_open(peer_asn, four_octet_as).map(|mut open| {
+            open.marker_width = Some(four_octet_as);
+            open
+        });
         let held = self.accepted() + self.rejected();
         let outcome = self.process(message).await;
         let removed = held.saturating_sub(self.accepted() + self.rejected());
@@ -316,16 +340,22 @@ impl OfflineImport {
             let recorded = (open.capabilities.into_iter())
                 .filter(|capability| matches!(capability, Capability::GracefulRestart { .. }))
                 .collect();
-            (asn, recorded)
+            PendingOpen {
+                asn,
+                capabilities: recorded,
+                marker_width: None,
+            }
         });
     }
 
     /// The recorded OPEN that waits for its session, unless a message of
     /// another AS follows it. The OPEN's own AS number counts: its record can
     /// have `AS_TRANS`, or 0 if the recorder learns the number from the OPEN.
-    fn take_open(&mut self, peer_asn: u32) -> Option<(u32, Vec<Capability>)> {
-        self.open.take().filter(|&(asn, _)| {
-            asn == peer_asn || (asn > u32::from(u16::MAX) && peer_asn == u32::from(AS_TRANS))
+    fn take_open(&mut self, peer_asn: u32, four_octet_as: bool) -> Option<PendingOpen> {
+        self.open.take().filter(|open| {
+            open.marker_width.is_none_or(|width| width == four_octet_as)
+                && (open.asn == peer_asn
+                    || (open.asn > u32::from(u16::MAX) && peer_asn == u32::from(AS_TRANS)))
         })
     }
 
