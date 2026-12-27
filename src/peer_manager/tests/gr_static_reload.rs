@@ -348,26 +348,47 @@ async fn await_peer_established(mgr: &mut PeerManager, address: IpAddr) {
     .expect("the real source session establishes");
 }
 
+/// Wait until the session has left its connection and the manager has handled
+/// that. This asks the session instead of looking for its `BackToIdle` notice:
+/// the manager handles all queued notices in one round, so that one is gone
+/// when an earlier notice was still queued with it. A session that the manager
+/// no longer has is over too.
 async fn await_back_to_idle(mgr: &mut PeerManager, session_id: u64) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let notice = mgr
-                .session_notify_rx
-                .recv()
-                .await
-                .expect("the session notification channel stays open");
-            let idle = matches!(
-                &notice,
-                SessionNotification::BackToIdle { session_id: id, .. } if *id == session_id
-            );
-            mgr.handle_session_notification(notice).await;
-            if idle {
+            let commands = mgr.peer_key_for_session(session_id).and_then(|peer| {
+                let managed = &mgr.peers[&peer];
+                if managed.session_id() == session_id {
+                    return Some(managed.handle().commands_sender());
+                }
+                let candidate = managed.pending_inbound.as_ref();
+                candidate
+                    .filter(|candidate| candidate.session_id == session_id)
+                    .map(|candidate| candidate.handle.commands_sender())
+            });
+            let over = match commands {
+                None => true,
+                Some(commands) => PeerHandle::query_state_with(commands, Duration::from_secs(1))
+                    .await
+                    .is_some_and(|state| {
+                        matches!(
+                            state.fsm_state,
+                            SessionState::Idle | SessionState::Connect | SessionState::Active
+                        )
+                    }),
+            };
+            // The session sent its notice before it answered.
+            while let Ok(notice) = mgr.session_notify_rx.try_recv() {
+                mgr.handle_session_notification(notice).await;
+            }
+            if over {
                 return;
             }
+            tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("the source session reports going idle");
+    .expect("the source session goes idle");
 }
 
 async fn peer_retention(rib_tx: &mpsc::Sender<RibUpdate>, peer: PeerId) -> PeerRetention {
