@@ -1138,8 +1138,8 @@ state-changing apply future or restores the token.
   as `config file only: drop <section>`; the commit writes the file and changes
   nothing else.
 - `unsupported_sections`: hot-reloadable sections v1 refuses until an atomic
-  executor exists. Mixed policy/session effective impact and dynamic-range
-  peer-group reassignments continue to report
+  executor exists. Mixed policy/session effective impact and edits to an
+  existing dynamic range's `peer_group` or `remote_asn` report
   `effective neighbor inheritance impact`. An MD5 or GTSM change that the
   running listener must follow, including a static neighbor added or removed
   with either, reports `listener MD5/GTSM authentication (apply
@@ -1457,9 +1457,9 @@ configured range would accept into its group again is left up on its running
 config; the response counts these members and names up to ten, unless no range
 uses the group any more
 ([which members are reset](reload-matrix.md#which-dynamic-members-are-reset)).
-Reassigning a
-range to a different peer group remains a `[[dynamic_neighbors]]` record edit
-outside the reshape family (ADR-0086).
+Changing `peer_group` or `remote_asn` on an existing range edits the
+`[[dynamic_neighbors]]` record itself, outside the reshape family (ADR-0086).
+Use SIGHUP for these edits.
 
 CLI equivalent:
 
