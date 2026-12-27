@@ -49,6 +49,8 @@ reject late-read ReadSoon '/^Soon(/s/after.fail/before.fail/'
 reject restart Opens 's/IF r.conf # d \\\//IF (r.conf # d \/\\ ~(r.conf = "none" \/\\ d = "open")) \\\//'
 
 # Made-up faults.
+# The planner cannot grant itself permission to change a different bridge.
+reject foreign-plan OnlyOurs '/^Desired(sn) ==/{n;s/sn.at = Foreign/FALSE/;}'
 # Whole port, a block without a reply: the older entry stays, with its old
 # bridge and state.
 reject lost-block Releases "$whole; "'s/old == IF res = "lost" THEN .*/old == prior/'

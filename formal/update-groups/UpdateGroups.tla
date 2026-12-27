@@ -681,8 +681,10 @@ Commit(who) ==
     /\ \E lose \in Losses :
         s' = Resume([s EXCEPT
             !.tab[s.move.to] = s.move.rows,
-            !.cl = [c \in Clients |-> IF c \in who THEN [@[c] EXCEPT !.policy = s.move.to, !.home = s.move.to]
-                                      ELSE @[c]],
+             !.cl = [c \in Clients |-> IF c \in who
+                 THEN [@[c] EXCEPT !.policy = IF Rule("install-policy") THEN s.move.to ELSE @,
+                                   !.home = s.move.to]
+                 ELSE @[c]],
             !.net = [c \in Clients |-> IF c \in who
                 THEN Put(c, @[c], shared(c), View(c, s.move.rows), TRUE)
                 ELSE @[c]]], lose)
@@ -754,7 +756,9 @@ Quiet(c) == LET k == s.cl[c] IN k.on /\ ~k.dirty /\ k.replay = "off"
 HoldsItsView == \A c \in Clients : Quiet(c) =>
     LET here == Open(s) \ s.cl[c].waits
         got == Held(s.net[c])
-    IN Only(got.has, here \ got.stale) = Only(Want(s, c), here) /\ got.stale \cap here \subseteq s.cl[c].eor
+    IN /\ s.cl[c].home \in {"solo", s.cl[c].policy}
+       /\ Only(got.has, here \ got.stale) = Only(Want(s, c), here)
+       /\ got.stale \cap here \subseteq s.cl[c].eor
 \* The table of a group is up to date, except while a clean move is prepared. For
 \* a held family it has the row from before the hold, or none.
 TableIsCurrent == ~s.move.on => \A g \in Groups : Members(s, g) # {} =>

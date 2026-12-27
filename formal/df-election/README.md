@@ -24,22 +24,24 @@ Type 4 routes arrive and leave in any order between pairs of edges, and only the
 | `OverlapNeedsDifference` | Two edges that have no work left and hold the same candidates never both flood a VNI, except where a shared trunk vetoes a suppression |
 | `KernelMatches` | The flags of an edge with no work left follow its roles' port votes: a port floods when one of its VLANs is DF, also after a restart with old flags |
 | `HonestReady` | A row with no work left reports Ready exactly when the kernel carries out its role's request; a non-DF VLAN on a shared trunk kept flooding by another VLAN is NotReady |
-| `RoleFresh` | Once the actor has handled the last change, its roles follow from its present candidates, without help from the periodic sweep |
+| `RoleFresh` | Once the actor has handled the last change, its roles match the ordinal or preference winner independently computed from its present candidates, without help from the periodic sweep |
 | `WaitIsSilent` | An edge that waits holds only non-DF roles; a drained edge has no roles, routes or running wait |
 | `Complete` | A settled member advertises its Type 4 route with present values, its EAD-per-ES route and every EAD-per-EVI route |
-| `InheritedYields` | An edge that advertises an inherited preference is non-DF |
+| `InheritedYields` | A recovering Don’t Preempt edge inherits the top remote preference with DP clear when required. A settled edge still advertising inherited values is non-DF |
 | `Settles` | A temporal property: every run comes to rest, so the checks above are not vacuous |
 
 ## Where the rules come from
 
+Only our documentation requires `Announced`, `NoBlackHole`, `HonestReady`, drain behavior, shared-port votes and all per-EVI advertisements.
+
 | Rule | Source |
 |---|---|
-| `OneForwarder`, the default modulo election and the three-second wait | RFC 7432 §8.5. The Ethernet Tag is the VNI, which [RFC 8365 §8.1.5](https://www.rfc-editor.org/rfc/rfc8365#section-8.1.5) permits if the VNIs are consistent on all edges of the segment |
+| `OneForwarder`, `RoleFresh` (default), the default modulo election and the three-second wait | RFC 7432 §8.5. The Ethernet Tag is the VNI, which [RFC 8365 §8.1.5](https://www.rfc-editor.org/rfc/rfc8365#section-8.1.5) permits if the VNIs are consistent on all edges of the segment |
 | The default election when the edges disagree | RFC 8584 §2.2 and RFC 9785 §4.1. The first also asks for it when the capabilities differ, which the daemon does not check: see [Left out](#left-out) |
-| `InheritedYields`, preference and recovery | RFC 9785 §4.1 and §4.3 |
+| `InheritedYields`, `RoleFresh` (preference), preference and recovery | RFC 9785 §4.1 and §4.3 |
 | A configuration change needs no new wait | RFC 9785 §4.1 d, RFC 8584 §2.1 |
 | `WaitIsSilent` | RFC 8584 §2.1. That a drained edge has no routes: our own [ADR-0084](../../docs/adr/0084-evpn-ethernet-segment-drain.md) only |
-| `Complete` | RFC 7432 §8.2, §8.4 and §8.5 |
+| `Complete` | RFC 7432 §§8.2 and 8.5. Per-EVI advertisements are optional in §8.4.1; requiring every member here is [our configuration](../../docs/reference/configuration.md) |
 | `Announced`, `NoBlackHole`, a drain | Our own documentation only: ADR-0084. For a failed link, RFC 7432 §8.5 has the edge withdraw its Type 4 route |
 | `OverlapNeedsDifference` | Follows from RFC 7432 §8.5, as the next section explains |
 | `HonestReady`, and what a shared trunk does | Our own documentation only: [BUM flooding on VLAN-aware bridges](../../docs/reference/configuration.md#bum-flooding-on-vlan-aware-bridges) |
@@ -69,6 +71,8 @@ The recipe edits temporary copies of the model and checks only the named invaria
 | One edge gives up every VNI when the edges disagree, as [FRR does](../../docs/reference/configuration.md#frr-all-active-es-peers) | `NoBlackHole` |
 | A restarted reconciler trusts the old kernel flags | `KernelMatches` |
 | A Type 4 event starts no election | `RoleFresh` |
+| Every edge shifts the modulo winner by one | `RoleFresh` |
+| A recovering edge does not yield on equal preference | `InheritedYields` |
 | A drain leaves the wait running | `WaitIsSilent` |
 | An edge that becomes the reference keeps its inherited preference | `InheritedYields` |
 | One VLAN ignores the other votes on a shared trunk and suppresses a port whose other VLAN needs flooding | `KernelMatches` |
@@ -109,7 +113,7 @@ elected role. Removing the member deletes its samples.
 | `Adopt` | `refresh_segment_dependencies`, `apply_runtime_snapshot`, and the binding branch of `segment_loop` |
 | `Withdraw`, `Withdrawn` | `drain_segment_state` and `withdraw_segment_routes` |
 | `Prepare` | `prepare_segment_startup` |
-| `StartTurn` | `startup_segment_state` |
+| `StartTurn` | `startup_segment_state`; the model adds a query on a Don’t Preempt start that returns without electing before the timer |
 | `Elect`, `Unsent`, `Type4Acked`, `EadAcked` | `originate_owed` |
 | `Queried`, `RefreshAcked`, `RefreshEadAcked`, `Finish`, `EviAcked` | `run_election_with_candidates` |
 | `Notify`, `Notified` | `settings_changed` in `segment_loop` and the sweep it starts |

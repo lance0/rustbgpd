@@ -1,4 +1,4 @@
-"""Run the byte proofs locally. Require every witness and both known failures."""
+"""Run the byte proofs locally. Require every witness and named control failure."""
 
 import json
 import os
@@ -27,10 +27,12 @@ PROOFS = {
     "session::proofs::bfd_detect_time": 3,
     "rtc::proofs::old_rtc_length": 1,
     "flowspec::proofs::old_dscp_width": 0,
+    "header::proofs::long_keepalive": 1,
 }
 CONTROLS = {
     "rtc::proofs::old_rtc_length": "attempt to subtract with overflow",
     "flowspec::proofs::old_dscp_width": '"multi-octet DSCP accepted"',
+    "header::proofs::long_keepalive": '"header violates framing rules"',
 }
 
 
@@ -70,7 +72,7 @@ def main():
         raise SystemExit(f"expected Kani {VERSION}, got {version}")
     with tempfile.TemporaryDirectory() as work:
         path = Path(work) / "results.json"
-        # Both negative controls run in the same batch as the positive proofs.
+        # Negative controls run in the same batch as the positive proofs.
         # A failing exit status alone says nothing about which check failed.
         result = subprocess.run(
             ["cargo", "kani", "--lib", "-p", "rustbgpd-wire", "-p", "rustbgpd-rib",

@@ -17,28 +17,28 @@ The spec is written from the text of [draft-ietf-sidrops-aspa-verification-34](h
 | 5.5, 5.6 steps 4 to 6 | `verifyRamps`: Invalid if the maximum ramps are shorter than the path together, Unknown if the minimum ramps are, otherwise Valid. The down-ramps are 0 for an upstream path |
 | 5.5, 5.6 | `Relation.direction`: downstream for a route from a provider, upstream for all others |
 
-Two things are not in the draft. They are only in our own documentation, the [conformance table](../../docs/reference/aspa-conformance.md#validation-procedures-draft-ietf-sidrops-aspa-verification-34). `invalidHop` is the pair of ASes that rustbgpd reports for an Invalid path. A session without a configured BGP Role uses the upstream procedure and checks the neighbor AS.
+Only our [documentation](../../docs/reference/aspa-conformance.md#validation-procedures-draft-ietf-sidrops-aspa-verification-34) specifies which invalid hop to report and the default without a configured role: upstream with the neighbor-AS check.
 
 ## Proofs
 
 [Proofs.lean](Aspa/Proofs.lean) uses no `sorry` and only Lean's standard axioms (`propext`, `Classical.choice`, `Quot.sound`), which the recipe checks. The theorems hold for every path and table, in both directions unless stated:
 
 - `invalid_final`, `valid_final`: ASPAs for ASes that had none change neither an Invalid nor a Valid verdict. A change to an existing ASPA can.
-- `unknown_can_become_valid`, `unknown_can_become_invalid`: for every Unknown verdict, some ASPAs for ASes on the path that have none make it Valid, and others make it Invalid. There is no exception. For example, AS 0 ASPAs for all of them make it Invalid.
-- `verdict_exact`: so a verdict is Valid, or Invalid, exactly when every allowed set of further ASPAs gives that verdict.
-- `repeated_as`, `segmentation`: an AS that repeats itself changes neither the verdict nor the hop, and nor does the division of the path into sequences.
+- `unknown_can_become_valid`, `unknown_can_become_invalid`: under the assumptions below, filling missing entries for ASes on the path can make an Unknown verdict Valid or Invalid. The Invalid construction gives each missing customer only AS 0 as a provider.
+- `verdict_exact`: a Valid or Invalid verdict holds exactly when it holds in every well-formed extension. This includes the unchanged table; the separate constructions above establish both outcomes for Unknown.
+- `repeated_as`, `segmentation`: consecutive duplicates and sequence boundaries change neither verdict nor hop, provided the presence or absence of `AS_SET` stays the same.
 - `walk_eq_ramps`: the pairwise walk that `verify_upstream_with_context_detailed` uses gives the verdict and the hop of the ramp procedure for every upstream path that passes steps 1 to 3.
 - `hop_reported_iff`, `hop_is_ruled_out`: a hop is reported exactly when step 4 makes the path Invalid. It is a customer with an ASPA that does not list the next AS, and no such pair is nearer to the origin.
-- `downstream_invalid_iff`: a downstream path is Invalid exactly when the ASPAs rule out one pair in the up direction and a separate pair, nearer to the neighbor, in the down direction. The reported hop is the first of the former. It is one of two causes, and the other one is not reported.
-- `downstream_invalid_upstream`: a path that is Invalid downstream is Invalid upstream. This agrees with section 6.4, which lets an operator use the downstream procedure on a Complex session "to avoid false positives".
+- `downstream_invalid_iff`: **after steps 1–3 pass**, a downstream path is Invalid exactly when the ASPAs rule out an upward pair and a different downward pair nearer the neighbor. Only the first ruled-out upward pair from the origin is reported.
+- `downstream_invalid_upstream`: if a path is Invalid from a provider, it is Invalid from a customer with the same neighbor ASN and table. Both procedures check the neighbor AS; the implication does not cover the RS-client exemption.
 
-The two theorems about Unknown and `verdict_exact` assume provider sets that the ASPA profile allows: not empty, without the customer itself, and AS 0 only on its own. The two about Unknown also assume that AS 0 is not on the path. rustbgpd rejects a received path with AS 0 before validation (RFC 7607).
+Finality, extensions and walk equivalence are internal checks. `Extends` preserves every existing provider list. The two Unknown constructions and `verdict_exact` assume `Table.WellFormed`: nonempty lists, no self-provider and AS 0 only on its own. This does not check positive customer ASNs or sorted, unique providers as an encoded ASPA would require. The constructions also exclude AS 0 on the path, which rustbgpd rejects before validation (RFC 7607).
 
 ## Replay
 
-[Vectors.lean](Vectors.lean) writes 30,000 cases with the answers of the spec. Paths have up to seven hops, not counting repeats, over two to six ASes, so ASes recur. The tables follow the path, with other providers, AS 0 and missing ASPAs mixed in. The [Rust test](../../crates/rpki/tests/aspa_model.rs) builds the path, the table and the context from the local BGP Role through the public API, and compares the verdict, the reported hop, and `AspaTable::authorized` for each pair of neighboring ASes in both directions.
+[Vectors.lean](Vectors.lean) writes 30,000 cases with the answers of the spec. Paths have up to seven hops, not counting repeats, over two to six ASes. Each customer has at most one record. The [Rust test](../../crates/rpki/tests/aspa_model.rs) converts the neighbor's role to the local BGP Role for `validation_context`. It compares `verify_detailed`'s verdict and hop and checks `AspaTable::authorized` for adjacent ASes in both directions. The generated direction groups differences; the test does not assert it separately.
 
-The recipe prints how many cases reach each verdict and how many pairs have each outcome, per direction. It fails if one of these classes has less than 1% of the cases, or if no case has an empty path, an `AS_SET` or the wrong neighbor AS.
+For each direction, the recipe requires at least 300 cases each of Valid, Unknown and Invalid by the ramps, and at least 300 occurrences of each authorization result in each traversal direction. It also requires each structural failure: empty path, `AS_SET` and wrong neighbor AS.
 
 The recipe then changes the spec and requires a difference from Rust, in both directions where the change concerns both. Three changes are earlier rustbgpd behavior:
 

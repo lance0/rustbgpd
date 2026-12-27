@@ -26,6 +26,7 @@ control reload repair BuildReady
 control reload departure DepartureApplied
 control reload premature BuildReady
 control moves projection AnswerComplete
+control private empty-answer AnswerComplete
 control hold early HeldRemoval
 control hold learned HeldRemoval
 control siblings sibling Recorded

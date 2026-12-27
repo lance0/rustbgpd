@@ -11,6 +11,8 @@ for focus in unicast flow both; do
     check_model 180s 2
 done
 
+# Offer the marker before the initial table can be released.
+reject early-marker MarkerLast 's/~Held(r) \/\\ a.queue = {}/a.queue = {}/'
 # Lose the withdrawal for a writer that missed the pre-hold replacement.
 reject full-writer RemovedGone 's/Omit = "none"/Omit = "owed"/'
 # Keep only unicast across a GR flap.
@@ -30,4 +32,6 @@ reject sent-again LearnedKept 's/Focus = "unicast"/Focus = "flow"/;s/Omit = "non
 # collision survivor's refresh had let it resume.
 reject second-hold LearnedKept 's/Focus = "unicast"/Focus = "flow"/;s/Omit = "none"/Omit = "again"/'
 # A stale carry must not withdraw a rule injected again while disconnected.
-reject reinjected InjectedKept 's/IF IsLocal(r.local\[k\]) THEN r.local\[k\]/IF IsLocal(r.local[k]) THEN IF k \\in p.carry THEN "absent" ELSE r.local[k]/'
+reject reinjected InjectedKept '/^Export(r, p, k) ==/{n;s/THEN r.local\[k\]/THEN IF k \\in p.carry THEN "absent" ELSE r.local[k]/;}'
+# A missing envelope makes the queue look empty even after release.
+reject lost-table MarkerLast 's/!.queue = delta \\cup remove/!.queue = remove/'

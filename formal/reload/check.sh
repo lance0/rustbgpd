@@ -95,6 +95,7 @@ start reject Reload former-order Paired "$one;"'s/Dropped = {}/Dropped = {"conti
 
 # fault NAME INVARIANT MODEL-EDIT [CFG-EDIT]
 fault() { start reject Reload "$1" "$2" "${4-$one}" "$3"; }
+fault old-gate-only Paired 's/THEN gate\[s\] \\cup {NewGate(s)}/THEN IF Static(s) \/\\ sess[s].chain # Next1.chain THEN gate[s] ELSE gate[s] \\cup {NewGate(s)}/'
 fault no-hold-for-live-settings Paired 's/^HotHolds == .*/HotHolds == {}/'
 fault rebind-not-deferred Paired 's/<<sess\[s\].knob, sess\[s\].shape>> # <<c.knob, c.shape>> ->/FALSE ->/'
 fault waiting-port-misjudged Paired \

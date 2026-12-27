@@ -95,6 +95,7 @@ start reject released-waits-for-held ReleasedArrives '"unrecorded-goes-on"' "$ho
 start reject prepared-move-forgets-record HoldsItsView '"record-in-use-moves-alone"' "$late;s/, \"together\"//"
 
 # Made-up faults for the other rules.
+start reject old-policy HoldsItsView '"install-policy"' "$together"
 start reject record-after-change HoldsItsView '"record-before-change"' "$sessions"
 start reject change-after-release HoldsItsView '"change-is-sent"' "$hold"
 start reject held-withdrawal-lost HoldsItsView '"full-record-owes"' "$hold"

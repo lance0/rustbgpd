@@ -37,7 +37,7 @@ job shape stop-steady "$(lasts LiveTime Expires)"
 # The other long ones go first.
 for focus in local families stop-dataset stop-dataset-first stop-validation stop-paths-marked marked switch-marked \
     stop-edit-marked stop-edit stop-marked stop-switch stop-switch-paths stop block-marked stop-reads stop-dataset-paths stop-forgets \
-    validation switch block block-plain block-set block-paths block-warning block-return block-stop block-queue siblings siblings-marked received \
+    validation validation-timeout switch block block-plain block-set block-paths block-warning block-return block-stop block-queue siblings siblings-marked received \
     stop-time stop-paths stop-plain stop-set stop-restart; do
     job shape "$focus"
 done
@@ -83,6 +83,7 @@ job fault see_reads stop-reads Unreached
 # Defects that were in the code, or were found while the limits were built.
 job fault lost-replay local Exact
 job fault one-refusal families Exact
+job fault lost-tail validation-timeout Exact
 job fault late-off marked SettingApplied
 job fault revived marked Bounded
 job fault capped local NoneBack

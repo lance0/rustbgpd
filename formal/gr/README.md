@@ -25,6 +25,7 @@ A second disconnect with this OPEN starts no new retention.
 | `OriginalDeadline` | At GR expiry a zero listing neither arms a timer nor changes the existing LLGR-stale paths or deadline membership |
 | `StaleBounded` | Every stale path has a running timer of its kind; none remains after that timer or End-of-RIB |
 | `RefreshedKept` | End-of-RIB and timers never remove a fresh path; a graceful end or a replacement keeps the paths the ending session refreshed in the families it retains |
+| `RejectedGone` | Rejecting a replacement removes the old path in the same step, even before End-of-RIB when the returning session has accepted nothing |
 | `ConsecutiveRestart` | A session end before End-of-RIB deletes the paths that were already GR-stale, except with the N bit or in a family with a positive LLST |
 | `WaitersMatch` | A GR timer runs exactly while GR waiters exist; every GR-stale path has a GR waiter; every LLGR waiter has an LLST; an end leaves no LLST for a family it withdrew |
 | `GaugesMatch` | `bgp_gr_stale_routes` equals the number of stale paths and `bgp_gr_active_peers` is set exactly while retention remains |
@@ -36,15 +37,16 @@ When a session ends that gave a family a zero Restart Time (or left it out of GR
 
 ## Where the rules come from
 
+Only our documentation specifies retention with a clear F bit, promotion on a live session and the [two gauge values](../../docs/reference/operations.md#graceful-restart).
+
 | Rule | Source |
 |---|---|
 | `OmittedGone`, `ListedRetained` | RFC 4724 §4.2 and RFC 9494 §4.2. Both also remove a listed family whose Forwarding State bit or F bit is clear. The daemon [keeps it](../../docs/reference/rfc-notes.md#all-gr-families-retained) |
 | `StaleBounded` | RFC 4724 §4.2, RFC 8538 §4.1 and RFC 9494 §4.2 |
 | `OriginalDeadline`; in `Released`, that an LLST does not start again | RFC 9494 §4.2, see below |
-| `RefreshedKept` | RFC 4724 §4.2 |
+| `RefreshedKept`, `RejectedGone` | RFC 4724 §4.2 requires updates to replace stale routes |
 | `ConsecutiveRestart` | RFC 4724 §4.2, RFC 8538 §4.1 and RFC 9494 §4.2, see below |
-| A GR timer that ends on a live session makes paths LLGR-stale | Our own documentation only. RFC 9494 §4.2 differs, see below |
-| `WaitersMatch`, `GaugesMatch`, the rest of `Released` | Internal consistency; no outside source |
+| `WaitersMatch`, the rest of `Released` | Internal consistency; no outside source |
 
 `ConsecutiveRestart` joins three rules. RFC 4724 §4.2: after consecutive restarts, "a route (from the peer) previously marked as stale MUST be deleted". [RFC 8538](https://www.rfc-editor.org/rfc/rfc8538) §4.1 lifts that with the N bit. RFC 9494 §4.2 lifts it with LLGR: "the previously marked stale routes MUST NOT be deleted before the timer for the Long-Lived Stale Time expires". When a replacement arrives before the old session's end, that end is unknown, so the model and the code do not apply N there.
 
@@ -71,6 +73,7 @@ The recipe edits temporary copies of the model and checks only the named invaria
 | A family withdrawn at a session end kept its LLST and LLGR waiter | `WaitersMatch` |
 | Ending retention held only by an LLST kept the captured LLGR parameters | `Released` |
 | Shipped: a second session end before End-of-RIB deleted GR-stale paths of a family with a positive LLST | `ConsecutiveRestart` |
+| Shipped: a returning dynamic neighbor kept an inherited path until End-of-RIB after rejecting its replacement | `RejectedGone` |
 | Made up: GR-stale paths survive a second session end without the N bit or LLGR | `ConsecutiveRestart` |
 | Made up: End-of-RIB removes fresh paths | `RefreshedKept` |
 | Made up: End-of-RIB does not publish the stale-route gauge | `GaugesMatch` |
@@ -107,4 +110,5 @@ Functions are in `crates/rib/src/manager/`.
 | `FinishExpiry`, `ReleaseIfDeparted` | `graceful_restart.rs`: `finish_llgr_expiry`, `release_peer_state_if_departed` |
 | `EndOfRib`, `Resolve` | `route_refresh.rs`: `handle_end_of_rib`, `remove_unrefreshed_stale_family_with`, `resolve_end_of_rib_with_readiness`; for a large table `start_paged_end_of_rib`, `retention_page` (`graceful_restart.rs`) and `settle_resolved_family` |
 | `Announce`, `Withdraw`, `PublishIfMoved` | `mod.rs`: `handle_update`; `graceful_restart.rs`: `republish_gr_stale_routes_if_moved` |
+| `Reject` | `crates/transport/src/session/fsm.rs`: `inherited_stale_replay` at establishment; `inbound.rs`: `withdraw_rejected`, `rib_may_retain`. Fresh paths represent local acceptance; the GR wait or a running LLST represents inherited retention |
 | `Opens`, `Listed` | `crates/fsm/src/negotiation.rs`: `validate_open` preserves the negotiated tuples; `crates/transport/src/session/fsm.rs`: `SetPeerGracefulRestartContext` |

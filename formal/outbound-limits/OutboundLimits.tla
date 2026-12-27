@@ -50,6 +50,9 @@ Commits(p, send, withdraw) ==
             after == Cardinality(kept) + fits
             free == p.cap # None /\ blocked = {} /\ p.blocking /\ (freed # {} \/ took # {})
         IN [p EXCEPT !.wire = (@ \ gone) \cup sent,
+                     !.proof.keys = IF p.proof.known
+                                   THEN (@ \ gone) \cup (IF Omit = "proof-send" THEN {} ELSE sent)
+                                   ELSE @,
                      !.own = IF Grouped(p) THEN {} ELSE (@ \ gone) \cup sent,
                      !.set = IF p.cap # None /\ BySet(p) THEN kept \cup took ELSE @,
                      !.blocking = IF p.cap # None /\ blocked # {} THEN TRUE ELSE @,
@@ -142,12 +145,12 @@ Page ==
     /\ \E k \in c.todo :
          \/ /\ k \in table
             /\ \E p \in Commits(c, {k}, {}) :
-                 Put([p EXCEPT !.todo = @ \ {k}, !.proof.keys = p.wire])
+                 Put([p EXCEPT !.todo = @ \ {k}])
          \/ /\ k \in table \ c.proof.keys
             /\ Put([c EXCEPT !.paging = FALSE, !.todo = {}, !.dirty = TRUE, !.fallback = TRUE])
          \/ /\ k \notin table
             /\ \E p \in Commits(c, {}, {k} \cap c.proof.keys) :
-                 Put([p EXCEPT !.todo = @ \ {k}, !.proof.keys = @ \ {k}])
+                 Put([p EXCEPT !.todo = @ \ {k}])
 EndPages ==
     /\ c.paging /\ ~c.full /\ c.todo = {}
     /\ Put(Settle(Synced(c)))
@@ -167,7 +170,7 @@ Recover ==
                    lost == (c.own \cup (IF c.dirty /\ c.proof.known THEN c.proof.keys ELSE {})) \ table
                IN \E p \in Commits(lifted, table, lost), room \in BOOLEAN :
                     LET q == [p EXCEPT !.due = FALSE,
-                                !.proof = IF c.proof.known /\ room THEN Proof(p.wire) ELSE Refused,
+                                !.proof = IF c.proof.known /\ room THEN p.proof ELSE Refused,
                                 !.fallback = @ \/ (c.proof.known /\ ~room)]
                         r == IF Owes(q) THEN q ELSE [q EXCEPT !.rebuilding = FALSE]
                     IN Put(IF c.cap = Max THEN Release(r) ELSE r)
@@ -217,7 +220,8 @@ Edit ==
            THEN /\ Known(c) /\ held <= n /\ edit' = "refused a limit that fits"
                 /\ UNCHANGED <<table, c, limit, counted, grew, marked>>
            ELSE /\ Step(Install(c, n), table) /\ limit' = n
-                /\ edit' = IF ~tightens \/ held <= n THEN "ok"
+                /\ edit' = IF ~tightens \/ (held <= n /\ (Known(c) \/ ~Grouped(c) \/ Cardinality(table) <= n))
+                           THEN "ok"
                            ELSE IF Known(c) THEN "accepted a known excess"
                            ELSE IF Grouped(c) /\ Cardinality(table) > n
                                 THEN "accepted less than the group count"
@@ -259,8 +263,9 @@ Honest == ~Pending(c) /\ ~(table \subseteq c.wire) => c.blocking
 \* What the daemon shows is what the client was sent. It says so when it does
 \* not know (`rebuilding`), and an unlimited client that is behind shows its
 \* group's table.
-Exact == ~c.rebuilding /\ (c.cap # None \/ counted \/ ~(c.dirty \/ c.paging))
-    => Shown(c, table) = c.wire
+Exact == /\ (c.proof.known => c.proof.keys = c.wire)
+         /\ ~c.rebuilding /\ (c.cap # None \/ counted \/ ~(c.dirty \/ c.paging))
+             => Shown(c, table) = c.wire
 \* A limit below what the client holds is refused, one that fits is not. With
 \* a refused record the code promises less: a grouped client is checked against
 \* its group's count, a split one against nothing. The last two rules are the

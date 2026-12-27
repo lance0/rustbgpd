@@ -16,6 +16,8 @@ and starts reading, and a client that is behind leaves its group.
 group's table, the client's own admitted set (only while a limit or its removal
 is open), a record of what a client that fell behind was sent, and candidate
 withdrawals. That record can be refused for lack of room.
+When the record is available, each admitted withdrawal removes a key and
+each admitted announcement adds one. `Exact` compares the result with `wire`.
 
 - `Served`: while work is pending and the client reads, the daemon can always
   take a step of its own. No work waits for a table change or an operator.
@@ -100,7 +102,7 @@ which. It can't see a rule that is wrong in both. A history can't express:
 
 ## Where the rules come from
 
-No RFC defines this limit.
+Only our documentation defines `Settled`, `Within`, `NoGrowth`, `Marked`, `Honest`, `Exact` and `Checked`.
 
 | Rule | Source |
 |---|---|
@@ -123,6 +125,7 @@ Each breaks one rule. TLC must exit with 12 and name the invariant.
 | `blind`: every resync ends the blocking episode, although the limit withholds a prefix | `Honest` |
 | `seed`: a first limit starts from the group's table although a record exists | `Exact`, `Checked` |
 | `group-count`: a check during a rebuild ignores the group's count | `Checked` |
+| `proof-send`: the record omits an admitted announcement | `Exact` |
 | `no-check`: every limit is accepted | `Within` |
 | `tombstone`: a withdrawal that the client missed is not recorded | `NothingLost` |
 | `keep-blocked`: during a rebuild a blocked prefix is not withdrawn | `Settled` |
