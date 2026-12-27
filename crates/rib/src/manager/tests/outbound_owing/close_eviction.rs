@@ -403,7 +403,7 @@ fn begin_close_during_a_unicast_release_withdraws_all_but_unicast() {
     ] {
         let (mut manager, mut receivers) = stalled(grouping(false), family, 1, 10);
         evict(&mut manager, family, &mut receivers);
-        manager.release_readiness_count = Some(manager.loc_rib.len());
+        manager.release_readiness_count = Some(manager.loc_rib.total_best_routes());
         manager.set_owed_release_open(V4, true);
         assert!(manager.selection_release_resync_pending(receivers[0].peer));
         let withdrawn = close_withdraws(&mut manager, &mut receivers);
@@ -737,7 +737,7 @@ fn begin_close_withdraws_ipv6_labeled_and_vpn_while_ipv4_is_on_hold() {
 fn begin_close_during_a_unicast_release_keeps_unicast_behind_another_family() {
     for family in [FLOWSPEC[0], L4] {
         let (mut manager, mut receivers) = evicted_owing_two(manager(CREDIT), family, V4);
-        manager.release_readiness_count = Some(manager.loc_rib.len());
+        manager.release_readiness_count = Some(manager.loc_rib.total_best_routes());
         manager.set_owed_release_open(V4, true);
         let withdrawn = close_withdraws(&mut manager, &mut receivers);
         assert_eq!(withdrawn, both(family), "{family:?}");

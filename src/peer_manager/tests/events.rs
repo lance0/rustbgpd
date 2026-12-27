@@ -25,6 +25,27 @@ fn event_storage_layout_savings_and_lazy_history_capacity_are_pinned() {
     assert_eq!(broadcast_payload_savings, 3_407_872);
 }
 
+#[test]
+fn connect_retry_is_not_a_promotion() {
+    let mut manager = test_peer_manager();
+    let mut live = manager.session_events_tx.subscribe();
+    manager.publish_state_lifecycle_event(
+        &key(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        rustbgpd_transport::SessionRole::Primary,
+        Some(SessionState::Connect),
+        SessionState::Connect,
+        None,
+    );
+    let row = live.try_recv().unwrap();
+    let SessionEvent::Lifecycle(event) = row.as_ref() else {
+        panic!("expected lifecycle event");
+    };
+    assert_eq!(event.old_state, Some(SessionState::Connect));
+    let retained = manager.session_event_history.back().unwrap();
+    assert_eq!(retained.old_state, Some(SessionState::Connect));
+    assert!(!retained.reason.contains("promoted"));
+}
+
 #[tokio::test]
 async fn session_history_queries_return_owned_events() {
     let mut manager = test_peer_manager();
@@ -240,7 +261,7 @@ async fn lifecycle_notification_matches_scoped_static_peer_by_session_id() {
         role: rustbgpd_transport::SessionRole::Primary,
         peer_addr: peer,
         peer_asn: None,
-        old: SessionState::OpenConfirm,
+        old: Some(SessionState::OpenConfirm),
         new: SessionState::Established,
         teardown_cause: None,
     });
@@ -342,6 +363,7 @@ async fn notification_event_reason_includes_bounded_failure_cause() {
     mgr.publish_notification_event(rustbgpd_transport::SessionNotificationEvent {
         session_id: 1,
         peer_addr: addr,
+        peer_interface: None,
         role: rustbgpd_transport::SessionRole::Primary,
         direction: rustbgpd_transport::SessionNotificationDirection::Sent,
         code: rustbgpd_wire::notification::NotificationCode::Cease.as_u8(),
@@ -393,6 +415,7 @@ async fn notification_event_uses_scoped_peer_label_for_interface_scoped_peer() {
     mgr.publish_notification_event(rustbgpd_transport::SessionNotificationEvent {
         session_id: 7,
         peer_addr: addr,
+        peer_interface: Some("eth0".into()),
         role: rustbgpd_transport::SessionRole::Primary,
         direction: rustbgpd_transport::SessionNotificationDirection::Received,
         code: rustbgpd_wire::notification::NotificationCode::Cease.as_u8(),
@@ -413,6 +436,44 @@ async fn notification_event_uses_scoped_peer_label_for_interface_scoped_peer() {
     );
     assert_eq!(event.peer_label.as_deref(), Some("fe80::2%eth0"));
     assert_eq!(event.peer, addr);
+    assert_eq!(event.session_role.as_deref(), Some("primary"));
+}
+
+#[tokio::test]
+async fn delayed_notification_does_not_move_to_a_surviving_peer() {
+    let mut mgr = test_peer_manager();
+    let addr = "fe80::2".parse().unwrap();
+    insert_test_scoped_managed_peer(
+        &mut mgr,
+        addr,
+        "eth1",
+        11,
+        8,
+        fake_peer_handle(
+            addr,
+            SessionState::Established,
+            None,
+            Arc::new(FakePeerCounters::default()),
+        ),
+    );
+    let mut events = mgr.session_events_tx.subscribe();
+    mgr.publish_notification_event(rustbgpd_transport::SessionNotificationEvent {
+        session_id: 7,
+        peer_addr: addr,
+        peer_interface: Some("eth0".into()),
+        role: rustbgpd_transport::SessionRole::Primary,
+        direction: rustbgpd_transport::SessionNotificationDirection::Received,
+        code: 6,
+        subcode: 2,
+        description: "Administrative Shutdown".to_string(),
+        shutdown_reason: None,
+        failure_cause: None,
+    });
+    let event = events.try_recv().unwrap();
+    let SessionEvent::Notification(event) = event.as_ref() else {
+        panic!("expected notification")
+    };
+    assert_eq!(event.peer_label.as_deref(), Some("fe80::2%eth0"));
 }
 
 /// Policy events scoped to an interface-scoped peer carry the scoped label so

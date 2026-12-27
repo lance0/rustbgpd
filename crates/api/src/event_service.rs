@@ -43,10 +43,56 @@ const DATAPLANE_EVENT_POLL_INTERVAL: std::time::Duration = std::time::Duration::
 const DATAPLANE_EVENT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
 
 pub(crate) type DataplaneEventBroadcaster = Arc<Mutex<Option<broadcast::Sender<proto::BgpEvent>>>>;
-pub(crate) type DataplaneRouteEventBroadcaster = Option<broadcast::Sender<proto::BgpEvent>>;
-/// Live ADR-0067 BFD session-event source for `WatchEvents`. `None` disables
-/// the BFD event stream.
-pub(crate) type BfdEventBroadcaster = Option<broadcast::Sender<proto::BgpEvent>>;
+
+/// Only data occupies ring slots. Each survivor carries cumulative bridge loss.
+#[derive(Clone)]
+pub struct BridgeEvents {
+    tx: broadcast::Sender<(u64, proto::BgpEvent)>,
+    missed: Arc<Mutex<u64>>,
+}
+
+impl BridgeEvents {
+    /// Allocate the bounded data ring.
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            tx: broadcast::channel(capacity).0,
+            missed: Arc::default(),
+        }
+    }
+
+    fn counter(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.missed.lock().expect("bridge loss counter")
+    }
+
+    /// Record loss once at the source, not once per watcher.
+    pub fn record_gap(&self, count: u64) {
+        let mut missed = self.counter();
+        *missed = missed.saturating_add(count);
+    }
+
+    /// Publish a survivor.
+    pub fn publish(&self, event: proto::BgpEvent) {
+        let _ = self.tx.send((*self.counter(), event));
+    }
+
+    /// Subscribe and capture the baseline together, excluding prior losses.
+    pub fn subscribe_with_gaps(
+        &self,
+    ) -> impl Stream<Item = Result<proto::BgpEvent, BroadcastStreamRecvError>> + use<> {
+        let baseline = self.counter();
+        let rx = BroadcastStream::new(self.tx.subscribe());
+        let mut seen = *baseline;
+        futures::StreamExt::flat_map(rx, move |item| {
+            let gap = item.as_ref().ok().and_then(|(missed, event)| {
+                let lost = *missed - std::mem::replace(&mut seen, *missed);
+                (lost > 0).then(|| Ok(convert::lag_event(event.category(), lost, "bridge")))
+            });
+            let event = item.map(|(_, event)| event);
+            futures::stream::iter(gap.into_iter().chain(std::iter::once(event)))
+        })
+    }
+}
 
 #[must_use]
 pub(crate) fn dataplane_event_broadcaster() -> DataplaneEventBroadcaster {
@@ -72,8 +118,8 @@ pub struct EventService {
     blackhole_discard_snapshot: BlackholeDiscardSnapshotFn,
     fib_route_snapshot: FibRouteSnapshotReader,
     dataplane_events: DataplaneEventBroadcaster,
-    dataplane_route_events: DataplaneRouteEventBroadcaster,
-    bfd_events: BfdEventBroadcaster,
+    dataplane_route_events: Option<BridgeEvents>,
+    bfd_events: Option<BridgeEvents>,
     watch_slots: WatchEventSlots,
     shutdown: Option<tokio::sync::watch::Receiver<bool>>,
     metrics: BgpMetrics,
@@ -156,8 +202,8 @@ impl EventService {
         blackhole_discard_snapshot: BlackholeDiscardSnapshotFn,
         fib_route_snapshot: FibRouteSnapshotReader,
         dataplane_events: DataplaneEventBroadcaster,
-        dataplane_route_events: DataplaneRouteEventBroadcaster,
-        bfd_events: BfdEventBroadcaster,
+        dataplane_route_events: Option<BridgeEvents>,
+        bfd_events: Option<BridgeEvents>,
         watch_slots: WatchEventSlots,
         metrics: BgpMetrics,
     ) -> Self {
@@ -396,7 +442,7 @@ impl EventService {
                 let dataplane_route_rx = self
                     .dataplane_route_events
                     .as_ref()
-                    .map(tokio::sync::broadcast::Sender::subscribe);
+                    .map(BridgeEvents::subscribe_with_gaps);
                 let dataplane_filter = filter.clone();
                 let dataplane_metrics = self.metrics.clone();
                 let dataplane_subscriber_guard =
@@ -435,7 +481,7 @@ impl EventService {
                     let dataplane_route_metrics = self.metrics.clone();
                     let dataplane_route_subscriber_guard = dataplane_route_metrics
                         .event_stream_subscriber_guard("watch_events", "dataplane_route");
-                    Box::pin(BroadcastStream::new(dataplane_route_rx).filter_map(
+                    Box::pin(dataplane_route_rx.filter_map(
                         move |result| match result {
                             Err(BroadcastStreamRecvError::Lagged(missed)) => {
                                 let _subscriber_guard = &dataplane_route_subscriber_guard;
@@ -508,16 +554,12 @@ impl EventService {
 
         let bfd_stream: Pin<Box<dyn Stream<Item = Result<proto::BgpEvent, Status>> + Send>> =
             if filter.wants_bfd_events() {
-                if let Some(bfd_rx) = self
-                    .bfd_events
-                    .as_ref()
-                    .map(tokio::sync::broadcast::Sender::subscribe)
-                {
+                if let Some(bfd_event_bridge) = &self.bfd_events {
                     let bfd_filter = filter.clone();
                     let bfd_metrics = self.metrics.clone();
                     let bfd_subscriber_guard =
                         bfd_metrics.event_stream_subscriber_guard("watch_events", "bfd");
-                    Box::pin(BroadcastStream::new(bfd_rx).filter_map(
+                    Box::pin(bfd_event_bridge.subscribe_with_gaps().filter_map(
                         move |result| match result {
                             Err(BroadcastStreamRecvError::Lagged(missed)) => {
                                 let _subscriber_guard = &bfd_subscriber_guard;
@@ -1588,7 +1630,8 @@ mod tests {
     async fn dataplane_route_events_filter_by_type_peer_and_prefix() {
         let (rib_tx, _) = spawn_fake_rib();
         let (peer_tx, _, _) = spawn_fake_peer_manager();
-        let (route_tx, _) = broadcast::channel(16);
+        let route_tx = BridgeEvents::new(2);
+        let metrics = BgpMetrics::new();
         let service = EventService::with_dataplane_snapshots_broadcaster_and_metrics(
             rib_tx,
             peer_tx,
@@ -1598,7 +1641,7 @@ mod tests {
             Some(route_tx.clone()),
             None,
             WatchEventSlots::default(),
-            BgpMetrics::new(),
+            metrics.clone(),
         );
         let response = service
             .watch_events(Request::new(proto::WatchEventsRequest {
@@ -1613,39 +1656,43 @@ mod tests {
             .unwrap();
         let mut stream = response.into_inner();
 
-        let gap = stream_lag_bgp_event(proto::EventCategory::Dataplane, 3);
-        route_tx.send(gap.clone()).unwrap();
-        route_tx
-            .send(dataplane_route_event(
-                proto::BgpEventType::DataplaneRouteWithdrawn,
-                "203.0.113.0",
-                24,
-                "10.0.0.1",
-            ))
-            .unwrap();
-        route_tx
-            .send(dataplane_route_event(
-                proto::BgpEventType::DataplaneRouteInstalled,
-                "203.0.113.0",
-                24,
-                "10.0.0.2",
-            ))
-            .unwrap();
-        route_tx
-            .send(dataplane_route_event(
-                proto::BgpEventType::DataplaneRouteInstalled,
-                "203.0.113.0",
-                24,
-                "10.0.0.1",
-            ))
-            .unwrap();
+        route_tx.record_gap(3);
+        route_tx.publish(dataplane_route_event(
+            proto::BgpEventType::DataplaneRouteWithdrawn,
+            "203.0.113.0",
+            24,
+            "10.0.0.1",
+        ));
+        route_tx.publish(dataplane_route_event(
+            proto::BgpEventType::DataplaneRouteInstalled,
+            "203.0.113.0",
+            24,
+            "10.0.0.2",
+        ));
+        route_tx.publish(dataplane_route_event(
+            proto::BgpEventType::DataplaneRouteInstalled,
+            "203.0.113.0",
+            24,
+            "10.0.0.1",
+        ));
 
         let warning = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        assert_eq!(warning, gap);
+        assert_eq!(
+            warning.payload,
+            stream_lag_bgp_event(proto::EventCategory::Dataplane, 1).payload
+        );
+        let bridge = stream.next().await.unwrap().unwrap();
+        assert_eq!(
+            bridge.summary,
+            "dataplane_route event bridge lagged; missed 3 event(s)"
+        );
+        assert!(gather_text(&metrics).contains(
+            "bgp_event_stream_lagged_total{service=\"watch_events\",source=\"dataplane_route\"} 1"
+        ));
         let event = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
             .await
             .unwrap()
@@ -1694,7 +1741,8 @@ mod tests {
     async fn bfd_events_stream_filtered_by_category_and_peer() {
         let (rib_tx, _) = spawn_fake_rib();
         let (peer_tx, _, _) = spawn_fake_peer_manager();
-        let (bfd_tx, _) = broadcast::channel(16);
+        let bfd_tx = BridgeEvents::new(2);
+        bfd_tx.record_gap(9); // Before the watch: not this subscriber's loss.
         let service = EventService::with_dataplane_snapshots_broadcaster_and_metrics(
             rib_tx,
             peer_tx,
@@ -1719,23 +1767,25 @@ mod tests {
             .unwrap();
         let mut stream = response.into_inner();
 
-        let gap = stream_lag_bgp_event(proto::EventCategory::Bfd, 3);
-        bfd_tx.send(gap.clone()).unwrap();
+        bfd_tx.record_gap(7);
         // Wrong peer — filtered out.
-        bfd_tx
-            .send(bfd_bgp_event(proto::BgpEventType::BfdSessionUp, "10.0.0.2"))
-            .unwrap();
+        bfd_tx.publish(bfd_bgp_event(proto::BgpEventType::BfdSessionUp, "10.0.0.2"));
         // Matching peer — delivered.
-        bfd_tx
-            .send(bfd_bgp_event(proto::BgpEventType::BfdSessionUp, "10.0.0.1"))
-            .unwrap();
+        bfd_tx.publish(bfd_bgp_event(proto::BgpEventType::BfdSessionUp, "10.0.0.1"));
 
         let warning = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        assert_eq!(warning, gap);
+        assert_eq!(
+            warning.summary,
+            "bfd event bridge lagged; missed 7 event(s)"
+        );
+        let Some(proto::bgp_event::Payload::StreamLag(gap)) = warning.payload else {
+            panic!("missing bridge gap")
+        };
+        assert_eq!(gap.missed_count, 7);
         let event = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
             .await
             .unwrap()
@@ -1748,13 +1798,26 @@ mod tests {
             panic!("expected bfd payload");
         };
         assert_eq!(payload.new_state, proto::BfdSessionState::Up as i32);
+
+        // The next gap excludes both the pre-watch loss and the first warning.
+        bfd_tx.record_gap(2);
+        bfd_tx.publish(bfd_bgp_event(proto::BgpEventType::BfdSessionUp, "10.0.0.1"));
+        let warning = stream.next().await.unwrap().unwrap();
+        let Some(proto::bgp_event::Payload::StreamLag(gap)) = warning.payload else {
+            panic!("missing second bridge gap")
+        };
+        assert_eq!(gap.missed_count, 2);
+        assert_eq!(
+            stream.next().await.unwrap().unwrap().peer_address,
+            "10.0.0.1"
+        );
     }
 
     #[tokio::test]
     async fn bfd_events_not_in_default_route_session_stream() {
         let (rib_tx, _) = spawn_fake_rib();
         let (peer_tx, _, _) = spawn_fake_peer_manager();
-        let (bfd_tx, _) = broadcast::channel(16);
+        let bfd_tx = BridgeEvents::new(16);
         let service = EventService::with_dataplane_snapshots_broadcaster_and_metrics(
             rib_tx,
             peer_tx,
@@ -1772,9 +1835,7 @@ mod tests {
             .await
             .unwrap();
         let mut stream = response.into_inner();
-        // The default stream never subscribes to BFD, so `send` may report no
-        // receivers — that absence is exactly the property under test.
-        let _ = bfd_tx.send(bfd_bgp_event(proto::BgpEventType::BfdSessionUp, "10.0.0.1"));
+        bfd_tx.publish(bfd_bgp_event(proto::BgpEventType::BfdSessionUp, "10.0.0.1"));
         // The BFD event must not leak into the default stream.
         let result =
             tokio::time::timeout(std::time::Duration::from_millis(300), stream.next()).await;
@@ -1791,8 +1852,8 @@ mod tests {
     async fn bfd_watch_on_one_slot_placeholder_ring_stays_open_and_delivers() {
         let (rib_tx, _) = spawn_fake_rib();
         let (peer_tx, _, _) = spawn_fake_peer_manager();
-        let (bfd_tx, _) = broadcast::channel(1);
-        let (fib_route_tx, _) = broadcast::channel(1);
+        let bfd_tx = BridgeEvents::new(1);
+        let fib_route_tx = BridgeEvents::new(1);
         let service = EventService::with_dataplane_snapshots_broadcaster_and_metrics(
             rib_tx,
             peer_tx,
@@ -1825,9 +1886,7 @@ mod tests {
         );
 
         // A publisher on the 1-slot ring still reaches the subscriber.
-        bfd_tx
-            .send(bfd_bgp_event(proto::BgpEventType::BfdSessionUp, "10.0.0.1"))
-            .unwrap();
+        bfd_tx.publish(bfd_bgp_event(proto::BgpEventType::BfdSessionUp, "10.0.0.1"));
         let event = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
             .await
             .expect("event on placeholder ring must be delivered")

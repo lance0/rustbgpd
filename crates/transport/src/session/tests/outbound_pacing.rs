@@ -489,7 +489,7 @@ async fn queued_last_owner_session() -> (
     TcpStream,
     mpsc::Sender<PeerCommand>,
     mpsc::Receiver<RibUpdate>,
-    mpsc::Receiver<Bytes>,
+    (mpsc::Receiver<Bytes>, mpsc::UnboundedReceiver<Bytes>),
     OutboundRouteUpdate,
     QueuedInventory,
 ) {
@@ -502,6 +502,9 @@ async fn queued_last_owner_session() -> (
     let (bulk, writer) = mpsc::channel(1);
     bulk.try_send(Bytes::from_static(b"held")).unwrap();
     session.writer_bulk_tx = Some(bulk);
+    // Keep admission for the administrative Cease live after stopping the writer.
+    let (priority, priority_rx) = mpsc::unbounded_channel();
+    session.writer_priority_tx = Some(priority);
     // The stand-in writer reports no completed writes, so only its one-slot
     // frame queue paces admission here, not the byte budget.
     session.writer_completed = None;
@@ -525,7 +528,15 @@ async fn queued_last_owner_session() -> (
         marker: Arc::new(()),
     };
     assert_eq!(inventory.live(), QUEUED_ROUTES);
-    (session, peer, commands, rib_rx, writer, envelope, inventory)
+    (
+        session,
+        peer,
+        commands,
+        rib_rx,
+        (writer, priority_rx),
+        envelope,
+        inventory,
+    )
 }
 
 /// Poll the session task by hand, so each recorded release is one
@@ -628,8 +639,15 @@ async fn outbound_pacing_session_down_paces_queued_inventory_release() {
 #[tokio::test(start_paused = true)]
 async fn outbound_pacing_queued_latch_and_credit_release_after_completion_and_abort() {
     for abort in [false, true] {
-        let (mut session, _peer, commands, _rib_rx, mut writer, mut envelope, inventory) =
-            queued_last_owner_session().await;
+        let (
+            mut session,
+            _peer,
+            commands,
+            _rib_rx,
+            (mut writer, _priority),
+            mut envelope,
+            inventory,
+        ) = queued_last_owner_session().await;
         let credit = Arc::new(rustbgpd_rib::OutboundCredit::default());
         envelope.credit = Some(rustbgpd_rib::OutboundCharge::new(&credit, 7));
         let latch = Arc::new(rustbgpd_rib::OperationLatch::new(Arc::default()));

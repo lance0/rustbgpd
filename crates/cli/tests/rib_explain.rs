@@ -65,6 +65,51 @@ async fn advertised_explain_shows_deny_validation_in_text_and_json() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peer_explain_only_marks_zero_path_ids_filtered_with_add_path() {
+    let server = test_support::spawn_mock_server(None).await;
+    for add_path_send_max in [0, 2] {
+        *server.state.explain_best_path_response.lock().await =
+            Some(proto::ExplainBestPathResponse {
+                prefix: "203.0.113.0".into(),
+                prefix_length: 24,
+                peer_address: "192.0.2.1".into(),
+                add_path_send_max,
+                candidates: vec![proto::BestPathCandidate {
+                    route: Some(proto::Route {
+                        peer_address: "192.0.2.2".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+        let output = Command::new(env!("CARGO_BIN_EXE_rbgp"))
+            .args([
+                "--addr",
+                &server.addr,
+                "rib",
+                "--prefix",
+                "203.0.113.0/24",
+                "--explain",
+                "--explain-peer",
+                "192.0.2.1",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("192.0.2.2"), "{text}");
+        for marker in ["Adv-PathID", "(filtered)"] {
+            assert_eq!(text.contains(marker), add_path_send_max > 0, "{text}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accepted_aspa_invalid_explain_keeps_hops_with_their_paths() {
     let server = test_support::spawn_mock_server(None).await;
     let route = |peer: &str| proto::Route {

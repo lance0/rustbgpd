@@ -3542,7 +3542,8 @@ name it.
 | `bgp_injection_leases` | Owners in the ADR-0141 injection lease table, live or awaiting expiry |
 | `bgp_injection_lease_expiries_total{owner}` | Lease generations that expired and had all of the owner's injected routes and FlowSpec rules withdrawn. A rise means a controller stopped renewing. The `owner` label takes at most 64 values per process, then `_other` |
 | `bgp_messages_received_total` | Inbound BGP messages by type |
-| `bgp_messages_sent_total` | Outbound BGP messages by type |
+| `bgp_messages_sent_total` | Outbound messages by type. Counts frames accepted by the writer, not completed TCP writes. The writer counts its own periodic KEEPALIVEs when it starts sending them. |
+| `bgp_notifications_sent_total` | NOTIFICATIONs accepted by the writer, by peer, code and subcode. A failed enqueue does not count. |
 | `bgp_outbound_route_drops_total{peer}` | Outbound BGP work of any address family (unicast, FlowSpec, EVPN, BGP-LS, VPN, labeled unicast, RT-Constrain) not handed to the peer writer because its channel was full or closed, or the peer had no registered writer. Unlike inbound RIB backpressure, the work leaves the producer, but it is not lost for good: ordinary route updates and initial dumps enter dirty-peer resync; a peer-refresh response stays owed and is sent once the channel has room, without a resync; prefix-limit recovery remains queued for automatic family-scoped retry; a closed channel belongs to a session that is going down, and the next session receives a full initial advertisement. Collision-failback inbound ROUTE-REFRESH requests retain one peer/session-generation-scoped intent and retry on the same bounded cadence, so temporary saturation of that request does not increment this counter; a closed matching session does increment it. Private-family updates deferred before staging because the channel is already full remain owed and do not increment this counter. Fail-closed refusals are counted in `bgp_outbound_commit_refusals_total`, not here |
 | `bgp_outbound_eor_deferrals_total{peer}` | End-of-RIB markers not handed to the peer writer because its channel was full or closed. An End-of-RIB is not route work, so it is counted here and not in `bgp_outbound_route_drops_total`. The marker stays pending and is retried after the peer's next resync, so a deferred marker delays the peer's End-of-RIB rather than losing it. An End-of-RIB is otherwise sent by the event that clears its last hold. If the resync tick finds one that nothing holds and no refused send explains, it sends it and logs `End-of-RIB left to the resync tick` at WARN (see [Key log messages](#key-log-messages)). Reaped with the peer's other series |
 | `bgp_outbound_commit_refusals_total{peer,reason}` | Outbound transactions refused fail-closed before the peer writer; the peer stays dirty and resyncs once the condition clears. `reason` is `selection_gate` (the batch intersects an active RFC 4724 selection deferral; expected during graceful-restart convergence), `missing_encoder` (the peer registered without an exact export encoder, so route-bearing updates cannot be checked for wire exportability and no announcement is sent until a new session registers), `evpn_recovery` (EVPN recovery admission declined the batch), or `outbound_credit` (the updates already queued for the peer hold its whole outbound row credit, or another whole-table update for it, such as a resync or refresh response, is still queued or being sent; the peer resynchronizes from current state once it drains, and a refused refresh response is sent then without a resync). For ordinary updates to a family the peer holds in its own Adj-RIB-Out, the RIB checks credit and channel capacity before staging. If either is exhausted, it records which routes it owes and sends each from current state, by diff, once both are available, without a resync. Reaped with the peer's other series |
@@ -3618,7 +3619,7 @@ answers readiness on its ordinary lane using the last complete count.
 Source-peer removal, and an injection lease expiry batch withdrawing the
 expired owners' local routes, use changing-count checkpoints under
 `peer_teardown` and fail closed after the same bound with `RIB peer teardown
-stalled`. Readiness counts include only completed unicast prefix mutations;
+stalled`. Readiness counts include completed changes across all Loc-RIB families;
 general queries and primary mutations remain queued until teardown completes.
 Ordinary ingest at this limit reports `RIB ingest stalled` under the
 `actor_loop` seam. Standalone frozen-count work such as route refresh reports
@@ -5719,8 +5720,9 @@ its RFC 9003 shutdown communication, and the peer stays down until `enable`.
 When the peer negotiated RFC 8538 Notification Graceful Restart, the
 NOTIFICATION goes out as Cease / Hard Reset wrapping the Administrative
 Shutdown and its communication (RFC 8538 §5.2), so neither side keeps the
-other's routes as stale while the peer is down. The sent NOTIFICATION event
-and `bgp_notifications_sent_total` report the on-wire subcode 9 in that case.
+other's routes as stale while the peer is down. When the writer accepts the
+frame, the sent NOTIFICATION event and `bgp_notifications_sent_total` report
+the outer subcode 9. Neither confirms that the peer received the frame.
 A Cease / Out of Resources raised while the disable drains queued output is
 wrapped the same way. Routes still retained from an earlier session loss are
 purged when the disable finds the session Idle or reconnecting. A config
@@ -5835,8 +5837,7 @@ page was served (`table now`, the server `total_count`), and the page's
 
 Best, Received, and Advertised pass the family and prefix filter to the
 daemon's `ListBestRoutes`, `ListReceivedRoutes`, and `ListAdvertisedRoutes`
-RPCs. Rejected uses `ListRejectedRoutes`, which has no server-side paging or
-filters: the explorer fetches the peer's retained rejections once, applies the
+RPCs. Rejected walks `ListRejectedRoutes` pages for one session, applies the
 family and prefix filter client-side, and shows `page 1 of 1` with the
 matched, retained, capacity, and eviction counts.
 
@@ -6071,7 +6072,7 @@ when the page is empty. An empty list means that none of the requested families
 was releasing. With an older daemon the text reports that release status is
 unavailable and JSON omits the field. A page with `complete: true` can still
 have a releasing family. Full listings, counts and JSON Lines wait for the
-completed view. Readiness probes return the last complete unicast count until
+completed view. Readiness probes return the last complete all-family count until
 all open family walks finish. The `bgp_rib_loc_prefixes` gauge for each
 releasing unicast family retains its previous value until that walk finishes.
 
@@ -6281,7 +6282,9 @@ stays Established with none of them. The VPN ladder
 follows the live VPN staging order and adds `rt_membership`
 (RFC 4684), as does the EVPN export ladder of `rbgp evpn explain`; the
 labeled-unicast ladder follows the live labeled staging
-order (`family` first, no `rt_membership`/`orf`). A family still held by
+order (`family` first, no `rt_membership`/`orf`). Neither ladder supports
+Add-Path send for the requested VPN or labeled family. Use the advertised
+route listing to see the paths instead. A family still held by
 the initial-ORF gate (RFC 5291 section 6) stops at `orf_gate` before any
 per-prefix work.
 

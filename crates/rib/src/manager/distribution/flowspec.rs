@@ -807,6 +807,7 @@ impl RibManager {
                 .loc_rib
                 .recompute_flowspec(key.clone(), candidates.into_iter());
             if did_change {
+                self.selection_readiness_checkpoint();
                 changed_keys.insert(key.clone());
             }
         }

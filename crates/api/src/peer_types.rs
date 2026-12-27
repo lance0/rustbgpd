@@ -195,7 +195,7 @@ pub struct SessionLifecycleEvent {
 /// Direction for a BGP NOTIFICATION event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionNotificationEventType {
-    /// rustbgpd sent the NOTIFICATION to the peer.
+    /// The writer accepted the NOTIFICATION, not proof of wire delivery.
     Sent,
     /// rustbgpd received the NOTIFICATION from the peer.
     Received,

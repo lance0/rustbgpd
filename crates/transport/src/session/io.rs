@@ -657,17 +657,10 @@ impl PeerSession {
         // Best-effort: the writer's priority channel is unbounded, so
         // this only fails if we already dropped the writer (e.g. a
         // double-trigger race). Either way, proceed with teardown.
-        self.emit_notification_event(SessionNotificationDirection::Sent, &notif, None);
-        let subcode = notif.subcode;
-        let _ = self.enqueue_priority(&Message::Notification(notif));
-        self.config.neighbor_counters.record_notification_sent();
-        self.metrics.record_notification_sent(
-            &self.peer_label,
-            &NotificationCode::Cease.as_u8().to_string(),
-            &subcode.to_string(),
-        );
-        self.metrics
-            .record_message_sent(&self.peer_label, "notification");
+        let msg = Message::Notification(notif);
+        if self.enqueue_priority(&msg).is_ok() {
+            self.record_queued_notification(&msg, None);
+        }
         // Signal the hard close BEFORE dropping the senders: the writer
         // races this watch against any in-flight (wedged) write, so the
         // teardown is never gated on the peer draining its window.

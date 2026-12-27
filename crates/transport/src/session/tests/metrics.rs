@@ -314,8 +314,21 @@ async fn failed_notification_enqueue_retains_local_notification_cause() {
     session.test_install_stream(client);
     establish_test_session(&mut session, 65002).await;
     install_closed_priority_sender(&mut session);
+    let (tx, mut notifications) = mpsc::channel(1);
+    session.session_event_tx = Some(tx);
 
     session.drive_fsm(Event::ManualStop { reason: None }).await;
+    assert!(notifications.try_recv().is_err());
+    assert_eq!(session.config.neighbor_counters.notifications_sent(), 0);
+    for family in ["bgp_notifications_sent_total", "bgp_messages_sent_total"] {
+        assert!(
+            !counter_samples(&metrics, family)
+                .iter()
+                .any(|(labels, value)| {
+                    labels.get("type").is_none_or(|kind| kind == "notification") && *value > 0.0
+                })
+        );
+    }
     drop(session);
 
     assert_only_down_reason(&metrics, SessionDownReason::LocalNotification);

@@ -674,7 +674,7 @@ impl RibManager {
             Phase::Markers
         } else {
             if !self.unicast_release_partial() {
-                self.release_readiness_count = Some(self.loc_rib.len());
+                self.release_readiness_count = Some(self.loc_rib.total_best_routes());
             }
             let opened = !self.owed_release_open(family);
             self.set_owed_release_open(family, true);

@@ -1710,10 +1710,21 @@ impl LocRib {
             .sum()
     }
 
-    /// Return the number of best routes.
+    /// Return the number of unicast best routes.
     #[must_use]
     pub fn len(&self) -> usize {
         self.routes.len()
+    }
+
+    /// Best routes across all families, including non-prefix keys.
+    pub(crate) fn total_best_routes(&self) -> usize {
+        self.len()
+            + self.flowspec_len()
+            + self.evpn_len()
+            + self.bgpls_len()
+            + self.vpn_len()
+            + self.labeled_len()
+            + self.rtc_len()
     }
 
     /// Make room for `prefixes` in a table that never had a row. Without it

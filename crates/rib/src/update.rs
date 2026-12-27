@@ -4295,8 +4295,8 @@ pub enum RibUpdate {
         /// Our configured LLGR stale time (seconds). 0 = disabled.
         llgr_stale_time: u32,
     },
-    /// Query the Loc-RIB prefix count. During an incremental startup release
-    /// this is the last complete count captured before publication began.
+    /// Query the all-family Loc-RIB best-route count. During an incremental
+    /// startup release this is the last complete count before publication.
     QueryLocRibCount {
         /// Response channel.
         reply: oneshot::Sender<usize>,

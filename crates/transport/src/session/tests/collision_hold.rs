@@ -205,6 +205,136 @@ async fn claim(candidate: &mut PeerSession) -> bool {
     claimed.await.unwrap()
 }
 
+async fn committed_before_open() -> (
+    PeerSession,
+    mpsc::Receiver<RibUpdate>,
+    TcpStream,
+    mpsc::Receiver<SessionLifecycleNotification>,
+) {
+    let (mut candidate, rib) = make_test_session_with_metrics_and_identity(
+        BgpMetrics::new(),
+        SessionIdentity::inbound_candidate(2),
+    );
+    let (local, remote) = connected_stream_pair().await;
+    candidate.test_install_stream(local);
+    candidate.drive_fsm(Event::ManualStart).await;
+    assert!(claim(&mut candidate).await);
+    let (tx, lifecycle) = mpsc::channel(8);
+    candidate.session_lifecycle_tx = Some(tx);
+    candidate
+        .established
+        .registration()
+        .commit_collision_promotion();
+    (candidate, rib, remote, lifecycle)
+}
+
+#[tokio::test]
+async fn activation_before_open_reports_open_sent_without_waiting_for_input() {
+    let (mut candidate, _rib, _remote, mut lifecycle) = committed_before_open().await;
+    candidate.release_collision_hold().await;
+    assert!(matches!(
+        lifecycle.try_recv(),
+        Ok(SessionLifecycleNotification::StateChanged {
+            role: SessionRole::Primary,
+            old: None,
+            new: SessionState::OpenSent,
+            ..
+        })
+    ));
+    assert!(lifecycle.try_recv().is_err());
+}
+
+async fn check_late_activation(timer: bool) {
+    let (mut candidate, _rib, _remote, mut lifecycle) = committed_before_open().await;
+    candidate
+        .read_buf
+        .buf
+        .extend_from_slice(&encoded_peer_open_and_keepalive());
+    candidate.process_read_buffer().await;
+    assert!(matches!(
+        lifecycle.try_recv(),
+        Ok(SessionLifecycleNotification::StateChanged {
+            role: SessionRole::Primary,
+            old: Some(SessionState::OpenSent),
+            new: SessionState::OpenConfirm,
+            ..
+        })
+    ));
+    if timer {
+        candidate.expire_collision_verdict_wait().await;
+    } else {
+        candidate.release_collision_hold().await;
+    }
+    assert!(matches!(
+        lifecycle.try_recv(),
+        Ok(SessionLifecycleNotification::StateChanged {
+            role: SessionRole::Primary,
+            old: Some(SessionState::OpenConfirm),
+            new: SessionState::Established,
+            ..
+        })
+    ));
+    assert!(lifecycle.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn late_activation_does_not_repeat_primary_open_confirm() {
+    Box::pin(check_late_activation(false)).await;
+}
+
+#[tokio::test]
+async fn verdict_timer_does_not_repeat_primary_open_confirm() {
+    Box::pin(check_late_activation(true)).await;
+}
+
+#[tokio::test]
+async fn committed_candidate_reports_open_confirm_before_a_remote_keepalive() {
+    let (mut candidate, _rib, _remote) = candidate_waiting_for_verdict().await;
+    candidate.read_buf.buf.clear();
+    assert!(claim(&mut candidate).await);
+    let (tx, mut lifecycle) = mpsc::channel(2);
+    candidate.session_lifecycle_tx = Some(tx);
+    candidate
+        .established
+        .registration()
+        .commit_collision_promotion();
+    candidate.expire_collision_verdict_wait().await;
+    assert_eq!(candidate.fsm.state(), SessionState::OpenConfirm);
+    assert!(matches!(
+        lifecycle.try_recv(),
+        Ok(SessionLifecycleNotification::StateChanged {
+            role: SessionRole::Primary,
+            old: None,
+            new: SessionState::OpenConfirm,
+            ..
+        })
+    ));
+    assert!(lifecycle.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn committed_candidate_reports_primary_prefix_warning() {
+    let (mut candidate, _rib, _remote) = candidate_waiting_for_verdict().await;
+    assert!(claim(&mut candidate).await);
+    candidate
+        .established
+        .registration()
+        .commit_collision_promotion();
+    candidate.expire_collision_verdict_wait().await;
+    assert_eq!(candidate.fsm.state(), SessionState::Established);
+    let (tx, mut warnings) = crate::session_notification_channel(BgpMetrics::new());
+    candidate.session_notify_tx = Some(tx);
+    candidate.config.max_prefixes_ipv4 = Some(2);
+    candidate.config.max_prefix_warning_percent = Some(50);
+    candidate
+        .process_update(ipv4_announce(v4_prefix(1), 0, false))
+        .await;
+    let SessionNotification::MaxPrefixWarning { role, .. } = warnings.try_recv().unwrap() else {
+        panic!("expected a max-prefix warning");
+    };
+    assert_eq!(role, SessionRole::Primary);
+}
+
 /// If promotion commits but activation is lost, the timer releases the winner.
 #[tokio::test]
 async fn committed_candidate_completes_promotion_without_activation() {
@@ -225,13 +355,49 @@ async fn committed_candidate_completes_promotion_without_activation() {
     assert_eq!(candidate.fsm.state(), SessionState::OpenConfirm);
     assert!(rib_rx.try_recv().is_err());
 
+    let (event_tx, mut events) = mpsc::channel(2);
+    candidate.session_event_tx = Some(event_tx);
+    candidate.emit_notification_event(
+        SessionNotificationDirection::Received,
+        &test_notification(),
+        None,
+    );
+    assert_eq!(
+        events.try_recv().unwrap().role,
+        SessionRole::InboundCandidate
+    );
     // The manager finished inheriting the predecessor's state.
     assert!(candidate.collision_verdict_timer.is_some());
     candidate
         .established
         .registration()
         .commit_collision_promotion();
+    candidate.emit_notification_event(
+        SessionNotificationDirection::Received,
+        &test_notification(),
+        None,
+    );
+    assert_eq!(events.try_recv().unwrap().role, SessionRole::Primary);
+    let (tx, mut lifecycle) = mpsc::channel(2);
+    candidate.session_lifecycle_tx = Some(tx);
     candidate.expire_collision_verdict_wait().await;
+    assert!(matches!(
+        lifecycle.try_recv().unwrap(),
+        SessionLifecycleNotification::StateChanged {
+            role: SessionRole::Primary,
+            old: None,
+            new: SessionState::OpenConfirm,
+            ..
+        }
+    ));
+    assert!(matches!(
+        lifecycle.try_recv().unwrap(),
+        SessionLifecycleNotification::StateChanged {
+            role: SessionRole::Primary,
+            new: SessionState::Established,
+            ..
+        }
+    ));
     assert!(matches!(
         read_single_bgp_message(&mut remote).await,
         Message::Keepalive

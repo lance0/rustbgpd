@@ -210,7 +210,9 @@ fn lazy_store_matches_bounded_lru_semantics() {
     oracle.pop(&key(500));
     assert_parity(&candidate, &oracle);
 
+    let previous = candidate.instance;
     candidate.clear();
+    assert_ne!(candidate.instance, previous);
     oracle.clear();
     assert_parity(&candidate, &oracle);
     assert_eq!(candidate.capacity(), CAPACITY);

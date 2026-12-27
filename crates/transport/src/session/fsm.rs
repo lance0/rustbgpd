@@ -2,8 +2,8 @@ use super::{
     Action, AddPathMode, Afi, Arc, Bytes, Duration, Event, IpAddr, Ipv4Addr,
     MAX_GATE_HOLD_ADMISSIONS, MAX_PARKED_HOLD_RENEWALS, Message, NotificationCode,
     PARKED_HOLD_PROBE, PeerDownReason, PeerSession, RibUpdate, Safi, SessionDownReason,
-    SessionLifecycleNotification, SessionNotification, SessionNotificationDirection, SessionState,
-    cease_subcode, debug, info, mpsc, warn,
+    SessionLifecycleNotification, SessionNotification, SessionNotificationDirection, SessionRole,
+    SessionState, cease_subcode, debug, info, mpsc, warn,
 };
 use crate::link::{LinkDown, LinkSnapshot};
 use rustbgpd_rib::update::ExactExportErrorCode;
@@ -228,6 +228,15 @@ impl PeerSession {
     /// may already hold the KEEPALIVE that completes the handshake.
     pub(super) async fn release_collision_hold(&mut self) {
         let held = std::mem::replace(&mut self.collision_hold, CollisionHold::Released);
+        // Activation can precede OPEN, or OPEN can already have announced
+        // OpenConfirm as primary between commit and activation.
+        if !matches!(held, CollisionHold::Released)
+            && !self.primary_state_reported
+            && self.event_role() == SessionRole::Primary
+        {
+            self.primary_state_reported =
+                self.try_send_lifecycle_state_changed(None, self.fsm.state(), None);
+        }
         let (CollisionHold::Waiting(deferred) | CollisionHold::Claimed(deferred)) = held else {
             return;
         };
@@ -482,6 +491,18 @@ impl PeerSession {
         self.notification_ended_connection = true;
         if !local_maintenance {
             self.set_last_error(last_error_cause);
+        }
+    }
+
+    /// Keep the spawn identity for collision control. Observations instead
+    /// follow the promotion commit, even if activation is delayed.
+    pub(super) fn event_role(&self) -> SessionRole {
+        if self.session_identity.role == SessionRole::InboundCandidate
+            && self.established.registration().promotion_committed()
+        {
+            SessionRole::Primary
+        } else {
+            self.session_identity.role
         }
     }
 
@@ -1263,24 +1284,9 @@ impl PeerSession {
                         .and_then(|pdu| self.enqueue_priority_encoded(&msg, pdu))
                     {
                         warn!(peer = %self.peer_label, error = %e, "failed to send NOTIFICATION");
-                        // Continue — we're tearing down anyway
+                    } else {
+                        self.record_queued_notification(&msg, shutdown_reason);
                     }
-                    self.emit_notification_event(
-                        SessionNotificationDirection::Sent,
-                        match &msg {
-                            Message::Notification(notif) => notif,
-                            _ => unreachable!("constructed as notification"),
-                        },
-                        shutdown_reason,
-                    );
-                    self.config.neighbor_counters.record_notification_sent();
-                    self.metrics.record_notification_sent(
-                        &self.peer_label,
-                        &code.as_u8().to_string(),
-                        &subcode.to_string(),
-                    );
-                    self.metrics
-                        .record_message_sent(&self.peer_label, "notification");
                 }
                 Action::StartTimer(timer_type, secs) => {
                     debug!(
@@ -1457,7 +1463,8 @@ impl PeerSession {
                             teardown_cause
                                 .unwrap_or_else(|| "closed without NOTIFICATION".to_owned())
                         });
-                    self.try_send_lifecycle_state_changed(old, new, teardown_cause);
+                    self.primary_state_reported =
+                        self.try_send_lifecycle_state_changed(Some(old), new, teardown_cause);
 
                     // Notify PeerManager for lossless collision detection.
                     // Read from the FSM's negotiated (set at OpenConfirm),
@@ -2141,24 +2148,26 @@ impl PeerSession {
         follow_up
     }
 
+    /// Returns true only if the queued event reported the primary's state.
     pub(super) fn try_send_lifecycle_state_changed(
         &self,
-        old: SessionState,
+        old: Option<SessionState>,
         new: SessionState,
         teardown_cause: Option<String>,
-    ) {
-        if let Some(ref lifecycle_tx) = self.session_lifecycle_tx {
+    ) -> bool {
+        if let Some(lifecycle_tx) = &self.session_lifecycle_tx {
+            let role = self.event_role();
             let negotiated = self.fsm.negotiated().or(self.negotiated.as_deref());
             match lifecycle_tx.try_send(SessionLifecycleNotification::StateChanged {
                 session_id: self.session_identity.id,
-                role: self.session_identity.role,
+                role,
                 peer_addr: self.peer_ip,
                 peer_asn: negotiated.map(|n| n.peer_asn),
                 old,
                 new,
                 teardown_cause,
             }) {
-                Ok(()) => {}
+                Ok(()) => return role == SessionRole::Primary,
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     self.metrics
                         .record_session_state_change_source_channel_full();
@@ -2177,6 +2186,7 @@ impl PeerSession {
                 }
             }
         }
+        false
     }
 }
 

@@ -29,19 +29,6 @@ impl PeerManager {
         }
     }
 
-    pub(super) fn classify_state_event(
-        old: SessionState,
-        new: SessionState,
-    ) -> SessionLifecycleEventType {
-        if new == SessionState::Established {
-            SessionLifecycleEventType::Established
-        } else if old == SessionState::Established {
-            SessionLifecycleEventType::Lost
-        } else {
-            SessionLifecycleEventType::StateChanged
-        }
-    }
-
     pub(super) fn publish_session_event(&mut self, event: SessionEvent) {
         if let SessionEvent::Lifecycle(lifecycle) = &event {
             if self.session_event_history.len() >= SESSION_EVENT_HISTORY_CAPACITY {
@@ -222,17 +209,21 @@ impl PeerManager {
         &mut self,
         peer: &PeerKey,
         role: rustbgpd_transport::SessionRole,
-        old: SessionState,
+        old: Option<SessionState>,
         new: SessionState,
         teardown_cause: Option<&str>,
     ) {
-        let event_type = Self::classify_state_event(old, new);
         let peer_label = peer.label();
-        let reason = match event_type {
-            SessionLifecycleEventType::Established => {
-                format!("session established for peer {peer_label}")
-            }
-            SessionLifecycleEventType::Lost => {
+        let (event_type, reason) = match (old, new) {
+            (None, _) => (
+                SessionLifecycleEventType::StateChanged,
+                format!("session promoted for peer {peer_label}: {}", new.as_str()),
+            ),
+            (Some(_), SessionState::Established) => (
+                SessionLifecycleEventType::Established,
+                format!("session established for peer {peer_label}"),
+            ),
+            (Some(old @ SessionState::Established), _) => {
                 let mut reason = format!(
                     "session lost for peer {peer_label}: {} -> {}",
                     old.as_str(),
@@ -242,29 +233,23 @@ impl PeerManager {
                     reason.push_str("; ");
                     reason.push_str(cause);
                 }
-                reason
+                (SessionLifecycleEventType::Lost, reason)
             }
-            SessionLifecycleEventType::StateChanged => {
+            (Some(old), _) => (
+                SessionLifecycleEventType::StateChanged,
                 format!(
                     "session state changed for peer {peer_label}: {} -> {}",
                     old.as_str(),
                     new.as_str()
-                )
-            }
-            SessionLifecycleEventType::PeerAdded
-            | SessionLifecycleEventType::PeerRemoved
-            | SessionLifecycleEventType::PeerEnabled
-            | SessionLifecycleEventType::PeerDisabled
-            | SessionLifecycleEventType::MaxPrefixWarning => {
-                unreachable!("non-state lifecycle events use dedicated publishers")
-            }
+                ),
+            ),
         };
         self.publish_lifecycle_event(SessionLifecycleEvent {
             event_type,
             peer: peer.address,
             peer_label: Some(peer_label),
             timestamp_unix_ms: Self::session_event_timestamp(),
-            old_state: Some(old),
+            old_state: old,
             new_state: Some(new),
             session_role: Some(Self::session_role_label(role).to_string()),
             reason,
@@ -280,14 +265,10 @@ impl PeerManager {
             TransportNotificationDirection::Sent => "sent",
             TransportNotificationDirection::Received => "received",
         };
-        // Scoped label so link-local peers correlate with lifecycle events.
-        let peer_label = self
-            .peer_key_for_session(event.session_id)
-            .or_else(|| self.unique_peer_key_for_address(event.peer_addr))
-            .map(|key| key.label());
-        let rendered_peer = peer_label
-            .clone()
-            .unwrap_or_else(|| event.peer_addr.to_string());
+        // The source can have retired before this queue drains. Its address
+        // may even belong to a different neighbor on another interface.
+        let rendered_peer =
+            rustbgpd_telemetry::scoped_peer_label(event.peer_addr, event.peer_interface.as_deref());
         let mut reason = format!(
             "BGP NOTIFICATION {direction} for peer {rendered_peer}: {}/{} ({})",
             event.code, event.subcode, event.description
@@ -299,7 +280,7 @@ impl PeerManager {
         self.publish_session_event(SessionEvent::Notification(SessionNotificationEvent {
             event_type,
             peer: event.peer_addr,
-            peer_label,
+            peer_label: Some(rendered_peer),
             timestamp_unix_ms: Self::session_event_timestamp(),
             code: event.code,
             subcode: event.subcode,

@@ -1936,6 +1936,31 @@ it. An upgrade over a running daemon leaves the old binary running, and the
 package says a restart is required; `rbgp health` reports the version of the
 running daemon, not the file on disk.
 
+When comparing reports across the upgrade from v0.90.4 or earlier:
+
+- Some metrics keep their name and labels but count differently. Export
+  `bgp_policy_eval_errors_total` includes failures that an update group
+  shares, so `BgpPolicyEvalErrors` can fire for an old policy fault. Peer
+  identity, retention and missing-policy gauges exist before the first
+  session. The CHANGELOG upgrade notes list the other series.
+- BMP collectors with `loc_rib` reconnect when the daemon loses a live
+  Loc-RIB change. This is not a BGP session flap.
+- `GetHealth.total_routes` now counts best routes across all families. The
+  old count included only unicast. Use the two unicast `bgp_rib_loc_prefixes`
+  series if you need the previous scope.
+- A sent NOTIFICATION event, `bgp_notifications_sent_total` and the
+  NOTIFICATION part of `bgp_messages_sent_total` now require the writer to
+  accept the frame. Failed queue attempts no longer count. This is not a
+  delivery receipt. Look for send-hold expiry on session loss instead.
+- Session and NOTIFICATION events use `primary` after promotion. An empty
+  `old_state` on a `session_state_changed` event marks a promotion snapshot.
+  gNMI ON_CHANGE ignores pending candidates.
+- For BFD and FIB, `missed_count` counts lost data events before filtering.
+  It can combine several gaps and includes events outside your filter.
+- Discard rejected-route pages and restart the walk on `ABORTED`. For a
+  VPN or labeled family with Add-Path send, single-path export explain
+  returns `FAILED_PRECONDITION`. List advertised paths instead.
+
 ### Upgrade
 
 1. Read the target release's CHANGELOG section and verify the downloaded

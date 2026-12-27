@@ -2607,7 +2607,7 @@ fn a_refresh_from_an_evicted_receiver_follows_its_resync_with_its_markers() {
 fn an_evicted_receivers_resync_and_refresh_wait_for_the_final_batch() {
     let (mut manager, mut receivers, mut expected) = evict_stalled(1);
     let peer = receivers[1].peer;
-    manager.release_readiness_count = Some(manager.loc_rib.len());
+    manager.release_readiness_count = Some(manager.loc_rib.total_best_routes());
     manager.set_owed_release_open(V4, true);
     receivers[1].write();
     let builds = manager.adj_rib_out_commit_stats.resync_builds;

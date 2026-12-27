@@ -664,8 +664,16 @@ async fn session_down_flushes_reject_retention_and_gauge() {
     assert_eq!(session.rejected_routes.len(), 1);
     assert_eq!(metrics.rejected_routes_retained("10.0.0.2"), 1);
     assert_eq!(session.rejected_routes.evictions_since_reset(), 1);
+    let (reply, first) = oneshot::channel();
+    session.answer_list_rejected_routes(None, Some(1), reply);
 
     session.execute_actions(vec![Action::SessionDown]).await;
+    let (reply, next) = oneshot::channel();
+    session.answer_list_rejected_routes(None, Some(1), reply);
+    assert_ne!(
+        first.await.unwrap().store_instance,
+        next.await.unwrap().store_instance
+    );
     assert!(
         session.rejected_routes.is_empty(),
         "reject retention must be flushed on SessionDown"

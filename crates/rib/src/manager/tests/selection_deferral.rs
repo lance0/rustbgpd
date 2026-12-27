@@ -2772,6 +2772,7 @@ fn bgpls_rejected_sendability_scan_services_readiness_per_key() {
             None::<oneshot::Receiver<Result<usize, crate::RibReadinessError>>>,
         ));
         let replies = Arc::new(Mutex::new(0_usize));
+        let previous = Mutex::new(usize::from(KEYS));
         manager.replacement_readiness_test_hook = Some(Arc::new({
             let pending = Arc::clone(&pending);
             let replies = Arc::clone(&replies);
@@ -2780,7 +2781,12 @@ fn bgpls_rejected_sendability_scan_services_readiness_per_key() {
                     return;
                 }
                 if let Some(mut response) = pending.lock().unwrap().take() {
-                    assert_eq!(response.try_recv().unwrap().unwrap(), 0);
+                    // Inventory and staging leave the count unchanged. Each
+                    // completed withdrawal between scan points removes one.
+                    let count = response.try_recv().unwrap().unwrap();
+                    let mut previous = previous.lock().unwrap();
+                    assert!(count == *previous || count + 1 == *previous);
+                    *previous = count;
                     *replies.lock().unwrap() += 1;
                 }
                 let (reply, response) = oneshot::channel();
@@ -2828,7 +2834,7 @@ fn bgpls_rejected_sendability_scan_services_readiness_per_key() {
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "all typed stores share one release while readiness observes complete unicast counts and other lanes remain fenced"
+    reason = "all typed stores share one release while readiness observes completed selections and other lanes remain fenced"
 )]
 fn overflow_fallback_sweeps_every_typed_loc_rib_store() {
     use std::sync::{Arc, Mutex};
@@ -2994,17 +3000,18 @@ fn overflow_fallback_sweeps_every_typed_loc_rib_store() {
         .unwrap()
         .push((stage, response.try_recv().unwrap().unwrap()));
     let observed = observed.lock().unwrap();
-    let mut counts = observed
-        .iter()
-        .filter(|(stage, _)| *stage == "selection_recompute")
-        .map(|(_, count)| *count)
-        .collect::<Vec<_>>();
-    counts.dedup();
-    assert_eq!(
-        counts,
-        vec![2, 0],
-        "readiness publishes the complete unicast count when the release seals"
+    // The timer can choose any order. Each typed withdrawal decrements by
+    // one, except the two unicast rows which seal as a single step.
+    let mut counts = vec![8];
+    counts.extend(
+        observed
+            .iter()
+            .filter_map(|(stage, count)| (*stage == "selection_recompute").then_some(*count)),
     );
+    counts.dedup();
+    let mut drops: Vec<_> = counts.windows(2).map(|pair| pair[0] - pair[1]).collect();
+    drops.sort_unstable();
+    assert_eq!(drops, [1, 1, 1, 1, 1, 1, 2], "{counts:?}");
     for stage in [
         "selection_inventory",
         "selection_flowspec",
