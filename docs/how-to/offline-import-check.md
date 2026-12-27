@@ -99,7 +99,7 @@ rustbgpd --check-mrt check.mrt config.toml
         1  policy_reject member-import                  198.51.101.0/24
         2  treat_as_withdraw                            198.51.104.0/24, 198.51.105.0/24
 
-Recorded peers without a neighbor entry (not evaluated):
+Recorded peers without an evaluable address match (not evaluated):
   10.0.0.4 AS65004: 2 UPDATEs
   10.0.0.5 AS65005: 2 UPDATEs
 
@@ -151,8 +151,9 @@ not an error. Read the notes and decide whether they matter for your question.
 A note that an UPDATE **would reset the session** needs action before you
 migrate: the member sends something rustbgpd answers with a session reset.
 
-Peers in the file without a neighbor entry are listed at the end. They are not
-checked.
+The final list shows recorded peers that the check could not match to an
+evaluable address. A configured link-local neighbor can appear here: the
+recording does not give its interface.
 
 ## What it does not check
 
@@ -181,9 +182,9 @@ different session.
 
 | Code | Meaning |
 |---|---|
-| 0 | The file was read to the end and at least one configured neighbor has an UPDATE. Rejected routes and `partial` do not change this. |
+| 0 | The file was read to the end and at least one UPDATE matched an evaluable neighbor address. Rejected routes and `partial` do not change this. |
 | 1 | The config was rejected. |
-| 2 | Wrong arguments, a damaged or unreadable file, too many routes, or no UPDATE from any configured neighbor. |
+| 2 | Wrong arguments, a damaged or unreadable file, too many routes, or no UPDATE with an evaluable address match. |
 
 A damaged or cut-off file gives no report, only an error with the record number.
 Do not copy the file while BIRD is still writing to it.

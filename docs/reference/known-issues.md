@@ -1373,6 +1373,11 @@ resolved.
   `bmp_source_drops_total` for losses and `bmp_stream_diverged` for a pending
   Peer Up or reset. A lost route mirror **after** Peer Up triggers a synthetic
   Peer Down/Peer Up reset so collectors discard the incomplete live view.
+  A reset with reason 2 and FSM code 0 can therefore occur without a BGP
+  flap. If a session disappears before it can queue Peer Down, the BMP
+  manager sends that same Peer Down itself. Connections stay open.
+  A lost live Loc-RIB change does close the connections of `loc_rib`
+  collectors. One that also monitors an Adj-RIB view loses that view too.
   See [rebuilding the view](operations.md#bmp-collector-unreachable).
   The per-collector fan-out queue remains non-blocking
   (`bmp_collector_drops_total`); a full or closed queue automatically fences
@@ -1380,6 +1385,12 @@ resolved.
   Termination and retries after one second, which per RFC 7854 discards all
   state and replays Peer Up; a configured Loc-RIB view then gets a new
   EoR-closed dump. Alert on repeated resets through that counter.
+
+- **A backward clock step before a BMP reconnect can hide a Loc-RIB route.**
+  The dump excludes routes with an install time later than the start of the
+  connection. A route installed before the clock correction can therefore be
+  missing even after End-of-RIB. Once the clock has caught up, reconnect to
+  request another table dump. Clock recovery alone does not resend the route.
 
 - **RFC 8326 receiver gating is scoped to non-confederation topologies.**
   When `[global] honor_graceful_shutdown = true`, the implicit chain-

@@ -3974,7 +3974,7 @@ impl BgpMetrics {
         let bmp_loc_rib_source_drops = IntCounterVec::new(
             Opts::new(
                 "bmp_loc_rib_source_drops_total",
-                "RFC 9069 Loc-RIB events dropped at the internal channel to the BMP manager, by event (route_monitoring, stats) and bounded reason (channel_full, channel_closed)",
+                "RFC 9069 Loc-RIB source losses by event (route_monitoring, stats) and reason (channel_full, channel_closed, encode_error); an unencodable announcement is replaced by a withdrawal",
             ),
             &["event", "reason"],
         )
@@ -8935,10 +8935,8 @@ impl BgpMetrics {
             .inc();
     }
 
-    /// Record an RFC 9069 Loc-RIB event dropped at the
-    /// RIB/PeerManager→BmpManager channel. `event` is `route_monitoring`
-    /// or `stats`; `reason` is `channel_full` or `channel_closed`. Both
-    /// label sets are bounded, so this family needs no reaping.
+    /// Count a lost Loc-RIB event (`channel_full` or `channel_closed`) or
+    /// a live or dump announcement replaced by a withdrawal (`encode_error`).
     pub fn record_bmp_loc_rib_source_drop(&self, event: &str, reason: &str) {
         self.0
             .bmp_loc_rib_source_drops

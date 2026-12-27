@@ -76,7 +76,7 @@ struct Rejection {
     examples: Vec<String>,
 }
 
-/// Messages that hit the same problem; the first one explains it.
+/// Total refusals or resets for this neighbor, with details of the first only.
 #[derive(Serialize)]
 struct Incident {
     updates: u64,
@@ -140,7 +140,7 @@ impl Report {
             }
         }
         if !self.unmatched_peers.is_empty() {
-            out.push_str("\nRecorded peers without a neighbor entry (not evaluated):\n");
+            out.push_str("\nRecorded peers without an evaluable address match (not evaluated):\n");
         }
         for peer in &self.unmatched_peers {
             let range = if peer.in_dynamic_range {
@@ -346,8 +346,13 @@ impl Neighbor {
                     .update(peer_asn, four_octet_as, add_path, &message)
                     .await
             }
-            RecordedEvent::RefreshMarker { message } => {
-                import.refresh_marker(peer_asn, &message).await
+            RecordedEvent::RefreshMarker {
+                message,
+                four_octet_as,
+            } => {
+                import
+                    .refresh_marker(peer_asn, four_octet_as, &message)
+                    .await
             }
         };
         (self.accepted, self.rejected) = (import.accepted(), import.rejected());
@@ -373,8 +378,8 @@ impl Neighbor {
         let mut note = |text: String| self.notes.push(text);
         if let Some(first) = &self.refused {
             note(format!(
-                "{} UPDATEs not evaluated: this entry would refuse the session of AS{} ({}), first at record {}",
-                first.updates, first.peer_asn, first.reason, first.first_record
+                "{} UPDATEs not evaluated in total; first session refusal at record {}: AS{} ({})",
+                first.updates, first.first_record, first.peer_asn, first.reason
             ));
         }
         if let Some(first) = &self.would_reset {

@@ -43,6 +43,8 @@ pub enum RecordedEvent {
     RefreshMarker {
         /// The complete message as received.
         message: Bytes,
+        /// The record uses 4-byte AS numbers.
+        four_octet_as: bool,
     },
     /// A received OPEN, with its BGP header: an earlier session is over and a
     /// new one starts.
@@ -274,7 +276,10 @@ fn message_event(message: Bytes, four_octet_as: bool, add_path: bool) -> Option<
         }),
         // Subtypes 1 and 2; 0 asks for our routes.
         message_type::ROUTE_REFRESH if matches!(message.get(21), Some(1 | 2)) => {
-            Some(RecordedEvent::RefreshMarker { message })
+            Some(RecordedEvent::RefreshMarker {
+                message,
+                four_octet_as,
+            })
         }
         message_type::OPEN => Some(RecordedEvent::Open { message }),
         message_type::NOTIFICATION => Some(RecordedEvent::SessionBoundary),
@@ -396,12 +401,14 @@ mod tests {
                 v4,
                 RecordedEvent::RefreshMarker {
                     message: marker(1).into(),
+                    four_octet_as: true,
                 },
             ),
             (
                 "::1".parse().unwrap(),
                 RecordedEvent::RefreshMarker {
                     message: marker(2).into(),
+                    four_octet_as: false,
                 },
             ),
         ];

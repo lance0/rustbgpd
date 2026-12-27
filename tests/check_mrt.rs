@@ -354,6 +354,57 @@ fn another_encoding_of_a_family_is_another_session() {
     assert_eq!(member["status"], "evaluated");
 }
 
+/// Concatenated captures can switch AS width without changing the peer ASN.
+#[test]
+fn refresh_markers_respect_the_recorded_as_width() {
+    let lab = lab(MEMBERS);
+    for subtype in [1, 2] {
+        let file = lab.write(&[announce(2, 65002, 1), refresh_marker(2, 65002, subtype)]);
+        let member = &lab.json(&file)["neighbors"][0];
+        assert_eq!(counts(member), (1, 0), "{member:#}");
+        assert_eq!(member["session_ends"], 0);
+        assert_eq!(notes(member).contains("route refresh began"), subtype == 1);
+
+        // BGP4MP_MESSAGE (1) carries two-octet AS numbers.
+        let marker = [
+            &[0, 0, 0, 0, 0, 16, 0, 1, 0, 0, 0, 39][..],
+            &65002u16.to_be_bytes(),
+            &65001u16.to_be_bytes(),
+            &[0, 0, 0, 1, 10, 0, 0, 2, 10, 0, 0, 1],
+            &message(5, &[0, 1, subtype, 1]),
+        ]
+        .concat();
+        // A marker can also separate a recorded OPEN from its first UPDATE.
+        for (between, expected, status) in [
+            (vec![refresh_marker(2, 65002, subtype)], 1, "evaluated"),
+            (vec![marker.clone()], 0, "partial"),
+            (
+                vec![marker.clone(), refresh_marker(2, 65002, 2)],
+                0,
+                "partial",
+            ),
+        ] {
+            let mut records = vec![open(2, 65002, true)];
+            records.extend(between);
+            records.extend([
+                announce(2, 65002, 1),
+                refresh_marker(2, 65002, 1),
+                refresh_marker(2, 65002, 2),
+            ]);
+            let member = &lab.json(&lab.write(&records))["neighbors"][0];
+            assert_eq!(counts(member), (expected, 0), "{member:#}");
+            assert_eq!(member["status"], status);
+            assert_eq!(member["session_ends"], 0);
+        }
+        let file = lab.write(&[announce(2, 65002, 1), marker]);
+        let member = &lab.json(&file)["neighbors"][0];
+        assert_eq!(counts(member), (0, 0), "marker {subtype}: {member:#}");
+        assert_eq!(member["session_ends"], 1);
+        assert_eq!(member["status"], "partial");
+        assert!(!notes(member).contains("route refresh began"));
+    }
+}
+
 /// A finished enhanced refresh removes what it did not repeat, accepted or
 /// rejected.
 #[test]
@@ -621,6 +672,57 @@ fn our_own_as_is_rejected_and_forgotten_with_its_session() {
 }
 
 #[test]
+fn scoped_peer_has_no_evaluable_address_match() {
+    let lab = lab(&format!(
+        r#"{MEMBERS}
+[[neighbors]]
+address = "fe80::1"
+interface = "eth0"
+remote_asn = 65006
+families = ["ipv6_unicast"]
+import_policy_chain = ["member-import"]
+"#
+    ));
+    // IPv6 BGP4MP_MESSAGE_AS4. The recorder's interface 7 is not a local scope.
+    let link_local = [
+        &[0, 0, 0, 0, 0, 16, 0, 4, 0, 0, 0, 67][..],
+        &65006u32.to_be_bytes(),
+        &65001u32.to_be_bytes(),
+        &[0, 7, 0, 2],
+        &"fe80::1".parse::<std::net::Ipv6Addr>().unwrap().octets(),
+        &"fe80::2".parse::<std::net::Ipv6Addr>().unwrap().octets(),
+        &message(2, &[0; 4]),
+    ]
+    .concat();
+    let only = lab.write(std::slice::from_ref(&link_local));
+    for json in [false, true] {
+        let output = lab.check(&only, json);
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("no UPDATE with an evaluable address match"),
+            "{stderr}"
+        );
+    }
+    let file = lab.write(&[announce(2, 65002, 1), link_local, announce(9, 65009, 2)]);
+    let report = lab.json(&file);
+    assert_eq!(counts(&report["neighbors"][0]), (1, 0));
+    let scoped = &report["neighbors"][3];
+    assert_eq!(scoped["address"], "fe80::1%eth0");
+    assert_eq!(scoped["status"], "not_evaluated");
+    assert_eq!(scoped["updates"], 0);
+    assert_eq!(report["unmatched_peers"][0]["address"], "10.0.0.9");
+    assert_eq!(report["unmatched_peers"][1]["address"], "fe80::1");
+    let text = String::from_utf8(lab.check(&file, false).stdout).unwrap();
+    assert!(
+        text.contains("Recorded peers without an evaluable address match"),
+        "{text}"
+    );
+    assert!(text.contains("fe80::1 AS65006: 1 UPDATEs"));
+    assert!(text.contains("10.0.0.9 AS65009: 1 UPDATEs"));
+}
+
+#[test]
 fn peers_without_an_entry_are_listed_by_address_and_as() {
     let lab = lab(MEMBERS);
     let file = lab.write(&[
@@ -649,6 +751,24 @@ fn peers_without_an_entry_are_listed_by_address_and_as() {
             ("10.0.0.9", 65010, 2),
         ]
     );
+}
+
+#[test]
+fn refusal_total_covers_multiple_senders_at_one_address() {
+    let lab = lab(&MEMBERS.replace("remote_asn = 65003", "remote_asn = 65001"));
+    let file = lab.write(&[announce(3, 65002, 1), announce(3, 65003, 2)]);
+    let member = &lab.json(&file)["neighbors"][1];
+    assert_eq!(member["status"], "not_evaluated");
+    assert_eq!(member["updates"], 2);
+    let refused = &member["refused"];
+    assert_eq!(refused["updates"], 2);
+    assert_eq!(refused["first_record"], 1);
+    assert_eq!(refused["peer_asn"], 65002);
+    assert_eq!(refused["reason"], "Bad Peer AS");
+    let text = String::from_utf8(lab.check(&file, false).stdout).unwrap();
+    let note = "2 UPDATEs not evaluated in total; first session refusal at record 1: AS65002 (Bad Peer AS)";
+    assert!(text.contains(note), "{text}");
+    assert!(notes(member).contains(note), "{member:#}");
 }
 
 #[test]
@@ -752,13 +872,13 @@ fn a_file_without_a_usable_result_exits_2() {
             "empty",
             vec![],
             true,
-            "no UPDATE from a configured neighbor",
+            "no UPDATE with an evaluable address match",
         ),
         (
             "only others",
             vec![announce(9, 65009, 1)],
             true,
-            "no UPDATE from",
+            "no UPDATE with an evaluable address match",
         ),
         (
             "truncated",

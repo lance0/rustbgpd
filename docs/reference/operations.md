@@ -365,11 +365,13 @@ does not touch `runtime_state_dir`. It takes no other option.
   did not repeat. As in a session, a refresh before End-of-RIB is ignored when
   the recorded OPEN has graceful restart. A received OPEN or NOTIFICATION, or a
   state change out of Established, ends that neighbor's session and removes its
-  routes. So does another AS number or AS number width for the same address, and
-  NLRI of one family with path IDs after NLRI without, or the reverse. Other
-  records are skipped and counted.
-- **Matching:** by peer address, against `[[neighbors]]` entries with an
-  address. Peers without an entry are listed, not evaluated.
+  routes. A change in AS number or AS number width on an UPDATE or enhanced
+  refresh marker for the same address also ends the session. So does a switch
+  between NLRI with and without path IDs in one family. Other records are
+  skipped and counted.
+- **Matching:** by peer address against `[[neighbors]]` entries with an
+  evaluable address. The recording cannot identify the interface of a scoped
+  neighbor. An unmatched address need not be an unconfigured neighbor.
 - **Not evaluated:** RPKI and ASPA state, prefix limits, families other than
   IPv4 and IPv6 unicast, neighbors in dynamic ranges, best-path selection and
   export. An accepted route is not necessarily announced to anyone.
@@ -398,13 +400,13 @@ JSON fields (`schema` is `rustbgpd-check-mrt/1`):
 | `neighbors[].session_ends` | Session ends in the file; the counts start after the last one. |
 | `neighbors[].reasons[]` | `reason` as in `rbgp rib received PEER --rejected`, `detail` when there is one, `count`, and up to five `examples`. |
 | `neighbors[].notes` | What could change the result. |
-| `neighbors[].refused`, `would_reset` | Present when the entry would refuse the session, or a message would reset it: `updates` (the number of such messages), `first_record`, `peer_asn`, `reason`. |
-| `unmatched_peers[]` | One entry per `address` and `asn`, with `updates` and `in_dynamic_range`. |
+| `neighbors[].refused`, `would_reset` | Refused UPDATEs or messages that would reset the session. `updates` counts all such messages for the entry, even across different ASNs. `first_record`, `peer_asn` and `reason` describe only the first incident in that category. |
+| `unmatched_peers[]` | One entry per `address` and `asn` without an evaluable address match, with `updates` and `in_dynamic_range`. |
 
-Exit codes: 0 = the file was read to the end and a configured neighbor has an
-UPDATE, whatever the verdicts; 1 = the config was rejected; 2 = invalid
-arguments, a damaged or unreadable file, too many routes, or no UPDATE from a
-configured neighbor.
+Exit codes: 0 = the file was read to the end and at least one UPDATE matched
+an evaluable neighbor address, whatever the verdicts; 1 = the config was
+rejected; 2 = invalid arguments, a damaged or unreadable file, too many
+routes, or no UPDATE with an evaluable address match.
 
 See [Check a config against recorded routes](../how-to/offline-import-check.md)
 for making a recording and reading the result.
@@ -2229,7 +2231,11 @@ collector are dropped. No routing state is affected — BMP is purely
 observational. On reconnect, the client sends a fresh Initiation message and
 the manager replays cached Peer Up state. A configured Loc-RIB view then gets
 a fresh table dump closed by End-of-RIB. Adj-RIB-In and Adj-RIB-Out resume
-live updates without an automatic reconnect dump. For established IPv4/IPv6
+live updates without an automatic reconnect dump. If the shared BMP queue
+drops a live Loc-RIB change, the daemon closes the connection of every
+`loc_rib` collector, at most about once per second while losses continue. A
+collector that also monitors `rib_in_pre` or `rib_out_post` then starts those
+views empty. For established IPv4/IPv6
 unicast sessions, the experimental
 [`replay-out` operation](api.md#replay-one-peers-unicast-routes-with-terminal-eors)
 can rebuild an eligible collector's outbound inventory by reannouncing routes
@@ -3891,7 +3897,7 @@ and the daemon logs are the durable record.
 | Metric | What it tells you |
 |--------|-------------------|
 | `bmp_stream_diverged{peer}` | 1 while Peer Up is pending or a dropped Route Monitoring event requires a Peer Down/Peer Up reset. Clears when Peer Up is queued or the session ends. Removed when the peer is deleted |
-| `bmp_loc_rib_source_drops_total{event,reason}` | RFC 9069 Loc-RIB events dropped before they reached the BMP manager, at the internal RIB/PeerManager→BmpManager channel. `event` is `route_monitoring` (a Loc-RIB route install/withdraw that will never reach any collector's Loc-RIB view) or `stats` (one periodic Loc-RIB statistics report skipped; the next tick reports current totals). `reason` is `channel_full` (the BMP manager is not draining as fast as RIB churn produces events) or `channel_closed` (BMP teardown). Both label sets are bounded; the series is process-global, not per-collector. A dropped `route_monitoring` event silently diverges every connected Loc-RIB collector until its next reconnect-triggered table dump, so alert on any sustained `channel_full` increase and correlate with the per-collector `bmp_collector_drops_total` and the `bmp_loc_rib_dump_live_buffer_*` gauges to find the slow consumer; each increment also emits a warn log line |
+| `bmp_loc_rib_source_drops_total{event,reason}` | Loc-RIB source losses across all collectors. `route_monitoring` with `encode_error` counts each live or dump announcement that could not be encoded. A withdrawal replaces it, but the selected route still counts in statistics. A failed live handoff (`channel_full` or `channel_closed`) invalidates Loc-RIB collector connections so they can restart with a fresh dump. A `stats` loss skips one periodic report only. |
 | `bmp_collector_drops_total{collector,phase,reason}` | A bounded collector queue or Loc-RIB dump failure. `phase="fan_out"` with `channel_full` or `channel_closed` automatically fences only that collector generation: TCP closes without BMP Termination, the client retries after one second, cached Peer Up state is replayed, and configured Loc-RIB state is rebuilt through a fresh dump and EoR before live deltas. Healthy collectors are unaffected. Repeated increases identify a collector that cannot drain at the live event rate |
 | `bmp_control_event_drops_total{collector,kind,reason}` | Collector lifecycle transitions that failed to reach the BMP manager. `kind` identifies connected, bootstrap-complete, or disconnected; `reason` is the bounded channel failure. Any increase means manager state may not match the collector connection lifecycle |
 

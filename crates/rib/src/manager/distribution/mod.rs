@@ -15065,10 +15065,7 @@ impl RibManager {
         reason: Option<crate::best_path::BestPathReason>,
     ) {
         let (pdu, status) = match self.loc_rib.get(&prefix) {
-            Some(best) => (
-                crate::bmp_sync::synthesize_unicast_announce(best),
-                Some(crate::bmp_sync::unicast_path_status(best, reason)),
-            ),
+            Some(best) => crate::bmp_sync::unicast_best(best, reason, &self.metrics),
             None => (crate::bmp_sync::synthesize_unicast_withdraw(prefix), None),
         };
         let timestamp = self

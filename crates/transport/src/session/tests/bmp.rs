@@ -62,6 +62,74 @@ async fn abandoned_peer_down_never_replays_a_phantom_peer_up() {
     assert_eq!(phantom, [false; 0], "replayed retired peer (handoff mode)");
 }
 
+#[tokio::test]
+async fn lost_peer_down_reaches_the_collector_that_received_up_and_a_route() {
+    use rustbgpd_bmp::{BmpClient, BmpClientConfig, BmpManager, BmpMonitorFilter, BmpVersion};
+
+    async fn read_kind(stream: &mut TcpStream) -> u8 {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut header = [0; 6];
+            stream.read_exact(&mut header).await.unwrap();
+            let len = u32::from_be_bytes(header[1..5].try_into().unwrap()) as usize;
+            stream.read_exact(&mut vec![0; len - 6]).await.unwrap();
+            header[5]
+        })
+        .await
+        .expect("expected BMP frame")
+    }
+
+    for handoff in [true, false] {
+        let (mut session, _rib, events) = make_test_session_with_rib_and_bmp(65001, 65002);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (control, controls) = mpsc::channel(8);
+        let manager = BmpManager::new(
+            events,
+            controls,
+            vec![(addr, BmpMonitorFilter::default(), BmpVersion::V3)],
+            session.metrics.clone(),
+        );
+        let manager_task = tokio::spawn(manager.run());
+        let (client, _server) = connected_stream_pair().await;
+        session.test_install_stream(client);
+        establish_test_session(&mut session, 65002).await;
+        let tx = session.bmp_tx.clone().unwrap();
+        let full = tx.reserve_many(tx.max_capacity()).await.unwrap();
+        let collector = BmpClient::new(
+            BmpClientConfig {
+                collector_id: 0,
+                collector_addr: addr,
+                reconnect_interval: 1,
+                version: BmpVersion::V3,
+            },
+            "test".into(),
+            "test".into(),
+            control,
+            session.metrics.clone(),
+        );
+        let client_task = tokio::spawn(collector.run());
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(read_kind(&mut stream).await, 4);
+        assert_eq!(read_kind(&mut stream).await, 3);
+        drop(full);
+        session.emit_bmp_event(BmpEvent::RouteMonitoring {
+            peer_info: session.build_bmp_peer_info(),
+            update_pdu: sample_update_message().freeze(),
+        });
+        assert_eq!(read_kind(&mut stream).await, 0);
+        // Neither the drop-time try_send nor the pending handoff can win a slot.
+        let _full = tx.reserve_many(tx.max_capacity()).await.unwrap();
+        if handoff {
+            session.end_bmp_stream(PeerDownReason::RemoteNoNotification);
+            assert!(session.bmp_peer_down_handoff.is_some());
+        }
+        drop(session);
+        assert_eq!(read_kind(&mut stream).await, 2);
+        client_task.abort();
+        manager_task.abort();
+    }
+}
+
 #[derive(Clone, Copy)]
 enum WhileFull {
     Stop,

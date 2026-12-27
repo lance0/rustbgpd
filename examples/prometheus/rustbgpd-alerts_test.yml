@@ -2786,11 +2786,10 @@ tests:
               description: >-
                 bmp_loc_rib_source_drops_total{event="route_monitoring",
                 reason="channel_full"} on edge1:9179 increased by 1 in the
-                last 10 minutes. Connected Loc-RIB collectors may hold a stale
-                table until their next reconnect; correlate with
-                bmp_collector_drops_total and the
-                bmp_loc_rib_dump_live_buffer_* gauges to find the slow
-                consumer.
+                last 10 minutes.
+                For encode_error, check the selected route: a withdrawal replaces
+                an unencodable announcement even on a new dump. Channel loss of a
+                route resets Loc-RIB connections; a lost stats report skips one sample.
           - exp_labels:
               severity: warning
               event: stats
@@ -2801,11 +2800,10 @@ tests:
               description: >-
                 bmp_loc_rib_source_drops_total{event="stats",
                 reason="channel_full"} on edge1:9179 increased by 1 in the
-                last 10 minutes. Connected Loc-RIB collectors may hold a stale
-                table until their next reconnect; correlate with
-                bmp_collector_drops_total and the
-                bmp_loc_rib_dump_live_buffer_* gauges to find the slow
-                consumer.
+                last 10 minutes.
+                For encode_error, check the selected route: a withdrawal replaces
+                an unencodable announcement even on a new dump. Channel loss of a
+                route resets Loc-RIB connections; a lost stats report skips one sample.
       - eval_time: 21m
         alertname: BmpLocRibSourceDrops
         exp_alerts: []

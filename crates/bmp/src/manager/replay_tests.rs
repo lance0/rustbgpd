@@ -76,15 +76,140 @@ async fn reset(manager: &mut BmpManager, replay: &Arc<BmpReplay>) -> bool {
 
 #[tokio::test]
 async fn abandoned_session_queued_up_is_not_published() {
-    assert_abandoned_session_silent(true).await;
+    assert_abandoned_session(true).await;
 }
 
 #[tokio::test]
-async fn abandoned_session_evicted_before_routes_is_silent() {
-    assert_abandoned_session_silent(false).await;
+async fn abandoned_session_sends_peer_down_without_a_reconnect() {
+    assert_abandoned_session(false).await;
 }
 
-async fn assert_abandoned_session_silent(queued_up: bool) {
+#[tokio::test]
+async fn abandoned_session_sends_peer_down_before_a_successor_up_beats_the_wake() {
+    let (mut manager, mut receivers) = manager(&[(outbound_filter(), BmpVersion::V3)]);
+    let up = peer_up();
+    let BmpEvent::PeerUp { epoch, .. } = &up else {
+        unreachable!()
+    };
+    manager.handle_event(&up).await;
+    epoch.abandon();
+    manager.handle_event(&peer_up()).await;
+    manager.evict_abandoned().await;
+    let kinds: Vec<_> = std::iter::from_fn(|| receivers[0].try_recv().ok())
+        .map(|msg| msg[5])
+        .collect();
+    assert_eq!(kinds, [3, 2, 3]);
+}
+
+/// A reconnect replays Peer Up but no Adj-RIB routes, so one lost Peer Down
+/// must not cost any collector the views of the other peers.
+#[tokio::test]
+async fn a_lost_peer_down_keeps_the_collectors_views_of_other_peers() {
+    let (mut manager, mut receivers) = manager(&[
+        (BmpMonitorFilter::default(), BmpVersion::V3),
+        (BmpMonitorFilter::default(), BmpVersion::V4),
+    ]);
+    let mut other = sample_peer_info();
+    other.neighbor += 1;
+    other.peer_addr = "192.0.2.77".parse().unwrap();
+    let lost = peer_up();
+    let BmpEvent::PeerUp { epoch, .. } = &lost else {
+        unreachable!()
+    };
+    manager.handle_event(&lost).await;
+    manager
+        .handle_event(&super::tests::peer_up_event(other.clone()))
+        .await;
+    for rx in &mut receivers {
+        while rx.try_recv().is_ok() {}
+    }
+    epoch.abandon();
+    manager.evict_abandoned().await;
+    manager
+        .handle_event(&BmpEvent::RouteMonitoring {
+            peer_info: other,
+            update_pdu: eor(),
+        })
+        .await;
+    for (rx, version) in receivers.iter_mut().zip([BmpVersion::V3, BmpVersion::V4]) {
+        let down = rx.try_recv().expect("the lost Peer Down is sent");
+        let expected = crate::codec::encode_peer_down(
+            &sample_peer_info(),
+            &crate::PeerDownReason::LocalNoNotification(0),
+            version,
+        );
+        // Everything but the timestamp, the last 8 bytes of the 42-byte
+        // per-peer header.
+        assert_eq!(down[..40], expected[..40]);
+        assert_eq!(down[48..], expected[48..]);
+        assert_eq!(
+            rx.try_recv().unwrap()[5],
+            0,
+            "the other peer's view lives on"
+        );
+        assert!(!rx.is_closed());
+    }
+}
+
+#[tokio::test]
+async fn a_reserved_down_cannot_follow_the_successor_up() {
+    for cancel_first in [false, true] {
+        let (tx, mut rx) = mpsc::channel(2);
+        let BmpEvent::PeerUp {
+            epoch, peer_info, ..
+        } = peer_up()
+        else {
+            unreachable!()
+        };
+        let down = BmpEvent::PeerDown {
+            peer_info,
+            reason: crate::PeerDownReason::RemoteNoNotification,
+        };
+        let permit = tx.try_reserve().unwrap();
+        if cancel_first {
+            assert!(epoch.abandon());
+            tx.try_send(peer_up()).unwrap();
+            epoch.send_down(permit, down);
+        } else {
+            epoch.send_down(permit, down);
+            assert!(!epoch.abandon());
+            tx.try_send(peer_up()).unwrap();
+            assert!(matches!(rx.try_recv().unwrap(), BmpEvent::PeerDown { .. }));
+        }
+        assert!(matches!(rx.try_recv().unwrap(), BmpEvent::PeerUp { .. }));
+        assert!(rx.try_recv().is_err(), "late Down after successor Up");
+    }
+}
+
+#[tokio::test]
+async fn source_reset_discards_stale_loc_rib_without_losing_an_ordinary_down() {
+    let (mut manager, mut outputs) = manager(&[(outbound_filter(), BmpVersion::V3)]);
+    manager.handle_event(&peer_up()).await;
+    assert_eq!(outputs[0].try_recv().unwrap()[5], 3);
+    let (tx, rx) = mpsc::channel(3);
+    manager.event_rx = rx;
+    let old = || BmpEvent::LocRibRouteMonitoring {
+        update_pdu: eor(),
+        timestamp: std::time::SystemTime::now(),
+        path_status: None,
+    };
+    tx.try_send(old()).unwrap();
+    tx.try_send(BmpEvent::PeerDown {
+        peer_info: sample_peer_info(),
+        reason: crate::PeerDownReason::RemoteNoNotification,
+    })
+    .unwrap();
+    tx.try_send(old()).unwrap();
+    manager.reset_loc_rib_collectors().await;
+    assert_eq!(outputs[0].try_recv().unwrap()[5], 2);
+    assert!(manager.peer_up_cache.is_empty());
+    assert!(
+        manager.event_rx.is_empty(),
+        "old live rows survived for the next bootstrap"
+    );
+}
+
+async fn assert_abandoned_session(queued_up: bool) {
     let (mut manager, mut receivers) = manager(&[
         (outbound_filter(), BmpVersion::V3),
         (outbound_filter(), BmpVersion::V4),
@@ -93,10 +218,16 @@ async fn assert_abandoned_session_silent(queued_up: bool) {
     let BmpEvent::PeerUp { epoch, .. } = &up else {
         unreachable!()
     };
+    let route = BmpEvent::RouteMonitoring {
+        peer_info: outbound_info(),
+        update_pdu: Bytes::from_static(&[0xAA; 23]),
+    };
     if !queued_up {
         manager.handle_event(&up).await;
+        manager.handle_event(&route).await;
         for rx in &mut receivers {
             assert_eq!(rx.try_recv().unwrap()[5], 3);
+            assert_eq!(rx.try_recv().unwrap()[5], 0);
         }
     }
     epoch.abandon();
@@ -104,18 +235,19 @@ async fn assert_abandoned_session_silent(queued_up: bool) {
     // the session's remaining events. The first stays connected.
     let (sender, rx) = mpsc::channel(16);
     let (tx, bootstrap) = tokio::sync::oneshot::channel();
-    manager.handle_collector_connected(1, collector_addr(1), sender, tx);
+    manager
+        .handle_collector_connected(1, collector_addr(1), sender, tx)
+        .await;
     let bootstrap = bootstrap.await.unwrap();
     assert_eq!(bootstrap.messages.len(), 0);
     manager.handle_bootstrap_complete(1, bootstrap.generation);
     receivers[1] = rx;
     if queued_up {
         manager.handle_event(&up).await;
+    } else {
+        assert_eq!(receivers[0].try_recv().unwrap()[5], 2);
     }
-    let route = BmpEvent::RouteMonitoring {
-        peer_info: outbound_info(),
-        update_pdu: Bytes::from_static(&[0xAA; 23]),
-    };
+    assert!(!receivers[0].is_closed());
     let stats = BmpEvent::StatsReport {
         peer_info: sample_peer_info(),
         adj_rib_in_routes: Some(7),
@@ -357,7 +489,9 @@ async fn explicit_replay_reconnect_suppresses_only_replaced_collector_generation
     }
     let (replacement_tx, mut replacement_rx) = mpsc::channel(16);
     let (bootstrap_tx, bootstrap_rx) = tokio::sync::oneshot::channel();
-    manager.handle_collector_connected(0, collector_addr(0), replacement_tx, bootstrap_tx);
+    manager
+        .handle_collector_connected(0, collector_addr(0), replacement_tx, bootstrap_tx)
+        .await;
     let bootstrap = bootstrap_rx.await.unwrap();
     assert_eq!(bootstrap.messages.len(), 1);
     assert_eq!(
@@ -388,7 +522,9 @@ async fn explicit_replay_does_not_reset_a_collector_that_reconnected_after_enrol
     assert!(enrolled.await.unwrap());
     let (replacement_tx, mut replacement_rx) = mpsc::channel(16);
     let (bootstrap_tx, bootstrap_rx) = tokio::sync::oneshot::channel();
-    manager.handle_collector_connected(0, collector_addr(0), replacement_tx, bootstrap_tx);
+    manager
+        .handle_collector_connected(0, collector_addr(0), replacement_tx, bootstrap_tx)
+        .await;
     let bootstrap = bootstrap_rx.await.unwrap();
     manager.handle_bootstrap_complete(0, bootstrap.generation);
 

@@ -3489,7 +3489,7 @@ fn main() -> ExitCode {
         };
         let written = write_stdout(|writer| write!(writer, "{output}"));
         if written.is_ok() && !report.has_updates() {
-            eprintln!("error: {file}: no UPDATE from a configured neighbor");
+            eprintln!("error: {file}: no UPDATE with an evaluable address match");
             return ExitCode::from(2);
         }
         return stdout_exit(written);
@@ -5545,7 +5545,7 @@ async fn run<T>(
     // before the RIB manager so the RFC 9069 Loc-RIB tap and the
     // collector-connect table-dump forwarder can be wired into both.
     let mut bmp_runtime: Option<BmpRuntime> = None;
-    let mut bmp_loc_rib_tx: Option<mpsc::Sender<rustbgpd_bmp::BmpEvent>> = None;
+    let mut bmp_loc_rib_tx = None;
     let bmp_tx = if let Some(ref bmp_config) = config.bmp
         && !bmp_config.collectors.is_empty()
     {
@@ -5644,7 +5644,7 @@ async fn run<T>(
                 },
                 dump_tx,
             );
-            bmp_loc_rib_tx = Some(bmp_event_tx.clone());
+            bmp_loc_rib_tx = Some((bmp_event_tx.clone(), mgr.loc_rib_loss_signal()));
         }
         let manager_handle = tokio::spawn(mgr.run());
         bmp_runtime = Some(BmpRuntime {
@@ -5734,8 +5734,8 @@ async fn run<T>(
             exit_after_logs(1);
         }
     }
-    if let Some(tx) = bmp_loc_rib_tx {
-        rib_manager = rib_manager.with_bmp_tx(tx);
+    if let Some((tx, loss)) = bmp_loc_rib_tx {
+        rib_manager = rib_manager.with_bmp_tx(tx).with_bmp_loc_rib_loss(loss);
     }
     let mut rib_handle = tokio::spawn(rib_manager.run());
     // ADR-0141 lease expiry. It holds a RIB sender, so teardown cancels and

@@ -1136,10 +1136,8 @@ groups:
             channel pressure and reconnect state.
 
       - alert: BmpLocRibSourceDrops
-        # RFC 9069 Loc-RIB events lost at the RIB/PeerManager→BmpManager
-        # channel. A dropped route_monitoring event diverges every Loc-RIB
-        # collector until its next reconnect-triggered table dump; a dropped
-        # stats event only skips one periodic report.
+        # Encoding loss replaces an announcement with a withdrawal. Channel
+        # loss of a live route invalidates the affected collector connections.
         expr: increase(bmp_loc_rib_source_drops_total[10m]) > 0
         for: 0m
         labels:
@@ -1152,9 +1150,9 @@ groups:
             bmp_loc_rib_source_drops_total{event="{{ $labels.event }}",
             reason="{{ $labels.reason }}"} on {{ $labels.instance }}
             increased by {{ $value | printf "%.0f" }} in the last 10 minutes.
-            Connected Loc-RIB collectors may hold a stale table until their
-            next reconnect; correlate with bmp_collector_drops_total and the
-            bmp_loc_rib_dump_live_buffer_* gauges to find the slow consumer.
+            For encode_error, check the selected route: a withdrawal replaces
+            an unencodable announcement even on a new dump. Channel loss of a
+            route resets Loc-RIB connections; a lost stats report skips one sample.
 
       - alert: BmpCollectorDrops
         # Messages discarded toward one collector, in fan_out (its outbound
