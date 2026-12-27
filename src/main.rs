@@ -330,6 +330,19 @@ struct GrRestartMarkerWriteOutcome {
     degraded_reason: Option<String>,
 }
 
+impl GrRestartMarkerWriteOutcome {
+    fn warn_on_clock_fallback(&self, marker: &std::path::Path) {
+        if let Some(reason) = self.degraded_reason.as_deref() {
+            warn!(
+                marker = %marker.display(),
+                marker_version = self.version,
+                %reason,
+                "published GR restart marker with wall-clock fallback because boottime protection was unavailable"
+            );
+        }
+    }
+}
+
 #[derive(Debug)]
 struct GrRestartMarkerWriteError {
     error: std::io::Error,
@@ -709,12 +722,13 @@ where
 /// Write a marker that is already in place again, so that its time starts now.
 /// `Err` says why no new marker is visible; the old one is then still there.
 async fn renew_gr_restart_marker(
-    store: GrRestartMarkerStore,
+    store: &GrRestartMarkerStore,
     restart_duration: Duration,
     checkpoint_generation: Option<String>,
 ) -> Result<(), String> {
+    let writer = store.clone();
     match bounded_gr_marker_io(GR_MARKER_IO_DEADLINE, move || {
-        store.write_selected(restart_duration, checkpoint_generation.as_deref())
+        writer.write_selected(restart_duration, checkpoint_generation.as_deref())
     })
     .await
     {
@@ -723,6 +737,13 @@ async fn renew_gr_restart_marker(
         Some(Err(error)) => Err(error.to_string()),
         None => Err("the write took too long".to_owned()),
     }
+    .inspect_err(|error| {
+        warn!(
+            marker = %store.display_path().display(),
+            %error,
+            "the GR restart marker could not be written again before the sessions close; it runs out earlier"
+        );
+    })
 }
 
 struct BmpRuntime {
@@ -8087,10 +8108,7 @@ async fn run<T>(
     sd_notify.stopping();
     // Read once, now. The Shutdown RPC stops the daemon for good and a failed
     // component stops it without a plan, so neither uses a preparation.
-    if stopped_by_signal && daemon_gate.prepared_restart_expired() {
-        warn!("the prepared restart had run out, so every neighbor is sent the ordinary Cease");
-    }
-    let mut restart_prepared = daemon_gate.take_prepared_restart() && stopped_by_signal;
+    let mut restart_prepared = take_shutdown_preparation(&daemon_gate, stopped_by_signal);
     runtime_config_lock.close();
     let _ = dampening_control_stop.send(true);
     info!("initiating coordinated shutdown");
@@ -8117,49 +8135,34 @@ async fn run<T>(
         &stop_waiting,
     )
     .await;
-    if let Some(reason) = runtime_config_drain.coordinator.abandoned() {
-        error!(
-            reason,
-            deadline_secs = RUNTIME_CONFIG_DRAIN_DEADLINE.as_secs(),
-            "runtime config coordinator permit is still held outside settlement ownership; continuing shutdown without the coordinator fence"
-        );
-    }
-    match runtime_config_drain.reload {
-        Some(ShutdownWait::Completed(outcome)) => {
-            metrics.record_sighup_reload_outcome(sighup_reload_metric_outcome(&outcome));
-            if let (Some((started, started_monotonic)), Some(trace)) =
-                (active_sighup_started.take(), active_sighup_trace.take())
-            {
-                let trace = trace.lock().expect("SIGHUP trace poisoned").clone();
-                publish_last_sighup(
-                    &last_sighup_reload,
-                    rustbgpd_api::proto::SighupReloadRecord {
-                        started_monotonic_micros: started_monotonic,
-                        ..last_sighup_record(started, &outcome, &trace)
-                    },
-                );
-            }
-            match outcome {
-                Ok(Ok(authority)) => {
-                    match &authority.completion {
-                        reload::SighupCompletion::Complete => {}
-                        reload::SighupCompletion::KnownPartial { failures } => warn!(
-                            failures = failures.len(),
-                            "SIGHUP settled with an authoritative partial runtime receipt"
-                        ),
-                    }
-                    config = authority.runtime;
-                }
-                Ok(Err(error)) => warn!(error = %error, "SIGHUP rejected during shutdown drain"),
-                Err(error) => error!(error = %error, "SIGHUP task failed during shutdown drain"),
-            }
+    if let Some(ShutdownWait::Completed(outcome)) = runtime_config_drain.reload {
+        metrics.record_sighup_reload_outcome(sighup_reload_metric_outcome(&outcome));
+        if let (Some((started, started_monotonic)), Some(trace)) =
+            (active_sighup_started.take(), active_sighup_trace.take())
+        {
+            let trace = trace.lock().expect("SIGHUP trace poisoned").clone();
+            publish_last_sighup(
+                &last_sighup_reload,
+                rustbgpd_api::proto::SighupReloadRecord {
+                    started_monotonic_micros: started_monotonic,
+                    ..last_sighup_record(started, &outcome, &trace)
+                },
+            );
         }
-        Some(abandoned) => error!(
-            reason = abandoned.abandoned(),
-            deadline_secs = RUNTIME_CONFIG_DRAIN_DEADLINE.as_secs(),
-            "SIGHUP reload task is still running with no settlement owner; continuing shutdown without joining it"
-        ),
-        None => {}
+        match outcome {
+            Ok(Ok(authority)) => {
+                match &authority.completion {
+                    reload::SighupCompletion::Complete => {}
+                    reload::SighupCompletion::KnownPartial { failures } => warn!(
+                        failures = failures.len(),
+                        "SIGHUP settled with an authoritative partial runtime receipt"
+                    ),
+                }
+                config = authority.runtime;
+            }
+            Ok(Err(error)) => warn!(error = %error, "SIGHUP rejected during shutdown drain"),
+            Err(error) => error!(error = %error, "SIGHUP task failed during shutdown drain"),
+        }
     }
 
     if dampening_control_drain_failed(runtime_config_drain.dampening_control) {
@@ -8306,14 +8309,7 @@ async fn run<T>(
                         "GR restart marker is visible but parent-directory durability is unconfirmed"
                     );
                 }
-                if let Some(reason) = outcome.degraded_reason.as_deref() {
-                    warn!(
-                        marker = %gr_restart_marker_path.display(),
-                        marker_version = outcome.version,
-                        %reason,
-                        "published GR restart marker with wall-clock fallback because boottime protection was unavailable"
-                    );
-                }
+                outcome.warn_on_clock_fallback(&gr_restart_marker_path);
                 info!(
                     marker = %gr_restart_marker_path.display(),
                     restart_time_secs,
@@ -8517,16 +8513,10 @@ async fn run<T>(
     // neighbors count from the close of their session: start its time again.
     let mut marker_renewed = false;
     if let (Some(store), Some((duration, generation))) =
-        (gr_restart_marker_store.clone(), written_marker)
+        (gr_restart_marker_store.as_ref(), written_marker)
     {
-        match renew_gr_restart_marker(store, duration, generation).await {
-            Ok(()) => marker_renewed = true,
-            Err(error) => warn!(
-                marker = %gr_restart_marker_path.display(),
-                %error,
-                "the GR restart marker could not be written again before the sessions close; it runs out earlier"
-            ),
-        }
+        let renewed = renew_gr_restart_marker(store, duration, generation).await;
+        marker_renewed = renewed.is_ok();
     }
     // Without the marker the next start is not a restart to the neighbors, so
     // they must not keep routes for it.
@@ -8688,6 +8678,13 @@ async fn run<T>(
     component_failed
 }
 
+fn take_shutdown_preparation(gate: &DaemonGate, stopped_by_signal: bool) -> bool {
+    if stopped_by_signal && gate.prepared_restart_expired() {
+        warn!("the prepared restart had run out, so every neighbor is sent the ordinary Cease");
+    }
+    gate.take_prepared_restart() && stopped_by_signal
+}
+
 /// Result of quiescing runtime-config work at coordinated shutdown.
 struct RuntimeConfigDrain<R> {
     coordinator: ShutdownWait<()>,
@@ -8751,11 +8748,26 @@ async fn drain_runtime_config<R>(
             }
         },
     );
-    RuntimeConfigDrain {
+    let drain = RuntimeConfigDrain {
         coordinator,
         reload,
         dampening_control,
+    };
+    if let Some(reason) = drain.coordinator.abandoned() {
+        error!(
+            reason,
+            deadline_secs = deadline.as_secs(),
+            "runtime config coordinator permit is still held outside settlement ownership; continuing shutdown without the coordinator fence"
+        );
     }
+    if let Some(reason) = drain.reload.as_ref().and_then(ShutdownWait::abandoned) {
+        error!(
+            reason,
+            deadline_secs = deadline.as_secs(),
+            "SIGHUP reload task is still running with no settlement owner; continuing shutdown without joining it"
+        );
+    }
+    drain
 }
 
 /// Log how the dampening capacity adapter's shutdown wait ended; true when the
@@ -8817,8 +8829,21 @@ mod tests {
 
     use super::*;
     use crate::test_support::{
-        assert_tier_authorized_test_config, tier_authorized_uds_test_config,
+        assert_tier_authorized_test_config, capture_json_log, json_log_rows,
+        tier_authorized_uds_test_config,
     };
+
+    fn shutdown_log(
+        log: &tempfile::NamedTempFile,
+        level: &str,
+        message: &str,
+    ) -> serde_json::Value {
+        json_log_rows(log)
+            .into_iter()
+            .find(|row| row["level"] == level && row["fields"]["message"] == message)
+            .unwrap_or_else(|| panic!("missing {level}: {message}"))["fields"]
+            .take()
+    }
 
     fn fib_read_status(table_id: u32) -> fib_runtime::FibRuntimeStatus {
         fib_runtime::FibRuntimeStatus {
@@ -11747,6 +11772,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_drain_stops_waiting_for_a_permit_no_owner_holds() {
+        let (log, _guard) = capture_json_log();
         let settlement = RuntimeConfigSettlementWatchdog::new();
         let coordinator = coordinator_held_outside_settlement().await;
         let drain = tokio::time::timeout(
@@ -11765,10 +11791,18 @@ mod tests {
         assert_eq!(drain.coordinator, ShutdownWait::DeadlineExpired);
         assert_eq!(drain.coordinator.abandoned(), Some("deadline_expired"));
         assert!(drain.reload.is_none());
+        let fields = shutdown_log(
+            &log,
+            "ERROR",
+            "runtime config coordinator permit is still held outside settlement ownership; continuing shutdown without the coordinator fence",
+        );
+        assert_eq!(fields["reason"], "deadline_expired");
+        assert_eq!(fields["deadline_secs"], DRAIN_TEST_DEADLINE.as_secs());
     }
 
     #[tokio::test]
     async fn shutdown_drain_stops_waiting_for_a_reload_task_that_never_finishes() {
+        let (log, _guard) = capture_json_log();
         let settlement = RuntimeConfigSettlementWatchdog::new();
         let coordinator = RuntimeConfigCoordinator::new();
         coordinator.close();
@@ -11788,6 +11822,13 @@ mod tests {
         .expect("shutdown drain hung on a reload task that never finishes");
         assert_eq!(drain.coordinator, ShutdownWait::Completed(()));
         assert!(matches!(drain.reload, Some(ShutdownWait::DeadlineExpired)));
+        let fields = shutdown_log(
+            &log,
+            "ERROR",
+            "SIGHUP reload task is still running with no settlement owner; continuing shutdown without joining it",
+        );
+        assert_eq!(fields["reason"], "deadline_expired");
+        assert_eq!(fields["deadline_secs"], DRAIN_TEST_DEADLINE.as_secs());
     }
 
     #[tokio::test]
@@ -13354,6 +13395,25 @@ tcp_ao = {{ key = "secret", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)"
     }
 
     #[test]
+    fn only_a_signal_stop_warns_about_an_expired_preparation() {
+        let (log, _guard) = capture_json_log();
+        let gate = DaemonGate::new();
+        assert!(gate.prepare_restart(gate.begin_prepare_restart(), Duration::ZERO));
+        assert!(!take_shutdown_preparation(&gate, false));
+        let message =
+            "the prepared restart had run out, so every neighbor is sent the ordinary Cease";
+        assert!(
+            json_log_rows(&log)
+                .iter()
+                .all(|row| row["fields"]["message"] != message)
+        );
+        assert!(gate.prepare_restart(gate.begin_prepare_restart(), Duration::ZERO));
+        gate.begin_shutdown();
+        assert!(!take_shutdown_preparation(&gate, true));
+        shutdown_log(&log, "WARN", message);
+    }
+
+    #[test]
     fn gr_restart_marker_v1_and_v2_remain_compatible() {
         let (_dir, store) = marker_store();
         let wall_now = UNIX_EPOCH + Duration::from_hours(10);
@@ -13364,7 +13424,16 @@ tcp_ao = {{ key = "secret", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)"
             let outcome =
                 write_test_legacy(&store, Duration::from_mins(2), generation, wall_now).unwrap();
             assert_eq!(outcome.version, version);
-            assert!(outcome.degraded_reason.is_some());
+            let (log, _guard) = capture_json_log();
+            outcome.warn_on_clock_fallback(&store.display_path());
+            let fields = shutdown_log(
+                &log,
+                "WARN",
+                "published GR restart marker with wall-clock fallback because boottime protection was unavailable",
+            );
+            assert_eq!(fields["marker_version"], version);
+            assert_eq!(fields["marker"], store.display_path().to_str().unwrap());
+            assert_eq!(fields["reason"], outcome.degraded_reason.unwrap());
             let read_back = store.read().unwrap().unwrap();
             assert_eq!(read_back.version, version);
             assert_eq!(read_back.checkpoint_generation.as_deref(), generation);
@@ -14278,7 +14347,7 @@ tcp_ao = {{ key = "secret", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)"
         write_test_legacy(&store, restart, generation.as_deref(), now - restart).unwrap();
         assert!(store.read().unwrap().unwrap().expires_at <= now);
 
-        renew_gr_restart_marker(store.clone(), restart, generation.clone())
+        renew_gr_restart_marker(&store, restart, generation.clone())
             .await
             .unwrap();
         let renewed = store.read().unwrap().unwrap();
@@ -14288,9 +14357,18 @@ tcp_ao = {{ key = "secret", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)"
         // A directory in its place makes the write fail.
         store.remove().unwrap();
         std::fs::create_dir(dir.path().join(GR_RESTART_MARKER_FILE)).unwrap();
-        renew_gr_restart_marker(store, restart, None)
+        let (log, _guard) = capture_json_log();
+        let marker = store.display_path();
+        let error = renew_gr_restart_marker(&store, restart, None)
             .await
             .unwrap_err();
+        let fields = shutdown_log(
+            &log,
+            "WARN",
+            "the GR restart marker could not be written again before the sessions close; it runs out earlier",
+        );
+        assert_eq!(fields["marker"], marker.to_str().unwrap());
+        assert_eq!(fields["error"], error);
     }
 
     #[test]

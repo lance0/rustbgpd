@@ -39,6 +39,26 @@ pub(crate) fn capture_logs(
     tracing::subscriber::set_default(subscriber)
 }
 
+pub(crate) fn capture_json_log() -> (tempfile::NamedTempFile, tracing::subscriber::DefaultGuard) {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let writer = log.reopen().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_ansi(false)
+        .with_writer(move || writer.try_clone().unwrap())
+        .finish();
+    let guard = capture_logs(subscriber);
+    (log, guard)
+}
+
+pub(crate) fn json_log_rows(log: &tempfile::NamedTempFile) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(log.path())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
 /// With time paused, deliver a burst and then keep the stream busy past
 /// the first event's 200 ms window. Let each send reach the subscriber
 /// before advancing the clock; a trailing-edge timer would fire at 350 ms.

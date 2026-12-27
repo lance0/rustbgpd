@@ -1706,7 +1706,11 @@ pub(crate) async fn runtime_config_snapshot_accepted(
         Err(error) => return ReloadDispatch::NotAccepted(error.to_string()),
     };
     permit.send(PeerManagerCommand::RuntimeConfigSnapshot { reply: reply_tx });
-    match reply_rx.await {
+    let reply = reply_rx.await;
+    if sighup_ack_fault("runtime_snapshot") {
+        return ReloadDispatch::AcknowledgementLost;
+    }
+    match reply {
         Ok(Ok(snapshot)) => ReloadDispatch::Replied(accepted.runtime_config_without_sources(
             &snapshot.toml,
             &snapshot.rpol_files,
@@ -19853,6 +19857,20 @@ enforcement = "tier"
         apply: Option<&EvpnRuntimeReloadApply>,
         trace: &SighupReloadTraceHandle,
     ) -> String {
+        let outcome = evpn_fib_reload(initial, desired, apply, trace, false).await;
+        let SighupReloadOutcome::CleanNoEffect(error) = outcome else {
+            panic!("{outcome:?}");
+        };
+        error.to_string()
+    }
+
+    async fn evpn_fib_reload(
+        initial: &Config,
+        desired: &str,
+        apply: Option<&EvpnRuntimeReloadApply>,
+        trace: &SighupReloadTraceHandle,
+        expect_restore: bool,
+    ) -> SighupReloadOutcome {
         let (peer_tx, mut peer_rx) = mpsc::channel(4);
         let (fib_tx, mut fib_rx) = mpsc::channel(4);
         let (accept_tx, _accept_rx) = mpsc::channel(1);
@@ -19881,11 +19899,11 @@ enforcement = "tier"
             _ = peer_rx.recv() => panic!("the rest of the reload went on"),
         };
         listener_task.abort();
-        assert_eq!(handle.last_inbound_auth_request(), None);
-        let SighupReloadOutcome::CleanNoEffect(error) = outcome else {
-            panic!("{outcome:?}");
-        };
-        error.to_string()
+        assert_eq!(
+            handle.last_inbound_auth_request(),
+            expect_restore.then(|| config::listener_inbound_auth_inventory(initial).unwrap())
+        );
+        outcome
     }
 
     /// The EVPN edit is refused, and `[[fib_tables]]` asks for the kernel table
@@ -19932,6 +19950,42 @@ enforcement = "tier"
         for detail in ["reload.validate", "tenant-blue", "table_id 5000"] {
             assert!(message.contains(detail), "{detail:?} in {message:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn refused_vrf_removal_after_listener_change_restores_the_listener_and_stops_the_fib() {
+        let initial = load_config_from_toml(
+            "evpn-fib-start",
+            &evpn_fib_file(BLUE_IP_VRF, 5001, 6000, "192.0.2.0/25"),
+        );
+        // Moving the range changes the listener before the coordinator
+        // refuses to free tenant-blue's table. The file alone is valid.
+        let desired = evpn_fib_file("", 5001, 5000, "192.0.2.128/25");
+        let (apply, _) = evpn_reload_apply(&initial, Err(decomposed_second_step_failure()));
+        let trace = SighupReloadTraceHandle::default();
+        let outcome = evpn_fib_reload(&initial, &desired, Some(&apply), &trace, true).await;
+        let SighupReloadOutcome::Acknowledged(authority) = outcome else {
+            panic!("{outcome:?}");
+        };
+        let SighupCompletion::KnownPartial { failures } = &authority.completion else {
+            panic!("the listener already accepted a change");
+        };
+        let [refusal, conflict] = failures.as_slice() else {
+            panic!("{failures:?}");
+        };
+        assert_eq!(refusal.bucket, "evpn_runtime.apply");
+        assert_eq!(conflict.bucket, "reload.validate");
+        let reason = conflict.error.to_string();
+        for detail in ["tenant-blue", "table_id 5000", "change both with a restart"] {
+            assert!(reason.contains(detail), "{reason}");
+        }
+        assert_eq!(authority.runtime.evpn_ip_vrfs, initial.evpn_ip_vrfs);
+        assert_eq!(authority.runtime.fib_tables, initial.fib_tables);
+        assert_eq!(
+            authority.runtime.dynamic_neighbors,
+            initial.dynamic_neighbors
+        );
+        assert!(trace.lock().unwrap().applied.is_empty());
     }
 
     /// EVPN changes before the FIB. A new IP-VRF must not write to a kernel
