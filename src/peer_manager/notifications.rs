@@ -1352,14 +1352,15 @@ impl PeerManager {
                     // Only the OPEN of a candidate accepted while the
                     // primary was an Established Graceful Restart session
                     // can end that session (RFC 4724 §4.2, §5).
-                    let graceful_restart = graceful_restart
-                        && pending.restart_reconnect
-                        && pending.session_id == session_id;
+                    let candidate_open = pending.session_id == session_id;
+                    let graceful_restart =
+                        graceful_restart && pending.restart_reconnect && candidate_open;
                     super::boxed(|| {
                         self.resolve_collision(
                             peer_key.clone(),
                             remote_router_id,
                             peer_asn,
+                            candidate_open,
                             graceful_restart,
                         )
                     })

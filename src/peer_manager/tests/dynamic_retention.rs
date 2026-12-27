@@ -1783,8 +1783,8 @@ async fn staged_ranges_do_not_reject_a_retention_at_idle() {
 /// The primary reconnect's OPEN from the retained AS validates, and its
 /// slot resolves to the retained handle before Established (as an
 /// export-policy update can make it), while its `OpenReceived` still waits in
-/// the manager's queue. A candidate then wins the collision against the
-/// primary's identity and sends its OPEN from another AS. The winner runs on
+/// the manager's queue. The member connects again and sends its OPEN from
+/// another AS, which replaces the older connection. The winner runs on
 /// its own handle and counter block: the old identity is released, not the
 /// winner's. Red proof: a candidate that shares the primary's slot inherits
 /// the retained handle, which the handoff then releases under the winner.
@@ -1834,22 +1834,20 @@ async fn another_as_candidate_winning_after_the_primary_resolved_has_its_own_ide
         "the primary resolved the retained handle"
     );
 
-    // A candidate wins against the primary's known identity at once (the
-    // primary is in OpenConfirm), then sends its OPEN from another AS.
-    let primary_session = mgr.peers[&key(MEMBER)].session_id();
+    // The member opened both connections, so the candidate replaces the
+    // primary only with its own OPEN, here from another AS.
     let mut winner = accept_at(&mut mgr, MEMBER).await;
-    assert_ne!(
-        mgr.peers[&key(MEMBER)].session_id(),
-        primary_session,
-        "the candidate is promoted"
-    );
+    let winner_session = mgr.peers[&key(MEMBER)]
+        .pending_inbound
+        .as_ref()
+        .expect("the candidate waits for its OPEN")
+        .session_id;
     let mut buf = BytesMut::new();
     assert!(matches!(
         read_bgp_message(&mut winner, &mut buf).await,
         Message::Open(_)
     ));
     send_bgp_message(&mut winner, &Message::Open(helper_open(65099))).await;
-    let winner_session = mgr.peers[&key(MEMBER)].session_id();
     loop {
         let notification =
             tokio::time::timeout(Duration::from_secs(5), mgr.session_notify_rx.recv())
@@ -1865,6 +1863,11 @@ async fn another_as_candidate_winning_after_the_primary_resolved_has_its_own_ide
             break;
         }
     }
+    assert_eq!(
+        mgr.peers[&key(MEMBER)].session_id(),
+        winner_session,
+        "the candidate is promoted"
+    );
     mgr.reconcile_retained_dynamic_candidates();
     mgr.release_orphaned_retained_handles();
 
@@ -1886,6 +1889,36 @@ async fn another_as_candidate_winning_after_the_primary_resolved_has_its_own_ide
     assert!(!peer.is_live(), "the old identity is released");
     assert!(own.is_live(), "the winner's own is not");
     drop((primary, winner));
+    rib_task.abort();
+}
+
+/// The OPEN of a candidate beside a retained reconnect can arrive between the
+/// question whether it is silent and its end, so it resolves a handle of its
+/// own although a newer connection takes its place in the same turn. That
+/// handle is released. Red proof: recording the newer candidate over the older
+/// one leaves the older one's handle live with no owner.
+#[tokio::test]
+async fn candidate_that_gives_way_releases_the_handle_it_resolved() {
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    let peer = retained_member(&mut mgr, &rib_tx, THEIRS).await;
+    let _reconnect = accept(&mut mgr).await;
+    let _older = accept_at(&mut mgr, MEMBER).await;
+    let candidate = |mgr: &PeerManager| {
+        let candidate = mgr.retained_dynamic[&key(MEMBER)].candidate.as_ref();
+        let candidate = candidate.expect("a candidate beside the reconnect");
+        (candidate.session_id, candidate.slot.clone())
+    };
+    let (older, slot) = candidate(&mgr);
+    let own = slot.resolve(|| PeerEndpoint::new(MEMBER, None), 65099);
+    assert_ne!(own, peer);
+
+    let _newer = accept_at(&mut mgr, MEMBER).await;
+    assert_ne!(candidate(&mgr).0, older, "the silent one gives way");
+    mgr.reconcile_retained_dynamic_candidates();
+    mgr.release_orphaned_retained_handles();
+    loc_rib_count(&rib_tx).await;
+    assert!(!own.is_live(), "the older candidate's handle is released");
+    assert!(peer.is_live(), "the retained one is not");
     rib_task.abort();
 }
 

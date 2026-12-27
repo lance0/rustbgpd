@@ -1,8 +1,10 @@
-reviewed: 1ffc96ffc5b5c518
+reviewed: af5ddb61d535dafa
 src/peer_manager/inbound.rs PeerManager::dynamic_takeover_in_range fdede172047fae97
-src/peer_manager/inbound.rs PeerManager::resolve_collision 075597408edb20a1
+src/peer_manager/inbound.rs PeerManager::spawn_pending_inbound 5bb4aed7f47e4f93
+src/peer_manager/inbound.rs PeerManager::close_silent_candidate 51c53cff7d20e2d8
+src/peer_manager/inbound.rs PeerManager::resolve_collision 800141b3d37f8c96
 src/peer_manager/inbound.rs PeerManager::can_take_over_established_primary 8481078c7c2d133f
-src/peer_manager/inbound.rs PeerManager::resolve_by_primary_state b7f84e2412a8b199
+src/peer_manager/inbound.rs PeerManager::resolve_by_primary_state 6207324e4babe1c5
 src/peer_manager/inbound.rs PeerManager::promote_pending_inbound_unless_backoff 089dc82eaf44573d
 src/peer_manager/inbound.rs PeerManager::claim_pending_inbound d002c3a8c2c406a1
 src/peer_manager/inbound.rs PeerManager::retire_primary_for_promotion 7b583381bac0f51c

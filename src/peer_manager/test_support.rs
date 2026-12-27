@@ -148,6 +148,10 @@ fn negotiated_session(route_refresh: bool) -> rustbgpd_transport::NegotiatedSess
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the fake session answers one full state snapshot"
+)]
 fn established_policy_handle(peer: IpAddr, acks: EstablishedPolicyPeerAcks) -> PeerHandle {
     let (command_tx, mut command_rx) = mpsc::channel(8);
     let _ = acks.commands.set(command_tx.downgrade());
@@ -163,6 +167,7 @@ fn established_policy_handle(peer: IpAddr, acks: EstablishedPolicyPeerAcks) -> P
                         .then(|| negotiated_session(route_refresh));
                     let _ = reply.send(PeerSessionState {
                         fsm_state: SessionState::Established,
+                        connection_accepted: false,
                         peer_ip: peer,
                         peer_asn: None,
                         prefix_count: 0,

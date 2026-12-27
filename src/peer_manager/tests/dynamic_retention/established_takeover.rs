@@ -855,8 +855,8 @@ async fn late_old_session_back_to_idle_after_new_established_is_ignored() {
 
 /// Case 7 + Case 8: while the takeover candidate is pending, a second extra
 /// inbound connection is dropped; once the takeover candidate is promoted into
-/// `OpenConfirm`, a colliding third connection with a higher router ID replaces
-/// it cleanly, absorbs counters without double-counting, and if it then fails
+/// `OpenConfirm`, the OPEN on a third connection from the member replaces it
+/// cleanly, absorbs counters without double-counting, and if it then fails
 /// before Established the original session's retention still survives.
 #[tokio::test]
 async fn collision_during_takeover_and_in_open_confirm_preserves_retention_and_counters() {
@@ -905,12 +905,15 @@ async fn collision_during_takeover_and_in_open_confirm_preserves_retention_and_c
     assert_eq!(mgr.peers[&key(MEMBER)].session_id(), second_id);
     let retained_at = mgr.retained_dynamic[&key(MEMBER)].retained_at;
 
-    // Colliding third connection arrives while second is in OpenConfirm.
-    // Remote router ID (10.0.0.2) > local router ID (10.0.0.1), so remote wins
-    // immediately on accept and replaces second via CollisionDump.
+    // A third connection arrives while second is in OpenConfirm. The member
+    // opened both, so third replaces second only with its own OPEN.
     let mut third = accept_at(&mut mgr, MEMBER).await;
-    let third_id = mgr.peers[&key(MEMBER)].session_id();
-    assert_ne!(third_id, second_id);
+    assert_eq!(mgr.peers[&key(MEMBER)].session_id(), second_id);
+    let third_id = mgr.peers[&key(MEMBER)]
+        .pending_inbound
+        .as_ref()
+        .expect("third waits for its OPEN")
+        .session_id;
     assert_eq!(mgr.dynamic_peer_count, 1);
 
     let mut third_buf = BytesMut::new();
@@ -925,6 +928,8 @@ async fn collision_during_takeover_and_in_open_confirm_preserves_retention_and_c
     ));
     send_bgp_message(&mut third, &Message::Open(restarting_open(MEMBER_ASN))).await;
     wait_candidate_open(&mut mgr, third_id).await;
+    assert_eq!(mgr.peers[&key(MEMBER)].session_id(), third_id);
+    assert_eq!(mgr.dynamic_peer_count, 1);
     assert_eq!(mgr.neighbor_counters[&key(MEMBER)].flaps(), 1);
     assert_eq!(mgr.neighbor_counters[&key(MEMBER)].updates_received(), 1);
 

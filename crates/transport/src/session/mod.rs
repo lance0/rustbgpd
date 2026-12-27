@@ -359,6 +359,9 @@ pub(crate) struct PeerSession {
     ///   `writer_join` may be `Some` while the others are `None`
     ///   during the brief window between teardown and observed exit.
     read_half: Option<OwnedReadHalf>,
+    /// Whether the neighbor opened the latest TCP connection. A session that
+    /// was accepted dials for itself after a loss.
+    connection_accepted: bool,
     /// Bounded outbound message channel handed to the writer task.
     /// Bounded by `OUTBOUND_BUFFER`; `try_send` returning `Full` is the
     /// saturation signal that triggers `Cease/8` (Out of Resources,
@@ -3213,6 +3216,7 @@ impl PeerSession {
             }
             None => (None, None, None, None, None, None, None, None, None, None),
         };
+        let connection_accepted = read_half.is_some();
         let inbound_gtsm_gate_pending =
             cfg!(target_os = "linux") && read_half.is_some() && config.ttl_security_hops.is_some();
         let connection = read_half
@@ -3223,6 +3227,7 @@ impl PeerSession {
             config,
             fsm,
             read_half,
+            connection_accepted,
             writer_bulk_tx,
             writer_completed,
             writer_bytes,
@@ -4642,6 +4647,7 @@ impl PeerSession {
         );
         self.connection = ConnectionStamp::of(&rh, &self.config.link_state);
         self.read_half = Some(rh);
+        self.connection_accepted = false;
         self.tcp_ao_info = tcp_ao_info;
         self.tcp_ao_key_metadata = tcp_ao_key_metadata(&self.config, None, None);
         self.tcp_ao_stream_was_accepted = false;

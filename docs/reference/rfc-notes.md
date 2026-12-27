@@ -481,8 +481,9 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   are equal for an eBGP collision, RFC 6286 §2.3 keeps the connection
   initiated by the speaker with the larger AS number, including a
   four-octet AS number.
-- The comparison applies only while the configured session is in
-  OpenConfirm or OpenSent. Its state is read when the collision is resolved.
+- The comparison applies only between a connection that we opened and one
+  that the neighbor opened, while the configured session is in OpenConfirm
+  or OpenSent. Its state is read when the collision is resolved.
   A valid OPEN on either connection can trigger resolution while an inbound
   candidate is pending; an identity already known at accept can also be used.
 - The OpenSent case is optional in the RFC: "A BGP speaker MAY also examine
@@ -491,6 +492,35 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   identifier in the inbound connection's OPEN as that knowledge, as
   [`bgp_collision_detect` in FRR 10.7.1](https://github.com/FRRouting/frr/blob/frr-10.7.1/bgpd/bgp_packet.c#L1555-L1630)
   does.
+- Two connections that the neighbor opened are not a collision. RFC 4271
+  §6.8 defines one by the addresses: "the source IP address used by one of
+  these connections is the same as the destination IP address used by the
+  other", and the reverse. Its rule keeps "the connection initiated by the BGP
+  speaker with the higher-valued BGP Identifier", and here the neighbor
+  initiated both. §8.2.2 has a second connection "tracked per Connection
+  Collision processing (Section 6.8) until an OPEN message is received" but
+  does not say which of these two stays. rustbgpd keeps the newer one, for
+  either order of the identifiers:
+  - While the session is in OpenSent or OpenConfirm on a connection that the
+    neighbor opened, a newer inbound connection replaces it once its own OPEN
+    is valid. The older connection gets Cease 6/7. A neighbor that vanished
+    during the OPEN exchange without closing TCP can therefore return at once
+    instead of after the hold timer, which is 4 minutes before its OPEN
+    arrives. An invalid OPEN ends only the newer connection.
+  - An OPEN on the older connection decides nothing. If that connection
+    reaches Established first, the rule for an Established session below
+    applies and the newer one is closed.
+  - While the session is not Established, an inbound candidate that has not
+    received its OPEN gives way as soon as the neighbor connects again. It
+    has not proven anything yet, and the configured session is not affected.
+
+  This does not cover a neighbor that vanished on a connection that we opened.
+  Its next connection collides with that one, so with the higher identifier on
+  our side it gets Cease 6/7 until the hold timer of ours ends.
+
+  FRR 10.7.1 ends the older inbound connection already at accept, or by the
+  identifiers once that connection has become the configured peer's. BIRD
+  2.19.3 and GoBGP 4.11.0 refuse the newer one until the older one ends.
 - The inbound candidate withholds its KEEPALIVE and cannot reach Established
   before the manager's verdict. This hold applies only to the candidate;
   the configured primary sends its KEEPALIVE after a valid OPEN normally.

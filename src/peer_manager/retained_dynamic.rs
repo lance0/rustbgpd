@@ -477,11 +477,20 @@ impl PeerManager {
         counters: NeighborCounters,
     ) {
         if let Some(retained) = self.retained_dynamic.get_mut(peer) {
-            retained.candidate = Some(CandidateIdentity {
+            let older = retained.candidate.replace(CandidateIdentity {
                 session_id,
                 slot,
                 counters,
             });
+            // An older one that ended in this same turn may have resolved a
+            // handle: its OPEN can arrive while it is being closed.
+            if let Some(older) = older {
+                self.retention.orphaned.push(OrphanSlot {
+                    peer: peer.clone(),
+                    slot: older.slot,
+                    keep: retained.slot.get(),
+                });
+            }
         }
     }
 

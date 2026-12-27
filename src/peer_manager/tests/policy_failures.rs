@@ -308,6 +308,7 @@ async fn honor_graceful_shutdown_hot_apply_targets_ebgp_only() {
                     PeerCommand::QueryState { reply } => {
                         let _ = reply.send(PeerSessionState {
                             fsm_state: SessionState::Established,
+                            connection_accepted: false,
                             peer_ip: addr,
                             peer_asn: None,
                             prefix_count: 0,
@@ -498,6 +499,7 @@ async fn import_apply_failure_on_established_peer_bails_without_refresh() {
                 PeerCommand::QueryState { reply } => {
                     let _ = reply.send(PeerSessionState {
                         fsm_state: SessionState::Established,
+                        connection_accepted: false,
                         peer_ip: task_addr,
                         peer_asn: None,
                         prefix_count: 0,
@@ -699,6 +701,7 @@ async fn import_apply_failure_on_idle_peer_bails_and_sets_pending_refresh() {
                 PeerCommand::QueryState { reply } => {
                     let _ = reply.send(PeerSessionState {
                         fsm_state: SessionState::Idle,
+                        connection_accepted: false,
                         peer_ip: task_addr,
                         peer_asn: None,
                         prefix_count: 0,
@@ -894,6 +897,7 @@ async fn export_apply_failure_bails_without_advancing_bookkeeping() {
                     // every non-Established peer.
                     let _ = reply.send(PeerSessionState {
                         fsm_state: SessionState::Idle,
+                        connection_accepted: false,
                         peer_ip: task_addr,
                         peer_asn: None,
                         prefix_count: 0,
@@ -1120,6 +1124,7 @@ async fn import_succeeds_export_fails_then_retry_fires_refresh() {
                 PeerCommand::QueryState { reply } => {
                     let _ = reply.send(PeerSessionState {
                         fsm_state: SessionState::Established,
+                        connection_accepted: false,
                         peer_ip: task_addr,
                         peer_asn: None,
                         prefix_count: 0,
@@ -1367,6 +1372,7 @@ async fn rib_failure_preserves_pending_refresh_for_retry() {
                 PeerCommand::QueryState { reply } => {
                     let _ = reply.send(PeerSessionState {
                         fsm_state: SessionState::Established,
+                        connection_accepted: false,
                         peer_ip: task_addr,
                         peer_asn: None,
                         prefix_count: 0,

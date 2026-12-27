@@ -2990,6 +2990,12 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
         "direct Start admission to the new candidate's empty queue, bounded by 500 ms",
     ),
     (
+        "inbound.rs::close_silent_candidate",
+        1,
+        "spawn_pending_inbound asks an older candidate, 100 ms: it never Established, so it \
+         has no output to drain",
+    ),
+    (
         "inbound.rs::handle_inbound",
         1,
         "direct 100 ms primary state query unless published Established without negotiated GR",

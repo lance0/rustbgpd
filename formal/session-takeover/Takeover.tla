@@ -28,8 +28,9 @@ Event(kind, name, x) == kind \in Events /\ left > 0 /\ Seen(name) /\ s' = x /\ l
 \* AS in its OPEN (0 before) and the one it insists on (0 for any), its commands,
 \* and what it still has to send to the RIB. reg: the RIB channel took its
 \* PeerUp. sup: the session its PeerUp names. behind: ended sessions whose last
-\* messages must go first. fin: how its last connection ended.
-None == [st |-> "none", hold |-> "free", lost |-> FALSE, stop |-> FALSE, cfg |-> 0, as |-> 0, exp |-> 0,
+\* messages must go first. fin: how its last connection ended. acc: the neighbor
+\* opened its connection.
+None == [st |-> "none", acc |-> TRUE, hold |-> "free", lost |-> FALSE, stop |-> FALSE, cfg |-> 0, as |-> 0, exp |-> 0,
          said |-> FALSE, cmd |-> <<>>, held |-> <<>>, reg |-> FALSE, sup |-> 0, behind |-> {},
          commit |-> FALSE, fin |-> "none"]
 Alive(x, i) == x.ses[i].st \notin {"none", "gone"}
@@ -142,7 +143,7 @@ Handle(x, n) ==
     CASE n.k = "open" ->
             IF i \notin {m.pri, m.pend} THEN x
             ELSE Do(x, (IF m.pend = 0 THEN <<>>
-                        ELSE <<Task("resolve", 0, IF i = m.pend /\ m.rst THEN "gr" ELSE "dump", 0)>>)
+                        ELSE <<Task("resolve", i, IF i = m.pend /\ m.rst THEN "gr" ELSE "dump", 0)>>)
                        \o <<Task("learn", i, "", n.as)>>)
       [] n.k = "exit" /\ i = m.pri /\ (~Range \/ ~m.on) ->   \* replace_unstoppable_primary
             LET new == New(x)
@@ -176,14 +177,19 @@ Notice ==
     /\ s.m.todo = <<>> /\ s.notes # <<>>
     /\ Step("Notice", Handle([s EXCEPT !.notes = Tail(@)], Head(s.notes)))
 
-\* resolve_collision
+\* resolve_collision, for the OPEN of session Top.i, or for none yet (0). The
+\* identifiers choose between a connection from each side. Of two that the
+\* neighbor opened, the newer one replaces the older with its own OPEN.
 Resolve ==
     /\ Doing("resolve") /\ Answers(s.m.pri)
     /\ Step("Resolve",
          IF ~Alive(s, s.m.pri) \/ Pri \in NoLink THEN (IF s.m.on THEN Promote(Popped) ELSE DropCand(Popped))
          ELSE IF Pri = "up"
          THEN (IF Top.k = "gr" /\ s.m.on /\ Admitted(s) THEN Do(Popped, Claim("gr")) ELSE DropCand(Popped))
-         ELSE IF s.wins THEN DropCand(Popped) ELSE Do(Popped, Claim("dump")))
+         ELSE IF s.ses[s.m.pri].acc /\ Rule("same-side")
+         THEN (IF Top.i = s.m.pend THEN Do(Popped, Claim("dump")) ELSE Popped)
+         ELSE IF s.wins THEN DropCand([Popped EXCEPT !.barred = @ \/ (s.ses[s.m.pri].acc /\ Top.i = s.m.pend)])
+         ELSE Do(Popped, Claim("dump")))
 \* The primary went Idle while a candidate waits.
 Back ==
     /\ Doing("back") /\ Answers(s.m.pri)
@@ -218,6 +224,7 @@ EndPrimary ==
                 ELSE IF Top.k = "gr" THEN Exit(Fall(Popped, p, "gr"), p) ELSE Exit(Popped, p)
        IN Step("EndPrimary", IF ~may THEN DropCand(Popped)
              ELSE Do([y EXCEPT !.m.pri = s.m.pend, !.m.pend = 0, !.m.rst = FALSE, !.dumped = @ \/ (Top.k = "dump" /\ Pri = "up"),
+                                 !.early = @ \/ (Pri \in {"sent", "conf"} /\ s.ses[p].acc /\ s.ses[s.m.pend].as = 0 /\ ~s.ses[s.m.pend].lost),
                                  !.hollow = @ \/ LET c == s.ses[s.m.pend] IN c.lost /\ c.hold \notin {"reserved", "claimed"}],
                      <<Task("join", p, Top.k, 0)>>))
 Join ==   \* finish_inbound_promotion
@@ -264,10 +271,19 @@ Accept ==
             IF p = 0 THEN (IF s.m.kept = 0 THEN [fresh EXCEPT !.rib = Empty(n)] ELSE Inherit(fresh, n, s.m.kept))
             ELSE IF ~s.m.on THEN Popped
             ELSE IF ~Alive(s, p) \/ Pri = "idle" THEN Do(Popped, <<Task("drain", 0, "", 0), Task("recheck", p, "", 0)>>)
-            ELSE IF s.m.pend # 0 THEN Popped
+            ELSE IF s.m.pend # 0
+            THEN (IF Pri = "up" \/ s.ses[s.m.pend].st # "sent" THEN Popped
+                  ELSE IF ~Rule("renew-candidate") THEN [Popped EXCEPT !.barred = TRUE]
+                  ELSE LET y == DropCand(Popped) IN [y EXCEPT !.m.todo = Append(@, Task("beside", 0, Pri, 0))])
             ELSE IF Pri = "up" THEN (IF Admitted(s) THEN cand(TRUE) ELSE Popped)
             ELSE IF Pri = "conf" THEN Do(cand(FALSE), <<Task("resolve", 0, "dump", 0)>>)
             ELSE cand(FALSE))
+Beside ==   \* the new candidate, once the silent one is gone
+    /\ Doing("beside")
+    /\ LET n == New(s)
+           y == [Popped EXCEPT !.ses[n] = Spawn(s, "sent", "armed"), !.m.pend = n]
+       IN Step("Beside", IF s.m.pri = 0 \/ s.m.pend # 0 THEN Popped
+                         ELSE IF Top.k = "conf" THEN Do(y, <<Task("resolve", 0, "dump", 0)>>) ELSE y)
 Recheck ==   \* and the start of replace_with_inbound
     /\ Doing("recheck") /\ Free(s) /\ Answers(s.m.pri)
     /\ LET n == New(s) p == Top.i
@@ -316,7 +332,7 @@ Command(i) ==
               [] OTHER -> LET y == [x EXCEPT !.ses[i].stop = FALSE] IN
                           IF Range /\ s.ses[i].st = "idle" /\ Rule("remove-enabled") THEN Note(y, "idle", i, 0) ELSE y)
 Dials(x, i) == x.ses[i].st = "idle" /\ ~x.ses[i].stop /\ ~Range
-Dial(i) == Dials(s, i) /\ Step("Dial", [s EXCEPT !.ses[i].st = "dial"])
+Dial(i) == Dials(s, i) /\ Step("Dial", [s EXCEPT !.ses[i].st = "dial", !.ses[i].acc = FALSE])
 Connect(i) == s.ses[i].st = "dial" /\ Step("Connect", [s EXCEPT !.ses[i].st = "sent"])
 Open(i) ==
     /\ s.ses[i].st = "sent"
@@ -372,10 +388,10 @@ Init ==
                    kept |-> 0, todo |-> <<>>, def |-> <<>>],
             notes |-> <<>>, full |-> FALSE, wins |-> wins,
             rib |-> [Empty(1) EXCEPT !.reg = 1, !.by = 1],
-            dumped |-> FALSE, hollow |-> FALSE, lost |-> FALSE]
+            dumped |-> FALSE, barred |-> FALSE, early |-> FALSE, hollow |-> FALSE, lost |-> FALSE]
 
 Manager == \/ Drain \/ Notice \/ Resolve \/ Back \/ Sync \/ Take \/ EndPrimary \/ Join \/ Quiesce \/ Learn
-           \/ Remove \/ Retain \/ Accept \/ Recheck \/ Begin \/ Release
+           \/ Remove \/ Retain \/ Accept \/ Beside \/ Recheck \/ Begin \/ Release
 Work == \/ Manager \/ Room \/ Deferred
         \/ \E i \in Ids : Command(i) \/ Dial(i) \/ Announce(i) \/ Verdict(i) \/ Deliver(i)
 Others == \/ NoAnswer \/ Arrive \/ Disable \/ Enable \/ EditInPlace \/ EditAndReset \/ Fill \/ Expire
@@ -392,6 +408,8 @@ Quiet == /\ s.m.todo = <<>> /\ s.notes = <<>> /\ s.m.def = <<>> /\ ~s.full
 OneSpeaks == \A i \in Ids : s.ses[i].st = "up" => i = s.m.pri
 KeepsEstablished == ~s.dumped
 KeepsPrimary == ~s.hollow
+TakesNewer == ~s.barred
+WaitsForOpen == ~s.early
 Retained == ~s.lost
 NoReturn == s.rib.reg \notin s.rib.past
 RunsSettings == Pri = "up" => s.ses[s.m.pri].cfg = s.m.cfg
