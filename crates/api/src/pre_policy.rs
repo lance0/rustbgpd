@@ -218,11 +218,11 @@ pub(crate) fn dry_run_page(page: PrePolicyPage) -> rustbgpd_rib::RoutePage {
 
 /// Where the next page starts, bound to the store the page came from: after a
 /// session reset the same position belongs to another listing.
-fn encode_page_key(store: u64, key: &ImportDecisionKey) -> String {
+pub(crate) fn encode_page_key(store: u64, key: &ImportDecisionKey) -> String {
     format!("{store}@{}", encode_rejected_route_page_key(key))
 }
 
-fn decode_page_key(value: &str) -> Result<(u64, ImportDecisionKey), Status> {
+pub(crate) fn decode_page_key(value: &str) -> Result<(u64, ImportDecisionKey), Status> {
     let invalid = || Status::invalid_argument("invalid page_token");
     let (store, key) = value.split_once('@').ok_or_else(invalid)?;
     let store = store.parse().map_err(|_| invalid())?;

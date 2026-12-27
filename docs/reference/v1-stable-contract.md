@@ -657,7 +657,8 @@ These meanings are part of the inventoried RPC contract:
   on each row and list page. A missing sent count is not zero. A partial
   page excludes retention-only neighbors from its rows and total.
 - `GetHealth`: `healthy=true` means the core snapshot was obtained, not that
-  every session or the dataplane is healthy. `active_peers` counts
+  every session or the dataplane is healthy. `total_routes` counts selected
+  routes across all Loc-RIB families at the last complete view. `active_peers` counts
   configured peers whose session reports `Established`, from the state each
   session publishes on every FSM transition rather than a per-session query;
   a session that has ended is not counted. Core snapshot failure returns an

@@ -2752,6 +2752,10 @@ fn build_session_state_on_change(
     let SessionEvent::Lifecycle(event) = event else {
         return None;
     };
+    // A pending collision does not change the managed neighbor's state.
+    if event.session_role.as_deref() == Some("inbound_candidate") {
+        return None;
+    }
     let peer = PeerKey::new(
         event.peer,
         Some(PeerKey::label_interface(event.peer_label.as_deref()).to_string()),
@@ -6823,6 +6827,32 @@ mod tests {
                 reason: "gNMI test event".to_string(),
             },
         ))
+    }
+
+    #[test]
+    fn on_change_ignores_pending_collision_candidates() {
+        let plan = parse_subscription_list(&stream_on_change_list(neighbor_session_state_path(
+            "10.0.0.2",
+        )))
+        .unwrap();
+        let mut event = session_event(
+            crate::peer_types::SessionLifecycleEventType::StateChanged,
+            Some(SessionState::OpenConfirm),
+        );
+        let SessionEvent::Lifecycle(row) = Arc::get_mut(&mut event).unwrap() else {
+            unreachable!()
+        };
+        row.session_role = Some("inbound_candidate".into());
+        assert!(build_session_state_on_change(&plan, &event).is_none());
+        let SessionEvent::Lifecycle(row) = Arc::get_mut(&mut event).unwrap() else {
+            unreachable!()
+        };
+        row.session_role = Some("primary".into());
+        row.old_state = None;
+        assert!(matches!(
+            build_session_state_on_change(&plan, &event),
+            Some(SessionStateObservation::Update(_))
+        ));
     }
 
     fn live_service(peers: Vec<PeerInfo>) -> (GnmiService, broadcast::Sender<Arc<SessionEvent>>) {

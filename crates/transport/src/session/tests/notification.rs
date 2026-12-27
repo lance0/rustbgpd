@@ -805,6 +805,8 @@ async fn locally_sent_notification_events_report_direct_and_hard_reset_shutdown_
     ] {
         let expected_subcode = notification.subcode;
         let mut session = make_test_session(65001, 65002);
+        let (client, _peer) = connected_stream_pair().await;
+        session.test_install_stream(client);
         let (event_tx, mut event_rx) = mpsc::channel(2);
         session.session_event_tx = Some(event_tx);
 

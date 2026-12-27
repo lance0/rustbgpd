@@ -1702,7 +1702,14 @@ fn interleaved_export(shape: Shape, two_gates: bool) {
             vec![route(controlled(), SOURCE2, 50, false)],
         );
         reset();
+        let evals = |manager: &RibManager| {
+            manager
+                .export_policy_for(ip(TARGET))
+                .map(|chain| chain.hit_counters().evals())
+        };
+        let before = evals(&manager);
         let (ranks, _) = explain_ranks_and_adj_rib_out(&mut manager, ip(TARGET), v4(controlled()));
+        assert_eq!(evals(&manager), before);
         assert!(AFTER_ADVERTISE_POLICY.take().is_none());
         assert!(ranks.is_empty(), "{ranks:?}");
     }

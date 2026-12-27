@@ -482,7 +482,8 @@ pager executable, it writes the same rendered bytes directly; other pager
 startup failures and unsuccessful exits are errors.
 
 `rib received <addr> --rejected` reads a bounded per-peer retention buffer, not
-a guaranteed complete history of rejected routes. Plain-text output reports
+a guaranteed complete history of rejected routes. If the session resets during
+a paged listing, run the command again to read the new session. Plain-text output reports
 incomplete or unknown completeness with these warnings (using three evictions
 as a concrete nonzero example):
 

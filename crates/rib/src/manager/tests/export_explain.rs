@@ -2624,6 +2624,86 @@ fn add_path_explain_reports_exact_export_rejection_after_wire_empties() {
     );
 }
 
+#[tokio::test]
+async fn vpn_and_labeled_add_path_explain_refuses_an_absent_route() {
+    for limit in [1, 2] {
+        assert_absent_add_path_explain_refused(limit).await;
+    }
+}
+
+async fn assert_absent_add_path_explain_refused(limit: u32) {
+    let (tx, rx) = mpsc::channel(8);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+    let target = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let (out, _rx) = mpsc::channel(8);
+    let mut up = registration_with_sender(target, 0, out);
+    let RibUpdate::PeerUp {
+        sendable_families,
+        add_path_send_families,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *sendable_families = [vpn_sendable(), labeled_sendable()].concat();
+    *add_path_send_families = add_path_limits(sendable_families.clone(), limit);
+    tx.send(up).await.unwrap();
+    let vpn = make_vpn_rib_route(Ipv4Addr::new(10, 0, 0, 1), 7, 100, 100);
+    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 7, 0), 24));
+    for rd in [Some(vpn.nlri.route_distinguisher), None] {
+        let (reply, result) = oneshot::channel();
+        tx.send(RibUpdate::ExplainAdvertisedRoute {
+            peer: target,
+            prefix,
+            rd,
+            labeled: rd.is_none(),
+            source: None,
+            reply,
+        })
+        .await
+        .unwrap();
+        let result = result.await.unwrap();
+        assert!(
+            matches!(&result, Err(crate::update::ExplainAdvertisedRouteError::FailedPrecondition(reason)) if reason.contains("Add-Path")),
+            "{result:?}"
+        );
+    }
+    drop(tx);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn peer_best_path_explain_leaves_live_export_hits_alone() {
+    let (tx, rx) = mpsc::channel(8);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let roster = manager.export_roster();
+    let handle = tokio::spawn(manager.run());
+    let target = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let source = Ipv4Addr::new(10, 0, 0, 1);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24);
+    let _rx = add_path_explain_peer_up(&tx, target, 2, Some(deny_prefix_chain(prefix))).await;
+    tx.send(registering_peer_up(peer_v4(source), 0))
+        .await
+        .unwrap();
+    tx.send(super::lifecycle::test_routes_received(
+        peer_v4(source),
+        vec![make_route(prefix, source)],
+    ))
+    .await
+    .unwrap();
+    let before = published_export_rows(&tx, &roster, Some(target)).await;
+    assert_eq!(before[0].evals, 1);
+    let answer = query_explain_best_path_for_peer(&tx, Prefix::V4(prefix), target)
+        .await
+        .unwrap();
+    assert!(answer.best.is_some());
+    let after = published_export_rows(&tx, &roster, Some(target)).await;
+    assert_eq!(after[0].evals, before[0].evals);
+    drop(tx);
+    handle.await.unwrap();
+}
+
 /// VPN and labeled explains name the interface of the source neighbor: two
 /// sources share one link-local address and each announces its own keys.
 #[tokio::test]

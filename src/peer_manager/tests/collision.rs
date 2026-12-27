@@ -90,7 +90,7 @@ async fn collision_notifications_flush_ready_lifecycle_events_first() {
             role: rustbgpd_transport::SessionRole::Primary,
             peer_addr: addr,
             peer_asn: None,
-            old: SessionState::Established,
+            old: Some(SessionState::Established),
             new: SessionState::Idle,
             teardown_cause: Some("closed without NOTIFICATION".to_string()),
         })
@@ -1553,7 +1553,7 @@ async fn peer_presence_dynamic_inbound_added_then_back_to_idle_removed_fifo() {
     mgr.publish_state_lifecycle_event(
         &key(peer_addr),
         rustbgpd_transport::SessionRole::Primary,
-        SessionState::Idle,
+        Some(SessionState::Idle),
         SessionState::Connect,
         None,
     );
@@ -2316,6 +2316,20 @@ async fn inbound_candidate_held_while_primary_active_is_promoted() {
         managed.handle().query_state().await.unwrap().fsm_state,
         SessionState::Established,
         "the promoted inbound session consumes the buffered KEEPALIVE"
+    );
+    mgr.drain_ready_session_lifecycle_notifications();
+    let primary: Vec<_> = mgr
+        .session_event_history
+        .iter()
+        .filter(|event| event.session_role.as_deref() == Some("primary"))
+        .filter_map(|event| event.new_state.map(|state| (event.old_state, state)))
+        .collect();
+    assert!(
+        primary.ends_with(&[
+            (None, SessionState::OpenConfirm),
+            (Some(SessionState::OpenConfirm), SessionState::Established),
+        ]),
+        "{primary:?}"
     );
 }
 
@@ -3597,7 +3611,7 @@ fn queue_state_changed(mgr: &PeerManager, session_id: u64, peer_addr: IpAddr) {
                 role: rustbgpd_transport::SessionRole::Primary,
                 peer_addr,
                 peer_asn: None,
-                old: SessionState::Idle,
+                old: Some(SessionState::Idle),
                 new: SessionState::Connect,
                 teardown_cause: None,
             },

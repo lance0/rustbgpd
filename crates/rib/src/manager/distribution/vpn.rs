@@ -993,6 +993,7 @@ impl RibManager {
                 self.loc_rib.recompute_vpn(*key, candidates.into_iter())
             };
             if changed {
+                self.selection_readiness_checkpoint();
                 changed_keys.insert(*key);
                 if self.bmp_tx.is_some() {
                     let (pdu, path_status) = match self.loc_rib.get_vpn(key) {

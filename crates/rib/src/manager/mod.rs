@@ -4295,7 +4295,7 @@ impl RibManager {
     }
 
     /// Selection retains exclusive actor ownership and its existing gate/EoR
-    /// order. Only its dedicated readiness lane can observe completed unicast
+    /// order. Only its dedicated readiness lane can observe completed route
     /// mutations; replacement owners continue to use their frozen count.
     fn with_selection_readiness<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
         with_executor_handoff(|| self.with_readiness_owner(std::time::Duration::ZERO, true, work))
@@ -4315,6 +4315,15 @@ impl RibManager {
         );
         let installed = self.begin_readiness_owner_kind(age, ReadinessOwnerKind::PeerTeardown);
         let result = work(self);
+        // An enclosing replacement freezes its count during selection. Once
+        // teardown finishes, its next checkpoint must see the completed view.
+        if !installed && let Some(owner) = &self.replacement_readiness {
+            owner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .count = self.completed_loc_rib_count();
+        }
         self.finish_readiness_owner(installed);
         result
     }
@@ -5233,7 +5242,7 @@ impl RibManager {
 
     fn completed_loc_rib_count(&self) -> usize {
         self.release_readiness_count
-            .unwrap_or_else(|| self.loc_rib.len())
+            .unwrap_or_else(|| self.loc_rib.total_best_routes())
     }
 
     /// Compatibility boundary for snapshot reads. The page opt-in covers its

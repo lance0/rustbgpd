@@ -2070,7 +2070,7 @@ mod tests {
             let pending = Arc::clone(&pending);
             move |stage| {
                 if let Some(mut reply) = pending.lock().unwrap().take() {
-                    assert_eq!(reply.try_recv().unwrap().unwrap(), 1);
+                    assert_eq!(reply.try_recv().unwrap().unwrap(), 202);
                     observed.store(true, Ordering::SeqCst);
                 }
                 if stage == "flowspec_dependencies" && !sent.swap(true, Ordering::SeqCst) {

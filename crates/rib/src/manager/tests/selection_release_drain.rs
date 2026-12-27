@@ -1144,6 +1144,27 @@ fn timer_releases(manager: &mut RibManager, families: &[(Afi, Safi)]) {
     }
 }
 
+#[test]
+fn health_counts_every_completed_family_during_and_after_release() {
+    let (mut manager, _receivers) = mixed();
+    timer_releases(&mut manager, &[FLOWSPEC]);
+    assert_eq!(manager.completed_loc_rib_count(), 5);
+    // Keep enough unicast work to cross a readiness checkpoint.
+    receive(
+        &mut manager,
+        &(3..20).map(|i| (i, 100)).collect::<Vec<_>>(),
+        &[],
+    );
+    let transitions = manager.selection_deferral.as_ref().unwrap().expire();
+    manager.apply_selection_deferral_transitions(transitions, "Selection_Deferral_Timer expired");
+    assert_eq!(manager.release_readiness_count, Some(5));
+    let (reply, mut count) = oneshot::channel();
+    manager.handle_query_loc_rib_count(reply);
+    assert_eq!(count.try_recv().unwrap(), 5);
+    drain_unicast_release(&mut manager);
+    assert_eq!(manager.completed_loc_rib_count(), 25);
+}
+
 /// What one mixed receiver's session has written, per family.
 #[derive(Default)]
 struct MixedWire {

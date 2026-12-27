@@ -278,6 +278,7 @@ impl RibManager {
                 .inspect(|_| checkpoint())
                 .filter_map(|rib| rib.get_rtc(key));
             if self.loc_rib.recompute_rtc(key.clone(), candidates) {
+                self.selection_readiness_checkpoint();
                 changed_keys.insert(key.clone());
             }
         }

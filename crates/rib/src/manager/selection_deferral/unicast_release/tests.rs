@@ -89,7 +89,7 @@ fn insert_paths(manager: &mut RibManager, route: &Route, count: u32) {
 
 // Start with the inventory already collected, fixing the key order for each poll assertion.
 fn enqueue_walk(manager: &mut RibManager, afi: Afi, keys: &[Prefix], discards: u16) {
-    manager.release_readiness_count = Some(manager.loc_rib.len());
+    manager.release_readiness_count = Some(manager.loc_rib.total_best_routes());
     manager.set_owed_release_open((afi, Safi::Unicast), true);
     let walk = Walk {
         inventory: manager.unicast_release_inventory(afi),

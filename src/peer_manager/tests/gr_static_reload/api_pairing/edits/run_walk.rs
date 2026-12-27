@@ -976,19 +976,23 @@ impl Walk {
                 .await
                 .map_err(|error| format!("a command was lost: {error}"))?;
         }
-        let started = std::time::Instant::now();
+        let mut waited = Duration::ZERO;
         let mut agreed = 0;
         loop {
+            let started = std::time::Instant::now();
             for _ in 0..20 {
                 tokio::task::yield_now().await;
             }
             let views = self.views().await;
+            // If the process was stopped meanwhile, the daemon had no time to
+            // settle either, so one round counts for at most this long.
+            waited += started.elapsed().min(Duration::from_millis(100));
             let seen =
                 (views.iter()).flat_map(|views| self.worlds.iter().filter_map(|w| w.seen(views)));
             let worlds = unique(seen);
             if worlds.is_empty() {
                 agreed = 0;
-                if started.elapsed() > self.settles {
+                if waited > self.settles {
                     let mut error = format!("at second {}, reported:\n", self.now);
                     match &views {
                         Ok(views) => {

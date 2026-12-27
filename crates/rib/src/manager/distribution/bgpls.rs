@@ -269,6 +269,7 @@ impl RibManager {
                 .inspect(|_| checkpoint())
                 .filter_map(|rib| rib.get_bgpls(key));
             if self.loc_rib.recompute_bgpls(key.clone(), candidates) {
+                self.selection_readiness_checkpoint();
                 changed_keys.insert(key.clone());
             }
         }

@@ -1847,7 +1847,7 @@ impl BgpMetrics {
         let notifications_sent = PeerCounterVec::new(
             Opts::new(
                 "bgp_notifications_sent_total",
-                "Total BGP NOTIFICATION messages sent",
+                "Total BGP NOTIFICATION messages accepted by the writer, not completed writes",
             ),
             &["peer", "code", "subcode"],
         )
@@ -1863,7 +1863,7 @@ impl BgpMetrics {
         .expect("valid metric definition");
 
         let messages_sent = PeerCounterVec::new(
-            Opts::new("bgp_messages_sent_total", "Total BGP messages sent by type"),
+            Opts::new("bgp_messages_sent_total", "Total BGP messages queued by type, including periodic KEEPALIVE write attempts; not completed writes"),
             &["peer", "type"],
         )
         .expect("valid metric definition");

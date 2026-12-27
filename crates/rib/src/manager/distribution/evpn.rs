@@ -1013,6 +1013,7 @@ impl RibManager {
             if self.loc_rib.recompute_evpn(*key, candidates.into_iter()) {
                 self.publish_evpn_winner_change(key, previous_best);
                 changed_keys.insert(*key);
+                self.selection_readiness_checkpoint();
             }
         }
     }

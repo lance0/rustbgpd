@@ -726,14 +726,16 @@ message NeighborState {
   // Present (including zero) only for a completed RIB observation.
   optional uint64 prefixes_sent = 5;
   // UPDATE messages received from / sent to this neighbor, End-of-RIB
-  // included. Daemon-lifetime per neighbor (address and interface): the
+  // included. Sent counts writer queue admission, not completed writes.
+  // Daemon-lifetime per neighbor (address and interface): the
   // count persists across session resets and re-establishment, including on
   // a replacement session, and is cleared only by daemon restart or neighbor
   // deletion. A reconfigure keeps it.
   uint64 updates_received = 6;
   uint64 updates_sent = 7;
   // NOTIFICATION messages received from / sent to this neighbor, all codes:
-  // the events bgp_notifications_{received,sent}_total count. Daemon-lifetime
+  // the events bgp_notifications_{received,sent}_total count. Sent counts
+  // writer queue admission, not completed writes. Daemon-lifetime
   // per neighbor (address and interface), persisting across session resets
   // and replacement sessions; cleared only by daemon restart or neighbor
   // deletion.
@@ -778,7 +780,8 @@ message NeighborState {
   // may change. Compare membership with update_group_comparison instead.
   string update_group = 22;
   // Total BGP messages received/sent, all types (OPEN, KEEPALIVE,
-  // UPDATE, NOTIFICATION, ROUTE-REFRESH). Mirrors the
+  // UPDATE, NOTIFICATION, ROUTE-REFRESH). Sent counts writer queue admission
+  // or, for periodic KEEPALIVEs, write attempts, not completed writes. Mirrors the
   // bgp_messages_{received,sent}_total telemetry counters: values are
   // daemon-lifetime and persist across session flaps, matching the
   // classic "show ip bgp summary" MsgRcvd/MsgSent semantics (cleared
@@ -2131,7 +2134,8 @@ message ListRejectedRoutesRequest {
   // next_page_token of the previous page; empty for the first page. Opaque and
   // process-local; binds the requested peer_address so a malformed, tampered,
   // or cross-peer token returns INVALID_ARGUMENT. page_size may change between
-  // pages.
+  // pages. If the session resets or is replaced, a continuation against the
+  // new store returns ABORTED. Restart the listing from the first page.
   string page_token = 3;
 }
 
@@ -3029,6 +3033,8 @@ enum ExplainDecision {
   EXPLAIN_DECISION_UNSUPPORTED_FAMILY = 4;
 }
 
+// VPN and labeled unicast return FAILED_PRECONDITION when the requested
+// family uses Add-Path send: the export ladder describes a single best path.
 message ExplainAdvertisedRouteRequest {
   // A neighbor whose session is down returns NOT_FOUND, like an unknown one.
   string peer_address = 1;
@@ -3852,8 +3858,9 @@ message SessionEvent {
   reserved "timestamp";
   // Lowercase BGP FSM state names from the transport layer (`idle`, `connect`,
   // `active`, `open_sent`, `open_confirm`, `established`). PeerAdded has
-  // empty old_state and `idle` new_state; PeerRemoved and peer
-  // enable/disable events leave both empty.
+  // empty old_state and `idle` new_state. A promotion snapshot has empty
+  // old_state and the new primary's current state, even before the OPEN.
+  // PeerRemoved and peer enable/disable events leave both empty.
   string old_state = 4;
   string new_state = 5;
   // `primary` for the managed peer session, `inbound_candidate` for a
@@ -3887,7 +3894,8 @@ message NotificationEvent {
   // 3 was the decimal-string Unix-seconds timestamp; use timestamp_unix_ms.
   reserved 3;
   reserved "timestamp";
-  // "sent" or "received".
+  // "sent" means the writer accepted the frame, not that the write completed.
+  // "received" means the peer sent us a NOTIFICATION.
   string direction = 4;
   // BGP NOTIFICATION error code and subcode (RFC 4271 section 4.5).
   uint32 code = 5;
@@ -6009,6 +6017,7 @@ message HealthResponse {
   // state each session publishes on every FSM transition (no per-session
   // query). A session that has ended is not counted.
   uint32 active_peers = 3;
+  // Best routes across all families in the last completed Loc-RIB view.
   uint32 total_routes = 4;
   // Daemon package version (e.g. "0.50.0"). Empty when answered by a
   // daemon predating the field.

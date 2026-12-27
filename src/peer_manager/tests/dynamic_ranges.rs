@@ -1015,7 +1015,7 @@ async fn dynamic_peer_open_received_updates_remote_asn_and_metric_without_state_
         role: rustbgpd_transport::SessionRole::Primary,
         peer_addr: addr,
         peer_asn: Some(65099),
-        old: SessionState::OpenConfirm,
+        old: Some(SessionState::OpenConfirm),
         new: SessionState::Established,
         teardown_cause: None,
     });

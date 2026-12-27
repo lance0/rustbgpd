@@ -32,7 +32,7 @@ use crate::connect_info::RustbgpdTcpStream;
 use crate::control_service::{ControlService, MrtTriggerTx};
 use crate::credentials::CredentialStore;
 use crate::credentials::PinnedCredentialGeneration;
-pub use crate::event_service::WatchEventSlots;
+pub use crate::event_service::{BridgeEvents, WatchEventSlots};
 use crate::event_service::{DataplaneEventBroadcaster, EventService, dataplane_event_broadcaster};
 use crate::evpn_service::{
     BumEnforcementSnapshotFn, DuplicateMacClearFn, EthernetSegmentDrainReasonsFn,
@@ -1403,13 +1403,13 @@ pub struct ServeConfig {
     /// Live ADR-0061 per-route FIB dataplane event source. This is
     /// separate from the aggregate dataplane poller so route events
     /// are not delayed by snapshot polling.
-    pub dataplane_route_events: Option<tokio::sync::broadcast::Sender<crate::proto::BgpEvent>>,
+    pub dataplane_route_events: Option<BridgeEvents>,
     /// Live snapshot reader for ADR-0067 single-hop and multihop BFD session state.
     /// Returns an empty list when no BFD sessions are configured or off Linux.
     pub bfd_session_snapshot: crate::bfd_service::BfdSessionSnapshotFn,
     /// Live ADR-0067 BFD session-event source (state transitions) for the
     /// unified `WatchEvents` stream. `None` disables the BFD event stream.
-    pub bfd_events: Option<tokio::sync::broadcast::Sender<crate::proto::BgpEvent>>,
+    pub bfd_events: Option<BridgeEvents>,
 }
 
 /// Resolved gRPC listener configuration.
@@ -2198,9 +2198,9 @@ async fn run_tcp_listener(
     runtime_config_lock: RuntimeConfigCoordinator,
     runtime_config_settlement: RuntimeConfigSettlementWatchdog,
     daemon_gate: DaemonGate,
-    dataplane_route_events: Option<tokio::sync::broadcast::Sender<crate::proto::BgpEvent>>,
+    dataplane_route_events: Option<BridgeEvents>,
     bfd_session_snapshot: crate::bfd_service::BfdSessionSnapshotFn,
-    bfd_events: Option<tokio::sync::broadcast::Sender<crate::proto::BgpEvent>>,
+    bfd_events: Option<BridgeEvents>,
     watch_slots: WatchEventSlots,
     dataplane_events: DataplaneEventBroadcaster,
     shutdown_rx: watch::Receiver<bool>,
@@ -2543,9 +2543,9 @@ async fn run_uds_listener(
     runtime_config_lock: RuntimeConfigCoordinator,
     runtime_config_settlement: RuntimeConfigSettlementWatchdog,
     daemon_gate: DaemonGate,
-    dataplane_route_events: Option<tokio::sync::broadcast::Sender<crate::proto::BgpEvent>>,
+    dataplane_route_events: Option<BridgeEvents>,
     bfd_session_snapshot: crate::bfd_service::BfdSessionSnapshotFn,
-    bfd_events: Option<tokio::sync::broadcast::Sender<crate::proto::BgpEvent>>,
+    bfd_events: Option<BridgeEvents>,
     watch_slots: WatchEventSlots,
     dataplane_events: DataplaneEventBroadcaster,
     shutdown_rx: watch::Receiver<bool>,

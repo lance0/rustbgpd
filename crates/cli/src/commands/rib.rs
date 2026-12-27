@@ -2236,8 +2236,8 @@ fn print_explain_candidates(resp: &ExplainBestPathResponse) -> Result<(), CliErr
     }
 
     outln!()?;
-    let peer_scoped = !resp.peer_address.is_empty();
-    if peer_scoped {
+    let show_path_ids = !resp.peer_address.is_empty() && resp.add_path_send_max > 0;
+    if show_path_ids {
         outln!(
             "{:<18} {:<18} {:<22} {:<26} {:<8} {:<10} Adv-PathID",
             "Peer",
@@ -2261,7 +2261,7 @@ fn print_explain_candidates(resp: &ExplainBestPathResponse) -> Result<(), CliErr
     }
     for c in &resp.candidates {
         let Some(r) = &c.route else { continue };
-        if peer_scoped {
+        if show_path_ids {
             let advert = if c.advertised_path_id == 0 {
                 "(filtered)".to_string()
             } else {

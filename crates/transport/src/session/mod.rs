@@ -550,6 +550,8 @@ pub(crate) struct PeerSession {
     /// KEEPALIVE and further input wait in `OpenConfirm` for `PeerManager`'s
     /// verdict, so a collision loser never reaches Established.
     collision_hold: fsm::CollisionHold,
+    /// The current FSM state was successfully queued in the primary role.
+    primary_state_reported: bool,
     /// Bounds the `OpenConfirm` wait for a collision verdict that never comes.
     collision_verdict_timer: Option<Pin<Box<Sleep>>>,
     /// An unpromoted inbound candidate fell to Idle, so its accepted
@@ -1851,7 +1853,7 @@ impl PeerSession {
                         && let Err(error) = notify_tx.send_max_prefix_warning(
                             SessionNotification::MaxPrefixWarning {
                                 session_id: self.session_identity.id,
-                                role: self.session_identity.role,
+                                role: self.event_role(),
                                 peer_addr: self.peer_ip,
                                 family: scope.family_label(),
                                 stage: scope.stage(),
@@ -3275,6 +3277,7 @@ impl PeerSession {
             } else {
                 fsm::CollisionHold::Released
             },
+            primary_state_reported: false,
             collision_verdict_timer: None,
             collision_candidate_lost: false,
             inbound_gtsm_gate_pending,
@@ -3798,6 +3801,22 @@ impl PeerSession {
         }
     }
 
+    /// The writer accepted the frame. This does not imply a completed write.
+    fn record_queued_notification(&self, msg: &Message, shutdown_reason: Option<String>) {
+        let Message::Notification(notif) = msg else {
+            unreachable!("constructed as notification");
+        };
+        self.emit_notification_event(SessionNotificationDirection::Sent, notif, shutdown_reason);
+        self.config.neighbor_counters.record_notification_sent();
+        self.metrics.record_notification_sent(
+            &self.peer_label,
+            &notif.code.as_u8().to_string(),
+            &notif.subcode.to_string(),
+        );
+        self.metrics
+            .record_message_sent(&self.peer_label, "notification");
+    }
+
     pub(super) fn emit_notification_event(
         &self,
         direction: SessionNotificationDirection,
@@ -3810,8 +3829,9 @@ impl PeerSession {
 
         let event = SessionNotificationEvent {
             session_id: self.session_identity.id,
-            role: self.session_identity.role,
+            role: self.event_role(),
             peer_addr: self.peer_ip,
+            peer_interface: self.config.peer_interface.clone(),
             direction,
             code: notification.code.as_u8(),
             subcode: notification.subcode,
@@ -3862,7 +3882,7 @@ impl PeerSession {
     /// - counter `bgp_send_hold_expirations_total{peer}`;
     /// - BMP Peer Down reason 2 (local close, no NOTIFICATION) with FSM
     ///   event code 29 (`SendHoldTimer_Expires`, RFC 9687 §4.2);
-    /// - an operator event carrying BGP error code 8 / subcode 0
+    /// - a session-lost reason carrying BGP error code 8 / subcode 0
     ///   ("Send Hold Timer Expired", RFC 9687 §5) — the §4.3 required
     ///   error log in event-history form. No NOTIFICATION is put on the
     ///   wire: the socket is not draining and §4.3 only permits one when
@@ -3979,25 +3999,19 @@ impl PeerSession {
                 ));
                 self.session_telemetry_metric_lease
                     .latch_down_reason(SessionDownReason::LocalNoNotification);
-                if pending_outbound_cause.is_none() {
-                    self.record_transport_cause(format!(
-                        "send hold timer expired after {}s (RFC 9687)",
-                        limit.as_secs()
-                    ));
-                }
-                self.emit_notification_event(
-                    SessionNotificationDirection::Sent,
-                    &NotificationMessage {
-                        code: NotificationCode::SendHoldTimerExpired,
-                        subcode: 0,
-                        data: Bytes::new(),
-                    },
-                    Some(format!(
-                        "send hold timer ({}s) expired; session terminated locally without \
-                         sending a NOTIFICATION (RFC 9687 §4.3)",
-                        limit.as_secs()
-                    )),
+                let expiry = format!(
+                    "send hold timer expired after {}s (RFC 9687, 8/0)",
+                    limit.as_secs()
                 );
+                if let Some(first) = pending_outbound_cause {
+                    // Keep the Cease/8 root cause in last_error. The loss row
+                    // also reports why the writer closed without delivery.
+                    let cause = self.teardown_cause.get_or_insert_with(|| first.to_string());
+                    cause.push_str("; ");
+                    cause.push_str(&expiry);
+                } else {
+                    self.record_transport_cause(expiry);
+                }
             }
             Ok(Err(writer::WriterExit::TornDown)) => {
                 // Local hard teardown: the writer discarded the bulk backlog,
