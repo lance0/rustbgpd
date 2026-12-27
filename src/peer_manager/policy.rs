@@ -1501,16 +1501,17 @@ enum ValidationPass {
 pub(super) async fn refresh_validation_dependent(
     peer_key: &PeerKey,
     target: super::lifecycle::SoftResetTarget,
-    owed: &tokio::sync::Notify,
+    owed: &rustbgpd_transport::OwedImportRefresh,
     families: Vec<(rustbgpd_wire::Afi, rustbgpd_wire::Safi)>,
     dependency: ImportValidationDependency,
 ) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + PEER_POLICY_UPDATE_TIMEOUT;
+    let every_family = families.is_empty();
     let Err(failure) = target.send(families, Some(deadline)).await else {
         return Ok(());
     };
     if failure.unanswered == Some(super::lifecycle::Unanswered::Withdrawn) {
-        owed.notify_one();
+        owed.ask(every_family);
     }
     let error = failure.error;
     warn!(
@@ -6590,9 +6591,10 @@ impl PeerManager {
             let Ok(target) = self.soft_reset_target(peer_key) else {
                 continue;
             };
-            let handle = self.peers[peer_key].handle();
-            let commands = handle.commands_sender();
-            let owed = handle.owed_import_refresh();
+            let managed = &self.peers[peer_key];
+            let commands = managed.handle().commands_sender();
+            let owed = managed.handle().owed_import_refresh();
+            let pending_refresh = managed.pending_refresh;
             let peer = peer_key.clone();
             passes.push(async move {
                 match rustbgpd_transport::PeerHandle::query_state_outcome_with(
@@ -6621,7 +6623,7 @@ impl PeerManager {
                         ValidationPass::NotEstablished
                     }
                     StateQueryOutcome::TimedOut => {
-                        owed.notify_one();
+                        owed.ask(pending_refresh);
                         ValidationPass::Unanswered
                     }
                 }
@@ -6771,7 +6773,7 @@ impl PeerManager {
                     Err(_elapsed) => {
                         // Also when the command got in: it may find the kept
                         // input incomplete, with nobody left to ask the peer.
-                        owed.notify_one();
+                        owed.ask(pending_refresh);
                         return ValidationPass::Unanswered;
                     }
                     Ok(None | Some(rustbgpd_transport::ImportRevalidation::NotEstablished)) => {

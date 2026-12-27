@@ -320,6 +320,40 @@ impl CommandTicket {
     }
 }
 
+/// See [`PeerHandle::owed_import_refresh`].
+#[derive(Debug, Default)]
+pub struct OwedImportRefresh {
+    wake: Notify,
+    every_family: AtomicBool,
+}
+
+impl OwedImportRefresh {
+    /// Fill the slot. `every_family` also refreshes every negotiated family
+    /// when the kept routes can be re-evaluated locally. That is for a policy
+    /// or dataset change whose own refresh is still owed: input kept for
+    /// validation lacks the routes that were rejected whatever their
+    /// validation state.
+    pub fn ask(&self, every_family: bool) {
+        if every_family {
+            self.every_family.store(true, Ordering::Release);
+        }
+        self.wake.notify_one();
+    }
+
+    /// Wait until the slot is filled, and empty it. Returns `every_family`.
+    pub(crate) async fn asked(&self) -> bool {
+        self.wake.notified().await;
+        self.every_family.swap(false, Ordering::AcqRel)
+    }
+
+    /// Empty the slot. Returns its `every_family`, or `None` if it was empty.
+    #[must_use]
+    pub fn take(&self) -> Option<bool> {
+        let filled = std::pin::pin!(self.wake.notified()).enable();
+        filled.then(|| self.every_family.swap(false, Ordering::AcqRel))
+    }
+}
+
 /// Lossless notifications sent from a peer session to the `PeerManager` for
 /// TCP collision coordination.
 ///
@@ -2716,7 +2750,7 @@ pub struct PeerHandle {
     gr_retained_connection: RetainedConnectionState,
     established: EstablishedPublication,
     desired_graceful_shutdown: Arc<AtomicBool>,
-    owed_import_refresh: Arc<Notify>,
+    owed_import_refresh: Arc<OwedImportRefresh>,
 }
 
 /// Channel buffer size for peer commands.
@@ -3140,7 +3174,7 @@ impl PeerHandle {
         let publisher = EstablishedPublisher(established.clone());
         let desired_graceful_shutdown = Arc::new(AtomicBool::new(advertise_graceful_shutdown));
         let session_desired_gshut = Arc::clone(&desired_graceful_shutdown);
-        let owed_import_refresh = Arc::<Notify>::default();
+        let owed_import_refresh = Arc::<OwedImportRefresh>::default();
         let session_owed_refresh = Arc::clone(&owed_import_refresh);
         let span = peer_session_span(&config);
         let exit = SessionTaskExitNotice::new(
@@ -3344,7 +3378,7 @@ impl PeerHandle {
         let publisher = EstablishedPublisher(established.clone());
         let desired_graceful_shutdown = Arc::new(AtomicBool::new(advertise_graceful_shutdown));
         let session_desired_gshut = Arc::clone(&desired_graceful_shutdown);
-        let owed_import_refresh = Arc::<Notify>::default();
+        let owed_import_refresh = Arc::<OwedImportRefresh>::default();
         let session_owed_refresh = Arc::clone(&owed_import_refresh);
         let span = peer_session_span(&config);
         let exit = SessionTaskExitNotice::new(
@@ -4755,13 +4789,13 @@ impl PeerHandle {
     /// The slot that makes this session run its received routes through its
     /// import policy again when it next has a turn: locally with
     /// `[rpki] local_revalidation`, else as an inbound refresh of every
-    /// negotiated family. `notify_one` fills it. It is for a caller the
-    /// session is too busy to answer: it needs no room in the command queue,
-    /// waits for nothing, and holds one request however often it is filled.
-    /// A session that is not Established empties it and does nothing, since
-    /// its next connection sends every route anew.
+    /// negotiated family. [`OwedImportRefresh::ask`] fills it. It is for a
+    /// caller the session is too busy to answer: it needs no room in the
+    /// command queue, waits for nothing, and holds one request however often
+    /// it is filled. A session that is not Established empties it and does
+    /// nothing, since its next connection sends every route anew.
     #[must_use]
-    pub fn owed_import_refresh(&self) -> Arc<Notify> {
+    pub fn owed_import_refresh(&self) -> Arc<OwedImportRefresh> {
         Arc::clone(&self.owed_import_refresh)
     }
 
