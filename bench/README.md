@@ -29,6 +29,7 @@ An offline test or a reduced smoke does not replace a measured run.
 
 | Harness | Measures and launch | Quick check | CI coverage |
 | --- | --- | --- | --- |
+| [commands-at-size](commands-at-size/run.py) | CLI and read RPC cost, route delay, page coverage and optional mutations on a disposable loopback daemon; `python3 bench/commands-at-size/run.py` | Six peers by default; `--only 'walk\|snapshot'` selects page and subscription checks | Manual |
 | [evpn-load](evpn-load/README.md) | EVPN peer generators and Type 2 fanout over real sessions; `python3 bench/evpn-load/fanout.py` | Fanout: `--receivers 2 --routes 40 --churn-seconds 2` in the documented container | Crate built/tested through `--workspace` and `test_fanout.py`; no `fanout.py` run |
 | [netns-calibration](netns-calibration/README.md) | Pinned-kernel VM boundary and raw neighbour-event timing; `bench/netns-calibration/run-vm.sh` | `bash bench/tests/test-netns-calibration-vm.sh`; `raw_bridge_skew.py --plan PROFILE` previews a campaign | Offline parser/runner tests and shell checks; no VM boot |
 | [rrharness](scale/rrharness/README.md) | RIB-manager flood, churn, late join and recovery CPU/memory; `just bench-rrharness MODE ...` or `just bench-compare-rrharness BASE HEAD` | Small `flood 4 100 2 OUTPUT` shape; `recovery-memory` supports `--correctness-only` | Crate built/tested; comparator/control checks; no timed campaign |

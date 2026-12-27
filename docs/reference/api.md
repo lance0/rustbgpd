@@ -2986,16 +2986,20 @@ count fails with `NOT_FOUND` rather than reporting zero
 Exact-prefix filters use existing prefix lookups for Received, Best, and
 clean Advertised views; other predicates then examine only that prefix's
 candidate rows. Family-only first pages seek into the existing ordered
-indexes and read maintained family counts. The one remaining count walk is
-an update-group member's Advertised total, which visits that member's own
-export rejections. Ordering, filtered totals, and continuation-token rules are
-unchanged.
+indexes and read maintained family counts. For a clean update-group member,
+the Advertised count accounts for split horizon and export rejections using
+maintained counts.
 
-This is not a complete bound on RIB actor work. Member-local exclusions can
-still require scans, a cold Best index can require rebuilding, and dirty
-grouped Advertised baselines still scan their admitted rows. Filters without
-an exact prefix can also scan the selected scope.
-Pagination bounds the returned rows, not the work of every query.
+A page can still inspect the whole table. For example, if a member supplied
+nearly every route in its group, split horizon can leave just one row to
+return. Finding that row and checking for another can visit the whole group,
+even for `--count`. A cold Best index can require rebuilding, and dirty
+grouped Advertised baselines still scan their admitted rows.
+
+A community filter without an exact prefix scans the selected scope on
+**each page**, including for `--limit` and `--count`. The same applies to a
+prefix range such as `10.0.0.0/8` with `longer_prefixes`. A smaller page
+reduces response size but can increase total work for a complete walk.
 
 The same contract backs `rbgp rib --limit N`,
 `rbgp rib received PEER --limit N`, and

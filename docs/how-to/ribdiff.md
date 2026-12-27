@@ -180,10 +180,13 @@ Live-source limitations (also printed in every `diff advertised` report):
   Without `--family`, two empty tables count as equal only if the daemon
   reports at least one negotiated family for that peer.
 
-Memory is bounded by processing one peer at a time: live pages stream
-into that peer's route set as they arrive, and each peer's data is
-released once its diff folds into the report — the two full sides are
-never held simultaneously.
+The client reads the snapshot before fetching live routes. It builds one
+peer's live route set at a time and releases that peer's input after the
+comparison. It retains the remaining snapshot and **all differences** until
+it prints the report. `--detail` limits only the human output. JSON also
+needs space to build and format the complete report. For a large comparison,
+select fewer peers and lower `--max-routes`; the input limits are not memory
+limits.
 
 ## Snapshot format: `rbgp-ribsnap/2`
 
