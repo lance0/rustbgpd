@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Mutation proofs for publishable-crate semver derivation."""
 
+import http.client
 import io
 import json
 import unittest
 import urllib.error
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.check_semver_publishable_crates import (
     ContractError,
@@ -277,6 +278,14 @@ class PublishableCrateContractTests(unittest.TestCase):
     def test_registry_network_failure_fails_closed(self, urlopen) -> None:
         urlopen.side_effect = urllib.error.URLError("offline")
         with self.assertRaisesRegex(ContractError, "cannot query crates.io"):
+            registry_state("rustbgpd-rpki")
+
+    @patch("scripts.check_semver_publishable_crates.urllib.request.urlopen")
+    def test_registry_truncated_response_fails_closed(self, urlopen) -> None:
+        response = FakeResponse("")
+        response.read = Mock(side_effect=http.client.IncompleteRead(b"{", 9))
+        urlopen.return_value = response
+        with self.assertRaisesRegex(ContractError, "cannot query .*IncompleteRead"):
             registry_state("rustbgpd-rpki")
 
     @patch("scripts.check_semver_publishable_crates.urllib.request.urlopen")

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import sys
@@ -99,7 +100,7 @@ def registry_state(name: str) -> RegistryState:
         raise ContractError(
             f"crates.io sparse index returned HTTP {error.code} for {name}"
         ) from error
-    except (urllib.error.URLError, OSError) as error:
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
         reason = getattr(error, "reason", error)
         raise ContractError(
             f"cannot query crates.io sparse index for {name}: {reason}"

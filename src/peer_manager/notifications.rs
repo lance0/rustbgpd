@@ -1,4 +1,4 @@
-use rustbgpd_api::peer_types::PeerKey;
+use rustbgpd_api::peer_types::{PeerKey, SESSION_CRASH_LATCHED, SESSION_CRASHED_AT};
 use rustbgpd_transport::{
     PeerHandle, SessionIdentity, SessionLifecycleNotification, SessionNotification,
 };
@@ -418,13 +418,13 @@ impl PeerManager {
         let window_minutes = SESSION_CRASH_WINDOW.as_secs() / 60;
         let error = if latch {
             format!(
-                "session task crashed at unix time {unix_seconds} ({cause}), {count} times in \
-                 {window_minutes} minutes; peer latched disabled; run 'rbgp neighbor {selector} \
+                "{SESSION_CRASHED_AT}{unix_seconds} ({cause}), {count} times in \
+                 {window_minutes} minutes{SESSION_CRASH_LATCHED} run 'rbgp neighbor {selector} \
                  enable' to restart it"
             )
         } else {
             format!(
-                "session task crashed at unix time {unix_seconds} ({cause}); restarted, \
+                "{SESSION_CRASHED_AT}{unix_seconds} ({cause}); restarted, \
                  {count} of {SESSION_CRASH_LATCH} crashes in {window_minutes} minutes before \
                  the peer is latched disabled"
             )

@@ -1820,6 +1820,40 @@ fn crash_holds_by_peer(events: &[serde_json::Value]) -> HashMap<&str, (&str, u64
     holds
 }
 
+/// A max-prefix breach ends an Established session, and no other starts
+/// while the hold lasts. A loss therefore dates the hold only if nothing after
+/// it shows that the peer ran, was enabled or was replaced. The loss event of
+/// the hold itself can be missing.
+fn max_prefix_holds_by_peer(events: &[serde_json::Value]) -> HashMap<&str, u64> {
+    let mut holds = HashMap::new();
+    for event in events {
+        let Some(peer) = event["peer_address"].as_str() else {
+            continue;
+        };
+        match event["event_type"].as_str() {
+            Some("session_lost") => {
+                if let Some(time) = event["timestamp_unix_seconds"].as_u64() {
+                    holds.insert(peer, time);
+                } else {
+                    holds.remove(peer);
+                }
+            }
+            Some("session_state_changed") if event["new_state"] == "idle" => {}
+            Some(
+                "session_state_changed"
+                | "session_established"
+                | "peer_added"
+                | "peer_removed"
+                | "peer_enabled",
+            ) => {
+                holds.remove(peer);
+            }
+            _ => {}
+        }
+    }
+    holds
+}
+
 /// Most recent retained session-loss timestamp per peer, used to
 /// distinguish current instability from an old daemon-lifetime counter.
 fn last_loss_by_peer(events: &[serde_json::Value]) -> HashMap<String, u64> {
@@ -5871,6 +5905,7 @@ async fn run_with_deadlines(
                     let md5_peers = effective_config.as_ref().map(md5_configured_peers);
                     let transitions = last_transition_by_peer(&session_events, evicted);
                     let crash_holds = crash_holds_by_peer(&session_events);
+                    let max_prefix_holds = max_prefix_holds_by_peer(&session_events);
                     let losses = last_loss_by_peer(&session_events);
                     let admin_states = latest_admin_state_by_peer(&session_events);
                     let mut records = Vec::with_capacity(neighbors.len());
@@ -6074,10 +6109,7 @@ async fn run_with_deadlines(
                                         (reason == record.support.last_error).then_some(time)
                                     })
                                 }
-                                // The breach ended an Established session and
-                                // no other can start until an enable, so the
-                                // last retained loss dates the hold.
-                                Some("max_prefix_latched") => losses.get(peer).copied(),
+                                Some("max_prefix_latched") => max_prefix_holds.get(peer).copied(),
                                 _ => state_entry_time(transitions.get(peer), &record.support.state),
                             };
                             SessionHistoryEvidence::Retained {
@@ -14965,11 +14997,16 @@ paths = ["x"]
 
     #[tokio::test]
     async fn doctor_dates_only_the_matching_scoped_crash_hold() {
+        use rustbgpd_api::peer_types::{SESSION_CRASH_LATCHED, SESSION_CRASHED_AT};
         use rustbgpd_api::proto::{
             BgpEvent, BgpEventType, NeighborAdminState, SessionEvent, bgp_event::Payload,
         };
         let (server, dir, _) = green_pre_upgrade_lab().await;
-        let reason = "session task crashed at unix time 1 (panic), 3 times in 10 minutes; peer latched disabled; run 'rbgp neighbor fe80::1%eth0 enable' to restart it";
+        // The daemon builds its message from the same two parts.
+        let reason = format!(
+            "{SESSION_CRASHED_AT}1 (panic), 3 times in 10 minutes{SESSION_CRASH_LATCHED} run 'rbgp neighbor fe80::1%eth0 enable' to restart it"
+        );
+        let reason = reason.as_str();
         let event = |kind: BgpEventType, interface: &str, reason: &str| BgpEvent {
             timestamp_unix_ms: 1000,
             peer_address: "fe80::1".into(),
@@ -15067,35 +15104,87 @@ paths = ["x"]
     }
 
     /// Ring eviction and a later disable leave no usable state transition,
-    /// but the loss that the breach caused still dates the hold.
+    /// but the loss that the breach caused still dates the hold. A loss from
+    /// before the peer ran again belongs to an earlier hold or session.
     #[tokio::test]
     async fn doctor_dates_a_max_prefix_hold_from_its_loss() {
-        use rustbgpd_api::proto::{BgpEvent, BgpEventType, NeighborAdminState};
+        use rustbgpd_api::proto::{
+            BgpEvent, BgpEventType, NeighborAdminState, SessionEvent, bgp_event::Payload,
+        };
         let (server, dir, _) = green_pre_upgrade_lab().await;
         let peer = "10.0.0.9";
         let mut row = neighbor(peer, 1, 1, "");
         row.admin_state = NeighborAdminState::MaxPrefixLatched as i32;
         *server.state.list_neighbors_response.lock().await = vec![row];
         *server.state.session_events_evicted.lock().await = 1;
-        let event = |kind: BgpEventType, seconds: u64| BgpEvent {
+        let event = |kind: BgpEventType, seconds: u64, new_state: &str| BgpEvent {
             timestamp_unix_ms: i64::try_from(seconds).unwrap() * 1000,
             peer_address: peer.into(),
             event_type: kind as i32,
+            payload: Some(Payload::Session(SessionEvent {
+                new_state: new_state.into(),
+                ..Default::default()
+            })),
             ..Default::default()
         };
         let now = now_unix_seconds();
+        let old_loss = event(BgpEventType::SessionLost, 1000, "idle");
+        let disabled = event(BgpEventType::PeerDisabled, now, "");
+        let changed = BgpEventType::SessionStateChanged;
         let path = dir.path().join("bundle.tar.gz");
-        for (loss, status) in [(Some(1000), "fail"), (Some(now), "warn"), (None, "warn")] {
-            let mut events: Vec<_> = loss
-                .map(|loss| event(BgpEventType::SessionLost, loss))
-                .into_iter()
-                .collect();
-            events.push(event(BgpEventType::PeerDisabled, now));
+        for (case, events, status) in [
+            ("old hold", vec![old_loss.clone(), disabled.clone()], "fail"),
+            (
+                "still idle",
+                vec![old_loss.clone(), event(changed, now, "idle")],
+                "fail",
+            ),
+            (
+                "new hold",
+                vec![
+                    event(BgpEventType::SessionLost, now, "idle"),
+                    disabled.clone(),
+                ],
+                "warn",
+            ),
+            ("no loss", vec![disabled], "warn"),
+            (
+                "enabled",
+                vec![old_loss.clone(), event(BgpEventType::PeerEnabled, now, "")],
+                "warn",
+            ),
+            (
+                "removed",
+                vec![old_loss.clone(), event(BgpEventType::PeerRemoved, now, "")],
+                "warn",
+            ),
+            (
+                "added",
+                vec![
+                    old_loss.clone(),
+                    event(BgpEventType::PeerAdded, now, "idle"),
+                ],
+                "warn",
+            ),
+            (
+                "established",
+                vec![
+                    old_loss.clone(),
+                    event(BgpEventType::SessionEstablished, now, "established"),
+                ],
+                "warn",
+            ),
+            (
+                "connecting",
+                vec![old_loss, event(changed, now, "connect")],
+                "warn",
+            ),
+        ] {
             *server.state.session_events.lock().await = events;
             let (code, manifest) = run_doctor(&server.addr, &path, None).await;
             let check = manifest_check(&manifest, "peer.10.0.0.9.session");
-            assert_eq!(check["status"], status, "{loss:?}: {check}");
-            assert_eq!(code, if status == "fail" { 2 } else { 0 }, "{loss:?}");
+            assert_eq!(check["status"], status, "{case}: {check}");
+            assert_eq!(code, if status == "fail" { 2 } else { 0 }, "{case}");
         }
     }
 
