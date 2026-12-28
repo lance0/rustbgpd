@@ -2220,9 +2220,12 @@ async fn primary_reads_and_commands_wait_for_a_retained_session_end() {
         ),
         (RibUpdate::ExpireInjectionLeases { leases: vec![] }, None),
         (
-            RibUpdate::RpkiCacheUpdate {
-                table: Arc::new(rustbgpd_rpki::VrpTable::new(vec![])),
-                delta: None,
+            RibUpdate::ValidationTables {
+                update: rustbgpd_rpki::RpkiTableUpdate {
+                    table: Arc::new(rustbgpd_rpki::VrpTable::new(vec![])),
+                    delta: None,
+                }
+                .into(),
                 admission: None,
             },
             None,

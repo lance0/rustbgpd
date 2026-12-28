@@ -756,9 +756,12 @@ async fn received_aspa_path_survives_import_self_prepend_and_cache_updates() {
     let manager = rustbgpd_rib::RibManager::new(rx, query_rx, None, None, BgpMetrics::new())
         .with_local_as(65001);
     let actor = tokio::spawn(manager.run());
-    tx.send(RibUpdate::AspaTableUpdate {
-        table: Arc::clone(&valid_table),
-        changed_customer_asns: None,
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::AspaTableUpdate {
+            table: Arc::clone(&valid_table),
+            changed_customer_asns: None,
+        }
+        .into(),
         admission: None,
     })
     .await
@@ -775,9 +778,12 @@ async fn received_aspa_path_survives_import_self_prepend_and_cache_updates() {
         "RIB insertion must validate the received path"
     );
 
-    tx.send(RibUpdate::AspaTableUpdate {
-        table: valid_table,
-        changed_customer_asns: None,
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::AspaTableUpdate {
+            table: valid_table,
+            changed_customer_asns: None,
+        }
+        .into(),
         admission: None,
     })
     .await
@@ -790,12 +796,15 @@ async fn received_aspa_path_survives_import_self_prepend_and_cache_updates() {
             .collect::<Vec<_>>(),
         vec![AspaValidation::Valid; 3]
     );
-    tx.send(RibUpdate::AspaTableUpdate {
-        table: Arc::new(AspaTable::new(vec![AspaRecord {
-            customer_asn: 65003,
-            provider_asns: vec![65099],
-        }])),
-        changed_customer_asns: Some([65003].into_iter().collect()),
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::AspaTableUpdate {
+            table: Arc::new(AspaTable::new(vec![AspaRecord {
+                customer_asn: 65003,
+                provider_asns: vec![65099],
+            }])),
+            changed_customer_asns: Some([65003].into_iter().collect()),
+        }
+        .into(),
         admission: None,
     })
     .await
@@ -808,12 +817,15 @@ async fn received_aspa_path_survives_import_self_prepend_and_cache_updates() {
             .collect::<Vec<_>>(),
         vec![AspaValidation::Invalid; 3]
     );
-    tx.send(RibUpdate::AspaTableUpdate {
-        table: Arc::new(AspaTable::new(vec![AspaRecord {
-            customer_asn: 65003,
-            provider_asns: vec![65002],
-        }])),
-        changed_customer_asns: Some([65003].into_iter().collect()),
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::AspaTableUpdate {
+            table: Arc::new(AspaTable::new(vec![AspaRecord {
+                customer_asn: 65003,
+                provider_asns: vec![65002],
+            }])),
+            changed_customer_asns: Some([65003].into_iter().collect()),
+        }
+        .into(),
         admission: None,
     })
     .await
@@ -883,9 +895,12 @@ async fn received_empty_path_validates_against_local_as_after_import_and_cache_u
     let manager = rustbgpd_rib::RibManager::new(rx, query_rx, None, None, BgpMetrics::new())
         .with_local_as(65001);
     let actor = tokio::spawn(manager.run());
-    tx.send(RibUpdate::RpkiCacheUpdate {
-        table: Arc::clone(&table),
-        delta: None,
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::RpkiTableUpdate {
+            table: Arc::clone(&table),
+            delta: None,
+        }
+        .into(),
         admission: None,
     })
     .await
@@ -897,9 +912,12 @@ async fn received_empty_path_validates_against_local_as_after_import_and_cache_u
         RpkiValidation::Invalid
     );
     for delta in [None, Some(vec![vrp])] {
-        tx.send(RibUpdate::RpkiCacheUpdate {
-            table: Arc::clone(&table),
-            delta,
+        tx.send(RibUpdate::ValidationTables {
+            update: rustbgpd_rpki::RpkiTableUpdate {
+                table: Arc::clone(&table),
+                delta,
+            }
+            .into(),
             admission: None,
         })
         .await
@@ -930,16 +948,22 @@ async fn rib_stored_verdicts(
     let manager = rustbgpd_rib::RibManager::new(rx, query_rx, None, None, BgpMetrics::new())
         .with_local_as(65001);
     let actor = tokio::spawn(manager.run());
-    tx.send(RibUpdate::RpkiCacheUpdate {
-        table: Arc::clone(vrps),
-        delta: None,
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::RpkiTableUpdate {
+            table: Arc::clone(vrps),
+            delta: None,
+        }
+        .into(),
         admission: None,
     })
     .await
     .unwrap();
-    tx.send(RibUpdate::AspaTableUpdate {
-        table: Arc::clone(aspa),
-        changed_customer_asns: None,
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::AspaTableUpdate {
+            table: Arc::clone(aspa),
+            changed_customer_asns: None,
+        }
+        .into(),
         admission: None,
     })
     .await
@@ -1393,9 +1417,12 @@ async fn ebgp_empty_as_path_is_invalid_for_own_prefix_on_receive_and_revalidatio
     let manager = rustbgpd_rib::RibManager::new(rx, query_rx, None, None, BgpMetrics::new())
         .with_local_as(65001);
     let actor = tokio::spawn(manager.run());
-    tx.send(RibUpdate::RpkiCacheUpdate {
-        table: Arc::clone(&table),
-        delta: None,
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::RpkiTableUpdate {
+            table: Arc::clone(&table),
+            delta: None,
+        }
+        .into(),
         admission: None,
     })
     .await
@@ -1413,9 +1440,12 @@ async fn ebgp_empty_as_path_is_invalid_for_own_prefix_on_receive_and_revalidatio
         ("VRP delta update", Some(vec![own_vrp])),
         ("VRP full reset", None),
     ] {
-        tx.send(RibUpdate::RpkiCacheUpdate {
-            table: Arc::clone(&table),
-            delta,
+        tx.send(RibUpdate::ValidationTables {
+            update: rustbgpd_rpki::RpkiTableUpdate {
+                table: Arc::clone(&table),
+                delta,
+            }
+            .into(),
             admission: None,
         })
         .await

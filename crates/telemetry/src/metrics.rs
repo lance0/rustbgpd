@@ -772,16 +772,10 @@ const MANAGEMENT_SERVER_METRICS: &str = "metrics";
 const MANAGEMENT_SERVER_GRPC: &str = "grpc";
 /// `task` label of `bgp_rpki_task_restarts_total` for the VRP manager.
 pub const RPKI_TASK_VRP_MANAGER: &str = "vrp_manager";
-/// The same label for the VRP table forwarder.
+/// The same label for the forwarder of the VRP and ASPA tables.
 pub const RPKI_TASK_VRP_FORWARDER: &str = "vrp_forwarder";
-/// The same label for the ASPA table forwarder.
-pub const RPKI_TASK_ASPA_FORWARDER: &str = "aspa_forwarder";
 /// Every `task` label of `bgp_rpki_task_restarts_total`.
-pub const RPKI_TASKS: [&str; 3] = [
-    RPKI_TASK_VRP_MANAGER,
-    RPKI_TASK_VRP_FORWARDER,
-    RPKI_TASK_ASPA_FORWARDER,
-];
+pub const RPKI_TASKS: [&str; 2] = [RPKI_TASK_VRP_MANAGER, RPKI_TASK_VRP_FORWARDER];
 /// `limit` label of `bgp_rpki_rtr_record_limit_refusals_total` for
 /// `[rpki] max_records_per_cache`.
 pub const RPKI_RECORD_LIMIT_PER_CACHE: &str = "per_cache";
@@ -3377,7 +3371,7 @@ impl BgpMetrics {
         let rpki_task_restarts = IntCounterVec::new(
             Opts::new(
                 "bgp_rpki_task_restarts_total",
-                "Panics the RPKI VRP manager (vrp_manager) or a validation-table forwarder (vrp_forwarder, aspa_forwarder) recovered from in place; BGP sessions are not affected and the validation tables in use are kept",
+                "Panics the RPKI VRP manager (vrp_manager) or the validation-table forwarder (vrp_forwarder) recovered from in place; BGP sessions are not affected and the validation tables in use are kept",
             ),
             &["task"],
         )

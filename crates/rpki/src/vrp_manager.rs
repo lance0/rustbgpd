@@ -2,8 +2,8 @@
 //!
 //! Runs as a single tokio task. Receives cache updates from RTR clients
 //! through its [`CacheInventoryAttachment`] and maintains merged, deduplicated [`VrpTable`] and [`AspaTable`]
-//! snapshots. When either table changes, sends the updated snapshot to the
-//! RIB manager.
+//! snapshots. When a cache changes either table, sends what changed as one
+//! [`ValidationTableUpdate`] to the RIB manager.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
@@ -301,7 +301,7 @@ impl CacheInventoryAttachment {
     }
 }
 
-/// Message sent from VRP manager to RIB manager when the VRP table changes.
+/// The VRP half of a [`ValidationTableUpdate`].
 #[derive(Debug, Clone)]
 pub struct RpkiTableUpdate {
     /// The new merged VRP table snapshot.
@@ -325,7 +325,7 @@ pub struct RpkiTableUpdate {
     pub delta: Option<Vec<VrpEntry>>,
 }
 
-/// Message sent from VRP manager to RIB manager when the ASPA table changes.
+/// The ASPA half of a [`ValidationTableUpdate`].
 #[derive(Debug, Clone)]
 pub struct AspaTableUpdate {
     /// The new merged ASPA table snapshot.
@@ -339,6 +339,38 @@ pub struct AspaTableUpdate {
     ///
     /// `None` requires a full revalidation (a server's first table).
     pub changed_customer_asns: Option<FxHashSet<u32>>,
+}
+
+/// Message sent from VRP manager to RIB manager when a cache changes the
+/// merged tables: what one accepted transfer, flush or expiry changed.
+///
+/// Install both halves in one step. Between them the tables are a pair that no
+/// cache state led to, and a route can pass a policy that denies it both
+/// before and after the change.
+#[derive(Debug, Clone)]
+pub struct ValidationTableUpdate {
+    /// The new VRP table, or `None` if it did not change.
+    pub vrps: Option<RpkiTableUpdate>,
+    /// The new ASPA table, or `None` if it did not change.
+    pub aspas: Option<AspaTableUpdate>,
+}
+
+impl From<RpkiTableUpdate> for ValidationTableUpdate {
+    fn from(vrps: RpkiTableUpdate) -> Self {
+        Self {
+            vrps: Some(vrps),
+            aspas: None,
+        }
+    }
+}
+
+impl From<AspaTableUpdate> for ValidationTableUpdate {
+    fn from(aspas: AspaTableUpdate) -> Self {
+        Self {
+            vrps: None,
+            aspas: Some(aspas),
+        }
+    }
 }
 
 type EndOfDataObserver = Box<dyn Fn(SocketAddr, Option<Instant>) + Send + Sync>;
@@ -359,9 +391,8 @@ struct Staged {
     /// The cache's next sets; `None` removes them.
     vrps: Option<ServerVrpTable>,
     aspas: Option<HashMap<u32, Vec<u32>>>,
-    /// The merged tables to distribute, when they change.
-    vrp_update: Option<RpkiTableUpdate>,
-    aspa_update: Option<AspaTableUpdate>,
+    /// The merged tables to distribute, those that change.
+    update: ValidationTableUpdate,
     accepted: Option<Accepted>,
 }
 
@@ -392,10 +423,8 @@ pub struct VrpManager {
     current_table: Option<Arc<VrpTable>>,
     /// Current distributed ASPA table; absent until the first accepted update.
     current_aspa_table: Option<Arc<AspaTable>>,
-    /// Sender for VRP table snapshots to the RIB manager.
-    rib_tx: mpsc::Sender<RpkiTableUpdate>,
-    /// Sender for ASPA table snapshots to the RIB manager.
-    aspa_rib_tx: Option<mpsc::Sender<AspaTableUpdate>>,
+    /// Sender for table snapshots to the RIB manager.
+    rib_tx: mpsc::Sender<ValidationTableUpdate>,
     readiness_observer: Option<Box<dyn Fn(SocketAddr, bool) + Send + Sync>>,
     connectivity_observer: Option<Box<dyn Fn(SocketAddr, bool) + Send + Sync>>,
     end_of_data_observer: Option<EndOfDataObserver>,
@@ -412,14 +441,14 @@ pub struct VrpManager {
 }
 
 impl VrpManager {
-    /// Create a new VRP manager (without ASPA support) that receives cache
-    /// updates and inventory queries through `cache_inventory`: pass the
-    /// update handle from [`CacheInventoryAttachment::new`] to RTR clients
-    /// and retain its query handle for inventory readers.
+    /// Create a new VRP manager that receives cache updates and inventory
+    /// queries through `cache_inventory`: pass the update handle from
+    /// [`CacheInventoryAttachment::new`] to RTR clients and retain its query
+    /// handle for inventory readers. Changed tables go to `rib_tx`.
     #[must_use]
     pub fn new(
         cache_inventory: CacheInventoryAttachment,
-        rib_tx: mpsc::Sender<RpkiTableUpdate>,
+        rib_tx: mpsc::Sender<ValidationTableUpdate>,
     ) -> Self {
         Self {
             server_tables: HashMap::new(),
@@ -427,7 +456,6 @@ impl VrpManager {
             current_table: None,
             current_aspa_table: None,
             rib_tx,
-            aspa_rib_tx: None,
             readiness_observer: None,
             connectivity_observer: None,
             end_of_data_observer: None,
@@ -439,13 +467,6 @@ impl VrpManager {
             #[cfg(test)]
             injected_faults: Arc::default(),
         }
-    }
-
-    /// Set the ASPA table update sender.
-    #[must_use]
-    pub fn with_aspa_tx(mut self, tx: mpsc::Sender<AspaTableUpdate>) -> Self {
-        self.aspa_rib_tx = Some(tx);
-        self
     }
 
     /// Observe per-cache readiness after its retained contribution and both
@@ -1000,19 +1021,20 @@ impl VrpManager {
 
     /// Commit a staged update and send the tables it changed.
     async fn distribute(&mut self, staged: Staged) {
-        let (vrp_update, aspa_update, resynchronized) = self.commit(staged);
-        if let Some(update) = vrp_update {
+        let (update, resynchronized) = self.commit(staged);
+        if let Some(vrps) = &update.vrps {
             info!(
-                v4 = update.table.v4_count(),
-                v6 = update.table.v6_count(),
-                total = update.table.len(),
+                v4 = vrps.table.v4_count(),
+                v6 = vrps.table.v6_count(),
+                total = vrps.table.len(),
                 "VRP table updated"
             );
-            let _ = self.rib_tx.send(update).await;
         }
-        if let (Some(update), Some(aspa_tx)) = (aspa_update, &self.aspa_rib_tx) {
-            info!(records = update.table.len(), "ASPA table updated");
-            let _ = aspa_tx.send(update).await;
+        if let Some(aspas) = &update.aspas {
+            info!(records = aspas.table.len(), "ASPA table updated");
+        }
+        if update.vrps.is_some() || update.aspas.is_some() {
+            let _ = self.rib_tx.send(update).await;
         }
         if let (Some(server), Some(observer)) = (resynchronized, &self.resync_observer) {
             self.observe(|| observer(server, false));
@@ -1185,15 +1207,16 @@ impl VrpManager {
                 (server, false, None, None, vrp_delta, changed)
             }
         };
-        let vrp_update = self.stage_vrp_table(server, vrps.as_ref(), vrp_delta);
-        let aspa_update = self.stage_aspa_table(server, aspas.as_ref(), changed_customer_asns);
+        let update = ValidationTableUpdate {
+            vrps: self.stage_vrp_table(server, vrps.as_ref(), vrp_delta),
+            aspas: self.stage_aspa_table(server, aspas.as_ref(), changed_customer_asns),
+        };
         Staged {
             server,
             incremental,
             vrps,
             aspas,
-            vrp_update,
-            aspa_update,
+            update,
             accepted,
         }
     }
@@ -1222,21 +1245,13 @@ impl VrpManager {
     ///
     /// Returns the tables to distribute and, when a full table just ended
     /// the cache's wait for resynchronization, the cache.
-    fn commit(
-        &mut self,
-        staged: Staged,
-    ) -> (
-        Option<RpkiTableUpdate>,
-        Option<AspaTableUpdate>,
-        Option<SocketAddr>,
-    ) {
+    fn commit(&mut self, staged: Staged) -> (ValidationTableUpdate, Option<SocketAddr>) {
         let Staged {
             server,
             incremental,
             vrps,
             aspas,
-            vrp_update,
-            aspa_update,
+            update,
             accepted,
         } = staged;
         let mut resynchronized = None;
@@ -1274,13 +1289,13 @@ impl VrpManager {
                 self.server_aspa_tables.remove(&server);
             }
         }
-        if let Some(update) = &vrp_update {
-            self.current_table = Some(Arc::clone(&update.table));
+        if let Some(vrps) = &update.vrps {
+            self.current_table = Some(Arc::clone(&vrps.table));
         }
-        if let Some(update) = &aspa_update {
-            self.current_aspa_table = Some(Arc::clone(&update.table));
+        if let Some(aspas) = &update.aspas {
+            self.current_aspa_table = Some(Arc::clone(&aspas.table));
         }
-        (vrp_update, aspa_update, resynchronized)
+        (update, resynchronized)
     }
 
     // Full rebuild (clone + sort of every entry) on every update, even a
@@ -1329,7 +1344,6 @@ impl VrpManager {
         next: Option<&HashMap<u32, Vec<u32>>>,
         changed_customer_asns: Option<FxHashSet<u32>>,
     ) -> Option<AspaTableUpdate> {
-        self.aspa_rib_tx.as_ref()?;
         let mut tables = self
             .server_aspa_tables
             .iter()
@@ -1522,7 +1536,7 @@ mod tests {
     }
 
     /// A manager whose cache inventory lists both test caches.
-    fn manager(rib_tx: mpsc::Sender<RpkiTableUpdate>) -> VrpManager {
+    fn manager(rib_tx: mpsc::Sender<ValidationTableUpdate>) -> VrpManager {
         let (attachment, _updates, _queries) =
             CacheInventoryAttachment::new([server1(), server2()]);
         VrpManager::new(attachment, rib_tx)
@@ -1590,10 +1604,7 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         let (rib_tx, mut rib_rx) = mpsc::channel(4);
-        let (aspa_tx, mut aspa_rx) = mpsc::channel(4);
-        let mut mgr = manager(rib_tx)
-            .with_aspa_tx(aspa_tx)
-            .with_test_precommit_panic_on(10);
+        let mut mgr = manager(rib_tx).with_test_precommit_panic_on(10);
         let server = server1();
         mgr.apply(VrpUpdate::FullTable {
             server,
@@ -1604,8 +1615,8 @@ mod tests {
             }],
         })
         .await;
-        rib_rx.try_recv().unwrap();
-        aspa_rx.try_recv().unwrap();
+        let first = rib_rx.try_recv().unwrap();
+        assert!(first.vrps.is_some() && first.aspas.is_some());
         // The existing precommit countdown decrements once per staged
         // data update, before cloning either per-cache table.
         let stages = |mgr: &VrpManager| {
@@ -1636,21 +1647,18 @@ mod tests {
         assert_eq!(accepted.serial, Some(2));
         assert_eq!((accepted.vrp_v4_count, accepted.aspa_count), (1, 1));
         assert_eq!(mgr.server_tables[&server].expires_at, Some(expires_at));
-        assert!(rib_rx.is_empty() && aspa_rx.is_empty());
+        assert!(rib_rx.is_empty());
         assert_eq!(stages(&mgr) - 1, 0, "empty delta staged a full table copy");
     }
 
     #[tokio::test]
     async fn readiness_follows_completed_retained_contribution_lifecycle() {
         let (rib_tx, mut rib_rx) = mpsc::channel(16);
-        let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
         let observed = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&observed);
-        let mut mgr = manager(rib_tx)
-            .with_aspa_tx(aspa_tx)
-            .with_readiness_observer(move |server, ready| {
-                sink.lock().unwrap().push((server, ready));
-            });
+        let mut mgr = manager(rib_tx).with_readiness_observer(move |server, ready| {
+            sink.lock().unwrap().push((server, ready));
+        });
 
         mgr.apply(VrpUpdate::FullTable {
             server: server1(),
@@ -1669,7 +1677,6 @@ mod tests {
         })
         .await;
         let _ = rib_rx.try_recv();
-        let _ = aspa_rx.try_recv();
         assert_eq!(observed.lock().unwrap().last(), Some(&(server1(), true)));
 
         mgr.apply(VrpUpdate::ServerDown { server: server1() }).await;
@@ -1762,7 +1769,7 @@ mod tests {
         })
         .await;
 
-        let update = rib_rx.try_recv().unwrap();
+        let update = rib_rx.try_recv().unwrap().vrps.unwrap();
         assert_eq!(update.table.len(), 2);
         assert!(
             update.delta.is_none(),
@@ -1795,7 +1802,7 @@ mod tests {
         })
         .await;
 
-        let update = rib_rx.try_recv().unwrap();
+        let update = rib_rx.try_recv().unwrap().vrps.unwrap();
         assert_eq!(update.table.len(), 2);
     }
 
@@ -1817,7 +1824,7 @@ mod tests {
             aspa_records: vec![],
         })
         .await;
-        let update = rib_rx.try_recv().unwrap();
+        let update = rib_rx.try_recv().unwrap().vrps.unwrap();
         assert_eq!(update.table.len(), 2, "one VRP sent two ways counted twice");
 
         mgr.apply(VrpUpdate::IncrementalUpdate {
@@ -1828,7 +1835,7 @@ mod tests {
             aspa_withdrawn: vec![],
         })
         .await;
-        let update = rib_rx.try_recv().unwrap();
+        let update = rib_rx.try_recv().unwrap().vrps.unwrap();
         assert_eq!(
             update.table.len(),
             1,
@@ -1863,7 +1870,7 @@ mod tests {
         })
         .await;
 
-        let update = rib_rx.try_recv().unwrap();
+        let update = rib_rx.try_recv().unwrap().vrps.unwrap();
         assert_eq!(update.table.len(), 2); // e2 + e3
         // Incremental sync carries exactly the withdrawn + announced entries.
         let delta = update.delta.expect("incremental sync must carry a delta");
@@ -1894,7 +1901,7 @@ mod tests {
 
         mgr.apply(VrpUpdate::ServerDown { server: server1() }).await;
 
-        let update = rib_rx.try_recv().unwrap();
+        let update = rib_rx.try_recv().unwrap().vrps.unwrap();
         assert_eq!(update.table.len(), 1);
         assert_eq!(
             update.delta,
@@ -1918,7 +1925,7 @@ mod tests {
 
         mgr.apply(VrpUpdate::ServerDown { server: server1() }).await;
 
-        let update = rib_rx.try_recv().unwrap();
+        let update = rib_rx.try_recv().unwrap().vrps.unwrap();
         assert!(update.table.is_empty());
     }
 
@@ -1964,26 +1971,19 @@ mod tests {
             },
         ] {
             let (rib_tx, mut rib_rx) = mpsc::channel(16);
-            let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
-            let mut mgr = manager(rib_tx).with_aspa_tx(aspa_tx);
+            let mut mgr = manager(rib_tx);
 
             // A disconnected cache that never supplied data is still unavailable.
             mgr.apply(VrpUpdate::ServerDown { server: server1() }).await;
-            assert_eq!(
-                aspa_rx.try_recv().unwrap_err(),
-                mpsc::error::TryRecvError::Empty
-            );
-
             assert_eq!(
                 rib_rx.try_recv().unwrap_err(),
                 mpsc::error::TryRecvError::Empty
             );
 
             mgr.apply(first_update).await;
-            let update = rib_rx.try_recv().expect("first accepted empty VRP table");
-            assert!(update.table.is_empty());
-            let update = aspa_rx.try_recv().expect("first accepted empty ASPA table");
-            assert!(update.table.is_empty());
+            let update = rib_rx.try_recv().expect("first accepted empty tables");
+            assert!(update.vrps.unwrap().table.is_empty());
+            assert!(update.aspas.unwrap().table.is_empty());
 
             // Identical full/incremental replays and removal/reconnection of an
             // empty contribution do not republish the initialized merged table.
@@ -2012,19 +2012,14 @@ mod tests {
                     rib_rx.try_recv().unwrap_err(),
                     mpsc::error::TryRecvError::Empty
                 );
-                assert_eq!(
-                    aspa_rx.try_recv().unwrap_err(),
-                    mpsc::error::TryRecvError::Empty
-                );
             }
         }
     }
 
     #[tokio::test]
     async fn aspa_full_table_distributed() {
-        let (rib_tx, _rib_rx) = mpsc::channel(16);
-        let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
-        let mut mgr = manager(rib_tx).with_aspa_tx(aspa_tx);
+        let (rib_tx, mut rib_rx) = mpsc::channel(16);
+        let mut mgr = manager(rib_tx);
 
         mgr.apply(VrpUpdate::FullTable {
             server: server1(),
@@ -2036,15 +2031,14 @@ mod tests {
         })
         .await;
 
-        let update = aspa_rx.try_recv().unwrap();
+        let update = rib_rx.try_recv().unwrap().aspas.unwrap();
         assert_eq!(update.table.len(), 1);
     }
 
     #[tokio::test]
     async fn aspa_update_change_scope_follows_update_kind() {
-        let (rib_tx, _rib_rx) = mpsc::channel(16);
-        let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
-        let mut mgr = manager(rib_tx).with_aspa_tx(aspa_tx);
+        let (rib_tx, mut rib_rx) = mpsc::channel(16);
+        let mut mgr = manager(rib_tx);
 
         mgr.apply(VrpUpdate::FullTable {
             server: server1(),
@@ -2061,7 +2055,15 @@ mod tests {
             ],
         })
         .await;
-        assert!(aspa_rx.try_recv().unwrap().changed_customer_asns.is_none());
+        assert!(
+            rib_rx
+                .try_recv()
+                .unwrap()
+                .aspas
+                .unwrap()
+                .changed_customer_asns
+                .is_none()
+        );
 
         mgr.apply(VrpUpdate::IncrementalUpdate {
             server: server1(),
@@ -2078,13 +2080,25 @@ mod tests {
         })
         .await;
         assert_eq!(
-            aspa_rx.try_recv().unwrap().changed_customer_asns.unwrap(),
+            rib_rx
+                .try_recv()
+                .unwrap()
+                .aspas
+                .unwrap()
+                .changed_customer_asns
+                .unwrap(),
             FxHashSet::from_iter([65001, 65002])
         );
 
         mgr.apply(VrpUpdate::ServerDown { server: server1() }).await;
         assert_eq!(
-            aspa_rx.try_recv().unwrap().changed_customer_asns.unwrap(),
+            rib_rx
+                .try_recv()
+                .unwrap()
+                .aspas
+                .unwrap()
+                .changed_customer_asns
+                .unwrap(),
             FxHashSet::from_iter([65001]),
             "server loss changes exactly the customers that server held"
         );
@@ -2092,9 +2106,8 @@ mod tests {
 
     #[tokio::test]
     async fn aspa_server_down_clears() {
-        let (rib_tx, _rib_rx) = mpsc::channel(16);
-        let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
-        let mut mgr = manager(rib_tx).with_aspa_tx(aspa_tx);
+        let (rib_tx, mut rib_rx) = mpsc::channel(16);
+        let mut mgr = manager(rib_tx);
 
         mgr.apply(VrpUpdate::FullTable {
             server: server1(),
@@ -2105,11 +2118,11 @@ mod tests {
             }],
         })
         .await;
-        let _ = aspa_rx.try_recv();
+        let _ = rib_rx.try_recv();
 
         mgr.apply(VrpUpdate::ServerDown { server: server1() }).await;
 
-        let update = aspa_rx.try_recv().unwrap();
+        let update = rib_rx.try_recv().unwrap().aspas.unwrap();
         assert!(update.table.is_empty());
     }
 
@@ -2118,9 +2131,8 @@ mod tests {
     /// clear the cache's ASPA records and publish the removed customer ASNs.
     #[tokio::test]
     async fn aspa_disconnect_retains_until_flush_or_expiry_and_emits_changed_customers() {
-        let (rib_tx, _rib_rx) = mpsc::channel(16);
-        let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
-        let mut mgr = manager(rib_tx).with_aspa_tx(aspa_tx);
+        let (rib_tx, mut rib_rx) = mpsc::channel(16);
+        let mut mgr = manager(rib_tx);
 
         let full = || EnhancedVrpUpdate::Full {
             charge: test_charge(),
@@ -2138,7 +2150,7 @@ mod tests {
         };
 
         mgr.handle_enhanced_update(full()).await;
-        let initial = aspa_rx.try_recv().unwrap();
+        let initial = rib_rx.try_recv().unwrap().aspas.unwrap();
         assert_eq!(initial.table.len(), 1);
         assert!(initial.changed_customer_asns.is_none());
 
@@ -2148,12 +2160,12 @@ mod tests {
             flush: false,
         })
         .await;
-        assert!(aspa_rx.try_recv().is_err());
+        assert!(rib_rx.try_recv().is_err());
 
         // Expiry clears the cache's ASPA records and names the affected CAS.
         mgr.handle_enhanced_update(EnhancedVrpUpdate::Expired { server: server1() })
             .await;
-        let expired = aspa_rx.try_recv().unwrap();
+        let expired = rib_rx.try_recv().unwrap().aspas.unwrap();
         assert!(expired.table.is_empty());
         assert_eq!(
             expired.changed_customer_asns,
@@ -2162,14 +2174,14 @@ mod tests {
 
         // Reload and then disconnect with flush (fatal corrupt-data path).
         mgr.handle_enhanced_update(full()).await;
-        let reloaded = aspa_rx.try_recv().unwrap();
+        let reloaded = rib_rx.try_recv().unwrap().aspas.unwrap();
         assert_eq!(reloaded.table.len(), 1);
         mgr.handle_enhanced_update(EnhancedVrpUpdate::Disconnected {
             server: server1(),
             flush: true,
         })
         .await;
-        let flushed = aspa_rx.try_recv().unwrap();
+        let flushed = rib_rx.try_recv().unwrap().aspas.unwrap();
         assert!(flushed.table.is_empty());
         assert_eq!(
             flushed.changed_customer_asns,
@@ -2181,9 +2193,8 @@ mod tests {
     async fn aspa_reannounce_replaces_provider_set() {
         use crate::aspa::ProviderAuth;
 
-        let (rib_tx, _rib_rx) = mpsc::channel(16);
-        let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
-        let mut mgr = manager(rib_tx).with_aspa_tx(aspa_tx);
+        let (rib_tx, mut rib_rx) = mpsc::channel(16);
+        let mut mgr = manager(rib_tx);
 
         mgr.apply(VrpUpdate::FullTable {
             server: server1(),
@@ -2194,7 +2205,7 @@ mod tests {
             }],
         })
         .await;
-        let _ = aspa_rx.try_recv().unwrap();
+        let _ = rib_rx.try_recv().unwrap().aspas.unwrap();
 
         // Re-announce with a different provider set: the new set REPLACES
         // the old one (8210bis), it does not merge.
@@ -2209,7 +2220,7 @@ mod tests {
             aspa_withdrawn: vec![],
         })
         .await;
-        let update = aspa_rx.try_recv().unwrap();
+        let update = rib_rx.try_recv().unwrap().aspas.unwrap();
         assert_eq!(
             update.table.authorized(65001, 65004),
             ProviderAuth::ProviderPlus
@@ -2228,9 +2239,8 @@ mod tests {
     async fn aspa_empty_provider_withdraw_removes_customer() {
         use crate::aspa::ProviderAuth;
 
-        let (rib_tx, _rib_rx) = mpsc::channel(16);
-        let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
-        let mut mgr = manager(rib_tx).with_aspa_tx(aspa_tx);
+        let (rib_tx, mut rib_rx) = mpsc::channel(16);
+        let mut mgr = manager(rib_tx);
 
         mgr.apply(VrpUpdate::FullTable {
             server: server1(),
@@ -2241,7 +2251,7 @@ mod tests {
             }],
         })
         .await;
-        let _ = aspa_rx.try_recv().unwrap();
+        let _ = rib_rx.try_recv().unwrap().aspas.unwrap();
 
         // 8210bis withdraw carries an empty provider set and withdraws the
         // whole customer ASN.
@@ -2256,7 +2266,7 @@ mod tests {
             }],
         })
         .await;
-        let update = aspa_rx.try_recv().unwrap();
+        let update = rib_rx.try_recv().unwrap().aspas.unwrap();
         assert!(update.table.is_empty());
         assert_eq!(
             update.table.authorized(65001, 65002),
@@ -2268,9 +2278,8 @@ mod tests {
     async fn aspa_full_table_last_record_per_customer_wins() {
         use crate::aspa::ProviderAuth;
 
-        let (rib_tx, _rib_rx) = mpsc::channel(16);
-        let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
-        let mut mgr = manager(rib_tx).with_aspa_tx(aspa_tx);
+        let (rib_tx, mut rib_rx) = mpsc::channel(16);
+        let mut mgr = manager(rib_tx);
 
         mgr.apply(VrpUpdate::FullTable {
             server: server1(),
@@ -2287,7 +2296,7 @@ mod tests {
             ],
         })
         .await;
-        let update = aspa_rx.try_recv().unwrap();
+        let update = rib_rx.try_recv().unwrap().aspas.unwrap();
         assert_eq!(
             update.table.authorized(65001, 65003),
             ProviderAuth::ProviderPlus
@@ -2781,7 +2790,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(update.table.len(), 1);
+        assert_eq!(update.vrps.unwrap().table.len(), 1);
         drop(updates);
         tokio::time::timeout(std::time::Duration::from_secs(1), task)
             .await
@@ -2833,8 +2842,7 @@ mod tests {
 
     struct Recovering {
         mgr: VrpManager,
-        rib_rx: mpsc::Receiver<RpkiTableUpdate>,
-        aspa_rx: mpsc::Receiver<AspaTableUpdate>,
+        rib_rx: mpsc::Receiver<ValidationTableUpdate>,
         updates: CacheUpdateHandle,
         queries: CacheQueryHandle,
         budget: Arc<RecordBudget>,
@@ -2847,7 +2855,6 @@ mod tests {
     /// expires 120 s from now, and every observer attached.
     async fn recovering() -> Recovering {
         let (rib_tx, rib_rx) = mpsc::channel(16);
-        let (aspa_tx, aspa_rx) = mpsc::channel(16);
         let (attachment, updates, queries) = CacheInventoryAttachment::new([server1(), server2()]);
         let faults = Arc::new(AtomicUsize::new(0));
         let resyncs = Arc::new(Mutex::new(Vec::new()));
@@ -2859,7 +2866,6 @@ mod tests {
         );
         let resync_panics = Arc::clone(&observer_panics);
         let mgr = VrpManager::new(attachment, rib_tx)
-            .with_aspa_tx(aspa_tx)
             .with_fault_observer(move || {
                 fault_count.fetch_add(1, Ordering::SeqCst);
             })
@@ -2876,7 +2882,6 @@ mod tests {
         let mut fixture = Recovering {
             mgr,
             rib_rx,
-            aspa_rx,
             updates,
             queries,
             budget: RecordBudget::new(1000),
@@ -2932,7 +2937,6 @@ mod tests {
 
         fn drain(&mut self) {
             while self.rib_rx.try_recv().is_ok() {}
-            while self.aspa_rx.try_recv().is_ok() {}
         }
 
         fn inject(&self, faults: usize) {
@@ -3037,7 +3041,7 @@ mod tests {
         assert_eq!(f.state(), before);
         assert_eq!(f.pending(), [server1(), server2()]);
 
-        assert!(f.rib_rx.try_recv().is_err() && f.aspa_rx.try_recv().is_err());
+        assert!(f.rib_rx.try_recv().is_err());
         assert_eq!(f.faults.load(Ordering::SeqCst), 2);
         assert_eq!(
             *f.resyncs.lock().unwrap(),
@@ -3087,7 +3091,10 @@ mod tests {
 
         assert_eq!(f.pending(), Vec::<SocketAddr>::new());
         assert_eq!(f.updates.1.borrow()[&server1()], 1, "no second request");
-        assert!(covers(&f.rib_rx.try_recv().expect("published").table, 3));
+        assert!(covers(
+            &f.rib_rx.try_recv().expect("published").vrps.unwrap().table,
+            3
+        ));
         assert_eq!(
             f.faults.load(Ordering::SeqCst),
             2,
@@ -3096,7 +3103,7 @@ mod tests {
         // Serial deltas are applied again.
         let applied = f.delta(server1(), 5, 3);
         f.mgr.receive(applied).await;
-        assert!(covers(&f.rib_rx.try_recv().unwrap().table, 5));
+        assert!(covers(&f.rib_rx.try_recv().unwrap().vrps.unwrap().table, 5));
     }
 
     /// The two types an embedder holds across its own unwinding code keep
@@ -3144,6 +3151,7 @@ mod tests {
             f.mgr.receive(removal).await;
 
             let update = f.rib_rx.try_recv().expect("the removal is published");
+            let update = update.vrps.unwrap();
             assert!(f.rib_rx.try_recv().is_err(), "published once");
             assert!(!covers(&update.table, 1) && covers(&update.table, 2));
             assert!(covers(&update.table, 9), "the other cache still holds it");
@@ -3220,6 +3228,7 @@ mod tests {
             [(server1(), true), (server1(), false)]
         );
         let update = f.rib_rx.try_recv().expect("one publication");
+        let update = update.vrps.unwrap();
         assert!(f.rib_rx.try_recv().is_err());
         let mut delta = update
             .delta
@@ -3235,7 +3244,7 @@ mod tests {
         // A delta is applied again once the cache is no longer pending.
         let applied = f.delta(server1(), 5, 3);
         f.mgr.receive(applied).await;
-        assert!(covers(&f.rib_rx.try_recv().unwrap().table, 5));
+        assert!(covers(&f.rib_rx.try_recv().unwrap().vrps.unwrap().table, 5));
     }
 
     /// A full table equal to the one it replaces changes nothing and is not
@@ -3246,7 +3255,7 @@ mod tests {
         let mut f = recovering().await;
         let same = f.full(server1(), &[1, 9], 120);
         f.mgr.receive(same).await;
-        assert!(f.rib_rx.try_recv().is_err() && f.aspa_rx.try_recv().is_err());
+        assert!(f.rib_rx.try_recv().is_err());
 
         // A pending cache's identical full table ends its resync wait,
         // updates its epoch and deadline, and leaves both tables untouched.
@@ -3274,7 +3283,7 @@ mod tests {
             *f.resyncs.lock().unwrap(),
             [(server1(), true), (server1(), false)]
         );
-        assert!(f.rib_rx.try_recv().is_err() && f.aspa_rx.try_recv().is_err());
+        assert!(f.rib_rx.try_recv().is_err());
         assert_eq!(f.mgr.server_tables[&server1()].expires_at, Some(new_expiry));
         assert_eq!(f.budget.used(), 4);
         let accepted = f
@@ -3297,8 +3306,7 @@ mod tests {
         let f = recovering().await;
         let (attachment, updates, _queries) = CacheInventoryAttachment::new([server1(), server2()]);
         let (rib_tx, mut rib_rx) = mpsc::channel(4);
-        let (aspa_tx, mut aspa_rx) = mpsc::channel(4);
-        let manager = VrpManager::new(attachment, rib_tx).with_aspa_tx(aspa_tx);
+        let manager = VrpManager::new(attachment, rib_tx);
 
         // Both clients finished in time. The manager can be behind on output
         // admission while the first client's expiry queues behind its table.
@@ -3314,15 +3322,14 @@ mod tests {
         manager.run().await;
 
         let mut vrps = Vec::new();
-        while let Some(update) = rib_rx.recv().await {
-            vrps.push((covers(&update.table, 1), covers(&update.table, 2)));
-        }
         let mut aspas = Vec::new();
-        while let Some(update) = aspa_rx.recv().await {
-            aspas.push((
-                update.table.providers(1).is_some(),
-                update.table.providers(2).is_some(),
-            ));
+        while let Some(update) = rib_rx.recv().await {
+            if let Some(RpkiTableUpdate { table, .. }) = update.vrps {
+                vrps.push((covers(&table, 1), covers(&table, 2)));
+            }
+            if let Some(AspaTableUpdate { table, .. }) = update.aspas {
+                aspas.push((table.providers(1).is_some(), table.providers(2).is_some()));
+            }
         }
         assert_eq!(vrps.last(), Some(&(false, true)));
         assert_eq!(aspas.last(), Some(&(false, true)));
@@ -3354,6 +3361,8 @@ mod tests {
         let update = tokio::time::timeout(Duration::from_secs(1000), rib_rx.recv())
             .await
             .expect("the held data was never dropped")
+            .unwrap()
+            .vrps
             .unwrap();
         assert_eq!(start.elapsed(), Duration::from_secs(120));
         {
@@ -3408,9 +3417,8 @@ mod tests {
 
     #[tokio::test]
     async fn full_table_change_scope_names_only_changed_customers() {
-        let (rib_tx, _rib_rx) = mpsc::channel(16);
-        let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
-        let mut mgr = manager(rib_tx).with_aspa_tx(aspa_tx);
+        let (rib_tx, mut rib_rx) = mpsc::channel(16);
+        let mut mgr = manager(rib_tx);
         let table = |provider_65002: u32| VrpUpdate::FullTable {
             server: server1(),
             entries: vec![],
@@ -3426,10 +3434,10 @@ mod tests {
             ],
         };
         mgr.apply(table(65102)).await;
-        let initial = aspa_rx.try_recv().unwrap();
+        let initial = rib_rx.try_recv().unwrap().aspas.unwrap();
         assert!(initial.changed_customer_asns.is_none());
         mgr.apply(table(65202)).await;
-        let changed = aspa_rx.try_recv().unwrap();
+        let changed = rib_rx.try_recv().unwrap().aspas.unwrap();
         assert_eq!(
             changed.changed_customer_asns,
             Some(FxHashSet::from_iter([65002]))
@@ -3439,8 +3447,7 @@ mod tests {
     #[tokio::test]
     async fn multicache_aspa_union_survives_one_cache_leaving() {
         let (rib_tx, mut rib_rx) = mpsc::channel(16);
-        let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
-        let mut mgr = manager(rib_tx).with_aspa_tx(aspa_tx);
+        let mut mgr = manager(rib_tx);
         let shared = entry(Ipv4Addr::new(10, 0, 0, 0), 24, 24, 65_001);
         let only1 = entry(Ipv4Addr::new(10, 1, 0, 0), 24, 24, 65_002);
         let only2 = entry(Ipv4Addr::new(10, 2, 0, 0), 24, 24, 65_003);
@@ -3451,12 +3458,13 @@ mod tests {
             aspa_records: vec![aspa(65_010, &[65_020])],
         })
         .await;
-        let update = rib_rx.try_recv().unwrap();
+        let ValidationTableUpdate { vrps, aspas } = rib_rx.try_recv().unwrap();
+        let update = vrps.unwrap();
         assert_eq!(
             &*update.table,
             &VrpTable::new(vec![shared.clone(), only1.clone()])
         );
-        let update = aspa_rx.try_recv().unwrap();
+        let update = aspas.unwrap();
         assert_eq!(update.table.providers(65_010), Some([65_020].as_slice()));
 
         mgr.apply(VrpUpdate::FullTable {
@@ -3465,12 +3473,13 @@ mod tests {
             aspa_records: vec![aspa(65_010, &[65_030, 65_040]), aspa(65_011, &[65_050])],
         })
         .await;
-        let update = rib_rx.try_recv().unwrap();
+        let ValidationTableUpdate { vrps, aspas } = rib_rx.try_recv().unwrap();
+        let update = vrps.unwrap();
         assert_eq!(
             &*update.table,
             &VrpTable::new(vec![shared.clone(), only1.clone(), only2.clone()])
         );
-        let update = aspa_rx.try_recv().unwrap();
+        let update = aspas.unwrap();
         assert_eq!(
             update.table.providers(65_010),
             Some([65_020, 65_030, 65_040].as_slice())
@@ -3486,13 +3495,14 @@ mod tests {
 
         // Losing server1 removes only its unique VRP and provider.
         mgr.apply(VrpUpdate::ServerDown { server: server1() }).await;
-        let update = rib_rx.try_recv().unwrap();
+        let ValidationTableUpdate { vrps, aspas } = rib_rx.try_recv().unwrap();
+        let update = vrps.unwrap();
         assert_eq!(update.delta, Some(vec![only1]));
         assert_eq!(
             &*update.table,
             &VrpTable::new(vec![shared.clone(), only2.clone()])
         );
-        let update = aspa_rx.try_recv().unwrap();
+        let update = aspas.unwrap();
         assert_eq!(
             update.changed_customer_asns,
             Some(FxHashSet::from_iter([65_010]))
@@ -3511,14 +3521,15 @@ mod tests {
             aspa_records: vec![],
         })
         .await;
-        let update = rib_rx.try_recv().unwrap();
+        let ValidationTableUpdate { vrps, aspas } = rib_rx.try_recv().unwrap();
+        let update = vrps.unwrap();
         assert!(update.table.is_empty());
         let mut delta = update.delta.expect("removed entries");
         delta.sort();
         let mut removed = vec![shared, only2];
         removed.sort();
         assert_eq!(delta, removed);
-        let update = aspa_rx.try_recv().unwrap();
+        let update = aspas.unwrap();
         assert!(update.table.is_empty());
         assert_eq!(
             update.changed_customer_asns,
@@ -3529,8 +3540,7 @@ mod tests {
     #[tokio::test]
     async fn v1_full_replacement_clears_aspa_without_republishing_vrps() {
         let (rib_tx, mut rib_rx) = mpsc::channel(16);
-        let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
-        let mut mgr = manager(rib_tx).with_aspa_tx(aspa_tx);
+        let mut mgr = manager(rib_tx);
         let vrp = entry(Ipv4Addr::new(203, 0, 113, 0), 24, 24, 65_001);
         let full = |version, session_id, serial, aspa_records| EnhancedVrpUpdate::Full {
             server: server1(),
@@ -3546,19 +3556,15 @@ mod tests {
 
         mgr.handle_enhanced_update(full(2, 7, 10, vec![aspa(65_010, &[65_020])]))
             .await;
-        assert_eq!(
-            &*rib_rx.try_recv().unwrap().table,
-            &VrpTable::new(vec![vrp.clone()])
-        );
-        let update = aspa_rx.try_recv().unwrap();
+        let ValidationTableUpdate { vrps, aspas } = rib_rx.try_recv().unwrap();
+        assert_eq!(&*vrps.unwrap().table, &VrpTable::new(vec![vrp.clone()]));
+        let update = aspas.unwrap();
         assert_eq!(update.table.providers(65_010), Some([65_020].as_slice()));
 
         mgr.handle_enhanced_update(full(1, 9, 1, vec![])).await;
-        assert!(
-            rib_rx.try_recv().is_err(),
-            "unchanged VRP table was republished"
-        );
-        let update = aspa_rx.try_recv().unwrap();
+        let ValidationTableUpdate { vrps, aspas } = rib_rx.try_recv().unwrap();
+        assert!(vrps.is_none(), "unchanged VRP table was republished");
+        let update = aspas.unwrap();
         assert!(update.table.is_empty());
         assert_eq!(
             update.changed_customer_asns,

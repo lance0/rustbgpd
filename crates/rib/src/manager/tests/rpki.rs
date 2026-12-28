@@ -4,6 +4,7 @@ use crate::manager::helpers::AspaInvalidHopSummary;
 use crate::test_support::peer_v4;
 
 mod paged;
+mod paired;
 
 /// Red proof: retention, eviction/admission accounting, or counts/order break exact output.
 #[test]
@@ -717,9 +718,12 @@ async fn injected_empty_as_path_validates_against_rib_local_as_and_revalidates()
         ..own_vrp.clone()
     };
 
-    tx.send(RibUpdate::RpkiCacheUpdate {
-        table: Arc::new(VrpTable::new(vec![own_vrp.clone()])),
-        delta: None,
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::RpkiTableUpdate {
+            table: Arc::new(VrpTable::new(vec![own_vrp.clone()])),
+            delta: None,
+        }
+        .into(),
         admission: None,
     })
     .await
@@ -749,9 +753,12 @@ async fn injected_empty_as_path_validates_against_rib_local_as_and_revalidates()
     );
 
     // Delta VRP update replacing own_vrp with foreign_vrp must flip to Invalid.
-    tx.send(RibUpdate::RpkiCacheUpdate {
-        table: Arc::new(VrpTable::new(vec![foreign_vrp.clone()])),
-        delta: Some(vec![own_vrp.clone(), foreign_vrp]),
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::RpkiTableUpdate {
+            table: Arc::new(VrpTable::new(vec![foreign_vrp.clone()])),
+            delta: Some(vec![own_vrp.clone(), foreign_vrp]),
+        }
+        .into(),
         admission: None,
     })
     .await
@@ -764,9 +771,12 @@ async fn injected_empty_as_path_validates_against_rib_local_as_and_revalidates()
     );
 
     // Full VRP update restoring own_vrp must flip back to Valid.
-    tx.send(RibUpdate::RpkiCacheUpdate {
-        table: Arc::new(VrpTable::new(vec![own_vrp])),
-        delta: None,
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::RpkiTableUpdate {
+            table: Arc::new(VrpTable::new(vec![own_vrp])),
+            delta: None,
+        }
+        .into(),
         admission: None,
     })
     .await
@@ -792,9 +802,8 @@ async fn routes_validated_on_insert_with_vrp_table() {
         max_len: 24,
         origin_asn: 65001,
     }]));
-    tx.send(RibUpdate::RpkiCacheUpdate {
-        table,
-        delta: None,
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::RpkiTableUpdate { table, delta: None }.into(),
         admission: None,
     })
     .await
@@ -872,9 +881,8 @@ async fn rpki_cache_update_revalidates_existing_routes() {
         max_len: 24,
         origin_asn: 65001,
     }]));
-    tx.send(RibUpdate::RpkiCacheUpdate {
-        table,
-        delta: None,
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::RpkiTableUpdate { table, delta: None }.into(),
         admission: None,
     })
     .await
@@ -952,9 +960,8 @@ async fn rpki_cache_update_changes_best_path() {
         max_len: 24,
         origin_asn: 65002,
     }]));
-    tx.send(RibUpdate::RpkiCacheUpdate {
-        table,
-        delta: None,
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::RpkiTableUpdate { table, delta: None }.into(),
         admission: None,
     })
     .await
@@ -1031,9 +1038,8 @@ async fn rpki_cache_update_invalid_demotes_best_path() {
         max_len: 24,
         origin_asn: 65002,
     }]));
-    tx.send(RibUpdate::RpkiCacheUpdate {
-        table,
-        delta: None,
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::RpkiTableUpdate { table, delta: None }.into(),
         admission: None,
     })
     .await
@@ -1105,9 +1111,12 @@ async fn ibgp_aspa_stays_unknown_on_insert_and_cache_revalidation() {
         customer_asn: 65003,
         provider_asns: vec![65002],
     }]));
-    tx.send(RibUpdate::AspaTableUpdate {
-        table: valid_table,
-        changed_customer_asns: None,
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::AspaTableUpdate {
+            table: valid_table,
+            changed_customer_asns: None,
+        }
+        .into(),
         admission: None,
     })
     .await
@@ -1150,9 +1159,12 @@ async fn ibgp_aspa_stays_unknown_on_insert_and_cache_revalidation() {
         customer_asn: 65003,
         provider_asns: vec![65099],
     }]));
-    tx.send(RibUpdate::AspaTableUpdate {
-        table: invalid_table,
-        changed_customer_asns: None,
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::AspaTableUpdate {
+            table: invalid_table,
+            changed_customer_asns: None,
+        }
+        .into(),
         admission: None,
     })
     .await
@@ -1217,9 +1229,12 @@ async fn aspa_cache_update_revalidates_with_stored_downstream_context() {
             provider_asns: vec![65001],
         },
     ]));
-    tx.send(RibUpdate::AspaTableUpdate {
-        table,
-        changed_customer_asns: None,
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::AspaTableUpdate {
+            table,
+            changed_customer_asns: None,
+        }
+        .into(),
         admission: None,
     })
     .await
@@ -1293,9 +1308,8 @@ async fn rpki_cache_update_no_change_no_redistribution() {
         max_len: 24,
         origin_asn: 65099,
     }]));
-    tx.send(RibUpdate::RpkiCacheUpdate {
-        table,
-        delta: None,
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::RpkiTableUpdate { table, delta: None }.into(),
         admission: None,
     })
     .await
@@ -1329,16 +1343,22 @@ async fn validation_table_updates_release_their_admission_once_applied() {
         .unwrap()
     };
 
-    tx.send(RibUpdate::RpkiCacheUpdate {
-        table: Arc::new(VrpTable::new(Vec::new())),
-        delta: None,
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::RpkiTableUpdate {
+            table: Arc::new(VrpTable::new(Vec::new())),
+            delta: None,
+        }
+        .into(),
         admission: Some(take().await),
     })
     .await
     .unwrap();
-    tx.send(RibUpdate::AspaTableUpdate {
-        table: Arc::new(AspaTable::new(Vec::new())),
-        changed_customer_asns: None,
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::AspaTableUpdate {
+            table: Arc::new(AspaTable::new(Vec::new())),
+            changed_customer_asns: None,
+        }
+        .into(),
         admission: Some(take().await),
     })
     .await
@@ -2093,9 +2113,12 @@ async fn aspa_revalidation_keeps_each_route_session_context_across_gr_reconnect(
     tx.send(registering_peer_up(peer, 0)).await.unwrap();
     tx.send(routes_received(vec![route])).await.unwrap();
 
-    tx.send(RibUpdate::AspaTableUpdate {
-        table,
-        changed_customer_asns: None,
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::AspaTableUpdate {
+            table,
+            changed_customer_asns: None,
+        }
+        .into(),
         admission: None,
     })
     .await
@@ -2753,6 +2776,7 @@ fn aspa_cache_update_revalidates_ipv6_add_path_and_reruns_selection() {
 
 fn advertised_validation_fixture(
     grouped: bool,
+    export_policy: Option<rustbgpd_policy::PolicyChain>,
 ) -> (
     RibManager,
     PeerId,
@@ -2771,7 +2795,7 @@ fn advertised_validation_fixture(
         delta_manager()
     };
     let target = peer_v4(Ipv4Addr::new(1, 0, 0, 2));
-    let (outbound_tx, outbound_rx) = mpsc::channel(64);
+    let (outbound_tx, outbound_rx) = mpsc::channel(4096);
     manager.handle_update(RibUpdate::PeerUp {
         supersedes: None,
         per_client_best: false,
@@ -2781,7 +2805,7 @@ fn advertised_validation_fixture(
         peer_asn: 65001,
         peer_router_id: Ipv4Addr::new(1, 0, 0, 2),
         outbound_tx,
-        export_policy: None,
+        export_policy,
         sendable_families: ipv4_sendable(),
         is_ebgp: true,
         route_reflector_client: false,
@@ -2803,7 +2827,7 @@ fn advertised_route_validation_state_case(grouped: bool) {
     use rustbgpd_rpki::{AspaRecord, AspaTable, VrpEntry, VrpTable};
     use rustbgpd_wire::{AspaValidation, AspaValidationContext};
 
-    let (mut manager, target, _outbound_rx) = advertised_validation_fixture(grouped);
+    let (mut manager, target, _outbound_rx) = advertised_validation_fixture(grouped, None);
     let source = Ipv4Addr::new(1, 0, 0, 1);
     let prefix = Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24);
     let mut route = make_route_with_as_path(prefix, source, vec![65002, 65001]);
@@ -2873,7 +2897,7 @@ fn advertised_route_validation_state_two_candidates_case(grouped: bool) {
     use rustbgpd_rpki::{AspaRecord, AspaTable, VrpEntry, VrpTable};
     use rustbgpd_wire::{AspaValidation, AspaValidationContext};
 
-    let (mut manager, target, mut outbound_rx) = advertised_validation_fixture(grouped);
+    let (mut manager, target, mut outbound_rx) = advertised_validation_fixture(grouped, None);
     let source = Ipv4Addr::new(1, 0, 0, 1);
 
     let prefix = Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24);

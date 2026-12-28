@@ -267,10 +267,13 @@ fn a_source_leaves_in_pages_while_a_walk_delays_the_other_familys_release() {
         max_len: 24,
         origin_asn: 65001,
     }];
-    m.handle_update(RibUpdate::RpkiCacheUpdate {
-        table: Arc::new(rustbgpd_rpki::VrpTable::new(entries)),
+    m.handle_update(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::RpkiTableUpdate {
+            table: Arc::new(rustbgpd_rpki::VrpTable::new(entries)),
+            delta: None,
+        }
+        .into(),
         admission: None,
-        delta: None,
     });
     assert!(m.validation_walk.is_some(), "validation walk must be open");
     m.expire_selection_deferral();

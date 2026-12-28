@@ -4,10 +4,13 @@
 
 use std::collections::HashSet;
 use std::collections::hash_set::IntoIter;
+#[cfg(test)]
 use std::sync::Arc;
 use std::time::Instant;
 
-use rustbgpd_rpki::{AspaTable, VrpEntry, VrpTable};
+#[cfg(test)]
+use rustbgpd_rpki::VrpTable;
+use rustbgpd_rpki::{AspaTable, AspaTableUpdate, RpkiTableUpdate, ValidationTableUpdate, VrpEntry};
 use rustbgpd_wire::{AspaValidation, Prefix};
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -31,7 +34,6 @@ thread_local! {
 }
 
 struct Publication {
-    _admission: Option<OwnedSemaphorePermit>,
     started: Instant,
     changed: u64,
     affected: usize,
@@ -39,9 +41,8 @@ struct Publication {
 }
 
 impl Publication {
-    fn new(admission: Option<OwnedSemaphorePermit>) -> Self {
+    fn new() -> Self {
         Self {
-            _admission: admission,
             started: Instant::now(),
             changed: 0,
             affected: 0,
@@ -93,8 +94,11 @@ impl AspaScan {
     }
 }
 
+/// The walk of one update. A second update waits until it ends.
 #[derive(Default)]
 pub(super) struct ValidationWalk {
+    /// Kept until the last page is published.
+    _admission: Option<OwnedSemaphorePermit>,
     /// True only inside an intermediate page's synchronous distribution,
     /// never for ordinary route changes admitted between pages.
     pub(super) publishing_page: bool,
@@ -250,76 +254,84 @@ impl Discovery {
 }
 
 impl RibManager {
-    /// Whether the open walk already publishes an update of this kind.
-    fn validation_open(&self, update: &RibUpdate) -> bool {
-        let active = self.validation_walk.as_deref();
-        match intake::operation(update) {
-            RibUpdate::RpkiCacheUpdate { .. } => active.is_some_and(|j| j.vrp.is_some()),
-            RibUpdate::AspaTableUpdate { .. } => active.is_some_and(|j| j.aspa.is_some()),
-            _ => false,
-        }
-    }
-
-    /// The waiting update of the same kind, which is older than `update`.
-    pub(super) fn validation_queued(&self, update: &RibUpdate) -> bool {
-        let kind = |u: &RibUpdate| std::mem::discriminant(intake::operation(u));
-        self.waiting_validation
-            .iter()
-            .any(|older| kind(older) == kind(update))
-    }
-
+    /// A change of the validation tables waits for an older one, waiting or
+    /// under way, and for a startup release.
     pub(super) fn validation_waits(&self, update: &RibUpdate) -> bool {
         matches!(
             intake::operation(update),
-            RibUpdate::RpkiCacheUpdate { .. } | RibUpdate::AspaTableUpdate { .. }
+            RibUpdate::ValidationTables { .. }
         ) && (self.release_owns_selection()
-            || self.validation_open(update)
-            || self.validation_queued(update))
+            || self.validation_walk.is_some()
+            || self.waiting_validation.is_some())
     }
 
-    // A delta keeps its own cursor. Only full VRP and ASPA share a sweep,
-    // restarted at most once: both permits stay until the last publication.
-    // Each arrival captures its own bounds, including newly joined sources.
-    fn begin_validation(&mut self, delta: Option<Vec<VrpEntry>>) -> &mut ValidationWalk {
-        debug_assert!(!self.release_owns_selection());
-        let job = self.validation_walk.get_or_insert_with(Box::default);
-        let scan = if delta.is_some() {
-            &mut job.ranges
-        } else {
-            &mut job.sweep
-        };
-        scan.reset(0);
-        scan.delta = delta;
-        scan.ready = IntoIter::default();
-        scan.sources.clear();
-        scan.sources.extend(
-            self.ribs
-                .iter()
-                .filter(|(_, r)| !r.is_empty())
-                .map(|(&p, r)| (p, r.unicast_slot_count())),
-        );
-        job
+    /// Install every table that changed, then publish the first page. Both
+    /// tables of one update go in before any route is judged: a page between
+    /// them would judge routes with a pair that never existed.
+    pub(super) fn start_validation_walk(
+        &mut self,
+        update: ValidationTableUpdate,
+        admission: Option<OwnedSemaphorePermit>,
+    ) -> (u64, u64) {
+        debug_assert!(!self.release_owns_selection() && self.validation_walk.is_none());
+        // The bounds of this moment: a source that joins later, or a route
+        // past them, is judged with the new tables when it arrives.
+        let sources: Vec<_> = self
+            .ribs
+            .iter()
+            .filter(|(_, r)| !r.is_empty())
+            .map(|(&p, r)| (p, r.unicast_slot_count()))
+            .collect();
+        let mut job = Box::new(ValidationWalk {
+            _admission: admission,
+            ..ValidationWalk::default()
+        });
+        if let Some(RpkiTableUpdate { table, delta }) = update.vrps {
+            self.metrics
+                .set_rpki_vrp_count("ipv4", gauge_val(table.v4_count()));
+            self.metrics
+                .set_rpki_vrp_count("ipv6", gauge_val(table.v6_count()));
+            // The first snapshot has no baseline for an incremental walk.
+            job.ranges.delta = self.vrp_table.replace(table).and(delta);
+            if job.ranges.delta.is_some() {
+                job.ranges.sources.clone_from(&sources);
+            } else {
+                job.sweep.sources.clone_from(&sources);
+            }
+            job.vrp = Some(Publication::new());
+        }
+        if let Some(AspaTableUpdate {
+            table,
+            changed_customer_asns,
+        }) = update.aspas
+        {
+            self.metrics.set_aspa_records(gauge_val(table.len()));
+            job.aspa = Some(AspaScan {
+                publication: Publication::new(),
+                customers: self.aspa_table.replace(table).and(changed_customer_asns),
+                contexts: AspaContextId::snapshot(),
+                scanned: 0,
+                revalidated: 0,
+                invalid: AspaInvalidHopSummary::default(),
+            });
+            job.sweep.sources = sources;
+        }
+        self.validation_walk = Some(job);
+        self.publish_validation_page()
     }
 
+    #[cfg(test)]
     pub(super) fn start_aspa_walk(
         &mut self,
         table: Arc<AspaTable>,
-        delta: Option<AspaAsnSet>,
+        changed_customer_asns: Option<AspaAsnSet>,
         admission: Option<OwnedSemaphorePermit>,
     ) {
-        self.metrics.set_aspa_records(gauge_val(table.len()));
-        let customers = self.aspa_table.replace(table).and(delta);
-        let job = self.begin_validation(None);
-        debug_assert!(job.aspa.is_none());
-        job.aspa = Some(AspaScan {
-            publication: Publication::new(admission),
-            customers,
-            contexts: AspaContextId::snapshot(),
-            scanned: 0,
-            revalidated: 0,
-            invalid: AspaInvalidHopSummary::default(),
-        });
-        self.publish_validation_page();
+        let update = AspaTableUpdate {
+            table,
+            changed_customer_asns,
+        };
+        self.start_validation_walk(update.into(), admission);
     }
 
     #[cfg(test)]
@@ -332,31 +344,14 @@ impl RibManager {
         while self.advance_validation_walk() {}
     }
 
+    #[cfg(test)]
     pub(super) fn start_vrp_walk(
         &mut self,
         table: Arc<VrpTable>,
         delta: Option<Vec<VrpEntry>>,
         admission: Option<OwnedSemaphorePermit>,
     ) -> (u64, u64) {
-        self.metrics
-            .set_rpki_vrp_count("ipv4", gauge_val(table.v4_count()));
-        self.metrics
-            .set_rpki_vrp_count("ipv6", gauge_val(table.v6_count()));
-        // The first snapshot has no baseline for an incremental walk.
-        let delta = self.vrp_table.replace(table).and(delta);
-        let job = self.begin_validation(delta);
-        debug_assert!(job.vrp.is_none());
-        job.vrp = Some(Publication::new(admission));
-        job.routes = 0;
-        if job.ranges.delta.is_none()
-            && let Some(aspa) = &mut job.aspa
-        {
-            // Restart the sample, not the number of changes already published.
-            aspa.scanned = 0;
-            aspa.revalidated = 0;
-            aspa.invalid = AspaInvalidHopSummary::default();
-        }
-        self.publish_validation_page()
+        self.start_validation_walk(RpkiTableUpdate { table, delta }.into(), admission)
     }
 
     #[cfg(test)]
@@ -441,38 +436,21 @@ impl RibManager {
     }
 
     pub(super) fn validation_walk_runnable(&self) -> bool {
-        if self.accepted_reload_build() || !self.pending_route_batches.is_empty() {
-            return false;
-        }
-        self.validation_walk.is_some()
-            || (!self.release_owns_selection()
-                && self
-                    .waiting_validation
-                    .front()
-                    .is_some_and(|cache| !self.validation_open(cache)))
+        !self.accepted_reload_build()
+            && self.pending_route_batches.is_empty()
+            && (self.validation_walk.is_some()
+                || self.waiting_validation.is_some() && !self.release_owns_selection())
     }
 
     pub(super) fn advance_validation_walk(&mut self) -> bool {
-        if (self.validation_walk.is_none() && self.waiting_validation.is_empty())
-            || self.accepted_reload_build()
-            || !self.pending_route_batches.is_empty()
-        {
+        if !self.validation_walk_runnable() {
             return false;
         }
-        if !self.release_owns_selection()
-            && self
-                .waiting_validation
-                .front()
-                .is_some_and(|cache| !self.validation_open(cache))
-            && let Some(cache) = self.waiting_validation.pop_front()
-        {
-            self.handle_update(cache);
-            return true;
+        if self.validation_walk.is_some() {
+            self.publish_validation_page();
+        } else if let Some(update) = self.waiting_validation.take() {
+            self.handle_update(*update);
         }
-        if self.validation_walk.is_none() {
-            return false;
-        }
-        self.publish_validation_page();
         true
     }
 

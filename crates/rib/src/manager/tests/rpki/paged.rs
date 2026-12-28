@@ -1,14 +1,14 @@
 use super::*;
-use crate::loc_rib::REGISTRATION_PAGE_SIZE as PAGE;
+pub(super) use crate::loc_rib::REGISTRATION_PAGE_SIZE as PAGE;
 use crate::manager::vrp_validation::{ASPA_PREFIX_REFRESHES, VALIDATION_WORK};
 use rustbgpd_rpki::VrpTable;
 use rustbgpd_wire::AspaValidation;
 
-const A: Ipv4Addr = Ipv4Addr::new(10, 1, 0, 2);
-const B: Ipv4Addr = Ipv4Addr::new(10, 1, 0, 1);
+pub(super) const A: Ipv4Addr = Ipv4Addr::new(10, 1, 0, 2);
+pub(super) const B: Ipv4Addr = Ipv4Addr::new(10, 1, 0, 1);
 const NET: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 0);
 
-fn routes(m: &mut RibManager, source: Ipv4Addr, rows: Vec<Route>) {
+pub(super) fn routes(m: &mut RibManager, source: Ipv4Addr, rows: Vec<Route>) {
     receive_batch(m, peer_v4(source), rows, None);
     drain_route_chunks(m);
 }
@@ -31,9 +31,12 @@ fn pending(m: &mut RibManager) -> Arc<VrpTable> {
     let mut delta = vec![delta_vrp(Ipv4Addr::LOCALHOST, 32, 32, 65003); PAGE];
     delta.extend([delta_vrp(NET, 24, 32, 65001), new.clone()]);
     let table = delta_table(&[new]);
-    m.handle_update(RibUpdate::RpkiCacheUpdate {
-        table: table.clone(),
-        delta: Some(delta),
+    m.handle_update(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::RpkiTableUpdate {
+            table: table.clone(),
+            delta: Some(delta),
+        }
+        .into(),
         admission: None,
     });
     assert!(m.validation_walk.is_some());
@@ -74,7 +77,7 @@ fn pending_cover_never_mixes_identical_origins_on_announce() {
     );
 }
 
-fn withdraw(m: &mut RibManager, source: Ipv4Addr, key: Prefix) {
+pub(super) fn withdraw(m: &mut RibManager, source: Ipv4Addr, key: Prefix) {
     let mut update = super::super::lifecycle::test_routes_received(peer_v4(source), vec![]);
     let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
         unreachable!()
@@ -336,56 +339,45 @@ fn validation_page_charges_each_source_path_not_just_the_shared_key() {
 }
 
 #[test]
-fn overlapping_sparse_updates_keep_their_own_work_in_either_order() {
+fn sparse_halves_of_one_update_keep_their_own_work() {
     let n = 20_000;
-    let mut counts = Vec::new();
-    for aspa_first in [false, true] {
-        let mut m = delta_manager();
-        m.handle_rpki_cache_update(delta_table(&[]), None);
-        m.handle_aspa_cache_update(provenance_aspa(65002), None);
-        for s in [A, B] {
-            routes(&mut m, s, (0..n / 2).map(|i| path(s, i, 65002)).collect());
-        }
-        let delta: Vec<_> = (0..1500)
-            .map(|i| delta_vrp(Ipv4Addr::from(0x6400_0000 + i), 32, 32, 1))
-            .collect();
-        let mut pair = [
-            RibUpdate::RpkiCacheUpdate {
-                table: delta_table(&delta),
-                delta: Some(delta),
-                admission: None,
-            },
-            RibUpdate::AspaTableUpdate {
-                table: Arc::new(rustbgpd_rpki::AspaTable::new(vec![
-                    rustbgpd_rpki::AspaRecord {
-                        customer_asn: 65003,
-                        provider_asns: vec![65002],
-                    },
-                    rustbgpd_rpki::AspaRecord {
-                        customer_asn: 64999,
-                        provider_asns: vec![1],
-                    },
-                ])),
-                changed_customer_asns: Some([64999].into_iter().collect()),
-                admission: None,
-            },
-        ];
-        if aspa_first {
-            pair.reverse();
-        }
-        VALIDATION_WORK.set((0, 0));
-        for update in pair {
-            m.handle_update(update);
-            assert!(m.validation_walk.is_some());
-        }
-        while m.advance_validation_walk() {}
-        counts.push(VALIDATION_WORK.get());
+    let mut m = delta_manager();
+    m.handle_rpki_cache_update(delta_table(&[]), None);
+    m.handle_aspa_cache_update(provenance_aspa(65002), None);
+    for s in [A, B] {
+        routes(&mut m, s, (0..n / 2).map(|i| path(s, i, 65002)).collect());
     }
-    assert_eq!(counts, [(0, u64::from(n)); 2]);
+    let delta: Vec<_> = (0..1500)
+        .map(|i| delta_vrp(Ipv4Addr::from(0x6400_0000 + i), 32, 32, 1))
+        .collect();
+    let update = both(
+        rustbgpd_rpki::RpkiTableUpdate {
+            table: delta_table(&delta),
+            delta: Some(delta),
+        },
+        rustbgpd_rpki::AspaTableUpdate {
+            table: Arc::new(rustbgpd_rpki::AspaTable::new(vec![
+                rustbgpd_rpki::AspaRecord {
+                    customer_asn: 65003,
+                    provider_asns: vec![65002],
+                },
+                rustbgpd_rpki::AspaRecord {
+                    customer_asn: 64999,
+                    provider_asns: vec![1],
+                },
+            ])),
+            changed_customer_asns: Some([64999].into_iter().collect()),
+        },
+    );
+    VALIDATION_WORK.set((0, 0));
+    m.start_validation_walk(update, None);
+    assert!(m.validation_walk.is_some());
+    while m.advance_validation_walk() {}
+    assert_eq!(VALIDATION_WORK.get(), (0, u64::from(n)));
 }
 
 #[test]
-fn aspa_join_covers_new_source_outside_the_pending_vrp_range() {
+fn an_aspa_update_covers_a_source_that_joined_during_the_vrp_walk_before_it() {
     let mut m = baseline();
     m.handle_aspa_cache_update(provenance_aspa(65004), None);
     pending(&mut m);
@@ -395,6 +387,7 @@ fn aspa_join_covers_new_source_outside_the_pending_vrp_range() {
         m.loc_rib.get(&key).unwrap().aspa_state,
         AspaValidation::Invalid
     );
+    while m.advance_validation_walk() {}
     m.start_aspa_walk(provenance_aspa(65002), None, None);
     while m.advance_validation_walk() {}
     assert_eq!(
@@ -413,16 +406,12 @@ fn validation_no_op_pages_preserve_list_continuations() {
     );
     // Establish the initial verdicts first: even a one-AS path can
     // change on installation of the first ASPA authority.
-    for update in reset_updates() {
-        m.handle_update(update);
-        while m.advance_validation_walk() {}
-    }
-    for update in reset_updates() {
-        let before = m.route_page_versions_snapshot();
-        m.handle_update(update);
-        while m.advance_validation_walk() {}
-        assert_eq!(m.route_page_versions_snapshot(), before);
-    }
+    m.start_validation_walk(reset_update(), None);
+    while m.advance_validation_walk() {}
+    let before = m.route_page_versions_snapshot();
+    m.start_validation_walk(reset_update(), None);
+    while m.advance_validation_walk() {}
+    assert_eq!(m.route_page_versions_snapshot(), before);
 }
 
 #[test]
@@ -459,9 +448,12 @@ fn admission_and_received_fences_follow_every_page_through_the_last_publication(
         routes(&mut m, A, (0..=2 * len).map(host).collect());
         let all = delta_vrp(Ipv4Addr::UNSPECIFIED, 0, 32, 65001);
         let gate = Arc::new(tokio::sync::Semaphore::new(1));
-        m.handle_update(RibUpdate::RpkiCacheUpdate {
-            table: delta_table(std::slice::from_ref(&all)),
-            delta: (!full).then_some(vec![all]),
+        m.handle_update(RibUpdate::ValidationTables {
+            update: rustbgpd_rpki::RpkiTableUpdate {
+                table: delta_table(std::slice::from_ref(&all)),
+                delta: (!full).then_some(vec![all]),
+            }
+            .into(),
             admission: Some(gate.clone().try_acquire_owned().unwrap()),
         });
         for n in [len, 2 * len] {
@@ -569,7 +561,7 @@ fn random_touches_match_a_completed_full_scan_after_each_event() {
     assert_eq!(rpki_states(&m), rpki_states(&oracle));
 }
 
-fn path(source: Ipv4Addr, i: u32, provider: u32) -> Route {
+pub(super) fn path(source: Ipv4Addr, i: u32, provider: u32) -> Route {
     let mut r = make_route_with_as_path(
         Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000 + i), 32),
         source,
@@ -579,24 +571,32 @@ fn path(source: Ipv4Addr, i: u32, provider: u32) -> Route {
     r
 }
 
-fn reset_updates() -> [RibUpdate; 2] {
-    [
-        RibUpdate::RpkiCacheUpdate {
+fn both(
+    vrps: rustbgpd_rpki::RpkiTableUpdate,
+    aspas: rustbgpd_rpki::AspaTableUpdate,
+) -> rustbgpd_rpki::ValidationTableUpdate {
+    rustbgpd_rpki::ValidationTableUpdate {
+        vrps: Some(vrps),
+        aspas: Some(aspas),
+    }
+}
+
+fn reset_update() -> rustbgpd_rpki::ValidationTableUpdate {
+    both(
+        rustbgpd_rpki::RpkiTableUpdate {
             table: delta_table(&[delta_vrp(Ipv4Addr::UNSPECIFIED, 0, 32, 65003)]),
             delta: None,
-            admission: None,
         },
-        RibUpdate::AspaTableUpdate {
+        rustbgpd_rpki::AspaTableUpdate {
             table: provenance_aspa(65002),
             // A first table must not filter on this unrelated customer.
             changed_customer_asns: Some(crate::fast_hash::AspaAsnSet::from_iter([64512])),
-            admission: None,
         },
-    ]
+    )
 }
 
 #[tokio::test(start_paused = true)]
-async fn joined_publication_precedes_startup_ranking_despite_departures_and_updates() {
+async fn publication_precedes_startup_ranking_despite_departures_and_updates() {
     use crate::manager::tests::paced_selection_release::gated_source;
     const SOURCE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
     let mut rng = 0x2807_u32;
@@ -622,13 +622,7 @@ async fn joined_publication_precedes_startup_ranking_despite_departures_and_upda
             B,
             (0..n).step_by(2).map(|i| path(B, i, 65004)).collect(),
         );
-        let mut pair = reset_updates();
-        if round % 2 == 0 {
-            pair.reverse();
-        }
-        for update in pair {
-            m.handle_update(update);
-        }
+        m.start_validation_walk(reset_update(), None);
         m.handle_update(RibUpdate::EndOfRib {
             peer: peer_v4(SOURCE),
             session_id: 1,
@@ -679,68 +673,47 @@ async fn joined_publication_precedes_startup_ranking_despite_departures_and_upda
 }
 
 #[test]
-fn reset_joins_once_and_publishes_the_last_page_before_releasing_both_permits() {
+fn one_permit_covers_both_tables_until_the_last_page() {
     let len = u32::try_from(PAGE).unwrap();
-    for aspa_first in [false, true] {
-        let (tx, rx) = mpsc::channel(4);
-        let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
-        let last = 8 * len;
-        routes(&mut m, A, (0..=last).map(|i| path(A, i, 65002)).collect());
-        let gates = [(); 2].map(|()| Arc::new(tokio::sync::Semaphore::new(1)));
-        let mut pair = reset_updates();
-        for (update, gate) in pair.iter_mut().zip(&gates) {
-            match update {
-                RibUpdate::RpkiCacheUpdate { admission, .. }
-                | RibUpdate::AspaTableUpdate { admission, .. } => {
-                    *admission = Some(gate.clone().try_acquire_owned().unwrap());
-                }
-                _ => unreachable!(),
-            }
-        }
-        if aspa_first {
-            pair.reverse();
-        }
-        for update in pair {
-            tx.try_send(update).unwrap();
-            let cache = m.try_recv_primary().expect("other kind can join");
-            m.handle_update(cache);
-            let untouched = m.loc_rib.get(&host(len).prefix).unwrap();
-            assert_eq!(untouched.aspa_state, AspaValidation::Unknown);
-            assert_eq!(untouched.validation_state, RpkiValidation::NotFound);
-        }
-        for update in reset_updates() {
-            assert!(
-                m.validation_waits(&update),
-                "neither kind can restart again"
-            );
-        }
-        // Back-to-back arrivals spend one extra page, not two complete scans.
-        for i in 1..=8 {
-            assert!(gates.iter().all(|g| g.available_permits() == 0));
-            let done = m.loc_rib.get(&host(i * len - 1).prefix).unwrap();
-            assert_eq!(done.aspa_state, AspaValidation::Valid);
-            assert_eq!(done.validation_state, RpkiValidation::Valid);
-            let next = m.loc_rib.get(&host(i * len).prefix).unwrap();
-            assert_eq!(next.aspa_state, AspaValidation::Unknown);
-            assert_eq!(next.validation_state, RpkiValidation::NotFound);
-            let stamp = m.ribs[&peer_v4(A)].last_unicast_write;
-            assert!(m.advance_validation_walk());
-            assert_ne!(stamp, m.ribs[&peer_v4(A)].last_unicast_write);
-        }
-        let tail = m.loc_rib.get(&host(last).prefix).unwrap();
-        assert_eq!(tail.aspa_state, AspaValidation::Valid);
-        assert_eq!(tail.validation_state, RpkiValidation::Valid);
-        assert!(gates.iter().all(|g| g.available_permits() == 1));
+    let (tx, rx) = mpsc::channel(4);
+    let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let last = 8 * len;
+    routes(&mut m, A, (0..=last).map(|i| path(A, i, 65002)).collect());
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
+    let update = |admission| RibUpdate::ValidationTables {
+        update: reset_update(),
+        admission,
+    };
+    let permit = gate.clone().try_acquire_owned().unwrap();
+    tx.try_send(update(Some(permit))).unwrap();
+    let cache = m.try_recv_primary().expect("no walk is open");
+    m.handle_update(cache);
+    for i in 1..=8 {
+        assert_eq!(gate.available_permits(), 0);
+        assert!(m.validation_waits(&update(None)), "one walk at a time");
+        let done = m.loc_rib.get(&host(i * len - 1).prefix).unwrap();
+        assert_eq!(done.aspa_state, AspaValidation::Valid);
+        assert_eq!(done.validation_state, RpkiValidation::Valid);
+        let next = m.loc_rib.get(&host(i * len).prefix).unwrap();
+        assert_eq!(next.aspa_state, AspaValidation::Unknown);
+        assert_eq!(next.validation_state, RpkiValidation::NotFound);
+        let stamp = m.ribs[&peer_v4(A)].last_unicast_write;
+        assert!(m.advance_validation_walk());
+        assert_ne!(stamp, m.ribs[&peer_v4(A)].last_unicast_write);
     }
+    let tail = m.loc_rib.get(&host(last).prefix).unwrap();
+    assert_eq!(tail.aspa_state, AspaValidation::Valid);
+    assert_eq!(tail.validation_state, RpkiValidation::Valid);
+    assert_eq!(gate.available_permits(), 1);
+    assert!(!m.validation_waits(&update(None)));
 }
 
 #[test]
-fn joined_walk_recaptures_new_sources_and_revalidates_all_retained_siblings() {
+fn a_source_that_joins_during_the_walk_is_judged_with_both_new_tables() {
     let mut m = delta_manager();
     let len = u32::try_from(PAGE).unwrap();
     routes(&mut m, A, (0..=len).map(|i| path(A, i, 65002)).collect());
-    let [vrp, aspa] = reset_updates();
-    m.handle_update(vrp);
+    m.start_validation_walk(reset_update(), None);
     let mut sibling = path(B, len, 65004);
     sibling.path_id = 7;
     routes(
@@ -752,7 +725,6 @@ fn joined_walk_recaptures_new_sources_and_revalidates_all_retained_siblings() {
         .get_mut(&peer_v4(B))
         .unwrap()
         .mark_stale((Afi::Ipv4, Safi::Unicast));
-    m.handle_update(aspa);
     let key = host(len).prefix;
     withdraw(&mut m, A, key);
     let rib = &m.ribs[&peer_v4(B)];
@@ -770,26 +742,24 @@ fn joined_walk_recaptures_new_sources_and_revalidates_all_retained_siblings() {
 }
 
 #[test]
-fn random_aspa_and_joined_touches_match_an_independent_full_scan() {
+fn random_aspa_and_paired_touches_match_an_independent_full_scan() {
     use crate::manager::helpers::{validate_route_aspa, validate_route_rpki};
     let len = u32::try_from(PAGE).unwrap();
-    for joined in [false, true] {
+    for with_vrps in [false, true] {
         let mut m = delta_manager();
         let mut oracle = delta_manager();
         for mgr in [&mut m, &mut oracle] {
             mgr.handle_aspa_cache_update(provenance_aspa(65004), None);
             routes(mgr, A, (0..len + 128).map(|i| path(A, i, 65002)).collect());
         }
-        let [vrp, _] = reset_updates();
-        if joined {
-            m.handle_update(vrp);
-            oracle.vrp_table = m.vrp_table.clone();
+        let mut update = reset_update();
+        if !with_vrps {
+            update.vrps = None;
         }
-        m.start_aspa_walk(
-            provenance_aspa(65002),
-            Some(crate::fast_hash::AspaAsnSet::from_iter([65003])),
-            None,
-        );
+        update.aspas.as_mut().unwrap().changed_customer_asns =
+            Some(crate::fast_hash::AspaAsnSet::from_iter([65003]));
+        m.start_validation_walk(update, None);
+        oracle.vrp_table = m.vrp_table.clone();
         oracle.aspa_table = m.aspa_table.clone();
         let contexts = crate::route::AspaContextId::snapshot();
         let mut all = HashSet::new();
@@ -860,9 +830,12 @@ async fn owed_resume_hands_off_before_second_validation_page() {
     m.after_owed_cut().await;
 
     VALIDATION_WORK.set((0, 0));
-    tx.try_send(RibUpdate::RpkiCacheUpdate {
-        table: delta_table(&[delta_vrp(Ipv4Addr::UNSPECIFIED, 0, 32, 65001)]),
-        delta: None,
+    tx.try_send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::RpkiTableUpdate {
+            table: delta_table(&[delta_vrp(Ipv4Addr::UNSPECIFIED, 0, 32, 65001)]),
+            delta: None,
+        }
+        .into(),
         admission: None,
     })
     .unwrap();
@@ -936,15 +909,25 @@ fn vrp_delta_page_refreshes_overlapping_aspa_verdict() {
     });
     receive_batch(&mut m, peer_v4(A), rows, None);
     drain_route_chunks(&mut m);
-    m.start_aspa_walk(provenance_aspa(65005), None, None);
-    assert!(m.validation_walk.is_some(), "the ASPA sweep stays open");
-
     let Prefix::V4(prefix) = target_key else {
         unreachable!();
     };
     let vrp = delta_vrp(prefix.addr, prefix.len, prefix.len, 65003);
     let table = delta_table(std::slice::from_ref(&vrp));
-    m.start_vrp_walk(table, Some(vec![vrp]), None);
+    m.start_validation_walk(
+        both(
+            rustbgpd_rpki::RpkiTableUpdate {
+                table,
+                delta: Some(vec![vrp]),
+            },
+            rustbgpd_rpki::AspaTableUpdate {
+                table: provenance_aspa(65005),
+                changed_customer_asns: None,
+            },
+        ),
+        None,
+    );
+    assert!(m.validation_walk.is_some(), "the ASPA sweep stays open");
 
     let best = m.loc_rib.get(&target_key).unwrap();
     assert_eq!(best.validation_state, RpkiValidation::Valid);
@@ -1013,46 +996,36 @@ fn sparse_aspa_revalidates_a_non_owner_source() {
 }
 
 #[test]
-fn full_vrp_and_sparse_aspa_join_in_either_order() {
-    for aspa_first in [false, true] {
-        let mut m = delta_manager();
-        m.handle_rpki_cache_update(delta_table(&[]), None);
-        m.handle_aspa_cache_update(provenance_aspa(65002), None);
-        let last = u32::try_from(PAGE).unwrap();
-        let mut rows: Vec<_> = (0..last).map(|i| path(A, i, 65002)).collect();
-        // The tail needs origin validation but names no changed ASPA customer.
-        rows.push(host(last));
-        routes(&mut m, A, rows);
-        let mut updates = [
-            RibUpdate::RpkiCacheUpdate {
-                table: delta_table(&[delta_vrp(Ipv4Addr::UNSPECIFIED, 0, 32, 65001)]),
-                delta: None, // also the forwarder's overflow fallback
-                admission: None,
-            },
-            RibUpdate::AspaTableUpdate {
-                table: provenance_aspa(65005),
-                changed_customer_asns: Some([65003].into_iter().collect()),
-                admission: None,
-            },
-        ];
-        if aspa_first {
-            updates.reverse();
-        }
-        for update in updates {
-            m.handle_update(update);
-            assert!(m.validation_walk.is_some());
-        }
-        while m.advance_validation_walk() {}
-        assert_eq!(
-            m.loc_rib.get(&host(0).prefix).unwrap().aspa_state,
-            AspaValidation::Invalid
-        );
-        assert_eq!(
-            m.loc_rib.get(&host(last).prefix).unwrap().validation_state,
-            RpkiValidation::Valid,
-            "aspa_first={aspa_first}"
-        );
-    }
+fn a_full_vrp_and_a_sparse_aspa_half_share_one_sweep() {
+    let mut m = delta_manager();
+    m.handle_rpki_cache_update(delta_table(&[]), None);
+    m.handle_aspa_cache_update(provenance_aspa(65002), None);
+    let last = u32::try_from(PAGE).unwrap();
+    let mut rows: Vec<_> = (0..last).map(|i| path(A, i, 65002)).collect();
+    // The tail needs origin validation but names no changed ASPA customer.
+    rows.push(host(last));
+    routes(&mut m, A, rows);
+    let update = both(
+        rustbgpd_rpki::RpkiTableUpdate {
+            table: delta_table(&[delta_vrp(Ipv4Addr::UNSPECIFIED, 0, 32, 65001)]),
+            delta: None, // also the forwarder's overflow fallback
+        },
+        rustbgpd_rpki::AspaTableUpdate {
+            table: provenance_aspa(65005),
+            changed_customer_asns: Some([65003].into_iter().collect()),
+        },
+    );
+    m.start_validation_walk(update, None);
+    assert!(m.validation_walk.is_some());
+    while m.advance_validation_walk() {}
+    assert_eq!(
+        m.loc_rib.get(&host(0).prefix).unwrap().aspa_state,
+        AspaValidation::Invalid
+    );
+    assert_eq!(
+        m.loc_rib.get(&host(last).prefix).unwrap().validation_state,
+        RpkiValidation::Valid
+    );
 }
 
 #[test]
@@ -1101,9 +1074,6 @@ fn mixed_vrp_delta_log_counts_only_vrp_revalidations() {
     let target_key = target.prefix;
     let rows: Vec<_> = (0..=page).map(|i| path(A, i, 65002)).collect();
     insert_routes(&mut m, A, rows);
-    m.start_aspa_walk(provenance_aspa(65005), None, None);
-    assert!(m.validation_walk.is_some(), "the ASPA sweep stays open");
-
     let Prefix::V4(prefix) = target_key else {
         unreachable!();
     };
@@ -1117,7 +1087,19 @@ fn mixed_vrp_delta_log_counts_only_vrp_revalidations() {
     }
     .scoped();
     tracing::callsite::rebuild_interest_cache();
-    m.start_vrp_walk(table, Some(vec![vrp]), None);
+    m.start_validation_walk(
+        both(
+            rustbgpd_rpki::RpkiTableUpdate {
+                table,
+                delta: Some(vec![vrp]),
+            },
+            rustbgpd_rpki::AspaTableUpdate {
+                table: provenance_aspa(65005),
+                changed_customer_asns: None,
+            },
+        ),
+        None,
+    );
     while m.advance_validation_walk() {}
 
     let logs = events.lock().unwrap();
@@ -1226,26 +1208,24 @@ fn random_multi_source_walks_match_fresh_validation() {
                 32,
                 65003 + next() % 2,
             )];
-            let mut updates = [
-                RibUpdate::RpkiCacheUpdate {
+            let mut update = both(
+                rustbgpd_rpki::RpkiTableUpdate {
                     table: delta_table(&vrps),
                     // A changed range of the same shape covers the old entry.
                     delta: (next() % 2 == 0).then(|| vrps.to_vec()),
-                    admission: None,
                 },
-                RibUpdate::AspaTableUpdate {
+                rustbgpd_rpki::AspaTableUpdate {
                     table: table(round),
                     changed_customer_asns: (next() % 2 == 0)
                         .then(|| [65003, 65004].into_iter().collect()),
-                    admission: None,
                 },
-            ];
-            if next() % 2 == 0 {
-                updates.reverse();
+            );
+            match next() % 4 {
+                0 => update.vrps = None,
+                1 => update.aspas = None,
+                _ => {}
             }
-            for update in updates {
-                m.handle_update(update);
-            }
+            m.start_validation_walk(update, None);
             loop {
                 for _ in 0..16 {
                     let i = next() % n;

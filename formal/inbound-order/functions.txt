@@ -1,4 +1,4 @@
-reviewed: c4a461f409b9ac85
+reviewed: 23a3cdaad22dfeb3
 crates/rib/src/manager/parked_primaries.rs classify 3ca0ff863e2afeb8
 crates/rib/src/manager/parked_primaries.rs Ahead::could_pass f73e3e62d014ceeb
 crates/rib/src/manager/parked_primaries.rs Ahead::passes 82bbdbd1261a7ca3
@@ -9,7 +9,7 @@ crates/rib/src/manager/parked_primaries.rs ParkedPrimaries::small_head 6459769c1
 crates/rib/src/manager/parked_primaries.rs ParkedPrimaries::decide_tail fc8185d1cd8b1669
 crates/rib/src/manager/parked_primaries.rs ParkedPrimaries::read_ahead 27ac47667c777610
 crates/rib/src/manager/mod.rs RibManager::take_overtake 80ec52b240c43f47
-crates/rib/src/manager/mod.rs RibManager::admit_fifo e1d032a660aacaa4
+crates/rib/src/manager/mod.rs RibManager::admit_fifo 7940294c562e1bc1
 crates/rib/src/manager/source_departure.rs SourceDeparture::independent_routes 5c0488a209fa7495
 crates/rib/src/manager/graceful_restart.rs RetentionPages::source_left 5bf99eb22e769052
 crates/rib/src/manager/eor_hold.rs RibManager::eor_hold_applies d4ed087641ab995b

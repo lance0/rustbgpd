@@ -344,13 +344,14 @@ RTR uses plain TCP, not TLS or SSH.
 
 1. Call `CacheInventoryAttachment::new` with the cache socket addresses.
    It returns the attachment, an update handle, and an inventory query handle.
-2. Create bounded `tokio::sync::mpsc` channels for VRP and ASPA updates.
-   Construct `VrpManager::new(attachment, vrp_tx).with_aspa_tx(aspa_tx)`.
-   Without `with_aspa_tx`, the manager does not publish ASPA snapshots.
+2. Create a bounded `tokio::sync::mpsc` channel for `ValidationTableUpdate`s
+   and construct `VrpManager::new(attachment, table_tx)`. An update holds the
+   VRP table, the ASPA table, or both: what one cache transfer, flush or
+   expiry changed. Install both halves in one step.
 3. Spawn `manager.run()` and, for each cache, spawn
    `RtrClient::new(config, update_handle.clone()).run()` with that cache's
-   `RtrClientConfig`. Drain both receivers independently so a full channel
-   cannot block publication. Use the query handle's `list()` for per-cache
+   `RtrClientConfig`. Keep draining the receiver: a full channel blocks
+   publication. Use the query handle's `list()` for per-cache
    status, not as a substitute for the validation tables.
 
 ### 3.5 What a "prefixd-class" consumer links

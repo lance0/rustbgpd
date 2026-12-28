@@ -305,19 +305,22 @@ fn conditional_step(explanation: &ExplainAdvertisedRoute) -> &crate::update::Exp
 
 fn vrps(prefix: Ipv4Prefix, origins: &[u32]) -> RibUpdate {
     use rustbgpd_rpki::{VrpEntry, VrpTable};
-    RibUpdate::RpkiCacheUpdate {
-        table: Arc::new(VrpTable::new(
-            origins
-                .iter()
-                .map(|&origin_asn| VrpEntry {
-                    prefix: prefix.addr.into(),
-                    prefix_len: prefix.len,
-                    max_len: prefix.len,
-                    origin_asn,
-                })
-                .collect(),
-        )),
-        delta: None,
+    RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::RpkiTableUpdate {
+            table: Arc::new(VrpTable::new(
+                origins
+                    .iter()
+                    .map(|&origin_asn| VrpEntry {
+                        prefix: prefix.addr.into(),
+                        prefix_len: prefix.len,
+                        max_len: prefix.len,
+                        origin_asn,
+                    })
+                    .collect(),
+            )),
+            delta: None,
+        }
+        .into(),
         admission: None,
     }
 }
@@ -447,12 +450,15 @@ async fn validation_aspa_condition_waits_for_the_complete_sweep() {
     ));
     set.settle_time = Duration::ZERO;
     let mut m = manager_with(install_set(set, &[TARGET]));
-    let cache = |provider| RibUpdate::AspaTableUpdate {
-        table: Arc::new(AspaTable::new(vec![AspaRecord {
-            customer_asn: 65003,
-            provider_asns: vec![provider],
-        }])),
-        changed_customer_asns: None,
+    let cache = |provider| RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::AspaTableUpdate {
+            table: Arc::new(AspaTable::new(vec![AspaRecord {
+                customer_asn: 65003,
+                provider_asns: vec![provider],
+            }])),
+            changed_customer_asns: None,
+        }
+        .into(),
         admission: None,
     };
     let mk = |p, provider| {
@@ -2378,9 +2384,8 @@ async fn release_condition(walk: bool, settle: Duration) -> String {
             max_len: 32,
             origin_asn: 65001,
         }]));
-        manager.handle_update(RibUpdate::RpkiCacheUpdate {
-            table,
-            delta: None,
+        manager.handle_update(RibUpdate::ValidationTables {
+            update: rustbgpd_rpki::RpkiTableUpdate { table, delta: None }.into(),
             admission: None,
         });
         assert!(manager.validation_walk.is_some());

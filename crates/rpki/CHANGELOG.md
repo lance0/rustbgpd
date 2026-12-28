@@ -5,6 +5,14 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 ## Unreleased
 
+- **Breaking:** `VrpManager` sends one `ValidationTableUpdate` for each
+  change, with the VRP table, the ASPA table, or both. `VrpManager::new`
+  takes one `mpsc::Sender<ValidationTableUpdate>`, and `with_aspa_tx` is
+  gone. One RTR transfer can change both tables. With separate channels a
+  consumer could use the new VRPs with the old ASPAs, a pair that never
+  existed. Install both halves in one step. A manager built without
+  `with_aspa_tx` now also reports ASPA changes; ignore `aspas` if you do not
+  use them.
 - `RtrClient` rejects RTR v2 ASPA announcements that list the customer as
   a provider with Error Report code 9. `AspaTable::new` removes AS 0 from
   the merged set when any nonzero provider exists. An AS 0-only attestation

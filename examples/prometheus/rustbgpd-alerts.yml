@@ -596,7 +596,7 @@ groups:
             cache and the path to it.
 
       - alert: RpkiTaskRestarted
-        # The VRP manager and the validation-table forwarders recover from a
+        # The VRP manager and the validation-table forwarder recover from a
         # panic in place instead of ending BGP, and count each one by `task`.
         expr: increase(bgp_rpki_task_restarts_total[15m]) > 0
         labels:

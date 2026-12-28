@@ -2016,7 +2016,6 @@ fn rpki_manager_update_panic_keeps_bgp_up_and_the_tables_in_use() {
         f.cache_row("bgp_rpki_cache_end_of_data_ready", 1, 1),
         "bgp_rpki_vrps{afi=\"ipv4\"} 1".to_string(),
         "bgp_rpki_task_restarts_total{task=\"vrp_forwarder\"} 0".to_string(),
-        "bgp_rpki_task_restarts_total{task=\"aspa_forwarder\"} 0".to_string(),
     ] {
         assert!(after.contains(&expected), "missing {expected}\n{after}");
     }
@@ -2197,13 +2196,12 @@ fn rpki_supervision_covers_every_task_and_common_teardown() {
     for kind in [
         "RpkiTaskKind::VrpManager",
         "RpkiTaskKind::VrpForwarder",
-        "RpkiTaskKind::AspaForwarder",
         "RpkiTaskKind::RtrClient",
     ] {
         assert!(setup.contains(kind), "missing supervised task class {kind}");
     }
-    assert_eq!(setup.matches("rpki_tasks.spawn(").count(), 4);
-    assert_eq!(setup.matches("register_rpki_task_kind(").count(), 4);
+    assert_eq!(setup.matches("rpki_tasks.spawn(").count(), 3);
+    assert_eq!(setup.matches("register_rpki_task_kind(").count(), 3);
     assert!(source.contains("None => std::future::pending().await"));
     assert!(source.contains("tasks.join_next_with_id()"));
     assert!(source.contains("tasks.abort_all();"));
