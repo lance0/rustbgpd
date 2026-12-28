@@ -852,7 +852,7 @@ impl<'a> RouteAttrBundle<'a> {
 
     /// The attributes came from a route-server client.
     #[must_use]
-    pub fn from_route_server_client(mut self) -> Self {
+    pub fn received_from_route_server_client(mut self) -> Self {
         self.build = AttrSet::from_route_server_client;
         self
     }
@@ -3886,7 +3886,7 @@ impl PeerSession {
         };
         let mut attr_bundle = RouteAttrBundle::new(&route_attrs, otc_add);
         if self.config.route_server_client {
-            attr_bundle = attr_bundle.from_route_server_client();
+            attr_bundle = attr_bundle.received_from_route_server_client();
         }
         let mut import_attr_memo = ImportAttrMemo::default();
         // Single pass over the (MP-filtered) attribute vector pulls every
