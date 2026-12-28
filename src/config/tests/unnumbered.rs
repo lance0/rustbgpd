@@ -1041,3 +1041,25 @@ fn a_group_log_level_reaches_a_dynamic_member() {
         }
     }
 }
+
+/// The sequential route has no step for interface-only neighbors, so a reload
+/// that needs both is refused instead of leaving the neighbor out.
+#[test]
+fn sequential_reload_refuses_an_interface_only_change() {
+    use crate::config::SighupReloadRoute;
+
+    let old = parse(&with("")).unwrap();
+    let route = |new: &Config| {
+        let reasons = vec!["EVPN runtime tables".into()];
+        reject_unappliable_sequential_reload(SighupReloadRoute::Sequential { reasons }, &old, new)
+    };
+    let changed = route(&parse(&with(SWP1)).unwrap());
+    let SighupReloadRoute::Rejected { reasons } = changed else {
+        panic!("expected a refusal, got {changed:?}");
+    };
+    assert_eq!(
+        reasons,
+        ["interface-only [[neighbors]] changed together with EVPN runtime tables"]
+    );
+    assert!(matches!(route(&old), SighupReloadRoute::Sequential { .. }));
+}

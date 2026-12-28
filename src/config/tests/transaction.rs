@@ -1632,3 +1632,36 @@ remote_asn = 65009
         ]
     );
 }
+
+/// No transaction executor applies these, so a commit that carries one is
+/// refused instead of publishing a setting that never takes effect.
+#[test]
+fn transaction_v1_refuses_changes_no_executor_applies() {
+    let base = valid_toml();
+    let old = parse(base).unwrap();
+    let class =
+        |toml: &str| classify_config_transaction_v1(&diff_config(&old, &parse(toml).unwrap()));
+    let global = |field: &str| {
+        base.replace(
+            "listen_port = 179",
+            &format!("listen_port = 179\n{field} = true"),
+        )
+    };
+    for (toml, section) in [
+        (
+            global("honor_graceful_shutdown"),
+            "[global].honor_graceful_shutdown",
+        ),
+        (global("honor_blackhole"), "[global].honor_blackhole"),
+    ] {
+        let class = class(&toml);
+        assert!(
+            class
+                .unsupported_sections
+                .iter()
+                .any(|name| name == section),
+            "{section}: {class:?}"
+        );
+        assert!(!class.is_committable(), "{section}: {class:?}");
+    }
+}

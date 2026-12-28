@@ -1218,3 +1218,51 @@ families = ["ipv6_unicast"]
     ))
     .unwrap();
 }
+
+#[test]
+fn dynamic_tcp_ao_rejects_invalid_key_and_algorithm() {
+    for key in [
+        r#"key = "secret", send_id = 1, recv_id = 1, algorithm = "md5""#,
+        r#"key = "", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)""#,
+    ] {
+        let error = parse(&dynamic_tcp_ao_toml(&format!(
+            "[[dynamic_neighbors]]\nprefix = \"10.0.0.0/24\"\n\
+             peer_group = \"ix-members\"\ntcp_ao = {{ {key} }}\n"
+        )))
+        .unwrap_err();
+        assert!(
+            matches!(&error, ConfigError::InvalidDynamicNeighbor { reason }
+                if reason.starts_with("dynamic_neighbors[0]:") && reason.contains("tcp_ao")),
+            "{key}: {error}"
+        );
+    }
+}
+
+/// The password a static neighbor takes from its group decides whether the
+/// range's kernel key would refuse its unsigned segments.
+#[test]
+fn md5_dynamic_range_checks_the_inherited_password_of_a_static_member() {
+    let member = |group: &str| {
+        parse(&dynamic_tcp_ao_toml(&format!(
+            r#"
+[peer_groups.plain]
+hold_time = 90
+
+[peer_groups.md5-members]
+md5_password = "range-secret"
+
+[[dynamic_neighbors]]
+prefix = "10.0.0.0/24"
+peer_group = "md5-members"
+
+[[neighbors]]
+address = "10.0.0.42"
+remote_asn = 65002
+peer_group = "{group}"
+"#
+        )))
+    };
+    let error = member("plain").unwrap_err().to_string();
+    assert!(error.contains("has no md5_password"), "{error}");
+    member("md5-members").expect("the inherited password protects the neighbor");
+}
