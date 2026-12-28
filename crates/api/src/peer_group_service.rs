@@ -2858,7 +2858,10 @@ mod tests {
         }
 
         let mutation_gate: ConfigMutationGateFn = std::sync::Arc::new(|operation| {
-            Box::pin(async move { Err(format!("{operation} blocked")) })
+            Box::pin(async move {
+                Err(crate::server::ConfigErrorReason::Pending
+                    .refusal(format!("{operation} blocked")))
+            })
         });
         let outcome = owned_peer_group_mutation_body(
             None,
@@ -2875,7 +2878,13 @@ mod tests {
         .await;
         match outcome {
             OwnedRuntimeConfigOutcome::CleanNoEffect(Err(error)) => {
-                assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+                assert_eq!(
+                    crate::injection_service::error_info_reason(
+                        &error,
+                        tonic::Code::FailedPrecondition
+                    ),
+                    "CONFIG_TRANSACTION_PENDING"
+                );
                 assert_eq!(error.message(), "test peer-group delete blocked");
             }
             _ => panic!("expected clean gate rejection"),

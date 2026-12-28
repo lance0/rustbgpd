@@ -144,7 +144,6 @@ max_prefixes = 1
         try:
             method(request, timeout=2)
         except grpc.RpcError as e:
-            # NeighborService does not attach ConfigService's ErrorInfo.
             if e.code() != grpc.StatusCode.FAILED_PRECONDITION or not self.confirming:
                 raise
             assert self.settled.wait(5), 'confirmation did not settle'

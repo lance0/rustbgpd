@@ -289,10 +289,11 @@ ASPA snapshot and use the normal 30-second unary read deadline. See the
 [API contract](../../docs/reference/api.md#aspa-provider-and-path-diagnostics).
 
 `rpki validate` requires the daemon's first authoritative VRP snapshot. Before
-that snapshot it fails with `FAILED_PRECONDITION`; an authoritative empty
-snapshot returns `not_found`. JSON reports the canonical prefix, origin ASN,
-typed validation, `complete`, exact `omitted`, and up to 256 effective covering
-VRPs. AS0 VRPs remain visible but never authorize the queried route.
+that snapshot it fails with `UNAVAILABLE`, or with `FAILED_PRECONDITION` if no
+cache is configured; an authoritative empty snapshot returns `not_found`. JSON
+reports the canonical prefix, origin ASN, typed validation, `complete`, exact
+`omitted`, and up to 256 effective covering VRPs. AS0 VRPs remain visible but
+never authorize the queried route.
 
 `dynamic-neighbor add` requires its peer group to exist first. The
 [Quickstart operating example](../../docs/tutorials/quickstart.md#5-operate) creates the

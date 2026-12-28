@@ -486,6 +486,9 @@ pub(crate) fn catalog_config_error(error: ConfigError) -> CatalogMutationError {
         ConfigError::UndefinedPolicy { name } => {
             CatalogMutationError::not_found(format!("policy {name} not found"))
         }
+        ConfigError::UndefinedNeighborSet { name } => {
+            CatalogMutationError::not_found(format!("neighbor set {name} not found"))
+        }
         ConfigError::UndefinedPeerGroup { name, context } => {
             let place = context.map_or_else(String::new, |place| format!("{place}: "));
             CatalogMutationError::not_found(format!("{place}peer group {name} not found"))
@@ -2512,6 +2515,39 @@ metric = 200
 families = ["ipv4_unicast"]
 allowed_peer_groups = ["used-by-fib"]
 "#;
+
+    #[tokio::test]
+    async fn a_policy_naming_an_absent_neighbor_set_is_not_found_with_no_trace() {
+        use rustbgpd_api::proto;
+        use rustbgpd_api::proto::policy_service_server::PolicyService as PolicyServiceRpc;
+        use tonic::Request;
+
+        let mut harness = RealBridgeCatalogHarness::new(CATALOG_DELETE_FIXTURE).await;
+        let before = harness.file_fingerprint();
+        let err = PolicyServiceRpc::set_policy(
+            &harness.policy_svc,
+            Request::new(proto::SetPolicyRequest {
+                name: "edge-in".to_string(),
+                definition: Some(proto::PolicyDefinition {
+                    default_action: "permit".to_string(),
+                    statements: vec![proto::PolicyStatement {
+                        action: "permit".to_string(),
+                        match_neighbor_set: Some("absent-set".to_string()),
+                        ..Default::default()
+                    }],
+                }),
+            }),
+        )
+        .await
+        .expect_err("a policy cannot name an absent neighbor set");
+        assert_eq!(err.code(), tonic::Code::NotFound, "msg={}", err.message());
+        assert!(
+            err.message().contains("neighbor set absent-set not found"),
+            "msg={}",
+            err.message()
+        );
+        harness.assert_no_trace(&before);
+    }
 
     #[tokio::test]
     async fn catalog_deletes_absent_names_return_not_found_with_no_trace() {

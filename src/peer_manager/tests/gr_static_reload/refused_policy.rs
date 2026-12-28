@@ -925,7 +925,7 @@ async fn a_compensated_failure_has_one_code_on_every_path() {
             let code = if failure[0].1 == Lose {
                 RuntimeConfigPolicyFailureCode::SessionApplyRejected
             } else {
-                RuntimeConfigPolicyFailureCode::PreflightRejected
+                RuntimeConfigPolicyFailureCode::PreflightBusy
             };
             let targets = two_members(cohort, import);
             let error = Box::pin(mgr.apply_resolved_policy_snapshot_classified(targets, true))

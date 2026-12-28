@@ -1941,6 +1941,9 @@ impl proto::injection_service_server::InjectionService for InjectionService {
         request: Request<proto::ListInjectionLeasesRequest>,
     ) -> Result<Response<proto::ListInjectionLeasesResponse>, Status> {
         let owner = request.into_inner().owner;
+        if !owner.is_empty() {
+            validate_listed_owner(&owner)?;
+        }
         let leases = self
             .leases
             .list((!owner.is_empty()).then_some(owner.as_str()))
@@ -9315,6 +9318,14 @@ mod tests {
             .leases;
         assert_eq!(leases.len(), 1);
         assert_eq!(leases[0].generation, generation);
+        let malformed = rig
+            .svc
+            .list_injection_leases(Request::new(proto::ListInjectionLeasesRequest {
+                owner: "bad owner".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(malformed.code(), tonic::Code::InvalidArgument);
         // A guarded name is a read-only form: malformed after the prefix is
         // still refused.
         let malformed = rig

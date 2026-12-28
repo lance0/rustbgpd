@@ -837,6 +837,8 @@ pub enum RuntimeConfigFenceReason {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeConfigPolicyFailureCode {
     PreflightRejected,
+    /// Refused before any effect because a session or the RIB was busy.
+    PreflightBusy,
     SessionApplyRejected,
     RibApplyRejected,
     RouteRefreshRejected,
@@ -861,6 +863,7 @@ impl RuntimeConfigPolicyFailureCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::PreflightRejected => "policy_preflight_rejected",
+            Self::PreflightBusy => "policy_preflight_busy",
             Self::SessionApplyRejected => "policy_session_apply_rejected",
             Self::RibApplyRejected => "policy_rib_apply_rejected",
             Self::RouteRefreshRejected => "policy_route_refresh_rejected",
@@ -879,6 +882,21 @@ impl RuntimeConfigPolicyFailureCode {
             Self::RollbackReceiptNotFound => "policy_rollback_receipt_not_found",
             Self::RollbackPendingDebt => "policy_rollback_pending_debt",
         }
+    }
+
+    /// Whether a refusal with this code, raised before any effect, can end
+    /// without a change by the operator: a session or the RIB was busy, or
+    /// its state could not be read in time.
+    #[must_use]
+    pub const fn is_retryable_refusal(self) -> bool {
+        matches!(
+            self,
+            Self::PreflightBusy
+                | Self::RibApplyRejected
+                | Self::StateSessionGone
+                | Self::StateRetryExhausted
+                | Self::StateRibQueryFailed
+        )
     }
 }
 
@@ -2241,6 +2259,7 @@ mod tests {
     fn policy_failure_codes_are_closed_and_secret_free() {
         let codes = [
             RuntimeConfigPolicyFailureCode::PreflightRejected,
+            RuntimeConfigPolicyFailureCode::PreflightBusy,
             RuntimeConfigPolicyFailureCode::SessionApplyRejected,
             RuntimeConfigPolicyFailureCode::RibApplyRejected,
             RuntimeConfigPolicyFailureCode::RouteRefreshRejected,

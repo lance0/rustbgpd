@@ -75,7 +75,7 @@ impl proto::bfd_service_server::BfdService for BfdService {
             if sessions.is_empty()
                 && let Some(known_peers) = &self.known_peers
             {
-                known_peers.require_known_key(&key).await?;
+                known_peers.require_known(&key).await?;
             }
         }
         Ok(Response::new(proto::GetBfdSessionsResponse { sessions }))

@@ -514,7 +514,7 @@ async fn an_add_whose_gate_cannot_be_queued_is_refused_whole() {
         matches!(
             outcome,
             OwnedNeighborMutationOutcome::RejectedNoEffect(OwnedNeighborMutationError::Peer(
-                PeerLifecycleError::Precondition(_)
+                PeerLifecycleError::Unavailable(_)
             ))
         ),
         "{outcome:?}"

@@ -545,7 +545,8 @@ impl PeerManager {
             }
             if let Err(error) = self.set_export_reload_holds(holds).await {
                 return match error {
-                    rustbgpd_api::peer_types::PeerLifecycleError::Precondition(message) => {
+                    rustbgpd_api::peer_types::PeerLifecycleError::Precondition(message)
+                    | rustbgpd_api::peer_types::PeerLifecycleError::Unavailable(message) => {
                         ReloadGenerationOutcome::RejectedNoEffect(message)
                     }
                     error => ReloadGenerationOutcome::CompensationAmbiguous(error.to_string()),
@@ -601,7 +602,7 @@ impl PeerManager {
         self.send_rib_update(update, OperatorReadAdmission::Served)
             .await
             .map_err(|()| {
-                PeerLifecycleError::Precondition("RIB unavailable for export reload hold".into())
+                PeerLifecycleError::Unavailable("RIB unavailable for export reload hold".into())
             })?;
         self.await_with_readiness(response, OperatorReadAdmission::Served)
             .await

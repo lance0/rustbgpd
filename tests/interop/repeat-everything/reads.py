@@ -83,7 +83,8 @@ def validate(lab, method, **fields):
     except grpc.RpcError as error:
         # Individual read trials have no cache; the mixed trial has one.
         kind = "VRP" if method == "ValidateRouteOrigin" else "ASPA"
-        if error.code() != grpc.StatusCode.FAILED_PRECONDITION or f"no authoritative {kind} snapshot" not in (error.details() or ""):
+        codes = (grpc.StatusCode.FAILED_PRECONDITION, grpc.StatusCode.UNAVAILABLE)
+        if error.code() not in codes or f"no authoritative {kind} snapshot" not in (error.details() or ""):
             raise
 
 

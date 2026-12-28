@@ -141,8 +141,8 @@ use rustbgpd_api::runtime_config_settlement::{
     RuntimeConfigOperationKind, RuntimeConfigSettlementPhase, RuntimeConfigSettlementWatchdog,
 };
 use rustbgpd_api::server::{
-    ConfigMutationGateFn, ListenerConfig as GrpcListenerConfig, ListenerEndpoint,
-    RuntimeConfigCoordinator, ServeConfig,
+    ConfigMutationGateFn, ConfigTransactionApplyError, ListenerConfig as GrpcListenerConfig,
+    ListenerEndpoint, RuntimeConfigCoordinator, ServeConfig,
 };
 use rustbgpd_wire::{Afi, Safi};
 
@@ -6999,7 +6999,9 @@ async fn run<T>(
             let gate = gate.clone();
             Box::pin(async move {
                 if gate.is_shutting_down() {
-                    return Err(format!("{operation} rejected: daemon is shutting down"));
+                    return Err(ConfigTransactionApplyError::Unavailable(format!(
+                        "{operation} rejected: daemon is shutting down"
+                    )));
                 }
                 inner(operation).await
             })

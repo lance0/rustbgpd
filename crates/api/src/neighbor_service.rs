@@ -668,6 +668,7 @@ pub(crate) fn peer_lifecycle_error_status(error: PeerLifecycleError) -> Status {
         PeerLifecycleError::Invalid(message) => Status::invalid_argument(message),
         PeerLifecycleError::RestartRequired(message)
         | PeerLifecycleError::Precondition(message) => Status::failed_precondition(message),
+        PeerLifecycleError::Unavailable(message) => Status::unavailable(message),
         PeerLifecycleError::DeadlineExceeded(message) => Status::deadline_exceeded(message),
         error @ PeerLifecycleError::InterfaceOnlyExists(_) => {
             Status::already_exists(error.to_string())
@@ -693,7 +694,8 @@ fn outbound_refresh_error_status(error: OutboundRefreshError) -> Status {
         OutboundRefreshError::PeerUnavailable(peer) => {
             Status::failed_precondition(format!("peer {peer} has no active outbound session"))
         }
-        OutboundRefreshError::ReplayUnavailable(message) => Status::failed_precondition(message),
+        OutboundRefreshError::ReplayUnsupported(message) => Status::failed_precondition(message),
+        OutboundRefreshError::Unavailable(message) => Status::unavailable(message),
         OutboundRefreshError::Internal(message) => Status::internal(message),
     }
 }
@@ -4237,6 +4239,10 @@ mod tests {
                 PeerLifecycleError::DeadlineExceeded("reply lost".to_string()),
                 tonic::Code::DeadlineExceeded,
             ),
+            (
+                PeerLifecycleError::Unavailable("session busy".to_string()),
+                tonic::Code::Unavailable,
+            ),
         ];
 
         for (error, code) in cases {
@@ -4536,7 +4542,10 @@ mod tests {
         let (rib_tx, _rib_rx) = mpsc::channel(1);
         let coordinator = RuntimeConfigCoordinator::new();
         let gate: ConfigMutationGateFn = std::sync::Arc::new(|operation| {
-            Box::pin(async move { Err(format!("{operation} rejected by test gate")) })
+            Box::pin(async move {
+                Err(crate::server::ConfigErrorReason::OutcomeUnknown
+                    .refusal(format!("{operation} rejected by test gate")))
+            })
         });
         let svc = NeighborService::with_runtime_config_coordinator(
             65001,
@@ -4553,7 +4562,10 @@ mod tests {
             }))
             .await
             .unwrap_err();
-        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            crate::injection_service::error_info_reason(&error, tonic::Code::FailedPrecondition),
+            "CONFIG_OUTCOME_UNKNOWN"
+        );
         assert!(matches!(peer_mgr_rx.try_recv(), Err(TryRecvError::Empty)));
         assert!(coordinator.acquire().await.is_ok());
     }
@@ -5236,7 +5248,7 @@ mod tests {
             else {
                 panic!("expected outbound replay command");
             };
-            let _ = reply.send(Err(OutboundRefreshError::ReplayUnavailable(
+            let _ = reply.send(Err(OutboundRefreshError::Unavailable(
                 "outbound replay already running".into(),
             )));
         });
@@ -5247,7 +5259,7 @@ mod tests {
             }))
             .await
             .unwrap_err();
-        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(error.code(), tonic::Code::Unavailable);
         assert_eq!(error.message(), "outbound replay already running");
     }
 
@@ -5260,6 +5272,11 @@ mod tests {
         );
         assert_eq!(
             outbound_refresh_error_status(OutboundRefreshError::PeerUnavailable(peer)).code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            outbound_refresh_error_status(OutboundRefreshError::ReplayUnsupported("no".into()))
+                .code(),
             tonic::Code::FailedPrecondition
         );
         assert_eq!(
@@ -7605,7 +7622,10 @@ mod tests {
                 daemon_gate: DaemonGate::new(),
                 roster: Some(publisher.reader()),
             };
-            known.require_known(addr).await.unwrap();
+            known
+                .require_known(&PeerKey::new(addr, None))
+                .await
+                .unwrap();
             let routes =
                 crate::rib_service::RibService::new(rib_tx.clone()).with_known_peer_queries(known);
             let policies = crate::policy_service::PolicyService::new(

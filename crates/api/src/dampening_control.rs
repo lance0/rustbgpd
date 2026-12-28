@@ -273,7 +273,10 @@ mod tests {
         let coordinator = RuntimeConfigCoordinator::new();
         let gate: ConfigMutationGateFn = Arc::new(|operation| {
             assert_eq!(operation, "NeighborService.EnableNeighbor");
-            Box::pin(async { Err("a config transaction is pending".to_string()) })
+            Box::pin(async {
+                Err(crate::server::ConfigErrorReason::Pending
+                    .refusal("a config transaction is pending".into()))
+            })
         });
         let error = enable_peer_owned(
             tx,
@@ -285,7 +288,10 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            crate::injection_service::error_info_reason(&error, tonic::Code::FailedPrecondition),
+            "CONFIG_TRANSACTION_PENDING"
+        );
         assert_eq!(error.message(), "a config transaction is pending");
         assert!(rx.try_recv().is_err());
         assert!(coordinator.try_acquire().is_some());

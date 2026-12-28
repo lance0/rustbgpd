@@ -1184,7 +1184,7 @@ async fn candidate_admission_uses_the_accepted_watch_file_identity() {
         )
         .unwrap_err();
         assert!(
-            matches!(&error, crate::config::CandidateLoadError::Invalid(message)
+            matches!(&error, crate::config::CandidateLoadError::ConfigReplaced(message)
                 if message.contains("replaced or removed on disk")
                     && message.contains("SIGHUP")),
             "{error:?}"
@@ -1250,6 +1250,12 @@ fn candidate_load_errors_map_to_retryable_and_final_statuses() {
     assert!(matches!(
         EvpnRuntimeApplyError::from(refused()),
         EvpnRuntimeApplyError::InvalidArgument(message) if message == "refused"
+    ));
+    // The candidate is well formed: it loads after a reload.
+    let replaced = CandidateLoadError::ConfigReplaced("replaced".to_string());
+    assert!(matches!(
+        EvpnRuntimeApplyError::from(replaced),
+        EvpnRuntimeApplyError::FailedPrecondition(message) if message == "replaced"
     ));
 }
 

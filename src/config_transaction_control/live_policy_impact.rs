@@ -290,7 +290,7 @@ async fn send_restore_resolved_policy_snapshot(
 /// A delivered failure settles cleanly only when the actor restored every
 /// peer it changed; otherwise a session may run chains no config names, so
 /// the owner fences instead of rolling back.
-fn snapshot_apply_error(error: PolicySnapshotApplyError) -> ConfigTransactionApplyError {
+pub(super) fn snapshot_apply_error(error: PolicySnapshotApplyError) -> ConfigTransactionApplyError {
     match error {
         PolicySnapshotApplyError::NoEffect { message, rejection } => match rejection {
             rustbgpd_api::peer_types::PolicySnapshotRejectionClass::NotFound => {
@@ -301,6 +301,9 @@ fn snapshot_apply_error(error: PolicySnapshotApplyError) -> ConfigTransactionApp
             }
             rustbgpd_api::peer_types::PolicySnapshotRejectionClass::FailedPrecondition => {
                 ConfigTransactionApplyError::FailedPrecondition(message)
+            }
+            rustbgpd_api::peer_types::PolicySnapshotRejectionClass::Unavailable => {
+                ConfigTransactionApplyError::Unavailable(message)
             }
             rustbgpd_api::peer_types::PolicySnapshotRejectionClass::Internal => {
                 ConfigTransactionApplyError::Internal(message)

@@ -252,6 +252,20 @@ async fn refresh_outbound_forwards_exact_peer_and_classifies_failures() {
         rustbgpd_api::peer_types::OutboundRefreshError::PeerUnavailable(ref key)
             if key == &peer
     ));
+
+    // A RIB that stopped or dropped the request is a retry, not a fault.
+    drop(rib_rx);
+    let candidate = toml::to_string_pretty(&mgr.current_config).unwrap();
+    assert!(matches!(
+        mgr.plan_config_transaction(&candidate, None, true).await,
+        Err(rustbgpd_api::peer_types::RuntimeConfigTransactionPlanError::Unavailable(_))
+    ));
+    assert!(matches!(
+        mgr.refresh_outbound(peer).await,
+        Err(rustbgpd_api::peer_types::OutboundRefreshError::Unavailable(
+            _
+        ))
+    ));
 }
 
 #[tokio::test]
@@ -2285,7 +2299,7 @@ async fn replay_outbound_uses_exact_managed_handle_and_classifies_refusals() {
     ));
     assert!(matches!(
         replay_outbound_result(&mut mgr, peer.clone()).await,
-        Err(OutboundRefreshError::ReplayUnavailable(message))
+        Err(OutboundRefreshError::Unavailable(message))
             if message == "outbound replay already running"
     ));
     assert!(matches!(
@@ -2425,7 +2439,7 @@ async fn replay_outbound_rejects_duplicate_addresses_before_session_dispatch() {
         .await
         .unwrap_err();
     assert!(
-        matches!(error, OutboundRefreshError::ReplayUnavailable(message) if message.contains("unique peer IP address"))
+        matches!(error, OutboundRefreshError::ReplayUnsupported(message) if message.contains("unique peer IP address"))
     );
     assert!(matches!(
         command_rx.try_recv(),

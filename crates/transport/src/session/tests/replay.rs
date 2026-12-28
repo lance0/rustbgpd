@@ -1395,7 +1395,7 @@ async fn replay_outbound_rejects_empty_or_mixed_families_before_enrollment_or_tr
         let (reply, response) = oneshot::channel();
         session.start_outbound_replay(reply).await;
         assert!(
-            matches!(response.await.unwrap(), Err(PeerCommandError::ReplayUnavailable(message)) if message.contains("unicast-only"))
+            matches!(response.await.unwrap(), Err(PeerCommandError::ReplayUnsupported(message)) if message.contains("unicast-only"))
         );
         assert!(session.pending_replay.is_none());
         assert!(!session.replay_eor_suppressed);
@@ -2370,10 +2370,13 @@ async fn a_refused_replay_keeps_the_running_one_and_leaves_no_new_one() {
         let (reply, answer) = oneshot::channel();
         session.start_outbound_replay(reply).await;
         let error = answer.await.unwrap().unwrap_err();
-        assert!(
-            matches!(&error, PeerCommandError::ReplayUnavailable(message) if message.contains(reason)),
-            "{reason}: {error:?}"
-        );
+        // Only a running replay ends by itself; a retry never enables BMP.
+        let message = match &error {
+            PeerCommandError::ReplayUnavailable(message) if was_pending => message,
+            PeerCommandError::ReplayUnsupported(message) if !was_pending => message,
+            _ => panic!("{reason}: {error:?}"),
+        };
+        assert!(message.contains(reason), "{reason}: {message}");
         assert_eq!(session.pending_replay.is_some(), was_pending, "{reason}");
         assert!(running.is_valid(), "{reason}");
         assert!(!session.replay_eor_suppressed, "{reason}");

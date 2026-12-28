@@ -1604,6 +1604,24 @@ fn peer_lifecycle_errors_map_to_transaction_apply_classes() {
     ));
 }
 
+/// A busy session or RIB stays a retry through a transaction, on both paths.
+#[test]
+fn busy_refusals_stay_retryable_in_a_transaction() {
+    use rustbgpd_api::peer_types::{PolicySnapshotApplyError, PolicySnapshotRejectionClass};
+    for error in [
+        peer_lifecycle_error_to_apply_error(PeerLifecycleError::Unavailable("busy".into())),
+        live_policy_impact::snapshot_apply_error(PolicySnapshotApplyError::NoEffect {
+            message: "busy".into(),
+            rejection: PolicySnapshotRejectionClass::Unavailable,
+        }),
+    ] {
+        assert_eq!(
+            error,
+            ConfigTransactionApplyError::Unavailable("busy".into())
+        );
+    }
+}
+
 #[test]
 fn transaction_plan_errors_map_without_string_matching() {
     let stale = plan_error_to_status(RuntimeConfigTransactionPlanError::StaleSnapshot {
@@ -12000,6 +12018,13 @@ fn fib_errors_map_to_apply_errors() {
     assert_eq!(
         fib_error_to_apply_error(FibTableControlError::Unavailable("busy".to_string())),
         ConfigTransactionApplyError::Unavailable("busy".to_string())
+    );
+    let restored = FibTableControlError::FullyCompensated(Box::new(
+        FibTableControlError::FailedPrecondition("no file".to_string()),
+    ));
+    assert_eq!(
+        fib_error_to_apply_error(restored),
+        ConfigTransactionApplyError::FailedPrecondition("no file".to_string()).fully_compensated()
     );
 }
 

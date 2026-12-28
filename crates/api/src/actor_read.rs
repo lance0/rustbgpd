@@ -8,7 +8,9 @@ use tonic::Status;
 
 use crate::health_probe::DaemonGate;
 use crate::import_roster::ImportRosterReader;
-use crate::peer_types::{EnqueuedOperatorQuery, PeerManagerCommand, PeerManagerOperatorQuery};
+use crate::peer_types::{
+    EnqueuedOperatorQuery, PeerKey, PeerManagerCommand, PeerManagerOperatorQuery,
+};
 
 /// Server-side deadline for every peer-manager read. All peer-manager reads
 /// are O(peers) state lookups, so this matches the duration class of the
@@ -56,6 +58,12 @@ async fn bounded_peer_manager_read<T, C>(
     .map_err(|_| Status::deadline_exceeded("peer manager read timed out"))?
 }
 
+/// The refusal of a read that cannot yet tell an unknown peer from one that
+/// startup has still to install.
+pub(crate) fn roster_pending() -> Status {
+    Status::unavailable("initial configured-peer roster not installed")
+}
+
 /// Actor lanes that tell an unknown peer address from a known peer with no
 /// rows, for peer-scoped reads.
 #[derive(Clone)]
@@ -70,7 +78,7 @@ pub(crate) struct KnownPeerQueries {
 }
 
 impl KnownPeerQueries {
-    /// Fail with `NOT_FOUND` naming `address` unless it names a known peer.
+    /// Fail with `NOT_FOUND` naming `key` unless it names a known peer.
     ///
     /// Known means a managed peer — a configured neighbor or an accepted
     /// dynamic peer, the `HasPeerAddress` answer —
@@ -81,7 +89,8 @@ impl KnownPeerQueries {
     /// empty, so a result with rows is never delayed. The whole check, both
     /// reads together, is bounded by one [`PEER_MANAGER_READ_TIMEOUT`]
     /// deadline taken at entry.
-    pub(crate) async fn require_known(&self, address: IpAddr) -> Result<(), Status> {
+    pub(crate) async fn require_known(&self, key: &PeerKey) -> Result<(), Status> {
+        let address = key.address;
         if address == crate::injection_service::LOCAL_PEER {
             return Ok(());
         }
@@ -94,36 +103,23 @@ impl KnownPeerQueries {
                 |reply| PeerManagerOperatorQuery::HasPeerAddress { address, reply },
             )
             .await?;
-            Ok::<_, Status>(managed || retained_rib_peer(&self.rib, address, None).await?.is_some())
+            let interface = key.interface.as_deref();
+            Ok::<_, Status>(
+                managed
+                    || retained_rib_peer(&self.rib, address, interface)
+                        .await?
+                        .is_some(),
+            )
         })
         .await
         .map_err(|_| Status::deadline_exceeded("known-peer check timed out"))??;
         if known {
             Ok(())
         } else if initial_roster_pending {
-            Err(Status::unavailable(
-                "initial configured-peer roster not installed",
-            ))
+            Err(roster_pending())
         } else {
-            Err(Status::not_found(format!("neighbor {address} not found")))
+            Err(Status::not_found(format!("neighbor {key} not found")))
         }
-    }
-}
-
-impl KnownPeerQueries {
-    /// [`Self::require_known`] for a parsed selector, naming its scoped
-    /// form (`fe80::1%eth0`) in the `NOT_FOUND` message.
-    pub(crate) async fn require_known_key(
-        &self,
-        key: &crate::peer_types::PeerKey,
-    ) -> Result<(), Status> {
-        self.require_known(key.address).await.map_err(|status| {
-            if status.code() == tonic::Code::NotFound {
-                Status::not_found(format!("neighbor {key} not found"))
-            } else {
-                status
-            }
-        })
     }
 }
 
@@ -251,6 +247,10 @@ pub(crate) fn mock_known_peer_queries(managed: IpAddr, retained: IpAddr) -> Know
 mod tests {
     use super::*;
 
+    fn key(address: IpAddr) -> PeerKey {
+        PeerKey::new(address, None)
+    }
+
     /// Load-bearing: dropping either clause of the known-peer definition
     /// turns a managed or GR-retained peer into `NOT_FOUND`; dropping the
     /// check turns the unknown row green.
@@ -259,10 +259,10 @@ mod tests {
         let managed: IpAddr = "192.0.2.1".parse().unwrap();
         let retained: IpAddr = "192.0.2.2".parse().unwrap();
         let known = mock_known_peer_queries(managed, retained);
-        known.require_known(managed).await.unwrap();
-        known.require_known(retained).await.unwrap();
+        known.require_known(&key(managed)).await.unwrap();
+        known.require_known(&key(retained)).await.unwrap();
         let error = known
-            .require_known("192.0.2.99".parse().unwrap())
+            .require_known(&key("192.0.2.99".parse().unwrap()))
             .await
             .unwrap_err();
         assert_eq!(error.code(), tonic::Code::NotFound);
@@ -275,18 +275,56 @@ mod tests {
         let retained: IpAddr = "192.0.2.2".parse().unwrap();
         let known = mock_known_peer_queries(managed, retained);
         known.daemon_gate.arm_initial_roster();
-        known.require_known(managed).await.unwrap();
-        known.require_known(retained).await.unwrap();
+        known.require_known(&key(managed)).await.unwrap();
+        known.require_known(&key(retained)).await.unwrap();
         let unknown: IpAddr = "192.0.2.99".parse().unwrap();
         assert_eq!(
-            known.require_known(unknown).await.unwrap_err().code(),
+            known.require_known(&key(unknown)).await.unwrap_err().code(),
             tonic::Code::Unavailable
         );
         known.daemon_gate.complete_initial_roster();
         assert_eq!(
-            known.require_known(unknown).await.unwrap_err().code(),
+            known.require_known(&key(unknown)).await.unwrap_err().code(),
             tonic::Code::NotFound
         );
+    }
+
+    /// A retained peer answers for its own interface only: the check reads
+    /// the interface of the selector, not just the address.
+    #[tokio::test]
+    async fn retained_peer_is_known_by_its_interface() {
+        let address: IpAddr = "fe80::1".parse().unwrap();
+        let (peer_manager, mut peer_rx) = mpsc::channel(8);
+        tokio::spawn(async move {
+            while let Some(PeerManagerCommand::HasPeerAddress { reply, .. }) = peer_rx.recv().await
+            {
+                let _ = reply.send(false);
+            }
+        });
+        let (rib, mut rib_rx) = mpsc::channel(8);
+        tokio::spawn(async move {
+            while let Some(RibUpdate::QueryNeighborRibSnapshots { reply, .. }) = rib_rx.recv().await
+            {
+                let peer = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(address, Some("eth0")));
+                let _ = reply.send(rustbgpd_rib::NeighborRibSnapshotResponse {
+                    snapshots: Vec::new(),
+                    retained: vec![crate::test_support::neighbor_rib_snapshot(peer)],
+                    comparison: None,
+                });
+            }
+        });
+        let known = KnownPeerQueries {
+            peer_manager,
+            operator_lane: None,
+            rib,
+            daemon_gate: DaemonGate::new(),
+            roster: None,
+        };
+        let scoped = |interface: &str| PeerKey::new(address, Some(interface.into()));
+        known.require_known(&scoped("eth0")).await.unwrap();
+        let error = known.require_known(&scoped("eth1")).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::NotFound);
+        assert_eq!(error.message(), "neighbor fe80::1%eth1 not found");
     }
 
     /// Load-bearing: the whole existence check shares one
@@ -317,7 +355,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let error = tokio::time::timeout(
             Duration::from_secs(30),
-            known.require_known("192.0.2.99".parse().unwrap()),
+            known.require_known(&key("192.0.2.99".parse().unwrap())),
         )
         .await
         .expect("known-peer check must be bounded")
@@ -327,7 +365,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn require_known_key_preserves_non_not_found_status_for_scoped_key() {
+    async fn closed_operator_lane_is_unavailable_for_a_scoped_key() {
         let (peer_tx, _peer_rx) = mpsc::channel(1);
         let (operator_tx, operator_rx) = mpsc::channel(1);
         drop(operator_rx);
@@ -341,7 +379,7 @@ mod tests {
         };
         let key =
             crate::peer_types::PeerKey::new("fe80::1".parse().unwrap(), Some("eth0".to_string()));
-        let error = known.require_known_key(&key).await.unwrap_err();
+        let error = known.require_known(&key).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::Unavailable);
         assert_eq!(error.message(), "peer manager unavailable");
     }

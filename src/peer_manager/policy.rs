@@ -630,7 +630,21 @@ impl PolicyApplyFailure {
     /// Whether the failure was a refusal raised before anything changed: a
     /// qualification, or a session that refused the first install sent to it.
     pub(super) fn refused_without_effect(&self) -> bool {
-        self.code == RuntimeConfigPolicyFailureCode::PreflightRejected
+        matches!(
+            self.code,
+            RuntimeConfigPolicyFailureCode::PreflightRejected
+                | RuntimeConfigPolicyFailureCode::PreflightBusy
+        )
+    }
+
+    /// This refusal, raised before any effect, as the error of a neighbor
+    /// update.
+    pub(super) fn into_refusal(self) -> PeerLifecycleError {
+        if self.code.is_retryable_refusal() {
+            PeerLifecycleError::Unavailable(self.message)
+        } else {
+            PeerLifecycleError::Precondition(self.message)
+        }
     }
 
     /// The same failure, naming the chain it was about.
@@ -689,7 +703,11 @@ impl PolicySnapshotFailure {
     fn rejected_code(code: RuntimeConfigPolicyFailureCode, message: impl Into<String>) -> Self {
         Self {
             kind: PolicySnapshotFailureKind::RejectedNoEffect,
-            rejection_class: PolicySnapshotRejectionClass::FailedPrecondition,
+            rejection_class: if code.is_retryable_refusal() {
+                PolicySnapshotRejectionClass::Unavailable
+            } else {
+                PolicySnapshotRejectionClass::FailedPrecondition
+            },
             code,
             message: message.into(),
         }
@@ -1134,7 +1152,12 @@ pub(super) fn install_refusal(
 ) -> PolicyApplyFailure {
     use rustbgpd_transport::PeerCommandError;
     PolicyApplyFailure {
-        code: RuntimeConfigPolicyFailureCode::PreflightRejected,
+        code: match error {
+            PeerCommandError::RouteRefreshUnsupported => {
+                RuntimeConfigPolicyFailureCode::PreflightRejected
+            }
+            _ => RuntimeConfigPolicyFailureCode::PreflightBusy,
+        },
         message: match error {
             PeerCommandError::RouteRefreshUnsupported => import_refresh_refusal(peer_key),
             PeerCommandError::AwaitingEndOfRib => {
@@ -1801,7 +1824,7 @@ impl PeerManager {
             }
             if negotiated.is_some_and(|negotiated| negotiated.import_replay_awaits_end_of_rib) {
                 return Err(PolicyApplyFailure {
-                    code: RuntimeConfigPolicyFailureCode::PreflightRejected,
+                    code: RuntimeConfigPolicyFailureCode::PreflightBusy,
                     message: end_of_rib_refusal(
                         peer_key,
                         "apply an RFC 8212 import policy-presence change",
@@ -1971,15 +1994,12 @@ impl PeerManager {
                     return None;
                 }
                 let negotiated = state.negotiated_session?;
-                (!negotiated.import_replay_available).then(|| PolicyApplyFailure {
-                    code: RuntimeConfigPolicyFailureCode::PreflightRejected,
-                    message: if negotiated.import_replay_awaits_end_of_rib {
-                        end_of_rib_refusal(peer_key, "change the import policy")
-                    } else {
-                        import_refresh_refusal(peer_key)
-                    },
-                    refresh_delivery_began: false,
-                })
+                let refused = if negotiated.import_replay_awaits_end_of_rib {
+                    rustbgpd_transport::PeerCommandError::AwaitingEndOfRib
+                } else {
+                    rustbgpd_transport::PeerCommandError::RouteRefreshUnsupported
+                };
+                (!negotiated.import_replay_available).then(|| install_refusal(peer_key, &refused))
             })
             .collect()
     }
@@ -2073,6 +2093,11 @@ impl PeerManager {
             .all(|rejection| rejection.code == first_code)
         {
             first_code
+        } else if rejections
+            .iter()
+            .all(|rejection| rejection.code.is_retryable_refusal())
+        {
+            RuntimeConfigPolicyFailureCode::PreflightBusy
         } else {
             RuntimeConfigPolicyFailureCode::PreflightRejected
         };
@@ -2496,7 +2521,7 @@ impl PeerManager {
             ),
         };
         Err(PolicySnapshotFailure::rejected_code(
-            RuntimeConfigPolicyFailureCode::PreflightRejected,
+            RuntimeConfigPolicyFailureCode::PreflightBusy,
             format!("export policy change refused before any effect: {failure}"),
         ))
     }
@@ -9821,7 +9846,8 @@ impl PeerManager {
                     | CatalogMutationError::Internal(message)
                     | CatalogMutationError::Invalid(message)
                     | CatalogMutationError::NotFound(message)
-                    | CatalogMutationError::RestartRequired(message),
+                    | CatalogMutationError::RestartRequired(message)
+                    | CatalogMutationError::Unavailable(message),
                 ) => Some(message),
                 _ => None,
             },
@@ -10253,9 +10279,9 @@ impl PeerManager {
         let held = !holds.is_empty();
         if held && let Err(error) = self.set_export_reload_holds(holds).await {
             return match error {
-                PeerLifecycleError::Precondition(message) => {
+                PeerLifecycleError::Unavailable(message) => {
                     OwnedCatalogMutationOutcome::RejectedNoEffect(
-                        CatalogMutationError::failed_precondition(message),
+                        CatalogMutationError::Unavailable(message),
                     )
                 }
                 error => OwnedCatalogMutationOutcome::CompensationAmbiguous(
@@ -10313,7 +10339,17 @@ impl PeerManager {
                     .await;
                 continue;
             };
-            let undo_reads = if matches!(error, PeerLifecycleError::Precondition(_)) {
+            // As in the single-peer wrapper, only a refusal of the member's
+            // first step is proven to have left it untouched; any other error
+            // may have applied part of its update.
+            let refusal: Option<fn(String) -> CatalogMutationError> = match error {
+                PeerLifecycleError::Precondition(_) => {
+                    Some(CatalogMutationError::FailedPrecondition)
+                }
+                PeerLifecycleError::Unavailable(_) => Some(CatalogMutationError::Unavailable),
+                _ => None,
+            };
+            let undo_reads = if refusal.is_some() {
                 OperatorReadAdmission::Served
             } else {
                 OperatorReadAdmission::Fenced {
@@ -10362,21 +10398,12 @@ impl PeerManager {
             }
             let refused = format!("failed to hot-apply the peer-group change to {peer}: {error}");
             let message = format!("{refused}; prior peers restored");
-            // As in the single-peer wrapper, only a refusal of the member's
-            // first step is proven to have left it untouched; any other error
-            // may have applied part of its update.
-            return match error {
-                PeerLifecycleError::Precondition(_) if total == 0 => {
-                    OwnedCatalogMutationOutcome::RejectedNoEffect(
-                        CatalogMutationError::failed_precondition(refused),
-                    )
+            return match refusal {
+                Some(refusal) if total == 0 => {
+                    OwnedCatalogMutationOutcome::RejectedNoEffect(refusal(refused))
                 }
-                PeerLifecycleError::Precondition(_) => {
-                    OwnedCatalogMutationOutcome::FullyCompensated(
-                        CatalogMutationError::failed_precondition(message),
-                    )
-                }
-                _ => OwnedCatalogMutationOutcome::CompensationAmbiguous(
+                Some(refusal) => OwnedCatalogMutationOutcome::FullyCompensated(refusal(message)),
+                None => OwnedCatalogMutationOutcome::CompensationAmbiguous(
                     CatalogMutationError::internal(message),
                 ),
             };

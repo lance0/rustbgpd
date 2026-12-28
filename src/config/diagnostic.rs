@@ -288,6 +288,7 @@ fn error_span_and_label(source: &str, error: &ConfigError) -> Option<(Range<usiz
         | ConfigError::InvalidPolicyEntry { .. }
         | ConfigError::PolicyChainTooLarge { .. }
         | ConfigError::InvalidRpkiConfig { .. }
+        | ConfigError::UndefinedNeighborSet { .. }
         | ConfigError::InvalidNeighborSet { .. }
         | ConfigError::InvalidBmpCollector { .. }
         | ConfigError::InvalidGnmiDialout { .. }

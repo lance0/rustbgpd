@@ -333,8 +333,12 @@ pub enum OutboundRefreshError {
     PeerNotFound(PeerKey),
     /// The peer is managed but has no active outbound session or RIB registration.
     PeerUnavailable(PeerKey),
-    /// The active session cannot admit an explicit replay.
-    ReplayUnavailable(String),
+    /// This session can never admit an explicit replay as configured and
+    /// negotiated (gRPC callers map to `FAILED_PRECONDITION`).
+    ReplayUnsupported(String),
+    /// The RIB, the BMP queue or an earlier replay cannot take the request
+    /// now; repeating it can succeed (gRPC callers map to `UNAVAILABLE`).
+    Unavailable(String),
     /// Peer-manager/RIB dispatch or reply failure.
     Internal(String),
 }
@@ -346,7 +350,9 @@ impl std::fmt::Display for OutboundRefreshError {
             Self::PeerUnavailable(peer) => {
                 write!(f, "peer {peer} has no active outbound session")
             }
-            Self::ReplayUnavailable(message) | Self::Internal(message) => f.write_str(message),
+            Self::ReplayUnsupported(message)
+            | Self::Unavailable(message)
+            | Self::Internal(message) => f.write_str(message),
         }
     }
 }
@@ -374,6 +380,11 @@ pub enum PeerLifecycleError {
     /// host capability or an address another neighbor holds; nothing changed
     /// (gRPC callers map to `FAILED_PRECONDITION`).
     Precondition(String),
+    /// The session, the RIB or the daemon is busy or restarting; repeating
+    /// the request can succeed. A reset can first have closed the neighbor's
+    /// pending inbound connection, which its message then says (gRPC callers
+    /// map to `UNAVAILABLE`).
+    Unavailable(String),
     /// A command may have been delivered but its reply was lost; the caller
     /// must not assume nothing happened. A disable that returns this has
     /// disabled the peer, and its session has not stopped yet (gRPC callers
@@ -413,6 +424,7 @@ impl std::fmt::Display for PeerLifecycleError {
             Self::Invalid(message)
             | Self::RestartRequired(message)
             | Self::Precondition(message)
+            | Self::Unavailable(message)
             | Self::DeadlineExceeded(message)
             | Self::Internal(message) => f.write_str(message),
         }
@@ -484,6 +496,9 @@ pub enum CatalogMutationError {
     /// A valid mutation cannot be applied in the current runtime state
     /// (maps to gRPC `FAILED_PRECONDITION`).
     FailedPrecondition(String),
+    /// A session or the RIB was too busy to check the mutation and nothing
+    /// changed (maps to gRPC `UNAVAILABLE`).
+    Unavailable(String),
     /// Applying the mutation would reconfigure something only a daemon
     /// restart can change, e.g. a TCP-AO delta on a reshaped peer-group
     /// member (maps to gRPC `FAILED_PRECONDITION`).
@@ -561,6 +576,7 @@ impl std::fmt::Display for CatalogMutationError {
             | Self::Invalid(message)
             | Self::FailedPrecondition(message)
             | Self::RestartRequired(message)
+            | Self::Unavailable(message)
             | Self::Internal(message) => f.write_str(message),
             Self::StillReferenced {
                 kind,
@@ -615,6 +631,7 @@ impl From<PeerLifecycleError> for CatalogMutationError {
                 Self::NotFound(error.to_string())
             }
             PeerLifecycleError::Invalid(message) => Self::Invalid(message),
+            PeerLifecycleError::Unavailable(message) => Self::Unavailable(message),
             error @ (PeerLifecycleError::AlreadyExists(_)
             | PeerLifecycleError::InterfaceOnlyExists(_)
             | PeerLifecycleError::DeadlineExceeded(_)
@@ -879,6 +896,8 @@ pub enum PolicySnapshotRejectionClass {
     InvalidArgument,
     /// A runtime precondition refused the change (`FAILED_PRECONDITION`).
     FailedPrecondition,
+    /// A session or the RIB was busy; a retry can succeed (`UNAVAILABLE`).
+    Unavailable,
     /// An unexpected internal failure (`INTERNAL`).
     Internal,
 }
@@ -893,6 +912,7 @@ impl PolicySnapshotRejectionClass {
             CatalogMutationError::StillReferenced { .. }
             | CatalogMutationError::FailedPrecondition(_)
             | CatalogMutationError::RestartRequired(_) => Self::FailedPrecondition,
+            CatalogMutationError::Unavailable(_) => Self::Unavailable,
             CatalogMutationError::Internal(_) => Self::Internal,
         }
     }
@@ -907,6 +927,7 @@ impl PolicySnapshotRejectionClass {
             Self::NotFound => CatalogMutationError::not_found(code.as_str()),
             Self::InvalidArgument => CatalogMutationError::invalid(code.as_str()),
             Self::FailedPrecondition => CatalogMutationError::failed_precondition(code.as_str()),
+            Self::Unavailable => CatalogMutationError::Unavailable(code.as_str().to_owned()),
             Self::Internal => CatalogMutationError::internal(code.as_str()),
         }
     }

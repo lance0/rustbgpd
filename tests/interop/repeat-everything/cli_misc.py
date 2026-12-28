@@ -602,7 +602,7 @@ def _op_rpki_validate(lab):
     report = _rpki_cli(
         lab,
         ["--json", "rpki", "validate", "203.0.113.0/24", "65002"],
-        "precondition failed: no authoritative VRP snapshot is available yet",
+        "no authoritative VRP snapshot",
     )
     if report is not None:
         if (
@@ -618,7 +618,7 @@ def _op_rpki_aspa(lab):
     report = _rpki_cli(
         lab,
         ["--json", "rpki", "aspa", "65002"],
-        "precondition failed: no authoritative ASPA snapshot is available yet",
+        "no authoritative ASPA snapshot",
     )
     if report is not None:
         if (
@@ -643,7 +643,7 @@ def _op_rpki_verify_path(lab):
             "--role",
             "none",
         ],
-        "precondition failed: no authoritative ASPA snapshot is available yet",
+        "no authoritative ASPA snapshot",
     )
     if report is not None:
         if report.get("validation") not in (

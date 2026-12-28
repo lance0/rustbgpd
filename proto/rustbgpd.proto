@@ -2375,8 +2375,10 @@ message ListPrePolicyRoutesResponse {
 }
 
 message TestPolicyRequest {
-  // Full .rpol source text; compiled server-side. Compile diagnostics
-  // fail the dry run with compiled=false and rendered diagnostics.
+  // Full .rpol source text; compiled server-side. Source parse diagnostics
+  // fail the dry run with compiled=false and rendered diagnostics; invalid
+  // policy selection, dataset binding, or semantic compile returns
+  // INVALID_ARGUMENT.
   string rpol_source = 1;
   // Which policy in the file to evaluate. Bare name for zero-parameter
   // policies; call-form for parameterized ones, with integer, community,
@@ -2413,8 +2415,10 @@ message TestPolicyRequest {
 }
 
 message ComparePolicyRequest {
-  // Full .rpol source text; compiled server-side. Compile diagnostics
-  // fail the comparison with compiled=false and rendered diagnostics.
+  // Full .rpol source text; compiled server-side. Source parse diagnostics
+  // fail the comparison with compiled=false and rendered diagnostics; invalid
+  // policy selection, dataset binding, or semantic compile returns
+  // INVALID_ARGUMENT.
   string rpol_source = 1;
   // Candidate policies from rpol_source, in chain order: bare names or
   // call forms such as "customer-in(200)". Without replace_member they
@@ -2458,8 +2462,9 @@ message ComparePolicyRoute {
 }
 
 message ComparePolicyResponse {
-  // False when the source failed to compile; diagnostics carries the
-  // rendered error report and every count is zero.
+  // False when the source failed to parse; diagnostics carries the rendered
+  // parse report and every count is zero. Policy selection, dataset binding,
+  // semantic compile, or attachment errors return INVALID_ARGUMENT instead.
   bool compiled = 1;
   string diagnostics = 2;
   // Member names in evaluation order. An empty installed_chain means no
@@ -2716,9 +2721,10 @@ message PolicyDatasetStatus {
 }
 
 message TestPolicyResponse {
-  // False when the source failed to compile or the policy selection
-  // was invalid; diagnostics carries the rendered error report and the
-  // route counts are all zero.
+  // False when the source failed to parse; diagnostics carries the rendered
+  // parse report and the route counts are all zero. Policy selection, dataset
+  // binding, semantic compile, or attachment errors return INVALID_ARGUMENT
+  // instead.
   bool compiled = 1;
   string diagnostics = 2;
   uint64 routes_evaluated = 3;

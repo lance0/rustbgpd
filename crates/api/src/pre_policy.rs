@@ -174,10 +174,10 @@ fn require_complete(peer: &PeerKey, afi: Option<Afi>, page: &PrePolicyPage) -> R
         )))
     };
     if !page.enabled {
-        return refuse("the setting is off for this neighbor");
+        return refuse("the setting is off for this neighbor; turn it on first");
     }
     if !page.established {
-        return refuse("the session is not established");
+        return refuse("the session is not established; retry once it is");
     }
     let mut requested = 0;
     for family in &page.families {
@@ -191,7 +191,9 @@ fn require_complete(peer: &PeerKey, afi: Option<Afi>, page: &PrePolicyPage) -> R
         }
     }
     if requested == 0 {
-        return refuse("the session has not negotiated the requested unicast family");
+        return refuse(
+            "the session has not negotiated the requested unicast family; compare a negotiated one",
+        );
     }
     Ok(())
 }

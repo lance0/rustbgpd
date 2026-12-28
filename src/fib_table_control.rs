@@ -49,8 +49,8 @@ use rustbgpd_api::runtime_config_settlement::{
     RuntimeConfigFenceReason, before_pre_effect_deadline,
 };
 use rustbgpd_api::server::{
-    CONFIG_PERSIST_RESERVE_TIMEOUT, ConfigMutationGateFn, RuntimeConfigCoordinator,
-    RuntimeConfigCoordinatorClosed,
+    CONFIG_PERSIST_RESERVE_TIMEOUT, ConfigMutationGateFn, ConfigTransactionApplyError,
+    RuntimeConfigCoordinator, RuntimeConfigCoordinatorClosed,
 };
 
 const OWNED_FIB_ACTOR_TIMEOUT: Duration = Duration::from_mins(10);
@@ -335,6 +335,9 @@ fn config_persist_error(error: ConfigPersistError) -> FibTableControlError {
             | CatalogMutationError::RestartRequired(_) => {
                 FibTableControlError::FailedPrecondition(error.to_string())
             }
+            CatalogMutationError::Unavailable(message) => {
+                FibTableControlError::Unavailable(message)
+            }
             CatalogMutationError::Internal(message) => FibTableControlError::Internal(message),
         },
         ConfigPersistError::Write(message) => FibTableControlError::FailedPrecondition(message),
@@ -541,9 +544,14 @@ async fn owned_fib_mutation_body(
     if let Some(gate) = config_mutation_gate
         && let Err(error) = gate(operation_name).await
     {
-        return OwnedRuntimeConfigOutcome::CleanNoEffect(Err(
-            FibTableControlError::FailedPrecondition(error).into(),
-        ));
+        let message = error.to_string();
+        return OwnedRuntimeConfigOutcome::CleanNoEffect(Err(match error {
+            ConfigTransactionApplyError::Unavailable(_) => {
+                FibTableControlError::Unavailable(message)
+            }
+            _ => FibTableControlError::FailedPrecondition(message),
+        }
+        .into()));
     }
     // Every wait before the peer manager accepts the candidate precedes
     // any runtime effect, so each ends by this deadline and settles clean.
@@ -715,7 +723,8 @@ async fn compensate_fib_not_published(
     }
     settle_pm_compensation(
         restore_pm_snapshot(peer_mgr_tx, previous_snapshots).await,
-        original,
+        // The kernel held the candidate's routes for a moment.
+        FibTableControlError::FullyCompensated(Box::new(original)),
     )
 }
 
@@ -1119,6 +1128,52 @@ mod tests {
             config_rx.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
+    }
+
+    /// The gate's refusal keeps its class: a pending transaction is a state to
+    /// clear, a daemon that is stopping is a retry.
+    #[tokio::test]
+    async fn mutation_gate_refusals_keep_their_class() {
+        for stopping in [false, true] {
+            let (fib_tx, mut fib_rx) = mpsc::channel(1);
+            let (peer_tx, mut peer_rx) = mpsc::channel(1);
+            let (config_tx, _config_rx) = mpsc::channel(1);
+            let deps = Arc::new(FibTableControlDeps {
+                local_forwarding_state: None,
+                fib_cmd_tx: Some(fib_tx),
+                peer_mgr_tx: peer_tx,
+                rib_tx: None,
+                config_tx: Some(config_tx),
+                lock: RuntimeConfigCoordinator::new(),
+                config_mutation_gate: Some(Arc::new(move |_| {
+                    let refusal = if stopping {
+                        ConfigTransactionApplyError::Unavailable("refused".into())
+                    } else {
+                        ConfigTransactionApplyError::FailedPrecondition("refused".into())
+                    };
+                    Box::pin(async { Err(refusal) })
+                })),
+                startup_tables: vec![table("edge", 1000)],
+                confirm_journal_path: None,
+                config_history_dir: None,
+                accepted_rx: None,
+            });
+            let error = mutate(
+                deps,
+                (RuntimeConfigSettlementWatchdog::new(), DaemonGate::new()),
+                Mutation::Upsert(table("core", 1001)),
+            )
+            .await
+            .unwrap_err();
+            let expected = if stopping {
+                FibTableControlError::Unavailable("refused".into())
+            } else {
+                FibTableControlError::FailedPrecondition("refused".into())
+            };
+            assert_eq!(error, expected);
+            assert!(fib_rx.try_recv().is_err());
+            assert!(peer_rx.try_recv().is_err());
+        }
     }
 
     fn assert_actor_read_error(status: &Status, code: Code, failure: ReadFailure) {
@@ -1721,7 +1776,9 @@ families = ["ipv4_unicast"]
             .await;
             assert!(matches!(
                 outcome,
-                OwnedRuntimeConfigOutcome::CleanNoEffect(Err(_))
+                OwnedRuntimeConfigOutcome::CleanNoEffect(Err(OwnedFibControlError(
+                    FibTableControlError::FullyCompensated(_)
+                )))
             ));
             assert_eq!(rollback, 1);
         }
@@ -1769,7 +1826,9 @@ families = ["ipv4_unicast"]
         .await;
         assert!(matches!(
             clean,
-            OwnedRuntimeConfigOutcome::CleanNoEffect(Err(_))
+            OwnedRuntimeConfigOutcome::CleanNoEffect(Err(OwnedFibControlError(
+                FibTableControlError::FailedPrecondition(_)
+            )))
         ));
         assert_eq!(rollback, 1);
 
