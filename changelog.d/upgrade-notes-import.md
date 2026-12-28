@@ -15,14 +15,14 @@
   peer group, where earlier imports wrote `shutdown`. The restart interval is
   not imported. With `force`, FRR also counts filtered routes, but the imported
   limit counts accepted routes only.
-- For BIRD, AS numbers and IP addresses set by an earlier `define` are now
-  resolved, and `graceful restart on` or `off` is kept. Set `graceful_restart`
+- For BIRD, simple literal AS numbers and IP addresses set by an earlier
+  `define` are now resolved, and `graceful restart on` or `off` is kept. Set `graceful_restart`
   by hand for `graceful restart aware`. Set `hold_time` where the report says
   that BIRD configures only a keepalive time.
 - A BIRD neighbor with no channel at all, or with only an EVPN channel, now gets
   a warning. The imported neighbor can come up with the default families. Set
   `families` or remove the neighbor.
-- GoBGP `hold-time = 0` is imported as 90 seconds, the value that GoBGP 4.11.0
+- GoBGP `hold-time = 0` is imported as 90 seconds, the value that GoBGP 4.12.0
   offers, not as 0, which turns BGP timers off. Check the OPEN that your GoBGP
   sends.
 - The report now warns if a GoBGP neighbor replaces an address family of its

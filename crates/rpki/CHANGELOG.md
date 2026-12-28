@@ -20,9 +20,8 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
   takes one `mpsc::Sender<ValidationTableUpdate>`, and `with_aspa_tx` is
   gone. One RTR transfer can change both tables. With separate channels a
   consumer could use the new VRPs with the old ASPAs, a pair that never
-  existed. Install both halves in one step. A manager built without
-  `with_aspa_tx` now also reports ASPA changes; ignore `aspas` if you do not
-  use them.
+  existed. Install both halves in one step. A manager now also reports ASPA
+  changes even if you use only VRPs; ignore `aspas` if you do not use them.
 - `VrpManager` logs a panic in an observer as `VRP manager observer panicked;
   keeping the applied state`. Before, it logged that it continued with its
   state as before the message, although the message was already applied.
@@ -30,12 +29,15 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
   a provider with Error Report code 9. `AspaTable::new` removes AS 0 from
   the merged set when any nonzero provider exists. An AS 0-only attestation
   remains visible.
-- After `RtrClient` refuses an incremental update for its content, its next
-  query is a Reset Query. Before, it asked for the same update again until
-  the held data expired. The held data stays in use meanwhile.
-- While `RtrClient` holds RTR v2 data, a connection that closes or gets no
+- After `RtrClient` refuses an incremental update for its content or version,
+  its next query is a Reset Query. Before, it asked for the same update again
+  until the held data expired. The held data stays in use meanwhile, except
+  that a corrupt Prefix PDU clears it.
+- While `RtrClient` holds an RTR v2 epoch, a connection that closes or gets no
   answer no longer lowers the version to v1 when a full table is due, such as
-  after a Cache Reset or a changed session ID. Only error code 4 does.
+  after a Cache Reset or a changed session ID. Only error code 4 does. Before
+  a cache accepts v2, or after a prior fallback cleared the v2 epoch, a
+  disconnect, timeout or lower-version answer can still fall back.
 - On RTR v2 sessions `RtrClient` refuses a full table that contains a
   withdrawal and sends Error Report code 0 (8210bis-32 §5.5). Before, it
   skipped the withdrawal.

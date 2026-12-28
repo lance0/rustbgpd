@@ -2,23 +2,33 @@
 
 - Upgrade `rustbgpd-wire` to 0.31.0, `rustbgpd-fsm` to 0.18.0 and
   `rustbgpd-rpki` to 0.13.0 together if your Rust program shares wire types
-  between them. The FSM crate changes only its wire dependency.
+  between them. The FSM crate changes its wire dependency, and `validate_open`
+  now uses the last repeated Long-Lived Graceful Restart capability, as it
+  already did for Graceful Restart.
 - If your Rust program uses `VrpManager`, change it for `rustbgpd-rpki` 0.13.0.
   Pass one `mpsc::Sender<ValidationTableUpdate>` to `VrpManager::new` and remove
   `with_aspa_tx`. Install `vrps` and `aspas` in one step when both are present,
   and keep the old table for a `None` field. If you use only VRPs, ignore
   `aspas`. See the [crate changelog](../crates/rpki/CHANGELOG.md) and
   [embedding guide](../docs/reference/embedding.md).
-- `rustbgpd-wire` 0.31.0 changes no function signature, but it decodes two
-  inputs differently. Labels in labeled-unicast and VPN routes always have
-  `traffic_class` 0. A BGP-LS Attribute whose only fault is the Partial flag is
-  reported as `AttributeDiscard`, so keep its routes. See the
+- `rustbgpd-wire` 0.31.0 changes no function signature, but it decodes and
+  encodes some inputs differently. Labels in labeled-unicast and VPN routes
+  always have `traffic_class` 0 when decoded, and the encoders clear the
+  reserved label bits: a nonzero `traffic_class` up to 7 is accepted but not
+  sent. The withdrawal decoders accept the `0x800000` and `0x000000`
+  compatibility values with any reserved bits set; `MplsLabelEntry::from_raw`
+  and `raw_value` keep all 24 bits. A BGP-LS Attribute whose only fault is the
+  Partial flag is reported as `AttributeDiscard`, so keep its routes. See the
   [crate changelog](../crates/wire/CHANGELOG.md).
-- With `rustbgpd-wire` 0.31.0, encode unchecked attributes with
-  `UpdateMessage::try_build` and handle `EncodeError::ValueOutOfRange`. It now
-  also reports unsupported multiprotocol address families and second IPv6 next
-  hops outside `fe80::/10`. `UpdateMessage::build` panics for both.
+- With `rustbgpd-wire` 0.31.0, encode unchecked attributes through
+  `encode_path_attributes`, `UpdateMessage::try_build` or
+  `UpdateMessage::try_build_from_attribute_iter`, and handle
+  `EncodeError::ValueOutOfRange`. They now also report unsupported multiprotocol
+  address families and second IPv6 next hops outside `fe80::/10`.
+  `UpdateMessage::build` panics for both.
 - If you parse `rustbgpd-wire` error text, update the parser. A malformed
-  capability now reports the offset of its OPEN parameter. A truncated OPEN
-  parameter reports the bytes available. Message length and size errors no
-  longer print a 4,096-byte limit.
+  capability now reports the offset of its enclosing OPEN parameter in
+  `DecodeError::MalformedOptionalParameter::offset`; it reported 0 or the start
+  of its value before. A truncated OPEN parameter reports the bytes available.
+  `DecodeError::InvalidLength` and `EncodeError::MessageTooLong` no longer print
+  a 4,096-byte limit.

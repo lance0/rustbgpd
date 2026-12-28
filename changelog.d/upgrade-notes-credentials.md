@@ -17,7 +17,9 @@
   new files must be valid.
 - Restart to enable the first TCP-AO key on an existing unauthenticated dynamic
   range. After SIGHUP alone, the range still accepts sessions without
-  authentication. Before, SIGHUP removed the range until a restart.
+  authentication. Before, SIGHUP removed the range until a restart. Its other
+  edited settings still apply at once, so do not remove the range's TTL
+  security in the same edit.
 - Restart to change a dynamic range, or addresses in it, from TCP MD5 to TCP-AO.
   SIGHUP refuses the whole file. If the peer group sets `md5_password`, use a
   different group for the range.

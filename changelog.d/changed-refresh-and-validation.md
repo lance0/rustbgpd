@@ -9,5 +9,6 @@
   reads the peer's whole table. Attribute cleanup at the end of a refresh now
   runs in pages.
 - With `[flowspec] validation = "rfc9117"`, an UPDATE with a few FlowSpec rules
-  now looks up each rule instead of reading all received rules. A withdrawn
-  rule no longer makes rustbgpd read every rule that an open refresh waits for.
+  now looks up each rule when that costs less than reading all received rules.
+  A withdrawn rule no longer makes rustbgpd read every rule that an open
+  refresh waits for.

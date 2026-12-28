@@ -15,7 +15,9 @@ newer. Release-by-release crate changes are recorded in the
   protocol v2 shape and falls back to RFC 8210 version 1 when the cache
   rejects v2, or when it closes the connection, answers at a lower version, or
   leaves the query unanswered until the transaction deadline before accepting
-  v2. After a fallback it tries v2 again at the first refresh
+  v2. Before a cache accepts v2, or after a prior fallback cleared the v2
+  epoch, those failures can trigger that fallback; while a v2 epoch is held,
+  only error code 4 does. After a fallback it tries v2 again at the first refresh
   at least one hour later; a refused probe returns to v1 and keeps the held
   data. Version 2 rejects IPv4 and IPv6 Prefix PDUs with
   nonzero host bits as corrupt data; RFC 8210 v1 continues to accept those
@@ -56,8 +58,12 @@ newer. Release-by-release crate changes are recorded in the
   from multiple RTR caches and publishes immutable VRP and ASPA snapshots. A
   `CacheInventoryAttachment` connects them: `VrpManager::new` takes the
   attachment, each `RtrClient::new` takes a clone of its update handle, and
-  its bounded query handle reads the per-cache inventory. This is the only
-  update path; the plain `VrpUpdate` channel of earlier releases is gone (see
+  its bounded query handle reads the per-cache inventory. One
+  `mpsc::Sender<ValidationTableUpdate>` passed to `VrpManager::new` carries
+  VRPs, ASPAs, or both, so install both halves in one step; `with_aspa_tx` is
+  gone, and a manager reports ASPA changes even if you use only VRPs. This is
+  the only update path; the plain `VrpUpdate` channel of earlier releases is
+  gone (see
   the [changelog](CHANGELOG.md) for the migration).
   Starting with `0.12.2`, `VrpManager::with_record_observer` reports each
   cache's retained record counts after every accepted full table or delta, and
@@ -139,8 +145,9 @@ RTR cache connections use plain TCP by default; an embedding daemon can open the
 through its own dialer (`RtrClient::with_dialer`) to install TCP MD5 or TCP-AO
 before connect. TLS and SSH transports are not implemented.
 Transactions are bounded by time, record count, and byte count; validated data
-is retained across reconnects until replacement or expiry. A corrupt Prefix PDU
-or a fatal Error Report from the cache flushes that cache's data at once.
+is retained across reconnects until replacement or expiry. A corrupt Prefix
+PDU, a conflicting session ID in an unsolicited or duplicate response, or a
+fatal Error Report from the cache flushes that cache's data at once.
 
 ## Public API boundary
 

@@ -22,10 +22,10 @@
   `Graceful Restart`, and `GR When We Restart` points to
   `rbgp prepare-restart`. After a prefix-limit shutdown, the output shows the
   current count and the count that ended the session. JSON is unchanged.
-- If a neighbor has rejected routes but no accepted ones, `rbgp summary`,
-  `rbgp neighbor` and `rbgp rib received PEER` print the rejected count on
-  stderr and point to `rbgp rib received PEER --rejected`. A list names at most
-  five such neighbors. JSON output has no such note.
+- If a neighbor has rejected routes but no accepted ones, `rbgp summary` and
+  `rbgp rib received PEER` print the rejected count on stderr and point to
+  `rbgp rib received PEER --rejected`. `rbgp summary` names at most five such
+  neighbors. JSON output has no such note.
 - The daemon log no longer suggests adding a neighbor when the BGP connection
   comes from the daemon's own host, for example from `rbgp doctor`. These
   connections still count in `bgp_inbound_connections_dropped_total`.

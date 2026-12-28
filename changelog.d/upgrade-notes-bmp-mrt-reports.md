@@ -14,8 +14,9 @@
   the previous route.
 - The OPEN in the Loc-RIB Peer Up now also lists extended messages, and IPv6 next
   hops for IPv4 unicast and VPNv4.
-- `rustbgpd --check-mrt` now also starts a new session when the AS number width
-  changes at an enhanced route refresh marker, not only at an UPDATE.
+- `rustbgpd --check-mrt` now treats an enhanced route refresh marker with a
+  changed AS number width as a session boundary, not only an UPDATE. A later
+  UPDATE starts the new session.
 - In the `--check-mrt` report, `refused.updates` counts all refused UPDATEs of a
   neighbor. The AS number, reason and record describe only the first.
 - A neighbor in `unmatched_peers` can still be configured: a recording does not

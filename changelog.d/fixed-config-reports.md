@@ -8,8 +8,10 @@
 - If a file has both `fib_tables = []` and `[[fib_tables]]`, or the same for
   another list, the load error names the line to delete. If a container has no
   config file, the error shows how to print a starting one.
-- `rbgp config plan FILE` tells you to run `rbgp reload` if `FILE` is the local
-  daemon's own config file. `rbgp config apply` refuses that file.
+- A committable text `rbgp config plan FILE` says to run `rbgp reload` when
+  `FILE` is the local daemon's own config file, because `rbgp config apply`
+  refuses to overwrite it as changed on disk. JSON output does not include this
+  note.
 - If the daemon cannot write its config file, the error now names the directory
   that its user must be able to write. The old advice, to change the owner of
   the file, did not help. The tarball and source install steps now create
