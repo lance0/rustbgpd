@@ -48,8 +48,8 @@ until it finishes. Every other family releases in one synchronous operation,
 and general and summary reads and queued mutations stay fenced until it
 finishes. See the [RIB lifecycle](../../docs/reference/rib-lifecycle.md#restart).
 A synchronous release that runs longer than 30 seconds fails readiness closed
-under its own `RIB selection-deferral release stalled` reason, with readiness
-waits recorded under the `selection_release` seam, until the release finishes.
+under the `RIB route selection stalled` reason, with readiness waits recorded
+under the `route_selection` seam, until the release finishes.
 These checkpoints bound repeated work between probes; they are not a
 universal wall-clock guarantee for arbitrary route or peer counts. Individual
 best-path computations, collection allocation/sorting, and ORR topology/SPF

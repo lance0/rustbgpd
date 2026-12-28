@@ -15693,7 +15693,7 @@ fn readiness_wait_records_elapsed_time_at_both_serving_seams() {
     for metric in family.get_metric() {
         let histogram = metric.get_histogram();
         let seam = metric.get_label()[0].value();
-        if matches!(seam, "selection_release" | "peer_teardown") {
+        if matches!(seam, "route_selection" | "peer_teardown") {
             assert_eq!(histogram.get_sample_count(), 0, "no selection release ran");
             continue;
         }
@@ -15780,7 +15780,7 @@ fn replacement_readiness_nested_rollback_keeps_original_age_and_restores_receive
             ("actor_loop".to_owned(), 1),
             ("peer_teardown".to_owned(), 0),
             ("policy_transition_fence".to_owned(), 2),
-            ("selection_release".to_owned(), 0),
+            ("route_selection".to_owned(), 0),
         ])
     );
 }
@@ -15824,7 +15824,7 @@ fn selection_release_past_bound_reports_its_own_reason_and_seam() {
             ("actor_loop".to_owned(), 0),
             ("peer_teardown".to_owned(), 0),
             ("policy_transition_fence".to_owned(), 0),
-            ("selection_release".to_owned(), 2),
+            ("route_selection".to_owned(), 2),
         ])
     );
 }

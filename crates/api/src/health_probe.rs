@@ -636,9 +636,7 @@ impl fmt::Display for CoreReadinessError {
             Self::RibIngestStalled => f.write_str("RIB ingest stalled"),
             Self::RibWorkStalled => f.write_str("RIB work stalled"),
             Self::RibPolicyTransitionStalled => f.write_str("RIB export-policy transition stalled"),
-            Self::RibSelectionReleaseStalled => {
-                f.write_str("RIB selection-deferral release stalled")
-            }
+            Self::RibSelectionReleaseStalled => f.write_str("RIB route selection stalled"),
             Self::RibPeerTeardownStalled => f.write_str("RIB peer teardown stalled"),
             Self::DaemonUnavailable(reason) => reason.fmt(f),
             Self::GrpcServerDown => f.write_str("gRPC server is restarting"),
@@ -774,7 +772,7 @@ mod tests {
         );
         assert_eq!(
             CoreReadinessError::RibSelectionReleaseStalled.to_string(),
-            "RIB selection-deferral release stalled"
+            "RIB route selection stalled"
         );
         assert_eq!(
             CoreReadinessError::RibPeerTeardownStalled.to_string(),
@@ -1248,7 +1246,7 @@ mod tests {
 
         let error = result.expect_err("stalled selection release must fail core readiness");
         assert_eq!(error, CoreReadinessError::RibSelectionReleaseStalled);
-        assert_eq!(error.to_string(), "RIB selection-deferral release stalled");
+        assert_eq!(error.to_string(), "RIB route selection stalled");
         assert!(
             rib_query_rx.try_recv().is_err(),
             "ordinary RIB query lane must remain untouched"

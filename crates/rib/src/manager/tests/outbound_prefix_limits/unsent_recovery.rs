@@ -152,6 +152,15 @@ fn a_recovery_keeps_the_refusals_it_does_not_reach() {
         for _ in 0..20 {
             let gone = *sent.keys().next().unwrap();
             withdraw(&mut manager, peer_v4(FIRST_SOURCE), vec![(gone.0, 0)]);
+            // A recovery that stops at a route more than the room is one too.
+            let samples = |manager: &RibManager| {
+                super::outbound_limit_actor_samples(&manager.metrics)["recovery"]
+            };
+            let mut expected = samples(&manager);
+            while manager.drain_outbound_limit_recovery() {
+                expected += 1;
+            }
+            assert_eq!(samples(&manager), expected, "{mode:?}");
             settle_limit(&mut manager);
             read_wire(&mut out, &mut sent);
             assert_eq!(distinct_prefixes(&sent).len(), 1, "{mode:?}");

@@ -538,19 +538,15 @@ tests:
         values: "1x30"
       - series: 'bgp_rib_prefixes{peer="192.0.2.4", family="ipv4_unicast", instance="edge1:9179"}'
         values: "100x30"
-      # One Established scoped sibling makes the peer currently up.
-      - series: 'bgp_peer_session_established{peer="fe80::1", interface="eth0", instance="edge1:9179"}'
+      # Same link-local address on two interfaces: only the Established
+      # eth1 neighbor fires.
+      - series: 'bgp_peer_session_established{peer="fe80::1%eth0", interface="eth0", instance="edge1:9179"}'
         values: "0x30"
-      - series: 'bgp_peer_session_established{peer="fe80::1", interface="eth1", instance="edge1:9179"}'
+      - series: 'bgp_rib_prefixes{peer="fe80::1%eth0", family="ipv4_unicast", instance="edge1:9179"}'
+        values: "0x30"
+      - series: 'bgp_peer_session_established{peer="fe80::1%eth1", interface="eth1", instance="edge1:9179"}'
         values: "1x30"
-      - series: 'bgp_rib_prefixes{peer="fe80::1", family="ipv4_unicast", instance="edge1:9179"}'
-        values: "0x30"
-      # All scoped siblings down must not fabricate a peer-level alert.
-      - series: 'bgp_peer_session_established{peer="fe80::2", interface="eth0", instance="edge1:9179"}'
-        values: "0x30"
-      - series: 'bgp_peer_session_established{peer="fe80::2", interface="eth1", instance="edge1:9179"}'
-        values: "0x30"
-      - series: 'bgp_rib_prefixes{peer="fe80::2", family="ipv4_unicast", instance="edge1:9179"}'
+      - series: 'bgp_rib_prefixes{peer="fe80::1%eth1", family="ipv4_unicast", instance="edge1:9179"}'
         values: "0x30"
       # The daemon zeroes only family="ipv4_unicast" at session up; the "evpn"
       # and "flowspec" series appear once that family is updated. So
@@ -651,12 +647,12 @@ tests:
                 have held zero paths for 10 minutes.
           - exp_labels:
               severity: warning
-              peer: fe80::1
+              peer: fe80::1%eth1
               instance: edge1:9179
             exp_annotations:
-              summary: "No prefixes from fe80::1"
+              summary: "No prefixes from fe80::1%eth1"
               description: >-
-                The session to fe80::1 on edge1:9179 is Established
+                The session to fe80::1%eth1 on edge1:9179 is Established
                 but its unicast, EVPN and FlowSpec Adj-RIB-In tables
                 have held zero paths for 10 minutes.
           - exp_labels:
@@ -710,13 +706,13 @@ tests:
       - series: 'bgp_peer_session_established{peer="192.0.2.14", interface="", instance="edge1:9179"}'
         values: "0 0 1x4"
       # Same link-local address on two interfaces: only eth0 is down.
-      - series: 'bgp_peer_admin_enabled{peer="fe80::1", interface="eth0", instance="edge1:9179"}'
+      - series: 'bgp_peer_admin_enabled{peer="fe80::1%eth0", interface="eth0", instance="edge1:9179"}'
         values: "1x6"
-      - series: 'bgp_peer_session_established{peer="fe80::1", interface="eth0", instance="edge1:9179"}'
+      - series: 'bgp_peer_session_established{peer="fe80::1%eth0", interface="eth0", instance="edge1:9179"}'
         values: "0x6"
-      - series: 'bgp_peer_admin_enabled{peer="fe80::1", interface="eth1", instance="edge1:9179"}'
+      - series: 'bgp_peer_admin_enabled{peer="fe80::1%eth1", interface="eth1", instance="edge1:9179"}'
         values: "1x6"
-      - series: 'bgp_peer_session_established{peer="fe80::1", interface="eth1", instance="edge1:9179"}'
+      - series: 'bgp_peer_session_established{peer="fe80::1%eth1", interface="eth1", instance="edge1:9179"}'
         values: "1x6"
     alert_rule_test:
       - eval_time: 1m
@@ -750,14 +746,14 @@ tests:
                 Established for more than 2 minutes.
           - exp_labels:
               severity: critical
-              peer: fe80::1
+              peer: fe80::1%eth0
               interface: eth0
               instance: edge1:9179
             exp_annotations:
-              summary: "BGP session to fe80::1 not Established"
+              summary: "BGP session to fe80::1%eth0 not Established"
               description: >-
                 The administratively enabled BGP session to peer
-                fe80::1 on interface "eth0" at edge1:9179 has not been
+                fe80::1%eth0 on interface "eth0" at edge1:9179 has not been
                 Established for more than 2 minutes.
 
   # ── BgpMaxPrefixLimitExceeded ─────────────────────────────────
@@ -1954,9 +1950,9 @@ tests:
               description: >-
                 bgp_rib_policy_transition_in_progress on edge1:9179 has
                 remained 1 for at least one minute. RIB readiness is failing
-                closed and ordinary queries and mutations remain
-                fenced. Check the poll_kind histogram and the daemon's
-                policy-transition warning;
+                closed; mutations and most route updates wait until the
+                transition ends. Check the poll_kind
+                histogram and the daemon's policy-transition warning;
                 bgp_rib_policy_transition_last_duration_milliseconds is the
                 previous terminal sample until this transition completes.
 
@@ -2131,8 +2127,8 @@ tests:
   # Load-bearing: the event is inside 15m but outside 5m at evaluation time;
   # the non-zero historical counter is flat. Deleting this rule, shortening
   # 15m to 5m, changing > 0 to > 1, or replacing increase with the raw counter
-  # makes an exact case red. All four canonical reasons fire across unicast
-  # and non-unicast families, so the demonstrated single-reason and
+  # makes an exact case red. Four of the six canonical reasons fire across
+  # unicast and non-unicast families, so the demonstrated single-reason and
   # single-family restrictions make the exact expected set red.
   - interval: 1m
     input_series:
@@ -2791,9 +2787,11 @@ tests:
               description: >-
                 bgp_event_stream_lagged_total for watch_events consuming route
                 events on edge1:9179 increased by 1 in the last 10 minutes.
-                The live consumer missed events and its incremental view is
+                A live consumer missed events and its incremental view is
                 desynchronized; take a fresh authoritative snapshot for this
-                service and source, then restart the live watch.
+                service and source, then restart the live watch. For
+                dataplane_route and bfd, the daemon's own event bridge can lag
+                too; then every live watch missed the events.
           - exp_labels:
               severity: warning
               service: watch_events
@@ -2804,9 +2802,11 @@ tests:
               description: >-
                 bgp_event_stream_lagged_total for watch_events consuming policy
                 events on edge2:9179 increased by 1 in the last 10 minutes.
-                The live consumer missed events and its incremental view is
+                A live consumer missed events and its incremental view is
                 desynchronized; take a fresh authoritative snapshot for this
-                service and source, then restart the live watch.
+                service and source, then restart the live watch. For
+                dataplane_route and bfd, the daemon's own event bridge can lag
+                too; then every live watch missed the events.
           - exp_labels:
               severity: warning
               service: watch_events
@@ -2817,9 +2817,11 @@ tests:
               description: >-
                 bgp_event_stream_lagged_total for watch_events consuming evpn
                 events on edge3:9179 increased by 1 in the last 10 minutes.
-                The live consumer missed events and its incremental view is
+                A live consumer missed events and its incremental view is
                 desynchronized; take a fresh authoritative snapshot for this
-                service and source, then restart the live watch.
+                service and source, then restart the live watch. For
+                dataplane_route and bfd, the daemon's own event bridge can lag
+                too; then every live watch missed the events.
       - eval_time: 21m
         alertname: BgpEventStreamLagged
         exp_alerts: []
@@ -2860,12 +2862,12 @@ tests:
               description: >-
                 bmp_source_drops_total for peer 192.0.2.60 on edge1:9179
                 increased by 1 in the last 10 minutes (reason=channel_full).
-                A channel_full or channel_closed increment means a
-                source-channel event or report was lost; a state_query_timeout
-                or no_stats_available increment means one periodic report was
-                omitted and will be retried on the next tick. Check
-                bmp_stream_diverged for authoritative per-peer divergence,
-                then inspect source-channel pressure and session
+                A channel_full or channel_closed increment means a source-channel
+                event or report was lost;
+                a state_query_timeout or no_stats_available increment means one
+                periodic report was omitted and will be retried on the next
+                tick. Check bmp_stream_diverged for authoritative per-peer
+                divergence, then inspect source-channel pressure and session
                 responsiveness.
           - exp_labels:
               severity: warning
@@ -2877,12 +2879,12 @@ tests:
               description: >-
                 bmp_source_drops_total for peer 192.0.2.61 on edge1:9179
                 increased by 1 in the last 10 minutes (reason=channel_closed).
-                A channel_full or channel_closed increment means a
-                source-channel event or report was lost; a state_query_timeout
-                or no_stats_available increment means one periodic report was
-                omitted and will be retried on the next tick. Check
-                bmp_stream_diverged for authoritative per-peer divergence,
-                then inspect source-channel pressure and session
+                A channel_full or channel_closed increment means a source-channel
+                event or report was lost;
+                a state_query_timeout or no_stats_available increment means one
+                periodic report was omitted and will be retried on the next
+                tick. Check bmp_stream_diverged for authoritative per-peer
+                divergence, then inspect source-channel pressure and session
                 responsiveness.
           - exp_labels:
               severity: warning
@@ -2895,12 +2897,12 @@ tests:
                 bmp_source_drops_total for peer 192.0.2.64 on edge1:9179
                 increased by 1 in the last 10 minutes
                 (reason=state_query_timeout). A channel_full or channel_closed
-                increment means a source-channel event or report was lost; a
-                state_query_timeout or no_stats_available increment means one
-                periodic report was omitted and will be retried on the next
-                tick. Check bmp_stream_diverged for authoritative per-peer
-                divergence, then inspect source-channel pressure and session
-                responsiveness.
+                increment means a source-channel
+                event or report was lost; a state_query_timeout or
+                no_stats_available increment means one periodic report was
+                omitted and will be retried on the next tick. Check
+                bmp_stream_diverged for authoritative per-peer divergence, then
+                inspect source-channel pressure and session responsiveness.
           - exp_labels:
               severity: warning
               peer: 192.0.2.65
@@ -2912,12 +2914,12 @@ tests:
                 bmp_source_drops_total for peer 192.0.2.65 on edge1:9179
                 increased by 1 in the last 10 minutes
                 (reason=no_stats_available). A channel_full or channel_closed
-                increment means a source-channel event or report was lost; a
-                state_query_timeout or no_stats_available increment means one
-                periodic report was omitted and will be retried on the next
-                tick. Check bmp_stream_diverged for authoritative per-peer
-                divergence, then inspect source-channel pressure and session
-                responsiveness.
+                increment means a source-channel
+                event or report was lost; a state_query_timeout or
+                no_stats_available increment means one periodic report was
+                omitted and will be retried on the next tick. Check
+                bmp_stream_diverged for authoritative per-peer divergence, then
+                inspect source-channel pressure and session responsiveness.
       - eval_time: 21m
         alertname: BmpSourceDrops
         exp_alerts: []
@@ -3080,8 +3082,8 @@ tests:
         alertname: BmpCollectorDrops
         exp_alerts: []
 
-  # Address-level absence must persist for five minutes; any present value
-  # suppresses the alert, including on a different scoped sibling.
+  # The absence must persist for five minutes. Any present value suppresses
+  # the alert, but not for the same address on another interface.
   - interval: 30s
     input_series:
       - series: 'bgp_peer_session_established{instance="edge1:9179",peer="192.0.2.1",interface=""}'
@@ -3105,11 +3107,11 @@ tests:
         values: "1x20"
       - series: 'bgp_peer_update_group{instance="edge1:9179",peer="192.0.2.4"}'
         values: "_ _ _ _ _ _ _ _ 7 stale _ _ _ _ _ _ _ _ 7x2"
-      - series: 'bgp_peer_session_established{instance="edge1:9179",peer="fe80::1",interface="eth0"}'
+      - series: 'bgp_peer_session_established{instance="edge1:9179",peer="fe80::1%eth0",interface="eth0"}'
         values: "1x20"
-      - series: 'bgp_peer_session_established{instance="edge1:9179",peer="fe80::1",interface="eth1"}'
-        values: "0x20"
-      - series: 'bgp_peer_update_group{instance="edge1:9179",peer="fe80::1"}'
+      - series: 'bgp_peer_session_established{instance="edge1:9179",peer="fe80::1%eth1",interface="eth1"}'
+        values: "1x20"
+      - series: 'bgp_peer_update_group{instance="edge1:9179",peer="fe80::1%eth0"}'
         values: "0x20"
     alert_rule_test:
       - eval_time: 4m30s
@@ -3125,16 +3127,53 @@ tests:
             exp_annotations:
               summary: "Outbound registration absent for 192.0.2.1"
               description: >-
-                An Established session to 192.0.2.1 on edge1:9179
-                has had no observed address-level outbound registration for five minutes.
-                Queued imports can defer registration without a fixed deadline; inspect
-                RIB backlog and peer state. This advisory does not prove lost registration.
+                An Established session to 192.0.2.1 on edge1:9179 has had no
+                observed outbound registration for five minutes. Queued imports
+                can defer registration without a fixed deadline; inspect RIB
+                backlog and peer state. This advisory does not prove lost
+                registration.
+          - exp_labels:
+              severity: warning
+              instance: edge1:9179
+              peer: fe80::1%eth1
+            exp_annotations:
+              summary: "Outbound registration absent for fe80::1%eth1"
+              description: >-
+                An Established session to fe80::1%eth1 on edge1:9179 has had no
+                observed outbound registration for five minutes. Queued imports
+                can defer registration without a fixed deadline; inspect RIB
+                backlog and peer state. This advisory does not prove lost
+                registration.
       - eval_time: 6m
         alertname: BgpPeerOutboundUnregistered
-        exp_alerts: []
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: edge1:9179
+              peer: fe80::1%eth1
+            exp_annotations:
+              summary: "Outbound registration absent for fe80::1%eth1"
+              description: >-
+                An Established session to fe80::1%eth1 on edge1:9179 has had no
+                observed outbound registration for five minutes. Queued imports
+                can defer registration without a fixed deadline; inspect RIB
+                backlog and peer state. This advisory does not prove lost
+                registration.
       - eval_time: 10m
         alertname: BgpPeerOutboundUnregistered
-        exp_alerts: []
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: edge1:9179
+              peer: fe80::1%eth1
+            exp_annotations:
+              summary: "Outbound registration absent for fe80::1%eth1"
+              description: >-
+                An Established session to fe80::1%eth1 on edge1:9179 has had no
+                observed outbound registration for five minutes. Queued imports
+                can defer registration without a fixed deadline; inspect RIB
+                backlog and peer state. This advisory does not prove lost
+                registration.
 
   # ── EvpnAutoLacpSegmentNotReady ───────────────────────────────
   # bond0 has no LACP partner, then loses carrier: the reason changes but the

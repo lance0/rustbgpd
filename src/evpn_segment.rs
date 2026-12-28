@@ -1715,7 +1715,7 @@ fn publish_empty_bum_enforcement_snapshot(runtime: &SegmentRuntime) {
 }
 
 /// `send_replace` plus the AC-gate operator surface: the per-ES
-/// `evpn_es_ac_gate` gauge tracks every published gate row (cleared
+/// `evpn_es_ac_gate` gauge tracks every published gate row (removed
 /// for rows that left the table), and entering the mixed-roles
 /// partial-enforcement condition logs a transition-only structured
 /// warning — both diffed against the previously published table so
@@ -1748,7 +1748,7 @@ fn publish_enforcement_table(
         if table.ac_gate(prev_entry.esi).is_none() {
             runtime
                 .metrics
-                .clear_evpn_es_ac_gate(format_esi(prev_entry.esi).as_str());
+                .remove_evpn_es_ac_gate(format_esi(prev_entry.esi).as_str());
         }
     }
     debug!(
@@ -7266,6 +7266,9 @@ mod tests {
                     .expect("retiring segment keeps its old AC gate");
                 assert_eq!(gate.interface, "es0");
                 assert_eq!(gate.state, AcGateState::Blocked);
+                let text = crate::test_support::gather_metrics_text(&actor.metrics);
+                let series = format!("evpn_es_ac_gate{{esi=\"{}\"", format_esi(esi(1)));
+                assert!(text.contains(&series), "{text}");
                 let row = table.get(esi(1), vni(101)).unwrap();
                 assert_eq!(row.role, DfRole::NonDf);
                 assert_eq!(row.port.as_deref(), Some("es0"));
@@ -7295,6 +7298,9 @@ mod tests {
                 let observed = actor.routes_reply().await;
                 assert!(actor.bum.borrow().ac_gate(esi(1)).is_none());
                 assert!(!actor.status.borrow().contains_key(&esi(1)));
+                let text = crate::test_support::gather_metrics_text(&actor.metrics);
+                let series = format!("evpn_es_ac_gate{{esi=\"{}\"", format_esi(esi(1)));
+                assert!(!text.contains(&series), "{text}");
                 observed.send(Vec::new()).unwrap();
             }
             actor.finish().await;

@@ -654,6 +654,15 @@ static POLICY_ROUTES_REAP_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// every policy/action tuple that the installed chains can still emit.
 pub type PolicyRoutesReachability = BTreeMap<(String, String), BTreeSet<(String, String)>>;
 
+/// Set a gauge whose series exists only while its count is not 0.
+fn set_or_remove(gauge: &IntGaugeVec, labels: &[&str], count: i64) {
+    if count == 0 {
+        let _ = gauge.remove_label_values(labels);
+    } else {
+        gauge.with_label_values(labels).set(count);
+    }
+}
+
 /// Labels of one max-prefix bound: `family` is `aggregate` or a canonical
 /// family label, `stage` is `accepted` (after import policy) or `received`
 /// (before it).
@@ -844,7 +853,7 @@ const RIB_READINESS_QUERY_SEAMS: [&str; 4] = [
     "actor_loop",
     "peer_teardown",
     "policy_transition_fence",
-    "selection_release",
+    "route_selection",
 ];
 
 /// Closed labels for the current or latest completed command's operator-read policy marker.
@@ -1585,8 +1594,8 @@ impl BgpMetrics {
             Opts::new(
                 "bgp_peer_admin_enabled",
                 "Effective peer administrative state (1 = enabled, 0 = disabled by \
-                 operator, or latched off by a max-prefix shutdown or repeated \
-                 session-task crashes)",
+                 operator, latched off by a max-prefix shutdown or repeated \
+                 session-task crashes, or held by a dampening capacity block)",
             ),
             &["peer", "interface"],
         )
@@ -1595,8 +1604,8 @@ impl BgpMetrics {
         let session_task_crashes = PeerCounterVec::new(
             Opts::new(
                 "bgp_session_task_crashes_total",
-                "Session tasks of this peer that ended without a shutdown request \
-                 (a panic or a run-loop error) and were restarted or latched down",
+                "Session tasks of this peer or of its inbound collision candidates \
+                 that ended without a shutdown request (a panic or a run-loop error)",
             ),
             &["peer", "interface"],
         )
@@ -1861,7 +1870,7 @@ impl BgpMetrics {
         let messages_received = PeerCounterVec::new(
             Opts::new(
                 "bgp_messages_received_total",
-                "Total BGP messages received by type",
+                "Total BGP messages received by type (unknown: a type this build cannot handle)",
             ),
             &["peer", "type"],
         )
@@ -1954,8 +1963,9 @@ impl BgpMetrics {
             Opts::new(
                 "bgp_import_retained_routes",
                 "IPv4 and IPv6 unicast routes a neighbor sent that the \
-                 session keeps under retain_pre_policy, accepted or \
-                 rejected. Absent while the setting is off.",
+                 session keeps under retain_pre_policy, accepted, rejected, \
+                 or withheld by an accepted-prefix or path limit. Absent \
+                 while the setting is off.",
             ),
             &["peer"],
         )
@@ -2049,13 +2059,13 @@ impl BgpMetrics {
 
         let route_event_history_capacity = IntGauge::new(
             "bgp_route_event_history_capacity",
-            "Configured capacity of the bounded in-memory unicast route-event history ring.",
+            "Fixed capacity (4096) of the bounded in-memory unicast route-event history ring.",
         )
         .expect("valid metric definition");
 
         let orr_spf_runs_total = IntCounter::new(
             "bgp_orr_spf_runs_total",
-            "RFC 9107 ORR SPF computations (one per distinct resolved vantage per BGP-LS topology rebuild). Stays zero while no orr_vantage is configured.",
+            "RFC 9107 ORR SPF computations (one per distinct resolved vantage per BGP-LS topology rebuild and per newly bound resolved vantage). Stays zero while no orr_vantage is configured.",
         )
         .expect("valid metric definition");
 
@@ -2328,7 +2338,7 @@ impl BgpMetrics {
         let outbound_route_drops = PeerCounterVec::new(
             Opts::new(
                 "bgp_outbound_route_drops_total",
-                "Outbound BGP work of any address family not handed to the peer writer because its channel was full or closed; the RIB marks the peer dirty and resyncs it.",
+                "Outbound BGP work of any address family not handed to the peer writer because its channel was full or closed, or the peer had none. The RIB sends it again later while the session is up.",
             ),
             &["peer"],
         )
@@ -2414,8 +2424,9 @@ impl BgpMetrics {
                 "PeerDown / PeerGracefulRestart events discarded because their \
                  session id did not match the registered session for the peer — \
                  a stale teardown from a superseded session (collision loser \
-                 processed after the winner's PeerUp). The surviving session's \
-                 state is untouched.",
+                 processed after the winner's PeerUp) — or because no session is \
+                 registered while a different session owns graceful-restart \
+                 retention. The surviving session's state is untouched.",
             ),
             &["peer"],
         )
@@ -2492,9 +2503,9 @@ impl BgpMetrics {
             "bgp_rib_outbound_owing_flips_total",
             "Private families a peer began to owe whole: its owed-key set \
              outgrew its byte cap, a FlowSpec, BGP-LS or RT-Constrain \
-             pass found the peer without credit, or a selection release \
-             owed it the family. Every family except RT-Constrain then \
-             drains in bounded steps.",
+             pass found spent credit, a full channel, or an End-of-RIB retry \
+             that must precede data, or a selection release owed it the family. \
+             Every family except RT-Constrain then drains in bounded steps.",
         )
         .expect("valid metric definition");
         let rib_outbound_eviction_recovery_seconds = HistogramVec::new(
@@ -2583,18 +2594,16 @@ impl BgpMetrics {
         let rib_ingest_channel_depth = IntGauge::new(
             "bgp_rib_ingest_channel_depth",
             "Queued RibUpdate messages (not routes) waiting for the RIB manager: the \
-             ingest channel plus at most one update held while a distribution window \
-             decides whether to extend, sampled once per manager loop iteration. \
-             Producers (sessions, local originators) block only when the channel \
-             itself is full, which reads capacity + 1 while an update is held and \
-             capacity otherwise; a sustained reading at or above the channel capacity \
-             means the channel is full or within one message of full.",
+             ingest channel plus up to 1,024 that the manager has read ahead, sampled \
+             once per manager loop iteration. Producers (sessions, local originators) \
+             block only when the channel itself is full; a sustained reading at or \
+             above the channel capacity means it is full or close to full.",
         )
         .expect("valid metric definition");
 
         let rib_policy_transition_in_progress = IntGauge::new(
             "bgp_rib_policy_transition_in_progress",
-            "Whether the RIB actor currently owns an atomic export-policy transition (1 = in progress, 0 = idle). General RIB queries and mutations remain queued while this is 1; the dedicated readiness lane remains responsive but reports stalled once ownership reaches 30 seconds.",
+            "Whether the RIB actor currently owns an atomic export-policy transition (1 = in progress, 0 = idle). Mutations and most route updates wait while this is 1, and general RIB queries wait during commit batches. The dedicated readiness lane remains responsive but reports stalled once ownership reaches 30 seconds.",
         )
         .expect("valid metric definition");
 
@@ -2641,7 +2650,7 @@ impl BgpMetrics {
         }
         let systemd_watchdog_pings_skipped = IntCounter::new(
             "bgp_systemd_watchdog_pings_skipped_total",
-            "Liveness samples that withheld the systemd WATCHDOG=1 ping because PeerManager or the RIB gave no answer.",
+            "Liveness samples that withheld the systemd WATCHDOG=1 ping because PeerManager or the RIB gave no answer within the sample deadline, or the notify socket refused the ping.",
         )
         .expect("valid metric definition");
 
@@ -2717,7 +2726,7 @@ impl BgpMetrics {
         let rib_readiness_query_wait_seconds = HistogramVec::new(
             HistogramOpts::new(
                 "bgp_rib_readiness_query_wait_seconds",
-                "Wall-clock delay from admission to the dedicated RIB readiness lane until actor service, partitioned by the serving seam: `actor_loop` includes ordinary drains, in-pass ingest servicing, and the registration, regroup and outbound-teardown units that run with no policy transition; `policy_transition_fence` is the synchronous replacement checkpoint; `selection_release` is the synchronous selection-deferral release checkpoint; `peer_teardown` collects source keys and recomputes/distributes their removal. Observed even if the caller has timed out, but not if canceled before admission or never served. Excludes admission wait, prior peer-manager work, and reply delivery.",
+                "Wall-clock delay from admission to the dedicated RIB readiness lane until actor service, partitioned by the serving seam: `actor_loop` includes ordinary drains, in-pass ingest servicing, and the registration, regroup and outbound-teardown units that run with no policy transition; `policy_transition_fence` is the synchronous replacement checkpoint; `route_selection` is synchronous work that changes selected routes (selection-deferral release, graceful-restart entry and stale sweeps, FlowSpec validation, local injection and route-refresh finish); `peer_teardown` collects source keys and recomputes/distributes their removal. Observed even if the caller has timed out, but not if canceled before admission or never served. Excludes admission wait, prior peer-manager work, and reply delivery.",
             )
             .buckets(RIB_ACTOR_DURATION_BUCKETS.to_vec()),
             &["seam"],
@@ -2764,9 +2773,10 @@ impl BgpMetrics {
                  (matches the `group` label of bgp_update_group_members). \
                  Grouped peers carry their group id (0, 1, 2, …); the sentinel \
                  -1 marks a private path (peer-context policy, Add-Path send, \
-                 per-client best, ORR vantage, negotiated ORF, or recoverable \
-                 slow-peer isolation). Refreshed on every membership change; \
-                 removed when the peer's outbound registration ends.",
+                 per-client best, ORR vantage, negotiated ORF, conditional \
+                 advertisement, or recoverable slow-peer isolation). Refreshed \
+                 on every membership change; removed when the peer's outbound \
+                 registration ends.",
             ),
             &["peer"],
         )
@@ -2775,17 +2785,19 @@ impl BgpMetrics {
         let update_group_regroups = IntCounter::new(
             "bgp_update_group_regroups_total",
             "Times an already-registered peer's update-group membership changed \
-             (moved between groups, or between grouped and ungrouped). A no-op \
-             policy reload that reinstalls content-identical chains must NOT \
-             increment this: content-equality keying keeps the group key stable.",
+             (moved between groups, between grouped and ungrouped, or changed its \
+             ungrouped fallback reason). A no-op policy reload that reinstalls \
+             content-identical chains must NOT increment this: content-equality \
+             keying keeps the group key stable.",
         )
         .expect("valid metric definition");
 
         let update_group_fallback_peers = IntGauge::new(
             "bgp_update_group_fallback_peers",
             "Peers using private distribution due to peer-context policy, \
-             Add-Path send, per-client best, ORR vantage, negotiated ORF, or \
-             recoverable slow-peer isolation. Reasons surface in neighbor status.",
+             Add-Path send, per-client best, ORR vantage, negotiated ORF, \
+             conditional advertisement, or recoverable slow-peer isolation. \
+             Reasons surface in neighbor status.",
         )
         .expect("valid metric definition");
 
@@ -2987,7 +2999,7 @@ impl BgpMetrics {
 
         let fib_routes_unresolved = IntGauge::new(
             "bgp_fib_routes_unresolved",
-            "General unicast FIB Add/Replace targets held after Linux returned the family-specific route-level unreachable errno for an all-unscoped, same-family, non-link-local target.",
+            "General unicast FIB Add/Replace targets held after Linux returned the route-level unreachable errno: ENETUNREACH or EHOSTUNREACH for an all-unscoped, same-family, non-link-local target, or ENETDOWN for a target with a scoped IPv6 link-local next hop on a down interface.",
         )
         .expect("valid metric definition");
 
@@ -3044,7 +3056,8 @@ impl BgpMetrics {
                 "bgp_kernel_route_notify_subscription_failures_total",
                 "Failed NETLINK_ROUTE multicast group subscriptions for the \
                  kernel route-event wake feed. The actor keeps running with \
-                 periodic-only kernel-drift repair.",
+                 degraded kernel-drift or link-up repair; the periodic reconcile \
+                 backstop still applies.",
             ),
             &["actor", "group"],
         )
@@ -3184,8 +3197,8 @@ impl BgpMetrics {
             Opts::new(
                 "bgp_role_mismatch_total",
                 "RFC 9234 OPEN-time Role-Mismatch rejections (NOTIFICATION 2/11). \
-                 local_role + remote_role ∈ {provider, route_server, \
-                 route_server_client, customer, peer, none}; remote_role is \
+                 local_role is provider, route_server, route_server_client, \
+                 customer, peer, or none; remote_role is one of those or \
                  unrecognized when the OPEN carries only unassigned or \
                  wrong-length Role values.",
             ),
@@ -3211,7 +3224,7 @@ impl BgpMetrics {
         let gr_active_peers = PeerGaugeVec::new(
             Opts::new(
                 "bgp_gr_active_peers",
-                "Number of peers currently in graceful restart",
+                "Whether this peer has an active graceful-restart or LLGR retention phase (1 = active, 0 = not)",
             ),
             &["peer"],
         )
@@ -3220,7 +3233,7 @@ impl BgpMetrics {
         let gr_stale_routes = PeerGaugeVec::new(
             Opts::new(
                 "bgp_gr_stale_routes",
-                "Number of stale routes during graceful restart",
+                "Routes currently held GR- or LLGR-stale across all families",
             ),
             &["peer"],
         )
@@ -3247,7 +3260,7 @@ impl BgpMetrics {
         let selection_deferral_active = IntGaugeVec::new(
             Opts::new(
                 "bgp_selection_deferral_active",
-                "Whether RFC 4724 restarting-speaker route selection is deferred for an address family.",
+                "Whether a planned restart still holds an address family (1 = held), until no peer blocks it and the release of its routes has finished.",
             ),
             &["family"],
         )
@@ -3256,7 +3269,7 @@ impl BgpMetrics {
         let selection_deferral_waiters = IntGaugeVec::new(
             Opts::new(
                 "bgp_selection_deferral_waiters",
-                "Startup-frozen peers whose current-session End-of-RIB is still required before selecting an address family.",
+                "Peers that a planned restart still waits for in an address family, for their End-of-RIB or for their answer to a route refresh.",
             ),
             &["family"],
         )
@@ -3444,10 +3457,11 @@ impl BgpMetrics {
 
         let policy_generation_loaded_timestamp = IntGauge::new(
             "bgp_policy_generation_loaded_timestamp_seconds",
-            "Unix time of the last successful full policy apply (initial load, \
-             SIGHUP reload, or config transaction). A rejected load keeps the \
-             prior generation live and does NOT advance this timestamp, so \
-             `time() - <this>` is the age of the last artifacts the daemon \
+            "Unix time of the last accepted policy change (initial load, \
+             SIGHUP reload, config transaction, or a successful runtime policy \
+             catalog edit or rpol sync). A rejected change keeps the prior \
+             generation live and does NOT advance this timestamp, so \
+             `time() - <this>` is the age of the last policy the daemon \
              actually accepted.",
         )
         .expect("valid metric definition");
@@ -3559,7 +3573,7 @@ impl BgpMetrics {
         let evpn_duplicate_mac_moves = IntCounterVec::new(
             Opts::new(
                 "evpn_duplicate_mac_moves_total",
-                "EVPN MAC mobility contention events detected by VNI and MAC",
+                "EVPN MAC mobility contention events detected by VNI and MAC. At most 256 MACs have their own label value; the others share _other.",
             ),
             &["vni", "mac"],
         )
@@ -3586,7 +3600,7 @@ impl BgpMetrics {
         let evpn_duplicate_mac_quarantine_active = IntGaugeVec::new(
             Opts::new(
                 "evpn_duplicate_mac_quarantine_active",
-                "1 while local Type 2 origination is suppressed for an EVPN duplicate-MAC key; 0 after recovery",
+                "1 while local Type 2 origination is suppressed for an EVPN duplicate-MAC key; 0 after recovery. mac=_other holds the number of suppressed MACs without their own label value.",
             ),
             &["vni", "mac"],
         )
@@ -3595,7 +3609,7 @@ impl BgpMetrics {
         let evpn_df_role = IntGaugeVec::new(
             Opts::new(
                 "evpn_df_role",
-                "EVPN Designated Forwarder role per (ESI, VNI, role): 1 indicates the active role for the local PE, 0 indicates inactive. Always two label combinations per (esi, vni) — role=df and role=nondf — exactly one of which is 1.",
+                "EVPN Designated Forwarder role per (ESI, VNI, role): 1 indicates the active role for the local PE, 0 indicates inactive. While the (esi, vni) is present, two label combinations exist — role=df and role=nondf — exactly one of which is 1.",
             ),
             &["esi", "vni", "role"],
         )
@@ -8309,7 +8323,7 @@ impl BgpMetrics {
     /// Observe how long one readiness query waited between enqueue and service.
     ///
     /// `seam` is one of the bounded `actor_loop`, `policy_transition_fence`,
-    /// `selection_release`, or `peer_teardown` values naming the drain that
+    /// `route_selection`, or `peer_teardown` values naming the drain that
     /// served the query.
     pub fn observe_rib_readiness_query_wait(&self, seam: &str, duration: std::time::Duration) {
         self.0
@@ -8424,13 +8438,35 @@ impl BgpMetrics {
             .inc();
     }
 
-    /// Set local-origin quarantine state for a duplicate-MAC key.
-    pub fn set_evpn_duplicate_mac_quarantine_active(&self, vni: u32, mac: &str, active: bool) {
+    /// Set the number of active local-origin quarantines under one `mac`
+    /// label: 0 or 1 for a MAC, any number for the shared `_other` value.
+    pub fn set_evpn_duplicate_mac_quarantines(&self, vni: u32, mac: &str, count: i64) {
         let vni = vni.to_string();
         self.0
             .evpn_duplicate_mac_quarantine_active
             .with_label_values(&[vni.as_str(), mac])
-            .set(i64::from(active));
+            .set(count);
+    }
+
+    /// Remove every duplicate-MAC series of one `(VNI, mac label)`.
+    pub fn remove_evpn_duplicate_mac_series(&self, vni: u32, mac: &str) {
+        let vni = vni.to_string();
+        let key = [vni.as_str(), mac];
+        let _ = self.0.evpn_duplicate_mac_moves.remove_label_values(&key);
+        let _ = self
+            .0
+            .evpn_duplicate_mac_first_move_timestamp
+            .remove_label_values(&key);
+        let _ = self
+            .0
+            .evpn_duplicate_mac_quarantine_active
+            .remove_label_values(&key);
+        for action in ["detect", "suppress_local"] {
+            let _ = self
+                .0
+                .evpn_duplicate_mac_threshold_exceeded
+                .remove_label_values(&[vni.as_str(), mac, action]);
+        }
     }
 
     /// Set the EVPN Designated Forwarder role gauge for a
@@ -8478,15 +8514,11 @@ impl BgpMetrics {
         }
     }
 
-    /// Clear the single-active AC-gate gauge for one ESI (segment
-    /// removed / unbound / flipped to all-active): all three state
-    /// label combinations read 0.
-    pub fn clear_evpn_es_ac_gate(&self, esi: &str) {
-        for candidate in ["blocked", "forwarding", "mixed-roles"] {
-            self.0
-                .evpn_es_ac_gate
-                .with_label_values(&[esi, candidate])
-                .set(0);
+    /// Remove the single-active AC-gate gauge of one ESI (segment
+    /// removed / unbound / flipped to all-active).
+    pub fn remove_evpn_es_ac_gate(&self, esi: &str) {
+        for state in ["blocked", "forwarding", "mixed-roles"] {
+            let _ = self.0.evpn_es_ac_gate.remove_label_values(&[esi, state]);
         }
     }
 
@@ -8657,6 +8689,15 @@ impl BgpMetrics {
             .set(count);
     }
 
+    /// Remove the originated-routes gauge for a VRF that left the
+    /// configuration.
+    pub fn remove_evpn_ip_vrf_originated_routes(&self, vrf: &str) {
+        let _ = self
+            .0
+            .evpn_ip_vrf_originated_routes
+            .remove_label_values(&[vrf]);
+    }
+
     /// Set the installed-routes gauge for one VRF (Gate 9 slice 6c).
     pub fn set_evpn_ip_vrf_installed_routes(&self, vrf: &str, count: i64) {
         self.0
@@ -8684,21 +8725,24 @@ impl BgpMetrics {
     }
 
     /// Set the current Type 5 projection-drop gauge for one bounded
-    /// `(vrf, reason)` label pair.
+    /// `(vrf, reason)` label pair. A count of 0 removes the series.
     pub fn set_evpn_ip_vrf_remote_prefix_drops(&self, vrf: &str, reason: &str, count: i64) {
-        self.0
-            .evpn_ip_vrf_remote_prefix_drops
-            .with_label_values(&[vrf, reason])
-            .set(count);
+        set_or_remove(
+            &self.0.evpn_ip_vrf_remote_prefix_drops,
+            &[vrf, reason],
+            count,
+        );
     }
 
     /// Set the current L2 VTEP projection-drop gauge for one bounded
-    /// `(vni, reason)` label pair (ADR-0092 amendment D).
+    /// `(vni, reason)` label pair (ADR-0092 amendment D). A count of 0
+    /// removes the series.
     pub fn set_evpn_l2_remote_route_drops(&self, vni: u32, reason: &str, count: i64) {
-        self.0
-            .evpn_l2_remote_route_drops
-            .with_label_values(&[&vni.to_string(), reason])
-            .set(count);
+        set_or_remove(
+            &self.0.evpn_l2_remote_route_drops,
+            &[&vni.to_string(), reason],
+            count,
+        );
     }
 
     /// Publish a closed-label current apply-failure count.
@@ -9877,7 +9921,7 @@ mod tests {
         let text = gather_text(&m);
 
         assert!(text.lines().any(|line| {
-            line == "# HELP bgp_outbound_route_drops_total Outbound BGP work of any address family not handed to the peer writer because its channel was full or closed; the RIB marks the peer dirty and resyncs it."
+            line == "# HELP bgp_outbound_route_drops_total Outbound BGP work of any address family not handed to the peer writer because its channel was full or closed, or the peer had none. The RIB sends it again later while the session is up."
         }));
     }
 
@@ -11677,7 +11721,7 @@ mod tests {
             gathered_histogram_series(&m, "bgp_rib_readiness_query_wait_seconds", "seam");
         assert_eq!(observed["actor_loop"].0, 1);
         assert_eq!(observed["policy_transition_fence"].0, 0);
-        assert_eq!(observed["selection_release"].0, 0);
+        assert_eq!(observed["route_selection"].0, 0);
         assert_eq!(observed["peer_teardown"].0, 0);
     }
 
@@ -12099,7 +12143,7 @@ mod tests {
                 .get();
         m.record_evpn_duplicate_mac_move(100, "02:aa:bb:cc:dd:01");
         m.record_evpn_duplicate_mac_threshold_exceeded(100, "02:aa:bb:cc:dd:01", "detect");
-        m.set_evpn_duplicate_mac_quarantine_active(100, "02:aa:bb:cc:dd:01", true);
+        m.set_evpn_duplicate_mac_quarantines(100, "02:aa:bb:cc:dd:01", 1);
 
         assert_eq!(
             m.0.evpn_local_originations

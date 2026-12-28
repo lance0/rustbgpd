@@ -1,4 +1,4 @@
-reviewed: 29b1f62c7ca027c2
+reviewed: 327c8c58d1c065f2
 crates/rib/src/manager/outbound_prefix_limits.rs admit_batch_into e774d755a5ae9827
 crates/rib/src/manager/outbound_prefix_limits.rs RibManager::enforce_outbound_prefix_limits 92ddb5486f13ca21
 crates/rib/src/manager/outbound_prefix_limits.rs RibManager::outbound_family_usage 0c88554fd4b51ae3
@@ -13,7 +13,7 @@ crates/rib/src/manager/outbound_prefix_limits.rs RibManager::complete_outbound_l
 crates/rib/src/manager/outbound_prefix_limits.rs RibManager::recovery_room 8fc66bedfab9c394
 crates/rib/src/manager/outbound_prefix_limits.rs RibManager::unsent_prefixes 699146c205a5a6fd
 crates/rib/src/manager/outbound_prefix_limits.rs RibManager::stop_limit_recovery 7db6352fad8e62e6
-crates/rib/src/manager/outbound_prefix_limits.rs RibManager::drain_outbound_limit_recovery a16eab209933c527
+crates/rib/src/manager/outbound_prefix_limits.rs RibManager::drain_outbound_limit_recovery 215faad070c4e810
 crates/rib/src/manager/route_refresh.rs RibManager::send_route_refresh_response_with_readiness 781726e62f971ee1
 crates/rib/src/manager/outbound_prefix_limits.rs RibManager::prepare_outbound_prefix_limits f46b7bd585db3d92
 crates/rib/src/manager/outbound_prefix_limits.rs RibManager::tightened_outbound_limit e30ed7255cf8fdfd

@@ -626,11 +626,12 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 ```
 
 `policy_generation_loaded_timestamp_seconds` is the Unix epoch second at which
-the daemon last accepted a complete policy generation — initial load, SIGHUP, or
-a config transaction. It is `0` until the first generation is accepted, and a
-rejected load never advances it (the prior generation stays live and the
-timestamp freezes), so a caller can prove a reload was *accepted* rather than
-merely attempted. It is the same value the
+the daemon last accepted a complete policy generation — initial load, SIGHUP, a
+config transaction, or a successful runtime policy catalog edit or rpol sync.
+It is `0` until the first generation is accepted, and a rejected load never
+advances it (the prior generation stays live and the timestamp freezes), so a
+caller can prove a change was *accepted* rather than merely attempted. It is
+the same value the
 `bgp_policy_generation_loaded_timestamp_seconds` Prometheus gauge exports; see
 "Policy artifact freshness" in [`operations.md`](operations.md) for the staleness
 alert expressions.
@@ -5954,7 +5955,7 @@ dedicated read-only RIB lane stays healthy for bounded progress, then returns
 `503 not ready: RIB export-policy transition stalled` if ownership reaches 30
 seconds; commit or cleaned-up fallback restores readiness immediately. A
 selection-deferral release shares that bound and returns
-`503 not ready: RIB selection-deferral release stalled` once it runs for 30
+`503 not ready: RIB route selection stalled` once it runs for 30
 seconds; readiness returns when the release finishes. It does not require
 peers or routes to exist.
 

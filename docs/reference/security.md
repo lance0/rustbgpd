@@ -245,7 +245,8 @@ Client processes have their own copies. Start a new `rbgp` command or
 restart the MCP server, GoBGP bridge or Birdwatcher adapter after replacing
 its token or TLS files. Reconnecting an existing channel does not reread
 those files. If the first RPC after renewal reports only a lost connection,
-check the daemon's `rejected gRPC mTLS handshake` log and
+check the daemon's `rejected gRPC mTLS handshake` and
+`timed out gRPC mTLS handshake` logs and
 `bgp_grpc_tls_handshake_failures_total{reason}`. The client may not receive
 a TLS alert explaining the rejection.
 

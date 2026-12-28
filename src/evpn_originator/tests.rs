@@ -29,6 +29,11 @@ fn assert_quarantine_metric(metrics: &BgpMetrics, v: u32, m: u8, value: u32) {
     );
 }
 
+fn assert_no_duplicate_mac_series(metrics: &BgpMetrics) {
+    let text = gather_metrics_text(metrics);
+    assert!(!text.contains("evpn_duplicate_mac_"), "{text}");
+}
+
 fn duplicate_mac_quarantine_tx() -> watch::Sender<Arc<BTreeSet<DuplicateMacKey>>> {
     watch::channel(Arc::new(BTreeSet::new())).0
 }
@@ -153,7 +158,7 @@ fn duplicate_mac_quarantine_publisher_tracks_active_set() {
     ));
     assert!(rx.borrow().contains(&key));
 
-    set_duplicate_mac_quarantine_active(&mut state, key, false);
+    set_duplicate_mac_quarantine_active(&mut state, &metrics, key, false);
     assert!(!rx.borrow().contains(&key));
 }
 
@@ -1650,7 +1655,7 @@ async fn runtime_model_redefine_clears_duplicate_mac_quarantine_and_replays() {
             .is_quarantined(duplicate_key, Instant::now()),
         "redefine must drop the duplicate-MAC detector state"
     );
-    assert_quarantine_metric(&metrics, 100, 0xAA, 0);
+    assert_no_duplicate_mac_series(&metrics);
     assert!(
         !log.lock().await.is_empty(),
         "redefine that disables suppression must replay the local MAC"
@@ -2128,6 +2133,78 @@ fn remove_vni_state_publishes_active_duplicate_mac_quarantine_reset() {
     assert!(quarantine_rx.borrow().contains(&key));
     remove_vni_state(&mut state, key.vni, &metrics);
     assert!(quarantine_rx.borrow().is_empty());
+    assert_no_duplicate_mac_series(&metrics);
+}
+
+/// The hosts and the remote VTEPs choose the MACs, so they must not choose
+/// the number of series.
+#[test]
+fn duplicate_mac_series_are_bounded() {
+    let own_labels = u32::try_from(MAX_DUPLICATE_MAC_LABELS).unwrap();
+    let host = |n: u32| {
+        let [a, b, c, d] = n.to_be_bytes();
+        MacAddress::new([0x02, 0, a, b, c, d])
+    };
+    let inst = suppress_local_instance(100);
+    let instances = instance_table_with(inst.clone());
+    let mut state = originator_state(&instances);
+    let metrics = BgpMetrics::new();
+    let series = |family: &str| -> BTreeMap<String, i64> {
+        let text = gather_metrics_text(&metrics);
+        let lines = text.lines().filter(|line| line.starts_with(family));
+        lines
+            .map(|line| {
+                let (_, mac) = line.split_once("mac=\"").unwrap();
+                let (mac, _) = mac.split_once('"').unwrap();
+                let (_, value) = line.rsplit_once(' ').unwrap();
+                (mac.to_owned(), value.parse().unwrap())
+            })
+            .collect()
+    };
+    for n in 0..own_labels + 2 {
+        assert!(record_duplicate_mac_move(
+            &metrics,
+            &mut state,
+            &inst,
+            vni(100),
+            host(n)
+        ));
+    }
+
+    for family in [
+        "evpn_duplicate_mac_moves_total{",
+        "evpn_duplicate_mac_first_move_timestamp_seconds{",
+        "evpn_duplicate_mac_threshold_exceeded_total{",
+        "evpn_duplicate_mac_quarantine_active{",
+    ] {
+        assert_eq!(
+            series(family).len(),
+            MAX_DUPLICATE_MAC_LABELS + 1,
+            "{family}"
+        );
+    }
+    assert_eq!(series("evpn_duplicate_mac_moves_total{")["_other"], 2);
+    assert_eq!(series("evpn_duplicate_mac_quarantine_active{")["_other"], 2);
+
+    // One of the two quarantines behind the shared value ends.
+    let shared = DuplicateMacKey::new(vni(100), host(own_labels));
+    set_duplicate_mac_quarantine_active(&mut state, &metrics, shared, false);
+    assert_eq!(series("evpn_duplicate_mac_quarantine_active{")["_other"], 1);
+
+    // The value of a MAC that is no longer tracked goes to the next one.
+    let idle = DuplicateMacKey::new(vni(100), host(0));
+    set_duplicate_mac_quarantine_active(&mut state, &metrics, idle, false);
+    state.duplicate_mac_detector.clear(idle);
+    state.known_duplicate_mac_keys.remove(&idle);
+    let next = host(own_labels + 2);
+    record_duplicate_mac_move(&metrics, &mut state, &inst, vni(100), next);
+    let moves = series("evpn_duplicate_mac_moves_total{");
+    assert_eq!(moves.len(), MAX_DUPLICATE_MAC_LABELS + 1);
+    assert_eq!(moves[&next.to_string()], 1);
+    assert!(!moves.contains_key(&idle.mac.to_string()));
+
+    remove_vni_state(&mut state, vni(100), &metrics);
+    assert_no_duplicate_mac_series(&metrics);
 }
 
 #[tokio::test]

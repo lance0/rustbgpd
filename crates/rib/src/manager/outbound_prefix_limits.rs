@@ -1839,15 +1839,14 @@ impl RibManager {
             return false;
         }
         let limits = self.outbound_prefix_limits.get(&peer);
-        if !whole
+        let stopped = !whole
             && (limits.and_then(|limits| limits.family(afi)))
-                .is_some_and(|family| family.recover_whole)
-        {
-            return true;
-        }
-        self.complete_outbound_limit_recovery(peer, afi);
-        if !self.outbound_blocking(peer, afi) {
-            report_limit_recovered(peer, afi);
+                .is_some_and(|family| family.recover_whole);
+        if !stopped {
+            self.complete_outbound_limit_recovery(peer, afi);
+            if !self.outbound_blocking(peer, afi) {
+                report_limit_recovered(peer, afi);
+            }
         }
         self.metrics
             .observe_rib_outbound_prefix_limit_recovery(started.elapsed());

@@ -232,7 +232,7 @@
       "id": 4,
       "type": "stat",
       "title": "Ungrouped (fallback) peers",
-      "description": "bgp_update_group_fallback_peers: peers on the per-peer distribution path because of peer-context policy, Add-Path send, per-client best on a VPN or RT-Constrain session, ORR vantage, negotiated ORF, or recoverable slow-peer isolation. rbgp neighbor shows each peer's reason.",
+      "description": "bgp_update_group_fallback_peers: peers on the per-peer distribution path because of peer-context policy, Add-Path send, per-client best on a VPN or RT-Constrain session, ORR vantage, negotiated ORF, conditional advertisement, or recoverable slow-peer isolation. rbgp neighbor shows each peer's reason.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -895,7 +895,7 @@
       "id": 15,
       "type": "timeseries",
       "title": "Adj-RIB-In paths by family",
-      "description": "bgp_rib_prefixes summed over selected peers per AFI/SAFI. Counts retained paths (multiple Add-Path path IDs for one prefix count separately) and covers IPv4/IPv6 unicast, EVPN, and FlowSpec (VPN, labeled unicast, BGP-LS, and RTC are not included in this gauge).",
+      "description": "bgp_rib_prefixes summed over selected peers per AFI/SAFI. Counts retained paths (multiple Add-Path path IDs for one prefix count separately) and covers IPv4/IPv6 unicast, EVPN, and FlowSpec (VPN unicast, labeled unicast, BGP-LS, and RTC are not included in this gauge; local VPN FlowSpec appears only under synthetic peer 0.0.0.0).",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -945,7 +945,7 @@
       "id": 16,
       "type": "timeseries",
       "title": "Adj-RIB-In paths per peer",
-      "description": "bgp_rib_prefixes summed over counted families per peer. Counts retained paths (including multiple Add-Path path IDs per prefix) for IPv4/IPv6 unicast, EVPN, and FlowSpec; VPN, labeled unicast, BGP-LS, and RTC are excluded.",
+      "description": "bgp_rib_prefixes summed over counted families per peer. Counts retained paths (including multiple Add-Path path IDs per prefix) for IPv4/IPv6 unicast, EVPN, and FlowSpec (local VPN FlowSpec appears only under synthetic peer 0.0.0.0); VPN unicast, labeled unicast, BGP-LS, and RTC are excluded.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2598,7 +2598,7 @@
       "id": 45,
       "type": "timeseries",
       "title": "Memory (jemalloc)",
-      "description": "jemalloc allocator gauges (release/container builds only; absent without the jemalloc feature): allocated = live application bytes, active = pages in use, resident = physical memory held.",
+      "description": "jemalloc allocator gauges (every default build, which enables the jemalloc feature; absent only with --no-default-features): allocated = live application bytes, active = pages in use, resident = physical memory held.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
