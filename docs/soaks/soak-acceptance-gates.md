@@ -150,7 +150,12 @@ group and a deleted neighbor. Pauses are about `GAP_SEC` (default 20 s) and
 sometimes zero, so that an operation meets the jobs of the one before it.
 Meanwhile about 20 routes change each second, and in each round clients of
 each kind leave and return, one client of each kind stops reading for at
-least the length of a pause, and one source leaves and returns.
+least the length of a pause, and one source leaves and returns. The sources
+take turns. One of them negotiates graceful restart, so the daemon keeps its
+routes as stale. After an import-policy change the daemon keeps nothing until
+the source has sent its routes again. That source therefore offers Enhanced
+Route Refresh, which marks the end; with basic Route Refresh the daemon waits
+five minutes.
 
 | Gate | Precommitted bound | Reason |
 |------|--------------------|--------|
@@ -167,6 +172,7 @@ least the length of a pause, and one source leaves and returns.
 | Operations | each of the eight in every completed round; the first round may lack a rollback | An empty run must not pass, and extra operations of one round must not hide missing ones of another. The first round may have no older config to return to. |
 | Export-policy changes | for each kind of client, permit to deny and deny to permit at least as often as there are rounds, and at least once in any four completed rounds in a row; each combination of operation (SIGHUP, apply, confirm, abort, timeout, rollback), kind and direction at least once in eight rounds | A change counts only if at least half of the rows it covers moved on the wire. A round changes each kind about nine times, so the bound leaves room for changes that a new operation overtakes. The draw decides which kinds change in which direction, so one round cannot promise all of them: in 101 rounds of the first runs one kind lacked one direction twice, and never in two rounds in a row. A combination with an operation was missing for up to six rounds in a row, so only its total counts. |
 | Clients that leave and return | each kind and a source in every completed round | As above. |
+| Retained restarts | the daemon kept the routes at no less than half of the losses of the source with graceful restart, and at one or more | From the daemon's `peer entered graceful restart` records. Without it, every loss can take the path of a plain departure, and the run says nothing about stale routes. Half leaves room for losses right after an import-policy change. |
 | Clients that read slowly | each kind in any two completed rounds in a row | It counts only when at least 4,096 bytes wait in the receive buffer of the client, so that the daemon had something to send. |
 | Paged work | tables of returning clients go out in pages for each kind that has a paged path, in a quarter of the rounds; both kinds of source departure pages; at least 10,000 prefixes in each of these tables at every quiet point | While a client gets its table, the routes in it keep changing. A prefix that arrives twice before End-of-RIB proves pages: a table sent in one turn leaves no room for the second version. A small table or a fast join can miss it, so not every return counts. |
 | Paged fallbacks | whole tables sent in one turn in at most 10 % of operations and returns | From `bgp_rib_paced_fallback_total`, for the jobs that build, replay or retire a table. `ineligible_shape` is a shape that has no paged path, and the shortcut jobs fall back to pages; both are reported only. |
