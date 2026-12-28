@@ -977,3 +977,129 @@ async fn otc_fallback_private_rearms_diagnostic_while_alternate_stays_advertised
     drop(tx);
     handle.await.unwrap();
 }
+
+/// A grouped per-client-best export policy that matches an AS-path regex needs
+/// the rendered path string, not an empty placeholder, when it stages a page.
+#[tokio::test]
+async fn pcb_release_policy_uses_the_rendered_as_path_string() {
+    let chain = super::policy::deny_as_path_65200();
+    assert!(chain.requires_as_path_string());
+    let (tx, rx) = mpsc::channel(64);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    manager.first_group_build_min_routes = 1;
+    let handle = tokio::spawn(manager.run());
+    tx.send(registering_peer_up(peer_v4(SOURCE_A), 0))
+        .await
+        .unwrap();
+    tx.send(registering_peer_up(peer_v4(SOURCE_B), 0))
+        .await
+        .unwrap();
+    let denied = ebgp_route(prefix(), SOURCE_A, vec![65200], vec![]);
+    let allowed = ebgp_route(prefix(), SOURCE_B, vec![65001, 65001], vec![]);
+    announce_from(&tx, SOURCE_A, vec![denied]).await;
+    announce_from(&tx, SOURCE_B, vec![allowed]).await;
+    sync(&tx).await;
+
+    let client = peer_v4(Ipv4Addr::new(10, 0, 0, 9));
+    let mut client_rx = client_peer_up(&tx, client, Some(chain), true).await;
+    let mut announced = Vec::new();
+    loop {
+        let update = next_outbound(&mut client_rx).await;
+        announced.extend(update.announce.iter().map(|route| route.peer));
+        if !update.end_of_rib.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(
+        announced,
+        vec![peer_v4(SOURCE_B)],
+        "the AS-path regex must deny the shorter-path candidate"
+    );
+    let (reply_tx, reply_rx) = oneshot::channel();
+    tx.send(RibUpdate::QueryPeerUpdateGroup {
+        peer: client,
+        reply: reply_tx,
+    })
+    .await
+    .unwrap();
+    let group = reply_rx.await.unwrap();
+    assert!(
+        group.starts_with("group:"),
+        "per-client-best member groups: {group}"
+    );
+    drop(tx);
+    handle.await.unwrap();
+}
+
+/// A per-client-best group built during a selection hold admits local RTBH
+/// hosts and excludes received candidates, even when the received path has
+/// the higher local preference.
+#[test]
+fn pcb_build_during_selection_hold_keeps_only_the_local_exempt_candidate() {
+    use super::lifecycle::{test_peer_up, test_routes_received};
+    let family = (Afi::Ipv4, Safi::Unicast);
+    let waiter = peer_v4(Ipv4Addr::new(192, 0, 2, 220));
+    let source_addr = Ipv4Addr::new(198, 51, 100, 220);
+    let source = peer_v4(source_addr);
+    let host = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 220), 32);
+    let (_tx, rx) = mpsc::channel(64);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_selection_deferral(SelectionDeferralConfig {
+            timeout: Duration::from_secs(60),
+            waiters: vec![SelectionDeferralWaiterConfig {
+                peer: waiter.into(),
+                families: vec![family],
+            }],
+        });
+    manager.first_group_build_min_routes = 1;
+    manager.initial_member_replays.min_routes = Some(usize::MAX);
+    manager.handle_update(registering_peer_up(source, 0));
+    let received = make_route_with_lp(host, source_addr, 200);
+    manager.handle_update(test_routes_received(source, vec![received]));
+    drain_route_chunks(&mut manager);
+    for message in receive_only_waiter(waiter, 7, &[family]) {
+        manager.handle_update(message);
+    }
+    assert!(manager.selection_deferred(family));
+
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::InjectRoute {
+        route: local_route(Prefix::V4(host), 100),
+        reply,
+    });
+    response.try_recv().unwrap().unwrap();
+    let client = peer_v4(Ipv4Addr::new(192, 0, 2, 221));
+    let (out_tx, _out_rx) = mpsc::channel(16);
+    let mut up = test_peer_up(client, 9, out_tx);
+    if let RibUpdate::PeerUp {
+        per_client_best,
+        sendable_families,
+        ..
+    } = &mut up
+    {
+        *per_client_best = true;
+        *sendable_families = vec![family];
+    }
+    manager.handle_update(up);
+    for _ in 0..256 {
+        if manager.grouped_member_of(client).is_some() {
+            break;
+        }
+        manager.advance_pending_initial_registration();
+    }
+    let group = manager
+        .grouped_member_of(client)
+        .expect("registered client");
+    let mut walk = crate::manager::distribution::release_pcb::ReleasePcb::default();
+    let prepared = manager
+        .poll_release_pcb(group, Prefix::V4(host), &mut walk, &mut 128)
+        .expect("two candidates fit in one poll");
+    let winner = manager.group_ribs[&group]
+        .table
+        .get(&Prefix::V4(host), 0)
+        .unwrap();
+    assert_eq!(winner.peer, PeerId::LOCAL);
+    assert!(prepared.rows.announce.is_empty());
+    assert_eq!(prepared.rows.withdraw, vec![], "the local winner stays");
+    assert!(prepared.stage.runner_up.is_none());
+}

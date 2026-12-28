@@ -1168,6 +1168,20 @@ async fn llgr_families_split_promote_vs_purge_for_typed_families() {
         query_bgpls_routes(&tx).await.is_empty(),
         "BGP-LS outside the LLGR capability must purge at GR expiry"
     );
+    let (reply, response) = oneshot::channel();
+    tx.send(RibUpdate::QueryNeighborRibSnapshots {
+        peers: vec![source],
+        comparison: None,
+        reply,
+        include_retained: crate::RetainedRows::None,
+    })
+    .await
+    .unwrap();
+    let mut response = response.await.unwrap();
+    let rows = response.snapshots.remove(0).gr_retention;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!((rows[0].afi, rows[0].safi), (Afi::Ipv4, Safi::MplsVpn));
+    assert_eq!(rows[0].phase, crate::update::GrRetentionPhase::Llgr);
 
     drop(tx);
     handle.await.unwrap();
@@ -2667,18 +2681,13 @@ async fn explain_reports_the_wire_form_for_policy_added_llgr_stale() {
     use rustbgpd_wire::{COMMUNITY_LLGR_STALE as STALE, COMMUNITY_NO_EXPORT as NO_EXPORT};
     let family = (Afi::Ipv4, Safi::Unicast);
     let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let both = vec![STALE, NO_EXPORT];
     for (source_tagged, remove, add, llgr_peer, is_ebgp, rewritten) in [
         (false, vec![], vec![STALE], false, false, true),
-        (
-            false,
-            vec![STALE, NO_EXPORT],
-            vec![STALE],
-            false,
-            false,
-            true,
-        ),
+        (false, both.clone(), vec![STALE], false, false, true),
         (true, vec![STALE], vec![STALE], false, false, true),
-        (true, vec![STALE, NO_EXPORT], vec![], false, false, true),
+        (true, both, vec![], false, false, true),
+        (true, vec![STALE], vec![], true, false, false),
         (false, vec![STALE], vec![], false, false, false),
         (false, vec![], vec![STALE], true, false, false),
         (false, vec![], vec![STALE], false, true, false),

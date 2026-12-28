@@ -400,3 +400,51 @@ async fn refusals_of_routes_without_pages_end_with_the_departure() {
         &[("source_departure", "ineligible_shape", 1.0)],
     );
 }
+
+/// An End-of-RIB page holds the swept family's own unicast count, not the
+/// other family's. Fresh detached departures hold only nonempty families.
+#[test]
+fn paged_end_of_rib_holds_only_the_swept_family() {
+    let unicast_v4 = (Afi::Ipv4, Safi::Unicast);
+    let unicast_v6 = (Afi::Ipv6, Safi::Unicast);
+    for (family, expected, other) in [
+        (unicast_v4, 2usize, unicast_v6),
+        (unicast_v6, 5usize, unicast_v4),
+    ] {
+        let (_tx, rx) = mpsc::channel(16);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let source = peer_v4(SOURCE);
+        register_test_peer(&mut manager, source, 0);
+        let v4_routes: Vec<Route> = (0..2).map(|i| make_route(prefix(i), SOURCE)).collect();
+        let v6_routes: Vec<Route> = (0..5u32)
+            .map(|i| {
+                let address = Ipv6Addr::from((0x2001_0db8_u128 << 96) + (0x100 + u128::from(i)));
+                let prefix = Ipv6Prefix::new(address, 128);
+                let mut route = crate::test_support::make_v6_route(prefix, Ipv6Addr::from(1u128));
+                crate::test_support::set_peer(&mut route, source);
+                route
+            })
+            .collect();
+        manager.handle_update(test_routes_received(source, v4_routes));
+        drain_route_chunks(&mut manager);
+        manager.handle_update(test_routes_received(source, v6_routes));
+        drain_route_chunks(&mut manager);
+        assert_eq!(manager.ribs[&source].unicast_lens(), [2, 5]);
+
+        manager.start_paged_end_of_rib(
+            source,
+            crate::manager::graceful_restart::EndOfRibSweep {
+                family,
+                gr: true,
+                llgr: false,
+                expiry: false,
+            },
+        );
+        let work = manager
+            .source_departure
+            .as_ref()
+            .expect("paged end-of-rib departure");
+        assert_eq!(work.family_keys(family), expected);
+        assert!(!work.holds_family(other));
+    }
+}

@@ -602,6 +602,28 @@ mod tests {
     }
 
     #[test]
+    fn max_sixteen_bit_asn_uses_the_standard_form() {
+        const MAX_ASN: u32 = 0xFFFF;
+        // Both halves of the 16-bit standard form include 0xFFFF.
+        assert!(rs_control_export_suppressed(
+            &[std(0, MAX_ASN)],
+            &[],
+            MAX_ASN,
+            PEER_A
+        ));
+        assert!(rs_control_export_suppressed(
+            &[std(0, MAX_ASN)],
+            &[],
+            RS,
+            MAX_ASN
+        ));
+        // An announce-to override administered by the max ASN still overrides.
+        let cs = [std(0, MAX_ASN), std(MAX_ASN, PEER_A)];
+        assert!(!rs_control_export_suppressed(&cs, &[], MAX_ASN, PEER_A));
+        assert!(rs_control_export_suppressed(&cs, &[], MAX_ASN, PEER_B));
+    }
+
+    #[test]
     fn prepend_prefers_target_specific_count_before_global_count() {
         let lc = [large(RS, 102, PEER_A)];
         assert_eq!(rs_control_prepend_count(&lc, RS, PEER_A), 2);

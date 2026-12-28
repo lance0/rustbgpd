@@ -600,6 +600,102 @@ async fn vpn_departure_stops_lookups_that_a_later_path_id_makes_too_dear() {
     }
 }
 
+/// The first VPN page width follows grouped VPN receivers, not the narrow
+/// EVPN width of an ungrouped VPN receiver.
+#[test]
+fn vpn_departure_page_width_tracks_vpn_group_membership() {
+    let first_page = |kind: Kind| {
+        let (_tx, mut manager, mut receivers) = setup(&[kind]);
+        feed(&mut manager, SOURCE, 1_500, 200);
+        let mut wire = Wire::new();
+        read(&mut receivers[0], &mut wire);
+        assert_eq!(wire.len(), 1_500);
+        manager.handle_update(down(SOURCE));
+        assert!(manager.source_departure.is_some());
+        manager.poll_source_departure_turn();
+        read(&mut receivers[0], &mut wire)
+    };
+    let grouped = first_page(Kind::Grouped);
+    assert!(
+        grouped > crate::manager::source_departure::WIDE_KEYS_PER_PAGE,
+        "grouped VPN page was {grouped}"
+    );
+    let private = first_page(Kind::AddPath);
+    assert!(
+        private > 0 && private <= crate::manager::source_departure::WIDE_KEYS_PER_PAGE,
+        "private VPN page was {private}"
+    );
+}
+
+/// A detached VPN departure stops per-page refusal lookups when the highest
+/// refused VPN path ID makes each looked-up key cost more than a page allows.
+#[test]
+fn detached_vpn_departure_bounds_refusal_lookups_by_path_id_limit() {
+    for (path_id_max, over) in [(4_095_u32, false), (4_096, true)] {
+        let (_tx, rx) = mpsc::channel(16);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let refused = peer_v4(Ipv4Addr::new(192, 0, 2, 51));
+        let keys: HashSet<_> = (0..=1_024_u32)
+            .map(|id| crate::update::ExactExportKey::Unicast(Prefix::V4(prefix(0)), id))
+            .collect();
+        manager.peer_unexportable.insert(refused, keys);
+        manager.refused_labeled_path_id_max = path_id_max;
+        let source = peer_v4(SOURCE);
+        let mut rib = AdjRibIn::new(source);
+        rib.insert_vpn(make_vpn_rib_route(SOURCE, 0, 100, 100));
+        manager.start_detached_source_departure(source, rib);
+        let work = manager
+            .source_departure
+            .as_ref()
+            .expect("detached VPN departure");
+        assert_eq!(
+            work.refusals.looked_up.is_empty(),
+            over,
+            "path_id_max {path_id_max}"
+        );
+    }
+}
+
+/// A queued independent UPDATE passes between two VPN departure pages.
+#[test]
+fn independent_update_passes_between_vpn_departure_pages() {
+    let (tx, mut manager, mut receivers) = setup(&[Kind::Grouped]);
+    manager.retention_page_rows = 4;
+    feed(&mut manager, SOURCE, 16, 200);
+    let mut wire = Wire::new();
+    read(&mut receivers[0], &mut wire);
+    manager.handle_update(down(SOURCE));
+    assert!(manager.source_departure.is_some());
+    manager.poll_source_departure_turn();
+    read(&mut receivers[0], &mut wire);
+    assert!(manager.source_departure.is_some());
+
+    let probe_prefix = prefix(9000);
+    tx.try_send(test_routes_received(
+        peer_v4(OTHER),
+        vec![make_route(probe_prefix, OTHER)],
+    ))
+    .unwrap();
+    let mut passed_between_pages = false;
+    for _ in 0..16 {
+        if manager.source_departure.is_none() {
+            break;
+        }
+        manager.poll_source_departure_turn();
+        drain_route_chunks(&mut manager);
+        if manager.loc_rib.get(&Prefix::V4(probe_prefix)).is_some() {
+            passed_between_pages =
+                manager.source_departure.is_some() && manager.loc_rib.vpn_len() > 0;
+            break;
+        }
+        read(&mut receivers[0], &mut wire);
+    }
+    assert!(
+        passed_between_pages,
+        "independent UPDATE did not pass between VPN pages"
+    );
+}
+
 /// Counts the keys that a departure checks for a route or looks up.
 fn count_refusal_reads(manager: &mut RibManager) -> Arc<AtomicUsize> {
     let reads = Arc::new(AtomicUsize::new(0));

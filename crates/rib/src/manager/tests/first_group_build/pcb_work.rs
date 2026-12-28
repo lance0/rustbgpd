@@ -262,7 +262,9 @@ fn assert_replay_pages(replay: &Build, prefix_count: u16, paths_per_prefix: u32,
         "{replay:?}"
     );
     assert!(
-        replay.peak["initial_member_replay_units"] <= PAGE + paths,
+        // A key costs one unit plus at most paths - 1 fallback rows.
+        // A poll already at PAGE cannot start that last key.
+        replay.peak["initial_member_replay_units"] < PAGE + paths,
         "{replay:?}"
     );
     assert!(replay.total["initial_member_replay_units"] >= usize::from(prefix_count));

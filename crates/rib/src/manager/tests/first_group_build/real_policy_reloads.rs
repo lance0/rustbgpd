@@ -1910,6 +1910,57 @@ async fn reload_pages_under_input(
     )
 }
 
+/// A policy founder that retires without a writer releases its interned chain
+/// instead of keeping the compiled policy alive.
+#[test]
+fn retired_policy_founder_releases_its_interned_chain() {
+    let (mut manager, _tx, _) = fixture(600);
+    let chain = compile_chain("policy p { term ok { accept } }", &["p"]);
+    let compiled = Arc::downgrade(chain.policies[0].rpol.as_ref().unwrap());
+    let (out, _rx) = mpsc::channel(64);
+    let mut up = test_peer_up(receiver(1), 1, out);
+    let RibUpdate::PeerUp {
+        is_ebgp,
+        route_reflector_client,
+        sendable_families,
+        export_policy,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *is_ebgp = false;
+    *route_reflector_client = true;
+    *sendable_families = DUAL.to_vec();
+    *export_policy = Some(chain.share());
+    manager.handle_update(up);
+    manager.advance_pending_initial_registration();
+    assert!(manager.first_group_build.is_some(), "founder build started");
+    assert!(
+        compiled.upgrade().is_some(),
+        "the founder's interned chain keeps its compiled policy"
+    );
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: receiver(1),
+        session_id: 1,
+    });
+    for _ in 0..512 {
+        if manager.first_group_build.is_none() {
+            break;
+        }
+        manager.advance_first_group_build();
+    }
+    assert!(
+        manager.first_group_build.is_none(),
+        "the founder's private table retired"
+    );
+    drop(chain);
+    assert!(
+        compiled.upgrade().is_none(),
+        "a retired policy founder left its compiled policy interned"
+    );
+}
+
 /// The candidate limit adds pages of discovery, never a restart or a fallback.
 /// Repair pages keep up with input as if there were no limit.
 #[tokio::test]

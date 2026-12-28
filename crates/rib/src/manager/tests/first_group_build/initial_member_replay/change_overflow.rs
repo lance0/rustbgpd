@@ -1155,3 +1155,68 @@ async fn peer_flap_mid_logged_drain_aborts_and_replays_current_table() {
     let manager = actor.await.unwrap();
     assert!(!manager.dirty_peers.contains(&peer) && old_rx.is_empty() && new_rx.is_empty());
 }
+
+// An action-only update that is wire-equivalent must be suppressed for an
+// admitted key during the ordered replay. The snapshot needed to prove wire
+// equivalence is captured for that admitted change itself, even when it is the
+// only change in the envelope.
+#[tokio::test(start_paused = true)]
+async fn admitted_action_only_equivalent_replay_change_is_suppressed() {
+    use crate::manager::tests::exportability::MockExactExportEncoder;
+    use crate::manager::tests::update_groups::deny_statement;
+    use rustbgpd_policy::{NextHopAction, Policy, PolicyAction, PolicyChain};
+
+    let (mut manager, _tx, expected) = replay_fixture();
+    let peer = receiver(1);
+    manager.handle_update(RibUpdate::SetPeerExportEncoder {
+        peer,
+        session_id: 7,
+        encoder: MockExactExportEncoder::equivalent_next_hop_actions(1),
+    });
+    let mut permit = deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
+    permit.prefix = None;
+    permit.action = PolicyAction::Permit;
+    permit.modifications.set_local_pref = Some(100);
+    let mut high = permit.clone();
+    high.match_local_pref_ge = Some(200);
+    high.modifications.set_next_hop = Some(NextHopAction::Self_);
+    let policy = PolicyChain::new(vec![Policy {
+        entries: vec![high, permit],
+        default_action: PolicyAction::Deny,
+    }]);
+    let mut rx = member_with(&mut manager, peer, 64, Some(policy), false);
+    let first = first_page(&mut manager, &mut rx);
+    let key = first.announce[0].prefix;
+    let mut seen: BTreeSet<_> = first.announce.iter().map(|row| row.prefix).collect();
+    manager.handle_update(test_routes_received(
+        peer_v4(SOURCE),
+        vec![route(key, SOURCE, 200)],
+    ));
+    drain_route_chunks(&mut manager);
+    assert!(manager.initial_member_replay_has_ordered_change(peer));
+    drop(first);
+
+    let mut eor = false;
+    for _ in 0..32 {
+        manager.wake_initial_member_replay();
+        manager.service_initial_member_replay();
+        while let Ok(page) = rx.try_recv() {
+            assert!(page.unicast_withdrawals().next().is_none());
+            for row in page.announce.iter() {
+                assert!(
+                    seen.insert(row.prefix),
+                    "wire-equivalent action replayed a prior key"
+                );
+            }
+            if !page.end_of_rib.is_empty() {
+                assert_eq!(page.end_of_rib, [FAMILY]);
+                eor = true;
+            }
+        }
+        if eor {
+            break;
+        }
+    }
+    assert!(eor, "no End-of-RIB");
+    assert_eq!(seen, expected.keys().copied().collect());
+}

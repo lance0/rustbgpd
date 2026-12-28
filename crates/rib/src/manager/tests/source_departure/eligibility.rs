@@ -643,3 +643,102 @@ async fn a_condition_lost_with_its_source_never_announces_the_gated_route() {
         assert!(table.is_empty(), "alternate={alternate}: {table:?}");
     }
 }
+
+/// A selection-deferred manager whose IPv4 gate is armed by a live waiter.
+fn armed_selection_deferral() -> RibManager {
+    let (_, rx) = mpsc::channel(8);
+    let waiter = peer_v4(OTHER);
+    let family = (Afi::Ipv4, Safi::Unicast);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_selection_deferral(crate::SelectionDeferralConfig {
+            timeout: Duration::from_mins(1),
+            waiters: vec![crate::SelectionDeferralWaiterConfig {
+                peer: waiter.into(),
+                families: vec![family],
+            }],
+        });
+    for update in super::super::receive_only_waiter(waiter, 11, &[family]) {
+        manager.handle_update(update);
+    }
+    assert!(manager.selection_deferred(family));
+    manager
+}
+
+fn inject_local_blackhole(manager: &mut RibManager, prefix: Ipv4Prefix) {
+    let mut route = make_route(prefix, Ipv4Addr::new(198, 51, 100, 99));
+    crate::test_support::set_peer(&mut route, crate::PeerId::LOCAL);
+    route.origin_type = crate::route::RouteOrigin::Local;
+    route.attributes = AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath { segments: vec![] }),
+        PathAttribute::Communities(vec![rustbgpd_wire::COMMUNITY_BLACKHOLE]),
+    ]);
+    let (reply, mut response) = tokio::sync::oneshot::channel();
+    manager.handle_update(RibUpdate::InjectRoute { route, reply });
+    response.try_recv().unwrap().unwrap();
+}
+
+/// A local deferral-exempt route keeps its departing key in a source
+/// departure even while the family is held.
+#[test]
+fn local_deferral_exempt_key_is_not_skipped_by_a_departure() {
+    let mut manager = armed_selection_deferral();
+    let local = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 7), 32);
+    inject_local_blackhole(&mut manager, local);
+    let affected = HashSet::from([Prefix::V4(local)]);
+    manager.start_source_departure(peer_v4(SOURCE), affected, HashSet::new(), &HashSet::new());
+    let work = manager
+        .source_departure
+        .as_ref()
+        .expect("the local-exempt key must schedule a departure page");
+    assert_eq!(work.family_keys((Afi::Ipv4, Safi::Unicast)), 1);
+}
+
+/// A departure key not held by a deferred family wakes FIB candidates; when
+/// every departed key is held it does not.
+#[test]
+fn departure_fib_candidate_wake_tracks_held_keys() {
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let mut fib = manager.fib_candidate_changes_tx.subscribe();
+    fib.borrow_and_update();
+    manager.start_source_departure(
+        peer_v4(SOURCE),
+        HashSet::from([Prefix::V4(prefix(1))]),
+        HashSet::new(),
+        &HashSet::new(),
+    );
+    assert!(manager.source_departure.is_some());
+    assert!(
+        fib.has_changed().unwrap(),
+        "an unheld departure key must wake FIB candidates"
+    );
+
+    let mut manager = armed_selection_deferral();
+    let helper = peer_v4(Ipv4Addr::new(192, 0, 2, 99));
+    manager.helper_stale_exempt.insert(
+        helper,
+        crate::manager::HelperStaleExempt {
+            ended: mpsc::channel(1).0.downgrade(),
+            keys: BTreeSet::new(),
+            after: None,
+            settled: false,
+            release_changed: [false; 2],
+            orf_blocked: vec![],
+            gate_blocked: vec![],
+        },
+    );
+    let mut fib = manager.fib_candidate_changes_tx.subscribe();
+    fib.borrow_and_update();
+    manager.start_source_departure(
+        peer_v4(SOURCE),
+        HashSet::from([Prefix::V4(prefix(2))]),
+        HashSet::new(),
+        &HashSet::new(),
+    );
+    assert!(manager.source_departure.is_some());
+    assert!(
+        !fib.has_changed().unwrap(),
+        "an all-held departure must not wake FIB candidates"
+    );
+}

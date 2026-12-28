@@ -203,3 +203,107 @@ async fn a_wide_export_policy_does_not_hold_the_only_worker() {
         );
     }
 }
+
+/// While detached unicast input remains, a quiet group page keeps its full
+/// width instead of reserving an empty-FIFO seam; the next input page is the
+/// seam. A detached table that is already empty must leave one key behind.
+#[test]
+fn detached_unicast_departure_keeps_a_full_quiet_page_while_input_remains() {
+    let (_tx, mut manager, mut receivers, _no_exports) = fixture(Shape::Grouped, 1, ROWS + 1);
+    manager.handle_update(down(SOURCE));
+    assert!(manager.source_departure.is_some());
+    let mut batches = Vec::new();
+    for _ in 0..32 {
+        if manager.source_departure.is_none() {
+            break;
+        }
+        manager.poll_source_departure_turn();
+        let mut rows = 0;
+        while let Ok(update) = receivers[0].try_recv().map(delivered) {
+            rows += update.unicast_withdrawals().count();
+        }
+        if rows != 0 {
+            batches.push(rows);
+        }
+    }
+    assert!(
+        manager.source_departure.is_none(),
+        "departure did not finish in bounded polls"
+    );
+    assert_eq!(
+        batches,
+        [ROUTES_RECEIVED_CHUNK_SIZE, 1],
+        "the first page stays full while input remains, then the last key"
+    );
+}
+
+/// A plain-group departure one page wide admits a queued independent UPDATE
+/// before withdrawing that page.
+#[test]
+fn single_plain_group_page_admits_a_waiting_update() {
+    let (tx, rx) = mpsc::channel(16);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    manager.outbound_row_credit_override = None;
+    super::distribution_window::untimed_window(&mut manager);
+    register_test_peer(&mut manager, peer_v4(OTHER), 0);
+    let mut receiver = join(&mut manager, 0, Shape::Grouped);
+    let affected: HashSet<Prefix> = (0..200).map(|i| Prefix::V4(prefix(i))).collect();
+    let other_prefix = prefix(9000);
+    tx.try_send(test_routes_received(
+        peer_v4(OTHER),
+        vec![make_route(other_prefix, OTHER)],
+    ))
+    .unwrap();
+    manager.start_source_departure(peer_v4(SOURCE), affected, HashSet::new(), &HashSet::new());
+    assert!(manager.source_departure.is_some());
+    manager.poll_source_departure_turn();
+    drain_route_chunks(&mut manager);
+    let mut withdrawn = 0;
+    while let Ok(update) = receiver.try_recv().map(delivered) {
+        withdrawn += update.unicast_withdrawals().count();
+    }
+    assert_eq!(
+        withdrawn, 0,
+        "the queued UPDATE must run before the only key page"
+    );
+    assert!(
+        manager
+            .loc_rib
+            .get(&Prefix::V4(other_prefix))
+            .is_some_and(|route| route.peer == peer_v4(OTHER)),
+        "the single-page departure admitted the waiting UPDATE"
+    );
+}
+
+/// Selecting one unicast input page turns the primary turn into a check, so a
+/// queued independent UPDATE passes before the page's withdrawals go out.
+#[test]
+fn selecting_an_input_page_admits_a_waiting_update_before_delivery() {
+    let (tx, mut manager, mut receivers, _no_exports) = fixture(Shape::Grouped, 1, ROWS + 1);
+    manager.handle_update(down(SOURCE));
+    assert!(manager.source_departure.is_some());
+    manager.poll_source_departure_turn();
+    let other_prefix = prefix(9000);
+    tx.try_send(test_routes_received(
+        peer_v4(OTHER),
+        vec![make_route(other_prefix, OTHER)],
+    ))
+    .unwrap();
+    manager.poll_source_departure_turn();
+    drain_route_chunks(&mut manager);
+    let mut withdrawn = 0;
+    while let Ok(update) = receivers[0].try_recv().map(delivered) {
+        withdrawn += update.unicast_withdrawals().count();
+    }
+    assert_eq!(
+        withdrawn, 0,
+        "the input page must check the parked head before delivering"
+    );
+    assert!(
+        manager
+            .loc_rib
+            .get(&Prefix::V4(other_prefix))
+            .is_some_and(|route| route.peer == peer_v4(OTHER)),
+        "the parked independent UPDATE was applied after input selection"
+    );
+}

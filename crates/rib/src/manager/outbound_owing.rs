@@ -5816,6 +5816,9 @@ mod fifo_tests {
             rows.touch(row(index));
         }
         assert!(!rows.trimming(), "no cursor has moved");
+        let initial_cap = rows.cap();
+        rows.peak = rows.len();
+        let active_cap = rows.cap();
         // The only cursor catches up: one trim leaves the newest entry.
         rows.trim(Some(rows.head()));
         assert_eq!(rows.len(), 1);
@@ -5823,6 +5826,9 @@ mod fifo_tests {
         rows.trim(Some(rows.head()));
         assert_eq!(rows.len(), 0);
         assert!(!rows.trimming());
+        assert_eq!(rows.cap(), active_cap, "the cursor still owns the peak");
+        rows.trim(None);
+        assert_eq!(rows.cap(), initial_cap, "the next reader starts fresh");
     }
 
     /// The cap reads the entries over it and no more: a cursor before the

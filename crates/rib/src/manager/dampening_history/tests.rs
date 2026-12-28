@@ -781,3 +781,32 @@ async fn closed_capacity_notice_lane_terminates_rib_actor_during_source_departur
         "fail-stop waited for the departure to finish"
     );
 }
+
+/// Synthetic withdrawals appended after the original wire prefix (RFC 7606
+/// treat-as-withdraw replacements) must not charge dampening history; only
+/// the original-wire withdrawals do.
+#[tokio::test(start_paused = true)]
+async fn synthetic_withdrawals_after_original_wire_prefix_do_not_charge_history() {
+    let (mut manager, _notices) = manager(limits(2, 4));
+    let owner = owner(1);
+    let source = source(1, 1, 65001, &owner);
+    publish(&mut manager, 1, vec![owner]).unwrap();
+    let _out = register(&mut manager, &source, true, false);
+
+    deliver(&mut manager, batch(&source, &[1, 2], &[], true));
+    let mut update = batch(&source, &[], &[1, 2], true);
+    let RibUpdate::WireRoutesReceived(wire) = &mut update else {
+        unreachable!()
+    };
+    wire.original_unicast_withdrawals = 1;
+    deliver(&mut manager, update);
+
+    let original = inspection(&manager, &source, 1).expect("original withdrawal is charged");
+    assert!((original.state.penalty - 1000.0).abs() < f64::EPSILON);
+    assert_eq!(original.state.flap_count, 1);
+    assert_eq!(
+        inspection(&manager, &source, 2),
+        None,
+        "synthetic withdrawal must not create history"
+    );
+}

@@ -622,6 +622,98 @@ fn saved_add_path_ranks_free_capacity_only_on_the_last_withdrawal() {
 }
 
 #[test]
+fn proofless_receipt_frees_a_tracked_prefix_still_held_by_the_proof() {
+    use crate::manager::update_groups::admitted_recovery::Key;
+
+    let old = v4(1);
+    let replacement = v4(2);
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let peer = peer_v4(Ipv4Addr::new(10, 113, 0, 12));
+    set_ipv4_limit(&mut manager, peer, 1);
+    manager
+        .outbound_prefix_limits
+        .get_mut(&peer)
+        .unwrap()
+        .grouped_extend(Afi::Ipv4, [old]);
+    let proof = &mut manager.pending_group_admitted;
+    proof
+        .begin_capture_with_checkpoint(peer, &mut |_| {})
+        .unwrap();
+    for rank in [1, 2] {
+        proof.push_capture(peer, Key::Unicast(old, rank)).unwrap();
+    }
+    proof.seal_capture(peer).unwrap();
+
+    let source = Ipv4Addr::new(192, 0, 2, 12);
+    let mut freed = crate::fast_hash::FastSet::default();
+    freed.insert(old);
+    let mut announce: Arc<Vec<Route>> = Arc::new(source_routes(source, &[2]));
+    manager.enforce_outbound_prefix_limits(
+        peer,
+        false,
+        None,
+        &mut announce,
+        &mut Arc::new(vec![None]),
+        &mut Vec::new(),
+        &mut std::borrow::Cow::Borrowed(&[(old, 1)]),
+        Some(&freed),
+    );
+    assert_eq!(
+        announce.len(),
+        1,
+        "the proofless receipt frees the withdrawn prefix's slot"
+    );
+    let limits = &manager.outbound_prefix_limits[&peer];
+    assert!(!limits.grouped_contains(&old));
+    assert!(limits.grouped_contains(&replacement));
+}
+
+#[test]
+fn unknown_distinct_prefix_counts_are_limited_per_family() {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let peer = peer_v4(Ipv4Addr::new(10, 113, 0, 10));
+    let _outbound_rx = register_peer(&mut manager, peer);
+    let session = manager.outbound_session_ids[&peer];
+    let record = manager
+        .newest_live_session_mut(peer, session)
+        .expect("registration left a live session");
+    record.selection_initial_pending = true;
+    record.selection_initial_admitted = [1, 1, 0, 0, 1, usize::MAX, 0, 0];
+    record.selection_initial_admitted_valid = true;
+
+    assert!(
+        manager.outbound_family_usage(peer, Afi::Ipv4, true) < usize::MAX,
+        "IPv4 has a known distinct-prefix count"
+    );
+    assert_eq!(
+        manager.outbound_family_usage(peer, Afi::Ipv6, true),
+        usize::MAX,
+        "an unknown IPv6 distinct-prefix count must stay unknown"
+    );
+}
+
+#[test]
+fn limited_usage_reads_the_member_admitted_count() {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let peer = peer_v4(Ipv4Addr::new(10, 113, 0, 11));
+    let mut limits = OutboundPrefixLimits::default();
+    limits.family_mut(Afi::Ipv4).expect("IPv4 is limited").limit = Some(limit(1));
+    limits.grouped_extend(Afi::Ipv4, [v4(1)]);
+    manager.outbound_prefix_limits.insert(peer, limits);
+
+    for grouped in [false, true] {
+        assert_eq!(
+            manager.outbound_family_usage(peer, Afi::Ipv4, grouped),
+            1,
+            "a limited family's usage is its admitted member count"
+        );
+    }
+}
+
+#[test]
 fn source_excluded_route_does_not_consume_grouped_capacity() {
     let (_tx, rx) = mpsc::channel(1);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());

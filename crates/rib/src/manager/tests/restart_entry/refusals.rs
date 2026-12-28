@@ -224,8 +224,10 @@ async fn rule_departure_reads(clients: u32, rules: u32, stay: u32) -> (usize, u6
 #[tokio::test(start_paused = true)]
 async fn refused_rules_are_read_one_large_client_per_turn_without_the_rules_that_stay() {
     let mut read = Vec::new();
-    for (clients, stay) in [(8, 1024), (32, 1024), (32, 16_384)] {
-        let (peak, rows, polls) = rule_departure_reads(clients, 1025, stay).await;
+    // Each client also has one rule that stays. The first case fills a
+    // page exactly, so even one more client must wait for another turn.
+    for (clients, rules, stay) in [(8, 1023, 1024), (32, 1025, 1024), (32, 1025, 16_384)] {
+        let (peak, rows, polls) = rule_departure_reads(clients, rules, stay).await;
         read.push((clients, stay, peak, rows, polls));
     }
     assert!(

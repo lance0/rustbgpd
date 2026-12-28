@@ -4494,6 +4494,7 @@ mod tests {
         let mut loc = LocRib::new();
 
         assert!(loc.recompute_rtc(key.clone(), [&r1, &r2].into_iter()));
+        assert!(!loc.recompute_rtc(key.clone(), [&r2, &r1].into_iter()));
         assert_eq!(loc.rtc_len(), 1);
         assert_eq!(
             loc.get_rtc(&key).unwrap().peer,
@@ -4782,7 +4783,9 @@ mod tests {
             path_id: 0,
         };
 
-        loc.insert_bgpls(make_bgpls_route(BgpLsFamily::LinkState, nlri.clone(), 1));
+        let first = make_bgpls_route(BgpLsFamily::LinkState, nlri.clone(), 1);
+        loc.insert_bgpls(first.clone());
+        assert!(!loc.recompute_bgpls(key.clone(), [&first].into_iter()));
         assert_eq!(loc.bgpls_len(), 1);
         assert_eq!(loc.iter_bgpls().count(), 1);
         assert_eq!(
@@ -5176,6 +5179,52 @@ mod tests {
         r2.peer_router_id = Ipv4Addr::new(2, 2, 2, 2);
         assert_eq!(rtc_tiebreak(&r1, &r2), Ordering::Less);
         assert_eq!(rtc_tiebreak(&r2, &r1), Ordering::Greater);
+    }
+
+    #[test]
+    fn family_tiebreaks_reach_the_peer_only_after_cluster_length() {
+        // The better route has the worse address. Tie router IDs so they
+        // cannot hide either the cluster comparison or the final tie-break.
+        use RouteOrigin::{Ebgp, Ibgp};
+        let path = |n| {
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![65_000; n])],
+            })
+        };
+        let clusters = |n| PathAttribute::ClusterList(vec![Ipv4Addr::LOCALHOST; n]);
+        let igp = PathAttribute::Origin(Origin::Igp);
+        for (left, right, origin, expected) in [
+            (path(1), path(2), Ibgp, Ordering::Less),
+            (
+                igp.clone(),
+                PathAttribute::Origin(Origin::Egp),
+                Ibgp,
+                Ordering::Less,
+            ),
+            (igp.clone(), igp.clone(), Ebgp, Ordering::Less),
+            (clusters(1), clusters(2), Ibgp, Ordering::Less),
+            (igp.clone(), igp, Ibgp, Ordering::Greater),
+        ] {
+            let a = make_flowspec_route(2, 1, vec![left], origin);
+            let b = make_flowspec_route(1, 1, vec![right], Ibgp);
+            assert_eq!(flowspec_tiebreak(&a, &b), expected);
+
+            let mut x = make_bgpls_route(BgpLsFamily::LinkState, bgpls_nlri(1), 2);
+            let mut y = make_bgpls_route(BgpLsFamily::LinkState, bgpls_nlri(1), 1);
+            x.peer_router_id = y.peer_router_id;
+            x.origin_type = origin;
+            x.attributes = Arc::clone(&a.attributes);
+            y.attributes = Arc::clone(&b.attributes);
+            assert_eq!(bgpls_tiebreak(&x, &y), expected);
+
+            let mut x = make_rtc_route(rtc_test_nlri(1), 2, 100);
+            let mut y = make_rtc_route(rtc_test_nlri(1), 1, 100);
+            x.peer_router_id = y.peer_router_id;
+            x.origin_type = origin;
+            x.attributes = a.attributes;
+            y.attributes = b.attributes;
+            assert_eq!(rtc_tiebreak(&x, &y), expected);
+        }
     }
 
     // ---- EVPN MAC mobility tie-break tests (RFC 7432 §15.1) ------------

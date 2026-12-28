@@ -1451,6 +1451,119 @@ async fn suppressed_otc_winner_is_not_reported_for_the_suppressed_client() {
     assert_eq!(reports[0], reports[1]);
 }
 
+/// A diagnostic-blocked candidate precedes the winner and a clean runner-up
+/// follows it. The OTC-marked winner source must still receive the runner-up
+/// through its fallback list.
+#[tokio::test]
+async fn otc_diagnostic_list_keeps_the_clean_per_client_runner_up() {
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 124, 0), 24);
+    let winner_addr = Ipv4Addr::new(192, 0, 2, 231);
+    let blocked_addr = Ipv4Addr::new(198, 51, 100, 231);
+    let runner_addr = Ipv4Addr::new(198, 51, 100, 232);
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+    let winner_peer = peer_v4(winner_addr);
+    let mut a_rx = pcb_customer_rs_peer_up(&tx, winner_peer, 65001).await;
+    drain_eor(&mut a_rx).await;
+    let mut b_rx =
+        pcb_customer_rs_peer_up(&tx, peer_v4(Ipv4Addr::new(192, 0, 2, 232)), 65002).await;
+    drain_eor(&mut b_rx).await;
+    let group = query_update_group_label(&tx, winner_peer).await;
+    assert!(
+        group.starts_with("group:"),
+        "per-client-best group: {group}"
+    );
+
+    let winner = make_multipath_route(prefix, winner_addr, vec![65010], 200);
+    let mut blocked = make_multipath_route(prefix, blocked_addr, vec![65020, 65020], 150);
+    AttrSet::edit(&mut blocked.attributes, |attrs| {
+        attrs.push(PathAttribute::OnlyToCustomer(64512));
+    });
+    let runner = make_multipath_route(prefix, runner_addr, vec![65030, 65030, 65030], 100);
+    tx.send(registering_peer_up(peer_v4(blocked_addr), 0))
+        .await
+        .unwrap();
+    tx.send(registering_peer_up(peer_v4(runner_addr), 0))
+        .await
+        .unwrap();
+    announce_unicast(&tx, winner_peer, vec![winner]).await;
+    announce_unicast(&tx, peer_v4(blocked_addr), vec![blocked]).await;
+    announce_unicast(&tx, peer_v4(runner_addr), vec![runner]).await;
+    let _ = query_best_routes(&tx).await;
+
+    let mut announced = Vec::new();
+    while let Ok(update) = a_rx.try_recv() {
+        announced.extend(update.announce.iter().map(|route| route.peer));
+    }
+    assert_eq!(announced, vec![peer_v4(runner_addr)]);
+    drop(tx);
+    handle.await.unwrap();
+}
+
+/// The first blocked candidate is suppressible; the eligible winner follows
+/// it and a second blocked candidate ranks below. The first blocked source
+/// receives the winner and must not report the lower blocked candidate.
+#[tokio::test]
+async fn otc_eligible_winner_shields_its_own_source_from_a_later_block() {
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 125, 0), 24);
+    let head_addr = Ipv4Addr::new(192, 0, 2, 233);
+    let winner_addr = Ipv4Addr::new(198, 51, 100, 233);
+    let tail_addr = Ipv4Addr::new(198, 51, 100, 234);
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+    let head_peer = peer_v4(head_addr);
+    let mut head_rx = pcb_customer_rs_peer_up(&tx, head_peer, 65001).await;
+    drain_eor(&mut head_rx).await;
+    let mut other_rx =
+        pcb_customer_rs_peer_up(&tx, peer_v4(Ipv4Addr::new(192, 0, 2, 234)), 65002).await;
+    drain_eor(&mut other_rx).await;
+    let group = query_update_group_label(&tx, head_peer).await;
+    assert!(
+        group.starts_with("group:"),
+        "per-client-best group: {group}"
+    );
+
+    let mut head = tagged(
+        make_multipath_route(prefix, head_addr, vec![65010], 300),
+        vec![std_c(0, 64999)],
+        vec![],
+    );
+    AttrSet::edit(&mut head.attributes, |attrs| {
+        attrs.push(PathAttribute::OnlyToCustomer(64512));
+    });
+    let winner = make_multipath_route(prefix, winner_addr, vec![65020, 65020], 200);
+    let mut tail = make_multipath_route(prefix, tail_addr, vec![65030, 65030, 65030], 100);
+    AttrSet::edit(&mut tail.attributes, |attrs| {
+        attrs.push(PathAttribute::OnlyToCustomer(64512));
+    });
+    tx.send(registering_peer_up(peer_v4(winner_addr), 0))
+        .await
+        .unwrap();
+    tx.send(registering_peer_up(peer_v4(tail_addr), 0))
+        .await
+        .unwrap();
+    announce_unicast(&tx, head_peer, vec![head]).await;
+    announce_unicast(&tx, peer_v4(winner_addr), vec![winner]).await;
+    announce_unicast(&tx, peer_v4(tail_addr), vec![tail]).await;
+    let _ = query_best_routes(&tx).await;
+
+    let mut announced = Vec::new();
+    let mut blocked = Vec::new();
+    while let Ok(update) = head_rx.try_recv() {
+        announced.extend(update.announce.iter().map(|route| route.peer));
+        blocked.extend(update.otc_blocked.iter().map(|route| route.peer));
+    }
+    assert_eq!(announced, vec![peer_v4(winner_addr)]);
+    assert!(
+        blocked.is_empty(),
+        "the eligible winner hides the later blocked candidate: {blocked:?}"
+    );
+    drop(tx);
+    handle.await.unwrap();
+}
+
 /// `SetPeerRsControl` + `PeerUp` for a route-server client, per-client-best
 /// when `per_client_best`.
 async fn rs_client_up(

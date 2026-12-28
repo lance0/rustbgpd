@@ -21,6 +21,20 @@ fn sibling(family: (Afi, Safi)) -> Option<(Afi, Safi)> {
     }
 }
 
+fn assert_rib_prefix_gauge(manager: &RibManager, peer: PeerId, family: &str, count: usize) {
+    let label = peer.to_string();
+    let gauge = super::gauge_metric_value(
+        &manager.metrics,
+        "bgp_rib_prefixes",
+        &[("peer", label.as_str()), ("family", family)],
+    );
+    assert_eq!(
+        gauge,
+        f64::from(u32::try_from(count).expect("test route count fits in u32")),
+        "{family}: bgp_rib_prefixes gauge after retention change"
+    );
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one fixture sends the same retention cases through all seven real receive paths"
@@ -423,6 +437,14 @@ fn run_timer_case(family: (Afi, Safi), excluded: u8, promote: bool) -> usize {
     let live = manager.attr_intern.len();
     manager.attr_intern.gc();
     assert_eq!(manager.attr_intern.len(), live, "{family:?}");
+    let rib = &manager.ribs[&peer];
+    for (gauge_family, count) in [
+        ("ipv4_unicast", rib.unicast_lens()[0]),
+        ("ipv6_unicast", rib.unicast_lens()[1]),
+        ("l2vpn_evpn", rib.evpn_len()),
+    ] {
+        assert_rib_prefix_gauge(&manager, peer, gauge_family, count);
+    }
     assert_eq!(manager.primary_backlog(), 1);
     assert!(matches!(
         summary.lock().unwrap().try_recv(),
@@ -1117,6 +1139,18 @@ fn run_llgr_expiry_case_with_fresh(
         manager.ribs[&peer].maintained_stale_route_counts(),
         manager.ribs[&peer].scanned_stale_route_counts()
     );
+    super::assert_paced_fallbacks(
+        &manager.metrics,
+        &[("source_departure", "ineligible_shape", 1.0)],
+    );
+    let rib = &manager.ribs[&peer];
+    for (gauge_family, count) in [
+        ("ipv4_unicast", rib.unicast_lens()[0]),
+        ("ipv6_unicast", rib.unicast_lens()[1]),
+        ("l2vpn_evpn", rib.evpn_len()),
+    ] {
+        assert_rib_prefix_gauge(&manager, peer, gauge_family, count);
+    }
     answered
 }
 
@@ -1382,6 +1416,10 @@ fn withdraw_cases(manager: &mut RibManager, family: (Afi, Safi), indexes: std::o
 /// Every answered readiness count must lie between the settled and the
 /// initial Loc-RIB count, end on the settled count, and step down by one
 /// per completed withdrawal.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one actual-caller fixture pins route, gauge and fallback accounting together"
+)]
 fn run_gr_walk_case(
     family: (Afi, Safi),
     walk: GrWalk,
@@ -1486,6 +1524,20 @@ fn run_gr_walk_case(
         manager.ribs[&peer].maintained_stale_route_counts(),
         manager.ribs[&peer].scanned_stale_route_counts()
     );
+    if walk == GrWalk::ExpiryNoLlgr {
+        super::assert_paced_fallbacks(
+            &manager.metrics,
+            &[("source_departure", "ineligible_shape", 1.0)],
+        );
+        let rib = &manager.ribs[&peer];
+        for (gauge_family, count) in [
+            ("ipv4_unicast", rib.unicast_lens()[0]),
+            ("ipv6_unicast", rib.unicast_lens()[1]),
+            ("l2vpn_evpn", rib.evpn_len()),
+        ] {
+            assert_rib_prefix_gauge(&manager, peer, gauge_family, count);
+        }
+    }
     answered
 }
 
@@ -2229,5 +2281,173 @@ fn refresh_window_expiry_answers_readiness_between_windows() {
         answered.get("terminal_cleanup"),
         Some(&2),
         "a query queued as each window ends is answered: {answered:?}"
+    );
+}
+
+#[test]
+fn llgr_promotion_reclaims_evicted_evpn_attributes() {
+    let (mut manager, _readiness_tx) = readiness_manager();
+    let addr = Ipv4Addr::new(10, 0, 0, 1);
+    let peer = peer_v4(addr);
+    manager.ribs.insert(peer, AdjRibIn::new(peer));
+    register_test_peer(&mut manager, peer, 0);
+    let mut route = make_evpn_imet(addr, 7);
+    route.attributes = AttrSet::new(vec![PathAttribute::Med(4242)]);
+    route.is_stale = true;
+    manager.handle_update(RibUpdate::RoutesReceived {
+        session_id: 0,
+        peer,
+        announced: Vec::new(),
+        withdrawn: Vec::new(),
+        flowspec_announced: Vec::new(),
+        flowspec_withdrawn: Vec::new(),
+        evpn_announced: vec![route],
+        evpn_withdrawn: Vec::new(),
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+    // Fill the bounded EVPN event-history ring so the promotion's new event
+    // evicts an older event whose unique attribute becomes unreferenced then.
+    let mut evicted_attrs = AttrSet::new(vec![PathAttribute::Med(9001)]);
+    manager.attr_intern.intern(&mut evicted_attrs);
+    let mut evicted_route = make_evpn_imet(addr, 98);
+    evicted_route.attributes = evicted_attrs;
+    let evicted_key = evicted_route.key();
+    let filler = Arc::new(crate::event::EvpnRouteEvent {
+        event_type: RouteEventType::Withdrawn,
+        key: make_evpn_imet(addr, 4096).key(),
+        best: None,
+        previous_best: None,
+        peer: None,
+        previous_peer: None,
+        peer_interface: None,
+        previous_peer_interface: None,
+        timestamp_unix_ms: 1,
+    });
+    manager.evpn_route_event_history.clear();
+    manager
+        .evpn_route_event_history
+        .push_front(Arc::new(crate::event::EvpnRouteEvent {
+            event_type: RouteEventType::Withdrawn,
+            key: evicted_key,
+            best: None,
+            previous_best: Some(evicted_route),
+            peer: None,
+            previous_peer: Some(IpAddr::V4(addr)),
+            peer_interface: None,
+            previous_peer_interface: None,
+            timestamp_unix_ms: 1,
+        }));
+    manager
+        .evpn_route_event_history
+        .resize(EVPN_ROUTE_EVENT_HISTORY_CAPACITY, Arc::clone(&filler));
+    let evpn = (Afi::L2Vpn, Safi::Evpn);
+    manager.gr_peers.insert(peer, [evpn].into_iter().collect());
+    manager.llgr_peer_config.insert(
+        peer,
+        super::super::helpers::LlgrPeerConfig {
+            peer_llgr_capable: true,
+            peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
+                afi: Afi::L2Vpn,
+                safi: Safi::Evpn,
+                forwarding_preserved: true,
+                stale_time: 3600,
+            }],
+            local_llgr_stale_time: 3600,
+            stale_routes_time: 360,
+        },
+    );
+    manager.sweep_gr_stale(peer);
+    assert_eq!(
+        retention_rows(&manager.ribs[&peer], evpn),
+        vec![(false, true, true, false)],
+        "the EVPN route is promoted before its attribute cleanup is checked"
+    );
+    let live = manager.attr_intern.len();
+    manager.attr_intern.gc();
+    assert_eq!(
+        manager.attr_intern.len(),
+        live,
+        "the sweep must reclaim EVPN attributes evicted from the event history"
+    );
+}
+
+#[test]
+fn gr_expiry_rtc_sweep_withdraws_vpn_from_reestablished_peer() {
+    let (mut manager, _readiness_tx) = readiness_manager();
+    let source_addr = Ipv4Addr::new(10, 0, 0, 9);
+    let client_addr = Ipv4Addr::new(10, 0, 0, 1);
+    let source = peer_v4(source_addr);
+    let client = peer_v4(client_addr);
+    let rtc = (Afi::Ipv4, Safi::RtConstrain);
+    manager.ribs.insert(source, AdjRibIn::new(source));
+    manager.ribs.insert(client, AdjRibIn::new(client));
+    register_test_peer(&mut manager, source, 0);
+    let vpn = make_vpn_rib_route_with_rts(source_addr, 5, vec![rt(9)]);
+    let vpn_key = vpn.key();
+    manager.handle_update(RibUpdate::VpnRoutesReceived {
+        session_id: 0,
+        peer: source,
+        announced: vec![vpn],
+        withdrawn: Vec::new(),
+    });
+    let peer_up = |manager: &mut RibManager| {
+        let (out_tx, out_rx) = mpsc::channel(4096);
+        manager.handle_update(RibUpdate::PeerUp {
+            supersedes: None,
+            per_client_best: false,
+            interpret_rfc1997: true,
+            session_id: 0,
+            peer: client,
+            peer_asn: 65000,
+            peer_router_id: Ipv4Addr::UNSPECIFIED,
+            outbound_tx: out_tx,
+            export_policy: None,
+            sendable_families: vpn_rtc_sendable(),
+            is_ebgp: true,
+            route_reflector_client: false,
+            orr_vantage: None,
+            add_path_send_families: Vec::new(),
+            negotiated_orf_recv: Vec::new(),
+            negotiated_llgr_families: Vec::new(),
+        });
+        out_rx
+    };
+    let mut first = peer_up(&mut manager);
+    manager.handle_update(RibUpdate::RtcRoutesReceived {
+        session_id: 0,
+        peer: client,
+        announced: vec![make_rtc_rib_route(client_addr, 9, 100)],
+        withdrawn: Vec::new(),
+    });
+    let mut announced = false;
+    while let Ok(update) = first.try_recv() {
+        announced |= update
+            .vpn_announce
+            .iter()
+            .any(|route| route.key() == vpn_key);
+    }
+    assert!(
+        announced,
+        "the client's RT 9 interest must receive the matching VPN route"
+    );
+    manager.handle_update(gr_with_llgr(client, 120, vec![rtc], Vec::new(), 0));
+    let mut second = peer_up(&mut manager);
+    manager.handle_update(RibUpdate::RtcRoutesReceived {
+        session_id: 0,
+        peer: client,
+        announced: vec![make_rtc_rib_route(client_addr, 1000, 100)],
+        withdrawn: Vec::new(),
+    });
+    while second.try_recv().is_ok() {}
+    manager.sweep_gr_stale(client);
+    assert_eq!(manager.ribs[&client].rtc_len(), 1);
+    let mut withdrew = false;
+    while let Ok(update) = second.try_recv() {
+        withdrew |= update.vpn_withdraw.contains(&vpn_key);
+    }
+    assert!(
+        withdrew,
+        "GR expiry must withdraw VPN routes no longer covered by the preserved RT membership"
     );
 }

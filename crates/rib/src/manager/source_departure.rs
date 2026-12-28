@@ -1643,3 +1643,72 @@ pub(super) fn take_departure_pages() -> usize {
 pub(super) fn departure_page_in_progress() -> bool {
     PAGE_IN_PROGRESS.get()
 }
+
+#[cfg(test)]
+mod turn_tests {
+    use super::*;
+    use rustbgpd_telemetry::BgpMetrics;
+    use std::net::Ipv4Addr;
+    use tokio::sync::mpsc;
+
+    fn departing() -> (mpsc::Sender<RibUpdate>, RibManager) {
+        let (tx, rx) = mpsc::channel(4);
+        let mut manager = RibManager::new(rx, mpsc::channel(1).1, None, None, BgpMetrics::new());
+        let prefix = Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(Ipv4Addr::LOCALHOST, 32));
+        manager.start_source_departure(
+            PeerId::from_addr(Ipv4Addr::LOCALHOST.into()),
+            HashSet::from([prefix]),
+            HashSet::new(),
+            &HashSet::new(),
+        );
+        // Selection and receiver delivery can take separate turns.
+        manager.advance_source_departure();
+        while manager.source_departure.as_ref().unwrap().page.is_some() {
+            manager.advance_source_departure();
+        }
+        (tx, manager)
+    }
+
+    #[test]
+    fn a_later_unit_yields_only_with_work_behind_the_fenced_head() {
+        for (progress, queued, yields) in [
+            (RECEIVER_ROWS_PER_POLL - 1, 2, false),
+            (RECEIVER_ROWS_PER_POLL, 1, false),
+            (RECEIVER_ROWS_PER_POLL, 2, true),
+        ] {
+            let (tx, mut manager) = departing();
+            for n in 1..=queued {
+                tx.try_send(RibUpdate::PeerDown {
+                    peer: PeerId::from_addr(Ipv4Addr::new(192, 0, 2, n).into()),
+                    session_id: 0,
+                })
+                .unwrap();
+            }
+            let work = manager.source_departure.as_mut().unwrap();
+            work.primary = PrimaryTurn::Fenced;
+            work.progress = progress;
+            assert_eq!(!manager.poll_source_departure_unit(false), yields);
+            assert_eq!(manager.source_departure.is_some(), yields);
+        }
+    }
+
+    #[test]
+    fn a_full_refusal_page_gives_the_next_update_a_turn() {
+        let (_tx, mut manager) = departing();
+        for n in [1, 2] {
+            let peer = PeerId::from_addr(Ipv4Addr::new(192, 0, 2, n).into());
+            for i in 0..super::super::ROUTES_RECEIVED_CHUNK_SIZE {
+                let addr = Ipv4Addr::from(u32::try_from(i).unwrap());
+                let prefix = Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(addr, 32));
+                manager.set_exact_export_rejection(peer, ExactExportKey::Unicast(prefix, 0), true);
+            }
+        }
+        assert!(manager.poll_source_departure_turn());
+        assert_eq!(manager.peer_unexportable.len(), 1);
+        let work = manager.source_departure.as_ref().unwrap();
+        assert!(matches!(work.primary, PrimaryTurn::CheckFrom { .. }));
+        assert!(manager.poll_source_departure_turn());
+        assert!(manager.peer_unexportable.is_empty());
+        assert!(manager.source_departure.is_none());
+    }
+}

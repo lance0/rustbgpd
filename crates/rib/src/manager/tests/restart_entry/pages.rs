@@ -1270,3 +1270,137 @@ async fn a_paged_second_restart_decides_each_family() {
         assert_eq!(stale, left, "session {id}");
     }
 }
+
+/// A page fills its row and candidate budgets exactly, and rejects the next
+/// prefix; the first prefix is always taken even if it alone exceeds them.
+#[test]
+fn retention_page_takes_prefixes_up_to_exact_row_and_candidate_budgets() {
+    use crate::manager::graceful_restart::{EndOfRibSweep, RetentionPages};
+
+    struct Reset(usize);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::loc_rib::TEST_PAGE_CANDIDATES.set(self.0);
+        }
+    }
+
+    let source = peer_v4(SOURCE);
+    let sweep = EndOfRibSweep {
+        family: FAMILY,
+        gr: true,
+        llgr: false,
+        expiry: false,
+    };
+    let expected: std::collections::HashSet<_> =
+        [Prefix::V4(prefix(0)), Prefix::V4(prefix(1))].into();
+    for (page_rows, candidates) in [(2, crate::loc_rib::PAGE_CANDIDATE_BUDGET), (16, 2)] {
+        let mut manager = new_manager();
+        announce(&mut manager, SOURCE, rows(SOURCE, 2, 100));
+        manager.retention_page_rows = page_rows;
+        let _ = manager.ribs.get_mut(&source).unwrap().mark_stale(FAMILY);
+        let _reset = Reset(crate::loc_rib::TEST_PAGE_CANDIDATES.replace(candidates));
+        let mut work = RetentionPages::for_end_of_rib(sweep, true);
+        let affected = manager.retention_page(source, &mut work, &mut || {});
+        assert!(work.done, "rows={page_rows} candidates={candidates}");
+        assert_eq!(
+            affected, expected,
+            "rows={page_rows} candidates={candidates}"
+        );
+        assert_eq!(
+            manager.ribs[&source].len(),
+            0,
+            "rows={page_rows} candidates={candidates}"
+        );
+    }
+}
+
+/// Once the page removed the only stale route, End-of-RIB is done even
+/// though fresh prefixes after the cursor remain in the table.
+#[test]
+fn an_end_of_rib_page_ends_once_no_stale_route_is_owed() {
+    use crate::manager::graceful_restart::{EndOfRibSweep, RetentionPages};
+
+    let mut manager = new_manager();
+    announce(&mut manager, SOURCE, rows(SOURCE, 8, 100));
+    let source = peer_v4(SOURCE);
+    let stale = Prefix::V4(prefix(0));
+    manager
+        .ribs
+        .get_mut(&source)
+        .unwrap()
+        .mark_prefix_stale(&stale, true, None, &mut || {});
+    manager.retention_page_rows = 1;
+    let sweep = EndOfRibSweep {
+        family: FAMILY,
+        gr: true,
+        llgr: false,
+        expiry: false,
+    };
+    let mut work = RetentionPages::for_end_of_rib(sweep, true);
+    let affected = manager.retention_page(source, &mut work, &mut || {});
+    assert_eq!(affected, std::collections::HashSet::from([stale]));
+    assert!(work.done, "fresh prefixes do not owe End-of-RIB");
+    assert_eq!(manager.ribs[&source].len(), 7, "fresh prefixes stay");
+}
+
+/// Removing the first prefix of a large table reserves the left list once;
+/// later pages neither grow nor move it.
+#[test]
+fn the_left_prefix_list_reserves_its_room_on_the_first_page() {
+    let count = 32;
+    let mut manager = new_manager();
+    let _out = join(&mut manager, 0, Receives::Winner);
+    let routes = rows(SOURCE, count, 100)
+        .into_iter()
+        .map(|route| tagged(route, rustbgpd_wire::COMMUNITY_NO_LLGR))
+        .collect();
+    announce(&mut manager, SOURCE, routes);
+    manager.retention_page_rows = 1;
+    manager.handle_update(llgr_end(SOURCE));
+    let mut capacities = BTreeSet::new();
+    while manager.source_departure.is_some() {
+        manager.advance_source_departure();
+        let capacity = manager.left_prefix_capacity();
+        if capacity != 0 {
+            capacities.insert(capacity);
+        }
+    }
+    assert_eq!(
+        capacities.len(),
+        1,
+        "one reservation for the left list: {capacities:?}"
+    );
+    assert!(
+        capacities
+            .iter()
+            .all(|&capacity| capacity >= count as usize)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn retention_captures_a_due_timer_before_the_next_page() {
+    let mut manager = new_manager();
+    announce(&mut manager, SOURCE, rows(SOURCE, 8, 100));
+    manager.retention_page_rows = 1;
+    manager.handle_update(restart(SOURCE, 1, 120, 360));
+    manager.arm_gr_timer(peer_v4(OTHER), 60, 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(manager.poll_source_departure_turn());
+    assert_eq!(
+        manager.expiry_cutoffs.captured_at(ExpiryTimer::GrStale),
+        Some(tokio::time::Instant::now()),
+    );
+}
+
+/// A paged restart that only sets stale flags still wakes FIB readers.
+#[test]
+fn a_paged_status_only_restart_wakes_fib_candidates() {
+    let mut manager = new_manager();
+    announce(&mut manager, SOURCE, rows(SOURCE, 2, 100));
+    manager.retention_page_rows = 1;
+    let wake = manager.fib_candidate_changes_tx.subscribe();
+    manager.handle_update(restart(SOURCE, 1, 120, 360));
+    drain_source_departure(&mut manager);
+    assert!(wake.has_changed().unwrap());
+    assert!((0..2).all(|row| best(&manager, row).is_stale));
+}
