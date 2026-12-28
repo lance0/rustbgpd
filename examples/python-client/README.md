@@ -101,6 +101,12 @@ bundle and check the cert/key match through startup credential staging,
 without binding listeners. This checks the files at that moment; it does not
 prove client trust or hostname matching, or cover later file changes.
 
+`connect()` reads credentials once. After renewing the CA, client identity
+or token, create a new channel. Daemon reloads leave admitted streams open
+but check the current token on each new RPC. In loopback tests with grpcio
+1.86.1, RSA and ECDSA identities worked; Ed25519 identities on either end
+failed to negotiate. Test the new pair with a fresh channel before cutover.
+
 Rejected TLS handshakes happen before RPC authorization. Monitor
 `bgp_grpc_tls_handshake_failures_total{reason}` for certificate rejections and
 handshake timeouts; these failures do not increment

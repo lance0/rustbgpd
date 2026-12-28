@@ -1607,8 +1607,9 @@ resolved.
   atomically publishes one process-wide generation. A rejected or restored
   reload has no credential effect.
   Existing TLS connections and admitted streams continue; new TLS accepts and
-  new bearer-authenticated RPCs use the new generation; a malformed or partial
-  rotation retains the last-known-good generation. UDS listener config
+  new bearer-authenticated RPCs use the new generation. If any file fails
+  validation or staging, all listeners retain the last-known-good generation.
+  A truncated but nonempty token can still pass validation. UDS listener config
   (`grpc_uds`) shape has the same restart-required semantics.
 
 - **SIGHUP rollback covers only the generation route.** A candidate

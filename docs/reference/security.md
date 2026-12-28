@@ -235,6 +235,14 @@ Preferred posture:
 > and new bearer-authenticated RPCs use the new generation. Path, listener,
 > auth-mode, principal, role, and access changes still require restart.
 
+Client processes have their own copies. Start a new `rbgp` command or
+restart the MCP server, GoBGP bridge or Birdwatcher adapter after replacing
+its token or TLS files. Reconnecting an existing channel does not reread
+those files. If the first RPC after renewal reports only a lost connection,
+check the daemon's `rejected gRPC mTLS handshake` log and
+`bgp_grpc_tls_handshake_failures_total{reason}`. The client may not receive
+a TLS alert explaining the rejection.
+
 ### Direct TCP on a non-loopback address
 
 This is the least-preferred posture.
@@ -779,9 +787,10 @@ the roadmap:
 - gRPC token and mTLS material behind unchanged paths rotate on SIGHUP as one
   all-listener generation, only after the reload's runtime state is
   acknowledged; a rejected or restored candidate has no credential effect.
-  Alert on
-  `bgp_grpc_credential_reloads_total{outcome="failure"}`; failures retain the
-  last-known-good generation and logs never include secret bytes.
+  Alert on `bgp_grpc_credential_reloads_total{outcome="failure"}` for
+  publication failures and `bgp_sighup_reload_outcomes_total{outcome="rejected_no_effect"}`
+  for earlier rejections, including unreadable credential files. Both keep
+  the previous credentials. Logs never include secret bytes.
   [Native gRPC expiry visibility](operations.md#native-grpc-certificate-expiry)
   exposes active certificate dates and opt-in warning windows. Supplied bundle
   minima are metadata, not effective peer-path cutoffs or client leaf inventories.

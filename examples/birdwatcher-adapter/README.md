@@ -38,7 +38,7 @@ Flags (also settable via env):
 
 | Flag | Env | Default | Meaning |
 |---|---|---|---|
-| `--grpc-addr` | `BIRDWATCHER_ADAPTER_GRPC_ADDR` | (required) | rustbgpd gRPC endpoint (`http[s]://` or `unix:///absolute/path`) |
+| `--grpc-addr` | `BIRDWATCHER_ADAPTER_GRPC_ADDR` | (required) | rustbgpd gRPC endpoint (`http://` or `unix:///absolute/path`) |
 | `--grpc-token-file` | `BIRDWATCHER_ADAPTER_GRPC_TOKEN_FILE` | (unset) | Optional rustbgpd bearer-token file |
 | `--listen` | `BIRDWATCHER_ADAPTER_LISTEN` | `127.0.0.1:8080` | REST listen address |
 | `--protocol-alias PROTOCOL=PEER_IP@TABLE` | `BIRDWATCHER_ADAPTER_PROTOCOL_ALIASES` (semicolon-delimited) | (unset) | Repeatable startup-only Bird's Eye protocol/table identity |
@@ -53,6 +53,9 @@ The adapter reads it once at startup, trims trailing whitespace, and rejects
 empty token files or values that are not valid ASCII gRPC metadata without
 logging the token. Omitting it preserves unauthenticated compatibility for a
 daemon listener that permits it.
+Restart the adapter after replacing its token. SIGHUP reloads only protocol
+aliases when `--protocol-alias-file` is set. Without that option, SIGHUP
+terminates the adapter.
 
 The adapter may start before the daemon or Unix socket exists. Its REST
 requests return `502 Bad Gateway` while the gRPC endpoint is unavailable and
@@ -77,8 +80,8 @@ token_file = "/run/secrets/rustbgpd-birdwatcher-token"
 principal = "rustbgpd://observer/birdwatcher"
 ```
 
-Then pass that address and the same `token_file` to the adapter. Expose the TCP
-listener beyond loopback only with the mTLS controls in `docs/reference/security.md`.
+Then pass that address and the same `token_file` to the adapter. Keep this
+listener on loopback. The adapter cannot connect to a native mTLS listener.
 
 ## Endpoint → gRPC mapping
 

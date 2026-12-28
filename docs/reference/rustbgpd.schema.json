@@ -691,7 +691,7 @@
           "minimum": 0
         },
         "tcp_ao": {
-          "description": "TCP-AO keyring installed as prefix MKTs on the passive listener and\ninherited accepted sockets. Separate SIGHUP generations can append a\nnonpreferred successor, observation-gate its selection/deprecation,\nthen delete deprecated unselected keys. Dynamic ranges never inherit\nauthentication from their peer group.",
+          "description": "TCP-AO keyring installed as prefix MKTs on the passive listener and\ninherited accepted sockets. Separate SIGHUP generations can append a\nnonpreferred successor, observation-gate its selection/deprecation,\nthen delete deprecated unselected keys. Configure TCP-AO on the range,\nnot the peer group. A group `md5_password` protects the entire range\nand cannot be combined with TCP-AO.",
           "anyOf": [
             {
               "$ref": "#/$defs/TcpAoKeyringConfig"
@@ -3859,7 +3859,7 @@
           "type": "string"
         },
         "deprecated": {
-          "description": "Mark this key as deprecated for local startup selection and health\nmetadata. Deprecated keys are still installed and may remain usable\nwhen peer-selected, but rustbgpd never selects one as its startup\nfallback. SIGHUP may set this flag only after generation-relative peer\nuse of the newly selected successor is observed across the cohort.",
+          "description": "Mark this key as deprecated for local startup selection and health\nmetadata. Deprecated keys are still installed and may remain usable\nwhen peer-selected, but rustbgpd never selects one as its startup\nfallback. For BGP neighbors, SIGHUP can deprecate a key only after\nall affected sessions show peer use of the successor in this generation.\nRTR cache key changes require a restart.",
           "type": "boolean",
           "default": false
         },
@@ -3868,7 +3868,7 @@
           "type": "string"
         },
         "preferred": {
-          "description": "Mark this key as the preferred current send key for socket installation.\nSIGHUP may select an already-installed successor without changing\nLinux Current; adding and selecting a key in one generation is rejected.",
+          "description": "Mark this key as the preferred current send key for socket installation.\nFor BGP neighbors, SIGHUP may select an installed successor without\nchanging Linux Current. Add and select in separate generations.\nRTR cache key changes require a restart.",
           "type": "boolean",
           "default": false
         },

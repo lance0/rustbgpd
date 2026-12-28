@@ -490,8 +490,9 @@ pub struct DynamicNeighborConfig {
     /// TCP-AO keyring installed as prefix MKTs on the passive listener and
     /// inherited accepted sockets. Separate SIGHUP generations can append a
     /// nonpreferred successor, observation-gate its selection/deprecation,
-    /// then delete deprecated unselected keys. Dynamic ranges never inherit
-    /// authentication from their peer group.
+    /// then delete deprecated unselected keys. Configure TCP-AO on the range,
+    /// not the peer group. A group `md5_password` protects the entire range
+    /// and cannot be combined with TCP-AO.
     #[serde(default)]
     pub tcp_ao: Option<TcpAoKeyringConfig>,
     /// Single-hop BFD (RFC 5881) run by every session accepted through this
@@ -2357,15 +2358,17 @@ pub struct TcpAoConfig {
     /// Linux TCP-AO MAC/KDF algorithm name, e.g. `"hmac(sha256)"`.
     pub algorithm: String,
     /// Mark this key as the preferred current send key for socket installation.
-    /// SIGHUP may select an already-installed successor without changing
-    /// Linux Current; adding and selecting a key in one generation is rejected.
+    /// For BGP neighbors, SIGHUP may select an installed successor without
+    /// changing Linux Current. Add and select in separate generations.
+    /// RTR cache key changes require a restart.
     #[serde(default)]
     pub preferred: bool,
     /// Mark this key as deprecated for local startup selection and health
     /// metadata. Deprecated keys are still installed and may remain usable
     /// when peer-selected, but rustbgpd never selects one as its startup
-    /// fallback. SIGHUP may set this flag only after generation-relative peer
-    /// use of the newly selected successor is observed across the cohort.
+    /// fallback. For BGP neighbors, SIGHUP can deprecate a key only after
+    /// all affected sessions show peer use of the successor in this generation.
+    /// RTR cache key changes require a restart.
     #[serde(default)]
     pub deprecated: bool,
 }

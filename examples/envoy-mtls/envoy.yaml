@@ -12,6 +12,7 @@ static_resources:
               "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
               require_client_certificate: true
               common_tls_context:
+                alpn_protocols: [h2]
                 tls_certificates:
                   - certificate_chain:
                       filename: /etc/envoy/certs/server.crt

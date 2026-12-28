@@ -878,9 +878,17 @@ also run startup credential staging to parse the TLS material and check the
 cert/key match without binding listeners. SIGHUP
 re-reads the bytes behind the three unchanged paths, validates the complete
 server identity and client CA for every listener, then atomically publishes one
-process-wide credential generation. A malformed or partial rotation leaves the
-last-known-good generation active. Changing a path or TLS/auth mode remains
-**restart-required** and stays visible as drift until restart.
+process-wide credential generation. If any listener fails validation or staging,
+all listeners keep the previous generation. Changing a path or TLS/auth mode
+remains **restart-required** and stays visible as drift until restart.
+
+Finish installing the whole set before sending SIGHUP. Write each replacement
+to a temporary file on the same filesystem and rename it into place, or switch
+a symlink to a prepared directory. Keep the files stable through the reload:
+publication is atomic, but the daemon opens each file separately. Test a new
+connection afterward. A matching key and a readable bundle do not prove that
+the certificate is valid today, that clients trust the chain, or that the
+CRLs cover the new issuers.
 
 <a id="grpc-client-certificate-revocation"></a>
 **Client certificate revocation.** `tls_client_crl_file` names a PEM file of
@@ -964,6 +972,10 @@ and contain a non-empty token at daemon startup. SIGHUP re-reads the bytes behin
 the unchanged path as part of the all-listener credential generation. New RPCs
 on existing HTTP/2 connections use the new token; already-admitted streaming
 RPCs continue. Invalid or missing material rejects the whole credential reload.
+Use a single line of printable ASCII for the token. The file check accepts
+nonempty UTF-8 after trimming trailing whitespace, including a truncated
+token or text that clients cannot send as authorization metadata. Avoid
+rewriting the live file in place.
 Changing the path or enabling/disabling token auth remains restart-required.
 
 <a id="grpc-credential-file-permissions"></a>
@@ -1636,6 +1648,9 @@ unchanged. Earlier failures and socket-wide counts of unsigned or unknown-key
 packets do not block this proof. If a peer is not
 ready, status remains `awaiting_peer` with `desired=N`, `applied=N-1`; a later
 SIGHUP must carry the identical full desired config and retries the same N.
+The reload receipt reports `known_partial` at `tcp_ao.awaiting_peer`.
+The rotation error describes the last attempt, not the current socket.
+Check the live Current/RNext and per-key counters with `rbgp neighbor`.
 There is no actor-side polling. After that selection/deprecation generation
 commits, a later SIGHUP may remove one or more deprecated MKTs that are neither
 Current nor RNext on any affected listener, queued child, primary session, or
@@ -5953,7 +5968,9 @@ action = "deny"
 Optional. Configures BMP (BGP Monitoring Protocol, RFC 7854 + RFC 8671 +
 RFC 9069) export to external collectors. rustbgpd acts as a BMP client, initiating TCP
 connections to each configured collector and streaming BGP state changes (peer
-up/down, route monitoring) as BMP messages.
+up/down, route monitoring) as BMP messages. The connection is plain TCP,
+without authentication or encryption. Use a trusted network or a protected
+tunnel to the collector.
 
 ```toml
 [bmp]
@@ -6185,6 +6202,12 @@ plaintext `http://`. Key material is never logged or held on long-lived
 structs; the key file is re-read on each connection attempt, so rotating
 the file takes effect on the next (re)connect without a reload.
 
+Replacing the files and sending SIGHUP with an unchanged target does not
+force a new handshake. To switch immediately, install the complete set,
+then close the session at the collector. Check `gnmi_dialout_connected`
+and verify the new client identity at the collector. A failed reconnect
+retries from disk, not from a cached copy of the previous credentials.
+
 **Validation.** Every path is validated at config load with the exact
 checks a dial-in `Subscribe` request would get — an unsupported path,
 a mixed SAMPLE/ON_CHANGE list, or an ON_CHANGE-unsupported leaf is
@@ -6194,8 +6217,13 @@ candidates also read `tls_ca_file`, `tls_cert_file`, and `tls_key_file`: a
 file that is missing, empty, not UTF-8, without a PEM block of the expected
 kind, larger than 4 MiB, not a regular file, or world-writable is refused
 (see [credential file permissions](#grpc-credential-file-permissions)).
-A file that later disappears or fails these checks only fails that target's next
-connection attempt, which retries with backoff.
+If a file disappears, the target retries with backoff on its next connection
+attempt. You can remove the target or point it at a replacement file on
+SIGHUP without restoring the old file. A candidate that still names the
+missing file fails validation.
+For dial-out, even `--check --strict` checks PEM framing, not whether the
+certificate matches the key or is currently valid. The native listener's
+expiry gauges do not cover these files.
 
 **Robustness.** A collector that is down (at startup or any time later)
 never affects BGP operation: each target retries independently with capped
