@@ -262,7 +262,7 @@ def recipes():
                     recipe_members.reflector(r, a, b)
                 elif case in ('flowspec', 'evpn'):
                     docker('exec', '-d', r.name, 'sh', '-c', 'exec python /wire.py >/tap')
-                    extras.settle(lambda: r.exec('grep -q ready /tap'), 4)
+                    extras.settle(lambda r=r: r.exec('grep -q ready /tap'), 4)
                     if case == 'evpn':
                         recipe_members.evpn(r, a, b)
                     else:
