@@ -8,6 +8,7 @@
 //! manifest records that instead of shelling out to journalctl.
 
 mod events;
+mod evidence;
 mod flowspec;
 mod history;
 mod inputs;
@@ -5883,7 +5884,12 @@ async fn run_with_deadlines(
             .await
             {
                 Ok(response) => {
-                    let check = last_sighup_reload_check(&response.into_inner());
+                    let response = response.into_inner();
+                    if let Some(record) = &response.record {
+                        bundle
+                            .add_json("config/last-reload.json", &evidence::Reload::from(record))?;
+                    }
+                    let check = last_sighup_reload_check(&response);
                     reporter.record(check.name, check.status, check.detail)?;
                 }
                 Err(error) => reporter.record(
@@ -6281,6 +6287,9 @@ async fn run_with_deadlines(
                         );
                     }
                     if partial_status.is_none() {
+                        if let Some(waiters) = evidence::waiters(&neighbors) {
+                            bundle.add_json("peers/selection-deferral.json", &waiters)?;
+                        }
                         if let Some(check) =
                             reflector_check(effective_config.as_ref(), &neighbors, local_asn)
                         {
@@ -6480,7 +6489,7 @@ async fn run_with_deadlines(
                                     "peers.configured",
                                     CheckStatus::Ok,
                                     format!(
-                                        "no active neighbor sessions; {} dynamic-neighbor range{} configured for future acceptance",
+                                        "no active neighbor sessions; {} dynamic-neighbor range{} configured for future acceptance; dynamic ranges only listen, so check that the remote peer initiates TCP rather than waiting in passive mode",
                                         ranges.len(),
                                         if ranges.len() == 1 { "" } else { "s" }
                                     ),
@@ -6657,6 +6666,10 @@ async fn run_with_deadlines(
         CheckStatus::Ok,
         format!("run context: {run_context}"),
     )?;
+
+    if let Some(snapshot) = local_connection.as_ref().and_then(evidence::local_snapshot) {
+        bundle.add_json("system/local.json", &snapshot)?;
+    }
 
     // ---- daemon rlimits (local processes only) ------------------------
     if let Some((pid, limits)) = local_daemon_limits(local_connection.as_ref()) {
@@ -7012,7 +7025,8 @@ async fn run_with_deadlines(
             note: "No daemon config file or bearer token material is copied. Route \
                    contents are not collected; when route-level divergence against an \
                    incumbent is suspected, run `rbgp diff advertised` separately and \
-                   attach its report if appropriate.",
+                   attach its report if appropriate. Review before sharing: policy names, \
+                   communities, configured prefixes, peer identities and free text may be sensitive.",
         },
     )?;
     let bundle_path = bundle.save(
@@ -9892,6 +9906,7 @@ remote_asn = 65003
 
         drop(good);
         assert!(local_daemon_limits(Some(&connection)).is_none());
+        assert!(evidence::local_snapshot(&connection).is_none());
         let replacement = spawn_identity_fixture(&selected_path, 1024).await;
         let mut client =
             GlobalServiceClient::with_interceptor(connection.channel(), connection.interceptor());
@@ -13225,6 +13240,13 @@ paths = ["x"]
             prefix: "10.0.0.0/24".to_string(),
             peer_group: "ix-members".to_string(),
         });
+        *server.state.last_sighup_record.lock().await =
+            Some(rustbgpd_api::proto::SighupReloadRecord {
+                outcome: "rejected_no_effect".into(),
+                failure_bucket: "parse.preflight".into(),
+                failure_detail: "private-path/config.toml: compile failed\nprivate-path/member.rpol:6:16: parse-error\nprivate-message".into(),
+                ..Default::default()
+            });
         *server.state.list_neighbors_response.lock().await = vec![slow];
         *server.state.session_events.lock().await = vec![
             rustbgpd_api::proto::BgpEvent {
@@ -13318,6 +13340,21 @@ paths = ["x"]
                 .as_str()
                 .unwrap()
                 .contains("No daemon config file or bearer token material is copied.")
+        );
+
+        let reload: serde_json::Value =
+            serde_json::from_str(find(&files, "config/last-reload.json")).unwrap();
+        assert_eq!(
+            reload["first_rpol_diagnostic"],
+            serde_json::json!({"code":"parse-error","line":6,"column":16})
+        );
+        assert!(!reload.to_string().contains("private-"));
+        assert!(!manifest.to_string().contains("private-"));
+        // The test server uses TCP. Local counters would describe the CLI host.
+        assert!(
+            !files
+                .iter()
+                .any(|(name, _)| name.ends_with("system/local.json"))
         );
 
         // The effective config is the daemon dump, verbatim.
@@ -13983,10 +14020,9 @@ paths = ["x"]
         );
         let inventory = manifest_check(&manifest, "peers.configured");
         assert_eq!(inventory["status"], "ok");
-        assert_eq!(
-            inventory["detail"],
-            "no active neighbor sessions; 2 dynamic-neighbor ranges configured for future acceptance"
-        );
+        let detail = inventory["detail"].as_str().unwrap();
+        assert!(detail.contains("2 dynamic-neighbor ranges configured"));
+        assert!(detail.contains("remote peer initiates TCP"));
     }
 
     /// Load-bearing unavailable-evidence proof: converting the range RPC error
