@@ -789,8 +789,11 @@ the roadmap:
   acknowledged; a rejected or restored candidate has no credential effect.
   Alert on `bgp_grpc_credential_reloads_total{outcome="failure"}` for
   publication failures and `bgp_sighup_reload_outcomes_total{outcome="rejected_no_effect"}`
-  for earlier rejections, including unreadable credential files. Both keep
-  the previous credentials. Logs never include secret bytes.
+  for earlier rejections, including unreadable credential files that the config
+  names. Both keep the previous credentials on every listener. A file that only
+  the running listeners still name, because its new path waits for a restart,
+  counts as a publication failure when it is missing: the other edits apply.
+  Logs name the file and never include secret bytes.
   [Native gRPC expiry visibility](operations.md#native-grpc-certificate-expiry)
   exposes active certificate dates and opt-in warning windows. Supplied bundle
   minima are metadata, not effective peer-path cutoffs or client leaf inventories.

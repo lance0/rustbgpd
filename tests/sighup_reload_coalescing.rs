@@ -874,6 +874,181 @@ fn last_reload_reports_restart_drift_for_each_settled_attempt() {
     assert!(!log.contains("test-rtr-key"));
 }
 
+/// The running listeners name files in `a`, and the edited config names good
+/// copies in `b`. One missing file in `a` must neither block the other edits
+/// nor switch the credentials of any listener. A bad file that the config
+/// itself names still refuses the whole reload.
+#[test]
+fn reload_applies_other_edits_while_a_former_listener_file_is_missing() {
+    let temp = RetainOnPanic::new(support::private_tempdir());
+    let dir = temp.path();
+    let (a, b) = (dir.join("a"), dir.join("b"));
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/interop/scripts/gen-m44-certs.sh");
+    let certs = Command::new("bash")
+        .arg(script)
+        .env("RUSTBGPD_MTLS_CERT_DIR", &a)
+        .output()
+        .unwrap();
+    assert!(certs.status.success(), "{certs:?}");
+    let write_token = |path: PathBuf, token: &str| {
+        std::fs::write(&path, token).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    // `client` keeps what the clients present.
+    let client = dir.join("client");
+    for copy in [&b, &client] {
+        std::fs::create_dir(copy).unwrap();
+        for name in [
+            "server.pem",
+            "server.key",
+            "ca.pem",
+            "operator.pem",
+            "operator.key",
+        ] {
+            std::fs::copy(a.join(name), copy.join(name)).unwrap();
+        }
+    }
+    for listener in ["tcp", "uds"] {
+        for copy in [&a, &b, &client] {
+            write_token(copy.join(listener), &format!("old-{listener}"));
+        }
+        write_token(
+            client.join(format!("new-{listener}")),
+            &format!("new-{listener}"),
+        );
+    }
+    let config = |files: &Path, neighbors: &[&str]| {
+        let base = base_config(dir).replace(
+            "[security.grpc.roles]",
+            "[security.grpc.roles]\n\"rustbgpd://operator/ci\" = \"operator\"",
+        );
+        let files = files.display();
+        with_neighbors(
+            &format!(
+                "{base}token_file = \"{files}/uds\"\n\n[global.telemetry.grpc_tcp]\n\
+                 address = \"127.0.0.1:0\"\ntoken_file = \"{files}/tcp\"\n\
+                 tls_cert_file = \"{files}/server.pem\"\ntls_key_file = \"{files}/server.key\"\n\
+                 tls_client_ca_file = \"{files}/ca.pem\"\n"
+            ),
+            neighbors,
+        )
+    };
+    let config_path = dir.join("rustbgpd.toml");
+    std::fs::write(&config_path, config(&a, &[])).unwrap();
+    let mut daemon = Daemon::spawn(&config_path, dir.join("daemon.log"), false);
+    daemon.wait_for_log("starting gRPC TCP listener");
+    let tcp = support::bound_grpc_addr(&daemon.log()).expect("bound gRPC address");
+    let (tcp, uds) = (
+        format!("https://{tcp}"),
+        format!("unix://{}/grpc.sock", dir.display()),
+    );
+    let file = |name: &str| client.join(name).display().to_string();
+    let over_uds = |token: &str, args: &[&str]| {
+        rbgp(
+            &uds,
+            &[&["--json", "--token-file", &file(token)], args].concat(),
+        )
+    };
+    let over_tcp = |token: &str| {
+        let (ca, cert, key) = (file("ca.pem"), file("operator.pem"), file("operator.key"));
+        rbgp(
+            &tcp,
+            &[
+                "--token-file",
+                &file(token),
+                "--tls-ca",
+                &ca,
+                "--tls-cert",
+                &cert,
+                "--tls-key",
+                &key,
+                "--tls-server-name",
+                "rustbgpd.local",
+                "health",
+            ],
+        )
+    };
+    let active = |current: &str, other: &str| {
+        let answer = |token: &str| {
+            [
+                over_tcp(&token.replace('*', "tcp")).status.success(),
+                over_uds(&token.replace('*', "uds"), &["health"])
+                    .status
+                    .success(),
+            ]
+        };
+        assert_eq!(answer(current), [true; 2], "{current} is active");
+        assert_eq!(answer(other), [false; 2], "{other} is not active");
+    };
+    let reload = |token: &str| -> serde_json::Value {
+        let output = over_uds(token, &["reload"]);
+        let receipt: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{error}: {output:?}"));
+        receipt["record"].clone()
+    };
+    let neighbor = |address: &str| over_uds("uds", &["neighbor", address]).status.success();
+    let deadline = Instant::now() + WAIT;
+    while !over_uds("uds", &["health"]).status.success() {
+        daemon.assert_running();
+        assert!(Instant::now() < deadline, "{}", daemon.log());
+        thread::sleep(Duration::from_millis(50));
+    }
+    active("*", "new-*");
+
+    // The files of `a` hold new tokens now, so a partly switched generation
+    // would show.
+    for listener in ["tcp", "uds"] {
+        write_token(a.join(listener), &format!("new-{listener}"));
+    }
+    let mut neighbors = Vec::new();
+    for (missing, address, field) in [
+        ("server.pem", "192.0.2.1", "grpc_tcp.tls_cert_file"),
+        ("tcp", "192.0.2.2", "grpc_tcp.token_file"),
+        ("uds", "192.0.2.3", "grpc_uds.token_file"),
+    ] {
+        neighbors.push(address);
+        std::fs::write(&config_path, config(&b, &neighbors)).unwrap();
+        std::fs::rename(a.join(missing), dir.join("saved")).unwrap();
+        let record = reload("uds");
+        assert_eq!(record["outcome"], "known_partial", "{missing}: {record}");
+        assert_eq!(record["failure_bucket"], "grpc_credentials.reload");
+        let pending = record["pending_restart_required_fields"].to_string();
+        assert!(pending.contains(field), "{pending}");
+        assert!(neighbor(address), "{missing}: the other edit applies");
+        active("*", "new-*");
+        let path = a.join(missing).display().to_string();
+        daemon.wait_for_log(&format!("\\\"{path}\\\""));
+        std::fs::rename(dir.join("saved"), a.join(missing)).unwrap();
+    }
+
+    // Half of a key, first at the path that the listener already uses and
+    // then at a new path.
+    let refused = "192.0.2.4";
+    neighbors.push(refused);
+    for files in [&a, &b] {
+        let key = files.join("server.key");
+        let whole = std::fs::read(&key).unwrap();
+        std::fs::write(&key, &whole[..whole.len() / 2]).unwrap();
+        std::fs::write(&config_path, config(files, &neighbors)).unwrap();
+        let record = reload("uds");
+        assert_eq!(record["outcome"], "rejected_no_effect", "{record}");
+        assert_eq!(record["failure_bucket"], "parse.preflight");
+        assert!(!neighbor(refused), "nothing of the file applies");
+        active("*", "new-*");
+        std::fs::write(&key, whole).unwrap();
+    }
+
+    std::fs::write(&config_path, config(&a, &neighbors)).unwrap();
+    daemon.signal(Signal::SIGHUP);
+    let deadline = Instant::now() + WAIT;
+    while !over_uds("new-uds", &["health"]).status.success() {
+        assert!(Instant::now() < deadline, "{}", daemon.log());
+        thread::sleep(Duration::from_millis(50));
+    }
+    active("new-*", "*");
+}
+
 /// A restarted daemon's reload record says nothing about the reload the
 /// command's signal started, even when it began after the signal.
 #[test]

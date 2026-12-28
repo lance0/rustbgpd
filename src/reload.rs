@@ -3001,7 +3001,10 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         );
     }
 
-    if let Err(error) = new_config.validate() {
+    // Loading the candidate read every credential file that it names. A pinned
+    // listener can name files that the candidate no longer does, and those can
+    // be gone: publishing the credentials reads them after the reload.
+    if let Err(error) = new_config.validate_structure() {
         let error = config::pinned_config_error(&error);
         let message = match binding_changes.first() {
             Some(change) => format!("{change} requires restart; {error}"),
@@ -3883,7 +3886,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
 
     // The validation above saw the EVPN tables of the file. The running ones
     // can own a kernel table that the file gives to `[[fib_tables]]`.
-    if evpn_held && let Err(error) = new_config.validate() {
+    if evpn_held && let Err(error) = new_config.validate_structure() {
         return acknowledge_partial(
             &progress,
             working_config,
@@ -20596,13 +20599,21 @@ enforcement = "tier"
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("config.toml");
             std::fs::write(&path, &reloaded).unwrap();
-            let grpc = &initial.global.telemetry;
+            // A missing file of a listener that the edit removes is no reason
+            // to stop, before or after the coordinator answers.
+            let uds = initial.global.telemetry.grpc_uds.as_ref();
+            let listener: config::GrpcTcpListenerConfig = toml::from_str(&format!(
+                "address = \"127.0.0.1:0\"\ntoken_file = {:?}\nprincipal = {:?}\n",
+                dir.path().join("gone"),
+                uds.unwrap().principal.as_ref().unwrap(),
+            ))
+            .unwrap();
             let (peer_tx, _peer_rx) = mpsc::channel(4);
             let (fib_tx, mut fib_rx) = mpsc::channel(4);
             tokio::select! {
                 outcome = reload_config_recorded(
-                    path.to_str().unwrap(), &initial, grpc.grpc_tcp.as_ref(),
-                    grpc.grpc_uds.as_ref(), &peer_tx, Some(&fib_tx), Some(&apply), None,
+                    path.to_str().unwrap(), &initial, Some(&listener), uds, &peer_tx,
+                    Some(&fib_tx), Some(&apply), None,
                 ) => panic!("refused {refused}: the FIB keeps table 5000: {outcome:?}"),
                 command = fib_rx.recv() => assert!(command.is_some()),
             }

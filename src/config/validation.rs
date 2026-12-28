@@ -802,9 +802,10 @@ impl Config {
     }
 
     /// Validate without reading credential files: in-memory mutations that
-    /// preserve the accepted gRPC credentials, and configs that `validate` has
-    /// accepted before. Loads, reloads, and new config candidates must use
-    /// `validate` instead.
+    /// preserve the accepted gRPC credentials, configs that `validate` has
+    /// accepted before, and loaded candidates with settings pinned to the
+    /// running ones. Loading a config, also for a reload, must use `validate`
+    /// instead.
     pub(crate) fn validate_structure(&self) -> Result<(), ConfigError> {
         self.validate_inner(false)
     }
