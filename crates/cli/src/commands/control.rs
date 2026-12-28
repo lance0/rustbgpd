@@ -320,7 +320,7 @@ pub async fn shutdown(
     mutation_rpc(
         "Shutdown",
         MUTATION_RPC_TIMEOUT,
-        "`rbgp health`",
+        "the daemon log or its service status",
         client.shutdown(ShutdownRequest {
             reason: reason.unwrap_or_default(),
         }),

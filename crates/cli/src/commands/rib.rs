@@ -20,6 +20,7 @@ use crate::proto::{
     ListRoutesRequest, ListRtcRibRoutesRequest, ListVpnRibRoutesRequest, LookupBestPathRequest,
     Route, RtcRouteEntry, VpnRouteEntry,
 };
+use rustbgpctl::community::{JsonCommunities, from_text};
 use serde::Serialize;
 use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use std::collections::HashSet;
@@ -1034,7 +1035,7 @@ impl Serialize for JsonRtcRouteRef<'_> {
         map.serialize_entry("next_hop", &route.next_hop)?;
         map.serialize_entry("peer_address", &route.peer_address)?;
         map.serialize_entry("as_path", &route.as_path)?;
-        map.serialize_entry("communities", &route.communities)?;
+        map.serialize_entry("communities", &from_text(&route.communities))?;
         if route.path_id != 0 {
             map.serialize_entry("path_id", &route.path_id)?;
         }
@@ -1106,7 +1107,7 @@ impl Serialize for JsonLabeledRouteRef<'_> {
         map.serialize_entry("next_hop", &route.next_hop)?;
         map.serialize_entry("peer_address", &route.peer_address)?;
         map.serialize_entry("as_path", &route.as_path)?;
-        map.serialize_entry("communities", &route.communities)?;
+        map.serialize_entry("communities", &from_text(&route.communities))?;
         map.serialize_entry("extended_communities", &route.extended_communities)?;
         if route.path_id != 0 {
             map.serialize_entry("path_id", &route.path_id)?;
@@ -1167,7 +1168,7 @@ impl Serialize for JsonVpnRouteRef<'_> {
         map.serialize_entry("next_hop", &route.next_hop)?;
         map.serialize_entry("peer_address", &route.peer_address)?;
         map.serialize_entry("as_path", &route.as_path)?;
-        map.serialize_entry("communities", &route.communities)?;
+        map.serialize_entry("communities", &from_text(&route.communities))?;
         map.serialize_entry("extended_communities", &route.extended_communities)?;
         if let Some(view) = &route.prefix_sid {
             map.serialize_entry("prefix_sid", &output::prefix_sid_json(view))?;
@@ -1396,21 +1397,6 @@ impl Serialize for JsonRoutePrefix<'_> {
         S: Serializer,
     {
         serializer.collect_str(&format_args!("{}/{}", self.0.prefix, self.0.prefix_length))
-    }
-}
-
-struct JsonCommunities<'a>(&'a [u32]);
-
-impl Serialize for JsonCommunities<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-        for community in self.0 {
-            seq.serialize_element(&output::format_community(*community))?;
-        }
-        seq.end()
     }
 }
 
@@ -2552,7 +2538,7 @@ fn family_page_json<T: serde::Serialize>(
         "routes": rows,
         "total_count": total,
         "next_page_token": next,
-        "page_version": version.map(|v| serde_json::json!({ "epoch": v.epoch, "generation": v.generation })),
+        "page_version": output::page_version_json(version),
     })
 }
 
@@ -2932,8 +2918,8 @@ struct JsonRejectedRoute<'a> {
     next_hop: &'a str,
     #[serde(skip_serializing_if = "str::is_empty")]
     as_path: &'a str,
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    communities: &'a [u32],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    communities: Option<JsonCommunities<'a>>,
     // Retention truncates community lists under a per-entry byte
     // budget; a non-zero count means "…and N more" were dropped.
     #[serde(skip_serializing_if = "dropped_count_is_zero")]
@@ -3018,7 +3004,7 @@ fn rejected_routes_to_json(resp: &ListRejectedRoutesResponse) -> JsonRejectedRou
             reason_detail: &r.reason_detail,
             next_hop: &r.next_hop,
             as_path: &r.as_path,
-            communities: &r.communities,
+            communities: (!r.communities.is_empty()).then_some(JsonCommunities(&r.communities)),
             communities_dropped: r.communities_dropped,
             large_communities: &r.large_communities,
             large_communities_dropped: r.large_communities_dropped,
@@ -5266,7 +5252,7 @@ mod tests {
             peer_address: "fe80::2%eth0".into(),
             peer_interface: String::new(),
             as_path: vec![65001, 65002],
-            communities: vec!["NO_EXPORT".into(), "65001:8".into()],
+            communities: vec!["65535:65281".into(), "65001:8".into()],
             extended_communities: vec!["RT:65001:9".into(), "SoO:65002:10".into()],
             stale: true,
             llgr_stale: true,
@@ -5320,7 +5306,7 @@ mod tests {
             peer_address: "192.0.2.2".into(),
             peer_interface: String::new(),
             as_path: vec![65003, 65004],
-            communities: vec!["65003:1".into(), "NO_ADVERTISE".into()],
+            communities: vec!["65003:1".into(), "65535:65282".into()],
             extended_communities: vec!["RT:65003:2".into()],
             stale: true,
             llgr_stale: true,
@@ -5363,7 +5349,7 @@ mod tests {
             peer_address: "192.0.2.4".into(),
             peer_interface: String::new(),
             as_path: vec![65005, 65006],
-            communities: vec!["65005:4".into()],
+            communities: vec!["65535:0".into()],
             stale: true,
             llgr_stale: true,
             path_id: 20,
@@ -5371,7 +5357,7 @@ mod tests {
         let mut expected = serde_json::json!({
             "is_default": false, "origin_as": 65005, "route_target": "RT:65005:3", "prefix_len": 96,
             "next_hop": "192.0.2.3", "peer_address": "192.0.2.4", "as_path": [65005, 65006],
-            "communities": ["65005:4"], "stale": true, "llgr_stale": true, "path_id": 20
+            "communities": ["GRACEFUL_SHUTDOWN"], "stale": true, "llgr_stale": true, "path_id": 20
         });
         assert_eq!(
             serde_json::to_value(JsonRtcRouteRef(&route)).unwrap(),
@@ -5431,7 +5417,7 @@ mod tests {
                 "peer_address": "fe80::2%eth0", "retention_enabled": true, "capacity": 24,
                 "evictions_since_reset": u64::MAX, "rejected_routes": [{
                     "prefix": "2001:db8::/48", "path_id": 21, "reason": "policy", "reason_detail": "term denied",
-                    "next_hop": "2001:db8::1", "as_path": "65001 65002", "communities": [u32::MAX, 7],
+                    "next_hop": "2001:db8::1", "as_path": "65001 65002", "communities": ["65535:65535", "0:7"],
                     "large_communities": ["65001:2:3"], "communities_dropped": 22, "large_communities_dropped": 23,
                     "rpki_validation": "invalid", "aspa_validation": "unknown", "rejected_at_unix_ns": i64::MAX
                 }]

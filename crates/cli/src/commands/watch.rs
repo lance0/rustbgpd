@@ -550,7 +550,10 @@ impl Serialize for JsonEvpnRouteEntry<'_> {
                 + usize::from(route.llgr_stale),
         ))?;
         map.serialize_entry("as_path", &route.as_path)?;
-        map.serialize_entry("communities", &route.communities)?;
+        map.serialize_entry(
+            "communities",
+            &rustbgpctl::community::JsonCommunities(&route.communities),
+        )?;
         map.serialize_entry("esi", &route.esi)?;
         map.serialize_entry("ethernet_tag", &route.ethernet_tag)?;
         map.serialize_entry(
@@ -968,10 +971,23 @@ fn parse_optional_prefix_filter(
     Ok((addr.to_string(), length))
 }
 
-pub fn validate_events_watch_filter(
+/// The parsed filters of `events watch`.
+pub struct EventsWatchFilter {
+    categories: Vec<i32>,
+    event_types: Vec<i32>,
+    prefix: String,
+    prefix_length: u32,
+}
+
+/// Parse the filters of `events watch` and refuse a combination that no event
+/// can match. Needs no connection.
+pub fn events_watch_filter(
     categories: &[String],
     event_types: &[String],
-) -> Result<(), CliError> {
+    family: Option<i32>,
+    prefix: Option<String>,
+    backfill: u32,
+) -> Result<EventsWatchFilter, CliError> {
     let categories = categories
         .iter()
         .map(String::as_str)
@@ -982,7 +998,20 @@ pub fn validate_events_watch_filter(
         .map(String::as_str)
         .map(parse_bgp_event_type)
         .collect::<Result<Vec<_>, _>>()?;
-    validate_category_event_types(&categories, &event_types)
+    validate_category_event_types(&categories, &event_types)?;
+    if backfill > 0 && !wants_route_events(&categories, &event_types) {
+        return Err(CliError::Argument(
+            "--backfill requires a route-capable event stream".into(),
+        ));
+    }
+    validate_route_only_filters(&categories, &event_types, family, prefix.as_deref())?;
+    let (prefix, prefix_length) = parse_optional_prefix_filter(prefix, family)?;
+    Ok(EventsWatchFilter {
+        categories,
+        event_types,
+        prefix,
+        prefix_length,
+    })
 }
 
 fn validate_category_event_types(categories: &[i32], event_types: &[i32]) -> Result<(), CliError> {
@@ -1079,7 +1108,6 @@ pub async fn events_watch(
     connection: Connection,
     options: EventsWatchOptions,
 ) -> Result<(), CliError> {
-    validate_events_watch_filter(&options.categories, &options.event_types)?;
     let EventsWatchOptions {
         categories,
         neighbor,
@@ -1089,24 +1117,12 @@ pub async fn events_watch(
         backfill,
         json,
     } = options;
-
-    let categories = categories
-        .iter()
-        .map(String::as_str)
-        .map(parse_event_category)
-        .collect::<Result<Vec<_>, _>>()?;
-    let event_types = event_types
-        .iter()
-        .map(String::as_str)
-        .map(parse_bgp_event_type)
-        .collect::<Result<Vec<_>, _>>()?;
-    if backfill > 0 && !wants_route_events(&categories, &event_types) {
-        return Err(CliError::Argument(
-            "--backfill requires a route-capable event stream".into(),
-        ));
-    }
-    validate_route_only_filters(&categories, &event_types, family, prefix.as_deref())?;
-    let (prefix, prefix_length) = parse_optional_prefix_filter(prefix, family)?;
+    let EventsWatchFilter {
+        categories,
+        event_types,
+        prefix,
+        prefix_length,
+    } = events_watch_filter(&categories, &event_types, family, prefix, backfill)?;
 
     let mut client =
         EventServiceClient::with_interceptor(connection.channel(), connection.interceptor());
@@ -1172,18 +1188,10 @@ pub async fn events_watch(
     Ok(())
 }
 
-/// LAN-329 empty-state convention: JSON list output is never empty
-/// (`[]` parses where the non-empty NDJSON event lines also parse
-/// line-wise); human output names what was absent.
-fn write_empty_json_history(writer: &mut dyn std::io::Write) -> Result<(), CliError> {
-    output::write_serialized_json_line(writer, "[]")
-}
-
+/// A JSON history is one object per line, so an empty one prints nothing;
+/// human output names what was absent.
 fn print_empty_history(json: bool, what: &str) -> Result<(), CliError> {
-    if json {
-        let stdout = std::io::stdout();
-        write_empty_json_history(&mut stdout.lock())?;
-    } else {
+    if !json {
         outln!("No {what} events recorded")?;
     }
     Ok(())
@@ -1385,58 +1393,6 @@ mod tests {
     use prost::Message;
     use std::sync::atomic::Ordering;
 
-    #[test]
-    fn empty_json_history_preserves_exact_bytes() {
-        let mut bytes = Vec::new();
-        write_empty_json_history(&mut bytes).unwrap();
-        assert_eq!(bytes, b"[]\n");
-    }
-
-    struct FailAfter {
-        remaining: usize,
-    }
-
-    impl std::io::Write for FailAfter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if self.remaining == 0 {
-                return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
-            }
-            let written = bytes.len().min(self.remaining);
-            self.remaining -= written;
-            Ok(written)
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn empty_json_history_partial_broken_pipe_returns_io_error() {
-        let error = write_empty_json_history(&mut FailAfter { remaining: 1 }).unwrap_err();
-        assert!(
-            matches!(error, CliError::Io(ref error) if error.kind() == std::io::ErrorKind::BrokenPipe)
-        );
-    }
-
-    struct FlushFailure;
-
-    impl std::io::Write for FlushFailure {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Err(std::io::Error::other("flush failed"))
-        }
-    }
-
-    #[test]
-    fn empty_json_history_flush_failure_returns_io_error() {
-        let error = write_empty_json_history(&mut FlushFailure).unwrap_err();
-        assert!(matches!(error, CliError::Io(_)));
-    }
-
     #[tokio::test]
     async fn ordinary_watch_events_is_one_shot() {
         let watch_server = spawn_mock_server(None).await;
@@ -1487,7 +1443,7 @@ mod tests {
             "next_hop": route.next_hop,
             "peer_address": route.peer_address,
             "as_path": route.as_path,
-            "communities": route.communities,
+            "communities": route.communities.iter().map(|c| rustbgpctl::community::format(*c)).collect::<Vec<_>>(),
             "extended_communities": rustbgpctl::extcomm::strings(&route.extended_communities),
             "tunnel_type": route.tunnel_type,
         })
@@ -1880,7 +1836,7 @@ mod tests {
             rd: "65000:1".to_string(),
             mac: "aa:bb:cc:dd:ee:ff".to_string(),
             as_path: vec![65001, 65002],
-            communities: vec![100],
+            communities: vec![(65001 << 16) | 100, rustbgpd_wire::COMMUNITY_NO_EXPORT],
             extended_communities: vec![1],
             ..Default::default()
         };

@@ -398,7 +398,12 @@ behavior.
 As a one-time pre-freeze exception, `page_version.epoch` changed in place
 from a number to a decimal string in both plain `-j` and `--json-version 1`
 for these peer views. Like the extended-communities correction, this keeps
-all 64 bits exact in readers that use floating-point numbers.
+all 64 bits exact in readers that use floating-point numbers. The pages of
+`rbgp rib vpn`, `rbgp rib labeled`, `rbgp rib rtc` and `rbgp evpn best` later
+made the same change. Standard communities also took the one form of the route
+views, a well-known name or `ASN:value`, in `rbgp rib received PEER --rejected`,
+the VPN, labeled-unicast and RTC rows, and the `rbgp-ribdiff/1` report, where
+large communities became `global:data1:data2` strings.
 
 `RibService.ListBestEvpnRoutes` supplies the bounded selected Loc-RIB view.
 Base `rbgp evpn` prints the whole best table by walking every
@@ -531,7 +536,7 @@ actions `prefix-limits` and `replay-out`, and `flowspec` listings, `add` and
 `delete` also support version 2, but the inventory does not pin them.
 FlowSpec CLI commands and output remain outside v1.
 
-Other versioned formats include `rbgp-json/1.8` (`-j --json-version 1` on
+Other versioned formats include `rbgp-json/1.9` (`-j --json-version 1` on
 supported paths), `rbgp-rib/1.2` (explicit `--json-lines` accepted-unicast
 listings), `rbgp-ribdiff/1`, and `rbgp-ribsnap/2`. The RIB JSON-lines header
 declares `format: "rbgp-rib"` and `format_version: "1.2"`. Version 1.2 covers

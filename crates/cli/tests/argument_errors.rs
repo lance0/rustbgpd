@@ -29,6 +29,17 @@ fn parser_and_neighbor_usage_errors_exit_usage_before_transport() {
         vec!["neighbor", "fe80::1%"],
         vec!["neighbor", "fe80::1%eth0%eth1"],
         vec!["neighbor", "192.0.2.1%eth0"],
+        vec!["neighbor", "delete"],
+        vec!["summary", "refresh-out"],
+        vec![
+            "policy",
+            "test",
+            "p.rpol",
+            "--policy",
+            "p",
+            "--direction",
+            "both",
+        ],
     ] {
         let output = run(&args);
         assert_eq!(output.status.code(), Some(USAGE), "{args:?}: {output:?}");
@@ -81,6 +92,36 @@ fn semantic_argument_errors_keep_exit_one_before_transport() {
         (
             vec!["policy", "chain", "set-export", "--neighbor", "10.0.0.2"],
             "set-export requires",
+        ),
+        (
+            vec![
+                "events",
+                "watch",
+                "--category",
+                "session",
+                "--backfill",
+                "5",
+            ],
+            "--backfill requires a route-capable event stream",
+        ),
+        (
+            vec![
+                "events",
+                "watch",
+                "--category",
+                "session",
+                "--family",
+                "ipv4_unicast",
+            ],
+            "--family and --prefix require --category route",
+        ),
+        (
+            vec!["events", "watch", "--prefix", "not-a-prefix"],
+            "not-a-prefix",
+        ),
+        (
+            vec!["events", "--family", "ipv4_unicast", "watch"],
+            "put live/history filters after `events watch`",
         ),
     ] {
         let output = run(&args);

@@ -2054,10 +2054,11 @@ pub async fn set_graceful_shutdown(
     .await?;
     let scope = peer.as_deref().unwrap_or("all peers");
     let verb = if enabled { "enabled" } else { "cleared" };
-    output::print_result(
+    output::print_result_with(
         json,
         "set_graceful_shutdown",
         scope,
+        Some(("enabled", enabled.into())),
         &format!("GRACEFUL_SHUTDOWN advertise {verb} for {scope}"),
     )?;
     let status_cmd = match peer.as_deref() {

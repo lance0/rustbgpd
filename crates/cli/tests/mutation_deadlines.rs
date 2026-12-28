@@ -107,6 +107,11 @@ fn mutations_against_a_silent_daemon_report_an_unknown_outcome() {
             &["gshut", "--all", "--yes"][..],
             &["SetGracefulShutdown", apply, "`rbgp neighbor`"][..],
         ),
+        // A stopped daemon answers no `rbgp health`.
+        (
+            &["shutdown", "--yes"][..],
+            &["Shutdown", apply, "the daemon log or its service status"][..],
+        ),
         (
             &["config", "confirm", "maint-1"][..],
             &[

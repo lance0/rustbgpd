@@ -18,6 +18,7 @@ path = "src/main.rs"
 
 [dependencies]
 rustbgpd-api.workspace = true
+rustbgpd-policy.workspace = true
 rmcp.workspace = true
 # Same major as rmcp's own `schemars` requirement, so Cargo unifies both onto
 # one instance and rmcp's `Json<T>` trait bounds are satisfied by types derived

@@ -88,7 +88,7 @@ fn family_page_peer_errors_precede_endpoint_connection() {
     }
 }
 
-fn assert_page(value: &serde_json::Value, view: &str, neighbor: &str, epoch: serde_json::Value) {
+fn assert_page(value: &serde_json::Value, view: &str, neighbor: &str) {
     assert_eq!(value["view"], view);
     assert_eq!(value["neighbor"], neighbor);
     assert!(value["routes"].is_array());
@@ -96,7 +96,7 @@ fn assert_page(value: &serde_json::Value, view: &str, neighbor: &str, epoch: ser
     assert_eq!(value["next_page_token"], "next");
     assert_eq!(
         value["page_version"],
-        serde_json::json!({"epoch": epoch, "generation": 2})
+        serde_json::json!({"epoch": "17525444118365218156", "generation": 2})
     );
     let mut keys = value
         .as_object()
@@ -122,7 +122,7 @@ fn assert_page(value: &serde_json::Value, view: &str, neighbor: &str, epoch: ser
 async fn family_pages_preserve_output_and_source_identity_and_send_filters() {
     let server = test_support::spawn_mock_server(None).await;
     let version = Some(proto::RoutePageVersion {
-        epoch: 1,
+        epoch: 17_525_444_118_365_218_156,
         generation: 2,
     });
     *server.state.list_vpn_page_response.lock().await = proto::ListVpnRibRoutesResponse {
@@ -196,7 +196,7 @@ async fn family_pages_preserve_output_and_source_identity_and_send_filters() {
     );
     assert!(output.status.success(), "{output:?}");
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_page(&value, "advertised", "192.0.2.2", 1.into());
+    assert_page(&value, "advertised", "192.0.2.2");
     assert_eq!(value["routes"][0]["peer_address"], "192.0.2.1");
     let request = server
         .state
@@ -235,7 +235,7 @@ async fn family_pages_preserve_output_and_source_identity_and_send_filters() {
     );
     assert!(output.status.success(), "{output:?}");
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_page(&value, "received", "fe80::1%eth0", 1.into());
+    assert_page(&value, "received", "fe80::1%eth0");
     assert_eq!(value["routes"][0]["path_id"], 7);
     let request = server
         .state
@@ -275,7 +275,6 @@ async fn family_pages_preserve_output_and_source_identity_and_send_filters() {
         &serde_json::from_slice(&output.stdout).unwrap(),
         "received",
         "192.0.2.1",
-        1.into(),
     );
     let request = server
         .state
@@ -316,7 +315,6 @@ async fn family_pages_preserve_output_and_source_identity_and_send_filters() {
         &serde_json::from_slice(&output.stdout).unwrap(),
         "best",
         "192.0.2.1",
-        1.into(),
     );
     let request = server
         .state
@@ -923,7 +921,7 @@ async fn evpn_peer_pages_forward_raw_rd_and_mac_esi_vni_without_changing_json() 
         total_count: 2,
         next_page_token: "next".into(),
         page_version: Some(proto::RoutePageVersion {
-            epoch: 1,
+            epoch: 17_525_444_118_365_218_156,
             generation: 2,
         }),
     };
@@ -951,7 +949,7 @@ async fn evpn_peer_pages_forward_raw_rd_and_mac_esi_vni_without_changing_json() 
         );
         assert!(output.status.success(), "{output:?}");
         let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_page(&value, view, peer, "1".into());
+        assert_page(&value, view, peer);
         assert_eq!(value["routes"][0]["peer_address"], "192.0.2.1");
         let request = if view == "received" {
             server

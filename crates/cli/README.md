@@ -5,17 +5,34 @@ surface with human-readable and JSON output modes.
 
 Part of [rustbgpd](https://github.com/lance0/rustbgpd).
 
-Parser and usage errors, such as an unknown flag or malformed neighbor address,
-exit with code `64` (`EX_USAGE`) before connecting, so they never collide with a
-detailed code such as `2` for "changes present". Argument validation after parsing, such as
-an out-of-range `top --interval` or an empty policy-chain list, keeps exit code
-`1`, as do connection and execution failures and a declined confirmation
-prompt. The diff commands, `rbgp diff ...` and `rbgp config diff`, follow
-`diff`(1) instead: 0 no differences, 1 differences, 2 any of those errors.
-`rbgp config diff --history N` also exits 3 if the daemon rejects the
-rollback plan. Read the printed receipt for the reason.
-Commands with detailed exit codes document them in `--help`; those codes
-apply after parsing.
+## Exit codes
+
+| Command | Exit codes |
+|---|---|
+| Any command | `64` usage error: unknown flag or subcommand, missing or malformed argument, conflicting flags; reported before connecting |
+| Commands not listed below | `0` success / `1` any other error, including a declined confirmation |
+| `diff advertised`, `diff snapshots` | `0` no differences / `1` differences / `2` input not comparable, or error |
+| `diff snapshot from-mrt`, `from-bmp` | `0` snapshot written / `2` input refused, or error |
+| `config diff CANDIDATE` | `0` no changes / `1` changes / `2` error |
+| `config diff --history N` | the same, and `3` rollback rejected by the daemon |
+| `config plan` | `0` no changes / `1` error / `2` changes / `3` rejected by the daemon |
+| `config apply`, `config rollback` | `0` committed, or nothing to change / `1` error / `3` rejected by the daemon |
+| `config import` | `0` clean / `1` error / `2` written with warnings or skips / `3` refused, no BGP configuration found |
+| `reload` | `0` complete / `1` error or timeout / `2` partly applied / `3` rejected or failed |
+| `doctor` | `0` no red check / `1` error / `2` bundle written, a check is red |
+| `policy check` | `0` clean / `1` compile or file error / `2` failing test / `3` coverage too low / `4` denied lint |
+
+Some arguments are checked only after parsing, such as an address in `bfd show`
+or a combination of `rib` filters. Those errors use the command's error code,
+`1` or `2`, not `64`.
+
+With `--json`, a failed request leaves stdout empty and prints the error on
+stderr. A result document can still come with a nonzero exit code: the codes
+`2` and `3` above except a refused `config import`, `1` from the diff commands,
+`1` from `policy check`, `policy test` or `policy compare` when the policy does
+not compile, and `1` from `policy explain --direction import` without an answer
+(`cache_disabled` or `no_session`). A closed stdout, as in `rbgp rib | head`, ends the command with
+its error code and no message.
 
 `rbgp shutdown`, a global policy-chain change, and an all-peers `rbgp gshut`
 change every session at once. When stdin and stdout are both terminals, they
@@ -90,8 +107,8 @@ rbgp top          # live terminal dashboard
 
 Lightweight one-shot reads have a 30-second deadline for the complete RPC
 response, including its body, on TCP and Unix sockets. Each automatically
-fetched RIB page gets its own deadline. Config status and history use the
-same limit. Timeout errors name the RPC and its budget.
+fetched RIB page gets its own deadline. Config status, history and last-reload
+use the same limit. Timeout errors name the RPC and its budget.
 
 If a later page fails, human and ordinary JSON listings of best, accepted
 or advertised unicast routes print no routes. `--json-lines` keeps the rows
@@ -115,15 +132,21 @@ a 30-second limit on the whole doctor command. `rbgp config effective` uses
 the same allowance. For `--pre-upgrade`, the timestamps bracket separate
 observations. A passing result does not prevent a new transaction.
 
+`rbgp --json doctor` prints one object with `bundle`, `ok`, `checks[]` (`name`,
+`status`, `detail`) and `sections`; `--pre-upgrade` adds `pre_upgrade`. A closed
+stdout does not stop the bundle: `rbgp doctor | head` still writes it, prints
+its path on stderr and exits 1.
+
 Runtime-only mutations wait up to 11 minutes: neighbor session controls,
-`gshut`, route injection, EVPN runtime controls and `shutdown`. Peer-manager
-mutation waits have a 10-minute daemon-side bound. Route injection
-(unicast, EVPN and FlowSpec) waits directly on the RIB without a daemon-side
-bound, so its 11-minute limit bounds only the client's wait. Changes the
-daemon persists to its configuration wait up to 31 minutes: neighbors, dynamic-neighbor ranges,
-policies, neighbor sets, chains, peer groups and FIB tables. On expiry the
-command exits 1 with an outcome-unknown error that names a command to verify
-with. The daemon may still apply the change, so the CLI never retries it.
+`prepare-restart`, `gshut`, route injection, EVPN runtime controls and
+`shutdown`. Peer-manager mutation waits have a 10-minute daemon-side bound.
+Route injection (unicast, EVPN and FlowSpec) waits directly on the RIB without
+a daemon-side bound, so its 11-minute limit bounds only the client's wait.
+Changes the daemon persists to its configuration wait up to 31 minutes:
+neighbors, dynamic-neighbor ranges, policies, neighbor sets, chains, peer groups
+and FIB tables. On expiry the command exits 1 with an outcome-unknown error that
+says what to check. The daemon may still apply the change, so the CLI never
+retries it.
 
 `reload` sends SIGHUP to the daemon behind the local Unix socket through a
 pidfd (it needs permission to signal that process) and polls
@@ -145,7 +168,7 @@ outcome differs. Disconnecting requests cancellation of an unfinished dump,
 including one still encoding or writing. The daemon waits for active blocking
 work to stop and discards the temporary file before publication. A file already
 published is preserved. Check the `[mrt] output_dir` directory for a new file
-before triggering another.
+before triggering another. `--json` prints `{"file_path":"..."}`.
 
 Each config-transaction RPC waits up to 31 minutes, just past the daemon's
 30-minute operation bound: `config diff`, `plan`, `apply`, `confirm`, `abort`
@@ -158,8 +181,9 @@ timer, not a client wait.
 
 In `rbgp --json config status`, `pending` with `timeout_seconds` and
 `deadline_unix_seconds` both zero means the daemon is still applying the
-change. Wait for the confirmation window and verify the change before
-confirming. The confirmation ID alone does not mean the change took effect.
+change. Wait until the apply finishes and both values become nonzero, then
+verify the change and confirm within the window. The confirmation ID alone
+does not mean the change took effect.
 
 Advertised diff's aggregate deadline, TUI refresh limits and live watches
 retain their existing behavior.
@@ -205,6 +229,8 @@ rbgp config rollback <n>                    # restore history row n >= 1 (1 = th
 # never translated — skipped constructs are reported with line numbers
 # for hand-translation to .rpol). Exit codes: 0 clean, 1 error,
 # 2 translated with warnings/skips, 3 refused.
+# The report goes to stderr; with --json (requires --out) it is one JSON
+# object on stdout, and exit codes 1 and 3 leave stdout empty.
 rbgp config import <source> [--format bird|frr|gobgp] [--out <path>]
 ```
 
@@ -324,6 +350,7 @@ that field.
 |---|---|
 | `hold_time_seconds` | Smaller of the two OPEN hold times, in seconds; zero disables the hold timer and periodic KEEPALIVEs. |
 | `remote_router_id` | BGP Identifier from the peer's OPEN, in dotted-decimal notation; not its transport address. |
+| `local_address`, `keepalive_interval_seconds` | Local transport address and keepalive send interval of the Established session. Omitted for another session state and by older daemons. |
 | `peer_route_refresh`, `peer_enhanced_route_refresh`, `peer_extended_message` | Independent booleans: the peer advertised Route Refresh, Enhanced Route Refresh or Extended Message respectively in its OPEN. |
 | `outbound_max_message_bytes` | Send-side BGP message ceiling in bytes: 65535 if the peer advertised Extended Message, otherwise 4096. Not the receive limit. |
 | `graceful_restart.peer_families` | Peer-listed ordinary GR families that were negotiated and that rustbgpd can retain, in numeric AFI/SAFI order using configuration labels. With no such family the whole `graceful_restart` object is omitted, even for an LLGR-capable peer. |
@@ -344,6 +371,8 @@ that field.
 |---|---|
 | `primary_neighbor`, `comparison_neighbor` | The CLI echoes `ADDR` and `OTHER`, respectively, in their supplied spelling. These are not addresses returned or normalized by the API. |
 | `primary_membership`, `comparison_membership` | Live outbound membership of the corresponding peer. `grouped` means it uses shared staging (no group ID); a private path reports `policy_peer_context`, `add_path_send`, `per_client_best`, `orr_vantage`, `orf_installed`, `conditional_advertisement` or `slow_peer`. `unknown` means no live membership or an unspecified or unrecognized API value. Two `grouped` values alone do not imply a shared group; read `verdict`. |
+| `verdict` | Comparison outcome: `shared`, `separate`, `private`, or `unknown`. |
+| `differences` | Labels of the membership inputs that differ (`export_policy`, `session_kind`, `route_reflector_client`, `local_role`, `rfc1997_mode`, `negotiated_families`, `llgr_families`, `per_client_best`, or `unknown`). Omitted when the list is empty. |
 
 ### Routes, Policy, and Dataplane
 
@@ -416,11 +445,16 @@ rbgp fib-table list
 rbgp fib-table set edge --table-id 1000 --metric 200 --families ipv4_unicast,ipv6_unicast
 ```
 
+In `fib-table list --json`, `families: []` means both unicast families and an
+empty `allowed_*` list means every peer or group.
+
 `drop` means `rate=0`. To rate-limit a rule instead, repeat the add with
 the same family and match components and replace `--action drop` with
 `--action rate=1000` (bytes per second). To undo that change, repeat the
 original add. Only `redirect` may repeat within a rule. For both sampling
-and terminal behavior, use `--action sample,terminal`.
+and terminal behavior, use `--action sample,terminal`. Listings can also show
+`redirect-to-ip=<addr>` and `copy-to-ip=<addr>`, which `--action` does not
+accept.
 
 For `tcp-flags` and `fragment`, `/any` tests whether at least one masked bit
 is set. `tcp-flags=0x0012/any` matches SYN or ACK, including both. `/match`
@@ -429,9 +463,10 @@ matches neither. Older daemons reject `/any` and list any-bit masks without
 a suffix. Don't replay those bare masks as input: they would require all bits.
 
 Quote a listed match containing spaces, for example `--match "port>=1024 & <=65535"`,
-and repeat the flag for several components. Two cases don't paste back:
-the text omits nonzero IPv6 prefix offsets, and the API rejects always-false
-numeric comparisons such as `?6` on input.
+and repeat the flag for several components, in the listed order. Three cases
+don't paste back: the text omits nonzero IPv6 prefix offsets, `--match` rejects
+an `unknown=...` component, and the API rejects always-false numeric comparisons
+such as `?6` on input.
 
 `rbgp --json flowspec` includes `extended_communities` as
 [extended-community strings](#extended-communities-in-json) in response order,
@@ -564,14 +599,20 @@ WARNING: 3 older rejected route(s) were evicted since session reset; this listin
 WARNING: rejected-route eviction count is unavailable from this daemon; listing completeness is unknown
 ```
 
+These warnings go to stdout, after the table. `--json` prints
+`retention_enabled`, `capacity`, `evictions_since_reset` and `rejected_routes[]`;
+its rows write communities as the route views do. The view takes no family,
+prefix, attribute or `--limit` filter.
+
 `rib received <addr> --pre-policy` lists the IPv4 and IPv6 unicast routes a
 neighbor's session keeps from before import policy, with `accepted` or
 `rejected` for each. It accepts `--family` and `--limit`. Human output prints
 each page as it arrives. If a later page fails, the command exits 1 and warns
 on stderr that the listing is incomplete. Discard the rows and run it again.
 `--json` prints nothing on a page failure. On success, check the closing
-summary for retention gaps, a missing End-of-RIB or more rows beyond the
-limit. For a gap, it names the command or wait that completes the listing. See
+summary, or `families[]` and `truncated` in JSON, for retention gaps, a missing
+End-of-RIB or more rows beyond the limit. For a gap, it names the command or
+wait that completes the listing. See
 [the API reference](../../docs/reference/api.md#list-a-peers-pre-policy-routes).
 
 JSON output exposes `evictions_since_reset`: zero means no eviction has occurred
@@ -582,9 +623,10 @@ normal output from a current server.
 
 `policy explain` and `policy stats` require `--direction`; neither has a
 default. `policy stats --allow-partial` applies only to fleet `import`/`both`
-reads (it conflicts with `--neighbor`): rows from sessions that exit during the
-read are dropped and their addresses listed in `incomplete_peer_addresses`,
-scoped (`fe80::1%eth0`) for a link-local neighbor.
+reads (it conflicts with `--neighbor`, and the daemon rejects it with
+`--direction export`): rows from sessions that exit during the read are
+dropped and their addresses listed in `incomplete_peer_addresses`, scoped
+(`fe80::1%eth0`) for a link-local neighbor.
 Without it, such a request fails whole. `policy explain --direction import` requires the daemon's
 import-decision cache, which is opt-in: set `[policy.explain] enabled = true` in the daemon config. On a
 stock daemon the command exits nonzero with that hint. `--direction export`
@@ -593,6 +635,11 @@ same verb; it needs no configuration and does not take `--path-id` (use the
 `rib advertised --explain --source-peer/--source-path-id` flags for Add-Path
 source selection).
 
+With `--json`, an import explanation without an answer (`cache_disabled` or
+`no_session`) prints its document and exits 1. `not_seen` is an answer and exits
+0; with a `null` `evictions_since_reset`, from an older daemon, it can also mean
+that the decision was evicted.
+
 `--count` applies the same family, prefix, longer-prefix, origin-ASN, exact
 AS-path membership, standard-community, large-community, RPKI-verdict, and
 ASPA-verdict filters as the corresponding best, received, or advertised route
@@ -600,7 +647,7 @@ listing. It makes exactly one request and transfers at most one route row,
 rendering `Total matching routes: N` or `{"total_count":N}` with `--json`. A
 filtered count still scans the matching backend view to compute the exact
 total; `--count` bounds response transfer, not server-side query work. It
-cannot be combined with the rejected-route or explain views.
+cannot be combined with the rejected-route, pre-policy, or explain views.
 
 `rib lookup <IP|CIDR>` performs one atomic longest-prefix-match query against
 the global IPv4/IPv6 Loc-RIB. A bare address is queried as `/32` or `/128`; a
@@ -629,12 +676,13 @@ inspection filter only sees path forms already represented in the RIB.
 page cap. Human output says whether it is showing the first N of the exact
 matching total and prints `Next page token: <token>` when more routes match.
 JSON uses
-`{"routes": [...], "returned_count": N, "total_count": T, "complete": false, "next_page_token": "<token>"}`;
-the token is empty when `complete` is true. Pass it back with
-`--page-token <token>` and the same view, output mode, `--limit` and filters
-for the next page. `--page-token` requires `--limit`; it works with human,
-`--json`, and `--json-lines` output (the JSON-lines `end` record carries
-`next_page_token`).
+`{"routes": [...], "returned_count": N, "total_count": T, "complete": false, "next_page_token": "<token>", "releasing_families": []}`;
+the token is empty when `complete` is true. `releasing_families` lists the
+families whose startup selection is still being published; an older daemon does
+not report it. Pass the token back with `--page-token <token>` and the same view,
+`--limit` and filters for the next page. A token from human output does not
+continue a `--json` or `--json-lines` walk, nor the reverse. `--page-token`
+requires `--limit` (the JSON-lines `end` record carries `next_page_token`).
 
 Human output walks the live table (the API's `live_paging`): routes changing
 during the walk do not stop it. A row present for the whole walk is printed
@@ -743,16 +791,9 @@ the flag and always includes the raw `received_at_epoch_seconds` field.
 
 ### Policy check as a CI and editor gate
 
-`rbgp policy check FILE` runs offline. Its exit codes, in precedence order:
-
-| Exit | Meaning |
-|------|---------|
-| 0 | Clean: compiles, every test passes, and no requested gate failed |
-| 1 | Compile diagnostics, an unreadable file, or a failed output write |
-| 2 | A failing test, or no `test` block at all under `--fail-on-empty` |
-| 3 | Coverage below `--coverage-min` or `--coverage-matched-min` |
-| 4 | A lint selected by `--deny-lints` |
-| 64 | An argument error, which exits before the file loads |
+`rbgp policy check FILE` runs offline. If several of its [exit codes](#exit-codes)
+apply, the lowest nonzero one wins. Code 1 includes a failed output write. Code 2
+includes a file without any `test` block under `--fail-on-empty`.
 
 Every check computes the static lints. Their stable names are `unused-set`,
 `unused-dataset`, `unused-fn`, `unreachable-term`, `unreachable-branch`,
@@ -772,7 +813,9 @@ counts tests in the file and every module it imports.
 prints none). Consumers should check `format` and the major version and ignore
 unknown fields; additive fields increment the minor version. Version 2.0
 removed the `diagnostics` string array; read the compile errors from
-`findings`.
+`findings`. With `--list-deps`, `-j` instead prints
+`{"file":"...","modules":[{"path":"...","sha256":"...","imports":[...]}]}` and
+runs no tests or coverage.
 
 | Key | Type | Meaning |
 |-----|------|---------|
@@ -824,8 +867,10 @@ rbgp evpn best --mac 00:11:22:33:44:55 --esi 00:01:02:03:04:05:06:07:08:09 --vni
 Pages default to 100 rows, accept `--page-token` and cap `--limit` at 1000.
 Restart with an empty token after a table-change error. JSON pages include
 view, neighbor, routes, total count, next token and version; existing unpaged
-commands keep their arrays. Received rows are retained accepted post-policy
-input; advertised rows are local export state and keep their source peer.
+commands keep their arrays. `page_version.epoch` is a decimal string, which keeps
+all 64 bits exact; `page_version.generation` is a number. Received rows are
+retained accepted post-policy input; advertised rows are local export state and
+keep their source peer.
 VPN and labeled `--prefix` filters use a canonical CIDR, match exactly by
 default, and include more specific routes with `--longer`. On best views,
 `--neighbor` filters the winning route's source; received and advertised views
@@ -871,6 +916,7 @@ with the same peer and filters for the next page. The walk follows the live
 table. If an older daemon returns `ABORTED`, restart without a token.
 JSON returns `view`, `neighbor`, `routes`,
 `total_count`, `next_page_token`, and `page_version`.
+`page_version` is `null` when an older daemon omits it.
 Best and peer pages accept the same `--mac`, `--esi`, and `--vni` filters.
 Peer queries require the daemon to acknowledge these filters and fail before
 printing rows or counts if an older daemon ignores them. Unfiltered peer
@@ -965,6 +1011,11 @@ rbgp man                # man page (roff) on stdout: rbgp man | man -l -
 `vantages[].peers` with `--json`, using the scoped neighbor label
 (`fe80::1%eth0`) for a link-local neighbor and the bare address otherwise.
 
+With `--json`, `events`, its history subcommands, `events watch` and `watch`
+print one object per line, and nothing when there is no event. `events` and `watch`
+name route events `added`, `withdrawn`, `best_changed` and `policy_filtered`;
+`events watch` prefixes these names with `route_`.
+
 `events watch` is one-shot: it ends with the stream and does not replay events
 missed while disconnected. A collector that needs to resynchronize after a
 reconnect restarts the watch first, then re-reads current state and reconciles
@@ -977,7 +1028,7 @@ gNMI `Subscribe` does both in order, sending a full snapshot before changes.
 Human event lines print timestamps as RFC 3339 UTC, the format `config history`
 uses. JSON event records carry `timestamp`, decimal Unix seconds as a string,
 and the same instant as the number `timestamp_unix_seconds`; both are the
-event's millisecond API time truncated to whole seconds, and
+event's millisecond API time rounded down to whole seconds, and
 `timestamp_unix_seconds` is `null` for a time before the Unix epoch. Session
 events report `old_state` and `new_state` in the FSM's snake_case vocabulary
 (`idle`, `connect`, `active`, `open_sent`, `open_confirm`, `established`),
@@ -1012,6 +1063,10 @@ inventory is:
 | Topology and ORR | Complete node, link, vantage and input-diagnostic records |
 | EVPN routes, pages, explanations and runtime views | Route selectors, nested export decisions, instances, netdevs, nexthops, Ethernet Segments, VRFs and mutation receipts |
 | Configuration plan, apply, status, confirm, abort, history, rollback and last reload | Nested diffs, update-group impact, confirmation and history eligibility; the latest SIGHUP receipt preserves timing, outcome, route, closed failure fields, bounded applied/unapplied effects and pending restart-required fields; effective config preserves the TOML document, including unknown keys |
+
+Standard communities are strings in every view: the well-known name, such as
+`NO_EXPORT` or `BLACKHOLE`, or `ASN:value`. Large communities are
+`global:data1:data2` strings.
 
 #### Extended communities in JSON
 
@@ -1056,9 +1111,15 @@ reports none). Explain views preserve their existing outer identity and
 outcome-dependent null/omitted fields. Rejected
 routes retain formatted prefix identity without a separate `afi_safi` key.
 
-Mutation acknowledgments reuse the common result document. Effective-config
-TOML, derived diagnostic counts, and existing local/streaming/named formats have
-their own checks rather than a claim of one JSON key per protobuf field.
+Most mutations print `{"ok":true,"action":"...","target":"..."}`. Some add
+fields: route and FlowSpec changes `outcome`, `refresh-out` and `replay-out`
+`scheduled`, `gshut` `enabled`, and `peer-group attach` `peer_group`. FlowSpec and
+EVPN route changes leave `target` empty. `evpn es drain`, `evpn
+clear-duplicate-mac` and `fib-table set` or `delete` print their own object.
+Fields named `*_unix_ns` are numbers above 2^53, which some JSON readers round.
+Effective-config TOML, derived diagnostic counts, and existing
+local/streaming/named formats have their own checks rather than a claim of one
+JSON key per protobuf field.
 Doctor remains a separate redacted support-bundle format: its version-2 manifest,
 section availability, daemon provenance, diagnostic report, and secret redaction
 are checked by its bundle tests. Its selected support snapshots and derived
@@ -1074,9 +1135,9 @@ Use `rbgp -j --json-version 2 neighbor` for a versioned neighbor document:
 `summary` and neighbor actions too. Version 1 is refused on these commands
 because `prefixes_sent` now accepts `null`. Use `--json-version 2` for
 `flowspec` listings too: it reports `rbgp-json/2.0` and omits the legacy
-`components` field; `--json-version 1` remains available at 1.8 and keeps
+`components` field; `--json-version 1` remains available at 1.9 and keeps
 `components`. Other supported commands still use `--json-version 1` and report
-version 1.8. In either version, `data` contains the plain `-j` result,
+version 1.9. In either version, `data` contains the plain `-j` result,
 including empty arrays and bounded-list metadata, except that FlowSpec version
 2 omits `components`.
 The version describes the CLI JSON representation, not the daemon version.
@@ -1108,6 +1169,12 @@ reporting whether the samples stopped at the size limit. `policy compare` also
 gains `direction`, `path_id` on each route sample, and
 `families_without_end_of_rib`, which is omitted when empty. The new
 `rib received PEER --pre-policy` document is part of version 1.8 too.
+Version 1.9 adds `enabled` to the `gshut` result and `peer_group` to that of
+`peer-group attach`. Before the 1.0 freeze, some values also changed in place, in
+plain `-j` and in version 1. `page_version.epoch` of `rib vpn`, `rib labeled`,
+`rib rtc` and `evpn best`, and `communities` of `rib received PEER --rejected`,
+are strings instead of numbers. `rib vpn`, `rib labeled` and `rib rtc` print
+well-known communities by name.
 Version 2.0 omits `components` from `flowspec` rows (selected, received, and
 advertised), leaving `component_details`, and lets `neighbor` and `summary`
 report `rib_status` with a nullable `prefixes_sent`.
@@ -1118,8 +1185,8 @@ their types, or reusing their meaning requires a new major version. Existing
 optional fields remain optional, and neither object key order nor whitespace is
 part of the contract. The envelope does not promise that the daemon supports a
 feature, widen an alpha feature's operational support, or add fields absent from
-the existing curated projection. RPC failures produce no document; commands with
-detailed exit codes still print their result when that contract calls for one.
+the existing curated projection. RPC failures produce no document; see
+[Exit codes](#exit-codes) for the nonzero codes that come with one.
 
 Version 1 supports `global`, `bfd`, `rpki`, `rib`, `topology`, `orr`,
 `flowspec`, `evpn`, `health`, `reload`, `shutdown`, `gshut`, `neighbor-set`, `peer-group`,
@@ -1132,10 +1199,10 @@ side effects.
 local conversion tools retain their separate contracts.
 
 Most data-oriented commands support `--json` for machine-parseable output.
-Commands with fixed formats, such as `metrics`, `completions`, and `top`, keep
-their command-specific output. `--no-color` (or `NO_COLOR=1`) disables colored
-text output where color is used, and colors auto-disable when output is piped to
-a non-TTY.
+Commands with fixed formats, such as `metrics`, `completions`, `policy fmt` and
+`top`, keep their command-specific output and warn on stderr that `--json` has no
+effect. `--no-color` (or `NO_COLOR=1`) disables colored text output where color is
+used, and colors auto-disable when output is piped to a non-TTY.
 
 ## Familiar command map
 

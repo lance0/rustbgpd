@@ -10,6 +10,7 @@
 /// Policy engine core — match, modify, and filter routes.
 pub mod engine;
 
+pub mod community;
 pub mod compile;
 pub mod datasets;
 pub mod extcomm;

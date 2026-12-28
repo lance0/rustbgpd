@@ -29,6 +29,7 @@ macro_rules! report_stderr {
     }};
 }
 
+pub mod community;
 pub mod extcomm;
 pub mod importer;
 pub mod ribdiff;

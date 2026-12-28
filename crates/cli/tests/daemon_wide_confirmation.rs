@@ -253,3 +253,33 @@ async fn empty_scope_neighbor_is_a_usage_error_before_transport() {
             .is_none()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mutation_json_says_what_changed() {
+    let server = test_support::spawn_mock_server(None).await;
+    let neighbor = "10.0.0.2";
+    for (args, expected) in [
+        (
+            vec!["gshut", "--all"],
+            serde_json::json!({"ok": true, "action": "set_graceful_shutdown",
+                "target": "all peers", "enabled": true}),
+        ),
+        (
+            vec!["gshut", "--neighbor", neighbor, "--clear"],
+            serde_json::json!({"ok": true, "action": "set_graceful_shutdown",
+                "target": neighbor, "enabled": false}),
+        ),
+        (
+            vec!["peer-group", "attach", neighbor, "--group", "transit"],
+            serde_json::json!({"ok": true, "action": "attach_peer_group",
+                "target": neighbor, "peer_group": "transit"}),
+        ),
+    ] {
+        let output = rbgp(&server.addr, &[&["--json"][..], &args].concat());
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+            expected
+        );
+    }
+}

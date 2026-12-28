@@ -77,7 +77,7 @@ capture requirements.
 | 0 | Both inputs complete, no semantic differences |
 | 1 | Both inputs complete, differences found (listed in the report) |
 | 2 | Incomplete / malformed / stale / mixed-generation / unsupported / over-limit input, or an operational error — equality refused |
-| 64 | Parser or usage error, such as an unknown flag or a missing argument — nothing was compared |
+| 64 | Parser or usage error, such as an unknown flag or a missing argument — nothing was compared. An invalid `--neighbor` or `--family` exits `2` |
 
 ## Live comparison flags
 
@@ -347,9 +347,9 @@ feed and convert it with `rbgp diff snapshot from-bmp`.
 
 Five adapters turn an incumbent's own output into `rbgp-ribsnap/2`
 NDJSON. Each is a versioned contract: the header's `source` field is
-`<adapter>/<contract-version> view=adj-rib-out-capture [label]`, so a
-report always names which adapter (and which of its revisions) produced
-the incumbent side. Common rules:
+`<adapter>/<contract-version> view=adj-rib-out-capture [label]`, with
+`view=adj-rib-out-post-policy` for `from-bmp`, so a report always names which
+adapter (and which of its revisions) produced the incumbent side. Common rules:
 
 - **Completeness** is the counted trailer, written only after the whole
   input converts; any parse failure exits 2 with nothing on stdout, so a
@@ -540,6 +540,6 @@ choices for `diff advertised` and is empty for `diff snapshots`. Only
 | `entries[].incumbent_paths` | Paths for this peer, family and NLRI in the incumbent snapshot (first file for `diff snapshots`); `[]` for `rustbgpd_only`. |
 | `entries[].rustbgpd_paths` | Paths for the same key in the live advertised view or the second snapshot (the CLI does not verify its producer); `[]` for `incumbent_only`. |
 
-Both path arrays group identical normalized `attrs`. Each group's `count` includes every occurrence; `path_ids` lists only observed IDs, sorted and local to that source. Missing IDs do not reduce `count`, and different IDs alone do not create a diff entry.
+The report writes communities as [the other JSON views](../../crates/cli/README.md#extended-communities-in-json) do: `65000:1` or a well-known name, and `65000:1:1` for a large community. Both path arrays group identical normalized `attrs`. Each group's `count` includes every occurrence; `path_ids` lists only observed IDs, sorted and local to that source. Missing IDs do not reduce `count`, and different IDs alone do not create a diff entry.
 
 Output is deterministic — byte-identical across runs over identical inputs.

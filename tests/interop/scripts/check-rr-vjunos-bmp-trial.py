@@ -31,7 +31,6 @@ ORIGINATORS = {1: ("10.97.0.20", "2001:db8:97::20", "192.0.2.20"),
                2: ("10.97.0.21", "2001:db8:97::21", "192.0.2.21")}
 INCUMBENT_CLUSTER, CHANGED_CLUSTER = "192.0.2.1", "192.0.2.2"
 MARK = "65000:9999"  # the negative control's added community
-MARK_VALUE = 65000 << 16 | 9999
 MARK_PREFIX = V4[2]  # one row in the single-row churn negative control
 WITHDRAW_CASES = {("ipv4", i) for i in (0, 1, 4, 5, 8, 12)} | {
     ("ipv6", i) for i in (0, 1, 4, 5, 8, 12)
@@ -266,7 +265,7 @@ def report(data, kind, state="baseline"):
         deltas = entry["attribute_deltas"]
         require(len(deltas) == 1 and deltas[0]["attribute"] == "communities", "delta is not communities-only")
         incumbent, rustbgpd = deltas[0]["incumbent"], deltas[0]["rustbgpd"]
-        require(MARK_VALUE not in incumbent and sorted(rustbgpd) == sorted(incumbent + [MARK_VALUE]),
+        require(MARK not in incumbent and sorted(rustbgpd) == sorted(incumbent + [MARK]),
                 "communities change is not exactly the added mark")
         return {"verdict": data["verdict"], **totals, "row": MARK_PREFIX}
     require(state == "baseline", "legacy cluster/community controls only run at baseline")
@@ -288,7 +287,7 @@ def report(data, kind, state="baseline"):
         else:
             require(len(deltas) == 1 and deltas[0]["attribute"] == "communities", "delta is not communities-only")
             incumbent, rustbgpd = deltas[0]["incumbent"], deltas[0]["rustbgpd"]
-            require(MARK_VALUE not in incumbent and sorted(rustbgpd) == sorted(incumbent + [MARK_VALUE]),
+            require(MARK not in incumbent and sorted(rustbgpd) == sorted(incumbent + [MARK]),
                     "communities change is not exactly the added mark")
     return {"verdict": data["verdict"], **totals}
 
@@ -483,14 +482,14 @@ def self_test():
                                                   "rustbgpd": unknown(CHANGED_CLUSTER)}]}] * ROUTES}
     report(cluster, "cluster")
     community = {"schema": "rbgp-ribdiff/1", "verdict": "divergent", "summaries": summary(attribute_changed=ROUTES),
-                 "entries": [{"attribute_deltas": [{"attribute": "communities", "incumbent": [1, 2],
-                                                    "rustbgpd": [1, 2, MARK_VALUE]}]}] * ROUTES}
+                 "entries": [{"attribute_deltas": [{"attribute": "communities", "incumbent": ["65000:1", "65000:2"],
+                                                    "rustbgpd": ["65000:1", "65000:2", MARK]}]}] * ROUTES}
     report(community, "community")
     extra = json.loads(json.dumps(cluster))
     extra["entries"][0]["attribute_deltas"].append({"attribute": "med", "incumbent": 1, "rustbgpd": 2})
     partial = dict(cluster, summaries=summary(matched=1, attribute_changed=ROUTES - 1))
     wrong_mark = json.loads(json.dumps(community))
-    wrong_mark["entries"][0]["attribute_deltas"][0]["rustbgpd"] = [1, 2, MARK_VALUE + 1]
+    wrong_mark["entries"][0]["attribute_deltas"][0]["rustbgpd"] = ["65000:1", "65000:2", "65000:10000"]
     listed = dict(cluster, entries=cluster["entries"][1:])
     for broken, kind in [(extra, "cluster"), (partial, "cluster"), (listed, "cluster"), (wrong_mark, "community"),
                          (cluster, "community")]:
@@ -506,8 +505,8 @@ def self_test():
         "entries": [{
             "class": "attribute_changed",
             "nlri": {"type": "prefix", "addr": "198.18.2.0", "len": 24},
-            "attribute_deltas": [{"attribute": "communities", "incumbent": [1, 2],
-                                  "rustbgpd": [1, 2, MARK_VALUE]}],
+            "attribute_deltas": [{"attribute": "communities", "incumbent": ["65000:1", "65000:2"],
+                                  "rustbgpd": ["65000:1", "65000:2", MARK]}],
         }],
     }
     report(row, "churn-mark", "withdrawn")

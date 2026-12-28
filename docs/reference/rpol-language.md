@@ -2469,9 +2469,9 @@ philosophy), so multi-file policy repos never drift.
 `rbgp policy fmt --check FILE...` rewrites nothing and exits 1 with a
 diff when any file is not canonically formatted — the CI mode. `-`
 reads stdin and writes the formatted source to stdout (editor
-integration). Exit codes: `0` all files clean/formatted, `1` a
-`--check` difference or an error (unreadable file, or syntax errors —
-broken files are refused, never rewritten).
+integration); with `--check` it writes neither source nor diff. Exit codes:
+`0` all files clean/formatted, `1` a `--check` difference or an error
+(unreadable file, or syntax errors — broken files are refused, never rewritten).
 
 The canonical style:
 
