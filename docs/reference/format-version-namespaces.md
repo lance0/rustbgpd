@@ -38,7 +38,9 @@ Keep a reader while any supported upgrade source can still leave that format
 on disk. A release that writes only the new format can still leave an older
 file untouched across restarts. Before v1.0, the supported upgrade sources
 are the previous two minor releases. For v1.0, the supported source is the
-last 0.x release.
+last 0.x release. Within 1.x, keep every reader for the
+[state files that the contract lists](v1-stable-contract.md#on-disk-runtime-state):
+any older 1.x release can have written them.
 
 ## Why the compatibility behaviors differ
 

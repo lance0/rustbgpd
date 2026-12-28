@@ -31,7 +31,7 @@ for affected operators and needs migration guidance.
 
 | Classification | Role / family | Supported boundary |
 |---|---|---|
-| **Stable** | `route-server-unicast` — IPv4/IPv6 unicast route server | Control-plane route-server operation, RFC 7947 transparency, Add-Path and proven per-client-best path-hiding mitigation, RPKI/ASPA policy, Roles/OTC, policy explain/test/stats, and the inventoried management/observability surfaces. |
+| **Stable** | `route-server-unicast` — IPv4/IPv6 unicast route server | Control-plane route-server operation, [RFC 7947 transparency](#route-server-attribute-handling), Add-Path and proven per-client-best path-hiding mitigation, RPKI/ASPA policy, Roles/OTC, policy explain/test/stats, and the inventoried management/observability surfaces. |
 | **Stable** | `route-reflector-unicast` — IPv4/IPv6 unicast route reflector | Control-plane reflection, Add-Path where negotiated, ORR where configured, policy, and the inventoried management/observability surfaces. |
 | **Scoped RR-only** | `route-reflector-bgp-ls` — BGP-LS / BGP-LS VPN | Receive, reflect, query, and ORR topology input. No local topology origination or general link-state controller promise. |
 | **Scoped RR-only** | `route-reflector-l3vpn` — VPNv4/VPNv6 | Single-label reflection and controller-feed use only. No PE VRF import, CE attachment, MPLS forwarding, or dataplane programming promise. |
@@ -61,6 +61,28 @@ reads: a listed or fetched neighbor reports its interface in
 Configuring an interface-only neighbor (`Neighbor.interface` in TOML, or
 `NeighborConfig.interface` in an `AddNeighbor` request) and the Router
 Advertisement discovery and binding lifecycle remain alpha.
+
+### Route-server attribute handling
+
+For the `route-server-unicast` role, RFC 7947 transparency means the following
+for an IPv4 or IPv6 unicast route between two neighbors with
+`route_server_client = true`. Your own policies can still change attributes, and
+Graceful Shutdown and long-lived graceful restart add their communities.
+
+| Attribute | What the member receives | Pinned by |
+|---|---|---|
+| Next hop | The received IPv4 or global IPv6 next hop, including an IPv6 next hop for an IPv4 route (RFC 8950). A link-local companion address is [forwarded only on its own link](rfc-notes.md#3--mp_reach_nlri-type-14). | `route_server_client_ebgp_preserves_next_hop`, `route_server_client_ipv6_preserves_next_hop`, `route_server_client_extended_nexthop_preserves_ipv6_next_hop` |
+| `AS_PATH` | As received. The route server does not add its own ASN or remove private ASNs. A member can ask for its own ASN to be prepended with a control community. | `route_server_client_ebgp_does_not_prepend_asn`, `route_server_client_ebgp_does_not_synthesize_as_path`, `route_server_skipped`, `prepend_toward_target_asn_only` |
+| `MULTI_EXIT_DISC` | As received. | `export_med_depends_on_session_origin_and_outbound_policy` |
+| Ordinary standard, extended and large communities | Kept, including non-transitive extended communities and the origin validation state. | `control_communities_steer_per_target_announcement_and_scrub`, `non_transitive_extended_communities_preserve_on_exempt_or_opted_in_export`, `origin_validation_state_controls_keep_the_community` |
+| [Control communities](configuration.md#route-server-control-communities-rfc-7947-232--rfc-8195-rs_control_communities) | Removed. With `rs_control_communities = false` for the receiving member they have no effect and are kept. | `control_communities_steer_per_target_announcement_and_scrub` |
+| `ORIGINATOR_ID`, `CLUSTER_LIST` | Removed, as toward every eBGP neighbor. | `classic_export_strips_rr_attrs_only_for_ebgp` |
+| `LOCAL_PREF` | Removed, as toward every eBGP neighbor. | `route_server_client_still_strips_local_pref` |
+| `ONLY_TO_CUSTOMER` | Kept. With `local_role = "route_server"`, a route without it gets the route server's ASN (RFC 9234). | `otc_egress_preserves_existing_otc`, `otc_egress_adds_local_asn_for_provider_peer_and_route_server` |
+
+This table covers what a sent route carries. Whether a well-known community
+stops the route is a separate rule; see
+[RFC 1997](rfc-notes.md#rfc-1997--well-known-community-export-coverage).
 
 ### FlowSpec controller boundary
 
@@ -599,6 +621,13 @@ reviewed 0.x correctness change that narrows accepted configuration is
 classified as breaking for the upgrade, with a CHANGELOG entry, migration
 guidance, and a check against the new binary. The consecutive-release fixture
 chain advances during release preparation.
+
+There is one exception within 1.x: a security fix may break an inventoried
+surface if no compatible change can remove the vulnerability. The break is then
+limited to what the fix needs, and the security advisory and the CHANGELOG give
+the migration steps. Every other breaking change waits for a new major version,
+also when it corrects a fault.
+
 Migration compatibility covers the current and immediately previous minor
 release. Security fixes support the latest 1.x release; that is a separate
 promise and does not extend migration compatibility into security support.
@@ -635,11 +664,33 @@ The [stability guide](stability.md) lists which surfaces are alpha.
 
 Files under `runtime_state_dir` and the commit-confirm locator beside the
 launch config are outside the inventoried v1 surface. No inventory digest pins
-their formats, and the migration window above covers configuration and the
-inventoried surfaces, not these files. The
+their formats: a 1.x release may change one if it still reads what older 1.x
+releases wrote, as promised below. The
 [persistent-state table](../how-to/deployment.md#persistent-state-on-disk)
 lists every file, and [Format and version namespaces](format-version-namespaces.md)
-lists each file's version marker and reader behavior. What holds today:
+lists each file's version marker and reader behavior.
+
+**From 1.0.0,** a newer 1.x release reads or migrates the durable state that any
+older 1.x release wrote for the stable roles:
+
+| State | Files |
+|---|---|
+| Graceful Restart marker | `gr-restart.toml` |
+| Pending commit-confirm transaction | `<config>.commit-confirm-locator.json`, `commit-confirm-v3-metadata.json`, `commit-confirm-v3-prior.toml` |
+
+The [upgrade procedure](../how-to/deployment.md#upgrade) still asks you to
+confirm or abort a pending transaction first. The promise does not cover:
+
+- state of alpha features: `fib-owned.json`, `blackhole-owned.json` and
+  `evpn-core-isolation-owned.json`;
+- `config-history/`, because the history and rollback commands are outside v1.
+  Current releases read every row format back to v2;
+- caches, reports and hints: `warm-bundle-v1/`, `config-last-persist` and
+  `crash/`;
+- retired commit-confirm journals and other files that current releases no
+  longer read.
+
+Going back to an older release is not promised. What the readers do today:
 
 - **Upgrade:** a reader accepts the older versions that page lists, such as
   GR marker v1–v3. FIB owned state requires v5. A format that has had one version
@@ -659,9 +710,6 @@ lists each file's version marker and reader behavior. What holds today:
   [rollback procedure](../how-to/deployment.md#rollback). It settles pending
   commit-confirm transactions and moves `config-history/` aside when the
   target release cannot read it.
-
-No stronger promise, such as every 1.x release reading the state its
-predecessor wrote, is made yet.
 
 ## Operator-read observation semantics
 

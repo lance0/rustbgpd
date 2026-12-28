@@ -420,7 +420,9 @@ remain visible without automatically blocking a release whose agreed gates pass.
   and route reflector
   ([docs/soaks/soak-rr-flagship-24h.md](../soaks/soak-rr-flagship-24h.md)) —
   and the proof-gated RFC 8212 epoch-2 activation landed in #1666 (DR4/E5).
-  The remaining hard gates are execution, not design: the latest-1.x
+  The remaining hard gates are execution, not design: four 24 h soaks on the
+  [release candidate](release-checklist.md#10-candidate) (route server, route
+  reflector, EVPN reflector, configuration reload), the latest-1.x
   security-support row and the final upgrade-chain extension. The external
   shadow pilot is advisory since the 2026-08-08 DR1 revision — actively pursued,
   disclosed if absent at tag time, not blocking. The comparative IRR-scale gate
