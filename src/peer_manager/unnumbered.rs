@@ -905,14 +905,7 @@ impl PeerManager {
     /// the session. `true` once it can no longer establish (or is already
     /// gone). An Established session is kept and reported to discovery. An
     /// unanswered command withdraws its ticket, keeps the binding and retries.
-    /// `spare_handshake` also keeps an `OpenSent` or `OpenConfirm` session,
-    /// decided in the same session turn; its outcome reports itself.
-    async fn shut_down_unless_established(
-        &mut self,
-        name: &str,
-        key: &PeerKey,
-        spare_handshake: bool,
-    ) -> bool {
+    async fn shut_down_unless_established(&mut self, name: &str, key: &PeerKey) -> bool {
         let Some(managed) = self.peers.get(key) else {
             return true;
         };
@@ -928,15 +921,9 @@ impl PeerManager {
         }
         let commands = managed.handle().commands_sender();
         let deadline_at = tokio::time::Instant::now() + BOUND_STATE_QUERY_TIMEOUT;
-        let operation = async move {
-            if spare_handshake {
-                PeerHandle::shutdown_unless_connected_until(commands, deadline_at).await
-            } else {
-                PeerHandle::shutdown_unless_established_until(commands, deadline_at).await
-            }
-        };
+        let operation = PeerHandle::shutdown_unless_established_until(commands, deadline_at);
         let outcome = self.await_session_sweep(operation).await;
-        self.apply_unnumbered_retirement(name, key, spare_handshake, outcome)
+        self.apply_unnumbered_retirement(name, key, false, outcome)
     }
 
     fn apply_unnumbered_retirement(
@@ -2682,7 +2669,7 @@ impl PeerManager {
         reason: &'static str,
         unless_established: bool,
     ) -> bool {
-        if unless_established && !self.shut_down_unless_established(name, &key, false).await {
+        if unless_established && !self.shut_down_unless_established(name, &key).await {
             return false;
         }
         let (detached, retirement) = match self
