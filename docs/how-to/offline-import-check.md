@@ -94,8 +94,7 @@ rustbgpd --check-mrt check.mrt config.toml
 
 10.0.0.2: 2 accepted, 7 rejected, from 22 UPDATEs
         1  as_path_loop                                 198.51.102.0/24
-        2  next_hop_ownership foreign_next_hop          198.51.103.0/24, 2001:db8:100::/48
-        1  next_hop_ownership unverified_link_local_companion 2001:db8:101::/48
+        3  next_hop_ownership foreign_next_hop          198.51.103.0/24, 2001:db8:100::/48, 2001:db8:101::/48
         1  policy_reject member-import                  198.51.101.0/24
         2  treat_as_withdraw                            198.51.104.0/24, 198.51.105.0/24
 

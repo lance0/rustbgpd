@@ -366,18 +366,17 @@ fn otc_ingress_action(
 /// ADR-0107 strict-peer `NEXT_HOP` ownership check for one decoded wire
 /// next-hop identity (RFC 7948 §4.8).
 ///
-/// The strict pilot accepts a form only when every address component of
-/// its complete wire identity is the advertising session's own address:
-///
-/// - a global + link-local pair carries two address identities while the
-///   session maps to exactly one, so one component is always
-///   unverifiable — rejected rather than silently ignoring the
-///   companion (ADR-0107 §2);
-/// - a link-local next-hop is an identity only together with an
-///   interface scope; without a scoped link-local session there is no
-///   scope to map it to, so it fails closed regardless of value;
-/// - everything else (classic IPv4, IPv6 global, RFC 8950
-///   IPv4-over-IPv6) must equal the session address exactly.
+/// - On a session with an IPv4 or global/ULA IPv6 address, the primary next
+///   hop (classic IPv4, IPv6 global, RFC 8950 IPv4-over-IPv6) must equal the
+///   session address exactly. A link-local companion beside it (RFC 2545 §3)
+///   is not judged: the caller removes it from an accepted route with
+///   [`clear_unicast_link_local_companions`], so it cannot reach another
+///   member.
+/// - On a link-local session a companion could still be used and is
+///   unverifiable, so the pair is rejected.
+/// - A link-local primary is an identity only together with an interface
+///   scope; without a scoped link-local session it fails closed regardless
+///   of value.
 ///
 /// Communities are invisible here by construction: a BLACKHOLE tag
 /// cannot bypass the ownership gate (ADR-0107 §5).
@@ -387,7 +386,9 @@ fn strict_peer_next_hop_violation(
     next_hop: IpAddr,
     link_local_companion: Option<std::net::Ipv6Addr>,
 ) -> Option<NextHopOwnershipBlockReason> {
-    if link_local_companion.is_some() {
+    if link_local_companion.is_some()
+        && matches!(session_addr, IpAddr::V6(v6) if is_ipv6_link_local(&v6))
+    {
         return Some(NextHopOwnershipBlockReason::UnverifiedLinkLocalCompanion);
     }
     if let IpAddr::V6(v6) = next_hop
@@ -397,6 +398,18 @@ fn strict_peer_next_hop_violation(
         return Some(NextHopOwnershipBlockReason::UnscopedLinkLocal);
     }
     (next_hop != session_addr).then_some(NextHopOwnershipBlockReason::ForeignNextHop)
+}
+/// Drop the link-local companions of an UPDATE that passed the strict-peer
+/// check. The check proves only the primary next hop, so nothing after it may
+/// store, compare, retain or export the companion.
+fn clear_unicast_link_local_companions(attributes: &mut [PathAttribute]) {
+    for attr in attributes {
+        if let PathAttribute::MpReachNlri(mp) = attr
+            && mp.safi == Safi::Unicast
+        {
+            mp.link_local_next_hop = None;
+        }
+    }
 }
 /// Hex rendering of the ENTIRE malformed UPDATE for the RFC 7606 §6
 /// debug dump. Never truncated: the message came off the wire, so its
@@ -3637,6 +3650,9 @@ impl PeerSession {
                 None
             };
         let ownership_drop_unicast_announcements = next_hop_ownership_rejection.is_some();
+        if self.config.next_hop_ownership_strict_peer && !ownership_drop_unicast_announcements {
+            clear_unicast_link_local_companions(&mut parsed.attributes);
+        }
         let mut ownership_rejected_unicast = if ownership_drop_unicast_announcements {
             self.eligible_unicast_announcements(&parsed)
         } else {
@@ -5885,17 +5901,40 @@ mod next_hop_ownership_tests {
     }
 
     #[test]
-    fn link_local_companion_pair_always_fails_closed() {
-        // ADR-0107 §2: the 32-octet global + link-local pair carries two
-        // address identities; the session maps to one, so the strict
-        // pilot can never verify both — even when one component matches.
-        let companion: Ipv6Addr = "fe80::2".parse().unwrap();
-        for (session, scoped) in [(V6_PEER, false), (LL_PEER, true)] {
+    fn a_companion_never_decides_on_a_global_session() {
+        // RFC 2545 §3: a directly connected member sends its global address
+        // and a link-local companion. Only the global one is judged; the
+        // companion is removed from the accepted route.
+        let foreign: IpAddr = "2001:db8::99".parse().unwrap();
+        for companion in ["fe80::2", "fe80::99"].map(|ll| ll.parse().unwrap()) {
             assert_eq!(
-                strict_peer_next_hop_violation(session, scoped, V6_PEER, Some(companion)),
-                Some(NextHopOwnershipBlockReason::UnverifiedLinkLocalCompanion),
-                "session {session} must fail closed on a paired companion"
+                strict_peer_next_hop_violation(V6_PEER, false, V6_PEER, Some(companion)),
+                None
             );
+            for (session, next_hop) in [(V6_PEER, foreign), (V4_PEER, V6_PEER)] {
+                assert_eq!(
+                    strict_peer_next_hop_violation(session, false, next_hop, Some(companion)),
+                    Some(NextHopOwnershipBlockReason::ForeignNextHop),
+                    "session {session} must reject foreign next-hop {next_hop}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_companion_on_a_link_local_session_fails_closed() {
+        // Export forwards a companion between sessions on one interface, so
+        // here it stays unverifiable, scope resolved or not, even when one
+        // component is the session's own address.
+        let companion: Ipv6Addr = "fe80::2".parse().unwrap();
+        for scoped in [true, false] {
+            for next_hop in [V6_PEER, LL_PEER] {
+                assert_eq!(
+                    strict_peer_next_hop_violation(LL_PEER, scoped, next_hop, Some(companion)),
+                    Some(NextHopOwnershipBlockReason::UnverifiedLinkLocalCompanion),
+                    "{next_hop} with a companion, scoped {scoped}"
+                );
+            }
         }
     }
 

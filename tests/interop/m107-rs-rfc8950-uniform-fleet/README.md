@@ -33,6 +33,11 @@ the next-hop translation
 [ADR-0128](../../../docs/adr/0128-route-server-next-hop-translation.md)
 keeps demand-gated.
 
+GoBGP sends one next-hop address. The sibling topology
+[`m107-rs-next-hop-pair.clab.yml`](../m107-rs-next-hop-pair.clab.yml) runs the
+same rendered site with a BIRD and an FRR member, which send a global and a
+link-local address (RFC 2545 §3) in both families.
+
 ## Running it
 
 ```bash

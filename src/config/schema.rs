@@ -1959,11 +1959,11 @@ define_neighbor_and_peer_group_configs! {
             neighbor {
                 /// Pre-policy `NEXT_HOP` ownership enforcement for this route-server
                 /// client (ADR-0107, RFC 7948 §4.8). `"strict_peer"` accepts a
-                /// unicast announcement only when every address component of its
-                /// decoded wire next-hop identity is the advertising session's own
-                /// address; non-conforming announcements are rejected before import
-                /// policy runs, fail-closed and treat-as-withdraw for previously
-                /// accepted identities. Requires `route_server_client = true`.
+                /// unicast announcement only when its decoded wire next hop is the
+                /// advertising session's own address, and drops a link-local
+                /// companion of a global next hop; non-conforming announcements are
+                /// rejected before import policy runs, fail-closed and
+                /// treat-as-withdraw for previously accepted identities. Requires `route_server_client = true`.
                 /// Unset = no ownership enforcement (RFC 7947 transparency only).
             }
             peer_group {
@@ -2610,8 +2610,8 @@ impl fmt::Debug for PeerGroupConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NextHopOwnershipConfig {
-    /// Accept a unicast announcement only when its complete wire
-    /// next-hop identity is the advertising session's own address.
+    /// Accept a unicast announcement only when its wire next hop is the
+    /// advertising session's own address.
     StrictPeer,
 }
 

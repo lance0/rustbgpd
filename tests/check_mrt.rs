@@ -244,14 +244,16 @@ fn bird_recordings_give_the_same_verdicts_with_reasons() {
             reasons,
             [
                 ("as_path_loop", &1.into()),
-                ("next_hop_ownership", &2.into()),
-                ("next_hop_ownership", &1.into()),
+                // An IPv6 next hop on an IPv4 session, one with a link-local
+                // companion.
+                ("next_hop_ownership", &3.into()),
                 ("policy_reject", &1.into()),
                 ("treat_as_withdraw", &2.into()),
             ]
         );
-        assert_eq!(member["reasons"][3]["detail"], "member-import");
-        assert_eq!(member["reasons"][3]["examples"][0], "198.51.101.0/24");
+        assert_eq!(member["reasons"][1]["detail"], "foreign_next_hop");
+        assert_eq!(member["reasons"][2]["detail"], "member-import");
+        assert_eq!(member["reasons"][2]["examples"][0], "198.51.101.0/24");
         // Two paths for one prefix, recorded with path IDs.
         assert_eq!(counts(&report["neighbors"][2]), (2, 0));
         // This member has no route refresh, so nothing was recorded.

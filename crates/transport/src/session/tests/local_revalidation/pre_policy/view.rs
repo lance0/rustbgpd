@@ -402,3 +402,22 @@ async fn nothing_is_listed_with_the_setting_off_or_the_session_down() {
     assert!(down.enabled && !down.established);
     assert!(down.routes.is_empty() && down.families.is_empty());
 }
+
+/// Under strict-peer next-hop ownership the retained input holds no
+/// link-local companion, so a trial policy and a replay see the route that
+/// was imported.
+#[tokio::test]
+async fn strict_peer_retains_the_route_without_its_link_local_companion() {
+    let mut f = retaining(|config| config.next_hop_ownership_strict_peer = true).await;
+    f.session.peer_ip = "2001:db8::2".parse().unwrap();
+    let key = (
+        Prefix::V6(Ipv6Prefix::new("2001:db8:5::".parse().unwrap(), 48)),
+        0,
+    );
+    f.session.process_update(rich(key)).await;
+    let page = page(&mut f, Some(Afi::Ipv6), None, 10);
+    assert_eq!(keys(&page), [key]);
+    let route = &page.routes[0].route;
+    assert_eq!(route.next_hop, f.session.peer_ip);
+    assert_eq!(route.link_local_next_hop, None);
+}
