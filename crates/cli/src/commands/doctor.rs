@@ -5923,7 +5923,7 @@ async fn run_with_deadlines(
                         && !seen_tokens.insert(page.next_page_token.clone())
                     {
                         return Err(tonic::Status::internal(
-                            "daemon repeated a ListNeighbors page token",
+                            "daemon repeated a ListNeighbors page cursor",
                         ));
                     }
                     rib_status =
@@ -5956,7 +5956,7 @@ async fn run_with_deadlines(
                         && !seen_tokens.insert(page.next_page_token.clone())
                     {
                         return Err(tonic::Status::internal(
-                            "daemon repeated a ListDynamicNeighbors page token",
+                            "daemon repeated a ListDynamicNeighbors page cursor",
                         ));
                     }
                     ranges.extend(page.ranges);
@@ -13448,6 +13448,36 @@ paths = ["x"]
                 .unwrap()
                 .contains("retention-only neighbors may be missing"),
             "{configured}"
+        );
+    }
+
+    /// The reason must survive the bundle's redaction, which drops every line
+    /// that contains "token".
+    #[tokio::test]
+    async fn doctor_names_a_repeated_neighbor_page_cursor() {
+        let server = spawn_mock_server(None).await;
+        for _ in 0..2 {
+            server.state.list_neighbors_pages.lock().await.push_back(
+                rustbgpd_api::proto::ListNeighborsResponse {
+                    next_page_token: "same".to_string(),
+                    rib_status: rustbgpd_api::proto::NeighborRibStatus::Available as i32,
+                    ..Default::default()
+                },
+            );
+        }
+        let output_dir = private_tempdir();
+        let (code, manifest) =
+            run_doctor(&server.addr, &output_dir.path().join("bundle.tar.gz"), None).await;
+
+        assert_eq!(code, 2, "{manifest}");
+        let failed = manifest_check(&manifest, "collect.neighbors");
+        assert_eq!(failed["status"], "fail", "{failed}");
+        assert!(
+            failed["detail"]
+                .as_str()
+                .unwrap()
+                .contains("daemon repeated a ListNeighbors page cursor"),
+            "{failed}"
         );
     }
 
