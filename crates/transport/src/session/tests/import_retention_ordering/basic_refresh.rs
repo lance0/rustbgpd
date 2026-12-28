@@ -127,6 +127,110 @@ fn a_silent_basic_family_keeps_its_debt_and_logs_once() {
     assert_eq!(silent[0]["safi"], "Unicast");
 }
 
+const WITHHELD: &str = "graceful restart withheld: the import policy changed and the peer's routes were not all replayed under it";
+
+/// The `waiting` field of each withheld-restart line that `end` logs.
+fn withheld(end: impl FnOnce()) -> Vec<String> {
+    crate::session::tests::notification::capture_session_logs(end)
+        .into_iter()
+        .filter(|fields| {
+            fields
+                .get("message")
+                .is_some_and(|message| message == WITHHELD)
+        })
+        .map(|fields| {
+            assert_eq!(fields["level"], "INFO");
+            assert_eq!(fields["reason"], "import_replay_owed");
+            assert!(fields.contains_key("peer"));
+            fields["waiting"].clone()
+        })
+        .collect()
+}
+
+/// Mutation-red: without the line in `finish_connection` the first case is
+/// empty; logged for every end that retains nothing, the Hard Reset has one.
+#[test]
+fn a_withheld_restart_names_the_owed_replay_and_a_hard_reset_does_not() {
+    for (hard_reset, minutes, expected) in [
+        (
+            false,
+            1,
+            vec!["ipv4_unicast: no Enhanced Route Refresh, so the wait lasts up to five minutes"],
+        ),
+        (false, 6, vec![]),
+        (true, 1, vec![]),
+    ] {
+        let lines = withheld(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let mut rib = GatedRib::spawn();
+                    let (mut session, _peer) = basic_session(&mut rib).await;
+                    resend(&mut session).await;
+                    tokio::time::advance(Duration::from_secs(60 * minutes)).await;
+                    if hard_reset {
+                        let reset = rustbgpd_wire::NotificationMessage::new(
+                            NotificationCode::Cease,
+                            cease_subcode::HARD_RESET,
+                            Bytes::from_static(&[6, 2]),
+                        );
+                        session.read_buf.buf.extend_from_slice(
+                            &rustbgpd_wire::encode_message(&Message::Notification(reset)).unwrap(),
+                        );
+                        session.process_read_buffer().await;
+                        assert!(session.negotiated.is_none(), "the session ended");
+                    }
+                    assert_drop(session, &mut rib, minutes == 6).await;
+                });
+        });
+        assert_eq!(lines, expected, "Hard Reset {hard_reset}, {minutes} min");
+    }
+}
+
+/// Every state in which a family can owe its replay has words of its own.
+#[tokio::test(start_paused = true)]
+async fn a_withheld_restart_names_each_state_of_the_replay() {
+    type Prepare = fn(&crate::handle::RetainedConnectionState);
+    let unicast = (Afi::Ipv4, Safi::Unicast);
+    let cases: [(Prepare, &str); 5] = [
+        (|_| (), "replay not started"),
+        (
+            |cell| cell.begin_import_replay_window(Afi::Ipv4, Safi::Unicast),
+            "Enhanced Route Refresh not finished",
+        ),
+        (
+            |cell| cell.begin_local_import_replay(Afi::Ipv4, Safi::Unicast),
+            "replay of kept routes not finished",
+        ),
+        (
+            |cell| drop(cell.basic_refresh_receipt(Afi::Ipv4, Safi::Unicast)),
+            "refresh request not sent",
+        ),
+        (
+            |cell| {
+                cell.basic_refresh_receipt(Afi::Ipv4, Safi::Unicast)
+                    .unwrap()
+                    .stamp_for_test();
+            },
+            "no UPDATE within five minutes of the refresh request",
+        ),
+    ];
+    for (prepare, words) in cases {
+        let cell = crate::handle::RetainedConnectionState::default();
+        cell.arm_import_replay_debt([unicast]);
+        prepare(&cell);
+        let _ = cell.commit_import_claim();
+        tokio::time::advance(rustbgpd_rib::ERR_REFRESH_TIMEOUT).await;
+        let lines = withheld(|| {
+            assert!(!cell.finish_connection(Some(retained()), "test", |_, _| true));
+        });
+        assert_eq!(lines, [format!("ipv4_unicast: {words}")]);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn activity_in_one_family_does_not_cover_rows_in_another() {
     for silent_family_has_rows in [true, false] {
