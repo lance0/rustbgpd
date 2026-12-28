@@ -82,8 +82,10 @@ build() { # build ARM REV
     [[ -d $tree ]] || git -C "$repo" worktree add --detach "$tree" "$2" >/dev/null
     [[ $(git -C "$tree" rev-parse HEAD) == "$2" && -z $(git -C "$tree" status --porcelain) ]] ||
         { log "STOP: $tree is not a clean checkout of $2"; exit 3; }
-    (cd "$tree" && CARGO_INCREMENTAL=0 flock -s "$lock" \
-        cargo build --locked --profile scale -j "${JOBS:-6}" -p rrharness) > "$out/build-$1.log" 2>&1 ||
+    # Aligned functions, as in the Criterion comparison: without this, placement
+    # alone moved the time to a full table by a few percent.
+    (cd "$tree" && env -u CARGO_ENCODED_RUSTFLAGS RUSTFLAGS='-C llvm-args=-align-all-functions=6' \
+        CARGO_INCREMENTAL=0 flock -s "$lock" cargo build --locked --profile scale -j "${JOBS:-6}" -p rrharness) > "$out/build-$1.log" 2>&1 ||
         { log "STOP: $1 build failed"; exit 3; }
     install -m 755 "$tree/target/scale/rrharness" "$out/bin/rrharness-$1"
 }

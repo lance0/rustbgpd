@@ -230,8 +230,9 @@ rrharness churn 1000 1000 3000 20 churn-1000-{a,b}
 
 To A/B that matrix between two refs, use
 [`../compare-rrharness.sh`](../compare-rrharness.sh). It builds base and
-candidate in detached worktrees with the commit's release profiling profile
-and `--locked` into
+candidate in detached worktrees with the commit's release profiling profile,
+`--locked` and the function alignment of `bench/compare-criterion.sh`
+(`-C llvm-args=-align-all-functions=6`) into
 separate target directories, launches the prebuilt binaries directly on a
 `taskset`-pinned performance-governor CPU behind the shared host lock, waits
 for an idle host before every cell, and runs two counterbalanced repetitions
@@ -623,6 +624,10 @@ candidate, parent order. Each timed run holds the host lock exclusively, passes
 `host-quiet.sh`, runs in a 64 GiB zero-swap scope, and is INVALID if a compiler
 process appears. The timeline ends with one verdict line per arm. Remove the
 `$out/src-*` worktrees with `git worktree remove` afterward.
+
+Both arms are built with `-C llvm-args=-align-all-functions=6`. Without it, two
+builds with nearly the same instruction count were about 3% apart in `eor_us`.
+With it they were equal.
 
 Frozen bars, per arm (12 timed runs):
 
