@@ -1833,6 +1833,24 @@ enum ReplayProgress {
     },
 }
 
+impl FamilyReplay {
+    /// Why the family still owes its replay, for the operator's log.
+    fn pending(&self, now: Instant) -> &'static str {
+        match &self.progress {
+            ReplayProgress::Awaiting => "replay not started",
+            ReplayProgress::EnhancedWindow => "Enhanced Route Refresh not finished",
+            ReplayProgress::Local => "replay of kept routes not finished",
+            ReplayProgress::Basic { sent, .. } => match sent.get() {
+                None => "refresh request not sent",
+                Some(sent) if now < *sent + rustbgpd_rib::ERR_REFRESH_TIMEOUT => {
+                    "no Enhanced Route Refresh, so the wait lasts up to five minutes"
+                }
+                Some(_) => "no UPDATE within five minutes of the refresh request",
+            },
+        }
+    }
+}
+
 /// What an acknowledged forward import change still owes a replay on this
 /// connection. The cell belongs to one session actor, and every Established
 /// transition and non-retaining end clears it, so a claim can only ever
@@ -2069,6 +2087,20 @@ impl RetainedConnectionState {
                 !roster.is_empty()
             };
             if outstanding(&mut claim.committed) {
+                let waiting: Vec<_> = claim
+                    .committed
+                    .iter()
+                    .map(|replay| {
+                        let (afi, safi) = replay.family;
+                        format!(
+                            "{}: {}",
+                            rustbgpd_wire::family_label(afi, safi).unwrap_or("unknown"),
+                            replay.pending(now)
+                        )
+                    })
+                    .collect();
+                tracing::info!(peer = %peer_label, reason = "import_replay_owed", waiting = waiting.join("; "),
+                    "graceful restart withheld: the import policy changed and the peer's routes were not all replayed under it");
                 current.retained = None;
                 current.claim = ImportClaim::None;
                 return false;

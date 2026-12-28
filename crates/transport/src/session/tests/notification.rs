@@ -106,6 +106,10 @@ fn session_log_metadata(metadata: &tracing::Metadata<'_>) -> bool {
             && ["peer", "afi", "safi", "reason"]
                 .iter()
                 .all(|field| metadata.fields().field(field).is_some()))
+        || (*metadata.level() == tracing::Level::INFO
+            && ["peer", "reason", "waiting"]
+                .iter()
+                .all(|field| metadata.fields().field(field).is_some()))
         || notification_log_metadata(metadata)
         || connect_failure_log_metadata(metadata)
         || writer_failure_log_metadata(metadata)
