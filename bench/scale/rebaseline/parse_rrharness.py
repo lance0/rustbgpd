@@ -283,6 +283,8 @@ def parse_cgroup(path: Path | None) -> dict[str, str]:
 
 
 def check_run_length(mode: str, run_length: int, units: int, window: float) -> None:
+    if window <= 0:
+        raise ValueError("the measured window must be positive")
     if mode == "flood":
         if units != run_length:
             raise ValueError(f"flood ran {units} blocks instead of {run_length}")

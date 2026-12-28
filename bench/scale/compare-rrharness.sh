@@ -523,7 +523,8 @@ printf 'cell\tvariant\tcommit\trepetition\tpair_order\trun_position\tprofiling\t
 verify_profile_contract() {
   local side=$1 binary=$2
   local probe="$scratch/profile-probe-$side" log="$scratch/profile-probe-$side.log"
-  local -a probe_args=(flood 1 1 1 "$probe")
+  # Churn runs for one second, long enough to sample. A flood of one block is not.
+  local -a probe_args=(churn 1 1 1 1 "$probe")
   local rc=0 observed=
   [[ $profiling == off ]] || probe_args+=(--profile)
   timeout --signal=TERM --kill-after=10s 120s taskset -c "$core" \

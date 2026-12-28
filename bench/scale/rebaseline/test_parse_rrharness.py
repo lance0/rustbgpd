@@ -694,10 +694,14 @@ rss_end_mib 210
             self.write_matrix(original, raw_dir)
             with original.open(newline="", encoding="utf-8") as handle:
                 base_rows = list(csv.DictReader(handle))
-            for index, (case, (field, value)) in enumerate(mutations.items()):
+            flood = next(i for i, row in enumerate(base_rows) if row["mode"] == "flood")
+            cases = [(case, 0, {field: value}) for case, (field, value) in mutations.items()]
+            idle = {"window_s": "0", "mgr_cpu_s": "0", "mgr_busy_frac": "0"}
+            cases.append(("zero flood window", flood, idle))
+            for index, (case, row, changes) in enumerate(cases):
                 with self.subTest(case=case):
-                    rows = [dict(row) for row in base_rows]
-                    rows[0][field] = value
+                    rows = [dict(base) for base in base_rows]
+                    rows[row].update(changes)
                     matrix = directory / f"tampered-{index}.csv"
                     comparison = directory / f"tampered-{index}-comparison.csv"
                     with matrix.open("w", newline="", encoding="utf-8") as handle:
