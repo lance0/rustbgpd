@@ -303,15 +303,19 @@ pub fn load_bearer_authorization(
             format!("token file is empty: {}", token_file.display()),
         ));
     }
-    let mut value = AsciiMetadataValue::try_from(format!("Bearer {token}")).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "invalid token file {}: authorization value must be valid ASCII gRPC metadata",
-                token_file.display()
-            ),
-        )
-    })?;
+    // Construction accepts non-ASCII bytes, but listeners refuse them.
+    let mut value = AsciiMetadataValue::try_from(format!("Bearer {token}"))
+        .ok()
+        .filter(|value| value.to_str().is_ok())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "invalid token file {}: the token must be one line of printable ASCII",
+                    token_file.display()
+                ),
+            )
+        })?;
     value.set_sensitive(true);
     Ok(Some(value))
 }
@@ -2515,6 +2519,20 @@ mod tests {
         let inserted = request.metadata().get("authorization").unwrap();
         assert_eq!(inserted, "Bearer dummy-mcp-token");
         assert!(inserted.is_sensitive());
+    }
+
+    #[test]
+    fn bearer_authorization_rejects_text_a_listener_refuses() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("token");
+        for token in ["sécret\n", "two\nlines\n"] {
+            std::fs::write(&path, token).unwrap();
+            let error = load_bearer_authorization(Some(&path)).unwrap_err();
+            assert!(
+                error.to_string().contains("one line of printable ASCII"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
