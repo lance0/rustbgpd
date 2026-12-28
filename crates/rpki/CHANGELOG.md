@@ -5,6 +5,8 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 ## 0.13.0 - Unreleased
 
+- **Breaking:** Uses `rustbgpd-wire` 0.31. Upgrade direct wire dependencies to
+  0.31, and `rustbgpd-fsm` to 0.18 if you share wire types with it.
 - `RtrClient` enables TCP keepalives on its connections, removes expired data
   before the first query on a connection, and keeps sending Reset Queries after
   error code 2 (No Data Available).

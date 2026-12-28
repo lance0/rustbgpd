@@ -3,6 +3,13 @@
 This changelog covers the independently published `rustbgpd-fsm` crate. Daemon
 and workspace changes remain in the repository-level `CHANGELOG.md`.
 
+## 0.18.0 - Unreleased
+
+- **Breaking:** `Event` and `Action` now carry wire 0.31 messages. Upgrade
+  direct `rustbgpd-wire` dependencies to 0.31, and `rustbgpd-rpki` to 0.13
+  if you share wire types with it. The FSM's own API and behavior are
+  unchanged. See the wire changelog for the decode and encode changes.
+
 ## 0.17.0 - 2026-12-20
 
 - **Breaking:** `Event` and `Action` now carry wire 0.30 messages. Upgrade

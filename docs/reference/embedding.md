@@ -163,7 +163,7 @@ This is the "MRT reader / monitor / analyzer" consumer. Links only
 ```toml
 # Cargo.toml
 [dependencies]
-rustbgpd-wire = "0.30.1"
+rustbgpd-wire = "0.31.0"
 bytes = "1"
 ```
 
@@ -223,8 +223,8 @@ intentional split (ADR-0005: pure state machine, no I/O in the FSM).
 ```toml
 # Cargo.toml
 [dependencies]
-rustbgpd-wire = "0.30.1"
-rustbgpd-fsm = "0.17.0"
+rustbgpd-wire = "0.31.0"
+rustbgpd-fsm = "0.18.0"
 bytes = "1"
 tokio = { version = "1", features = ["net", "io-util", "time", "rt"] }
 ```
@@ -320,7 +320,7 @@ wire boundary. This example resolves entirely from crates.io.
 # Cargo.toml
 [dependencies]
 rustbgpd-rpki = "0.13.0"
-rustbgpd-wire = "0.30.1"
+rustbgpd-wire = "0.31.0"
 ```
 
 ```rust
