@@ -89,8 +89,6 @@ route before End-of-RIB (RFC 4724 §4.2).
 - BIRD 2.20.1 and 3.4.1 omit a learned route via its recipient (RFC 4271
   §5.1.3). BIRD 3 also omits the route with unknown non-transitive attribute
   242, where rustbgpd omits the attribute (RFC 4271 §5, RFC 7606 §3(c)).
-- On RS sessions all four references relay NO_ADVERTISE; rustbgpd withholds
-  it (RFC 1997, RFC 7947 §2.2.4).
 - GoBGP 4.12.0 passes AS_SET (RFC 9774 §3). On RS sessions it leaves Partial
   clear on 241 and relays 242 (RFC 4271 §§5, 9). RTC next hops are local.
   GoBGP reflects default interest and echoes the sender's membership; rustbgpd

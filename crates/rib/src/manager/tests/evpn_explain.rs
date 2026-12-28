@@ -21,7 +21,9 @@ fn fixture() -> (
         .peer_sendable_families
         .insert(TARGET, evpn_sendable());
     manager.peer_is_ebgp.insert(TARGET, true);
-    manager.peer_interpret_rfc1997.insert(TARGET);
+    manager
+        .peer_interpret_rfc1997
+        .insert(TARGET, crate::Rfc1997Export::Enforce);
     let route = super::evpn::make_evpn_macip(SOURCE, [2, 0, 0, 0, 0, 1], Some(1), false);
     install(&mut manager, &route);
     (manager, out_rx, route)

@@ -59,11 +59,17 @@ its generic deny, and test both the exception and an unauthorized control.
 
 Both members inherit the transparent default for well-known communities:
 `route_server_client = true` derives `interpret_rfc1997 = false`, so routes
-carrying `NO_EXPORT`/`NO_EXPORT_SUBCONFED` pass through the server unchanged
-and each member enforces them at its own edge — the arouteserver / IXP
-Manager convention. Set `interpret_rfc1997 = true` on a member (or the
-peer-group) to have the server itself suppress tagged routes toward that
-member; plain (non-RS) eBGP neighbors get that enforcement by default.
+that a member sends with `NO_EXPORT`, `NO_EXPORT_SUBCONFED` or `NO_ADVERTISE`
+pass through the server unchanged and each member enforces them at its own
+edge — the arouteserver / IXP Manager convention. Set
+`interpret_rfc1997 = true` on a member (or the peer-group) to have the server
+itself suppress tagged routes toward that member; plain (non-RS) eBGP
+neighbors get that enforcement by default.
+
+This includes blackhole requests: a route that a member sends with `BLACKHOLE`
+and `NO_ADVERTISE`, and that import policy accepts, reaches the other members.
+To stop it, set `interpret_rfc1997 = true` or deny such routes in the members'
+export policy.
 
 ## Try it
 

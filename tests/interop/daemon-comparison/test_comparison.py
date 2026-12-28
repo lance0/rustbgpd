@@ -120,12 +120,18 @@ class KnownDifferences(unittest.TestCase):
                 self.assertEqual(step(run, subscribe), (1, 0))
 
     def test_reference_route_is_reported_again_after_its_source_withdraws(self):
+        run = start(Run, "rs", "go")
+        event = change("a", med=1, aset=[64501, 64502])
+        run.sessions["go"]["x"].table["v4", KEY, 0] = canonical(event[5])
+        self.assertEqual(step(run, event), (1, 1))
+        self.assertEqual(step(run, change("b", key="10.1.2.0/24")), (0, 0))
+        self.assertEqual(step(run, change("a")), (1, 0))
+
+    def test_withholding_a_client_no_advertise_is_unexplained(self):
         run = start(Run, "rs", "frr")
         event = change("b", med=1, comm=[0xFFFFFF02])
         run.sessions["frr"]["x"].table["v4", KEY, 0] = canonical(event[5])
-        self.assertEqual(step(run, event), (1, 1))
-        self.assertEqual(step(run, change("a", key="10.1.2.0/24")), (0, 0))
-        self.assertEqual(step(run, change("b")), (1, 0))
+        self.assertEqual(step(run, event), (1, 0))
 
     def test_former_client_path_after_nonclient_wins_is_unexplained(self):
         run = start(Run, "rr", "go")

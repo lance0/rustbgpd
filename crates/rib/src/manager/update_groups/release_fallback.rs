@@ -493,8 +493,17 @@ mod tests {
             );
             manager.peer_rs_control.insert(peer, 65000);
             manager.peer_asn.insert(peer, 65100);
-            let mut group =
-                GroupRibOut::new(None, true, false, false, None, vec![], vec![], true, 0);
+            let mut group = GroupRibOut::new(
+                None,
+                true,
+                crate::Rfc1997Export::RelayNoExport,
+                false,
+                None,
+                vec![],
+                vec![],
+                true,
+                0,
+            );
             group.apply_rs_fallback(key, Some(list(false)));
             manager.group_ribs.insert(0, group);
             let mut stage = PerClientBestPrefixStage {

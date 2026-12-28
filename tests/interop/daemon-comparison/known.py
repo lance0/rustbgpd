@@ -11,7 +11,6 @@ import wire
 KNOWN = {
     "bird-recipient-hop": "RFC 4271 §5.1.3; RFC 4456 §10; RFC 7947 §2.2.1",
     "bird3-nontransitive": "RFC 4271 §5; RFC 7606 §3(c)",
-    "rs-no-advertise": "RFC 1997 (NO_ADVERTISE); RFC 7947 §2.2.4",
     "go-partial": "RFC 4271 §§5, 9",
     "go-rs-nontransitive": "RFC 4271 §§5, 9",
     "go-as-set": "RFC 9774 §3",
@@ -191,14 +190,6 @@ def table_difference(run, event, row):
             and not theirs
         ):
             return "bird-recipient-hop"
-        if (
-            rs
-            and source == "b"
-            and attrs.get("comm") == [0xFFFFFF02]
-            and not ours
-            and theirs == path
-        ):
-            return "rs-no-advertise"
         if (
             daemon == "go"
             and source == "a"

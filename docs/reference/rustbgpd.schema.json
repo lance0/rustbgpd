@@ -2295,7 +2295,7 @@
           ]
         },
         "interpret_rfc1997": {
-          "description": "Honor RFC 1997 `NO_EXPORT`/`NO_EXPORT_SUBCONFED` at egress: routes\nreceived with either community are not advertised to this neighbor\nwhen it is eBGP. Default: `true` unless `route_server_client` is\nset (route servers pass communities through transparently and let\nclients enforce them). Set explicitly to override either default.",
+          "description": "Honor RFC 1997 `NO_EXPORT`/`NO_EXPORT_SUBCONFED` at egress: routes\nreceived with either community are not advertised to this neighbor\nwhen it is eBGP. Default: `true` unless `route_server_client` is\nset (route servers pass communities through transparently and let\nclients enforce them). Set explicitly to override either default.\n`false` on a route-server client also passes on a `NO_ADVERTISE`\nthat another client sent; every other neighbor never receives a\nroute with `NO_ADVERTISE`.",
           "type": [
             "boolean",
             "null"

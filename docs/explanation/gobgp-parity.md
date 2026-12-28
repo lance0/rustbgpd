@@ -80,7 +80,7 @@ releases rather than carried forward from older measurements.
 | ORIGIN / AS_PATH / NEXT_HOP | Yes | Yes | |
 | MED / LOCAL_PREF | Yes | Yes | |
 | ATOMIC_AGGREGATE / AGGREGATOR | Yes | Yes | |
-| Standard Communities (RFC 1997) | Yes | Yes | rustbgpd enforces `NO_EXPORT`/`NO_EXPORT_SUBCONFED` and `NO_ADVERTISE` at egress by default (per-peer `interpret_rfc1997` knob; route-server clients default transparent). GoBGP v4.11.0 added egress filtering for the three well-known communities, skipping route-server clients and locally originated paths ([release](https://github.com/osrg/gobgp/releases/tag/v4.11.0), [server.go](https://github.com/osrg/gobgp/blob/v4.12.0/pkg/server/server.go#L642-L663), [filterpath](https://github.com/osrg/gobgp/blob/v4.12.0/pkg/server/server.go#L736-L748)) |
+| Standard Communities (RFC 1997) | Yes | Yes | rustbgpd enforces `NO_EXPORT`/`NO_EXPORT_SUBCONFED` and `NO_ADVERTISE` at egress by default (per-peer `interpret_rfc1997` knob; route-server clients default transparent, also for a `NO_ADVERTISE` that another client sent). GoBGP v4.11.0 added egress filtering for the three well-known communities, skipping route-server clients and locally originated paths ([release](https://github.com/osrg/gobgp/releases/tag/v4.11.0), [server.go](https://github.com/osrg/gobgp/blob/v4.12.0/pkg/server/server.go#L642-L663), [filterpath](https://github.com/osrg/gobgp/blob/v4.12.0/pkg/server/server.go#L736-L748)) |
 | Extended Communities (RFC 4360) | Yes | Yes | RT, RO, 4-byte AS |
 | Large Communities (RFC 8092) | Yes | Yes | Wire, RIB, API, policy |
 | ORIGINATOR_ID / CLUSTER_LIST | Yes | Yes | RR support |

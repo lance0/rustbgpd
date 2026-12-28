@@ -7,6 +7,7 @@ mod held_policy;
 pub(super) use held_policy::HeldPolicyPage;
 
 use crate::PeerId;
+use crate::update::Rfc1997Export;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -45,6 +46,7 @@ use super::{
 };
 use crate::adj_rib_in::AdjRibIn;
 use crate::adj_rib_out::{AdjRibOut, LocalExportSource, is_unicast_host};
+use crate::attr_set::{AttrSet, has_no_advertise};
 use crate::event::{RouteEvent, RouteEventType};
 use crate::fast_hash::{FastMap, FastSet};
 use crate::loc_rib::LocRib;
@@ -3690,12 +3692,35 @@ pub(super) fn effective_explain_modifications(
 /// RFC 1997 well-known-community export restriction. `NO_ADVERTISE`
 /// means that a route "MUST NOT be advertised to any BGP peer", so the
 /// source route is ineligible before export policy can remove the community,
-/// and a modified route is ineligible when policy adds it. This predicate is
-/// deliberately target-independent: every supported unicast, VPN,
+/// and a modified route is ineligible when policy adds it. It holds toward
+/// eBGP and iBGP targets alike: every supported unicast, VPN,
 /// labeled-unicast, `FlowSpec`, EVPN, RT-Constrain, and BGP-LS selection shape
 /// applies both checks.
-pub(super) fn no_advertise_export_suppressed(communities: &[u32]) -> bool {
-    communities.contains(&rustbgpd_wire::COMMUNITY_NO_ADVERTISE)
+///
+/// The one exception is a transparent route server: a community that one
+/// client sent, and that no policy of ours added, is that client's message to
+/// the other clients (see [`AttrSet::relays_no_advertise`]).
+pub(super) fn no_advertise_export_suppressed(
+    attributes: &AttrSet,
+    interpret_rfc1997: Rfc1997Export,
+) -> bool {
+    has_no_advertise(attributes)
+        && !(interpret_rfc1997 == Rfc1997Export::RelayReceived && attributes.relays_no_advertise())
+}
+
+/// Why the check before export policy stopped a route. A receiver that takes
+/// what another client sent needs the reason this route is no such case;
+/// `other` is the text for every other receiver.
+pub(super) fn no_advertise_stop_detail(
+    interpret_rfc1997: Rfc1997Export,
+    other: &'static str,
+) -> &'static str {
+    if interpret_rfc1997 == Rfc1997Export::RelayReceived {
+        "NO_ADVERTISE was added by local policy, or the route did not come from a \
+         route-server client"
+    } else {
+        other
+    }
 }
 
 /// RFC 1997 `NO_EXPORT` / `NO_EXPORT_SUBCONFED` egress restriction: a
@@ -3724,9 +3749,9 @@ pub(super) fn no_advertise_export_suppressed(communities: &[u32]) -> bool {
 pub(super) fn no_export_export_suppressed(
     communities: &[u32],
     target_is_ebgp: bool,
-    interpret_rfc1997: bool,
+    interpret_rfc1997: Rfc1997Export,
 ) -> bool {
-    interpret_rfc1997
+    interpret_rfc1997 == Rfc1997Export::Enforce
         && target_is_ebgp
         && (communities.contains(&rustbgpd_wire::COMMUNITY_NO_EXPORT)
             || communities.contains(&rustbgpd_wire::COMMUNITY_NO_EXPORT_SUBCONFED))
@@ -17596,7 +17621,7 @@ impl RibManager {
                             (None, None, None, Vec::default())
                         };
                     let target_is_ebgp = self.peer_is_ebgp.get(&peer).copied().unwrap_or(true);
-                    let interpret_rfc1997 = self.peer_interpret_rfc1997.contains(&peer);
+                    let interpret_rfc1997 = self.rfc1997_export(peer);
                     let rs_control_asn = self.peer_rs_control.get(&peer).copied();
                     let target_is_rr_client =
                         self.peer_is_rr_client.get(&peer).copied().unwrap_or(false);

@@ -303,7 +303,10 @@ impl RibManager {
                         continue;
                     }
 
-                    if super::no_advertise_export_suppressed(candidate.communities()) {
+                    if super::no_advertise_export_suppressed(
+                        &candidate.attributes,
+                        interpret_rfc1997,
+                    ) {
                         continue;
                     }
                     // RFC 1997: NO_EXPORT/NO_EXPORT_SUBCONFED source-route
@@ -371,7 +374,10 @@ impl RibManager {
                         debug_assert!(nh.is_none(), "next-hop action reached a labeled/VPN export");
                         checkpoint.borrow_mut()();
                     }
-                    if super::no_advertise_export_suppressed(modified.communities()) {
+                    if super::no_advertise_export_suppressed(
+                        &modified.attributes,
+                        interpret_rfc1997,
+                    ) {
                         continue;
                     }
                     modified.path_id = next_rank;
@@ -638,14 +644,17 @@ impl RibManager {
                 || "iBGP split-horizon / RFC 4456 reflection rules permit this route".to_string(),
             );
 
-            if super::no_advertise_export_suppressed(best.communities()) {
+            if super::no_advertise_export_suppressed(&best.attributes, interpret_rfc1997) {
                 target.gate(
                     "no_advertise",
                     "no_advertise_suppressed",
                     crate::update::ExportGateVerdict::Stop,
                     || {
-                        "source route carries NO_ADVERTISE; RFC 1997 forbids advertising it"
-                            .to_string()
+                        super::no_advertise_stop_detail(
+                            interpret_rfc1997,
+                            "source route carries NO_ADVERTISE; RFC 1997 forbids advertising it",
+                        )
+                        .to_string()
                     },
                 );
                 withdraw_existing(vpn_withdraw, existing_path_ids);
@@ -768,7 +777,7 @@ impl RibManager {
                 debug_assert!(nh.is_none(), "next-hop action reached a labeled/VPN export");
                 checkpoint.borrow_mut()();
             }
-            if super::no_advertise_export_suppressed(modified.communities()) {
+            if super::no_advertise_export_suppressed(&modified.attributes, interpret_rfc1997) {
                 target.gate(
                     "no_advertise",
                     "no_advertise_policy_suppressed",
@@ -1268,7 +1277,7 @@ impl RibManager {
                 .map(|spf| (&self.orr.topology, spf));
 
             let target_is_ebgp = self.peer_is_ebgp.get(&peer).copied().unwrap_or(true);
-            let interpret_rfc1997 = self.peer_interpret_rfc1997.contains(&peer);
+            let interpret_rfc1997 = self.rfc1997_export(peer);
             let target_is_rr_client = self.peer_is_rr_client.get(&peer).copied().unwrap_or(false);
             let target_peer_asn = self.peer_asn.get(&peer).copied();
             let target_peer_group = self.peer_group.get(&peer).map(String::as_str);

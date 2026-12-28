@@ -2307,7 +2307,7 @@ impl RibManager {
             self.peer_asn.get(&peer).copied(),
             self.peer_group.get(&peer).map(String::as_str),
             self.peer_is_ebgp[&peer],
-            self.peer_interpret_rfc1997.contains(&peer),
+            self.rfc1997_export(peer),
             self.peer_is_rr_client[&peer],
             self.cluster_id,
             self.peer_sendable_families.get(&peer),

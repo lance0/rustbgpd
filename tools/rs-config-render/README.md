@@ -596,9 +596,8 @@ than `strict`
  an effective `reject_policy: tag_and_reject` while ASPA import rejection is
  enabled for that client (reject cause 16 is not translated), and
  `rfc1997_wellknown_communities.policy: rfc1997` (the rendered sessions pass
- NO_EXPORT and NO_EXPORT_SUBCONFED through to members, as the default `pass`
- does; [NO_ADVERTISE is always enforced](../../docs/reference/rfc-notes.md#rfc-1997--well-known-community-export-coverage),
- so a route that carries it is announced to no member),
+ a member's [NO_EXPORT, NO_EXPORT_SUBCONFED and NO_ADVERTISE](../../docs/reference/rfc-notes.md#rfc-1997--well-known-community-export-coverage)
+ through to the other members, as the default `pass` does),
  a nonzero `graceful_shutdown.local_pref` while graceful shutdown is enabled
  (the daemon always applies LOCAL_PREF 0),
  any configured entry of `communities` the renderer does not know,
@@ -836,8 +835,10 @@ honors client-over-general `announce_to_client`, optionally adds `NO_EXPORT`,
 adds the client's own RTBH community,
 and applies the family-specific rewrite. The emitted global setting is
 `honor_blackhole = false`; the renderer never relies on its implicit
-`NO_ADVERTISE` behavior. Unknown policies, malformed markers, and missing or
-wrong-family rewrite addresses refuse before output.
+`NO_ADVERTISE` behavior. A request that a client sent with `NO_ADVERTISE` is
+announced like any other, with that community; `announce_to_client: False`
+stops all blackhole requests to a client. Unknown policies, malformed markers,
+and missing or wrong-family rewrite addresses refuse before output.
 
 ### Client RTBH community
 

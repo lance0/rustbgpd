@@ -1016,6 +1016,8 @@ message AcceptedDynamicNeighborRange {
 message EffectiveNeighborPosture {
   NextHopOwnershipMode next_hop_ownership = 1;
   // Effective RFC 1997 NO_EXPORT / NO_EXPORT_SUBCONFED egress interpretation.
+  // False on a route-server client also passes on a NO_ADVERTISE that another
+  // route-server client sent.
   bool interpret_rfc1997 = 2;
   // Effective RFC 8097 origin-validation-state acceptance on ordinary eBGP.
   // Absent on daemons that predate the setting.

@@ -131,7 +131,7 @@ mod tests {
         let mut group = GroupRibOut::new(
             None,
             false,
-            true,
+            crate::Rfc1997Export::Enforce,
             true,
             None,
             vec![(Afi::Ipv4, Safi::Unicast)],
@@ -198,7 +198,7 @@ mod tests {
         let mut group = GroupRibOut::new(
             None,
             false,
-            true,
+            crate::Rfc1997Export::Enforce,
             true,
             None,
             vec![(Afi::Ipv4, Safi::Unicast)],
@@ -266,7 +266,7 @@ mod tests {
         let mut group = GroupRibOut::new(
             None,
             false,
-            true,
+            crate::Rfc1997Export::Enforce,
             true,
             None,
             vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)],

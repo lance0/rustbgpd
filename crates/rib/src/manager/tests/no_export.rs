@@ -132,17 +132,49 @@ fn no_export_predicate_pins() {
 
     // Honor-mode eBGP: both RFC 1997 §"NO_EXPORT-shaped" communities
     // suppress (SUBCONFED ≡ NO_EXPORT without confederations).
-    assert!(no_export_export_suppressed(&no_export, true, true));
-    assert!(no_export_export_suppressed(&subconfed, true, true));
+    assert!(no_export_export_suppressed(
+        &no_export,
+        true,
+        crate::Rfc1997Export::Enforce
+    ));
+    assert!(no_export_export_suppressed(
+        &subconfed,
+        true,
+        crate::Rfc1997Export::Enforce
+    ));
     // iBGP is never suppressed (RFC 1997 permits intra-AS).
-    assert!(!no_export_export_suppressed(&no_export, false, true));
-    assert!(!no_export_export_suppressed(&subconfed, false, true));
+    assert!(!no_export_export_suppressed(
+        &no_export,
+        false,
+        crate::Rfc1997Export::Enforce
+    ));
+    assert!(!no_export_export_suppressed(
+        &subconfed,
+        false,
+        crate::Rfc1997Export::Enforce
+    ));
     // Transparent mode (route-server-client default) never suppresses.
-    assert!(!no_export_export_suppressed(&no_export, true, false));
-    assert!(!no_export_export_suppressed(&subconfed, true, false));
+    assert!(!no_export_export_suppressed(
+        &no_export,
+        true,
+        crate::Rfc1997Export::RelayNoExport
+    ));
+    assert!(!no_export_export_suppressed(
+        &subconfed,
+        true,
+        crate::Rfc1997Export::RelayNoExport
+    ));
     // Other communities (including NO_ADVERTISE — separate gate) don't.
-    assert!(!no_export_export_suppressed(&unrelated, true, true));
-    assert!(!no_export_export_suppressed(&[], true, true));
+    assert!(!no_export_export_suppressed(
+        &unrelated,
+        true,
+        crate::Rfc1997Export::Enforce
+    ));
+    assert!(!no_export_export_suppressed(
+        &[],
+        true,
+        crate::Rfc1997Export::Enforce
+    ));
 }
 
 /// A `NO_EXPORT` source route is withdrawn from an honor-mode eBGP peer

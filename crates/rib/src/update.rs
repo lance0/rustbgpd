@@ -157,6 +157,31 @@ pub struct DatasetSwap {
     pub prior: Arc<rustbgpd_policy::datasets::DatasetSnapshot>,
 }
 
+/// How export toward one session treats the RFC 1997 well-known communities,
+/// from its `interpret_rfc1997` setting and its role.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Rfc1997Export {
+    /// Setting on: `NO_EXPORT` stops at eBGP, `NO_ADVERTISE` everywhere.
+    Enforce,
+    /// Setting off: `NO_EXPORT` passes, `NO_ADVERTISE` does not.
+    RelayNoExport,
+    /// Setting off toward a route-server client: a `NO_ADVERTISE` that came
+    /// from another client passes too.
+    RelayReceived,
+}
+
+impl Rfc1997Export {
+    /// Resolve the setting for a session.
+    #[must_use]
+    pub const fn new(interpret_rfc1997: bool, route_server_client: bool) -> Self {
+        match (interpret_rfc1997, route_server_client) {
+            (true, _) => Self::Enforce,
+            (false, false) => Self::RelayNoExport,
+            (false, true) => Self::RelayReceived,
+        }
+    }
+}
+
 /// Canonical, side-effect-free input to update-group eligibility.
 #[expect(
     clippy::struct_excessive_bools,
@@ -175,7 +200,7 @@ pub struct UpdateGroupClassifierInput {
     /// RFC 1997 `NO_EXPORT` egress enforcement. A staging gate whose
     /// outcome differs per peer (honor vs transparent), so peers that
     /// differ must never share a staged winner.
-    pub interpret_rfc1997: bool,
+    pub interpret_rfc1997: Rfc1997Export,
     pub sendable_families: Vec<(u16, u8)>,
     pub llgr_families: Vec<(u16, u8)>,
     pub add_path_send: bool,
@@ -199,7 +224,7 @@ pub struct UpdateGroupFingerprint {
     pub target_is_ebgp: bool,
     pub target_is_rr_client: bool,
     pub target_local_role: Option<u8>,
-    pub interpret_rfc1997: bool,
+    pub interpret_rfc1997: Rfc1997Export,
     pub sendable_ipv4_unicast: bool,
     pub sendable_ipv6_unicast: bool,
     pub sendable_vpnv4: bool,
@@ -422,7 +447,7 @@ mod update_group_classifier_tests {
             target_is_ebgp: false,
             target_is_rr_client: true,
             target_local_role: None,
-            interpret_rfc1997: true,
+            interpret_rfc1997: Rfc1997Export::Enforce,
             sendable_families: vec![(2, 1), (1, 1), (1, 1)],
             llgr_families: vec![],
             add_path_send: false,
@@ -3764,7 +3789,9 @@ pub enum RibUpdate {
         per_client_best: bool,
         /// RFC 1997 `NO_EXPORT`/`NO_EXPORT_SUBCONFED` egress enforcement
         /// for this peer: when `true` and the peer is eBGP, source routes
-        /// carrying either community are suppressed at staging. Resolved
+        /// carrying either community are suppressed at staging. When
+        /// `false` toward a route-server client, a `NO_ADVERTISE` that
+        /// another client sent passes too ([`Rfc1997Export`]). Resolved
         /// in config (default `!route_server_client`).
         interpret_rfc1997: bool,
         /// Sendable families for which this peer negotiated Add-Path

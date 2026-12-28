@@ -8,6 +8,7 @@ use crate::attr_set::AttrSet;
 use crate::manager::LocalEvpnOwner;
 use crate::manager::helpers::evpn_routes_equal_for_target;
 use crate::manager::source_departure::{DELIVERY_UNIT_BUDGET, quiet_clock};
+use crate::update::Rfc1997Export;
 use crate::update::{ExactExportKey, LocalEvpnOrigin};
 
 impl RibManager {
@@ -343,7 +344,6 @@ impl RibManager {
     /// Policy sees the actual IP prefix for Type 5 and `None` for Types 1–4;
     /// RT / community matching uses the existing `RouteContext` fields.
     #[expect(
-        clippy::fn_params_excessive_bools,
         clippy::too_many_arguments,
         reason = "EVPN staging mirrors unicast distribution context for policy parity"
     )]
@@ -354,7 +354,7 @@ impl RibManager {
         keys: &HashSet<rustbgpd_wire::EvpnRouteKey>,
         target: &mut super::ExportTarget<'_>,
         target_is_ebgp: bool,
-        interpret_rfc1997: bool,
+        interpret_rfc1997: Rfc1997Export,
         target_is_rr_client: bool,
         cluster_id: Option<Ipv4Addr>,
         sendable: Option<&Vec<(Afi, Safi)>>,
@@ -388,7 +388,6 @@ impl RibManager {
     }
 
     #[expect(
-        clippy::fn_params_excessive_bools,
         clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "EVPN staging mirrors unicast distribution context for policy parity"
@@ -400,7 +399,7 @@ impl RibManager {
         keys: &HashSet<rustbgpd_wire::EvpnRouteKey>,
         target: &mut super::ExportTarget<'_>,
         target_is_ebgp: bool,
-        interpret_rfc1997: bool,
+        interpret_rfc1997: Rfc1997Export,
         target_is_rr_client: bool,
         cluster_id: Option<Ipv4Addr>,
         sendable: Option<&Vec<(Afi, Safi)>>,
@@ -475,12 +474,18 @@ impl RibManager {
 
             // RFC 1997: NO_ADVERTISE is a pre-policy export restriction.
             // A permit policy cannot remove it to make the route eligible.
-            if super::no_advertise_export_suppressed(best.communities()) {
+            if super::no_advertise_export_suppressed(&best.attributes, interpret_rfc1997) {
                 target.gate(
                     "no_advertise",
                     "no_advertise_suppressed",
                     crate::update::ExportGateVerdict::Stop,
-                    || "source route carries NO_ADVERTISE".to_string(),
+                    || {
+                        super::no_advertise_stop_detail(
+                            interpret_rfc1997,
+                            "source route carries NO_ADVERTISE",
+                        )
+                        .to_string()
+                    },
                 );
                 if rib_out.get_evpn(key).is_some() {
                     evpn_withdraw.push(*key);
@@ -491,7 +496,7 @@ impl RibManager {
                 "no_advertise",
                 "no_advertise",
                 crate::update::ExportGateVerdict::Pass,
-                || "source route does not carry NO_ADVERTISE".to_string(),
+                || "NO_ADVERTISE does not stop the source route".to_string(),
             );
 
             // RFC 1997: source-route NO_EXPORT / NO_EXPORT_SUBCONFED is an
@@ -779,7 +784,7 @@ impl RibManager {
 
             // Export policy may scope an otherwise eligible route by adding
             // NO_ADVERTISE. Stop it before the Adj-RIB-Out commit.
-            if super::no_advertise_export_suppressed(modified.communities()) {
+            if super::no_advertise_export_suppressed(&modified.attributes, interpret_rfc1997) {
                 target.gate(
                     "post_policy_no_advertise",
                     "no_advertise_policy_suppressed",
@@ -795,7 +800,7 @@ impl RibManager {
                 "post_policy_no_advertise",
                 "post_policy_no_advertise",
                 crate::update::ExportGateVerdict::Pass,
-                || "post-policy route does not carry NO_ADVERTISE".to_string(),
+                || "NO_ADVERTISE does not stop the post-policy route".to_string(),
             );
 
             // Skip the announce if rib_out already holds the same route —
@@ -1321,7 +1326,7 @@ impl RibManager {
         self.note_outbound_staging(peer);
 
         let target_is_ebgp = self.peer_is_ebgp.get(&peer).copied().unwrap_or(true);
-        let interpret_rfc1997 = self.peer_interpret_rfc1997.contains(&peer);
+        let interpret_rfc1997 = self.rfc1997_export(peer);
         let target_is_rr_client = self.peer_is_rr_client.get(&peer).copied().unwrap_or(false);
         let target_peer_asn = self.peer_asn.get(&peer).copied();
         let target_peer_group = self.peer_group.get(&peer).map(String::as_str);

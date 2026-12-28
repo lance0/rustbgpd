@@ -1662,7 +1662,7 @@ impl RibManager {
         let llgr = self.peer_advertised_llgr_families.get(&peer).cloned();
         let rtc_filter = self.rtc_export_filter(peer, sendable.as_ref());
         let target_is_ebgp = self.peer_is_ebgp.get(&peer).copied().unwrap_or(true);
-        let interpret_rfc1997 = self.peer_interpret_rfc1997.contains(&peer);
+        let interpret_rfc1997 = self.rfc1997_export(peer);
         let rs_control_asn = self.peer_rs_control.get(&peer).copied();
         let target_is_rr_client = self.peer_is_rr_client.get(&peer).copied().unwrap_or(false);
         let target_peer_asn = self.peer_asn.get(&peer).copied();

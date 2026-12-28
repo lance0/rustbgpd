@@ -26,7 +26,7 @@ fn test_snapshot_row(peer: PeerId) -> UpdateGroupPeerSnapshot {
         target_is_ebgp: true,
         target_is_rr_client: false,
         target_local_role: None,
-        interpret_rfc1997: true,
+        interpret_rfc1997: Rfc1997Export::Enforce,
         sendable_families: vec![(Afi::Ipv4 as u16, Safi::Unicast as u8)],
         llgr_families: Vec::new(),
         add_path_send: false,
@@ -226,7 +226,7 @@ fn comparison_key() -> GroupKey {
         target_is_ebgp: true,
         target_is_rr_client: false,
         target_local_role: None,
-        interpret_rfc1997: true,
+        interpret_rfc1997: Rfc1997Export::Enforce,
         sendable_ipv4_unicast: true,
         sendable_ipv6_unicast: false,
         sendable_vpnv4: false,
@@ -477,7 +477,8 @@ fn comparison_reasons_cover_every_group_key_axis() {
     check!(target_is_ebgp = false => D::SessionKind);
     check!(target_is_rr_client = true => D::RouteReflectorClient);
     check!(target_local_role = Some(1) => D::LocalRole);
-    check!(interpret_rfc1997 = false => D::Rfc1997Mode);
+    check!(interpret_rfc1997 = Rfc1997Export::RelayNoExport => D::Rfc1997Mode);
+    check!(interpret_rfc1997 = Rfc1997Export::RelayReceived => D::Rfc1997Mode);
     check!(sendable_ipv4_unicast = false => D::NegotiatedFamilies);
     check!(sendable_ipv6_unicast = true => D::NegotiatedFamilies);
     check!(sendable_vpnv4 = true => D::NegotiatedFamilies);
@@ -651,7 +652,7 @@ fn empty_group() -> GroupRibOut {
     GroupRibOut::new(
         None,
         false,
-        false,
+        crate::Rfc1997Export::RelayNoExport,
         true,
         None,
         vec![(Afi::Ipv4, Safi::Unicast)],
@@ -831,7 +832,7 @@ fn per_client_best_group(chain: Option<PolicyChain>) -> GroupRibOut {
     GroupRibOut::new(
         chain,
         false,
-        false,
+        crate::Rfc1997Export::RelayNoExport,
         true,
         None,
         vec![(Afi::Ipv4, Safi::Unicast)],
@@ -5008,7 +5009,7 @@ fn vpn_regroup_compares_the_receivers_reflected_identifier() {
         let mut group = GroupRibOut::new(
             None,
             is_ebgp,
-            true,
+            crate::Rfc1997Export::Enforce,
             !is_ebgp,
             None,
             vec![(Afi::Ipv4, Safi::MplsVpn)],
@@ -5064,7 +5065,7 @@ fn vpn_counts_and_family_synthesis_track_deltas() {
     let mut group = GroupRibOut::new(
         None,
         false,
-        false,
+        crate::Rfc1997Export::RelayNoExport,
         true,
         None,
         vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv4, Safi::MplsVpn)],
@@ -5110,7 +5111,7 @@ fn vpn_counts_and_family_synthesis_track_deltas() {
     let rtc_group = GroupRibOut::new(
         None,
         false,
-        false,
+        crate::Rfc1997Export::RelayNoExport,
         true,
         None,
         vec![
@@ -5133,7 +5134,7 @@ fn group_permit_label_distinguishes_nonempty_chain_from_inline() {
     let group = GroupRibOut::new(
         None,
         false,
-        false,
+        crate::Rfc1997Export::RelayNoExport,
         true,
         None,
         vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv4, Safi::MplsVpn)],
@@ -5146,7 +5147,7 @@ fn group_permit_label_distinguishes_nonempty_chain_from_inline() {
     let empty = GroupRibOut::new(
         Some(PolicyChain::default()),
         false,
-        false,
+        crate::Rfc1997Export::RelayNoExport,
         true,
         None,
         vec![],
@@ -5159,7 +5160,7 @@ fn group_permit_label_distinguishes_nonempty_chain_from_inline() {
     let anonymous = GroupRibOut::new(
         Some(empty_policy(PolicyAction::Permit)),
         false,
-        false,
+        crate::Rfc1997Export::RelayNoExport,
         true,
         None,
         vec![],
@@ -5192,7 +5193,7 @@ fn nonempty_chain_default_is_one_group_owned_permit_label() {
     let mut group = GroupRibOut::new(
         Some(chain),
         false,
-        false,
+        crate::Rfc1997Export::RelayNoExport,
         true,
         None,
         vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv4, Safi::MplsVpn)],
@@ -5392,7 +5393,7 @@ fn vpn_dirty_resync_rt_filter_dimension() {
     let mut group = GroupRibOut::new(
         None,
         false,
-        false,
+        crate::Rfc1997Export::RelayNoExport,
         true,
         None,
         vec![
@@ -5611,7 +5612,7 @@ fn plain_group_with_chain(chain: Option<PolicyChain>) -> GroupRibOut {
     GroupRibOut::new(
         chain,
         false,
-        false,
+        crate::Rfc1997Export::RelayNoExport,
         true,
         None,
         vec![(Afi::Ipv4, Safi::Unicast)],
@@ -7270,7 +7271,7 @@ fn reserved_group(capacity: usize, deltas: &[GroupDelta]) -> GroupRibOut {
     let mut group = GroupRibOut::new(
         None,
         false,
-        false,
+        crate::Rfc1997Export::RelayNoExport,
         true,
         None,
         vec![(Afi::Ipv4, Safi::Unicast)],
@@ -8524,7 +8525,7 @@ fn vpn_group_for_test(export_chain: Option<PolicyChain>, rtc: bool) -> GroupRibO
     GroupRibOut::new(
         export_chain,
         false,
-        false,
+        crate::Rfc1997Export::RelayNoExport,
         true,
         None,
         sendable,

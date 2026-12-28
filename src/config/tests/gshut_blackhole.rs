@@ -542,6 +542,56 @@ fn honor_blackhole_scopes_a_policy_added_blackhole() {
     );
 }
 
+/// A client's own `NO_ADVERTISE` reaches the other clients of a route server,
+/// but a blackhole request stays here even if it arrived with the community.
+#[test]
+fn honor_blackhole_claims_a_no_advertise_the_client_sent() {
+    use rustbgpd_wire::{COMMUNITY_BLACKHOLE, COMMUNITY_NO_ADVERTISE, PathAttribute};
+    let received = |communities: &[u32]| {
+        rustbgpd_rib::AttrSet::from_route_server_client(vec![PathAttribute::Communities(
+            communities.to_vec(),
+        )])
+    };
+    let permit = "[policy.definitions.permit]\ndefault_action = \"permit\"\n";
+    for (honor, communities, relayed) in [
+        (true, vec![COMMUNITY_NO_ADVERTISE], true),
+        (
+            true,
+            vec![COMMUNITY_BLACKHOLE, COMMUNITY_NO_ADVERTISE],
+            false,
+        ),
+        (
+            false,
+            vec![COMMUNITY_BLACKHOLE, COMMUNITY_NO_ADVERTISE],
+            true,
+        ),
+    ] {
+        let chain = honor_import_chain(
+            &format!("honor_blackhole = {honor}"),
+            permit,
+            r#""permit""#,
+            65002,
+        );
+        let mods = chain
+            .evaluate(&rustbgpd_policy::RouteContext {
+                communities: &communities,
+                ..route_server_test_context(
+                    route_server_test_prefix("192.0.2.1/32"),
+                    rustbgpd_wire::RpkiValidation::NotFound,
+                    rustbgpd_wire::AspaValidation::Unknown,
+                )
+            })
+            .modifications;
+        let mut attrs = received(&communities);
+        rustbgpd_rib::AttrSet::apply_import_modifications(&mut attrs, &mods);
+        assert_eq!(
+            attrs.relays_no_advertise(),
+            relayed,
+            "{honor} {communities:?}"
+        );
+    }
+}
+
 #[test]
 fn rpol_done_keeps_both_honor_tails_after_the_caller() {
     let dir = rpol_config_dir(

@@ -1978,6 +1978,9 @@ define_neighbor_and_peer_group_configs! {
                 /// when it is eBGP. Default: `true` unless `route_server_client` is
                 /// set (route servers pass communities through transparently and let
                 /// clients enforce them). Set explicitly to override either default.
+                /// `false` on a route-server client also passes on a `NO_ADVERTISE`
+                /// that another client sent; every other neighbor never receives a
+                /// route with `NO_ADVERTISE`.
             }
             peer_group {
                 /// RFC 1997 `NO_EXPORT` egress enforcement inherited by neighbors in

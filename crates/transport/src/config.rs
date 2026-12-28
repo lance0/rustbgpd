@@ -1029,6 +1029,8 @@ pub struct TransportConfig {
     /// routes carrying either community at export staging. Resolved in
     /// config with default `!route_server_client` (plain eBGP/iBGP
     /// peers honor RFC 1997; route-server clients are transparent).
+    /// `false` toward a route-server client also relays a `NO_ADVERTISE`
+    /// that another client sent.
     pub interpret_rfc1997: bool,
     /// Accept RFC 8097 origin-validation-state extended communities
     /// (`0x43/0x00`) from an external BGP peer. Default: `false`; ordinary
