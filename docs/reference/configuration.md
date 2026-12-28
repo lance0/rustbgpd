@@ -6324,7 +6324,9 @@ offline analysis and archival. Dumps can also be triggered on demand via the
 gRPC `TriggerMrtDump` RPC or the `rbgp mrt-dump` CLI command. Dump health is
 exported as the `mrt_*` Prometheus metrics (see the MRT table in
 [OPERATIONS.md](operations.md)); the shipped alert pack's `MrtDumpStale` fires
-once the newest dump is older than twice `dump_interval`.
+when the wall-clock age since the last success or process start exceeds
+twice `dump_interval` for five minutes. Keep Prometheus and daemon clocks
+synchronized.
 
 ```toml
 [mrt]

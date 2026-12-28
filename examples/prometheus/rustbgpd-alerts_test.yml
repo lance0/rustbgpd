@@ -1712,10 +1712,10 @@ tests:
             exp_annotations:
               summary: "MRT dump stale on edge1:9179"
               description: >-
-                No MRT TABLE_DUMP_V2 file has been published on edge1:9179 for
-                more than twice the configured mrt_dump_interval_seconds. Check
-                mrt_dump_failures_total by stage and the daemon log for the
-                failing dump; `rbgp mrt-dump` runs one on demand.
+                MRT dump age on edge1:9179 exceeds twice the configured
+                mrt_dump_interval_seconds by Prometheus time. Check clock sync,
+                mrt_dump_failures_total by stage and the daemon log;
+                `rbgp mrt-dump` runs one on demand.
       - eval_time: 36m
         alertname: MrtDumpStale
         exp_alerts:
@@ -1726,10 +1726,10 @@ tests:
             exp_annotations:
               summary: "MRT dump stale on edge1:9179"
               description: >-
-                No MRT TABLE_DUMP_V2 file has been published on edge1:9179 for
-                more than twice the configured mrt_dump_interval_seconds. Check
-                mrt_dump_failures_total by stage and the daemon log for the
-                failing dump; `rbgp mrt-dump` runs one on demand.
+                MRT dump age on edge1:9179 exceeds twice the configured
+                mrt_dump_interval_seconds by Prometheus time. Check clock sync,
+                mrt_dump_failures_total by stage and the daemon log;
+                `rbgp mrt-dump` runs one on demand.
           - exp_labels:
               severity: warning
               job: rustbgpd
@@ -1737,10 +1737,10 @@ tests:
             exp_annotations:
               summary: "MRT dump stale on edge2:9179"
               description: >-
-                No MRT TABLE_DUMP_V2 file has been published on edge2:9179 for
-                more than twice the configured mrt_dump_interval_seconds. Check
-                mrt_dump_failures_total by stage and the daemon log for the
-                failing dump; `rbgp mrt-dump` runs one on demand.
+                MRT dump age on edge2:9179 exceeds twice the configured
+                mrt_dump_interval_seconds by Prometheus time. Check clock sync,
+                mrt_dump_failures_total by stage and the daemon log;
+                `rbgp mrt-dump` runs one on demand.
 
   # ── BgpUpdateGroupResidueGrowing ──────────────────────────────
   - interval: 1m

@@ -594,6 +594,34 @@ operator-tier `local-operator`; use a dedicated token-authenticated listener
 mapped to `observer` when least privilege is required.
 <!-- release-install-contract:birdwatcher-production:end -->
 
+## Virtual machines, pauses and clock changes
+
+Set the **negotiated hold time** above the longest pause you expect, with
+room for scheduling and the next keepalive. With a 9-second hold and
+3-second keepalives, a 2-second container freeze kept sessions up. At 20,
+100 and 400 seconds, peers timed out. Freezing just one neighbor affected
+only its sessions. After reconnect, every receiver matched a fresh run
+in the 20-member dual-stack exchange, VPN/EVPN reflector and FlowSpec labs.
+
+A stopped process cannot withdraw a route or roll back a change. After a
+400-second freeze, a 12-second FlowSpec lease expired about 388 seconds
+late. The watchdog ping gap reached 402 seconds, longer than the example
+unit's five-minute limit. The lab recorded pings without enforcing a restart.
+When we simulated a guest whose monotonic clock stopped for 20 seconds,
+the lease still had nearly 12 seconds left on resume. Its peers kept time.
+
+Give the daemon enough CPU to answer probes. With 12 daemons sharing 4% of
+one CPU for five minutes, sessions stayed up but `/readyz` timed out or
+returned `503`. One policy reload rolled back. After restoring CPU, check
+`rbgp config last-reload`, `rbgp config status` and `rbgp doctor`.
+
+Synchronize clocks before accepting TLS connections. Stepping wall time
+by an hour in either direction left timers alone but put a short-lived
+client certificate outside its validity window. Starting in 1970 and
+correcting the clock ten seconds later restored new TLS connections.
+See [Clock changes and pauses](../reference/operations.md#clock-changes-and-pauses)
+for event ordering and dump timestamps.
+
 ## systemd
 
 A hardened unit lives at

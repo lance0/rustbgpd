@@ -3953,9 +3953,9 @@ message ListSessionEventsResponse {
   // peers. The oldest STATE_CHANGED row goes first, even if unique.
   // When none remain, the oldest row of any type goes first.
   uint64 evicted_total = 2;
-  // Timestamp of the oldest retained event across all peers, before any
-  // request filter or limit; 0 when the history is empty. Events other than
-  // state_change that are newer than this are all retained.
+  // Timestamp of the first event in the ring across all peers, before any
+  // request filter or limit; 0 when empty. All subsequent events other than
+  // STATE_CHANGED are retained in insertion order. Timestamps can go backward.
   int64 oldest_retained_unix_ms = 3;
 }
 
