@@ -1,0 +1,41 @@
+config_epoch = 2
+
+[global]
+asn = 65001
+router_id = "192.0.2.1"
+listen_port = 179
+listen_addresses = ["172.32.12.2"]
+runtime_state_dir = "/var/lib/rustbgpd"
+warm_cache_checkpoint_on_shutdown = false
+honor_blackhole = true
+install_blackhole_discard = true
+allow_blackhole_broad_prefixes = false
+
+[global.telemetry]
+prometheus_addr = "127.0.0.1:19179"
+log_format = "json"
+
+[policy]
+import_chain = ["permit-all"]
+export_chain = ["permit-all"]
+
+[policy.definitions.permit-all]
+default_action = "permit"
+statements = []
+
+[[neighbors]]
+address = "172.32.12.3"
+remote_asn = 65002
+description = "peer"
+families = ["ipv4_unicast"]
+graceful_restart = true
+import_policy_chain = []
+export_policy_chain = []
+
+[[fib_tables]]
+name = "edge"
+table_id = 1000
+metric = 200
+families = ["ipv4_unicast"]
+allowed_neighbors = ["172.32.12.3"]
+max_routes = 1000

@@ -586,8 +586,42 @@ fn released_v075_receipt_loads_and_future_schema_is_refused() {
 }
 #[cfg(test)]
 #[test]
+fn released_v087_v089_v090_receipts_load_and_future_schema_is_refused() {
+    for version in ["0.87.0", "0.89.1", "0.90.4"] {
+        let released = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            format!("tests/fixtures/state/v{version}/blackhole-owned.json"),
+        ))
+        .unwrap();
+        let future = String::from_utf8(released.clone()).unwrap().replacen(
+            "rustbgpd.blackhole-owned/v1",
+            "rustbgpd.blackhole-owned/v2",
+            1,
+        );
+        for (bytes, accepted) in [(released.as_slice(), true), (future.as_bytes(), false)] {
+            let (dir, store, _) = test_store();
+            let path = dir.path().join(FILE_NAME);
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let state = OwnershipState::load(Some(store.directory));
+            assert_eq!(state.available, accepted, "{version}");
+            let expected = accepted.then(|| parse_prefix("203.0.113.66/32").unwrap());
+            assert_eq!(state.prefixes, expected.into_iter().collect(), "{version}");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{version}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn strict_receipt_data_is_refused() {
-    for bytes in [br#"{"schema":"new","prefixes":[]}"#.as_slice(), b"{"] {
+    for bytes in [
+        br#"{"schema":"new","prefixes":[]}"#.as_slice(),
+        b"{",
+        b"",
+        br#"{"schema":"rustbgpd.blackhole-owned/v1"}"#,
+        br#"{"prefixes":[]}"#,
+        br#"{"schema":"rustbgpd.blackhole-owned/v2","prefixes":[]}"#,
+    ] {
         let (dir, store, expected) = test_store();
         let path = dir.path().join(FILE_NAME);
         std::fs::write(&path, bytes).unwrap();
@@ -618,6 +652,46 @@ fn strict_receipt_data_is_refused() {
     };
     assert!(decode(&serde_json::to_vec(&too_many).unwrap()).is_err());
 }
+#[cfg(test)]
+#[test]
+fn receipt_write_refuses_read_only_directory_without_partial_state() {
+    if nix::unistd::geteuid().as_raw() == 0 {
+        return;
+    }
+    let (dir, store, expected) = test_store();
+    store.replace(&BTreeSet::new(), &expected).unwrap();
+    let path = dir.path().join(FILE_NAME);
+    let before = std::fs::read(&path).unwrap();
+    let before_entries: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    let next: BTreeSet<Prefix> = [*expected.first().unwrap()].into();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let write_result = store.replace(&expected, &next);
+    let unlink_result = store.replace(&expected, &BTreeSet::new());
+    let after_entries: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        write_result.as_ref().unwrap_err().contains(FILE_NAME),
+        "{write_result:?}"
+    );
+    assert!(
+        unlink_result.as_ref().unwrap_err().contains(FILE_NAME),
+        "{unlink_result:?}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(
+        after_entries, before_entries,
+        "a refused write left residue"
+    );
+    store.replace(&expected, &BTreeSet::new()).unwrap();
+    assert_eq!(store.read().unwrap(), None);
+}
+
 #[test]
 fn umask_is_overridden() {
     if std::env::var_os("RUSTBGPD_BLACKHOLE_UMASK_CHILD").is_none() {

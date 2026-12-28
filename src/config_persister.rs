@@ -1605,6 +1605,7 @@ log_format = "json"
             .unwrap_or_else(|| panic!("expected a history warning; captured: {output}"));
         assert!(warning.contains("WARN"), "{warning}");
         assert!(warning.contains("written by a newer rustbgpd"), "{warning}");
+        assert!(warning.contains("config-history"), "{warning}");
         assert_eq!(contents(), before, "history must be untouched");
     }
 

@@ -370,6 +370,20 @@ path = "customers.txt"
         dir
     }
 
+    fn released_history(version: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("tests/fixtures/state/v{version}/config-history"));
+        for entry in fs::read_dir(fixtures).unwrap() {
+            let entry = entry.unwrap();
+            let path = dir.path().join(entry.file_name());
+            fs::copy(entry.path(), &path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        dir
+    }
+
     #[test]
     fn released_v074_history_accepts_payload_and_metadata_without_timestamp_rewrite() {
         let dir = released_v074_history();
@@ -424,6 +438,48 @@ path = "customers.txt"
         assert_eq!(v2::encode_hex(&manifest.toml_sha256), expected_toml_sha);
         assert_eq!(v2::encode_hex(&source_sha256), expected_source_sha);
         assert!(manifest.rpol_units.is_empty() && manifest.datasets.is_empty());
+    }
+
+    #[test]
+    fn released_v087_v089_v090_history_loads_payload_attribution_and_config() {
+        for (version, format_version, principal) in [
+            ("0.87.0", 2, None),
+            ("0.89.1", 4, Some("")),
+            ("0.90.4", 4, Some("")),
+        ] {
+            let dir = released_history(version);
+            let entries = list_mixed(dir.path()).unwrap();
+            assert_eq!(entries.len(), 1, "{version}");
+            let row = &entries[0];
+            assert_eq!(row.status, HistoryStatus::Recorded, "{version}");
+            assert_eq!(row.row.sequence, 1, "{version}");
+            assert_eq!(row.principal.as_deref(), principal, "{version}");
+            let archived: serde_json::Value =
+                serde_json::from_slice(&fs::read(&row.row.path).unwrap()).unwrap();
+            assert_eq!(
+                archived["version"].as_u64(),
+                Some(format_version),
+                "{version}"
+            );
+            let RollbackPayload::V2 {
+                normalized_toml,
+                manifest,
+                ..
+            } = read_mixed_rollback(dir.path(), row).unwrap();
+            assert_eq!(
+                normalized_toml,
+                archived["normalized_toml"].as_str().unwrap(),
+                "{version}"
+            );
+            assert!(manifest.rpol_units.is_empty() && manifest.datasets.is_empty());
+            let config = crate::config::Config::load_toml_with_diagnostics(
+                &normalized_toml,
+                "released history",
+            )
+            .unwrap();
+            assert_eq!(config.global.asn, 65_001, "{version}");
+            assert_eq!(config.global.router_id, "192.0.2.1", "{version}");
+        }
     }
 
     #[test]

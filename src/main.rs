@@ -13305,6 +13305,83 @@ mod tests {
         }
     }
 
+    #[test]
+    fn released_v087_v089_v090_gr_marker_binds_bundle_and_refuses_version_4() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for version in ["0.87.0", "0.89.1", "0.90.4"] {
+            let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("tests/fixtures/state/v{version}"));
+            let bytes = std::fs::read_to_string(fixture.join("gr-restart.toml")).unwrap();
+            let manifest: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(fixture.join("warm-bundle-v1/manifest.json")).unwrap(),
+            )
+            .unwrap();
+            let (dir, store) = marker_store();
+            let path = dir.path().join(GR_RESTART_MARKER_FILE);
+            for (contents, accepted) in [
+                (bytes.clone(), true),
+                (bytes.replacen("version = 3", "version = 4", 1), false),
+            ] {
+                std::fs::write(&path, &contents).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                let read = store.read();
+                if accepted {
+                    let marker = read.unwrap().unwrap();
+                    assert_eq!(marker.version, 3, "{version}");
+                    assert_eq!(
+                        marker.checkpoint_generation.as_deref(),
+                        manifest["identity"]["checkpoint_generation"].as_str(),
+                        "{version}"
+                    );
+                    let domain = marker.clock_domain.as_ref().unwrap();
+                    let sample = GrRestartClockSample {
+                        boot_id: domain.boot_id.clone(),
+                        time_namespace_dev: domain.time_namespace_dev,
+                        time_namespace_ino: domain.time_namespace_ino,
+                        boottime_offset_secs: domain.boottime_offset_secs,
+                        boottime_offset_nanos: domain.boottime_offset_nanos,
+                        boottime_ms: domain.expires_at_boottime_ms - 90_000,
+                    };
+                    let wall_now = marker.expires_at - Duration::from_secs(90);
+                    let resolution =
+                        resolve_gr_restart_marker(&marker, wall_now, Ok(sample.clone()), Some(20))
+                            .unwrap();
+                    assert_eq!(resolution.remaining, Duration::from_secs(20), "{version}");
+                    assert_eq!(
+                        resolution.authority,
+                        GrRestartExpiryAuthority::Boottime,
+                        "{version}"
+                    );
+                    let expired = GrRestartClockSample {
+                        boottime_ms: domain.expires_at_boottime_ms,
+                        ..sample
+                    };
+                    assert!(
+                        resolve_gr_restart_marker(
+                            &marker,
+                            marker.expires_at,
+                            Ok(expired),
+                            Some(120)
+                        )
+                        .is_none(),
+                        "{version}"
+                    );
+                } else {
+                    assert!(
+                        read.unwrap_err().contains("unsupported marker version 4"),
+                        "{version}"
+                    );
+                }
+                assert_eq!(
+                    std::fs::read_to_string(&path).unwrap(),
+                    contents,
+                    "{version}"
+                );
+            }
+        }
+    }
+
     fn test_clock_sample(boottime_ms: u64) -> GrRestartClockSample {
         GrRestartClockSample {
             boot_id: "12345678-1234-4abc-8def-1234567890ab".to_string(),
@@ -14623,6 +14700,84 @@ tcp_ao = {{ key = "secret", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)"
             .unwrap();
         let error = PinnedRuntimeStateDirectory::prepare(unsafe_dir.path()).unwrap_err();
         assert!(error.contains("chmod go-w"), "{error}");
+    }
+
+    #[test]
+    fn gr_restart_marker_missing_empty_truncated_future_and_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (dir, store) = marker_store();
+        let path = store.display_path();
+        assert_eq!(
+            store.read().unwrap(),
+            None,
+            "missing marker is a cold start"
+        );
+
+        let valid = v3_marker_toml();
+        for (name, bytes, expected) in [
+            ("empty", Vec::new(), "missing field"),
+            (
+                "truncated",
+                valid.as_bytes()[..valid.len() / 2].to_vec(),
+                "",
+            ),
+            (
+                "future version",
+                b"version = 4\nexpires_at_unix = 1\n".to_vec(),
+                "unsupported marker version 4",
+            ),
+        ] {
+            std::fs::write(&path, &bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let error = store.read().expect_err(name);
+            assert!(error.contains(expected), "{name}: {error}");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{name}");
+            store.remove().unwrap();
+        }
+
+        std::fs::create_dir(&path).unwrap();
+        assert!(
+            store
+                .read()
+                .unwrap_err()
+                .contains("unsafe type, owner, or mode")
+        );
+        assert!(path.is_dir());
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(store.read().unwrap(), None);
+        // Pinned store still writes after the damaged path is cleared.
+        store.write_selected(Duration::from_mins(2), None).unwrap();
+        assert!(store.read().unwrap().is_some());
+        assert!(dir.path().join(GR_RESTART_MARKER_FILE).is_file());
+    }
+
+    #[test]
+    fn gr_restart_marker_write_refuses_read_only_runtime_directory_untouched() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if nix::unistd::geteuid().as_raw() == 0 {
+            return;
+        }
+        let (dir, store) = marker_store();
+        let names = || {
+            let mut names: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = names();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = store.write_selected(Duration::from_mins(2), None);
+        let after = names();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(after, before, "a refused marker write left residue");
+        assert!(!dir.path().join(GR_RESTART_MARKER_FILE).exists());
+        store.write_selected(Duration::from_mins(2), None).unwrap();
+        assert!(store.read().unwrap().is_some());
     }
 
     /// Load-bearing: a directory above the runtime-state directory that

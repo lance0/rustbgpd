@@ -14858,6 +14858,51 @@ paths = ["x"]
         }
     }
 
+    #[test]
+    fn released_v087_v089_v090_panic_reports_attach_for_doctor() {
+        for version in ["0.87.0", "0.89.1", "0.90.4"] {
+            let state = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("../../tests/fixtures/state/v{version}"));
+            assert!(
+                matches!(
+                    last_persist_marker(&state),
+                    Some(FreshnessReference::Exact(_))
+                ),
+                "{version}: old config-last-persist marker did not parse"
+            );
+            let crash = state.join("crash");
+            let mut bundle = Bundle { files: Vec::new() };
+            let (status, detail) = sweep_crash_reports(&crash, &mut bundle);
+            assert_eq!(status, CheckStatus::Fail, "{version}: {detail}");
+            assert!(
+                detail.contains("1 panic report(s) found"),
+                "{version}: {detail}"
+            );
+            assert!(detail.contains("1 attached"), "{version}: {detail}");
+            assert_eq!(bundle.files.len(), 1, "{version}");
+            let (rel_path, bytes) = &bundle.files[0];
+            assert!(
+                rel_path.starts_with("crashes/panic-"),
+                "{version}: {rel_path}"
+            );
+            let text = String::from_utf8_lossy(bytes);
+            assert!(
+                text.contains("message = \"injected lease expiry task panic\""),
+                "{version}: {text}"
+            );
+            assert!(text.contains("location = "), "{version}: {text}");
+            assert!(text.contains("thread = "), "{version}: {text}");
+            assert!(
+                text.contains(&format!("version = \"{version}\"")),
+                "{version}: {text}"
+            );
+            assert!(
+                text.contains("timestamp_unix_seconds = "),
+                "{version}: {text}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn doctor_fails_for_oversized_panic_even_without_attachment() {
         let (server, dir, _) = green_pre_upgrade_lab().await;
