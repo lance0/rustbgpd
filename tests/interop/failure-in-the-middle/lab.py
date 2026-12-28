@@ -181,7 +181,7 @@ export_policy_chain = {json.dumps(chain)}
         size = 0 if deny else COUNT * (1 + self.extra)
 
         def complete():
-            if len(sink.table) != size or (sink.refresh_pending and not sink.refreshes):
+            if len(sink.table) != size or sink.refreshes < sink.refreshes_due:
                 return False
             rows = {r.config.address: r for r in self.call('ListNeighbors').neighbors}
             return (all(rows[addr(n)].state == 6 for n in self.peers)
@@ -195,7 +195,7 @@ export_policy_chain = {json.dumps(chain)}
         self.until(complete)
         if not deny:
             assert all(BASE <= k < BASE + COUNT or self.extra and EXTRA <= k < EXTRA + COUNT for k in sink.table)
-        return {n: p.table for n, p in self.peers.items()}
+        return {n: dict(p.table) for n, p in self.peers.items()}
 
     def stop(self):
         notices = set()

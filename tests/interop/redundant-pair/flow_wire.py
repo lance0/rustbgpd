@@ -219,7 +219,12 @@ class WireObserver:
     def _consume(self, key, slot, seq, payload):
         st = self.streams.get(key)
         if st is None:
-            st = self.streams[key] = {"next": None, "buf": bytearray()}
+            st = self.streams[key] = {"next": None, "open": None, "buf": bytearray()}
+        # A session sends one OPEN, first. One at another sequence number is a new
+        # connection on the same flow tuple; at the same number it is a resend.
+        if len(payload) >= 19 and payload[:16] == MARKER and payload[18] == 1 and seq != st["open"]:
+            st["buf"].clear()
+            st["next"] = st["open"] = seq
         if st["next"] is None:
             st["next"] = seq
         # Sequence numbers wrap at 2^32: take the value nearest to the expected one.
@@ -230,12 +235,7 @@ class WireObserver:
                 return
             payload = payload[overlap:]
         elif seq > st["next"]:
-            # A new connection on the same flow tuple starts with a BGP OPEN.
-            if len(payload) >= 19 and payload[:16] == MARKER and payload[18] == 1:
-                st["buf"].clear()
-                st["next"] = seq
-            else:
-                raise WireError(f"TCP gap on wire stream {key}: expected {st['next']}, got {seq}")
+            raise WireError(f"TCP gap on wire stream {key}: expected {st['next']}, got {seq}")
         st["buf"].extend(payload)
         st["next"] += len(payload)
         while len(st["buf"]) >= 19:

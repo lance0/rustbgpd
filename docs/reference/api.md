@@ -1867,8 +1867,8 @@ peers pass `interface` as for the sibling RPCs.
 
 ### Delete a neighbor
 
-For a static neighbor using `md5_password`, `ttl_security`, or `tcp_mss`,
-follow [Remove a peer](operations.md#remove-a-peer) instead. `DeleteNeighbor`
+For a static neighbor using `md5_password`, `tcp_ao`, `ttl_security`, or
+`tcp_mss`, follow [Remove a peer](operations.md#remove-a-peer) instead. `DeleteNeighbor`
 cannot change those listener settings.
 
 ```bash
