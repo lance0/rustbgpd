@@ -5,6 +5,7 @@ import csv
 import importlib.util
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -237,6 +238,12 @@ class HotReloadAnalyzer(unittest.TestCase):
             else:
                 self.fails(run, "restarts_retained")
 
+    def test_a_cut_off_record_of_a_retained_restart(self):
+        run = Run()
+        line = log_line("INFO", "peer entered graceful restart", START + SECONDS, peer="127.0.0.12")
+        run.log += line[: line.index("restart") + 9]
+        self.fails(run, "daemon_log")
+
     def test_memory_growth(self):
         run = Run()
         for row in run.samples:
@@ -341,6 +348,38 @@ class Driver(unittest.TestCase):
             self.assertEqual(len({*keys}), count)
         with_id = b"\0\0\0\7" + soak.route_nlri(soak.UNICAST, 3)
         self.assertEqual(soak.split(soak.UNICAST, with_id, True), [(b"u" + with_id, b"")])
+
+    def test_only_the_source_with_graceful_restart_marks_its_refresh(self):
+        def messages(data):
+            while data:
+                size, kind = struct.unpack("!HB", data[16:19])
+                yield kind, data[19:size]
+                data = data[size:]
+
+        for address, (family, *_) in soak.SOURCES.items():
+            with self.subTest(address=address):
+                sent = []
+                peer = soak.SoakPeer(address, 0, dict([*soak.source_routes(address).items()][:300]))  # port 0: it never dials
+                peer.stop = True
+                peer.send = sent.append
+                caps, codes = peer.capabilities(), []
+                while caps:
+                    codes.append(caps[0])
+                    caps = caps[2 + caps[1] :]
+                marks = address in soak.RESTARTS
+                self.assertEqual((70 in codes, 64 in codes, 2 in codes), (marks, marks, True))
+                peer.refresh(family)
+                got = [*messages(b"".join(sent))]
+                end_of_rib = b"\0\0\0\0" if family == soak.UNICAST else soak.ch.update_message(
+                    soak.attribute(0x80, 15, struct.pack("!HB", *family)))[19:]
+                if marks:
+                    first, last = got.pop(0), got.pop()
+                    self.assertEqual([first, last], [(5, struct.pack("!HBB", family[0], n, family[1])) for n in (1, 2)])
+                else:
+                    self.assertEqual(got.pop(), (2, end_of_rib))
+                self.assertTrue(got)
+                self.assertEqual({kind for kind, _ in got}, {2})
+                self.assertNotIn((2, end_of_rib), got)
 
     def test_flips(self):
         m = soak.base_model()

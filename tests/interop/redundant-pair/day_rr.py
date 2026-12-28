@@ -1,9 +1,9 @@
 """Reflectors for the mixed-client day. All edits restore the startup policy."""
 
 import json
-import subprocess
 import time
 
+from confirmed import apply_confirmed
 from neighbors import wait_for
 
 RR = (2, 3)
@@ -189,30 +189,7 @@ def policy(n, confirm=False):
         return
     if confirm:
         n.exec('umask 077; cat >/lab/change.toml', config(n, True))
-        # A client that joins or restarts between plan and apply changes the
-        # runtime snapshot. The daemon refuses that apply without any change.
-        deadline = time.monotonic() + 15
-        while True:
-            plan = json.loads(n.cli('config plan /lab/change.toml || test $? = 2'))
-            handle = f'day-{time.time_ns()}'
-            try:
-                receipt = json.loads(
-                    n.cli(
-                        f'config apply /lab/change.toml --confirm-id {handle} --confirm-timeout 2 '
-                        f'--plan-token {plan["plan_token"]} '
-                        f'--expected-runtime-snapshot-token {plan["runtime_snapshot_token"]}'
-                    )
-                )
-                break
-            except subprocess.CalledProcessError as error:
-                if (
-                    'runtime config snapshot changed: expected' not in error.output
-                    or time.monotonic() >= deadline
-                ):
-                    raise
-                print(f'{n.name}: runtime snapshot changed, planning again', flush=True)
-        if receipt['confirmation']['status'] != 'pending':
-            raise AssertionError(receipt)
+        handle = apply_confirmed(n.cli, '/lab/change.toml', 'day')
     else:
         n.write(config(n, True))
         n.cli('reload --timeout 15')
