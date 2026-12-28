@@ -1179,11 +1179,13 @@ impl RibManager {
     ) -> Option<(usize, usize, usize)> {
         use rustbgpd_wire::{Afi, Safi};
 
-        // A member still in its replay is handed back at the commit and need
-        // not keep the others from a paged build; one ready member must use it.
+        // A member still in its replay or behind is handed back at the commit
+        // and need not keep the others from a paged build; one ready member
+        // must use it.
         let exemplar = replacements.iter().position(|r| {
             !self.outbound_prefix_limits.contains_key(&r.peer)
                 && !self.is_initial_member_replay(r.peer)
+                && !self.vpn_client_behind(r.peer)
                 && self
                     .outbound_peers
                     .get(&r.peer)

@@ -478,8 +478,8 @@ fn announce_vpn(manager: &mut RibManager, peer: PeerId, session_id: u64, row: Vp
 
 /// The VPN table is the same under both policies, so the shared move would
 /// send neither client a VPN row: the one that is behind would keep a
-/// withdrawn row, and the refused row would stay missing. A client that owes
-/// or lacks a row before the reload keeps the others from the pages too.
+/// withdrawn row, and the refused row would stay missing. Only that client
+/// moves alone; the other one takes the pages.
 #[test]
 fn mixed_reload_leaves_behind_and_refused_clients_out_of_the_shared_move() {
     use crate::manager::tests::{
@@ -487,13 +487,7 @@ fn mixed_reload_leaves_behind_and_refused_clients_out_of_the_shared_move() {
     };
     use crate::update::ExactExportKey;
     let peer = receiver(1);
-    let both = vec![peer, receiver(2)];
-    for (case, expected) in [
-        ("behind on VPN", (true, vec![peer])),
-        ("behind on RTC", (false, both.clone())),
-        ("refused", (false, both.clone())),
-        ("forced", (false, both)),
-    ] {
+    for case in ["behind on VPN", "behind on RTC", "refused", "forced"] {
         let rtc = case == "behind on RTC";
         let old = unicast_only_edit(OLD);
         let (mut manager, mut feeds) = mixed_clients(64, 2, &old, rtc);
@@ -539,7 +533,13 @@ fn mixed_reload_leaves_behind_and_refused_clients_out_of_the_shared_move() {
         }
         let target = unicast_only_edit(NEW);
         let outcome = try_reload(&mut manager, &target, 2);
-        assert_eq!(outcome, expected, "{case}");
+        assert_eq!(outcome, (true, vec![peer]), "{case}");
+        let cause = match case {
+            "behind on VPN" => "already_dirty",
+            _ => "ineligible_shape",
+        };
+        let fallback = ("authoritative_cohort", cause, 1.0);
+        assert_paced_fallbacks(&manager.metrics, &[fallback]);
         retry(&mut manager, &target, &outcome.1);
         drain_resync_ticks(&mut manager);
         for (feed, wire) in feeds.iter_mut().zip(&mut wires) {
@@ -559,6 +559,116 @@ fn mixed_reload_leaves_behind_and_refused_clients_out_of_the_shared_move() {
         };
         assert_eq!(rtc_rows(peer) > 1, rtc, "{case}");
         assert!(manager.owing(peer).is_none(), "{case}");
+    }
+}
+
+/// A client that falls behind while the pages are built moves alone too. The
+/// other one still takes them, unless it falls behind as well.
+#[test]
+fn mixed_reload_leaves_a_client_out_that_falls_behind_during_the_build() {
+    use crate::manager::tests::{
+        exportability::MockExactExportEncoder, outbound_prefix_limits::fill_writer,
+    };
+    use crate::update::ExactExportKey;
+    let changed = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 1), 32));
+    for (case, behind) in [("behind", 1), ("refused", 1), ("refused", 2)] {
+        let (mut manager, mut feeds) = mixed_clients(4_096, 2, &unicast_only_edit(OLD), false);
+        let target = unicast_only_edit(NEW);
+        let (op, Reply::Forward(mut reply)) = command(&target, false, 2) else {
+            unreachable!()
+        };
+        manager.handle_update(op);
+        manager.advance_first_group_build();
+        assert!(manager.accepted_reload_build());
+        let clients: Vec<_> = (1..=behind).map(receiver).collect();
+        let mut permits = vec![];
+        for &peer in &clients {
+            if case == "refused" {
+                let encoder = MockExactExportEncoder::accepting(1);
+                encoder.set_profile(2, [ExactExportKey::Unicast(changed, 0)]);
+                manager.peer_export_encoders.insert(peer, encoder);
+            } else {
+                permits.push(fill_writer(&manager, peer));
+            }
+        }
+        let mut row = route(changed, SOURCE, 100);
+        row.next_hop = IpAddr::V4(OTHER);
+        manager.handle_update(test_routes_received(peer_v4(SOURCE), vec![row]));
+        drain_route_chunks(&mut manager);
+        drop(permits);
+        for &peer in &clients {
+            assert_eq!(manager.vpn_client_behind(peer), case == "refused");
+            assert_eq!(manager.policy_member_lagging(peer), case == "behind");
+        }
+        while manager.accepted_reload_build() {
+            manager.advance_first_group_build();
+        }
+        let mut left = reply.try_recv().unwrap().unwrap();
+        left.sort_unstable();
+        assert_eq!(left, clients, "{case}");
+        let on_new = |peer| manager.export_policy_for(peer) == Some(&target);
+        assert_eq!(on_new(receiver(2)), behind == 1, "{case}");
+        let cause = if case == "refused" {
+            "ineligible_shape"
+        } else {
+            "already_dirty"
+        };
+        let mut fallbacks = vec![("authoritative_cohort", cause, 1.0)];
+        if behind == 2 {
+            fallbacks.push(("reload_build", "source_changed", 1.0));
+        }
+        assert_paced_fallbacks(&manager.metrics, &fallbacks);
+        for &peer in &clients {
+            if case == "refused" {
+                let encoder = MockExactExportEncoder::accepting(3);
+                manager.peer_export_encoders.insert(peer, encoder);
+            }
+        }
+        retry(&mut manager, &target, &left);
+        drain_resync_ticks(&mut manager);
+        for feed in &mut feeds {
+            let mut held = HashMap::new();
+            while let Ok(update) = feed.try_recv().map(delivered) {
+                assert!(update.vpn_withdraw.is_empty(), "{case}");
+                held.extend(update.announce.iter().map(|r| (r.prefix, r.clone())));
+            }
+            assert_eq!(held.len(), 4_096, "{case}");
+            assert!(held.values().all(|r| r.communities() == [NEW]), "{case}");
+            assert_eq!(held[&changed].next_hop, IpAddr::V4(OTHER), "{case}");
+        }
+    }
+}
+
+/// The first table of another client, without VPN routes, holds the
+/// only slot for pages. The reload waits for it and then uses the pages.
+#[test]
+fn mixed_reload_waits_for_the_first_table_of_another_client() {
+    for rtc in [false, true] {
+        let (mut manager, mut feeds) = mixed_clients(4_096, 2, &policy(OLD), rtc);
+        manager.initial_dump_defer_min_routes = 1;
+        let _founder = join(&mut manager, receiver(3), 1, &MIXED[..1]);
+        manager.advance_pending_initial_registration();
+        assert!(manager.first_group_build.is_some() && !manager.accepted_reload_build());
+
+        let before = authoritative_reload_build_pages();
+        let (op, mut reply) = command(&policy(NEW), false, 2);
+        manager.handle_update(op);
+        assert!(!reply.received(), "the reload did not wait");
+        assert_eq!(manager.first_group_deferred_intents.len(), 1);
+        super::super::finish(&mut manager);
+        let waiting = manager.take_first_group_deferred_intent();
+        manager.handle_update(waiting.expect("the waiting reload"));
+        assert!(manager.accepted_reload_build());
+        while manager.accepted_reload_build() {
+            manager.advance_first_group_build();
+        }
+        assert!(reply.received());
+        assert!(authoritative_reload_build_pages() - before >= 4_096 / PAGE);
+        assert_paced_fallbacks(&manager.metrics, &[]);
+        for n in 1..=2 {
+            assert_eq!(manager.export_policy_for(receiver(n)), Some(&policy(NEW)));
+        }
+        check_changed_mixed(&mut feeds, 4_096);
     }
 }
 

@@ -1687,13 +1687,18 @@ paths: it always re-evaluates and distributes in one turn
   reads both VPN tables once and sorts their rows by route targets. It then
   compares each distinct RT-Constrain interest with each distinct set of route
   targets, up to 6,400,000 times. Its time grows with VPN routes, and with
-  interests times sets. Clients that want the same routes share one list, and
-  each session skips the routes it is the source of. The turn stops adding
+  interests times sets. The turn also measures the messages of the new VPN
+  routes once for each distinct wire encoding, about 60 to 70 ms for 100,000
+  routes. An encoding includes the local address of the session, so clients
+  that connect to one loopback pay once. Clients that want the same routes
+  share one list, and each session skips the routes it is the source of. The
+  turn stops adding
   lists once they take as much memory as the rows of the old and new unicast
   and VPN tables together. A client that would need another list or comparison
   keeps its old policy until its own command
-  (`authoritative_cohort/ineligible_shape`), as does a client that is behind,
-  has a refused route or has no room in its queue. A client left out for want
+  (`authoritative_cohort/ineligible_shape`). So does a client that is behind,
+  has a refused route or has no room in its queue, whether at the start or by
+  the commit; the others use the pages. A client left out for want
   of room or for a refused VPN route takes no part of the memory limit, but its
   interest counts as compared. Each client that moves also
   reads the RT-Constrain table once. All of them together read no more rows

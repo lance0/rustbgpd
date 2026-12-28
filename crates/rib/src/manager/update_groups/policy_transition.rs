@@ -1887,10 +1887,24 @@ impl RibManager {
         if self.held_policy_mask(peer) == 0 && self.initial_group_admitted(peer).is_some() {
             return false;
         }
-        self.shared_policy_transition_ready_but_replay(peer, paged_reload)
+        !(paged_reload && self.vpn_client_behind(peer))
+            && self.shared_policy_transition_ready_but_replay(peer, paged_reload)
     }
 
-    /// [`Self::shared_policy_transition_member_ready`] apart from a live replay.
+    /// Whether a client with VPN routes lacks part of its group's table, so
+    /// that the shared difference would not bring it up to date.
+    pub(in crate::manager) fn vpn_client_behind(&self, peer: PeerId) -> bool {
+        (self.owing(peer).is_some()
+            || self.force_outbound_peers.contains(&peer)
+            || self.peer_unexportable.contains_key(&peer))
+            && self
+                .peer_sendable_families
+                .get(&peer)
+                .is_some_and(|families| families.iter().any(|f| f.1 == Safi::MplsVpn))
+    }
+
+    /// [`Self::shared_policy_transition_member_ready`] apart from a live
+    /// replay and from [`Self::vpn_client_behind`].
     pub(in crate::manager) fn shared_policy_transition_ready_but_replay(
         &self,
         peer: PeerId,
@@ -1905,11 +1919,8 @@ impl RibManager {
         };
         let vpn = paged_reload && families.iter().any(|f| f.1 == Safi::MplsVpn);
         if vpn
-            && (self.owing(peer).is_some()
-                || self.force_outbound_peers.contains(&peer)
-                || self.peer_unexportable.contains_key(&peer)
-                // A hold ends with its last page, after the release.
-                || self.held_policy_mask(peer) != 0
+            // A hold ends with its last page, after the release.
+            && (self.held_policy_mask(peer) != 0
                 || families.iter().any(|&f| {
                     self.selection_deferral
                         .as_ref()

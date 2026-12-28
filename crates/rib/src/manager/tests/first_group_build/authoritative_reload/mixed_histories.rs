@@ -22,6 +22,7 @@ fn changes(rx: &mut Feed) -> Changes {
     let mut seen = Changes::default();
     while let Ok(update) = rx.try_recv().map(delivered) {
         seen.markers.extend(update.end_of_rib.iter().copied());
+        let own = |peer| update.announce_source_exclusion == Some(peer);
         for key in &update.rtc_withdraw {
             seen.rtc.entry(key.nlri).or_default().push(Delta::Withdraw);
         }
@@ -36,7 +37,7 @@ fn changes(rx: &mut Feed) -> Changes {
             assert_eq!(path, 0);
             seen.uc.entry(prefix).or_default().push(Delta::Withdraw);
         }
-        for row in update.announce.iter() {
+        for row in update.announce.iter().filter(|r| !own(r.peer)) {
             assert_eq!(row.path_id, 0);
             seen.uc.entry(row.prefix).or_default().push(Delta::Announce(
                 row.peer,
@@ -50,7 +51,7 @@ fn changes(rx: &mut Feed) -> Changes {
                 .or_default()
                 .push((Delta::Withdraw, vec![]));
         }
-        for row in update.vpn_announce.iter() {
+        for row in update.vpn_announce.iter().filter(|r| !own(r.peer)) {
             seen.vpn.entry(row.key()).or_default().push((
                 Delta::Announce(row.peer, row.next_hop, Arc::clone(&row.attributes)),
                 row.nlri.labels.clone(),
@@ -80,8 +81,13 @@ fn vpn_row(r: &VpnRibRoute) -> (String, Row) {
     (format!("{:?}", r.key()), (pref, r.communities().to_vec()))
 }
 
-fn vpn_edit(key: u8, lp: Option<u32>, label: u32) -> RibUpdate {
-    let mut row = make_vpn_rib_route(SOURCE, key, label, lp.unwrap_or(100));
+/// A change by the source, or by one of the clients that move.
+fn vpn_edit(from: u8, key: u8, lp: Option<u32>, label: u32) -> RibUpdate {
+    let (peer, address, session_id) = match from {
+        0 => (peer_v4(SOURCE), SOURCE, 0),
+        n => (receiver(n), MEMBER(n), 1),
+    };
+    let mut row = make_vpn_rib_route(address, key, label, lp.unwrap_or(100));
     let targets = vec![rt(100 + u16::from(key) % 2)];
     AttrSet::edit(&mut row.attributes, |attrs| {
         attrs.push(PathAttribute::ExtendedCommunities(targets));
@@ -92,8 +98,8 @@ fn vpn_edit(key: u8, lp: Option<u32>, label: u32) -> RibUpdate {
         (vec![], vec![row.key()])
     };
     RibUpdate::VpnRoutesReceived {
-        peer: peer_v4(SOURCE),
-        session_id: 0,
+        peer,
+        session_id,
         announced,
         withdrawn,
     }
@@ -146,7 +152,14 @@ impl Side {
             .handle_update(test_routes_received(peer_v4(SOURCE), rows));
         for (i, lp) in [100, 140, 170, 210].into_iter().enumerate() {
             side.manager
-                .handle_update(vpn_edit(u8::try_from(i + 1).unwrap(), Some(lp), 100));
+                .handle_update(vpn_edit(0, u8::try_from(i + 1).unwrap(), Some(lp), 100));
+        }
+        // Clients that are the source of a route and hold another's too.
+        for (key, lp) in (2..).zip([110, 150, 180, 220, 120, 160]) {
+            for from in MOVERS {
+                let edit = vpn_edit(from, key + from, Some(lp + u32::from(from)), 200);
+                side.manager.handle_update(edit);
+            }
         }
         if rtc {
             side.manager.handle_update(RibUpdate::RtcRoutesReceived {
@@ -256,14 +269,17 @@ impl Side {
                 let gone = update.unicast_withdrawals().map(|k| format!("{k:?}"));
                 let gone = gone.chain(update.vpn_withdraw.iter().map(|k| format!("{k:?}")));
                 gone.for_each(|key| drop(held.remove(&key)));
+                let own = |from| update.announce_source_exclusion == Some(from);
                 held.extend(update.announce.iter().map(unicast_row));
-                held.extend(update.vpn_announce.iter().map(vpn_row));
+                let rows = update.vpn_announce.iter().filter(|r| !own(r.peer));
+                held.extend(rows.map(vpn_row));
                 let mut due = vec![];
                 if update.end_of_rib.contains(&MIXED[0]) {
                     due.extend(m.loc_rib.iter().map(unicast_row));
                 }
                 if update.end_of_rib.contains(&MIXED[1]) {
-                    due.extend(m.loc_rib.iter_vpn().map(vpn_row));
+                    let rows = m.loc_rib.iter_vpn().filter(|r| r.peer != peer);
+                    due.extend(rows.map(vpn_row));
                 }
                 due.retain(|(key, row)| row.0 < cutoff(tag) && !held.contains_key(key));
                 // The first clients joined before the routes were there.
@@ -407,13 +423,14 @@ fn history(seed: u64, rtc: bool) {
     let key = u8::try_from(1 + draw(6)).unwrap();
     let lp = (event != 0).then(|| 90 + u32::from(draw(140)));
     let label = 100 + u32::from(draw(50));
+    let from = u8::try_from(draw(3)).unwrap();
     let client = receiver(1 + u8::try_from(draw(2)).unwrap());
     let next = if event == 6 { OLD } else { second };
     let member = u8::try_from(draw(2)).unwrap();
     let old = masks[usize::from(member)];
     let new = (old + 1 + draw(3)) % 4;
     let queued = |side: &mut Side| match event {
-        0..=2 => (vpn_edit(key, lp, label), None),
+        0..=2 => (vpn_edit(from, key + 2, lp, label), None),
         3 => (side.connect(3, first), None),
         4 => (
             RibUpdate::PeerDown {

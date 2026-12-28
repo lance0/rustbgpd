@@ -23,7 +23,7 @@ const FAMILIES: [(Afi, Safi); 3] = [
 const SOURCES: [Ipv4Addr; 2] = [SOURCE, OTHER];
 const CLIENTS: u8 = 3;
 const PREFIXES: u16 = 12;
-const KINDS: [&str; 13] = [
+const KINDS: [&str; 14] = [
     "unicast change",
     "VPN change",
     "refresh",
@@ -36,13 +36,17 @@ const KINDS: [&str; 13] = [
     "interest",
     "reader",
     "time",
+    "another client",
     "reload",
 ];
 
 thread_local! {
-    /// The reload build, a departure and a hold, after the last turn.
-    static OPEN: Cell<[bool; 3]> = const { Cell::new([false; 3]) };
+    /// The reload build, a departure, a hold and the build of another first
+    /// table, after the last turn.
+    static OPEN: Cell<[bool; 4]> = const { Cell::new([false; 4]) };
 }
+
+const RELOAD: usize = KINDS.len() - 1;
 
 struct Rng(u64);
 
@@ -184,9 +188,12 @@ struct World {
     /// Session of each source, and whether it is up.
     sources: [(u64, bool); 2],
     outputs: Vec<Feed>,
+    /// Session of a client that takes no part, with a policy of its own.
+    other: u64,
     tag: u32,
     listed: Arc<DatasetHandle>,
-    reloading: Option<Reloading>,
+    /// Commands without a reply, in the order they were sent.
+    reloading: Vec<Reloading>,
     /// Batches that moved every client at once.
     shared: usize,
 }
@@ -368,7 +375,7 @@ impl World {
         for output in &mut self.outputs {
             while output.try_recv().is_ok() {}
         }
-        let (left, cost) = match &mut self.reloading {
+        let (left, cost) = match self.reloading.first_mut() {
             None => return,
             Some(Reloading::Batch(reply)) => match reply.try_recv() {
                 Err(Empty) => return,
@@ -386,12 +393,12 @@ impl World {
                 }
             },
         };
-        self.reloading = None;
+        self.reloading.remove(0);
         if left.is_empty() {
             return;
         }
         let (reply, answer) = oneshot::channel();
-        self.reloading = Some(Reloading::Members(answer));
+        self.reloading.push(Reloading::Members(answer));
         let replacements = self.replacements(left);
         self.send([RibUpdate::ApplyPacedExportPolicies {
             replacements,
@@ -421,10 +428,39 @@ impl World {
             }
             // A build goes on, and timers end between two of its pages.
             11 => tokio::time::advance(Duration::from_secs(rng.pick(&[1, 40, 100]))).await,
-            _ if self.reloading.is_none() => {
+            12 => {
+                let peer = receiver(9);
+                let mut messages = vec![];
+                if self.other > 0 {
+                    messages.push(RibUpdate::PeerDown {
+                        peer,
+                        session_id: self.other,
+                    });
+                }
+                self.other += 1;
+                let (out, feed) = mpsc::channel(4096);
+                self.outputs.push(feed);
+                let mut up = test_peer_up(peer, self.other, out);
+                if let RibUpdate::PeerUp {
+                    is_ebgp,
+                    route_reflector_client,
+                    sendable_families,
+                    export_policy,
+                    ..
+                } = &mut up
+                {
+                    (*is_ebgp, *route_reflector_client) = (false, true);
+                    *sendable_families = FAMILIES[..rng.pick(&[1, 2])].to_vec();
+                    let tag = 1_000 + u32::try_from(self.other).unwrap();
+                    *export_policy = Some(community_chain(tag));
+                }
+                messages.push(up);
+                self.send(messages).await;
+            }
+            _ => {
                 self.tag = rng.pick(&[OLD, NEW, THIRD]);
                 let (reply, answer) = oneshot::channel();
-                self.reloading = Some(Reloading::Batch(answer));
+                self.reloading.push(Reloading::Batch(answer));
                 let replacements = self.replacements((1..=CLIENTS).map(receiver));
                 self.send([RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
                     replacements,
@@ -432,7 +468,6 @@ impl World {
                 }])
                 .await;
             }
-            _ => {}
         }
     }
 
@@ -578,7 +613,7 @@ impl World {
                 sleep(Duration::from_millis(wait)).await;
             }
         }
-        assert!(self.reloading.is_none(), "a reload never ended");
+        assert!(self.reloading.is_empty(), "a reload never ended");
     }
 }
 
@@ -588,6 +623,7 @@ struct Met {
     build: [usize; KINDS.len()],
     departure: usize,
     hold: usize,
+    other: usize,
     pages: usize,
     shared: usize,
 }
@@ -619,7 +655,8 @@ fn start(rng: &mut Rng) -> (World, RibManager) {
         outputs: vec![],
         tag: OLD,
         listed: Arc::new(DatasetHandle::new("listed", DatasetKind::Prefix, listed(5))),
-        reloading: None,
+        reloading: vec![],
+        other: 0,
         shared: 0,
     };
     // A source that a hold waits for connects later, so that clients have
@@ -641,6 +678,7 @@ fn start(rng: &mut Rng) -> (World, RibManager) {
     world.channel = rng.pick(&[2, 8, 64]);
     manager.initial_member_replays.min_routes = Some(rng.pick(&[1, usize::MAX]));
     manager.first_group_build_min_routes = 1;
+    manager.initial_dump_defer_min_routes = rng.pick(&[1, usize::MAX]);
     manager.retention_page_rows = rng.pick(&[1, 3, 1_024]);
     manager.flush_poll_budget = Duration::ZERO;
     manager.actor_turn_check = Some(|m| {
@@ -648,6 +686,7 @@ fn start(rng: &mut Rng) -> (World, RibManager) {
             m.accepted_reload_build(),
             m.source_departure.is_some(),
             m.selection_deferred(FAMILIES[0]) || m.selection_deferred(FAMILIES[1]),
+            m.first_group_build.is_some() && !m.accepted_reload_build(),
         ]);
     });
     (world, manager)
@@ -666,15 +705,17 @@ async fn history(seed: u64, met: &mut Met) {
         sleep(Duration::from_millis(10)).await;
     }
     for _ in 0..30 {
-        let kind = if world.reloading.is_none() && rng.below(3) == 0 {
-            12
+        let rate = if world.reloading.is_empty() { 3 } else { 9 };
+        let kind = if rng.below(rate) == 0 {
+            RELOAD
         } else {
-            usize::from(rng.below(12))
+            usize::from(rng.below(u16::try_from(RELOAD).unwrap()))
         };
-        let [build, departure, hold] = OPEN.get();
+        let [build, departure, hold, other] = OPEN.get();
         met.build[kind] += usize::from(build);
-        met.departure += usize::from(kind == 12 && departure);
-        met.hold += usize::from(kind == 12 && hold);
+        met.departure += usize::from(kind == RELOAD && departure);
+        met.hold += usize::from(kind == RELOAD && hold);
+        met.other += usize::from(kind == RELOAD && other);
         world.apply(kind, &mut rng).await;
         for _ in 0..rng.pick(&[0, 1, 1, 2, 3, 8]) {
             world.between().await;
@@ -745,10 +786,11 @@ async fn mixed_reloads_among_other_events_leave_each_client_current() {
     TEST_PAGE_ROWS.set(old);
     for (kind, times) in KINDS.iter().zip(met.build) {
         eprintln!("{kind}: {times} during a build");
-        // The caller sends the next reload after the reply to the last one.
-        assert!(range.is_some() || times > 0 || *kind == "reload", "{kind}");
+        assert!(range.is_some() || times > 0, "{kind}");
     }
-    let others = [met.departure, met.hold, met.pages, met.shared];
-    eprintln!("reloads in a departure, in a hold, pages, whole moves: {others:?}");
+    let others = [met.departure, met.hold, met.other, met.pages, met.shared];
+    eprintln!(
+        "reloads in a departure, a hold, another first table; pages, whole moves: {others:?}"
+    );
     assert!(range.is_some() || others.iter().all(|&n| n > 0));
 }
