@@ -274,9 +274,9 @@ principal or `uds_owner` for the implicit identity. Their parent directories
 must meet the [UDS path requirements](security.md#unix-socket-path-integrity).
 Native mTLS listeners derive the audit principal from the client certificate
 using ADR-0064 precedence: `rustbgpd:` URI SAN, then email SAN, then Subject
-CN. Extracted principal values must fit the bounded
-audit label form and must not contain embedded control characters; unsupported
-values fall back to `mtls-unresolved`, which cannot be mapped in
+CN. A value longer than 256 bytes or with embedded control characters is
+skipped and the next one in that order is used. A certificate with no usable
+value becomes `mtls-unresolved`, which cannot be mapped in
 `[security.grpc.roles]` and is therefore denied.
 
 Tier enforcement is the default since v0.24.0 and mandatory since v0.63.0.

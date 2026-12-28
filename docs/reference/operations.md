@@ -4449,7 +4449,7 @@ sum by (service, source) (bgp_event_stream_subscribers)
 ```
 
 Resource-abuse posture for v1 is intentionally operational rather than a new
-daemon-side rate limiter. The existing controls are listener `max_tier`, opt-in
+daemon-side rate limiter. The existing controls are listener `max_tier`,
 per-principal tier enforcement, pagination on large route-list RPCs, bounded
 event-history rings, bounded stream broadcasts, subscriber gauges, and lag
 counters. Keep accepted clients on a management network and use separate

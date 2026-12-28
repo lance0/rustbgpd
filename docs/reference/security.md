@@ -27,8 +27,10 @@ Preferred posture:
   loopback TCP does not.
 - If you need TCP for local tooling or container networking, configure
   `[global.telemetry.grpc_tcp]` on `127.0.0.1:50051` and access it locally via
-  `rbgp`, `grpcurl`, or SSH.
-- Optional bearer-token auth can be enabled per listener with `token_file`, but
+  `rbgp`, `grpcurl`, or SSH. A TCP listener needs either `token_file` with a
+  `principal`, or native mTLS, even on loopback; the daemon refuses a config
+  with an unauthenticated one.
+- Bearer-token auth is optional on a UDS listener (`token_file`), and
   same-host UDS access is still the preferred local posture.
 - For occasional remote administration, tunnel to the local listener or socket
   rather than exposing raw management TCP on a routed interface.
@@ -183,9 +185,11 @@ Preferred posture:
 - `[security.grpc.roles]` and listener `principal` labels can be staged now so
   audit records use stable operator-controlled identities on bearer-token TCP
   and UDS listeners. Native mTLS listeners derive audit principals from the
-  client certificate (`rustbgpd:` URI SAN, then email SAN, then Subject CN);
-  unsafe or overlong cert values fall back to `mtls-unresolved` rather than
-  entering structured logs verbatim.
+  client certificate (`rustbgpd:` URI SAN, then email SAN, then Subject CN).
+  A name longer than 256 bytes or with control characters is skipped, never
+  logged, and the next name in that order is used; a certificate with no usable
+  name becomes `mtls-unresolved`, which no role can be mapped to. Issue client
+  certificates in which every one of these names identifies the same client.
   Roles authorize or deny calls by method tier unconditionally: the former
   Legacy migration mode (roles as audit context only) was removed in v0.63.0;
   v0.65 accepts only `tier` in the typed schema, and the retired value gets
@@ -267,9 +271,10 @@ That includes privileged RPCs such as:
 - `TriggerMrtDump`
 
 The daemon logs a warning at startup when a gRPC TCP listener is bound to a
-non-loopback address. It logs a stronger warning when that listener is also
-unauthenticated. Use that posture only on a deliberately isolated management
-network, and prefer an mTLS proxy in front of it.
+non-loopback address, and the warning for a bearer-token listener says that the
+transport is not encrypted. An unauthenticated TCP listener is refused at config
+load on any address. Use a bearer-token listener on a non-loopback address only
+on a deliberately isolated management network, and prefer native mTLS.
 
 ## Firewall guidance
 
