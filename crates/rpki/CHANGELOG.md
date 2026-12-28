@@ -23,6 +23,9 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
   existed. Install both halves in one step. A manager built without
   `with_aspa_tx` now also reports ASPA changes; ignore `aspas` if you do not
   use them.
+- `VrpManager` logs a panic in an observer as `VRP manager observer panicked;
+  keeping the applied state`. Before, it logged that it continued with its
+  state as before the message, although the message was already applied.
 - `RtrClient` rejects RTR v2 ASPA announcements that list the customer as
   a provider with Error Report code 9. `AspaTable::new` removes AS 0 from
   the merged set when any nonzero provider exists. An AS 0-only attestation

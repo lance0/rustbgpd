@@ -623,7 +623,11 @@ impl VrpManager {
     fn observe(&self, notify: impl FnOnce()) {
         // Unwind safety: the manager's state does not depend on observers.
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(notify)).is_err() {
-            self.record_fault("observer", None);
+            error!(
+                what = "observer",
+                "VRP manager observer panicked; keeping the applied state"
+            );
+            self.notify_fault();
         }
     }
 
@@ -771,6 +775,10 @@ impl VrpManager {
             server = server.map(tracing::field::display),
             "VRP manager panicked handling a message; continuing with its state as before it"
         );
+        self.notify_fault();
+    }
+
+    fn notify_fault(&self) {
         // Unwind safety: the observer is the embedder's, and the manager's
         // state does not depend on it.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3075,7 +3083,7 @@ mod tests {
     /// An observer that panics when told a cache has resynchronized does
     /// not undo the resynchronization: the full table is installed and
     /// published, the cache is no longer pending, and no further full table
-    /// is asked of it.
+    /// is asked of it. The log says so instead of reporting a lost update.
     #[tokio::test(start_paused = true)]
     async fn panic_in_the_resynchronized_notification_leaves_the_cache_resynchronized() {
         let mut f = recovering().await;
@@ -3086,8 +3094,20 @@ mod tests {
 
         f.observer_panics.store(true, Ordering::SeqCst);
         let resync = f.full(server1(), &[3, 4], 500);
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let guard = LogCapture(Arc::clone(&captured)).scoped();
         f.mgr.receive(resync).await;
+        drop(guard);
         f.observer_panics.store(false, Ordering::SeqCst);
+        let events = std::mem::take(&mut *captured.lock().unwrap());
+        event_with_message(
+            &events,
+            "VRP manager observer panicked; keeping the applied state",
+        );
+        assert!(!events.iter().any(|event| {
+            field_value(event, "message")
+                .is_some_and(|message| message.contains("continuing with its state as before it"))
+        }));
 
         assert_eq!(f.pending(), Vec::<SocketAddr>::new());
         assert_eq!(f.updates.1.borrow()[&server1()], 1, "no second request");

@@ -2022,14 +2022,14 @@ fn rpki_manager_update_panic_keeps_bgp_up_and_the_tables_in_use() {
 
     for message in [
         "injected VRP manager update panic",
-        "VRP manager panicked handling a message; continuing with its state as before it",
+        "VRP manager observer panicked; keeping the applied state",
     ] {
         f.daemon.wait_for_log_line(message);
     }
     let logs = f.daemon.logs();
     for message in [
         "injected VRP manager update panic",
-        "VRP manager panicked handling a message; continuing with its state as before it",
+        "VRP manager observer panicked; keeping the applied state",
     ] {
         assert!(logs.contains(message), "missing {message:?}\n{logs}");
     }
