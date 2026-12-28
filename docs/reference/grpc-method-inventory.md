@@ -53,7 +53,10 @@ falling back open.
 The tier assigned to each RPC below is therefore load-bearing: it is the
 floor a caller's role must reach and the value a listener cap is compared
 against. A method path that is missing from the matrix fails closed as
-`operator_only`. This document is the human-auditable form of that
+`operator_only`. The one exception is the seven removed `RibService` methods
+(`grpc.retired_methods` in `docs/reference/v1-stable-surface.json`): any caller
+with a mapped role gets `UNIMPLEMENTED` for them, so an old client learns that
+the method is gone. This document is the human-auditable form of that
 assignment; `crates/api/src/authz.rs` is the source of truth the daemon
 reads, and `docs/reference/grpc-method-inventory.json` is the machine-readable
 export.
@@ -321,12 +324,12 @@ specific method if the model warrants it.
    (including `SetFibTable` / `DeleteFibTable`). The 4-tier scheme allows
    richer enforcement (e.g., per-method capability tokens) but the
    per-service split is the cheapest first step.
-2. **`operator_only` is small enough to gate by principal role.** 35
+2. **`operator_only` is small enough to gate by principal role.** 36
    methods total; carving these out into a separate listener or
    requiring a distinct principal role (`operator` vs. `automation`) has
    low operational cost and high blast-radius reduction.
 3. **InjectionService is `operator_only` apart from its six reads.**
-   Fourteen of the thirty-five `operator_only` methods live here. The simplest model is
+   Fourteen of the thirty-six `operator_only` methods live here. The simplest model is
    to make the whole service gated behind an `inject` capability or a
    dedicated listener — operators rarely use it for automation, and
    when they do it should be a deliberate channel.
