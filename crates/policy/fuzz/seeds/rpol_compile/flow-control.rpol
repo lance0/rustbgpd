@@ -1,0 +1,126 @@
+prefix-set nets { 10.0.0.0/8 ge 16 le 28 }
+community-set stds { 65000:1, 65000:2 }
+community-set larges { 65000:1:2 }
+community-set exts { RT:65000:9 }
+asn-set asns { 64512, 64513 }
+dataset asn-set customers
+
+policy helper(x: u32) {
+    term h1 { if route.family == ipv4-unicast && exists route.origin-as { accept } }
+    term h2 { set next-hop self; accept }
+}
+
+policy caller(pfx: prefix-set, c: community, n: u32) {
+    default-action reject
+    term a {
+        if route.family == evpn && route.evpn-route-type == 2 { reject }
+        else if exists route.as-path.first && route.as-path.unique-len <= 20 { set med 5; accept }
+        else { set local-pref n; set next-hop 2001:db8::9 }
+    }
+    term b {
+        if !exists route.med && route.communities in stds
+           && route.large-communities in larges && route.ext-communities in exts {
+            remove community *;
+            remove community in stds;
+            remove large-community 65000:*:*;
+            remove large-community *:*:*;
+            remove ext-community RT:65000:9;
+            remove ext-community *;
+            add community 65000:7;
+            add large-community 65000:7:7;
+            add ext-community RT:65000:7;
+            prepend as self 2;
+            accept
+        }
+        if route.next-hop == 192.0.2.1 { if apply(helper(5)) { accept } }
+        if apply(helper(1)) { done }
+        reject
+    }
+}
+
+policy computed { term t { prepend as peer 3; accept } }
+
+test assertions {
+    dataset customers { 64500, 64501 }
+    route {
+        prefix 10.1.0.0/16;
+        next-hop 2001:db8::9;
+        communities [65000:1];
+        large-communities [65000:1:2];
+        ext-communities [RT:65000:9];
+        local-pref 200;
+        med 20;
+        as-path "65001 64512";
+        family ipv6-unicast;
+        evpn-route-type 2;
+        rpki valid;
+        aspa unknown;
+        route-type external
+    }
+    peer { address 192.0.2.1; asn 65010; group "leaf"; local-as 64512 }
+    expect caller(nets, 65000:1, 150) == accept with local-pref 150,
+        med 20, next-hop 2001:db8::9, community 65000:7,
+        large-community 65000:7:7, ext-community RT:65000:7,
+        prepend as 64512 2, removes community 65000:1,
+        removes large-community 65000:*:*, removes ext-community RT:65000:9,
+        without community 65000:1, without local-pref, without med,
+        without next-hop, without prepend
+}
+
+test only-check {
+    route { communities [65000:1] }
+    peer { asn 65010 }
+    expect computed == accept with prepend "65010 65010 65010"
+}
+
+test family-fixture {
+    route { family evpn; evpn-route-type 2 }
+    expect caller(nets, 65000:1, 150) == reject
+}
+
+test only-community {
+    route { communities [65000:1]; med 5 }
+    expect caller(nets, 65000:1, 150) == accept with only community 65000:1
+}
+
+policy paramset(s: community-set, pfx: prefix-set, ip: ip) {
+    term t {
+        if route.communities in s && route.prefix in pfx && route.next-hop == ip { accept }
+        if route.communities has 65000:1 { accept }
+        reject
+    }
+}
+
+policy arith {
+    term t {
+        if route.med >= 5 + 2 && !(route.local-pref == 100) {
+            set med route.med + 1;
+            accept
+        }
+        reject
+    }
+}
+
+policy scrub {
+    term s {
+        remove community *;
+        remove large-community *:*:*;
+        remove ext-community *;
+        accept
+    }
+}
+
+test scrub-all {
+    route {
+        communities [65010:1];
+        large-communities [65010:1:1];
+        ext-communities [RT:65010:1]
+    }
+    expect scrub == accept with only removes community *,
+        removes large-community *:*:*, removes ext-community *
+}
+
+test paramset-rejects {
+    route { prefix 10.1.0.0/16; next-hop 2001:db8::1; communities [65000:1] }
+    expect paramset(stds, nets, 2001:db8::1) == accept
+}

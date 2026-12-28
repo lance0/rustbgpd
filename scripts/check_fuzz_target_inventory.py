@@ -153,6 +153,7 @@ safi_evpn="\\x46"
 """
 EXPECTED_WIRE_SEED_PATHS = (
     "crates/wire/fuzz/seeds/decode_bgpls/known_node",
+    "crates/wire/fuzz/seeds/decode_bgpls/link_ipv6_descriptor",
     "crates/wire/fuzz/seeds/decode_evpn/imet_v4",
     "crates/wire/fuzz/seeds/decode_evpn/smet_extra_flags",
     "crates/wire/fuzz/seeds/decode_evpn/smet_invalid_flags",
@@ -427,6 +428,9 @@ EXPECTED_SEED_SHA256 = {
     "crates/rpki/fuzz/seeds/rtr_transaction/version-1-fallback": "2cd2f51ea854e4ab721524d70bd38c8b3b88fc035bb42f0b011fc99f0437b72d",
     "crates/cli/fuzz/seeds/state_file/config_history_v2": "ccfe6670f089e41e4f5e7cca55ba31296feb4f748bba1303a72a7f5be85d4039",
     "crates/cli/fuzz/seeds/state_file/config_history_v3": "543950d643a6a7a2cc51472285b53704c4a6594f49641062c846d74a588fc81e",
+    "crates/cli/fuzz/seeds/config_diff/neighbor-set-orr-pair.toml": "65baf4907dc02b01def8b7acdbc86cadf78ee59f0c9001e87a698c5a6153d3a3",
+    "crates/cli/fuzz/seeds/config_load/neighbor-set-orr.toml": "f4030d1a76c97154b55cc61cf0fe774bd26c21d97841d5c123e75cf1fe2a3e89",
+    "crates/wire/fuzz/seeds/decode_bgpls/link_ipv6_descriptor": "694c47005613828fad387e8814dec18b1944eb8d8ffe261b8e0474602d895bb8",
 }
 
 

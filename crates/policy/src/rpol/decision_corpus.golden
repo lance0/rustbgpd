@@ -1,40 +1,40 @@
-# rpol decision corpus: 316 programs, 2433 cases. Regenerate with
+# rpol decision corpus: 320 programs, 2491 cases. Regenerate with
 # RPOL_DECISION_GOLDEN_BLESS=1 cargo test -p rustbgpd-policy --lib corpus_decisions_are_pinned
 
 ## constructs (cases exercising each)
 ast.policy.default-action 87
-ast.policy.parameters 39
-ast.stmt.if 750
-ast.stmt.else-if 35
-ast.stmt.else 76
-ast.stmt.nested-if 13
+ast.policy.parameters 44
+ast.stmt.if 775
+ast.stmt.else-if 38
+ast.stmt.else 79
+ast.stmt.nested-if 14
 ast.stmt.for 125
 ast.stmt.call 96
 ast.for.field 104
 ast.for.set 21
-ast.action.accept 1503
-ast.action.done 23
-ast.action.reject 589
-ast.action.set-local-pref 210
-ast.action.set-med 342
+ast.action.accept 1561
+ast.action.done 24
+ast.action.reject 614
+ast.action.set-local-pref 211
+ast.action.set-med 344
 ast.action.set-next-hop-self 3
-ast.action.set-next-hop-address 9
+ast.action.set-next-hop-address 12
 ast.action.set-next-hop-parameter 1
-ast.action.community-literal 572
-ast.action.large-community-admin-wildcard 22
-ast.action.community-all 77
+ast.action.community-literal 573
+ast.action.large-community-admin-wildcard 23
+ast.action.community-all 89
 ast.action.community-binding 23
-ast.action.community-in-set 54
+ast.action.community-in-set 55
 ast.action.community-not-in-set 23
-ast.community.add 542
-ast.community.remove 202
-ast.community.kind.standard 602
-ast.community.kind.large 112
-ast.community.kind.extended 60
+ast.community.add 543
+ast.community.remove 214
+ast.community.kind.standard 614
+ast.community.kind.large 124
+ast.community.kind.extended 72
 ast.community.kind.any 2
-ast.literal.standard 531
-ast.literal.large 35
-ast.literal.route-target 13
+ast.literal.standard 533
+ast.literal.large 36
+ast.literal.route-target 14
 ast.literal.route-origin 2
 ast.literal.route-target-ipv4 2
 ast.literal.route-origin-ipv4 2
@@ -42,75 +42,75 @@ ast.literal.well-known-ext 35
 ast.literal.link-bandwidth 1
 ast.literal.color 1
 ast.literal.raw-ext 1
-ast.action.prepend 60
+ast.action.prepend 83
 ast.action.let 76
 ast.action.break 13
 ast.action.continue 3
 ast.expr.or 11
-ast.expr.and 47
-ast.expr.not 5
-ast.expr.cmp 366
-ast.expr.in 166
+ast.expr.and 61
+ast.expr.not 16
+ast.expr.cmp 390
+ast.expr.in 168
 ast.expr.ident-in 49
-ast.expr.has 19
-ast.expr.has-parameter 1
-ast.expr.exists 4
+ast.expr.has 20
+ast.expr.has-parameter 2
+ast.expr.exists 7
 ast.expr.matches 26
 ast.expr.contains 6
 ast.contains.literal 5
 ast.contains.parameter 1
-ast.expr.value-cmp 155
-ast.expr.apply 1
-ast.call-arg.integer 43
-ast.call-arg.name 19
-ast.call-arg.community 13
-ast.call-arg.ip 13
-ast.value.literal 522
+ast.expr.value-cmp 165
+ast.expr.apply 2
+ast.call-arg.integer 46
+ast.call-arg.name 23
+ast.call-arg.community 17
+ast.call-arg.ip 14
+ast.value.literal 533
 ast.value.community 16
-ast.value.identifier 148
-ast.value.field 259
-ast.value.arithmetic 223
+ast.value.identifier 149
+ast.value.field 269
+ast.value.arithmetic 233
 ast.value.call 106
-ast.arith.add 127
+ast.arith.add 137
 ast.arith.sub 35
 ast.arith.mul 136
 ast.arith.div 11
 ast.arith.rem 11
-ast.cmp.eq 258
-ast.cmp.ne 40
-ast.cmp.ge 255
-ast.cmp.le 4
-ast.rhs.integer 167
-ast.rhs.identifier 111
-ast.rhs.ip 9
+ast.cmp.eq 272
+ast.cmp.ne 50
+ast.cmp.ge 265
+ast.cmp.le 7
+ast.rhs.integer 180
+ast.rhs.identifier 125
+ast.rhs.ip 10
 ast.rhs.prefix 61
 ast.rhs.string 9
 ast.rhs.field 17
-ast.field.route.prefix 183
-ast.field.route.communities 83
-ast.field.route.large-communities 6
-ast.field.route.ext-communities 10
+ast.field.route.prefix 184
+ast.field.route.communities 86
+ast.field.route.large-communities 7
+ast.field.route.ext-communities 11
 ast.field.route.any-community 5
 ast.field.route.as-path 99
 ast.field.route.as-path.len 104
-ast.field.route.as-path.first 5
-ast.field.route.as-path.unique-len 3
+ast.field.route.as-path.first 8
+ast.field.route.as-path.unique-len 6
 ast.field.route.communities.len 4
 ast.field.route.large-communities.len 3
 ast.field.route.ext-communities.len 2
 ast.field.route.origin-as 87
-ast.field.route.local-pref 96
-ast.field.route.med 324
-ast.field.route.next-hop 30
-ast.field.route.rpki 43
-ast.field.route.aspa 14
+ast.field.route.local-pref 106
+ast.field.route.med 335
+ast.field.route.next-hop 32
+ast.field.route.rpki 53
+ast.field.route.aspa 24
 ast.field.route.route-type 5
-ast.field.route.evpn-route-type 7
-ast.field.route.family 36
+ast.field.route.evpn-route-type 10
+ast.field.route.family 39
 ast.field.peer.address 21
 ast.field.peer.asn 16
 ast.field.peer.group 9
-ast.family.ipv4-unicast 40
+ast.family.ipv4-unicast 41
 ast.family.ipv6-unicast 46
 ast.family.ipv4-labeled-unicast 22
 ast.family.ipv6-labeled-unicast 21
@@ -120,28 +120,28 @@ ast.family.ipv4-flowspec 18
 ast.family.ipv6-flowspec 17
 ast.family.vpnv4-flowspec 25
 ast.family.vpnv6-flowspec 23
-ast.family.evpn 31
+ast.family.evpn 34
 ast.family.rtc 14
 ast.family.bgp-ls 13
 ast.family.bgp-ls-vpn 12
-ast.prepend.self 11
-ast.prepend.peer 11
+ast.prepend.self 12
+ast.prepend.peer 33
 ast.prepend.origin 11
 ast.prepend.path-first 15
 ast.prepend.literal 33
 ast.prepend.parameter 1
-ast.prepend.count.literal 59
+ast.prepend.count.literal 82
 ast.prepend.count.parameter 1
-ast.param.u32 31
-ast.param.prefix-set 3
-ast.param.community-set 4
+ast.param.u32 34
+ast.param.prefix-set 7
+ast.param.community-set 5
 ast.param.asn-set 3
-ast.param.community 2
-ast.param.ip 2
+ast.param.community 6
+ast.param.ip 3
 ast.decl.import 20
-ast.decl.prefix-set 294
-ast.decl.prefix-set.ge-le 109
-ast.decl.community-set 197
+ast.decl.prefix-set 295
+ast.decl.prefix-set.ge-le 110
+ast.decl.community-set 198
 ast.decl.asn-set 141
 ast.decl.as-path-set 23
 ast.decl.dataset.prefix-set 2
@@ -149,8 +149,8 @@ ast.decl.dataset.asn-set 5
 ast.decl.dataset.community-set 6
 ast.decl.fn 51
 ast.decl.fn.let 41
-ast.decl.test 343
-ast.set.community.standard 37
+ast.decl.test 351
+ast.set.community.standard 38
 ast.set.community.large 4
 ast.set.community.route-target 1
 ast.set.community.route-origin 1
@@ -167,51 +167,51 @@ ast.set.pattern-field.private-as 1
 ast.set.asn.range 15
 ast.set.asn.private-as 1
 ast.test.dataset-override 11
-ast.test.route.prefix 308
-ast.test.route.communities 57
-ast.test.route.large-communities 23
-ast.test.route.ext-communities 19
-ast.test.route.as-path 105
-ast.test.route.next-hop 11
-ast.test.route.local-pref 12
-ast.test.route.med 44
-ast.test.route.rpki 13
-ast.test.route.aspa 7
-ast.test.route.route-type 3
-ast.test.route.evpn-route-type 8
-ast.test.route.family 36
-ast.test.peer.address 12
-ast.test.peer.asn 10
-ast.test.peer.local-as 1
-ast.test.peer.group 4
+ast.test.route.prefix 310
+ast.test.route.communities 64
+ast.test.route.large-communities 25
+ast.test.route.ext-communities 21
+ast.test.route.as-path 106
+ast.test.route.next-hop 13
+ast.test.route.local-pref 13
+ast.test.route.med 46
+ast.test.route.rpki 14
+ast.test.route.aspa 8
+ast.test.route.route-type 4
+ast.test.route.evpn-route-type 10
+ast.test.route.family 38
+ast.test.peer.address 13
+ast.test.peer.asn 12
+ast.test.peer.local-as 2
+ast.test.peer.group 5
 ast.test.expect.chain 8
-ast.test.expect.with-only 45
-ast.test.expect.accept 219
-ast.test.expect.reject 121
+ast.test.expect.with-only 47
+ast.test.expect.accept 226
+ast.test.expect.reject 122
 ast.test.expect.error 3
-ast.test.with.local-pref 49
-ast.test.with.med 56
-ast.test.with.next-hop 4
-ast.test.with.community 46
-ast.test.with.prepend 6
-ast.test.with.prepend-path 3
-ast.test.with.removes 27
-ast.test.with.removes-large-admin 1
-ast.test.with.removes-all 2
+ast.test.with.local-pref 50
+ast.test.with.med 57
+ast.test.with.next-hop 5
+ast.test.with.community 48
+ast.test.with.prepend 7
+ast.test.with.prepend-path 4
+ast.test.with.removes 28
+ast.test.with.removes-large-admin 2
+ast.test.with.removes-all 3
 ast.test.with.not-removed 8
-ast.test.with.without-community 2
-ast.test.with.without.local-pref 6
-ast.test.with.without.med 4
-ast.test.with.without.next-hop 1
-ast.test.with.without.prepend 2
-ir.guard.true 1725
-ir.guard.prefix-in-set 281
+ast.test.with.without-community 3
+ast.test.with.without.local-pref 7
+ast.test.with.without.med 5
+ast.test.with.without.next-hop 2
+ast.test.with.without.prepend 3
+ir.guard.true 1769
+ir.guard.prefix-in-set 282
 ir.guard.address-in-set 13
 ir.guard.prefix-eq 306
 ir.guard.prefix-ne 12
-ir.guard.community-contains 88
+ir.guard.community-contains 89
 ir.guard.community-in-set 25
-ir.guard.community-kind-in-set 87
+ir.guard.community-kind-in-set 88
 ir.guard.as-path-matches 129
 ir.guard.as-path-matches-set 23
 ir.guard.as-path-len 114
@@ -220,9 +220,9 @@ ir.guard.origin-as-ne 9
 ir.guard.origin-as-in-set 53
 ir.guard.as-path-in-set 7
 ir.guard.peer-as-in-set 10
-ir.guard.local-pref 16
+ir.guard.local-pref 19
 ir.guard.med 172
-ir.guard.next-hop-eq 13
+ir.guard.next-hop-eq 15
 ir.guard.next-hop-eq-peer 25
 ir.guard.next-hop-ne 11
 ir.guard.next-hop-ne-peer 12
@@ -230,47 +230,47 @@ ir.guard.neighbor-in 16
 ir.guard.neighbor-ne 12
 ir.guard.route-type-is 13
 ir.guard.route-type-ne 10
-ir.guard.evpn-route-type-is 18
+ir.guard.evpn-route-type-is 19
 ir.guard.evpn-route-type-ne 13
-ir.guard.family-is 101
+ir.guard.family-is 104
 ir.guard.family-ne 12
-ir.guard.rpki-is 66
-ir.guard.aspa-is 88
-ir.guard.value-cmp 341
-ir.guard.exists 12
+ir.guard.rpki-is 76
+ir.guard.aspa-is 90
+ir.guard.value-cmp 352
+ir.guard.exists 14
 ir.guard.local-in-asn-set 39
 ir.guard.local-in-community-set 15
 ir.guard.in-dataset 10
-ir.guard.and 365
-ir.guard.or 15
-ir.guard.not 108
-ir.value.const 369
+ir.guard.and 379
+ir.guard.or 16
+ir.guard.not 122
+ir.value.const 380
 ir.value.community 16
-ir.value.field 292
+ir.value.field 303
 ir.value.local 246
-ir.value.binary 221
+ir.value.binary 222
 ir.value.min 91
 ir.value.max 11
 ir.value.clamp 11
-ir.action.permit 1465
-ir.action.done 38
-ir.action.deny 543
-ir.action.continue 351
+ir.action.permit 1503
+ir.action.done 39
+ir.action.deny 562
+ir.action.continue 352
 ir.action.bind 213
 ir.action.for-each 137
 ir.action.break 13
 ir.action.continue-loop 3
 ir.action.community-var 23
 ir.action.remove-large-community-admin 22
-ir.action.remove-all-communities 77
+ir.action.remove-all-communities 88
 ir.action.remove-communities-in-set 75
-ir.mod.set-local-pref 196
+ir.mod.set-local-pref 197
 ir.mod.set-local-pref-computed 62
-ir.mod.set-med 234
-ir.mod.set-med-computed 153
-ir.mod.set-next-hop 24
+ir.mod.set-med 235
+ir.mod.set-med-computed 154
+ir.mod.set-next-hop 25
 ir.mod.prepend 34
-ir.mod.prepend-computed 26
+ir.mod.prepend-computed 48
 ir.mod.community-add 521
 ir.mod.community-remove 35
 ir.mod.large-community-add 11
@@ -280,6 +280,10 @@ ir.mod.ext-community-remove 13
 
 ## programs and policies without cases
 crates/policy/fuzz/seeds/rpol_compile/address-membership.rpol: policy p takes parameters (in-language tests only)
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol: in-language tests fail: assertions, only-community
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol: policy helper takes parameters (in-language tests only)
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol: policy caller takes parameters (in-language tests only)
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol: policy paramset takes parameters (in-language tests only)
 crates/policy/fuzz/seeds/rpol_compile/lan-184-deep-nesting.rpol: does not compile (a deliberate error, or datasets bound by config)
 crates/policy/fuzz/seeds/rpol_compile/lan-299-arithmetic.rpol: policy arith takes parameters (in-language tests only)
 crates/policy/fuzz/seeds/rpol_compile/lan-299-fold-errors.rpol: does not compile (a deliberate error, or datasets bound by config)
@@ -287,9 +291,13 @@ crates/policy/fuzz/seeds/rpol_compile/lan-300-imports.rpol: does not compile (a 
 crates/policy/fuzz/seeds/rpol_compile/lan-302-let-shadowing.rpol: policy shadow takes parameters (in-language tests only)
 crates/policy/fuzz/seeds/rpol_compile/lan-303-loop-errors.rpol: does not compile (a deliberate error, or datasets bound by config)
 crates/policy/fuzz/seeds/rpol_compile/lan-304-fn-errors.rpol: does not compile (a deliberate error, or datasets bound by config)
+crates/policy/fuzz/seeds/rpol_compile/local-limit.rpol: does not compile (a deliberate error, or datasets bound by config)
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol: in-language tests fail: missing-peer
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol: policy community-param takes parameters (in-language tests only)
 crates/policy/fuzz/seeds/rpol_compile/path-fields.rpol: policy p takes parameters (in-language tests only)
 crates/policy/fuzz/seeds/rpol_compile/rustbgpd-m80-policy-lp150.rpol: policy customer-in takes parameters (in-language tests only)
 crates/policy/fuzz/seeds/rpol_compile/rustbgpd-m80-policy.rpol: policy customer-in takes parameters (in-language tests only)
+crates/policy/fuzz/seeds/rpol_compile/typeck-errors.rpol: does not compile (a deliberate error, or datasets bound by config)
 crates/policy/tests/decision_corpus/actions.rpol: policy tag-forward takes parameters (in-language tests only)
 crates/policy/tests/decision_corpus/surface.rpol: policy communities-by-kind probes a dataset (in-language tests only)
 crates/policy/tests/decision_corpus/surface.rpol: policy only-prefixes takes parameters (in-language tests only)
@@ -538,6 +546,27 @@ crates/policy/fuzz/seeds/rpol_compile/any-community-twins.rpol | twins | row twi
 crates/policy/fuzz/seeds/rpol_compile/extended-literals.rpol | EXT | row EXT LB => #2 accept with add ext-community 0x030b0000000000c8 (0x030b0000000000c8); add ext-community 0x40045ba04cee6b28 (0x40045ba04cee6b28)
 crates/policy/fuzz/seeds/rpol_compile/extended-literals.rpol | EXT | row EXT LB.1 => #1 remove ext-community in COLOR
 crates/policy/fuzz/seeds/rpol_compile/extended-literals.rpol | EXT | row EXT rest => #3 reject
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | arith | row arith t => #2 reject
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | arith | row arith t.1 => #1 accept with set med route.med + 1
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | caller(nets, 65000:1, 150) | row caller(nets, 65000:1, 150) a => #2 accept with set med 5
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | caller(nets, 65000:1, 150) | row caller(nets, 65000:1, 150) a.1 => #1 reject
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | caller(nets, 65000:1, 150) | row caller(nets, 65000:1, 150) a.3 => #3 continue with set local-pref 150; set next-hop 2001:db8::9
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | caller(nets, 65000:1, 150) | row caller(nets, 65000:1, 150) b => #13 reject
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | caller(nets, 65000:1, 150) | row caller(nets, 65000:1, 150) b.1.1 => #4 remove community *
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | caller(nets, 65000:1, 150) | row caller(nets, 65000:1, 150) b.1.2 => #5 remove community in stds
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | caller(nets, 65000:1, 150) | row caller(nets, 65000:1, 150) b.1.3 => #6 remove large-community 65000:*:*
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | caller(nets, 65000:1, 150) | row caller(nets, 65000:1, 150) b.1.4 => #7 remove large-community *:*:*
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | caller(nets, 65000:1, 150) | row caller(nets, 65000:1, 150) b.1.5 => #8 continue with remove ext-community RT:65000:9 (0x0002fde800000009)
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | caller(nets, 65000:1, 150) | row caller(nets, 65000:1, 150) b.1.6 => #9 remove ext-community *
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | caller(nets, 65000:1, 150) | row caller(nets, 65000:1, 150) b.1.7 => #10 accept with prepend as self 2; add community 65000:7; add large-community 65000:7:7; add ext-community RT:65000:7 (0x0002fde800000007)
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | caller(nets, 65000:1, 150) | row caller(nets, 65000:1, 150) b.2 => #11 accept
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | caller(nets, 65000:1, 150) | row caller(nets, 65000:1, 150) b.3 => #12 done
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | computed | row computed t => #1 accept with prepend as peer 3
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | paramset(stds, nets, 2001:db8::1) | row paramset(stds, nets, 2001:db8::1) t => #3 reject
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | paramset(stds, nets, 2001:db8::1) | row paramset(stds, nets, 2001:db8::1) t.1 => #1 accept
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | paramset(stds, nets, 2001:db8::1) | row paramset(stds, nets, 2001:db8::1) t.2 => #2 accept
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | scrub | row scrub s => #2 accept
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | scrub | row scrub s.3 => #1 remove community *; remove ext-community *; remove large-community *:*:*
 crates/policy/fuzz/seeds/rpol_compile/lan-299-builtins.rpol | edges | row edges t => #1 accept with set local-pref clamp(route.local-pref, 100, 400); set med max(min(route.med, 400), 50)
 crates/policy/fuzz/seeds/rpol_compile/lan-301-error-expect.rpol | error | row error t => #1 accept
 crates/policy/fuzz/seeds/rpol_compile/lan-301-error-expect.rpol | failing | row failing t => #1 accept with set med route.origin-as
@@ -586,6 +615,12 @@ crates/policy/fuzz/seeds/rpol_compile/lan-304-functions.rpol | p | row p pad.1.3
 crates/policy/fuzz/seeds/rpol_compile/lan-304-functions.rpol | p | row p pad.1.4 => #9 let penalty.base = penalty.len * penalty.weight
 crates/policy/fuzz/seeds/rpol_compile/lan-304-functions.rpol | p | row p pad.1.5 => #10 let penalty(x, 10) = min(penalty.base, 1000)
 crates/policy/fuzz/seeds/rpol_compile/lan-304-functions.rpol | p | row p pad.1.6 => #11 let padded(route.as-path.len) = penalty(x, 10) + 7
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | community-param(65000:1) | row community-param(65000:1) t => #2 reject
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | community-param(65000:1) | row community-param(65000:1) t.1 => #1 accept
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | computed2 | row computed2 t => #1 accept with prepend as peer 3
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | rpki-ne | row rpki-ne t => #3 accept
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | rpki-ne | row rpki-ne t.1 => #1 reject
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | rpki-ne | row rpki-ne t.2 => #2 reject
 crates/policy/fuzz/seeds/rpol_compile/path-fields.rpol | guard | row guard deny => #1 reject
 crates/policy/fuzz/seeds/rpol_compile/path-fields.rpol | p(edges) | row p(edges) rest => #2 reject
 crates/policy/fuzz/seeds/rpol_compile/path-fields.rpol | p(edges) | row p(edges) t => #1 accept with set med route.as-path.unique-len + 1
@@ -1168,6 +1203,42 @@ crates/policy/fuzz/seeds/rpol_compile/extended-literals.rpol | EXT | m07-default
 crates/policy/fuzz/seeds/rpol_compile/extended-literals.rpol | EXT | m08-host-routes => deny
 crates/policy/fuzz/seeds/rpol_compile/extended-literals.rpol | EXT | m09-evpn => deny
 crates/policy/fuzz/seeds/rpol_compile/extended-literals.rpol | EXT | m10-v6-bogon => deny
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | test assertions | caller(nets, 65000:1, 150) => permit with set med 5
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | test only-check | computed => permit with prepend as 65010 3
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | test family-fixture | caller(nets, 65000:1, 150) => deny
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | test only-community | caller(nets, 65000:1, 150) => permit with set local-pref 150; set next-hop 2001:db8::9
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | test scrub-all | scrub => permit with remove community 65010:1; remove large-community 65010:1:1; remove ext-community RT:65010:1 (0x0002fdf200000001)
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | test paramset-rejects | paramset(stds, nets, 2001:db8::1) => permit
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | computed | m01-v4-transit => permit with prepend as 64500 3
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | computed | m02-v4-invalid-long => permit with prepend as 64496 3
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | computed | m03-v6-tagged => permit with prepend as 64510 3
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | computed | m04-bare => deny (error absent-prepend-operand)
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | computed | m05-internal => permit with prepend as 65000 3
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | computed | m06-local-as-set => permit with prepend as 4200000001 3
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | computed | m07-default => permit with prepend as 64500 3
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | computed | m08-host-routes => permit with prepend as 64501 3
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | computed | m09-evpn => permit with prepend as 65000 3
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | computed | m10-v6-bogon => permit with prepend as 64512 3
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | arith | m01-v4-transit => deny
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | arith | m02-v4-invalid-long => deny
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | arith | m03-v6-tagged => deny
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | arith | m04-bare => deny
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | arith | m05-internal => deny
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | arith | m06-local-as-set => deny
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | arith | m07-default => deny
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | arith | m08-host-routes => permit with set med 4294967295
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | arith | m09-evpn => deny
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | arith | m10-v6-bogon => deny
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | scrub | m01-v4-transit => permit with remove community 65000:100; remove community 64500:1
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | scrub | m02-v4-invalid-long => permit with remove community 65000:666; remove community 64512:7
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | scrub | m03-v6-tagged => permit with remove community 65000:200; remove community 65001:999; remove large-community 65000:1:2; remove large-community 64510:0:1; remove large-community 4200000000:7:7; remove ext-community RT:65000:1 (0x0002fde800000001); remove ext-community RO:64510:5 (0x0003fbfe00000005); remove ext-community OV_INVALID (0x4300000000000002)
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | scrub | m04-bare => permit
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | scrub | m05-internal => permit with remove community 65000:1
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | scrub | m06-local-as-set => permit with remove community 64512:1; remove community 65534:65535; remove large-community 65000:0:0; remove large-community 65000:1000:5; remove ext-community RT:192.0.2.1:7 (0x0102c00002010007); remove ext-community OV_VALID (0x4300000000000000)
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | scrub | m07-default => permit
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | scrub | m08-host-routes => permit with remove community 65000:100; remove community 65000:200; remove community 65000:300
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | scrub | m09-evpn => permit with remove ext-community RT:65000:100 (0x0002fde800000064)
+crates/policy/fuzz/seeds/rpol_compile/flow-control.rpol | scrub | m10-v6-bogon => permit with remove community 65000:666; remove large-community 64512:666:0
 crates/policy/fuzz/seeds/rpol_compile/lan-299-builtins.rpol | test boundary | edges => permit with set local-pref 100; set med 400
 crates/policy/fuzz/seeds/rpol_compile/lan-299-builtins.rpol | edges | m01-v4-transit => permit with set local-pref 100; set med 50
 crates/policy/fuzz/seeds/rpol_compile/lan-299-builtins.rpol | edges | m02-v4-invalid-long => permit with set local-pref 100; set med 400
@@ -1310,6 +1381,28 @@ crates/policy/fuzz/seeds/rpol_compile/lan-304-functions.rpol | p | m07-default =
 crates/policy/fuzz/seeds/rpol_compile/lan-304-functions.rpol | p | m08-host-routes => permit with set med 27
 crates/policy/fuzz/seeds/rpol_compile/lan-304-functions.rpol | p | m09-evpn => deny
 crates/policy/fuzz/seeds/rpol_compile/lan-304-functions.rpol | p | m10-v6-bogon => deny
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | test community-param-test | community-param(65000:1) => permit
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | test missing-peer | computed2 => deny (error absent-prepend-operand)
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | rpki-ne | m01-v4-transit => deny
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | rpki-ne | m02-v4-invalid-long => deny
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | rpki-ne | m03-v6-tagged => deny
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | rpki-ne | m04-bare => deny
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | rpki-ne | m05-internal => permit
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | rpki-ne | m06-local-as-set => deny
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | rpki-ne | m07-default => deny
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | rpki-ne | m08-host-routes => deny
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | rpki-ne | m09-evpn => deny
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | rpki-ne | m10-v6-bogon => deny
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | computed2 | m01-v4-transit => permit with prepend as 64500 3
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | computed2 | m02-v4-invalid-long => permit with prepend as 64496 3
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | computed2 | m03-v6-tagged => permit with prepend as 64510 3
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | computed2 | m04-bare => deny (error absent-prepend-operand)
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | computed2 | m05-internal => permit with prepend as 65000 3
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | computed2 | m06-local-as-set => permit with prepend as 4200000001 3
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | computed2 | m07-default => permit with prepend as 64500 3
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | computed2 | m08-host-routes => permit with prepend as 64501 3
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | computed2 | m09-evpn => permit with prepend as 65000 3
+crates/policy/fuzz/seeds/rpol_compile/params-and-tests.rpol | computed2 | m10-v6-bogon => permit with prepend as 64512 3
 crates/policy/fuzz/seeds/rpol_compile/path-fields.rpol | test repeated | p(edges) => permit with set med 2
 crates/policy/fuzz/seeds/rpol_compile/path-fields.rpol | test blocked | guard => deny
 crates/policy/fuzz/seeds/rpol_compile/path-fields.rpol | guard | m01-v4-transit => deny

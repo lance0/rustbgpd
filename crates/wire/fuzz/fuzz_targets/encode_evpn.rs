@@ -15,7 +15,7 @@ use libfuzzer_sys::fuzz_target;
 use rustbgpd_wire::evpn::{
     EthernetSegmentIdentifier, EthernetTagId, EvpnEadPerEs, EvpnEadPerEvi, EvpnEs, EvpnImet,
     EvpnIpPrefixRoute, EvpnIpPrefixValue, EvpnMacIp, EvpnRoute, EvpnSmet, MacAddress, MplsLabel,
-    RouteDistinguisher, decode_evpn_nlri, encode_evpn_nlri,
+    RouteDistinguisher, decode_evpn_nlri, encode_evpn_nlri, validate_evpn_announcements,
 };
 use rustbgpd_wire::nlri::{Ipv4Prefix, Ipv6Prefix};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -231,6 +231,9 @@ fuzz_target!(|data: &[u8]| {
     let mut buf = Vec::new();
     encode_evpn_nlri(&routes, &mut buf).expect("constructed routes must encode");
     let decoded = decode_evpn_nlri(&buf).expect("constructed routes must decode");
+    // Announcement-only semantic validation (RFC 7432/9136/9251) is
+    // independent of the encode round-trip; invalid profiles are tolerated.
+    let _ = validate_evpn_announcements(&decoded);
     let mut buf2 = Vec::new();
     encode_evpn_nlri(&decoded, &mut buf2).expect("decoded routes must re-encode");
     assert_eq!(buf, buf2, "encode is not a function");
