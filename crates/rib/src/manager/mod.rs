@@ -691,6 +691,15 @@ fn record_rtc_membership_entry_inspected() {
     RTC_MEMBERSHIP_ENTRIES_INSPECTED.with(|entries| entries.set(entries.get() + 1));
 }
 
+/// Whether RT-Constrain looks at `community`; it ignores all others.
+///
+/// RFC 7432 §7.6 makes the EVPN ES-Import RT (type 0x06, sub-type 0x02) a
+/// Route Target that RT-Constrain MUST apply to. It has no two-part encoding,
+/// so it needs explicit recognition here.
+fn is_constrained_target(community: rustbgpd_wire::ExtendedCommunity) -> bool {
+    community.route_target().is_some() || community.as_es_import_rt().is_some()
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct RtcMembershipInner {
     /// Peer advertised the zero-length default NLRI: interest in every RT.
@@ -779,10 +788,8 @@ impl RtcMembership {
     /// nothing — the strict RFC 4684 rule, so a route with no Route Target
     /// at all only passes via the default NLRI.
     ///
-    /// RFC 7432 §7.6 makes the EVPN ES-Import RT (type 0x06, sub-type
-    /// 0x02) a Route Target that RT-Constrain MUST apply to. It has no
-    /// two-part encoding, so it needs explicit recognition here; like
-    /// ordinary RTs, it matches on the RT bits under the prefix alone.
+    /// An ES-Import RT matches like an ordinary one, on the RT bits under the
+    /// prefix alone.
     fn matches_any(&self, rts: &[rustbgpd_wire::ExtendedCommunity]) -> bool {
         self.matches_any_with_checkpoint(rts, &mut || {})
     }
@@ -802,9 +809,7 @@ impl RtcMembership {
         }
         for &rt in rts {
             let bits = rt.as_u64();
-            let is_rt = rt.route_target().is_some();
-            let is_es_import = rt.as_es_import_rt().is_some();
-            if !is_rt && !is_es_import {
+            if !is_constrained_target(rt) {
                 continue;
             }
             checkpoint();

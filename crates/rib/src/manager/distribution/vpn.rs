@@ -7,6 +7,7 @@ use crate::PeerId;
 use crate::adj_rib_out::AdjRibOut;
 use crate::fast_hash::{AddrMap, FastMap};
 use crate::loc_rib::vpn_tiebreak_orr;
+use crate::manager::is_constrained_target;
 use crate::manager::update_groups::{GroupEvalAccumulator, GroupRibOut, rt_passes};
 use crate::route::{VpnRibRoute, VpnRibRouteKey};
 use crate::update::{ExactExportKey, OutboundRouteUpdate, SharedGroupEncode};
@@ -26,6 +27,7 @@ fn vpn_afi_safi(key: &VpnRouteKey) -> (Afi, Safi) {
 /// The rows of a move that have the same route targets.
 #[derive(Default)]
 struct Targets {
+    /// Sorted, each once, without the communities that no interest matches.
     rts: Vec<ExtendedCommunity>,
     /// Rows of the new table per source and family, and its denials.
     permits: AddrMap<PeerId, [i64; 2]>,
@@ -37,8 +39,7 @@ struct Targets {
 /// What clients that want the same rows are sent.
 #[derive(Default)]
 struct View {
-    targets: Vec<usize>,
-    /// Those of `targets` with a row to announce or withdraw.
+    /// Its targets with a row to announce or withdraw.
     changed: Vec<usize>,
     total: [i64; 2],
     own: AddrMap<PeerId, [i64; 2]>,
@@ -53,6 +54,8 @@ pub(super) struct Reload {
     /// Both tables, read once for all clients.
     targets: Vec<Targets>,
     views: Vec<View>,
+    /// The view of each list of targets.
+    by_targets: FastMap<Vec<usize>, usize>,
     /// The view of each received interest.
     interests: Vec<(Option<crate::manager::RtcMembership>, usize)>,
     /// The view of each client.
@@ -188,16 +191,23 @@ fn max_compared_targets() -> usize {
 impl RibManager {
     /// Read both tables once, and sort their rows by route targets. The policy
     /// can change attributes or deny a winner, not replace its source.
-    fn compare_reload_vpn<'a>(&self, old: &'a GroupRibOut, new: &'a GroupRibOut) -> Vec<Targets> {
+    fn compare_reload_vpn(&self, old: &GroupRibOut, new: &GroupRibOut) -> Vec<Targets> {
         let mut all: Vec<Targets> = Vec::new();
-        let mut index = FastMap::<&[ExtendedCommunity], usize>::default();
-        let mut at = |all: &mut Vec<Targets>, rts: &'a [ExtendedCommunity]| {
+        let mut index = FastMap::<Vec<ExtendedCommunity>, usize>::default();
+        let mut rts = Vec::new();
+        let mut at = |all: &mut Vec<Targets>, communities: &[ExtendedCommunity]| {
             self.replacement_checkpoint(false);
-            let rts = if new.rtc_negotiated() { rts } else { &[] };
-            index.get(rts).copied().unwrap_or_else(|| {
-                index.insert(rts, all.len());
+            rts.clear();
+            if new.rtc_negotiated() {
+                let communities = communities.iter().copied();
+                rts.extend(communities.filter(|&c| is_constrained_target(c)));
+                rts.sort_unstable_by_key(|rt| rt.as_u64());
+                rts.dedup();
+            }
+            index.get(&rts).copied().unwrap_or_else(|| {
+                index.insert(rts.clone(), all.len());
                 all.push(Targets {
-                    rts: rts.to_vec(),
+                    rts: rts.clone(),
                     ..Targets::default()
                 });
                 all.len() - 1
@@ -258,7 +268,7 @@ impl RibManager {
             };
             let targets = shared.targets.iter().enumerate().filter(wanted);
             let targets: Vec<_> = targets.map(|(i, _)| i).collect();
-            let known = shared.views.iter().position(|v| v.targets == targets);
+            let known = shared.by_targets.get(&targets).copied();
             let index = known.unwrap_or_else(|| {
                 let mut view = View::default();
                 for &i in &targets {
@@ -281,7 +291,7 @@ impl RibManager {
                     let label = new.vpn_permit_label();
                     view.evals.add(label, PolicyAction::Permit, source, rows);
                 }
-                view.targets = targets;
+                shared.by_targets.insert(targets, shared.views.len());
                 shared.views.push(view);
                 shared.views.len() - 1
             });
