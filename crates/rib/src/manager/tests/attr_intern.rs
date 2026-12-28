@@ -1760,6 +1760,26 @@ typed_export_test!(
     |src, i| make_bgpls_route(src, i, 100)
 );
 
+#[test]
+fn typed_export_partial_page_retirement_checkpoints() {
+    let mut index = crate::manager::distribution::ExportIntern::default();
+    // A multi-key stage that stops before one page leaves its memo entries for
+    // `retire` instead of retiring them at a page boundary.
+    let mut export = crate::manager::distribution::TypedExport::new(Some(&mut index), 2);
+    let mut modified = AttrSet::new(vec![PathAttribute::Med(100)]);
+    let mods = rustbgpd_policy::RouteModifications {
+        set_med: Some(200),
+        ..rustbgpd_policy::RouteModifications::default()
+    };
+    let _ = export.apply(&mut modified, &mods, &mut || {});
+    let mut checkpoints = 0;
+    export.retire(&mut || checkpoints += 1);
+    assert!(
+        checkpoints > 0,
+        "a capped partial page must retire its memo entries behind checkpoints"
+    );
+}
+
 /// One source and three private eBGP EVPN receivers, each with its own export
 /// policy. The source announces two keys with the same inbound attribute set.
 /// By default two receivers add community A on export and one adds B.

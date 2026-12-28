@@ -636,3 +636,50 @@ async fn single_key_churn_before_every_turn_still_completes_the_reconcile() {
         &[("initial_replay", "change_outside_scan", 1.0)],
     );
 }
+
+// A cohort whose only rider rewound still holds its walked universe. A later
+// joiner sharing that universe uses the walk it already paid for.
+#[test]
+fn a_joiner_after_every_rider_left_shares_the_walked_universe() {
+    let (mut manager, _tx, _) = replay_fixture();
+    let peer = receiver(1);
+    let mut rx = member(&mut manager, peer, 64, false, false);
+    let first = first_page(&mut manager, &mut rx);
+    drop(first);
+    assert!(manager.recover_initial_member_replay(peer, PacedFallbackCause::ScanRepairLimit));
+    assert!(manager.is_initial_member_replay(peer));
+    assert_eq!(manager.cohort_scan_riders(), Vec::new());
+    assert_eq!(manager.pending_group_admitted.replay_universes(), 1);
+
+    let walked = || {
+        crate::manager::slice_timing::group_work()
+            .get("initial_member_proof_walk_rows")
+            .copied()
+            .unwrap_or(0)
+    };
+    let before = walked();
+    let second = receiver(2);
+    let mut rx2 = member(&mut manager, second, 64, false, false);
+    if !manager.is_initial_member_replay(second) {
+        manager.walk_pending_registrations(false);
+    }
+    assert!(
+        manager.is_initial_member_replay(second),
+        "the late joiner did not start a replay"
+    );
+    let mut got = false;
+    for _ in 0..1024 {
+        manager.wake_initial_member_replay();
+        manager.advance_pending_initial_registration();
+        if rx2.try_recv().is_ok() {
+            got = true;
+            break;
+        }
+    }
+    assert!(got, "the late joiner sent no page");
+    assert_eq!(
+        walked(),
+        before,
+        "the late joiner walked the shared universe again"
+    );
+}

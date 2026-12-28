@@ -1084,12 +1084,14 @@ export_policy_chain = ["dataset-export"]
     assert_eq!(noop.update_group_impact.rollup.local_resyncs, 0);
     assert_eq!(noop.update_group_impact.rollup.no_op, 1);
     assert!(noop.committed_candidate.is_none());
+    assert!(!noop.human_text.contains("Plan:"));
     assert_eq!(
         fib.status,
         rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Committable
     );
     assert_eq!(fib.supported_sections, vec!["[[fib_tables]]"]);
     assert_eq!(fib.unsupported_sections.len(), 0);
+    assert!(fib.human_text.contains("no session resets expected"));
     assert_eq!(fib.update_group_impact.entries.len(), 1);
     assert_eq!(fib.update_group_impact.entries[0].transition, "no_op");
     assert!(!fib.update_group_impact.entries[0].local_resync);

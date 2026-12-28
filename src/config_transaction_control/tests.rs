@@ -165,6 +165,31 @@ fn unwatched_apply_retains_response_attachment_through_settlement() {
     assert!(apply < detach && detach < response);
 }
 
+#[tokio::test(start_paused = true)]
+async fn unwatched_owned_operation_panic_reports_task_lost() {
+    let (peer_tx, _peer_rx) = mpsc::channel(1);
+    let controller = ConfigTransactionController::new(
+        deps_value(None, peer_tx, None, Vec::new()),
+        BgpMetrics::new(),
+    );
+    let (context, _attachment) = OwnedRuntimeConfigRequestContext::unary();
+    let operation = controller.execute_owned_operation::<(), ConfigTransactionApplyError, _, _>(
+        RuntimeConfigOperationKind::Apply,
+        None,
+        context,
+        "test shutdown message",
+        "unwatched owned operation task lost",
+        |_, _| async { panic!("injected owned operation panic") },
+    );
+    let result = tokio::time::timeout(Duration::from_secs(1), operation)
+        .await
+        .expect("an unwatched panicking task must report task-lost instead of parking");
+    assert!(matches!(
+        result,
+        Err(ConfigTransactionApplyError::Internal(_))
+    ));
+}
+
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -13467,6 +13492,64 @@ async fn rollback_rejects_index_zero_and_timeout_without_confirm_id() {
 }
 
 #[tokio::test]
+async fn rollback_with_confirm_id_defaults_zero_timeout_and_rejects_oversized_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let journal = dir.path().join("confirm.json");
+    let history = dir.path().join("config-history");
+    let previous = base_toml("");
+    record_v2_history(&history, &previous);
+    let current = dynamic_candidate_toml();
+    record_v2_history(&history, &current);
+    let (controller, snapshot_toml, ack_task) =
+        rollback_controller(&history, Some(journal), current.clone());
+
+    let invalid = controller
+        .clone()
+        .rollback(proto::RollbackConfigTransactionRequest {
+            index: 1,
+            confirm_id: "rollback-confirm".to_string(),
+            confirm_timeout_seconds: rustbgpd_api::MAX_CONFIRM_TIMEOUT_SECONDS + 1,
+            ..Default::default()
+        })
+        .await
+        .expect_err("an oversized explicit confirm timeout with a valid id must be rejected");
+    assert!(matches!(
+        invalid,
+        ConfigTransactionApplyError::InvalidArgument(_)
+    ));
+    assert_snapshot_matches_config(&snapshot_toml.lock().await, &current);
+
+    let response = controller
+        .clone()
+        .rollback(proto::RollbackConfigTransactionRequest {
+            index: 1,
+            confirm_id: "rollback-confirm".to_string(),
+            confirm_timeout_seconds: 0,
+            ..Default::default()
+        })
+        .await
+        .expect("an explicit zero timeout with a valid confirm id must default");
+    let confirmation = response
+        .confirmation
+        .expect("confirmed rollback must open a confirm window");
+    assert_eq!(
+        confirmation.status,
+        proto::ConfigTransactionConfirmationStatus::Pending as i32
+    );
+    assert_eq!(
+        confirmation.timeout_seconds,
+        DEFAULT_CONFIRM_TIMEOUT_SECONDS
+    );
+    assert_snapshot_matches_config(&snapshot_toml.lock().await, &previous);
+    ack_task.abort();
+}
+
+#[tokio::test]
 async fn history_and_rollback_fail_closed_without_history_dir() {
     let snapshot_toml = Arc::new(Mutex::new(base_toml("")));
     let peers = Arc::new(Mutex::new(Vec::new()));
@@ -14223,7 +14306,11 @@ async fn gnmi_snapshot_reply_ends_at_pre_effect_deadline() {
             .clone()
             .apply_gnmi_set(gnmi_set_add_neighbor("10.0.0.3", 65003)),
     );
-    let Some(PeerManagerCommand::RuntimeConfigSnapshot { reply }) = peer_rx.recv().await else {
+    let command = tokio::select! {
+        command = peer_rx.recv() => command,
+        _ = &mut apply => panic!("gNMI Set ended before requesting the construction snapshot"),
+    };
+    let Some(PeerManagerCommand::RuntimeConfigSnapshot { reply }) = command else {
         panic!("expected the gNMI construction snapshot");
     };
     assert!(watchdog.has_owner());
@@ -14302,7 +14389,11 @@ async fn assert_history_rollback_pre_effect_reply_deadline(hold_plan: bool) {
             ..Default::default()
         },
     ));
-    let Some(PeerManagerCommand::RuntimeConfigSnapshot { reply }) = peer_rx.recv().await else {
+    let command = tokio::select! {
+        command = peer_rx.recv() => command,
+        _ = &mut apply => panic!("rollback ended before requesting the initial barrier"),
+    };
+    let Some(PeerManagerCommand::RuntimeConfigSnapshot { reply }) = command else {
         panic!("expected the initial history rollback barrier");
     };
     let mut barrier_reply = Some(reply);

@@ -483,6 +483,7 @@ async fn retirement_keeps_credits_until_nodes_and_pending_notice_owner_are_gone(
     let old_owner = owner(1);
     let source = source(1, 1, 65001, &old_owner);
     publish(&mut manager, 1, vec![Arc::clone(&old_owner)]).unwrap();
+    assert!(old_owner.records_wire_history());
     let _out = register(&mut manager, &source, true, false);
     deliver(&mut manager, batch(&source, &[1, 2], &[], true));
     deliver(&mut manager, batch(&source, &[], &[1, 2], true));
@@ -516,8 +517,10 @@ async fn retirement_keeps_credits_until_nodes_and_pending_notice_owner_are_gone(
     assert!(manager.dampening_history.retire(1) <= 1);
     assert_eq!(manager.dampening_history.retired_owners.len(), 1);
     assert_eq!(manager.dampening_history.retire(1), 0);
+    assert!(!manager.dampening_history.retirement_pending());
     drop(notice);
     manager.dampening_history.arm_owner_retirement();
+    assert!(manager.dampening_history.retirement_pending());
     assert!(manager.dampening_history.retire(1) <= 1);
     assert!(manager.dampening_history.retired_owners.is_empty());
     publish(&mut manager, 3, vec![owner(2)]).unwrap();
@@ -660,6 +663,7 @@ async fn disabled_history_publication_retains_no_retirement_metadata() {
     let first = owner(1);
     let second = owner(2);
     publish(&mut manager, 1, vec![Arc::clone(&first)]).unwrap();
+    assert!(!first.records_wire_history());
     publish(&mut manager, 2, vec![Arc::clone(&second)]).unwrap();
     publish(&mut manager, 3, vec![]).unwrap();
     assert!(manager.dampening_history.history.is_none());

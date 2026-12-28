@@ -58,7 +58,7 @@ async fn link_change_reaches_only_eligible_sessions() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn link_change_also_reaches_a_pending_inbound_collision_candidate() {
     let mut mgr = test_peer_manager();
     let peer: IpAddr = "10.0.0.2".parse().unwrap();
@@ -76,6 +76,13 @@ async fn link_change_also_reaches_a_pending_inbound_collision_candidate() {
     assert!(got_check(&mut candidate_rx));
     // So does the check owed after an undone change.
     mgr.owe_link_check(&key(peer));
+    let retry = mgr
+        .link_check
+        .retry_at
+        .expect("owed check must arm a retry");
+    tokio::time::advance(Duration::from_millis(1)).await;
+    mgr.owe_link_check(&key(peer));
+    assert_eq!(mgr.link_check.retry_at, Some(retry));
     mgr.retry_link_checks();
     assert!(got_check(&mut primary_rx));
     assert!(got_check(&mut candidate_rx));

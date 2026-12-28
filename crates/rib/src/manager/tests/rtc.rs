@@ -12,6 +12,15 @@ fn with_rtc_no_advertise(mut route: crate::route::RtcRibRoute) -> crate::route::
     route
 }
 
+fn with_rtc_no_export(mut route: crate::route::RtcRibRoute) -> crate::route::RtcRibRoute {
+    AttrSet::edit(&mut route.attributes, |attrs| {
+        attrs.push(PathAttribute::Communities(vec![
+            rustbgpd_wire::COMMUNITY_NO_EXPORT,
+        ]));
+    });
+    route
+}
+
 fn rtc_no_advertise_policy(next_hop: IpAddr, add: bool) -> rustbgpd_policy::PolicyChain {
     rustbgpd_policy::PolicyChain::new(vec![rustbgpd_policy::Policy {
         entries: vec![rustbgpd_policy::PolicyStatement {
@@ -463,6 +472,118 @@ async fn rtc_no_advertise_withdraws_exact_prior_and_recovers() {
         out_rx.try_recv().map(delivered).is_err(),
         "default RTC must not churn"
     );
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
+/// Source-route RFC 1997 `NO_EXPORT` is suppressed toward an eBGP RTC peer
+/// that honors RFC 1997 and delivered to one that leaves it transparent.
+#[tokio::test]
+async fn rtc_source_no_export_respects_interpret_rfc1997_toward_ebgp() {
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+
+    let source_ip = Ipv4Addr::new(198, 51, 100, 10);
+    let source = peer_v4(source_ip);
+    tx.send(registering_peer_up(source, 0)).await.unwrap();
+
+    let honor = peer_v4(Ipv4Addr::new(192, 0, 2, 30));
+    let mut honor_rx = rtc_peer_up(&tx, honor, true, false).await;
+    drain_rtc_initial_dump(&mut honor_rx).await;
+
+    let transparent = peer_v4(Ipv4Addr::new(192, 0, 2, 31));
+    let (out_tx, mut transparent_rx) = mpsc::channel(16);
+    tx.send(RibUpdate::PeerUp {
+        supersedes: None,
+        per_client_best: false,
+        interpret_rfc1997: false,
+        session_id: 0,
+        peer: transparent,
+        peer_asn: 65000,
+        peer_router_id: Ipv4Addr::UNSPECIFIED,
+        outbound_tx: out_tx,
+        export_policy: None,
+        sendable_families: rtc_sendable(),
+        is_ebgp: true,
+        route_reflector_client: false,
+        orr_vantage: None,
+        add_path_send_families: vec![],
+        negotiated_orf_recv: Vec::new(),
+        negotiated_llgr_families: Vec::new(),
+    })
+    .await
+    .unwrap();
+    drain_rtc_initial_dump(&mut transparent_rx).await;
+
+    let route = with_rtc_no_export(make_rtc_rib_route(source_ip, 442, 100));
+    let key = route.key();
+    tx.send(RibUpdate::RtcRoutesReceived {
+        session_id: 0,
+        peer: source,
+        announced: vec![route],
+        withdrawn: vec![],
+    })
+    .await
+    .unwrap();
+    let _ = query_rtc_routes(&tx).await;
+
+    let update = transparent_rx
+        .try_recv()
+        .map(delivered)
+        .expect("transparent eBGP RTC peer must receive the NO_EXPORT route");
+    assert_eq!(update.rtc_announce.len(), 1);
+    assert_eq!(update.rtc_announce[0].key(), key);
+    assert_eq!(update.rtc_withdraw, []);
+    assert!(
+        honor_rx.try_recv().is_err(),
+        "RFC 1997-honoring eBGP RTC peer must not receive the NO_EXPORT route"
+    );
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
+/// An RTC export policy matching an AS-path regex needs the rendered path
+/// string; the matching route must be denied rather than evaluated against "".
+#[tokio::test]
+async fn rtc_export_policy_as_path_regex_filters_by_path_string() {
+    let (tx, rx) = mpsc::channel(64);
+    let cluster_id = Some(Ipv4Addr::new(10, 0, 0, 100));
+    let manager = RibManager::new(rx, dummy_query_rx(), None, cluster_id, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+
+    let source_ip = Ipv4Addr::new(198, 51, 100, 10);
+    let source = peer_v4(source_ip);
+    tx.send(registering_peer_up(source, 0)).await.unwrap();
+
+    let mut target_rx = rtc_rr_client_up_with_export(
+        &tx,
+        Ipv4Addr::new(192, 0, 2, 30),
+        super::policy::deny_as_path_65200(),
+    )
+    .await;
+
+    let mut route = make_rtc_rib_route(source_ip, 442, 100);
+    AttrSet::edit(&mut route.attributes, |attrs| {
+        attrs.push(PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65100, 65200])],
+        }));
+    });
+    let allowed = make_rtc_rib_route(source_ip, 443, 100);
+    let key = allowed.key();
+    tx.send(RibUpdate::RtcRoutesReceived {
+        session_id: 0,
+        peer: source,
+        announced: vec![route, allowed],
+        withdrawn: vec![],
+    })
+    .await
+    .unwrap();
+    let update = fixture_update(target_rx.recv()).await;
+    assert_eq!(update.rtc_announce.len(), 1);
+    assert_eq!(update.rtc_announce[0].key(), key);
 
     drop(tx);
     handle.await.unwrap();

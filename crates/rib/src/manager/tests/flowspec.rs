@@ -421,6 +421,13 @@ async fn flowspec_gauge_tracks_gr_llgr_expiry_and_end_of_rib() {
                 }
             } else if llgr {
                 manager.sweep_llgr_stale(peer, &[(Afi::Ipv4, Safi::FlowSpec)]);
+                // The sweep removes a FlowSpec-only stale set: it still
+                // counts once on top of the GR promotion that purged the
+                // non-LLGR families.
+                assert_paced_fallbacks(
+                    &manager.metrics,
+                    &[("source_departure", "ineligible_shape", 2.0)],
+                );
             } else {
                 manager.sweep_gr_stale(peer);
             }

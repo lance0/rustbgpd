@@ -38,6 +38,7 @@ rustbgpd-wire = { workspace = true, features = ["strict-encode-invariants"] }
 tikv-jemallocator.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
+tracing-subscriber.workspace = true
 
 [[bench]]
 name = "snapshot_allocation"

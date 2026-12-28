@@ -159,6 +159,17 @@ fn best(manager: &RibManager, row: u32) -> &Route {
     manager.loc_rib.get(&Prefix::V4(prefix(row))).unwrap()
 }
 
+#[test]
+fn a_status_only_restart_wakes_fib_readers_without_a_selection_pass() {
+    let mut manager = new_manager();
+    announce(&mut manager, SOURCE, rows(SOURCE, 1, 100));
+    let wake = manager.fib_candidate_changes_tx.subscribe();
+    let work = entry_work(|| manager.handle_update(restart(SOURCE, 1, 120, 360)));
+    assert!(best(&manager, 0).is_stale);
+    assert_eq!(work, [0, 0]);
+    assert!(wake.has_changed().unwrap());
+}
+
 /// Neither the table nor the client count buys any selection or staging.
 #[test]
 fn unchanged_rows_cost_no_selection_and_no_staging() {

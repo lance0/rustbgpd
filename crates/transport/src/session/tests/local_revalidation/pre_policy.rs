@@ -265,6 +265,35 @@ async fn enabling_mid_session_completes_at_each_familys_end_of_refresh() {
     );
 }
 
+/// A peer that negotiated only IPv4 unicast has no IPv6 input to miss:
+/// finishing its refresh completes both families of the store and lets a
+/// validation change replay locally instead of asking the peer.
+#[tokio::test]
+async fn enabling_mid_session_completes_an_ipv4_only_peer_at_end_of_refresh() {
+    let mut f = retaining(|config| config.retain_pre_policy = false).await;
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![V4];
+    negotiated.peer_route_refresh = true;
+    negotiated.peer_enhanced_route_refresh = true;
+    install_test_negotiated_session(&mut f.session, negotiated);
+    f.announce(VALID).await;
+    f.session.set_retain_pre_policy(true);
+    assert_eq!(f.next_refresh_request().await, Some(Afi::Ipv4));
+    f.session.begin_refresh_accounting(V4.0, V4.1);
+    f.announce(VALID).await;
+    f.session.end_refresh_accounting(V4.0, V4.1);
+    assert_eq!(coverage(&f.session, Afi::Ipv4), Coverage::Complete);
+    assert_eq!(
+        coverage(&f.session, Afi::Ipv6),
+        Coverage::Complete,
+        "a family the session did not negotiate has no input to miss"
+    );
+    assert!(matches!(
+        f.session.revalidate_import(&ValidationDelta::Rpki(None)),
+        ImportRevalidation::Local { .. }
+    ));
+}
+
 /// RFC 7313 §4 ignores `BoRR` before End-of-RIB from a peer that advertised
 /// Graceful Restart, whatever we advertised. RFC 4724 §4 has that peer send
 /// End-of-RIB; a refresh after it completes the store and removes what the

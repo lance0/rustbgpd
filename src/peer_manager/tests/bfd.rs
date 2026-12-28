@@ -2239,8 +2239,20 @@ async fn bfd_busy_down_up_down_retries_final_stop() {
     mgr.handle_bfd_state_change(up_ack(peer)).await;
     mgr.handle_bfd_state_change(down(peer)).await;
     assert!(matches!(receiver.recv().await, Some(PeerCommand::Start)));
-    mgr.retry_bfd_commands(None);
+    let deadline = mgr.bfd_retry_deadline().expect("final stop retry armed");
+    let before_due = (deadline - tokio::time::Instant::now())
+        .checked_sub(Duration::from_millis(1))
+        .expect("retry must be scheduled in the future");
+    tokio::time::advance(before_due).await;
+    assert_eq!(mgr.serve_bfd_events(0).await, 0);
+    assert!(
+        receiver.try_recv().is_err(),
+        "retry before its deadline bypassed the timer"
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert_eq!(mgr.serve_bfd_events(0).await, 0);
     assert!(matches!(receiver.try_recv(), Ok(PeerCommand::BfdDown)));
+    assert!(mgr.bfd_retry_deadline().is_none());
     assert!(mgr.bfd_withholding(&peer));
 }
 

@@ -602,6 +602,24 @@ mod tests {
     }
 
     #[test]
+    fn a_truncated_run_is_read_only_when_the_merge_fills() {
+        let dir = private_tempdir();
+        let mut output = StreamingDump::new(&config(dir.path(), false)).unwrap();
+        let mut runs = EvpnRuns::default();
+        let cancelled = AtomicBool::new(false);
+
+        // A partial header exposes the first read without relying on a timer.
+        runs.push(run_file(&[0]), &mut output, &cancelled).unwrap();
+        for _ in 2..MERGE_FAN_IN {
+            runs.push(run_file(&[]), &mut output, &cancelled).unwrap();
+        }
+        let error = runs
+            .push(run_file(&[]), &mut output, &cancelled)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
     fn run_push_advances_first_sequence_and_reads_large_records() {
         let dir = private_tempdir();
         let mut output = StreamingDump::new(&config(dir.path(), false)).unwrap();

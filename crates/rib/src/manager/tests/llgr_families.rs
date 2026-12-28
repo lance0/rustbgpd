@@ -859,20 +859,49 @@ async fn rtc_llgr_no_llgr_community_drops_route_on_promotion() {
     .await
     .unwrap();
 
-    let family = vec![(Afi::Ipv4, Safi::RtConstrain)];
-    tx.send(gr_with_llgr(source, 2, family.clone(), family, 3600))
+    let families = vpn_rtc_sendable();
+    tx.send(gr_with_llgr(source, 2, families.clone(), families, 3600))
         .await
         .unwrap();
     let stale = query_rtc_routes(&tx).await;
     assert_eq!(stale.len(), 1);
     assert!(stale[0].is_stale);
 
-    tokio::time::advance(Duration::from_secs(3)).await;
+    // Reconnect without sending RTC End-of-RIB. The retained interest
+    // still covers the VPN route until the stale-routes timer expires.
+    let addr = Ipv4Addr::new(10, 0, 0, 2);
+    tx.send(registering_peer_up(peer_v4(addr), 0))
+        .await
+        .unwrap();
+    let vpn = make_vpn_rib_route_with_rts(addr, 60, vec![rt(100)]);
+    let key = vpn.key();
+    tx.send(RibUpdate::VpnRoutesReceived {
+        session_id: 0,
+        peer: peer_v4(addr),
+        announced: vec![vpn],
+        withdrawn: vec![],
+    })
+    .await
+    .unwrap();
+    let mut out = vpn_rtc_peer_up(&tx, source).await;
+    let dump = fixture_update(out.recv()).await;
+    assert_eq!(dump.vpn_announce.len(), 1);
+    assert_eq!(dump.vpn_announce[0].key(), key);
+    assert_eq!(
+        fixture_update(out.recv()).await.end_of_rib,
+        vpn_rtc_sendable()
+    );
+
+    tokio::time::advance(Duration::from_secs(361)).await;
     tokio::task::yield_now().await;
     assert!(
-        query_rtc_routes(&tx).await.is_empty(),
+        query_rtc_routes(&tx)
+            .await
+            .iter()
+            .all(|route| route.nlri.is_default()),
         "NO_LLGR RTC route must be dropped on GR timer expiry"
     );
+    assert_eq!(fixture_update(out.recv()).await.vpn_withdraw, vec![key]);
 
     drop(tx);
     handle.await.unwrap();
