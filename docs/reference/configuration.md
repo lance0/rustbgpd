@@ -1796,6 +1796,24 @@ remote_asn = "external"
 families = ["ipv4_unicast", "ipv6_unicast"]
 ```
 
+**Check next hops in both directions.** Discovery and family negotiation
+alone do not make this example dual-stack. Without a usable global
+`local_ipv6_nexthop` or negotiated Link-Local Next Hop, rustbgpd withholds
+IPv6 unicast export (`missing_ipv6_next_hop`). IPv4 over IPv6 also needs
+Extended Next Hop (RFC 8950).
+
+On link-local-only ports with FRR 10.7.1, set `link_local_next_hop = true`
+on this neighbor and `neighbor swp1 capability link-local` on FRR, using
+its interface name. Both ends must offer experimental capability 77.
+Without it, FRR's pair of link-local addresses works for IPv4 over IPv6
+but not native IPv6. A single 16-byte link-local next hop, as sent by
+GoBGP 4.12.0, needs the capability for either family. That version did
+not offer it in the interface-only lab. Assigning a global next hop on
+rustbgpd fixed export to GoBGP, not the reverse direction. These invalid
+next hops are treated as withdrawals, not policy rejections. BIRD's unspecified
+address followed by a link-local address is accepted on a scoped session.
+See the [wire formats and limits](rfc-notes.md#link-local-next-hop-capability--draft-ietf-idr-linklocal-capability-06).
+
 - **Privilege.** Router Advertisements are received on a raw ICMPv6 socket, so
   the daemon needs `CAP_NET_RAW` whenever an interface-only neighbor is
   configured. `rustbgpd --check` and startup fail with an error naming

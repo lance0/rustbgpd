@@ -35,11 +35,20 @@ in an extracted release archive and at
 `/usr/share/rustbgpd/examples/route-reflector/config.toml` after a `.deb`
 or `.rpm` install.
 
+For loopback peering, assign the reflector's loopback and check IGP
+reachability in both directions before starting BGP. Set `listen_addresses`
+to the local address the other routers expect. This binds the listener
+**and** sources outgoing connections. `router_id` alone does neither.
+Configure the clients to source their sessions from their own loopbacks
+too. These IPv4 sessions carry both unicast families. If you add peers
+over IPv6, include a local IPv6 address in the list as well.
+
 ```toml
 [global]
 asn = 65000
 router_id = "10.0.0.1"
 listen_port = 179
+listen_addresses = ["10.0.0.1"]
 cluster_id = "10.0.0.1"        # RFC 4456 cluster identifier
 # RFC 8212 posture, stated explicitly. It governs eBGP sessions only, so
 # these iBGP clients are unaffected; an eBGP neighbor added later needs
@@ -207,9 +216,9 @@ Expect one row per client in `Established`. If a client receives nothing
 (`Tx Pfx` 0), look for `RR Client: false` in its detail view: without
 `route_reflector_client = true`, on the neighbor or its peer group, routes from
 one iBGP peer do not go to another. The per-peer detail view also
-carries the update-group membership: uniform clients share a
-`group:N` id; a peer on the per-peer fallback shows its reason
-instead:
+carries the update-group membership. Clients with the same policy can
+still land in different groups if their negotiated capabilities differ.
+A peer on the per-peer fallback shows its reason instead of `group:N`:
 
 ```console
 $ rbgp neighbor 10.0.0.11
@@ -271,6 +280,13 @@ update-group gauges):
 
 ## Failure modes
 
+**Sessions stay Active or work only when the client connects first.**
+Compare the remote log's unknown peer address with the expected loopback.
+With wildcard listeners, the kernel can pick a transit interface as the
+outgoing source. Correct the source on the initiating router rather than
+adding the transit address as a second neighbor. Changing
+[`listen_addresses`](../reference/configuration.md#global) requires a restart.
+
 **A client is not grouped (`rbgp neighbor <address>` prints a reason, not
 `group:N`).** Grouping is purely an optimization — semantics are
 identical on the per-peer path — but at fleet scale you want to know
@@ -280,9 +296,10 @@ The reasons ([full table](../reference/configuration.md#update-groups-automatic)
 `policy_peer_context` (its export chain matches on peer
 address/ASN/group), `add_path_send`, `orr_vantage`, `orf_installed`,
 `conditional_advertisement`, and `slow_peer` (slow-peer isolation; the peer rejoins a group once its backlog
-clears). The first is the one you can usually fix: rewrite the chain so the
-peer-dependent match lives in a per-neighbor chain instead of a shared
-one.
+clears). For `policy_peer_context`, moving the same match into a
+per-neighbor chain does not help. If the chain assignment already selects
+exactly those neighbors, remove the redundant `match_neighbor_set` and
+keep the route conditions. Check the advertised routes before and after.
 
 **A route isn't reaching a client.** Run the export gate ladder — a
 read-only dry run of the same staging body live distribution executes,
@@ -306,6 +323,14 @@ For an `rr_reflection` STOP, check the client roles: the RR cannot
 reflect a non-client's iBGP route to another non-client. Each receiver
 checks its own cluster ID in CLUSTER_LIST on import. For a suspected
 loop, check `bgp_rr_loop_detected_total` on the receiving router.
+
+**The reflector advertised IPv6 but the client has no active route.**
+Check whether the client can resolve the original next hop. Over IPv4
+transport, an SR Linux 26.7.2 client originated an IPv6 route with an
+IPv4-mapped next hop. On vJunos-router 25.4R1.12, `show route hidden
+table inet6.0 extensive` showed the expected originator and cluster but
+an unusable `::ffff:` next hop. Set a reachable global IPv6 next hop on
+the originating client or peer over IPv6. Check the active route again.
 
 **Routes vanish during a client restart.** If they disappear at disconnect,
 check the family's [GR negotiation and restart time](../reference/configuration.md#graceful-restart-rfc-4724)

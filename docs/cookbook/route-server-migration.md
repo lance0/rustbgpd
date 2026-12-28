@@ -255,9 +255,9 @@ Notes:
   ```
 
   The global `no bgp enforce-first-as` alone is **insufficient** in FRR 10.3.1.
-  Getting this wrong fails silently: FRR treats the offending updates as
-  withdrawn (RFC 7606) instead of resetting, so the session stays Established,
-  the member holds zero routes, and neither side logs an error. `rbgp rib
+  FRR 10.7.1 logs `incorrect first AS` and treats the offending updates as
+  withdrawn instead of resetting. The session stays Established, but the
+  member holds zero routes. `rbgp rib
   advertised` on the route server still shows the routes sent — it reports
   local send-side state, not what the member accepted. Check `PfxRcd` on the
   member. After the fix on the member, run `rbgp neighbor <member> refresh-out`
@@ -345,6 +345,11 @@ where path hiding must be mitigated,
 - Translate authentication, timers, max-prefix limits, and address-family
   enablement peer by peer. The importer cannot inventory or warn about omitted
   OpenBGPD-only settings for you.
+
+For an OpenBGPD **member**, put `enforce neighbor-as no` in the neighbor
+block for each transparent route server. Otherwise OpenBGPD 9.3 can reset
+the session with NOTIFICATION 3/11 on the first path from another member.
+See [route-server failure modes](route-server.md#failure-modes).
 
 Validate the completed config with `rustbgpd --check --strict`, then compare
 each member's post-filter view manually as described below.

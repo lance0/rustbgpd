@@ -1853,9 +1853,40 @@ fn missing_candidate_hint(
     missing.then_some(crate::error::REJECTED_ROUTES_HINT)
 }
 
+/// A transparent sender cannot tell whether the receiver accepted the next hop.
+fn unicast_next_hop_hint(
+    explain: &crate::proto::ExplainAdvertisedRouteResponse,
+) -> Option<&'static str> {
+    let next_hop = explain.next_hop.parse::<std::net::Ipv6Addr>().ok()?;
+    let prefix = explain.prefix.parse::<std::net::IpAddr>().ok()?;
+    if prefix.is_ipv6()
+        && explain.decision == ExplainDecision::Advertise as i32
+        && next_hop.to_ipv4_mapped().is_some()
+    {
+        return Some(
+            "hint: the IPv6 route has an IPv4-mapped next hop. If the session sends it unchanged, \
+             as a route server or reflector does, some peers treat the route as withdrawn. \
+             Check the receiving router and the IPv6 next hop set by the originator.",
+        );
+    }
+    if prefix.is_ipv4()
+        && explain
+            .reasons
+            .iter()
+            .any(|reason| reason.code == "exact_export_rejected")
+    {
+        return Some(
+            "hint: IPv4 with an IPv6 next hop requires Extended Next Hop (RFC 8950). \
+             Check the receiving peer's capability and the daemon log for the rejection reason.",
+        );
+    }
+    None
+}
+
 fn print_explain_advertised(
     explain: &crate::proto::ExplainAdvertisedRouteResponse,
     json: bool,
+    unicast: bool,
 ) -> Result<(), CliError> {
     if json {
         output::print_json_pretty(&explain_to_json(explain))?;
@@ -1939,6 +1970,8 @@ fn print_explain_advertised(
         }
     }
     if let Some(hint) = missing_candidate_hint(explain) {
+        outln!("{hint}")?;
+    } else if unicast && let Some(hint) = unicast_next_hop_hint(explain) {
         outln!("{hint}")?;
     }
     if let Some(mods) = explain.modifications.as_ref()
@@ -3285,7 +3318,7 @@ pub async fn explain_advertised(
     .await?
     .into_inner();
     scope_explain_advertised(&mut resp);
-    print_explain_advertised(&resp, json)
+    print_explain_advertised(&resp, json, rd.is_none() && !labeled)
 }
 
 pub struct AddRouteOpts {
@@ -4972,6 +5005,34 @@ mod tests {
         }
         assert!(explain(ExplainDecision::Deny, "policy_denied").is_none());
         assert!(explain(ExplainDecision::Advertise, "").is_none());
+    }
+
+    #[test]
+    fn next_hop_hints_distinguish_receiver_compatibility_from_local_denial() {
+        let mut trace = crate::proto::ExplainAdvertisedRouteResponse {
+            decision: ExplainDecision::Advertise as i32,
+            prefix: "2001:db8::".into(),
+            next_hop: "::ffff:192.0.2.1".into(),
+            ..Default::default()
+        };
+        assert!(
+            unicast_next_hop_hint(&trace)
+                .unwrap()
+                .contains("IPv4-mapped")
+        );
+        trace.next_hop = "2001:db8::1".into();
+        assert!(unicast_next_hop_hint(&trace).is_none());
+        trace.prefix = "192.0.2.0".into();
+        trace.decision = ExplainDecision::Deny as i32;
+        trace.reasons.push(crate::proto::ExplainReason {
+            code: "policy_denied".into(),
+            ..Default::default()
+        });
+        assert!(unicast_next_hop_hint(&trace).is_none());
+        trace.reasons[0].code = "exact_export_rejected".into();
+        assert!(unicast_next_hop_hint(&trace).unwrap().contains("RFC 8950"));
+        trace.next_hop = "192.0.2.1".into();
+        assert!(unicast_next_hop_hint(&trace).is_none());
     }
 
     #[test]

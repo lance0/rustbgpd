@@ -206,6 +206,9 @@ Look for `selected=true` on the local rule and the expected rule in the
 [advertised view](../reference/api.md#list-flowspec-routes). Confirm receipt
 on the router before cutover. A successful add alone proves neither export
 nor enforcement.
+For example, OpenBGPD portable 9.3 can originate rules and negotiate
+both FlowSpec families, but ignores received rules. Do not use it as
+the enforcing edge.
 
 In Python, a `ListFlowSpecRoutes` request with `received_peer_address="0.0.0.0"`
 returns local intent in `received_routes`, **not** `routes`. Check `received_view`
@@ -238,8 +241,10 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto -d '{
 }' -unix /var/lib/rustbgpd/grpc.sock rustbgpd.v1.InjectionService/AddPath
 ```
 
-An IPv6 blackhole (for example a /128) needs an IPv6 next hop on every
-session it must reach. IPv6 RTBH usually runs over IPv4 sessions, so set
+For IPv6 RTBH, add `ipv6_unicast` to `families` on both ends of every
+participating session. The examples above enable `ipv6_flowspec`, which
+does not carry a blackhole /128. Check the negotiated families before
+looking for import rejections. For IPv4 sessions, also set a reachable
 `local_ipv6_nexthop` on those neighbors. Without it, `AddPath` succeeds but
 the route does not reach them. An eBGP session over IPv4 withholds all IPv6
 unicast routes, logs one WARN and increments
@@ -382,7 +387,10 @@ selected unicast best routes into explicit non-reserved kernel tables.
   a rustbgpd restart (neighbor and policy mutations do persist to TOML)
 - RPKI validation marks each route's origin validation state; an import or
   export policy that matches it decides what is rejected
-- Audit trail via BMP export to your collector
+- The full example sends the collector [Loc-RIB changes](../reference/configuration.md#rfc-9069-loc-rib-monitoring)
+  and live post-policy updates toward each edge. The default inbound BMP
+  stream alone misses locally injected prefixes. Check the edge's own
+  table for acceptance and keep the provisioning log for API requests.
 - No config file edits, no SIGHUP, no restart
 
 **Example config** (abridged from

@@ -406,6 +406,10 @@ its import rules [is refused](../reference/operations.md#configuration-reload-si
 
 ## 4. Verify member sessions and filters
 
+Check the [member's first-AS and policy settings](route-server.md#verify)
+and inspect its own table. An Established session does not prove that
+the member accepted the server's transparent paths.
+
 ```bash
 rbgp summary                          # members Established
 rbgp rib received 198.51.100.2        # a member's accepted routes

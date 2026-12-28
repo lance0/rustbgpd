@@ -10,6 +10,11 @@ production. It follows the
 routine changes without dropping the fleet. Rule of thumb for every task
 below: change one RR, verify, then the other.
 
+On a [loopback pair](route-reflector.md#config), keep each reflector's
+own `listen_addresses` when copying config between them. The pair can
+share a `cluster_id`, not a TCP endpoint. Verify the non-client session
+between them as well as the client sessions.
+
 ## GR settings sanity
 
 The RR can retain routes while a client restarts. To keep eligible routes
@@ -51,8 +56,9 @@ Both persist to the daemon's config file (the `rustbgpd [CONFIG_PATH]`
 argument, default `/etc/rustbgpd/config.toml`) before the RPC
 returns. The static neighbor inherits RR-client, family, and GR settings from
 `rr-clients` without materializing CLI defaults. Verify with `rbgp neighbor --wide`
-— the `RRC` column marks reflector clients. Uniform clients join the
-existing update group automatically; there is nothing to tune.
+— the `RRC` column marks reflector clients. Grouping is automatic.
+Clients with the same policy can still negotiate different capabilities
+and [use different groups](route-reflector.md#failure-modes).
 
 Adding a neighbor whose address falls inside a range is refused with
 `FAILED_PRECONDITION` when the range's peer group sets `md5_password` or

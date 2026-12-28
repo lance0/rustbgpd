@@ -13,7 +13,7 @@
 #
 # Path hiding: a reflector advertises only its own best path, so clients
 # behind it lose the alternates they would have seen in a full mesh.
-# Add-Path send (RFC 7911) gives each client up to four candidates and
+# Negotiated Add-Path send (RFC 7911) gives a client up to four candidates and
 # lets it run its own selection — faster convergence and working iBGP
 # multipath at the edge.
 #
@@ -26,6 +26,10 @@
 asn = 64512
 router_id = "192.0.2.1"
 listen_port = 179
+# Install this loopback and advertise it in the IGP first. router_id alone
+# does not select the local TCP source. Use the other RR's own address there.
+# For sessions over IPv6, include the local IPv6 endpoint in this list too.
+listen_addresses = ["192.0.2.1"]
 # RFC 4456 cluster identifier. It defaults to `router_id` once any neighbor
 # is a reflector client; stating it keeps the value stable if the router
 # ID is ever renumbered.
