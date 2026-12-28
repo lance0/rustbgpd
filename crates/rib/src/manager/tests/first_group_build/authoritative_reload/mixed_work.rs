@@ -1255,3 +1255,25 @@ fn mixed_reload_counts_a_new_client_without_its_route_targets() {
     assert_eq!(wire.len(), usize::from(VPN_ROWS));
     assert!(wire.values().all(|row| row.communities().contains(&NEW)));
 }
+
+/// The pages are encoded for a client that can move. One with a refused route
+/// would refuse it again, and the last turn would encode the whole table.
+#[test]
+fn mixed_reload_does_not_encode_its_pages_for_a_refused_client() {
+    let changed = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 1), 32));
+    let (mut manager, _feeds) = mixed_clients(4_096, 3, &unicast_only_edit(OLD), false);
+    for (n, limit) in [(1, 32), (2, 4_096), (3, 4_096)] {
+        let encoder = ReusableExactExportEncoder::with_limits(u64::from(n), 7, 64, limit);
+        manager.peer_export_encoders.insert(receiver(n), encoder);
+    }
+    let mut row = route(changed, SOURCE, 100);
+    row.next_hop = IpAddr::V4(OTHER);
+    manager.handle_update(test_routes_received(peer_v4(SOURCE), vec![row]));
+    drain_route_chunks(&mut manager);
+    assert!(manager.peer_unexportable.contains_key(&receiver(1)));
+    let left = run_reload(&mut manager, &unicast_only_edit(NEW), 3);
+    assert_eq!(left, [receiver(1)]);
+    // Without `reload_build/proof_state`, the last turn used the pages.
+    let fallback = ("authoritative_cohort", "ineligible_shape", 1.0);
+    assert_paced_fallbacks(&manager.metrics, &[fallback]);
+}

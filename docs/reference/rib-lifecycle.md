@@ -1759,7 +1759,8 @@ paths: it always re-evaluates and distributes in one turn
   ([`tests/pcb_reload/comparison.rs`](../../crates/rib/src/manager/tests/pcb_reload/comparison.rs)).
   If the comparison no longer fits the tables, one turn compares them again
   and counts the cause under `reload_build`. Each page also encodes the routes
-  it compared, for the first client in the batch that has an encoder, and
+  it compared, for the first client in the batch that has an encoder (with VPN
+  routes, the first one that is also not behind and has no refused route), and
   keeps the length of the longest message. The last turn compares only that
   length with the limit of every client that encodes in the same way. If it
   does not fit one of them, or a route could not be encoded, the last turn
