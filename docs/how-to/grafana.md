@@ -49,9 +49,14 @@ other reason; logs and the service manager remain authoritative.
 ## Prometheus scrape config
 
 Copy `examples/prometheus/rustbgpd-alerts.yml` next to `prometheus.yml`
-(`share/monitoring/` in the release tarball). Include both sections:
+(`share/monitoring/` in the release tarball). Use a 15s scrape interval and
+a 30s evaluation interval to match the rule tests. Merge the global setting
+with your existing configuration; it affects other rule groups too.
 
 ```yaml
+global:
+  evaluation_interval: 30s
+
 rule_files:
   - rustbgpd-alerts.yml
 
@@ -154,6 +159,9 @@ The pack ships these alert names:
   `BgpSighupReloadKnownPartial`, `BgpSighupReloadTaskFailed`,
   `BgpManagementServerCrashed`, `BgpReadinessRibStalled`,
   `BgpSystemdWatchdogPingsSkipped`, `BgpFibPlanningStalled`.
+- **Automation:** `BgpLogLinesDropped`, `BgpGrpcServerCertificateExpiring`,
+  `BgpGrpcRepeatedFailures`, `BgpConfigRollback` and, with the target labels
+  below, `BgpInjectionLeaseExpired` and `BgpFlowSpecExportShortfall`.
 - **Sessions and peers:** `BgpSessionNotEstablished`, `BgpSessionFlapping`,
   `BgpPeerSlow`, `BgpPeerOutboundUnregistered`, `BgpPeerAdjRibInEmpty`,
   `BgpMaxPrefixLimitExceeded`, `BgpMaxPrefixLatched`, `BgpMaxPrefixBlocking`,
@@ -180,6 +188,31 @@ The pack ships these alert names:
   `RpkiCacheDataNearExpiry`, `RpkiTaskRestarted`, `RpkiCacheResyncPending`,
   `MrtDumpStale`, `EvpnAutoLacpSegmentNotReady`, `EvpnCoreIsolationHold`,
   `EvpnCoreIsolationFault`.
+
+For a dedicated mitigation controller, set only the labels that describe
+**every** peer or owner on that target. For example, replace its entry under
+`static_configs` with:
+
+```yaml
+      - targets: ["192.0.2.10:9179"]
+        labels:
+          send_only: "true"
+          continuous_leases: "true"
+          flowspec_full_export: "true"
+```
+
+- `send_only` suppresses `BgpPeerAdjRibInEmpty` when you expect no incoming
+  routes. On mixed targets, silence the alert for specific peers instead.
+- `continuous_leases` warns on any owner expiry, even with no keys left.
+  Leave it off if you let leases lapse to clean up temporary rules.
+- `flowspec_full_export` warns after two minutes when an Established peer
+  has fewer advertised than selected IPv4 or IPv6 FlowSpec rules. Use it
+  only if every edge should receive the whole table for each active family.
+  Leave it off for selective exports. Equal counts cannot prove the same
+  rules reached the router or that it enforces them.
+
+See [automation alerts](../reference/operations.md#automation-alerts) for
+the trigger windows, expected alerts during maintenance and checks to run.
 
 `BgpPeerOutboundUnregistered` warns when an Established peer address has no
 update-group series for five continuous minutes. Values `0` and `-1` both mean

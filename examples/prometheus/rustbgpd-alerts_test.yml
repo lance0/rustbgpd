@@ -73,6 +73,218 @@ tests:
         alertname: RustbgpdRestarted
         exp_alerts: []
 
+  - name: log loss and the active server leaf
+    interval: 1m
+    input_series:
+      - series: 'bgp_log_lines_dropped_total{instance="edge"}'
+        values: "0 1x11"
+      - series: 'bgp_log_lines_dropped_total{instance="quiet"}'
+        values: "9x12"
+      - series: 'bgp_grpc_tls_certificate_not_after_seconds{instance="edge",kind="server_leaf"}'
+        values: "604860x2 2000000x9"
+      - series: 'bgp_grpc_tls_certificate_not_after_seconds{instance="edge",kind="client_ca_bundle_min"}'
+        values: "1x12"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: BgpLogLinesDropped
+        exp_alerts:
+          - exp_labels: {instance: edge, severity: warning}
+            exp_annotations:
+              summary: "Log lines lost on edge"
+              description: >-
+                Check the log reader and free space on edge.
+                The output queue filled or a write failed. Audit records may be missing;
+                compare the controller's change log.
+      - eval_time: 11m
+        alertname: BgpLogLinesDropped
+        exp_alerts: []
+      - eval_time: 0m
+        alertname: BgpGrpcServerCertificateExpiring
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: BgpGrpcServerCertificateExpiring
+        exp_alerts:
+          - exp_labels: {instance: edge, kind: server_leaf, severity: warning}
+            exp_annotations:
+              summary: "Renew the gRPC server certificate on edge"
+              description: >-
+                The active server leaf expires within seven days or has expired.
+                Replace the certificate and key, reload and verify a new TLS connection.
+      - eval_time: 3m
+        alertname: BgpGrpcServerCertificateExpiring
+        exp_alerts: []
+
+  - name: repeated failures by reason, not a single denial or a successful call
+    interval: 1m
+    input_series:
+      - series: 'bgp_grpc_tls_handshake_failures_total{instance="edge",reason="unknown_issuer"}'
+        values: "0+1x6 6x6"
+      - series: 'bgp_grpc_tls_handshake_failures_total{instance="edge",reason="io_error"}'
+        values: "0 1x11"
+      - series: 'bgp_grpc_authz_decisions_total{instance="edge",tier="sensitive_read",result="principal_unmapped",authn="mtls",listener_max_tier="operator_only"}'
+        values: "1+1x6 7x6"
+      - series: 'bgp_grpc_authz_decisions_total{instance="edge",tier="operator_only",result="handler_failed_precondition"}'
+        values: "1+1x6 7x6"
+      - series: 'bgp_grpc_authz_decisions_total{instance="edge",tier="operator_only",result="handler_ok"}'
+        values: "0+1x12"
+      - series: 'bgp_grpc_authz_decisions_total{instance="edge",tier="sensitive_read",result="handler_failed_precondition"}'
+        values: "0+1x12"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: BgpGrpcRepeatedFailures
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: BgpGrpcRepeatedFailures
+        exp_alerts:
+          - exp_labels: {instance: edge, reason: unknown_issuer, severity: warning}
+            exp_annotations:
+              summary: "Repeated gRPC failures on edge: unknown_issuer"
+              description: >-
+                Check client and server certificates, trust bundles and connectivity.
+                TLS failed before authorization.
+          - exp_labels: {instance: edge, tier: sensitive_read, result: principal_unmapped, authn: mtls, listener_max_tier: operator_only, severity: warning}
+            exp_annotations:
+              summary: "Repeated gRPC failures on edge: principal_unmapped"
+              description: >-
+                Check grpc_authz logs for the principal and method.
+                Compare the client's credentials, role and request with the server response.
+          - exp_labels: {instance: edge, tier: operator_only, result: handler_failed_precondition, severity: warning}
+            exp_annotations:
+              summary: "Repeated gRPC failures on edge: handler_failed_precondition"
+              description: >-
+                Check grpc_authz logs for the principal and method.
+                Compare the client's credentials, role and request with the server response.
+      - eval_time: 12m
+        alertname: BgpGrpcRepeatedFailures
+        exp_alerts: []
+
+  - name: first events on a monitored process, a restart and an old total on discovery
+    interval: 1m
+    input_series:
+      - series: 'up{job="rustbgpd",instance="edge",continuous_leases="true"}'
+        values: "1x32"
+      - series: 'bgp_injection_lease_expiries_total{job="rustbgpd",instance="edge",continuous_leases="true",owner="controller"}'
+        values: "_x11 1x11 2x10"
+      - series: 'bgp_injection_lease_expiries_total{job="rustbgpd",instance="edge",continuous_leases="true",owner="old"}'
+        values: "3x32"
+      - series: 'bgp_injection_lease_expiries_total{job="rustbgpd",instance="adhoc",owner="test"}'
+        values: "0+1x32"
+      # A scrape label change creates new series, not new events. Matching
+      # the old target's up by job and instance alone would replay both.
+      - series: 'up{job="rustbgpd",instance="renamed",continuous_leases="true"}'
+        values: "1x10 stale"
+      - series: 'up{job="rustbgpd",instance="renamed",continuous_leases="true",send_only="true"}'
+        values: "_x11 1x20"
+      - series: 'bgp_injection_lease_expiries_total{job="rustbgpd",instance="renamed",continuous_leases="true",send_only="true",owner="controller"}'
+        values: "_x11 1x20"
+      - series: 'bgp_config_transaction_lifecycle_total{job="rustbgpd",instance="renamed",continuous_leases="true",send_only="true",operation="auto_revert",outcome="success"}'
+        values: "_x11 1x20"
+      - series: 'bgp_config_transaction_lifecycle_total{job="rustbgpd",instance="edge",continuous_leases="true",operation="auto_revert",outcome="success"}'
+        values: "_x11 1x20"
+      - series: 'bgp_config_transaction_lifecycle_total{job="rustbgpd",instance="edge",operation="abort",outcome="success"}'
+        values: "0+1x32"
+      - series: 'bgp_config_transaction_lifecycle_total{job="rustbgpd",instance="edge",operation="confirm",outcome="success"}'
+        values: "0+1x32"
+      - series: 'bgp_config_transaction_lifecycle_total{job="rustbgpd",instance="edge",continuous_leases="true",operation="abort",outcome="failure"}'
+        values: "_x11 1x20"
+      - series: 'process_start_time_seconds{job="rustbgpd",instance="new"}'
+        values: "_x11 660x20"
+      - series: 'bgp_config_transaction_lifecycle_total{job="rustbgpd",instance="new",operation="boot_revert",outcome="success"}'
+        values: "_x11 1x20"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: BgpInjectionLeaseExpired
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: BgpInjectionLeaseExpired
+        exp_alerts:
+          - exp_labels: {job: rustbgpd, instance: edge, continuous_leases: "true", owner: controller, severity: warning}
+            exp_annotations:
+              summary: "Injection lease expired for controller on edge"
+              description: >-
+                Check renewal and the expiry log for withdrawal counts.
+                Reconcile desired routes and rules with the controller before replay.
+      - eval_time: 22m
+        alertname: BgpInjectionLeaseExpired
+        exp_alerts: []
+      - eval_time: 24m
+        alertname: BgpInjectionLeaseExpired
+        exp_alerts:
+          - exp_labels: {job: rustbgpd, instance: edge, continuous_leases: "true", owner: controller, severity: warning}
+            exp_annotations:
+              summary: "Injection lease expired for controller on edge"
+              description: >-
+                Check renewal and the expiry log for withdrawal counts.
+                Reconcile desired routes and rules with the controller before replay.
+      - eval_time: 12m
+        alertname: BgpConfigRollback
+        exp_alerts:
+          - exp_labels: {job: rustbgpd, instance: edge, continuous_leases: "true", operation: auto_revert, outcome: success, severity: warning}
+            exp_annotations:
+              summary: "Config rollback on edge: auto_revert (success)"
+              description: >-
+                Run rbgp config status and check the deployment log.
+                Verify the active configuration before retrying or confirming a change.
+          - exp_labels: {job: rustbgpd, instance: edge, continuous_leases: "true", operation: abort, outcome: failure, severity: warning}
+            exp_annotations:
+              summary: "Config rollback on edge: abort (failure)"
+              description: >-
+                Run rbgp config status and check the deployment log.
+                Verify the active configuration before retrying or confirming a change.
+          - exp_labels: {job: rustbgpd, instance: new, operation: boot_revert, outcome: success, severity: warning}
+            exp_annotations:
+              summary: "Config rollback on new: boot_revert (success)"
+              description: >-
+                Run rbgp config status and check the deployment log.
+                Verify the active configuration before retrying or confirming a change.
+      - eval_time: 22m
+        alertname: BgpConfigRollback
+        exp_alerts: []
+
+  - name: compare only matching established full-feed peers and families
+    interval: 1m
+    input_series:
+      - series: 'bgp_rib_loc_prefixes{instance="edge",family="ipv4_flowspec",flowspec_full_export="true"}'
+        values: "2x5"
+      - series: 'bgp_rib_loc_prefixes{instance="edge",family="ipv6_flowspec",flowspec_full_export="true"}'
+        values: "0x5"
+      - series: 'bgp_rib_adj_out_prefixes{instance="edge",peer="192.0.2.1",family="ipv4_flowspec",flowspec_full_export="true"}'
+        values: "1x3 2x2"
+      - series: 'bgp_rib_adj_out_prefixes{instance="edge",peer="192.0.2.1",family="ipv6_flowspec",flowspec_full_export="true"}'
+        values: "0x5"
+      - series: 'bgp_rib_adj_out_prefixes{instance="edge",peer="192.0.2.2",family="ipv4_flowspec",flowspec_full_export="true"}'
+        values: "2x5"
+      - series: 'bgp_rib_adj_out_prefixes{instance="edge",peer="192.0.2.3",family="ipv4_flowspec",flowspec_full_export="true"}'
+        values: "0x5"
+      - series: 'bgp_peer_session_established{instance="edge",peer="192.0.2.1",interface="",flowspec_full_export="true"}'
+        values: "1x5"
+      - series: 'bgp_peer_session_established{instance="edge",peer="192.0.2.2",interface="",flowspec_full_export="true"}'
+        values: "1x5"
+      - series: 'bgp_peer_session_established{instance="edge",peer="192.0.2.3",interface="",flowspec_full_export="true"}'
+        values: "0x5"
+      - series: 'bgp_rib_loc_prefixes{instance="filtered",family="ipv4_flowspec"}'
+        values: "8x5"
+      - series: 'bgp_rib_adj_out_prefixes{instance="filtered",peer="192.0.2.1",family="ipv4_flowspec"}'
+        values: "0x5"
+      - series: 'bgp_peer_session_established{instance="filtered",peer="192.0.2.1",interface=""}'
+        values: "1x5"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: BgpFlowSpecExportShortfall
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: BgpFlowSpecExportShortfall
+        exp_alerts:
+          - exp_labels: {instance: edge, peer: 192.0.2.1, family: ipv4_flowspec, flowspec_full_export: "true", severity: warning}
+            exp_annotations:
+              summary: "Incomplete ipv4_flowspec export to 192.0.2.1 on edge"
+              description: >-
+                Compare rbgp flowspec with rbgp flowspec advertised 192.0.2.1.
+                Check family negotiation, export policy and limits, then verify the rules on the router.
+      - eval_time: 5m
+        alertname: BgpFlowSpecExportShortfall
+        exp_alerts: []
+
   # ── BgpRuntimeConfigSettlementSlow ────────────────────────────
   # Label names and values mirror the daemon's closed metric surface in
   # crates/api/src/runtime_config_settlement.rs: labels kind/phase/
@@ -369,6 +581,12 @@ tests:
       - series: 'bgp_rib_prefixes{peer="192.0.2.7", family="l2vpn_evpn", job="rustbgpd", instance="edge1:9179"}'
         values: "0x30"
       - series: 'bgp_rib_prefixes{peer="192.0.2.7", family="ipv4_flowspec", job="rustbgpd", instance="edge1:9179"}'
+        values: "0x30"
+      - series: 'bgp_peer_session_established{peer="192.0.2.8", instance="controller", send_only="true"}'
+        values: "1x30"
+      - series: 'bgp_rib_prefixes{peer="192.0.2.8", family="ipv4_unicast", instance="controller", send_only="true"}'
+        values: "0x30"
+      - series: 'bgp_rib_prefixes{peer="192.0.2.7", family="ipv4_unicast", job="other", instance="edge1:9179"}'
         values: "0x30"
     alert_rule_test:
       # Pending, not yet firing (for: 2m).

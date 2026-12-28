@@ -23,6 +23,8 @@ ROOT = Path(__file__).resolve().parents[1]
 TELEMETRY = "crates/telemetry/src/metrics.rs"
 SETTLEMENT = "crates/api/src/runtime_config_settlement.rs"
 CREDENTIALS = "crates/api/src/credentials.rs"
+AUTHZ_DECISION = "crates/api/src/authz_runtime/decision.rs"
+AUTHZ_LAYER = "crates/api/src/authz_runtime/layer.rs"
 DASHBOARD = ROOT / "docs/grafana/rustbgpd-overview.json"
 ALERT_RULES = ROOT / "examples/prometheus/rustbgpd-alerts.yml"
 ALERT_RULE_TESTS = ROOT / "examples/prometheus/rustbgpd-alerts_test.yml"
@@ -141,7 +143,11 @@ SETTLEMENT_FAMILIES = (
 # Labels whose values are deployment data or Grafana variables, never a daemon
 # vocabulary. A shipped rule or dashboard selector on any other label needs a
 # row in CLOSED_LABEL_SOURCES, so a new closed-label selector cannot go unchecked.
-OPEN_LABELS = frozenset({"instance", "job", "peer", "vrf"})
+OPEN_LABELS = frozenset({
+    "instance", "job", "peer", "vrf",
+    # Operator-supplied scrape labels, not daemon metric dimensions.
+    "send_only", "continuous_leases", "flowspec_full_export",
+})
 
 # Where the daemon defines each closed label vocabulary that a shipped consumer
 # selects on. Rows point at Rust source; only a "contract" row lists values:
@@ -155,11 +161,43 @@ OPEN_LABELS = frozenset({"instance", "job", "peer", "vrf"})
 #       literals must equal both sets together, so any change reopens the row.
 #   ("call", method, position): literal arguments of production calls to a
 #       telemetry method whose body writes the family
+#   ("argument", file, function, position): literal arguments passed to a
+#       free function in that file, before forwarding to telemetry
 #   ("buckets", file, const): the f64 bounds the histogram is built with,
 #       spelled as the daemon emits them
 #   ("const", file, const): every string literal of one const table, such as
 #       the canonical family labels every family-labeled series draws from
 CLOSED_LABEL_SOURCES = (
+    (
+        ("bgp_grpc_tls_certificate_not_after_seconds",),
+        "kind",
+        (("fn", CREDENTIALS, "TlsExpiry", "values"),),
+    ),
+    (
+        ("bgp_grpc_authz_decisions_total",),
+        "tier",
+        (("fn", "crates/api/src/authz.rs", "AuthTier", "as_str"),),
+    ),
+    (
+        ("bgp_grpc_authz_decisions_total",),
+        "result",
+        (
+            ("argument", AUTHZ_LAYER, "record_audit_decision", 5),
+            ("fn", AUTHZ_DECISION, "RoleDenial", "result_label"),
+            ("fn", AUTHZ_DECISION, None, "audit_result_for_code"),
+            ("fn", AUTHZ_DECISION, None, "audit_result_for_response"),
+        ),
+    ),
+    (
+        ("bgp_config_transaction_lifecycle_total",),
+        "operation",
+        (("call", "record_config_transaction_lifecycle", 0),),
+    ),
+    (
+        ("bgp_config_transaction_lifecycle_total",),
+        "outcome",
+        (("call", "record_config_transaction_lifecycle", 1),),
+    ),
     (
         ("bgp_sighup_reload_outcomes_total",),
         "outcome",
@@ -1248,9 +1286,10 @@ def emitted_bucket_label(literal: str) -> str:
 
 
 def call_argument_literals(
-    sources: dict[str, str], method: str, position: int
+    sources: dict[str, str], method: str, position: int, *, free_function: bool = False
 ) -> set[str]:
-    """Return literal arguments at one position of every production method call."""
+    """Return literal arguments at one position of production calls."""
+    prefix = r"(?<![\w.])" if free_function else r"\.\s*"
     literals: set[str] = set()
     for relative, source in sources.items():
         if method not in source:
@@ -1260,7 +1299,7 @@ def call_argument_literals(
                 f"{relative}: quote character literal defeats call-site label discovery"
             )
         syntax, strings = rust_lexed(source)
-        for match in re.finditer(rf"\.\s*{re.escape(method)}\s*\(", syntax):
+        for match in re.finditer(rf"{prefix}{re.escape(method)}\s*\(", syntax):
             arguments = top_level_elements(syntax[match.end() :])
             if position < len(arguments):
                 literal = RUST_STRING.fullmatch(arguments[position].strip())
@@ -1335,6 +1374,11 @@ def closed_label_vocabularies(
                         strings[int(index)]
                         for index in RUST_STRING.findall(table.group(1))
                     }
+                elif kind == "argument":
+                    relative, function, position = location
+                    found = call_argument_literals(
+                        {relative: sources[relative]}, function, position, free_function=True
+                    )
                 elif kind == "call":
                     method, position = location
                     variable, _ = family_constructor(sources[TELEMETRY], family)
