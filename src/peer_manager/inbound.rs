@@ -492,7 +492,8 @@ impl PeerManager {
         true
     }
 
-    /// Close `peer_key`'s candidate if the neighbor never sent its OPEN on it.
+    /// Close `peer_key`'s candidate if the neighbor never sent its OPEN on it,
+    /// or if it is Idle: it has ended, and its notice is still queued.
     /// A neighbor that connects again has given up such a connection, and if
     /// it vanished, nothing else ends it before the initial hold time. Without
     /// an answer in time the candidate stays.
@@ -506,7 +507,8 @@ impl PeerManager {
         };
         if matches!(
             pending.handle.query_state_outcome(PEER_QUERY_TIMEOUT).await,
-            StateQueryOutcome::State(state) if state.fsm_state == SessionState::OpenSent
+            StateQueryOutcome::State(state)
+                if matches!(state.fsm_state, SessionState::OpenSent | SessionState::Idle)
         ) {
             info!(peer = %peer_key.address, "neighbor connected again, closing its older connection without an OPEN");
             self.drop_collision_candidate(peer_key, "silent collision candidate")

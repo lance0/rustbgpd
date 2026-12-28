@@ -258,6 +258,42 @@ async fn a_newer_reconnect_replaces_a_silent_one() {
     assert_session_rows(&mut fixture.mgr, 2).await;
 }
 
+/// The peer closed its silent connection and connected again at once. The
+/// candidate has seen the close, and the manager has yet to handle that. The
+/// newer connection takes its place.
+#[tokio::test]
+async fn a_newer_reconnect_replaces_one_that_just_ended() {
+    let (mut fixture, _old) =
+        established_source(make_config(SOURCE, SOURCE_ASN), graceful_open(SOURCE_ASN)).await;
+    let mgr = &mut fixture.mgr;
+    let first = accept_reconnect(mgr).await;
+    let first_id = pending_reconnect(mgr);
+    let commands = mgr.peers[&key(SOURCE)]
+        .pending_inbound
+        .as_ref()
+        .unwrap()
+        .handle
+        .commands_sender();
+    drop(first);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while PeerHandle::query_state_with(commands.clone(), Duration::from_secs(1))
+            .await
+            .is_none_or(|state| state.fsm_state != SessionState::Idle)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the candidate sees its connection close");
+
+    let _newer = accept_reconnect(mgr).await;
+
+    assert_ne!(pending_reconnect(mgr), first_id);
+    assert!(mgr.peers[&key(SOURCE)].handle().is_established());
+    assert_eq!(mgr.peer_key_for_session(first_id), None);
+    fixture.rib_task.abort();
+}
+
 /// The candidate has the peer's OPEN, and the manager has yet to handle it.
 /// A newer connection does not replace it, and the OPEN then ends the old
 /// session.
