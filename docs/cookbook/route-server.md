@@ -4,14 +4,12 @@
 
 This recipe builds an IXP route server for transparent member route exchange.
 
-**When this is you:** You run or plan to run an Internet-exchange route server.
-It is one BGP speaker that redistributes routes among member networks so
-they don't need a full mesh of bilateral sessions. You want transparent
-redistribution (the members' own NEXT_HOP and AS_PATH, not yours), RPKI
-origin validation and import hygiene at the door, RFC 9234 roles so a
-member can't leak transit back through the fabric, and a path that
-doesn't hide a prefix from a member just because that member's own policy
-rejected the single best path.
+Set [`route_server_client = true`](../reference/configuration.md#transparent-route-server-mode)
+on each member to preserve the member's NEXT_HOP and AS_PATH. If export policy
+blocks the winning path, use [`per_client_best = true`](../reference/configuration.md#per-client-best-path-rfc-7947-232-path-hiding-mitigation)
+to send the best permitted alternative to a member without Add-Path.
+[Reject a member's default route](../reference/configuration.md#prefix-length-matching)
+on import. For selective peering, see [member-set control communities](#member-set-control-communities).
 
 **Proven by:**
 [M83](../receipts.md#interop-labs--pr-gated-interopyml) (RFC 7947
@@ -238,12 +236,18 @@ bound.
 
 ### Before the first RPKI table arrives
 
+Connecting a cache does not reject invalid routes. This recipe uses an
+[explicit import deny](manrs-ixp-action1.md#rpki-invalid--reject). After a ROA
+change, check the [age of each cache's last accepted update](../reference/operations.md#rpki-cache-unreachable)
+with `rbgp rpki caches`, then run `rbgp rpki validate PREFIX ASN` to check the
+[combined result](../reference/configuration.md#multiple-cache-servers-redundancy).
+
 rustbgpd does not wait for the RPKI cache. Until the first table arrives, every
 route is `not_found`, so `reject-rpki-invalid` matches nothing and an invalid
-route can reach the other members. When the table arrives, rustbgpd checks the
-routes again and withdraws the invalid ones by itself. If the cache does not
-answer at the start, the next attempt comes after `retry_interval`, 600 seconds
-by default.
+route can reach the other members. When the table arrives, this policy
+rejects invalid routes on [re-evaluation or replay](../reference/configuration.md#policy-integration).
+If the cache does not answer at startup, the next attempt comes after
+`retry_interval`, 600 seconds by default.
 
 To keep that time short:
 

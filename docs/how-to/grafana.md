@@ -127,6 +127,13 @@ the query scan can grow even though the displayed result is aggregated.
 
 ## Alert rules
 
+For paging, start with `severity: critical` in the shipped rules. For example,
+`RustbgpdDown` means Prometheus has missed scrapes for two minutes. Check the
+daemon and the scrape path. Route `severity: warning` to a review queue, but
+escalate if service is affected or a limit could trip before the next review.
+`BgpMaxPrefixNearLimit`, for example, warns at 80% usage for ten minutes.
+Set the notification routes in your alert manager, not in rustbgpd.
+
 A ready-to-load Prometheus alert-rule pack (rules include daemon down and
 restarted, slow runtime-config settlement, session down/flapping,
 delayed outbound registration, empty Adj-RIB-In, max-prefix near-limit, breach, shutdown latch and sustained

@@ -2505,7 +2505,13 @@ on SIGHUP), or in `[global]` (restart-required).
 
 ### Peer max-prefix exceeded
 
-When a peer exceeds `max_prefixes`, `max_prefixes_ipv4_unicast`, `max_prefixes_ipv6_unicast`,
+Set [per-member limits](../cookbook/manrs-ixp-action1.md#per-member-prefix-limits)
+on the neighbor or its peer group. To warn before the limit, set
+`max_prefix_warning_percent` below 100. Keep `max_prefix_action = "shutdown"`
+for a hard stop. `"block"` requires per-family limits without an aggregate
+`max_prefixes`; `"warning"` keeps accepting routes.
+
+With the default action, when a peer exceeds `max_prefixes`, `max_prefixes_ipv4_unicast`, `max_prefixes_ipv6_unicast`,
 the pre-policy `max_prefixes_received_ipv4_unicast` / `max_prefixes_received_ipv6_unicast`
 bounds, or a non-unicast `max_prefixes_<family>` bound (VPN, labeled unicast,
 EVPN, FlowSpec, RT-Constrain, BGP-LS `linkstate` or BGP-LS VPN `linkstate_vpn`),
@@ -4671,6 +4677,11 @@ counters, using a 15-minute increase window:
   route but can leave a conditional advertisement's condition `unknown`.
 
 ### Graceful Restart
+
+After a client disconnects, run `rbgp --json rib received PEER` and look for
+`"stale": true` on each retained unicast route. For long-lived graceful
+restart, check `llgr_stale` too. The counters below cover more than one
+family. See [how to enable retention](../cookbook/rr-pair-day2.md#gr-settings-sanity).
 
 | Metric | What it tells you |
 |--------|-------------------|
