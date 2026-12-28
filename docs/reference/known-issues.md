@@ -1352,12 +1352,12 @@ resolved.
   selection does not check whether a next hop resolves
   ([RFC 4271 §9.1.2.1](rfc-notes.md#9121--route-resolvability-condition)).
   If an exit fails, the reflector keeps sending its preferred path until
-  the exit withdraws it or the session ends, for example with the hold
-  timer. A client that gets only this path has no route, even if another
-  exit announces the prefix. A second rustbgpd reflector does not help.
-  FRR and BIRD reflectors switch when the IGP does. Clients that receive
-  both paths through Add-Path can switch on their own. Test this before
-  replacing both reflectors; see
+  the hold timer ends the session, and longer if graceful restart retains
+  the routes. A client that gets only this path has no route, even if
+  another exit announces the prefix. A second rustbgpd reflector does not
+  help. For unicast, FRR and BIRD reflectors switch when the IGP does.
+  Clients that receive both paths through Add-Path can switch on their
+  own. Test this before replacing both reflectors; see
   [failure modes](../cookbook/route-reflector.md#failure-modes).
 
 - **An export-policy change can finish after the reload returns.** With
