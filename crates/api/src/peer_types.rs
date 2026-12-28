@@ -3441,4 +3441,48 @@ mod tests {
             rendered_ref.len()
         );
     }
+
+    #[test]
+    fn catalog_mutation_from_peer_lifecycle_preserves_not_found_and_invalid() {
+        let peer = super::PeerKey::new("10.0.0.1".parse().unwrap(), None);
+        match super::CatalogMutationError::from(super::PeerLifecycleError::NotFound(peer)) {
+            super::CatalogMutationError::NotFound(message) => {
+                assert_eq!(message, "peer 10.0.0.1 not found");
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        match super::CatalogMutationError::from(super::PeerLifecycleError::InterfaceOnlyNotFound(
+            "eth0".into(),
+        )) {
+            super::CatalogMutationError::NotFound(message) => {
+                assert_eq!(message, "no interface-only neighbor on eth0");
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        match super::CatalogMutationError::from(super::PeerLifecycleError::Invalid(
+            "bad input".into(),
+        )) {
+            super::CatalogMutationError::Invalid(message) => {
+                assert_eq!(message, "bad input");
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn immediate_persist_ack_accepts_and_reports_write_failure() {
+        let (reply, outcome) = tokio::sync::oneshot::channel();
+        assert!(super::ConfigPersistAck::Immediate(reply).accept().await);
+        assert_eq!(
+            outcome.await.unwrap(),
+            super::ConfigPersistCommitOutcome::PublishedDurable
+        );
+
+        let (reply, outcome) = tokio::sync::oneshot::channel();
+        super::ConfigPersistAck::Immediate(reply).fail_write("disk full");
+        assert_eq!(
+            outcome.await.unwrap(),
+            super::ConfigPersistCommitOutcome::NotPublished("disk full".into())
+        );
+    }
 }

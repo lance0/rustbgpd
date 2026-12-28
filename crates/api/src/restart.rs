@@ -283,6 +283,19 @@ mod tests {
             .count()
     }
 
+    fn logged_event(events: &[CapturedFields], message: &str, field: &str, needle: &str) -> bool {
+        events.iter().any(|fields| {
+            fields
+                .0
+                .iter()
+                .any(|(name, value)| name == "message" && value == message)
+                && fields
+                    .0
+                    .iter()
+                    .any(|(name, value)| name == field && value.contains(needle))
+        })
+    }
+
     #[test]
     fn restart_backoff_doubles_to_the_cap_and_resets_after_a_stable_run() {
         let mut backoff = RestartBackoff::default();
@@ -610,6 +623,66 @@ mod tests {
         ended(h.supervisor).await;
         assert!(h.runs.recv().await.is_none(), "no run during shutdown");
         assert_eq!(shutdown_warning_count(&captured.lock().unwrap()), 1);
+        drop(h.stop);
+    }
+
+    /// A first run that ends without reporting its listeners fails startup
+    /// with the missing-report error and is not retried.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_run_that_ends_before_reporting_is_reported_as_failed_start() {
+        let mut h = harness();
+        let first = h.runs.recv().await.unwrap();
+        drop(first);
+        assert_eq!(
+            h.first_startup.await,
+            Ok(Err(
+                "gRPC server exited before reporting listener startup".to_string()
+            ))
+        );
+        ended(h.supervisor).await;
+        assert!(h.runs.recv().await.is_none(), "no second run");
+        assert_eq!(grpc_crashes(&h.metrics), 0);
+        assert!(!h.gate.grpc_server_down());
+    }
+
+    /// A restarted run that ends without reporting its listeners is a failed
+    /// start: counted as a crash, logged with the missing-report error, and
+    /// the next attempt takes the doubled backoff.
+    #[tokio::test(start_paused = true)]
+    async fn a_restarted_run_that_ends_unreported_is_counted_and_logged() {
+        let mut h = harness();
+        let first = h.runs.recv().await.unwrap();
+        first.run.started.send(Ok(())).unwrap();
+        assert_eq!(h.first_startup.await, Ok(Ok(())));
+        drop(first.end);
+        in_backoff_after(&h.metrics, 1).await;
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let _guard = LogCapture(Arc::clone(&captured)).scoped();
+        let second = h.runs.recv().await.expect("the restarted run");
+        let FakeRun {
+            run: ServerRun {
+                stop: _stop,
+                started,
+            },
+            end,
+        } = second;
+        let _held_startup = started;
+        drop(end);
+        in_backoff_after(&h.metrics, 2).await;
+        assert!(h.gate.grpc_server_down());
+        assert_eq!(grpc_crashes(&h.metrics), 2);
+        let events = captured.lock().unwrap();
+        assert!(
+            logged_event(
+                &events,
+                "gRPC server exited unexpectedly; restarting it in place",
+                "startup_error",
+                "exited before reporting listener startup"
+            ),
+            "{events:?}"
+        );
+        drop(events);
+        h.supervisor.abort();
         drop(h.stop);
     }
 }

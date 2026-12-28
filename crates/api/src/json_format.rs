@@ -230,4 +230,92 @@ mod tests {
         assert_eq!(value["severity"], "info");
         assert_eq!(value["afi_safi"], "ipv4_unicast");
     }
+
+    fn structured_payload_event(payload: proto::bgp_event::Payload) -> proto::BgpEvent {
+        proto::BgpEvent {
+            timestamp_unix_ms: 1_999,
+            payload: Some(payload),
+            ..Default::default()
+        }
+    }
+
+    fn assert_structured_payload(
+        payload: proto::bgp_event::Payload,
+        kind: &str,
+        field: &str,
+        expected: &Value,
+    ) {
+        let value: Value =
+            serde_json::from_str(&bgp_event_to_json_line(&structured_payload_event(payload)))
+                .unwrap();
+        assert_eq!(value["payload"]["type"], kind);
+        assert_eq!(&value["payload"][field], expected, "{kind}");
+    }
+
+    #[test]
+    fn renders_route_session_notification_policy_and_dataplane_payloads() {
+        assert_structured_payload(
+            proto::bgp_event::Payload::Route(proto::RouteEvent {
+                prefix: "10.1.0.0".into(),
+                prefix_length: 24,
+                peer_address: "10.0.0.1".into(),
+                target_peer_address: "10.0.0.3".into(),
+                path_id: 7,
+                event_id: 9,
+                reason: "policy_denied".into(),
+                ..Default::default()
+            }),
+            "route",
+            "event_id",
+            &json!(9),
+        );
+        assert_structured_payload(
+            proto::bgp_event::Payload::Session(proto::SessionEvent {
+                peer_address: "10.0.0.1".into(),
+                old_state: "idle".into(),
+                new_state: "established".into(),
+                reason: "open".into(),
+                ..Default::default()
+            }),
+            "session",
+            "new_state",
+            &json!("established"),
+        );
+        assert_structured_payload(
+            proto::bgp_event::Payload::Notification(proto::NotificationEvent {
+                peer_address: "10.0.0.2".into(),
+                direction: "received".into(),
+                code: 6,
+                subcode: 2,
+                description: "bad peer".into(),
+                ..Default::default()
+            }),
+            "notification",
+            "code",
+            &json!(6),
+        );
+        assert_structured_payload(
+            proto::bgp_event::Payload::Policy(proto::PolicyEvent {
+                operation: "set".into(),
+                target_type: "policy".into(),
+                target: "deny".into(),
+                affected_peer_count: 3,
+                ..Default::default()
+            }),
+            "policy",
+            "affected_peer_count",
+            &json!(3),
+        );
+        assert_structured_payload(
+            proto::bgp_event::Payload::Dataplane(proto::DataplaneEvent {
+                source: "fib".into(),
+                installed: 3,
+                rejected: 1,
+                failed: 2,
+            }),
+            "dataplane",
+            "installed",
+            &json!(3),
+        );
+    }
 }
