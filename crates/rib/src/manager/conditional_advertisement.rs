@@ -167,10 +167,6 @@ pub struct ConditionalAdvertisementStatus {
     pub settle_remaining: Option<Duration>,
     /// RFC 4724 selection deferral holds a condition family.
     pub selection_deferred: bool,
-    /// Static neighbor addresses with this definition attached, one per
-    /// neighbor: two neighbors on one link-local address appear twice.
-    /// Superseded by `attached_neighbors`, which names each one's interface.
-    pub attached_peers: Vec<IpAddr>,
     /// Static neighbors with this definition attached, in address then
     /// interface order: each one's address and, for a link-local neighbor,
     /// its interface.
@@ -1832,12 +1828,6 @@ impl RibManager {
                         .deadline
                         .map(|deadline| deadline.saturating_duration_since(now)),
                     selection_deferred: self.condition_deferred(definition),
-                    attached_peers: attached
-                        .get(&definition.name)
-                        .into_iter()
-                        .flatten()
-                        .map(|peer| peer.addr)
-                        .collect(),
                     attached_neighbors: attached
                         .remove(&definition.name)
                         .into_iter()

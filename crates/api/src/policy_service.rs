@@ -5580,7 +5580,6 @@ policy customer-in(peer_lp: u32) {
             settle_time: Duration::from_secs(5),
             settle_remaining: Some(Duration::from_millis(3_750)),
             selection_deferred: false,
-            attached_peers: vec!["192.0.2.1".parse().unwrap(), "fe80::2".parse().unwrap()],
             attached_neighbors: vec![
                 rustbgpd_rib::PeerEndpoint::new("192.0.2.1".parse().unwrap(), None),
                 rustbgpd_rib::PeerEndpoint::new("fe80::2".parse().unwrap(), Some("eth0")),

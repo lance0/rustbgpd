@@ -1454,7 +1454,6 @@ fn spawn_conditional_status_rib(
                 settle_time: std::time::Duration::from_secs(5),
                 settle_remaining: None,
                 selection_deferred: false,
-                attached_peers: vec!["192.0.2.1".parse().unwrap()],
                 attached_neighbors: vec![rustbgpd_rib::PeerEndpoint::new(
                     "192.0.2.1".parse().unwrap(),
                     None,
