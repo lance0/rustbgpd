@@ -3080,6 +3080,11 @@ fn explain_to_proto(explain: ExplainAdvertisedRoute) -> proto::ExplainAdvertised
         update_group_id: explain.update_group_id,
         already_advertised: explain.already_advertised,
         deny_validation,
+        statements: explain
+            .statements
+            .iter()
+            .map(crate::policy_service::statement_step_to_proto)
+            .collect(),
         rd: explain.rd.map_or_else(String::new, format_rd),
         // The explained route is the requested source, so it shares the
         // selected route's recorded scope.
@@ -11097,6 +11102,7 @@ mod tests {
                     orr_vantage: None,
                     orr_candidates: Vec::new(),
                     deny_validation: Vec::new(),
+                    statements: Vec::new(),
                     gates: Vec::new(),
                     update_group_id: None,
                     already_advertised: false,
@@ -11152,6 +11158,64 @@ mod tests {
             .into_inner();
         assert_eq!(stopped.route_peer_interface, "");
         assert_eq!(stopped.source.unwrap().peer_interface, "eth0");
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct LegacyExplainAdvertisedRouteResponse {
+        #[prost(int32, tag = "1")]
+        decision: i32,
+        #[prost(string, tag = "2")]
+        peer_address: String,
+        #[prost(string, tag = "3")]
+        prefix: String,
+        #[prost(uint32, tag = "4")]
+        prefix_length: u32,
+    }
+
+    #[test]
+    fn advertised_explain_statement_field_is_additive_on_the_wire() {
+        use prost::Message as _;
+
+        let legacy = LegacyExplainAdvertisedRouteResponse {
+            decision: proto::ExplainDecision::Deny as i32,
+            peer_address: "192.0.2.1".to_string(),
+            prefix: "203.0.113.0".to_string(),
+            prefix_length: 24,
+        };
+        let new = proto::ExplainAdvertisedRouteResponse::decode(legacy.encode_to_vec().as_slice())
+            .expect("old daemon response decodes on the new client");
+        assert_eq!(new.decision, proto::ExplainDecision::Deny as i32);
+        assert_eq!(new.peer_address, "192.0.2.1");
+        assert_eq!(
+            new.statements,
+            Vec::<proto::ImportExplainStatementStep>::new()
+        );
+
+        let current = proto::ExplainAdvertisedRouteResponse {
+            decision: proto::ExplainDecision::Deny as i32,
+            peer_address: "192.0.2.1".to_string(),
+            prefix: "203.0.113.0".to_string(),
+            prefix_length: 24,
+            statements: vec![proto::ImportExplainStatementStep {
+                policy_index: 0,
+                policy_name: "edge-out".to_string(),
+                default_action: true,
+                action: "deny".to_string(),
+                unmatched_statements: vec![
+                    "statement 0: rpki invalid does not match route rpki not_found".to_string(),
+                ],
+                unmatched_statements_omitted: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let decoded_legacy =
+            LegacyExplainAdvertisedRouteResponse::decode(current.encode_to_vec().as_slice())
+                .expect("new daemon response decodes on an old client");
+        assert_eq!(decoded_legacy.decision, proto::ExplainDecision::Deny as i32);
+        assert_eq!(decoded_legacy.peer_address, "192.0.2.1");
+        assert_eq!(decoded_legacy.prefix, "203.0.113.0");
+        assert_eq!(decoded_legacy.prefix_length, 24);
     }
 
     #[tokio::test]
@@ -11243,6 +11307,7 @@ mod tests {
                 },
             ],
             deny_validation: Vec::new(),
+            statements: Vec::new(),
             gates: vec![rustbgpd_rib::ExportGateStep {
                 gate: "export_policy",
                 code: "policy_permitted",
@@ -11272,6 +11337,32 @@ mod tests {
             explain_to_proto(permitted_with_codes).deny_validation.len(),
             0
         );
+        let mut with_statements = explanation.clone();
+        with_statements.statements = vec![rustbgpd_policy::StatementAttribution {
+            policy_index: 0,
+            policy_name: Some("edge-out".to_string()),
+            statement_index: None,
+            action: rustbgpd_policy::PolicyAction::Permit,
+            matched_conditions: Vec::new(),
+            unmatched_statements: vec![
+                "statement 0: rpki invalid does not match route rpki not_found".to_string(),
+            ],
+            unmatched_statements_omitted: 3,
+            modifications: Vec::new(),
+            term_name: None,
+            term_traces: Vec::new(),
+            term_traces_omitted: 2,
+        }];
+        let mapped = explain_to_proto(with_statements);
+        assert_eq!(mapped.statements.len(), 1);
+        assert_eq!(mapped.statements[0].policy_name, "edge-out");
+        assert!(mapped.statements[0].default_action);
+        assert_eq!(
+            mapped.statements[0].unmatched_statements,
+            ["statement 0: rpki invalid does not match route rpki not_found"]
+        );
+        assert_eq!(mapped.statements[0].unmatched_statements_omitted, 3);
+        assert_eq!(mapped.statements[0].term_traces_omitted, 2);
         reply.send(Ok(explanation)).unwrap();
 
         let resp = call.await.unwrap().unwrap().into_inner();

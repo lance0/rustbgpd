@@ -123,6 +123,32 @@ fn single_best_policy_context<'a>(
     }
 }
 
+fn per_client_export_trace(
+    export_pol: Option<&PolicyChain>,
+    frame: Option<&rustbgpd_policy::PinnedFrame>,
+    candidate: &crate::route::Route,
+    needs_as_path_string: bool,
+    peer: (PeerId, Option<u32>, Option<&str>),
+    expected: PolicyAction,
+) -> Vec<rustbgpd_policy::StatementAttribution> {
+    if export_pol.is_none() {
+        return Vec::new();
+    }
+    let aspath_str = if needs_as_path_string {
+        candidate
+            .as_path()
+            .map_or_else(String::new, rustbgpd_wire::AsPath::to_aspath_string)
+    } else {
+        String::new()
+    };
+    let ctx = single_best_policy_context(
+        candidate,
+        &aspath_str,
+        (Some(peer.0.addr()), peer.1, peer.2),
+    );
+    super::export_policy_trace(export_pol, &ctx, frame, expected)
+}
+
 impl RibManager {
     /// Replay the same policy inputs into the private build's superseded-hit bank.
     pub(in crate::manager) fn count_displaced_first_group_winner(
@@ -639,6 +665,7 @@ impl RibManager {
             orr_vantage: None,
             orr_candidates: Vec::new(),
             deny_validation: Vec::new(),
+            statements: Vec::new(),
             gates: Vec::new(),
             update_group_id: None,
             already_advertised: false,
@@ -974,11 +1001,21 @@ impl RibManager {
             }
             let needs_as_path_string = export_pol.is_some_and(PolicyChain::requires_as_path_string)
                 || ConditionalGate::requires_as_path_string(conditional);
+            let conditional_frame = conditional.and_then(ConditionalGate::export_frame);
+            let owned_export_frame = (conditional_frame.is_none()
+                && export_pol.is_some_and(|chain| !chain.compiled().datasets.is_empty()))
+            .then(|| {
+                let chain = export_pol.expect("datasetful export chain");
+                super::pin_export_chain_frame(chain)
+            });
+            let export_frame = conditional_frame.or(owned_export_frame.as_ref());
+            let peer_context = (target_peer, target_peer_asn, target_peer_group);
             let total = ranked.len();
             let mut winner = None;
             let mut policy_memo = super::ExportMemo::default();
             let mut first_no_advertise_suppression = None;
             let mut first_otc_blocked = None;
+            let mut first_denied_candidate: Option<&crate::route::Route> = None;
             let mut conditional_suppressions = 0_usize;
             let mut first_conditional_step = None;
             for (index, &candidate) in ranked.iter().enumerate() {
@@ -993,29 +1030,11 @@ impl RibManager {
                 } else {
                     String::new()
                 };
-                let ctx = RouteContext {
-                    prefix: Some(prefix),
-                    next_hop: Some(candidate.next_hop),
-                    extended_communities: candidate.extended_communities(),
-                    communities: candidate.communities(),
-                    large_communities: candidate.large_communities(),
-                    as_path_str: &aspath_str,
-                    as_path: candidate.as_path(),
-                    as_path_len: candidate.as_path().map_or(0, rustbgpd_wire::AsPath::len),
-                    origin_asn: candidate
-                        .as_path()
-                        .and_then(rustbgpd_wire::AsPath::origin_asn),
-                    validation_state: candidate.validation_state,
-                    aspa_state: candidate.aspa_state,
-                    peer_address: Some(target_peer.addr()),
-                    peer_asn: target_peer_asn,
-                    peer_group: target_peer_group,
-                    route_type: Some(route_type(candidate.origin_type)),
-                    family: Some(unicast_route_family(&prefix)),
-                    evpn_route_type: None,
-                    local_pref: candidate.local_pref_attr(),
-                    med: candidate.med_attr(),
-                };
+                let ctx = single_best_policy_context(
+                    candidate,
+                    &aspath_str,
+                    (Some(target_peer.addr()), target_peer_asn, target_peer_group),
+                );
                 // ADR-0137: the live walk gates each candidate before the
                 // export chain; a suppressed candidate falls through to the
                 // next one, recorded with the conditional code.
@@ -1038,24 +1057,20 @@ impl RibManager {
                 }
                 let otc_blocked = match export_pol {
                     Some(chain) => {
-                        let (result, evaluation, deny_term, _) =
-                            chain.compiled().evaluate_with_deny_attribution_in(
-                                &ctx,
-                                conditional.and_then(ConditionalGate::export_frame),
-                            );
+                        let super::ExportPolicyWalk { result, label, .. } =
+                            super::evaluate_export_policy(Some(chain), &ctx, export_frame);
                         if result.action == PolicyAction::Permit {
                             let (modified, _) = policy_memo.apply(candidate, &result.modifications);
                             if super::no_advertise_export_suppressed(
                                 &modified.attributes,
                                 interpret_rfc1997,
                             ) {
-                                let label = super::policy_label(
-                                    evaluation.matched_policy.as_deref(),
-                                    deny_term,
-                                );
                                 if first_no_advertise_suppression.is_none() {
-                                    first_no_advertise_suppression =
-                                        Some((result.modifications.clone(), label.clone()));
+                                    first_no_advertise_suppression = Some((
+                                        candidate,
+                                        result.modifications.clone(),
+                                        label.clone(),
+                                    ));
                                 }
                                 explain.reasons.push(ExplainReason {
                                     code: "per_client_candidate_no_advertise",
@@ -1072,10 +1087,9 @@ impl RibManager {
                             }
                             super::otc_egress_blocked(&modified, target_local_role)
                         } else {
-                            let label = super::policy_label(
-                                evaluation.matched_policy.as_deref(),
-                                deny_term,
-                            );
+                            if first_denied_candidate.is_none() {
+                                first_denied_candidate = Some(candidate);
+                            }
                             explain.reasons.push(ExplainReason {
                                 code: "per_client_candidate_denied",
                                 message: format!(
@@ -1130,10 +1144,18 @@ impl RibManager {
                 }
             }
             if winner.is_none()
-                && let Some((modifications, label)) = first_no_advertise_suppression
+                && let Some((candidate, modifications, label)) = first_no_advertise_suppression
             {
                 explain.decision = ExplainDecision::Deny;
                 explain.modifications = modifications;
+                explain.statements = per_client_export_trace(
+                    export_pol,
+                    export_frame,
+                    candidate,
+                    needs_as_path_string,
+                    peer_context,
+                    PolicyAction::Permit,
+                );
                 gate(
                     &mut explain.gates,
                     "export_policy",
@@ -1160,6 +1182,16 @@ impl RibManager {
             }
             let Some((rank, winner)) = winner else {
                 explain.decision = ExplainDecision::Deny;
+                if let Some(candidate) = first_denied_candidate {
+                    explain.statements = per_client_export_trace(
+                        export_pol,
+                        export_frame,
+                        candidate,
+                        needs_as_path_string,
+                        peer_context,
+                        PolicyAction::Deny,
+                    );
+                }
                 let code = if suppressed == 0 {
                     "per_client_all_denied"
                 } else {
@@ -1199,6 +1231,14 @@ impl RibManager {
             } else {
                 "is the first candidate permitted by export policy and OTC egress"
             };
+            explain.statements = per_client_export_trace(
+                export_pol,
+                export_frame,
+                winner,
+                needs_as_path_string,
+                peer_context,
+                PolicyAction::Permit,
+            );
             gate(
                 &mut explain.gates,
                 "best_route",
@@ -1478,11 +1518,18 @@ impl RibManager {
         // counts each route once, and double-counting explain calls
         // would skew both metrics (hence the IR-level non-counting
         // evaluation instead of `PolicyChain::evaluate_with_attribution`).
-        let (result, evaluation, policy_label, deny_validation) = super::explain_export_evaluation(
+        let super::ExportPolicyExplain {
+            result,
+            evaluation,
+            label: policy_label,
+            deny_validation,
+            statements,
+        } = super::explain_export_evaluation(
             export_pol,
             &ctx,
             conditional.and_then(ConditionalGate::export_frame),
         );
+        explain.statements = statements;
         if result.action != PolicyAction::Permit {
             explain.decision = ExplainDecision::Deny;
             let (code, message) =

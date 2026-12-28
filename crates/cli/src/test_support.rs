@@ -407,6 +407,7 @@ pub(crate) struct MockState {
     // instead of the canned permit/deny fixtures — drives the
     // not_seen / cache_disabled / no_session CLI pins.
     pub(crate) explain_import_synthetic_outcome: Mutex<Option<server_proto::ImportExplainOutcome>>,
+    pub(crate) explain_import_response: Mutex<Option<server_proto::ExplainImportPolicyResponse>>,
     pub(crate) last_test_policy: Mutex<Option<server_proto::TestPolicyRequest>>,
     pub(crate) last_compare_policy: Mutex<Option<server_proto::ComparePolicyRequest>>,
     pub(crate) last_get_policy_stats: Mutex<Option<server_proto::GetPolicyStatsRequest>>,
@@ -2591,6 +2592,7 @@ impl rustbgpd_api::proto::rib_service_server::RibService for MockRibService {
             peer_interface: response_interface,
             route_peer_interface,
             deny_validation: vec![],
+            statements: vec![],
         });
         active.complete();
         Ok(response)
@@ -3307,6 +3309,9 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
     ) -> Result<Response<server_proto::ExplainImportPolicyResponse>, Status> {
         let req = request.into_inner();
         *self.state.last_explain_import.lock().await = Some(req.clone());
+        if let Some(response) = self.state.explain_import_response.lock().await.clone() {
+            return Ok(Response::new(response));
+        }
         let (peer_address, peer_interface) = daemon_peer(&req.peer_address);
 
         if let Some(outcome) = *self.state.explain_import_synthetic_outcome.lock().await {
@@ -3366,9 +3371,12 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
                 statement_index: 1,
                 action: "permit".to_string(),
                 matched_conditions: vec!["community 65001:100".to_string()],
+                unmatched_statements: vec![],
+                unmatched_statements_omitted: 0,
                 modifications: vec!["local_pref 100 -> 200".to_string()],
                 term: String::new(),
                 term_traces: vec![],
+                term_traces_omitted: 0,
             }],
         };
         // When the caller pins a path_id, return exactly that path;
@@ -3400,9 +3408,12 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
                         statement_index: 0,
                         action: "deny".to_string(),
                         matched_conditions: vec![],
+                        unmatched_statements: vec![],
+                        unmatched_statements_omitted: 0,
                         modifications: vec![],
                         term: String::new(),
                         term_traces: vec![],
+                        term_traces_omitted: 0,
                     }],
                 },
             ],

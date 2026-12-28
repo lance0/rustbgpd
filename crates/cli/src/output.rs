@@ -1,5 +1,6 @@
 use serde::Serialize;
 
+use std::borrow::Cow;
 use std::io::{self, Write};
 use std::net::IpAddr;
 use std::sync::OnceLock;
@@ -8,6 +9,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::error::CliError;
 use crate::proto;
 use owo_colors::{OwoColorize, Stream::Stdout};
+
+/// Escape control characters so operator text taken from a policy file or a
+/// neighbor cannot inject terminal control sequences into printed output.
+pub(crate) fn escape_controls(value: &str) -> Cow<'_, str> {
+    if !value.chars().any(char::is_control) {
+        return Cow::Borrowed(value);
+    }
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_control() {
+            escaped.extend(character.escape_default());
+        } else {
+            escaped.push(character);
+        }
+    }
+    Cow::Owned(escaped)
+}
 
 /// Encode retained wire bytes without changing their order or contents.
 pub(crate) fn hex_lower(bytes: &[u8]) -> String {
@@ -787,6 +805,51 @@ pub struct JsonExplainModifications {
     pub as_path_prepend: Vec<u32>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct JsonExplainStatement {
+    pub policy_index: u32,
+    pub policy_name: Option<String>,
+    /// `None` when the policy fell through to its default action
+    /// (`default_action == true`).
+    pub statement_index: Option<u32>,
+    pub default_action: bool,
+    pub action: String,
+    pub matched_conditions: Vec<String>,
+    /// Tried TOML statements that did not match, with the first failing
+    /// condition and route value. Omitted when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unmatched_statements: Vec<String>,
+    /// Tried TOML statements omitted by the 32-entry cap. Omitted when zero.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub unmatched_statements_omitted: u32,
+    pub modifications: Vec<String>,
+    /// `.rpol` deciding-term name (ADR-0096); `None` for TOML statements
+    /// and fallthroughs.
+    pub term: Option<String>,
+    /// `.rpol` per-term trace lines; empty for TOML members.
+    pub term_traces: Vec<String>,
+    /// `.rpol` tried terms omitted by the export 32-term bound. Omitted when zero.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub term_traces_omitted: u32,
+}
+
+pub(crate) fn statement_to_json(s: &proto::ImportExplainStatementStep) -> JsonExplainStatement {
+    JsonExplainStatement {
+        policy_index: s.policy_index,
+        policy_name: (!s.policy_name.is_empty()).then(|| s.policy_name.clone()),
+        statement_index: (!s.default_action).then_some(s.statement_index),
+        default_action: s.default_action,
+        action: s.action.clone(),
+        matched_conditions: s.matched_conditions.clone(),
+        unmatched_statements: s.unmatched_statements.clone(),
+        unmatched_statements_omitted: s.unmatched_statements_omitted,
+        modifications: s.modifications.clone(),
+        term: (!s.term.is_empty()).then(|| s.term.clone()),
+        term_traces: s.term_traces.clone(),
+        term_traces_omitted: s.term_traces_omitted,
+    }
+}
+
 #[derive(Serialize)]
 pub struct JsonExplainAdvertisedRoute {
     pub decision: String,
@@ -828,6 +891,10 @@ pub struct JsonExplainAdvertisedRoute {
     /// Requested Adj-RIB-In source identity; absent on legacy winner explain.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<JsonRouteSourceIdentity>,
+    /// Export-policy statement trace for the evaluated chain; absent when
+    /// no export policy was evaluated.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub statements: Vec<JsonExplainStatement>,
 }
 
 #[derive(Serialize)]

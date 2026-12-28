@@ -175,6 +175,13 @@ impl PinnedFrame {
         frames
     }
 
+    /// The snapshots this frame pinned, or `None` when its chain has no
+    /// dataset bindings. The explain trace reuses these so its probe
+    /// generations match the walk it describes.
+    pub(crate) fn pinned_datasets(&self) -> Option<&PinnedDatasets> {
+        self.0.as_ref()
+    }
+
     /// Walk the chain this frame was pinned for, optionally counting live
     /// hits. A publication can retry pinning, never the counted walk.
     #[must_use]

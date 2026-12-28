@@ -46,7 +46,7 @@ use std::fmt::Write as _;
 
 use super::{
     CommunityMatch, IMPLICIT_LOCAL_PREF, IMPLICIT_MED, NextHopAction, PolicyAction, PolicyChain,
-    PolicyStatement, PrependAsn, RouteContext, RouteModifications, RouteType,
+    PolicyStatement, PrependAsn, RouteContext, RouteModifications, RouteType, StatementMismatch,
 };
 use crate::ir::{Cmp, CompiledChain, CompiledPolicy, MatchExpr, Term, TermAction, TermActionView};
 
@@ -76,6 +76,17 @@ pub struct StatementAttribution {
     /// statement; empty on a default-action fallthrough (there is no
     /// statement to summarize).
     pub matched_conditions: Vec<String>,
+    /// TOML statements tried before the decision that did not match, in
+    /// order, each as `statement <index>: <condition> does not match
+    /// route <value>`. On a default-action fallthrough every statement
+    /// appears; on a matched statement the statements before the first
+    /// match appear. At most 32 entries; see
+    /// `unmatched_statements_omitted`. Empty for `.rpol` members, whose
+    /// per-term walk is in `term_traces`.
+    pub unmatched_statements: Vec<String>,
+    /// Number of tried non-matching TOML statements left out of
+    /// `unmatched_statements` by the 32-entry cap.
+    pub unmatched_statements_omitted: usize,
     /// Rendered modifications this statement contributes, with
     /// `before -> after` for scalar attributes. The "before" side is
     /// always the route's *pre-policy* value: chain semantics
@@ -100,6 +111,10 @@ pub struct StatementAttribution {
     /// members. Guards render in `.rpol` surface syntax (sets by their
     /// source name); human-oriented, not a machine-parsable grammar.
     pub term_traces: Vec<String>,
+    /// Number of `.rpol` tried terms omitted from `term_traces` by the
+    /// export explanation's 32-term bound. Always zero for import
+    /// explanations, which keep every term, and for TOML members.
+    pub term_traces_omitted: usize,
 }
 
 /// A full statement-level trace of one chain evaluation.
@@ -125,23 +140,66 @@ pub fn explain_chain_statements(
     chain: Option<&PolicyChain>,
     ctx: &RouteContext<'_>,
 ) -> ChainStatementTrace {
+    trace_chain_with_frame(chain, ctx, None, false)
+}
+
+/// As [`explain_chain_statements`], using a dataset pin already taken for
+/// this chain's compiled IR (for example an export explain's conditional
+/// gate frame). Reusing the frame keeps the trace's dataset generations
+/// aligned with the walk whose result it describes.
+#[must_use]
+pub fn explain_chain_statements_pinned(
+    chain: Option<&PolicyChain>,
+    ctx: &RouteContext<'_>,
+    frame: Option<&crate::eval::PinnedFrame>,
+) -> ChainStatementTrace {
+    trace_chain_with_frame(chain, ctx, frame, false)
+}
+
+/// As [`explain_chain_statements_pinned`], bounding each `.rpol` member's
+/// non-deciding term lines to 32 and counting the rest in
+/// `term_traces_omitted`. The deciding term is always retained. This is the
+/// export explanation's bound; import explanations use
+/// [`explain_chain_statements`] and keep every term.
+#[must_use]
+pub fn explain_export_chain_statements_pinned(
+    chain: Option<&PolicyChain>,
+    ctx: &RouteContext<'_>,
+    frame: Option<&crate::eval::PinnedFrame>,
+) -> ChainStatementTrace {
+    trace_chain_with_frame(chain, ctx, frame, true)
+}
+
+fn trace_chain_with_frame(
+    chain: Option<&PolicyChain>,
+    ctx: &RouteContext<'_>,
+    frame: Option<&crate::eval::PinnedFrame>,
+    cap_rpol_terms: bool,
+) -> ChainStatementTrace {
     let Some(chain) = chain else {
         return ChainStatementTrace {
             action: PolicyAction::Permit,
             steps: Vec::new(),
         };
     };
-
+    if frame.is_some() {
+        return trace_chain(chain, ctx, frame, cap_rpol_terms);
+    }
     // The trace walks donor tables separately, unlike the merged live
     // chain. A publication between members invalidates the entire trace.
-    crate::datasets::consistent(|_| trace_chain(chain, ctx))
+    crate::datasets::consistent(|_| trace_chain(chain, ctx, None, cap_rpol_terms))
 }
 
 #[expect(
     clippy::too_many_lines,
     reason = "one walk mirroring the live chain walk member by member; splitting would decouple them"
 )]
-fn trace_chain(chain: &PolicyChain, ctx: &RouteContext<'_>) -> ChainStatementTrace {
+fn trace_chain(
+    chain: &PolicyChain,
+    ctx: &RouteContext<'_>,
+    frame: Option<&crate::eval::PinnedFrame>,
+    cap_rpol_terms: bool,
+) -> ChainStatementTrace {
     let mut steps = Vec::new();
     // LAN-303: the trace walk meters loop fuel exactly like the live
     // evaluation — one budget across the whole chain walk.
@@ -155,16 +213,27 @@ fn trace_chain(chain: &PolicyChain, ctx: &RouteContext<'_>) -> ChainStatementTra
             // the donor chain's own set tables (guard evaluation goes
             // through the live evaluator's `guard_matches`, so the two
             // walks cannot disagree about a guard).
+            let donor_pinned = trace_pinned_for_donor(chain, rpol, frame);
+            let fresh_pinned;
+            let pinned: &crate::eval::PinnedDatasets = if let Some(pinned) = donor_pinned.as_ref() {
+                pinned
+            } else {
+                fresh_pinned = rpol.pin_datasets();
+                fresh_pinned.as_ref().unwrap_or(&crate::eval::NO_DATASETS)
+            };
             let mut denied = false;
             for policy in &rpol.policies {
                 let (mut step, total) = trace_rpol_policy(
                     policy_index,
-                    named.name.clone(),
+                    named,
                     policy,
-                    rpol,
-                    ctx,
-                    &accumulated,
-                    &mut fuel,
+                    RpolTraceInput {
+                        ctx,
+                        before: &accumulated,
+                        pinned,
+                        fuel: &mut fuel,
+                        cap_non_deciding_terms: cap_rpol_terms,
+                    },
                 );
                 accumulated = total;
                 if let Some(line) = prepend_limit_line(&accumulated) {
@@ -201,7 +270,11 @@ fn trace_chain(chain: &PolicyChain, ctx: &RouteContext<'_>) -> ChainStatementTra
             ..*ctx
         });
         let ctx = tail_ctx.as_ref().unwrap_or(ctx);
-        let matched = named.policy.entries.iter().position(|e| e.matches(ctx));
+        let entries = &named.policy.entries;
+        let matched = entries.iter().position(|e| e.matches(ctx));
+        let tried = matched.unwrap_or(entries.len());
+        let (unmatched_statements, unmatched_statements_omitted) =
+            render_unmatched_statements(entries, tried, ctx);
         let (statement_index, mut action, matched_conditions, mut modifications) = match matched {
             Some(index) => {
                 let entry = &named.policy.entries[index];
@@ -248,9 +321,12 @@ fn trace_chain(chain: &PolicyChain, ctx: &RouteContext<'_>) -> ChainStatementTra
             statement_index,
             action,
             matched_conditions,
+            unmatched_statements,
+            unmatched_statements_omitted,
             modifications,
             term_name: None,
             term_traces,
+            term_traces_omitted: 0,
         });
         if action == PolicyAction::Deny {
             // Chain semantics: a Deny terminates evaluation. Later
@@ -265,6 +341,303 @@ fn trace_chain(chain: &PolicyChain, ctx: &RouteContext<'_>) -> ChainStatementTra
         action: PolicyAction::Permit,
         steps,
     }
+}
+
+/// Cap on tried statements rendered per policy step. The remainder is
+/// reported as a count rather than flooding an operator answer.
+const MAX_TRACE_STATEMENTS: usize = 32;
+
+/// Cap on non-deciding `.rpol` term lines in an export explanation. The
+/// deciding term is always kept, and the rest are counted in
+/// `term_traces_omitted`.
+const MAX_EXPORT_TERM_TRACES: usize = 32;
+
+/// Byte cap for a single rendered condition value, marker included. Matches
+/// the retained route-field bound used by `rbgp rib received --rejected`.
+const MAX_CONDITION_VALUE_BYTES: usize = 96;
+
+/// Marker appended to a condition value cut at the byte cap.
+const VALUE_TRUNCATION_MARKER: char = '…';
+
+/// Map the export chain's pinned dataset snapshots onto a donor `.rpol`
+/// member's own dataset slots, so the trace probes the same generations as
+/// the walk whose decision it explains.
+fn trace_pinned_for_donor(
+    chain: &PolicyChain,
+    donor: &CompiledChain,
+    frame: Option<&crate::eval::PinnedFrame>,
+) -> Option<crate::eval::PinnedDatasets> {
+    let snapshots = frame?.pinned_datasets()?;
+    let merged = chain.compiled();
+    let mut pinned: crate::eval::PinnedDatasets =
+        [const { None }; crate::datasets::MAX_UNIT_DATASETS];
+    for (index, slot) in donor.datasets.iter().enumerate() {
+        let merged_index = merged.datasets.iter().position(|candidate| {
+            candidate.name == slot.name && std::sync::Arc::ptr_eq(&candidate.handle, &slot.handle)
+        });
+        if let Some(merged_index) = merged_index
+            && let Some(target) = pinned.get_mut(index)
+        {
+            *target = snapshots.get(merged_index).and_then(Clone::clone);
+        }
+    }
+    Some(pinned)
+}
+
+/// Cut `value` to at most `max_bytes` on a UTF-8 boundary, replacing the tail
+/// with [`VALUE_TRUNCATION_MARKER`]. Mirrors retained-route truncation.
+fn cut_value(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_string();
+    }
+    let mut end = max_bytes.saturating_sub(VALUE_TRUNCATION_MARKER.len_utf8());
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut bounded = String::with_capacity(end + VALUE_TRUNCATION_MARKER.len_utf8());
+    bounded.push_str(&value[..end]);
+    bounded.push(VALUE_TRUNCATION_MARKER);
+    bounded
+}
+
+fn bounded_value(value: &str) -> String {
+    cut_value(value, MAX_CONDITION_VALUE_BYTES)
+}
+
+fn bounded_list(items: impl IntoIterator<Item = String>) -> String {
+    let mut out = String::new();
+    for (index, item) in items.into_iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&item);
+        if out.len() > MAX_CONDITION_VALUE_BYTES {
+            break;
+        }
+    }
+    cut_value(&out, MAX_CONDITION_VALUE_BYTES)
+}
+
+fn list_or_none(items: impl IntoIterator<Item = String>) -> String {
+    let items: Vec<String> = items.into_iter().collect();
+    if items.is_empty() {
+        "none".to_string()
+    } else {
+        bounded_list(items)
+    }
+}
+
+fn fmt_configured_community(criteria: &[CommunityMatch]) -> String {
+    let rendered: Vec<String> = criteria
+        .iter()
+        .map(|criterion| bounded_value(&fmt_community_match(criterion)))
+        .collect();
+    match rendered.as_slice() {
+        [] => "community (none)".to_string(),
+        [only] => format!("community {only}"),
+        many => format!("community [{}]", bounded_list(many.iter().cloned())),
+    }
+}
+
+fn fmt_route_communities(criteria: &[CommunityMatch], ctx: &RouteContext<'_>) -> String {
+    let mut standard = false;
+    let mut large = false;
+    let mut extended = false;
+    for criterion in criteria {
+        match criterion {
+            CommunityMatch::Standard { .. } => standard = true,
+            CommunityMatch::LargeCommunity { .. } => large = true,
+            CommunityMatch::RouteTarget { .. }
+            | CommunityMatch::RouteOrigin { .. }
+            | CommunityMatch::ExactExt(_) => extended = true,
+        }
+    }
+    if !standard && !large && !extended {
+        standard = true;
+    }
+    let mut parts = Vec::new();
+    if standard {
+        parts.push(format!(
+            "communities [{}]",
+            list_or_none(
+                ctx.communities
+                    .iter()
+                    .map(|value| fmt_standard_community(*value))
+            )
+        ));
+    }
+    if large {
+        parts.push(format!(
+            "large_communities [{}]",
+            list_or_none(ctx.large_communities.iter().map(ToString::to_string))
+        ));
+    }
+    if extended {
+        parts.push(format!(
+            "extended_communities [{}]",
+            list_or_none(ctx.extended_communities.iter().map(ToString::to_string))
+        ));
+    }
+    parts.join(", ")
+}
+
+fn fmt_neighbor_set(set: &crate::sets::NeighborSet) -> String {
+    let mut parts = Vec::new();
+    if !set.addresses.is_empty() {
+        parts.push(format!(
+            "addresses [{}]",
+            bounded_list(set.addresses.iter().map(ToString::to_string))
+        ));
+    }
+    if !set.remote_asns.is_empty() {
+        parts.push(format!(
+            "remote_asns [{}]",
+            bounded_list(set.remote_asns.iter().map(ToString::to_string))
+        ));
+    }
+    if !set.peer_groups.is_empty() {
+        parts.push(format!(
+            "peer_groups [{}]",
+            bounded_list(set.peer_groups.iter().map(|group| format!("{group:?}")))
+        ));
+    }
+    if parts.is_empty() {
+        "neighbor_set (empty)".to_string()
+    } else {
+        format!("neighbor_set {}", parts.join(", "))
+    }
+}
+
+fn fmt_route_peer(ctx: &RouteContext<'_>) -> String {
+    let address = ctx
+        .peer_address
+        .map_or_else(|| "none".to_string(), |address| address.to_string());
+    let asn = ctx
+        .peer_asn
+        .map_or_else(|| "none".to_string(), |asn| asn.to_string());
+    let group = ctx.peer_group.unwrap_or("none");
+    format!("address {address}, asn {asn}, group {group}")
+}
+
+fn fmt_actual_local_pref(ctx: &RouteContext<'_>) -> String {
+    ctx.local_pref.map_or_else(
+        || format!("absent (implicit {IMPLICIT_LOCAL_PREF})"),
+        |value| value.to_string(),
+    )
+}
+
+fn fmt_actual_med(ctx: &RouteContext<'_>) -> String {
+    ctx.med.map_or_else(
+        || format!("absent (implicit {IMPLICIT_MED})"),
+        |value| value.to_string(),
+    )
+}
+
+/// Render the configured condition and the route value for a statement's
+/// first non-matching condition.
+fn render_statement_mismatch(mismatch: StatementMismatch<'_>, ctx: &RouteContext<'_>) -> String {
+    match mismatch {
+        StatementMismatch::RouteType(configured) => format!(
+            "route_type {} does not match route route_type {}",
+            route_type_label(configured),
+            ctx.route_type.map_or("none", route_type_label)
+        ),
+        StatementMismatch::EvpnRouteType(configured) => format!(
+            "evpn_route_type {configured} does not match route evpn_route_type {}",
+            ctx.evpn_route_type
+                .map_or_else(|| "none".to_string(), |value| value.to_string())
+        ),
+        StatementMismatch::RpkiValidation(configured) => format!(
+            "rpki {configured} does not match route rpki {}",
+            ctx.validation_state
+        ),
+        StatementMismatch::AspaValidation(configured) => format!(
+            "aspa {configured} does not match route aspa {}",
+            ctx.aspa_state
+        ),
+        StatementMismatch::AsPathLengthGe(configured) => format!(
+            "as_path_len >= {configured} does not match route as_path_len {}",
+            ctx.as_path_len
+        ),
+        StatementMismatch::AsPathLengthLe(configured) => format!(
+            "as_path_len <= {configured} does not match route as_path_len {}",
+            ctx.as_path_len
+        ),
+        StatementMismatch::LocalPrefGe(configured) => format!(
+            "local_pref >= {configured} does not match route local_pref {}",
+            fmt_actual_local_pref(ctx)
+        ),
+        StatementMismatch::LocalPrefLe(configured) => format!(
+            "local_pref <= {configured} does not match route local_pref {}",
+            fmt_actual_local_pref(ctx)
+        ),
+        StatementMismatch::MedGe(configured) => format!(
+            "med >= {configured} does not match route med {}",
+            fmt_actual_med(ctx)
+        ),
+        StatementMismatch::MedLe(configured) => format!(
+            "med <= {configured} does not match route med {}",
+            fmt_actual_med(ctx)
+        ),
+        StatementMismatch::NextHop(configured) => format!(
+            "next_hop {configured} does not match route next_hop {}",
+            ctx.next_hop
+                .map_or_else(|| "none".to_string(), |value| value.to_string())
+        ),
+        StatementMismatch::Prefix { prefix, ge, le } => {
+            let mut configured = format!("prefix {prefix}");
+            if let Some(ge) = ge {
+                let _ = write!(configured, " ge {ge}");
+            }
+            if let Some(le) = le {
+                let _ = write!(configured, " le {le}");
+            }
+            format!(
+                "{configured} does not match route prefix {}",
+                ctx.prefix
+                    .map_or_else(|| "none".to_string(), |value| value.to_string())
+            )
+        }
+        StatementMismatch::NeighborSet(set) => format!(
+            "{} does not match route peer {}",
+            fmt_neighbor_set(set),
+            fmt_route_peer(ctx)
+        ),
+        StatementMismatch::Community(criteria) => format!(
+            "{} does not match route {}",
+            fmt_configured_community(criteria),
+            fmt_route_communities(criteria, ctx)
+        ),
+        StatementMismatch::AsPathRegex(pattern) => format!(
+            "as_path ~ {:?} does not match route as_path {:?}",
+            bounded_value(pattern),
+            bounded_value(ctx.as_path_str)
+        ),
+    }
+}
+
+fn render_unmatched_statements(
+    entries: &[PolicyStatement],
+    tried: usize,
+    ctx: &RouteContext<'_>,
+) -> (Vec<String>, usize) {
+    let mut lines = Vec::new();
+    let mut omitted = 0usize;
+    for (index, entry) in entries.iter().take(tried).enumerate() {
+        let Some(mismatch) = entry.first_mismatch(ctx) else {
+            debug_assert!(false, "tried statement {index} matched");
+            continue;
+        };
+        if lines.len() < MAX_TRACE_STATEMENTS {
+            lines.push(format!(
+                "statement {index}: {}",
+                render_statement_mismatch(mismatch, ctx)
+            ));
+        } else {
+            omitted += 1;
+        }
+    }
+    (lines, omitted)
 }
 
 /// The live walk's defence-in-depth prepend cap, as a trace line on the
@@ -539,6 +912,84 @@ fn scan_failure_trace(
     }
 }
 
+/// Per-term trace accumulation for one `.rpol` policy: keeps term lines
+/// together so an export explanation can bound non-deciding terms without
+/// dropping the deciding term, and can skip rendering once the bound is full.
+struct RpolTermTraces {
+    lines: Vec<String>,
+    pending: Vec<String>,
+    shown_terms: usize,
+    omitted_terms: usize,
+    bounded: bool,
+    current_omitted: bool,
+}
+
+impl RpolTermTraces {
+    fn new(bounded: bool) -> Self {
+        Self {
+            lines: Vec::new(),
+            pending: Vec::new(),
+            shown_terms: 0,
+            omitted_terms: 0,
+            bounded,
+            current_omitted: false,
+        }
+    }
+
+    fn start_term(&mut self) {
+        self.finish_previous_non_deciding();
+    }
+
+    fn wants_unmatched_line(&self) -> bool {
+        !self.bounded || self.shown_terms < MAX_EXPORT_TERM_TRACES
+    }
+
+    fn omit_current_term(&mut self) {
+        self.current_omitted = true;
+        self.omitted_terms += 1;
+    }
+
+    fn push(&mut self, line: String) {
+        self.pending.push(line);
+    }
+
+    fn finish_previous_non_deciding(&mut self) {
+        if self.current_omitted {
+            self.pending.clear();
+            self.current_omitted = false;
+            return;
+        }
+        if self.pending.is_empty() {
+            return;
+        }
+        if !self.bounded || self.shown_terms < MAX_EXPORT_TERM_TRACES {
+            self.lines.append(&mut self.pending);
+            self.shown_terms += 1;
+        } else {
+            self.pending.clear();
+            self.omitted_terms += 1;
+        }
+    }
+
+    fn finish(mut self, has_deciding_term: bool) -> (Vec<String>, usize) {
+        if has_deciding_term {
+            // The deciding term's lines are always retained.
+            self.lines.append(&mut self.pending);
+        } else {
+            self.finish_previous_non_deciding();
+        }
+        (self.lines, self.omitted_terms)
+    }
+}
+
+struct RpolTraceInput<'a, 'ctx> {
+    ctx: &'a RouteContext<'ctx>,
+    before: &'a RouteModifications,
+    pinned: &'a crate::eval::PinnedDatasets,
+    fuel: &'a mut u64,
+    cap_non_deciding_terms: bool,
+}
+
 /// Trace one pre-compiled `.rpol` policy: walk its terms exactly like
 /// `CompiledChain::evaluate_policy` (first decider wins, matched
 /// `Continue` modifications accumulate under an eventual permit and are
@@ -557,14 +1008,23 @@ fn scan_failure_trace(
 )]
 fn trace_rpol_policy(
     policy_index: usize,
-    policy_name: Option<String>,
+    named: &super::NamedPolicy,
     policy: &CompiledPolicy,
-    tables: &CompiledChain,
-    ctx: &RouteContext<'_>,
-    before: &RouteModifications,
-    fuel: &mut u64,
+    input: RpolTraceInput<'_, '_>,
 ) -> (StatementAttribution, RouteModifications) {
-    let mut term_traces = Vec::new();
+    let RpolTraceInput {
+        ctx,
+        before,
+        pinned,
+        fuel,
+        cap_non_deciding_terms,
+    } = input;
+    let policy_name = named.name.clone();
+    let tables = named
+        .rpol
+        .as_deref()
+        .expect("rpol trace requires an rpol member");
+    let mut term_traces = RpolTermTraces::new(cap_non_deciding_terms);
     let mut continued: Option<RouteModifications> = (!before.is_empty()).then(|| before.clone());
     let mut decided: Option<(usize, &Term)> = None;
     // A permitting action's modifications travel with the decision so
@@ -586,12 +1046,11 @@ fn trace_rpol_policy(
     // rail), and the trace must agree (pinned by the agreement matrix
     // in `statement_trace.rs`).
     let mut eval_failed = false;
-    // LAN-305: pin dataset generations once for the whole trace walk,
-    // exactly like the live evaluator — the trace's probes and its
-    // generation annotations come from the same snapshots.
-    let pinned_frame = tables.pin_datasets();
-    let pinned = pinned_frame.as_ref().unwrap_or(&crate::eval::NO_DATASETS);
+    // LAN-305: dataset generations are pinned once for the whole trace
+    // walk by the caller, exactly like the live evaluator — the trace's
+    // probes and its generation annotations come from the same snapshots.
     for (index, term) in policy.terms.iter().enumerate() {
+        term_traces.start_term();
         let matched = match tables.guard_matches(
             &term.guard,
             ctx,
@@ -620,14 +1079,18 @@ fn trace_rpol_policy(
         let flag_bind =
             matches!(&term.action, TermAction::Bind { name, .. } if name.starts_with('#'));
         if !flag_bind {
-            term_traces.push(format!(
-                "term {}: {}{} => {} [{}]",
-                term.name.as_deref().unwrap_or("<unnamed>"),
-                render_prec(&term.guard, tables, 0, Some(ctx.as_path_str)),
-                guard_note(&term.guard, tables, pinned, ctx),
-                render_term_action(&term.action, tables),
-                if matched { "matched" } else { "not matched" },
-            ));
+            if matched || term_traces.wants_unmatched_line() {
+                term_traces.push(format!(
+                    "term {}: {}{} => {} [{}]",
+                    term.name.as_deref().unwrap_or("<unnamed>"),
+                    render_prec(&term.guard, tables, 0, Some(ctx.as_path_str)),
+                    guard_note(&term.guard, tables, pinned, ctx),
+                    render_term_action(&term.action, tables),
+                    if matched { "matched" } else { "not matched" },
+                ));
+            } else {
+                term_traces.omit_current_term();
+            }
         }
         if !matched {
             continue;
@@ -894,6 +1357,8 @@ fn trace_rpol_policy(
             }
         }
     }
+    let has_deciding_term = decided.is_some();
+    let (term_traces, term_traces_omitted) = term_traces.finish(has_deciding_term);
     if let Some((index, term)) = decided {
         // Live-path parity: a deny discards accumulated Continue
         // modifications and contributes none of its own; a fail-closed
@@ -920,9 +1385,12 @@ fn trace_rpol_policy(
                 render_prec(&term.guard, tables, 0, Some(ctx.as_path_str)),
                 guard_note(&term.guard, tables, pinned, ctx)
             )],
+            unmatched_statements: Vec::new(),
+            unmatched_statements_omitted: 0,
             modifications,
             term_name: term.name.clone(),
             term_traces,
+            term_traces_omitted,
         };
         (step, total)
     } else {
@@ -951,9 +1419,12 @@ fn trace_rpol_policy(
             statement_index: None,
             action: policy.default_action,
             matched_conditions: Vec::new(),
+            unmatched_statements: Vec::new(),
+            unmatched_statements_omitted: 0,
             modifications,
             term_name: None,
             term_traces,
+            term_traces_omitted,
         };
         (step, total)
     }

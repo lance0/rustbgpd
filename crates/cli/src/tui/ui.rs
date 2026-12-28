@@ -2426,6 +2426,7 @@ mod tests {
                 update_group_id: Some(7),
                 already_advertised: true,
                 deny_validation: vec![],
+                statements: vec![],
                 reasons: vec![crate::proto::ExplainReason {
                     code: "policy_denied".into(),
                     message: "term reject-bogon".into(),

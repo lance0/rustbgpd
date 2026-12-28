@@ -2265,6 +2265,24 @@ fn flowspec_export_fixture(
     (manager, outbound)
 }
 
+/// `FlowSpec` export explain discards the statement trace, so it must not
+/// build one.
+#[test]
+fn flowspec_export_explain_builds_no_statement_trace() {
+    use crate::manager::distribution::{export_trace_builds, reset_export_trace_builds};
+
+    let source = Ipv4Addr::new(10, 0, 0, 1);
+    let target = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let (mut manager, _outbound) = flowspec_export_fixture(peer_v4(source), &[target]);
+    let route = make_flowspec_route(source);
+    let key = route.selection_key();
+    receive_flowspec(&mut manager, peer_v4(source), vec![route]);
+    let best = manager.loc_rib.get_flowspec(&key).unwrap();
+    reset_export_trace_builds();
+    manager.explain_flowspec_export(target, best).unwrap();
+    assert_eq!(export_trace_builds(), 0);
+}
+
 /// Export policy that modifies every rule toward several peers keeps one
 /// modified attribute set per source set, shared across rules and peers,
 /// instead of one copy per (rule, peer). A second source set with the same

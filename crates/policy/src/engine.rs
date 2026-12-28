@@ -1286,47 +1286,83 @@ pub struct PolicyStatement {
     pub modifications: RouteModifications,
 }
 
+/// The first configured condition of a TOML statement that did not match
+/// the route. Explain renders the configured value and the route's value
+/// from this without re-running the condition checks.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StatementMismatch<'a> {
+    RouteType(RouteType),
+    EvpnRouteType(u8),
+    RpkiValidation(RpkiValidation),
+    AspaValidation(AspaValidation),
+    AsPathLengthGe(u32),
+    AsPathLengthLe(u32),
+    LocalPrefGe(u32),
+    LocalPrefLe(u32),
+    MedGe(u32),
+    MedLe(u32),
+    NextHop(IpAddr),
+    Prefix {
+        prefix: Prefix,
+        ge: Option<u8>,
+        le: Option<u8>,
+    },
+    NeighborSet(&'a NeighborSet),
+    Community(&'a [CommunityMatch]),
+    AsPathRegex(&'a str),
+}
+
 impl PolicyStatement {
     /// Check whether a route matches this statement.
     fn matches(&self, ctx: &RouteContext<'_>) -> bool {
+        self.first_mismatch(ctx).is_none()
+    }
+
+    /// The first condition (in evaluation order) that does not match `ctx`,
+    /// or `None` when every configured condition matches.
+    ///
+    /// Explain calls this to report why a tried statement did not match;
+    /// [`matches`](Self::matches) is exactly `first_mismatch(ctx).is_none()`,
+    /// so the two cannot disagree.
+    fn first_mismatch<'a>(&'a self, ctx: &RouteContext<'_>) -> Option<StatementMismatch<'a>> {
         // A statement matches when every configured predicate matches (logical
         // AND). The checks are pure, side-effect-free reads, so evaluation order
         // does not change the result — only the cost. We evaluate cheapest-first
-        // with early returns so that a cheap match failure skips the expensive
-        // community scan and AS_PATH regex entirely. Ordering tiers (cheap →
-        // expensive): O(1) scalar comparisons, then prefix masking, then the
-        // neighbor-set, then the community scan, then the AS_PATH regex last.
+        // so that a cheap failure skips the expensive community scan and
+        // AS_PATH regex entirely. Ordering tiers (cheap → expensive): O(1)
+        // scalar comparisons, then prefix masking, then the neighbor-set, then
+        // the community scan, then the AS_PATH regex last.
 
         // --- Tier 1: O(1) scalar comparisons (near-free when the field is unset).
         if let Some(route_type) = self.match_route_type
             && ctx.route_type != Some(route_type)
         {
-            return false;
+            return Some(StatementMismatch::RouteType(route_type));
         }
         if let Some(expected) = self.match_evpn_route_type
             && ctx.evpn_route_type != Some(expected)
         {
-            return false;
+            return Some(StatementMismatch::EvpnRouteType(expected));
         }
         if let Some(expected) = self.match_rpki_validation
             && expected != ctx.validation_state
         {
-            return false;
+            return Some(StatementMismatch::RpkiValidation(expected));
         }
         if let Some(expected) = self.match_aspa_validation
             && expected != ctx.aspa_state
         {
-            return false;
+            return Some(StatementMismatch::AspaValidation(expected));
         }
         if let Some(v) = self.match_as_path_length_ge
             && ctx.as_path_len < v as usize
         {
-            return false;
+            return Some(StatementMismatch::AsPathLengthGe(v));
         }
         if let Some(v) = self.match_as_path_length_le
             && ctx.as_path_len > v as usize
         {
-            return false;
+            return Some(StatementMismatch::AsPathLengthLe(v));
         }
 
         // RFC 4271: when LOCAL_PREF is absent (e.g. an eBGP-received route with
@@ -1344,12 +1380,12 @@ impl PolicyStatement {
         if let Some(v) = self.match_local_pref_ge
             && candidate_local_pref < v
         {
-            return false;
+            return Some(StatementMismatch::LocalPrefGe(v));
         }
         if let Some(v) = self.match_local_pref_le
             && candidate_local_pref > v
         {
-            return false;
+            return Some(StatementMismatch::LocalPrefLe(v));
         }
 
         // RFC 4271 §5.1.4: MED defaults to 0 when absent.
@@ -1357,18 +1393,18 @@ impl PolicyStatement {
         if let Some(v) = self.match_med_ge
             && candidate_med < v
         {
-            return false;
+            return Some(StatementMismatch::MedGe(v));
         }
         if let Some(v) = self.match_med_le
             && candidate_med > v
         {
-            return false;
+            return Some(StatementMismatch::MedLe(v));
         }
 
         if let Some(next_hop) = self.match_next_hop
             && ctx.next_hop != Some(next_hop)
         {
-            return false;
+            return Some(StatementMismatch::NextHop(next_hop));
         }
 
         // --- Tier 2: prefix match (O(1) masking; cheap and usually selective).
@@ -1377,7 +1413,11 @@ impl PolicyStatement {
                 .prefix
                 .is_some_and(|candidate| self.matches_prefix(p, candidate))
         {
-            return false;
+            return Some(StatementMismatch::Prefix {
+                prefix: p,
+                ge: self.ge,
+                le: self.le,
+            });
         }
 
         // --- Tier 3: neighbor-set (peer address/ASN/group; O(1)-ish for a small
@@ -1385,7 +1425,7 @@ impl PolicyStatement {
         if let Some(set) = self.match_neighbor_set.as_ref()
             && !set.matches(ctx.peer_address, ctx.peer_asn, ctx.peer_group)
         {
-            return false;
+            return Some(StatementMismatch::NeighborSet(set));
         }
 
         // --- Tier 4: community scan. Dispatch by criterion type so a standard
@@ -1396,7 +1436,7 @@ impl PolicyStatement {
                 .iter()
                 .any(|cm| cm.matches_route_communities(ctx));
             if !community_ok {
-                return false;
+                return Some(StatementMismatch::Community(&self.match_community));
             }
         }
 
@@ -1404,10 +1444,10 @@ impl PolicyStatement {
         if let Some(regex) = self.match_as_path.as_ref()
             && !regex.is_match(ctx.as_path_str)
         {
-            return false;
+            return Some(StatementMismatch::AsPathRegex(regex.pattern()));
         }
 
-        true
+        None
     }
 
     fn matches_prefix(&self, entry_prefix: Prefix, candidate: Prefix) -> bool {
