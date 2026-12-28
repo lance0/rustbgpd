@@ -3,6 +3,24 @@
 use super::*;
 use crate::session::pre_policy::{PrePolicyAction, PrePolicyGap, PrePolicyPage};
 
+#[tokio::test]
+async fn a_pre_policy_listing_marks_the_routes_of_an_ibgp_session() {
+    let mut f = fixture_with(vrps(vec![]), import_chain(vec![]), |config| {
+        config.retain_pre_policy = true;
+    })
+    .await;
+    f.announce(VALID).await;
+    let mut negotiated = (**f.session.negotiated.as_ref().unwrap()).clone();
+    negotiated.peer_asn = f.session.config.peer.local_asn;
+    f.session.negotiated = Some(Arc::new(negotiated));
+    let page = page(&mut f, None, None, 10);
+    assert_eq!(page.routes.len(), 1);
+    assert_eq!(
+        page.routes[0].route.origin_type,
+        rustbgpd_rib::RouteOrigin::Ibgp
+    );
+}
+
 fn page(f: &mut Fixture, afi: Option<Afi>, after: Option<Key>, size: usize) -> PrePolicyPage {
     let (reply, mut answer) = tokio::sync::oneshot::channel();
     f.session

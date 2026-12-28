@@ -325,6 +325,27 @@ mod tests {
         assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
         assert_eq!(started.elapsed(), PEER_MANAGER_READ_TIMEOUT);
     }
+
+    #[tokio::test]
+    async fn require_known_key_preserves_non_not_found_status_for_scoped_key() {
+        let (peer_tx, _peer_rx) = mpsc::channel(1);
+        let (operator_tx, operator_rx) = mpsc::channel(1);
+        drop(operator_rx);
+        let (rib_tx, _rib_rx) = mpsc::channel(1);
+        let known = KnownPeerQueries {
+            peer_manager: peer_tx,
+            operator_lane: Some(operator_tx),
+            rib: rib_tx,
+            daemon_gate: DaemonGate::new(),
+            roster: None,
+        };
+        let key =
+            crate::peer_types::PeerKey::new("fe80::1".parse().unwrap(), Some("eth0".to_string()));
+        let error = known.require_known_key(&key).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert_eq!(error.message(), "peer manager unavailable");
+    }
+
     use crate::peer_types::PeerManagerCommand;
     use std::time::Duration;
 

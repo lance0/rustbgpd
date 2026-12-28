@@ -416,3 +416,18 @@ async fn a_prepared_restart_closes_authenticated_sessions_in_the_same_way() {
         assert!(updates(&frames).into_iter().eq(0..QUEUED_UPDATES), "{mode}");
     }
 }
+
+/// A slow neighbor's session may already be failing with its own Cease when
+/// the restart asks it to close. It still has to go down and end its task.
+#[tokio::test]
+async fn a_prepared_restart_finishes_a_session_that_is_already_failing() {
+    let (mut session, _rib_rx, _peer) = graceful_restart_session().await;
+    session.writer_priority_tx = None;
+    session.writer_join = None;
+    let end = session
+        .handle_command(PeerCommand::ShutdownForRestart)
+        .await;
+    assert_eq!(end, ControlFlow::Break(()));
+    assert_ne!(session.fsm.state(), SessionState::Established);
+    assert!(session.read_half.is_none());
+}

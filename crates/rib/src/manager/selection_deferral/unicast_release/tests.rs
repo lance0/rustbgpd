@@ -378,3 +378,108 @@ fn distinct_discarded_keys_share_one_walk_limit() {
     );
     assert_paced_fallbacks(&manager.metrics, &[("release_selection", "lag", 1.0)]);
 }
+
+/// A late join that lost owed rows is not caught up: it waits for its
+/// whole-table resync again.
+#[test]
+fn a_late_release_join_that_lost_owed_rows_waits_for_its_resync() {
+    let peer = peer_v4(Ipv4Addr::new(198, 51, 100, 78));
+    let mut manager = manager().with_selection_deferral(crate::manager::SelectionDeferralConfig {
+        timeout: std::time::Duration::from_secs(60),
+        waiters: vec![crate::manager::SelectionDeferralWaiterConfig {
+            peer: peer.into(),
+            families: vec![(Afi::Ipv6, Safi::Unicast)],
+        }],
+    });
+    let (outbound_tx, _outbound_rx) = mpsc::channel(8);
+    manager.handle_update(crate::RibUpdate::PeerUp {
+        supersedes: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        session_id: 7,
+        peer,
+        peer_asn: 65000,
+        peer_router_id: Ipv4Addr::UNSPECIFIED,
+        outbound_tx,
+        export_policy: None,
+        sendable_families: vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)],
+        is_ebgp: true,
+        route_reflector_client: false,
+        orr_vantage: None,
+        add_path_send_families: vec![],
+        negotiated_orf_recv: vec![],
+        negotiated_llgr_families: vec![],
+    });
+    manager.mark_selection_partial_recovery(peer);
+    manager.dirty_peers.insert(peer);
+    manager.owed_row_evicted.insert(peer);
+    manager.set_selection_partial_caught_up(peer, true);
+    assert!(manager.selection_partial_caught_up(peer));
+    manager.unicast_release.late_joins[0].insert(LateJoin::Ready(peer));
+
+    assert!(!manager.recover_late_release_join());
+    assert!(manager.unicast_release.late_joins[0].contains(&LateJoin::Evicted(peer)));
+    assert!(!manager.selection_partial_caught_up(peer));
+}
+
+/// A release that must drop more exact-export refusals than one turn may
+/// visit continues over later turns and leaves none behind.
+#[test]
+fn a_release_drops_more_refusals_than_one_turn_allows() {
+    use crate::manager::{SelectionDeferralConfig, SelectionDeferralWaiterConfig};
+    use crate::update::ExactExportKey;
+
+    let client = peer_v4(Ipv4Addr::new(198, 51, 100, 81));
+    let mut manager = manager().with_selection_deferral(SelectionDeferralConfig {
+        timeout: std::time::Duration::from_secs(60),
+        waiters: vec![SelectionDeferralWaiterConfig {
+            peer: client.into(),
+            families: vec![(Afi::Ipv4, Safi::Unicast)],
+        }],
+    });
+    let keys: Vec<Prefix> = (0..400u32)
+        .map(|n| Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000 + n), 32)))
+        .collect();
+    for &prefix in &keys {
+        manager.set_exact_export_rejection(client, ExactExportKey::Unicast(prefix, 0), true);
+    }
+    enqueue_walk(&mut manager, Afi::Ipv4, &keys, MAX_REARMS);
+    let mut paused = false;
+    let mut turns = 0;
+    while let Some(job) = manager.unicast_release.jobs.front() {
+        paused |= matches!(&job.phase, Phase::Walk(walk) if walk.rejection_retirement.is_some());
+        manager.advance_unicast_release();
+        turns += 1;
+        assert!(turns <= keys.len(), "the release ends");
+    }
+    assert!(paused, "one turn cannot drop {} refusals", keys.len());
+    assert_eq!(manager.unicast_release.rejections.len(), 0);
+    assert!(manager.peer_unexportable.is_empty());
+}
+
+/// The release of a few prefixes in one turn is refused when one of them has
+/// more denied paths on record than that turn may read.
+#[test]
+fn a_small_release_refuses_a_prefix_with_too_many_denied_paths() {
+    use crate::manager::{PolicyFilteredBucket, PolicyFilteredRouteKey};
+
+    let target_peer = peer_v4(Ipv4Addr::new(198, 51, 100, 83));
+    let source_peer = peer_v4(Ipv4Addr::new(198, 51, 100, 84));
+    let prefix = v4_route(3).prefix;
+    for (paths, small) in [(16, true), (17, false)] {
+        let mut manager = manager();
+        manager.unicast_release.peers = Some(BTreeSet::from([target_peer]));
+        let denied = (0..paths).map(|path_id| PolicyFilteredRouteKey {
+            target_peer,
+            source_peer,
+            prefix,
+            path_id,
+        });
+        let bucket = PolicyFilteredBucket::Many(denied.collect());
+        let rows = std::collections::BTreeMap::from([(prefix, bucket)]);
+        manager.policy_filtered_routes.insert(target_peer, rows);
+        manager.deferred_selection_keys.unicast.insert(prefix);
+        enqueue_walk(&mut manager, Afi::Ipv4, &[], 0);
+        assert_eq!(manager.small_unicast_release(), small, "{paths} paths");
+    }
+}

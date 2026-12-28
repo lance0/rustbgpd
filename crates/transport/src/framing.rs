@@ -258,6 +258,16 @@ mod tests {
         assert!(rb.buf.is_empty());
     }
 
+    /// A bad header never becomes a longer valid one. Waiting for more bytes
+    /// would delay the NOTIFICATION until the hold timer.
+    #[test]
+    fn a_malformed_header_counts_as_a_complete_frame() {
+        let mut rb = ReadBuffer::new();
+        rb.buf.put_slice(&[0x00; 19]);
+        assert!(rb.has_complete_frame());
+        assert!(rb.try_decode().is_err());
+    }
+
     #[test]
     fn clear_empties_buffer() {
         let mut rb = ReadBuffer::new();

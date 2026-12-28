@@ -698,4 +698,47 @@ unrelated_metric 7
             Some(BTreeMap::new())
         );
     }
+
+    #[test]
+    fn rpki_cache_parsers_reject_trailing_fields_and_duplicate_labels() {
+        assert_eq!(
+            rpki_vrp_count_sum(
+                "bgp_rpki_vrps{afi=\"ipv4\"} 1 extra\nbgp_rpki_vrps{afi=\"ipv6\"} 2"
+            ),
+            None
+        );
+        for invalid in [
+            "bgp_rpki_cache_end_of_data_ready{cache=\"\"} 1",
+            "bgp_rpki_cache_end_of_data_ready{cache=\"192.0.2.1:8282\"}1",
+        ] {
+            assert_eq!(rpki_cache_end_of_data_readiness(invalid), None, "{invalid}");
+        }
+        for invalid in [
+            "m{cache=\"192.0.2.1:8282\",k=\"a\"}1",
+            "m{cache=\"192.0.2.1:8282\",cache=\"192.0.2.2:8282\",k=\"a\"} 1",
+            "m{cache=\"192.0.2.1:8282\",k=\"a\",k=\"b\"} 1",
+        ] {
+            assert_eq!(
+                rpki_cache_values(invalid, "m", "k", &["a", "b"]),
+                None,
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn mrt_dump_no_outcome_preserves_non_outcome_statuses() {
+        let status = mrt_dump_no_outcome(tonic::Status::invalid_argument("bad request"));
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.message(), "bad request");
+
+        let expanded = mrt_dump_no_outcome(tonic::Status::deadline_exceeded("dump timed out"));
+        assert_eq!(expanded.code(), tonic::Code::DeadlineExceeded);
+        assert!(
+            expanded
+                .message()
+                .contains("disconnecting requests cancellation"),
+            "{expanded:?}"
+        );
+    }
 }

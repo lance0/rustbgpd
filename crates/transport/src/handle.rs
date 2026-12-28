@@ -6413,4 +6413,45 @@ mod tests {
             })
         ));
     }
+
+    /// A read whose caller left gives up its place in the session's queue, so
+    /// it cannot delay the commands behind it.
+    #[test]
+    fn a_queued_read_notices_that_its_caller_left() {
+        use std::task::{Context, Waker};
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let (reply, caller) = oneshot::channel();
+        let mut read = PeerCommand::QueryImportPolicyTermHits { reply };
+        assert!(!read.poll_read_canceled(&mut cx));
+        drop(caller);
+        assert!(read.poll_read_canceled(&mut cx));
+
+        let (reply, caller) = oneshot::channel();
+        let mut read = PeerCommand::ConfirmDownImport { reply };
+        assert!(!read.poll_read_canceled(&mut cx));
+        drop(caller);
+        assert!(read.poll_read_canceled(&mut cx));
+    }
+
+    /// A refresh request that never reached the peer must not count as sent:
+    /// the silent-refresh rule would later remove routes nobody re-announced.
+    #[tokio::test]
+    async fn only_a_written_refresh_request_starts_its_replay_window() {
+        let family = (Afi::Ipv4, Safi::Unicast);
+        for (written, stamped) in [
+            (Err(std::io::ErrorKind::BrokenPipe.into()), false),
+            (Ok(()), true),
+        ] {
+            let cell = RetainedConnectionState::default();
+            cell.arm_import_replay_debt([family]);
+            let receipt = cell
+                .basic_refresh_receipt(family.0, family.1)
+                .expect("the family owes a replay");
+            let mut write = std::pin::pin!(std::future::ready(written));
+            let _: std::io::Result<()> =
+                std::future::poll_fn(|cx| receipt.poll_write(write.as_mut(), cx)).await;
+            assert_eq!(receipt.is_stamped(), stamped);
+        }
+    }
 }

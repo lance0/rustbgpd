@@ -1392,6 +1392,20 @@ mod tests {
     }
 
     #[test]
+    fn interface_scope_applies_only_to_a_link_local_peer() {
+        for (remote, scope_id) in [("10.0.0.2:179", None), ("[fe80::2]:179", Some(4))] {
+            let peer = PeerConfig::new(65_001, 65_002, Ipv4Addr::new(10, 0, 0, 1));
+            let mut config = TransportConfig::new(peer, remote.parse().unwrap());
+            config.peer_interface = Some("eth0".into());
+            config.set_link_local_scope(4);
+            assert_eq!(config.peer_scope_id, scope_id, "{remote}");
+            if let SocketAddr::V6(addr) = config.remote_addr {
+                assert_eq!(addr.scope_id(), 4, "the dialed address needs the scope");
+            }
+        }
+    }
+
+    #[test]
     fn tcp_ao_keyring_selection_is_preferred_then_first_nondeprecated() {
         let key = |send_id, preferred, deprecated| TcpAoConfig {
             key: format!("secret-{send_id}").into(),

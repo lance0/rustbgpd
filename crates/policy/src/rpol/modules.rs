@@ -1381,4 +1381,81 @@ mod tests {
             "the main digest did not"
         );
     }
+
+    #[test]
+    fn invalid_utf8_policy_sources_are_io_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("main.rpol"), [0xff, 0xfe, 0xfd]).expect("write");
+        let err = load(dir.path(), "main.rpol").expect_err("invalid UTF-8 is rejected");
+        assert!(matches!(&err, LoadError::Io { .. }), "{err:?}");
+        assert!(err.diagnostics().is_none());
+        let rendered = err.render(false);
+        assert!(rendered.contains("failed to read"), "{rendered}");
+        assert_eq!(err.render_locations(), rendered);
+
+        write(dir.path(), "main.rpol", "import \"bad.rpol\"\n");
+        fs::write(dir.path().join("bad.rpol"), [0xff]).expect("write");
+        let Err(err) = load(dir.path(), "main.rpol") else {
+            panic!("invalid UTF-8 import unexpectedly loaded");
+        };
+        let diagnostics = err.diagnostics().expect("compile diagnostics");
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics.0[0].code, DiagnosticCode::Resolve);
+        assert!(
+            diagnostics.0[0]
+                .message
+                .contains("cannot read import \"bad.rpol\""),
+            "{:?}",
+            diagnostics.0[0]
+        );
+        assert!(
+            diagnostics.0[0].labels[0].1.contains("failed to read"),
+            "{:?}",
+            diagnostics.0[0]
+        );
+    }
+
+    #[test]
+    fn excluded_import_reads_as_escaping_the_policy_roots() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), "secret.rpol", BOGONS);
+        write(
+            dir.path(),
+            "main.rpol",
+            "import \"secret.rpol\"\n\
+             policy p { term t { if route.prefix in bogons { reject } } }",
+        );
+        let secret = dir
+            .path()
+            .join("secret.rpol")
+            .canonicalize()
+            .expect("canonical");
+        let err = RpolFile::load_excluding(
+            &dir.path().join("main.rpol"),
+            &[],
+            DEFAULT_MAX_GRAPH_BYTES,
+            std::slice::from_ref(&secret),
+        )
+        .expect_err("protected import refused");
+        let diagnostics = err.diagnostics().expect("compile diagnostics");
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics.0[0].code, DiagnosticCode::Resolve);
+        assert_eq!(
+            diagnostics.0[0].message,
+            "import \"secret.rpol\" escapes the configured policy roots"
+        );
+        assert!(
+            diagnostics.0[0].labels[0].1.contains("resolves to"),
+            "{:?}",
+            diagnostics.0[0]
+        );
+        assert!(
+            diagnostics.0[0]
+                .notes
+                .iter()
+                .any(|note| note.contains("must stay under")),
+            "{:?}",
+            diagnostics.0[0]
+        );
+    }
 }

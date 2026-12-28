@@ -1793,3 +1793,32 @@ async fn partial_repair_retries_only_the_missing_peer_up() {
         "the completed reset ends in exactly one PeerUp"
     );
 }
+
+/// A copy lost while the RIB may already be sending replay rows ends the
+/// replay, and no ordinary End-of-RIB may pass for its end: the collector
+/// would take an incomplete view for a complete one.
+#[tokio::test]
+async fn a_lost_bmp_copy_cancels_the_running_replay() {
+    let (mut session, _rib_rx, _bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);
+    let (full, _full_rx) = mpsc::channel(1);
+    session.bmp_tx = Some(full.clone());
+    let (token, _enrolled) = rustbgpd_bmp::BmpReplay::new(Duration::from_mins(1));
+    let (_admit, admitted) = oneshot::channel();
+    let mut replay = super::replay::pending(&session, Arc::clone(&token));
+    replay.scheduling = Some(crate::session::replay::Scheduling::Rib(admitted));
+    session.pending_replay = Some(replay);
+    let mut peer_info = session.build_bmp_peer_info();
+    peer_info.is_rib_out = true;
+    full.try_send(BmpEvent::PeerDown {
+        peer_info: peer_info.clone(),
+        reason: PeerDownReason::RemoteNoNotification,
+    })
+    .unwrap();
+    session.emit_bmp_event(BmpEvent::RouteMonitoring {
+        peer_info,
+        update_pdu: Bytes::from(vec![0_u8; rustbgpd_wire::constants::HEADER_LEN + 4]),
+    });
+    assert!(session.pending_replay.is_none());
+    assert!(!token.is_valid());
+    assert!(session.replay_eor_suppressed);
+}

@@ -6088,3 +6088,69 @@ async fn silent_candidate_gives_way_to_a_newer_inbound() {
         assert_eq!(residual_peer_up(&mut rib_rx, second_id).await, None);
     }
 }
+
+/// A dynamic member's reconnect is promoted only once the old session's
+/// reconnect wait is known. A session that exited or does not answer retires
+/// the member with its candidate, and the neighbor connects again.
+#[tokio::test(start_paused = true)]
+async fn a_restart_reconnect_is_not_promoted_over_an_unknown_primary_state() {
+    for exited in [true, false] {
+        let mut mgr = dynamic_test_manager();
+        let addr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+        let (commands, held) = mpsc::channel(8);
+        let primary = PeerHandle::from_parts(commands, tokio::spawn(std::future::pending()));
+        let _held = (!exited).then_some(held);
+        insert_test_dynamic_managed_peer(
+            &mut mgr,
+            addr,
+            1,
+            primary,
+            true,
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)),
+            8,
+            "ix-members",
+        );
+        // The range still gives the member what it runs, so that only the
+        // missing answer can keep the candidate from being promoted.
+        mgr.dynamic_ranges.push(dynamic::DynamicRange {
+            addr: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)),
+            prefix_len: 8,
+            peer_group: "ix-members".to_string(),
+            remote_asn: 0,
+            description: None,
+            tcp_ao: None,
+        });
+        let managed = &mgr.peers[&key(addr)];
+        let resolved = mgr.resolve_next_accept(&key(addr), managed).unwrap();
+        let resolved = PeerManager::peer_manager_config_from_resolved(resolved, false);
+        let mut running = mgr.build_transport_config(&resolved);
+        let learned = &managed.transport_config;
+        running.peer.remote_asn = learned.peer.remote_asn;
+        running.peer.remote_asn_external = learned.peer.remote_asn_external;
+        running
+            .accepted_dynamic_range
+            .clone_from(&learned.accepted_dynamic_range);
+        running.rib_peer = learned.rib_peer.clone();
+        mgr.peers.get_mut(&key(addr)).unwrap().transport_config = running;
+        assert!(mgr.dynamic_takeover_admitted(&key(addr)));
+        let counters = Arc::new(FakePeerCounters::default());
+        let candidate = fake_peer_handle(addr, SessionState::OpenConfirm, None, counters.clone());
+        attach_test_pending_inbound(&mut mgr, addr, candidate, 2);
+        mgr.peers
+            .get_mut(&key(addr))
+            .unwrap()
+            .pending_inbound
+            .as_mut()
+            .unwrap()
+            .restart_reconnect = true;
+        mgr.handle_session_notification(SessionNotification::BackToIdle {
+            session_id: 1,
+            role: rustbgpd_transport::SessionRole::Primary,
+            peer_addr: addr,
+        })
+        .await;
+        assert!(!mgr.peers.contains_key(&key(addr)), "exited: {exited}");
+        assert_eq!(counters.collision_dump.load(Ordering::SeqCst), 1);
+        assert_eq!(mgr.peer_key_for_session(2), None);
+    }
+}

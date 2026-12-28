@@ -9604,4 +9604,372 @@ policy client-x {
         let numbered = PeerKey::new("192.0.2.1".parse().unwrap(), None);
         assert_eq!(policy_stats_peer(&roster, &numbered).unwrap().key, numbered);
     }
+
+    fn rejected_entry(detail: &str) -> rustbgpd_transport::RejectedRouteEntry {
+        use rustbgpd_telemetry::reason_labels::ImportRejectReason;
+        rustbgpd_transport::RejectedRouteEntry {
+            reason: ImportRejectReason::PolicyReject,
+            detail: Some(detail.to_string()),
+            next_hop: None,
+            as_path: String::new(),
+            communities: Vec::new(),
+            communities_dropped: 0,
+            large_communities: Vec::new(),
+            large_communities_dropped: 0,
+            rpki: Some(rustbgpd_wire::RpkiValidation::NotFound),
+            aspa: Some(rustbgpd_wire::AspaValidation::Unknown),
+            aspa_invalid_hop: None,
+            rejected_at: std::time::SystemTime::UNIX_EPOCH,
+        }
+    }
+
+    #[tokio::test]
+    async fn set_policy_and_neighbor_set_require_definition() {
+        let (peer_tx, mut peer_rx) = mpsc::channel(4);
+        let (config_tx, mut config_rx) = mpsc::channel(4);
+        let svc = PolicyService::new(AuthTier::OperatorOnly, peer_tx, Some(config_tx), None);
+
+        let error = PolicyServiceRpc::set_policy(
+            &svc,
+            Request::new(proto::SetPolicyRequest {
+                name: "edge-import".into(),
+                definition: None,
+            }),
+        )
+        .await
+        .expect_err("set_policy requires a definition");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(error.message(), "definition is required");
+
+        let error = PolicyServiceRpc::set_neighbor_set(
+            &svc,
+            Request::new(proto::SetNeighborSetRequest {
+                name: "ix-clients".into(),
+                definition: None,
+            }),
+        )
+        .await
+        .expect_err("set_neighbor_set requires a definition");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(error.message(), "definition is required");
+
+        assert!(matches!(peer_rx.try_recv(), Err(TryRecvError::Empty)));
+        assert!(matches!(config_rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[tokio::test]
+    async fn policy_reads_without_a_rib_are_failed_precondition() {
+        let (peer_tx, _peer_rx) = mpsc::channel(4);
+        let svc = PolicyService::new(AuthTier::SensitiveRead, peer_tx, None, None);
+
+        let error = PolicyServiceRpc::list_conditional_advertisements(
+            &svc,
+            Request::new(proto::ListConditionalAdvertisementsRequest {}),
+        )
+        .await
+        .expect_err("no RIB");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            error.message(),
+            "RIB query runtime unavailable on this listener"
+        );
+
+        let error = PolicyServiceRpc::test_policy(&svc, Request::new(test_policy_request()))
+            .await
+            .expect_err("no RIB");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            error.message(),
+            "route snapshot runtime unavailable on this listener"
+        );
+
+        let error = PolicyServiceRpc::compare_policy(
+            &svc,
+            Request::new(compare_request(COMPARE_INSTALLED_RPOL, &["client-x"], "")),
+        )
+        .await
+        .expect_err("no RIB");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            error.message(),
+            "route snapshot runtime unavailable on this listener"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_policy_maps_ibgp_routes_to_internal() {
+        let mut route = test_route("192.0.2.0", 24);
+        route.origin_type = rustbgpd_rib::RouteOrigin::Ibgp;
+        let response = run_test_policy_candidate(
+            vec![route],
+            "policy p { term internal { if route.route-type == internal { accept } } term other { reject } }",
+            "p",
+            10,
+        )
+        .await;
+        assert_eq!(
+            (response.accepted, response.rejected),
+            (1, 0),
+            "{:?}",
+            response.diffs
+        );
+    }
+
+    #[test]
+    fn resulting_attributes_sorts_and_deduplicates_community_sets() {
+        use rustbgpd_wire::{ExtendedCommunity, LargeCommunity, PathAttribute};
+        let route = test_route_with_attributes(
+            "203.0.113.0",
+            24,
+            vec![
+                PathAttribute::Communities(vec![
+                    (65_000 << 16) | 2,
+                    (65_000 << 16) | 1,
+                    (65_000 << 16) | 2,
+                ]),
+                PathAttribute::ExtendedCommunities(vec![
+                    ExtendedCommunity::new(0x0002_0000_0000_0002),
+                    ExtendedCommunity::new(0x0002_0000_0000_0001),
+                    ExtendedCommunity::new(0x0002_0000_0000_0002),
+                ]),
+                PathAttribute::LargeCommunities(vec![
+                    LargeCommunity::new(65_000, 2, 1),
+                    LargeCommunity::new(65_000, 1, 2),
+                    LargeCommunity::new(65_000, 2, 1),
+                ]),
+            ],
+        );
+        let (attributes, next_hop) = resulting_attributes(
+            &route,
+            &rustbgpd_policy::RouteModifications::default(),
+            None,
+        );
+        assert_eq!(next_hop, Some(route.next_hop));
+        assert_eq!(
+            attributes
+                .iter()
+                .find_map(|attribute| match attribute {
+                    PathAttribute::Communities(values) => Some(values.as_slice()),
+                    _ => None,
+                })
+                .unwrap(),
+            [(65_000 << 16) | 1, (65_000 << 16) | 2]
+        );
+        assert_eq!(
+            attributes
+                .iter()
+                .find_map(|attribute| match attribute {
+                    PathAttribute::ExtendedCommunities(values) => Some(values.clone()),
+                    _ => None,
+                })
+                .unwrap(),
+            [
+                ExtendedCommunity::new(0x0002_0000_0000_0001),
+                ExtendedCommunity::new(0x0002_0000_0000_0002),
+            ]
+        );
+        assert_eq!(
+            attributes
+                .iter()
+                .find_map(|attribute| match attribute {
+                    PathAttribute::LargeCommunities(values) => Some(values.clone()),
+                    _ => None,
+                })
+                .unwrap(),
+            [
+                LargeCommunity::new(65_000, 1, 2),
+                LargeCommunity::new(65_000, 2, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn extended_community_delta_reports_only_effective_changes() {
+        use rustbgpd_wire::ExtendedCommunity;
+        let before = [
+            ExtendedCommunity::new(2),
+            ExtendedCommunity::new(3),
+            ExtendedCommunity::new(5),
+        ];
+        let after = [ExtendedCommunity::new(1), ExtendedCommunity::new(2)];
+        let add = [
+            ExtendedCommunity::new(1),
+            ExtendedCommunity::new(1),
+            ExtendedCommunity::new(9),
+        ];
+        let remove = [ExtendedCommunity::new(3), ExtendedCommunity::new(4)];
+        let mut changes = Vec::new();
+        append_effective_extended_community_delta(&mut changes, &before, &after, &add, &remove);
+        assert_eq!(
+            changes,
+            [
+                format!("extended_communities + 0x{:016x}", 1_u64),
+                format!("extended_communities - 0x{:016x}", 3_u64),
+                format!("extended_communities - 0x{:016x}", 5_u64),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_policy_renders_large_community_and_as_path_changes() {
+        use rustbgpd_wire::{AsPath, AsPathSegment, LargeCommunity, PathAttribute};
+        let route = test_route_with_attributes(
+            "203.0.113.0",
+            24,
+            vec![
+                PathAttribute::AsPath(AsPath {
+                    segments: vec![AsPathSegment::AsSequence(vec![65_001])],
+                }),
+                PathAttribute::LargeCommunities(vec![LargeCommunity::new(65_000, 9, 9)]),
+            ],
+        );
+        let source = "policy p { term t { add large-community 65000:1:2; remove large-community 65000:9:9; prepend as 65002 1; accept } }";
+        let response = run_test_policy_candidate(vec![route], source, "p", 10).await;
+        assert_eq!((response.accepted, response.modified), (1, 1));
+        assert_eq!(
+            response.diffs[0].changes,
+            [
+                "large_communities + 65000:1:2",
+                "large_communities - 65000:9:9",
+                "as_path prepend 65002 x1",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn owned_policy_mutation_body_refuses_shutdown_before_effects() {
+        let (peer_tx, mut peer_rx) = mpsc::channel(4);
+        let _peer_tx = peer_tx.clone();
+        let gate = DaemonGate::new();
+        gate.begin_shutdown();
+        let outcome = owned_policy_mutation_body(
+            None,
+            Some(gate),
+            None,
+            "PolicyService.DeletePolicy",
+            peer_tx,
+            OWNED_POLICY_ACTOR_TIMEOUT,
+            OwnedCatalogMutation::DeletePolicy {
+                name: "edge-policy".into(),
+            },
+            ConfigEvent::DeletePolicy {
+                name: "edge-policy".into(),
+                ack: None,
+            },
+            None,
+        )
+        .await;
+        match outcome {
+            OwnedRuntimeConfigOutcome::CleanNoEffect(Err(error)) => {
+                assert_eq!(error.code(), tonic::Code::Unavailable);
+                assert_eq!(
+                    error.message(),
+                    "PolicyService.DeletePolicy rejected: daemon is shutting down"
+                );
+            }
+            _ => panic!("shutdown must be a clean no-effect refusal"),
+        }
+        assert!(matches!(peer_rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[tokio::test]
+    async fn owned_policy_ambiguous_compensation_fences_known_divergence() {
+        let (peer_tx, mut peer_rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            if let Some(PeerManagerCommand::OwnedCatalogMutation { reply, .. }) =
+                peer_rx.recv().await
+            {
+                let _ = reply.send(OwnedCatalogMutationOutcome::CompensationAmbiguous(
+                    CatalogMutationError::failed_precondition("prior runtime may not be restored"),
+                ));
+            }
+        });
+        let outcome = owned_policy_mutation_body(
+            None,
+            None,
+            None,
+            "PolicyService.DeletePolicy",
+            peer_tx,
+            OWNED_POLICY_ACTOR_TIMEOUT,
+            OwnedCatalogMutation::DeletePolicy {
+                name: "edge-policy".into(),
+            },
+            ConfigEvent::DeletePolicy {
+                name: "edge-policy".into(),
+                ack: None,
+            },
+            None,
+        )
+        .await;
+        match outcome {
+            OwnedRuntimeConfigOutcome::Fenced { error, reason } => {
+                assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+                assert_eq!(error.message(), "prior runtime may not be restored");
+                assert_eq!(
+                    reason,
+                    crate::runtime_config_settlement::RuntimeConfigFenceReason::KnownDivergence
+                );
+            }
+            _ => panic!("ambiguous compensation must fence as known divergence"),
+        }
+    }
+
+    #[test]
+    fn rejected_route_page_keys_round_trip_v6_and_reject_malformed() {
+        use rustbgpd_transport::ImportDecisionKey;
+        let key = ImportDecisionKey {
+            afi: Afi::Ipv6,
+            safi: Safi::Unicast,
+            prefix: Prefix::V6(Ipv6Prefix::new("2001:db8::".parse().unwrap(), 48)),
+            path_id: 7,
+        };
+        let encoded = encode_rejected_route_page_key(&key);
+        assert_eq!(encoded, "2~1~6:2001:db8::/48~7");
+        assert_eq!(decode_rejected_route_page_key(&encoded).unwrap(), key);
+
+        for malformed in [
+            "1~1~4:192.0.2.0/24",
+            "x~1~4:192.0.2.0/24~0",
+            "3~1~4:192.0.2.0/24~0",
+            "1~x~4:192.0.2.0/24~0",
+            "1~2~4:192.0.2.0/24~0",
+            "1~1~4:192.0.2.0/24~x",
+            "1~1~192.0.2.0/24~0",
+            "1~1~4:192.0.2.0~0",
+            "1~1~4:192.0.2.0/x~0",
+            "1~1~5:192.0.2.0/24~0",
+            "1~1~4:192.0.2.0/33~0",
+            "1~1~6:2001:db8::/129~0",
+            "1~1~6:not-an-ip/48~0",
+            "1~1~4~0",
+        ] {
+            let error = decode_rejected_route_page_key(malformed)
+                .expect_err("malformed key must be refused");
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "{malformed}");
+            assert_eq!(error.message(), "invalid page_token", "{malformed}");
+        }
+    }
+
+    #[test]
+    fn rejected_routes_page_stops_at_the_byte_budget() {
+        use rustbgpd_transport::ImportDecisionKey;
+        let key = |octet: u8| ImportDecisionKey {
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+            prefix: Prefix::V4(Ipv4Prefix::new(
+                std::net::Ipv4Addr::new(198, 51, 100, octet),
+                32,
+            )),
+            path_id: 0,
+        };
+        let mut huge = rejected_entry("member-import");
+        huge.as_path = "x".repeat(crate::list_page::LIST_PAGE_MAX_BYTES + 1024);
+        let entries = vec![(key(1), huge), (key(2), rejected_entry("member-import"))];
+        let (routes, token, total) =
+            build_rejected_routes_page(entries, false, 2, 9, true, "scope");
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].prefix, "198.51.100.1");
+        assert_eq!(total, 2);
+        assert!(!token.is_empty(), "byte-truncated page must keep a token");
+    }
 }

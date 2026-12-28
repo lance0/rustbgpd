@@ -849,4 +849,37 @@ mod tests {
         parked.put_classified(held);
         assert_eq!(parked.head_seq(), Some(seq));
     }
+
+    /// An update with more rows than one look-ahead may inspect blocks
+    /// overtaking without being read.
+    #[test]
+    fn an_oversized_update_blocks_overtaking_unread() {
+        let ordinary = |host, rows: u32| {
+            let withdrawn = (0..rows).map(|index| {
+                let address = Ipv4Addr::from(0x0a00_0000 + index);
+                (Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(address, 32)), 0)
+            });
+            RibUpdate::RoutesReceived {
+                peer: PeerId::from_ipv4(Ipv4Addr::new(192, 0, 2, host)),
+                session_id: 0,
+                announced: vec![],
+                withdrawn: withdrawn.collect(),
+                flowspec_announced: vec![],
+                flowspec_withdrawn: vec![],
+                evpn_announced: vec![],
+                evpn_withdrawn: vec![],
+                validated_with: None,
+            }
+        };
+        let oversized = u32::try_from(INSPECT_WORK_PER_SEAM).unwrap() + 1;
+        let (tx, mut rx) = mpsc::channel(2);
+        tx.try_send(ordinary(1, oversized)).unwrap();
+        tx.try_send(ordinary(2, 1)).unwrap();
+        let ribs = HashMap::new();
+        let mut parked = ParkedPrimaries::default();
+        let live = |_: PeerId, _: u64| false;
+        assert_eq!(parked.read_ahead(&mut rx, &ribs, false, None, &live), 0);
+        assert_eq!((parked.len(), parked.indexed_rows()), (2, 0));
+        assert!(parked.candidate(&ribs, None).is_none());
+    }
 }

@@ -1396,3 +1396,35 @@ async fn dynamic_rr_client_range_is_refused() {
             .any(|range| range.prefix == "192.0.2.0/24")
     );
 }
+
+/// A still-matched member whose group removed the restart duration keeps its
+/// latch and loses the countdown, so it waits for an explicit enable.
+#[tokio::test]
+async fn dynamic_sweep_clears_a_removed_restart_duration() {
+    let mut mgr = dynamic_test_manager();
+    let addr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 78));
+    let counters = Arc::new(FakePeerCounters::default());
+    insert_test_dynamic_managed_peer(
+        &mut mgr,
+        addr,
+        78,
+        fake_peer_handle(addr, SessionState::Idle, None, counters),
+        false,
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)),
+        8,
+        "ix-members",
+    );
+    let peer = key(addr);
+    mgr.peers.get_mut(&peer).unwrap().max_prefix_restart_seconds = Some(30);
+    assert!(mgr.install_max_prefix_latch(peer.clone(), 78, "max-prefix".into(), Some(30)));
+    assert!(
+        mgr.current_config.peer_groups["ix-members"]
+            .max_prefix_restart_seconds
+            .is_none()
+    );
+
+    mgr.reconcile_stale_dynamic_max_prefix_restarts();
+    assert_eq!(mgr.max_prefix_latches[&peer].deadline, None);
+    assert_eq!(mgr.peers[&peer].max_prefix_restart_seconds, None);
+    assert!(mgr.max_prefix_latches.contains_key(&peer));
+}

@@ -495,3 +495,103 @@ pub fn as_path_segment(asns: &[u32]) -> Vec<AsPathSegment> {
         }]
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    struct FailingReader;
+
+    impl Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("read failed"))
+        }
+    }
+
+    #[test]
+    fn snapshot_parser_errors_are_fail_closed() {
+        let path = Path::new("snapshot.ndjson");
+        let parse = |input: &str| {
+            parse_snapshot(
+                input.as_bytes(),
+                path,
+                10,
+                1 << 20,
+                &[],
+                &BTreeSet::new(),
+                &[],
+            )
+        };
+        let header =
+            r#"{"record":"header","schema":"rbgp-ribsnap/2","source":"test","generation":1}"#;
+        let trailer = r#"{"record":"trailer","routes":0}"#;
+
+        let error = parse("").err().expect("empty snapshot must fail");
+        assert!(error.contains("empty snapshot"), "{error}");
+        let error = parse("not json\n")
+            .err()
+            .expect("bad header JSON must fail");
+        assert!(
+            error.contains("snapshot.ndjson:1: malformed snapshot: invalid JSON"),
+            "{error}"
+        );
+        let error = parse(
+            "{\"record\":\"header\",\"schema\":\"rbgp-ribsnap/2\",\"source\":\"test\",\"generation\":1,\"unknown\":true}\n",
+        )
+        .err()
+        .expect("unknown header field must fail");
+        assert!(
+            error.contains("snapshot.ndjson:1: malformed snapshot: invalid header record"),
+            "{error}"
+        );
+        let error = parse("{\"record\":\"trailer\",\"routes\":0}\n")
+            .err()
+            .expect("missing header must fail");
+        assert!(error.contains("first record must be a header"), "{error}");
+        let error = format!("{header}\n{trailer}\n");
+        // Both records are valid only when the route count matches; this is
+        // the zero-route control, used below to vary malformed lines.
+        assert!(parse(&error).is_ok());
+        let error = parse(&format!("{header}\n{{\"x\":1}}\n{trailer}\n"))
+            .err()
+            .expect("missing record field must fail");
+        assert!(error.contains("record field missing"), "{error}");
+        let error = parse(&format!("{header}\n{{\"record\":\"other\"}}\n{trailer}\n"))
+            .err()
+            .expect("unknown record type must fail");
+        assert!(
+            error.contains("expected a route or trailer record"),
+            "{error}"
+        );
+        let route =
+            r#"{"record":"route","peer":"192.0.2.1","peer_asn":65001,"prefix":"10.0.0.0/24"}"#;
+        let route2 =
+            r#"{"record":"route","peer":"192.0.2.1","peer_asn":65002,"prefix":"10.0.0.0/24"}"#;
+        let error = parse(&format!(
+            "{header}\n{route}\n{route2}\n{{\"record\":\"trailer\",\"routes\":2}}\n"
+        ))
+        .err()
+        .expect("conflicting ASNs must fail");
+        assert!(error.contains("conflicting ASNs"), "{error}");
+        let error = parse(&format!(
+            "{header}\n{}\n{trailer}\n",
+            r#"{"record":"route","peer":"192.0.2.1","peer_asn":65001,"prefix":"10.0.0.0/24","large_communities":["bad"]}"#
+        ))
+        .err()
+        .expect("invalid large community must fail");
+        assert!(error.contains("invalid large community"), "{error}");
+        let error = parse(&format!(
+            "{header}\n{}\n{trailer}\n",
+            r#"{"record":"route","peer":"192.0.2.1","peer_asn":65001,"prefix":"10.0.0.0/24","unknown_attrs":[{"type_code":1,"flags":0,"value":"abc"}]}"#
+        ))
+        .err()
+        .expect("invalid hex value must fail");
+        assert!(error.contains("invalid hex value"), "{error}");
+
+        let error = parse_snapshot(FailingReader, path, 10, 1 << 20, &[], &BTreeSet::new(), &[])
+            .err()
+            .expect("read failure must surface");
+        assert!(error.contains("read failed"), "{error}");
+    }
+}

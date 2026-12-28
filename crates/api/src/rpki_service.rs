@@ -841,4 +841,27 @@ mod tests {
         assert!(!response.complete);
         assert_eq!(response.omitted, 45);
     }
+
+    #[tokio::test]
+    async fn validates_bare_ipv6_prefix_and_normalizes_host_bits() {
+        let entries = vec![VrpEntry {
+            prefix: IpAddr::V6("2001:db8::".parse().unwrap()),
+            prefix_len: 48,
+            max_len: 64,
+            origin_asn: 64_496,
+        }];
+        let service = RpkiService::new(Arc::new(move || ValidationSnapshot {
+            vrp_table: Some(table(entries.clone())),
+            ..Default::default()
+        }));
+        let response = service
+            .validate_route_origin(request("2001:db8::1", Some(64), 64_496))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.prefix, "2001:db8::/64");
+        assert_eq!(response.validation, RouteOriginValidation::Valid as i32);
+        assert_eq!(response.covering_vrps.len(), 1);
+        assert!(response.covering_vrps[0].authorizes);
+    }
 }

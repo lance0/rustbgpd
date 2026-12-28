@@ -3190,4 +3190,78 @@ mod tests {
         );
         assert!(parse_session_bgp_event_type("added").is_err());
     }
+
+    #[test]
+    fn notification_event_scopes_envelope_and_payload() {
+        let mut event = BgpEvent {
+            peer_address: "fe80::1".into(),
+            payload: Some(crate::proto::bgp_event::Payload::Notification(
+                crate::proto::NotificationEvent {
+                    peer_address: "fe80::1".into(),
+                    peer_interface: "eth2".into(),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        scope_bgp_event(&mut event);
+        assert_eq!(event.peer_address, "fe80::1%eth2");
+        let Some(crate::proto::bgp_event::Payload::Notification(notification)) = &event.payload
+        else {
+            panic!("notification payload")
+        };
+        assert_eq!(notification.peer_address, "fe80::1%eth2");
+    }
+
+    #[test]
+    fn route_only_filters_allow_dataplane_route_events() {
+        validate_route_only_filters(
+            &[EventCategory::Dataplane as i32],
+            &[BgpEventType::DataplaneRouteInstalled as i32],
+            Some(AddressFamily::Ipv4Unicast as i32),
+            Some("203.0.113.0/24"),
+        )
+        .unwrap();
+        validate_route_only_filters(
+            &[],
+            &[BgpEventType::DataplaneRouteWithdrawn as i32],
+            Some(AddressFamily::Ipv4Unicast as i32),
+            Some("203.0.113.0/24"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn parse_optional_prefix_filter_rejects_ipv4_prefix_with_ipv6_family() {
+        let err = parse_optional_prefix_filter(
+            Some("203.0.113.0/24".to_string()),
+            Some(AddressFamily::Ipv6Unicast as i32),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "--prefix family does not match --family");
+    }
+
+    #[tokio::test]
+    async fn events_watch_rejects_backfill_without_route_stream() {
+        let server = spawn_mock_server(None).await;
+        let err = events_watch(
+            connect(&server.addr, None).await.unwrap(),
+            EventsWatchOptions {
+                categories: vec!["session".into()],
+                neighbor: None,
+                family: None,
+                prefix: None,
+                event_types: vec![],
+                backfill: 1,
+                json: true,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "--backfill requires a route-capable event stream"
+        );
+        assert_eq!(server.state.watch_events_calls.load(Ordering::SeqCst), 0);
+    }
 }

@@ -1824,6 +1824,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dataplane_aggregate_stream_filters_events_and_reports_lag() {
+        let (rib_tx, _) = spawn_fake_rib();
+        let (peer_tx, _, _) = spawn_fake_peer_manager();
+        let metrics = BgpMetrics::new();
+        let service = EventService::with_dataplane_snapshots_broadcaster_and_metrics(
+            rib_tx,
+            peer_tx,
+            Arc::new(Vec::new),
+            FibRouteSnapshotReader::default(),
+            dataplane_event_broadcaster(),
+            None,
+            None,
+            WatchEventSlots::default(),
+            metrics.clone(),
+        );
+        let response = service
+            .watch_events(Request::new(proto::WatchEventsRequest {
+                categories: vec![proto::EventCategory::Dataplane as i32],
+                event_types: vec![proto::BgpEventType::DataplaneStatusChanged as i32],
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let mut stream = response.into_inner();
+        let dataplane_event = |event_type: proto::BgpEventType, summary: &str| proto::BgpEvent {
+            category: proto::EventCategory::Dataplane as i32,
+            event_type: event_type as i32,
+            summary: summary.to_string(),
+            ..Default::default()
+        };
+        let tx = service
+            .dataplane_events
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .clone();
+        tx.send(dataplane_event(
+            proto::BgpEventType::DataplaneRouteInstalled,
+            "wrong type",
+        ))
+        .unwrap();
+        tx.send(dataplane_event(
+            proto::BgpEventType::DataplaneStatusChanged,
+            "matching",
+        ))
+        .unwrap();
+        let event = within_test_deadline(stream.next()).await.unwrap().unwrap();
+        assert_eq!(event.summary, "matching");
+        for index in 0..20 {
+            tx.send(dataplane_event(
+                proto::BgpEventType::DataplaneStatusChanged,
+                &format!("lag {index}"),
+            ))
+            .unwrap();
+        }
+        let lag = within_test_deadline(stream.next()).await.unwrap().unwrap();
+        assert_eq!(lag.category, proto::EventCategory::Dataplane as i32);
+        assert_eq!(lag.event_type, proto::BgpEventType::StreamLagged as i32);
+        let Some(proto::bgp_event::Payload::StreamLag(payload)) = lag.payload else {
+            panic!("expected stream lag payload");
+        };
+        assert_eq!(
+            payload.source_category,
+            proto::EventCategory::Dataplane as i32
+        );
+        assert_eq!(payload.missed_count, 4);
+        assert!(gather_text(&metrics).contains(
+            "bgp_event_stream_lagged_total{service=\"watch_events\",source=\"dataplane\"} 4"
+        ));
+    }
+
+    #[tokio::test]
     async fn bfd_events_not_in_default_route_session_stream() {
         let (rib_tx, _) = spawn_fake_rib();
         let (peer_tx, _, _) = spawn_fake_peer_manager();

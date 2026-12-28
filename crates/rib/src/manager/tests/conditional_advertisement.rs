@@ -2239,3 +2239,26 @@ async fn a_parked_general_mutation_waits_for_the_last_captured_primary_and_its_e
     manager.drain_query_budget(1, true);
     assert!(applied.try_recv().unwrap().is_ok());
 }
+
+/// A held definition is not judged again when its source peer's group
+/// changes: its datasets still have the old contents until the publish.
+#[tokio::test(start_paused = true)]
+async fn a_held_definition_is_not_judged_when_its_source_changes_group() {
+    let (_handle, policy) = dataset_guard();
+    let source = peer(1);
+    let mut manager = manager();
+    peer_up(&mut manager, source, 1);
+    let route = route_with_med(source, prefix(1), None);
+    received(&mut manager, source, 1, vec![route], vec![]);
+    let held = definition(ConditionalAdvertiseIf::Present, Some(policy), SETTLE);
+    let _ = manager.handle_install_conditional_advertisements(
+        crate::ConditionalAdvertisementSet {
+            definitions: vec![held],
+            attachments: BTreeMap::new(),
+        },
+        &["allowed".to_string()],
+    );
+    assert_eq!(state(&manager).0, ConditionObservation::Unknown);
+    manager.handle_set_peer_policy_context(source, Some("transit".to_string()));
+    assert_eq!(state(&manager).0, ConditionObservation::Unknown);
+}

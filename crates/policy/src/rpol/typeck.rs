@@ -5636,3 +5636,136 @@ fn route_field_name(field: &RouteField) -> (&'static str, Span) {
         RouteField::Family(value) => ("family", value.span),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+
+    use super::super::compile_rpol;
+    use crate::sets::SetStore;
+
+    fn rendered(source: &str) -> String {
+        let mut store = SetStore::new();
+        match compile_rpol(source, &mut store) {
+            Ok(_) => panic!("expected diagnostics for:\n{source}"),
+            Err(diags) => diags.render("test.rpol", source, false),
+        }
+    }
+
+    fn diagnostic_count(source: &str) -> usize {
+        let mut store = SetStore::new();
+        match compile_rpol(source, &mut store) {
+            Ok(_) => panic!("expected diagnostics for:\n{source}"),
+            Err(diags) => diags.0.len(),
+        }
+    }
+
+    #[test]
+    fn function_locals_exceed_scope_limit() {
+        let mut source = String::from("fn f(x: u32) -> u32 {\n");
+        for index in 0..64 {
+            writeln!(source, "let v{index} = x;").unwrap();
+        }
+        source.push_str("v63\n}\n");
+        assert_eq!(diagnostic_count(&source), 1);
+        let text = rendered(&source);
+        assert!(
+            text.contains("more than 64 `let` bindings in one scope"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn function_depth_limit_releases_dependent() {
+        let mut source = String::from("fn f0(x: u32) -> u32 { x }\n");
+        for index in 1..10 {
+            writeln!(source, "fn f{index}(x: u32) -> u32 {{ f{}(x) }}", index - 1).unwrap();
+        }
+        source.push_str("fn g(x: u32) -> u32 { f8(x) + f8(x) }\n");
+        assert_eq!(diagnostic_count(&source), 1);
+        let text = rendered(&source);
+        assert!(
+            text.contains("function call chain nests more than 8 deep"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn remove_in_set_empty_members_effects() {
+        let text = rendered(
+            "community-set empty {}
+             policy p { term t { remove community in empty; accept } }",
+        );
+        assert!(
+            text.contains("community-set `empty` has no standard-community members"),
+            "{text}"
+        );
+        assert!(text.contains("never removes anything"), "{text}");
+        assert!(text.contains("`empty` is defined here"), "{text}");
+
+        let text = rendered(
+            "community-set empty {}
+             policy p { term t { remove community not in empty; accept } }",
+        );
+        assert!(
+            text.contains("removes every arrived standard-community"),
+            "{text}"
+        );
+        assert!(
+            text.contains("to strip every standard-community, write `remove community *`"),
+            "{text}"
+        );
+
+        let text = rendered(
+            "community-set empty {}
+             policy p { term t { remove ext-community not in empty; accept } }",
+        );
+        assert!(
+            text.contains("removes every arrived route target and route origin"),
+            "{text}"
+        );
+        assert!(
+            text.contains("to strip every extended-community, write `remove ext-community *`"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn apply_target_function_call_under_not() {
+        let text = rendered(
+            "fn f(x: u32) -> u32 { x }
+             policy target { term t { if !(route.med == f(1)) { accept } } }
+             policy p { term t { if apply(target) { accept } } }",
+        );
+        assert!(
+            text.contains("cannot `apply` policy `target`: it calls functions"),
+            "{text}"
+        );
+        assert!(text.contains("first call is here"), "{text}");
+    }
+
+    #[test]
+    fn constant_remainder_by_zero() {
+        let text = rendered("policy p { term t { set med 5 % 0; accept } }");
+        assert!(
+            text.contains("this constant expression is invalid: remainder by zero"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn reversed_apply_chain_reaches_frame_depth_guard() {
+        let mut source = String::new();
+        for index in (1..10).rev() {
+            writeln!(
+                source,
+                "policy p{index} {{ term t {{ apply p{}; accept }} }}",
+                index - 1
+            )
+            .unwrap();
+        }
+        source.push_str("policy p0 { term t { accept } }\n");
+        let text = rendered(&source);
+        assert!(text.contains("nests policies more than 8 deep"), "{text}");
+    }
+}

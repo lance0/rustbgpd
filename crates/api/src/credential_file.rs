@@ -460,6 +460,55 @@ mod tests {
         assert_eq!(bytes.len(), 5001);
     }
 
+    /// A file that grows past the credential ceiling after its metadata was
+    /// read is refused with the size limit rather than read or reallocated.
+    #[test]
+    fn credential_growing_past_the_size_ceiling_is_file_too_large() {
+        let large = usize::try_from(MAX_CREDENTIAL_FILE_BYTES).unwrap() + 1;
+        let grown = vec![b'k'; large];
+        let mut bytes = Vec::new();
+        let error = read_reserved(&grown[..], MAX_CREDENTIAL_FILE_BYTES, &mut bytes).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge, "{error}");
+        assert!(error.to_string().contains("larger than"));
+        assert_eq!(bytes.capacity(), large);
+        assert_eq!(bytes.len(), large);
+    }
+
+    /// On Linux the descriptor's POSIX ACL is consulted before warning about
+    /// a world-readable secret; a non-service ACL still warns.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn service_acl_is_inspected_on_the_open_credential_descriptor() {
+        let file = file_with_mode(0o644);
+        let uid = me().uid;
+        let mut acl = vec![2, 0, 0, 0];
+        for (tag, perm, id) in [
+            (1_u16, 4_u16, u32::MAX),
+            (2, 4, uid),
+            (4, 4, u32::MAX),
+            (16, 4, u32::MAX),
+            (32, 4, u32::MAX),
+        ] {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&perm.to_le_bytes());
+            acl.extend_from_slice(&id.to_le_bytes());
+        }
+        rustix::fs::setxattr(
+            file.path(),
+            c"system.posix_acl_access",
+            &acl,
+            rustix::fs::XattrFlags::empty(),
+        )
+        .unwrap();
+        let Verdict::Warn(message) = verdict(file.path(), CredentialKind::Secret, me()) else {
+            panic!("a world-readable secret must still draw a warning");
+        };
+        assert!(
+            message.contains("readable by every local user"),
+            "{message}"
+        );
+    }
+
     fn me() -> DaemonIdentity {
         DaemonIdentity::current()
     }

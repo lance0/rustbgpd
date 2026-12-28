@@ -1616,6 +1616,32 @@ async fn full_rib_channel_parks_session_and_never_drops_routes() {
     assert!((blocked - 1.0).abs() < f64::EPSILON, "got {blocked}");
 }
 
+/// RFC 7854 section 4.9: Peer Down reason 3 carries the NOTIFICATION that
+/// the peer sent.
+#[tokio::test]
+async fn a_received_notification_is_in_the_bmp_peer_down() {
+    let (mut session, _rib_rx, mut bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    while bmp_rx.try_recv().is_ok() {}
+    let received = rustbgpd_wire::encode_message(&Message::Notification(NotificationMessage::new(
+        NotificationCode::Cease,
+        cease_subcode::ADMINISTRATIVE_SHUTDOWN,
+        Bytes::from_static(b"\x03bye"),
+    )))
+    .unwrap();
+    session.read_buf.buf.extend_from_slice(&received);
+    session.process_read_buffer().await;
+    match bmp_rx.try_recv() {
+        Ok(BmpEvent::PeerDown {
+            reason: PeerDownReason::RemoteNotification(pdu),
+            ..
+        }) => assert_eq!(pdu, received),
+        other => panic!("expected a Peer Down with the NOTIFICATION, got {other:?}"),
+    }
+}
+
 /// ADR-0078 rule 3: a hold-timer expiry with an unprocessed COMPLETE
 /// frame already in the read buffer re-arms instead of expiring — we
 /// were the bottleneck, not the peer. The buffered bytes are a full
@@ -2628,4 +2654,90 @@ async fn failed_dial_after_notification_still_shows_its_error() {
         "failed dial did not record its own error: {}",
         session.last_error
     );
+}
+
+/// Without an OPEN on the wire the peer never answers, so the connection is
+/// closed at once and dialed again.
+#[tokio::test]
+async fn a_connection_whose_open_cannot_be_sent_is_retried() {
+    let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+    let (client, _peer) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    session.writer_priority_tx = None;
+    session.drive_fsm(Event::ManualStart).await;
+    assert_eq!(session.fsm.state(), SessionState::Active);
+    assert!(session.read_half.is_none());
+    assert!(session.timers.connect_retry.is_some());
+}
+
+/// Writer room that appears after the budget does not extend a close, and
+/// updates queued behind a running outbound replay stay behind it.
+#[tokio::test(start_paused = true)]
+async fn close_drain_sends_nothing_past_its_budget_or_past_a_replay() {
+    use std::task::{Context, Poll, Waker};
+
+    let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+    enter_test_fsm_established(&mut session);
+    session.negotiated = Some(Arc::new(negotiated_session(65002, false)));
+    let (priority, _priority_rx) = mpsc::unbounded_channel();
+    session.writer_priority_tx = Some(priority);
+    let (bulk, mut frames) = mpsc::channel(1);
+    bulk.try_send(Bytes::new()).unwrap();
+    session.writer_bulk_tx = Some(bulk);
+    let update = OutboundRouteUpdate {
+        exact_export_snapshot: Some(session.publish_export_profile()),
+        announce: vec![make_route(100)].into(),
+        next_hop_override: vec![None].into(),
+        ..OutboundRouteUpdate::default()
+    };
+    session.outbound_tx.try_send(update).unwrap();
+    {
+        let mut drain = std::pin::pin!(session.drain_outbound_before_close());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(drain.as_mut().poll(&mut cx).is_pending());
+        assert!(drain.as_mut().poll(&mut cx).is_pending());
+        tokio::time::advance(writer::CLOSE_FLUSH_BUDGET + Duration::from_millis(1)).await;
+        assert!(frames.try_recv().is_ok_and(|frame| frame.is_empty()));
+        assert!(matches!(drain.as_mut().poll(&mut cx), Poll::Ready(false)));
+    }
+    assert!(session.pending_outbound.is_some(), "the route still waited");
+    assert!(
+        frames.try_recv().is_err(),
+        "nothing is sent past the budget"
+    );
+
+    session.pending_outbound = None;
+    let (token, _enrolled) = rustbgpd_bmp::BmpReplay::new(Duration::from_mins(1));
+    let mut replay = super::replay::pending(&session, token);
+    replay.target = Some(u64::MAX);
+    session.pending_replay = Some(replay);
+    session
+        .outbound_tx
+        .try_send(OutboundRouteUpdate::default())
+        .unwrap();
+    assert!(!session.drain_outbound_before_close().await);
+    assert!(!session.outbound_rx.is_empty(), "the replay is unfinished");
+}
+
+/// While reads wait for the acknowledgement of our OPEN, only this check can
+/// see that the peer has closed the connection.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_peer_close_before_the_open_is_acknowledged_ends_the_connection() {
+    let (mut session, _rib) = make_test_session_with_rib(65001, 65002);
+    let (client, peer) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    let snapshot =
+        crate::socket_opts::tcp_ack_snapshot(session.read_half.as_ref().unwrap().as_ref()).unwrap();
+    session.arm_gtsm_open_ack_gate(snapshot.bytes_acked, 100);
+    drop(peer);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while session.gtsm_read_gated() {
+            session.poll_gtsm_open_ack_gate().await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the closed peer ends the wait");
+    assert!(session.read_half.is_none());
 }

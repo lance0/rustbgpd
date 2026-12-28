@@ -377,6 +377,65 @@ async fn ending_the_displaced_writer_releases_its_proof_without_canceling_the_su
     assert_eq!(b.markers, 1);
 }
 
+/// A fleet whose first member's policy writer was displaced by session 2, so
+/// that its proof is parked.
+fn displaced_writer() -> (BatchedPcbFleet, PeerId, Output) {
+    let (mut fleet, [mut a, _]) = seed(0, false);
+    let peer = fleet.members[0];
+    let next = allow_except(Prefix::V4(fleet.shared_prefix));
+    replace(&mut fleet.manager, &fleet.members[3..], &next);
+    let _waiter = arm(&mut fleet);
+    replace(&mut fleet.manager, &[peer], &next);
+    a.read(&mut fleet.receivers[0]);
+    let m = &mut fleet.manager;
+    m.owe_eor(peer, FAMILY);
+    m.pending_refresh.entry(peer).or_default().insert(FAMILY);
+    m.pending_refresh_suppress_eor.insert((peer, FAMILY));
+    let (up, output) = session(peer, 2, &[FAMILY], Some(community_chain(OLD)));
+    m.handle_update(up);
+    assert!(m.pending_group_admitted.parked_policy_proof(peer, 0));
+    (fleet, peer, output)
+}
+
+/// A displaced policy writer's proof is released when its neighbor is deleted
+/// or when a new session takes its ID.
+#[tokio::test(start_paused = true)]
+async fn a_displaced_policy_proof_ends_with_its_session() {
+    for deleted in [true, false] {
+        let (mut fleet, peer, _output) = displaced_writer();
+        let m = &mut fleet.manager;
+        let bytes = m.pending_group_admitted.bytes();
+        let (reused, _new) = session(peer, 0, &[FAMILY], Some(community_chain(OLD)));
+        m.handle_update(if deleted {
+            RibUpdate::PeerDeleted {
+                peer,
+                label: None,
+                keep_series: false,
+            }
+        } else {
+            reused
+        });
+        assert!(!m.pending_group_admitted.parked_policy_proof(peer, 0));
+        assert!(!deleted || m.pending_group_admitted.bytes() < bytes);
+    }
+}
+
+/// When the session that displaced it ends, a policy writer has its owed
+/// End-of-RIB and refresh back.
+#[tokio::test(start_paused = true)]
+async fn a_restored_policy_writer_has_its_owed_markers_back() {
+    let (mut fleet, peer, _output) = displaced_writer();
+    let m = &mut fleet.manager;
+    m.handle_update(RibUpdate::PeerDown {
+        peer,
+        session_id: 2,
+    });
+    assert!(!m.pending_group_admitted.parked_policy_proof(peer, 0));
+    assert!(m.selection_deferred_refresh[&FAMILY].contains(&peer));
+    assert!(m.pending_refresh_suppress_eor.contains(&(peer, FAMILY)));
+    assert!(m.eor.owes(peer, FAMILY));
+}
+
 #[tokio::test(start_paused = true)]
 async fn collision_survivor_receives_its_table_and_marker_after_release_on_the_other_session() {
     Box::pin(collision_failback(false, false)).await;

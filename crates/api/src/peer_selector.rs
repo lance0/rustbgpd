@@ -387,6 +387,19 @@ mod tests {
     }
 
     #[test]
+    fn scoped_link_local_rejects_a_conflicting_or_missing_scope() {
+        assert_eq!(scoped_link_local("fe80::1%eth0", "eth1"), None);
+        assert_eq!(scoped_link_local("fe80::1", ""), None);
+        assert_eq!(
+            scoped_link_local("fe80::1%eth0", ""),
+            Some(PeerKey::new(
+                "fe80::1".parse().unwrap(),
+                Some("eth0".into())
+            ))
+        );
+    }
+
+    #[test]
     fn scope_is_part_of_the_page_identity() {
         let eth0 = PeerKey::new("fe80::1".parse().unwrap(), Some("eth0".to_string()));
         let eth1 = PeerKey::new("fe80::1".parse().unwrap(), Some("eth1".to_string()));

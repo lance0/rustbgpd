@@ -422,3 +422,22 @@ export_policy_chain = ["nh"]
         assert_eq!(warned, warns);
     }
 }
+
+#[test]
+fn an_inline_export_next_hop_is_refused_for_a_labeled_family() {
+    let error = load(
+        UNUSED_RPOL,
+        r#"
+[[neighbors]]
+address = "192.0.2.1"
+remote_asn = 65002
+families = ["ipv4_unicast", "ipv4_labeled_unicast"]
+export_policy = [{ action = "permit", prefix = "0.0.0.0/0", le = 32, set_next_hop = "self" }]
+"#,
+    )
+    .expect_err("an inline policy is checked like a named one");
+    assert!(
+        error.contains("inline export_policy") && error.contains("ipv4_labeled_unicast"),
+        "{error}"
+    );
+}

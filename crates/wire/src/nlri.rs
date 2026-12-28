@@ -179,15 +179,18 @@ pub(crate) fn try_encode_ipv4_entries(
     add_path: bool,
     buf: &mut Vec<u8>,
 ) -> Result<(), crate::error::EncodeError> {
-    let start_len = buf.len();
+    // Check every length first, so the loop below cannot fail part way.
+    if let Some(bad) = entries.iter().find(|entry| entry.prefix.len > 32) {
+        return try_encode_ipv4_prefix(bad.prefix, buf);
+    }
+    buf.reserve(entries.len() * if add_path { 9 } else { 5 });
     for entry in entries {
         if add_path {
             buf.extend_from_slice(&entry.path_id.to_be_bytes());
         }
-        if let Err(err) = try_encode_ipv4_prefix(entry.prefix, buf) {
-            buf.truncate(start_len);
-            return Err(err);
-        }
+        buf.push(entry.prefix.len);
+        let byte_count = usize::from(entry.prefix.len.div_ceil(8));
+        buf.extend_from_slice(&entry.prefix.addr.octets()[..byte_count]);
     }
     Ok(())
 }
@@ -591,6 +594,35 @@ mod proofs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bad_ipv4_length_anywhere_leaves_the_buffer_as_it_was() {
+        let good = Ipv4NlriEntry {
+            path_id: 7,
+            prefix: Ipv4Prefix::new(Ipv4Addr::new(10, 1, 2, 0), 24),
+        };
+        for add_path in [false, true] {
+            for (at, len) in [(0, 33), (1, 33), (2, 33), (2, 255)] {
+                let mut entries = [good; 3];
+                entries[at].prefix.len = len;
+                let mut buf = vec![0xCA, 0xFE];
+                let error = try_encode_ipv4_entries(&entries, add_path, &mut buf).unwrap_err();
+                assert_eq!(
+                    error,
+                    crate::error::EncodeError::ValueOutOfRange {
+                        field: "IPv4 prefix length",
+                        value: len.to_string(),
+                    }
+                );
+                assert_eq!(buf, [0xCA, 0xFE], "add_path={add_path} at={at}");
+            }
+            let mut two_bad = [good; 3];
+            two_bad[1].prefix.len = 40;
+            two_bad[2].prefix.len = 50;
+            let error = try_encode_ipv4_entries(&two_bad, add_path, &mut Vec::new()).unwrap_err();
+            assert!(error.to_string().contains("40"), "{error}");
+        }
+    }
 
     #[test]
     fn decode_nlri_entries_has_the_expected_values_and_errors() {

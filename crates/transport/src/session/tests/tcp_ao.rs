@@ -1458,3 +1458,364 @@ async fn aborting_session_aborts_inflight_connect_task_on_drop() {
         .expect("connect task must be aborted promptly when its PeerSession drops")
         .expect("drop signal must fire when connect task is aborted");
 }
+
+fn assert_tcp_ao_refused(result: &Result<(), PeerCommandError>, reason: &str) {
+    assert!(
+        matches!(result, Err(PeerCommandError::CommandFailed(message)) if message.contains(reason)),
+        "expected a refusal containing {reason:?}, got {result:?}"
+    );
+}
+
+/// The generation, keyring and key list (send ID, receive ID, preferred,
+/// deprecated) a refused command must not change.
+type TcpAoRotationState = (
+    crate::TcpAoRotationGeneration,
+    Option<crate::TcpAoKeyring>,
+    Vec<(u8, u8, bool, bool)>,
+);
+
+fn tcp_ao_rotation_state(session: &PeerSession) -> TcpAoRotationState {
+    let keys = session.tcp_ao_key_metadata.iter();
+    (
+        session.tcp_ao_generation,
+        session.config.tcp_ao.clone(),
+        keys.map(|key| (key.send_id, key.recv_id, key.preferred, key.deprecated))
+            .collect(),
+    )
+}
+
+fn static_owner(session: &PeerSession, keyring: &crate::TcpAoKeyring) -> crate::TcpAoRotationOwner {
+    crate::TcpAoRotationOwner {
+        owner: crate::TcpAoListenerOwnerKind::Static,
+        peer: session.config.remote_addr.ip(),
+        prefix_len: 32,
+        keyring: keyring.clone(),
+    }
+}
+
+fn selected_static_owner(peer: IpAddr, prefix_len: u8) -> crate::listener::TcpAoSelectedOwner {
+    crate::listener::TcpAoSelectedOwner {
+        owner: crate::TcpAoListenerOwnerKind::Static,
+        peer,
+        prefix_len,
+    }
+}
+
+fn pending_connect() -> tokio::task::JoinHandle<ConnectResult> {
+    tokio::spawn(std::future::pending())
+}
+
+#[tokio::test]
+async fn refused_tcp_ao_selection_names_its_reason_and_changes_nothing() {
+    type Edit = fn(&mut PeerSession, &mut crate::TcpAoSessionSelection);
+    let cases: [(&str, bool, Edit); 10] = [
+        ("on an unprotected session", false, |session, _| {
+            session.tcp_ao_protected = false;
+        }),
+        ("connect attempt is in flight", false, |session, _| {
+            session.connect_task = Some(pending_connect());
+        }),
+        (
+            "not the immediate applied successor",
+            false,
+            |_, desired| {
+                desired.generation = crate::TcpAoRotationGeneration::new(3).unwrap();
+            },
+        ),
+        (
+            "changed its immutable session candidate",
+            false,
+            |session, desired| {
+                session.tcp_ao_pending_selection = Some(desired.clone());
+                desired.active_keyring.as_mut().unwrap().0[1].preferred = false;
+            },
+        ),
+        (
+            "changed the explicit selected owner",
+            false,
+            |session, desired| {
+                session.tcp_ao_accept_only_session = true;
+                session.tcp_ao_stream_was_accepted = true;
+                session.tcp_ao_selected_owner =
+                    Some(selected_static_owner(session.config.remote_addr.ip(), 32));
+                desired.accepted_selected_owner =
+                    Some(selected_static_owner("192.0.2.10".parse().unwrap(), 32));
+            },
+        ),
+        (
+            "not unique in the complete owner union",
+            false,
+            |session, desired| {
+                session.tcp_ao_accept_only_session = true;
+                desired.accepted_selected_owner =
+                    Some(selected_static_owner("192.0.2.10".parse().unwrap(), 32));
+            },
+        ),
+        (
+            "may not add or remove an installed MKT",
+            true,
+            |session, _| {
+                session.tcp_ao_key_metadata.pop();
+            },
+        ),
+        ("not an exact unchanged owner union", true, |session, _| {
+            session.tcp_ao_key_metadata[0].send_id = 99;
+        }),
+        ("may not undeprecate an MKT", true, |_, desired| {
+            desired.active_keyring.as_mut().unwrap().0[0].deprecated = false;
+        }),
+        (
+            "may not add, remove, reorder, or redefine an MKT",
+            false,
+            |_, desired| {
+                desired.active_keyring.as_mut().unwrap().0.remove(0);
+            },
+        ),
+    ];
+    for (reason, connected, edit) in cases {
+        let (mut session, _) = tcp_ao_deletion_test_fixture();
+        if connected {
+            install_test_tcp_stream(&mut session).await;
+        }
+        let mut desired = selection_of(&session);
+        edit(&mut session, &mut desired);
+        let before = tcp_ao_rotation_state(&session);
+        let result = session
+            .apply_tcp_ao_selection_with(desired, |_, _, _, _| {
+                panic!("{reason}: a refused selection must not reach the socket")
+            })
+            .await;
+        assert_tcp_ao_refused(&result, reason);
+        assert_eq!(tcp_ao_rotation_state(&session), before, "{reason}");
+    }
+}
+
+/// The old key is deprecated, and the generation committed, only after the
+/// peer has used the successor.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn tcp_ao_selection_commits_only_after_the_peer_used_the_successor() {
+    use crate::socket_opts::{
+        TcpAoRnextApplied, TcpAoSuccessorBaseline, TcpAoSuccessorObservationError,
+    };
+
+    async fn commit(
+        session: &mut PeerSession,
+        desired: &crate::TcpAoSessionSelection,
+    ) -> Result<(), PeerCommandError> {
+        let (reply, mut done) = oneshot::channel();
+        let _ = session
+            .handle_command(PeerCommand::CommitTcpAoSelection {
+                desired: Box::new(desired.clone()),
+                reply,
+            })
+            .await;
+        done.try_recv().expect("commit answers inline")
+    }
+
+    let (mut session, _deletion, _rib, _peer) = connected_tcp_ao_session().await;
+    let desired = selection_of(&session);
+    let ring = session.config.tcp_ao.as_mut().unwrap();
+    (ring.0[0].preferred, ring.0[0].deprecated) = (true, false);
+    ring.0[1].preferred = false;
+    session.tcp_ao_key_metadata = super::tcp_ao_key_metadata(&session.config, None, None);
+    session
+        .apply_tcp_ao_selection_with(desired.clone(), |_, _, _, _| {
+            Ok(TcpAoRnextApplied {
+                snapshot: tcp_ao_snapshot(5, 1),
+                successor_baseline: TcpAoSuccessorBaseline {
+                    pkt_good: 5,
+                    pkt_bad: 1,
+                },
+            })
+        })
+        .await
+        .unwrap();
+    let staged = tcp_ao_rotation_state(&session);
+    assert_eq!(staged.0, crate::TcpAoRotationGeneration::STARTUP);
+    assert_eq!(staged.2, [(1, 11, false, false), (2, 12, true, false)]);
+
+    let mut other = desired.clone();
+    other.generation = crate::TcpAoRotationGeneration::new(3).unwrap();
+    assert_tcp_ao_refused(
+        &session.observe_tcp_ao_selection_with(&other, |_, _, _, _, _| {
+            panic!("another candidate must not be observed")
+        }),
+        "lacks its identical retained selection",
+    );
+    assert_tcp_ao_refused(
+        &commit(&mut session, &desired).await,
+        "lacks cohort observation proof",
+    );
+    let waiting = session.observe_tcp_ao_selection_with(&desired, |_, _, _, _, baseline| {
+        assert_eq!(
+            (baseline.pkt_good, baseline.pkt_bad),
+            (5, 1),
+            "traffic from before the selection is not proof"
+        );
+        Err(TcpAoSuccessorObservationError::AwaitingPeer(
+            "not used yet".into(),
+        ))
+    });
+    assert!(matches!(
+        waiting,
+        Err(PeerCommandError::TcpAoAwaitingPeer(_))
+    ));
+    assert_tcp_ao_refused(
+        &commit(&mut session, &desired).await,
+        "lacks cohort observation proof",
+    );
+    assert_eq!(tcp_ao_rotation_state(&session), staged);
+
+    session
+        .observe_tcp_ao_selection_with(&desired, |_, _, _, _, _| Ok(tcp_ao_snapshot(9, 1)))
+        .unwrap();
+    commit(&mut session, &desired).await.unwrap();
+    let committed = tcp_ao_rotation_state(&session);
+    assert_eq!(committed.0, desired.generation);
+    assert_eq!(committed.1, desired.active_keyring);
+    assert_eq!(committed.2, [(1, 11, false, true), (2, 12, true, false)]);
+    assert!(session.tcp_ao_pending_selection.is_none());
+}
+
+#[tokio::test]
+async fn refused_tcp_ao_deletion_names_its_reason_and_changes_nothing() {
+    type Edit = fn(&mut PeerSession, &mut crate::TcpAoSessionDeletion);
+    let cases: [(&str, bool, Edit); 11] = [
+        ("on an unprotected session", false, |session, _| {
+            session.tcp_ao_protected = false;
+        }),
+        ("connect attempt is in flight", false, |session, _| {
+            session.connect_task = Some(pending_connect());
+        }),
+        (
+            "cannot overlap an uncommitted successor selection",
+            false,
+            |session, _| {
+                session.tcp_ao_pending_selection = Some(selection_of(session));
+            },
+        ),
+        (
+            "not the immediate applied successor",
+            false,
+            |_, deletion| {
+                deletion.generation = crate::TcpAoRotationGeneration::new(3).unwrap();
+                deletion.desired.generation = deletion.generation;
+            },
+        ),
+        (
+            "may not add or remove a protected owner",
+            false,
+            |_, deletion| deletion.desired.active_keyring = None,
+        ),
+        (
+            "requires a nonempty survivor keyring",
+            false,
+            |_, deletion| {
+                deletion.desired.active_keyring = Some(crate::TcpAoKeyring(Vec::new()));
+            },
+        ),
+        (
+            "reorders, redefines, duplicates, or adds an MKT",
+            false,
+            |_, deletion| {
+                let mut ring = deletion.current.active_keyring.clone().unwrap();
+                ring.0.reverse();
+                deletion.desired.active_keyring = Some(ring);
+            },
+        ),
+        (
+            "may not remove or change the selected MKT",
+            false,
+            |_, deletion| {
+                let mut ring = deletion.current.active_keyring.clone().unwrap();
+                ring.0.pop();
+                deletion.desired.active_keyring = Some(ring);
+            },
+        ),
+        ("may remove only deprecated MKTs", false, |_, deletion| {
+            deletion.current.active_keyring.as_mut().unwrap().0[0].deprecated = false;
+        }),
+        (
+            "does not equal the deletion generation inventory",
+            true,
+            |session, _| session.tcp_ao_key_metadata.truncate(1),
+        ),
+        (
+            "changed the accepted socket's selected owner",
+            false,
+            |session, deletion| {
+                session.tcp_ao_stream_was_accepted = true;
+                for generation in [&mut deletion.current, &mut deletion.desired] {
+                    let ring = generation.active_keyring.as_ref().unwrap();
+                    generation.accepted_owners = vec![static_owner(session, ring)].into();
+                }
+                session.tcp_ao_selected_owner =
+                    Some(selected_static_owner(session.config.remote_addr.ip(), 24));
+            },
+        ),
+    ];
+    for (reason, connected, edit) in cases {
+        let (mut session, mut deletion) = tcp_ao_deletion_test_fixture();
+        if connected {
+            install_test_tcp_stream(&mut session).await;
+        }
+        edit(&mut session, &mut deletion);
+        let before = tcp_ao_rotation_state(&session);
+        let result = session
+            .apply_tcp_ao_delete_with(&deletion, |_, _, _, _| {
+                panic!("{reason}: a refused deletion must not reach the socket")
+            })
+            .await;
+        assert_tcp_ao_refused(&result, reason);
+        assert_eq!(tcp_ao_rotation_state(&session), before, "{reason}");
+    }
+}
+
+/// Once the new key is on the socket, the session must know it: the next
+/// rotation step compares this list with its own.
+#[tokio::test]
+async fn an_added_tcp_ao_key_joins_the_sessions_key_list() {
+    let (mut session, _deletion, _rib, _peer) = connected_tcp_ao_session().await;
+    let desired = add_only_of(&session);
+    session
+        .apply_tcp_ao_add_only_with(desired.clone(), |_, current, desired, _| {
+            assert_eq!(current[0].keyring.0.len(), 2);
+            assert_eq!(desired[0].keyring.0.len(), 3);
+            Ok(Some(tcp_ao_snapshot(11, 2)))
+        })
+        .await
+        .unwrap();
+    let (generation, keyring, keys) = tcp_ao_rotation_state(&session);
+    assert_eq!(generation, desired.generation);
+    assert_eq!(keyring, desired.active_keyring);
+    assert_eq!(keys.len(), 3);
+    assert_eq!(keys[2], (3, 13, false, false));
+}
+
+#[tokio::test]
+async fn refused_tcp_ao_add_only_changes_nothing() {
+    for reason in [
+        "on an unprotected session",
+        "would remove or redefine an installed MKT",
+    ] {
+        let (mut session, _deletion, _rib, _peer) = connected_tcp_ao_session().await;
+        let mut desired = add_only_of(&session);
+        if reason.contains("unprotected") {
+            session.tcp_ao_protected = false;
+        } else {
+            session.tcp_ao_stream_was_accepted = true;
+            let mut ring = desired.active_keyring.clone().unwrap();
+            ring.0.remove(0);
+            desired.accepted_owners = vec![static_owner(&session, &ring)].into();
+        }
+        let before = tcp_ao_rotation_state(&session);
+        let result = session
+            .apply_tcp_ao_add_only_with(desired, |_, _, _, _| {
+                panic!("{reason}: a refused generation must not reach the socket")
+            })
+            .await;
+        assert_tcp_ao_refused(&result, reason);
+        assert_eq!(tcp_ao_rotation_state(&session), before, "{reason}");
+    }
+}

@@ -668,3 +668,24 @@ async fn committed_candidate_keeps_retrying_after_losing_its_connection() {
         RibUpdate::PeerUp { session_id: 2, .. }
     ));
 }
+
+/// Only a connection that waits for the collision verdict can be promoted,
+/// and a promotion that is asked for twice keeps its claim.
+#[tokio::test]
+async fn only_a_waiting_candidate_can_be_claimed_for_promotion() {
+    let (mut primary, _rib) =
+        make_test_session_with_metrics_and_identity(BgpMetrics::new(), SessionIdentity::primary(1));
+    assert!(!claim(&mut primary).await);
+    assert!(matches!(
+        primary.collision_hold,
+        fsm::CollisionHold::Released
+    ));
+
+    let (mut candidate, _rib, _remote) = candidate_waiting_for_verdict().await;
+    assert!(claim(&mut candidate).await);
+    assert!(claim(&mut candidate).await);
+    assert!(matches!(
+        candidate.collision_hold,
+        fsm::CollisionHold::Claimed(_)
+    ));
+}
