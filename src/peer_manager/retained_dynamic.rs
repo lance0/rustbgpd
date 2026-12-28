@@ -408,6 +408,7 @@ impl PeerManager {
     /// for the last one is purged and its identity released, as for a
     /// deleted neighbor. The live neighbor keeps the slot.
     pub(super) fn retained_dynamic_open_from(&mut self, peer: &PeerKey, peer_asn: u32) {
+        let live = self.rib_peer_of(peer);
         let Some(retained) = self
             .retained_dynamic
             .get_mut(peer)
@@ -415,7 +416,11 @@ impl PeerManager {
         else {
             return;
         };
-        if retained.remote_asn == peer_asn {
+        // A live session on the retained handle keeps it. The recorded AS is
+        // still the range's wildcard if the old session ended before its OPEN
+        // was handled here.
+        if retained.remote_asn == peer_asn || retained.slot.get() == Some(live) {
+            retained.remote_asn = peer_asn;
             // The same neighbor: its fresh counter block continues the old.
             if let Some(live) = self.neighbor_counters.get(peer) {
                 live.absorb(&retained.counters);

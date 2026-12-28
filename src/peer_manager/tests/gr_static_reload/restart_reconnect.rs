@@ -47,22 +47,37 @@ pub(super) async fn accept_reconnect(mgr: &mut PeerManager) -> TcpStream {
 /// session id.
 async fn reconnect_with(mgr: &mut PeerManager, open: OpenMessage) -> (TcpStream, u64) {
     let mut client = accept_reconnect(mgr).await;
-    let candidate = mgr.peers[&key(SOURCE)]
+    let candidate = pending_reconnect(mgr);
+    let notice = answer_open(mgr, &mut client, candidate, open).await;
+    mgr.handle_session_notification(notice).await;
+    (client, candidate)
+}
+
+/// The session id of the source's collision candidate.
+fn pending_reconnect(mgr: &PeerManager) -> u64 {
+    mgr.peers[&key(SOURCE)]
         .pending_inbound
         .as_ref()
         .map(|pending| pending.session_id)
-        .expect("a graceful-restart peer's reconnect becomes a collision candidate");
+        .expect("a graceful-restart peer's reconnect becomes a collision candidate")
+}
+
+/// Answer the candidate's OPEN with `open`. Returns the candidate's
+/// `OpenReceived`, which the manager has not handled yet.
+async fn answer_open(
+    mgr: &mut PeerManager,
+    client: &mut TcpStream,
+    candidate: u64,
+    open: OpenMessage,
+) -> SessionNotification {
     let mut buf = BytesMut::new();
     assert!(matches!(
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            read_bgp_message(&mut client, &mut buf)
-        )
-        .await
-        .expect("the candidate sends its OPEN"),
+        tokio::time::timeout(Duration::from_secs(5), read_bgp_message(client, &mut buf))
+            .await
+            .expect("the candidate sends its OPEN"),
         Message::Open(_)
     ));
-    send_bgp_message(&mut client, &Message::Open(open)).await;
+    send_bgp_message(client, &Message::Open(open)).await;
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let notice = mgr
@@ -70,19 +85,17 @@ async fn reconnect_with(mgr: &mut PeerManager, open: OpenMessage) -> (TcpStream,
                 .recv()
                 .await
                 .expect("the session notification channel stays open");
-            let candidate_open = matches!(
+            if matches!(
                 &notice,
                 SessionNotification::OpenReceived { session_id, .. } if *session_id == candidate
-            );
-            mgr.handle_session_notification(notice).await;
-            if candidate_open {
-                return;
+            ) {
+                return notice;
             }
+            mgr.handle_session_notification(notice).await;
         }
     })
     .await
-    .expect("the candidate reports the peer's OPEN");
-    (client, candidate)
+    .expect("the candidate reports the peer's OPEN")
 }
 
 /// Read `stream` to its end. Returns the BGP messages that arrived first,
@@ -189,6 +202,190 @@ async fn graceful_restart_reconnect_replaces_the_established_session() {
     assert_ne!(old_session, candidate);
     fixture.rib_task.abort();
     assert_session_rows(&mut fixture.mgr, 2).await;
+}
+
+/// The peer restarted, connected again, and lost that connection too before
+/// its OPEN. Its next connection replaces the silent one, and the old session
+/// ends only with the OPEN on it.
+#[tokio::test]
+async fn a_newer_reconnect_replaces_a_silent_one() {
+    let (mut fixture, mut old) =
+        established_source(make_config(SOURCE, SOURCE_ASN), graceful_open(SOURCE_ASN)).await;
+    let mgr = &mut fixture.mgr;
+    let old_session = mgr.peers[&key(SOURCE)].session_id();
+
+    let mut silent = accept_reconnect(mgr).await;
+    let silent_id = pending_reconnect(mgr);
+    let mut new = accept_reconnect(mgr).await;
+    let new_id = pending_reconnect(mgr);
+
+    assert_ne!(new_id, silent_id, "the silent connection gives way");
+    let mut buf = BytesMut::new();
+    assert!(matches!(
+        read_bgp_message(&mut silent, &mut buf).await,
+        Message::Open(_)
+    ));
+    super::super::collision::expect_cease(&mut silent, &mut buf, 7, &[]).await;
+    assert_eq!(mgr.peers[&key(SOURCE)].session_id(), old_session);
+    assert!(mgr.peers[&key(SOURCE)].handle().is_established());
+    assert_eq!(mgr.peer_key_for_session(silent_id), None);
+    assert!(mgr.retiring_sessions.is_empty());
+    let retention = peer_retention(&fixture.rib_tx, fixture.source_peer).await;
+    assert_eq!(retention.stale_routes, 0);
+    assert_eq!(loc_rib_count(&fixture.rib_tx).await, 1);
+
+    let notice = answer_open(mgr, &mut new, new_id, restarting_open()).await;
+    assert_eq!(mgr.peers[&key(SOURCE)].session_id(), old_session);
+    mgr.handle_session_notification(notice).await;
+    assert_eq!(mgr.peers[&key(SOURCE)].session_id(), new_id);
+    let sent = read_to_close(&mut old).await;
+    assert!(
+        !sent.iter().any(|m| matches!(m, Message::Notification(_))),
+        "the old connection closes without a NOTIFICATION: {sent:?}"
+    );
+    let retention = await_retention(&fixture.rib_tx, fixture.source_peer, 1).await;
+    assert_restart_timer(&retention);
+
+    send_bgp_message(&mut new, &Message::Keepalive).await;
+    await_source_established(&mut fixture.mgr).await;
+    send_bgp_message(&mut new, &peer_update([198, 51, 100, 0], None)).await;
+    send_bgp_message(&mut new, &end_of_rib()).await;
+    await_retention(&fixture.rib_tx, fixture.source_peer, 0).await;
+    await_loc_rib_count(&fixture.rib_tx, 1).await;
+    fixture.observer.drain();
+    assert!(!fixture.observer.withdrawn.contains(&prefix()));
+    fixture.rib_task.abort();
+    assert_session_rows(&mut fixture.mgr, 2).await;
+}
+
+/// The peer closed its silent connection and connected again at once. The
+/// candidate has seen the close, and the manager has yet to handle that. The
+/// newer connection takes its place.
+#[tokio::test]
+async fn a_newer_reconnect_replaces_one_that_just_ended() {
+    let (mut fixture, _old) =
+        established_source(make_config(SOURCE, SOURCE_ASN), graceful_open(SOURCE_ASN)).await;
+    let mgr = &mut fixture.mgr;
+    let first = accept_reconnect(mgr).await;
+    let first_id = pending_reconnect(mgr);
+    let commands = mgr.peers[&key(SOURCE)]
+        .pending_inbound
+        .as_ref()
+        .unwrap()
+        .handle
+        .commands_sender();
+    drop(first);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while PeerHandle::query_state_with(commands.clone(), Duration::from_secs(1))
+            .await
+            .is_none_or(|state| state.fsm_state != SessionState::Idle)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the candidate sees its connection close");
+
+    let _newer = accept_reconnect(mgr).await;
+
+    assert_ne!(pending_reconnect(mgr), first_id);
+    assert!(mgr.peers[&key(SOURCE)].handle().is_established());
+    assert_eq!(mgr.peer_key_for_session(first_id), None);
+    fixture.rib_task.abort();
+}
+
+/// The candidate has the peer's OPEN, and the manager has yet to handle it.
+/// A newer connection does not replace it, and the OPEN then ends the old
+/// session.
+#[tokio::test]
+async fn a_newer_reconnect_does_not_replace_one_with_a_waiting_open() {
+    let (mut fixture, _old) =
+        established_source(make_config(SOURCE, SOURCE_ASN), graceful_open(SOURCE_ASN)).await;
+    let mgr = &mut fixture.mgr;
+    let mut first = accept_reconnect(mgr).await;
+    let first_id = pending_reconnect(mgr);
+    let notice = answer_open(mgr, &mut first, first_id, restarting_open()).await;
+
+    let mut newer = accept_reconnect(mgr).await;
+
+    assert_eq!(pending_reconnect(mgr), first_id);
+    assert_eq!(read_to_close(&mut newer).await, []);
+    mgr.handle_session_notification(notice).await;
+    assert_eq!(mgr.peers[&key(SOURCE)].session_id(), first_id);
+    await_retention(&fixture.rib_tx, fixture.source_peer, 1).await;
+    send_bgp_message(&mut first, &Message::Keepalive).await;
+    await_source_established(&mut fixture.mgr).await;
+    fixture.rib_task.abort();
+}
+
+/// A candidate that does not say whether it has an OPEN stays, and the accept
+/// waits for one state query only.
+#[tokio::test]
+async fn a_reconnect_that_does_not_answer_is_not_replaced() {
+    let (mut fixture, _old) =
+        established_source(make_config(SOURCE, SOURCE_ASN), graceful_open(SOURCE_ASN)).await;
+    let mgr = &mut fixture.mgr;
+    let mut first = accept_reconnect(mgr).await;
+    let first_id = pending_reconnect(mgr);
+    // Its OPEN shows that the candidate has taken its start command.
+    assert!(matches!(
+        read_bgp_message(&mut first, &mut BytesMut::new()).await,
+        Message::Open(_)
+    ));
+    let commands = mgr.peers[&key(SOURCE)]
+        .pending_inbound
+        .as_ref()
+        .unwrap()
+        .handle
+        .commands_sender();
+    let _held = commands.try_reserve_many(commands.max_capacity()).unwrap();
+    let (server, mut newer) = super::super::inbound_admission::localhost_inbound_stream().await;
+
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    mgr.handle_inbound(server, sock(SOURCE), None, None).await;
+    let waited = started.elapsed();
+    tokio::time::resume();
+
+    assert!(
+        waited < 2 * super::super::super::PEER_QUERY_TIMEOUT,
+        "{waited:?}"
+    );
+    assert_eq!(pending_reconnect(mgr), first_id);
+    assert_eq!(read_to_close(&mut newer).await, []);
+    assert!(mgr.peers[&key(SOURCE)].handle().is_established());
+    fixture.rib_task.abort();
+}
+
+/// Closing the silent candidate handles the neighbor's waiting notices. A
+/// prefix-limit breach among them disables the neighbor, so the newer
+/// connection is closed too.
+#[tokio::test]
+async fn a_limit_breach_behind_a_silent_reconnect_refuses_the_newer_one() {
+    let (mut fixture, _old) =
+        established_source(make_config(SOURCE, SOURCE_ASN), graceful_open(SOURCE_ASN)).await;
+    let mgr = &mut fixture.mgr;
+    let _silent = accept_reconnect(mgr).await;
+    pending_reconnect(mgr);
+    mgr.session_notify_tx
+        .send(SessionNotification::MaxPrefixExceeded {
+            session_id: mgr.peers[&key(SOURCE)].session_id(),
+            role: rustbgpd_transport::SessionRole::Primary,
+            peer_addr: SOURCE,
+            count: 501,
+            bound: 500,
+            family: Some((Afi::Ipv4, Safi::Unicast)),
+            received: false,
+            path_limit: false,
+        })
+        .unwrap();
+
+    let mut newer = accept_reconnect(mgr).await;
+
+    assert!(!mgr.peers[&key(SOURCE)].enabled);
+    assert!(mgr.peers[&key(SOURCE)].pending_inbound.is_none());
+    assert_eq!(read_to_close(&mut newer).await, []);
+    fixture.rib_task.abort();
 }
 
 /// `sessions` establishments, each but the last followed by its one loss.

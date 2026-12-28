@@ -274,8 +274,8 @@ Accept ==
             ELSE IF ~s.m.on THEN Popped
             ELSE IF ~Alive(s, p) \/ Pri = "idle" THEN Do(Popped, <<Task("drain", 0, "", 0), Task("recheck", p, "", 0)>>)
             ELSE IF s.m.pend # 0
-            THEN (IF Pri = "up" \/ s.ses[s.m.pend].st # "sent" THEN Popped
-                  ELSE IF ~Rule("renew-candidate") THEN [Popped EXCEPT !.barred = TRUE]
+            THEN (IF (Pri = "up" /\ ~Admitted(s)) \/ s.ses[s.m.pend].st # "sent" THEN Popped
+                  ELSE IF ~Rule("renew-candidate") \/ (Pri = "up" /\ ~Rule("renew-reconnect")) THEN [Popped EXCEPT !.barred = TRUE]
                   ELSE LET y == DropCand(Popped) IN [y EXCEPT !.m.todo = Append(@, Task("beside", 0, Pri, 0))])
             ELSE IF Pri = "up" THEN (IF Admitted(s) THEN cand(TRUE) ELSE Popped)
             ELSE IF Pri = "conf" THEN Do(cand(FALSE), <<Task("resolve", 0, "dump", 0)>>)
@@ -283,7 +283,7 @@ Accept ==
 Beside ==   \* the new candidate, once the silent one is gone
     /\ Doing("beside")
     /\ LET n == New(s)
-           y == [Popped EXCEPT !.ses[n] = Spawn(s, "sent", "armed"), !.m.pend = n]
+           y == [Popped EXCEPT !.ses[n] = Spawn(s, "sent", "armed"), !.m.pend = n, !.m.rst = Top.k = "up"]
        IN Step("Beside", IF s.m.pri = 0 \/ s.m.pend # 0 THEN Popped
                          ELSE IF Top.k = "conf" THEN Do(y, <<Task("resolve", 0, "dump", 0)>>) ELSE y)
 Recheck ==   \* and the start of replace_with_inbound

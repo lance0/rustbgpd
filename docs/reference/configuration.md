@@ -4557,9 +4557,10 @@ peers — bypass the token bucket, so a flapping established peer cannot lock
 itself out of re-establishment (live dynamic peers remain bounded by one active
 session plus RFC 4271 collision handling). A retained dynamic-peer identity
 whose session has dropped re-enters through the dynamic-admission path and
-does spend tokens. (Separately from this limiter, a configured neighbor waiting
-out an escalated NOTIFICATION reconnect wait has its inbound connections held
-until the wait ends; see
+does spend tokens, and so does each connection that may replace an Established
+session after a graceful restart. (Separately from this limiter, a configured
+neighbor waiting out an escalated NOTIFICATION reconnect wait has its inbound
+connections held until the wait ends; see
 [operations.md](operations.md#debugging-a-session-that-wont-establish).)
 Sources matching no
 configuration at all are dropped by the existing unconfigured-source

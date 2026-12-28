@@ -24,7 +24,7 @@ It starts with an Established session whose routes are in the RIB.
 | `OneSpeaks` | Only the neighbor's primary session is ever Established, so at most one connection speaks for the neighbor. |
 | `KeepsEstablished` | A session that is Established is not closed as the loser of a collision (RFC 4271 §6.8). |
 | `KeepsPrimary` | The primary is not ended for a candidate whose connection was already gone when the manager claimed it. |
-| `TakesNewer` | A newer connection from the neighbor is not refused for an older one from the neighbor that is not Established: not with its own OPEN, and not at accept while the older one is a candidate without an OPEN. Nor is it refused with its own OPEN for a connection that we opened and that the neighbor has not answered in time. Beside an Established session such a candidate stays. |
+| `TakesNewer` | A newer connection from the neighbor is not refused for an older one from the neighbor that is not Established: not with its own OPEN, and not at accept while the older one is a candidate without an OPEN. The latter holds beside an Established session too. Nor is it refused with its own OPEN for a connection that we opened and that the neighbor has not answered in time. |
 | `WaitsForOpen` | A connection from the neighbor that is still exchanging OPENs is not ended for a newer one that has not sent its own. |
 | `Retained` | A takeover does not lose routes that the end of the old session should retain, including those it had received but not yet delivered. |
 | `NoReturn` | The registration never goes back to a session that another one replaced. |
@@ -54,17 +54,17 @@ All but `Settles` are invariants. The fields `dumped`, `barred`, `early`, `hollo
 
 | Run | Events | Distinct states |
 |---|---|---|
-| `configured-neighbor` | 3, of every kind | 652,230 |
-| `range-member` | 4, of every kind | 449,588 |
-| `full-mailbox` | 4: arriving and lost connections, a full RIB mailbox | 3,604,245 |
-| `late-answers` | 4: arriving and lost connections, answers that come too late | 1,911,183 |
+| `configured-neighbor` | 3, of every kind | 666,204 |
+| `range-member` | 4, of every kind | 505,548 |
+| `full-mailbox` | 4: arriving and lost connections, a full RIB mailbox | 3,844,551 |
+| `late-answers` | 4: arriving and lost connections, answers that come too late | 2,109,783 |
 | `configured-neighbor-settles`, `range-member-settles` | as the first two, for `Settles` | the same |
 
-Connecting, OPEN and KEEPALIVE are not events: the neighbor may do them at any time or never. The work that follows an event is not bounded. Up to five sessions exist in one trace, and a settings change happens at most once. The recipe fails if any action is never taken. Two more runs passed: a range member through 5 events of every kind (5,672,374 states), and a configured neighbor through 4 of arriving connections, disable, enable, settings changes and crashes (5,067,498).
+Connecting, OPEN and KEEPALIVE are not events: the neighbor may do them at any time or never. The work that follows an event is not bounded. Up to five sessions exist in one trace, and a settings change happens at most once. The recipe fails if any action is never taken. Two more runs passed: a range member through 5 events of every kind (6,348,794 states), and a configured neighbor through 4 of arriving connections, disable, enable, settings changes and crashes (5,309,048).
 
 ## Seeded defects
 
-Each run removes one or two rules through `Dropped` and must fail with the named property alone. The first sixteen were shipped bugs, or are the code before a fix:
+Each run removes one or two rules through `Dropped` and must fail with the named property alone. The first seventeen were shipped bugs, or are the code before a fix:
 
 | Rule removed | Violates |
 |---|---|
@@ -81,6 +81,7 @@ Each run removes one or two rules through `Dropped` and must fail with the named
 | A range member's session is taken over only under the settings it runs | `TakesEdit` |
 | Identifiers do not choose between two connections that the neighbor opened | `TakesNewer`, and `WaitsForOpen` for a range member |
 | A candidate without an OPEN gives way when the neighbor connects again | `TakesNewer` |
+| So does one beside an Established session | `TakesNewer` |
 | A connection that we opened and that the neighbor does not answer gives way to the neighbor's own | `TakesNewer` |
 | Enabling a disabled range member removes it, since nothing dials it | `Recovers` |
 | A session read as Idle ends at the manager's question, also while its own messages wait for a full RIB mailbox | `KeepsEstablished` |
