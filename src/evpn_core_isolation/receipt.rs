@@ -303,18 +303,34 @@ impl ReceiptStore {
         let fd = openat(
             &directory,
             LOCK_FILE,
-            OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
+            OFlag::O_RDWR
+                | OFlag::O_CREAT
+                | OFlag::O_CLOEXEC
+                | OFlag::O_NOFOLLOW
+                | OFlag::O_NONBLOCK,
             Mode::from_bits_truncate(0o600),
         )
         .map_err(|error| {
             OpenError::Other(format!("cannot open {LOCK_FILE}: {}", io_error(error)))
         })?;
-        let lock = Flock::lock(File::from(fd), FlockArg::LockExclusiveNonblock).map_err(
-            |(_, error)| match error {
-                Errno::EWOULDBLOCK => OpenError::Locked,
-                other => OpenError::Other(format!("cannot lock {LOCK_FILE}: {}", io_error(other))),
-            },
-        )?;
+        let lock_file = File::from(fd);
+        let metadata = lock_file
+            .metadata()
+            .map_err(|error| OpenError::Other(format!("cannot inspect {LOCK_FILE}: {error}")))?;
+        if !metadata.is_file() {
+            return Err(OpenError::Other(format!(
+                "{LOCK_FILE} is not a regular file"
+            )));
+        }
+        let lock =
+            Flock::lock(lock_file, FlockArg::LockExclusiveNonblock).map_err(|(_, error)| {
+                match error {
+                    Errno::EWOULDBLOCK => OpenError::Locked,
+                    other => {
+                        OpenError::Other(format!("cannot lock {LOCK_FILE}: {}", io_error(other)))
+                    }
+                }
+            })?;
         Ok(Self {
             directory,
             _lock: lock,
@@ -336,7 +352,7 @@ impl ReceiptStore {
         let fd = match openat(
             &self.directory,
             RECEIPT_FILE,
-            OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
+            OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
             Mode::empty(),
         ) {
             Ok(fd) => fd,
@@ -783,6 +799,56 @@ mod tests {
             assert_eq!(metadata.mode() & 0o7777, 0o600);
             assert_eq!(store.read().unwrap(), Some(Vec::new()));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_pipe_receipt_is_refused_without_blocking() {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let receipt = dir.path().join(RECEIPT_FILE);
+        nix::unistd::mkfifo(&receipt, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let inode = std::fs::symlink_metadata(&receipt).unwrap().ino();
+        let root = dir.path().to_path_buf();
+        let result =
+            crate::test_support::wait_for_pipe_refusal(&receipt, "EVPN receipt", move || {
+                let store = ReceiptStore::open_path(&root).map_err(|error| error.to_string())?;
+                store.read()
+            });
+        let error = result.expect_err("named pipe accepted as an EVPN receipt");
+        assert!(error.contains(RECEIPT_FILE), "{error}");
+        let metadata = std::fs::symlink_metadata(&receipt).unwrap();
+        assert!(metadata.file_type().is_fifo());
+        assert_eq!(metadata.ino(), inode);
+        assert_eq!(metadata.mode() & 0o7777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_pipe_lock_is_refused_without_blocking() {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let lock = dir.path().join(LOCK_FILE);
+        nix::unistd::mkfifo(&lock, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let inode = std::fs::symlink_metadata(&lock).unwrap().ino();
+        let root = dir.path().to_path_buf();
+        let result = crate::test_support::wait_for_pipe_refusal(&lock, "EVPN lock", move || {
+            ReceiptStore::open_path(&root)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        });
+        let error = result.expect_err("named pipe accepted as an EVPN lock");
+        assert!(error.contains(LOCK_FILE), "{error}");
+        let metadata = std::fs::symlink_metadata(&lock).unwrap();
+        assert!(metadata.file_type().is_fifo());
+        assert_eq!(metadata.ino(), inode);
+        assert_eq!(metadata.mode() & 0o7777, 0o600);
     }
 
     #[test]

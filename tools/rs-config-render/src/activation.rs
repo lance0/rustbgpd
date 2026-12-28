@@ -6,6 +6,35 @@ use std::time::Duration;
 use crate::Exit;
 use crate::ixp_manager_host::Binding;
 
+#[cfg(unix)]
+pub(crate) fn open_state_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "state path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn open_state_file(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+pub(crate) fn read_state_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut file = open_state_file(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 #[derive(Debug)]
 pub struct Options<'a> {
     pub candidate: &'a Path,
@@ -223,7 +252,7 @@ mod unix {
                 "candidate directory and render-receipt.json must be private regular paths; re-render the candidate",
             ));
         }
-        let receipt_bytes = fs::read(root.join(RECEIPT)).map_err(|_| {
+        let receipt_bytes = super::read_state_file(&root.join(RECEIPT)).map_err(|_| {
             Error::Refused("render-receipt.json is unreadable; re-render the candidate")
         })?;
         if receipt_bytes.len() > 1024 * 1024 {
@@ -367,8 +396,8 @@ mod unix {
         let mut identity = Sha256::new();
         let mut config = Vec::new();
         for (name, expected) in &hashes {
-            let bytes =
-                fs::read(root.join(name)).map_err(|_| Error::Refused(CANDIDATE_UNREADABLE))?;
+            let bytes = super::read_state_file(&root.join(name))
+                .map_err(|_| Error::Refused(CANDIDATE_UNREADABLE))?;
             if digest(&bytes) != *expected {
                 return Err(Error::Refused(
                     "candidate file hash mismatch; re-render the candidate",
@@ -515,7 +544,7 @@ mod unix {
                 .map_err(|_| Error::Refused(STAGE_CREATE))?;
             output
                 .write_all(
-                    &fs::read(candidate.join(name))
+                    &super::read_state_file(&candidate.join(name))
                         .map_err(|_| Error::Refused(CANDIDATE_UNREADABLE))?,
                 )
                 .map_err(|_| Error::Refused(STAGE_CREATE))?;

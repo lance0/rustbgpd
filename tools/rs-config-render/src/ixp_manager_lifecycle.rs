@@ -606,7 +606,7 @@ mod unix {
             return Err(Error::ManualRecoveryState(JOURNAL_EMPTY));
         }
         let mut bytes = Vec::new();
-        File::open(path)
+        activation::open_state_file(&path)
             .and_then(|file| file.take(MAX_JOURNAL + 1).read_to_end(&mut bytes))
             .map_err(|_| Error::ManualRecoveryState(JOURNAL_UNREADABLE))?;
         let journal: Journal = serde_json::from_slice(&bytes)
@@ -621,7 +621,7 @@ mod unix {
     /// exists or it predates the candidate, `Err(())` when one exists but cannot
     /// be parsed (callers treat that as forensic state and fail closed).
     pub(crate) fn journal_candidate(state: &Path) -> std::result::Result<Option<String>, ()> {
-        let bytes = match fs::read(journal_path(state)) {
+        let bytes = match activation::read_state_file(&journal_path(state)) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(()),
@@ -654,7 +654,7 @@ mod unix {
     }
 
     pub(crate) fn candidate_digest(path: &Path) -> Option<String> {
-        let bytes = fs::read(path.join("render-receipt.json")).ok()?;
+        let bytes = activation::read_state_file(&path.join("render-receipt.json")).ok()?;
         Some(
             Sha256::digest(bytes)
                 .iter()

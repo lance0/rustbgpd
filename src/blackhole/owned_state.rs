@@ -368,7 +368,7 @@ impl OwnedStateStore {
         let fd = match openat(
             &self.directory.file,
             FILE_NAME,
-            OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
+            OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
             Mode::empty(),
         ) {
             Ok(fd) => fd,
@@ -652,6 +652,32 @@ fn strict_receipt_data_is_refused() {
     };
     assert!(decode(&serde_json::to_vec(&too_many).unwrap()).is_err());
 }
+#[cfg(all(test, unix))]
+#[test]
+fn named_pipe_receipt_is_refused_without_blocking() {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.path().join(FILE_NAME);
+    nix::unistd::mkfifo(&path, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let inode = std::fs::symlink_metadata(&path).unwrap().ino();
+    let root = dir.path().to_path_buf();
+    let result =
+        crate::test_support::wait_for_pipe_refusal(&path, "BLACKHOLE receipt", move || {
+            let pinned = Arc::new(crate::PinnedRuntimeStateDirectory::prepare(&root).unwrap());
+            OwnedStateStore::load(pinned).map(|_| ())
+        });
+    let error = result.expect_err("named pipe accepted as a BLACKHOLE receipt");
+    assert!(error.contains(FILE_NAME), "{error}");
+    assert!(error.contains("unsafe identity"), "{error}");
+    let metadata = std::fs::symlink_metadata(&path).unwrap();
+    assert!(metadata.file_type().is_fifo());
+    assert_eq!(metadata.ino(), inode);
+    assert_eq!(metadata.mode() & 0o7777, 0o600);
+}
+
 #[cfg(test)]
 #[test]
 fn receipt_write_refuses_read_only_directory_without_partial_state() {

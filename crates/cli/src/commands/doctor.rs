@@ -2752,13 +2752,17 @@ fn sweep_crash_reports(crash_dir: &Path, bundle: &mut Bundle) -> (CheckStatus, S
     for name in names {
         let Some(name) = name.to_str() else { continue };
         let path = crash_dir.join(name);
-        if !path
-            .symlink_metadata()
+        let Ok(mut file) = open_state_file(&path, true) else {
+            continue;
+        };
+        if !file
+            .metadata()
             .is_ok_and(|m| m.is_file() && m.len() <= MAX_CRASH_BYTES)
         {
             continue;
         }
-        if let Ok(contents) = fs::read_to_string(&path) {
+        let mut contents = String::new();
+        if std::io::Read::read_to_string(&mut file, &mut contents).is_ok() {
             bundle.add(
                 &format!("crashes/{name}"),
                 redact_text(&contents).into_bytes(),
@@ -4757,6 +4761,29 @@ fn mtime_since_epoch(path: &Path) -> Option<Duration> {
 /// daemon's `config_persister` — keep the name in step with it.
 const LAST_PERSIST_FILE: &str = "config-last-persist";
 
+/// Open a daemon state file without blocking on a named pipe. Panic reports
+/// also refuse a final symlink; the freshness marker keeps its historical
+/// symlink-following behaviour.
+#[cfg(unix)]
+fn open_state_file(path: &Path, nofollow: bool) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut flags = nix::fcntl::OFlag::O_NONBLOCK;
+    if nofollow {
+        flags |= nix::fcntl::OFlag::O_NOFOLLOW;
+    }
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits())
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_state_file(path: &Path, nofollow: bool) -> std::io::Result<fs::File> {
+    let _ = nofollow;
+    fs::File::open(path)
+}
+
 /// What a config-file mtime is judged against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FreshnessReference {
@@ -4771,7 +4798,9 @@ enum FreshnessReference {
 /// The daemon's own record of the config file as it last read or wrote it:
 /// `<seconds>.<nanoseconds>`, or whole seconds from an older daemon.
 fn last_persist_marker(state_dir: &Path) -> Option<FreshnessReference> {
-    let text = fs::read_to_string(state_dir.join(LAST_PERSIST_FILE)).ok()?;
+    let mut file = open_state_file(&state_dir.join(LAST_PERSIST_FILE), false).ok()?;
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut file, &mut text).ok()?;
     let text = text.trim();
     match text.split_once('.') {
         None => text.parse().ok().map(FreshnessReference::Seconds),
@@ -12175,6 +12204,74 @@ paths = ["x"]
         assert_eq!(later.status, CheckStatus::Warn);
         fs::write(dir.path().join(LAST_PERSIST_FILE), "2000.12\n").unwrap();
         assert_eq!(last_persist_marker(dir.path()), None, "malformed fraction");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_dir_named_pipes_are_refused_without_blocking() {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+
+        fn wait<T: Send + 'static>(
+            fifo: &std::path::Path,
+            label: &str,
+            run: impl FnOnce() -> T + Send + 'static,
+        ) -> T {
+            use std::os::unix::fs::OpenOptionsExt as _;
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let _ = tx.send(run());
+            });
+            let Ok(value) = rx.recv_timeout(Duration::from_secs(10)) else {
+                let _ = fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
+                    .open(fifo);
+                let _ = worker.join();
+                panic!("{label} blocked on a named pipe");
+            };
+            value
+        }
+
+        let dir = private_tempdir();
+        let state = dir.path().to_path_buf();
+        let marker = state.join(LAST_PERSIST_FILE);
+        nix::unistd::mkfifo(&marker, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+        let marker_inode = fs::symlink_metadata(&marker).unwrap().ino();
+        let marker_state = state.clone();
+        let marker_result = wait(&marker, "config-last-persist", move || {
+            last_persist_marker(&marker_state)
+        });
+        assert_eq!(marker_result, None);
+        let marker_meta = fs::symlink_metadata(&marker).unwrap();
+        assert!(marker_meta.file_type().is_fifo());
+        assert_eq!(marker_meta.ino(), marker_inode);
+        assert_eq!(marker_meta.mode() & 0o7777, 0o600);
+
+        let crash = state.join("crash");
+        fs::create_dir(&crash).unwrap();
+        let report = crash.join("panic-0000000001-000.toml");
+        nix::unistd::mkfifo(&report, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        fs::set_permissions(&report, fs::Permissions::from_mode(0o600)).unwrap();
+        let report_inode = fs::symlink_metadata(&report).unwrap().ino();
+        let crash_path = crash.clone();
+        let report_result = wait(&report, "panic report", move || {
+            let mut bundle = Bundle { files: Vec::new() };
+            let (status, detail) = sweep_crash_reports(&crash_path, &mut bundle);
+            (status, detail, bundle.files.len())
+        });
+        assert_eq!(report_result.0, CheckStatus::Fail);
+        assert!(
+            report_result.1.contains("0 attached"),
+            "{}",
+            report_result.1
+        );
+        assert_eq!(report_result.2, 0);
+        let report_meta = fs::symlink_metadata(&report).unwrap();
+        assert!(report_meta.file_type().is_fifo());
+        assert_eq!(report_meta.ino(), report_inode);
+        assert_eq!(report_meta.mode() & 0o7777, 0o600);
     }
 
     fn posture_dimension(disposition: i32) -> ValidationPolicyDimensionPosture {

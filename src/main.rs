@@ -13382,6 +13382,31 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn gr_restart_marker_refuses_named_pipe_without_blocking() {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let pinned = Arc::new(PinnedRuntimeStateDirectory::prepare(dir.path()).unwrap());
+        let store = GrRestartMarkerStore::new(pinned);
+        let path = store.display_path();
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let inode = std::fs::symlink_metadata(&path).unwrap().ino();
+        let result =
+            crate::test_support::wait_for_pipe_refusal(&path, "GR restart marker", move || {
+                store.read()
+            });
+        let error = result.expect_err("named pipe accepted as a restart marker");
+        assert!(error.contains("unsafe type"), "{error}");
+        let metadata = std::fs::symlink_metadata(&path).unwrap();
+        assert!(metadata.file_type().is_fifo());
+        assert_eq!(metadata.ino(), inode);
+        assert_eq!(metadata.mode() & 0o7777, 0o600);
+    }
+
     fn test_clock_sample(boottime_ms: u64) -> GrRestartClockSample {
         GrRestartClockSample {
             boot_id: "12345678-1234-4abc-8def-1234567890ab".to_string(),
