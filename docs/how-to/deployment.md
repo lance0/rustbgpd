@@ -653,7 +653,29 @@ sudo systemctl enable "rustbgpd@$handle"
 Use distinct runtime/activation/UDS paths for every handle and the same
 `/var/lib/rustbgpd/ixp-manager-host` for all lifecycle commands on that host.
 
-Notes on the sandbox:
+### Boot order
+
+The native unit requests `network-online.target` and starts after it. Configure
+your network manager's wait-online service to wait for the addresses in
+`listen_addresses`, including IPv6 duplicate address detection. The target
+alone doesn't guarantee that a particular address is usable. With five quick
+failures, the last attempt can start about 20 seconds after the first. If the
+journal says `Start request repeated too quickly`, fix the prerequisite, then
+run `sudo systemctl reset-failed rustbgpd` and `sudo systemctl start rustbgpd`.
+
+Have the gRPC listener's certificates, keys and token file in place before
+startup. If a service creates them, add `Requires=` and `After=` for that
+service under `[Unit]` in a drop-in. `StateDirectory=` already orders the
+native unit after the mounts for `/var/lib/rustbgpd` known to systemd.
+For separate config, credential or dump mounts, add `RequiresMountsFor=`
+with their absolute paths. Mounting over a live directory can hide the
+socket or files the daemon already created.
+
+Check `rbgp summary` and the routes at the receiving peers. `active` and
+`/readyz` do not mean that peers have exchanged routes or that an RPKI
+cache or BMP collector has connected.
+
+### Service settings
 
 - `CAP_NET_BIND_SERVICE` lets the daemon bind port 179 without running
   as root. Nothing else is granted by default — in particular **not**
@@ -661,8 +683,10 @@ Notes on the sandbox:
 - With `ProtectSystem=strict`, `ReadWritePaths` permits writes to
   `/var/lib/rustbgpd` (state) and `/etc/rustbgpd` (config).
   `RuntimeDirectory=rustbgpd` also makes `/run/rustbgpd` writable.
-  For a socket in another directory under `/run`, allow writes to that
-  directory in a service drop-in.
+  For a socket or MRT dumps elsewhere, create the directory first and add
+  it to `ReadWritePaths=` under `[Service]` in a drop-in. This cannot make
+  a read-only filesystem writable. Check `rbgp mrt-dump` separately:
+  `/readyz` can still return 200 when a dump fails.
 - `ExecStart` passes `--runtime-state-dir /var/lib/rustbgpd` (and
   `--runtime-state-dir /var/lib/rustbgpd/%i` in `rustbgpd@.service`); the
   daemon refuses to start when that differs from the config's
@@ -742,9 +766,9 @@ Notes on the sandbox:
   abort comes between five eighths and nine eighths of the timeout after an
   actor stops.
 - `TimeoutAbortSec=2min` bounds the wait after that SIGABRT. The daemon does
-  not handle the signal, so the kernel writes a core dump and the restart
-  waits for it; every session is already down. Two minutes is enough for a
-  multi-gigabyte core, and systemd truncates a larger one with SIGKILL.
+  not handle the signal. If the host collects core dumps, the restart waits
+  for the process to exit. After two minutes systemd sends SIGKILL, which
+  can truncate a dump.
   Without the setting systemd would wait `TimeoutStopSec`, 32 minutes. Raise
   it if complete cores of a very large table matter more than restart time.
   It needs systemd 243 or newer; older versions ignore it with a warning.
@@ -795,8 +819,10 @@ Notes on the sandbox:
   requested: raw signals to a running unit end in exit 70, an unclean exit
   code that `Restart=on-failure` restarts, while a unit stopped explicitly
   with `systemctl stop` is never restarted automatically whatever its exit
-  status. Recovery from the persisted transaction runs on the next actual
-  start either way.
+  status. If the stop times out, look for `status=9/KILL` and `Result=timeout`
+  in `systemctl status rustbgpd` and `systemctl show rustbgpd -p Result`.
+  Recovery from the persisted transaction runs on the next actual start
+  either way.
   `rbgp doctor` reports listener failures through its `bgp.listener` check.
 
 ### Installation
@@ -1429,8 +1455,10 @@ against the default state-directory UDS. An
 `unhealthy` result remains observable with
 `docker inspect --format '{{.State.Health.Status}}' rustbgpd`, but Docker health
 status does not terminate the attached process and therefore does not drive
-systemd's `Restart=on-failure`. If the config moves the socket, set
-`RUSTBGPD_ADDR` for the container by extending the unit's `docker run` command.
+systemd's `Restart=on-failure`. Docker's own `--restart=on-failure` also
+requires an exit. Without a retry count it can keep retrying a bad config
+indefinitely. If the config moves the socket, set `RUSTBGPD_ADDR` for the
+container by extending the unit's `docker run` command.
 
 - **File descriptors**: `--ulimit nofile` sets the ceiling. rustbgpd
   raises its soft limit to the hard limit at startup, so the hard limit
@@ -1454,7 +1482,9 @@ systemd's `Restart=on-failure`. If the config moves the socket, set
 
 - **Settlement fail-stop**: `--stop-timeout=1920` gives the daemon a 32-minute
   Docker stop grace; the shipped container unit's `TimeoutStopSec=33min` is the
-  supervisor margin around that operation. A failure to create the initial
+  supervisor margin around that operation. A frozen process can consume the
+  full grace before Docker kills it. A shorter `docker stop -t` overrides
+  the grace and can interrupt settlement. A failure to create the initial
   persistence stage rejects cleanly before runtime mutation. After
   runtime mutation begins, a failed rename is `NotPublished`: only complete
   acknowledged compensation returns cleanly; otherwise known divergence fences

@@ -32,6 +32,10 @@ bash "$lab/compose.sh" "$assets"    # requires the example's subnets to be free
 bash "$lab/faults.sh" "$assets" package-upgrades-debian12
 ```
 
+`faults.sh` also checks that a rejected reload leaves the daemon running,
+bad starts reach the unit's rate limit, and PID 1 restarts a frozen or killed
+daemon. The guest uses a 12-second watchdog and the packaged restart policy.
+
 For `service.sh`, pass the name of a disposable Debian 12 systemd guest with
 the package installed but stopped. It replaces the configuration and overrides,
 creates a dummy link, and uses OpenSSL and a Python container for the peers.

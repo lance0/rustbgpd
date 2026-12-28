@@ -2608,16 +2608,25 @@ pub(crate) fn unnumbered_discovery_config(config: &Config) -> ra_discovery::Disc
     }
 }
 
+fn startup_peer_summary(config: &Config) -> String {
+    let total = config.neighbors.all().count();
+    let ebgp = config
+        .neighbors
+        .all()
+        .filter(|n| n.remote_asn.resolve(config.global.asn) != config.global.asn)
+        .count();
+    match (ebgp, total - ebgp) {
+        (0, 0) => zero_static_peer_summary(config.dynamic_neighbors.len()),
+        (0, ibgp) => format!("{total} peers ({ibgp} iBGP)"),
+        (_, 0) => format!("{total} peers ({ebgp} eBGP)"),
+        (_, ibgp) => format!("{total} peers ({ebgp} eBGP, {ibgp} iBGP)"),
+    }
+}
+
 /// Startup messages like this one go to stderr directly. The queued log lines
 /// go out first, so that none lands inside when both streams share a file.
 fn print_startup_banner(config: &Config, grpc_listeners: &[GrpcListenerConfig]) {
     flush_logs(LOG_FLUSH_LIMIT);
-    let ebgp = config
-        .neighbors
-        .iter()
-        .filter(|n| n.remote_asn.resolve(config.global.asn) != config.global.asn)
-        .count();
-    let ibgp = config.neighbors.len() - ebgp;
     let peer_groups = config.peer_groups.len();
     let policies = config.policy.definitions.len();
     let neighbor_sets = config.policy.neighbor_sets.len();
@@ -2630,23 +2639,7 @@ fn print_startup_banner(config: &Config, grpc_listeners: &[GrpcListenerConfig]) 
         config.global.router_id,
     );
 
-    // Peers
-    let mut peer_parts = Vec::new();
-    if ebgp > 0 {
-        peer_parts.push(format!("{ebgp} eBGP"));
-    }
-    if ibgp > 0 {
-        peer_parts.push(format!("{ibgp} iBGP"));
-    }
-    let peer_summary = if peer_parts.is_empty() {
-        zero_static_peer_summary(config.dynamic_neighbors.len())
-    } else {
-        format!(
-            "{} peers ({})",
-            config.neighbors.len(),
-            peer_parts.join(", ")
-        )
-    };
+    let peer_summary = startup_peer_summary(config);
     let pg_suffix = if peer_groups > 0 {
         format!(
             " in {peer_groups} peer group{}",
@@ -5271,7 +5264,7 @@ async fn run<T>(
         version = env!("CARGO_PKG_VERSION"),
         asn = config.global.asn,
         router_id = %config.global.router_id,
-        neighbors = config.neighbors.len(),
+        neighbors = config.neighbors.all().count(),
         dynamic_neighbor_ranges = config.dynamic_neighbors.len(),
         "starting rustbgpd"
     );
@@ -13557,6 +13550,34 @@ mod tests {
             zero_static_peer_summary(2),
             "0 configured static neighbors; 2 dynamic-neighbor acceptance ranges (dynamic-only)"
         );
+    }
+
+    #[test]
+    fn startup_peer_summary_counts_ports_before_discovery() {
+        let mut config: Config = toml::from_str(
+            r#"
+[global]
+asn = 65001
+router_id = "192.0.2.1"
+listen_port = 179
+[global.telemetry]
+log_format = "json"
+[[neighbors]]
+interface = "swp1"
+remote_asn = "external"
+[[neighbors]]
+interface = "swp2"
+remote_asn = "internal"
+[[neighbors]]
+address = "192.0.2.2"
+remote_asn = 65002
+"#,
+        )
+        .unwrap();
+        assert_eq!(startup_peer_summary(&config), "3 peers (2 eBGP, 1 iBGP)");
+        // Vec methods affect only addressed neighbors. Both ports remain.
+        config.neighbors.clear();
+        assert_eq!(startup_peer_summary(&config), "2 peers (1 eBGP, 1 iBGP)");
     }
 
     #[test]
