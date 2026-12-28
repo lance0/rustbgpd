@@ -2033,8 +2033,10 @@ once on VPN, labeled and BGP-LS route listings.
 1. Read the target release's CHANGELOG section and verify the downloaded
    package against its release checksum. Config compatibility is not assumed
    across minor releases.
-2. Extract the package into a temporary directory and run the **new** binary's
-   strict check against the configuration that the service will use:
+2. Extract the package where the service user can run the **new** binary.
+   If `/tmp` is mounted `noexec`, first set `TMPDIR` to a suitable directory
+   and export it. `chmod` alone cannot override `noexec`. Check the config
+   that the service will use:
 
    ```sh
    candidate_pkg=/path/to/rustbgpd_X.Y.Z_amd64.deb # or the .rpm
@@ -2083,7 +2085,10 @@ once on VPN, labeled and BGP-LS route listings.
    `rbgp config confirm <id>` / `rbgp config abort <id>`), while a
    runtime-config settlement owner is still settling, when the file resolves
    to a different RFC 8212 epoch/posture than the live daemon runs, and
-   whenever the evidence is unavailable or denied. It never confirms, aborts,
+   when evidence for these three checks is unavailable or denied. A separate
+   credential inspection can warn even on exit 0. If doctor cannot inspect a
+   file, verify its ownership and permissions with an authorized local account
+   and test the authenticated connection before stopping. Doctor never confirms, aborts,
    rewrites, or stops anything. The checks run at different times. A transaction
    can start after its status check but before the last check finishes. JSON
    now includes `observation_started_at_unix_seconds`; the existing
@@ -2166,7 +2171,21 @@ once on VPN, labeled and BGP-LS route listings.
    sudo dnf install -y "$candidate_pkg"     # RHEL / Rocky / Alma
    ```
 
-   Use the command for the host's package manager, not both. The package marks
+   Use only the host's package manager. Resolve any installation errors before
+   starting. Check the version and the command systemd will actually run:
+
+   ```sh
+   dpkg-query -W -f='${Status} ${Version}\n' rustbgpd # Debian / Ubuntu
+   rpm -q --qf '%{VERSION}\n' rustbgpd               # RHEL / Rocky / Alma
+   systemctl show -p ExecStart -p DropInPaths rustbgpd
+   ```
+
+   On Debian and Ubuntu require `install ok installed` with the intended
+   version. An unpacked package already reports the new version. Check that
+   `ExecStart` uses the intended binary and config. A drop-in can override
+   the packaged unit without changing `FragmentPath`.
+
+   The package marks
    `/etc/rustbgpd/config.toml` as `config|noreplace`: a locally modified config
    stays in place. Inspect any replacement candidate reported by the package
    manager before starting (normally `.dpkg-dist` or `.rpmnew`):
@@ -2183,8 +2202,6 @@ once on VPN, labeled and BGP-LS route listings.
    ```sh
    sudo systemctl start rustbgpd
    sudo systemctl --no-pager --full status rustbgpd
-   dpkg-query -W -f='${Version}\n' rustbgpd # Debian / Ubuntu
-   rpm -q --qf '%{VERSION}\n' rustbgpd     # RHEL / Rocky / Alma
    sudo -u rustbgpd rbgp health
    sudo -u rustbgpd rbgp summary
    ```

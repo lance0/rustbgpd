@@ -5384,7 +5384,10 @@ addresses only, never copied into the bundle.
 `rbgp doctor --pre-upgrade CONFIG` adds three read-only checks against
 `CONFIG`, the file the upgraded daemon will boot, under the same 0/1/2 exit
 contract. Green means the separate samples passed, not that they all held
-at once. Missing evidence is red. Doctor takes no maintenance lock.
+at once. Missing evidence for any of these three checks is red. Other
+checks can warn instead. If doctor cannot inspect a credential file, verify
+its permissions and test the authenticated connection before stopping.
+Doctor takes no maintenance lock.
 Doctor checks TOML syntax and RFC 8212 posture, not the target release's
 full configuration schema. Run that release's `rustbgpd --check --strict CONFIG`
 before stopping the current daemon.
