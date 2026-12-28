@@ -358,8 +358,12 @@ the incumbent side. Common rules:
   omitted, never defaulted. Attribute kinds a source renders only
   symbolically (BIRD/FRR/GoBGP extended communities) are skipped with a
   note on stderr — compare with `--ignore-attribute extended_communities`.
-- **BIRD export text:** check for a displayed `BGP.local_pref: 100` versus
-  an absent eBGP attribute. See the
+- **BIRD export text:** when `BGP.next_hop` lists a global IPv6 address
+  followed by a link-local address, the adapter records only the first.
+  An `in_sync` result cannot tell you whether both servers sent the
+  link-local address. Check the member's received route or the UPDATE.
+  Also check for a displayed `BGP.local_pref: 100` versus an absent eBGP
+  attribute. See the
   [BIRD capture procedure](../cookbook/route-server-migration.md#bird-23-verified-2012-and-331)
   before ignoring attributes.
 - **MED presence:** BIRD, GoBGP, and MRT inputs distinguish absence from an
