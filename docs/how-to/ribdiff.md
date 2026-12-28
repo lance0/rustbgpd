@@ -358,6 +358,10 @@ the incumbent side. Common rules:
   omitted, never defaulted. Attribute kinds a source renders only
   symbolically (BIRD/FRR/GoBGP extended communities) are skipped with a
   note on stderr — compare with `--ignore-attribute extended_communities`.
+- **BIRD export text:** check for blank community lists and a displayed
+  `BGP.local_pref: 100` versus an absent eBGP attribute. See the
+  [BIRD capture procedure](../cookbook/route-server-migration.md#bird-23-verified-2012-and-331)
+  before filtering lines or ignoring attributes.
 - **MED presence:** BIRD, GoBGP, and MRT inputs distinguish absence from an
   explicit zero and preserve both. FRR's detail JSON emits `metric: 0` for
   both cases, so that adapter alone omits zero rather than invent presence.

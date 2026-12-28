@@ -21,8 +21,8 @@ Honesty notes (see docs/how-to/ribdiff.md for the adapter matrix):
   - The export view is PRE-ENCODING: BGP.as_path / BGP.next_hop show the
     table values after the export filter, not the wire encoding. A
     transparent route server neither prepends nor rewrites next hop
-    toward `rs client` members, so for the route-server migration case
-    the view equals the wire. Locally-originated routes (statics) carry
+    toward `rs client` members. BGP.local_pref can show BIRD's internal
+    default even when the eBGP UPDATE omits it. Locally-originated routes carry
     no BGP.as_path/BGP.next_hop/BGP.origin at all — those fields are
     OMITTED, never fabricated (compare with --ignore-attribute).
   - BGP.ext_community is rendered symbolically by birdc and cannot be
@@ -130,6 +130,10 @@ def parse_tuples(value, arity, key, line_no):
             fail(f"line {line_no}: unparseable {key} element ({group})")
         tuples.append(tuple(int(p) for p in parts))
     if not tuples:
+        if not value:
+            fail(f"line {line_no}: empty {key}; verify the capture is complete "
+                 "before removing blank community attributes (see the BIRD "
+                 "section of the route-server migration cookbook)")
         fail(f"line {line_no}: unparseable {key} {value!r}")
     return tuples
 
