@@ -687,7 +687,8 @@ family still owes a replay. It withdraws on disconnect if the change already
 committed, or at commit if the connection dropped first. The same rule applies
 when the session was already ending and did not accept the refresh request. A
 missed state query alone does not defer the request: the daemon asks the
-session anyway.
+session anyway. When it withdraws on disconnect, it logs one `graceful restart
+withheld` line at `info` that names the peer and what each family still owed.
 
 If a static neighbor reconnects by Graceful Restart before a configuration
 transaction commits, either side can open the new connection while the old

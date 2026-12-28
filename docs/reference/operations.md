@@ -4973,6 +4973,7 @@ rustbgpd uses structured logging: JSON under `log_format = "json"` (the
 | `starting rustbgpd` | INFO | Runtime setup has begun. Check `/readyz` for readiness. |
 | `session established` | INFO | BGP session reached Established |
 | `session down` | INFO | BGP session left Established |
+| `graceful restart withheld: the import policy changed and the peer's routes were not all replayed under it` | INFO | The peer negotiated Graceful Restart, but its routes are withdrawn at this session loss, not kept as stale. `waiting` says what each family still owed. Without Enhanced Route Refresh the wait lasts up to five minutes after the refresh request. See [Import replay and graceful restart](reload-matrix.md#import-replay-and-graceful-restart) |
 | `fast external failover: interface down, closing session without NOTIFICATION` | WARN | A session whose own connection runs over that interface stopped without waiting for its hold timer |
 | `fast external failover: interface down, purging routes retained from the lost connection` | WARN | A session's earlier connection had already failed and its routes were held under Graceful Restart; its interface is now down, so they are withdrawn |
 | `TCP connect failed` | INFO / WARN | First socket failure in a failed-connect episode; WARN after an Established epoch, INFO for a peer that has not established yet |
