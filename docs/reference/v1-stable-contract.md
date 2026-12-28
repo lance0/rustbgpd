@@ -78,7 +78,16 @@ Graceful Shutdown and long-lived graceful restart add their communities.
 | [Control communities](configuration.md#route-server-control-communities-rfc-7947-232--rfc-8195-rs_control_communities) | Removed. With `rs_control_communities = false` for the receiving member they have no effect and are kept. | `control_communities_steer_per_target_announcement_and_scrub` |
 | `ORIGINATOR_ID`, `CLUSTER_LIST` | Removed, as toward every eBGP neighbor. | `classic_export_strips_rr_attrs_only_for_ebgp` |
 | `LOCAL_PREF` | Removed, as toward every eBGP neighbor. | `route_server_client_still_strips_local_pref` |
-| `ONLY_TO_CUSTOMER` | Kept. With `local_role = "route_server"`, a route without it gets the route server's ASN (RFC 9234). | `otc_egress_preserves_existing_otc`, `otc_egress_adds_local_asn_for_provider_peer_and_route_server` |
+| `ONLY_TO_CUSTOMER` | Kept. With `role = "route_server"` for the receiving member, a route without it gets the route server's ASN (RFC 9234). | `otc_egress_preserves_existing_otc`, `otc_egress_adds_local_asn_for_provider_peer_and_route_server` |
+
+Two rows can surprise you when you compare with a BIRD route server:
+
+- `ONLY_TO_CUSTOMER`: BIRD adds it under the same condition, with
+  `local role rs_server`. If your BIRD configuration sets no role and you set
+  `role` here, members receive an attribute they did not get before.
+- Next hop: BIRD forwards a received link-local companion address to its
+  route-server clients. rustbgpd sends only the global address unless both
+  sessions are bound to the same interface.
 
 This table covers what a sent route carries. Whether a well-known community
 stops the route is a separate rule; see
