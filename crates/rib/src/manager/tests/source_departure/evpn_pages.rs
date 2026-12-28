@@ -279,30 +279,30 @@ async fn evpn_departure_withdraws_segment_and_service_routes_first() {
     assert_eq!(first, special);
 }
 
-/// Which input may pass depends on the page. During the unicast pages every
-/// other family waits, as it always has.
+/// EVPN and VPN input of other sources passes between the unicast pages as
+/// between the EVPN pages.
 #[tokio::test(start_paused = true)]
-async fn evpn_pages_let_evpn_and_vpn_input_of_other_sources_pass() {
+async fn every_departure_page_lets_evpn_and_vpn_input_of_other_sources_pass() {
     let shapes = [
-        (DepartureInputShape::Announce, true, true),
-        (DepartureInputShape::Withdraw, true, true),
-        (DepartureInputShape::MixedPlain, true, true),
-        (DepartureInputShape::FlowSpecAnnounce, false, false),
-        (DepartureInputShape::FlowSpecWithdraw, false, false),
-        (DepartureInputShape::MixedFlowSpec, false, false),
-        (DepartureInputShape::MixedEvpn, false, false),
-        (DepartureInputShape::EvpnAnnounce, false, true),
-        (DepartureInputShape::Labeled, false, false),
-        (DepartureInputShape::Vpn, false, true),
-        (DepartureInputShape::BgpLs, false, false),
-        (DepartureInputShape::Rtc, false, false),
-        (DepartureInputShape::EndOfRib, false, false),
-        (DepartureInputShape::SameSessionAnnounce, false, false),
-        (DepartureInputShape::SameSessionWithdraw, false, false),
-        (DepartureInputShape::OverlapAnnounce, false, false),
-        (DepartureInputShape::OverlapWithdraw, false, false),
+        (DepartureInputShape::Announce, true),
+        (DepartureInputShape::Withdraw, true),
+        (DepartureInputShape::MixedPlain, true),
+        (DepartureInputShape::FlowSpecAnnounce, false),
+        (DepartureInputShape::FlowSpecWithdraw, false),
+        (DepartureInputShape::MixedFlowSpec, false),
+        (DepartureInputShape::MixedEvpn, false),
+        (DepartureInputShape::EvpnAnnounce, true),
+        (DepartureInputShape::Labeled, false),
+        (DepartureInputShape::Vpn, true),
+        (DepartureInputShape::BgpLs, false),
+        (DepartureInputShape::Rtc, false),
+        (DepartureInputShape::EndOfRib, false),
+        (DepartureInputShape::SameSessionAnnounce, false),
+        (DepartureInputShape::SameSessionWithdraw, false),
+        (DepartureInputShape::OverlapAnnounce, false),
+        (DepartureInputShape::OverlapWithdraw, false),
     ];
-    let messages = shapes.map(|(shape, ..)| departure_input_message(shape));
+    let messages = shapes.map(|(shape, _)| departure_input_message(shape));
     let own = evpn_update(SOURCE, 0, vec![mac(SOURCE, 1)]);
     let (_tx, mut manager, _receivers) = setup(4);
     manager.retention_page_rows = 64;
@@ -319,11 +319,10 @@ async fn evpn_pages_let_evpn_and_vpn_input_of_other_sources_pass() {
             let shape = crate::manager::intake::RouteInput::inspect(update);
             work.independent(&manager.ribs, update, shape)
         };
-        for ((shape, unicast_pages, evpn_pages), update) in shapes.iter().zip(&messages) {
+        for ((shape, expected), update) in shapes.iter().zip(&messages) {
             // Between the phases the last unicast keys are out already.
             if evpn || !manager.loc_rib.is_empty() {
-                let expected = if evpn { *evpn_pages } else { *unicast_pages };
-                assert_eq!(passes(update), expected, "{shape:?} EVPN pages: {evpn}");
+                assert_eq!(passes(update), *expected, "{shape:?} EVPN pages: {evpn}");
             }
         }
         assert!(!passes(&own));
@@ -412,30 +411,48 @@ async fn evpn_input_between_two_pages_settles_a_shared_key_once() {
     }
 }
 
-/// An EVPN UPDATE that arrives during the unicast pages waits for these, not
-/// for the EVPN pages as well.
+/// An EVPN or VPN UPDATE passes between the unicast pages of another source,
+/// and so does its session's next UPDATE. The work ahead of them is the same
+/// whatever the size of the table that leaves.
 #[tokio::test(start_paused = true)]
-async fn evpn_input_held_by_the_unicast_pages_passes_the_evpn_pages() {
-    let (tx, mut manager, mut receivers) = setup(4);
-    seed(&mut manager, Shape::Grouped, ROWS + 1);
-    let rows = 4_000;
-    feed(&mut manager, SOURCE, (0..rows).map(|row| mac(SOURCE, row)));
-    for receiver in &mut receivers {
-        take(receiver, &mut Sent::default());
+async fn evpn_and_vpn_input_does_not_hold_later_input_for_the_unicast_pages() {
+    for vpn in [false, true] {
+        let turns = [4, 16].map(|pages| {
+            let (tx, mut manager, _receivers) = setup(1);
+            let mut output = join(&mut manager, 1, Shape::Private);
+            let rows = pages * ROWS;
+            seed(&mut manager, Shape::Private, rows);
+            assert_initial(&mut output, Shape::Private, rows);
+            tx.try_send(if vpn {
+                RibUpdate::VpnRoutesReceived {
+                    peer: peer_v4(OTHER),
+                    session_id: 0,
+                    announced: vec![make_vpn_rib_route(OTHER, 1, 100, 100)],
+                    withdrawn: vec![],
+                }
+            } else {
+                evpn_update(OTHER, 0, vec![mac(OTHER, PROBE)])
+            })
+            .unwrap();
+            tx.try_send(announce(OTHER, probe_prefix())).unwrap();
+            manager.handle_update(down(SOURCE));
+            let mut turns = 0;
+            while !probe_applied(&manager) {
+                assert!(manager.source_departure.is_some());
+                manager.poll_source_departure_turn();
+                turns += 1;
+            }
+            let earlier = manager.loc_rib.evpn_len() + manager.loc_rib.vpn_len();
+            assert_eq!(earlier, 1, "the session's first UPDATE comes first");
+            let left = manager.loc_rib.len();
+            assert!(left > rows as usize / 2, "{left} of {rows} prefixes left");
+            drain_source_departure(&mut manager);
+            assert_eq!(manager.loc_rib.len(), 1);
+            assert_paced_fallbacks(&manager.metrics, &[]);
+            turns
+        });
+        assert_eq!(turns[0], turns[1], "turns for 4 and 16 pages, VPN: {vpn}");
     }
-    tx.try_send(evpn_update(OTHER, 0, vec![mac(OTHER, PROBE)]))
-        .unwrap();
-    manager.handle_update(down(SOURCE));
-    let probe = mac(OTHER, PROBE).key();
-    while manager.loc_rib.get_evpn(&probe).is_none() {
-        assert!(manager.source_departure.is_some());
-        manager.poll_source_departure_turn();
-    }
-    assert!(manager.loc_rib.is_empty(), "the unicast pages come first");
-    assert!(manager.loc_rib.evpn_len() > rows as usize / 2);
-    drain_source_departure(&mut manager);
-    assert_eq!(manager.loc_rib.evpn_len(), 1);
-    assert_paced_fallbacks(&manager.metrics, &[]);
 }
 
 /// A query behind the departure sees the whole of it, although routes of
@@ -601,34 +618,5 @@ async fn evpn_departure_holds_its_marker_and_counts_each_fallback_once() {
             .map(|&cause| ("source_departure", cause, 1.0))
             .collect();
         assert_paced_fallbacks(&manager.metrics, &expected);
-    }
-}
-
-/// The source's last page of prefixes can be exactly full. An EVPN UPDATE of
-/// another neighbor still goes on between the pages that follow.
-#[tokio::test(start_paused = true)]
-async fn an_update_waits_only_for_the_unicast_pages_of_a_departure() {
-    for prefixes in [3, 5, 4] {
-        let (tx, mut manager, _receivers) = setup(1);
-        manager.retention_page_rows = 4;
-        seed(&mut manager, Shape::Grouped, prefixes);
-        feed(&mut manager, SOURCE, (0..40).map(|row| mac(SOURCE, row)));
-        let probe = mac(OTHER, PROBE);
-        let key = probe.key();
-        tx.try_send(evpn_update(OTHER, 0, vec![probe])).unwrap();
-        manager.handle_update(down(SOURCE));
-
-        let mut observed = false;
-        let mut turns = 0;
-        while manager.source_departure.is_some() {
-            observed |= manager.loc_rib.get_evpn(&key).is_some();
-            manager.poll_source_departure_turn();
-            turns += 1;
-            assert!(turns < 1_000, "departure stalled with {prefixes} prefixes");
-        }
-        assert!(
-            observed,
-            "the UPDATE waited for all pages after {prefixes} prefixes"
-        );
     }
 }

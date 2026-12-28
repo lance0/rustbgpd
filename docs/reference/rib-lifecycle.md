@@ -342,8 +342,8 @@ table, and hands updates to each session over a bounded channel.
 - **Background owners.** A paced group build, a restart release (between
   its batches) and a policy pre-stage each take alternate turns with the
   primary queue. During a [large source departure](#session-ends), only an
-  independent unicast UPDATE at the head of that queue can pass between pages.
-  Once the source's unicast routes are gone, an EVPN or VPN UPDATE can as well.
+  independent unicast UPDATE, or an EVPN or VPN UPDATE of another peer, at the
+  head of that queue can pass between pages.
 
 The loop is `run_actor` in
 [`manager/mod.rs`](../../crates/rib/src/manager/mod.rs). The
@@ -2393,7 +2393,8 @@ groups, also if each has a single client.
   source's hash index. The clients' indexes hash alike, so one page reads
   neighboring entries in each of them.
 - *Input between pages.* EVPN and VPN UPDATEs of other peers can pass, one per
-  page, also if they change a route the source had. Such a route is selected
+  page and also between the unicast pages, even if they change a route the
+  source had. Such a route is selected
   from all remaining sources at once, and its own page then changes nothing. An
   UPDATE that carries FlowSpec routes, or EVPN routes together with unicast
   routes, waits.
@@ -2439,7 +2440,8 @@ delivers routes, frees private tables or does both.
 |------|-----------------------|
 | Readiness queries | Answered between polls and at checkpoints |
 | Unicast-only UPDATE from another peer | Can pass between pages if it shares no prefix with the job. A job that owes no unicast prefix checks no rows |
-| EVPN or VPN UPDATE from another peer, without unicast or FlowSpec routes | Waits until the source's unicast routes are gone. Then it can pass between pages while the job has VPN or EVPN routes left |
+| EVPN or VPN UPDATE from another peer, without unicast or FlowSpec routes | Can pass between pages |
+| FlowSpec, labeled, RT-Constrain or BGP-LS UPDATE, or one that shares a unicast prefix with the job | Waits at the head of the queue for the whole job. Later UPDATEs wait behind it, except that a small unicast UPDATE can pass one with only unicast routes |
 | Installed export-chain reads | Can be served between pages |
 | Best-path lookups and explanations that name no receiver | Can be served between pages unless the job holds the prefix's family. A job that only frees private tables holds no family |
 | Other operator reads and summaries | Wait |

@@ -473,7 +473,7 @@ impl SourceDeparture {
         offset: usize,
     ) -> PrimaryHead {
         let Some((peer, announced, withdrawn)) = shape.unicast_rows(op) else {
-            return if self.passes_later_pages(op, shape) {
+            return if self.owns_no_key_of(op, shape) {
                 PrimaryHead::Independent(0)
             } else {
                 PrimaryHead::Fenced
@@ -482,11 +482,12 @@ impl SourceDeparture {
         self.independent_routes(input, offset, peer, announced, withdrawn)
     }
 
-    /// EVPN and VPN routes of another source pass once the unicast routes are
-    /// gone. No page is half done then, and no selection reads the detached
-    /// table: a key they share with it is settled early, and its own page
-    /// changes nothing.
-    fn passes_later_pages(&self, op: &RibUpdate, shape: RouteInput) -> bool {
+    /// EVPN and VPN routes of another source pass between any two pages, the
+    /// unicast ones included. No EVPN or VPN page is half done then, and no
+    /// selection of these families reads the detached table: a key they share
+    /// with it is settled early, and its own page changes nothing. Held, one
+    /// such UPDATE would hold everything queued behind it as well.
+    fn owns_no_key_of(&self, op: &RibUpdate, shape: RouteInput) -> bool {
         let peer = match (shape, op) {
             (RouteInput::Vpn, RibUpdate::VpnRoutesReceived { peer, .. }) => peer,
             (
@@ -509,8 +510,6 @@ impl SourceDeparture {
             _ => return false,
         };
         *peer != self.source
-            && (self.holds_family(EVPN) || self.holds_family(VPNV4))
-            && (self.detached.as_ref()).is_none_or(|rib| rib.unicast_departed())
     }
 }
 
@@ -1068,12 +1067,6 @@ impl RibManager {
         let selected_last_slot = rib.unicast_slots_retired();
         if done && rib.vpn_slot_count() + rib.evpn_slot_count() == 0 {
             work.detached = None;
-        } else if done && matches!(work.primary, PrimaryTurn::Fenced) {
-            // An EVPN or VPN UPDATE that waited for the unicast routes can go.
-            work.primary = PrimaryTurn::AfterBatch {
-                head: None,
-                offset: 0,
-            };
         }
         self.select_departure_page(affected);
         #[cfg(feature = "bench-internals")]

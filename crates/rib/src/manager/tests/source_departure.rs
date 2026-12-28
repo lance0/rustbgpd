@@ -1769,44 +1769,36 @@ async fn a_fixed_parked_batch_is_classified_once_across_eight_and_thirty_two_con
 }
 
 #[tokio::test]
-async fn departure_keeps_populated_vpn_and_mixed_evpn_receipts_behind_its_unicast_proof() {
+async fn departure_keeps_a_mixed_evpn_receipt_behind_its_unicast_proof() {
     let mut mixed = test_routes_received(peer_v4(OTHER), vec![make_route(prefix(900), OTHER)]);
     let RibUpdate::RoutesReceived { evpn_withdrawn, .. } = &mut mixed else {
         unreachable!()
     };
     evpn_withdrawn.push(make_evpn_imet(OTHER, 1).key());
-    let vpn = RibUpdate::VpnRoutesReceived {
-        peer: peer_v4(OTHER),
-        session_id: 0,
-        announced: vec![make_vpn_rib_route(OTHER, 1, 100, 100)],
-        withdrawn: vec![],
-    };
-    for routes in [mixed, vpn] {
-        let (tx, rx) = mpsc::channel(8);
-        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
-        for source in [SOURCE, OTHER] {
-            register_test_peer(&mut manager, peer_v4(source), 0);
-        }
-        let mut output = join(&mut manager, 0, Shape::Grouped);
-        seed(&mut manager, Shape::Grouped, 257);
-        assert_initial(&mut output, Shape::Grouped, 257);
-        let budget = crate::ingest_budget::IngestBudget::new();
-        tx.try_send(RibUpdate::SessionRoutes {
-            permit: budget.charge(1),
-            routes: Box::new(routes),
-        })
-        .unwrap();
-        manager.handle_update(down(SOURCE));
-        assert!(manager.source_departure.is_some());
-        while manager.source_departure.is_some() {
-            manager.poll_source_departure_turn();
-            assert_eq!(manager.parked.len(), 1);
-            assert_eq!(budget.unfinished(), 1);
-        }
-        assert!(manager.drain_ready_updates().await);
-        drain_route_chunks(&mut manager);
-        assert_eq!(budget.unfinished(), 0);
+    let (tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    for source in [SOURCE, OTHER] {
+        register_test_peer(&mut manager, peer_v4(source), 0);
     }
+    let mut output = join(&mut manager, 0, Shape::Grouped);
+    seed(&mut manager, Shape::Grouped, 257);
+    assert_initial(&mut output, Shape::Grouped, 257);
+    let budget = crate::ingest_budget::IngestBudget::new();
+    tx.try_send(RibUpdate::SessionRoutes {
+        permit: budget.charge(1),
+        routes: Box::new(mixed),
+    })
+    .unwrap();
+    manager.handle_update(down(SOURCE));
+    assert!(manager.source_departure.is_some());
+    while manager.source_departure.is_some() {
+        manager.poll_source_departure_turn();
+        assert_eq!(manager.parked.len(), 1);
+        assert_eq!(budget.unfinished(), 1);
+    }
+    assert!(manager.drain_ready_updates().await);
+    drain_route_chunks(&mut manager);
+    assert_eq!(budget.unfinished(), 0);
 }
 
 /// The seventeenth identity is either disjoint or the only conflicting
@@ -2741,10 +2733,13 @@ fn observe_departure_input(manager: &RibManager) {
         }
         DepartureInputExpected::Announced | DepartureInputExpected::Withdrawn => {
             let applied = match expected {
-                DepartureInputExpected::Announced => manager
-                    .loc_rib
-                    .get(&prefix)
-                    .is_some_and(|route| route.peer == peer_v4(OTHER)),
+                DepartureInputExpected::Announced => {
+                    let loc_rib = &manager.loc_rib;
+                    loc_rib.evpn_len() + loc_rib.vpn_len() != 0
+                        || loc_rib
+                            .get(&prefix)
+                            .is_some_and(|route| route.peer == peer_v4(OTHER))
+                }
                 DepartureInputExpected::Withdrawn => manager.loc_rib.get(&prefix).is_none(),
                 DepartureInputExpected::Held => unreachable!(),
             };
@@ -2960,7 +2955,7 @@ async fn run_departure_input(
 }
 
 #[tokio::test(start_paused = true)]
-async fn source_departure_keeps_non_unicast_and_same_session_input_until_it_commutes() {
+async fn source_departure_keeps_dependent_and_same_session_input_until_it_commutes() {
     let mut case_failures = Vec::new();
     for (shape, expected) in [
         (
@@ -2990,10 +2985,10 @@ async fn source_departure_keeps_non_unicast_and_same_session_input_until_it_comm
         (DepartureInputShape::MixedEvpn, DepartureInputExpected::Held),
         (
             DepartureInputShape::EvpnAnnounce,
-            DepartureInputExpected::Held,
+            DepartureInputExpected::Announced,
         ),
         (DepartureInputShape::Labeled, DepartureInputExpected::Held),
-        (DepartureInputShape::Vpn, DepartureInputExpected::Held),
+        (DepartureInputShape::Vpn, DepartureInputExpected::Announced),
         (DepartureInputShape::BgpLs, DepartureInputExpected::Held),
         (DepartureInputShape::Rtc, DepartureInputExpected::Held),
         (DepartureInputShape::EndOfRib, DepartureInputExpected::Held),
