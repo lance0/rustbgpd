@@ -28,12 +28,12 @@ STAMP = struct.Struct("!Q")
 RECEIPT = struct.Struct("!QQ")  # client send time, receipt time
 
 
-def probe(node):
+def probe(node, service=SERVICE, directory="/work"):
     """Run inside FRR containers. Match received payloads to client send times."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         if node != CLIENT:
-            sock.bind(SERVICE)
-        with open(f"/work/{node}.ticks", "xb", buffering=0) as log:
+            sock.bind(service)
+        with open(f"{directory}/{node}.ticks", "xb", buffering=0) as log:
             if node != CLIENT:
                 while True:
                     packet = sock.recv(64)
@@ -43,7 +43,7 @@ def probe(node):
             while True:
                 packet = STAMP.pack(time.time_ns())
                 try:
-                    sock.sendto(packet, SERVICE)
+                    sock.sendto(packet, service)
                 except OSError as exc:
                     if exc.errno not in (errno.ENETUNREACH, errno.EHOSTUNREACH):
                         raise

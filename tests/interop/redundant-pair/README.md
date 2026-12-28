@@ -43,3 +43,47 @@ GoBGP 4.12.0 and OpenBGPD 9.3. The first run may fetch or build images.
 Read zero-, one- and two-path durations as sampled control-plane observations.
 A retained path may be stale. A zero-length gap in the report does not rule
 out a shorter interruption between samples or establish forwarding behavior.
+
+## Overlapping maintenance on two route reflectors
+
+Set `RELEASE_BINARY` to the 0.90.4 executable. Build `rustbgpd` and `rbgp`
+with `--release` or pass `--bin target/debug` for the build above. Run one
+short history from the repository root:
+
+```sh
+python3 -B tests/interop/redundant-pair/day.py \
+  --previous "$RELEASE_BINARY" --out "$out/day" --seed 4456
+```
+
+Use a Linux host with Docker, VRF, dummy interfaces and `tc` support. The
+11 containers share one internal bridge. They need `NET_ADMIN`; the FRR
+containers running zebra also need `SYS_ADMIN`. Leave `198.18.245.0/24` and
+`fd00:245::/64` free or select a different subnet number with `--lan`.
+The first run can build the pinned BIRD and GoBGP images.
+
+Eight clients peer with both reflectors. FRR supplies two exits, a passive
+client, a graceful-restart client and a VPN source. BIRD sends unicast routes
+and receives Add-Path through a small TCP window. Two GoBGP clients use
+RT-Constrain, VPNv4, VPNv6 and EVPN. A ninth client joins and leaves.
+
+Each seed orders four groups of three concurrent operations. They include
+a policy reload, an expired confirmed change, a VRF target change, an EVPN
+host move, a prepared restart, an upgrade and rollback, graceful shutdown,
+a one-second silent link cut, a client restart, a VPNv4 refresh and a
+20-second pause. Each group restores the initial inputs. The lab compares
+the clients' native paths and attributes with two matching captures from
+the fresh pair. It ignores clocks, local path IDs and selection annotations.
+It also checks both reflectors' selected routes and `rbgp doctor`.
+
+Read `events.jsonl` in the output directory for the checker mutations,
+operation times, path counts and UDP loss per group. Two senders probe
+opposite preferred exits every 10 ms. The lab excludes the last 10 ms
+of sends and flags any history with a sampling gap over 100 ms. This
+checks IPv4 delivery, not VPN or EVPN forwarding.
+
+Use `--size 10000` for 10,000 routes per bulk family instead of 50, and
+`--count N` for consecutive seeds. To compare forwarding with FRR reflectors,
+replace `--previous "$RELEASE_BINARY"` with `--frr` and use a new output
+directory. FRR uses a fixed route-target filter, ordinary process restarts
+and a timed policy undo in place of RT-Constrain, version changes,
+`prepare-restart` and confirmed apply.
