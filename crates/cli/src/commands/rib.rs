@@ -1864,7 +1864,8 @@ fn unicast_next_hop_hint(
         && next_hop.to_ipv4_mapped().is_some()
     {
         return Some(
-            "hint: the IPv6 route has an IPv4-mapped next hop. Some peers treat it as withdrawn. \
+            "hint: the IPv6 route has an IPv4-mapped next hop. If the session sends it unchanged, \
+             as a route server or reflector does, some peers treat the route as withdrawn. \
              Check the receiving router and the IPv6 next hop set by the originator.",
         );
     }
