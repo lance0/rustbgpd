@@ -9104,3 +9104,121 @@ fn l3vpn_rt_filter_looks_at_the_same_number_of_entries_for_1_and_1000() {
         "L3VPN RT filtering must not visit every entry: {thousand} for 1000, {one} for 1"
     );
 }
+
+/// Of two records of what a peer was sent, the older one wins: it holds what
+/// the peer has.
+#[test]
+fn the_older_record_of_sent_rows_wins_a_merge() {
+    let (key, other) = ((prefix(1), 0), (prefix(2), 0));
+    let vpn = vpn_key(1);
+    let mut newer = RegroupBaseline::default();
+    newer.unicast.insert(key, route(key.0, MEMBER));
+    newer.next_hop_overrides.insert(key, NextHopAction::Self_);
+    newer.vpn.insert(vpn, vpn_route(1, MEMBER));
+    let mut older = RegroupBaseline::default();
+    older.unicast.insert(key, route(key.0, OTHER1));
+    older.unicast.insert(other, route(other.0, OTHER2));
+    older.next_hop_overrides.insert(other, NextHopAction::Self_);
+    older.vpn.insert(vpn, vpn_route(1, OTHER2));
+    newer.merge_prior(older, &mut || {});
+    assert_eq!(newer.unicast[&key].peer, OTHER1);
+    assert_eq!(newer.unicast[&other].peer, OTHER2);
+    assert!(!newer.next_hop_overrides.contains_key(&key));
+    assert!(newer.next_hop_overrides.contains_key(&other));
+    assert_eq!(newer.vpn[&vpn].peer, OTHER2);
+}
+
+/// The policy counts replayed to a member leave out the denials of its own
+/// routes.
+#[test]
+fn replayed_denials_leave_out_the_members_own_routes() {
+    let m = staging_manager();
+    let p = prefix(1);
+    let mut group = empty_group();
+    let key = |source_peer| PolicyFilteredRouteKey {
+        target_peer: GROUP_FILTERED_PLACEHOLDER,
+        source_peer,
+        path_id: 0,
+        prefix: p,
+    };
+    let denied = [(key(MEMBER), None), (key(OTHER1), None)];
+    group.record_policy_filtered(&HashSet::from([p]), &denied, 1, &mut || {});
+    let mut rows = Vec::new();
+    m.count_recovery_verdicts(&group, MEMBER, &p, &mut rows);
+    assert_eq!(rows, [(None, PolicyAction::Deny, 1)]);
+}
+
+/// While a member's first table is on its way, its advertised VPN rows are
+/// the ones that it was sent, not the group's.
+#[test]
+fn advertised_vpn_rows_follow_the_first_table() {
+    let mut m = staging_manager();
+    let mut group = vpn_group_for_test(None, false);
+    group.apply_vpn_delta(&vpn_announce_delta(1, OTHER1, None));
+    let _rx = register_pcb_member(&mut m, MEMBER, group);
+    let session = m.live_sessions.get_mut(&MEMBER).unwrap();
+    session.last_mut().unwrap().selection_initial_pending = true;
+    m.pending_group_admitted.insert_empty(MEMBER).unwrap();
+    let rows = |m: &RibManager| {
+        m.grouped_advertised_vpn_routes_iter(MEMBER)
+            .unwrap()
+            .count()
+    };
+    assert_eq!(rows(&m), 0);
+    m.release_group_admitted_keys(MEMBER);
+    assert_eq!(rows(&m), 1);
+}
+
+/// The proof of a member that just changed groups is what its old group sent
+/// it, not the new group's table.
+#[test]
+fn a_moved_members_proof_is_what_it_was_sent() {
+    const GID: usize = 2301;
+    let mut m = staging_manager();
+    let mut group = empty_group();
+    group.apply_delta(&announce_delta(prefix(1), OTHER1, None));
+    group.apply_vpn_delta(&vpn_announce_delta(1, OTHER1, None));
+    m.group_ribs.insert(GID, group);
+    let _capture = snapshot_capture_channel(&mut m, MEMBER, Some(GID));
+    let vpn = vpn_route(2, OTHER1);
+    let mut sent = RegroupBaseline::default();
+    sent.unicast
+        .insert((prefix(2), 0), route(prefix(2), OTHER1));
+    sent.vpn.insert(vpn.key().nlri_key, vpn.clone());
+    m.pending_regroup_baseline.insert(MEMBER, sent);
+    assert!(m.capture_group_admitted_keys(MEMBER));
+    let proof = m.pending_group_admitted.get(&MEMBER).unwrap();
+    assert!(proof.contains(&ExactExportKey::Unicast(prefix(2), 0)));
+    assert!(proof.contains(&ExactExportKey::Vpn(vpn.key())));
+    assert!(!proof.contains(&ExactExportKey::Unicast(prefix(1), 0)));
+}
+
+/// Withdrawals of rows that a member was sent lower its counts per family.
+#[test]
+fn withdrawals_lower_a_joining_members_counts() {
+    use crate::manager::update_groups::admitted_recovery::Key;
+
+    let mut m = staging_manager();
+    let _rx = register_growth_peer(&mut m, MEMBER, 1);
+    let session = m.live_sessions.get_mut(&MEMBER).unwrap();
+    session.last_mut().unwrap().selection_initial_pending = true;
+    let v4 = prefix(1);
+    let v4_host = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 100, 2, 1), 32));
+    let v6 = Prefix::V6(Ipv6Prefix::new(Ipv6Addr::LOCALHOST, 128));
+    let vpn = vpn_route(1, OTHER1).key();
+    m.set_initial_group_admitted_counts(MEMBER, [2, 1, 1, 0, 2, 1, 1, 1]);
+    m.pending_group_admitted.begin_capture(MEMBER).unwrap();
+    for key in [
+        Key::Unicast(v4, 0),
+        Key::Unicast(v4_host, 0),
+        Key::Unicast(v6, 0),
+        Key::Vpn(vpn.nlri_key, vpn.path_id),
+    ] {
+        m.pending_group_admitted.push_capture(MEMBER, key).unwrap();
+    }
+    m.pending_group_admitted.seal_capture(MEMBER).unwrap();
+    let counts = m
+        .planned_initial_group_admitted_counts(MEMBER, &[], &[(v4, 0)], None, &[], &[vpn])
+        .unwrap();
+    assert_eq!(counts, [1, 1, 0, 0, 1, 1, 1, 1]);
+}

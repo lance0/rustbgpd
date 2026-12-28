@@ -2787,4 +2787,30 @@ mod growth_tests {
             },
         );
     }
+
+    /// Two groups do not count as sending the same row when the new group's
+    /// role blocks it (RFC 9234).
+    #[test]
+    fn a_row_that_the_new_role_blocks_is_not_the_same_row() {
+        let group = |role| {
+            let families = vec![(Afi::Ipv4, Safi::Unicast)];
+            GroupRibOut::new(None, false, false, true, role, families, vec![], false, 0)
+        };
+        let old = group(None);
+        let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 9), 32);
+        let mut route = make_route_with_lp(prefix, Ipv4Addr::new(192, 0, 2, 1), 100);
+        crate::attr_set::AttrSet::edit(&mut route.attributes, |attrs| {
+            attrs.push(PathAttribute::OnlyToCustomer(64_512));
+        });
+        for (role, refused) in [(None, false), (Some(rustbgpd_wire::BgpRole::Peer), true)] {
+            let new = group(role);
+            let rule = BatchedRowRule {
+                source: &old,
+                destination: &new,
+                rs_asns: &[],
+                rs_control: &|_| None,
+            };
+            assert_eq!(rule.row(&route, false).is_err(), refused);
+        }
+    }
 }
