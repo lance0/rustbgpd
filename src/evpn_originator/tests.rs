@@ -2867,7 +2867,7 @@ async fn handle_evpn_event_non_macip_does_not_repoll() {
 
 /// ADR-0056: a `Learned` observation for a MAC in the instance's
 /// `sticky_macs` set must produce an `InjectEvpn` whose route
-/// carries the RFC 7432 §15.4 MAC Mobility extended community with
+/// carries the RFC 7432 §15.2 MAC Mobility extended community with
 /// `sticky = true`. Locks the only behavioral effect of the
 /// `sticky_macs` config schema end-to-end.
 #[tokio::test]
@@ -3871,7 +3871,7 @@ async fn learned_with_multiple_pending_ips_records_one_duplicate_mac_move() {
 
 /// Sticky pass-through to MAC+IP: a MAC listed in
 /// `[[evpn_instances]].sticky_macs` originates the MAC+IP Type 2
-/// with the RFC 7432 §15.4 sticky bit set on its MAC Mobility
+/// with the RFC 7432 §15.2 sticky bit set on its MAC Mobility
 /// extcomm. ADR-0056's promise must hold for both NLRI shapes.
 #[tokio::test]
 async fn sticky_macs_propagates_to_mac_ip_route() {

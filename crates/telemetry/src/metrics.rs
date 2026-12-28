@@ -2527,15 +2527,17 @@ impl BgpMetrics {
 
         let rib_outbound_dirty_peers = IntGauge::new(
             "bgp_rib_outbound_dirty_peers",
-            "Peers currently marked dirty and awaiting outbound resync, sampled \
-             once per RIB manager loop iteration.",
+            "Peers awaiting an outbound resync: marked dirty, still getting a resync or \
+             policy reload in pages, or with an export policy change frozen by a \
+             restart hold. Sampled once per RIB manager loop iteration.",
         )
         .expect("valid metric definition");
         let rib_outbound_dirty_oldest_seconds = IntGauge::new(
             "bgp_rib_outbound_dirty_oldest_seconds",
-            "Age in whole seconds of the oldest current dirty-peer episode (0 when no \
-             peer is dirty), sampled once per RIB manager loop iteration. An episode \
-             starts when a peer becomes dirty and ends when its resync completes.",
+            "Age in whole seconds of the oldest wait counted in \
+             bgp_rib_outbound_dirty_peers (0 when no peer waits), sampled once per RIB \
+             manager loop iteration. It ends when the resync or its pages complete, or \
+             the restart hold ends.",
         )
         .expect("valid metric definition");
         let rib_outbound_credit_rows = IntGauge::new(
@@ -7355,12 +7357,12 @@ impl BgpMetrics {
         self.0.rib_outbound_operations_live.get()
     }
 
-    /// Set the sampled number of peers awaiting dirty outbound resync.
+    /// Set the sampled number of peers awaiting an outbound resync.
     pub fn set_rib_outbound_dirty_peers(&self, count: i64) {
         self.0.rib_outbound_dirty_peers.set(count);
     }
 
-    /// Set the sampled age of the oldest current dirty-peer episode.
+    /// Set the sampled age of the oldest wait for an outbound resync.
     pub fn set_rib_outbound_dirty_oldest_seconds(&self, seconds: i64) {
         self.0.rib_outbound_dirty_oldest_seconds.set(seconds);
     }

@@ -146,7 +146,7 @@ as last recorded here; current EVPN status is in the pages linked above.
   primitives remain an optional future enhancement, not a blocker.
 - [x] **Sticky MAC anti-spoof config schema.** Closed by ADR-0056
   — `[[evpn_instances]].sticky_macs` lists MACs to mark with the
-  RFC 7432 §15.4 sticky bit on origination. **Not** a static FDB:
+  RFC 7432 §15.2 sticky bit on origination. **Not** a static FDB:
   the daemon does not synthesize routes for these MACs, only marks
   Type 2s emitted as a result of normal kernel learning (or
   SVI-MAC origination when `advertise_svi_mac = true`). Quarantine

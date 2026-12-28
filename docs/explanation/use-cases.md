@@ -991,7 +991,7 @@ Be honest about where rustbgpd isn't the right tool:
   Type 3 IMET per L2VNI carrying RFC 6514 §5 PMSI Tunnel for
   ingress-replication BUM; `advertise_svi_mac` originates the
   bridge's own MAC; `sticky_macs` (ADR-0056) marks origination
-  with the RFC 7432 §15.4 sticky bit; sub-second mobility
+  with the RFC 7432 §15.2 sticky bit; sub-second mobility
   convergence via the EVPN-keyed `EvpnRouteEvent` broadcast (EVPN VTEP
   convergence); and MAC-with-IP Type 2 origination via ARP/ND suppression
   under the FRR-style replace model (requires
