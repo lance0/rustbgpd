@@ -2283,6 +2283,32 @@ fn community_kind_mismatches_render() {
         rendered.contains("use `add/remove ext-community`"),
         "{rendered}"
     );
+    assert!(
+        rendered.contains("action with an extended-community literal"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("this is an extended-community literal"),
+        "{rendered}"
+    );
+
+    let (_, rendered) =
+        diagnostics_of("policy p { term t { if route.communities has RT:65001:1 { accept } } }");
+    assert!(
+        rendered.contains("but this is an extended-community literal"),
+        "{rendered}"
+    );
+
+    let (_, rendered) = diagnostics_of(
+        "policy p { term t { accept } }
+         test t { route { communities [RT:65001:1] } expect p == accept }",
+    );
+    assert!(
+        rendered.contains(
+            "expected a standard-community literal in this list, found an extended-community literal"
+        ),
+        "{rendered}"
+    );
 }
 
 #[test]
@@ -12559,7 +12585,11 @@ fn typed_parameter_misuse_is_a_compile_error() {
         ),
         (
             "policy p(x: u32) { term t { set next-hop x } }",
-            "parameter `x`",
+            "parameter `x` is a u32, but this position needs an `ip` parameter",
+        ),
+        (
+            "policy p(x: u32) { term t { if route.communities has x { accept } } }",
+            "parameter `x` is a u32, but this position needs a `community` parameter",
         ),
         (
             "policy p(x: ip) { term t { if route.med == x { accept } } }",

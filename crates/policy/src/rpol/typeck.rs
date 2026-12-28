@@ -1813,10 +1813,10 @@ impl<'a> Checker<'a> {
                             DiagnosticCode::Typecheck,
                             lit.span,
                             format!(
-                                "community kind mismatch: `{kind_word}` action with a {} literal",
-                                kind_describe(lit.node.kind())
+                                "community kind mismatch: `{kind_word}` action with {}",
+                                kind_literal(lit.node.kind())
                             ),
-                            format!("this is a {} literal", kind_describe(lit.node.kind())),
+                            format!("this is {}", kind_literal(lit.node.kind())),
                         )
                         .with_note(format!("use `add/remove {lit_word}` for this literal")),
                     );
@@ -1911,11 +1911,9 @@ impl<'a> Checker<'a> {
                              declared `community`",
                         ),
                     );
-                } else if local.is_some() || community_param {
-                    // Resolved.
-                } else if self.typed_param_misused(name, scope, "a community") {
-                    // Reported.
-                } else if !scope.is_param(&name.node) {
+                } else if local.is_some() || community_param || scope.is_param(&name.node) {
+                    // Resolved; a u32 parameter is a constant here.
+                } else if !self.typed_param_misused(name, scope, "a community") {
                     let mut diag = Diagnostic::coded(
                         DiagnosticCode::Typecheck,
                         name.span,
@@ -2378,15 +2376,15 @@ impl<'a> Checker<'a> {
         self.push_diag(diag);
     }
 
-    /// A non-`u32` parameter in a position of another type: reports it and
-    /// returns true.
+    /// A parameter in a position of another type: reports it and returns
+    /// true. The caller has already accepted the types the position takes.
     fn typed_param_misused(
         &mut self,
         name: &Spanned<String>,
         scope: &Scope<'_>,
         wanted: &str,
     ) -> bool {
-        let Some(ty) = scope.typed_param(&name.node) else {
+        let Some(ty) = scope.param_type(&name.node) else {
             return false;
         };
         self.push_diag(Diagnostic::coded(
@@ -2800,10 +2798,10 @@ impl<'a> Checker<'a> {
                                     DiagnosticCode::Typecheck,
                                     lit.span,
                                     format!(
-                                        "community kind mismatch: `{}` holds {} communities but this is a {} literal",
+                                        "community kind mismatch: `{}` holds {} communities but this is {}",
                                         field.render(),
                                         kind_describe(kind),
-                                        kind_describe(lit.node.kind()),
+                                        kind_literal(lit.node.kind()),
                                     ),
                                     "wrong community kind",
                                 )
@@ -3886,9 +3884,9 @@ impl<'a> Checker<'a> {
                         DiagnosticCode::Typecheck,
                         lit.span,
                         format!(
-                            "expected a {} literal in this list, found a {} literal",
-                            kind_describe(expected),
-                            kind_describe(lit.node.kind()),
+                            "expected {} in this list, found {}",
+                            kind_literal(expected),
+                            kind_literal(lit.node.kind()),
                         ),
                         "wrong community kind",
                     )
@@ -5368,6 +5366,11 @@ fn member_list(members: &[&str]) -> String {
         .map(|member| format!("`{member}`"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn kind_literal(kind: CommunityKind) -> String {
+    let kind = kind_describe(kind);
+    format!("{} {kind} literal", article(kind))
 }
 
 fn kind_describe(kind: CommunityKind) -> &'static str {
