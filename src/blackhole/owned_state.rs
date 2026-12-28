@@ -83,7 +83,10 @@ impl OwnershipState {
                 available: true,
             },
             Err(error) => {
-                warn!(%error, "BLACKHOLE ownership receipt unavailable; kernel mutations disabled");
+                warn!(
+                    %error,
+                    "BLACKHOLE ownership receipt unavailable; kernel mutations disabled until the receipt is repaired and the daemon restarted"
+                );
                 Self::default()
             }
         }
@@ -142,7 +145,10 @@ impl OwnershipState {
         let on_disk = match store.read() {
             Ok(on_disk) => on_disk.unwrap_or_default(),
             Err(error) => {
-                warn!(%error, "BLACKHOLE ownership receipt unreadable; kernel mutations disabled");
+                warn!(
+                    %error,
+                    "BLACKHOLE ownership receipt unreadable; kernel mutations disabled until the receipt is repaired and the daemon restarted"
+                );
                 self.available = false;
                 return false;
             }
@@ -173,7 +179,10 @@ impl OwnershipState {
         let on_disk = match store.read() {
             Ok(on_disk) => on_disk.unwrap_or_default(),
             Err(error) => {
-                warn!(%error, "BLACKHOLE ownership receipt unreadable; kernel mutations disabled");
+                warn!(
+                    %error,
+                    "BLACKHOLE ownership receipt unreadable; kernel mutations disabled until the receipt is repaired and the daemon restarted"
+                );
                 self.available = false;
                 return false;
             }
@@ -212,7 +221,10 @@ impl OwnershipState {
                     self.available = false;
                     return false;
                 }
-                warn!(%error, "BLACKHOLE ownership receipt write failed; retrying next pass");
+                warn!(
+                    %error,
+                    "BLACKHOLE ownership receipt write failed; retrying next pass (check the runtime-state directory and free space)"
+                );
                 self.attempted = Some(self.prefixes.clone());
                 false
             }
@@ -240,6 +252,13 @@ impl OwnedStateStore {
         next: &BTreeSet<Prefix>,
     ) -> Result<(), String> {
         self.replace_inner(current, next, self.fault)
+            .map_err(|error| {
+                if error.contains(FILE_NAME) {
+                    error
+                } else {
+                    format!("{FILE_NAME}: {error}")
+                }
+            })
     }
 
     pub(super) fn replace_inner(
@@ -354,21 +373,23 @@ impl OwnedStateStore {
         ) {
             Ok(fd) => fd,
             Err(Errno::ENOENT) => return Ok(None),
-            Err(error) => return Err(io_error(error)),
+            Err(error) => return Err(format!("cannot open {FILE_NAME}: {}", io_error(error))),
         };
         let file = File::from(fd);
-        validate_metadata(&file, "BLACKHOLE ownership receipt")?;
+        validate_metadata(&file, FILE_NAME)?;
         if file.metadata().map_err(|error| error.to_string())?.len() > MAX_BYTES {
-            return Err(format!("ownership receipt exceeds {MAX_BYTES} bytes"));
+            return Err(format!("{FILE_NAME} exceeds {MAX_BYTES} bytes"));
         }
         let mut bytes = Vec::new();
         file.take(MAX_BYTES + 1)
             .read_to_end(&mut bytes)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format!("cannot read {FILE_NAME}: {error}"))?;
         if bytes.len() as u64 > MAX_BYTES {
-            return Err(format!("ownership receipt exceeds {MAX_BYTES} bytes"));
+            return Err(format!("{FILE_NAME} exceeds {MAX_BYTES} bytes"));
         }
-        decode(&bytes).map(Some)
+        decode(&bytes)
+            .map_err(|error| format!("{FILE_NAME}: {error}"))
+            .map(Some)
     }
 }
 

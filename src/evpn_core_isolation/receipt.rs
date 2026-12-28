@@ -373,10 +373,11 @@ impl ReceiptStore {
                     return Err(format!("cannot remove {RECEIPT_FILE}: {}", io_error(error)));
                 }
             }
-            return self
-                .directory
-                .sync_all()
-                .map_err(|error| format!("cannot sync the runtime-state directory: {error}"));
+            return self.directory.sync_all().map_err(|error| {
+                format!(
+                    "cannot sync the runtime-state directory after removing {RECEIPT_FILE}: {error}"
+                )
+            });
         }
         let encoded = serde_json::to_vec_pretty(&Receipt {
             schema: SCHEMA.to_string(),
@@ -400,12 +401,25 @@ impl ReceiptStore {
                     | OFlag::O_NOFOLLOW,
                 Mode::from_bits_truncate(0o600),
             )
-            .map_err(|error| format!("cannot create the temporary receipt: {}", io_error(error)))?;
+            .map_err(|error| {
+                format!(
+                    "cannot create a temporary receipt for {RECEIPT_FILE}: {}",
+                    io_error(error)
+                )
+            })?;
             let mut temp = File::from(fd);
-            fchmod(&temp, Mode::from_bits_truncate(0o600)).map_err(io_error)?;
-            temp.write_all(&encoded)
-                .map_err(|error| error.to_string())?;
-            temp.sync_all().map_err(|error| error.to_string())?;
+            fchmod(&temp, Mode::from_bits_truncate(0o600)).map_err(|error| {
+                format!(
+                    "cannot make a temporary receipt for {RECEIPT_FILE} private: {}",
+                    io_error(error)
+                )
+            })?;
+            temp.write_all(&encoded).map_err(|error| {
+                format!("cannot write a temporary receipt for {RECEIPT_FILE}: {error}")
+            })?;
+            temp.sync_all().map_err(|error| {
+                format!("cannot sync a temporary receipt for {RECEIPT_FILE}: {error}")
+            })?;
             drop(temp);
             renameat(
                 &self.directory,
@@ -415,9 +429,9 @@ impl ReceiptStore {
             )
             .map_err(|error| format!("cannot publish {RECEIPT_FILE}: {}", io_error(error)))?;
             renamed = true;
-            self.directory
-                .sync_all()
-                .map_err(|error| format!("cannot sync the runtime-state directory: {error}"))
+            self.directory.sync_all().map_err(|error| {
+                format!("cannot sync the runtime-state directory after publishing {RECEIPT_FILE}: {error}")
+            })
         })();
         if result.is_err() && !renamed {
             let _ = unlinkat(

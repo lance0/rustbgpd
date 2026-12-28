@@ -149,7 +149,11 @@ impl ConfigPersister {
                     .map(|directory| &directory.file),
             )
         {
-            warn!(%error, "failed to prepare the config history directory");
+            warn!(
+                %error,
+                path = %dir.display(),
+                "failed to prepare the config history directory; check the runtime-state directory owner and mode"
+            );
         }
         persister
     }
@@ -583,7 +587,8 @@ impl ConfigPersister {
                 }
                 Err(error) => warn!(
                     error = %error,
-                    "failed to record applied config in the config history"
+                    path = %dir.display(),
+                    "failed to record applied config in the config history; check the runtime-state directory and free space"
                 ),
             }
         }
