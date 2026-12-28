@@ -506,24 +506,25 @@ lists it with reason `treat_as_withdraw`, and it is counted in
 
 ## The refresh loop
 
-Fail-stale, never fail-open — the arouteserver deployment loop
-transfers verbatim:
+Run as root on the packaged daemon host with `STATE` set to a private
+working directory. Grant the service ownership of the mode `0600` files
+as you copy them, then wait for the reload result:
 
 ```bash
 #!/bin/sh -e
 # cron: refresh member filters (arouteserver caches govern data staleness)
-arouteserver template-context --output "$STATE/context.yml"
+arouteserver template-context --output "${STATE:?}/context.yml"
 rm -rf "${STATE:?}/candidate"        # the output directory must be absent or empty
 rs-config-render --context "$STATE/context.yml" \
     --out-dir "$STATE/candidate" --rtr-cache 127.0.0.1:3323
 rustbgpd --check --strict "$STATE/candidate/config.toml"
 # Sync only renderer outputs: deletes stale ones, keeps operator files.
-rsync -a --delete \
+rsync -a --delete --chown=rustbgpd:rustbgpd \
     --include='/config.toml' --include='/render-receipt.json' \
     --include='/birdwatcher-reject-communities.json' \
     --include='/policy/***' --include='/datasets/***' --exclude='*' \
     "$STATE/candidate/" /etc/rustbgpd/
-systemctl reload rustbgpd        # SIGHUP: one runtime generation
+rbgp reload
 ```
 
 Any step failing before the swap (arouteserver exit, render refusal/abort,
