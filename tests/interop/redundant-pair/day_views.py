@@ -29,8 +29,8 @@ def frr(text, family):
         yield f'{family} {key} ' + '\n'.join(route) + ' from ' + _SELECTION.sub('', attrs)
 
 
-def bird(n):
-    for protocol in ('rr1', 'rr2'):
+def bird(n, protocols=('rr1', 'rr2')):
+    for protocol in protocols:
         text = n.exec(f'birdc -s /lab/bird.ctl show route all protocol {protocol}')
         prefix = None
         fields = []
