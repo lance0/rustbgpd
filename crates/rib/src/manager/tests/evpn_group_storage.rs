@@ -451,7 +451,9 @@ fn first_full_capture_precedes_staging_and_survives_stale_membership_and_repeate
     );
     manager.peer_interpret_rfc1997.remove(&member);
     manager.recompute_update_group(member);
-    manager.peer_interpret_rfc1997.insert(member);
+    manager
+        .peer_interpret_rfc1997
+        .insert(member, crate::Rfc1997Export::Enforce);
     manager.recompute_update_group(member);
     assert_eq!(
         manager.evpn_recovery.proof_keys(owner).unwrap(),
@@ -558,7 +560,9 @@ fn negotiated_rtc_exclusion_survives_reregistration_and_regroup() {
         .unwrap()
         .set_evpn_ownership_for_test(true);
     assert_negotiated_rtc_evpn_stays_private(&mut manager, member, moved);
-    manager.peer_interpret_rfc1997.insert(member);
+    manager
+        .peer_interpret_rfc1997
+        .insert(member, crate::Rfc1997Export::Enforce);
     manager.recompute_update_group(member);
     assert_eq!(manager.grouped_member_of(member), Some(gid));
     assert_negotiated_rtc_evpn_stays_private(&mut manager, member, gid);

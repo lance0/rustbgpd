@@ -201,8 +201,8 @@ def wire_view(attrs):
 def export_denied(attrs, prefix):
     if prefix == DENY_PREFIX:
         return True
-    comm = attrs.get("comm", ())
-    return EXPORT_DENY in comm or NO_ADVERTISE in comm
+    # A member's NO_ADVERTISE passes: interpret_rfc1997 is off for all of them.
+    return EXPORT_DENY in attrs.get("comm", ())
 
 
 def expected(active):

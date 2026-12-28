@@ -5,6 +5,7 @@ use super::{
     bgpls_routes_equal, record_export_policy_eval, route_type, should_suppress_ibgp_inner, warn,
 };
 use crate::PeerId;
+use crate::update::Rfc1997Export;
 
 impl RibManager {
     /// Stage BGP-LS announces and withdrawals for a set of affected opaque keys.
@@ -15,7 +16,6 @@ impl RibManager {
     /// match communities, large communities, `AS_PATH`, peer, and route type, but
     /// BGP-LS-specific predicates are intentionally deferred.
     #[expect(
-        clippy::fn_params_excessive_bools,
         clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "BGP-LS staging mirrors EVPN distribution context for RR/export parity"
@@ -29,7 +29,7 @@ impl RibManager {
         target_peer_asn: Option<u32>,
         target_peer_group: Option<&str>,
         target_is_ebgp: bool,
-        interpret_rfc1997: bool,
+        interpret_rfc1997: Rfc1997Export,
         target_is_rr_client: bool,
         cluster_id: Option<Ipv4Addr>,
         sendable: Option<&Vec<(Afi, Safi)>>,
@@ -66,7 +66,7 @@ impl RibManager {
 
             // RFC 1997: NO_ADVERTISE is a pre-policy export restriction.
             // Policy cannot remove it to make the source route exportable.
-            if super::no_advertise_export_suppressed(best.communities()) {
+            if super::no_advertise_export_suppressed(&best.attributes, interpret_rfc1997) {
                 if rib_out.get_bgpls(key).is_some() {
                     bgpls_withdraw.push(key.clone());
                 }
@@ -183,7 +183,7 @@ impl RibManager {
 
             // Export policy may scope an otherwise eligible route by adding
             // NO_ADVERTISE. Stop it before the Adj-RIB-Out commit.
-            if super::no_advertise_export_suppressed(modified.communities()) {
+            if super::no_advertise_export_suppressed(&modified.attributes, interpret_rfc1997) {
                 if rib_out.get_bgpls(key).is_some() {
                     bgpls_withdraw.push(key.clone());
                 }
@@ -348,7 +348,7 @@ impl RibManager {
             }
             self.note_outbound_staging(peer);
             let target_is_ebgp = self.peer_is_ebgp.get(&peer).copied().unwrap_or(true);
-            let interpret_rfc1997 = self.peer_interpret_rfc1997.contains(&peer);
+            let interpret_rfc1997 = self.rfc1997_export(peer);
             let target_is_rr_client = self.peer_is_rr_client.get(&peer).copied().unwrap_or(false);
             let target_peer_asn = self.peer_asn.get(&peer).copied();
             let target_peer_group = self.peer_group.get(&peer).map(String::as_str);

@@ -96,7 +96,7 @@ def export(c, target, route):
     """Return the attributes this member receives, or None."""
     comm, blackhole = route.get('comm', ()), not c.ixp and marked(route)
     copies = prepends(route, target.asn)
-    if (copies is None or NO_ADVERTISE in comm or c.ixp and NO_EXPORT in comm
+    if (copies is None or c.ixp and (NO_EXPORT in comm or NO_ADVERTISE in comm)
             or blackhole and not target.blackholes):
         return None
     out = dict(route, path=[route['path'][0]] * copies + route['path'],

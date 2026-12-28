@@ -136,10 +136,20 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
 
 - IPv4/IPv6 unicast, VPNv4/VPNv6, labeled-unicast, RTC, BGP-LS SAFI 71/72,
   EVPN, and FlowSpec routes carrying `NO_ADVERTISE` in their stored route
-  attributes are ineligible toward every target before export policy, and the
-  post-policy route is checked again before Adj-RIB-Out commit. A permit policy
-  cannot remove the community to bypass the restriction; rustbgpd also
-  conservatively suppresses a modified route when export policy adds it.
+  attributes are ineligible before export policy toward every target except the
+  route-server clients in the next item. The post-policy route is checked again
+  before Adj-RIB-Out commit. A permit policy cannot remove the community to
+  bypass the restriction; rustbgpd also conservatively suppresses a modified
+  route when export policy adds it.
+- Between route-server clients, `NO_ADVERTISE` follows `interpret_rfc1997`,
+  like `NO_EXPORT` below. RFC 1997 forbids advertising such a route to any
+  peer; RFC 7947 §2.2.4 asks a route server not to process, change or remove
+  its clients' communities except by local policy. With the setting off, the
+  default for a client, it receives what another client sent with
+  `NO_ADVERTISE`, community included. The route is still withheld when import
+  or export policy or `honor_blackhole` adds `NO_ADVERTISE`, even if the client
+  had sent it too, and when it came from any other source: a neighbor that is
+  not a route-server client, or local injection.
 - `NO_EXPORT` (0xFFFFFF01) and `NO_EXPORT_SUBCONFED` (0xFFFFFF03) are enforced
   at eBGP egress for IPv4/IPv6 unicast, VPNv4/VPNv6, labeled-unicast, RTC,
   BGP-LS, EVPN, and FlowSpec: a route retaining either community after import is

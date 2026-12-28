@@ -2103,7 +2103,7 @@ impl RibManager {
         let mut group = GroupRibOut::new(
             export_policy.map(PolicyChain::share),
             self.peer_is_ebgp.get(&peer).copied().unwrap_or(false),
-            self.peer_interpret_rfc1997.contains(&peer),
+            self.rfc1997_export(peer),
             self.peer_is_rr_client.get(&peer).copied().unwrap_or(false),
             self.peer_local_roles.get(&peer).copied().flatten(),
             self.peer_sendable_families
@@ -2661,7 +2661,7 @@ mod growth_tests {
                 GroupRibOut::new(
                     None,
                     false,
-                    false,
+                    crate::Rfc1997Export::RelayNoExport,
                     true,
                     None,
                     vec![(Afi::Ipv4, Safi::Unicast)],
@@ -2794,7 +2794,17 @@ mod growth_tests {
     fn a_row_that_the_new_role_blocks_is_not_the_same_row() {
         let group = |role| {
             let families = vec![(Afi::Ipv4, Safi::Unicast)];
-            GroupRibOut::new(None, false, false, true, role, families, vec![], false, 0)
+            GroupRibOut::new(
+                None,
+                false,
+                crate::Rfc1997Export::RelayNoExport,
+                true,
+                role,
+                families,
+                vec![],
+                false,
+                0,
+            )
         };
         let old = group(None);
         let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 9), 32);

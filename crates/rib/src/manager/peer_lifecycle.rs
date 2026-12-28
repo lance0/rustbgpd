@@ -1,4 +1,5 @@
 use crate::PeerId;
+use crate::update::Rfc1997Export;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -3054,6 +3055,9 @@ impl RibManager {
             .pending_peer_source_context
             .remove(&(peer, session_id))
             .or_else(|| previous_session.and_then(|record| record.source_context.clone()));
+        let route_server_client = source_context
+            .as_ref()
+            .is_some_and(|context| context.route_server_client);
         // Interned once per registration, so event and disposition reads
         // never touch the global context table.
         let peer_scope = source_context
@@ -3099,7 +3103,7 @@ impl RibManager {
             local_role,
             orr_vantage,
             per_client_best,
-            interpret_rfc1997,
+            interpret_rfc1997: Rfc1997Export::new(interpret_rfc1997, route_server_client),
             rs_control_asn,
             add_path_send_families: add_path_send_families.iter().map(|(f, _)| *f).collect(),
             add_path_send_limits: add_path_send_families.into_iter().collect(),
@@ -3390,11 +3394,7 @@ impl RibManager {
         } else {
             self.peer_per_client_best.remove(&peer);
         }
-        if interpret_rfc1997 {
-            self.peer_interpret_rfc1997.insert(peer);
-        } else {
-            self.peer_interpret_rfc1997.remove(&peer);
-        }
+        self.peer_interpret_rfc1997.insert(peer, interpret_rfc1997);
 
         if let Some(suspended) = suspended_orf {
             if let Some(filters) = suspended.filters {
@@ -4517,7 +4517,7 @@ impl RibManager {
             }
         }
         let target_is_ebgp = self.peer_is_ebgp.get(&peer).copied().unwrap_or(true);
-        let interpret_rfc1997 = self.peer_interpret_rfc1997.contains(&peer);
+        let interpret_rfc1997 = self.rfc1997_export(peer);
         let rs_control_asn = self.peer_rs_control.get(&peer).copied();
         let target_is_rr_client = self.peer_is_rr_client.get(&peer).copied().unwrap_or(false);
         let target_peer_asn = self.peer_asn.get(&peer).copied();

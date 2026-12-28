@@ -316,6 +316,13 @@ send_max = 8
 Notes:
 
 - BIRD's `rs client` maps to `route_server_client = true`.
+- BIRD's `interpret communities` is on by default, also with `rs client`: a
+  route with `NO_EXPORT` or `NO_ADVERTISE` then reaches no member. rustbgpd
+  passes a member's communities on by default. To keep BIRD's default, set
+  [`interpret_rfc1997 = true`](../reference/configuration.md#rfc-1997-no_export-egress-enforcement-interpret_rfc1997)
+  on the members. Leave it unset if your config has
+  `interpret communities off`, which ARouteServer 1.27.0 writes by default
+  (`rfc1997_wellknown_communities.policy: "pass"`).
 - BIRD's `secondary` path-hiding mitigation maps to `per_client_best = true`
   for non-Add-Path members.
 - BIRD filter functions map best to `.rpol` named policies and parameterized
@@ -332,11 +339,16 @@ where path hiding must be mitigated,
 - The closest mapping for transparent route-server export is
   `route_server_client = true` on each member; also set
   `role = "route_server"` so RFC 9234 role negotiation is explicit.
-  The flags are not a complete policy conversion. One important
-  non-equivalence is `NO_ADVERTISE`: OpenBGPD's `transparent-as` disables its
-  automatic well-known-community filtering, while rustbgpd always enforces
-  RFC 1997 `NO_ADVERTISE`. Audit any site policy that expected that community
-  to pass through the incumbent.
+  The flags are not a complete policy conversion. As with OpenBGPD's
+  `transparent-as`, a member's `NO_EXPORT` and `NO_ADVERTISE` pass through to
+  the other members by default
+  ([`interpret_rfc1997`](../reference/configuration.md#rfc-1997-no_export-egress-enforcement-interpret_rfc1997)).
+  One important non-equivalence remains: a route to which rustbgpd's own
+  policy or `honor_blackhole` adds `NO_ADVERTISE` reaches no member. Audit any
+  site policy that adds that community for members to act on. A member's
+  blackhole request with `BLACKHOLE` and `NO_ADVERTISE` also reaches the other
+  members while `honor_blackhole` is off. To stop it, set
+  `interpret_rfc1997 = true` or deny such routes in export policy.
 - Map inbound and outbound rules to `import_policy_chain` and
   `export_policy_chain`; translate the policy itself by hand to `.rpol`.
 - `rde evaluate all` maps to `per_client_best = true` for a member that cannot

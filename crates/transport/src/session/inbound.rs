@@ -826,6 +826,7 @@ fn record_route_attr_bundle_construction() {
 pub struct RouteAttrBundle<'a> {
     base: &'a [PathAttribute],
     otc_add: Option<u32>,
+    build: fn(Vec<PathAttribute>) -> Arc<AttrSet>,
     unicast: Option<Arc<AttrSet>>,
     mp: Option<Arc<AttrSet>>,
     mp_unicast: Option<Arc<AttrSet>>,
@@ -842,10 +843,18 @@ impl<'a> RouteAttrBundle<'a> {
         Self {
             base,
             otc_add,
+            build: AttrSet::new,
             unicast: None,
             mp: None,
             mp_unicast: None,
         }
+    }
+
+    /// The attributes came from a route-server client.
+    #[must_use]
+    pub fn from_route_server_client(mut self) -> Self {
+        self.build = AttrSet::from_route_server_client;
+        self
     }
 
     /// Return the IPv4 body-unicast attribute set (`NEXT_HOP` + optional OTC).
@@ -860,7 +869,7 @@ impl<'a> RouteAttrBundle<'a> {
             }
             #[cfg(test)]
             record_route_attr_bundle_construction();
-            AttrSet::new(unicast)
+            (self.build)(unicast)
         })
     }
 
@@ -876,7 +885,7 @@ impl<'a> RouteAttrBundle<'a> {
                 .collect();
             #[cfg(test)]
             record_route_attr_bundle_construction();
-            AttrSet::new(mp)
+            (self.build)(mp)
         })
     }
 
@@ -897,7 +906,7 @@ impl<'a> RouteAttrBundle<'a> {
             }
             #[cfg(test)]
             record_route_attr_bundle_construction();
-            AttrSet::new(mp_unicast)
+            (self.build)(mp_unicast)
         })
     }
 }
@@ -921,9 +930,9 @@ pub fn materialize_attrs(
     if mods.is_empty() {
         (Arc::clone(canonical), None)
     } else {
-        let mut owned = canonical.to_vec();
-        let nh = rustbgpd_policy::apply_modifications(&mut owned, mods);
-        (AttrSet::new(owned), nh)
+        let mut owned = Arc::clone(canonical);
+        let nh = AttrSet::apply_import_modifications(&mut owned, mods);
+        (owned, nh)
     }
 }
 /// Distinct modified attribute sets one UPDATE may memoize. The shipped
@@ -1006,18 +1015,17 @@ impl ImportAttrMemo {
         }) {
             return Arc::clone(aligned);
         }
-        let mut owned = attrs.to_vec();
-        match next_hop {
+        let mut aligned = Arc::clone(&attrs);
+        AttrSet::edit(&mut aligned, |owned| match next_hop {
             IpAddr::V4(next_hop) => {
-                for attr in &mut owned {
+                for attr in owned {
                     if let PathAttribute::NextHop(stored) = attr {
                         *stored = next_hop;
                     }
                 }
             }
             IpAddr::V6(_) => owned.retain(|attr| !matches!(attr, PathAttribute::NextHop(_))),
-        }
-        let mut aligned = AttrSet::new(owned);
+        });
         if self.aligned.len() < IMPORT_ATTR_MEMO_SLOTS {
             self.aligned.push((attrs, next_hop, Arc::clone(&aligned)));
         } else {
@@ -3877,6 +3885,9 @@ impl PeerSession {
             _ => None,
         };
         let mut attr_bundle = RouteAttrBundle::new(&route_attrs, otc_add);
+        if self.config.route_server_client {
+            attr_bundle = attr_bundle.from_route_server_client();
+        }
         let mut import_attr_memo = ImportAttrMemo::default();
         // Single pass over the (MP-filtered) attribute vector pulls every
         // policy-context field the RouteContext sites read — replacing

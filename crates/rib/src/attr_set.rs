@@ -19,7 +19,7 @@ use std::net::Ipv4Addr;
 use std::ops::Deref;
 use std::sync::Arc;
 
-use rustbgpd_wire::{COMMUNITY_LLGR_STALE, Origin, PathAttribute};
+use rustbgpd_wire::{COMMUNITY_LLGR_STALE, COMMUNITY_NO_ADVERTISE, Origin, PathAttribute};
 
 /// The attribute-derived inputs of best-path selection, with the defaults
 /// the comparator applies to absent attributes. Each field follows the first
@@ -97,11 +97,19 @@ fn saturating_u32(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX)
 }
 
+/// Whether the attributes carry the RFC 1997 `NO_ADVERTISE` community.
+pub(crate) fn has_no_advertise(attrs: &[PathAttribute]) -> bool {
+    attrs
+        .iter()
+        .find_map(PathAttribute::communities)
+        .is_some_and(|values| values.contains(&COMMUNITY_NO_ADVERTISE))
+}
+
 /// An immutable path-attribute list plus its [`SelectionSummary`].
 ///
-/// Equality and hashing include export provenance: equal attributes can
-/// still encode different MEDs or identify different announcing ASNs for
-/// a route-server control prepend.
+/// Equality and hashing include policy provenance: equal attributes can
+/// still encode different MEDs, identify different announcing ASNs for a
+/// route-server control prepend, or differ in who added `NO_ADVERTISE`.
 pub struct AttrSet {
     attrs: Vec<PathAttribute>,
     summary: SelectionSummary,
@@ -110,6 +118,9 @@ pub struct AttrSet {
     // control prepend repeats the ASN after them. It follows from the policy
     // alone, so a changed control tag never makes equal exports differ.
     export_prepend_len: u8,
+    // `NO_ADVERTISE` came from a route-server client and no policy of ours
+    // added it. Never set without the community in the list.
+    relays_no_advertise: bool,
     // Allocation provenance only, never part of equality or the cached hash.
     export_lifetime: Option<rustbgpd_telemetry::metrics::LiveExportAttrSet>,
     /// The attribute list's hash, so a sharded intern lookup (shard choice
@@ -127,6 +138,7 @@ impl Clone for AttrSet {
             summary: self.summary,
             export_policy_med: self.export_policy_med,
             export_prepend_len: self.export_prepend_len,
+            relays_no_advertise: self.relays_no_advertise,
             export_lifetime: None,
             hash: self.hash,
         }
@@ -151,6 +163,18 @@ impl AttrSet {
     /// Build a shared attribute set and its selection summary.
     #[must_use]
     pub fn new(attrs: Vec<PathAttribute>) -> Arc<Self> {
+        Self::build(attrs, false)
+    }
+
+    /// [`Self::new`] for attributes as a route-server client sent them: a
+    /// `NO_ADVERTISE` among them may pass to other transparent clients.
+    #[must_use]
+    pub fn from_route_server_client(attrs: Vec<PathAttribute>) -> Arc<Self> {
+        let relays_no_advertise = has_no_advertise(&attrs);
+        Self::build(attrs, relays_no_advertise)
+    }
+
+    fn build(attrs: Vec<PathAttribute>, relays_no_advertise: bool) -> Arc<Self> {
         let summary = SelectionSummary::compute(&attrs);
         let hash = content_hash(&attrs);
         Arc::new(Self {
@@ -158,6 +182,7 @@ impl AttrSet {
             summary,
             export_policy_med: false,
             export_prepend_len: 0,
+            relays_no_advertise,
             export_lifetime: None,
             hash,
         })
@@ -194,6 +219,7 @@ impl AttrSet {
             fn drop(&mut self) {
                 self.0.summary = SelectionSummary::compute(&self.0.attrs);
                 self.0.hash = content_hash(&self.0.attrs);
+                self.0.relays_no_advertise &= has_no_advertise(&self.0.attrs);
             }
         }
 
@@ -211,8 +237,34 @@ impl AttrSet {
         usize::from(self.export_prepend_len)
     }
 
+    /// Whether the `NO_ADVERTISE` in this set is a route-server client's own
+    /// and not one that import policy, `honor_blackhole` or export policy
+    /// added. A policy that adds the community to a route that already
+    /// carried it counts as adding it.
+    #[must_use]
+    pub fn relays_no_advertise(&self) -> bool {
+        self.relays_no_advertise
+    }
+
+    /// Apply an import policy result.
+    pub fn apply_import_modifications(
+        this: &mut Arc<Self>,
+        mods: &rustbgpd_policy::RouteModifications,
+    ) -> Option<rustbgpd_policy::NextHopAction> {
+        Arc::make_mut(this).apply_policy(mods)
+    }
+
+    /// Edit the list as policy asks; a `NO_ADVERTISE` it adds is ours.
+    fn apply_policy(
+        &mut self,
+        mods: &rustbgpd_policy::RouteModifications,
+    ) -> Option<rustbgpd_policy::NextHopAction> {
+        self.relays_no_advertise &= !mods.communities_add.contains(&COMMUNITY_NO_ADVERTISE);
+        self.edit_attrs(|attrs| rustbgpd_policy::apply_modifications(attrs, mods))
+    }
+
     /// Apply an outbound policy result, retaining the provenance needed at
-    /// the eBGP encoding boundary. Import policy edits use ordinary `edit`.
+    /// the eBGP encoding boundary.
     ///
     /// # Panics
     /// Panics if the edits prepend more than 255 ASNs, which policy refuses.
@@ -240,7 +292,7 @@ impl AttrSet {
     ) -> Option<rustbgpd_policy::NextHopAction> {
         let set = Arc::make_mut(this);
         set.export_prepend_len = export_prepend_len;
-        let next_hop = set.edit_attrs(|attrs| rustbgpd_policy::apply_modifications(attrs, mods));
+        let next_hop = set.apply_policy(mods);
         set.export_policy_med |= mods.set_med.is_some();
         if !mods.is_empty() {
             set.export_lifetime.get_or_insert_default();
@@ -290,6 +342,7 @@ impl PartialEq for AttrSet {
         self.hash == other.hash
             && self.export_policy_med == other.export_policy_med
             && self.export_prepend_len == other.export_prepend_len
+            && self.relays_no_advertise == other.relays_no_advertise
             && self.attrs == other.attrs
     }
 }
@@ -307,7 +360,8 @@ impl std::hash::Hash for AttrSet {
         state.write_u64(
             self.hash
                 ^ u64::from(self.export_policy_med)
-                ^ (u64::from(self.export_prepend_len) << 1),
+                ^ (u64::from(self.export_prepend_len) << 1)
+                ^ (u64::from(self.relays_no_advertise) << 9),
         );
     }
 }
@@ -372,6 +426,53 @@ mod tests {
         assert_ne!(received, outbound);
         assert!(!received.export_policy_med());
         assert!(outbound.export_policy_med());
+    }
+
+    #[test]
+    fn a_clients_no_advertise_keeps_its_origin_until_policy_adds_or_removes_it() {
+        let add = |values: &[u32]| rustbgpd_policy::RouteModifications {
+            communities_add: values.to_vec(),
+            ..Default::default()
+        };
+        let attrs = || {
+            vec![PathAttribute::CommunitiesPartial(vec![
+                COMMUNITY_NO_ADVERTISE,
+            ])]
+        };
+        let client = AttrSet::from_route_server_client(attrs());
+        assert!(client.relays_no_advertise());
+        assert!(!AttrSet::new(attrs()).relays_no_advertise());
+        assert!(!AttrSet::from_route_server_client(vec![]).relays_no_advertise());
+
+        // Interning must not hand one origin's set to the other.
+        let mut table = crate::attr_intern::AttrInternTable::new();
+        let (mut received, mut added) = (Arc::clone(&client), AttrSet::new(attrs()));
+        table.intern(&mut received);
+        table.intern(&mut added);
+        assert_eq!(received.as_slice(), added.as_slice());
+        assert_ne!(received, added);
+        assert!(received.relays_no_advertise() && !added.relays_no_advertise());
+
+        // Edits that leave the community alone keep the origin.
+        let mut edited = Arc::clone(&client);
+        AttrSet::edit(&mut edited, |attrs| attrs.push(PathAttribute::Med(1)));
+        AttrSet::apply_import_modifications(&mut edited, &add(&[7]));
+        AttrSet::apply_export_modifications(&mut edited, &add(&[8]));
+        assert!(edited.relays_no_advertise());
+
+        // Adding it, even where it already is, or removing it ends that.
+        for apply in [
+            AttrSet::apply_import_modifications,
+            AttrSet::apply_export_modifications,
+        ] {
+            let mut ours = Arc::clone(&client);
+            apply(&mut ours, &add(&[COMMUNITY_NO_ADVERTISE]));
+            assert_eq!(ours.as_slice(), client.as_slice());
+            assert!(!ours.relays_no_advertise());
+        }
+        let mut removed = Arc::clone(&client);
+        AttrSet::edit(&mut removed, Vec::clear);
+        assert_eq!(removed, AttrSet::new(vec![]));
     }
 
     #[test]

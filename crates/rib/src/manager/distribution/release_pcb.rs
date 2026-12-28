@@ -173,6 +173,7 @@ impl RibManager {
                 (!S::FIRST_GROUP).then_some((&group.table, None)),
                 &prefix,
                 group.local_role,
+                group.interpret_rfc1997,
                 export_pol,
                 needs_as_path_string,
                 memo,

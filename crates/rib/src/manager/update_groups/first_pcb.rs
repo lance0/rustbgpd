@@ -335,7 +335,17 @@ mod tests {
             prepared
         };
 
-        let mut group = GroupRibOut::new(None, true, false, false, None, vec![], vec![], true, 0);
+        let mut group = GroupRibOut::new(
+            None,
+            true,
+            crate::Rfc1997Export::RelayNoExport,
+            false,
+            None,
+            vec![],
+            vec![],
+            true,
+            0,
+        );
         group.prepare_first_founder(peer, None, false);
         let mut pending = FirstPcbCommit::default();
         let mut first = prepare(194);
@@ -368,7 +378,17 @@ mod tests {
 
         let prefix = Prefix::V4(Ipv4Prefix::new([203, 0, 113, 0].into(), 24));
         let source_peer = make_route_with_path_id(prefix, 0).peer;
-        let mut group = GroupRibOut::new(None, true, false, false, None, vec![], vec![], true, 0);
+        let mut group = GroupRibOut::new(
+            None,
+            true,
+            crate::Rfc1997Export::RelayNoExport,
+            false,
+            None,
+            vec![],
+            vec![],
+            true,
+            0,
+        );
         group.prepare_first_founder(source_peer, None, false);
         let mut pending = FirstPcbCommit::default();
         let mut prepared = PreparedPcb {

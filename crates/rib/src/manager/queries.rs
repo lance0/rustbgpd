@@ -3283,7 +3283,7 @@ impl RibManager {
                 if !distribution::multipath_candidate_suppressed(
                     route,
                     self.peer_is_ebgp.get(&peer).copied().unwrap_or(true),
-                    self.peer_interpret_rfc1997.contains(&peer),
+                    self.rfc1997_export(peer),
                     self.rs_control_context(peer),
                     prefix_family(&route.prefix),
                     self.peer_advertised_llgr_families.get(&peer),
@@ -3470,7 +3470,7 @@ impl RibManager {
                 &HashSet::from([key]),
                 &mut target,
                 self.peer_is_ebgp.get(&peer).copied().unwrap_or(true),
-                self.peer_interpret_rfc1997.contains(&peer),
+                self.rfc1997_export(peer),
                 self.peer_is_rr_client.get(&peer).copied().unwrap_or(false),
                 self.cluster_id,
                 self.peer_sendable_families.get(&peer),
@@ -3973,7 +3973,7 @@ impl RibManager {
             .get(&peer)
             .and_then(|filters| filters.get(&family));
         let target_is_ebgp = self.peer_is_ebgp.get(&peer).copied().unwrap_or(true);
-        let interpret_rfc1997 = self.peer_interpret_rfc1997.contains(&peer);
+        let interpret_rfc1997 = self.rfc1997_export(peer);
         let target_is_rr_client = self.peer_is_rr_client.get(&peer).copied().unwrap_or(false);
         let peer_asn = self.peer_asn.get(&peer).copied();
         let peer_group = self.peer_group.get(&peer).map(String::as_str);
@@ -4167,7 +4167,7 @@ impl RibManager {
         let sendable = self.peer_sendable_families.get(&peer);
         let llgr = self.peer_advertised_llgr_families.get(&peer);
         let target_is_ebgp = self.peer_is_ebgp.get(&peer).copied().unwrap_or(true);
-        let interpret_rfc1997 = self.peer_interpret_rfc1997.contains(&peer);
+        let interpret_rfc1997 = self.rfc1997_export(peer);
         let target_is_rr_client = self.peer_is_rr_client.get(&peer).copied().unwrap_or(false);
         let peer_asn = self.peer_asn.get(&peer).copied();
         let peer_group = self.peer_group.get(&peer).map(String::as_str);
@@ -4300,7 +4300,7 @@ impl RibManager {
         let sendable = self.peer_sendable_families.get(&peer);
         let llgr = self.peer_advertised_llgr_families.get(&peer);
         let target_is_ebgp = self.peer_is_ebgp.get(&peer).copied().unwrap_or(true);
-        let interpret_rfc1997 = self.peer_interpret_rfc1997.contains(&peer);
+        let interpret_rfc1997 = self.rfc1997_export(peer);
         let target_is_rr_client = self.peer_is_rr_client.get(&peer).copied().unwrap_or(false);
         let peer_asn = self.peer_asn.get(&peer).copied();
         let peer_group = self.peer_group.get(&peer).map(String::as_str);
@@ -4538,7 +4538,7 @@ impl RibManager {
         let mut add_path_send_max: u32 = 0;
         if let Some(peer_addr) = peer {
             let target_is_ebgp = self.peer_is_ebgp.get(&peer_addr).copied().unwrap_or(true);
-            let interpret_rfc1997 = self.peer_interpret_rfc1997.contains(&peer_addr);
+            let interpret_rfc1997 = self.rfc1997_export(peer_addr);
             let target_is_rr_client = self
                 .peer_is_rr_client
                 .get(&peer_addr)
@@ -4717,7 +4717,10 @@ impl RibManager {
                         continue;
                     }
                     let (modified, action) = export_memo.apply(cand, &result.modifications);
-                    if distribution::no_advertise_export_suppressed(modified.communities()) {
+                    if distribution::no_advertise_export_suppressed(
+                        &modified.attributes,
+                        interpret_rfc1997,
+                    ) {
                         continue;
                     }
                     // RFC 9234: an OTC-blocked row keeps its rank and key

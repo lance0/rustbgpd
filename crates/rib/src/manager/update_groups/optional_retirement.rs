@@ -488,7 +488,7 @@ mod tests {
         GroupRibOut::new(
             None,
             true,
-            true,
+            crate::Rfc1997Export::Enforce,
             false,
             None,
             vec![(Afi::Ipv4, Safi::Unicast)],

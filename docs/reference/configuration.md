@@ -443,7 +443,8 @@ RFC 7999 deliberately requires an explicit operator directive before a router
 discards traffic for tagged prefixes. This knob is that directive for the
 control-plane scoping behavior rustbgpd can enforce today: it preserves the
 `BLACKHOLE` marker and adds `NO_ADVERTISE` at the chain tail so a blackhole
-request is not propagated to other peers. RFC 1997 egress enforcement happens
+request is not propagated to other peers. This includes a request that a
+route-server client already sent with `NO_ADVERTISE`. RFC 1997 egress enforcement happens
 before export policy, so `set_community_remove = ["NO_ADVERTISE"]` cannot make
 the scoped route exportable. The match sees the received communities plus
 any that earlier import policy adds, so a `BLACKHOLE` added by operator policy
@@ -457,7 +458,10 @@ accumulates permit modifications, so an earlier operator permit does not
 bypass the implicit tail rule, and the added `NO_ADVERTISE` cannot be removed
 at export. Deliberately propagating a blackhole request to selected peers
 requires leaving `honor_blackhole` off (its default) and scoping the
-community in operator policy instead.
+community in operator policy instead. Between route-server clients, a request
+then passes even with
+[`NO_ADVERTISE`](#rfc-1997-no_export-egress-enforcement-interpret_rfc1997) on
+it.
 
 As for `honor_graceful_shutdown`, a client of an accept-any
 [dynamic range](#dynamic_neighbors) counts as EBGP here even when it is in the
@@ -1249,7 +1253,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `send_non_transitive_extended_communities` | bool | no | false | Permit non-transitive Extended Communities to cross a plain eBGP boundary. iBGP and `route_server_client` sessions always preserve them. Inherits from the peer-group |
 | `per_client_best`      | bool     | no       | false   | RFC 7947 §2.3.2 per-client best-path for route-server clients: advertise the best candidate allowed by export policy and the OTC egress rule of the local `role`. Requires `route_server_client = true`; inherits from the peer-group (see below) |
 | `next_hop_ownership`   | string   | no       | --      | ADR-0107 pre-policy NEXT_HOP ownership enforcement for route-server clients (RFC 7948 §4.8). `"strict_peer"` accepts a unicast announcement only when its next hop is the advertising session's own address, and drops a link-local companion of a global next hop; non-conforming announcements are rejected before import policy (fail-closed, treat-as-withdraw). Requires `route_server_client = true`; inherits from the peer-group (see below) |
-| `interpret_rfc1997`    | bool     | no       | (derived) | Honor RFC 1997 `NO_EXPORT`/`NO_EXPORT_SUBCONFED` at egress: routes received with either community are not advertised to this neighbor when it is eBGP. Default: `true` unless `route_server_client = true` (route servers pass communities through transparently and let members enforce them). Inherits from the peer-group; set explicitly to override either default (see below) |
+| `interpret_rfc1997`    | bool     | no       | (derived) | Honor RFC 1997 `NO_EXPORT`/`NO_EXPORT_SUBCONFED` at egress: routes received with either community are not advertised to this neighbor when it is eBGP. Default: `true` unless `route_server_client = true` (route servers pass communities through transparently and let members enforce them). `false` on a route-server client also passes on a `NO_ADVERTISE` that another client sent. Inherits from the peer-group; set explicitly to override either default (see below) |
 | `accept_origin_validation_state` | bool | no | `false` | Accept RFC 8097 Origin Validation State Extended Communities from external (eBGP) peers. Default `false` drops these communities from received routes before policy evaluation and before the route enters the RIB; other extended communities are preserved and route-server clients and iBGP peers keep them. Inherits from the peer-group (see below) |
 | `retain_pre_policy` | bool | no | `false` | Keep the IPv4 and IPv6 unicast routes this neighbor sends as import policy receives them, accepted or rejected. While the kept routes are complete, import policy changes run over them instead of asking the neighbor for a route refresh. Costs memory; set a received-prefix limit with it. SIGHUP keeps the session up. Changing this setting on a static neighbor with `rbgp config apply` [resets its session](reload-matrix.md#neighbor-fields-that-keep-the-session). Outside the v1 inventory. Inherits from the peer-group (see [below](#keep-pre-policy-routes-retain_pre_policy)) |
 | `rs_control_communities` | bool   | no       | (derived) | Interpret RFC 7947 §2.3.2 / RFC 8195 route-server control communities set by this member: per-target announce suppression, announce-only overrides, and prepend toward a target, keyed on the *target* peer's ASN. Acted-on control communities are scrubbed from this session's outbound announcements. Default: `true` when `route_server_client = true`, `false` otherwise. Inherits from the peer-group; set explicitly to override either default (see below) |
@@ -4014,6 +4018,26 @@ policy that *removes* it cannot bypass the suppression. iBGP neighbors
 are never suppressed — RFC 1997 permits intra-AS advertisement. The
 export-explain ladder reports the suppression on the `no_export` gate
 rung.
+
+`NO_ADVERTISE` (0xFFFFFF02) keeps a route from every neighbor, with one
+exception. When `interpret_rfc1997` is off on a route-server client, it also
+receives routes that another route-server client sent with `NO_ADVERTISE`, and
+the community stays on them. The route is still withheld, on the
+`no_advertise` rung, when:
+
+- `interpret_rfc1997` is on for the receiving client, or the receiver is not a
+  route-server client, whatever its setting;
+- the route came from a neighbor that is not a route-server client, or was
+  injected locally;
+- import or export policy, or [`honor_blackhole`](#honor_blackhole--rfc-7999-receiver-scoping),
+  adds `NO_ADVERTISE`, even if the route already carried it.
+
+This includes blackhole requests. With `honor_blackhole` off (its default), a
+route that one client sends with `BLACKHOLE` and `NO_ADVERTISE`, and that import
+policy accepts, reaches the other clients. To stop it, set
+`interpret_rfc1997 = true` on the receiving clients or deny such routes in
+their export policy. `honor_blackhole = true` withholds every blackhole
+request.
 
 #### Route-server control communities (RFC 7947 §2.3.2 / RFC 8195, `rs_control_communities`)
 

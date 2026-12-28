@@ -347,6 +347,110 @@ async fn ibgp_local_pref_is_preserved() {
     assert_eq!(announced[0].local_pref_attr(), Some(500));
 }
 
+/// The RIB may pass on a `NO_ADVERTISE` only if a route-server client sent it
+/// and import policy did not add it, whichever way the prefix arrived.
+#[tokio::test]
+async fn only_a_route_server_clients_own_no_advertise_is_marked_for_relay() {
+    let adds = |community| {
+        let mut statement = retention_statement(None, PolicyAction::Permit);
+        statement.modifications = rustbgpd_policy::RouteModifications {
+            communities_add: vec![community],
+            // Also rebuilds the attributes for the rewritten next hop.
+            set_next_hop: Some(rustbgpd_policy::NextHopAction::Self_),
+            ..Default::default()
+        };
+        PolicyChain::new(vec![Policy {
+            entries: vec![statement],
+            default_action: PolicyAction::Deny,
+        }])
+    };
+    let v4 = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let v6 = Prefix::V6(Ipv6Prefix::new("2001:db8:1::".parse().unwrap(), 48));
+    for (client, sent, import_policy, relayed) in [
+        (true, true, None, true),
+        (true, true, Some(adds(100)), true),
+        (
+            true,
+            true,
+            Some(adds(rustbgpd_wire::COMMUNITY_NO_ADVERTISE)),
+            false,
+        ),
+        (
+            true,
+            false,
+            Some(adds(rustbgpd_wire::COMMUNITY_NO_ADVERTISE)),
+            false,
+        ),
+        (true, false, None, false),
+        (false, true, None, false),
+    ] {
+        let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+        let mut negotiated = negotiated_session(65002, false);
+        negotiated.negotiated_families =
+            vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+        session.negotiated = Some(Arc::new(negotiated));
+        session.config.route_server_client = client;
+        session.import_policy = import_policy;
+        let communities = if sent {
+            vec![rustbgpd_wire::COMMUNITY_NO_ADVERTISE]
+        } else {
+            vec![200]
+        };
+        let update = UpdateMessage::build(
+            &[Ipv4NlriEntry {
+                path_id: 0,
+                prefix: v4,
+            }],
+            &[],
+            &[
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::AsPath(AsPath {
+                    segments: vec![AsPathSegment::AsSequence(vec![65002])],
+                }),
+                PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+                PathAttribute::Communities(communities),
+                PathAttribute::MpReachNlri(Box::new(MpReachNlri {
+                    afi: Afi::Ipv6,
+                    safi: Safi::Unicast,
+                    next_hop: "2001:db8::2".parse().unwrap(),
+                    link_local_next_hop: None,
+                    announced: vec![NlriEntry {
+                        path_id: 0,
+                        prefix: v6,
+                    }],
+                    flowspec_announced: vec![],
+                    vpn_flowspec_announced: vec![],
+                    evpn_announced: vec![],
+                    bgpls_announced: vec![],
+                    labeled_announced: vec![],
+                    vpn_announced: vec![],
+                    rtc_announced: vec![],
+                })),
+            ],
+            true,
+            false,
+            Ipv4UnicastMode::Body,
+        );
+        session.process_update(update).await;
+        let mut seen = Vec::new();
+        while let Ok(update) = rib_rx.try_recv() {
+            if let RibUpdate::RoutesReceived { announced, .. } = update {
+                for route in announced {
+                    assert_eq!(
+                        route.attributes.relays_no_advertise(),
+                        relayed,
+                        "{} client {client}, sent {sent}",
+                        route.prefix
+                    );
+                    seen.push(route.prefix);
+                }
+            }
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, [Prefix::V4(v4), v6]);
+    }
+}
+
 #[tokio::test]
 async fn configured_route_server_attribute_discards_normalize_before_rib_and_count_occurrences() {
     let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);

@@ -18,6 +18,7 @@ use super::{
 use crate::PeerId;
 use crate::injection_lease::{InjectedKey, LeaseGeneration};
 use crate::update::InjectOutcome;
+use crate::update::Rfc1997Export;
 
 /// The policy modification list describes the policy alone. Show the
 /// additional member copies and the resulting path on the export ladder.
@@ -145,7 +146,6 @@ impl RibManager {
 
     #[expect(
         clippy::too_many_arguments,
-        clippy::fn_params_excessive_bools,
         reason = "group per-client-best export keeps group, policy, and table diff state together"
     )]
     pub(in crate::manager) fn distribute_group_per_client_best_prefix(
@@ -157,7 +157,7 @@ impl RibManager {
         prefix: &Prefix,
         local_only: bool,
         group_is_ebgp: bool,
-        interpret_rfc1997: bool,
+        interpret_rfc1997: Rfc1997Export,
         group_is_rr_client: bool,
         group_local_role: Option<rustbgpd_wire::BgpRole>,
         cluster_id: Option<Ipv4Addr>,
@@ -206,7 +206,7 @@ impl RibManager {
         local_only: bool,
         target: &mut super::ExportTarget<'_>,
         target_is_ebgp: bool,
-        interpret_rfc1997: bool,
+        interpret_rfc1997: Rfc1997Export,
         rs_control_asn: Option<u32>,
         target_is_rr_client: bool,
         cluster_id: Option<Ipv4Addr>,
@@ -319,7 +319,6 @@ fn orr_candidates<'a>(
 /// explain walks exactly the candidate set live staging walks.
 #[expect(
     clippy::too_many_arguments,
-    clippy::fn_params_excessive_bools,
     reason = "candidate collection mirrors the per-target reflection filter inputs"
 )]
 fn multipath_candidates<'a>(
@@ -330,7 +329,7 @@ fn multipath_candidates<'a>(
     local_only: bool,
     target_peer: Option<PeerId>,
     target_is_ebgp: bool,
-    interpret_rfc1997: bool,
+    interpret_rfc1997: Rfc1997Export,
     rs_control: Option<(u32, u32)>,
     target_is_rr_client: bool,
     cluster_id: Option<Ipv4Addr>,
@@ -404,7 +403,7 @@ impl CandidateStop {
 pub(in crate::manager) fn multipath_candidate_suppressed(
     route: &crate::route::Route,
     target_is_ebgp: bool,
-    interpret_rfc1997: bool,
+    interpret_rfc1997: Rfc1997Export,
     rs_control: Option<(u32, u32)>,
     family: (Afi, Safi),
     llgr: Option<&Vec<(Afi, Safi)>>,
@@ -423,7 +422,7 @@ pub(in crate::manager) fn multipath_candidate_suppressed(
 fn candidate_stop(
     route: &crate::route::Route,
     target_is_ebgp: bool,
-    interpret_rfc1997: bool,
+    interpret_rfc1997: Rfc1997Export,
     rs_control: Option<(u32, u32)>,
     family: (Afi, Safi),
     llgr: Option<&Vec<(Afi, Safi)>>,
@@ -431,7 +430,7 @@ fn candidate_stop(
     // RFC 1997: NO_ADVERTISE is selection ineligibility, not a
     // post-policy attribute rewrite. A permit policy that removes
     // the community must not make the route exportable.
-    if super::no_advertise_export_suppressed(route.communities()) {
+    if super::no_advertise_export_suppressed(&route.attributes, interpret_rfc1997) {
         return Some(CandidateStop::NoAdvertise);
     }
     // RFC 1997: NO_EXPORT/NO_EXPORT_SUBCONFED are likewise source-route
@@ -513,7 +512,6 @@ fn orr_candidates_with_checkpoint<'a>(
 /// Checkpointed live counterpart to [`multipath_candidates`].
 #[expect(
     clippy::too_many_arguments,
-    clippy::fn_params_excessive_bools,
     reason = "candidate collection mirrors the per-target reflection filter inputs"
 )]
 fn multipath_candidates_with_checkpoint<'a>(
@@ -524,7 +522,7 @@ fn multipath_candidates_with_checkpoint<'a>(
     local_only: bool,
     target_peer: Option<PeerId>,
     target_is_ebgp: bool,
-    interpret_rfc1997: bool,
+    interpret_rfc1997: Rfc1997Export,
     rs_control: Option<(u32, u32)>,
     target_is_rr_client: bool,
     cluster_id: Option<Ipv4Addr>,
@@ -603,7 +601,7 @@ impl RibManager {
         target_peer_asn: Option<u32>,
         target_peer_group: Option<&str>,
         target_is_ebgp: bool,
-        interpret_rfc1997: bool,
+        interpret_rfc1997: Rfc1997Export,
         rs_control_asn: Option<u32>,
         target_is_rr_client: bool,
         target_local_role: Option<rustbgpd_wire::BgpRole>,
@@ -928,7 +926,10 @@ impl RibManager {
                 family,
                 llgr,
                 |route, stop| {
-                    let (rung, code, why) = stop.explanation();
+                    let (rung, code, mut why) = stop.explanation();
+                    if matches!(stop, CandidateStop::NoAdvertise) {
+                        why = super::no_advertise_stop_detail(interpret_rfc1997, why);
+                    }
                     suppressed += 1;
                     if best_stop.is_none_or(|(prior, _, _)| crate::best_path::best_path_cmp(route, prior).is_lt()) {
                         best_stop = Some((route, rung, explain.reasons.len()));
@@ -1044,7 +1045,10 @@ impl RibManager {
                             );
                         if result.action == PolicyAction::Permit {
                             let (modified, _) = policy_memo.apply(candidate, &result.modifications);
-                            if super::no_advertise_export_suppressed(modified.communities()) {
+                            if super::no_advertise_export_suppressed(
+                                &modified.attributes,
+                                interpret_rfc1997,
+                            ) {
                                 let label = super::policy_label(
                                     evaluation.matched_policy.as_deref(),
                                     deny_term,
@@ -1355,11 +1359,13 @@ impl RibManager {
         // RFC 1997 — a route carrying NO_ADVERTISE is ineligible before
         // export policy, so a permit policy cannot remove the community
         // and bypass the well-known-community restriction.
-        if super::no_advertise_export_suppressed(best.communities()) {
+        if super::no_advertise_export_suppressed(&best.attributes, interpret_rfc1997) {
             explain.decision = ExplainDecision::Deny;
-            let message = "route carries NO_ADVERTISE and RFC 1997 forbids advertisement to any \
-                           BGP peer"
-                .to_string();
+            let message = super::no_advertise_stop_detail(
+                interpret_rfc1997,
+                "route carries NO_ADVERTISE and RFC 1997 forbids advertisement to any BGP peer",
+            )
+            .to_string();
             gate(
                 &mut explain.gates,
                 "no_advertise",
@@ -1524,7 +1530,10 @@ impl RibManager {
         let mut post_policy_memo = super::ExportMemo::default();
         let (mut post_policy_candidate, post_policy_action) =
             post_policy_memo.apply(best, &result.modifications);
-        if super::no_advertise_export_suppressed(post_policy_candidate.communities()) {
+        if super::no_advertise_export_suppressed(
+            &post_policy_candidate.attributes,
+            interpret_rfc1997,
+        ) {
             explain.decision = ExplainDecision::Deny;
             let message = "export policy produced a route carrying NO_ADVERTISE; RFC 1997 \
                            forbids advertisement to any BGP peer"
@@ -1654,7 +1663,10 @@ impl RibManager {
                 }
                 let (candidate_modified, candidate_action) =
                     rank_memo.apply(candidate, &candidate_result.modifications);
-                if super::no_advertise_export_suppressed(candidate_modified.communities()) {
+                if super::no_advertise_export_suppressed(
+                    &candidate_modified.attributes,
+                    interpret_rfc1997,
+                ) {
                     continue;
                 }
                 if let Some(keys) = add_path_keys.as_ref() {
@@ -2463,7 +2475,7 @@ impl RibManager {
         send_max: u32,
         stage_path_id_zero: bool,
         target_is_ebgp: bool,
-        interpret_rfc1997: bool,
+        interpret_rfc1997: Rfc1997Export,
         rs_control_asn: Option<u32>,
         target_is_rr_client: bool,
         cluster_id: Option<Ipv4Addr>,
@@ -2634,7 +2646,7 @@ impl RibManager {
             checkpoint();
             let (mut modified, nh_action) = memo.apply(candidate, &result.modifications);
             checkpoint();
-            if super::no_advertise_export_suppressed(modified.communities()) {
+            if super::no_advertise_export_suppressed(&modified.attributes, interpret_rfc1997) {
                 // Export policy added NO_ADVERTISE: the route is suppressed
                 // by policy, so surface it through the same policy-filtered
                 // accounting as the deny arm above (export explain already
@@ -2807,7 +2819,6 @@ impl RibManager {
     /// rejection for diagnostics, independently of the path advertised.
     #[expect(
         clippy::too_many_arguments,
-        clippy::fn_params_excessive_bools,
         reason = "group per-client-best export keeps group, policy, and table diff state together"
     )]
     pub(in crate::manager) fn distribute_group_per_client_best_prefix_with_checkpoint(
@@ -2819,7 +2830,7 @@ impl RibManager {
         prefix: &Prefix,
         local_only: bool,
         group_is_ebgp: bool,
-        interpret_rfc1997: bool,
+        interpret_rfc1997: Rfc1997Export,
         group_is_rr_client: bool,
         group_local_role: Option<rustbgpd_wire::BgpRole>,
         cluster_id: Option<Ipv4Addr>,
@@ -2880,6 +2891,7 @@ impl RibManager {
                 rib_out.map(|table| (table, Some(prior))),
                 prefix,
                 group_local_role,
+                interpret_rfc1997,
                 export_pol,
                 needs_as_path_string,
                 memo,
@@ -2913,7 +2925,7 @@ impl RibManager {
         local_only: bool,
         target: &mut super::ExportTarget<'_>,
         target_is_ebgp: bool,
-        interpret_rfc1997: bool,
+        interpret_rfc1997: Rfc1997Export,
         rs_control_asn: Option<u32>,
         target_is_rr_client: bool,
         cluster_id: Option<Ipv4Addr>,
@@ -2967,7 +2979,7 @@ impl RibManager {
         local_only: bool,
         target: &mut super::ExportTarget<'_>,
         target_is_ebgp: bool,
-        interpret_rfc1997: bool,
+        interpret_rfc1997: Rfc1997Export,
         rs_control_asn: Option<u32>,
         target_is_rr_client: bool,
         cluster_id: Option<Ipv4Addr>,
@@ -3144,11 +3156,13 @@ impl RibManager {
         // RFC 1997: NO_ADVERTISE is a pre-policy export restriction.
         // The group and private single-best paths share this body, so
         // both withdraw existing state before a policy can remove it.
-        if super::no_advertise_export_suppressed(best.communities()) {
+        if super::no_advertise_export_suppressed(&best.attributes, interpret_rfc1997) {
             target.gate("no_advertise", "no_advertise_suppressed", Stop, || {
-                "route carries NO_ADVERTISE and RFC 1997 forbids advertisement to any BGP \
-                     peer"
-                    .to_string()
+                super::no_advertise_stop_detail(
+                    interpret_rfc1997,
+                    "route carries NO_ADVERTISE and RFC 1997 forbids advertisement to any BGP peer",
+                )
+                .to_string()
             });
             for &path_id in existing_path_ids {
                 checkpoint();
@@ -3304,7 +3318,7 @@ impl RibManager {
         // Export policy may add NO_ADVERTISE to an otherwise eligible
         // route. Enforce the resulting RFC 1997 state before committing
         // grouped or private Adj-RIB-Out state.
-        if super::no_advertise_export_suppressed(modified.communities()) {
+        if super::no_advertise_export_suppressed(&modified.attributes, interpret_rfc1997) {
             target.gate(
                 "no_advertise",
                 "no_advertise_policy_suppressed",
@@ -3494,7 +3508,7 @@ impl RibManager {
         target_peer_asn: Option<u32>,
         target_peer_group: Option<&str>,
         target_is_ebgp: bool,
-        interpret_rfc1997: bool,
+        interpret_rfc1997: Rfc1997Export,
         rs_control_asn: Option<u32>,
         target_is_rr_client: bool,
         cluster_id: Option<Ipv4Addr>,
@@ -3592,7 +3606,7 @@ impl RibManager {
         // RFC 1997: select the per-vantage winner first, then suppress
         // that winner before policy. ORR does not fall back to its
         // runner-up merely because the selected best is NO_ADVERTISE.
-        if super::no_advertise_export_suppressed(best.communities()) {
+        if super::no_advertise_export_suppressed(&best.attributes, interpret_rfc1997) {
             for &path_id in &existing_path_ids {
                 checkpoint();
                 result.withdraw.push((*prefix, path_id));
@@ -3695,7 +3709,7 @@ impl RibManager {
         checkpoint();
         modified.path_id = 0;
 
-        if super::no_advertise_export_suppressed(modified.communities()) {
+        if super::no_advertise_export_suppressed(&modified.attributes, interpret_rfc1997) {
             // Policy-added NO_ADVERTISE is a policy suppression: record the
             // policy-filtered entry, matching the multipath and single-best
             // bodies.
@@ -4397,6 +4411,7 @@ impl PcbWalk {
         advertised: Option<(&AdjRibOut, Option<&crate::adj_rib_out::PrefixLookup<'_>>)>,
         prefix: &Prefix,
         group_local_role: Option<rustbgpd_wire::BgpRole>,
+        interpret_rfc1997: Rfc1997Export,
         export_pol: Option<&PolicyChain>,
         needs_as_path_string: bool,
         memo: &mut super::ExportMemo,
@@ -4461,7 +4476,7 @@ impl PcbWalk {
         checkpoint();
         let (mut modified, nh_action) = memo.apply(candidate, &result.modifications);
         checkpoint();
-        if super::no_advertise_export_suppressed(modified.communities()) {
+        if super::no_advertise_export_suppressed(&modified.attributes, interpret_rfc1997) {
             // Policy-added NO_ADVERTISE is a policy suppression —
             // same accounting as the deny arm, matching the
             // per-peer multipath body.

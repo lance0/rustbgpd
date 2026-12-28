@@ -33,6 +33,7 @@
 //! of that key; dataset swaps explicitly re-evaluate affected staged output.
 
 use crate::PeerId;
+use crate::update::Rfc1997Export;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -214,7 +215,7 @@ pub(super) struct GroupKey {
     /// The gate outcome is target-dependent like the LLGR §4.3 gate: an
     /// honor-mode eBGP peer and a transparent route-server client must
     /// never share a staged winner for a `NO_EXPORT`-tagged route.
-    interpret_rfc1997: bool,
+    interpret_rfc1997: Rfc1997Export,
     /// Sendable IPv4-unicast (v1 keys the unicast subset exactly).
     sendable_ipv4_unicast: bool,
     /// Sendable IPv6-unicast.
@@ -898,7 +899,7 @@ pub(in crate::manager) struct GroupRibOut {
     pub(in crate::manager) is_ebgp: bool,
     /// RFC 1997 `NO_EXPORT` egress enforcement — group-uniform (in the
     /// [`GroupKey`]).
-    pub(in crate::manager) interpret_rfc1997: bool,
+    pub(in crate::manager) interpret_rfc1997: Rfc1997Export,
     pub(in crate::manager) is_rr_client: bool,
     pub(in crate::manager) local_role: Option<BgpRole>,
     pub(in crate::manager) sendable: Vec<(Afi, Safi)>,
@@ -1153,14 +1154,13 @@ impl GroupRibOut {
 
     #[expect(
         clippy::too_many_arguments,
-        clippy::fn_params_excessive_bools,
         reason = "one constructor snapshots every group-uniform staging input; \
                   the bools are the GroupKey's independent staging predicates"
     )]
     fn new(
         export_chain: Option<PolicyChain>,
         is_ebgp: bool,
-        interpret_rfc1997: bool,
+        interpret_rfc1997: Rfc1997Export,
         is_rr_client: bool,
         local_role: Option<BgpRole>,
         sendable: Vec<(Afi, Safi)>,
@@ -6543,7 +6543,7 @@ impl RibManager {
                 .copied()
                 .flatten()
                 .map(BgpRole::to_u8),
-            interpret_rfc1997: self.peer_interpret_rfc1997.contains(&peer),
+            interpret_rfc1997: self.rfc1997_export(peer),
             sendable_families,
             llgr_families,
             // Paths-Limit needs no v2 key dimension today: every Add-Path-send

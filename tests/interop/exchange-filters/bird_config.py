@@ -57,7 +57,7 @@ MEMBER = """filter import{n} {{
 }}
 filter export{n} {{
     {outbound}
-    if (65535, 65282) ~ bgp_community || ({ixp} && (65535, 65281) ~ bgp_community) then reject;
+    if {ixp} && ((65535, 65281) ~ bgp_community || (65535, 65282) ~ bgp_community) then reject;
     if marked() && !{blackholes} then reject;
     if {deny} || ({rs}, 0, {asn}) ~ bgp_large_community then reject;
     if ((0, {rs}) ~ bgp_community || ({rs}, 0, 0) ~ bgp_large_community)

@@ -1398,7 +1398,7 @@ impl RibManager {
                 // feeding the installed chain's ADR-0096 hit counters.
                 self.export_policy_for(peer).map(PolicyChain::share),
                 self.peer_is_ebgp.get(&peer).copied().unwrap_or(false),
-                self.peer_interpret_rfc1997.contains(&peer),
+                self.rfc1997_export(peer),
                 self.peer_is_rr_client.get(&peer).copied().unwrap_or(false),
                 self.peer_local_roles.get(&peer).copied().flatten(),
                 self.peer_sendable_families

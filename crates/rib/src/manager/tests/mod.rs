@@ -2148,6 +2148,7 @@ mod llgr_families;
 mod llgr_promotion;
 mod local_route_export;
 mod multipath_fib;
+mod no_advertise_relay;
 mod no_export;
 mod non_unicast_pushdown;
 mod optional_build_slot;

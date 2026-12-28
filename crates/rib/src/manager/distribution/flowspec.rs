@@ -8,6 +8,7 @@ use crate::PeerId;
 use crate::injection_lease::{GuardedFence, InjectedKey, LeaseGeneration};
 use crate::manager::lease_expiry::GuardedAdmission;
 use crate::route::{FlowSpecKey, FlowSpecRouteKey};
+use crate::update::Rfc1997Export;
 use crate::update::{ExactExportKey, InjectOutcome};
 
 /// The first advertised key proves that admission needs a writer and credit.
@@ -404,7 +405,7 @@ impl RibManager {
         target_peer_asn: Option<u32>,
         target_peer_group: Option<&str>,
         target_is_ebgp: bool,
-        interpret_rfc1997: bool,
+        interpret_rfc1997: Rfc1997Export,
         target_is_rr_client: bool,
         cluster_id: Option<Ipv4Addr>,
         sendable: Option<&Vec<(Afi, Safi)>>,
@@ -468,7 +469,7 @@ impl RibManager {
             record_export_policy_eval(metrics, policy_stats, target_peer_label, &evaluation);
             if result.action == rustbgpd_policy::PolicyAction::Permit {
                 let modified = flowspec_export_modified(best, &result, memo, checkpoint);
-                if super::no_advertise_export_suppressed(modified.communities()) {
+                if super::no_advertise_export_suppressed(&modified.attributes, interpret_rfc1997) {
                     if rib_out.get_flowspec(key).is_some() {
                         fs_withdraw.push(key.clone());
                     }
@@ -508,12 +509,13 @@ impl RibManager {
             detail,
             deny_validation: Vec::new(),
         };
+        let interpret_rfc1997 = self.rfc1997_export(peer);
         if let Some(code) = Self::flowspec_pre_policy_stop(
             best,
             peer,
             &self.peer_is_rr_client,
             self.peer_is_ebgp.get(&peer).copied().unwrap_or(true),
-            self.peer_interpret_rfc1997.contains(&peer),
+            interpret_rfc1997,
             self.peer_is_rr_client.get(&peer).copied().unwrap_or(false),
             self.cluster_id,
             self.peer_sendable_families.get(&peer),
@@ -551,7 +553,7 @@ impl RibManager {
         }
         let modified =
             flowspec_export_modified(best, &result, &mut super::ExportMemo::default(), &mut || {});
-        if super::no_advertise_export_suppressed(modified.communities()) {
+        if super::no_advertise_export_suppressed(&modified.attributes, interpret_rfc1997) {
             return Err(stop(
                 "no_advertise_policy_suppressed",
                 "export policy added NO_ADVERTISE".to_string(),
@@ -573,7 +575,7 @@ impl RibManager {
         target_peer: PeerId,
         peer_is_rr_client: &HashMap<PeerId, bool>,
         target_is_ebgp: bool,
-        interpret_rfc1997: bool,
+        interpret_rfc1997: Rfc1997Export,
         target_is_rr_client: bool,
         cluster_id: Option<Ipv4Addr>,
         sendable: Option<&Vec<(Afi, Safi)>>,
@@ -588,7 +590,7 @@ impl RibManager {
         }
         // RFC 1997: NO_ADVERTISE is a pre-policy export restriction.
         // A permit policy cannot remove it to make the rule eligible.
-        if super::no_advertise_export_suppressed(best.communities()) {
+        if super::no_advertise_export_suppressed(&best.attributes, interpret_rfc1997) {
             return Some("no_advertise_suppressed");
         }
         // RFC 1997: source-route NO_EXPORT / NO_EXPORT_SUBCONFED is an eBGP
@@ -897,6 +899,7 @@ impl RibManager {
         checkpoint: &mut impl FnMut(),
     ) -> OutboundCommitBatch<'static> {
         let policy = self.export_policy_for(peer).map(PolicyChain::share);
+        let interpret_rfc1997 = self.rfc1997_export(peer);
         let rib_out = self
             .adj_ribs_out
             .entry(peer)
@@ -912,7 +915,7 @@ impl RibManager {
             self.peer_asn.get(&peer).copied(),
             self.peer_group.get(&peer).map(String::as_str),
             self.peer_is_ebgp.get(&peer).copied().unwrap_or(true),
-            self.peer_interpret_rfc1997.contains(&peer),
+            interpret_rfc1997,
             self.peer_is_rr_client.get(&peer).copied().unwrap_or(false),
             self.cluster_id,
             self.peer_sendable_families.get(&peer),

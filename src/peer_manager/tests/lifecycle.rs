@@ -796,7 +796,7 @@ fn update_group_plan_keeps_same_address_neighbors_apart() {
         target_is_ebgp: false,
         target_is_rr_client: false,
         target_local_role: None,
-        interpret_rfc1997: true,
+        interpret_rfc1997: rustbgpd_rib::Rfc1997Export::Enforce,
         sendable_families: vec![(1, 1)],
         llgr_families: Vec::new(),
         add_path_send: false,

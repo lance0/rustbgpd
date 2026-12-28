@@ -51,6 +51,7 @@ mod pending_session;
 mod queries;
 mod replacement_summaries;
 use crate::PeerId;
+use crate::update::Rfc1997Export;
 use peer_lifecycle::{PeerUpRegistration, SessionTeardownDisposition};
 use pending_session::PendingSessionMap;
 use route_refresh::RefreshStale;
@@ -880,17 +881,13 @@ impl<'a> StagingRibs<'a> {
 }
 
 /// Shared immutable inputs for VPN and labeled-unicast export staging.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "the context preserves existing independent export flags without changing their semantics"
-)]
 struct VpnLabeledStagingContext<'a> {
     loc_rib: &'a LocRib,
     ribs: StagingRibs<'a>,
     rib_out: &'a AdjRibOut,
     peer_is_rr_client: &'a HashMap<PeerId, bool>,
     target_is_ebgp: bool,
-    interpret_rfc1997: bool,
+    interpret_rfc1997: Rfc1997Export,
     target_is_rr_client: bool,
     cluster_id: Option<Ipv4Addr>,
     sendable: Option<&'a Vec<(Afi, Safi)>>,
@@ -1384,11 +1381,10 @@ pub struct RibManager {
     /// and OTC egress at `path_id 0`. Negotiated Add-Path send takes precedence
     /// for its families.
     peer_per_client_best: HashSet<PeerId>,
-    /// Peers with RFC 1997 `NO_EXPORT`/`NO_EXPORT_SUBCONFED` egress
-    /// enforcement enabled (config `interpret_rfc1997`, default
-    /// `!route_server_client`). Source routes carrying either community
-    /// are suppressed at staging toward these peers when they are eBGP.
-    peer_interpret_rfc1997: HashSet<PeerId>,
+    /// How export toward each peer treats the RFC 1997 well-known
+    /// communities (config `interpret_rfc1997`, default
+    /// `!route_server_client`). Read it through [`Self::rfc1997_export`].
+    peer_interpret_rfc1997: HashMap<PeerId, Rfc1997Export>,
     /// Peers whose sessions interpret RFC 7947 §2.3.2 route-server
     /// control communities at export staging (config
     /// `rs_control_communities`, default `route_server_client`), mapped
@@ -2751,7 +2747,7 @@ pub(super) struct LiveSessionRecord {
     local_role: Option<BgpRole>,
     orr_vantage: Option<IpAddr>,
     per_client_best: bool,
-    interpret_rfc1997: bool,
+    interpret_rfc1997: Rfc1997Export,
     /// RFC 7947 §2.3.2 control-community context: the RS-side local ASN
     /// when the session interprets control communities, staged via
     /// `SetPeerRsControl` before `PeerUp`.
@@ -2846,7 +2842,7 @@ impl LiveSessionRecord {
             local_role: None,
             orr_vantage: None,
             per_client_best: false,
-            interpret_rfc1997: true,
+            interpret_rfc1997: Rfc1997Export::Enforce,
             rs_control_asn: None,
             add_path_send_families: Vec::new(),
             add_path_send_limits: std::collections::HashMap::new(),
@@ -4054,7 +4050,7 @@ impl RibManager {
             llgr_peer_config: HashMap::new(),
             peer_add_path_send_limits: HashMap::new(),
             peer_per_client_best: HashSet::new(),
-            peer_interpret_rfc1997: HashSet::new(),
+            peer_interpret_rfc1997: HashMap::new(),
             peer_rs_control: HashMap::new(),
             peer_add_path_send_families: HashMap::new(),
             peer_orf_filters: HashMap::new(),
@@ -5039,6 +5035,14 @@ impl RibManager {
     #[must_use]
     pub fn injection_leases(&self) -> Arc<crate::injection_lease::InjectionLeases> {
         Arc::clone(&self.injection_leases)
+    }
+
+    /// How export toward `peer` treats the RFC 1997 well-known communities.
+    fn rfc1997_export(&self, peer: PeerId) -> Rfc1997Export {
+        self.peer_interpret_rfc1997
+            .get(&peer)
+            .copied()
+            .unwrap_or(Rfc1997Export::RelayNoExport)
     }
 
     /// Resolve the export policy for a peer: per-peer if set, else global.
