@@ -1046,6 +1046,57 @@ mod tests {
         assert_eq!(response.incarnation, 7);
     }
 
+    #[tokio::test]
+    async fn prepare_restart_without_gate_is_unavailable() {
+        let svc = make_service();
+        let err = svc
+            .prepare_restart(Request::new(proto::PrepareRestartRequest { cancel: false }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert_eq!(err.message(), "this server cannot prepare a restart");
+    }
+
+    #[tokio::test]
+    async fn trigger_mrt_dump_without_manager_is_failed_precondition() {
+        let svc = make_service();
+        let err = svc
+            .trigger_mrt_dump(Request::new(proto::TriggerMrtDumpRequest {}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(err.message(), "MRT export is not configured");
+    }
+
+    #[tokio::test]
+    async fn trigger_mrt_dump_reports_a_dropped_reply_as_internal() {
+        let (peer_tx, _peer_rx) = mpsc::channel(16);
+        let (rib_tx, _rib_rx) = mpsc::channel(16);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let (mrt_tx, mut mrt_rx) = mpsc::channel(1);
+        let svc = ControlService::new(
+            AuthTier::OperatorOnly,
+            tokio::time::Instant::now(),
+            BgpMetrics::new(),
+            peer_tx,
+            rib_tx,
+            shutdown_tx,
+            Some(mrt_tx),
+        );
+        tokio::spawn(async move {
+            let Some(reply) = mrt_rx.recv().await else {
+                panic!("expected MRT trigger");
+            };
+            drop(reply);
+        });
+        let err = svc
+            .trigger_mrt_dump(Request::new(proto::TriggerMrtDumpRequest {}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+        assert_eq!(err.message(), "MRT manager dropped reply");
+    }
+
     /// Both production route builders hand the daemon gate to
     /// `ControlService`; a builder without it would report healthy during
     /// shutdown again.

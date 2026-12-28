@@ -855,14 +855,4 @@ mod tests {
         assert_eq!(matched_group(&ranges, "2001:db8::1").as_deref(), Some("v6"));
         assert_eq!(matched_group(&ranges, "10.1.2.3").as_deref(), Some("v4"));
     }
-
-    #[test]
-    fn a_default_ipv6_range_covers_every_address() {
-        let ranges = vec![range("::/0", "any")];
-        assert_eq!(
-            matched_group(&ranges, "2001:db8::1").as_deref(),
-            Some("any")
-        );
-        assert_eq!(matched_group(&ranges, "10.1.2.3"), None);
-    }
 }

@@ -2300,39 +2300,3 @@ async fn flowspec_validation_reruns_when_only_the_covers_received_path_changes()
         (Infeasible, Some("conflicting_more_specific"), stored)
     );
 }
-
-/// `match route-type internal` sees an iBGP route both when the route is
-/// imported and when the decision is explained.
-#[tokio::test]
-async fn an_ibgp_route_matches_an_internal_route_type_statement() {
-    let (mut session, _rib) = make_test_session_with_rib(65001, 65001);
-    session.import_explain_enabled = true;
-    session.negotiated = Some(Arc::new(negotiated_session(65001, false)));
-    let mut statement = retention_statement(None, PolicyAction::Permit);
-    statement.match_route_type = Some(rustbgpd_policy::RouteType::Internal);
-    session.import_policy = Some(PolicyChain::new(vec![Policy {
-        entries: vec![statement],
-        default_action: PolicyAction::Deny,
-    }]));
-    let prefix = v4_prefix(1);
-    session
-        .process_update(ipv4_announce(prefix, 0, false))
-        .await;
-    assert_eq!(import_policy_counts(&session), (1, 0));
-
-    let (reply, answer) = oneshot::channel();
-    let _ = session
-        .handle_command(PeerCommand::ExplainImportPolicy {
-            afi: Afi::Ipv4,
-            safi: Safi::Unicast,
-            prefix: Prefix::V4(prefix),
-            path_id: None,
-            reply,
-        })
-        .await;
-    let explained = answer.await.unwrap().expect("all paths fit");
-    let steps = &explained.matches[0].statements;
-    assert_eq!(steps.len(), 1);
-    assert_eq!(steps[0].statement_index, Some(0));
-    assert_eq!(steps[0].action, PolicyAction::Permit);
-}

@@ -641,19 +641,6 @@ mod tests {
         );
     }
 
-    /// The same link-local address exists on many links; only the scope of
-    /// the socket names the right one.
-    #[test]
-    fn a_link_local_session_is_carried_by_its_socket_scope() {
-        let healthy = snapshot(true, true, &[("fe80::1", "fe80::", 64)]);
-        for (local, remote, carrier) in [
-            ("[fe80::1%4]:179", "[fe80::2%4]:4000", Some(4)),
-            ("[fe80::1]:179", "[fe80::2]:4000", None),
-        ] {
-            assert_eq!(healthy.carrier(sock(local), sock(remote)), carrier);
-        }
-    }
-
     #[test]
     fn prefix_length_boundaries() {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();

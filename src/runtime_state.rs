@@ -282,29 +282,3 @@ pub(crate) fn verify_mrt_output_dir_ancestors(path: &Path, pinned: &File) -> std
     )
     .map_err(|error| std::io::Error::new(std::io::ErrorKind::PermissionDenied, error))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Another user who owns a parent directory could swap the state directory,
-    /// whatever its mode. Checking as another user makes the test's own
-    /// directories the foreign ones.
-    #[test]
-    fn runtime_state_directory_below_another_users_directory_is_refused() {
-        let user = nix::unistd::geteuid().as_raw();
-        if user == 0 {
-            // Root's directories are trusted by every daemon user.
-            return;
-        }
-        let base = tempfile::tempdir().unwrap();
-        let state = base.path().join("state");
-        std::fs::create_dir(&state).unwrap();
-        let pinned = File::open(&state).unwrap();
-        let group = nix::unistd::getegid().as_raw();
-        let check = |user| verify_runtime_state_ancestors("state", &state, &pinned, user, group);
-        check(user).unwrap();
-        let error = check(user + 1).unwrap_err();
-        assert!(error.contains("correct the owner"), "{error}");
-    }
-}

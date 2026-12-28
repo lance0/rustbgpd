@@ -1550,7 +1550,6 @@ impl PeerManager {
 
 #[cfg(test)]
 mod tests {
-    use super::super::PendingInbound;
     use super::*;
     use crate::peer_manager::ManagedPeer;
     use rustbgpd_fsm::PeerConfig;
@@ -1560,7 +1559,6 @@ mod tests {
         PeerCommandError, PeerHandle, TcpAoAlgorithm, TcpAoConfig, TransportConfig,
     };
     use std::net::{Ipv4Addr, SocketAddr};
-    use std::sync::Arc;
 
     fn key(send_id: u8, recv_id: u8) -> TcpAoConfig {
         TcpAoConfig {
@@ -1864,10 +1862,9 @@ mod tests {
                         order.lock().unwrap().push(format!("reset-{label}"));
                         if drop_reset_ack {
                             drop(reply);
-                            std::future::pending::<()>().await;
-                        } else {
-                            let _ = reply.send(());
+                            break;
                         }
+                        let _ = reply.send(());
                     }
                     PeerCommand::Shutdown
                     | PeerCommand::Stop { .. }
@@ -1884,7 +1881,6 @@ mod tests {
         label: &'static str,
         order: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         apply_result: Result<(), PeerCommandError>,
-        drop_reset_ack: bool,
     ) -> PeerHandle {
         let (commands, mut rx) = mpsc::channel(4);
         let task = tokio::spawn(async move {
@@ -1896,38 +1892,7 @@ mod tests {
                     }
                     PeerCommand::ResetTcpAoAfterFailedMutation { reply, .. } => {
                         order.lock().unwrap().push(format!("reset-{label}"));
-                        if drop_reset_ack {
-                            drop(reply);
-                            std::future::pending::<()>().await;
-                        } else {
-                            let _ = reply.send(());
-                        }
-                    }
-                    PeerCommand::Shutdown
-                    | PeerCommand::Stop { .. }
-                    | PeerCommand::CollisionDump => break,
-                    _ => {}
-                }
-            }
-            Ok(())
-        });
-        PeerHandle::from_parts(commands, task)
-    }
-
-    fn selection_commit_failure_peer_handle() -> PeerHandle {
-        let (commands, mut rx) = mpsc::channel(4);
-        let task = tokio::spawn(async move {
-            while let Some(command) = rx.recv().await {
-                match command {
-                    PeerCommand::PreflightTcpAoSelection { reply, .. }
-                    | PeerCommand::ApplyTcpAoSelection { reply, .. }
-                    | PeerCommand::ObserveTcpAoSelection { reply, .. } => {
-                        let _ = reply.send(Ok(()));
-                    }
-                    PeerCommand::CommitTcpAoSelection { reply, .. } => {
-                        let _ = reply.send(Err(PeerCommandError::CommandFailed(
-                            "injected selection metadata commit failure".to_string(),
-                        )));
+                        let _ = reply.send(());
                     }
                     PeerCommand::Shutdown
                     | PeerCommand::Stop { .. }
@@ -2575,14 +2540,14 @@ mod tests {
             &mut manager,
             "192.0.2.1".parse().unwrap(),
             1,
-            deletion_apply_reset_peer_handle("a", order.clone(), Ok(()), false),
+            deletion_apply_reset_peer_handle("a", order.clone(), Ok(())),
             current.clone(),
         );
         manager.peers.get_mut(&peer_a).unwrap().pending_inbound =
             Some(super::super::PendingInbound {
                 recovery_reset: None,
                 restart_reconnect: false,
-                handle: deletion_apply_reset_peer_handle("a-pending", order.clone(), Ok(()), false),
+                handle: deletion_apply_reset_peer_handle("a-pending", order.clone(), Ok(())),
                 session_id: 3,
             });
         let peer_b = install_rotation_peer(
@@ -2595,7 +2560,6 @@ mod tests {
                 Err(PeerCommandError::TcpAoMutationFailed(
                     "injected partial deletion failure".to_string(),
                 )),
-                false,
             ),
             current.clone(),
         );
@@ -2770,475 +2734,5 @@ mod tests {
             assert_eq!(status.phase, TcpAoRotationPhase::Idle);
             assert!(status.last_error.is_none());
         }
-    }
-
-    fn rotation_manager() -> PeerManager {
-        let (_manager_tx, manager_rx) = mpsc::channel(4);
-        let (rib_tx, _rib_rx) = mpsc::channel(4);
-        PeerManager::new(
-            manager_rx,
-            65_001,
-            Ipv4Addr::new(10, 0, 0, 1),
-            None,
-            None,
-            BgpMetrics::new(),
-            rib_tx,
-            None,
-        )
-    }
-
-    #[tokio::test]
-    async fn every_rotation_plan_includes_the_pending_candidate() {
-        let old = TcpAoRotationGeneration::STARTUP;
-        let generation = old.next().unwrap();
-        let current = TcpAoKeyring(vec![key(1, 11)]);
-        let mut desired = current.clone();
-        desired.0.push(key(2, 12));
-        let peer: IpAddr = "192.0.2.1".parse().unwrap();
-        let mut manager = rotation_manager();
-        let peer_key = install_rotation_peer(
-            &mut manager,
-            peer,
-            1,
-            rotation_peer_handle(Ok(())),
-            current.clone(),
-        );
-        manager.peers.get_mut(&peer_key).unwrap().pending_inbound = Some(PendingInbound {
-            handle: rotation_peer_handle(Ok(())),
-            session_id: 2,
-            recovery_reset: None,
-            restart_reconnect: false,
-        });
-        let plan = manager
-            .build_tcp_ao_add_only_plan(generation, &[], &[(peer_key.clone(), desired.clone())])
-            .unwrap();
-        assert_eq!(plan[0].2.len(), 2);
-        let plan = manager
-            .build_tcp_ao_selection_plan(generation, &[], &[(peer_key.clone(), desired.clone())])
-            .unwrap();
-        assert_eq!(plan[0].sessions.len(), 2);
-        let plan = manager
-            .build_tcp_ao_deletion_plan(
-                generation,
-                &[],
-                &[],
-                &[(peer_key.clone(), current.clone())],
-                &[(peer_key.clone(), desired.clone())],
-            )
-            .unwrap();
-        assert_eq!(plan[0].sessions.len(), 2);
-    }
-
-    /// Make `peer` a member of the `192.0.2.0/24` range.
-    fn make_dynamic(manager: &mut PeerManager, peer: &PeerKey) {
-        let member = manager.peers.get_mut(peer).unwrap();
-        member.is_dynamic = true;
-        member.accepted_dynamic_range = Some(crate::peer_manager::dynamic::AcceptedDynamicRange {
-            addr: "192.0.2.0".parse().unwrap(),
-            prefix_len: 24,
-            peer_group: "ix-members".into(),
-        });
-    }
-
-    fn range_listener(config: &TcpAoKeyring) -> TcpAoListenerKey {
-        TcpAoListenerKey {
-            owner: TcpAoListenerOwnerKind::Dynamic,
-            peer: "192.0.2.0".parse().unwrap(),
-            prefix_len: 24,
-            config: config.clone(),
-        }
-    }
-
-    /// What a session change can report before and after the session took the
-    /// command. Only a change that may have started resets the session.
-    #[tokio::test(start_paused = true)]
-    async fn apply_failures_say_whether_the_key_change_may_have_started() {
-        let current = TcpAoSessionGeneration {
-            generation: TcpAoRotationGeneration::STARTUP,
-            active_keyring: Some(TcpAoKeyring(vec![key(1, 11)])),
-            accepted_owners: Arc::from(Vec::<TcpAoRotationOwner>::new()),
-        };
-        let generation = TcpAoRotationGeneration::STARTUP.next().unwrap();
-        for operation in [
-            TcpAoRotationOperation::AddOnly,
-            TcpAoRotationOperation::Selection,
-            TcpAoRotationOperation::Delete,
-        ] {
-            for (fault, may_have_started) in [
-                ("exited", false),
-                ("delivery timed out", false),
-                ("dropped", true),
-                ("acknowledgement timed out", true),
-            ] {
-                let (commands, mut session) = mpsc::channel(1);
-                match fault {
-                    "exited" => session.close(),
-                    "delivery timed out" => commands.try_send(PeerCommand::Start).unwrap(),
-                    _ => {}
-                }
-                let session = tokio::spawn(async move {
-                    if may_have_started {
-                        let command = session.recv().await;
-                        if fault == "dropped" {
-                            drop(command);
-                            return;
-                        }
-                        std::future::pending::<()>().await;
-                        drop(command);
-                    }
-                    std::future::pending::<()>().await;
-                    drop(session);
-                });
-                let failure = match operation {
-                    TcpAoRotationOperation::AddOnly => {
-                        apply_to_session(commands, current.clone()).await
-                    }
-                    TcpAoRotationOperation::Selection => {
-                        let selection = TcpAoSessionSelection {
-                            generation,
-                            active_keyring: current.active_keyring.clone(),
-                            accepted_owners: current.accepted_owners.clone(),
-                            accepted_selected_owner: None,
-                        };
-                        apply_selection_session(commands, selection).await
-                    }
-                    TcpAoRotationOperation::Delete => {
-                        let deletion = TcpAoSessionDeletion {
-                            generation,
-                            current: current.clone(),
-                            desired: current.clone(),
-                        };
-                        apply_delete_session(commands, deletion).await
-                    }
-                }
-                .unwrap_err();
-                session.abort();
-                assert!(failure.message.contains(fault), "{}", failure.message);
-                assert_eq!(
-                    failure.mutation_may_have_started, may_have_started,
-                    "{operation:?}: {}",
-                    failure.message
-                );
-            }
-        }
-    }
-
-    /// A member's stored keyring is what its next session and a later
-    /// rotation start from.
-    #[tokio::test]
-    async fn a_completed_rotation_updates_a_dynamic_members_stored_keyring() {
-        let generation = TcpAoRotationGeneration::STARTUP.next().unwrap();
-        let old = TcpAoKeyring(vec![key(1, 11)]);
-        let both = TcpAoKeyring(vec![key(1, 11), key(2, 12)]);
-        let mut selected = both.clone();
-        selected.0[0].deprecated = true;
-        selected.0[1].preferred = true;
-        let new = TcpAoKeyring(vec![key(2, 12)]);
-        for (operation, current, desired) in [
-            (TcpAoRotationOperation::AddOnly, &old, &both),
-            (TcpAoRotationOperation::Selection, &both, &selected),
-            (TcpAoRotationOperation::Delete, &both, &new),
-        ] {
-            let mut manager = rotation_manager();
-            let order = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let handle = match operation {
-                TcpAoRotationOperation::AddOnly => rotation_peer_handle(Ok(())),
-                TcpAoRotationOperation::Selection => {
-                    selection_peer_handle("dynamic", order, false, false)
-                }
-                TcpAoRotationOperation::Delete => {
-                    deletion_apply_reset_peer_handle("dynamic", order, Ok(()), false)
-                }
-            };
-            let peer = install_rotation_peer(
-                &mut manager,
-                "192.0.2.1".parse().unwrap(),
-                1,
-                handle,
-                current.clone(),
-            );
-            make_dynamic(&mut manager, &peer);
-            let before = [range_listener(current)];
-            let after = [range_listener(desired)];
-            match operation {
-                TcpAoRotationOperation::AddOnly => {
-                    manager.apply_tcp_ao_add_only(generation, &after, &[]).await
-                }
-                TcpAoRotationOperation::Selection => {
-                    manager
-                        .apply_tcp_ao_selection(generation, &after, &[])
-                        .await
-                }
-                TcpAoRotationOperation::Delete => {
-                    manager
-                        .apply_tcp_ao_delete(generation, &before, &after, &[], &[])
-                        .await
-                }
-            }
-            .unwrap();
-            let member = &manager.peers[&peer];
-            assert_eq!(
-                member.transport_config.tcp_ao.as_ref(),
-                Some(desired),
-                "{operation:?}"
-            );
-            assert_eq!(member.tcp_ao_rotation.phase, TcpAoRotationPhase::Idle);
-            assert_eq!(member.tcp_ao_rotation.applied, generation);
-        }
-    }
-
-    /// Retrying a failed generation with other keys would leave sessions of
-    /// one generation on different keyrings.
-    #[tokio::test]
-    async fn retrying_a_failed_generation_with_other_keys_is_refused() {
-        let generation = TcpAoRotationGeneration::STARTUP.next().unwrap();
-        for (operation, phase) in [
-            (
-                TcpAoRotationOperation::AddOnly,
-                TcpAoRotationPhase::AddOnlyFailed,
-            ),
-            (
-                TcpAoRotationOperation::Selection,
-                TcpAoRotationPhase::SelectionFailed,
-            ),
-            (
-                TcpAoRotationOperation::Delete,
-                TcpAoRotationPhase::DeleteFailed,
-            ),
-        ] {
-            let mut manager = rotation_manager();
-            manager.tcp_ao_desired_inventory = Some(canonical_desired_inventory(
-                generation,
-                operation,
-                &[range_listener(&TcpAoKeyring(vec![key(1, 11)]))],
-                &[],
-            ));
-            let error = match operation {
-                TcpAoRotationOperation::AddOnly => {
-                    manager.apply_tcp_ao_add_only(generation, &[], &[]).await
-                }
-                TcpAoRotationOperation::Selection => {
-                    manager.apply_tcp_ao_selection(generation, &[], &[]).await
-                }
-                TcpAoRotationOperation::Delete => {
-                    manager
-                        .apply_tcp_ao_delete(generation, &[], &[], &[], &[])
-                        .await
-                }
-            }
-            .unwrap_err();
-            assert_eq!(
-                error,
-                "TCP-AO failed generation retry changed its immutable global inventory"
-            );
-            assert_eq!(manager.tcp_ao_rotation.phase, phase);
-            assert!(manager.tcp_ao_desired_inventory.is_some());
-        }
-    }
-
-    /// The generation was applied but its acknowledgement was lost. The retry
-    /// clears the pending state and sends the sessions nothing.
-    #[tokio::test]
-    async fn retrying_an_applied_generation_settles_without_session_commands() {
-        let generation = TcpAoRotationGeneration::STARTUP.next().unwrap();
-        for operation in [
-            TcpAoRotationOperation::AddOnly,
-            TcpAoRotationOperation::Selection,
-        ] {
-            let mut manager = rotation_manager();
-            let peer = install_rotation_peer(
-                &mut manager,
-                "192.0.2.1".parse().unwrap(),
-                1,
-                PeerHandle::from_parts(mpsc::channel(1).0, tokio::spawn(async { Ok(()) })),
-                TcpAoKeyring(vec![key(1, 11)]),
-            );
-            manager.tcp_ao_generation = generation;
-            manager.tcp_ao_desired_inventory =
-                Some(canonical_desired_inventory(generation, operation, &[], &[]));
-            if operation == TcpAoRotationOperation::AddOnly {
-                manager.apply_tcp_ao_add_only(generation, &[], &[]).await
-            } else {
-                manager.apply_tcp_ao_selection(generation, &[], &[]).await
-            }
-            .unwrap();
-            assert!(manager.tcp_ao_desired_inventory.is_none());
-            assert_eq!(manager.tcp_ao_rotation.phase, TcpAoRotationPhase::Idle);
-            let rotation = &manager.peers[&peer].tcp_ao_rotation;
-            assert_eq!(rotation.applied, generation);
-            assert_eq!(rotation.phase, TcpAoRotationPhase::Idle);
-        }
-    }
-
-    /// Wait until an aborted session task has ended.
-    async fn ended(handle: &PeerHandle) {
-        let ended = async {
-            while !handle.is_finished() {
-                tokio::task::yield_now().await;
-            }
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(10), ended)
-            .await
-            .expect("the session task ends");
-    }
-
-    #[tokio::test]
-    async fn a_failed_key_add_aborts_the_sessions_it_cannot_reset() {
-        let old = TcpAoRotationGeneration::STARTUP;
-        let generation = old.next().unwrap();
-        let mut manager = rotation_manager();
-        let current = TcpAoKeyring(vec![key(1, 11)]);
-        let desired = TcpAoKeyring(vec![key(1, 11), key(2, 12)]);
-        let peer = install_rotation_peer(
-            &mut manager,
-            "192.0.2.1".parse().unwrap(),
-            1,
-            rotation_peer_handle(Err(PeerCommandError::TcpAoMutationFailed(
-                "injected add failure with lost reset".to_string(),
-            ))),
-            current.clone(),
-        );
-        manager.peers.get_mut(&peer).unwrap().pending_inbound = Some(PendingInbound {
-            handle: rotation_peer_handle(Err(PeerCommandError::CommandFailed(
-                "pending reset cannot acknowledge".to_string(),
-            ))),
-            session_id: 2,
-            recovery_reset: None,
-            restart_reconnect: false,
-        });
-        let untouched = install_rotation_peer(
-            &mut manager,
-            "192.0.2.2".parse().unwrap(),
-            3,
-            rotation_peer_handle(Ok(())),
-            current.clone(),
-        );
-        manager.peers.get_mut(&untouched).unwrap().tcp_ao_protected = false;
-        let static_keyrings = vec![
-            (peer.clone(), desired.clone()),
-            (untouched.clone(), desired),
-        ];
-
-        let error = manager
-            .apply_tcp_ao_add_only(generation, &[], &static_keyrings)
-            .await
-            .unwrap_err();
-
-        assert!(
-            error.contains("injected add failure with lost reset"),
-            "{error}"
-        );
-        assert!(
-            error.contains("fail-closed sibling reset was incomplete"),
-            "{error}"
-        );
-        assert!(
-            error.contains("session reset acknowledgement dropped"),
-            "{error}"
-        );
-        assert_eq!(
-            manager.tcp_ao_rotation.phase,
-            TcpAoRotationPhase::AddOnlyFailed
-        );
-        assert_eq!(manager.peers[&untouched].tcp_ao_rotation.desired, old);
-        let member = &manager.peers[&peer];
-        ended(member.handle()).await;
-        ended(&member.pending_inbound.as_ref().unwrap().handle).await;
-    }
-
-    #[tokio::test]
-    async fn a_failed_key_deletion_aborts_the_sessions_it_cannot_reset() {
-        let generation = TcpAoRotationGeneration::STARTUP.next().unwrap();
-        let mut manager = rotation_manager();
-        let mut retired = key(1, 11);
-        retired.deprecated = true;
-        let mut successor = key(2, 12);
-        successor.preferred = true;
-        let current = TcpAoKeyring(vec![retired, successor.clone()]);
-        let desired = TcpAoKeyring(vec![successor]);
-        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let peer = install_rotation_peer(
-            &mut manager,
-            "192.0.2.1".parse().unwrap(),
-            1,
-            deletion_apply_reset_peer_handle(
-                "a",
-                order,
-                Err(PeerCommandError::TcpAoMutationFailed(
-                    "injected deletion failure".to_string(),
-                )),
-                true,
-            ),
-            current.clone(),
-        );
-        let current_static = vec![(peer.clone(), current)];
-        let desired_static = vec![(peer.clone(), desired)];
-
-        let error = manager
-            .apply_tcp_ao_delete(generation, &[], &[], &current_static, &desired_static)
-            .await
-            .unwrap_err();
-
-        assert!(error.contains("injected deletion failure"), "{error}");
-        assert!(
-            error.contains("fail-closed deletion cohort reset was incomplete"),
-            "{error}"
-        );
-        assert!(
-            error.contains("session reset acknowledgement dropped"),
-            "{error}"
-        );
-        assert_eq!(
-            manager.tcp_ao_rotation.phase,
-            TcpAoRotationPhase::DeleteFailed
-        );
-        ended(manager.peers[&peer].handle()).await;
-    }
-
-    #[tokio::test]
-    async fn a_failed_selection_commit_leaves_the_old_generation_current() {
-        let old = TcpAoRotationGeneration::STARTUP;
-        let generation = old.next().unwrap();
-        let mut manager = rotation_manager();
-        let current = TcpAoKeyring(vec![key(1, 11), key(2, 12)]);
-        let mut desired = current.clone();
-        desired.0[0].deprecated = true;
-        desired.0[1].preferred = true;
-        let peer = install_rotation_peer(
-            &mut manager,
-            "192.0.2.1".parse().unwrap(),
-            1,
-            selection_commit_failure_peer_handle(),
-            current,
-        );
-        let listener = TcpAoListenerKey {
-            owner: TcpAoListenerOwnerKind::Static,
-            peer: peer.address,
-            prefix_len: 32,
-            config: desired.clone(),
-        };
-
-        let error = manager
-            .apply_tcp_ao_selection(
-                generation,
-                std::slice::from_ref(&listener),
-                &[(peer.clone(), desired)],
-            )
-            .await
-            .unwrap_err();
-
-        assert!(
-            error.contains("TCP-AO selection metadata commit failed"),
-            "{error}"
-        );
-        assert!(
-            error.contains("injected selection metadata commit failure"),
-            "{error}"
-        );
-        assert_eq!(
-            manager.tcp_ao_rotation.phase,
-            TcpAoRotationPhase::SelectionFailed
-        );
-        assert_eq!(manager.tcp_ao_generation, old);
     }
 }

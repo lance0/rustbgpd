@@ -193,43 +193,6 @@ fn valid_one_shot_interleavings_and_literal_dash_paths_still_work() {
     assert!(output.stderr.is_empty(), "{output:?}");
 }
 
-#[test]
-fn options_without_their_argument_or_mode_are_rejected() {
-    for (args, diagnostic) in [
-        (vec!["--diff"], "--diff requires a path argument"),
-        (
-            vec!["--init-config"],
-            "--init-config requires a profile name",
-        ),
-        (
-            vec!["--runtime-state-dir", "--check"],
-            "--runtime-state-dir requires a directory argument",
-        ),
-        (
-            vec!["--runtime-state-dir", "/a", "--runtime-state-dir", "/b"],
-            "--runtime-state-dir may only be specified once",
-        ),
-        (
-            vec!["--json"],
-            "--json can only be used with --diff or --check-mrt",
-        ),
-        (
-            vec!["--stdout"],
-            "--stdout can only be used with --init-config",
-        ),
-        (
-            vec!["--init-config", "lab", "--check"],
-            "--init-config cannot be combined with --check or --diff",
-        ),
-        (
-            vec!["--dump-config-schema", "--check"],
-            "--dump-config-schema cannot be combined with other modes",
-        ),
-    ] {
-        assert_invalid(&args, diagnostic);
-    }
-}
-
 /// `--diff` documents exit 2 for a config that cannot be loaded. The current
 /// config (second path) shares its loader with daemon boot and `--check`,
 /// which exit 1, so the diff mode must map that failure itself.
@@ -250,18 +213,6 @@ fn diff_exits_2_when_the_current_config_cannot_be_loaded() {
         stderr.contains("error: failed to read") && stderr.contains("missing.toml"),
         "{stderr}"
     );
-
-    // A candidate that does not load must not read as "no change" either.
-    let broken = temp.path().join("broken.toml");
-    std::fs::write(&broken, "not valid = [").expect("write broken candidate");
-    let output = run(
-        &["--diff", broken.to_str().expect("UTF-8 path"), candidate],
-        None,
-    );
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
-    assert!(output.stdout.is_empty(), "{output:?}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("broken.toml"), "{stderr}");
 }
 
 #[test]

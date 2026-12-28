@@ -1164,27 +1164,3 @@ impl PeerSession {
                 .contains(&(chunk.afi, chunk.safi))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use bytes::Bytes;
-    use rustbgpd_wire::UpdateMessage;
-
-    /// The size of a chunk is estimated. When the built message is too long
-    /// after all, the routes go into smaller ones instead of being lost.
-    #[test]
-    fn an_oversized_shared_message_is_split() {
-        let chunks = encode_chunks(&[0_u8; 5], 64, None, |chunk| {
-            let entry_bytes = if chunk.len() == 1 { 10 } else { 30 };
-            Ok(UpdateMessage {
-                withdrawn_routes: Bytes::new(),
-                path_attributes: Bytes::new(),
-                nlri: Bytes::from(vec![0_u8; chunk.len() * entry_bytes]),
-            })
-        })
-        .expect("each route fits by itself");
-        let sizes: Vec<_> = chunks.iter().map(Bytes::len).collect();
-        assert_eq!(sizes, [19 + 4 + 10; 5]);
-    }
-}

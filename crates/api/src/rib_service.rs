@@ -6042,6 +6042,8 @@ mod tests {
     #[path = "live_route_pages_tests.rs"]
     mod live_route_pages;
 
+    mod query_boundaries;
+
     fn non_unicast_routes(
         peer: IpAddr,
     ) -> (

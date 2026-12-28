@@ -4234,4 +4234,72 @@ Last Error:                  last_error-value
             "an older server must never silently schedule ordinary refresh"
         );
     }
+
+    #[test]
+    fn neighbor_json_emission_without_transport_fields() {
+        let mut state = neighbor_projection_fixture();
+        let negotiated = state.negotiated_session.as_mut().unwrap();
+        negotiated.local_address = None;
+        negotiated.keepalive_interval_seconds = None;
+        begin_neighbor_show_capture();
+        emit_neighbor_detail_json(
+            &json_neighbor_detail(&state),
+            state.negotiated_session.as_ref(),
+        )
+        .unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(&take_neighbor_show_capture()).unwrap();
+        assert!(value["negotiated_session"].get("local_address").is_none());
+        assert!(
+            value["negotiated_session"]
+                .get("keepalive_interval_seconds")
+                .is_none()
+        );
+        emit_neighbor_detail_json(
+            &json_neighbor_detail(&state),
+            state.negotiated_session.as_ref(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_and_replay_outbound_human_receipts() {
+        let server = spawn_mock_server(None).await;
+        let connection = connect(&server.addr, None).await.unwrap();
+        refresh_outbound(connection, "192.0.2.1", false)
+            .await
+            .unwrap();
+        let captured = server
+            .state
+            .last_refresh_outbound
+            .lock()
+            .await
+            .clone()
+            .unwrap();
+        assert_eq!(captured.address, "192.0.2.1");
+
+        let connection = connect(&server.addr, None).await.unwrap();
+        replay_outbound(connection, "192.0.2.1", false)
+            .await
+            .unwrap();
+        let captured = server
+            .state
+            .last_replay_outbound
+            .lock()
+            .await
+            .clone()
+            .unwrap();
+        assert_eq!(captured.address, "192.0.2.1");
+    }
+
+    #[tokio::test]
+    async fn states_returns_empty_and_detail() {
+        let server = spawn_mock_server(None).await;
+        let connection = connect(&server.addr, None).await.unwrap();
+        assert!(states(connection, None).await.unwrap().is_empty());
+        let connection = connect(&server.addr, None).await.unwrap();
+        let rows = states(connection, Some("192.0.2.1")).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].config.as_ref().unwrap().address, "10.0.0.2");
+    }
 }

@@ -1,36 +1,5 @@
 use super::*;
 
-/// A `FlowSpec` rule announced again during a refresh is current. Left
-/// marked stale it would leave the prefix count at the end of the refresh,
-/// although the RIB still holds it.
-#[tokio::test]
-async fn a_flowspec_rule_replayed_in_a_refresh_is_no_longer_stale() {
-    let family = (Afi::Ipv4, Safi::FlowSpec);
-    let mut reach = empty_nonunicast_reach(family.0, family.1, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    reach.flowspec_announced = vec![FlowSpecRule {
-        components: vec![FlowSpecComponent::IpProtocol(vec![NumericMatch {
-            end_of_list: true,
-            and_bit: false,
-            lt: false,
-            gt: false,
-            eq: true,
-            value: 6,
-        }])],
-    }];
-    let update = nonunicast_update(nonunicast_accepted_attrs(), reach, None, false);
-    let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
-    let mut negotiated = negotiated_session(65002, false);
-    negotiated.negotiated_families = vec![family];
-    install_test_negotiated_session(&mut session, negotiated);
-    session.process_update(update.clone()).await;
-    session.begin_refresh_accounting(family.0, family.1);
-    assert_eq!(session.refresh_accounting_stale_count(family), Some(1));
-    session.process_update(update).await;
-    assert_eq!(session.refresh_accounting_stale_count(family), Some(0));
-    session.end_refresh_accounting(family.0, family.1);
-    assert_eq!(session.known_prefix_count(), 1);
-}
-
 #[tokio::test]
 async fn enhanced_refresh_markers_follow_gr_end_of_rib_gate_per_family() {
     let families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];

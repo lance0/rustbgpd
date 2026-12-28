@@ -288,4 +288,49 @@ mod tests {
             PrincipalExtractionError::MissingPeerCertificate
         );
     }
+
+    #[test]
+    fn principal_rejects_unparsable_der_as_invalid_certificate() {
+        assert!(matches!(
+            principal_from_der(b"not a certificate"),
+            Err(PrincipalExtractionError::InvalidCertificate(_))
+        ));
+    }
+
+    #[test]
+    fn principal_skips_a_blank_common_name() {
+        let der = cert_with_sans(Vec::new(), "   ");
+
+        assert_eq!(
+            principal_from_der(&der).unwrap_err(),
+            PrincipalExtractionError::MissingPrincipal
+        );
+    }
+
+    #[test]
+    fn principal_rejects_a_common_name_that_is_not_a_string_type() {
+        let mut der = cert_with_sans(Vec::new(), "alice-cn");
+        let encoded = [b'\x0c', 8]
+            .into_iter()
+            .chain(*b"alice-cn")
+            .collect::<Vec<_>>();
+        let offsets = der
+            .windows(encoded.len())
+            .enumerate()
+            .filter_map(|(offset, window)| (window == encoded).then_some(offset))
+            .collect::<Vec<_>>();
+        assert!(
+            !offsets.is_empty(),
+            "generated certificate encodes its UTF8String CN"
+        );
+        // Self-signed certificates repeat the name as issuer and subject.
+        for offset in offsets {
+            der[offset] = 0x14; // TeletexString: valid Name, not readable by as_str.
+        }
+
+        assert!(matches!(
+            principal_from_der(&der),
+            Err(PrincipalExtractionError::InvalidCertificate(_))
+        ));
+    }
 }

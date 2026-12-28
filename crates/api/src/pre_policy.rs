@@ -1120,4 +1120,92 @@ policy member { term rest { set local-pref 200; accept } }
             "{same:?}"
         );
     }
+
+    /// A session that ended and a session that stalls must read differently
+    /// to the operator, and neither is an empty listing.
+    #[tokio::test(start_paused = true)]
+    async fn pre_policy_session_gone_and_timeout_are_distinct() {
+        let (session_tx, _session_rx) = mpsc::channel(1);
+        let gone = PrePolicyReader::new(&session_tx);
+        drop(session_tx);
+        let svc = service_for(PEER, gone);
+        let error = call(&svc, request(0, "")).await.unwrap_err();
+        assert_eq!(error.code(), Code::NotFound);
+        assert_eq!(
+            error.message(),
+            format!("the session for neighbor {PEER} ended")
+        );
+
+        let (session_tx, mut session_rx) = mpsc::channel::<PeerCommand>(4);
+        let reader = PrePolicyReader::new(&session_tx);
+        let held = tokio::spawn(async move {
+            let mut replies = Vec::new();
+            while let Some(command) = session_rx.recv().await {
+                match command {
+                    PeerCommand::ListPrePolicyRoutes { reply, .. } => replies.push(reply),
+                    _ => panic!("unexpected session command"),
+                }
+            }
+        });
+        let timed_out = service_for(PEER, reader);
+        let error = call(&timed_out, request(0, "")).await.unwrap_err();
+        assert_eq!(error.code(), Code::DeadlineExceeded);
+        assert_eq!(
+            error.message(),
+            format!("neighbor {PEER} did not answer the pre-policy route query in time")
+        );
+        held.abort();
+        drop(session_tx);
+    }
+
+    /// The IPv4 family filter reaches the session request, and a page whose
+    /// last row is IPv6 binds the continuation token to the IPv6 key.
+    #[tokio::test]
+    async fn list_filters_ipv4_and_binds_v6_continuation_tokens() {
+        let rows = vec![
+            row(v4(1), true, vec![]),
+            row(v6(1), true, vec![]),
+            row(v6(2), true, vec![]),
+        ];
+        let svc = service(&Arc::new(Mutex::new(whole_page(rows))), None);
+
+        let ipv4 = proto::ListPrePolicyRoutesRequest {
+            afi_safi: proto::AddressFamily::Ipv4Unicast.into(),
+            ..request(0, "")
+        };
+        let page = call(&svc, ipv4).await.unwrap();
+        assert_eq!(
+            page.routes
+                .iter()
+                .map(|row| row.route.as_ref().unwrap().prefix.as_str())
+                .collect::<Vec<_>>(),
+            ["203.0.1.0"]
+        );
+        assert_eq!(page.families.len(), 1);
+        assert_eq!(
+            page.families[0].afi_safi,
+            proto::AddressFamily::Ipv4Unicast as i32
+        );
+
+        let v6_request = |token: &str| proto::ListPrePolicyRoutesRequest {
+            afi_safi: proto::AddressFamily::Ipv6Unicast.into(),
+            ..request(1, token)
+        };
+        let first = call(&svc, v6_request("")).await.unwrap();
+        assert_eq!(first.routes.len(), 1);
+        assert_eq!(
+            first.routes[0].route.as_ref().unwrap().prefix,
+            "2001:db8:1::"
+        );
+        assert_ne!(first.next_page_token, "");
+        let second = call(&svc, v6_request(&first.next_page_token))
+            .await
+            .unwrap();
+        assert_eq!(second.routes.len(), 1);
+        assert_eq!(
+            second.routes[0].route.as_ref().unwrap().prefix,
+            "2001:db8:2::"
+        );
+        assert_eq!(second.next_page_token, "");
+    }
 }
