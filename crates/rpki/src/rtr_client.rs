@@ -926,6 +926,11 @@ impl RtrClient {
                     flush: false,
                 })
                 .await;
+                info!(
+                    server = %self.config.server_addr,
+                    error = %LoggableRtrError(&error),
+                    "RTR v2 negotiation failed, falling back to v1 (no ASPA)"
+                );
                 self.run_v1_fallback_session().await;
                 return Ok(());
             }
@@ -1009,10 +1014,6 @@ impl RtrClient {
     }
 
     async fn run_v1_fallback_session(&mut self) {
-        info!(
-            server = %self.config.server_addr,
-            "RTR server does not support v2, falling back to v1 (no ASPA)"
-        );
         self.select_v1_until_reprobe();
         // A v2 epoch is not valid at v1, so the next query is a full Reset
         // Query; held data and its expiry are retained until the v1 full
