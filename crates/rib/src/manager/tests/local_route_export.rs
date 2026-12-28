@@ -952,6 +952,60 @@ fn export_dataset_swapped_while_a_page_evaluates_invalidates_the_page() {
     assert!(query(&mut manager, v4_prefix(), 0, None, 2).is_ok());
 }
 
+/// A per-client-best explain chooses its candidate and explains it from one
+/// dataset pin. The refresh lands right after the walk that chose the
+/// candidate. Red proof: a second pin for the ordinary gates denies the
+/// route that the same answer calls the first permitted candidate.
+#[test]
+fn per_client_best_explain_keeps_one_dataset_pin() {
+    use crate::manager::distribution::AFTER_EXPORT_EXPLAIN_WALK;
+
+    let (chain, handle) = allowed_dataset_chain(
+        "policy p { term listed { if route.prefix in allowed { accept } } term rest { reject } }",
+        true,
+    );
+    let (mut manager, _tx) = manager();
+    let peer = PeerId::from_addr(v4(1));
+    let _rx = peer_up_with(
+        &mut manager,
+        peer,
+        ipv4_sendable(),
+        Some(chain),
+        0,
+        64,
+        true,
+    );
+    inject(&mut manager, local_route(v4_prefix(), 0));
+    let refresh = Arc::clone(&handle);
+    AFTER_EXPORT_EXPLAIN_WALK.set(Some(Box::new(move || {
+        refresh.refresh(allowed_dataset(false));
+    })));
+    let (reply, mut explained) = oneshot::channel();
+    manager.handle_update(RibUpdate::ExplainAdvertisedRoute {
+        peer,
+        prefix: v4_prefix(),
+        rd: None,
+        labeled: false,
+        source: None,
+        reply,
+    });
+    let explain = explained.try_recv().unwrap().unwrap();
+    assert!(AFTER_EXPORT_EXPLAIN_WALK.take().is_none());
+    assert!(
+        explain
+            .gates
+            .iter()
+            .any(|step| step.code == "per_client_best")
+    );
+    assert_eq!(
+        explain.decision,
+        crate::update::ExplainDecision::Advertise,
+        "{:?}",
+        explain.reasons
+    );
+    assert_eq!(explain.statements[0].term_name.as_deref(), Some("listed"));
+}
+
 /// An explain's deny label and its deny-validation codes come from the one
 /// walk that decided, so a dataset refresh landing after that walk cannot
 /// make the label name another term. The RPKI term decides; the hook then
