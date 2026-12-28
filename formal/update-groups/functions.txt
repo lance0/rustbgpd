@@ -1,4 +1,4 @@
-reviewed: 8fc04d21aee1456d
+reviewed: 50025680150c5d2a
 crates/rib/src/manager/update_groups.rs dataset_generations fce48dca358ce403
 crates/rib/src/manager/update_groups.rs RibManager::handle_reevaluate_peer_export_policies cce6d41fd622758c
 crates/rib/src/manager/update_groups.rs RibManager::group_datasets_current 023a877c1bf94886
@@ -59,7 +59,7 @@ crates/rib/src/manager/distribution/mod.rs RibManager::try_send_and_commit_outbo
 crates/rib/src/manager/distribution/mod.rs RibManager::clean_policy_member_refusal 82ffba747c778f03
 crates/rib/src/manager/distribution/mod.rs RibManager::complete_held_admission a54ea5e9ff9c3da5
 crates/rib/src/manager/update_groups/policy_transition.rs RibManager::clean_policy_transition_destination 8bb1b9e5859c975b
-crates/rib/src/manager/distribution/mod.rs RibManager::apply_batched_group_transition e5694377cb67102a
+crates/rib/src/manager/distribution/mod.rs RibManager::apply_batched_group_transition db8317781e9c9416
 crates/rib/src/manager/update_groups/policy_transition.rs RibManager::shared_policy_transition_member_ready d307a8d6d3a260fb
 crates/rib/src/manager/update_groups/policy_transition.rs RibManager::policy_transition_member_ready e7e9a2643a39fb08
 crates/rib/src/manager/update_groups/policy_transition.rs RibManager::shared_policy_transition_ready_but_replay bdef389b721063a7

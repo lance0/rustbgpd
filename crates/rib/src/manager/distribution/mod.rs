@@ -11578,8 +11578,11 @@ impl RibManager {
         // The same for the routes that records of sent routes gain.
         let mut record_growth = correction_visits;
         // And for the withdrawn blackholes and the route targets read for each
-        // member, which a small table does not limit.
-        let mut member_rows = correction_visits.max(self.initial_member_replay_min_routes());
+        // member, which a small table does not limit. The turn reads the VPN
+        // rows of both tables too.
+        let vpn_rows = [source, destination].map(|gid| self.group_ribs[&gid].table.vpn_len());
+        let mut member_rows = (correction_visits + vpn_rows.iter().sum::<usize>())
+            .max(self.initial_member_replay_min_routes());
         let moved = self.moved_sources(source, destination);
         // Who held each withdrawn route, once for all members without a hold.
         let mut withdrawn_slots = None;
