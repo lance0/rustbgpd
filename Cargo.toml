@@ -73,7 +73,7 @@ rustbgpd-policy = { path = "crates/policy", version = "0.90.4" }
 rustbgpd-api = { path = "crates/api", version = "0.90.4" }
 rustbgpd-telemetry = { path = "crates/telemetry", version = "0.90.4" }
 rustbgpd-tls = { path = "crates/tls", version = "0.90.4" }
-rustbgpd-rpki = { path = "crates/rpki", version = "0.12.3" }
+rustbgpd-rpki = { path = "crates/rpki", version = "0.13.0" }
 rustbgpd-bmp = { path = "crates/bmp", version = "0.90.4" }
 rustbgpd-mrt = { path = "crates/mrt", version = "0.90.4" }
 rustbgpd-evpn = { path = "crates/evpn", version = "0.90.4" }

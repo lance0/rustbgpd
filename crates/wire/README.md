@@ -18,7 +18,7 @@ Release-by-release crate changes are recorded in the [changelog](CHANGELOG.md).
 
 ## Compatibility
 
-`rustbgpd-wire` 0.30 pairs with `rustbgpd-fsm` 0.17 and `rustbgpd-rpki` 0.12.
+`rustbgpd-wire` 0.30 pairs with `rustbgpd-fsm` 0.17 and `rustbgpd-rpki` 0.13.
 Both expose wire types in their public APIs, so upgrade the three crates
 together when exchanging public wire types.
 

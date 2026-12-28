@@ -3,7 +3,7 @@
 This changelog covers the independently versioned `rustbgpd-rpki` crate.
 Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
-## Unreleased
+## 0.13.0 - Unreleased
 
 - **Breaking:** `VrpManager` sends one `ValidationTableUpdate` for each
   change, with the VRP table, the ASPA table, or both. `VrpManager::new`
