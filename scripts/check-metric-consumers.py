@@ -98,15 +98,11 @@ PROCESS_FAMILIES = frozenset(
     }
 )
 
-# These generic process families intentionally remain raw diagnostics. The
-# restart signal has a shipped alert, while these six are useful for ad-hoc
-# host/process correlation without prescribing deployment-specific thresholds.
+# The restart alert and host sizing guide consume the other process families.
+# These remain raw diagnostics for ad hoc host/process correlation.
 ALLOWLIST = {
     "process_cpu_seconds_total": "generic raw process CPU diagnostic",
-    "process_open_fds": "generic raw process file-descriptor diagnostic",
-    "process_max_fds": "generic raw process file-descriptor ceiling",
     "process_virtual_memory_bytes": "generic raw process virtual-memory diagnostic",
-    "process_resident_memory_bytes": "generic raw process resident-memory diagnostic",
     "process_threads": "generic raw process thread-count diagnostic",
 }
 

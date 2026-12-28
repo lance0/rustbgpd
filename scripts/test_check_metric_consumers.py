@@ -65,8 +65,11 @@ class MetricConsumerContractTests(unittest.TestCase):
         self.assertLessEqual(CHECK.PROCESS_FAMILIES, set(self.inventory))
         consumers = self.dashboard_refs | self.rule_refs | self.doc_refs
         self.assertEqual(set(self.inventory) - consumers, set(CHECK.ALLOWLIST))
-        self.assertEqual(
-            set(CHECK.ALLOWLIST), CHECK.PROCESS_FAMILIES - {"process_start_time_seconds"}
+        self.assertLessEqual(set(CHECK.ALLOWLIST), CHECK.PROCESS_FAMILIES)
+        self.assertIn("process_start_time_seconds", self.rule_refs)
+        self.assertLessEqual(
+            {"process_open_fds", "process_max_fds", "process_resident_memory_bytes"},
+            self.doc_refs,
         )
         CHECK.validate_coverage(self.inventory, consumers)
 
