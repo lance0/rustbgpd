@@ -32,7 +32,7 @@ pages, but remains outside hosted CI and is not a conformance ranking.
 ## Local observation, 2026-12-27
 
 All five accepted the ordinary route. Only GoBGP installed the AS_SET
-route. FRR changed its [default in 10.5](https://github.com/FRRouting/frr/releases/tag/frr-10.5).
+route. FRR changed its [default in 10.5](https://github.com/FRRouting/frr/releases/tag/frr-10.5.0).
 Both prefixes were absent after withdrawal and all five sessions stayed up.
 
 ## Earlier observation
