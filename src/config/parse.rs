@@ -61,186 +61,205 @@ fn parse_prefix_entry(
     Ok(prefix)
 }
 
+/// Prefix the reason of a policy entry error with the place that holds the entry.
+pub(super) fn policy_entry_context(error: ConfigError, context: &str) -> ConfigError {
+    match error {
+        ConfigError::InvalidPolicyEntry { reason } => ConfigError::InvalidPolicyEntry {
+            reason: format!("{context}: {reason}"),
+        },
+        other => other,
+    }
+}
+
 /// Parse a list of statement configs into `PolicyStatement`s.
-#[expect(
-    clippy::too_many_lines,
-    reason = "maps the full policy statement config surface into runtime matches"
-)]
 fn parse_policy_statements(
     entries: &[PolicyStatementConfig],
     neighbor_sets: &HashMap<String, NeighborSetConfig>,
     peer_groups: &HashMap<String, PeerGroupConfig>,
 ) -> Result<Vec<PolicyStatement>, ConfigError> {
-    let mut parsed = Vec::with_capacity(entries.len());
-    for e in entries {
-        let action = match e.action.as_str() {
-            "permit" => PolicyAction::Permit,
-            "deny" => PolicyAction::Deny,
-            other => {
-                return Err(ConfigError::InvalidPolicyEntry {
-                    reason: format!("unknown action {other:?}, expected \"permit\" or \"deny\""),
-                });
-            }
-        };
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            parse_policy_statement(entry, neighbor_sets, peer_groups)
+                .map_err(|error| policy_entry_context(error, &format!("statements[{index}]")))
+        })
+        .collect()
+}
 
-        let match_community: Vec<_> = e
-            .match_community
-            .iter()
-            .map(|s| {
-                parse_community_match(s)
-                    .map_err(|reason| ConfigError::InvalidPolicyEntry { reason })
-            })
-            .collect::<Result<_, _>>()?;
-
-        let prefix = if let Some(ref prefix_str) = e.prefix {
-            Some(parse_prefix_entry(prefix_str, e.ge, e.le)?)
-        } else {
-            if e.ge.is_some() || e.le.is_some() {
-                return Err(ConfigError::InvalidPolicyEntry {
-                    reason: "ge/le cannot be set without a prefix".to_string(),
-                });
-            }
-            None
-        };
-
-        let match_as_path = if let Some(ref pat) = e.match_as_path {
-            Some(
-                rustbgpd_policy::AsPathRegex::new(pat)
-                    .map_err(|reason| ConfigError::InvalidPolicyEntry { reason })?,
-            )
-        } else {
-            None
-        };
-
-        let match_rpki_validation = if let Some(ref s) = e.match_rpki_validation {
-            Some(s.parse::<rustbgpd_wire::RpkiValidation>().map_err(|_| {
-                ConfigError::InvalidPolicyEntry {
-                    reason: format!(
-                        "invalid match_rpki_validation {s:?}: expected \"valid\", \"invalid\", or \"not_found\""
-                    ),
-                }
-            })?)
-        } else {
-            None
-        };
-
-        let match_aspa_validation = if let Some(ref s) = e.match_aspa_validation {
-            Some(s.parse::<rustbgpd_wire::AspaValidation>().map_err(|_| {
-                ConfigError::InvalidPolicyEntry {
-                    reason: format!(
-                        "invalid match_aspa_validation {s:?}: expected \"valid\", \"invalid\", or \"unknown\""
-                    ),
-                }
-            })?)
-        } else {
-            None
-        };
-
-        let match_neighbor_set = if let Some(ref name) = e.match_neighbor_set {
-            Some(resolve_neighbor_set(name, neighbor_sets, peer_groups)?)
-        } else {
-            None
-        };
-
-        let match_route_type = if let Some(ref value) = e.match_route_type {
-            Some(parse_route_type(value)?)
-        } else {
-            None
-        };
-
-        let match_next_hop = if let Some(ref value) = e.match_next_hop {
-            Some(parse_match_next_hop(value)?)
-        } else {
-            None
-        };
-
-        // Supported EVPN route types are 1..=6 (RFC 7432 §7 / RFC 9136 /
-        // RFC 9251). 0 is out of range: a term whose only condition is 0
-        // would never match, so it is rejected rather than silently dead.
-        // Shared by TOML parsing and the runtime gRPC policy surface.
-        if let Some(route_type) = e.match_evpn_route_type
-            && !(1..=6).contains(&route_type)
-        {
+#[expect(
+    clippy::too_many_lines,
+    reason = "maps the full policy statement config surface into runtime matches"
+)]
+fn parse_policy_statement(
+    e: &PolicyStatementConfig,
+    neighbor_sets: &HashMap<String, NeighborSetConfig>,
+    peer_groups: &HashMap<String, PeerGroupConfig>,
+) -> Result<PolicyStatement, ConfigError> {
+    let action = match e.action.as_str() {
+        "permit" => PolicyAction::Permit,
+        "deny" => PolicyAction::Deny,
+        other => {
             return Err(ConfigError::InvalidPolicyEntry {
+                reason: format!("unknown action {other:?}, expected \"permit\" or \"deny\""),
+            });
+        }
+    };
+
+    let match_community: Vec<_> = e
+        .match_community
+        .iter()
+        .map(|s| {
+            parse_community_match(s).map_err(|reason| ConfigError::InvalidPolicyEntry { reason })
+        })
+        .collect::<Result<_, _>>()?;
+
+    let prefix = if let Some(ref prefix_str) = e.prefix {
+        Some(parse_prefix_entry(prefix_str, e.ge, e.le)?)
+    } else {
+        if e.ge.is_some() || e.le.is_some() {
+            return Err(ConfigError::InvalidPolicyEntry {
+                reason: "ge/le cannot be set without a prefix".to_string(),
+            });
+        }
+        None
+    };
+
+    let match_as_path = if let Some(ref pat) = e.match_as_path {
+        Some(
+            rustbgpd_policy::AsPathRegex::new(pat)
+                .map_err(|reason| ConfigError::InvalidPolicyEntry { reason })?,
+        )
+    } else {
+        None
+    };
+
+    let match_rpki_validation = if let Some(ref s) = e.match_rpki_validation {
+        Some(s.parse::<rustbgpd_wire::RpkiValidation>().map_err(|_| {
+            ConfigError::InvalidPolicyEntry {
                 reason: format!(
-                    "match_evpn_route_type ({route_type}) is outside the supported range 1-6"
+                    "invalid match_rpki_validation {s:?}: expected \"valid\", \"invalid\", or \"not_found\""
                 ),
-            });
-        }
+            }
+        })?)
+    } else {
+        None
+    };
 
-        if let (Some(ge), Some(le)) = (e.match_as_path_length_ge, e.match_as_path_length_le)
-            && ge > le
-        {
-            return Err(ConfigError::InvalidPolicyEntry {
+    let match_aspa_validation = if let Some(ref s) = e.match_aspa_validation {
+        Some(s.parse::<rustbgpd_wire::AspaValidation>().map_err(|_| {
+            ConfigError::InvalidPolicyEntry {
                 reason: format!(
-                    "match_as_path_length_ge ({ge}) exceeds match_as_path_length_le ({le})"
+                    "invalid match_aspa_validation {s:?}: expected \"valid\", \"invalid\", or \"unknown\""
                 ),
-            });
-        }
+            }
+        })?)
+    } else {
+        None
+    };
 
-        if let (Some(ge), Some(le)) = (e.match_local_pref_ge, e.match_local_pref_le)
-            && ge > le
-        {
-            return Err(ConfigError::InvalidPolicyEntry {
-                reason: format!("match_local_pref_ge ({ge}) exceeds match_local_pref_le ({le})"),
-            });
-        }
+    let match_neighbor_set = if let Some(ref name) = e.match_neighbor_set {
+        Some(resolve_neighbor_set(name, neighbor_sets, peer_groups)?)
+    } else {
+        None
+    };
 
-        if let (Some(ge), Some(le)) = (e.match_med_ge, e.match_med_le)
-            && ge > le
-        {
-            return Err(ConfigError::InvalidPolicyEntry {
-                reason: format!("match_med_ge ({ge}) exceeds match_med_le ({le})"),
-            });
-        }
+    let match_route_type = if let Some(ref value) = e.match_route_type {
+        Some(parse_route_type(value)?)
+    } else {
+        None
+    };
 
-        if prefix.is_none()
-            && match_community.is_empty()
-            && match_as_path.is_none()
-            && match_neighbor_set.is_none()
-            && match_route_type.is_none()
-            && e.match_evpn_route_type.is_none()
-            && e.match_as_path_length_ge.is_none()
-            && e.match_as_path_length_le.is_none()
-            && e.match_local_pref_ge.is_none()
-            && e.match_local_pref_le.is_none()
-            && e.match_med_ge.is_none()
-            && e.match_med_le.is_none()
-            && match_next_hop.is_none()
-            && match_rpki_validation.is_none()
-            && match_aspa_validation.is_none()
-        {
-            return Err(ConfigError::InvalidPolicyEntry {
-                reason: "entry must have at least one match condition".to_string(),
-            });
-        }
+    let match_next_hop = if let Some(ref value) = e.match_next_hop {
+        Some(parse_match_next_hop(value)?)
+    } else {
+        None
+    };
 
-        // Build route modifications from set_* fields
-        let modifications = parse_modifications(e, action)?;
-
-        parsed.push(PolicyStatement {
-            prefix,
-            ge: e.ge,
-            le: e.le,
-            action,
-            match_community,
-            match_as_path,
-            match_neighbor_set,
-            match_route_type,
-            match_evpn_route_type: e.match_evpn_route_type,
-            match_rpki_validation,
-            match_aspa_validation,
-            match_as_path_length_ge: e.match_as_path_length_ge,
-            match_as_path_length_le: e.match_as_path_length_le,
-            match_local_pref_ge: e.match_local_pref_ge,
-            match_local_pref_le: e.match_local_pref_le,
-            match_med_ge: e.match_med_ge,
-            match_med_le: e.match_med_le,
-            match_next_hop,
-            modifications,
+    // Supported EVPN route types are 1..=6 (RFC 7432 §7 / RFC 9136 /
+    // RFC 9251). 0 is out of range: a term whose only condition is 0
+    // would never match, so it is rejected rather than silently dead.
+    // Shared by TOML parsing and the runtime gRPC policy surface.
+    if let Some(route_type) = e.match_evpn_route_type
+        && !(1..=6).contains(&route_type)
+    {
+        return Err(ConfigError::InvalidPolicyEntry {
+            reason: format!(
+                "match_evpn_route_type ({route_type}) is outside the supported range 1-6"
+            ),
         });
     }
-    Ok(parsed)
+
+    if let (Some(ge), Some(le)) = (e.match_as_path_length_ge, e.match_as_path_length_le)
+        && ge > le
+    {
+        return Err(ConfigError::InvalidPolicyEntry {
+            reason: format!(
+                "match_as_path_length_ge ({ge}) exceeds match_as_path_length_le ({le})"
+            ),
+        });
+    }
+
+    if let (Some(ge), Some(le)) = (e.match_local_pref_ge, e.match_local_pref_le)
+        && ge > le
+    {
+        return Err(ConfigError::InvalidPolicyEntry {
+            reason: format!("match_local_pref_ge ({ge}) exceeds match_local_pref_le ({le})"),
+        });
+    }
+
+    if let (Some(ge), Some(le)) = (e.match_med_ge, e.match_med_le)
+        && ge > le
+    {
+        return Err(ConfigError::InvalidPolicyEntry {
+            reason: format!("match_med_ge ({ge}) exceeds match_med_le ({le})"),
+        });
+    }
+
+    if prefix.is_none()
+        && match_community.is_empty()
+        && match_as_path.is_none()
+        && match_neighbor_set.is_none()
+        && match_route_type.is_none()
+        && e.match_evpn_route_type.is_none()
+        && e.match_as_path_length_ge.is_none()
+        && e.match_as_path_length_le.is_none()
+        && e.match_local_pref_ge.is_none()
+        && e.match_local_pref_le.is_none()
+        && e.match_med_ge.is_none()
+        && e.match_med_le.is_none()
+        && match_next_hop.is_none()
+        && match_rpki_validation.is_none()
+        && match_aspa_validation.is_none()
+    {
+        return Err(ConfigError::InvalidPolicyEntry {
+            reason: "entry must have at least one match condition".to_string(),
+        });
+    }
+
+    // Build route modifications from set_* fields
+    let modifications = parse_modifications(e, action)?;
+    Ok(PolicyStatement {
+        prefix,
+        ge: e.ge,
+        le: e.le,
+        action,
+        match_community,
+        match_as_path,
+        match_neighbor_set,
+        match_route_type,
+        match_evpn_route_type: e.match_evpn_route_type,
+        match_rpki_validation,
+        match_aspa_validation,
+        match_as_path_length_ge: e.match_as_path_length_ge,
+        match_as_path_length_le: e.match_as_path_length_le,
+        match_local_pref_ge: e.match_local_pref_ge,
+        match_local_pref_le: e.match_local_pref_le,
+        match_med_ge: e.match_med_ge,
+        match_med_le: e.match_med_le,
+        match_next_hop,
+        modifications,
+    })
 }
 
 /// Parse inline policy entries into a single `Policy` with `default_action=Permit`.
@@ -292,7 +311,8 @@ pub(super) fn parse_named_policy(
             });
         }
     };
-    let entries = parse_policy_statements(&cfg.statements, neighbor_sets, peer_groups)?;
+    let entries = parse_policy_statements(&cfg.statements, neighbor_sets, peer_groups)
+        .map_err(|error| policy_entry_context(error, &format!("policy {name:?}")))?;
     Ok(Policy {
         entries,
         default_action,

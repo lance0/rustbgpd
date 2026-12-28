@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::ops::Range;
 
-use toml_edit::Document;
+use toml_edit::{Document, Item, TableLike, Value};
 
 use super::ConfigError;
 
@@ -144,7 +144,9 @@ fn error_span_and_label(source: &str, error: &ConfigError) -> Option<(Range<usiz
             let span = e.span()?;
             let label = unknown_field_label(source, span.start, e.message())
                 .or_else(|| empty_list_label(source, span.clone(), e.message()))
-                .unwrap_or_else(|| e.message().to_string());
+                .or_else(|| missing_field_label(source, span.clone(), e.message()))
+                .or_else(|| duplicate_key_label(source, span.clone(), e.message()))
+                .unwrap_or_else(|| with_table_context(source, span.start, e.message()));
             Some((span, label))
         }
         ConfigError::InvalidLocalAsn { .. } => {
@@ -170,12 +172,12 @@ fn error_span_and_label(source: &str, error: &ConfigError) -> Option<(Range<usiz
                 find_neighbor_field_span(source, address, field, reason)
             }
         }
-        ConfigError::InvalidPrometheusAddr { .. } => lookup_value_span(
-            source,
-            &["global", "telemetry", "prometheus_addr"],
-            "not a valid socket address",
-        ),
-        ConfigError::InvalidHoldTime { value } => find_hold_time_span(source, *value),
+        ConfigError::InvalidPrometheusAddr { reason, .. } => {
+            lookup_value_span(source, &["global", "telemetry", "prometheus_addr"], reason)
+        }
+        ConfigError::InvalidHoldTime { value } => {
+            find_value_anywhere(source, "hold_time", &value.to_string(), "must be 0 or >= 3")
+        }
         ConfigError::InvalidMinHoldTime { value } => find_value_anywhere(
             source,
             "min_hold_time",
@@ -200,11 +202,9 @@ fn error_span_and_label(source: &str, error: &ConfigError) -> Option<(Range<usiz
             value,
             "not a valid IPv6 address",
         ),
-        ConfigError::InvalidRuntimeStateDir { .. } => lookup_value_span(
-            source,
-            &["global", "runtime_state_dir"],
-            "must not be empty",
-        ),
+        ConfigError::InvalidRuntimeStateDir { reason, .. } => {
+            lookup_value_span(source, &["global", "runtime_state_dir"], reason)
+        }
         ConfigError::InvalidGrpcConfig { reason } => grpc_error_span_and_label(source, reason),
         ConfigError::UndefinedPeerGroup { name, .. } => find_value_anywhere(
             source,
@@ -240,21 +240,57 @@ fn error_span_and_label(source: &str, error: &ConfigError) -> Option<(Range<usiz
             value,
             "expected error, warn, info, debug, or trace",
         ),
+        ConfigError::InvalidSlowPeerThreshold { value } => find_value_anywhere(
+            source,
+            "slow_peer_threshold_pct",
+            &value.to_string(),
+            "must be between 1 and 100 (percent of the outbound writer buffer)",
+        ),
+        ConfigError::InvalidRouteServerConfig { reason } => {
+            let field = [
+                "discard_path_attributes",
+                "per_client_best",
+                "next_hop_ownership",
+                "route_server_client",
+            ]
+            .into_iter()
+            .find(|field| reason.contains(field))?;
+            find_value_anywhere(source, field, "", reason)
+        }
+        ConfigError::InvalidMrtConfig { reason } => {
+            let field = reason
+                .strip_prefix("mrt.")?
+                .split(|c: char| c.is_whitespace() || c == ':')
+                .next()?;
+            lookup_value_span(source, &["mrt", field], reason)
+        }
+        ConfigError::InvalidInboundAdmissionConfig { reason } => {
+            let field = reason
+                .strip_prefix("inbound_admission.")?
+                .split(|c: char| c.is_whitespace() || c == ':')
+                .next()?;
+            lookup_value_span(source, &["inbound_admission", field], reason)
+        }
+        ConfigError::InvalidBlackholeDiscardLimits { reason } => {
+            let field = [
+                "blackhole_discard_max_active",
+                "blackhole_discard_install_rate_per_minute",
+                "blackhole_discard_install_burst",
+            ]
+            .into_iter()
+            .find(|field| reason.contains(field))?;
+            lookup_value_span(source, &["global", field], reason)
+        }
         // Explicit allowlist: a new variant must choose a span or a file-only
         // diagnostic here. InvalidRpolFile already carries its own source.
         ConfigError::Io(_)
         | ConfigError::InvalidUnnumbered { .. }
-        | ConfigError::InvalidSlowPeerThreshold { .. }
         | ConfigError::InvalidPolicyEntry { .. }
         | ConfigError::PolicyChainTooLarge { .. }
-        | ConfigError::InvalidRouteServerConfig { .. }
-        | ConfigError::InvalidBlackholeDiscardLimits { .. }
-        | ConfigError::InvalidInboundAdmissionConfig { .. }
         | ConfigError::InvalidRpkiConfig { .. }
         | ConfigError::InvalidNeighborSet { .. }
         | ConfigError::InvalidBmpCollector { .. }
         | ConfigError::InvalidGnmiDialout { .. }
-        | ConfigError::InvalidMrtConfig { .. }
         | ConfigError::InvalidOrrVantage { .. }
         | ConfigError::InvalidDynamicNeighbor { .. }
         | ConfigError::InvalidEvpnInstance { .. }
@@ -319,7 +355,7 @@ fn unknown_field_label(source: &str, offset: usize, message: &str) -> Option<Str
                 .join(", ");
             format!("{head} or `{last}`")
         };
-        let table = enclosing_table(source, offset)
+        let table = unknown_field_owner(source, offset)
             .map(|t| format!(" in {t}"))
             .unwrap_or_default();
         format!("unknown field `{name}`{table}; did you mean {alternatives}?")
@@ -356,19 +392,109 @@ fn empty_list_label(source: &str, span: Range<usize>, message: &str) -> Option<S
     })
 }
 
-/// The nearest TOML table header (`[global]`, `[[neighbors]]`, ...) above
-/// `offset`, for naming which table an unknown key sits in. `None` for keys
-/// at the document root.
-fn enclosing_table(source: &str, offset: usize) -> Option<&str> {
-    let upto = offset.min(source.len());
-    // A typo'd table name puts the span on a header line ([[neighbours]]);
-    // scanning upward from there would name the wrong (preceding) table.
-    let line_start = source[..upto].rfind('\n').map_or(0, |i| i + 1);
-    if source[line_start..].trim_start().starts_with('[') {
+/// Name the table that owns a missing required field.
+fn missing_field_label(source: &str, span: Range<usize>, message: &str) -> Option<String> {
+    let rest = message.strip_prefix("missing field `")?;
+    let (field, _) = rest.split_once('`')?;
+    // A field missing at the root, or in a table that only the header of a
+    // subtable opens, has the span of other text: no header there is its table.
+    let text = source.get(span.clone())?;
+    if !text.starts_with('{') && (!text.starts_with('[') || text.contains('\n')) {
+        return Some(message.to_string());
+    }
+    let table = owner_at(source, span.start)?;
+    Some(format!("missing field `{field}` in {table}"))
+}
+
+/// Name the duplicated key or table.
+fn duplicate_key_label(source: &str, span: Range<usize>, message: &str) -> Option<String> {
+    if !message.starts_with("duplicate key") {
         return None;
     }
-    // A quoted name is text of the file, which no message may hold.
-    enclosing_header(source, upto).filter(|header| !header.contains(['"', '\'']))
+    let (line_start, line) = line_at(source, span.start);
+    if let Some(header) = header_on_line(source, line_start, line) {
+        return Some(format!("duplicate table {header}"));
+    }
+    let key = if source[line_start..span.start].contains('=') {
+        source.get(span.clone()).filter(|key| is_schema_key(key))?
+    } else {
+        schema_key_on_line(source, line_start, line)?
+    };
+    Some(match owner_at(source, span.start) {
+        Some(table) => format!("{message} `{key}` in {table}"),
+        None => format!("{message} `{key}`"),
+    })
+}
+
+/// Name the table that owns a parse error when the message does not already.
+fn with_table_context(source: &str, offset: usize, message: &str) -> String {
+    let table = if message.starts_with("unknown field") {
+        unknown_field_owner(source, offset)
+    } else {
+        owner_at(source, offset)
+    };
+    match table {
+        Some(table) => format!("{message} (in {table})"),
+        None => message.to_string(),
+    }
+}
+
+/// The table that owns `offset`, such as `[global]`. An offset in the value of
+/// a setting adds its key: `[global].asn` or `[[neighbors]].tcp_ao`.
+fn owner_at(source: &str, offset: usize) -> Option<String> {
+    let (line_start, line) = line_at(source, offset);
+    let header = header_on_line(source, line_start, line)
+        .or_else(|| enclosing_header(source, line_start))
+        .filter(|header| !header.contains(['"', '\'']))?;
+    let in_value = source[line_start..offset.min(source.len())].contains('=');
+    Some(match schema_key_on_line(source, line_start, line) {
+        Some(key) if in_value => format!("{header}.{key}"),
+        _ => header.to_string(),
+    })
+}
+
+/// The start and the text of the line that holds `offset`.
+fn line_at(source: &str, offset: usize) -> (usize, &str) {
+    let offset = offset.min(source.len());
+    let start = source[..offset].rfind('\n').map_or(0, |i| i + 1);
+    let end = source[offset..]
+        .find('\n')
+        .map_or(source.len(), |i| offset + i);
+    (start, &source[start..end])
+}
+
+/// The table header that this line is. Other text can start with a bracket:
+/// a line of a string or an array, or a header with a pasted setting.
+fn header_on_line<'a>(source: &str, line_start: usize, line: &'a str) -> Option<&'a str> {
+    let text = line.split('#').next()?.trim();
+    (text.starts_with('[')
+        && !text.contains(['"', '\''])
+        && parse_im(text).is_some()
+        && parse_im(&source[..line_start]).is_some())
+    .then_some(text)
+}
+
+/// The key of the setting on this line. A pasted secret can stand before a
+/// `=`, so only a key of the schema that starts a setting is returned.
+fn schema_key_on_line<'a>(source: &str, line_start: usize, line: &'a str) -> Option<&'a str> {
+    let key = line.split_once('=')?.0.trim();
+    (is_schema_key(key) && parse_im(&source[..line_start]).is_some()).then_some(key)
+}
+
+/// Whether every part of a bare or dotted key is a key of the schema.
+fn is_schema_key(key: &str) -> bool {
+    let known = known_keys();
+    key.split('.').all(|part| known.contains(part))
+}
+
+/// The table that holds an unknown key. An unknown table name is on a header
+/// line of its own, and no header there is its owner.
+fn unknown_field_owner(source: &str, offset: usize) -> Option<String> {
+    let (_, line) = line_at(source, offset);
+    if line.trim_start().starts_with('[') {
+        return None;
+    }
+    owner_at(source, offset)
 }
 
 /// The table header above `offset` in a file that is valid TOML.
@@ -497,8 +623,45 @@ fn lookup_key_span(source: &str, keys: &[&str], label: &str) -> Option<(Range<us
     None
 }
 
-/// Try to find a span for `field_name` matching `value_hint` across neighbors
-/// and peer groups.
+/// Every neighbor and peer group of the file, with its name for a message.
+fn neighbor_and_group_records(doc: &Document<String>) -> Vec<(String, &dyn TableLike)> {
+    let neighbors = doc.get("neighbors");
+    let tables = neighbors
+        .and_then(Item::as_array_of_tables)
+        .into_iter()
+        .flatten()
+        .map(|table| table as &dyn TableLike);
+    let inline = neighbors
+        .and_then(Item::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|value| Some(value.as_inline_table()? as &dyn TableLike));
+    let named = |neighbor: &'_ dyn TableLike| {
+        let text = |key| neighbor.get(key).and_then(Item::as_str);
+        match (text("address").unwrap_or_default(), text("interface")) {
+            ("", Some(interface)) => format!("neighbor interface {interface}"),
+            (address, interface) => format!(
+                "neighbor {}",
+                super::scoped_neighbor_label(address, interface)
+            ),
+        }
+    };
+    let groups = doc
+        .get("peer_groups")
+        .and_then(Item::as_table_like)
+        .into_iter()
+        .flat_map(TableLike::iter)
+        .filter_map(|(name, group)| Some((format!("peer_group {name:?}"), group.as_table_like()?)));
+    tables
+        .chain(inline)
+        .map(|neighbor| (named(neighbor), neighbor))
+        .chain(groups)
+        .collect()
+}
+
+/// Find `field_name` with the value `value_hint` (any value if empty) in the
+/// neighbors and peer groups. The label names the record only if no other one
+/// holds the value: the error does not say which of several is at fault.
 fn find_value_anywhere(
     source: &str,
     field_name: &str,
@@ -506,40 +669,36 @@ fn find_value_anywhere(
     label: &str,
 ) -> Option<(Range<usize>, String)> {
     let doc = parse_im(source)?;
-
-    if let Some(neighbors) = doc.get("neighbors").and_then(|v| v.as_array_of_tables()) {
-        for neighbor in neighbors {
-            if let Some(span) = match_field_value(neighbor, field_name, value_hint) {
-                return Some((span, label.to_string()));
-            }
-        }
-    }
-
-    if let Some(groups) = doc.get("peer_groups").and_then(|v| v.as_table()) {
-        for (_, group) in groups {
-            if let Some(table) = group.as_table()
-                && let Some(span) = match_field_value(table, field_name, value_hint)
-            {
-                return Some((span, label.to_string()));
-            }
-        }
-    }
-
-    None
+    let mut found = neighbor_and_group_records(&doc)
+        .into_iter()
+        .filter_map(|(owner, record)| {
+            Some((owner, match_field_value(record, field_name, value_hint)?))
+        });
+    let (owner, span) = found.next()?;
+    let named = label.starts_with("peer_group ") || found.next().is_some();
+    let label = if named {
+        label.to_string()
+    } else {
+        format!("{label} (set in {owner})")
+    };
+    Some((span, label))
 }
 
-/// Check if a table has a field matching `value_hint`, returning its span.
+/// The span of a field whose value is `value_hint`, or any value if empty.
 fn match_field_value(
-    table: &toml_edit::Table,
+    record: &dyn TableLike,
     field_name: &str,
     value_hint: &str,
 ) -> Option<Range<usize>> {
-    let item = table.get(field_name)?;
-    if value_hint.is_empty() || item.to_string().contains(value_hint) {
-        item.span()
-    } else {
-        None
-    }
+    let item = record.get(field_name)?;
+    let same = match item.as_value() {
+        _ if value_hint.is_empty() => true,
+        Some(Value::String(value)) => value.value() == value_hint,
+        Some(Value::Integer(value)) => value.value().to_string() == value_hint,
+        Some(Value::Boolean(value)) => value.value().to_string() == value_hint,
+        _ => false,
+    };
+    same.then(|| item.span())?
 }
 
 /// Whether a TOML neighbor table is the record `label` names: an addressed
@@ -626,37 +785,6 @@ fn find_family_field_span(
         })
         .or_else(|| item.span())?;
     Some((span, label.to_string()))
-}
-
-/// Find `hold_time` with a specific value.
-fn find_hold_time_span(source: &str, value: u16) -> Option<(Range<usize>, String)> {
-    let doc = parse_im(source)?;
-    let label = "must be 0 or >= 3";
-    let target = i64::from(value);
-
-    if let Some(neighbors) = doc.get("neighbors").and_then(|v| v.as_array_of_tables()) {
-        for neighbor in neighbors {
-            if let Some(item) = neighbor.get("hold_time")
-                && item.as_integer() == Some(target)
-                && let Some(span) = item.span()
-            {
-                return Some((span, label.to_string()));
-            }
-        }
-    }
-
-    if let Some(groups) = doc.get("peer_groups").and_then(|v| v.as_table()) {
-        for (_, group) in groups {
-            if let Some(item) = group.get("hold_time")
-                && item.as_integer() == Some(target)
-                && let Some(span) = item.span()
-            {
-                return Some((span, label.to_string()));
-            }
-        }
-    }
-
-    None
 }
 
 /// Try to locate a GR-related field from the error reason text.
@@ -1072,20 +1200,21 @@ hold_time = 90
                         [[neighbors]]\naddress = \"10.0.0.1\"\nremote_asn = 65001\n";
         let ao = "send_id = 1, recv_id = 2, algorithm = \"hmac(sha256)\"";
         let hex = &["0x12345678", "12345678", "305419896"][..];
-        // serde quotes the value in a plain type error, so md5_password must
-        // keep the error kind without it. TCP-AO keys go through an untagged
-        // keyring enum whose error names no value; pin that it stays so.
-        let expected = Some("^ invalid type: expected a string");
-        for (secret, forms, label) in [
+        // serde quotes the value in a type error: only the error kind and
+        // the expected type may stay.
+        let expected = "^ invalid type: expected a string";
+        for (secret, forms, label, line) in [
             (
                 "md5_password = 12345678\n".to_string(),
                 &["12345678"][..],
                 expected,
+                12,
             ),
             (
                 "md5_password = 1234.5678\n".to_string(),
                 &["1234.5678", "1234", "5678"][..],
                 expected,
+                12,
             ),
             (
                 format!(
@@ -1093,12 +1222,14 @@ hold_time = 90
                     ao.replace(", ", "\n")
                 ),
                 hex,
-                None,
+                expected,
+                13,
             ),
             (
                 format!("tcp_ao = {{ key = 0x12345678, {ao} }}\n"),
                 hex,
-                None,
+                expected,
+                12,
             ),
         ] {
             let source = format!("{neighbor}{secret}");
@@ -1108,11 +1239,12 @@ hold_time = 90
                 assert!(!rendered.contains(form), "{form} leaked: {rendered}");
             }
             assert!(rendered.contains("redacted"), "got: {rendered}");
-            assert!(rendered.contains("--> config.toml:12:"), "got: {rendered}");
+            assert!(
+                rendered.contains(&format!("--> config.toml:{line}:")),
+                "got: {rendered}"
+            );
             assert!(rendered.contains("| ^ "), "got: {rendered}");
-            if let Some(label) = label {
-                assert!(rendered.contains(label), "got: {rendered}");
-            }
+            assert!(rendered.contains(label), "got: {rendered}");
         }
     }
 
@@ -1566,5 +1698,269 @@ hold_time = 2
         assert!(err.contains("hold_time = 2"), "got: {err}");
         assert!(err.contains("must be 0 or >= 3"), "got: {err}");
         assert!(err.contains('^'), "got: {err}");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one table of error-text cases keeps the key-path and value contract together"
+    )]
+    fn error_text_names_the_key_path_and_refused_value() {
+        use crate::test_support::tier_authorized_uds_test_config as authorized;
+
+        let base = "\
+[global]
+asn = 65001
+router_id = \"192.0.2.1\"
+listen_port = 179
+runtime_state_dir = \"/tmp/state\"
+
+[global.telemetry]
+log_format = \"json\"
+";
+
+        let cases: [(&str, String, &[&str]); 12] = [
+            (
+                "missing required field",
+                "[global]\nasn = 65001\nlisten_port = 179\n".to_string(),
+                &["missing field `router_id`", "[global]"],
+            ),
+            (
+                "wrong type",
+                "[global]\nasn = \"65001\"\nrouter_id = \"192.0.2.1\"\nlisten_port = 179\n"
+                    .to_string(),
+                &["invalid type: string \"65001\"", "[global]"],
+            ),
+            (
+                "duplicate key",
+                "[global]\nasn = 65001\nlisten_port = 179\nlisten_port = 180\n".to_string(),
+                &["duplicate key `listen_port`", "[global]"],
+            ),
+            (
+                "relative runtime_state_dir",
+                base.replace("/tmp/state", "state"),
+                &["global.runtime_state_dir", "\"state\"", "must be absolute"],
+            ),
+            (
+                "slow_peer_threshold_pct",
+                authorized(
+                    &(base.to_string()
+                        + "\n[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\nslow_peer_threshold_pct = 0\n"),
+                ),
+                &["slow_peer_threshold_pct", "0", "neighbor 10.0.0.2"],
+            ),
+            (
+                "log_level",
+                authorized(
+                    &(base.to_string()
+                        + "\n[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\nlog_level = \"verbose\"\n"),
+                ),
+                &["log_level", "\"verbose\"", "neighbor 10.0.0.2"],
+            ),
+            (
+                "hold_time",
+                authorized(
+                    &(base.to_string()
+                        + "\n[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\nhold_time = 2\n"),
+                ),
+                &["hold_time", "2", "neighbor 10.0.0.2"],
+            ),
+            (
+                "gr_restart_time",
+                authorized(
+                    &(base.to_string()
+                        + "\n[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\ngr_restart_time = 5000\n"),
+                ),
+                &["gr_restart_time", "5000", "neighbor 10.0.0.2"],
+            ),
+            (
+                "mrt.dump_interval",
+                authorized(
+                    &(base.to_string() + "\n[mrt]\noutput_dir = \"/tmp/mrt\"\ndump_interval = 0\n"),
+                ),
+                &["mrt.dump_interval", "0"],
+            ),
+            (
+                "inbound_admission.rate_per_minute",
+                authorized(
+                    &(base.to_string()
+                        + "\n[inbound_admission]\nenabled = true\nrate_per_minute = 0\n"),
+                ),
+                &["inbound_admission.rate_per_minute", "0"],
+            ),
+            (
+                "policy statement",
+                authorized(
+                    &(base.to_string()
+                        + "\n[policy.definitions.bad]\ndefault_action = \"permit\"\nstatements = [{ prefix = \"10.0.0.0/33\", action = \"permit\" }]\n"),
+                ),
+                &["policy \"bad\"", "statements[0]", "10.0.0.0/33"],
+            ),
+            (
+                "tcp_ao missing field",
+                authorized(
+                    &(base.to_string()
+                        + "\n[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\ntcp_ao = { key = \"secret123\", send_id = 1, recv_id = 2 }\n"),
+                ),
+                &["algorithm", "tcp_ao"],
+            ),
+        ];
+
+        for (label, source, expected) in cases {
+            let rendered = super::super::Config::load_toml_with_diagnostics(&source, "config.toml")
+                .expect_err(label);
+            for needle in expected {
+                assert!(
+                    rendered.contains(needle),
+                    "{label}: expected {needle:?} in:\n{rendered}"
+                );
+            }
+            assert!(
+                !rendered.contains("TcpAoKeyringWire"),
+                "{label}: leaked an internal type name:\n{rendered}"
+            );
+            assert!(
+                !rendered.contains("secret123"),
+                "{label}: leaked a secret:\n{rendered}"
+            );
+        }
+    }
+
+    /// Text of the file that looks like a header or a key must not name the
+    /// place of an error: a pasted secret can stand there.
+    #[test]
+    fn a_misplaced_secret_reaches_no_error_text() {
+        use super::super::{Config, DatasetBindMode, ErrorText, SourceRules};
+
+        let ao = "send_id = 1, recv_id = 2, algorithm = \"hmac(sha256)\"";
+        let mut bodies = vec![
+            "md5_password =\nS3CR3T==\n".to_string(),
+            "md5_password = \"x\"\nS3CR3T==\n".to_string(),
+            "md5_password = \"\"\"\nS3CR3T=\\q\n\"\"\"\n".to_string(),
+            "md5_password = \"\"\"\n[S3CR3T] \\q\n\"\"\"\n".to_string(),
+            "md5_password = [\n[S3CR3T]\n]\n".to_string(),
+            "md5_password.S3CR3T = 1\n".to_string(),
+            "[x] token = S3CR3T\n".to_string(),
+            "S3CR3T = 1\nS3CR3T = 1\n".to_string(),
+        ];
+        for keyring in [
+            "\"S3CR3T\"".to_string(),
+            "[\"S3CR3T\"]".to_string(),
+            "[\n[S3CR3T]\n]".to_string(),
+            format!("{{ kye = \"S3CR3T\", {ao} }}"),
+            format!("{{ key = \"S3CR3T\", key = \"S3CR3T\", {ao} }}"),
+            format!("{{ key = {{ v = \"S3CR3T\" }}, {ao} }}"),
+            "{ key = \"S3CR3T\" }".to_string(),
+            "{ key = \"x\", send_id = \"S3CR3T\" }".to_string(),
+            format!("[{{ key = \"x\", {ao}, preferred = \"S3CR3T\" }}]"),
+        ] {
+            bodies.push(format!("tcp_ao = {keyring}\n"));
+        }
+        for header in ["[neighbors.tcp_ao]", "[[neighbors.tcp_ao]]"] {
+            for line in [
+                "key =\nS3CR3T==",
+                "S3CR3T==",
+                "send_id = \"S3CR3T\"",
+                "kye = \"S3CR3T\"",
+            ] {
+                bodies.push(format!("{header}\n{line}\n"));
+            }
+        }
+        for body in bodies {
+            let source = format!("{SECRET_TEST_HEAD}{body}");
+            for form in [ErrorText::Source, ErrorText::Summary, ErrorText::Located] {
+                let error = Config::load_from_toml_source_classified(
+                    &source,
+                    "config.toml",
+                    None,
+                    None,
+                    DatasetBindMode::Stage,
+                    None,
+                    None,
+                    None,
+                    SourceRules::Api(None),
+                    form,
+                )
+                .expect_err(&body)
+                .into_string();
+                assert!(!error.contains("S3CR3T"), "{body}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_parse_error_names_only_the_table_at_fault() {
+        for (source, expected) in [
+            (
+                "[security.grpc]\nenforcement = \"tier\"\n",
+                "^ missing field `global`",
+            ),
+            (
+                "[global.telemetry]\nlog_format = \"json\"\n",
+                "^ missing field `asn`",
+            ),
+            (
+                "[global]\nasn = 1\n",
+                "^ missing field `router_id` in [global]",
+            ),
+            ("[zzzqqq]\nx = 1\n", "`"),
+            (
+                "[[neighbors]]\ntcp_ao = { key = \"a\", key = \"b\" }\n",
+                "^ duplicate key `key` in [[neighbors]].tcp_ao",
+            ),
+            (
+                "[[neighbors]]\ntcp_ao = { kye = \"a\" }\n",
+                "^ unknown field `kye` in [[neighbors]].tcp_ao; did you mean `key`?",
+            ),
+            (
+                "[[neighbors]]\ntcp_ao = [1]\n",
+                "^ invalid type: expected a TCP-AO key table (in [[neighbors]].tcp_ao)",
+            ),
+        ] {
+            let error =
+                ConfigError::Parse(toml::from_str::<super::super::Config>(source).unwrap_err());
+            let rendered = render_diagnostic(source, "config.toml", &error).unwrap();
+            assert!(rendered.ends_with(expected), "{source}: {rendered}");
+        }
+    }
+
+    #[test]
+    fn a_validation_error_names_a_record_only_if_no_other_can_be_meant() {
+        let render = |neighbors: [&str; 2]| {
+            let source = crate::test_support::tier_authorized_uds_test_config(&format!(
+                "[global]\nasn = 65000\nrouter_id = \"192.0.2.1\"\nlisten_port = 179\n\
+                 [global.telemetry]\nlog_format = \"json\"\n\
+                 [[neighbors]]\naddress = \"10.0.0.1\"\nremote_asn = 65001\n{}\n\
+                 [[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\n{}\n\
+                 [peer_groups.pg]\nmin_hold_time = 40\n",
+                neighbors[0], neighbors[1]
+            ));
+            super::super::Config::load_toml_with_diagnostics(&source, "config.toml")
+                .expect_err(neighbors[1])
+        };
+        // 10 and 20 hold the digits of the refused values.
+        for neighbors in [
+            [
+                "slow_peer_threshold_pct = 10",
+                "slow_peer_threshold_pct = 0",
+            ],
+            ["min_hold_time = 20", "min_hold_time = 2"],
+        ] {
+            let error = render(neighbors);
+            assert!(error.contains("(set in neighbor 10.0.0.2)"), "{error}");
+        }
+        for neighbors in [
+            ["gr_restart_time = 100", "gr_restart_time = 5000"],
+            ["min_hold_time = 20", "min_hold_time = 20\nhold_time = 9"],
+        ] {
+            let error = render(neighbors);
+            assert!(!error.contains("10.0.0."), "{error}");
+        }
+        // The group is valid; the neighbor that uses it is not.
+        let error = render(["", "peer_group = \"pg\"\nhold_time = 30"]);
+        assert!(
+            error.ends_with("at least min_hold_time (set in peer_group \"pg\")"),
+            "{error}"
+        );
     }
 }

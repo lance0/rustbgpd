@@ -150,8 +150,8 @@ def case_mrt_files_retention_and_config_ranges():
         assert not (out / ".rib.20260101.000000.000000000.mrt.tmp").exists()
         assert (_metric(d.metrics(), "mrt_last_dump_success_timestamp_seconds") or 0) > 0
         d.plan(config(extra=base.replace("max_files = 3", "max_files = 1")))
-        for extra, pat in [(base.replace("dump_interval = 3600", "dump_interval = 0"), "dump_interval must be > 0"),
-                           (base.replace("max_files = 3", "max_files = 0"), "max_files must be > 0"),
+        for extra, pat in [(base.replace("dump_interval = 3600", "dump_interval = 0"), r"mrt\.dump_interval 0 must be > 0"),
+                           (base.replace("max_files = 3", "max_files = 0"), r"mrt\.max_files 0 must be > 0"),
                            (base.replace('file_prefix = "rib"', 'file_prefix = ""'), "file_prefix must be a nonempty filename component"),
                            (base.replace('file_prefix = "rib"', 'file_prefix = "a/b"'), "without separators"),
                            (base.replace(f'output_dir = "{out}"', 'output_dir = ""'), "output_dir must not be empty")]:

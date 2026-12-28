@@ -8217,7 +8217,7 @@ quoting it:
 | IPv6 link-local `[[neighbors]]` must set `interface`; numbered neighbors must not | `invalid neighbor config` |
 | `[[neighbors]]` identity must be unique by address for numbered peers and by `(address, interface)` for IPv6 link-local peers | `duplicate neighbor address/interface` |
 | Static neighbors sharing an IPv6 link-local address on different interfaces require `on_identity_conflict = "exclude"` on every BMP collector, or no collectors. Only the first admitted neighbor at that address reports to BMP. The neighbors cannot enable BFD, use `md5_password` or `tcp_ao`, or differ in `log_level` or effective GTSM policy | `invalid neighbor config` |
-| `prometheus_addr` must be a valid `ip:port` | `invalid prometheus_addr` |
+| `prometheus_addr` must be a valid `ip:port` | `invalid global.telemetry.prometheus_addr` |
 | `grpc_tcp.address` must be a valid `ip:port` when `grpc_tcp` is enabled | `invalid gRPC config` |
 | On an enabled UDS listener, `grpc_uds.path` must be absolute and must not contain `..` components | `invalid gRPC config` |
 | `grpc_uds.mode` must be <= `0o777` when `grpc_uds` is enabled | `invalid gRPC config` |
@@ -8261,13 +8261,13 @@ quoting it:
 | `role` is only valid on eBGP neighbors; `strict_role = true` requires `role` | `invalid neighbor config` |
 | `remove_private_as` must be `"remove"`, `"all"`, or `"replace"` (eBGP only) | `invalid remove_private_as` |
 | Non-empty `discard_path_attributes` requires effective `route_server_client = true`; type 0 and protected types 1/2/3/6/7/14/15/17/18/33/35 are rejected | `invalid neighbor config ... discard_path_attributes` / `invalid route server config` |
-| MRT `output_dir` must not be empty | `output_dir must not be empty` |
-| MRT `dump_interval` must be > 0 | `dump_interval must be > 0` |
-| MRT `max_files`, when set, must be > 0 | `max_files must be > 0` |
+| MRT `output_dir` must not be empty | `mrt.output_dir must not be empty` |
+| MRT `dump_interval` must be > 0 | `mrt.dump_interval <value> must be > 0` |
+| MRT `max_files`, when set, must be > 0 | `mrt.max_files <value> must be > 0` |
 | BMP collector `address` must be a valid `ip:port` | `invalid BMP collector config: collectors[...]: invalid address` |
 | BMP collector `reconnect_interval` must be > 0 | `reconnect_interval must be > 0` |
 | `cluster_id` must be a valid IPv4 address | `invalid route reflector config: invalid cluster_id` |
-| `runtime_state_dir` must not be empty, must be absolute, and must not contain `..` components | `invalid runtime_state_dir ...: must not be empty` / `must be absolute` / `must not contain '..' components` |
+| `runtime_state_dir` must not be empty, must be absolute, and must not contain `..` components | `invalid global.runtime_state_dir ...: must not be empty` / `must be absolute` / `must not contain '..' components` |
 | `[[fib_tables]].name` must be unique and match the identifier rule | `invalid FIB table config: duplicate name` / `invalid FIB table config: name ...: must match` |
 | `[[fib_tables]].table_id` must be unique and must not be `0`, `252`, `253`, `254`, or `255` | `invalid FIB table config: duplicate table_id` / `table_id ... is reserved` |
 | `[[fib_tables]].metric` must be 1 through 4294967295 | `Linux treats metric 0 as unset` |

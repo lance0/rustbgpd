@@ -134,7 +134,7 @@ fn mrt_zero_dump_interval_is_rejected_before_manager_start() {
         valid_toml()
     );
     assert!(
-        matches!(parse(&source), Err(ConfigError::InvalidMrtConfig { reason }) if reason == "dump_interval must be > 0")
+        matches!(parse(&source), Err(ConfigError::InvalidMrtConfig { reason }) if reason == "mrt.dump_interval 0 must be > 0")
     );
 }
 
@@ -145,7 +145,7 @@ fn mrt_max_files_defaults_to_keep_all_and_rejects_zero() {
     let retained = parse(&format!("{base}max_files = 24\n")).unwrap();
     assert_eq!(retained.mrt.unwrap().max_files, Some(24));
     assert!(
-        matches!(parse(&format!("{base}max_files = 0\n")), Err(ConfigError::InvalidMrtConfig { reason }) if reason == "max_files must be > 0")
+        matches!(parse(&format!("{base}max_files = 0\n")), Err(ConfigError::InvalidMrtConfig { reason }) if reason == "mrt.max_files 0 must be > 0")
     );
 }
 
