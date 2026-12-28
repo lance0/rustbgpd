@@ -65,11 +65,13 @@ address = "127.0.0.1:3323"
 [policy.explain]
 enabled = true
 
-# BMP export for audit trail
+# The default inbound stream misses local injections. Also send selected
+# routes (RFC 9069) and updates sent toward each edge (RFC 8671).
 [bmp]
 sys_name = "rustbgpd-hosting"
 [[bmp.collectors]]
 address = "10.0.0.100:5000"
+monitor = ["rib_in_pre", "loc_rib", "rib_out_post"]
 
 # --- iBGP to edge routers ---
 # Same ASN = iBGP. Edge routers run FRR/BIRD with FIB integration and

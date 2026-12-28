@@ -45,6 +45,9 @@ remain useful but alpha.
 
 ## Config
 
+For loopback sessions, [bind the reflector's local endpoint](route-reflector.md#config)
+and check underlay reachability both ways. `router_id` is not a TCP source setting.
+
 ```toml
 [global]
 asn = 65000
@@ -200,6 +203,20 @@ Two common reflection stops are *family* — the destination did not negotiate
 shows the stopping gate. An FRR leaf missing `neighbor X activate` under
 `address-family l2vpn evpn` can establish a session while receiving no EVPN
 routes, as demonstrated by the M29 fixture.
+
+**The reflector withdrew a prefix but the leaf kept it.** Check the
+receiving table after both an announcement and a withdrawal. BIRD 2.19.3
+and 3.3.3 stored Type 5 as raw bytes in the lab. A withdrawal with a zero
+label left the original nonzero-VNI entry in their EVPN tables. The same
+thing happened with FRR 10.7.1 as reflector. The label is not part of the
+[Type 5 route key](https://www.rfc-editor.org/rfc/rfc9136#section-3.1).
+Do not rely on opaque relay for Type 5 withdrawal.
+
+**The leaf resets or exits after the first route.** OpenBGPD portable
+9.3 on Linux negotiated EVPN but reset on Type 5 (`bad EVPN nlri prefix`).
+With a directly reachable Type 2 next hop it exited with `kr_change: not
+handled AID` even with `fib-update no`. Neither test establishes a usable
+EVPN leaf. Verify route types on the receiving implementation before cutover.
 
 For an *rt_membership* stop, check `Negotiated Families` in
 `rbgp neighbor <leaf>`. If the leaf negotiated `rtc`, inspect

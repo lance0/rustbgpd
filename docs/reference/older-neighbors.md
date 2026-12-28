@@ -12,6 +12,9 @@ not offered here, not necessarily absent from the software. Refresh shows
 basic or enhanced. Role means the member offered RS-Client to our RS.
 Add-Path was bidirectional where offered. ENH means the peer offered an IPv6
 next hop for IPv4 unicast. The last column reports route tests, not just OPENs.
+Except for GoBGP, that column records reflection **on the wire**, not
+acceptance. In particular, OpenBGPD portable 9.3 ignores received IPv4
+and IPv6 FlowSpec rules. See also the [EVPN receiver limits](../cookbook/evpn-fabric-rr.md#failure-modes).
 
 | Neighbor | Extended messages | Add-Path | Role | GR / long-lived GR | Refresh | ENH | Other families reflected |
 |---|---|---|---|---|---|---|---|
@@ -68,6 +71,18 @@ python3 -B tests/interop/older-neighbors/run.py --full frr7.5
 Use `frr`, `bird`, `gobgp`, `openbgp` or `exa` followed by the version above.
 Use `frr10.7` for 10.7.1 and omit GoBGP's final `.0`. The default checks
 BIRD 2.0.12 and FRR 8.4 through policy restoration in both roles.
+
+Run `python3 -B tests/interop/older-neighbors/run.py --recipes` separately
+with local `bird:v2.19.3-m104` and `gobgp:v4.12.0-m104` images and OpenBGPD
+9.3. It checks reflector loopback sourcing with passive clients, the
+incumbent-fed shadow, [route-server starter](../../examples/route-server/README.md),
+EVPN Type 5 withdrawal, FlowSpec controller, IPv6 RTBH opt-in and
+[hosting example](../../examples/hosting-provider/config.toml). It compares
+advertisements against receiver tables before and after correcting first-AS
+and next-hop settings, and checks BMP for a locally injected route. It uses
+an isolated network without an RPKI cache, not a validation test.
+
+For the version sweep:
 
 One neighbor originates 200 prefixes with four MEDs. The other receives
 through rustbgpd. A filter removes 50, the source gets a refresh request

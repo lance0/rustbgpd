@@ -1348,6 +1348,17 @@ resolved.
 
 ## Limitations (by design, not bugs)
 
+- **A reflector keeps a route whose next hop left the IGP.** Best-path
+  selection does not check whether a next hop resolves
+  ([RFC 4271 §9.1.2.1](rfc-notes.md#9121--route-resolvability-condition)).
+  If BGP stays up, both reflectors can keep advertising only the
+  unreachable path indefinitely. After a silent crash, the hold timer
+  can delay failover and graceful restart can extend the wait. FRR and
+  BIRD reflectors switched unicast paths when their IGP lost the exit,
+  but not when a default or static route still resolved the next hop.
+  Before replacing both reflectors, [test Add-Path and multihop
+  BFD](../cookbook/route-reflector.md#prepare-for-the-failure-of-an-exit).
+
 - **An export-policy change can finish after the reload returns.** With
   at least 10,000 unicast routes, eligible clients outside update groups
   receive changes in pages. They can keep routes the new policy denies

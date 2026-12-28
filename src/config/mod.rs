@@ -4192,6 +4192,41 @@ impl ConfigDiff {
     }
 }
 
+/// Names the `[policy.definitions]` edits when a committable transaction
+/// changes nothing else, so a plan names the definition instead of only its
+/// section.
+pub(crate) fn policy_definition_plan_note(
+    diff: &ConfigDiff,
+    supported_sections: &[String],
+    unsupported_sections: &[String],
+    restart_required_sections: &[String],
+) -> String {
+    let p = &diff.policy;
+    let only_definitions = supported_sections.len() == 1
+        && supported_sections[0] == TRANSACTION_POLICY_DEFINITIONS_SECTION
+        && unsupported_sections.is_empty()
+        && restart_required_sections.is_empty()
+        && p.conditional_advertisements_changed.is_empty()
+        && !p.route_flap_dampening_changed
+        && !(p.definitions_added.is_empty()
+            && p.definitions_removed.is_empty()
+            && p.definitions_changed.is_empty());
+    if !only_definitions {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    for (verb, names) in [
+        ("added", &p.definitions_added),
+        ("removed", &p.definitions_removed),
+        ("changed", &p.definitions_changed),
+    ] {
+        for name in names {
+            parts.push(format!("definition {name:?} {verb}"));
+        }
+    }
+    format!("Policy definitions: {}.\n", parts.join(", "))
+}
+
 /// Terraform-style rollup line for the human diff: neighbor
 /// add/change/remove counts, the session-reset count from
 /// [`ConfigDiff::session_reset_entries`], and whether a daemon restart is

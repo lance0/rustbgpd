@@ -37,9 +37,9 @@ Each `lost` row ends with the teardown cause the session recorded when
 it left Established:
 
 ```text
-[2026-10-10 03:12:07] lost session lost for peer 10.0.0.2: established -> idle; received NOTIFICATION 6/2 (Administrative Shutdown): "maintenance window"
-[2026-10-10 03:20:41] lost session lost for peer 10.0.0.2: established -> idle; sent NOTIFICATION 4/0 (Hold Timer Expired)
-[2026-10-10 03:31:02] lost session lost for peer 10.0.0.2: established -> idle; closed without NOTIFICATION
+[2026-10-10T03:12:07Z] lost session lost for peer 10.0.0.2: established -> idle; received NOTIFICATION 6/2 (Administrative Shutdown): "maintenance window"
+[2026-10-10T03:20:41Z] lost session lost for peer 10.0.0.2: established -> idle; sent NOTIFICATION 4/0 (Hold Timer Expired)
+[2026-10-10T03:31:02Z] lost session lost for peer 10.0.0.2: established -> idle; closed without NOTIFICATION
 ```
 
 The cause is one of:

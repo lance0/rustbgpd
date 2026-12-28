@@ -113,14 +113,27 @@ impl Interceptor for Bearer {
 ///
 /// The file cannot be read, is empty, or is not valid ASCII metadata.
 pub fn load_token(path: &Path) -> Result<Bearer, String> {
-    let raw = std::fs::read_to_string(path)
+    let raw = std::fs::read(path)
         .map_err(|e| format!("cannot read token file {}: {e}", path.display()))?;
-    let token = raw.trim_end();
+    let invalid = || {
+        format!(
+            "invalid token file {}: the token must be one line of printable ASCII",
+            path.display()
+        )
+    };
+    let text = std::str::from_utf8(&raw).map_err(|_| invalid())?;
+    let token = text.trim_end();
     if token.is_empty() {
         return Err(format!("token file is empty: {}", path.display()));
     }
-    let mut value = AsciiMetadataValue::try_from(format!("Bearer {token}"))
-        .map_err(|_| format!("token in {} is not valid ASCII", path.display()))?;
+    if !token
+        .bytes()
+        .all(|byte| (0x20..=0x7e).contains(&byte) || byte == b'\t')
+    {
+        return Err(invalid());
+    }
+    let mut value =
+        AsciiMetadataValue::try_from(format!("Bearer {token}")).map_err(|_| invalid())?;
     value.set_sensitive(true);
     Ok(Bearer(Some(value)))
 }
@@ -496,6 +509,32 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_token_refuses_text_a_listener_cannot_receive() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("token");
+        for (bytes, marker) in [
+            ("sécret\n".as_bytes(), "sécret"),
+            (b"two\nlines\n", "two"),
+            (b"control\x07token\n", "control"),
+            (b"secret\xff\n", "secret"),
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            let Err(error) = load_token(&path) else {
+                panic!("unusable token text was accepted");
+            };
+            assert!(error.contains("one line of printable ASCII"), "{error}");
+            assert!(!error.contains(marker), "{error}");
+        }
+        std::fs::write(&path, b"secret\n").unwrap();
+        let mut bearer = load_token(&path).unwrap();
+        let request = <Bearer as Interceptor>::call(&mut bearer, Request::new(())).unwrap();
+        assert_eq!(
+            request.metadata().get("authorization").unwrap(),
+            "Bearer secret"
+        );
+    }
 
     #[test]
     fn the_daemon_comes_back_when_it_answers_after_a_failed_probe() {

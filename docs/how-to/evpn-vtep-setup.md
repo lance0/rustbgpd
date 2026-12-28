@@ -132,15 +132,15 @@ VXLAN=vxlan100
 ip link add name "${BRIDGE}" type bridge vlan_filtering 0
 ip link set dev "${BRIDGE}" up
 
-# VXLAN port. `nolearning` hands FDB ownership to EVPN — rustbgpd owns
-# the bridge FDB and the kernel must not also learn. `local` must match
-# local_vtep_ip; `dstport 4789` is required for EVPN interop.
+# `nolearning` disables tunnel endpoint learning. Disable MAC learning
+# separately on the bridge port below. `local` must match local_vtep_ip.
 ip link add "${VXLAN}" type vxlan \
     id "${VNI}" \
     dstport 4789 \
     local "${LOCAL_IP}" \
     nolearning
 ip link set dev "${VXLAN}" master "${BRIDGE}"
+bridge link set dev "${VXLAN}" learning off
 ip link set dev "${VXLAN}" up
 ```
 
@@ -160,10 +160,17 @@ ip link add "${VXLAN}" type vxlan \
     local "${LOCAL_IP}" \
     nolearning
 ip link set dev "${VXLAN}" master "${BRIDGE}"
+bridge link set dev "${VXLAN}" learning off
 bridge vlan add dev "${BRIDGE}" vid "${VID}" self
 bridge vlan add dev "${VXLAN}" vid "${VID}"
 ip link set dev "${VXLAN}" up
 ```
+
+Check `bridge -d link show dev "${VXLAN}"` for `learning off`. A VNI can
+be Ready with `nolearning` while its bridge port still learns remote MACs
+from incoming frames. Keep learning enabled on local access ports.
+[FRR's EVPN guide](https://docs.frrouting.org/en/latest/evpn.html) describes
+the two Linux settings.
 
 If you **omit** `bridge` from the instance config, that L2VNI is
 control-plane only (RR-style): the probe reports `Unbound` and rustbgpd
@@ -408,6 +415,7 @@ for VID in 10 20; do
   ip link add "vxlan${VNI}" type vxlan \
       id "${VNI}" dstport 4789 local "${LOCAL_IP}" nolearning
   ip link set dev "vxlan${VNI}" master "${BRIDGE}"
+  bridge link set dev "vxlan${VNI}" learning off
   bridge vlan add dev "${BRIDGE}" vid "${VID}" self
   bridge vlan add dev "vxlan${VNI}" vid "${VID}"
   ip link set dev "vxlan${VNI}" up

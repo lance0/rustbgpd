@@ -3083,4 +3083,55 @@ mod ledger_tests {
             size_of::<crate::route::BgpLsRouteKey>() + 4
         );
     }
+
+    fn empty_manager() -> RibManager {
+        let (_tx, rx) = tokio::sync::mpsc::channel(8);
+        let (_query_tx, query_rx) = tokio::sync::mpsc::channel(1);
+        RibManager::new(rx, query_rx, None, None, BgpMetrics::new())
+    }
+
+    #[test]
+    fn dirty_owed_marker_ready_for_resync_clears_partial_catch_up() {
+        let mut manager = empty_manager();
+        let peer = crate::test_support::peer_v4(std::net::Ipv4Addr::new(192, 0, 2, 3));
+        let family = (Afi::Ipv4, Safi::Unicast);
+        let deferred_family = (Afi::Ipv6, Safi::Unicast);
+        manager = manager.with_selection_deferral(SelectionDeferralConfig {
+            timeout: Duration::from_secs(60),
+            waiters: vec![SelectionDeferralWaiterConfig {
+                peer: peer.into(),
+                families: vec![deferred_family],
+            }],
+        });
+        manager
+            .selection_deferral
+            .as_mut()
+            .unwrap()
+            .active
+            .get_mut(&deferred_family)
+            .unwrap()
+            .armed = true;
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let blocked = tx.clone().try_reserve_owned().unwrap();
+        manager.outbound_peers.insert(peer, tx.clone());
+        manager.outbound_session_ids.insert(peer, 1);
+        manager.register_outbound_credit(peer);
+        let mut record = crate::manager::LiveSessionRecord::test_record(65_000, tx);
+        record.session_id = 1;
+        record.selection_partial_pending[1] = true;
+        record.selection_partial_caught_up = true;
+        manager.live_sessions.insert(peer, vec![record]);
+        manager.dirty_peers.insert(peer);
+        manager.owe_eor(peer, family);
+        manager.owe_whole_family(
+            peer,
+            crate::manager::outbound_owing::OwedFamily::IPV4_UNICAST,
+        );
+        assert!(manager.selection_partial_caught_up(peer));
+
+        manager.finish_unicast_release_peer(peer, family);
+        assert!(!manager.selection_partial_caught_up(peer));
+        assert!(manager.eor.owes(peer, family));
+        drop(blocked);
+    }
 }

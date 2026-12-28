@@ -137,6 +137,12 @@ enabled = true
 # --- Edge routers ---
 # These enforce FlowSpec rules in hardware. Use short hold times so
 # rustbgpd can detect and react to router failures quickly.
+#
+# RTBH here is IPv4 only. For IPv6 RTBH, replace the families line on each
+# participating neighbor and set a reachable IPv6 next hop on this router:
+# families = ["ipv4_unicast", "ipv6_unicast", "ipv4_flowspec", "ipv6_flowspec"]
+# local_ipv6_nexthop = "2001:db8::1"
+# The IPv6 guard above applies only after IPv6 unicast is negotiated.
 
 [[neighbors]]
 address = "10.0.0.1"

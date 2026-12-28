@@ -40,6 +40,48 @@ pub enum CredentialKind {
     Public,
 }
 
+/// Why bearer token file text cannot be used as an authorization value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BearerTokenTextError {
+    /// Nothing remains after trailing whitespace is trimmed.
+    Empty,
+    /// The text is not UTF-8, or has a byte an HTTP header value cannot carry
+    /// as ASCII (visible ASCII or tab).
+    NotCarryable,
+}
+
+impl std::fmt::Display for BearerTokenTextError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("token file is empty"),
+            Self::NotCarryable => f.write_str("the token must be one line of printable ASCII"),
+        }
+    }
+}
+
+/// Validate bearer token file bytes under the rule listeners, `rbgp` and the
+/// MCP server share: trim trailing whitespace, require non-empty text, and
+/// require every remaining byte to be one an HTTP header value can carry as
+/// ASCII (visible ASCII or tab). Error values never contain the token text.
+///
+/// # Errors
+/// Returns [`BearerTokenTextError::Empty`] or
+/// [`BearerTokenTextError::NotCarryable`].
+pub fn bearer_token_text(bytes: &[u8]) -> Result<&str, BearerTokenTextError> {
+    let raw = std::str::from_utf8(bytes).map_err(|_| BearerTokenTextError::NotCarryable)?;
+    let token = raw.trim_end();
+    if token.is_empty() {
+        return Err(BearerTokenTextError::Empty);
+    }
+    if !token
+        .bytes()
+        .all(|byte| (0x20..=0x7e).contains(&byte) || byte == b'\t')
+    {
+        return Err(BearerTokenTextError::NotCarryable);
+    }
+    Ok(token)
+}
+
 /// The user and group the daemon runs as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DaemonIdentity {
@@ -511,6 +553,35 @@ mod tests {
 
     fn me() -> DaemonIdentity {
         DaemonIdentity::current()
+    }
+
+    #[test]
+    fn bearer_token_text_matches_what_a_listener_can_receive() {
+        assert_eq!(bearer_token_text(b"secret\r\n"), Ok("secret"));
+        assert_eq!(bearer_token_text(b"two\twords\n"), Ok("two\twords"));
+        for text in [
+            &b""[..],
+            b" \n",
+            "sécret\n".as_bytes(),
+            b"two\nlines\n",
+            b"trail\rer\n",
+            b"control\x07\n",
+            b"del\x7f\n",
+            b"secret\xff\n",
+        ] {
+            assert!(
+                matches!(
+                    bearer_token_text(text),
+                    Err(BearerTokenTextError::Empty | BearerTokenTextError::NotCarryable)
+                ),
+                "{text:?}"
+            );
+        }
+        let error = bearer_token_text("sécret\n".as_bytes()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the token must be one line of printable ASCII"
+        );
     }
 
     fn file_with_mode(mode: u32) -> tempfile::NamedTempFile {

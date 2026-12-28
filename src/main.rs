@@ -1427,22 +1427,28 @@ fn resolve_grpc_listeners(config: &Config) -> Result<Vec<GrpcListenerConfig>, St
         .map(|listener| match listener {
             GrpcListener::Tcp {
                 token_file, tls, ..
-            } => CredentialSource {
-                token_file: token_file.clone(),
-                tls: tls.as_ref().map(|paths| TlsSource {
-                    cert_file: paths.cert_file.clone(),
-                    key_file: paths.key_file.clone(),
-                    client_ca_file: paths.client_ca_file.clone(),
-                    client_crl_file: paths.client_crl_file.clone(),
-                }),
-            },
-            GrpcListener::Uds { token_file, .. } => CredentialSource {
-                token_file: token_file.clone(),
-                tls: None,
-            },
+            } => (
+                Some("grpc_tcp.token_file"),
+                CredentialSource {
+                    token_file: token_file.clone(),
+                    tls: tls.as_ref().map(|paths| TlsSource {
+                        cert_file: paths.cert_file.clone(),
+                        key_file: paths.key_file.clone(),
+                        client_ca_file: paths.client_ca_file.clone(),
+                        client_crl_file: paths.client_crl_file.clone(),
+                    }),
+                },
+            ),
+            GrpcListener::Uds { token_file, .. } => (
+                Some("grpc_uds.token_file"),
+                CredentialSource {
+                    token_file: token_file.clone(),
+                    tls: None,
+                },
+            ),
         })
         .collect();
-    let credential_store = CredentialStore::stage(sources)?;
+    let credential_store = CredentialStore::stage_labeled(sources)?;
     declared
         .into_iter()
         .enumerate()

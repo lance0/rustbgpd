@@ -7835,4 +7835,122 @@ mod tests {
         }
         assert!(peer_rx.try_recv().is_err());
     }
+
+    #[test]
+    fn neighbor_create_refusals_name_field_and_fix() {
+        let base = || proto::NeighborConfig {
+            address: "10.0.0.9".into(),
+            remote_asn: 65009,
+            ..Default::default()
+        };
+        let intent = |config: proto::NeighborConfig, paths: &[&str]| proto::NeighborCreateIntent {
+            config: Some(config),
+            override_mask: Some(prost_types::FieldMask {
+                paths: paths.iter().map(|path| (*path).to_string()).collect(),
+            }),
+        };
+        for (config, expected) in [
+            (
+                proto::NeighborConfig {
+                    remove_private_as: "bogus".into(),
+                    ..base()
+                },
+                "unknown remove_private_as mode \"bogus\"",
+            ),
+            (
+                proto::NeighborConfig {
+                    role: "bogus".into(),
+                    ..base()
+                },
+                "unknown BGP role \"bogus\"",
+            ),
+            (
+                proto::NeighborConfig {
+                    address: "fe80::1".into(),
+                    ..base()
+                },
+                "interface is required for IPv6 link-local neighbors",
+            ),
+            (
+                proto::NeighborConfig {
+                    hold_time: 70_000,
+                    ..base()
+                },
+                "hold_time exceeds u16 range",
+            ),
+            (
+                proto::NeighborConfig {
+                    min_hold_time: Some(70_000),
+                    ..base()
+                },
+                "min_hold_time exceeds u16 range",
+            ),
+            (
+                proto::NeighborConfig {
+                    min_hold_time: Some(2),
+                    ..base()
+                },
+                "min_hold_time must be between 3 and 65535",
+            ),
+            (
+                proto::NeighborConfig {
+                    max_prefix_restart_seconds: Some(0),
+                    ..base()
+                },
+                "max_prefix_restart_seconds must be greater than zero when set",
+            ),
+        ] {
+            let error = parse_presence_aware_create(intent(config, &[])).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert!(error.message().contains(expected), "{error}");
+        }
+        let overflow = proto::NeighborConfig {
+            paths_limit_receive_max: 70_000,
+            ..base()
+        };
+        let error = parse_presence_aware_create(intent(
+            overflow,
+            &[
+                "add_path_receive",
+                "add_path_send",
+                "add_path_send_max",
+                "paths_limit_receive_max",
+            ],
+        ))
+        .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert!(
+            error
+                .message()
+                .contains("paths_limit_receive_max must be <= 65535"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn neighbor_page_tokens_and_dynamic_range_status_refuse_bad_input() {
+        for token in ["bad", "2~10.0.0.1~"] {
+            let error = decode_neighbor_page_key(token).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert_eq!(error.message(), "invalid page_token");
+        }
+        let status = dynamic_range_error_status(DynamicRangeError::AlreadyExists(
+            "range 192.0.2.0/24 already exists".into(),
+        ));
+        assert_eq!(status.code(), tonic::Code::AlreadyExists);
+        assert_eq!(status.message(), "range 192.0.2.0/24 already exists");
+    }
+
+    #[tokio::test]
+    async fn add_dynamic_neighbor_requires_range() {
+        let (peer_tx, _peer_rx) = mpsc::channel(1);
+        let (rib_tx, _rib_rx) = mpsc::channel(1);
+        let svc = NeighborService::new(65001, AuthTier::OperatorOnly, peer_tx, rib_tx, None);
+        let error = svc
+            .add_dynamic_neighbor(Request::new(proto::AddDynamicNeighborRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(error.message(), "range is required");
+    }
 }

@@ -8835,4 +8835,342 @@ mod tests {
             .into_inner();
         assert_eq!(json_ietf_values(&response), vec!["\"2\"".to_string()]);
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::err_expect,
+        reason = "one table of gNMI request-validation refusals; result payloads omit Debug"
+    )]
+    fn gnmi_request_validation_refusals_name_field_and_fix() {
+        let check = |error: Status, code: tonic::Code, expected: &str| {
+            assert_eq!(error.code(), code, "{error}");
+            assert!(error.message().contains(expected), "{error}");
+        };
+        let valid_path = mounted_path(&[pe("bgp"), pe("global"), pe("state")]);
+
+        let get = |r#type: i32| gnmi::GetRequest {
+            path: vec![valid_path.clone()],
+            r#type,
+            encoding: gnmi::Encoding::JsonIetf as i32,
+            ..Default::default()
+        };
+        check(
+            validate_get_request(&get(999)).unwrap_err(),
+            tonic::Code::InvalidArgument,
+            "unknown gNMI Get data type 999",
+        );
+        check(
+            validate_get_request(&get(gnmi::get_request::DataType::Config as i32)).unwrap_err(),
+            tonic::Code::Unimplemented,
+            "gNMI Get supports operational state only",
+        );
+        check(
+            validate_encoding(999).unwrap_err(),
+            tonic::Code::InvalidArgument,
+            "unknown gNMI encoding 999",
+        );
+        check(
+            validate_encoding(gnmi::Encoding::Proto as i32).unwrap_err(),
+            tonic::Code::Unimplemented,
+            "gNMI encoding PROTO is not supported",
+        );
+        check(
+            validate_stream_subscription_list(&subscription_list(
+                gnmi::subscription_list::Mode::Poll,
+                gnmi::SubscriptionMode::TargetDefined,
+                valid_path.clone(),
+            ))
+            .err()
+            .expect("dial-out poll mode must fail"),
+            tonic::Code::InvalidArgument,
+            "dial-out subscriptions require STREAM mode",
+        );
+
+        check(
+            parse_set_commit_action(vec![
+                gnmi_ext::Extension { ext: None },
+                gnmi_ext::Extension { ext: None },
+            ])
+            .err()
+            .expect("two extensions must fail"),
+            tonic::Code::InvalidArgument,
+            "gNMI Set accepts at most one commit-confirmed extension",
+        );
+        check(
+            parse_set_commit_action(vec![gnmi_ext::Extension {
+                ext: Some(gnmi_ext::extension::Ext::Depth(gnmi_ext::Depth {
+                    level: 1,
+                })),
+            }])
+            .err()
+            .expect("non-commit extension must fail"),
+            tonic::Code::Unimplemented,
+            "gNMI Set supports only the commit-confirmed extension",
+        );
+        check(
+            parse_commit_extension(gnmi_ext::Commit {
+                id: " ".into(),
+                action: None,
+            })
+            .err()
+            .expect("empty commit id must fail"),
+            tonic::Code::InvalidArgument,
+            "gNMI commit-confirmed extension requires a non-empty id",
+        );
+        check(
+            parse_commit_extension(gnmi_ext::Commit {
+                id: "id".into(),
+                action: None,
+            })
+            .err()
+            .expect("missing commit action must fail"),
+            tonic::Code::InvalidArgument,
+            "gNMI commit-confirmed extension requires an action",
+        );
+        check(
+            rollback_duration_seconds(Some(prost_types::Duration {
+                seconds: 0,
+                nanos: 0,
+            }))
+            .unwrap_err(),
+            tonic::Code::InvalidArgument,
+            "gNMI commit-confirmed rollback_duration must be positive whole seconds",
+        );
+        check(
+            rollback_duration_seconds(Some(prost_types::Duration {
+                seconds: i64::from(u32::MAX) + 1,
+                nanos: 0,
+            }))
+            .unwrap_err(),
+            tonic::Code::InvalidArgument,
+            "gNMI commit-confirmed rollback_duration is too large",
+        );
+
+        check(
+            normalize_set_request(gnmi::SetRequest {
+                delete: vec![valid_path.clone()],
+                union_replace: vec![gnmi::Update::default()],
+                ..Default::default()
+            })
+            .err()
+            .expect("union_replace with delete must fail"),
+            tonic::Code::InvalidArgument,
+            "gNMI Set union_replace cannot be combined with delete, replace, or update",
+        );
+        #[allow(deprecated)]
+        let deprecated_update = gnmi::Update {
+            path: Some(valid_path.clone()),
+            value: Some(gnmi::Value::default()),
+            ..Default::default()
+        };
+        check(
+            normalize_set_update(None, deprecated_update, "update")
+                .err()
+                .expect("deprecated Value must fail"),
+            tonic::Code::InvalidArgument,
+            "gNMI Set update uses deprecated Value; use TypedValue",
+        );
+        check(
+            normalize_set_update(
+                None,
+                gnmi::Update {
+                    path: Some(valid_path.clone()),
+                    ..Default::default()
+                },
+                "update",
+            )
+            .err()
+            .expect("missing TypedValue must fail"),
+            tonic::Code::InvalidArgument,
+            "gNMI Set update requires a TypedValue",
+        );
+        check(
+            normalize_set_update(
+                None,
+                gnmi::Update {
+                    val: Some(gnmi::TypedValue {
+                        value: Some(gnmi::typed_value::Value::StringVal("x".into())),
+                    }),
+                    ..Default::default()
+                },
+                "update",
+            )
+            .err()
+            .expect("missing update path must fail"),
+            tonic::Code::InvalidArgument,
+            "gNMI Set update requires a path",
+        );
+        let mut targeted = valid_path.clone();
+        targeted.target = "router-a".into();
+        check(
+            normalize_set_path(None, &targeted).unwrap_err(),
+            tonic::Code::InvalidArgument,
+            "gNMI path target is only supported on the prefix",
+        );
+
+        let mut bad_mode = subscription_list(
+            gnmi::subscription_list::Mode::Once,
+            gnmi::SubscriptionMode::TargetDefined,
+            valid_path.clone(),
+        );
+        bad_mode.mode = 999;
+        check(
+            parse_subscription_list(&bad_mode)
+                .err()
+                .expect("unknown list mode must fail"),
+            tonic::Code::InvalidArgument,
+            "unknown Subscribe mode 999",
+        );
+        let mut missing_path = subscription_list(
+            gnmi::subscription_list::Mode::Once,
+            gnmi::SubscriptionMode::TargetDefined,
+            valid_path.clone(),
+        );
+        missing_path.subscription[0].path = None;
+        check(
+            parse_subscription_list(&missing_path)
+                .err()
+                .expect("missing subscription path must fail"),
+            tonic::Code::InvalidArgument,
+            "subscription path is required",
+        );
+        let mut bad_subscription_mode = subscription_list(
+            gnmi::subscription_list::Mode::Once,
+            gnmi::SubscriptionMode::TargetDefined,
+            valid_path.clone(),
+        );
+        bad_subscription_mode.subscription[0].mode = 999;
+        check(
+            parse_subscription_list(&bad_subscription_mode)
+                .err()
+                .expect("unknown subscription mode must fail"),
+            tonic::Code::InvalidArgument,
+            "unknown subscription mode 999",
+        );
+        check(
+            validate_subscription_mode(
+                gnmi::subscription_list::Mode::Once,
+                &gnmi::Subscription {
+                    mode: 999,
+                    ..Default::default()
+                },
+                &valid_path,
+            )
+            .unwrap_err(),
+            tonic::Code::InvalidArgument,
+            "unknown subscription mode 999",
+        );
+
+        #[allow(deprecated)]
+        let legacy = gnmi::Path {
+            element: vec!["legacy".into()],
+            ..Default::default()
+        };
+        check(
+            combine_paths(None, &legacy).unwrap_err(),
+            tonic::Code::InvalidArgument,
+            "legacy string path elements are not supported; use PathElem",
+        );
+        check(
+            parse_supported_path(&legacy).unwrap_err(),
+            tonic::Code::InvalidArgument,
+            "legacy string path elements are not supported; use PathElem",
+        );
+        let bad_origin = gnmi::Path {
+            origin: "bogus".into(),
+            ..Default::default()
+        };
+        check(
+            parse_supported_path(&bad_origin).unwrap_err(),
+            tonic::Code::InvalidArgument,
+            "unsupported gNMI origin bogus",
+        );
+        check(
+            parse_neighbors_path(&[pe("bogus")])
+                .err()
+                .expect("bad neighbor element must fail"),
+            tonic::Code::Unimplemented,
+            "unsupported OpenConfig BGP neighbors path",
+        );
+        let extra_key = gnmi::PathElem {
+            name: "neighbor".into(),
+            key: HashMap::from([
+                ("neighbor-address".into(), "*".into()),
+                ("extra".into(), "x".into()),
+            ]),
+        };
+        check(
+            parse_neighbors_path(&[extra_key])
+                .err()
+                .expect("extra neighbor key must fail"),
+            tonic::Code::InvalidArgument,
+            "neighbor supports only the neighbor-address key",
+        );
+        check(
+            parse_neighbor_messages_leaf(&[pe("sent"), pe("UPDATE"), pe("extra")])
+                .err()
+                .expect("bad message path must fail"),
+            tonic::Code::Unimplemented,
+            "unsupported OpenConfig BGP neighbor message counter path",
+        );
+        check(
+            expect_no_keys(&pe("bogus"), "messages").unwrap_err(),
+            tonic::Code::Unimplemented,
+            "unsupported OpenConfig path",
+        );
+        check(
+            expect_name_no_keys(&pe("bogus"), &["sent", "received"]).unwrap_err(),
+            tonic::Code::Unimplemented,
+            "unsupported OpenConfig path",
+        );
+        check(
+            expect_key_alias(&pe("bogus"), "protocol", "identifier", &["BGP"]).unwrap_err(),
+            tonic::Code::Unimplemented,
+            "unsupported OpenConfig path",
+        );
+        check(
+            expect_key_alias(&pe("protocol"), "protocol", "identifier", &["BGP"]).unwrap_err(),
+            tonic::Code::InvalidArgument,
+            "protocol requires only the identifier key",
+        );
+        check(
+            expect_key_alias(
+                &keyed_pe("protocol", "identifier", "ISIS"),
+                "protocol",
+                "identifier",
+                &["BGP"],
+            )
+            .unwrap_err(),
+            tonic::Code::NotFound,
+            "protocol[identifier=ISIS] is not present",
+        );
+        check(
+            expect_protocol_key(&pe("bogus")).unwrap_err(),
+            tonic::Code::Unimplemented,
+            "unsupported OpenConfig path",
+        );
+        check(
+            expect_protocol_key(&pe("protocol")).unwrap_err(),
+            tonic::Code::InvalidArgument,
+            "protocol requires identifier and name keys",
+        );
+        let protocol = |identifier: &str, name: &str| gnmi::PathElem {
+            name: "protocol".into(),
+            key: HashMap::from([
+                ("identifier".into(), identifier.into()),
+                ("name".into(), name.into()),
+            ]),
+        };
+        check(
+            expect_protocol_key(&protocol("ISIS", "BGP")).unwrap_err(),
+            tonic::Code::NotFound,
+            "protocol identifier ISIS is not present",
+        );
+        check(
+            expect_protocol_key(&protocol("BGP", "OTHER")).unwrap_err(),
+            tonic::Code::NotFound,
+            "protocol name OTHER is not present",
+        );
+    }
 }

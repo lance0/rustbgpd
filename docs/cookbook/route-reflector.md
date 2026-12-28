@@ -35,11 +35,20 @@ in an extracted release archive and at
 `/usr/share/rustbgpd/examples/route-reflector/config.toml` after a `.deb`
 or `.rpm` install.
 
+For loopback peering, assign the reflector's loopback and check IGP
+reachability in both directions before starting BGP. Set `listen_addresses`
+to the local address the other routers expect. This binds the listener
+**and** sources outgoing connections. `router_id` alone does neither.
+Configure the clients to source their sessions from their own loopbacks
+too. These IPv4 sessions carry both unicast families. If you add peers
+over IPv6, include a local IPv6 address in the list as well.
+
 ```toml
 [global]
 asn = 65000
 router_id = "10.0.0.1"
 listen_port = 179
+listen_addresses = ["10.0.0.1"]
 cluster_id = "10.0.0.1"        # RFC 4456 cluster identifier
 # RFC 8212 posture, stated explicitly. It governs eBGP sessions only, so
 # these iBGP clients are unaffected; an eBGP neighbor added later needs
@@ -207,9 +216,9 @@ Expect one row per client in `Established`. If a client receives nothing
 (`Tx Pfx` 0), look for `RR Client: false` in its detail view: without
 `route_reflector_client = true`, on the neighbor or its peer group, routes from
 one iBGP peer do not go to another. The per-peer detail view also
-carries the update-group membership: uniform clients share a
-`group:N` id; a peer on the per-peer fallback shows its reason
-instead:
+carries the update-group membership. Clients with the same policy can
+still land in different groups if their negotiated capabilities differ.
+A peer on the per-peer fallback shows its reason instead of `group:N`:
 
 ```console
 $ rbgp neighbor 10.0.0.11
@@ -240,11 +249,38 @@ standard best — fix the BGP-LS feed, not the client.
 
 ## Shadow trial
 
-Compare outgoing **post-policy Adj-RIB-Out** BMP captures toward the same
-observer address and ASN before an RR upgrade or migration. Require complete,
-nonempty generations and preserve ORIGINATOR_ID, CLUSTER_LIST, and NEXT_HOP.
+If you start with an FRR or BIRD configuration, follow the
+[import instructions](route-server-migration.md#mechanical-import-bird-frr-and-gobgp).
+Even a file that passes `rustbgpd --check --strict` can have **no reflector
+clients**. Set `cluster_id` and `listen_addresses`, mark the clients with
+`route_reflector_client = true`, and leave the session to the other RR
+as a non-client. Restore the family list for each peer, including VPN,
+labeled unicast and RTC where needed. Check Add-Path in each direction.
+
+Give the trial RR a separate loopback and router ID. Send it the same
+routes as the pair. Keep its routes out of the clients' forwarding tables:
+start with an export policy that denies everything. To test the intended
+export policy, first reject imports from the trial RR on each client or
+use an isolated copy of the clients. Check the active paths on the clients
+before and after enabling exports. If you negotiate RTC, check whether
+[blocking the trial RR's membership](l3vpn-route-reflector.md#failure-modes)
+also changes what clients send it. Compare inputs before comparing exports.
+
+For unicast, compare outgoing **post-policy Adj-RIB-Out** BMP captures
+toward the same observer address and ASN. Require complete, nonempty
+generations and preserve ORIGINATOR_ID, CLUSTER_LIST, and NEXT_HOP.
 Follow the [wire-snapshot comparison workflow](../how-to/ribdiff.md#compare-two-wire-captures)
 and [RR capture prerequisites](route-server-migration.md#route-reflector-snapshot-comparison).
+
+FRR 10.7.1 cannot export this BMP view. If either RR lacks it, compare
+the UPDATEs received by each client in the lab. Start recording before
+the OPENs so you know which families and Add-Path directions were
+negotiated. Compare the paths, not the numeric path IDs assigned by
+different speakers. Check VPN route distinguishers, labels and route
+targets separately, then check the active routes in each customer VRF.
+A live `rbgp diff advertised` comparison alone cannot verify the
+reflection attributes or the client's choice.
+
 The [runnable v0.75.0-to-pinned-main upgrade trial](../../tests/interop/scripts/rr-upgrade-bmp-trial.md#verified-upgrade-trial)
 demonstrates equality and a configured CLUSTER_LIST difference using the
 existing comparator between two rustbgpd versions. A
@@ -269,7 +305,98 @@ update-group gauges):
 | `bgp_rib_outbound_registered_peers` | outbound registrations; expect the established peer count in steady state, including non-clients |
 | `bgp_session_state_transitions_total` | flat outside maintenance |
 
+## Prepare for the failure of an exit
+
+Two reflectors can both send only the preferred exit, even after its
+loopback leaves the IGP. Change one reflector at a time. Test with traffic
+from a client: `rbgp health` and `/readyz` can stay green throughout.
+
+**Give clients the alternate first.** On both reflectors, add this to the
+client group above. Reloading this change resets the affected sessions.
+
+```toml
+[peer_groups.rr-clients.add_path]
+send = true
+send_max = 2
+```
+
+Enable receive from **both** reflectors for each family. FRR 10.7.1
+offers it by default. For example, with the loopback neighbors already
+defined under `router bgp 65000`, activate IPv4 on both:
+
+```text
+address-family ipv4 unicast
+ neighbor 10.239.0.1 activate
+ neighbor 10.239.0.2 activate
+exit-address-family
+```
+
+On BIRD 3.4.1, put this inside each receiving channel on both BGP
+protocols, keeping the channel's IGP table and import policy:
+
+```text
+add paths rx;
+```
+
+Check one shared prefix with `show bgp ipv4 unicast 100.64.0.1/32` on FRR
+or `show route table igp4 for 100.64.0.1 all` on BIRD (use your table).
+For **each** reflector, look for two different, resolvable next hops
+(`10.239.0.11` and `10.239.0.12` here). Two path IDs can still point to
+one exit. The client can switch locally once its IGP loses the preferred
+next hop. Add-Path itself does not detect failure.
+
+**Detect a silent exit faster.** [BFD is alpha](../reference/stability.md#narrow-stable-daemon-surface).
+Define this profile once on each reflector. A new profile requires a restart.
+
+```toml
+[[bfd_profiles]]
+name = "fast"
+min_tx_interval = 300
+min_rx_interval = 300
+multiplier = 3
+```
+
+In each exit's static `[[neighbors]]` entry on both reflectors, set:
+
+```toml
+bfd = { profile = "fast", multihop = true }
+```
+
+Source BFD from each reflector's loopback with `listen_addresses`.
+Configure [multihop BFD](../reference/configuration.md#bfd-rfc-5880--5881--5882--5883)
+back to both reflectors on each exit, using the exit loopback, 300 ms each
+way and multiplier 3. Allow UDP/4784. Check `rbgp bfd` for both exits **Up**.
+A timeout after BFD reaches Up ends BGP without graceful restart (GR)
+retention. BFD misses failures that leave its own path working.
+
+**Choose the fallback timers.** If an exit goes silent without resetting
+TCP, single-path clients without BFD wait for the reflector's hold timer.
+A shorter `hold_time` helps only if BGP stops hearing from the exit. If
+keepalives continue, the wait can be indefinite. Set
+`graceful_restart = false` toward exits that cannot keep forwarding, or
+[cap the extra wait](../reference/configuration.md#graceful-restart-rfc-4724)
+with `gr_peer_restart_time_max` if you need GR.
+
+In a small lab with a 4 s OSPF dead interval, a 90 s hold and 15 s of
+unicast GR, median loss of delivery after a silent crash was **101.41 s**
+with one path, **3.46 s** with Add-Path and **1.16 s** with Add-Path plus
+BFD (worst stream per run, 5–6 runs, IPv4, IPv6 and VPNv4). With only
+the loopback withdrawn, Add-Path clients missed no probes at 10 ms spacing.
+[Try both failures with and without Add-Path](../../tests/interop/exit-failure/README.md).
+
+**On return**, both reflectors can advertise the preferred exit before
+clients can use it, displacing the working alternate. Before restoring
+preference, check the exit loopback in each client's IGP, the VPN label
+path where applicable, and delivery through that exit.
+
 ## Failure modes
+
+**Sessions stay Active or work only when the client connects first.**
+Compare the remote log's unknown peer address with the expected loopback.
+With wildcard listeners, the kernel can pick a transit interface as the
+outgoing source. Correct the source on the initiating router rather than
+adding the transit address as a second neighbor. Changing
+[`listen_addresses`](../reference/configuration.md#global) requires a restart.
 
 **A client is not grouped (`rbgp neighbor <address>` prints a reason, not
 `group:N`).** Grouping is purely an optimization — semantics are
@@ -280,9 +407,10 @@ The reasons ([full table](../reference/configuration.md#update-groups-automatic)
 `policy_peer_context` (its export chain matches on peer
 address/ASN/group), `add_path_send`, `orr_vantage`, `orf_installed`,
 `conditional_advertisement`, and `slow_peer` (slow-peer isolation; the peer rejoins a group once its backlog
-clears). The first is the one you can usually fix: rewrite the chain so the
-peer-dependent match lives in a per-neighbor chain instead of a shared
-one.
+clears). For `policy_peer_context`, moving the same match into a
+per-neighbor chain does not help. If the chain assignment already selects
+exactly those neighbors, remove the redundant `match_neighbor_set` and
+keep the route conditions. Check the advertised routes before and after.
 
 **A route isn't reaching a client.** Run the export gate ladder — a
 read-only dry run of the same staging body live distribution executes,
@@ -306,6 +434,27 @@ For an `rr_reflection` STOP, check the client roles: the RR cannot
 reflect a non-client's iBGP route to another non-client. Each receiver
 checks its own cluster ID in CLUSTER_LIST on import. For a suspected
 loop, check `bgp_rr_loop_detected_total` on the receiving router.
+
+**The preferred next hop disappears from the IGP but BGP stays up.**
+Standard best-path selection does not check the host's routing table for
+next-hop reachability. With `LOCAL_PREF` 200 and 150, both reflectors can
+keep advertising only the unreachable 200 path. See
+[Prepare for the failure of an exit](#prepare-for-the-failure-of-an-exit).
+
+Before replacing the second RR, withdraw just the preferred next hop in
+an isolated trial. Keep both BGP sessions up. Compare `rbgp rib --prefix
+203.0.113.0/24 --explain` and `rbgp rib advertised 10.0.0.12` with the
+client's active route and a traffic probe. Test without the incumbent
+feeding the client too. If you rely on Add-Path, check that the client
+receives both next hops and can switch between them.
+
+**The reflector advertised IPv6 but the client has no active route.**
+Check whether the client can resolve the original next hop. Over IPv4
+transport, an SR Linux 26.7.2 client originated an IPv6 route with an
+IPv4-mapped next hop. On vJunos-router 25.4R1.12, `show route hidden
+table inet6.0 extensive` showed the expected originator and cluster but
+an unusable `::ffff:` next hop. Set a reachable global IPv6 next hop on
+the originating client or peer over IPv6. Check the active route again.
 
 **Routes vanish during a client restart.** If they disappear at disconnect,
 check the family's [GR negotiation and restart time](../reference/configuration.md#graceful-restart-rfc-4724)

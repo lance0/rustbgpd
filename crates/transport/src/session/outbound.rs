@@ -5151,4 +5151,53 @@ mod packing_tests {
             );
         }
     }
+
+    fn sample_labeled_route() -> LabeledRibRoute {
+        LabeledRibRoute {
+            nlri: rustbgpd_wire::LabeledNlri {
+                labels: vec![rustbgpd_wire::MplsLabelEntry::try_new(100, 0, true).unwrap()],
+                prefix: Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+                    Ipv4Addr::new(10, 2, 0, 0),
+                    24,
+                )),
+            },
+            next_hop: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 8)),
+            link_local_next_hop: None,
+            next_hop_scope: None,
+            peer: rustbgpd_rib::PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
+            attributes: rustbgpd_rib::AttrSet::new(vec![
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::AsPath(AsPath {
+                    segments: vec![AsPathSegment::AsSequence(vec![65_002])],
+                }),
+            ]),
+            received_at: Instant::now(),
+            origin_type: rustbgpd_rib::RouteOrigin::Ebgp,
+            peer_router_id: Ipv4Addr::new(10, 0, 0, 2),
+            is_stale: false,
+            is_llgr_stale: false,
+            path_id: 0,
+        }
+    }
+
+    #[test]
+    fn retirement_keeps_a_moved_slice_remainder_for_a_later_step() {
+        let route = sample_labeled_route();
+        let mut pending = PendingOutbound::new(OutboundRouteUpdate::default(), None, Vec::new());
+        pending.slice_routes = 1;
+        pending.test_slice_cost = Some(super::SLICE_TIME_BUDGET);
+        pending.phase = OUTBOUND_PHASES.len();
+        pending.pending_slice = Some(PendingSlice {
+            groups: VecDeque::new(),
+            source_start: 0,
+            phase: OutboundPhase::LabeledAnnounce,
+            moved: MovedSlice::Labeled(vec![route.clone(), route.clone(), route].into_iter()),
+        });
+        assert!(pending.retire_step(), "two of three rows remain");
+        assert_eq!(pending.pending_slice.as_ref().unwrap().moved.len(), 2);
+        assert!(pending.retire_step(), "one row remains");
+        assert_eq!(pending.pending_slice.as_ref().unwrap().moved.len(), 1);
+        assert!(!pending.retire_step(), "the slice drains and clears");
+        assert!(pending.pending_slice.is_none());
+    }
 }

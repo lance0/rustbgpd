@@ -162,6 +162,15 @@ evaluated: `no_advertise`, `no_export`, and `rs_control` run after `llgr`
 for a policy-added NO_ADVERTISE. The Add-Path `add_path_send_max` limit runs
 after `export_policy`, on the policy-compacted rank walk, and before `otc`.
 
+For unicast, check the next hop as well as the decision. The text output
+flags an IPv4-mapped next hop on an IPv6 advertisement. If the session
+sends it unchanged, the
+[receiver may discard it](../cookbook/route-server.md#failure-modes).
+In the other direction, if `exact_export_rejected` stops an IPv4 route
+with an IPv6 next hop, check the receiver's Extended Next Hop capability
+and the daemon log. A missing capability produces
+`ipv4_requires_extended_next_hop`; other encoder limits can stop export too.
+
 For per-client best, each candidate suppressed before ranking has its own
 reason. If none survive, the ladder stops at the gate that suppressed the
 best of those paths, such as `rs_control` or `no_export`. If policy denies

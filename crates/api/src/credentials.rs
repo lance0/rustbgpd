@@ -17,7 +17,9 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 use zeroize::Zeroizing;
 
 use crate::authz_runtime::BearerAuthSecret;
-use crate::credential_file::{CredentialKind, DaemonIdentity, read_credential};
+use crate::credential_file::{
+    BearerTokenTextError, CredentialKind, DaemonIdentity, bearer_token_text, read_credential,
+};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CredentialSource {
@@ -208,6 +210,7 @@ impl CredentialGeneration {
 #[derive(Clone)]
 pub struct CredentialStore {
     sources: Arc<[CredentialSource]>,
+    labels: Arc<[Option<&'static str>]>,
     active: Arc<ArcSwap<CredentialGeneration>>,
     /// Serializes [`Self::reload`]'s read-increment-publish so
     /// concurrent reloads can never mint duplicate sequences or
@@ -251,10 +254,25 @@ impl CredentialStore {
     /// Returns a redacted error when any configured file cannot be read or its
     /// credential material is invalid.
     pub fn stage(sources: Vec<CredentialSource>) -> Result<Self, String> {
+        Self::stage_labeled(sources.into_iter().map(|source| (None, source)).collect())
+    }
+
+    /// Load and validate the initial immutable generation, labeling each
+    /// listener's token source with its config field for diagnostics.
+    ///
+    /// # Errors
+    /// Returns a redacted error when any configured file cannot be read or its
+    /// credential material is invalid.
+    pub fn stage_labeled(
+        sources: Vec<(Option<&'static str>, CredentialSource)>,
+    ) -> Result<Self, String> {
+        let (labels, sources): (Vec<_>, Vec<_>) = sources.into_iter().unzip();
         let sources: Arc<[CredentialSource]> = sources.into();
-        let generation = Arc::new(stage_generation(&sources, 1)?);
+        let labels: Arc<[Option<&'static str>]> = labels.into();
+        let generation = Arc::new(stage_generation(&sources, &labels, 1)?);
         Ok(Self {
             sources,
+            labels,
             active: Arc::new(ArcSwap::from(generation)),
             reload_lock: Arc::new(Mutex::new(())),
         })
@@ -276,7 +294,7 @@ impl CredentialStore {
     /// generation is left unchanged.
     pub fn stage_reload(&self) -> Result<StagedCredentialReload, String> {
         let base_sequence = self.load().sequence;
-        let generation = stage_generation(&self.sources, 0)?;
+        let generation = stage_generation(&self.sources, &self.labels, 0)?;
         Ok(StagedCredentialReload {
             base_sequence,
             generation,
@@ -319,7 +337,7 @@ impl CredentialStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let sequence = self.load().sequence.saturating_add(1);
-        let candidate = Arc::new(stage_generation(&self.sources, sequence)?);
+        let candidate = Arc::new(stage_generation(&self.sources, &self.labels, sequence)?);
         self.active.store(candidate);
         Ok(sequence)
     }
@@ -334,6 +352,7 @@ pub struct StagedCredentialReload {
 
 fn stage_generation(
     sources: &[CredentialSource],
+    labels: &[Option<&'static str>],
     sequence: u64,
 ) -> Result<CredentialGeneration, String> {
     let daemon = DaemonIdentity::current();
@@ -345,6 +364,7 @@ fn stage_generation(
         .map(|(index, source)| {
             let mut files = Files {
                 index,
+                field: labels.get(index).copied().flatten(),
                 daemon,
                 warnings: &mut warnings,
                 trust_anchor_warnings: &mut trust_anchor_warnings,
@@ -364,12 +384,20 @@ fn stage_generation(
 /// collecting the warnings for the generation.
 struct Files<'a> {
     index: usize,
+    field: Option<&'static str>,
     daemon: DaemonIdentity,
     warnings: &'a mut Vec<String>,
     trust_anchor_warnings: &'a mut Vec<String>,
 }
 
 impl Files<'_> {
+    fn location(&self) -> String {
+        match self.field {
+            Some(field) => format!("listener {} ({field})", self.index),
+            None => format!("listener {}", self.index),
+        }
+    }
+
     fn read(
         &mut self,
         label: &str,
@@ -378,7 +406,7 @@ impl Files<'_> {
     ) -> Result<Zeroizing<Vec<u8>>, String> {
         let mut bytes = Zeroizing::new(Vec::new());
         let warning = read_credential(path, label, kind, self.daemon, &mut bytes)
-            .map_err(|e| format!("listener {}: {e}", self.index))?;
+            .map_err(|e| format!("{}: {e}", self.location()))?;
         if let Some(warning) = warning {
             self.warnings
                 .push(format!("listener {}: {warning}", self.index));
@@ -391,7 +419,6 @@ fn stage_listener(
     files: &mut Files<'_>,
     source: &CredentialSource,
 ) -> Result<ListenerCredentials, String> {
-    let index = files.index;
     let bearer = source
         .token_file
         .as_ref()
@@ -399,22 +426,22 @@ fn stage_listener(
             // Zeroizing scrubs this transient read when it drops; the
             // retained copy inside `BearerAuthSecret` scrubs on its own drop.
             let raw = files.read("token", CredentialKind::Secret, path)?;
-            let raw = std::str::from_utf8(&raw).map_err(|e| {
-                format!(
-                    "listener {index}: invalid token file {}: {e}",
-                    path.display()
-                )
+            let name = path.to_string_lossy();
+            let token = bearer_token_text(&raw).map_err(|error| match error {
+                BearerTokenTextError::Empty => format!(
+                    "{}: token file {name:?} is empty",
+                    files.location(),
+                ),
+                BearerTokenTextError::NotCarryable => format!(
+                    "{}: invalid token file {name:?}: the token must be one line of printable ASCII",
+                    files.location(),
+                ),
             })?;
-            let token = raw.trim_end();
-            if token.is_empty() {
-                return Err(format!(
-                    "listener {index}: token file {} is empty",
-                    path.display()
-                ));
-            }
-            Ok(BearerAuthSecret::from_token(token))
+            Ok::<_, String>(BearerAuthSecret::from_token(token))
         })
         .transpose()?;
+    // The field names the token setting; TLS files have settings of their own.
+    files.field = None;
     let tls = source
         .tls
         .as_ref()
@@ -442,10 +469,8 @@ fn read_file(
     let index = files.index;
     let bytes = files.read(label, kind, path)?;
     if bytes.is_empty() {
-        return Err(format!(
-            "listener {index}: {label} file {} is empty",
-            path.display()
-        ));
+        let name = path.to_string_lossy();
+        return Err(format!("listener {index}: {label} file {name:?} is empty"));
     }
     Ok(bytes)
 }
@@ -837,6 +862,100 @@ mod tests {
             expiry_metrics(&registry)["server_leaf"],
             new_expiry.server_leaf.unwrap()
         );
+    }
+
+    /// An unreadable token file names the token setting; an unreadable
+    /// certificate of the same listener does not.
+    #[test]
+    fn only_token_file_errors_name_the_token_setting() {
+        let token = token_file("secret\n");
+        let missing = token.path().with_extension("missing");
+        let stage = |token_file: &Path, tls| {
+            CredentialStore::stage_labeled(vec![(
+                Some("grpc_tcp.token_file"),
+                CredentialSource {
+                    token_file: Some(token_file.to_path_buf()),
+                    tls,
+                },
+            )])
+            .unwrap_err()
+        };
+        let error = stage(&missing, None);
+        assert!(
+            error.contains("listener 0 (grpc_tcp.token_file)"),
+            "{error}"
+        );
+        let error = stage(
+            token.path(),
+            Some(TlsSource {
+                cert_file: missing.clone(),
+                key_file: missing.clone(),
+                client_ca_file: missing.clone(),
+                client_crl_file: None,
+            }),
+        );
+        assert!(error.starts_with("listener 0: "), "{error}");
+        assert!(!error.contains("token_file"), "{error}");
+    }
+
+    /// A file whose text no client can send is refused on load and reload;
+    /// the process keeps the last-known-good token and the error names the
+    /// listener, config field and file without printing the content.
+    #[test]
+    fn unusable_token_text_is_refused_on_stage_and_reload() {
+        let mut token = token_file("old\n");
+        let store = CredentialStore::stage_labeled(vec![(
+            Some("grpc_tcp.token_file"),
+            CredentialSource {
+                token_file: Some(token.path().to_path_buf()),
+                tls: None,
+            },
+        )])
+        .unwrap();
+        for (text, marker) in [
+            ("sécret\n", "sécret"),
+            ("two\nlines\n", "two"),
+            ("control\x07token\n", "control"),
+        ] {
+            overwrite(&mut token, text.as_bytes());
+            let error = store.reload().unwrap_err();
+            assert!(
+                error.contains("listener 0 (grpc_tcp.token_file)"),
+                "{error}"
+            );
+            assert!(error.contains("invalid token file"), "{error}");
+            assert!(
+                error.contains(&token.path().display().to_string()),
+                "{error}"
+            );
+            assert!(error.contains("one line of printable ASCII"), "{error}");
+            assert!(!error.contains(marker), "{error}");
+            assert_eq!(store.load().sequence(), 1);
+            store
+                .load()
+                .listener(0)
+                .bearer
+                .as_ref()
+                .unwrap()
+                .authenticate_metadata(&metadata("old"))
+                .unwrap();
+
+            let staged = CredentialStore::stage_labeled(vec![(
+                Some("grpc_tcp.token_file"),
+                CredentialSource {
+                    token_file: Some(token.path().to_path_buf()),
+                    tls: None,
+                },
+            )])
+            .unwrap_err();
+            assert!(
+                staged.contains("listener 0 (grpc_tcp.token_file)"),
+                "{staged}"
+            );
+            assert!(!staged.contains(marker), "{staged}");
+        }
+        overwrite(&mut token, b"old\n");
+        assert_eq!(store.reload().unwrap(), 2);
     }
 
     #[test]
@@ -2226,8 +2345,8 @@ mod tests {
         .unwrap_err();
         assert!(
             error.contains(&format!(
-                "listener 0: invalid token file {}:",
-                token.path().display()
+                "listener 0: invalid token file {:?}:",
+                token.path()
             )),
             "{error}"
         );

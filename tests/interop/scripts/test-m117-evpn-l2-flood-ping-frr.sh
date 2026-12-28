@@ -80,6 +80,13 @@ dump_state() {
 }
 
 # 1. Premise.
+for vtep in "$RUSTBGPD" "$FRR"; do
+    if docker exec "$vtep" bridge -d link show dev "$VXLAN" | grep -qw 'learning off'; then
+        ok "$vtep learns remote MACs only through EVPN"
+    else
+        fail "$vtep must disable bridge learning on $VXLAN"
+    fi
+done
 static_rows=$(flood_rows "$RUSTBGPD" | grep -v extern_learn || true)
 if [ -z "$static_rows" ]; then
     ok "no static zero-MAC flood row on rustbgpd $VXLAN"

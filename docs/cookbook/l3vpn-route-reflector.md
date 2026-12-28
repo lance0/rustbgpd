@@ -32,6 +32,9 @@ and [`rustbgpd-m77-gr-rr.toml`](../../tests/interop/configs/rustbgpd-m77-gr-rr.t
 
 ## Config
 
+If the PEs peer with a reflector loopback, [bind that endpoint](route-reflector.md#config).
+The router ID alone does not select the outgoing source address.
+
 ```toml
 [global]
 asn = 65000
@@ -164,6 +167,29 @@ flaps. RIB scale panels in the [Grafana overview](../how-to/grafana.md)
 track table growth as VPNs are provisioned.
 
 ## Failure modes
+
+**Both reflectors send the same unreachable PE.** Follow
+[Prepare for the failure of an exit](route-reflector.md#prepare-for-the-failure-of-an-exit).
+Check Add-Path for the VPN family itself. For the same RD and prefix,
+verify both PE next hops and their labels, then test traffic in the VRF.
+
+**The trial RR gets fewer routes than the incumbent.** Check membership
+in both directions. A deny-all export policy on the trial RR also blocks
+its default RTC membership. Rejecting all imports from the trial RR on
+the PE can have the same effect. In a trial with GoBGP 4.12.0, the PE
+withheld even labeled-unicast routes until it accepted the default
+membership from the RR.
+
+```console
+$ rbgp rib rtc advertised 10.0.0.11
+$ rbgp rib labeled received 10.0.0.11
+```
+
+Check for `default` in the first view and confirm the PE accepted it.
+For an isolated export comparison, allow the trial RR to advertise its
+intended routes and let the PE accept the default RTC membership while
+rejecting the trial RR's forwarding routes. Verify the PE's active paths
+still come from the incumbent pair. Check the trial inputs again.
 
 **A PE gets no VPN routes although its session is Established.**
 Check `Negotiated Families` for the VPN family and `rtc`, then inspect

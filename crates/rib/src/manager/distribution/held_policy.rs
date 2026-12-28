@@ -988,3 +988,115 @@ impl RibManager {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RibUpdate;
+    use crate::manager::tests::registration_with_sender;
+    use crate::test_support::peer_v4;
+    use rustbgpd_telemetry::BgpMetrics;
+    use rustbgpd_wire::{Ipv4Prefix, RouteDistinguisher, VpnPrefix};
+    use std::net::Ipv4Addr;
+    use tokio::sync::mpsc;
+
+    fn registered() -> (RibManager, PeerId, mpsc::Receiver<OutboundRouteUpdate>) {
+        let (_tx, rx) = mpsc::channel(1);
+        let (_query, query_rx) = mpsc::channel(1);
+        let mut manager = RibManager::new(rx, query_rx, None, None, BgpMetrics::new());
+        let peer = peer_v4(Ipv4Addr::new(10, 77, 0, 1));
+        let (out, out_rx) = mpsc::channel(8);
+        let mut up = registration_with_sender(peer, 0, out);
+        if let RibUpdate::PeerUp {
+            sendable_families,
+            is_ebgp,
+            ..
+        } = &mut up
+        {
+            *sendable_families = vec![(Afi::Ipv4, Safi::Unicast)];
+            *is_ebgp = false;
+        }
+        manager.handle_update(up);
+        assert!(manager.grouped_member_of(peer).is_some());
+        (manager, peer, out_rx)
+    }
+
+    fn seed_proof(manager: &mut RibManager, peer: PeerId, keys: &[(Prefix, u32)]) {
+        manager.pending_group_admitted.clear();
+        manager
+            .live_sessions
+            .get_mut(&peer)
+            .expect("live session")
+            .last_mut()
+            .expect("registration record")
+            .selection_initial_pending = true;
+        manager
+            .pending_group_admitted
+            .begin_capture(peer)
+            .expect("capture");
+        for &(prefix, path_id) in keys {
+            manager
+                .pending_group_admitted
+                .push_capture(peer, Key::Unicast(prefix, path_id))
+                .expect("capture key");
+        }
+        manager
+            .pending_group_admitted
+            .seal_capture(peer)
+            .expect("seal proof");
+        manager.set_initial_group_admitted_counts(peer, [keys.len(), 0, 0, 0, keys.len(), 0, 0, 0]);
+        assert!(manager.initial_group_admitted(peer).is_some());
+    }
+
+    fn v4(octet: u8) -> Prefix {
+        Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, octet, 0), 24))
+    }
+
+    #[test]
+    fn held_policy_handoffs_skip_unproved_and_non_unicast_keys() {
+        let (mut manager, peer, _rx) = registered();
+        let present = v4(1);
+        let withdrawn = v4(2);
+        seed_proof(&mut manager, peer, &[(present, 0), (withdrawn, 0)]);
+        let update = OutboundRouteUpdate {
+            withdraw: vec![(withdrawn, 0)],
+            ..OutboundRouteUpdate::default()
+        };
+        let vpn = rustbgpd_wire::VpnRouteKey {
+            route_distinguisher: RouteDistinguisher([0; 8]),
+            prefix: VpnPrefix::v4(Ipv4Addr::new(10, 1, 0, 0), 24).expect("vpn prefix"),
+        };
+        let new = [Key::Vpn(vpn, 0), Key::Unicast(v4(3), 0)];
+        assert!(
+            manager
+                .reserve_held_policy_handoffs(peer, &new)
+                .expect("reserve handoffs")
+        );
+        manager.record_held_policy_handoffs(peer, std::iter::once(&update), &new, None);
+        let proof = manager.initial_group_admitted(peer).expect("proof");
+        assert!(proof.contains(&ExactExportKey::Unicast(present, 0)));
+        assert!(!proof.contains(&ExactExportKey::Unicast(withdrawn, 0)));
+        assert_eq!(
+            manager.initial_group_admitted_counts(peer),
+            Some([2, 0, 0, 0, 2, 0, 0, 0]),
+        );
+
+        let unproved = OutboundRouteUpdate {
+            withdraw: vec![(v4(4), 0)],
+            ..OutboundRouteUpdate::default()
+        };
+        manager.record_held_policy_handoffs(peer, std::iter::once(&unproved), &[], None);
+        assert!(manager.initial_group_admitted(peer).is_none());
+        assert_eq!(
+            manager.initial_group_admitted_counts(peer),
+            Some([2, 0, 0, 0, 2, 0, 0, 0]),
+        );
+
+        let (_tx, rx) = mpsc::channel(1);
+        let (_query, query_rx) = mpsc::channel(1);
+        let mut absent = RibManager::new(rx, query_rx, None, None, BgpMetrics::new());
+        let other = peer_v4(Ipv4Addr::new(10, 77, 0, 3));
+        absent.record_held_policy_handoffs(other, std::iter::empty(), &[], None);
+        assert!(absent.initial_group_admitted_counts(other).is_none());
+    }
+}

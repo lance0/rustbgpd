@@ -56,7 +56,7 @@ fn release_fifo_reader(fifo: &Path) {
         .open(fifo);
 }
 
-const POLICY: &str = "policy edge-in {\n    term rest { accept }\n}\n";
+const POLICY: &str = "policy edge-in { term rest { accept } }";
 const SECRET: &str = "observer-bearer-TOKEN-5c1d";
 
 /// A manager whose accepted config loads `edge.rpol` from `policy_dir`.

@@ -295,6 +295,18 @@ is in the member's AS-SET, as IXP Manager's own BIRD templates do, so a member
 with a ROA but no IRR route object keeps that route after cutover. Until the
 RTR cache's first End of Data every route reads `not-found`, so such routes
 are rejected until the cache syncs and the daemon refreshes the sessions.
+
+Before comparing exports, check both validators. On BIRD, check
+`birdc show protocols all rpki1` and `birdc show route table t_roa`
+(use the names in your generated config). On rustbgpd, run `rbgp rpki caches`
+against the handle's socket. Check a known invalid route as well as the
+VRP counts. An established BGP session says nothing about RTR version
+compatibility. If BIRD logs `Automatic RPKI reload not active for import`,
+a new VRP table can leave old import decisions in place. After the cache
+syncs, refresh the affected BIRD imports (for example,
+`birdc reload in pb_0016_as51016` with route refresh negotiated) and
+check the route again before treating BIRD as the reference.
+
 Accepted routes carry IXP Manager's informational large communities where its
 BIRD templates add them: `RS:1000:1` RPKI valid, `RS:1000:2` RPKI unknown,
 `RS:1000:3` RPKI not checked, `RS:1001:1` IRRDB valid, and `RS:1001:2` IRRDB
@@ -652,19 +664,26 @@ namespace. For the member-support flow from the operator side
 
 ## Watch
 
-The [route-server watch table](route-server.md#watch) applies unchanged.
-Add, for this mode:
+Use the [route-server watch table](route-server.md#watch) for each handle.
+The generated config does not set `prometheus_addr`. Check the metrics
+on the handle's socket, for example
+`rbgp -s unix:///var/lib/rustbgpd/rs1-ipv4/grpc.sock metrics`.
+Arrange a scrape target before relying on the dashboard and alerts.
 
 | Signal | Healthy shape |
 |--------|---------------|
 | age of the newest `render-receipt.json` / `activation-receipt.json` | within your refresh cadence — a stale pair means the lifecycle is not running or is refusing; alert on age, not on absence |
-| `bgp_policy_generation_loaded_timestamp_seconds` | moves on every activation that changed policy; flat across a member change means the candidate was a no-op or never activated |
-| `readlink <runtime>/activation/current` vs the latest candidate receipt's `candidate_sha256` | equal after every exit-0 run |
-| `<host-state-dir>/ixp-manager-host-fence.json` | absent — its presence is an exit-5 condition waiting for an operator |
-| `bgp_session_state_transitions_total` | flat across activations — hot reloads must not bounce members |
+| `bgp_policy_generation_loaded_timestamp_seconds` | check when the daemon loaded policy; a no-op need not move it |
+| `readlink <runtime>/activation/current` | after `activated` or `noop`, expect `generations/<candidate_sha256>` using the digest in `<runtime>/activation/activation-receipt.json`, not `render-receipt.json` |
+| `<host-state-dir>/ixp-manager-host-fence.json` | can exist during activation; absent after success. If left behind, follow [manual recovery](activation-manual-recovery.md) |
+| `bgp_session_state_transitions_total` | watch unchanged peers for resets; joins, departures and address changes cause transitions |
 | `bgp_rejected_routes_retained{peer}` | the member filtered-prefix view reads from this store; a member whose count keeps climbing is a member-support conversation |
 
 ## Failure modes
+
+**Members drop routes or reset on the first announcement.** Check the
+[member's first-AS and policy settings](route-server.md#verify). The
+server preserves the member's AS path, so its own AS does not come first.
 
 **Render exits 2 and names a refusal.** The member data or the skin is the
 problem, not the daemon: an active BIRD skin override (the exporter lists

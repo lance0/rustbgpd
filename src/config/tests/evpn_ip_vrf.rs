@@ -883,3 +883,111 @@ table_id = 5000
         "validate() must surface the bad rd: {err}"
     );
 }
+
+#[test]
+fn evpn_ip_vrf_refusals_name_field_and_fix() {
+    let base = |name: &str, extra: &str| {
+        evpn_toml_with(&format!(
+            r#"
+[[evpn_ip_vrfs]]
+name = {name:?}
+vni = 5000
+rd = "65000:5000"
+route_targets = ["65000:5000"]
+local_vtep_ip = "10.0.0.100"
+router_mac = "02:00:00:00:00:01"
+vrf_device = "vrf-blue"
+l3vxlan_device = "vni5000"
+table_id = 5000
+{extra}
+"#
+        ))
+    };
+    for (toml, expected) in [
+        (
+            base("", ""),
+            "evpn_ip_vrfs[vni=5000]: name must not be empty",
+        ),
+        (
+            base(
+                "tenant-blue",
+                "overlay_index_mode = \"esi\"\n\
+                 overlay_index_esi = \"00:00:00:00:00:00:00:00:00:00\"\n\
+                 overlay_index_mac = \"02:aa:bb:cc:dd:ee\"",
+            ),
+            "overlay_index_esi must be non-zero",
+        ),
+        (
+            base(
+                "tenant-blue",
+                "overlay_index_mode = \"esi\"\n\
+                 overlay_index_esi = \"00:00:00:00:00:00:00:00:00:01\"",
+            ),
+            "requires overlay_index_mac",
+        ),
+        (
+            base(
+                "tenant-blue",
+                "overlay_index_mode = \"esi\"\n\
+                 overlay_index_esi = \"00:00:00:00:00:00:00:00:00:01\"\n\
+                 overlay_index_mac = \"03:aa:bb:cc:dd:ee\"",
+            ),
+            "overlay_index_mac must be a unicast non-zero MAC",
+        ),
+    ] {
+        let err = parse(&toml).unwrap_err();
+        let ConfigError::InvalidEvpnIpVrf { reason } = err else {
+            panic!("expected InvalidEvpnIpVrf, got {err}");
+        };
+        assert!(
+            reason.contains(expected),
+            "expected {expected:?} in {reason:?}"
+        );
+    }
+
+    let toml = evpn_toml_with(
+        r#"
+[[evpn_instances]]
+vni = 100
+rd = "10.0.0.100:100"
+route_targets = ["65000:100"]
+local_vtep_ip = "10.0.0.100"
+ip_vrf = "tenant-blue"
+
+[[evpn_instances]]
+vni = 200
+rd = "10.0.0.100:200"
+route_targets = ["65000:200"]
+local_vtep_ip = "10.0.0.100"
+ip_vrf = "tenant-blue"
+
+[[ethernet_segments]]
+esi = "00:00:00:00:00:00:00:00:00:01"
+member_vnis = [100]
+originator_ip = "10.0.0.100"
+
+[[evpn_ip_vrfs]]
+name = "tenant-blue"
+vni = 5000
+rd = "65000:5000"
+route_targets = ["65000:5000"]
+local_vtep_ip = "10.0.0.100"
+router_mac = "02:00:00:00:00:01"
+vrf_device = "vrf-blue"
+l3vxlan_device = "vni5000"
+table_id = 5000
+overlay_index_mode = "esi"
+overlay_index_esi = "00:00:00:00:00:00:00:00:00:01"
+overlay_index_mac = "02:aa:bb:cc:dd:ee"
+overlay_index_l2vni = 300
+"#,
+    );
+    let err = parse(&toml).unwrap_err();
+    let ConfigError::InvalidEvpnIpVrf { reason } = err else {
+        panic!("expected InvalidEvpnIpVrf, got {err}");
+    };
+    assert!(
+        reason.contains("overlay_index_l2vni 300 is not linked to this IP-VRF"),
+        "{reason}"
+    );
+}

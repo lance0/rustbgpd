@@ -968,14 +968,17 @@ becomes `max_tier` set to the stricter of `"sensitive_read"` and any existing
 a listener.
 
 **Token file lifecycle:** When `token_file` is configured, the file must exist
-and contain a non-empty token at daemon startup. SIGHUP re-reads the bytes behind
-the unchanged path as part of the all-listener credential generation. New RPCs
-on existing HTTP/2 connections use the new token; already-admitted streaming
-RPCs continue. Invalid or missing material rejects the whole credential reload.
-Use a single line of printable ASCII for the token. The file check accepts
-nonempty UTF-8 after trimming trailing whitespace, including a truncated
-token or text that clients cannot send as authorization metadata. Avoid
-rewriting the live file in place.
+and contain a non-empty token at daemon startup. Trailing whitespace is trimmed;
+the remaining token must be one line of printable ASCII, using only bytes an
+HTTP authorization metadata value can carry. A file whose text no request can
+carry — for example non-ASCII text, invalid UTF-8, or an embedded control
+character — is refused at config load, startup, SIGHUP and in `rustbgpd
+--check`; the error names the listener, the config field and the file, and never
+prints the token text. SIGHUP re-reads the bytes behind the unchanged path as
+part of the all-listener credential generation. New RPCs on existing HTTP/2
+connections use the new token; already-admitted streaming RPCs continue.
+Invalid or missing credential material rejects the credential reload and keeps
+the last-known-good generation active. Avoid rewriting the live file in place.
 Changing the path or enabling/disabling token auth remains restart-required.
 
 <a id="grpc-credential-file-permissions"></a>
@@ -1795,6 +1798,24 @@ interface = "swp1"
 remote_asn = "external"
 families = ["ipv4_unicast", "ipv6_unicast"]
 ```
+
+**Check next hops in both directions.** Discovery and family negotiation
+alone do not make this example dual-stack. Without a usable global
+`local_ipv6_nexthop` or negotiated Link-Local Next Hop, rustbgpd withholds
+IPv6 unicast export (`missing_ipv6_next_hop`). IPv4 over IPv6 also needs
+Extended Next Hop (RFC 8950).
+
+On link-local-only ports with FRR 10.7.1, set `link_local_next_hop = true`
+on this neighbor and `neighbor swp1 capability link-local` on FRR, using
+its interface name. Both ends must offer experimental capability 77.
+Without it, FRR's pair of link-local addresses works for IPv4 over IPv6
+but not native IPv6. A single 16-byte link-local next hop, as sent by
+GoBGP 4.12.0, needs the capability for either family. That version did
+not offer it in the interface-only lab. Assigning a global next hop on
+rustbgpd fixed export to GoBGP, not the reverse direction. These invalid
+next hops are treated as withdrawals, not policy rejections. BIRD's unspecified
+address followed by a link-local address is accepted on a scoped session.
+See the [wire formats and limits](rfc-notes.md#link-local-next-hop-capability--draft-ietf-idr-linklocal-capability-06).
 
 - **Privilege.** Router Advertisements are received on a raw ICMPv6 socket, so
   the daemon needs `CAP_NET_RAW` whenever an interface-only neighbor is
@@ -2963,12 +2984,28 @@ gr_stale_routes_time = 360   # seconds, how long to wait for EoR after reconnect
 
 The three timers are directional and apply at different stages.
 `gr_restart_time` is advertised in this daemon's OPEN for peers helping this
-daemon restart. `gr_peer_restart_time_max` is not advertised: it caps the
-Restart Time received from this peer before rustbgpd starts the initial
-disconnected stale-route timer. The default `4095` preserves the full RFC 4724
-wire range. After the peer reconnects, `gr_stale_routes_time` bounds the wait
-for its per-family End-of-RIB markers. The cap inherits from a peer group and a
-neighbor value overrides the group.
+daemon restart and does not bound how long rustbgpd retains a peer's routes.
+`gr_peer_restart_time_max` is not advertised: the initial disconnected
+stale-route timer runs for the smaller of the Restart Time received from this
+peer and this cap. Its default `4095` preserves the full RFC 4724 wire range,
+so by default the peer's advertised value is never shortened. After the peer
+reconnects, `gr_stale_routes_time` bounds the wait for its per-family End-of-RIB
+markers; it does not change the initial disconnected timer. The cap inherits
+from a peer group and a neighbor value overrides the group.
+
+**Detection comes first.** If the peer goes silent and nothing else
+closes the session, the remaining hold time comes **before** any GR
+retention. The negotiated hold time is the smaller of `hold_time` (default
+90 seconds) and the peer's offer. Zero disables the BGP hold timer.
+For example, with a 90-second hold, a peer advertising 120 seconds of
+Restart Time and the default cap, a GR-eligible path can remain preferred
+for about 210 seconds from the last KEEPALIVE or UPDATE. A cap of 3
+seconds reduces that to about 93 seconds, not 3.
+
+Check the family and the reason the session ended. A TCP reset skips the
+hold wait but can still start GR. A Hard Reset, a NOTIFICATION without
+negotiated Notification GR, or [fast external failover](#fast-external-failover)
+skips retention.
 
 GR-stale routes keep their normal best-path rank, including ECMP grouping,
 Add-Path and per-client ordering, and EVPN Type 2 sticky selection. Marking
@@ -2978,10 +3015,11 @@ counts it. Only LLGR-stale routes, and routes that arrive with
 `LLGR_STALE`, rank least preferred; see
 [Long-Lived Graceful Restart](#long-lived-graceful-restart-rfc-9494).
 
-If the neighbor never returns, its routes can keep attracting traffic until
-its Restart Time ends, even when another neighbor has a working path. To
-shorten that, run [BFD](#bfd-rfc-5880--5881--5882--5883) with the
-neighbor or lower `gr_peer_restart_time_max`.
+If the neighbor never returns, its routes can keep attracting traffic through
+the hold timer and the initial disconnected retention timer, even when another
+neighbor has a working path. To shorten that, run
+[BFD](#bfd-rfc-5880--5881--5882--5883) with the neighbor, lower
+`gr_peer_restart_time_max`, or shorten the negotiated `hold_time`.
 
 An [import policy rollback](reload-matrix.md#import-replay-and-graceful-restart)
 withdraws GR and LLGR routes if the peer could have sent them under the
@@ -8157,7 +8195,7 @@ quoting it:
 | On an enabled UDS listener, `grpc_uds.path` must be absolute and must not contain `..` components | `invalid gRPC config` |
 | `grpc_uds.mode` must be <= `0o777` when `grpc_uds` is enabled | `invalid gRPC config` |
 | `grpc_*.max_tier` must be `read`, `sensitive_read`, `mutating`, or `operator_only` | TOML parse error |
-| On an enabled listener, a configured `grpc_*.token_file` must exist, be readable, and contain a non-empty token | `invalid gRPC config` |
+| On an enabled listener, a configured `grpc_*.token_file` must exist, be readable, and contain a non-empty token of one line of printable ASCII | `invalid gRPC config` |
 | On an enabled listener, a configured `grpc_*.principal` must not be empty | `invalid gRPC config` |
 | On an enabled TCP listener, `grpc_tcp.principal` requires `grpc_tcp.token_file` and is rejected with mTLS because client certificates supply the principal | `invalid gRPC config` |
 | `security.grpc.enforcement = "tier"` requires every enabled listener to have mTLS, an explicit role-mapped principal, or an owner-only UDS mode (implicit `local-operator`); all problems are reported in one error with a paste-ready fix | `invalid gRPC config` |

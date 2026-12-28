@@ -255,9 +255,9 @@ Notes:
   ```
 
   The global `no bgp enforce-first-as` alone is **insufficient** in FRR 10.3.1.
-  Getting this wrong fails silently: FRR treats the offending updates as
-  withdrawn (RFC 7606) instead of resetting, so the session stays Established,
-  the member holds zero routes, and neither side logs an error. `rbgp rib
+  FRR 10.7.1 logs `incorrect first AS` and treats the offending updates as
+  withdrawn instead of resetting. The session stays Established, but the
+  member holds zero routes. `rbgp rib
   advertised` on the route server still shows the routes sent — it reports
   local send-side state, not what the member accepted. Check `PfxRcd` on the
   member. After the fix on the member, run `rbgp neighbor <member> refresh-out`
@@ -345,6 +345,11 @@ where path hiding must be mitigated,
 - Translate authentication, timers, max-prefix limits, and address-family
   enablement peer by peer. The importer cannot inventory or warn about omitted
   OpenBGPD-only settings for you.
+
+For an OpenBGPD **member**, put `enforce neighbor-as no` in the neighbor
+block for each transparent route server. Otherwise OpenBGPD 9.3 can reset
+the session with NOTIFICATION 3/11 on the first path from another member.
+See [route-server failure modes](route-server.md#failure-modes).
 
 Validate the completed config with `rustbgpd --check --strict`, then compare
 each member's post-filter view manually as described below.
@@ -470,7 +475,17 @@ Prerequisites and limitations:
   session, repeat with `--ignore-attribute local_pref`. This excludes **all**
   local preference differences, not just `100` versus `null`.
 - `BGP.ext_community` is printed symbolically and is skipped (stderr
-  note); compare with `--ignore-attribute extended_communities`.
+  note). Compare these communities on the receiving member before using
+  `--ignore-attribute extended_communities`.
+- For `BGP.next_hop: 2001:db8::2 fe80::2`, the adapter records only
+  `2001:db8::2`. On a shared LAN, BIRD can send both addresses while
+  [strict peer ownership](../reference/configuration.md#next_hop-ownership-enforcement-next_hop_ownership-adr-0107)
+  keeps only the global one. RFC 2545 §3 calls for both when the server,
+  next hop and receiving peer share a subnet. Check that the member
+  resolves the global address and forwards traffic without the companion.
+  Also inspect Only-to-Customer (OTC) on the wire:
+  `role = "route_server"` can add it even when BIRD sent none. Neither
+  difference appears in this comparison.
 
 ### FRR (verified: 10.3.1)
 
@@ -698,9 +713,13 @@ snapshots, daemon versions/configurations, and report for qualification.
 
 1. Build the candidate config and run `rustbgpd --check --strict`.
 2. Run `rbgp policy check` for every `.rpol` file.
-3. Shadow-peer the same members with a non-production listener (or
-   `listen_port = 0`) so no accidental TCP/179 collision occurs, peering to
-   safe member-session copies where possible. Keep
+3. Use a separate address and safe copies of the member sessions. A
+   non-production listener or `listen_port = 0` does not stop outbound
+   connections to the members' TCP/179. Keep trial routes out of the
+   members' forwarding tables. A single
+   [feed from the incumbent](route-server-shadow-pilot.md#b--incumbent-fed-no-member-involvement-at-all)
+   cannot test per-member exports: the incumbent has already selected
+   and filtered those paths. For the member-session trial, keep
    `route_server_client = true`, `role = "route_server"`, and the same
    import/export chains you intend to use after cutover, so the trial
    exercises the production policy.
@@ -714,16 +733,20 @@ snapshots, daemon versions/configurations, and report for qualification.
 
    Then run the systematic per-member advertised-view diff: export the
    incumbent's advertised routes to an `rbgp-ribsnap/2` NDJSON snapshot
-   with a bundled BIRD/FRR/GoBGP adapter (below; OpenBGPD is manual unless an
+   with a bundled BIRD/FRR/GoBGP adapter (OpenBGPD is manual unless an
    independently captured MRT/BMP source satisfies the stated boundary;
    format details in
    [`docs/how-to/ribdiff.md`](../how-to/ribdiff.md)) and compare it against the live
    Adj-RIB-Out:
 
    ```bash
-   rbgp diff advertised --against incumbent.ndjson          # all snapshot members
-   rbgp diff advertised --neighbor <member> --against incumbent.ndjson
+   rbgp diff advertised --against incumbent.ndjson  # peers with route records
+   rbgp diff advertised --against incumbent.ndjson --neighbor <member1> --neighbor <member2>
    ```
+
+   Repeat `--neighbor` for every expected member, including those with
+   empty exports. Check each family against the matching daemon socket.
+   Confirm any ignored attributes independently on the receiving member.
 
    Exit code 0 means complete inputs with no semantic differences, 1
    means differences (listed in the report), and 2 means the comparison
@@ -751,6 +774,24 @@ snapshots, daemon versions/configurations, and report for qualification.
 
 8. Cut member sessions in small batches. Keep the incumbent read-only during the
    first batch so advertised-view diffs remain available.
+
+### Replacing one server at the same address
+
+When the address stays with the server, the two daemons cannot keep
+simultaneous sessions to the same members at that address. Use the other
+[route server](paired-route-servers.md) for continuity. Before stopping
+BIRD, save its config and per-member exports. Check on each member that
+the other server supplies the expected routes in **both** families.
+Start traffic between prefixes learned through the pair, not between
+addresses on the peering LAN.
+
+Stop BIRD, start rustbgpd at that address and repeat steps 4–7. Check
+that the untouched sessions stayed up and kept their routes. Wait for
+the RTR cache to sync and check forwarding before replacing the other
+server. To roll back, leave the working server alone, stop rustbgpd on
+the replaced server, restore BIRD with the current member filters and
+verify the member views again. The batch procedure below requires
+separate sessions and does not apply to this address handoff.
 
 ### Rolling back a batch
 

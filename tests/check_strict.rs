@@ -1047,6 +1047,42 @@ fn check_judges_grpc_token_file_permissions() {
     assert!(stderr.contains("not a regular file"), "{stderr}");
 }
 
+/// Load-bearing: `--check` refuses bearer token text no request can carry and
+/// names the listener field and file without printing the token.
+#[test]
+fn check_refuses_token_text_no_request_can_carry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let token = dir.path().join("grpc.token");
+    let config = CLEAN.replace(
+        "mode = 0o600\n",
+        &format!(
+            "mode = 0o600\ntoken_file = {:?}\n",
+            token.display().to_string()
+        ),
+    );
+    for (bytes, marker) in [
+        ("sécret\n".as_bytes(), "sécret"),
+        (b"two\nlines\n", "two"),
+        (b"control\x07token\n", "control"),
+        (b"secret\xff\n", "secret"),
+    ] {
+        std::fs::write(&token, bytes).expect("write token");
+        let (code, stdout, stderr) = run(&config, &["--check"]);
+        assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(stderr.contains("grpc_uds.token_file"), "{stderr}");
+        assert!(stderr.contains(&token.display().to_string()), "{stderr}");
+        assert!(stderr.contains("one line of printable ASCII"), "{stderr}");
+        assert!(!stderr.contains(marker), "{stderr}");
+    }
+    std::fs::write(&token, "check-token\n").expect("write token");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let (code, stdout, stderr) = run(&config, &["--check", "--strict"]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+}
+
 #[test]
 fn check_refuses_unsafe_dialout_tls_files_in_both_modes() {
     use std::os::unix::fs::PermissionsExt as _;
