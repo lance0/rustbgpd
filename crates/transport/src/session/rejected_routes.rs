@@ -1101,4 +1101,13 @@ mod tests {
             );
         }
     }
+
+    /// Policy names may hold any character. Cutting one in half would panic
+    /// and take the session down.
+    #[test]
+    fn a_long_policy_name_is_cut_between_characters() {
+        let policy = format!("{}ééé", "a".repeat(60));
+        let detail = policy_reject_detail(Some(&policy), None).unwrap();
+        assert_eq!(detail, format!("{}…", "a".repeat(60)));
+    }
 }

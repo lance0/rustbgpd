@@ -49,6 +49,31 @@ fn otc_egress_adds_local_asn_for_provider_peer_and_route_server() {
     }
 }
 
+/// RFC 9234: a route with OTC must not go to a provider, even when the RIB
+/// hands it to this session.
+#[tokio::test]
+async fn a_route_with_otc_is_not_sent_to_a_provider() {
+    let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+    let (client, mut server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    session.negotiated = Some(Arc::new(negotiated_session(65002, false)));
+    session.config.peer.local_role = Some(BgpRole::Customer);
+    let route = make_route(100);
+    let mut attrs = route.attributes.to_vec();
+    attrs.push(otc(64512));
+    let mut update = empty_outbound_update();
+    update.exact_export_snapshot = Some(session.publish_export_profile());
+    update.announce = vec![replace_route_attrs(&route, attrs)].into();
+    update.next_hop_override = vec![None].into();
+    update.end_of_rib = vec![(Afi::Ipv4, Safi::Unicast)];
+    session.send_route_update(update);
+    let Message::Update(first) = read_single_bgp_message(&mut server).await else {
+        panic!("expected End-of-RIB");
+    };
+    assert_eq!(first.parse(true, false, &[]).unwrap().announced, []);
+    assert_eq!(session.config.neighbor_counters.otc_routes_blocked(), 1);
+}
+
 #[test]
 fn otc_egress_preserves_existing_otc() {
     let mut session = make_test_session(65001, 65002);

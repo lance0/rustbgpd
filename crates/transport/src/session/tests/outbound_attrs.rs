@@ -1726,3 +1726,61 @@ async fn shared_and_private_encoders_send_the_llgr_form_for_stripped_stale_route
         );
     }
 }
+
+/// Our AS goes in front of the path; an `AS_SET` behind it stays a set, or
+/// the receiver would count and order its members as hops.
+#[test]
+fn prepending_our_as_keeps_an_as_set() {
+    let session = make_test_session(65001, 65002);
+    let set = AsPathSegment::AsSet(vec![65010, 65020]);
+    for (received, sent) in [
+        (
+            vec![AsPathSegment::AsSequence(vec![65003]), set.clone()],
+            vec![AsPathSegment::AsSequence(vec![65001, 65003]), set.clone()],
+        ),
+        (
+            vec![set.clone()],
+            vec![AsPathSegment::AsSequence(vec![65001]), set.clone()],
+        ),
+    ] {
+        let attributes = vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath { segments: received }),
+            PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+        ];
+        let unicast = replace_route_attrs(&make_route(100), attributes.clone());
+        let mut vpn = make_vpn_rib_route(100);
+        vpn.attributes = AttrSet::new(attributes);
+        let next_hop = Ipv4Addr::new(10, 0, 0, 1);
+        for attrs in [
+            session.prepare_outbound_attributes(&unicast, true, next_hop, None),
+            session.prepare_outbound_attributes_vpn(&vpn, true),
+        ] {
+            let path = attrs.iter().find_map(|attr| match attr {
+                PathAttribute::AsPath(path) => Some(&path.segments),
+                _ => None,
+            });
+            assert_eq!(path, Some(&sent));
+        }
+    }
+}
+
+#[test]
+fn remove_private_as_covers_the_members_of_an_as_set() {
+    let set = |asns: &[u32]| vec![AsPathSegment::AsSet(asns.to_vec())];
+    for (mode, received, sent) in [
+        (RemovePrivateAs::Remove, set(&[64512, 65000]), vec![]),
+        (
+            RemovePrivateAs::Replace,
+            set(&[64512, 100]),
+            set(&[300, 100]),
+        ),
+    ] {
+        let path = AsPath { segments: received };
+        assert_eq!(
+            remove_private_asns(&path, mode, 300).segments,
+            sent,
+            "{mode:?}"
+        );
+    }
+}
