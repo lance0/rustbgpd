@@ -328,7 +328,7 @@ pub struct Candidate {
 }
 
 fn quoted(value: &str) -> String {
-    serde_json::to_string(value).expect("string serialization cannot fail")
+    format!("\"{}\"", crate::toml_escape(value))
 }
 
 fn sha256(bytes: &[u8]) -> String {

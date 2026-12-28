@@ -221,6 +221,24 @@ fn supported_render_is_deterministic_and_explicit() {
 }
 
 #[test]
+fn control_characters_in_member_text_are_escaped_in_config_toml() {
+    let mut input = v2_value(V2_SUPPORTED);
+    let name = "AS112\nline \"two\"\t\\ end\u{7f}";
+    let password = "p\"\\\t\u{7f}";
+    input["clients"][0]["name"] = name.into();
+    input["clients"][0]["auth"]["value"] = password.into();
+    let candidate = rendered_v2(&input).unwrap();
+    let config: toml::Value = toml::from_str(&candidate.files["config.toml"]).expect("valid TOML");
+    let neighbors = config["neighbors"].as_array().unwrap();
+    let neighbor = neighbors
+        .iter()
+        .find(|neighbor| neighbor["remote_asn"].as_integer() == Some(1213))
+        .unwrap();
+    assert_eq!(neighbor["description"].as_str(), Some(name));
+    assert_eq!(neighbor["md5_password"].as_str(), Some(password));
+}
+
+#[test]
 fn one_ixp_client_change_only_changes_its_dataset_artifact() {
     let baseline = rendered_v2(&v2_value(V2_SUPPORTED)).unwrap();
     let mut input = v2_value(V2_SUPPORTED);
