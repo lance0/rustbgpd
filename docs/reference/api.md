@@ -3208,7 +3208,13 @@ types and may be combined. `redirect` and `redirect_ip` may repeat with
 distinct values: RFC 10085 load-shares across several target
 addresses and selects the highest-valued of several VRF redirects. An
 identical typed action given twice, including the same `redirect_ip` address
-and copy bit, returns `INVALID_ARGUMENT`. A `traffic_rate` or
+and copy bit, returns `INVALID_ARGUMENT`. Every entry in `actions` must set a
+supported action: an entry with no action set, including an action a newer
+client sends that this daemon does not know (an unknown oneof field decodes as
+unset), returns `INVALID_ARGUMENT` naming its zero-based index, such as
+`actions[1]`, and changes nothing. An empty `actions` list remains valid. The
+same rule applies to `AddFlowSpec`, `AddLeasedFlowSpec` and
+`AddGuardedFlowSpec`. A `traffic_rate` or
 `traffic_rate_packets` rate, typed or in a raw `0x8006` or `0x800c` value,
 must be zero or positive: zero discards matching traffic, and a negative or
 NaN rate returns `INVALID_ARGUMENT` instead of being encoded as zero.

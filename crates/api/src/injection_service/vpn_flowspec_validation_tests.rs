@@ -308,7 +308,7 @@ fn vpn_rd_and_rt_encodings_are_lossless() {
         assert_eq!(target.as_u64(), raw);
         assert!(is_flowspec_scope_rt(target));
         assert_eq!(
-            parse_redirect(text).unwrap().unwrap().as_u64(),
+            parse_redirect(text).unwrap().as_u64(),
             (raw & !0x00ff_0000_0000_0000) | 0x8008_0000_0000_0000
         );
     }

@@ -98,10 +98,14 @@ intent before deciding what to retry.
 and `ListFlowSpecRoutes` returns it typed. That includes traffic-rate-bytes,
 traffic-rate-packets (`traffic_rate_packets`), traffic-action,
 traffic-marking, the three VRF redirect forms, and direct target-IP
-redirect/copy (`redirect_ip`). Every 8-octet action community is also echoed
-raw in `FlowSpecRouteEntry.extended_communities`; 20-octet IPv6 communities
-are echoed losslessly in `ipv6_extended_communities`. The two raw lists keep
-unknown values, reserved bits, order and duplicates. The additive field and
+redirect/copy (`redirect_ip`). Each entry in `actions` must set one of those
+actions; an entry with no action set, including one whose action variant is
+newer than the daemon, returns `INVALID_ARGUMENT` naming its index and changes
+nothing. An empty `actions` list remains accepted. Every 8-octet action
+community is also echoed raw in `FlowSpecRouteEntry.extended_communities`;
+20-octet IPv6 communities are echoed losslessly in
+`ipv6_extended_communities`. The two raw lists keep unknown values, reserved
+bits, order and duplicates. The additive field and
 message-graph amendment is recorded in
 [ADR-0143](../adr/0143-flowspec-direct-ip-actions.md).
 A redirect read back as `0.ASN:value` uses RFC 5396 asdot+, which keeps the

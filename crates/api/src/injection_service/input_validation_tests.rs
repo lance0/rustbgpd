@@ -107,6 +107,53 @@ fn zero_and_positive_flowspec_rates_are_accepted() {
 }
 
 #[tokio::test]
+async fn unset_or_unknown_flowspec_action_is_refused_at_its_index() {
+    use prost::Message as _;
+
+    let service = make_service();
+    let unknown = proto::FlowSpecAction::decode(&[0x98, 0x06, 0x01][..]).unwrap();
+    assert!(
+        unknown.action.is_none(),
+        "unknown oneof field decodes unset"
+    );
+    let action = |inner: Action| proto::FlowSpecAction {
+        action: Some(inner),
+    };
+    for (index, actions) in [
+        (0, vec![proto::FlowSpecAction { action: None }]),
+        (
+            1,
+            vec![action(rate(100.0)), proto::FlowSpecAction { action: None }],
+        ),
+        (
+            2,
+            vec![action(rate(100.0)), action(rate_packets(5.0)), unknown],
+        ),
+    ] {
+        let request = proto::AddFlowSpecRequest {
+            actions,
+            ..flowspec_request(vec![])
+        };
+        reject_add_modes(&service, &request).await;
+        let error = build_injected_flowspec(request).unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+        assert!(
+            error.message().contains(&format!("actions[{index}]")),
+            "{error}"
+        );
+    }
+
+    let route = build_injected_flowspec(flowspec_request(vec![])).unwrap();
+    assert!(
+        !route
+            .attributes
+            .iter()
+            .any(|attr| matches!(attr, PathAttribute::ExtendedCommunities(_))),
+        "an empty actions list stays allowed and adds no action community"
+    );
+}
+
+#[tokio::test]
 async fn duplicated_flowspec_action_types_are_refused() {
     let service = make_service();
     let marking = |dscp| Action::TrafficMarking(proto::FlowSpecTrafficMarking { dscp });

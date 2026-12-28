@@ -663,6 +663,12 @@ impl PeerManager {
             &classification.unsupported_sections,
             &classification.restart_required_sections,
         );
+        human_text.push_str(&crate::config::policy_definition_plan_note(
+            operational_diff,
+            &classification.supported_sections,
+            &classification.unsupported_sections,
+            &classification.restart_required_sections,
+        ));
         human_text.push_str(&crate::config::mixed_transaction_note(
             operational_diff,
             &classification.unsupported_sections,
