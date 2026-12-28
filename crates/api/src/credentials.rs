@@ -391,8 +391,7 @@ struct Files<'a> {
 }
 
 impl Files<'_> {
-    /// Names the token setting; TLS files have settings of their own.
-    fn token_location(&self) -> String {
+    fn location(&self) -> String {
         match self.field {
             Some(field) => format!("listener {} ({field})", self.index),
             None => format!("listener {}", self.index),
@@ -407,7 +406,7 @@ impl Files<'_> {
     ) -> Result<Zeroizing<Vec<u8>>, String> {
         let mut bytes = Zeroizing::new(Vec::new());
         let warning = read_credential(path, label, kind, self.daemon, &mut bytes)
-            .map_err(|e| format!("listener {}: {e}", self.index))?;
+            .map_err(|e| format!("{}: {e}", self.location()))?;
         if let Some(warning) = warning {
             self.warnings
                 .push(format!("listener {}: {warning}", self.index));
@@ -431,16 +430,18 @@ fn stage_listener(
             let token = bearer_token_text(&raw).map_err(|error| match error {
                 BearerTokenTextError::Empty => format!(
                     "{}: token file {name:?} is empty",
-                    files.token_location(),
+                    files.location(),
                 ),
                 BearerTokenTextError::NotCarryable => format!(
                     "{}: invalid token file {name:?}: the token must be one line of printable ASCII",
-                    files.token_location(),
+                    files.location(),
                 ),
             })?;
             Ok::<_, String>(BearerAuthSecret::from_token(token))
         })
         .transpose()?;
+    // The field names the token setting; TLS files have settings of their own.
+    files.field = None;
     let tls = source
         .tls
         .as_ref()
@@ -861,6 +862,40 @@ mod tests {
             expiry_metrics(&registry)["server_leaf"],
             new_expiry.server_leaf.unwrap()
         );
+    }
+
+    /// An unreadable token file names the token setting; an unreadable
+    /// certificate of the same listener does not.
+    #[test]
+    fn only_token_file_errors_name_the_token_setting() {
+        let token = token_file("secret\n");
+        let missing = token.path().with_extension("missing");
+        let stage = |token_file: &Path, tls| {
+            CredentialStore::stage_labeled(vec![(
+                Some("grpc_tcp.token_file"),
+                CredentialSource {
+                    token_file: Some(token_file.to_path_buf()),
+                    tls,
+                },
+            )])
+            .unwrap_err()
+        };
+        let error = stage(&missing, None);
+        assert!(
+            error.contains("listener 0 (grpc_tcp.token_file)"),
+            "{error}"
+        );
+        let error = stage(
+            token.path(),
+            Some(TlsSource {
+                cert_file: missing.clone(),
+                key_file: missing.clone(),
+                client_ca_file: missing.clone(),
+                client_crl_file: None,
+            }),
+        );
+        assert!(error.starts_with("listener 0: "), "{error}");
+        assert!(!error.contains("token_file"), "{error}");
     }
 
     /// A file whose text no client can send is refused on load and reload;
