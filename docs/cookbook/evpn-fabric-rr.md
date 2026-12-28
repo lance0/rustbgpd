@@ -214,14 +214,6 @@ neighbor stanza never matches. Recorded in
 [`upstream-findings.md`](../project/upstream-findings.md) and the M82 lab
 fixtures.
 
-**Traffic still fails after a host moves.** On each reflector, check the
-new leaf's Type 2 advertisement and MAC Mobility sequence number, then
-look for a withdrawal under the old leaf's route distinguisher. During
-graceful restart, a leaf can keep a stale path from one reflector while
-learning a fresh path from the other. Test both directions and check the
-leaves' forwarding entries and ARP or Neighbor Discovery traffic: a host
-with an empty neighbor cache may still be waiting for a reply.
-
 **Reflected state survives leaf restarts?** Add GR to the neighbor
 stanzas (`graceful_restart = true` and friends, as in the
 [unicast recipe](route-reflector.md#config)) if your leaves support

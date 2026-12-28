@@ -117,11 +117,11 @@ rg -F -- '--profile' <<<"$("$driver" --help)" >/dev/null || {
   # shellcheck disable=SC2016
   write_probe off-ok '[[ ${*: -1} != --profile ]] || exit 9; printf "profiling off\n"'
   # shellcheck disable=SC2016
-  write_probe on-ok '[[ ${*: -1} == --profile ]] || exit 9; printf "profiling on\n"; printf "x\n" >"$5.folded"'
+  write_probe on-ok '[[ ${*: -1} == --profile ]] || exit 9; printf "profiling on\n"; printf "x\n" >"$6.folded"'
   # shellcheck disable=SC2016
   write_probe on-no-folded 'printf "profiling on\n"'
   # shellcheck disable=SC2016
-  write_probe folded-without-flag 'printf "profiling off\n"; printf "x\n" >"$5.folded"'
+  write_probe folded-without-flag 'printf "profiling off\n"; printf "x\n" >"$6.folded"'
   write_probe silent ':'
   write_probe failing 'exit 1'
 
@@ -273,18 +273,18 @@ binary.chmod(0o755)
                     assert args == ['build', '--profile', profile, '--locked', '--jobs', '1', '--manifest-path', 'bench/scale/rrharness/Cargo.toml'], args
                     assert f'command=cargo build --profile {profile} --locked' in (logs / f'{side}.log').read_text()
                     rf = (Path(env[f'{side}_target']) / 'rustflags.txt').read_text()
+                    assert '-C llvm-args=-align-all-functions=6' in rf, (side, rf)
                     if mode == 'on':
                         assert '-C force-frame-pointers=yes' in rf, (side, rf)
                     else:
                         assert '-C force-frame-pointers=yes' not in rf, (side, rf)
             # When CARGO_ENCODED_RUSTFLAGS is set (even empty), cargo ignores
-            # RUSTFLAGS, so --profile must append using the 0x1f separator.
+            # RUSTFLAGS, so the driver must append using the 0x1f separator.
             sep = '\x1f'
-            for initial, expected_on in [
-                ('', f'-C{sep}force-frame-pointers=yes'),
-                (f'-C{sep}target-cpu=native', f'-C{sep}target-cpu=native{sep}-C{sep}force-frame-pointers=yes'),
-            ]:
-                for mode, expected_val in [('off', initial), ('on', expected_on)]:
+            align = f'-C{sep}llvm-args=-align-all-functions=6'
+            frames = f'{sep}-C{sep}force-frame-pointers=yes'
+            for initial, prefix in [('', ''), (f'-C{sep}target-cpu=native', f'-C{sep}target-cpu=native{sep}')]:
+                for mode, expected_val in [('off', prefix + align), ('on', prefix + align + frames)]:
                     run_env = env | {'profiling': mode, 'CARGO_ENCODED_RUSTFLAGS': initial}
                     result = subprocess.run(['bash', '-eu', '-c', program + '\nprintf "%s\\n" "$base_binary" "$head_binary"'], env=run_env, text=True, capture_output=True)
                     assert result.returncode == 0, result.stderr
@@ -295,7 +295,7 @@ binary.chmod(0o755)
                         assert enc == expected_val, (mode, initial, side, enc)
 
 probe(build)
-for old, new in [('base_profile=scale', 'base_profile=release'), ('[[ ! -f $base_tree/bench/scale/Cargo.toml ]] || base_profile=release', 'true'), ('cargo build --profile "$profile" --locked', 'cargo build --profile "$profile"'), ('base_binary="$base_target/$base_profile/rrharness"', 'base_binary="$base_target/release/rrharness"')]:
+for old, new in [('base_profile=scale', 'base_profile=release'), ('[[ ! -f $base_tree/bench/scale/Cargo.toml ]] || base_profile=release', 'true'), ('cargo build --profile "$profile" --locked', 'cargo build --profile "$profile"'), ("flags='-C llvm-args=-align-all-functions=6'", "flags='-C debuginfo=1'"), ('base_binary="$base_target/$base_profile/rrharness"', 'base_binary="$base_target/release/rrharness"')]:
     assert old in build, old
     try:
         probe(build.replace(old, new, 1))
