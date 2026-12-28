@@ -1184,8 +1184,8 @@ class PrimerContractTests(unittest.TestCase):
                 )
             with self.subTest(workflow=name, seam="cap raised"):
                 self.assert_red(
-                    f"{name}:classify_changes must keep timeout-minutes: 1",
-                    (workflow, "    timeout-minutes: 1\n", "    timeout-minutes: 2\n"),
+                    f"{name}:classify_changes must keep timeout-minutes: 3",
+                    (workflow, "    timeout-minutes: 3\n", "    timeout-minutes: 4\n"),
                 )
 
     def run_aggregate(self, workflow, run_labs, results):
