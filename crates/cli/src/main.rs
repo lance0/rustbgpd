@@ -311,7 +311,8 @@ const ROOT_EXAMPLES: &str = "Examples:
   rbgp config plan config.toml";
 
 const NEIGHBOR_EXAMPLES: &str = "Examples:
-  # List peers, with optional summary columns
+  # Tx Pfx counts only IPv4 and IPv6 unicast paths.
+  # For EVPN exports use: rbgp evpn advertised 192.0.2.1
   rbgp neighbor --wide
   # Inspect one peer; an IPv6 link-local peer always needs its interface
   rbgp neighbor 192.0.2.1

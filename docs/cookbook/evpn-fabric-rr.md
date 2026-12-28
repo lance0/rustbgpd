@@ -106,7 +106,8 @@ action, exceeding the limit tears the session down; see the
 
 ```console
 $ export RUSTBGPD_ADDR=unix:///var/lib/rustbgpd/grpc.sock
-$ rbgp neighbor                      # every leaf Established, l2vpn_evpn negotiated
+$ rbgp neighbor                      # every leaf Established
+$ rbgp neighbor 10.0.0.1             # Negotiated Families includes l2vpn_evpn
 $ rbgp evpn                          # selected EVPN best routes
 $ rbgp evpn --route-type 2           # MAC/IP advertisements only
 $ rbgp evpn --route-type 3           # IMET (BUM flooding) entries
@@ -114,6 +115,11 @@ $ rbgp evpn --rd 65000:100           # one EVI's view
 $ rbgp evpn --neighbor 10.0.0.1      # best routes from leaf-01
 $ rbgp evpn received 10.0.0.1        # accepted routes, including non-winners
 ```
+
+`Tx Pfx` (`prefixes_sent` in JSON) counts IPv4 and IPv6 unicast paths
+only. Zero is normal on an EVPN-only reflector. Check committed exports
+with `rbgp evpn advertised 10.0.0.2 --route-type 2` and monitor
+`bgp_rib_adj_out_prefixes{family="l2vpn_evpn"}` per leaf.
 
 Expected shape: one row per (RD, route-type, key) with the originating
 peer; after two leaves come up with the same L2VNI you should see each
@@ -227,3 +233,16 @@ stanzas (`graceful_restart = true` and friends, as in the
 [unicast recipe](route-reflector.md#config)) if your leaves support
 GR for EVPN; without it, a leaf bounce withdraws its routes
 fabric-wide and they re-learn on re-establish.
+
+## Maintenance
+
+Before [restarting one reflector](rr-pair-day2.md#draining-an-rr-for-maintenance),
+check on each leaf that the other reflector supplies the expected EVPN
+paths. After the restart, verify both copies again before touching the twin.
+`prepare-restart` requests route retention, not a traffic drain.
+
+For **leaf** maintenance, withdraw the affected routes at the leaf and
+verify their removal on the other leaves before shutting it down. With
+graceful restart negotiated for EVPN, a disconnected leaf's stale MAC and
+IMET routes can remain on both reflectors and their clients. `rbgp evpn es
+drain` acts on a local Ethernet Segment, not a reflector client.
