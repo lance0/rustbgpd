@@ -3385,7 +3385,7 @@ fn generated_header(kind: &str, fingerprint: &str) -> String {
     )
 }
 
-fn toml_escape(s: &str) -> String {
+pub(crate) fn toml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {

@@ -326,6 +326,7 @@ EXPECTED_SEED_SHA256 = {
     "crates/cli/fuzz/seeds/import_gobgp/structured-base-2": "0fc82a79186af07400db9c0478ddba3923cc5597c38be5498ce59a9faf9b4bc8",
     "crates/cli/fuzz/seeds/import_gobgp/structured-base-3": "f8403611e5c6743612ee04ec5a6f729063c5aeddc7be7129115cbf9450bf6199",
     "crates/cli/fuzz/seeds/import_gobgp/structured-base-4": "ce415c9ce3ecd914f39cbb7cc67a644610ded60b1ce47aeffb1730a1085ed53b",
+    "crates/cli/fuzz/seeds/render_exchange/del-in-password-config": "7acb378c59b5f681b7ba6570ef23fbcaf2d90d836933898b53823de1295ba1be",
     "crates/cli/fuzz/seeds/render_exchange/raw-context-healthy.yml": "be47abaf21d8b1508ecd9596d00472fd1ee48100bd5769104f28d20854546fdb",
     "crates/cli/fuzz/seeds/render_exchange/raw-ixp-v1.json": "6c92a57ed7ddbaee0e397ec455048d09c76f6eab37c1f5efd70d05f69f720519",
     "crates/cli/fuzz/seeds/render_exchange/raw-ixp-v2-ui-filters.json": "eed8edcad3eb1a46e33c08b7b36f5f15c48d85d0cd6c748e15e6807f3d09a419",
