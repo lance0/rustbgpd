@@ -55,12 +55,12 @@ All but `Settles` are invariants. The fields `dumped`, `barred`, `early`, `hollo
 | Run | Events | Distinct states |
 |---|---|---|
 | `configured-neighbor` | 3, of every kind | 666,204 |
-| `range-member` | 4, of every kind | 505,548 |
+| `range-member` | 4, of every kind | 506,120 |
 | `full-mailbox` | 4: arriving and lost connections, a full RIB mailbox | 3,844,551 |
 | `late-answers` | 4: arriving and lost connections, answers that come too late | 2,109,783 |
 | `configured-neighbor-settles`, `range-member-settles` | as the first two, for `Settles` | the same |
 
-Connecting, OPEN and KEEPALIVE are not events: the neighbor may do them at any time or never. The work that follows an event is not bounded. Up to five sessions exist in one trace, and a settings change happens at most once. The recipe fails if any action is never taken. Two more runs passed: a range member through 5 events of every kind (6,348,794 states), and a configured neighbor through 4 of arriving connections, disable, enable, settings changes and crashes (5,309,048).
+Connecting, OPEN and KEEPALIVE are not events: the neighbor may do them at any time or never. The work that follows an event is not bounded. Up to five sessions exist in one trace, and a settings change happens at most once. The recipe fails if any action is never taken. Two more runs passed: a range member through 5 events of every kind (6,320,558 states), and a configured neighbor through 4 of arriving connections, disable, enable, settings changes and crashes (5,309,048).
 
 ## Seeded defects
 
@@ -109,7 +109,7 @@ TLC checks the model, not the Rust code. This table was made by hand from readin
 | `EndPrimary` | `retire_primary_for_promotion`, `promote_pending_inbound_handle` |
 | `Join`, `Release` | `finish_inbound_promotion`; `commit_collision_promotion`; `Inherit` is `inherit_rib_registration` and `inherit_retained_connection` |
 | `Quiesce` | `quiesce_retiring_session` |
-| `Learn` | `learn_remote_asn` |
+| `Learn` | `learn_remote_asn`; `handle_inbound` and the OPEN of the primary call it before the candidate is spawned or judged |
 | `Remove`, `Retain` | `prepare_dynamic_notification_retirement`; `retain_dynamic_identity`, `resume_retained_dynamic` |
 | `NoAnswer`, `ReleaseLost` | the timeouts of those calls, and a refusal while the session's own messages wait for a full RIB mailbox |
 | `Disable`, `Enable` | `disable_peer`, `enable_peer` |
@@ -133,7 +133,7 @@ Manager functions are in `src/peer_manager`, session functions in `crates/transp
 - Real time. The manager's calls wait up to 500 ms, a candidate for its verdict 10 s; the model lets each end early at any point. Our own connection keeps its claim for 5 s without an answer; in the model that time may be over at any point.
 - What decides a collision between one connection from each side. The comparison of BGP Identifiers and AS numbers is one unknown that stays the same; the [session model](../fsm/README.md) covers the exchange itself.
 - Families, End-of-RIB per family and long-lived retention: see the [graceful restart model](../gr/README.md). The neighbor here has one table, announced once for each session.
-- Which AS number gets which RIB identity. A range member that comes back with another AS number may lose its old routes in either way.
+- Which AS number gets which RIB identity. A range member that comes back with another AS number may lose its old routes in either way. The manager closes a connection from another AS that shares the retained identity (`shares_another_as_identity`), and releases that identity if the connection has established; in the model it stays. The manager also closes a candidate that would resume an identity which another AS's OPEN has released.
 - Reasons to refuse a connection other than a disabled neighbor: BFD, prefix limits, reconnect backoff, authentication, dampening and the dynamic neighbor limit. The [run-state model](../neighbor-run-state/README.md) has the first two for a configured neighbor.
 - Config transactions and the undo of a failed reload, and more than one settings change. Commands wait until the manager is done with a connection or a notice, as they do in the daemon.
 - Neighbors configured by interface only, and other neighbors.

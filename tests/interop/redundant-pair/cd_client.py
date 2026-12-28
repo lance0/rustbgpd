@@ -12,6 +12,7 @@ import grpc
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'proto'))
 pb, rpc = grpc.protos_and_services('rustbgpd.proto')
 LOCAL = '0.0.0.0'
+LEASE = 300  # seconds; without a write for that long the daemon withdraws the rules
 BLACKHOLE = 65535 << 16 | 666
 
 
@@ -58,6 +59,7 @@ class Client:
         self.file = out / f'wanted-{slot}.json'
         self.owner = 'mitigation-' + slot
         self.channel = None
+        self.renew_at = time.monotonic() + LEASE / 3
         self.calls = (out / f'calls-{slot}.jsonl').open('a', buffering=1)
 
     def record(self, **fields):
@@ -149,7 +151,7 @@ class Client:
 
     def mutate(self, key, value, expected, cut=False):
         kind, cidr = key.split()
-        lease = pb.InjectionLease(owner=self.owner, lease_seconds=300)
+        lease = pb.InjectionLease(owner=self.owner, lease_seconds=LEASE)
         delete = dict(owner=self.owner, allow_missing=True)
         if kind == 'fs':
             fields = dict(afi_safi=4 if ':' in cidr else 3, components=[dict(type=1, prefix=cidr)])
@@ -181,6 +183,13 @@ class Client:
             assert outcome == expected, (key, reply, expected)
         return start
 
+    def renew(self):
+        reply = self.call(self.service.RenewLease, pb.RenewLeaseRequest(
+            owner=self.owner, generation=self.generation, lease_seconds=LEASE))
+        self.adopt(reply.generation)
+        self.renew_at = time.monotonic() + LEASE / 3
+        self.record(renewed=reply.lease_remaining_ms)
+
     def reconcile(self, wanted=None, *, stop=0, cut=0, duplicate=''):
         if wanted is not None:
             temp = self.file.with_suffix('.tmp')
@@ -211,6 +220,9 @@ class Client:
             if actual != wanted:
                 return [peer, actual, wanted]
         assert not self.failure, self.failure
+        # Every group checks both owners, so this runs well inside the lease.
+        if time.monotonic() >= self.renew_at:
+            self.renew()
         if self.blackholes != {k for k in wanted if k.startswith('bh ')} or self.sessions != dict.fromkeys(peers, True):
             return ['stream', sorted(self.blackholes), self.sessions]
         return None

@@ -102,6 +102,9 @@ struct DynamicRetirement {
     /// The primary's RIB registration, final once its task is joined. A
     /// retained neighbor's reconnect inherits it.
     registration: rustbgpd_transport::handle::RibRegistrationState,
+    /// The primary was another AS on the retained identity
+    /// ([`PeerManager::shares_another_as_identity`]).
+    other_as: bool,
 }
 
 struct SettledNotificationRetirement {
@@ -1344,10 +1347,21 @@ impl PeerManager {
                 {
                     return;
                 }
-                if let Some(pending) = self
-                    .peers
-                    .get(&peer_key)
-                    .and_then(|m| m.pending_inbound.as_ref())
+                let is_primary = |mgr: &Self| {
+                    mgr.peers
+                        .get(&peer_key)
+                        .is_some_and(|m| m.session_id() == session_id)
+                };
+                let shares_identity = |mgr: &Self| {
+                    is_primary(mgr) && mgr.shares_another_as_identity(&peer_key, peer_asn)
+                };
+                // A session on another AS's identity gets no verdict: one that
+                // retires it would retain that identity for this AS.
+                if !shares_identity(self)
+                    && let Some(pending) = self
+                        .peers
+                        .get(&peer_key)
+                        .and_then(|m| m.pending_inbound.as_ref())
                 {
                     // Only the OPEN of a candidate accepted while the
                     // primary was an Established Graceful Restart session
@@ -1355,6 +1369,11 @@ impl PeerManager {
                     let candidate_open = pending.session_id == session_id;
                     let graceful_restart =
                         graceful_restart && pending.restart_reconnect && candidate_open;
+                    // Before the verdict, which can retire this session: what
+                    // is retained for it belongs to this AS.
+                    if !candidate_open {
+                        self.learn_remote_asn(&peer_key, peer_asn);
+                    }
                     super::boxed(|| {
                         self.resolve_collision(
                             peer_key.clone(),
@@ -1369,13 +1388,45 @@ impl PeerManager {
                 // The session whose OPEN this is, if it is the primary now: a
                 // collision winner promoted just above takes the retention
                 // handoff too; a loser never does.
-                if self
-                    .peers
-                    .get(&peer_key)
-                    .is_some_and(|m| m.session_id() == session_id)
-                {
+                if shares_identity(self) {
+                    // The session of a disabled member is ending, and the
+                    // member stays.
+                    if self.peers.get(&peer_key).is_some_and(|m| m.enabled)
+                        && self
+                            .hold_for_owned_walk(SessionNotification::OpenReceived {
+                                session_id,
+                                role,
+                                peer_addr,
+                                remote_router_id,
+                                peer_asn,
+                                graceful_restart,
+                            })
+                            .is_some()
+                    {
+                        info!(peer = %peer_key, peer_asn, "a connection from another AS shares the retained identity: closing it");
+                        // If it never established, the last session's
+                        // retention waits on.
+                        retirements
+                            .extend(self.prepare_dynamic_notification_retirement(&peer_key, true));
+                    }
+                } else if is_primary(self) {
+                    if self.retained_dynamic_open_from(&peer_key, peer_asn)
+                        && let Some(pending) = self
+                            .peers
+                            .get_mut(&peer_key)
+                            .and_then(|m| m.pending_inbound.take())
+                    {
+                        // It would resume the identity just released.
+                        self.queue_notification_retirement(
+                            &peer_key,
+                            pending.session_id,
+                            pending.handle,
+                            "candidate for a released identity",
+                            true,
+                            retirements,
+                        );
+                    }
                     self.learn_remote_asn(&peer_key, peer_asn);
-                    self.retained_dynamic_open_from(&peer_key, peer_asn);
                 }
             }
             SessionNotification::BackToIdle {
@@ -1448,7 +1499,7 @@ impl PeerManager {
                             .get(&peer_key)
                             .is_some_and(|m| m.session_id() == session_id)
                         && let Some(retirement) =
-                            self.prepare_dynamic_notification_retirement(&peer_key)
+                            self.prepare_dynamic_notification_retirement(&peer_key, false)
                     {
                         retirements.push(retirement);
                     }
@@ -1744,6 +1795,7 @@ impl PeerManager {
     fn prepare_dynamic_notification_retirement(
         &mut self,
         peer: &PeerKey,
+        other_as: bool,
     ) -> Option<NotificationRetirement> {
         self.dead_letter_pending_for(peer.address);
         let managed = self.peers.remove(peer)?;
@@ -1770,7 +1822,7 @@ impl PeerManager {
             id: primary_id,
             handle: primary,
             context: "BackToIdle dynamic primary",
-            collision_dump: false,
+            collision_dump: other_as,
         });
         for session in &sessions {
             self.retiring_sessions.insert(session.id, peer.clone());
@@ -1786,6 +1838,7 @@ impl PeerManager {
                 primary_id,
                 import_claim_predates_change,
                 registration,
+                other_as,
             })),
         })
     }
@@ -1803,8 +1856,12 @@ impl PeerManager {
             primary_id,
             import_claim_predates_change,
             registration,
+            other_as,
         } = retirement;
         let peer_addr = peer_key.address;
+        // Once another AS has registered on the retained identity, the RIB may
+        // hold its routes there: neither speaker resumes it.
+        let spoiled = other_as && (end_retention.established || superseded == Some(primary_id));
         if barrier_failed {
             tracing::error!(peer = %peer_addr, "dynamic dampening retirement barrier unanswered; retaining disabled peer");
             self.dampening_control_failed = true;
@@ -1848,17 +1905,19 @@ impl PeerManager {
             self.seed_peer_truth_metrics(peer_key, false);
             self.publish_peer_info_metric(peer_key);
             info!(peer = %peer_addr, "retained dynamic peer disabled after terminal block or failed RIB retirement fence");
-        } else if self.resume_retained_dynamic(peer_key, end_retention) {
+        } else if !spoiled && self.resume_retained_dynamic(peer_key, end_retention) {
             // A reconnect that never reached Established: the
             // retention it waited on stands, unchanged.
-        } else if self.retain_dynamic_identity(
-            peer_key,
-            &mut managed,
-            superseded,
-            end_retention,
-            (registration, primary_id),
-            import_claim_predates_change,
-        ) {
+        } else if !spoiled
+            && self.retain_dynamic_identity(
+                peer_key,
+                &mut managed,
+                superseded,
+                end_retention,
+                (registration, primary_id),
+                import_claim_predates_change,
+            )
+        {
             // Graceful restart may still hold routes on either
             // side: the RIB's for the peer, or the peer's of
             // ours. Its identity stays until both lapse, so a
@@ -1866,6 +1925,7 @@ impl PeerManager {
         } else {
             // Producer joins and the required RIB fence found
             // no terminal block, so auto-removal is authoritative.
+            self.remove_retained_dynamic(peer_key);
             self.dynamic_peer_count = self.dynamic_peer_count.saturating_sub(1);
             self.refresh_dynamic_neighbor_capacity_metrics();
             self.reap_deleted_peer_metric_series_for_key(peer_key);
@@ -1924,7 +1984,7 @@ impl PeerManager {
 
     /// Record the AS in the OPEN of `peer_key`'s session. A collision
     /// candidate's counts only once it is that session.
-    fn learn_remote_asn(&mut self, peer_key: &PeerKey, peer_asn: u32) {
+    pub(super) fn learn_remote_asn(&mut self, peer_key: &PeerKey, peer_asn: u32) {
         let Some(managed) = self.peers.get_mut(peer_key).filter(|_| peer_asn != 0) else {
             return;
         };

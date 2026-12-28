@@ -1208,6 +1208,12 @@ impl PeerManager {
                 // connection closes before our OPEN: a NOTIFICATION could
                 // make the peer back off.
                 if self.peers.get(&peer_key).is_some_and(|m| m.is_dynamic) {
+                    // The candidate shares the session's identity, so it is
+                    // bound to the AS of the session's OPEN, also when that
+                    // notice still waits here.
+                    if let Some(asn) = current_state.as_ref().and_then(|state| state.peer_asn) {
+                        self.learn_remote_asn(&peer_key, asn);
+                    }
                     if !self.admit_dynamic_accept(peer_ip) {
                         return;
                     }
