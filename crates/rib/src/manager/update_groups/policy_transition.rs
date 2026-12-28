@@ -1773,11 +1773,10 @@ impl RibManager {
     }
 
     /// Whether a source/destination group pair qualifies for the shared
-    /// batched authoritative transition: unicast-only on both sides and
-    /// differing only in export-chain content (the clean transition's
-    /// narrow shape, checked on the interned keys). The keys leave EVPN,
-    /// labeled, `FlowSpec` and BGP-LS out, so each mover must also pass
-    /// [`Self::shared_policy_transition_member_ready`].
+    /// batched authoritative transition. The keys leave EVPN, labeled,
+    /// `FlowSpec` and BGP-LS out, so each mover must also pass
+    /// [`Self::policy_transition_member_ready`]. That also refuses VPN
+    /// outside a completed cold reload, which alone reserves its difference.
     pub(in crate::manager) fn batched_transition_keys_qualify(
         &self,
         source: usize,
@@ -1789,8 +1788,7 @@ impl RibManager {
         ) else {
             return false;
         };
-        source_key.is_unicast_only()
-            && destination_key.is_unicast_only()
+        (source_key.is_unicast_only() || source_key.mixed_vpn_reload())
             && !self
                 .group_ribs
                 .get(&source)
@@ -1905,9 +1903,28 @@ impl RibManager {
         let Some(families) = self.peer_sendable_families.get(&peer) else {
             return false;
         };
+        let vpn = paged_reload && families.iter().any(|f| f.1 == Safi::MplsVpn);
+        if vpn
+            && (self.owing(peer).is_some()
+                || self.force_outbound_peers.contains(&peer)
+                || self.peer_unexportable.contains_key(&peer)
+                // A hold ends with its last page, after the release.
+                || self.held_policy_mask(peer) != 0
+                || families.iter().any(|&f| {
+                    self.selection_deferral
+                        .as_ref()
+                        .is_some_and(|s| s.may_hold_family(f))
+                }))
+        {
+            return false;
+        }
+        let rtc = crate::route::RtcRibRouteKey::afi_safi();
         let mut flowspec = false;
         for &family in families {
-            if paged_reload && crate::manager::EXEMPT_FLOWSPEC.contains(&family) {
+            if vpn && (family.1 == Safi::MplsVpn || family == rtc) {
+                continue;
+            }
+            if !vpn && paged_reload && crate::manager::EXEMPT_FLOWSPEC.contains(&family) {
                 flowspec = true;
                 continue;
             }
@@ -1938,7 +1955,7 @@ impl RibManager {
                     && rib.bgpls_len() == 0
                     && rib.vpn_len() == 0
                     && rib.labeled_len() == 0
-                    && rib.rtc_len() == 0
+                    && (vpn || rib.rtc_len() == 0)
             })
     }
 

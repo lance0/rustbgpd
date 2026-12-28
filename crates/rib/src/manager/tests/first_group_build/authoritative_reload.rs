@@ -5,6 +5,8 @@ mod flowspec_work;
 mod grouped_limit_work;
 mod hold_work;
 mod memo_capacity;
+mod mixed_histories;
+mod mixed_work;
 mod timer_order;
 
 use std::future::{Future, poll_fn};
@@ -238,6 +240,256 @@ fn command(target: &PolicyChain, restore: bool, members: u8) -> (RibUpdate, Repl
             },
             Reply::Forward(rx),
         )
+    }
+}
+
+#[test]
+fn mixed_reload_refusal_keeps_both_families_on_old_until_retry() {
+    use crate::manager::tests::{
+        exportability::MockExactExportEncoder, outbound_prefix_limits::fill_writer,
+    };
+    use crate::update::ExactExportKey;
+
+    for reject in [false, true] {
+        let (mut manager, _tx, _) = fixture(4);
+        manager.cluster_id = Some(OTHER);
+        let peer = receiver(1);
+        let encoder = MockExactExportEncoder::accepting(1);
+        manager.handle_update(RibUpdate::SetPeerExportEncoder {
+            peer,
+            session_id: 1,
+            encoder: encoder.clone(),
+        });
+        let families = [DUAL[0], (Afi::Ipv4, Safi::MplsVpn)];
+        let mut refused = join(&mut manager, peer, 1, &families);
+        let mut ready = join(&mut manager, receiver(2), 1, &families);
+        let row = make_vpn_rib_route(SOURCE, 1, 100, 120);
+        manager.handle_update(RibUpdate::VpnRoutesReceived {
+            peer: peer_v4(SOURCE),
+            session_id: 0,
+            announced: vec![row.clone()],
+            withdrawn: vec![],
+        });
+        drain_route_chunks(&mut manager);
+        for feed in [&mut refused, &mut ready] {
+            while feed.try_recv().is_ok() {}
+        }
+        let old = manager.vpn_grouped_member_of(peer).unwrap();
+        let next = community_chain(NEW);
+        let (op, Reply::Forward(mut reply)) = command(&next, false, 2) else {
+            unreachable!()
+        };
+        manager.handle_update(op);
+        assert!(manager.accepted_reload_build());
+        let permits = if reject {
+            encoder.set_profile(2, [ExactExportKey::Vpn(row.key())]);
+            Vec::new()
+        } else {
+            let mut permits = fill_writer(&manager, peer);
+            drop(permits.pop().unwrap());
+            permits
+        };
+        for _ in 0..64 {
+            if !manager.accepted_reload_build() {
+                break;
+            }
+            manager.advance_first_group_build();
+        }
+        assert_eq!(reply.try_recv().unwrap().unwrap(), [peer]);
+        assert_eq!(manager.vpn_grouped_member_of(peer), Some(old));
+        assert!(manager.export_policy_for(peer).is_none());
+        assert!(refused.is_empty());
+        assert_eq!(ready.try_recv().unwrap().announce.len(), 4);
+        let vpn = ready.try_recv().unwrap();
+        assert_eq!(vpn.vpn_announce.len(), 1);
+        assert!(vpn.vpn_announce[0].communities().contains(&NEW));
+        assert!(ready.is_empty());
+
+        drop(permits);
+        encoder.set_profile(3, []);
+        manager
+            .apply_paced_export_policies(
+                vec![PeerExportPolicyReplacement {
+                    peer,
+                    export_policy: Some(next),
+                    original_registration: None,
+                }],
+                None,
+                false,
+            )
+            .unwrap();
+        let mut sent = (0, 0);
+        while let Ok(update) = refused.try_recv().map(delivered) {
+            assert_eq!(update.vpn_withdraw, []);
+            assert_eq!(update.unicast_withdrawals().count(), 0);
+            assert!(
+                update
+                    .announce
+                    .iter()
+                    .all(|r| r.communities().contains(&NEW))
+            );
+            assert!(
+                update
+                    .vpn_announce
+                    .iter()
+                    .all(|r| r.communities().contains(&NEW))
+            );
+            sent.0 += update.announce.len();
+            sent.1 += update.vpn_announce.len();
+        }
+        assert_eq!(sent, (4, 1));
+        assert_eq!(
+            manager.vpn_grouped_member_of(peer),
+            manager.vpn_grouped_member_of(receiver(2))
+        );
+        assert!(ready.is_empty());
+    }
+}
+
+#[test]
+fn mixed_reload_excludes_own_vpn_announcements_and_withdrawals() {
+    let (mut manager, _tx, _) = fixture(4);
+    manager.cluster_id = Some(OTHER);
+    let families = [DUAL[0], (Afi::Ipv4, Safi::MplsVpn)];
+    let mut feeds = MOVERS.map(|n| join(&mut manager, receiver(n), 1, &families));
+    let rows = MOVERS.map(|n| {
+        let keep = make_vpn_rib_route(MEMBER(n), n, 100, 100);
+        let deny = make_vpn_rib_route(MEMBER(n), n + 10, 100, 170);
+        manager.handle_update(RibUpdate::VpnRoutesReceived {
+            peer: receiver(n),
+            session_id: 1,
+            announced: vec![keep.clone(), deny.clone()],
+            withdrawn: vec![],
+        });
+        drain_route_chunks(&mut manager);
+        (keep.key(), deny.key())
+    });
+    for feed in &mut feeds {
+        let mut sent = 0;
+        while let Ok(update) = feed.try_recv().map(delivered) {
+            sent += update.vpn_announce.len();
+        }
+        assert_eq!(sent, 2);
+    }
+    let old = manager.vpn_grouped_member_of(receiver(1)).unwrap();
+    let (op, mut reply) = command(&policy(NEW), false, 2);
+    manager.handle_update(op);
+    assert!(manager.accepted_reload_build());
+    while manager.accepted_reload_build() {
+        manager.advance_first_group_build();
+    }
+    assert!(reply.received());
+    assert_eq!(manager.transition_source_retiring(), Some(old));
+    for (feed, (keep, deny)) in feeds.iter_mut().zip(rows.into_iter().rev()) {
+        assert_eq!(feed.try_recv().unwrap().announce.len(), 4);
+        let update = feed.try_recv().unwrap();
+        assert_eq!(update.vpn_withdraw, [deny]);
+        let own = update.announce_source_exclusion.unwrap();
+        let sent: Vec<_> = update
+            .vpn_announce
+            .iter()
+            .filter(|r| r.peer != own)
+            .collect();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].key(), keep);
+        assert!(sent[0].communities().contains(&NEW));
+        assert!(feed.is_empty());
+    }
+    while manager.optional_destination_retirement_active() {
+        manager.advance_optional_destination_retirement();
+    }
+    assert!(!manager.group_ribs.contains_key(&old));
+}
+
+/// Clients with equal interest share one comparison. It must use the
+/// received targets, and count each client's own rows apart by family.
+#[test]
+fn mixed_reload_matches_received_targets_and_counts_each_family() {
+    let (mut manager, _tx, _) = fixture(4);
+    manager.cluster_id = Some(OTHER);
+    let families = [
+        DUAL[0],
+        (Afi::Ipv4, Safi::MplsVpn),
+        (Afi::Ipv6, Safi::MplsVpn),
+        (Afi::Ipv4, Safi::RtConstrain),
+    ];
+    let mut feeds = MOVERS.map(|n| join(&mut manager, receiver(n), 1, &families));
+    for n in MOVERS {
+        manager.handle_update(RibUpdate::RtcRoutesReceived {
+            peer: receiver(n),
+            session_id: 1,
+            announced: vec![make_rtc_rib_route(MEMBER(n), 100, 100)],
+            withdrawn: vec![],
+        });
+        manager.handle_update(RibUpdate::EndOfRib {
+            peer: receiver(n),
+            session_id: 1,
+            afi: Afi::Ipv4,
+            safi: Safi::RtConstrain,
+        });
+    }
+    let row = |peer, at: u8, target, six| {
+        let mut row = make_vpn_rib_route_with_rts(peer, at, vec![rt(target)]);
+        if six {
+            let addr = Ipv6Addr::new(0x2001, 0xdb8, at.into(), 0, 0, 0, 0, 0);
+            row.nlri.prefix = rustbgpd_wire::VpnPrefix::v6(addr, 64).unwrap();
+        }
+        row
+    };
+    let source = [
+        row(SOURCE, 1, 100, false),
+        row(SOURCE, 2, 100, true),
+        row(SOURCE, 3, 100, true),
+        row(SOURCE, 4, 101, false),
+    ];
+    let own = [row(MEMBER(1), 5, 100, true)];
+    for (peer, session_id, rows) in [
+        (peer_v4(SOURCE), 0, source.to_vec()),
+        (receiver(1), 1, own.to_vec()),
+    ] {
+        manager.handle_update(RibUpdate::VpnRoutesReceived {
+            peer,
+            session_id,
+            announced: rows,
+            withdrawn: vec![],
+        });
+    }
+    drain_route_chunks(&mut manager);
+    super::finish(&mut manager);
+    for feed in &mut feeds {
+        while feed.try_recv().is_ok() {}
+    }
+    // Every wanted row leaves with the unwanted target, and the other way
+    // round.
+    let mut swap = deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
+    swap.prefix = None;
+    swap.action = rustbgpd_policy::PolicyAction::Permit;
+    swap.modifications.extended_communities_add = vec![rt(101)];
+    swap.modifications.extended_communities_remove = vec![rt(100)];
+    let target = PolicyChain::new(vec![rustbgpd_policy::Policy {
+        entries: vec![swap],
+        default_action: rustbgpd_policy::PolicyAction::Permit,
+    }]);
+    let (op, mut reply) = command(&target, false, 2);
+    manager.handle_update(op);
+    assert!(manager.accepted_reload_build());
+    while manager.accepted_reload_build() {
+        manager.advance_first_group_build();
+    }
+    assert!(reply.received());
+    for (n, feed, counts) in [(1, 0, [1, 2]), (2, 1, [1, 3])] {
+        let mut sent = 0;
+        while let Ok(update) = feeds[feed].try_recv() {
+            assert_eq!(update.vpn_withdraw, [], "client {n}");
+            let rows = update.vpn_announce.iter();
+            sent += rows.filter(|row| row.peer != receiver(n)).count();
+        }
+        assert_eq!(sent, counts[0] + counts[1], "client {n}: VPN rows");
+        assert_eq!(
+            manager.grouped_vpn_advertised_lens(receiver(n)),
+            Some(counts),
+            "client {n}: VPN counts"
+        );
     }
 }
 

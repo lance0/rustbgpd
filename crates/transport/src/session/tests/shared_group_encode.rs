@@ -3112,6 +3112,42 @@ async fn shared_vpn_withdrawals_and_terminals_keep_order_at_one_slot_capacity() 
     }
 }
 
+/// A policy reload queues one VPN list for all clients. A client that is the
+/// source of some of its rows sends only the others, however it encodes.
+#[tokio::test]
+async fn vpn_rows_of_the_excluded_source_are_not_sent() {
+    let other = make_vpn_rib_route(16);
+    let mut own = make_vpn_rib_route(17);
+    own.nlri.prefix = VpnPrefix::v4(Ipv4Addr::new(10, 0, 2, 0), 24).unwrap();
+    own.peer = PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)));
+    for shared in [false, true] {
+        let mut member = make_test_session(65001, 65002);
+        install_enhanced_refresh_session(&mut member, vec![(Afi::Ipv4, Safi::MplsVpn)], false);
+        let (bulk, mut frames) = mpsc::channel(4);
+        member.writer_bulk_tx = Some(bulk);
+        let update = OutboundRouteUpdate {
+            exact_export_snapshot: Some(member.publish_export_profile()),
+            announce_source_exclusion: Some(own.peer),
+            vpn_announce: vec![own.clone(), other.clone()].into(),
+            shared_group_encode: shared.then(Arc::default),
+            ..OutboundRouteUpdate::default()
+        };
+        if shared {
+            assert!(member.prepare_shared_group(&update).await.is_some());
+        } else {
+            member.test_drain_outbound(update).await;
+        }
+        let parsed = parse_frame(&frames.try_recv().unwrap(), false);
+        let sent = parsed.attributes.iter().find_map(|attr| match attr {
+            PathAttribute::MpReachNlri(mp) => Some(&mp.vpn_announced),
+            _ => None,
+        });
+        assert_eq!(sent.unwrap().len(), 1, "shared {shared}");
+        assert_eq!(sent.unwrap()[0].nlri, other.nlri, "shared {shared}");
+        assert!(frames.try_recv().is_err(), "shared {shared}: own row sent");
+    }
+}
+
 #[tokio::test]
 async fn shared_vpn_profile_mismatch_and_invalid_labels_fall_back() {
     let family = (Afi::Ipv4, Safi::MplsVpn);

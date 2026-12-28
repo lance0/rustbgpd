@@ -4,10 +4,15 @@ use super::{
     should_suppress_ibgp_inner, vpn_route_family, vpn_routes_equal_for_target, warn,
 };
 use crate::PeerId;
+use crate::adj_rib_out::AdjRibOut;
+use crate::fast_hash::{AddrMap, FastMap};
 use crate::loc_rib::vpn_tiebreak_orr;
+use crate::manager::update_groups::{GroupEvalAccumulator, GroupRibOut, rt_passes};
 use crate::route::{VpnRibRoute, VpnRibRouteKey};
-use crate::update::ExactExportKey;
-use rustbgpd_wire::{VpnAddressFamily, VpnRouteKey};
+use crate::update::{ExactExportKey, OutboundRouteUpdate, SharedGroupEncode};
+use rustbgpd_policy::PolicyAction;
+use rustbgpd_wire::{ExtendedCommunity, VpnAddressFamily, VpnRouteKey};
+use std::sync::Arc;
 
 /// The wire AFI/SAFI pair for a VPN RD+prefix identity.
 fn vpn_afi_safi(key: &VpnRouteKey) -> (Afi, Safi) {
@@ -18,7 +23,369 @@ fn vpn_afi_safi(key: &VpnRouteKey) -> (Afi, Safi) {
     (afi, Safi::MplsVpn)
 }
 
+/// The rows of a move that have the same route targets.
+#[derive(Default)]
+struct Targets {
+    rts: Vec<ExtendedCommunity>,
+    /// Rows of the new table per source and family, and its denials.
+    permits: AddrMap<PeerId, [i64; 2]>,
+    denials: GroupEvalAccumulator,
+    announce: Vec<VpnRibRouteKey>,
+    withdraw: Vec<(VpnRibRouteKey, PeerId)>,
+}
+
+/// What clients that want the same rows are sent.
+#[derive(Default)]
+struct View {
+    targets: Vec<usize>,
+    /// Those of `targets` with a row to announce or withdraw.
+    changed: Vec<usize>,
+    total: [i64; 2],
+    own: AddrMap<PeerId, [i64; 2]>,
+    evals: GroupEvalAccumulator,
+    /// Filled for the first client that has room for it.
+    announce: Arc<Vec<VpnRibRoute>>,
+    encode: Arc<SharedGroupEncode>,
+}
+
+#[derive(Default)]
+pub(super) struct Reload {
+    /// Both tables, read once for all clients.
+    targets: Vec<Targets>,
+    views: Vec<View>,
+    /// The view of each received interest.
+    interests: Vec<(Option<crate::manager::RtcMembership>, usize)>,
+    /// The view of each client.
+    members: AddrMap<PeerId, usize>,
+    /// One per encoding and limit.
+    lengths: Vec<Lengths>,
+    /// Memory of the lists of rows, and of the keys of the clients that move.
+    queued_bytes: usize,
+    /// Route target sets that the interests were compared with.
+    compared: usize,
+}
+
+impl Reload {
+    /// Count the withdrawals of a client that moves. A refused one holds none.
+    pub(super) fn count_withdrawals<'a>(
+        &mut self,
+        updates: impl Iterator<Item = &'a OutboundRouteUpdate>,
+    ) {
+        self.queued_bytes += updates
+            .map(|update| std::mem::size_of_val(update.vpn_withdraw.as_slice()))
+            .sum::<usize>();
+    }
+
+    fn view(&self, peer: PeerId) -> Option<&View> {
+        Some(&self.views[*self.members.get(&peer)?])
+    }
+
+    fn changed(&self, peer: PeerId) -> impl Iterator<Item = &Targets> {
+        let view = self.view(peer).into_iter();
+        view.flat_map(|view| view.changed.iter().map(|&i| &self.targets[i]))
+    }
+
+    /// Advertised rows per family, for a client with a route target filter.
+    /// Either all clients of a group have one or none.
+    pub(super) fn counts(&self, peer: PeerId) -> Option<[i64; 2]> {
+        self.interests.first()?.0.as_ref()?;
+        let view = self.view(peer)?;
+        let [v4, v6] = view.own.get(&peer).copied().unwrap_or_default();
+        Some([view.total[0] - v4, view.total[1] - v6])
+    }
+
+    pub(super) fn evals(&self, peer: PeerId) -> Option<&GroupEvalAccumulator> {
+        Some(&self.view(peer)?.evals)
+    }
+
+    pub(super) fn announces(&self, peer: PeerId) -> bool {
+        self.changed(peer).any(|t| !t.announce.is_empty())
+    }
+
+    /// Whether the staged comparison has something for `peer`. Its own
+    /// withdrawals are not sent.
+    pub(super) fn sends(&self, peer: PeerId) -> bool {
+        self.announces(peer) || self.withdrawn(peer).next().is_some()
+    }
+
+    fn withdrawn(&self, peer: PeerId) -> impl Iterator<Item = &VpnRibRouteKey> {
+        let rows = self.changed(peer).flat_map(|t| &t.withdraw);
+        rows.filter(move |(_, source)| *source != peer)
+            .map(|(key, _)| key)
+    }
+}
+
+/// The message lengths of a VPN table in one encoding.
+struct Lengths {
+    encoder: Arc<dyn crate::update::ExactExportSnapshot>,
+    /// Of the rows that `encoder` accepts.
+    longest: Option<usize>,
+    /// Another client may not want these rows, or may have a higher limit.
+    refused: Vec<VpnRibRoute>,
+}
+
+impl Lengths {
+    fn measure(
+        peer: PeerId,
+        table: &AdjRibOut,
+        encoder: &Arc<dyn crate::update::ExactExportSnapshot>,
+        checkpoint: &mut dyn FnMut(),
+    ) -> Self {
+        let candidates: Vec<_> = table
+            .iter_vpn()
+            .inspect(|_| checkpoint())
+            .map(crate::update::ExactExportCandidate::Vpn)
+            .collect();
+        let (results, _) = super::probe_exact_export_announcements(
+            peer,
+            encoder.as_ref(),
+            &candidates,
+            checkpoint,
+        );
+        let mut lengths = Self {
+            encoder: Arc::clone(encoder),
+            longest: None,
+            refused: Vec::new(),
+        };
+        for (row, result) in table.iter_vpn().zip(results) {
+            checkpoint();
+            match result {
+                Ok(fits) => lengths.longest = lengths.longest.max(Some(fits.encoded_len)),
+                Err(_) => lengths.refused.push(row.clone()),
+            }
+        }
+        lengths
+    }
+}
+
+/// Whether the clients of `old` that want `row` have it as it is. The route
+/// targets are those that the source sent, so a policy does not change them.
+fn holds_vpn(old: &GroupRibOut, row: &VpnRibRoute) -> bool {
+    old.table
+        .get_vpn(&row.key())
+        .is_some_and(|prior| vpn_routes_equal_for_target(prior, row, false))
+}
+
+/// The most route target sets that one step compares with interests. With
+/// one set per VPN route, 100,000 routes leave room for 64 interests. Those
+/// of clients that then stay out of the step for want of room count too.
+const MAX_COMPARED_TARGETS: usize = 6_400_000;
+
+#[cfg(test)]
+thread_local! {
+    /// Lets a test reach the limit with small tables.
+    pub(in crate::manager) static TEST_MAX_COMPARED_TARGETS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(MAX_COMPARED_TARGETS) };
+}
+
+fn max_compared_targets() -> usize {
+    #[cfg(test)]
+    return TEST_MAX_COMPARED_TARGETS.get();
+    #[cfg(not(test))]
+    MAX_COMPARED_TARGETS
+}
+
 impl RibManager {
+    /// Read both tables once, and sort their rows by route targets. The policy
+    /// can change attributes or deny a winner, not replace its source.
+    fn compare_reload_vpn<'a>(&self, old: &'a GroupRibOut, new: &'a GroupRibOut) -> Vec<Targets> {
+        let mut all: Vec<Targets> = Vec::new();
+        let mut index = FastMap::<&[ExtendedCommunity], usize>::default();
+        let mut at = |all: &mut Vec<Targets>, rts: &'a [ExtendedCommunity]| {
+            self.replacement_checkpoint(false);
+            let rts = if new.rtc_negotiated() { rts } else { &[] };
+            index.get(rts).copied().unwrap_or_else(|| {
+                index.insert(rts, all.len());
+                all.push(Targets {
+                    rts: rts.to_vec(),
+                    ..Targets::default()
+                });
+                all.len() - 1
+            })
+        };
+        for row in new.table.iter_vpn() {
+            let i = at(&mut all, new.vpn_rt_ecs(row));
+            let slot = usize::from(vpn_afi_safi(&row.nlri.key()).0 == Afi::Ipv6);
+            all[i].permits.entry(row.peer).or_default()[slot] += 1;
+            if !holds_vpn(old, row) {
+                all[i].announce.push(row.key());
+            }
+        }
+        for row in old.table.iter_vpn() {
+            let i = at(&mut all, old.vpn_rt_ecs(row));
+            if new.table.get_vpn(&row.key()).is_none() {
+                all[i].withdraw.push((row.key(), row.peer));
+            }
+        }
+        for (source, label, rts) in new.vpn_denials() {
+            let i = at(&mut all, rts);
+            let denials = &mut all[i].denials;
+            denials.add(label.as_ref(), PolicyAction::Deny, *source, 1);
+        }
+        all
+    }
+
+    /// Compare each received interest with the route targets of the move, and
+    /// find or make the view of the rows it wants. The session skips own rows.
+    ///
+    /// `false` once the step has compared [`MAX_COMPARED_TARGETS`].
+    pub(super) fn stage_reload_vpn(
+        &self,
+        peer: PeerId,
+        source: usize,
+        destination: usize,
+        shared: &mut Reload,
+    ) -> bool {
+        let new = &self.group_ribs[&destination];
+        if shared.interests.is_empty() {
+            shared.targets = self.compare_reload_vpn(&self.group_ribs[&source], new);
+        }
+        let filter = self.member_rt_filter(peer);
+        let known = shared.interests.iter().find(|(f, _)| *f == filter);
+        let index = if let Some(&(_, index)) = known {
+            index
+        } else {
+            shared.compared += shared.targets.len();
+            if shared.compared > max_compared_targets() && !shared.interests.is_empty() {
+                return false;
+            }
+            let wanted = |&(i, t): &(usize, &Targets)| {
+                // Reading the clock takes longer than a comparison.
+                if i % 64 == 0 {
+                    self.replacement_checkpoint(false);
+                }
+                rt_passes(filter.as_ref(), &t.rts)
+            };
+            let targets = shared.targets.iter().enumerate().filter(wanted);
+            let targets: Vec<_> = targets.map(|(i, _)| i).collect();
+            let known = shared.views.iter().position(|v| v.targets == targets);
+            let index = known.unwrap_or_else(|| {
+                let mut view = View::default();
+                for &i in &targets {
+                    let t = &shared.targets[i];
+                    self.replacement_checkpoint(false);
+                    if !(t.announce.is_empty() && t.withdraw.is_empty()) {
+                        view.changed.push(i);
+                    }
+                    for (&source, rows) in &t.permits {
+                        let own = view.own.entry(source).or_default();
+                        for slot in 0..2 {
+                            own[slot] += rows[slot];
+                            view.total[slot] += rows[slot];
+                        }
+                    }
+                    view.evals.absorb(t.denials.clone());
+                }
+                for (&source, rows) in &view.own {
+                    let rows = rows.iter().sum::<i64>().unsigned_abs();
+                    let label = new.vpn_permit_label();
+                    view.evals.add(label, PolicyAction::Permit, source, rows);
+                }
+                view.targets = targets;
+                shared.views.push(view);
+                shared.views.len() - 1
+            });
+            shared.interests.push((filter, index));
+            index
+        };
+        shared.members.insert(peer, index);
+        true
+    }
+
+    /// The VPN message of `peer`, which has room for it.
+    ///
+    /// `None` once the messages of the step hold as many rows as the tables
+    /// of the move: clients that want ever new rows would queue one list each.
+    /// The last list can pass that limit.
+    pub(super) fn queue_reload_vpn(
+        &self,
+        peer: PeerId,
+        source: usize,
+        destination: usize,
+        shared: &mut Reload,
+    ) -> Option<OutboundRouteUpdate> {
+        let groups = [source, destination].map(|gid| &self.group_ribs[&gid]);
+        let rows = groups.map(|group| group.table.len() + group.table.vpn_len());
+        let limit = rows.iter().sum::<usize>() * std::mem::size_of::<VpnRibRoute>();
+        let full = shared.queued_bytes >= limit;
+        let index = shared.members[&peer];
+        let build = shared.views[index].announce.is_empty() && shared.announces(peer);
+        if full && (build || shared.withdrawn(peer).next().is_some()) {
+            return None;
+        }
+        if build {
+            let keys = shared.changed(peer).flat_map(|t| &t.announce);
+            let rows = keys.map(|key| {
+                self.replacement_checkpoint(false);
+                let row = groups[1].table.get_vpn(key);
+                row.expect("compared in this step").clone()
+            });
+            let rows: Vec<_> = rows.collect();
+            shared.queued_bytes += std::mem::size_of_val(rows.as_slice());
+            shared.views[index].announce = Arc::new(rows);
+        }
+        let withdrawn = shared.withdrawn(peer);
+        let view = &shared.views[index];
+        Some(OutboundRouteUpdate {
+            announce_source_exclusion: Some(peer),
+            vpn_announce: Arc::clone(&view.announce),
+            vpn_withdraw: withdrawn
+                .inspect(|_| self.replacement_checkpoint(false))
+                .cloned()
+                .collect(),
+            shared_group_encode: Some(Arc::clone(&view.encode)),
+            ..OutboundRouteUpdate::default()
+        })
+    }
+
+    /// Whether `snapshot` accepts the VPN rows that `peer` is sent. The first
+    /// session of an encoding measures the whole table for all others,
+    /// whatever their interest. One with another limit measures it again.
+    pub(super) fn reload_vpn_fits(
+        &self,
+        peer: PeerId,
+        source: usize,
+        destination: usize,
+        shared: &mut Reload,
+        snapshot: &Arc<dyn crate::update::ExactExportSnapshot>,
+    ) -> bool {
+        let old = &self.group_ribs[&source];
+        let new = &self.group_ribs[&destination];
+        let filter = self.member_rt_filter(peer);
+        let filter = filter.as_ref();
+        let checkpoint = &mut || self.replacement_checkpoint(false);
+        // A row that the client does not want or already has is not sent.
+        let wanted = |row: &&VpnRibRoute| {
+            row.peer != peer && rt_passes(filter, new.vpn_rt_ecs(row)) && !holds_vpn(old, row)
+        };
+        let reusable = |lengths: &&Lengths| {
+            snapshot
+                .reuse_successful_probes(lengths.encoder.as_ref(), lengths.longest.as_slice())
+                .is_some_and(|fits| fits.iter().all(Result::is_ok))
+        };
+        // The highest limit so far that this session reaches.
+        let best = shared.lengths.iter().filter(reusable);
+        if let Some(best) = best.min_by_key(|lengths| lengths.refused.len()) {
+            let Some(row) = best.refused.iter().inspect(|_| checkpoint()).find(wanted) else {
+                return true;
+            };
+            let probe = [crate::update::ExactExportCandidate::Vpn(row)];
+            let (results, _) =
+                super::probe_exact_export_announcements(peer, &**snapshot, &probe, checkpoint);
+            if results.iter().any(Result::is_err) {
+                return false;
+            }
+        }
+        let lengths = Lengths::measure(peer, &new.table, snapshot, checkpoint);
+        let fits = !lengths
+            .refused
+            .iter()
+            .inspect(|_| checkpoint())
+            .any(|row| wanted(&row));
+        shared.lengths.push(lengths);
+        fits
+    }
+
     /// Whether Add-Path send is negotiated with `peer` for any VPN family
     /// (SAFI 128) with a non-zero configured `send_max`.
     pub(in crate::manager) fn peer_vpn_add_path_send(&self, peer: PeerId) -> bool {

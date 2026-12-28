@@ -2287,6 +2287,24 @@ impl RibManager {
         let Some(operation) = self.replay_operation(peer, &mut held) else {
             return;
         };
+        if let Some(mut batch) = self.private_rtc_batch(peer) {
+            batch.slot = operation.slot();
+            if !self.commit_initial_member_batch(peer, batch, FastSet::default(), None) {
+                return;
+            }
+        }
+        drop(held);
+        let members = &mut self.initial_member_replays.members;
+        let replay = members.get_mut(&peer).expect("live replay");
+        replay.first_table.complete.push(family);
+        self.settle_free_family_eor(peer, family, None);
+        self.initial_member_replays.ready.push_back(peer);
+    }
+
+    pub(super) fn private_rtc_batch(
+        &mut self,
+        peer: PeerId,
+    ) -> Option<OutboundCommitBatch<'static>> {
         let readiness = self.replacement_readiness.clone();
         let mut checkpoint =
             || super::replacement_readiness_checkpoint_at(&readiness, "initial_export", false);
@@ -2324,18 +2342,7 @@ impl RibManager {
         );
         super::retire_hash_set(&mut keys, &mut checkpoint);
         super::add_export_tally(&mut self.export_policy_counters, peer, tally);
-        if !batch.rtc_announce.is_empty() || !batch.rtc_withdraw.is_empty() {
-            batch.slot = operation.slot();
-            if !self.commit_initial_member_batch(peer, batch, FastSet::default(), None) {
-                return;
-            }
-        }
-        drop(held);
-        let members = &mut self.initial_member_replays.members;
-        let replay = members.get_mut(&peer).expect("live replay");
-        replay.first_table.complete.push(family);
-        self.settle_free_family_eor(peer, family, None);
-        self.initial_member_replays.ready.push_back(peer);
+        (!batch.rtc_announce.is_empty() || !batch.rtc_withdraw.is_empty()).then_some(batch)
     }
 
     fn send_initial_vpn(&mut self, peer: PeerId, gid: usize) {

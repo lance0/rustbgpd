@@ -1213,7 +1213,9 @@ impl RibManager {
     ) -> Result<(), PacedFallbackCause> {
         let group = self.group_ribs.get(&gid).expect("emptied source group");
         debug_assert!(group.members.is_empty());
-        if !group.retires_in_pages() {
+        // The authoritative mixed move has already reserved both families.
+        // OptionalGroupRetirement drains VPN before the unicast slots.
+        if !(group.retires_in_pages() || self.accepted_reload_build() && group.stages_vpn()) {
             return Err(PacedFallbackCause::IneligibleShape);
         }
         if self.first_group_build.is_some()

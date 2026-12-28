@@ -1196,7 +1196,7 @@ impl RibManager {
         let source = self.grouped_member_of(first.peer)?;
         let group = self.group_ribs.get(&source)?;
         let source_key = self.update_groups.group_key(source)?;
-        if !source_key.is_unicast_only()
+        if !(source_key.is_unicast_only() || source_key.mixed_vpn_reload())
             || crate::manager::distribution::otc_role_blocks(group.local_role)
             || (self.cluster_id.is_some() && !group.is_ebgp && !group.is_rr_client)
             || group.export_chain.as_ref() == policy
@@ -1553,9 +1553,11 @@ impl RibManager {
                 checkpoint(true);
             }
             group.members.insert(peer);
-            group.recompute_vpn_member_counts(peer, filter.as_ref(), &mut || {
-                checkpoint(false);
-            });
+            // A cold move seeds this member from its interest's comparison.
+            // Leave removes the entry, so other joins still count the table.
+            if filter.is_some() && !group.vpn_member_counts.contains_key(&peer) {
+                group.recompute_vpn_member_counts(peer, filter.as_ref(), &mut || checkpoint(false));
+            }
             if let Some(rs_control) = rs_control {
                 group.add_rs_member(peer, rs_control, &mut || {
                     checkpoint(false);

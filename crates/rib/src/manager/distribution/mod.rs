@@ -76,6 +76,8 @@ pub(super) use release_selection::ReleaseSelection;
 mod rtc;
 mod unicast;
 mod vpn;
+#[cfg(test)]
+pub(in crate::manager) use vpn::TEST_MAX_COMPARED_TARGETS;
 
 pub(in crate::manager) use export_memo::{
     ExportAdmission, ExportIntern, ExportMemo, PrestageBuffers, TypedExport,
@@ -10732,10 +10734,14 @@ impl RibManager {
                         };
                     self.note_paced_fallback(PacedJob::AuthoritativeCohort, cause, peer);
                     counted_refusal = true;
-                } else if self.export_reload_held(peer) {
+                } else if self.export_reload_held(peer)
+                    || (paged && !self.is_initial_member_replay(peer))
+                {
                     // A reload-held member cannot take the shared path; its
                     // handback is a per-member cohort fallback even in a
-                    // mixed cohort where other members still share.
+                    // mixed cohort where other members still share. So is
+                    // that of a member that still owes a marker or a row. A
+                    // live replay goes on under the new policy.
                     self.note_paced_fallback(
                         PacedJob::AuthoritativeCohort,
                         PacedFallbackCause::IneligibleShape,
@@ -11239,10 +11245,7 @@ impl RibManager {
         self.replacement_checkpoint(false);
 
         let phase = std::time::Instant::now();
-        // The shared delta covers unicast-only, chain-only moves — the
-        // same narrow shape as the clean transition, with the
-        // authoritative per-member path as the complete fallback for
-        // everything else.
+        // The member check left mixed groups only with the paged destination.
         if !self.batched_transition_keys_qualify(source, destination) {
             self.note_authoritative_cohort_refusal(PacedFallbackCause::IneligibleShape);
             receipt.cohort_precheck_us = receipt
@@ -11549,12 +11552,13 @@ impl RibManager {
             self.group_ribs[&source].table.len() + self.group_ribs[&destination].table.len();
         // The same for the routes that records of sent routes gain.
         let mut record_growth = correction_visits;
-        // And for the withdrawn blackholes looked up for each member, which
-        // a small table does not limit.
-        let mut withdrawn_lookups = correction_visits.max(self.initial_member_replay_min_routes());
+        // And for the withdrawn blackholes and the route targets read for each
+        // member, which a small table does not limit.
+        let mut member_rows = correction_visits.max(self.initial_member_replay_min_routes());
         let moved = self.moved_sources(source, destination);
         // Who held each withdrawn route, once for all members without a hold.
         let mut withdrawn_slots = None;
+        let mut vpn = vpn::Reload::default();
         // Probe and reserve while the SOURCE projection is still authoritative.
         // Refusal leaves the wire untouched, so only failed members need keys.
         let source_batch = self
@@ -11665,41 +11669,47 @@ impl RibManager {
                     slots,
                     encode,
                     &mut probe_cache,
+                    &mut vpn,
                 )
             };
             if let Some(own) = own {
                 inventory.supplements.insert(peer, own);
-            }
-            if handback.is_some() && result.is_ok() {
-                let rows = self.withdrawn_rows(peer, &moved);
-                if let Some(left) = withdrawn_lookups.checked_sub(rows) {
-                    withdrawn_lookups = left;
-                } else {
-                    result = Err((
-                        PacedFallbackCause::IneligibleShape,
-                        "the turn looks up no further member's withdrawn blackholes",
-                    ));
-                }
             }
             // Reserve both deliveries before changing membership. A full
             // writer or live resync hands the whole member back on OLD.
             let mut rules = None;
             if paged_build
                 && result.is_ok()
-                && self.peer_sendable_families[&peer]
-                    .iter()
-                    .any(|family| super::EXEMPT_FLOWSPEC.contains(family))
-                && (self.loc_rib.flowspec_len() != 0
-                    || self
-                        .adj_ribs_out
-                        .get(&peer)
-                        .is_some_and(|rib| rib.flowspec_len() != 0))
+                && (self.group_ribs[&destination].rtc_negotiated()
+                    || (self.peer_sendable_families[&peer]
+                        .iter()
+                        .any(|family| super::EXEMPT_FLOWSPEC.contains(family))
+                        && (self.loc_rib.flowspec_len() != 0
+                            || self
+                                .adj_ribs_out
+                                .get(&peer)
+                                .is_some_and(|rib| rib.flowspec_len() != 0))))
             {
                 match self.begin_outbound_operation(peer, 1) {
                     Ok(mut op) => rules = Some(op.slot().expect("one reserved envelope")),
                     Err(failure) => {
-                        result = Err((failure.paced_fallback_cause(), "no FlowSpec slot"));
+                        result = Err((failure.paced_fallback_cause(), "no private family slot"));
                     }
+                }
+            }
+            // Only a client that moves takes its part of the turn.
+            if handback.is_some() && result.is_ok() {
+                let mut rows = self.withdrawn_rows(peer, &moved);
+                if self.group_ribs[&destination].rtc_negotiated() {
+                    rows += self.loc_rib.rtc_len();
+                }
+                if let Some(left) = member_rows.checked_sub(rows) {
+                    member_rows = left;
+                } else {
+                    result = Err((
+                        PacedFallbackCause::IneligibleShape,
+                        "the turn reads no further member's private rows",
+                    ));
                 }
             }
             let mut new_keys = Vec::new();
@@ -11768,6 +11778,7 @@ impl RibManager {
                         proof_refusals.insert(peer);
                         receipt.held_list_growth_refused += 1;
                     }
+                    vpn.count_withdrawals(envelopes.iter().map(|(_, update)| update));
                     prepared.insert(peer, (envelopes, rules));
                     if held {
                         held_peers.insert(peer, (mask - 1, new_keys));
@@ -11889,6 +11900,13 @@ impl RibManager {
                     self.clear_reserved_batch_refusals(peer, &inventory, &mut shared_sources);
                 }
             }
+            if let Some(counts) = vpn.counts(peer) {
+                self.group_ribs
+                    .get_mut(&destination)
+                    .expect("staged VPN")
+                    .vpn_member_counts
+                    .insert(peer, counts);
+            }
             let lags = lagging.contains(&peer);
             self.commit_moved_member(
                 peer,
@@ -11957,6 +11975,11 @@ impl RibManager {
                 self.clear_uncounted_admitted_receipt(peer, true);
             }
             let rules = rules.and_then(|slot| {
+                if self.group_ribs[&destination].rtc_negotiated() {
+                    let mut batch = self.private_rtc_batch(peer)?;
+                    batch.slot = Some(slot);
+                    return Some(batch);
+                }
                 let keys = selected.get_or_insert_with(|| {
                     self.loc_rib
                         .iter_flowspec()
@@ -11973,8 +11996,7 @@ impl RibManager {
                     .and_then(|(_, u)| u.exact_export_snapshot.clone());
                 Some(batch)
             });
-            // Match transport's order for a mixed resync: all unicast
-            // before FlowSpec, with no other actor turn between them.
+            // Unicast, then VPN, then the private family in the same turn.
             for (permit, update) in envelopes {
                 permit.send(update);
             }
@@ -11990,6 +12012,14 @@ impl RibManager {
             }
             receipt.emits_succeeded += 1;
             self.apply_batched_transition_counters(peer, &inventory);
+            if let Some(evals) = vpn.evals(peer) {
+                self.apply_group_policy_counters(peer, evals);
+                crate::manager::helpers::set_adj_rib_out_prefixes(
+                    &self.peer_series(peer),
+                    crate::manager::helpers::L3VPN_FAMILIES,
+                    self.grouped_vpn_advertised_lens(peer).unwrap_or_default(),
+                );
+            }
             self.retire_unoffered_refusals(peer, destination, None);
             receipt.filtered_scope_member_visits += scope_len;
             let advertised = self
@@ -12087,8 +12117,9 @@ impl RibManager {
         withdrawn_slots: Option<&[Option<WithdrawnSlot>]>,
         shared_encode: Option<&Arc<crate::update::SharedGroupEncode>>,
         probe_cache: &mut SharedUnicastProbeCache,
+        vpn: &mut vpn::Reload,
     ) -> Result<Vec<ReservedEnvelope>, (PacedFallbackCause, &'static str)> {
-        use PacedFallbackCause::{ExactExport, WriterUnavailable};
+        use PacedFallbackCause::{ExactExport, IneligibleShape, WriterUnavailable};
         self.replacement_checkpoint(false);
 
         let Some(sender) = self.outbound_peers.get(&peer).cloned() else {
@@ -12357,6 +12388,35 @@ impl RibManager {
                     ));
                 }
             }
+            let mut additional = None;
+            if source_group.stages_vpn() {
+                if !self.stage_reload_vpn(peer, source, destination, vpn) {
+                    return Err((IneligibleShape, "the turn compares no further interests"));
+                }
+                // A client without room, also for the route targets that
+                // follow, or with a refused row takes no part of the memory
+                // limit. Its interest was compared, so that counts.
+                if let Some(permit) = reserve(usize::from(vpn.sends(peer)))? {
+                    if source_group.rtc_negotiated() && sender.capacity() == 0 {
+                        return Err((WriterUnavailable, "outbound channel full"));
+                    }
+                    if vpn.announces(peer)
+                        && !self.reload_vpn_fits(peer, source, destination, vpn, &snapshot)
+                    {
+                        return Err((ExactExport, "VPN announcement refused"));
+                    }
+                    let Some(update) = self.queue_reload_vpn(peer, source, destination, vpn) else {
+                        return Err((IneligibleShape, "the turn queues no further VPN routes"));
+                    };
+                    additional = Some((
+                        permit,
+                        OutboundRouteUpdate {
+                            exact_export_snapshot: Some(Arc::clone(&snapshot)),
+                            ..update
+                        },
+                    ));
+                }
+            }
             if let Some(permit) = supplement_permit {
                 let (announce, next_hop_override) = if let Some(own) = own {
                     let next_hops = std::mem::take(&mut own.next_hop_override);
@@ -12384,6 +12444,7 @@ impl RibManager {
                     },
                 ));
             }
+            envelopes.extend(additional);
             Ok(envelopes)
         })();
         self.replacement_checkpoint(true);
