@@ -1114,6 +1114,13 @@ restart; a disabled listener can hide an invalid setting.
 API candidates below `operator_only` can name only credential files in
 the running configuration, even for a disabled listener.
 
+A reload refuses a config whose enabled listeners name a missing or invalid
+credential file. Until you restart, the listeners keep using the files that
+they started with, also if the config no longer names them. If one of those is
+missing, unreadable or invalid, the other edits apply, but no listener gets new
+credentials and the reload settles as `known_partial` at
+`grpc_credentials.reload`. The log names the file.
+
 | Field | Class | Notes |
 |---|---|---|
 | `address` | restart-required | Listener address. |

@@ -1591,6 +1591,13 @@ the credential counter changes. A complete certificate with the wrong
 private key passes that first check and fails at `grpc_credentials.reload`.
 Check `rbgp config last-reload` after SIGHUP to distinguish the two.
 
+The first check reads the files that the edited config names. After you change
+or remove a listener's path, the running listener needs its old files until
+the restart. If you delete one of them earlier, each SIGHUP still applies the
+other edits, but settles as `known_partial` at `grpc_credentials.reload`, and
+no listener gets new credentials. The daemon log names the file. Restart to
+use the new paths, or put the file back.
+
 `bgp_sighup_reload_outcomes_total{outcome}` is process-global and
 preinitializes five bounded outcomes: `complete` includes a clean no-op;
 `known_partial` means the retained task settled with an authoritative partial
@@ -3318,7 +3325,8 @@ These counters outside that pack also deserve an alert:
 `bgp_grpc_credential_reloads_total{outcome="failure"}` counts gRPC credential
 publication failures. Also alert on
 `bgp_sighup_reload_outcomes_total{outcome="rejected_no_effect"}` for
-earlier failures such as a missing key file (see [security.md](security.md)).
+earlier failures, such as a missing key file that the config names (see
+[security.md](security.md)).
 
 ### gRPC calls by method
 
