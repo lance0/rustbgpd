@@ -1960,7 +1960,8 @@ impl ConfigTransactionController {
             "No config snapshots recorded yet.\n".to_string()
         } else {
             format!(
-                "{} config history row(s) retained; index 0 is newest. Recorded rows can be restored with `rbgp config rollback N`; metadata-only and unreadable rows are rollback-ineligible.\n",
+                "{} config history row(s) retained; index 0 is newest and cannot be a rollback target. \
+                 Use `rbgp config rollback N` only for recorded rows with N >= 1.\n",
                 proto_entries.len()
             )
         };

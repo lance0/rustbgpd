@@ -13647,7 +13647,9 @@ async fn history_lists_entries_newest_first_with_summaries() {
     assert!(
         response
             .human_text
-            .contains("Recorded rows can be restored with `rbgp config rollback N`"),
+            .contains("index 0 is newest and cannot be a rollback target")
+            && response.human_text.contains("`rbgp config rollback N`")
+            && response.human_text.contains("N >= 1"),
         "{}",
         response.human_text
     );
@@ -16474,7 +16476,7 @@ async fn apply_config_transaction_refuses_pinned_honor_blackhole_with_discard_co
     assert!(
         !planned
             .human_text
-            .contains("To apply the rest now, keep their running values"),
+            .contains("To check the remaining changes"),
         "{}",
         planned.human_text
     );

@@ -25,6 +25,7 @@ Follow a procedure for a specific task.
 
 | Page | Scope |
 |------|-------|
+| [Common tasks](how-to/common-tasks.md) | Manage exchange members, reflector clients, and FlowSpec rules. |
 | [Deployment](how-to/deployment.md) | Install, validate, reload, and upgrade a daemon. |
 | [Explain route decisions](how-to/explain.md) | Find why a route was selected, rejected, or advertised. |
 | [Check a config against recorded routes](how-to/offline-import-check.md) | See what the import side accepts before a member connects. |

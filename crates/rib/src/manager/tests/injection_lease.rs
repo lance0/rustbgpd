@@ -2499,7 +2499,12 @@ async fn a_delayed_delete_spares_a_newer_admission() {
     assert!(removal.removed);
     assert_eq!(removal.tag.unwrap().revision, NonZeroU64::new(1));
     assert_eq!(newer.await.unwrap().unwrap().0, InjectOutcome::Created);
-    assert_conflict(late.await.unwrap(), LeaseConflict::RevisionMismatch);
+    let late = late.await.unwrap();
+    assert!(matches!(
+        &late,
+        Err(RibCommandError::FailedPrecondition(LeaseConflict::RevisionMismatch, message))
+            if message.contains("held at revision 2, not 1")
+    ));
     h.settle().await;
     let updates = h.drain();
     let last = updates

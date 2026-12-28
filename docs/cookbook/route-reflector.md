@@ -59,11 +59,9 @@ path = "/var/lib/rustbgpd/grpc.sock"
 # One template for the whole client fleet. Uniform clients group
 # automatically (ADR-0098) — there is no update-group knob.
 #
-# GR/LLGR: the RR is a receiving-speaker helper. On client restart it
-# keeps the client's routes for the peer-advertised restart window
-# (RFC 4724), then — because llgr_stale_time > 0 — demotes them to
-# LLGR_STALE (RFC 9494) instead of purging, up to
-# min(local llgr_stale_time, peer's per-family time).
+# GR/LLGR: the RR can retain routes while a client restarts. Extending
+# retention beyond the GR timer requires both sides to negotiate LLGR
+# with a positive stale time for that family.
 #
 # send_hold_time (RFC 9687) is on by default at max(480, 2 × hold_time):
 # a client that stops draining its TCP socket is torn down instead of
@@ -309,13 +307,15 @@ reflect a non-client's iBGP route to another non-client. Each receiver
 checks its own cluster ID in CLUSTER_LIST on import. For a suspected
 loop, check `bgp_rr_loop_detected_total` on the receiving router.
 
-**Stale routes after a client restart.** Expected, and bounded: routes
-stay for the peer's advertised GR restart time, then carry
-`LLGR_STALE` until `llgr_stale_time` expires (during LLGR they are
-export-restricted per RFC 9494). If routes vanish immediately instead,
-the client didn't advertise GR — check `rbgp neighbor <address>` capability
-output. Legacy-family edge cases are documented in
-[`docs/reference/known-issues.md`](../reference/known-issues.md).
+**Routes vanish during a client restart.** If they disappear at disconnect,
+check the family's [GR negotiation and restart time](../reference/configuration.md#graceful-restart-rfc-4724)
+in `rbgp neighbor <address>`. If they disappear on reconnect, check the
+new OPEN. A missing family or a clear Forwarding State bit removes its
+GR-stale routes immediately, even with the Restart State bit set. Other
+clients can see a withdrawal followed by a fresh announcement. For routes
+already marked `LLGR_STALE`, check the
+[LLGR forwarding bit](../reference/configuration.md#long-lived-graceful-restart-rfc-9494)
+instead. See also [legacy-family limitations](../reference/known-issues.md).
 
 **A client session drops with a send-hold NOTIFICATION.** The client
 stopped reading its socket for `send_hold_time` seconds (RFC 9687) —

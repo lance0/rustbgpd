@@ -21,6 +21,16 @@ fn the_plan_text_says_in_plain_words_what_can_be_applied() {
              Changed sections that can be applied now:\n  - [[neighbors]]\n"
         )
     );
+    let mixed = text(
+        Status::Rejected,
+        &["[[neighbors]] modify", "[policy] definitions"],
+        &["mixed transaction families"],
+        &["[global] asn"],
+    );
+    assert!(mixed.contains("[[neighbors]] modify"));
+    assert!(mixed.contains("mixed transaction families"));
+    assert!(!mixed.contains("can be applied now"));
+    assert!(!mixed.contains("apply the rest now"));
     assert_eq!(
         text(Status::Rejected, &[], &["[bmp]"], &["[global] asn"]),
         "This change cannot be applied as one transaction.\n\

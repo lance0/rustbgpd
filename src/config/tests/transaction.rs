@@ -1531,6 +1531,7 @@ fn transaction_v1_takes_a_chain_edit_only_with_a_rebuild() {
         )),
         "{note}"
     );
+    assert!(note.contains("cannot change a neighbor's own policy or chain alone"));
     assert!(note.contains("run `rbgp reload`"), "{note}");
 
     new.neighbors[0].hold_time = Some(61);

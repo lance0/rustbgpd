@@ -6,6 +6,7 @@ Follow a procedure for a specific task.
 
 [All documentation](../README.md)
 
+- [Common tasks](common-tasks.md) — Manage exchange members, reflector clients, and FlowSpec rules.
 - [Deployment](deployment.md) — Install, validate, reload, and upgrade a daemon.
 - [Explain route decisions](explain.md) — Find why a route was selected, rejected, or advertised.
 - [Check a config against recorded routes](offline-import-check.md) — See what the import side accepts before a member connects.

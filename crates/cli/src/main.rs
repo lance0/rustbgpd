@@ -2174,6 +2174,8 @@ enum FlowspecAction {
         #[arg(long = "match", action = clap::ArgAction::Append)]
         components: Vec<String>,
         /// Actions (e.g., drop, rate=1000, redirect=65001:100)
+        ///
+        /// Use drop (rate=0) or a rate, not both. Only redirect may repeat.
         #[arg(long, value_delimiter = ' ')]
         action: Vec<String>,
     },

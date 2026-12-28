@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::commands::rib::{ROUTE_PAGE_SIZE, check_page_token};
 use crate::connection::{Connection, MUTATION_RPC_TIMEOUT, mutation_rpc, read_rpc};
@@ -442,16 +442,16 @@ fn parse_match(raw: &[String]) -> Result<Vec<FlowSpecComponent>, String> {
 /// Parse every `--action`. The daemon takes one rate, packet rate, DSCP
 /// marking and sample/terminal action per rule; only redirects may repeat.
 fn parse_actions(actions: &[String]) -> Result<Vec<FlowSpecAction>, String> {
-    let mut seen = HashSet::new();
+    let mut seen = HashMap::new();
     let mut parsed = Vec::with_capacity(actions.len());
     for text in actions {
         let action = parse_action(text)?;
         if let Some(inner) = &action.action
             && !matches!(inner, crate::proto::flow_spec_action::Action::Redirect(_))
-            && !seen.insert(std::mem::discriminant(inner))
+            && let Some(first) = seen.insert(std::mem::discriminant(inner), text)
         {
             return Err(format!(
-                "--action {text}: a rule takes one action of this type; only redirect may repeat"
+                "--action {text} conflicts with {first}: only redirect may repeat"
             ));
         }
         parsed.push(action);
@@ -637,13 +637,16 @@ mod tests {
         let actions = |list: &[&str]| -> Vec<String> { list.iter().map(|s| (*s).into()).collect() };
         for list in [
             &["drop", "rate=1000"][..],
+            &["rate=1000", "sample", "drop"],
             &["rate-pps=1", "rate-pps=2"],
             &["mark-dscp=10", "mark-dscp=46"],
             &["sample", "terminal"],
         ] {
             let error = parse_actions(&actions(list)).unwrap_err();
             assert!(
-                error.contains("only redirect may repeat"),
+                error.contains(list[0])
+                    && error.contains(list.last().unwrap())
+                    && error.contains("only redirect may repeat"),
                 "{list:?}: {error}"
             );
         }

@@ -5734,8 +5734,8 @@ pub(crate) fn mixed_transaction_note(diff: &ConfigDiff, unsupported: &[String]) 
         note.push('\n');
     }
     note.push_str(if own_policy {
-        "A neighbor's own policy or chain counts as policy. Change the policy, peer group or \
-         global chain that it uses, or edit the daemon's config file and run `rbgp reload`. See \
+        "A transaction cannot change a neighbor's own policy or chain alone. To change the \
+         assignment, edit the daemon's config file and run `rbgp reload`. See \
          docs/reference/operations.md, \"The transactional quartet\".\n"
     } else {
         "Apply them one after the other, or edit the daemon's config file and run `rbgp reload`.\n"

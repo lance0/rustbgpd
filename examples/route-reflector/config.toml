@@ -68,11 +68,10 @@ export_chain = ["rr-transparent-export"]
 
 # --- Reflector clients ---
 
-# One template for the client fleet. GR/LLGR: the reflector is a
-# receiving-speaker helper. When a client restarts it keeps that client's
-# routes for the restart window (RFC 4724) and then, because
-# llgr_stale_time is non-zero, demotes them to LLGR_STALE (RFC 9494)
-# instead of withdrawing them from every other client at once.
+# One template for the client fleet. The reflector can retain routes
+# during a client restart. Both sides must negotiate a positive LLGR
+# stale time for the family to extend retention beyond the GR timer.
+# On reconnect, the client's new OPEN must confirm forwarding state.
 [peer_groups.rr-clients]
 hold_time = 90
 families = ["ipv4_unicast", "ipv6_unicast"]

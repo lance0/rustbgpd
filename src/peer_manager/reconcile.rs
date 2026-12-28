@@ -807,12 +807,19 @@ pub(super) fn format_transaction_plan_text(
         }
     }
     if !supported_sections.is_empty() {
-        out.push_str("Changed sections that can be applied now:\n");
+        let committable = status == RuntimeConfigTransactionStatus::Committable;
+        out.push_str(if committable {
+            "Changed sections that can be applied now:\n"
+        } else {
+            "Changed sections in the rejected plan:\n"
+        });
         for section in supported_sections {
             let _ = writeln!(out, "  - {section}");
         }
-        out.push_str(&crate::config::next_session_note(supported_sections));
-        out.extend(crate::config::config_file_note(supported_sections));
+        if committable {
+            out.push_str(&crate::config::next_session_note(supported_sections));
+            out.extend(crate::config::config_file_note(supported_sections));
+        }
     }
     if !unsupported_sections.is_empty() {
         out.push_str("Refused:\n");
@@ -827,7 +834,9 @@ pub(super) fn format_transaction_plan_text(
         }
         out.push_str("To change these, edit the daemon's config file and restart rustbgpd.");
         if !supported_sections.is_empty() {
-            out.push_str(" To apply the rest now, keep their running values in the candidate.");
+            out.push_str(
+                " To check the remaining changes, keep the running values for these sections and plan again.",
+            );
         }
         out.push('\n');
     }

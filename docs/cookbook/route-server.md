@@ -403,7 +403,7 @@ Transparency and per-member views:
 <!-- rbgp-cli-conformance -->
 ```console
 $ rbgp rib recv 198.51.100.2             # what a member sent us
-$ rbgp rib sent 198.51.100.3             # what that member sees back
+$ rbgp rib sent 198.51.100.3             # what we advertise, not proof of acceptance
 $ rbgp rib --prefix 203.0.113.0/24 advertised 198.51.100.3 --explain
 ```
 
@@ -427,7 +427,8 @@ comparison covers policy chains only; RFC 7947 transparency, OTC and the
 RS control communities apply to neither side. See
 [comparing with the installed chain](../reference/rpol-language.md#comparing-a-candidate-with-the-installed-export-chain).
 
-Members can be added and removed at runtime:
+For members without listener settings such as TCP MD5, you can
+[remove a peer](../reference/operations.md#remove-a-peer) or add one at runtime:
 
 ```console
 $ rbgp neighbor 198.51.100.4 add --remote-asn 64503 \
@@ -435,6 +436,23 @@ $ rbgp neighbor 198.51.100.4 add --remote-asn 64503 \
     --families ipv4_unicast,ipv6_unicast \
     --max-prefixes 50000 --max-prefix-restart-seconds 30
 ```
+
+## Move or renumber a member
+
+For a port move on the same peering LAN, keep the neighbor entry. Check
+[each session](../reference/operations.md#check-session-status), including
+IPv6. Arrange an alternate path with the member, then follow the
+[member maintenance procedure](paired-route-servers.md#taking-a-member-router-offline-when-graceful-restart-is-enabled).
+After the move, check the negotiated families and compare the advertised
+routes with what the member received.
+
+A new peering address changes the neighbor's identity. Save the old entry,
+update the address and any address-based filters, then
+[preview the reload](../reference/reload-matrix.md#how-to-verify-a-reload-before-applying).
+The server removes the old session and adds a new one. Other members can
+see withdrawals before the replacements arrive. Check the new next hop on
+a receiving router. To roll back, restore the old address at both ends
+and reload the saved configuration.
 
 ## Shadow trial
 
@@ -560,13 +578,18 @@ statement-level *why* on a specific prefix, follow up with
 ## Failure modes
 
 **A member's routes never appear (`rbgp rib received <addr>` is empty
-but the session is Established).** Import hygiene dropped them. List
-the retained rejections, then drill into the deciding term:
+but the session is Established).** Check the negotiated family and list
+retained rejections. For a `policy_reject`, look up the deciding term:
 
 ```console
 $ rbgp rib received 198.51.100.2 --rejected
 $ rbgp policy explain --neighbor 198.51.100.2 --prefix 203.0.113.0/24 --direction import
 ```
+
+An empty rejection list does not prove that the member sent the route.
+Check what the member advertised, any retention warnings, and the
+[inbound limits](../reference/operations.md#peer-max-prefix-exceeded)
+in `rbgp neighbor 198.51.100.2`.
 
 The first command works on a stock route server. The second needs
 `[policy.explain] enabled = true` — import explain is opt-in and the
@@ -590,9 +613,10 @@ warning (repeats are logged at power-of-two counts per connection). The
 member has to stop sending the AS_SET.
 
 **A prefix is hidden from one member but present in the Loc-RIB.** That
-member's own export policy denies the single best path. In `single-best`
-mode this is correct RFC 7947 behavior — the prefix is legitimately
-withheld. If the member can't do Add-Path and you want it to see the
+member's [export explanation](../how-to/explain.md#export-explain) shows
+which gate stopped the route. If export policy denies the winner in
+`single-best` mode, the server withholds the prefix. If the member can't
+do Add-Path and you want it to see the
 next-best permitted candidate instead, set `per_client_best = true` on
 it. Shareable unicast-only sessions can group (`group:N`); VPN/RTC
 sessions use per-peer export. The detail view gives one fallback reason:

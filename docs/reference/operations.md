@@ -861,7 +861,9 @@ restore omitted bytes from live files or commit-confirm cleanup residue. Keep
 an independent deployment copy of large configurations and their source data.
 
 Index 0 means the newest config-history row, not
-necessarily the running or currently persisted config. `config rollback N`
+necessarily the running or currently persisted config. It is never a rollback
+target. In `config history --json`, `rollback_eligible` is true only for
+`recorded` rows with index 1 or higher. `config rollback N` still
 accepts a payload only when one load reproduces TOML/manifest/source digests;
 unreadable/mismatched rows fail closed before mutation. An eligible
 row is routed through the **same transaction path as
@@ -5052,13 +5054,24 @@ records for a later outage.
 
 3. **Common causes:**
    - **TCP not reaching:** Firewall, wrong address, peer not listening on 179
-   - **ASN mismatch:** Remote peer has a different `remote-as` configured for us
+   - **Bad Peer AS (2/2):** Check `Last Error` in `rbgp neighbor 10.0.0.2`.
+     If we **sent** the notification, compare the ASN in the peer's OPEN with
+     our `remote_asn`. If we **received** it, ask the peer which ASN it
+     expects from us. After a config change, the last `lost` event can
+     describe the old session, not the failed OPEN on the new one.
    - **Router ID collision:** Two speakers with the same router ID
-   - **Hold timer zero vs non-zero:** One side sends hold_time=0, the other expects keepalives
+   - **Unacceptable Hold Time (2/6):** Check for a proposal of 1 or 2 seconds,
+     or one below the receiver's `min_hold_time`. A zero proposal and a
+     nonzero proposal normally negotiate zero: neither side sends periodic
+     BGP KEEPALIVEs. A configured [minimum](rfc-notes.md#hold-time-floor)
+     rejects a peer proposal of zero.
    - **Capability mismatch:** Check address family negotiation in OPEN logs
-   - **MD5 mismatch:** Linux TCP-MD5 silently drops mismatched segments, so the
-     session stays in `Connect` with no BGP NOTIFICATION or TCP RST; check both
-     sides' passwords and kernel `TcpExtTCPMD5Failure` (`nstat -az TcpExtTCPMD5Failure`).
+   - **MD5 mismatch:** Linux silently drops segments with a bad TCP MD5
+     signature. The dialer can stay in `Connect` without a BGP NOTIFICATION
+     or TCP reset. Run `nstat -az TcpExtTCPMD5Failure` on the receiving side
+     before and after a connection attempt, in the peer's network namespace.
+     A rising count indicates signature failures across that namespace, not
+     which peer failed. Check the configured keys at both ends.
      The `rbgp doctor` MD5 advisory covers static neighbors only. On a dynamic
      range the kernel can reject the SYN before there is a neighbor to report.
    - **TTL security:** Both GTSM speakers must transmit TTL / Hop Limit 255.
@@ -5563,13 +5576,16 @@ rbgp neighbor --wide   # adds Source, MsgRcvd, MsgSent, Flaps, RRC, Slow, State/
 Static peers say `static`; dynamic peers name the canonical accepted prefix and
 peer group captured at connection time, never a guess from the current
 matcher. The remaining columns are total messages received/sent (all
-types, daemon-lifetime — an Established session whose counters stop moving is
-wedged), flap count, an RR-client marker, and the overloaded `State/PfxRcd`
+types), flap count, an RR-client marker, and the overloaded `State/PfxRcd`
 column (a number means Established and shows the prefixes received). Its
 `Slow` column marks a slow-but-established peer with `!`. Display-only: JSON is
 unaffected by `--wide` and may omit optional false healthy-state fields.
 The same captured value appears as `Peer Source` in
 `rbgp neighbor <address>` and as `Source` in the TUI peer detail.
+
+Before treating flat message counters as a stalled session, check
+`Negotiated Hold Time` in `rbgp neighbor <address>`. At zero, a quiet
+session can stay Established without exchanging BGP messages.
 
 A stale row, whose session did not answer in time or has just ended, still
 reports the neighbor's lifetime flap, UPDATE, NOTIFICATION, OTC and policy
@@ -5643,6 +5659,14 @@ usage error rather than an interface name, so `rbgp neighbor lst` exits 64
 without contacting the daemon.
 
 ### Remove a peer
+
+Check the peer's effective settings, including those inherited from its
+group. `rbgp neighbor … delete` cannot update the BGP listener. If the
+peer uses `md5_password` or `ttl_security`, remove its entry from the
+config file and [reload](reload-matrix.md#sighup-reload-routes). If it
+uses `tcp_mss`, remove the entry and restart the daemon instead.
+
+For a static peer without those settings:
 
 ```bash
 rbgp neighbor 10.0.0.5 delete
@@ -5952,6 +5976,8 @@ connecting or up, `enable` changes nothing. It sends no NOTIFICATION and
 keeps the backoff streak, because RFC 4271 §8.2.2 ignores a start event
 outside Idle. To restart a peer that is retrying in `Connect` or `Active`
 right away, run `rbgp neighbor <addr> reset` and then `enable`.
+These commands only affect local timers. After fixing an OPEN error,
+check whether the other router is still waiting in Idle before retrying.
 
 `disable` sends Cease / Administrative Shutdown with the optional reason as
 its RFC 9003 shutdown communication, and the peer stays down until `enable`.
