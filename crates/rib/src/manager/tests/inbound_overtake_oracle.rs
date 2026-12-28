@@ -186,6 +186,17 @@ fn queue(seed: u64, deletes: bool, wires: &mut Vec<Log>, stable: &mut Vec<bool>)
             }
             // A table-sized announcement that also contests a few prefixes.
             45..=59 if up => {
+                // Routes of a family that no unicast path depends on.
+                if queue.len() % 2 == 0 {
+                    let mut route = make_vpn_rib_route(from, 1, 100, 100);
+                    route.peer = peer;
+                    queue.push(RibUpdate::VpnRoutesReceived {
+                        peer,
+                        session_id: session,
+                        announced: vec![route],
+                        withdrawn: vec![],
+                    });
+                }
                 let base = own + rng.below(4) * 100;
                 // Wide enough for a deletion to retire the table in pages.
                 let (base, width) = if deletes && rng.below(4) == 0 {

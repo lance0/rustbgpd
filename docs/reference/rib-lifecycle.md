@@ -259,7 +259,8 @@ table, and hands updates to each session over a bounded channel.
     two queued messages, and between two key pages of a paced departure.
     `bgp_rib_inbound_overtake_total{seam}` counts them.
   - **What it may pass:** another session's bring-up, teardown, unicast
-    route messages, IPv4 or IPv6 unicast End-of-RIB, and context staged
+    route messages, VPN, EVPN or FlowSpec routes that come without unicast
+    routes, IPv4 or IPv6 unicast End-of-RIB, and context staged
     before registration. An UPDATE never passes its own session's messages
     or an earlier UPDATE for any of its prefixes. It also waits behind a
     session-up, session-down or End-of-RIB if that peer holds one of those
@@ -284,7 +285,8 @@ table, and hands updates to each session over a bounded channel.
     This exception does not apply between departure pages or below 10,000
     prefixes. An UPDATE with more than 16 rows still waits behind the requests.
   - **What closes the lane:** End-of-RIB for any other family, other refresh
-    messages, an ORF update, a policy change, an injected route, a query,
+    messages, an ORF update, labeled unicast, RT-Constrain or BGP-LS routes,
+    a policy change, an injected route, a query,
     any other message kind, a due
     stale-route or hold timer that is draining the input queued before its
     deadline. During a first-group build the lane opens only for a single-best
@@ -2441,7 +2443,7 @@ delivers routes, frees private tables or does both.
 | Readiness queries | Answered between polls and at checkpoints |
 | Unicast-only UPDATE from another peer | Can pass between pages if it shares no prefix with the job. A job that owes no unicast prefix checks no rows |
 | EVPN or VPN UPDATE from another peer, without unicast or FlowSpec routes | Can pass between pages |
-| FlowSpec, labeled, RT-Constrain or BGP-LS UPDATE, or one that shares a unicast prefix with the job | Waits at the head of the queue for the whole job. Later UPDATEs wait behind it, except that a small unicast UPDATE can pass one with only unicast routes |
+| FlowSpec, labeled, RT-Constrain or BGP-LS UPDATE, or one that shares a unicast prefix with the job | Waits at the head of the queue for the whole job. Later UPDATEs wait behind it, except that a small unicast UPDATE can pass unicast, VPN, EVPN and FlowSpec routes under the rules of the [primary queue](#overview) |
 | Installed export-chain reads | Can be served between pages |
 | Best-path lookups and explanations that name no receiver | Can be served between pages unless the job holds the prefix's family. A job that only frees private tables holds no family |
 | Other operator reads and summaries | Wait |

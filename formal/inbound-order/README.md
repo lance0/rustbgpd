@@ -44,7 +44,10 @@ table build owns the actor. The same command runs both.
   The model covers unicast. In the daemon, EVPN and VPN pages can follow in
   the same job. They own no unicast key, so its fence ends with the unicast
   pages. An EVPN or VPN UPDATE of another peer passes every page the same way
-  as an `Independent` head: it shares no unicast key with the job.
+  as an `Independent` head: it shares no unicast key with the job. Parked VPN,
+  EVPN or FlowSpec routes without unicast rows have no visible key, so a small
+  UPDATE of another session passes them as it passes a bulk message for other
+  keys. The daemon closes the lane while FlowSpec validity reads unicast paths.
 
 The bound counts **admissions**, not polls or milliseconds. Inspections,
 queries and failed attempts that put the same head back spend no admission.

@@ -455,6 +455,65 @@ async fn evpn_and_vpn_input_does_not_hold_later_input_for_the_unicast_pages() {
     }
 }
 
+/// An UPDATE that must wait for the whole departure, for a prefix the source
+/// had or with a `FlowSpec` rule, does not hold a small unicast UPDATE of a
+/// third peer, also not with VPN and EVPN routes queued between them.
+#[tokio::test(start_paused = true)]
+async fn queued_routes_of_other_families_do_not_hold_a_small_update_for_a_departure() {
+    const THIRD: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 33);
+    for flowspec in [false, true] {
+        let turns = [16, 64].map(|pages| {
+            let (tx, mut manager, _receivers) = setup(1);
+            register_test_peer(&mut manager, peer_v4(THIRD), 0);
+            let mut output = join(&mut manager, 1, Shape::Private);
+            let rows = pages * ROWS;
+            seed(&mut manager, Shape::Private, rows);
+            assert_initial(&mut output, Shape::Private, rows);
+            let mut held = test_routes_received(peer_v4(OTHER), Vec::new());
+            let RibUpdate::RoutesReceived {
+                announced,
+                flowspec_announced,
+                ..
+            } = &mut held
+            else {
+                unreachable!()
+            };
+            if flowspec {
+                flowspec_announced.push(make_flowspec_route(OTHER));
+            } else {
+                announced.push(make_route(prefix(0), OTHER));
+            }
+            let vpn = RibUpdate::VpnRoutesReceived {
+                peer: peer_v4(OTHER),
+                session_id: 0,
+                announced: vec![make_vpn_rib_route(OTHER, 1, 100, 100)],
+                withdrawn: vec![],
+            };
+            let evpn = evpn_update(OTHER, 0, vec![mac(OTHER, PROBE)]);
+            for update in [held, vpn, evpn, announce(THIRD, probe_prefix())] {
+                tx.try_send(update).unwrap();
+            }
+            manager.handle_update(down(SOURCE));
+            let mut turns = 0;
+            while manager.loc_rib.get(&Prefix::V4(probe_prefix())).is_none() {
+                assert!(manager.source_departure.is_some());
+                manager.poll_source_departure_turn();
+                turns += 1;
+            }
+            assert_eq!(
+                manager.parked.len(),
+                3,
+                "the other messages keep their order"
+            );
+            turns
+        });
+        assert_eq!(
+            turns[0], turns[1],
+            "for two table sizes, FlowSpec: {flowspec}"
+        );
+    }
+}
+
 /// A query behind the departure sees the whole of it, although routes of
 /// another source passed the query's own wait.
 #[tokio::test(start_paused = true)]

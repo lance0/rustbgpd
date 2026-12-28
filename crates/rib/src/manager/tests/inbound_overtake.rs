@@ -400,6 +400,61 @@ async fn a_small_update_passes_another_sessions_context_and_routes() {
     assert_eq!(overtakes(&manager), [("receive".to_owned(), 1.0)]);
 }
 
+/// VPN, EVPN and `FlowSpec` routes of another session are passed; those of the
+/// UPDATE's own session are not, nor any that come with unicast rows for its
+/// prefix.
+#[tokio::test(start_paused = true)]
+async fn a_small_update_passes_another_sessions_routes_of_other_families() {
+    let queued = |from: Ipv4Addr, family: usize, unicast: u32| {
+        let mut update = rows(from, 900_000, unicast);
+        let RibUpdate::RoutesReceived {
+            flowspec_announced,
+            evpn_announced,
+            ..
+        } = &mut update
+        else {
+            unreachable!()
+        };
+        match family {
+            0 => {
+                return RibUpdate::VpnRoutesReceived {
+                    peer: peer_v4(from),
+                    session_id: 0,
+                    announced: vec![make_vpn_rib_route(from, 1, 100, 100)],
+                    withdrawn: vec![],
+                };
+            }
+            1 => evpn_announced.push(make_evpn_imet(from, 1)),
+            _ => flowspec_announced.push(make_flowspec_route(from)),
+        }
+        update
+    };
+    for family in 0..3 {
+        let (tx, manager, log) = fleet(2, 8);
+        let queue = vec![
+            rows(source(0), 0, MEMBER_ROWS),
+            queued(source(1), family, 0),
+            rows(OTHER, 900_000, 1),
+        ];
+        let (manager, order) = Box::pin(run(tx, manager, &log, queue)).await;
+        assert_eq!(position(&order, 1), 0, "family {family}: {order:?}");
+        assert_eq!(overtakes(&manager), [("receive".to_owned(), 1.0)]);
+
+        let mut fifo = vec![("own session", queued(OTHER, family, 0))];
+        if family != 0 {
+            fifo.push(("with unicast rows", queued(source(1), family, 2)));
+        }
+        for (case, ahead) in fifo {
+            Box::pin(assert_fifo(
+                case,
+                vec![rows(source(0), 0, MEMBER_ROWS), ahead],
+                rows(OTHER, 900_000, 1),
+            ))
+            .await;
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_update_never_passes_its_own_sessions_messages() {
     for (case, own) in [
