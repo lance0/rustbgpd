@@ -853,9 +853,9 @@ async fn late_old_session_back_to_idle_after_new_established_is_ignored() {
     rib_task.abort();
 }
 
-/// Case 7 + Case 8: while the takeover candidate is pending, a second extra
-/// inbound connection is dropped; once the takeover candidate is promoted into
-/// `OpenConfirm`, the OPEN on a third connection from the member replaces it
+/// Case 7 + Case 8: a takeover candidate without an OPEN gives way to the
+/// member's next connection, which leaves the session, its routes and the
+/// slot alone; once the takeover candidate is promoted into `OpenConfirm`, the OPEN on a third connection from the member replaces it
 /// cleanly, absorbs counters without double-counting, and if it then fails
 /// before Established the original session's retention still survives.
 #[tokio::test]
@@ -871,23 +871,27 @@ async fn collision_during_takeover_and_in_open_confirm_preserves_retention_and_c
     announce_burst(&mut old, 1, 1).await;
     until_retention(&rib_tx, peer, |installed, _| installed == 1).await;
 
-    // Extra inbound while candidate is already pending is dropped.
+    let old_id = mgr.peers[&key(MEMBER)].session_id();
+    let pending_id = |mgr: &PeerManager| {
+        let pending = mgr.peers[&key(MEMBER)].pending_inbound.as_ref();
+        pending.expect("candidate pending").session_id
+    };
+    let mut silent = accept_at(&mut mgr, MEMBER).await;
+    let silent_id = pending_id(&mgr);
     let mut second = accept_at(&mut mgr, MEMBER).await;
-    let second_id = mgr.peers[&key(MEMBER)]
-        .pending_inbound
-        .as_ref()
-        .expect("first candidate pending")
-        .session_id;
-    let mut extra = accept_at(&mut mgr, MEMBER).await;
-    assert_eq!(read_to_close(&mut extra).await.len(), 0);
-    assert_eq!(
-        mgr.peers[&key(MEMBER)]
-            .pending_inbound
-            .as_ref()
-            .unwrap()
-            .session_id,
-        second_id
+    let second_id = pending_id(&mgr);
+    assert_ne!(second_id, silent_id);
+    let sent = read_to_close(&mut silent).await;
+    assert!(
+        matches!(&sent[..], [Message::Open(_), Message::Notification(n)] if n.subcode == 7),
+        "{sent:?}"
     );
+    assert_eq!(mgr.peers[&key(MEMBER)].session_id(), old_id);
+    assert!(mgr.peers[&key(MEMBER)].handle().is_established());
+    assert!(mgr.retained_dynamic.is_empty());
+    assert_eq!(mgr.dynamic_peer_count, 1);
+    assert_eq!(mgr.neighbor_counters[&key(MEMBER)].flaps(), 0);
+    assert_eq!(retention(&rib_tx, peer).await.stale_routes, 0);
 
     // Promote second into OpenConfirm (do NOT send KEEPALIVE yet).
     let mut buf = BytesMut::new();
@@ -947,6 +951,45 @@ async fn collision_during_takeover_and_in_open_confirm_preserves_retention_and_c
     assert_eq!(retention(&rib_tx, peer).await.stale_routes, 1);
     drop(old);
     drop(second);
+    rib_task.abort();
+}
+
+/// The member of an accept-any range establishes, connects again and loses the
+/// first connection, all before the manager handles its first OPEN. The new
+/// session runs on the handle of the old one, which must stay live.
+#[tokio::test]
+async fn takeover_before_the_old_open_is_handled_keeps_the_handle() {
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    let mut old = accept(&mut mgr).await;
+    send_bgp_message(&mut old, &Message::Open(restarting_open(MEMBER_ASN))).await;
+    send_bgp_message(&mut old, &Message::Keepalive).await;
+    let until_established = async |mgr: &PeerManager, want: bool| {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while mgr.peers[&key(MEMBER)].handle().is_established() != want {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the old session changes state");
+    };
+    until_established(&mgr, true).await;
+    let mut new = accept_at(&mut mgr, MEMBER).await;
+    let new_id = mgr.peers[&key(MEMBER)]
+        .pending_inbound
+        .as_ref()
+        .expect("the reconnect waits for its OPEN")
+        .session_id;
+    drop(old);
+    until_established(&mgr, false).await;
+    while let Ok(notice) = mgr.session_notify_rx.try_recv() {
+        mgr.handle_session_notification(notice).await;
+    }
+    assert_eq!(mgr.peers[&key(MEMBER)].session_id(), new_id);
+
+    establish_restarting(&mut mgr, &mut new).await;
+    announce_burst(&mut new, 1, 1).await;
+    let peer = mgr.rib_peer_of(&key(MEMBER));
+    until_retention(&rib_tx, peer, |installed, _| installed == 1).await;
     rib_task.abort();
 }
 
@@ -1373,6 +1416,36 @@ async fn takeover_is_bounded_by_the_accept_rate_limit() {
     let mut second = accept_at(&mut mgr, MEMBER).await;
     assert!(mgr.peers[&key(MEMBER)].pending_inbound.is_none());
     assert_eq!(read_to_close(&mut second).await.len(), 0);
+    assert!(mgr.peers[&key(MEMBER)].handle().is_established());
+    rib_task.abort();
+}
+
+/// So does one that replaces a silent reconnect. Without a token the silent
+/// one stays, and the session with it.
+#[tokio::test]
+async fn replacing_a_silent_takeover_is_bounded_by_the_accept_rate_limit() {
+    let (mut mgr, _rib_tx, rib_task) = manager_with_rib();
+    mgr.inbound_admission = crate::peer_manager::admission::InboundAdmission::from_config(
+        &crate::config::InboundAdmissionConfig {
+            enabled: true,
+            rate_per_minute: 1,
+            burst: 3,
+            ..crate::config::InboundAdmissionConfig::default()
+        },
+    );
+    let mut old = accept(&mut mgr).await;
+    establish_restarting(&mut mgr, &mut old).await;
+    let _silent = accept_at(&mut mgr, MEMBER).await;
+    let _newer = accept_at(&mut mgr, MEMBER).await;
+    let pending_id = |mgr: &PeerManager| {
+        let pending = mgr.peers[&key(MEMBER)].pending_inbound.as_ref();
+        pending.expect("candidate pending").session_id
+    };
+    let newer = pending_id(&mgr);
+
+    let mut over = accept_at(&mut mgr, MEMBER).await;
+    assert_closed_without_a_byte(&mut over).await;
+    assert_eq!(pending_id(&mgr), newer);
     assert!(mgr.peers[&key(MEMBER)].handle().is_established());
     rib_task.abort();
 }
@@ -2075,11 +2148,11 @@ async fn old_sessions_end_under_a_bfd_hold_closes_the_reconnect() {
     rib_task.abort();
 }
 
-/// The accept checks the range, that no candidate is pending, the rate, and
-/// last the settings comparison, which compiles the group's policies. After
-/// an edit that comparison refuses, an accept within the rate closes before
-/// our OPEN, and one over it is counted as rate-limited, not compared. Only a
-/// connection that could become the candidate spends a token.
+/// The accept checks the range, the rate, and last the settings comparison,
+/// which compiles the group's policies. After an edit that comparison refuses,
+/// an accept within the rate closes before our OPEN, and one over it is counted
+/// as rate-limited, not compared. A connection outside the range spends no
+/// token; one that replaces a silent candidate does.
 #[tokio::test]
 async fn accept_compares_the_settings_only_within_the_rate() {
     let (mut mgr, _rib_tx, metrics, rib_task) = manager_sharing_metrics_with_rib();
@@ -2087,7 +2160,7 @@ async fn accept_compares_the_settings_only_within_the_rate() {
         &crate::config::InboundAdmissionConfig {
             enabled: true,
             rate_per_minute: 1,
-            burst: 3,
+            burst: 4,
             ..crate::config::InboundAdmissionConfig::default()
         },
     );
@@ -2095,19 +2168,18 @@ async fn accept_compares_the_settings_only_within_the_rate() {
     let mut old = accept(&mut mgr).await;
     establish_restarting(&mut mgr, &mut old).await;
 
-    // No token: outside the range, or beside a pending candidate.
+    // No token: outside the range.
     let ranges = std::mem::take(&mut mgr.dynamic_ranges);
     let mut unmatched = accept_at(&mut mgr, MEMBER).await;
     assert_closed_without_a_byte(&mut unmatched).await;
     mgr.dynamic_ranges = ranges;
+    let _silent = accept_at(&mut mgr, MEMBER).await;
     let mut pending = accept_at(&mut mgr, MEMBER).await;
     let candidate = mgr.peers[&key(MEMBER)]
         .pending_inbound
         .as_ref()
-        .expect("the second token admits a candidate")
+        .expect("the third token admits the candidate that replaces the silent one")
         .session_id;
-    let mut extra = accept_at(&mut mgr, MEMBER).await;
-    assert_closed_without_a_byte(&mut extra).await;
 
     // An edit between the accept and the OPEN refuses the reconnect there.
     edit_group(&mut mgr, |group| group.hold_time = Some(30)).await;
@@ -2118,7 +2190,7 @@ async fn accept_compares_the_settings_only_within_the_rate() {
     let mut within = accept_at(&mut mgr, MEMBER).await;
     assert!(mgr.peers[&key(MEMBER)].pending_inbound.is_none());
     assert_closed_without_a_byte(&mut within).await;
-    assert_eq!(limited(), Some(0.0), "the third token was left for it");
+    assert_eq!(limited(), Some(0.0), "the fourth token was left for it");
 
     let mut over = accept_at(&mut mgr, MEMBER).await;
     assert_closed_without_a_byte(&mut over).await;

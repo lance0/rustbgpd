@@ -227,10 +227,12 @@ pub fn validate_open(
     let peer_advertised_gr = peer_gr_capable;
     peer_gr_capable = peer_gr_capable && !peer_gr_families.is_empty();
 
-    // Extract Long-Lived Graceful Restart capability (RFC 9494).
+    // Extract Long-Lived Graceful Restart capability (RFC 9494). It does not
+    // say which of several instances counts; take the last, as above.
     let (peer_llgr_capable, peer_llgr_families) = if peer_advertised_gr {
         open.capabilities
             .iter()
+            .rev()
             .find_map(|c| match c {
                 Capability::LongLivedGracefulRestart(families) => Some((true, families.clone())),
                 _ => None,
@@ -1698,7 +1700,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_llgr_capability_uses_first_instance() {
+    fn repeated_llgr_capability_uses_last_instance() {
         // RFC 9494 names no instance; docs/reference/rfc-notes.md records ours.
         let mut cfg = test_config();
         cfg.graceful_restart = true;
@@ -1713,7 +1715,7 @@ mod tests {
         open.capabilities.extend([llgr_v4(100), llgr_v4(200)]);
         let neg = validate_open(&open, &cfg).unwrap();
         assert_eq!(neg.peer_llgr_families.len(), 1);
-        assert_eq!(neg.peer_llgr_families[0].stale_time, 100);
+        assert_eq!(neg.peer_llgr_families[0].stale_time, 200);
     }
 
     #[test]
