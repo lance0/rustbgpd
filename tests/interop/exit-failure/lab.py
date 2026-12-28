@@ -61,19 +61,23 @@ def ticks(out, node):
 
 
 def measure(out, start, end):
-    # Skip the last 10 ms of sends: they may still be on the way at the end.
-    sent = [t for t in ticks(out, CLIENT) if start <= t < end - 10_000_000]
+    sent = [t for t in ticks(out, CLIENT) if start <= t < end]
     if not sent or sent[0] - start > 100_000_000:
         raise RuntimeError("no probes at fault injection")
     received = {n: {t for t, at in ticks(out, n) if at < end} for n in (A, B)}
     missing = lost = 0
+    scored = None
     for t, stop in zip(sent, sent[1:] + [end], strict=True):
         if not 0 < stop - t <= 100_000_000:
             raise RuntimeError("client probe clock jumped or paused")
+        # Do not score the last 10 ms of sends: they may still be on the way.
+        if t >= end - 10_000_000:
+            break
+        scored = t
         if t not in received[A] and t not in received[B]:
             missing += stop - t
             lost += 1
-    last = next((LO[n] for n in (A, B) if sent[-1] in received[n]), None)
+    last = next((LO[n] for n in (A, B) if scored in received[n]), None)
     return {"start_ns": start, "window_s": (end - start) / 1e9, "sent": len(sent),
             "lost": lost, "missing_s": round(missing / 1e9, 3), "last_exit": last,
             "censored": last is None}

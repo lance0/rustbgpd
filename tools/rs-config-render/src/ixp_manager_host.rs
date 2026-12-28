@@ -117,7 +117,7 @@ mod unix {
     /// without ever creating through an existing path. A new file is created
     /// with `create_new`; an existing path is checked with `symlink_metadata`
     /// (so a symlink is refused and its target is never created), opened
-    /// without creation, and checked again against the opened descriptor.
+    /// without creation, and the name is checked again against the opened file.
     pub(crate) fn lock_file(path: &Path, texts: &LockTexts) -> Result<File, &'static str> {
         let file = match OpenOptions::new()
             .read(true)
@@ -141,10 +141,15 @@ mod unix {
                     .open(path)
                     .map_err(|_| texts.open)?;
                 let opened = file.metadata().map_err(|_| texts.private)?;
-                if !opened.file_type().is_file()
+                // Read the name again: it may have become a link to the same
+                // file between the first check and the open.
+                let renamed = fs::symlink_metadata(path).map_err(|_| texts.private)?;
+                if !renamed.file_type().is_file()
+                    || !opened.file_type().is_file()
                     || opened.nlink() != 1
                     || opened.permissions().mode() & 0o777 != 0o600
                     || (named.dev(), named.ino()) != (opened.dev(), opened.ino())
+                    || (renamed.dev(), renamed.ino()) != (opened.dev(), opened.ino())
                 {
                     return Err(texts.private);
                 }
