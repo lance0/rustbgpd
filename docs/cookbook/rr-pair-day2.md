@@ -99,7 +99,8 @@ The diff annotates each changed field. Two classes matter here:
   delete + re-add of the session on SIGHUP, so the fleet sees a flap
   *now*, not at the next natural reset. Do these one RR at a time and
   confirm the other RR is carrying full state first
-  (`rbgp neighbor --wide` prefix counts on the peer RR).
+  (check `rbgp neighbor --wide` on the peer RR, then check the routes
+  clients receive from it in each family).
 
 Mixing a hot edit and a reset edit on one neighbor applies both through
 one session rebuild. Some combinations are rejected with no effect. For
@@ -198,16 +199,36 @@ fenced until settled. Full rules and failure states:
 ## Draining an RR for maintenance
 
 ```bash
-sudo rbgp prepare-restart &&
-  sudo systemctl restart rustbgpd
+sudo rbgp prepare-restart
 ```
 
-In an iBGP RR pair, the healthy twin carries traffic while one RR restarts, and
-`rbgp prepare-restart` keeps routes on plain-GR clients too. Do not use
-`rbgp gshut --all` (RFC 8326 does not change iBGP `LOCAL_PREF`) or
+Before stopping either RR, check that clients have usable paths from the
+other one. The reflectors distribute routes; the clients forward traffic.
+Read the per-neighbor list from `rbgp prepare-restart`. A dynamic client
+gets a Cease. With plain GR it drops the routes; with `notification
+graceful restart` (RFC 8538) it can keep them. The client has to initiate
+the new session. In a trial, FRR 10.7.1 kept a stale best path and waited
+for its 60-second restart timer even though its connect retry was two
+seconds and the RR was already back.
+
+Check the shortest retention time and allow for reconnection and replay.
+If preparation succeeded and the window is long enough, run
+`sudo systemctl restart rustbgpd` within five minutes of preparation.
+Otherwise cancel with `sudo rbgp prepare-restart --cancel` and postpone
+the restart.
+
+Do not use `rbgp gshut --all` (RFC 8326 does not change iBGP `LOCAL_PREF`) or
 `rbgp shutdown` (it always sends Cease even after `prepare-restart`); leave out
 `prepare-restart` only when the RR will stay down rather than restarting.
+Even an ordinary stop sends a Cease that an RFC 8538 client can treat as
+a restart. If you need the stopped RR's paths gone, check for stale paths
+on the clients and wait for them to clear. A closed session alone does
+not prove the drain is complete.
 See [Planned restart](../reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors).
 
-Confirm `rbgp neighbor --wide` converges to the same prefix counts as its twin,
-then repeat on the other RR.
+Check `rbgp neighbor --wide` against the expected client list, including
+clients from dynamic ranges. A disconnected dynamic client can be absent
+from the list. Compare [advertised routes](#check-both-reflectors-against-one-policy-source)
+and the clients' active paths before repeating on the other RR. Equal
+counts can hide different next hops. For VPNs, check
+[RT membership and VPN exports](l3vpn-route-reflector.md#verify) separately.
